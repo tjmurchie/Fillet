@@ -1,0 +1,297 @@
+# Changelog
+
+All notable changes to Fillet are documented here.
+
+## [Unreleased] — 2026-06-19
+
+### Added
+
+**RELIC-LCA: eukaryote-specific stacking filter (default on)**
+- `max_stack_concentration_filter_eukaryotes` (default 0.93): hard filter for extreme stacking in plants, animals, fungi, and other eukaryotes. Fires only when stk ≥ threshold AND mean_windows_per_ref < `max_eukaryote_stacking_windows` (default 3.0). This joint condition identifies cross-genus conserved-locus false positives (e.g., rbcL/matK reads from *Galium* matching *Tresanthera condamineoides*) while preserving all genuine TP organellar signals (validated on real ancient sedaDNA: 220+ FPs removed, zero TP losses). Disable with `--max-stack-concentration-filter-eukaryotes 0.0`. CLI flags: `--max-stack-concentration-filter-eukaryotes`, `--max-eukaryote-stacking-windows`.
+- Distinct from the bacteria/archaea `_STACKING_FILTER_KINGDOMS` path — eukaryotes are intentionally excluded from that filter because TP organellar signals on small references can superficially resemble stacking at low coverage.
+- **Note:** calibrated on real sedaDNA; gargammel benchmark validation is pending.
+
+**RELIC-LCA: cascade ghost-node cleanup**
+- After any hard filter removes taxa with direct reads, a cascade pass removes all passthrough ancestor nodes (dir=0) whose entire subtree of direct-read descendants has been cleared. Eliminates genus/family nodes that appear as ghost entries in the output with cumulative reads but no real direct-read support below them. Only fires when at least one hard filter is active (euk stk, SES+windows, min_unique_refs, min_confident_frac, stack_excl, global SES, composite).
+
+**RELIC-LCA: single-reference species flag**
+- `single_reference_species` flag added to `TaxonSummary.flags`: set for any species-rank taxon where all direct reads align to a single reference accession (`unique_references == 1`). Informational warning indicating absence of cross-accession corroboration.
+- `--min-unique-references-for-species INT` (default: off): optional hard filter requiring ≥N distinct accessions for a species call; relies on the same `unique_references` field that drives the flag.
+
+### Changed
+
+- `max_stack_concentration_filter_eukaryotes` default changed from 0.0 (off) to 0.93 (on). Existing users who relied on eukaryote stacking FPs being absent from their output should set `--max-stack-concentration-filter-eukaryotes 0.0` to reproduce prior behaviour.
+
+## [0.9.0] — 2026-06-10
+
+### First collaborative beta release
+
+Fillet v0.9.0 is the first release opened for external collaborator contributions. All
+core pipeline stages are validated against a 6-scenario Gargammel benchmark
+(TAS = 0.918 on the primary scenario — best of all 8 classifiers tested), 1,595 unit
+tests pass, and the Qt GUI is feature-complete. This release moves the code to its own
+private repository (`tjmurchie/fillet`) while remaining conceptually part of the
+[TackleBox](https://github.com/tjmurchie/TackleBox) suite.
+
+**Key v0.9.0 features:**
+- RELIC-LCA classifier with Phase 1 algorithmic improvements (see below)
+- RefKing-RELIC kingdom-partitioned reference DB (organelles-nuclear mode validated)
+- Complete 5-stage metagenomics pipeline (FASTQ → screen → subset DB → align → classify)
+- Multi-proxy composite authenticity scoring
+- Full Qt desktop GUI with 8 panels and virtual unclassified branch
+- Batch mode with metadata spreadsheet, merged SQLite viewer, and resumable progress
+- UniWeight per-alignment uniqueness weighting (implemented, null result on primary benchmark; beneficial for other DB configurations)
+- 1,595 passing unit tests; coverage relic_lca.py 97%, metagenome.py 91%, builddb.py 85%
+
+## [0.7.0-alpha] — 2026-06-08
+
+### Added
+
+**RELIC-LCA classifier: Phase 1 algorithmic improvements**
+- Genus soft-cap filter (`genus_soft_cap_tbf=True`, default): retains both TP and sister-FP species within 90% of the genus-best bitscore so LCA pulls to genus (TP-ancestor) rather than the FP species — eliminates spurious species-level calls when a sister taxon floods the hit pool
+- `max_hits_per_genus=1` (default): collapses multi-species genera to their best-scoring representative before LCA; prevents single dominant genera (e.g. Epinephelus) from monopolising score mass
+- `cross_clade_graduated=True` (default): graduated cross-clade identity penalty — ≤family 1.0×, ≤order 0.60×, ≤class 0.25×, ≤phylum 0.08×, >phylum 0.02×; suppresses distantly-related off-target alignments without hard identity cutoffs
+- SES+windows composite filter (`--ses-combined-filter`, `--ses-combined-max-windows`): removes stacking-pattern FPs where a taxon has very high total entropy score but very few covered reference windows; validated safe for bacteria-only datasets; **unsafe for mixed-kingdom** (large-genome eukaryote TP-ancestors also trigger the filter)
+- Reference-relative stacking metrics added to `TaxonSummary`: `n_covered_windows` (distinct non-overlapping reference windows covered), `mean_windows_per_ref`, `max_per_ref_ses` (per-reference SES maximum); windows=1–2 → stacking FP signature; windows=10–1000 → genuine breadth signal for bacteria
+- `stack_concentration` field in `TaxonSummary`: fraction of total weighted reads attributable to the single highest-read reference; `--max-stack-concentration-filter 0.10` removes column-stacking FPs in organelles-only runs
+- Per-kingdom LCA settings in `relic_lca.py`: separate bitscore/identity/deamination thresholds for bacteria, animals, plants, fungi
+
+**RELIC-LCA classifier: performance and memory fixes**
+- `_gini_sparse()`: sparse accumulation of Gini coefficient — stores only (index, value) pairs for non-zero counts, avoiding zero-padded list of full reference-DB size; 357× speedup on large bacteria reference sets
+- `cum_posts`/`cum_dmg` running-sum fix: replaced per-read List accumulation with running scalar sums — O(unique_taxids) memory instead of O(reads × ancestors); critical for samples with >1M reads against large NT databases
+- `em_iterations=0` streaming mode: skips materialisation of the full read-assignment matrix in memory; reads processed in one pass; use for FASTA inputs >1 GB
+
+**DB builder: per-kingdom reference filtering (`builddb.py`)**
+- `RefModeConfig` dataclass: per-type reference caps (`organelle_cap`, `nuclear_chrom_cap`, `barcode_cap`), sequence count limits, and taxonomy nodes path
+- `get_kingdom_ref_config()`: returns kingdom-specific `RefModeConfig` overrides — animals and plants receive `nuclear_chrom_cap=0` (hard nuclear chromosome exclusion) in `organelles-nuclear` mode; prevents NUMT/conserved-nuclear hits from entering the reference DB
+- `select_accessions_by_tier()`: applies per-kingdom config when `nodes_path` is supplied; calls `build_taxon_kingdom_map_from_nodes()` to resolve kingdom per expanded taxid
+- Upper-length ceilings: `organelle_max_length`, `plastid_max_length`, `barcode_max_length` fields in `RefModeConfig`; animals mt ≤20 kb (blocks NUMTs), plants cp ≤200 kb, plants mt ≤2 Mb, fungi mt ≤200 kb; `_max_len()` helper selects the applicable ceiling per sequence type
+
+**DB builder: sequence quality filtering (`builddb.py`)**
+- `filter_fasta_sequences()`: streaming single-pass FASTA rewrite applying (1) minimum/maximum length cutoffs, (2) terminal-N trimming and total N-fraction filter, (3) adapter contamination screen (k-mer match in terminal regions), (4) low-complexity window filter (Shannon entropy); safe for bacteria chunks >50 GB
+- `_dedup_fasta_by_similarity()`: sourmash MinHash similarity deduplication per taxid group; default threshold 0.90; removes near-identical references that inflate hit counts without adding discriminative power; 357× speedup (via sparse Gini) for large groups
+
+**DB builder: chunked database builds (`builddb.py`)**
+- `--chunked-db-rank superkingdom`: splits the reference FASTA into per-superkingdom chunks (root/Bacteria/Eukaryota) before `lastdb`; each chunk indexed independently; `lastal` queries all chunks and results merged; enables reference sets >500 GB that would exceed single-index memory limits
+- `chunk_plan.json` persists chunk boundaries; existing plans reused when `--skip-build-if-exists` is set and `--from-stage` is earlier than `build-db`; plans always regenerated when `--from-stage build-db`
+
+**UniWeight: per-alignment uniqueness weighting (`builddb.py`, `relic_lca.py`, `io.py`, `cli.py`)**
+- `build_uniqueness_index()`: two-pass k-mer algorithm over a reference FASTA — pass 1 builds a `kmer → set(taxids)` dict; pass 2 computes per-50-bp-window mean uniqueness score (= mean 1/n_taxids_sharing_kmer); stores only windows scoring below 0.99 in a SQLite database; handles duplicate accessions by keeping the minimum (most-conserved) score per window
+- `load_uniqueness_index()` / `lookup_uniqueness()`: open the uniqueness SQLite in read-only mode; look up the mean score for a given accession + alignment span; default 1.0 when the accession or window is absent (fully unique)
+- `Hit.uniqueness_weight: float = 1.0` field in `io.py`: per-alignment uniqueness weight; default 1.0 is transparent for all existing code paths
+- `LcaScorer._apply_uniqueness_weights()`: called at the start of `classify_read()`; queries the index for each hit's `sstart`/`send` span; multiplies `hit.uniqueness_weight` by the looked-up score
+- Effective bitscore (bitscore × uniqueness_weight) used in both `max_bits` normalisation and `bits_factor` in `_score_hits()` / `_base_score()`, so conserved-locus hits are down-weighted in the scoring without being discarded
+- `ReadAssignment.mean_hit_uniqueness` / `TaxonSummary.mean_hit_uniqueness`: posterior-weighted mean uniqueness propagated from read level to taxon summary; included in TSV output; aids post-hoc filtering
+- `--uniqueness-index PATH` flag added to `fillet classify` and `fillet metagenome`; path loaded with `load_uniqueness_index()` and passed to `RelicLCAClassifier(..., uniqueness_index=con)` at classification time
+- Target effect: chloroplast-gene reads shared across plant families (rbcL, matK) score ≈1/1440 effective bitscore instead of full bitscore → Triticodae/Fagaceae FP read mass drops; taxa with truly discriminative alignments unaffected
+
+**Stack exclusion (`relic_lca.py`)**
+- `stack_exclusion_refs` parameter in `summarize_assignments()`: set of reference accessions to exclude from stacking metric calculations; robustness check to verify that removing specific high-stack references does not flip a TP classification
+- `TaxonSummary.stack_exclusion_applied: bool` field records whether any exclusion was active for that taxon; visible in TSV output
+
+**Benchmarking framework (test_realdata/gargammel_benchmark/)**
+- `validate_all_taxa.py`: validates Fillet `taxon_summary.tsv` output against a ground-truth CSV of simulated taxa; classifies each output taxon as TP-exact, TP-ancestor, TP-child, FP, or FN; supports `--all` mode to sweep all run directories under a base dir; `--gt-csv` replaces legacy `--taxid-list` for ground-truth input
+- Phase 1 benchmark: 10 scenarios across KU and Nuclear pipelines; all FN=0 except Nuclear bac FN=1 (Thalassobaculum sp. OXR-137 absent from nuclear DB); Phase 1 reduces KU bac-only FPs by 47% vs pre-Phase 1; see `PHASE1_REPORT.md` for full analysis
+
+**GUI enhancements (sessions 7–9)**
+- Spider graph (`spider_widget.py`): per-taxon radar chart displaying composite authenticity dimensions (damage score, reference breadth, blank fraction, SES, Gini, stack concentration); interactive selection updates the spider on click
+- R-style damage plots in `damage_panel.py`
+- Auth panel legend and tier breakdown (`auth_panel.py`)
+- Selection menu with keyboard shortcut bindings
+- Threaded merge dialog (`merge_dialog.py`): runs `fillet merge` in a background QThread; progress bar updates live
+- Debounce on filter spinboxes to avoid re-rendering the tree on every keystroke
+- Deferred tree selection: selection applied after full tree render completes
+- 38 colour palettes in `colours_dialog.py`
+
+### Changed
+
+- `fillet metagenome`: `--from-stage build-db` now auto-discovers an existing KrakenUniq report in `{outdir}/screening/` rather than re-running screening; `skip_screening` logic updated accordingly
+- `krakenutils.py`: `min_unique_kmers` default raised to 50; `max_dup_rate` parameter added to filter high-duplication libraries
+- `relic_lca.py` renamed internally from `smartlca.py`; backward-compatibility import shims retained in `__init__.py`
+
+### Fixed
+
+- `cum_posts`/`cum_dmg` O(reads×ancestors) memory growth — replaced with running sums (2026-06-01)
+- `_gini_sparse()` replacing zero-padded Gini — 357× speedup for large bacteria reference pools
+
+### Infrastructure
+
+- Test suite: **1532 tests** (up from 84 at 0.7.0-alpha); new suites `test_builddb.py` (85% builddb.py coverage) and `test_metagenome.py` (91% metagenome.py coverage); `relic_lca.py` at 97% coverage; UniWeight tests in `TestUniquenessIndex` (16 tests) and `TestUniquenessIndexCLI` (8 tests); StackExcl tests (13 tests)
+- `nt_adna_deamination_aware.train` bundled in `src/fillet/data/`: aDNA-aware LAST substitution model encoding C→T 5′ and G→A 3′ deamination rates; used by `fillet metagenome --last-train-file` for Phase 1 benchmarks
+
+---
+
+## [0.7.0-alpha] — 2026-05-16
+
+### Added
+
+**Multi-proxy authenticity scoring (Item 3)**
+- `TaxonSummary` gains `eco_support`, `pal_support`, `fos_support`, `n_support_lines`, `authenticity_tier`, `authenticity_badge` fields
+- `summarize_assignments()` accepts `regional_taxa`, `palynology_taxa`, `fossil_taxa` parameters
+- Tier 1–5 scoring: ⬡ (4+ evidence + >5% damage) … ▲ (no support), ✕ (contaminant)
+- Evidence lines: damage, reference breadth, LCA posterior, blank fraction (when negatives present), Eco/Pal/Fos tables
+- Thresholds configurable via `[authenticity]` block in TOML config
+- CLI: `--palynology-table` and `--fossil-table` added to `fillet classify`
+
+**Known contaminants (Item 9)**
+- `read_contaminants()` in `io.py`: reads plain-text or TSV/CSV/XLSX taxid/name lists
+- `summarize_assignments()` accepts `contaminants` set; matching taxa get `user_contaminant` flag
+- `--contaminants-file` added to `fillet classify`
+
+**Manual taxon re-routing (Item 12)**
+- `--reroute-taxid SRC[:DST]` in `fillet classify` (repeatable): reassigns reads at SRC taxid to DST (or parent if DST omitted)
+
+**Normalization (Item 17)**
+- `TaxonSummary` gains `reads_per_million`, `weighted_per_million`, `relative_abundance`
+- Always computed; `--depth-file` allows user-supplied per-sample depths for RPM
+- `summarize_assignments()` accepts `sample_depths` dict
+
+**Publication-quality plots (`fillet plot`, Items 5, 6)**
+- New `plot.py` module with `bar_chart`, `stacked_bar_chart`, `bubble_plot`, `heatmap`, `stratigraphic_plot`, `damage_distribution`
+- `fillet plot --input *.taxon_summary.tsv --type [bar|stacked|bubble|heatmap|strat|damage] --out results.png`
+- PNG and SVG output (auto-detected from file extension)
+- Stratigraphic mode (`--type strat`): horizontal bars ordered by depth_cm or age_BP from sample metadata
+
+**`fillet update-taxonomy` (Item 2)**
+- Downloads fresh NCBI `taxdump.tar.gz` and extracts `nodes.dmp`, `names.dmp`, `merged.dmp` to a dated output directory
+
+**`fillet batch-status` command**
+- Reads `batch_progress.json` and displays per-library status table with start/end times and error summaries without re-running
+
+**Pipeline runtime tracking (Item 11)**
+- `PipelineDisplay` writes `pipeline_runtime.json` in output directory: per-stage start/end/elapsed and status
+- Accumulates elapsed time across resumed runs for correct total wall-clock reporting
+- `stage_failed()` records crash details before exception propagates
+
+### Changed
+
+- Version bumped to 0.7.0-alpha
+- License changed from MIT to **AGPL-3.0** (Item 15)
+- `pyproject.toml`: updated license classifier
+- `environment.yml` added for conda-based installation
+
+### Infrastructure
+
+- 84 tests passing (up from 67; 17 new tests for Items 3, 9, 12, 17)
+
+---
+
+## [0.6.0-alpha] — 2026-05-16
+
+### Added
+
+**Full metagenomics pipeline (`fillet metagenome`)**
+- End-to-end pipeline: FASTQ/BAM → KrakenUniq screen → subset LAST DB build → LAST MAF alignment → RELIC-LCA classify
+- FASTQ paired-end, single-end, and BAM input modes
+- Platform-aware poly-G trimming: `--platform NextSeq1000` (or any 2-colour Illumina platform) auto-enables `--trim_poly_g` in fastp
+- `--poly-g-trim` flag for explicit override without specifying a platform
+- Bundled `nt_adna.train` substitution model — used automatically when `--last-train-file` is not given; encodes C→T/G→A aDNA deamination rates
+- Custom reference FASTA support: `--custom-ref-fasta` appends FlyGuide/Spinner sequences to the NT extraction before `lastdb`
+- MAF output from LAST by default (preserves `qseq`/`sseq` for damage detection)
+- Stage 4 classify stats parsed back from `read_assignments.tsv`: reads_assigned, reads_unassigned, pct_assigned, taxa_with_reads, reads_with_damage, mean_damage_score
+
+**Batch pipeline (`fillet batch`)**
+- Metadata-driven batch runner: Excel/CSV/TSV → numbered output directories (`01_LibraryID/`, `02_LibraryID/`, …)
+- JSON progress file (`batch_progress.json`): per-library state machine (pending→running→complete/failed), fully resumable
+- Live-updating stats spreadsheet (`batch_stats.tsv`/`.xlsx`/`.json`) written after every sample
+- Stats columns mirror `nf-core/eager` `eager_read_summary.py` for easy cross-tool comparison
+- Auto-detects 2-colour platforms from `platform` metadata column for per-library poly-G trimming
+- `--generate-template` creates a filled-in example metadata Excel file
+- Merges all sample SQLite viewer databases at end via `merge_viewer_dbs`
+- `--stop-on-error` flag; default is to log failures and continue
+
+**Preprocessing module (`preprocessing.py`)**
+- fastp wrapper with PE merging, poly-G trim, length filter, dedup
+- AdapterRemoval wrapper (alternative to fastp)
+- BAM → FASTA via samtools (mapped/unmapped/all modes)
+- Exact-sequence deduplication (hash set, first occurrence kept)
+- Hamming-1 adapter remnant filter (`AGATCGGAA`/`TTCCGATCT` signatures)
+- `preprocess_reads()` unified entry point used by both `metagenome` and `batch`
+
+**KrakenUniq / Kraken2 screening module (`krakenutils.py`)**
+- Auto-detects KrakenUniq (preferred) or Kraken2 from `$PATH`
+- Parses KrakenUniq reports: unique k-mer filtering (`--min-kraken-unique-kmers`)
+- `screen_reads()` unified entry point
+- `--taxid-file` bypass: skip screening and supply taxids directly
+
+**Database builder (`builddb.py`, `fillet build-db`)**
+- `expand_taxids()`: BFS taxonomy expansion of seed taxids using `nodes.dmp`
+- `extract_sequences_blastdbcmd()`: extracts NT sequences for expanded taxid set using `blastdbcmd`
+- `build_last_db()`: runs `lastdb -P{threads} -Q 0`
+- `find_default_train_file()`: locates bundled `nt_adna.train` via `importlib.resources`
+- `fillet build-db` subcommand
+
+**Batch metadata (`batchmeta.py`)**
+- `load_batch_metadata()`: loads Excel/CSV/TSV, skips `include=FALSE` rows, normalises column names
+- `validate_batch_metadata()`: reports duplicate library IDs, missing paths, invalid platform names
+- `is_two_color_platform()`: normalised matching for NextSeq/NovaSeq 2-colour platforms
+- `write_metadata_template()`: generates example template with all supported columns
+
+**Batch stats (`batchstats.py`)**
+- `BatchStats` class with per-library, per-stage stat accumulation
+- `write_tsv()`, `write_excel()`, `write_json()`, `load_from_json()` for resumability
+- `print_summary()` compact console table
+
+**Progress display (`progress.py`)**
+- `PipelineDisplay`: stage banners, spinner (background thread), inline progress bars with ETA
+- `hms()` human-readable elapsed time
+
+**`fillet metagenome` and `fillet batch` CLI subcommands** — full argument parser coverage for all pipeline stages
+
+**LAST output format**
+- `--last-output-format {tab,maf}` added to `fillet run-align` and `fillet workflow`
+- `fillet classify` auto-detects MAF vs BLAST format by `.maf` / `.maf.gz` extension
+- MAF hits parsed by `iter_last_maf_hits` (retains qseq/sseq for damage)
+
+### Changed
+
+- Version bumped from 0.5.1 to 0.6.0
+- `pyproject.toml`: proper author, classifiers, project URLs, `[tool.pytest.ini_options]`
+- `README.md`: complete rewrite covering all pipeline stages, batch mode, GUI, databases
+- `ROADMAP.md`: updated to reflect v0.6 completion and v0.7/0.8 plans
+
+### Infrastructure
+
+- `nt_adna.train` bundled in `src/fillet/data/` and included in `package-data`
+- `LICENSE` file added (MIT)
+- `.gitignore` added
+- `CHANGELOG.md` added
+- `CONTRIBUTING.md` added
+
+---
+
+## [0.5.1-alpha] — 2026-04-xx
+
+### Added
+- Qt desktop GUI (`fillet gui`): taxonomy tree, Krona navigator, coverage panel, alignment viewer
+- Multi-sample comparison in GUI
+- Review marks (reviewed/uncertain/rejected) per taxon, persisted in QSettings
+- `fillet merge` subcommand and `merge_viewer_dbs()` for combining SQLite viewer databases
+- Node scaling modes: sqrt (default), linear, log
+- Min-reads and min-damage filters in toolbar
+- Tree PNG and Krona PNG export
+- Keyboard shortcuts dialog
+
+---
+
+## [0.4–0.5] — 2025-xx-xx
+
+### Added
+- SQLite-backed viewer (`viewer_sqlite.py`, `fillet serve-viewer`)
+- `fillet workflow`: single-command FASTA → alignment → classify
+- Restartable chunked alignment (`align.py`, `fillet run-align`)
+- EM refinement pass (`RelicLCAClassifier.classify_groups_with_em`)
+- Blank fraction scoring using negative control sample roles
+- Damage detection from `qseq`/`sseq` columns (C→T 5', G→A 3')
+- MetaMerge, MEGAN-wide, Holi-compat, read2tax output formats
+
+---
+
+## [0.1–0.3] — 2024-xx-xx
+
+### Added
+- Core RELIC-LCA classifier (`relic_lca.py`)
+- BLAST tabular parser, NCBI taxonomy loader
+- Standalone HTML viewer
+- `ReadAssignment` and `TaxonSummary` dataclasses
+- Initial test suite

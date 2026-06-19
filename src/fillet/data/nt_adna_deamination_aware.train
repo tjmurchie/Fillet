@@ -1,0 +1,355 @@
+# Fillet deamination-aware LAST substitution model
+# ─────────────────────────────────────────────────────────────────────────────
+# Derived from nt_adna_aggressive.train (same gap costs, same lambda = 4.24774).
+# C→T and G→A scores are reduced from -5 → -1 to reflect typical ancient-DNA
+# terminal deamination rates (~24% average across a short read, based on the
+# LAST scoring formula: score = round(lambda * ln(P_joint / (p_ref * p_qry))).
+#
+# Score derivation (lambda = 4.24774 from training data):
+#   C→T -13 : derived from training data, ~1.6% observed damage rate
+#   C→T  -5 : nt_adna_aggressive.train override, ~10% effective damage rate
+#   C→T  -1 : THIS FILE override, ~24% effective damage rate (Briggs 2007 range)
+#   G→A follows the same logic (symmetric deamination signal)
+#
+# References:
+#   Briggs et al. 2007 PNAS — aDNA cytosine deamination patterns
+#   Jónsson et al. 2013 — MapDamage 2.0 damage parameter estimation
+#   Ginolhac et al. 2011 — mapDamage 1.0
+# ─────────────────────────────────────────────────────────────────────────────
+# lastal version: 1650
+# maximum percent identity: 100
+# scale of score parameters: 4.36661
+# scale used while training: 87.3322
+
+# lastal -j7 -D1000000 -S1 -P32 --split-n --split-m=0.01
+
+# aligned letter pairs: 22713.2
+# deletes: 4.35309
+# inserts: 2.525175
+# delOpens: 3.306643
+# insOpens: 1.479021
+# alignments: 336
+# mean delete size: 1.31647
+# mean insert size: 1.70733
+# substitution percent identity: 98.5326
+
+# count matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 7760.52        4.48431956406  41.2790237892  9.99981117809 
+# C 3.49635458409  5401.54        5.99977588739  70.5805454092 
+# G 49.9028802319  5.00008943071  2702.66        2.0003786151  
+# T 32.0512156361  100.306367763  8.23806517705  6517.63       
+
+# probability matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 0.341637       0.000197411    0.0018172      0.000440216   
+# C 0.000153918    0.237789       0.000264125    0.00310713    
+# G 0.00219685     0.000220116    0.118978       8.80615e-05   
+# T 0.00141097     0.00441573     0.00036266     0.286922      
+
+# matchProb: 0.985175
+# delOpenProb: 0.000143424
+# insOpenProb: 6.41519e-05
+# delExtendProb: 0.240392
+# insExtendProb: 0.41429
+# endProb: 0.992664
+
+# delExistCost: 672
+# insExistCost: 813
+# delExtendCost: 124
+# insExtendCost: 76
+
+# score matrix (query letters = columns, reference letters = rows):
+#        A      C      G      T
+# A     92   -528   -274   -474
+# C   -550    122   -411   -272
+# G   -258   -428    182   -523
+# T   -373   -243   -401    106
+
+# lastal -j7 -D1000000 -S1 -P32 --split-n --split-m=0.01 -t87.162 -p-
+
+# aligned letter pairs: 10862.9
+# deletes: 2.0095826
+# inserts: 2.00541585
+# delOpens: 1.0088502
+# insOpens: 1.0047034
+# alignments: 150
+# mean delete size: 1.99195
+# mean insert size: 1.99603
+# substitution percent identity: 98.6942
+
+# count matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 3412.06        2.20524027607  7.00000135935  4.00000496079 
+# C 1.03760199267  2475.66        2.99800067884  40.5126001308 
+# G 43.2711018367  2.00000088324  1683.27        1.00000125333 
+# T 1.00000428083  35.0000024844  2.00000144987  3163.6        
+
+# probability matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 0.313706       0.000202751    0.000643583    0.000367762   
+# C 9.53975e-05    0.227613       0.000275637    0.00372474    
+# G 0.00397836     0.000183881    0.15476        9.19405e-05   
+# T 9.19408e-05    0.00321791     0.000183881    0.290863      
+
+# matchProb: 0.98611
+# delOpenProb: 9.15812e-05
+# insOpenProb: 9.12047e-05
+# delExtendProb: 0.49798
+# insExtendProb: 0.499005
+# endProb: 0.993123
+
+# delExistCost: 812
+# insExistCost: 812
+# delExtendCost: 60
+# insExtendCost: 60
+
+# score matrix (query letters = columns, reference letters = rows):
+#        A      C      G      T
+# A    100   -514   -379   -483
+# C   -581    126   -426   -254
+# G   -222   -463    160   -545
+# T   -605   -267   -482    106
+
+# lastal -j7 -D1000000 -S1 -P32 --split-n --split-m=0.01 -t87.4498 -p-
+
+# aligned letter pairs: 11286.1
+# deletes: 3.0016054
+# inserts: 2.0080892
+# delOpens: 1.9924784
+# insOpens: 1.0067222
+# alignments: 158
+# mean delete size: 1.50647
+# mean insert size: 1.99468
+# substitution percent identity: 98.6068
+
+# count matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 3556.12        2.28478052376  8.00000344048  4.00000716173 
+# C 2.02910161247  2580.48        2.99400054929  50.3778021545 
+# G 45.0486069675  2.00000329035  1745.681       1.00000397122 
+# T 1.00000053441  36.0000039458  2.68100136794  3258.98       
+
+# probability matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 0.314738       0.000202217    0.000708048    0.000354024   
+# C 0.000179588    0.228388       0.000264987    0.00445873    
+# G 0.00398707     0.000177012    0.154503       8.85063e-05   
+# T 8.8506e-05     0.00318621     0.000237285    0.288439      
+
+# matchProb: 0.985849
+# delOpenProb: 0.000174044
+# insOpenProb: 8.79379e-05
+# delExtendProb: 0.336196
+# insExtendProb: 0.498667
+# endProb: 0.993031
+
+# delExistCost: 696
+# insExistCost: 815
+# delExtendCost: 95
+# insExtendCost: 60
+
+# score matrix (query letters = columns, reference letters = rows):
+#        A      C      G      T
+# A     99   -515   -370   -486
+# C   -526    126   -430   -239
+# G   -222   -466    160   -547
+# T   -608   -267   -459    106
+
+# lastal -j7 -D1000000 -S1 -P32 --split-n --split-m=0.01 -t87.2682 -p-
+
+# aligned letter pairs: 10910.2
+# deletes: 3.0028149
+# inserts: 2.0071989
+# delOpens: 2.0010974
+# insOpens: 1.0061102
+# alignments: 151
+# mean delete size: 1.50058
+# mean insert size: 1.99501
+# substitution percent identity: 98.6424
+
+# count matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 3410.75        2.2748603512   8.00000160395  4.00000530515 
+# C 2.05290368389  2502.19        2.99400023765  44.2511004122 
+# G 43.9772059417  2.00000322281  1694.078       1.00000254767 
+# T 1.0000003918   34.0000024399  2.731001193    3167.36       
+
+# probability matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 0.312264       0.00020827     0.000732423    0.000366212   
+# C 0.000187949    0.229082       0.000274109    0.00405131    
+# G 0.00402624     0.000183106    0.155098       9.1553e-05    
+# T 9.15528e-05    0.0031128      0.000250031    0.289981      
+
+# matchProb: 0.985991
+# delOpenProb: 0.000180846
+# insOpenProb: 9.09256e-05
+# delExtendProb: 0.333593
+# insExtendProb: 0.498749
+# endProb: 0.993108
+
+# delExistCost: 692
+# insExistCost: 812
+# delExtendCost: 95
+# insExtendCost: 60
+
+# score matrix (query letters = columns, reference letters = rows):
+#        A      C      G      T
+# A    100   -512   -367   -483
+# C   -522    126   -427   -247
+# G   -221   -464    160   -545
+# T   -605   -270   -455    106
+
+# lastal -j7 -D1000000 -S1 -P32 --split-n --split-m=0.01 -t87.4907 -p-
+
+# aligned letter pairs: 10891.6
+# deletes: 3.004888
+# inserts: 2.0079176
+# delOpens: 2.0028905
+# insOpens: 1.0065779
+# alignments: 151
+# mean delete size: 1.50028
+# mean insert size: 1.9948
+# substitution percent identity: 98.6741
+
+# count matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 3388.56        2.29204040019  8.00000170795  4.00000605701 
+# C 1.05570448804  2491.5         2.99400028179  41.4130004086 
+# G 44.0785057457  2.00000360985  1706.28        1.00000289963 
+# T 1.00000043938  34.0000026292  2.74400130685  3172.98       
+
+# probability matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 0.310766       0.000210204    0.000733683    0.000366842   
+# C 9.6819e-05     0.228496       0.000274581    0.003798      
+# G 0.00404245     0.000183421    0.156483       9.17106e-05   
+# T 9.17104e-05    0.00311815     0.000251653    0.290995      
+
+# matchProb: 0.985968
+# delOpenProb: 0.000181313
+# insOpenProb: 9.1121e-05
+# delExtendProb: 0.333456
+# insExtendProb: 0.498696
+# endProb: 0.993096
+
+# delExistCost: 692
+# insExistCost: 812
+# delExtendCost: 95
+# insExtendCost: 60
+
+# score matrix (query letters = columns, reference letters = rows):
+#        A      C      G      T
+# A    100   -510   -367   -483
+# C   -579    126   -428   -253
+# G   -221   -464    159   -546
+# T   -604   -270   -456    105
+
+# lastal -j7 -D1000000 -S1 -P32 --split-n --split-m=0.01 -t87.1167 -p-
+
+# aligned letter pairs: 11008.1
+# deletes: 3.0033877
+# inserts: 2.0076489
+# delOpens: 2.0014864
+# insOpens: 1.0063551
+# alignments: 153
+# mean delete size: 1.50058
+# mean insert size: 1.99497
+# substitution percent identity: 98.6893
+
+# count matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 3430.55        2.29232037205  8.00000162355  4.00000572757 
+# C 1.02930219091  2519.39        2.99400026192  41.338000362  
+# G 44.0530053036  2.00000342862  1728.26        1.00000268226 
+# T 1.00000041434  34.0000024951  2.73700122359  3197.98       
+
+# probability matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 0.311285       0.000208003    0.000725912    0.000362956   
+# C 9.33978e-05    0.228607       0.000271672    0.00375097    
+# G 0.00399732     0.000181478    0.156821       9.07392e-05   
+# T 9.0739e-05     0.00308513     0.000248353    0.290181      
+
+# matchProb: 0.985938
+# delOpenProb: 0.000179263
+# insOpenProb: 9.01339e-05
+# delExtendProb: 0.33359
+# insExtendProb: 0.498739
+# endProb: 0.993079
+
+# delExistCost: 693
+# insExistCost: 813
+# delExtendCost: 95
+# insExtendCost: 60
+
+# score matrix (query letters = columns, reference letters = rows):
+#        A      C      G      T
+# A    100   -511   -369   -483
+# C   -582    126   -429   -254
+# G   -222   -465    159   -547
+# T   -605   -270   -457    106
+
+# lastal -j7 -D1000000 -S1 -P32 --split-n --split-m=0.01 -t87.3355 -p-
+
+# aligned letter pairs: 11008.1
+# deletes: 3.0035416
+# inserts: 2.0077428
+# delOpens: 2.0016167
+# insOpens: 1.006431
+# alignments: 153
+# mean delete size: 1.50056
+# mean insert size: 1.99491
+# substitution percent identity: 98.6894
+
+# count matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 3430.55        2.29424038016  8.00000163102  4.0000058656  
+# C 1.028702189    2519.38        2.99400026741  41.3345003631 
+# G 44.0460053747  2.00000343052  1728.25        1.00000267971 
+# T 1.0000004213   34.0000025498  2.73500123743  3197.98       
+
+# probability matrix (query letters = columns, reference letters = rows):
+#   A              C              G              T             
+# A 0.311285       0.000208178    0.000725914    0.000362957   
+# C 9.33436e-05    0.228607       0.000271673    0.00375066    
+# G 0.0039967      0.000181479    0.15682        9.07395e-05   
+# T 9.07393e-05    0.00308513     0.000248172    0.290182      
+
+# matchProb: 0.985938
+# delOpenProb: 0.000179274
+# insOpenProb: 9.01407e-05
+# delExtendProb: 0.333581
+# insExtendProb: 0.498725
+# endProb: 0.993079
+
+# delExistCost: 693
+# insExistCost: 813
+# delExtendCost: 95
+# insExtendCost: 60
+
+# score matrix (query letters = columns, reference letters = rows):
+#        A      C      G      T
+# A    100   -511   -369   -483
+# C   -582    126   -429   -254
+# G   -222   -465    159   -547
+# T   -605   -270   -457    106
+
+# substitution percent identity: 98.8388
+# ref letter %: 30.4 24.0 15.1 30.4
+# qry letter %: 30.7 24.0 14.8 30.5
+#last -t4.24774
+#last -a 34
+#last -A 41
+#last -b 5
+#last -B 3
+#last -S 1
+# score matrix (query letters = columns, reference letters = rows):
+# C→T (ref C, qry T) = -1  [ was -5 in aggressive; ~24% effective damage rate ]
+# G→A (ref G, qry A) = -1  [ was -5 in aggressive; ~24% effective damage rate ]
+       A      C      G      T
+A      5    -26    -18    -24
+C    -29      6    -21     -1
+G     -1    -23      8    -27
+T    -30    -14    -23      5

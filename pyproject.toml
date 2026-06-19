@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fillet"
+version = "0.9.0"
+description = "TackleBox: Fillet — RELIC-LCA metagenomics pipeline and interactive browser for ancient environmental DNA."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "AGPL-3.0-or-later"}
+authors = [
+    {name = "Tyler Murchie", email = "tyler.murchie@hakai.org"},
+]
+keywords = [
+    "ancient DNA", "aDNA", "metagenomics", "sedaDNA", "LCA", "SmartLCA",
+    "taxonomy", "LAST", "KrakenUniq", "TackleBox", "palaeogenomics",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = []
+
+[project.optional-dependencies]
+xlsx = ["openpyxl>=3.1"]
+gui = ["qtpy>=2.4", "PyQt6>=6.4"]
+test = ["pytest>=7"]
+dev = ["pytest>=7", "openpyxl>=3.1"]
+
+[project.scripts]
+fillet = "fillet.cli:main"
+
+[project.urls]
+Repository = "https://github.com/tjmurchie/fillet"
+"Bug Tracker" = "https://github.com/tjmurchie/fillet/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+fillet = ["data/*.toml", "data/*.html", "data/*.train", "gui/resources/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

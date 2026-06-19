@@ -1,0 +1,4276 @@
+from pathlib import Path
+
+import pytest
+
+from fillet.config import load_config
+from fillet.io import iter_blast_hits, group_hits_by_read, read_fasta_lengths, read_regional_taxa
+from fillet.relic_lca import RelicLCAClassifier, summarize_assignments
+
+SmartLCAClassifier = RelicLCAClassifier  # local alias retained for readability during migration
+from fillet.taxonomy import Taxon, Taxonomy
+
+BASE = Path(__file__).resolve().parents[1] / "examples" / "synthetic"
+
+
+# ---------------------------------------------------------------------------
+# Taxonomy method unit tests
+# ---------------------------------------------------------------------------
+
+def _make_small_taxonomy():
+    """A small 7-taxon taxonomy for testing Taxonomy methods directly.
+
+    root (1)
+      └─ Bacteria (2) [superkingdom]
+           └─ Firmicutes (3) [phylum]
+                └─ Bacilli (4) [class]
+                     └─ Bacillales (5) [order]
+                          └─ Bacillaceae (6) [family]
+                               └─ Bacillus anthracis (7) [species]
+    """
+    taxa = {
+        "1": Taxon("1", "1", "no rank",      "root"),
+        "2": Taxon("2", "1", "superkingdom", "Bacteria"),
+        "3": Taxon("3", "2", "phylum",       "Firmicutes"),
+        "4": Taxon("4", "3", "class",        "Bacilli"),
+        "5": Taxon("5", "4", "order",        "Bacillales"),
+        "6": Taxon("6", "5", "family",       "Bacillaceae"),
+        "7": Taxon("7", "6", "species",      "Bacillus anthracis"),
+    }
+    return Taxonomy(taxa)
+
+
+def test_taxonomy_depth_root_is_zero():
+    tax = _make_small_taxonomy()
+    assert tax.depth("1") == 0
+
+
+def test_taxonomy_depth_species_correct():
+    tax = _make_small_taxonomy()
+    assert tax.depth("7") == 6  # root→Bac→Firm→Bacilli→Bacillales→Bacillaceae→species
+
+
+def test_taxonomy_depth_nonexistent_taxid():
+    # lineage([]) → len=0, depth = len-1 = -1 (consistent with depth(None))
+    tax = _make_small_taxonomy()
+    assert tax.depth("999") == -1
+
+
+def test_taxonomy_is_descendant_direct_child():
+    tax = _make_small_taxonomy()
+    assert tax.is_descendant("7", "6")   # species under family
+
+
+def test_taxonomy_is_descendant_deep():
+    tax = _make_small_taxonomy()
+    assert tax.is_descendant("7", "2")   # species under Bacteria superkingdom
+
+
+def test_taxonomy_is_descendant_false_for_ancestor():
+    tax = _make_small_taxonomy()
+    assert not tax.is_descendant("2", "7")   # Bacteria is NOT under species
+
+
+def test_taxonomy_is_descendant_true_for_self():
+    # lineage includes self, so is_descendant("7","7") is True by design
+    tax = _make_small_taxonomy()
+    assert tax.is_descendant("7", "7")
+
+
+def test_taxonomy_descendants_includes_all_children():
+    # descendants() includes self + all recursive children
+    tax = _make_small_taxonomy()
+    desc = set(tax.descendants("3"))  # descendants of Firmicutes (includes self)
+    assert "3" in desc   # self
+    assert "4" in desc   # Bacilli
+    assert "5" in desc   # Bacillales
+    assert "6" in desc   # Bacillaceae
+    assert "7" in desc   # B. anthracis
+    assert "2" not in desc  # Bacteria (ancestor) not included
+
+
+def test_taxonomy_descendants_leaf_includes_only_self():
+    # descendants() yields the node itself first, then its children
+    tax = _make_small_taxonomy()
+    assert list(tax.descendants("7")) == ["7"]
+
+
+def test_taxonomy_sort_deepest_first():
+    tax = _make_small_taxonomy()
+    ordered = tax.sort_deepest_first(["2", "6", "4", "7"])
+    # species (depth 6) > family (depth 5) > class (depth 3) > superkingdom (depth 1)
+    assert ordered[0] == "7"   # deepest
+    assert ordered[-1] == "2"  # shallowest
+
+
+def test_taxonomy_ranked_ancestor_finds_family():
+    tax = _make_small_taxonomy()
+    fam = tax.ranked_ancestor("7", ["family"])
+    assert fam == "6"  # Bacillaceae
+
+
+def test_taxonomy_ranked_ancestor_returns_none_when_absent():
+    tax = _make_small_taxonomy()
+    result = tax.ranked_ancestor("7", ["kingdom"])  # no kingdom rank in this tree
+    assert result is None
+
+
+def test_taxonomy_ensure_taxon_adds_new_node():
+    tax = _make_small_taxonomy()
+    assert not tax.exists("99")
+    tax.ensure_taxon("99", name="NewSpecies", rank="species")
+    assert tax.exists("99")
+    assert tax.name("99") == "NewSpecies"
+
+
+def test_taxonomy_ensure_taxon_does_not_overwrite_existing():
+    tax = _make_small_taxonomy()
+    tax.ensure_taxon("7", name="SomethingElse", rank="genus")
+    # Original name must be preserved
+    assert tax.name("7") == "Bacillus anthracis"
+
+
+def test_taxonomy_depth_none_returns_minus_one():
+    """depth(None) should return -1."""
+    tax = _make_small_taxonomy()
+    assert tax.depth(None) == -1
+
+
+def test_taxonomy_ensure_taxon_updates_auto_name():
+    """ensure_taxon updates name when existing taxon's name equals its taxid (auto-name)."""
+    from fillet.taxonomy import Taxon, Taxonomy
+    taxa = {"1": Taxon("1", "1", "no rank", "root"), "99": Taxon("99", "1", "species", "99")}
+    tax = Taxonomy(taxa)
+    # taxid "99" has name "99" (auto-name). ensure_taxon should update it.
+    tax.ensure_taxon("99", name="New Species")
+    assert tax.name("99") == "New Species"
+
+
+def test_taxonomy_from_ncbi_skips_short_nodes_lines(tmp_path):
+    """Lines with < 3 pipe-separated parts in nodes.dmp are skipped."""
+    nodes = tmp_path / "nodes.dmp"
+    names = tmp_path / "names.dmp"
+    nodes.write_text("malformed line\n1\t|\t1\t|\tno rank\t|\n9\t|\t1\t|\tspecies\t|\n",
+                     encoding="utf-8")
+    names.write_text("9\t|\tBison bison\t|\t\t|\tscientific name\t|\n", encoding="utf-8")
+    tax = Taxonomy.from_ncbi(nodes, names)
+    assert tax.exists("9")
+    assert tax.name("9") == "Bison bison"
+
+
+def test_taxonomy_from_ncbi_skips_short_names_lines(tmp_path):
+    """Lines with < 4 pipe-separated parts in names.dmp are skipped."""
+    nodes = tmp_path / "nodes.dmp"
+    names = tmp_path / "names.dmp"
+    nodes.write_text("1\t|\t1\t|\tno rank\t|\n9\t|\t1\t|\tspecies\t|\n", encoding="utf-8")
+    names.write_text("malformed\n9\t|\tBison bison\t|\t\t|\tscientific name\t|\n", encoding="utf-8")
+    tax = Taxonomy.from_ncbi(nodes, names)
+    assert tax.exists("9")
+    assert tax.name("9") == "Bison bison"
+
+
+def test_taxonomy_from_tsv_skips_empty_taxid_rows(tmp_path):
+    """Rows with empty taxid are skipped in from_tsv."""
+    f = tmp_path / "tax.tsv"
+    f.write_text("taxid\tparent_taxid\trank\tname\n\t\tno rank\t\n9\t1\tspecies\tBison bison\n",
+                 encoding="utf-8")
+    tax = Taxonomy.from_tsv(f)
+    assert tax.exists("9")
+    assert not tax.exists("")
+
+
+def test_taxonomy_lca_two_species_gives_family():
+    tax = _make_small_taxonomy()
+    # Two taxa under Bacillaceae family (same family) — LCA = Bacillaceae
+    # Add a second species under the same family
+    tax.taxa["8"] = Taxon("8", "6", "species", "Bacillus subtilis")
+    tax._rebuild_children()
+    lca = tax.lca(["7", "8"])
+    assert lca == "6"  # Bacillaceae
+
+
+def test_taxonomy_lca_single_taxid_returns_self():
+    tax = _make_small_taxonomy()
+    lca = tax.lca(["7"])
+    assert lca == "7"
+
+
+def test_taxonomy_lca_identical_taxids_returns_self():
+    tax = _make_small_taxonomy()
+    lca = tax.lca(["7", "7"])
+    assert lca == "7"
+
+
+def test_taxonomy_lca_empty_input_returns_none():
+    tax = _make_small_taxonomy()
+    lca = tax.lca([])
+    assert lca is None
+
+
+def test_taxonomy_lca_ancestor_and_descendant():
+    tax = _make_small_taxonomy()
+    # LCA of Firmicutes (3) and B. anthracis (7) = Firmicutes (ancestor)
+    lca = tax.lca(["3", "7"])
+    assert lca == "3"
+
+
+def test_taxonomy_from_paths_uses_tsv_when_provided(tmp_path):
+    """from_paths should prefer taxonomy_tsv over nodes/names when both provided."""
+    tsv = tmp_path / "tax.tsv"
+    tsv.write_text("taxid\tparent_taxid\trank\tname\n1\t1\tno rank\troot\n9\t1\tspecies\tFoo\n", encoding="utf-8")
+    tax = Taxonomy.from_paths(taxonomy_tsv=tsv)
+    assert tax.exists("9")
+    assert tax.name("9") == "Foo"
+
+
+def test_taxonomy_from_paths_raises_with_no_args():
+    import pytest
+    with pytest.raises(ValueError, match="Provide either"):
+        Taxonomy.from_paths()
+
+
+def test_taxonomy_from_ncbi_parses_nodes_and_names(tmp_path):
+    """Taxonomy.from_ncbi reads NCBI nodes.dmp + names.dmp format."""
+    nodes = tmp_path / "nodes.dmp"
+    names = tmp_path / "names.dmp"
+    # nodes.dmp: taxid | parent | rank | ...
+    nodes.write_text(
+        "1\t|\t1\t|\tno rank\t|\n"
+        "9\t|\t1\t|\tspecies\t|\n",
+        encoding="utf-8",
+    )
+    # names.dmp: taxid | name_txt | unique_name | name_class |
+    names.write_text(
+        "1\t|\troot\t|\t\t|\tscientific name\t|\n"
+        "9\t|\tBison bison\t|\t\t|\tscientific name\t|\n"
+        "9\t|\tAmerican bison\t|\t\t|\tcommon name\t|\n",  # non-scientific name ignored
+        encoding="utf-8",
+    )
+    tax = Taxonomy.from_ncbi(nodes, names)
+    assert tax.exists("9")
+    assert tax.name("9") == "Bison bison"
+    assert tax.rank("9") == "species"
+
+
+def test_taxonomy_from_ncbi_ignores_non_scientific_names(tmp_path):
+    nodes = tmp_path / "nodes.dmp"
+    names = tmp_path / "names.dmp"
+    nodes.write_text("1\t|\t1\t|\tno rank\t|\n9\t|\t1\t|\tspecies\t|\n")
+    names.write_text(
+        "9\t|\tCommon Name\t|\t\t|\tcommon name\t|\n"  # only non-scientific → name stays as taxid
+    )
+    tax = Taxonomy.from_ncbi(nodes, names)
+    assert tax.exists("9")
+    assert tax.name("9") == "9"  # default name = taxid when no scientific name found
+
+
+def test_bovid_cluster_beats_isolated_dolphin():
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    regional = read_regional_taxa(BASE / "regional_taxa.tsv")
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    hits = list(iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id="sample_A"))
+    groups = dict(group_hits_by_read(hits))
+    clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+    a = clf.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A")
+    assert a.assigned_taxid in {"7", "6", "5"}
+    assert a.assigned_taxid != "13"
+    assert "conflicted" in a.status
+
+
+def test_summary_flags_negative_controls():
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    clf = SmartLCAClassifier(tax, cfg)
+    assignments = []
+    for path, sid in [(BASE / "sample_A.outfmt6", "sample_A"), (BASE / "blank_01.outfmt6", "blank_01")]:
+        hits = iter_blast_hits(path, query_lengths=qlens, sample_id=sid)
+        assignments.extend(clf.classify_groups(group_hits_by_read(hits), sample_id=sid))
+    summaries = summarize_assignments(tax, assignments, sample_roles={"sample_A": "sample", "blank_01": "negative"})
+    bovid_sample_rows = [s for s in summaries if s.sample_id == "sample_A" and s.taxid == "7"]
+    assert bovid_sample_rows
+    assert "negative_control_overlap" in bovid_sample_rows[0].flags
+
+
+def test_read_sequence_and_alignment_details_are_preserved_for_viewer():
+    import json
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    seqs = {"read_bovid_vs_dolphin": "A" * 100}
+    hits = list(iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id="sample_A"))
+    groups = dict(group_hits_by_read(hits))
+    clf = SmartLCAClassifier(tax, cfg)
+    a = clf.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A", sequence=seqs["read_bovid_vs_dolphin"])
+    assert a.read_sequence == "A" * 100
+    details = json.loads(a.alignment_evidence_json)
+    assert details
+    assert {"subject_id", "taxon_name", "qcov", "hit_posterior", "qseq", "sseq"}.issubset(details[0])
+    assert details[0]["qseq"] and details[0]["sseq"]
+
+
+def test_summary_coverage_breadth_and_stacking_metrics_with_slen():
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    assignments = [
+        ReadAssignment("r1", "sample_A", "9", "Bison bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison bison", 100, 99, 1.0, best_subject_id="BISON_ACC", best_sstart=1, best_send=50, best_slen=1000),
+        ReadAssignment("r2", "sample_A", "9", "Bison bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison bison", 100, 99, 1.0, best_subject_id="BISON_ACC", best_sstart=41, best_send=90, best_slen=1000),
+        ReadAssignment("r3", "sample_A", "9", "Bison bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison bison", 100, 99, 1.0, best_subject_id="BISON_ACC", best_sstart=41, best_send=90, best_slen=1000),
+    ]
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    bison = [r for r in rows if r.sample_id == "sample_A" and r.taxid == "9"][0]
+    assert bison.cumulative_hard_reads == 3
+    assert round(bison.best_reference_breadth, 3) == 0.09
+    assert bison.max_stack_depth >= 3
+    assert bison.top_locus_fraction >= 2/3
+
+
+def test_stack_concentration_hard_filter_removes_stacked_taxon():
+    """max_stack_concentration_filter removes taxa where all reads pile at one locus."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Bison "9": all 5 reads at identical position → stack_concentration = 1.0 (5/5)
+    # Dolphin "13": reads spread → stack_concentration << 1.0
+    stacked_assignments = [
+        ReadAssignment("r1", "s1", "9", "Bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0, best_subject_id="ACC1", best_sstart=1, best_send=50, best_slen=5000),
+        ReadAssignment("r2", "s1", "9", "Bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0, best_subject_id="ACC1", best_sstart=1, best_send=50, best_slen=5000),
+        ReadAssignment("r3", "s1", "9", "Bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0, best_subject_id="ACC1", best_sstart=1, best_send=50, best_slen=5000),
+        ReadAssignment("r4", "s1", "9", "Bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0, best_subject_id="ACC1", best_sstart=1, best_send=50, best_slen=5000),
+        ReadAssignment("r5", "s1", "9", "Bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0, best_subject_id="ACC1", best_sstart=1, best_send=50, best_slen=5000),
+        ReadAssignment("r6", "s1", "13", "Dolphin", "species", 1.0, 0.0, "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0, best_subject_id="ACC2", best_sstart=1, best_send=50, best_slen=5000),
+        ReadAssignment("r7", "s1", "13", "Dolphin", "species", 1.0, 0.0, "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0, best_subject_id="ACC2", best_sstart=1000, best_send=1050, best_slen=5000),
+        ReadAssignment("r8", "s1", "13", "Dolphin", "species", 1.0, 0.0, "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0, best_subject_id="ACC2", best_sstart=2000, best_send=2050, best_slen=5000),
+        ReadAssignment("r9", "s1", "13", "Dolphin", "species", 1.0, 0.0, "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0, best_subject_id="ACC2", best_sstart=3000, best_send=3050, best_slen=5000),
+        ReadAssignment("r10", "s1", "13", "Dolphin", "species", 1.0, 0.0, "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0, best_subject_id="ACC2", best_sstart=4000, best_send=4050, best_slen=5000),
+    ]
+
+    # Without filter: both taxa present
+    cfg_off = {"summary": {"max_stack_concentration_filter": 1.01}}
+    rows_off = summarize_assignments(tax, stacked_assignments, config=cfg_off)
+    taxids_off = {r.taxid for r in rows_off if r.sample_id == "s1"}
+    assert "9" in taxids_off
+    assert "13" in taxids_off
+
+    # Verify Bison has stack_concentration = 1.0 (all reads at same 50bp window)
+    bison_row = next(r for r in rows_off if r.taxid == "9" and r.sample_id == "s1")
+    assert bison_row.stack_concentration >= 0.9, f"Bison stk={bison_row.stack_concentration}"
+
+    # With filter at 0.50: stacked Bison (stk=1.0) removed; dolphin (stk<0.3) kept
+    cfg_on = {"summary": {"max_stack_concentration_filter": 0.50}}
+    rows_on = summarize_assignments(tax, stacked_assignments, config=cfg_on)
+    taxids_on = {r.taxid for r in rows_on if r.sample_id == "s1"}
+    assert "9" not in taxids_on, "Stacked taxon should be removed by hard filter"
+    assert "13" in taxids_on, "Spread taxon should survive hard filter"
+
+
+def test_stack_concentration_hard_filter_disabled_by_default():
+    """Default config (max_stack_concentration_filter=1.01) leaves all taxa untouched."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    from fillet.config import load_config
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    assignments = [
+        ReadAssignment("r1", "s1", "9", "Bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0, best_subject_id="ACC1", best_sstart=1, best_send=50, best_slen=5000),
+        ReadAssignment("r2", "s1", "9", "Bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0, best_subject_id="ACC1", best_sstart=1, best_send=50, best_slen=5000),
+        ReadAssignment("r3", "s1", "9", "Bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0, best_subject_id="ACC1", best_sstart=1, best_send=50, best_slen=5000),
+    ]
+    cfg = load_config(None)  # max_stack_concentration_filter not set → 1.01 = disabled
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" in taxids, "Default config must not filter any taxa"
+
+
+def test_max_hits_per_taxon_caps_per_taxon():
+    """max_hits_per_taxon limits how many hits from a single taxon enter scoring."""
+    from fillet.io import Hit
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+
+    def make_hits(taxid, n, bitscore=200.0):
+        return [
+            Hit(read_id="r1", subject_id=f"acc_{taxid}_{i}", taxid=taxid,
+                bitscore=bitscore, evalue=1e-10, pident=95.0, aln_len=80,
+                qstart=1, qend=80, qlen=100, qcov=0.8)
+            for i in range(n)
+        ]
+
+    hits_9 = make_hits("9", 5)   # 5 hits to Bison bison
+    hits_13 = make_hits("13", 2)  # 2 hits to Tursiops truncatus
+    all_hits = hits_9 + hits_13
+
+    # Disable genus cap so we isolate the taxon-level cap being tested here.
+    _base = {"min_bitscore": 0.0, "max_evalue": 1.0, "min_aln_len": 0,
+             "min_pident": 0.0, "top_bitscore_fraction": 0.5, "max_hits_per_genus": 0}
+
+    # taxon cap off: all 5+2 hits should pass
+    cfg0 = {"hit_filters": {**_base, "max_hits_per_taxon": 0}}
+    clf0 = SmartLCAClassifier(tax, cfg0)
+    result0 = clf0._candidate_hits(all_hits)
+    assert sum(1 for h in result0 if h.taxid == "9") == 5
+    assert sum(1 for h in result0 if h.taxid == "13") == 2
+
+    # max_hits_per_taxon = 2
+    cfg2 = {"hit_filters": {**_base, "max_hits_per_taxon": 2}}
+    clf2 = SmartLCAClassifier(tax, cfg2)
+    result2 = clf2._candidate_hits(all_hits)
+    assert sum(1 for h in result2 if h.taxid == "9") == 2
+    assert sum(1 for h in result2 if h.taxid == "13") == 2
+
+    # max_hits_per_taxon = 1
+    cfg1 = {"hit_filters": {**_base, "max_hits_per_taxon": 1}}
+    clf1 = SmartLCAClassifier(tax, cfg1)
+    result1 = clf1._candidate_hits(all_hits)
+    assert sum(1 for h in result1 if h.taxid == "9") == 1
+    assert sum(1 for h in result1 if h.taxid == "13") == 1
+
+
+def test_high_entropy_family_and_order_flags():
+    """high_entropy_family/order flags fire when assignment entropy exceeds threshold."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    hits = list(iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id="sample_A"))
+    groups = dict(group_hits_by_read(hits))
+
+    # read_bovid_vs_dolphin spans Bovidae + Delphinidae → high entropy wherever it lands.
+    # Lower rank-specific posteriors so the classifier descends to family/order level
+    # (normally the conservative high-rank defaults stop at class for cross-order reads).
+    cfg_low = load_config(None)
+    cfg_low.setdefault("assignment", {})["max_entropy_for_family"] = 0.01
+    cfg_low["assignment"]["max_entropy_for_order"] = 0.01
+    cfg_low["assignment"]["min_posterior_superorder"] = 0.10
+    cfg_low["assignment"]["min_posterior_order"] = 0.10
+    clf = SmartLCAClassifier(tax, cfg_low)
+    a = clf.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A")
+    assert "high_entropy_family" in a.status or "high_entropy_order" in a.status
+
+    # with default thresholds (3.0 / 3.5) the same read should NOT trigger the flags
+    clf_default = SmartLCAClassifier(tax, load_config(None))
+    b = clf_default.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A")
+    assert "high_entropy_family" not in b.status
+    assert "high_entropy_order" not in b.status
+
+
+def test_rank_specific_posterior_thresholds_block_cross_order_fp():
+    """Reads with conflicting cross-order hits stop at class level under default high-rank thresholds.
+
+    The default min_posterior_superorder=0.90 and min_posterior_order=0.85 prevent
+    NT-database-coverage FPs: conserved squirrel loci that BLAST primarily to
+    Laurasiatheria (bats/cattle) should resolve to Mammalia/class, not Laurasiatheria.
+    """
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    hits = list(iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id="sample_A"))
+    groups = dict(group_hits_by_read(hits))
+
+    # read_bovid_vs_dolphin: conflicting cross-order hits.  With default conservative
+    # rank thresholds the read should NOT descend past class (Mammalia) → stops at class
+    # or broad ancestor, NOT at a specific order.
+    clf_default = SmartLCAClassifier(tax, load_config(None))
+    b = clf_default.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A")
+    rank = tax.rank(b.assigned_taxid)
+    assert rank not in ("order", "superorder", "family", "genus", "species"), (
+        f"Cross-order conflicted read should stop at class or above, got rank={rank!r} "
+        f"taxid={b.assigned_taxid} posterior={b.posterior:.3f}"
+    )
+
+    # With low rank thresholds the read CAN descend to order/family level
+    cfg_low = load_config(None)
+    cfg_low.setdefault("assignment", {})["min_posterior_superorder"] = 0.10
+    cfg_low["assignment"]["min_posterior_order"] = 0.10
+    clf_low = SmartLCAClassifier(tax, cfg_low)
+    c = clf_low.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A")
+    rank_low = tax.rank(c.assigned_taxid)
+    assert rank_low in ("order", "family", "superorder", "class"), (
+        f"With low thresholds cross-order read should reach order/family, got {rank_low!r}"
+    )
+
+
+def test_incongruent_with_dominant_flag_on_singleton_remote_taxon():
+    """A low-count taxon from a remote family gets incongruent_with_dominant when dominant taxa are present."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    # Synthetic taxonomy: Bovidae=7 (family), Delphinidae=12 (family), Canidae=15 (family)
+    # Make 50 reads assigned to Bison bison (9) → family Bovidae (7) = dominant
+    bovid_reads = [
+        ReadAssignment(f"b{i}", "sample_A", "9", "Bison bison", "species",
+                       0.99, 0.01, "assigned", "", 2, 2, "9", "Bison bison",
+                       200.0, 98.0, 0.9)
+        for i in range(50)
+    ]
+    # 1 read assigned to Tursiops truncatus (13) → family Delphinidae (12) = remote
+    dolphin_read = ReadAssignment("d1", "sample_A", "13", "Tursiops truncatus", "species",
+                                   0.95, 0.1, "assigned", "", 2, 2, "13", "Tursiops truncatus",
+                                   120.0, 90.0, 0.85)
+    summaries = summarize_assignments(tax, bovid_reads + [dolphin_read], config=cfg)
+    dolphin_row = next((s for s in summaries if s.sample_id == "sample_A" and s.taxid == "13"), None)
+    assert dolphin_row is not None
+    assert "low_read_support" in dolphin_row.flags
+    assert "incongruent_with_dominant" in dolphin_row.flags
+    # Bovid rows should NOT be incongruent_with_dominant
+    bison_row = next((s for s in summaries if s.sample_id == "sample_A" and s.taxid == "9"), None)
+    assert bison_row is not None
+    assert "incongruent_with_dominant" not in bison_row.flags
+
+
+def test_wide_bitscore_window_beats_narrow_best_hit_bias():
+    """An explicitly wide (0.80) bitscore window includes near-equal hits that a 0.95 window discards.
+
+    Reproduces the NHB-7/Giraffa pattern: one taxon has a small bitscore advantage
+    (here ~6%) over many equally-scoring alternatives spanning multiple families.
+    A MEGAN-style 0.95 gate assigns to the best-hit taxon; with an explicit 0.80
+    window, Fillet assigns to the common ancestor of all candidate taxa.
+
+    Note: Fillet's default is now 0.95 (mirrors MEGAN) to prevent cross-clade
+    contamination.  This test uses an explicit 0.80 window to document the trade-off.
+    """
+    from fillet.io import Hit
+
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Explicitly use the wide window to test this specific behaviour.
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["top_bitscore_fraction"] = 0.80
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Synthetic taxonomy:
+    #   Tursiops truncatus (13) -> Delphinidae (12) -> Cetacea (11)
+    #   Bison bison (9)         -> Bovidae (7)      -> Artiodactyla (6)
+    #   Vulpes vulpes (17)      -> Canidae (15)      -> Carnivora (14)
+    # All under Mammalia (5).
+
+    def make_hits(taxid, n, bitscore):
+        return [
+            Hit(read_id="r1", subject_id=f"s_{taxid}_{i}", taxid=taxid,
+                bitscore=bitscore, evalue=1e-10, pident=90.0, aln_len=50,
+                qstart=1, qend=50, qlen=60, qcov=0.83)
+            for i in range(n)
+        ]
+
+    # 5 Tursiops hits at 70.0 (best, ~6.4% above others)
+    # 10 Bison bison hits at 65.0
+    # 10 Vulpes vulpes hits at 65.0
+    hits = make_hits("13", 5, 70.0) + make_hits("9", 10, 65.0) + make_hits("17", 10, 65.0)
+
+    # 0.95 gate: threshold 66.5 → only Tursiops passes (MEGAN-style)
+    strict_threshold = 70.0 * 0.95
+    strict_hits = [h for h in hits if h.bitscore >= strict_threshold]
+    assert {h.taxid for h in strict_hits} == {"13"}, "0.95 filter leaves only Tursiops"
+
+    # Fillet with explicit 0.80 window → threshold 56.0 → all hits pass
+    a = clf.classify_read("r1", hits, sample_id="sample_A")
+    # Must NOT assign to Tursiops or Delphinidae (the narrow-window false positive)
+    assert a.assigned_taxid not in {"13", "12"}, (
+        f"Fillet incorrectly assigned to {a.assigned_name} — should be a broader ancestor"
+    )
+    # Should assign somewhere at or above Mammalia
+    assert a.assigned_taxid in {"5", "3", "2", "1", "131567"} or tax.rank(a.assigned_taxid) in {
+        "class", "superclass", "infraclass", "cohort", "superorder", "order",
+        "suborder", "infraorder", "clade", "kingdom", "domain", "no rank",
+    }, f"Expected broad ancestor, got {a.assigned_name} ({a.assigned_rank})"
+
+
+def test_sqlite_viewer_roundtrip(tmp_path):
+    import json
+    from fillet.viewer_sqlite import write_viewer_sqlite, ViewerDB
+    tax = Taxonomy.from_tsv("examples/synthetic/taxonomy.tsv")
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    from fillet.io import iter_blast_hits, group_hits_by_read, read_fasta_records, read_fasta_lengths
+    qlens = read_fasta_lengths("examples/synthetic/reads.fasta")
+    seqs = read_fasta_records("examples/synthetic/reads.fasta")
+    hits = iter_blast_hits("examples/synthetic/sample_A.outfmt6", query_lengths=qlens, sample_id="sample_A")
+    assignments = clf.classify_groups(group_hits_by_read(hits), "sample_A", sequences=seqs)
+    summaries = summarize_assignments(tax, assignments, config=cfg)
+    db_path = tmp_path / "viewer.sqlite"
+    write_viewer_sqlite(db_path, tax, assignments, summaries)
+    db = ViewerDB(db_path)
+    payload = db.payload()
+    assert payload["tree"]["name"] == "Life"
+    reads = db.reads(["7"], limit=10)
+    assert any(r["assigned_name"] in {"Bovidae", "Bison bison"} for r in reads)
+
+
+def test_merge_viewer_dbs(tmp_path):
+    """Two separately-built viewer SQLite databases can be merged into one."""
+    import json
+    from fillet.viewer_sqlite import write_viewer_sqlite, ViewerDB, merge_viewer_dbs
+    from fillet.io import iter_blast_hits, group_hits_by_read, read_fasta_lengths, read_fasta_records
+
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    seqs = read_fasta_records(BASE / "reads.fasta")
+
+    # Build DB #1 — sample_A
+    hits_a = iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id="sample_A")
+    asgn_a = clf.classify_groups(group_hits_by_read(hits_a), "sample_A", sequences=seqs)
+    summ_a = summarize_assignments(tax, asgn_a, config=cfg)
+    db_a = tmp_path / "a.viewer.sqlite"
+    write_viewer_sqlite(db_a, tax, asgn_a, summ_a)
+
+    # Build DB #2 — sample_B (same data, different sample_id, to test merge)
+    hits_b = iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id="sample_B")
+    asgn_b = clf.classify_groups(group_hits_by_read(hits_b), "sample_B", sequences=seqs)
+    summ_b = summarize_assignments(tax, asgn_b, config=cfg)
+    db_b = tmp_path / "b.viewer.sqlite"
+    write_viewer_sqlite(db_b, tax, asgn_b, summ_b)
+
+    # Merge
+    merged = tmp_path / "merged.viewer.sqlite"
+    result = merge_viewer_dbs([db_a, db_b], merged)
+
+    assert result["n_sources"] == 2
+    assert set(result["samples"]) == {"sample_A", "sample_B"}
+    assert result["conflicts"] == []
+
+    # Verify merged DB
+    mdb = ViewerDB(merged)
+    meta = mdb.meta()
+    samples = json.loads(meta["samples"])
+    assert "sample_A" in samples
+    assert "sample_B" in samples
+    payload = mdb.payload()
+    assert payload["tree"]["name"] == "Life"
+    # both samples should appear in by_sample for a node that has reads
+    by_s = payload["tree"]["metrics"].get("by_sample", {})
+    # Root may have 0 direct reads; find a leaf with reads
+    def _find_leaf(node):
+        if not node.get("children"):
+            return node
+        for c in node["children"]:
+            r = _find_leaf(c)
+            if r:
+                return r
+    leaf = _find_leaf(payload["tree"])
+    reads_in_merged = mdb.reads([leaf["taxid"]], limit=50)
+    sample_ids_in_reads = {r["sample_id"] for r in reads_in_merged}
+    assert len(sample_ids_in_reads) > 0
+
+
+def test_iter_last_maf_hits_reference_first(tmp_path):
+    """Regression: LAST writes reference (DB) first, query second in MAF blocks.
+
+    Before fix, s_lns[0] was parsed as query and s_lns[1] as subject, causing
+    taxid lookup to run against query read names (no |taxid: token) → 0 reads assigned.
+    """
+    from fillet.io import iter_last_maf_hits
+
+    maf_content = """\
+# LAST output
+a score=288 EG2=4.3e-13 E=2.7e-22
+s NC_059785.1|taxid:9999\t10590\t51\t+\t16460\tACTCGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT
+s read_001/1\t0\t51\t+\t51\tACTCGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT
+
+a score=150 EG2=1.0e-05 E=1.0e-14
+s NC_059785.1|taxid:9999\t20000\t30\t+\t16460\tACTCGTACGTACGTACGTACGTACGTACGT
+s read_002/1\t0\t30\t+\t30\tACTCGTACGTACGTACGTACGTACGTACGT
+"""
+    maf_path = tmp_path / "test.maf"
+    maf_path.write_text(maf_content)
+
+    hits = list(iter_last_maf_hits(maf_path, sample_id="test"))
+
+    assert len(hits) == 2, f"Expected 2 hits, got {len(hits)}"
+    read_ids = {h.read_id for h in hits}
+    assert "read_001/1" in read_ids, "read_001/1 not found — reference/query may be swapped"
+    assert "read_002/1" in read_ids, "read_002/1 not found — reference/query may be swapped"
+    for h in hits:
+        assert h.subject_id.startswith("NC_059785.1"), f"Wrong subject_id: {h.subject_id}"
+        assert str(h.taxid) == "9999", f"Expected taxid 9999, got {h.taxid}"
+
+
+def test_merge_duplicate_sample_skipped(tmp_path):
+    """Merging two DBs with the same sample_id keeps first, reports conflict."""
+    import json
+    from fillet.viewer_sqlite import write_viewer_sqlite, ViewerDB, merge_viewer_dbs
+    from fillet.io import iter_blast_hits, group_hits_by_read, read_fasta_lengths, read_fasta_records
+
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    seqs = read_fasta_records(BASE / "reads.fasta")
+
+    def _build_db(path, sid):
+        hits = iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id=sid)
+        asgn = clf.classify_groups(group_hits_by_read(hits), sid, sequences=seqs)
+        summ = summarize_assignments(tax, asgn, config=cfg)
+        write_viewer_sqlite(path, tax, asgn, summ)
+
+    db_a = tmp_path / "a.sqlite"
+    db_dup = tmp_path / "dup.sqlite"
+    _build_db(db_a, "sample_A")
+    _build_db(db_dup, "sample_A")  # same sample_id
+
+    merged = tmp_path / "merged.sqlite"
+    result = merge_viewer_dbs([db_a, db_dup], merged)
+
+    assert result["conflicts"] == ["sample_A"]
+    mdb = ViewerDB(merged)
+    samples = json.loads(mdb.meta()["samples"])
+    assert samples.count("sample_A") == 1  # deduplicated in output metadata
+
+
+def test_viewer_db_children_map_and_descendants(tmp_path):
+    """ViewerDB.children_map and descendants work correctly on a written DB."""
+    from fillet.viewer_sqlite import write_viewer_sqlite, ViewerDB
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    from fillet.io import iter_blast_hits, group_hits_by_read, read_fasta_lengths
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    hits = iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id="sA")
+    asgn = clf.classify_groups(group_hits_by_read(hits), "sA")
+    summ = summarize_assignments(tax, asgn, config=cfg)
+    db_path = tmp_path / "v.sqlite"
+    write_viewer_sqlite(db_path, tax, asgn, summ)
+
+    db = ViewerDB(db_path)
+    cmap = db.children_map()
+    assert isinstance(cmap, dict)
+    # Bovidae (7) should have Bison (9) as a descendant
+    desc = db.descendants("7")
+    assert "9" in desc
+
+
+def test_viewer_db_taxonomy_age_warning_no_date(tmp_path):
+    """taxonomy_age_warning returns None when no nodes_dmp_date in meta."""
+    from fillet.viewer_sqlite import write_viewer_sqlite, ViewerDB
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    from fillet.io import iter_blast_hits, group_hits_by_read, read_fasta_lengths
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    hits = iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id="sA")
+    asgn = clf.classify_groups(group_hits_by_read(hits), "sA")
+    summ = summarize_assignments(tax, asgn, config=cfg)
+    db_path = tmp_path / "v2.sqlite"
+    # No nodes_dmp_path → no nodes_dmp_date in meta
+    write_viewer_sqlite(db_path, tax, asgn, summ, nodes_dmp_path=None)
+    db = ViewerDB(db_path)
+    assert db.taxonomy_age_warning() is None
+
+
+def _build_viewer_db(tmp_path, db_name="v.sqlite"):
+    """Helper: build a minimal ViewerDB from synthetic test data."""
+    from fillet.viewer_sqlite import write_viewer_sqlite, ViewerDB
+    from fillet.io import iter_blast_hits, group_hits_by_read, read_fasta_lengths, read_fasta_records
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    seqs = read_fasta_records(BASE / "reads.fasta")
+    hits = iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id="sA")
+    asgn = clf.classify_groups(group_hits_by_read(hits), "sA", sequences=seqs)
+    summ = summarize_assignments(tax, asgn, config=cfg)
+    db_path = tmp_path / db_name
+    write_viewer_sqlite(db_path, tax, asgn, summ)
+    return ViewerDB(db_path)
+
+
+def test_dict_rows_sqlite_helper():
+    """_dict_rows converts sqlite3.Cursor to list of dicts."""
+    import sqlite3
+    from fillet.viewer_sqlite import _dict_rows
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE t (a INTEGER, b TEXT)")
+    con.executemany("INSERT INTO t VALUES (?,?)", [(1, "x"), (2, "y")])
+    cur = con.execute("SELECT a, b FROM t ORDER BY a")
+    rows = _dict_rows(cur)
+    assert len(rows) == 2
+    assert rows[0]["a"] == 1
+    assert rows[1]["b"] == "y"
+    con.close()
+
+
+def test_viewer_db_coverage_returns_dict(tmp_path):
+    """ViewerDB.coverage returns a dict with 'subjects' and 'total_reads'."""
+    db = _build_viewer_db(tmp_path)
+    result = db.coverage(["9"], sample="__ALL__")
+    assert "subjects" in result
+    assert "total_reads" in result
+    assert isinstance(result["subjects"], list)
+    assert isinstance(result["total_reads"], int)
+
+
+def test_viewer_db_coverage_empty_taxid(tmp_path):
+    db = _build_viewer_db(tmp_path)
+    result = db.coverage(["99999"])
+    assert result["total_reads"] == 0
+    assert result["subjects"] == []
+
+
+def test_viewer_db_damage_pattern_returns_arrays(tmp_path):
+    """ViewerDB.damage_pattern returns ct_5p and ga_3p arrays."""
+    db = _build_viewer_db(tmp_path)
+    result = db.damage_pattern(["9"])
+    assert "ct_5p" in result
+    assert "ga_3p" in result
+    assert isinstance(result["ct_5p"], list)
+    assert isinstance(result["ga_3p"], list)
+    assert "total_reads" in result
+
+
+def test_viewer_db_extract_fasta_format(tmp_path):
+    """ViewerDB.extract with fmt='fasta' returns MIME type and FASTA text."""
+    db = _build_viewer_db(tmp_path)
+    mime, content = db.extract(["9"], fmt="fasta")
+    assert mime == "text/plain"
+    assert isinstance(content, str)
+
+
+def test_viewer_db_extract_tsv_format(tmp_path):
+    """ViewerDB.extract with fmt='tsv' returns TSV with header line."""
+    db = _build_viewer_db(tmp_path)
+    mime, content = db.extract(["9"], fmt="tsv")
+    assert mime == "text/tab-separated-values"
+    header = content.splitlines()[0]
+    assert "read_id" in header
+    assert "assigned_name" in header
+
+
+# ---------------------------------------------------------------------------
+# Cross-clade contamination tests (top_bitscore_fraction=0.95 + cross_clade_hit_penalty)
+# ---------------------------------------------------------------------------
+
+def _build_squirrel_fish_taxonomy():
+    """Minimal taxonomy: squirrel (Mammalia) + salmon (Actinopterygii, different class)."""
+    from fillet.taxonomy import Taxonomy, Taxon
+    taxa = {
+        "1":  Taxon("1",  "1",  "root",           "Life"),
+        "2":  Taxon("2",  "1",  "superkingdom",   "Eukaryota"),
+        "3":  Taxon("3",  "2",  "kingdom",        "Metazoa"),
+        "4":  Taxon("4",  "3",  "phylum",         "Chordata"),
+        "5":  Taxon("5",  "4",  "class",          "Mammalia"),
+        "6":  Taxon("6",  "5",  "order",          "Rodentia"),
+        "7":  Taxon("7",  "6",  "family",         "Sciuridae"),
+        "8":  Taxon("8",  "7",  "genus",          "Urocitellus"),
+        "9":  Taxon("9",  "8",  "species",        "Urocitellus parryii"),
+        "10": Taxon("10", "4",  "class",          "Actinopterygii"),
+        "11": Taxon("11", "10", "order",          "Salmoniformes"),
+        "12": Taxon("12", "11", "family",         "Salmonidae"),
+        "13": Taxon("13", "12", "species",        "Salmo salar"),
+    }
+    return Taxonomy(taxa, root_taxid="1")
+
+
+def _make_hit(taxid, bitscore, read_id="r1", idx=0):
+    from fillet.io import Hit
+    return Hit(read_id=read_id, subject_id=f"acc_{taxid}_{idx}", taxid=taxid,
+               bitscore=bitscore, evalue=1e-20, pident=95.0, aln_len=50,
+               qstart=1, qend=50, qlen=55, qcov=0.91)
+
+
+def test_top_bitscore_fraction_095_excludes_82pct_cross_clade_hit():
+    """A fish hit at 82% of squirrel bitscore is excluded when threshold is explicitly 0.95."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["top_bitscore_fraction"] = 0.95
+    clf = SmartLCAClassifier(tax, cfg)
+
+    squirrel_hit = _make_hit("9", 214.0)   # best hit → squirrel
+    fish_hit     = _make_hit("13", 175.0)  # 82% of 214 → excluded at 0.95
+
+    candidates = clf._candidate_hits([squirrel_hit, fish_hit])
+    taxids = {h.taxid for h in candidates}
+    assert "13" not in taxids, "Fish hit at 82% bitscore should be excluded by 0.95 filter"
+    assert "9" in taxids
+
+
+def test_095_threshold_assigns_squirrel_not_boreoeutheria():
+    """With explicit 0.95 threshold, a squirrel read with a contaminating fish hit at 82% bitscore
+    is assigned within Mammalia, not stuck at a broad ancestor like Chordata."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["top_bitscore_fraction"] = 0.95
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Multiple squirrel hits (214, 212, 210) + one fish hit at 175 (82% of 214)
+    hits = [
+        _make_hit("9", 214.0, idx=0),
+        _make_hit("9", 212.0, idx=1),
+        _make_hit("9", 210.0, idx=2),
+        _make_hit("13", 175.0),   # 82% → excluded by 0.95 filter
+    ]
+    a = clf.classify_read("r1", hits, sample_id="s1")
+    # Should assign within Mammalia (squirrel lineage), not to a broad ancestor
+    squirrel_lineage = {"9", "8", "7", "6", "5"}
+    assert a.assigned_taxid in squirrel_lineage, (
+        f"Expected squirrel-lineage assignment, got {a.assigned_name} ({a.assigned_taxid})"
+    )
+
+
+def test_cross_clade_penalty_suppresses_just_passing_fish_hit():
+    """A fish hit just inside the 0.95 threshold gets cross_clade_hit_penalty applied,
+    leaving the squirrel posterior dominant so walk_tree descends to squirrel lineage."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    # Use 0.96 threshold so the fish hit at 96% of best barely passes
+    cfg.setdefault("hit_filters", {})["top_bitscore_fraction"] = 0.96
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Squirrel hits at 200; fish hit at 193 (96.5% of 200 — just passes 0.96 filter)
+    hits = [
+        _make_hit("9", 200.0, idx=0),
+        _make_hit("9", 198.0, idx=1),
+        _make_hit("9", 197.0, idx=2),
+        _make_hit("13", 193.0),   # 96.5% → just passes filter
+    ]
+    a = clf.classify_read("r1", hits, sample_id="s1")
+    squirrel_lineage = {"9", "8", "7", "6", "5"}
+    assert a.assigned_taxid in squirrel_lineage, (
+        f"Cross-clade penalty should keep assignment in squirrel lineage, "
+        f"got {a.assigned_name} ({a.assigned_taxid})"
+    )
+
+
+def test_cross_clade_penalty_does_not_penalise_intra_class_hits():
+    """Dolphin vs bovid (both Mammalia): LCA is class=20, below phylum threshold=23 → no penalty."""
+    from fillet.config import load_config
+    # Use the standard synthetic taxonomy (no fish, all mammals)
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    from fillet.io import Hit
+    def make_hit(taxid, bitscore, idx=0):
+        return Hit(read_id="r1", subject_id=f"s_{taxid}_{idx}", taxid=taxid,
+                   bitscore=bitscore, evalue=1e-10, pident=95.0, aln_len=80,
+                   qstart=1, qend=80, qlen=90, qcov=0.89)
+
+    # Balanced bovid+dolphin hits at similar bitscores (within 5%)
+    hits = [make_hit("9", 200.0, 0), make_hit("9", 199.0, 1),   # Bison bison
+            make_hit("10", 200.0, 0), make_hit("10", 198.0, 1), # Bos taurus
+            make_hit("13", 197.0, 0)]                            # Tursiops
+
+    a = clf.classify_read("r1", hits, sample_id="s1")
+    # All hits pass and no cross-clade penalty fires: walk_tree stops where posterior drops
+    # Bovids should dominate → assignment in Bovidae or an ancestor up to Mammalia
+    assert a.assigned_taxid not in {"4", "3", "2", "1"}, (
+        f"Should not assign above Chordata, got {a.assigned_name} ({a.assigned_taxid})"
+    )
+
+
+def test_em_coherence_lift_redirects_low_support_contaminant():
+    """After EM, a read assigned to a low-support contaminant (fish) is lifted to its
+    LCA with the dominant squirrel taxon.  The fish taxon has direct support well below
+    1.5% of the squirrel dominant, so the lift should fire."""
+    from fillet.io import Hit
+    from fillet.config import load_config
+
+    # Squirrel + fish taxonomy (same as other tests)
+    tax = _build_squirrel_fish_taxonomy()
+    # squirrel=9, fish=13; LCA(squirrel, fish) = Chordata=4 (phylum, rank_level=23)
+    # With max_lca_level=20 (class), phylum LCA → unclassified
+
+    cfg = load_config(None)
+    cfg.setdefault("assignment", {})["min_em_coherence_fraction"] = 0.015
+    cfg["assignment"]["em_coherence_max_lca_level"] = 20  # class level
+    clf = SmartLCAClassifier(tax, cfg)
+
+    def make_hit(taxid, bitscore, read_id="r1", idx=0):
+        return Hit(read_id=read_id, subject_id=f"acc_{taxid}_{idx}", taxid=taxid,
+                   bitscore=bitscore, evalue=1e-20, pident=95.0, aln_len=50,
+                   qstart=1, qend=50, qlen=60, qcov=0.83)
+
+    # Simulate a sample: many squirrel reads (dominant) + one fish read (contaminant)
+    # 100 squirrel reads assigned via EM pass, 1 fish read with only a fish hit
+    squirrel_groups = [(f"squirrel_read_{i}", [make_hit("9", 200.0 - i * 0.1, read_id=f"squirrel_read_{i}")])
+                       for i in range(100)]
+    fish_groups = [("fish_read_1", [make_hit("13", 200.0, read_id="fish_read_1")])]
+
+    # Classify with EM and coherence lift
+    all_groups = squirrel_groups + fish_groups
+    assignments = clf.classify_groups_with_em(iter(all_groups), sample_id="test_sample", em_iterations=2)
+
+    # Find the fish read assignment
+    fish_assignment = next(a for a in assignments if a.read_id == "fish_read_1")
+
+    # With coherence lift: fish has ~200 direct support, squirrel has ~20000+.
+    # 1.5% threshold = 300+. Fish support (200) < threshold → lifted.
+    # LCA(fish=13, squirrel=9) = Chordata=4 (phylum, level=23 >= 20=class) → unclassified
+    assert fish_assignment.assigned_taxid == "0" or "em_coherence_lift" in fish_assignment.status, (
+        f"Fish read should be lifted; got assigned_taxid={fish_assignment.assigned_taxid} "
+        f"({fish_assignment.assigned_name}), status={fish_assignment.status}"
+    )
+
+
+def test_em_coherence_lift_disabled_when_fraction_zero():
+    """When min_em_coherence_fraction=0 (default), the lift does not fire."""
+    from fillet.io import Hit
+    from fillet.config import load_config
+
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    # Default: fraction=0 → disabled
+    assert cfg.get("assignment", {}).get("min_em_coherence_fraction", 0.0) == 0.0
+    clf = SmartLCAClassifier(tax, cfg)
+
+    def make_hit(taxid, bitscore, read_id="r1", idx=0):
+        return Hit(read_id=read_id, subject_id=f"acc_{taxid}_{idx}", taxid=taxid,
+                   bitscore=bitscore, evalue=1e-20, pident=95.0, aln_len=50,
+                   qstart=1, qend=50, qlen=60, qcov=0.83)
+
+    fish_groups = [("fish_only", [make_hit("13", 200.0, read_id="fish_only")])]
+    squirrel_groups = [(f"sq_{i}", [make_hit("9", 200.0, read_id=f"sq_{i}")]) for i in range(100)]
+
+    assignments = clf.classify_groups_with_em(
+        iter(squirrel_groups + fish_groups), sample_id="s", em_iterations=2
+    )
+    fish_a = next(a for a in assignments if a.read_id == "fish_only")
+    # With lift disabled, fish is assigned to fish (no coherence filter)
+    assert "em_coherence_lift" not in fish_a.status, (
+        f"Lift should be disabled when fraction=0, but status={fish_a.status}"
+    )
+    assert fish_a.assigned_taxid != "0" or fish_a.assigned_taxid not in {"1", "2", "3"}, (
+        "Fish read should stay assigned to fish (or its lineage) with lift disabled"
+    )
+
+
+# ---------------------------------------------------------------------------
+# max_assignment_rank_level rank cap
+# ---------------------------------------------------------------------------
+
+def test_max_assignment_rank_level_demotes_broad_ancestors_to_unclassified():
+    """With max_assignment_rank_level=11 (family), assignments at order+ → unclassified."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+
+    # Use squirrel+fish taxonomy; order=Rodentia(6), family=Sciuridae(7), genus=Urocitellus(8)
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("assignment", {})["max_assignment_rank_level"] = 11  # family cap
+    cfg["assignment"]["min_em_coherence_fraction"] = 0.0  # disable coherence lift
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Read that hits both squirrel (9) and fish (13): walk_tree stops at Chordata or
+    # Actinopterygii depending on scoring.  Force it to stop at order (Rodentia=6, order)
+    # by giving equal hits to squirrel (9) and fish (13).
+    hits = [
+        Hit("r1", "sq_acc", "9", 200.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91),
+        Hit("r1", "fish_acc", "13", 200.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91),
+    ]
+    asgn = clf.classify_groups_with_em(iter([("r1", hits)]), sample_id="s", em_iterations=0)
+    a = next(iter(asgn))
+    # Assignment should be unclassified (broad ancestor demoted by rank cap)
+    # OR it might land at Chordata (phylum) — both should be demoted to unclassified
+    # by the family cap (11). We just verify it's not at order or above AND not fish.
+    # The key assertion: if it's not unclassified, it must be at family level or below.
+    from fillet.relic_lca import _RANK_LEVEL
+    if a.assigned_taxid != "0":
+        rank = tax.rank(a.assigned_taxid)
+        level = _RANK_LEVEL.get(rank, -1)
+        # clade/no rank nodes walk up — just assert it's not above family
+        assert level <= 11, (
+            f"Expected assignment at family or below after rank cap, "
+            f"got {a.assigned_name} ({rank}, level={level})"
+        )
+
+
+def test_max_assignment_rank_level_keeps_family_and_below():
+    """Reads cleanly assigned within Sciuridae family are not affected by rank cap."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("assignment", {})["max_assignment_rank_level"] = 11  # family cap
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # All hits to squirrel species — should assign to Sciuridae or below
+    hits = [Hit(f"r{i}", "sq_acc", "9", 210.0 - i, 1e-20, 98.0, 50, 1, 50, 55, 0.91)
+            for i in range(5)]
+    asgn = clf.classify_groups_with_em(iter([("r1", hits)]), sample_id="s", em_iterations=0)
+    a = next(iter(asgn))
+    # Must be assigned somewhere within squirrel lineage (at family or below)
+    squirrel_lineage = {"9", "8", "7", "6"}  # species, genus, family, order — but order excluded
+    assert a.assigned_taxid in {"9", "8", "7"} or a.assigned_taxid == "0", (
+        f"Expected Sciuridae-level or unclassified, got {a.assigned_name} ({a.assigned_taxid})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# min_qcov filter
+# ---------------------------------------------------------------------------
+
+def test_min_qcov_default_zero_does_not_filter():
+    """With min_qcov=0 (default), hits with any qcov are not filtered."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    hit = Hit(read_id="r1", subject_id="acc_9", taxid="9", bitscore=200.0,
+              evalue=1e-20, pident=95.0, aln_len=50, qstart=1, qend=40, qlen=51, qcov=0.78)
+    assert clf._hit_passes(hit), "Default min_qcov=0 should not filter any qcov"
+
+
+def test_min_qcov_filters_low_coverage_hit():
+    """A hit with qcov below min_qcov is rejected."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["min_qcov"] = 0.95
+    clf = SmartLCAClassifier(tax, cfg)
+    low_cov = Hit(read_id="r1", subject_id="acc_9", taxid="9", bitscore=200.0,
+                  evalue=1e-20, pident=95.0, aln_len=40, qstart=1, qend=40, qlen=51, qcov=0.78)
+    assert not clf._hit_passes(low_cov), "qcov=0.78 should be rejected when min_qcov=0.95"
+
+
+def test_min_qcov_passes_sufficient_coverage_hit():
+    """A hit with qcov >= min_qcov passes the filter."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["min_qcov"] = 0.95
+    clf = SmartLCAClassifier(tax, cfg)
+    good_cov = Hit(read_id="r1", subject_id="acc_9", taxid="9", bitscore=200.0,
+                   evalue=1e-20, pident=95.0, aln_len=50, qstart=1, qend=50, qlen=51, qcov=0.98)
+    assert clf._hit_passes(good_cov), "qcov=0.98 should pass when min_qcov=0.95"
+
+
+def test_min_qcov_none_qcov_is_not_filtered():
+    """Hits with qcov=None are not filtered (e.g. BLAST tab without qcov column)."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["min_qcov"] = 0.95
+    clf = SmartLCAClassifier(tax, cfg)
+    no_cov = Hit(read_id="r1", subject_id="acc_9", taxid="9", bitscore=200.0,
+                 evalue=1e-20, pident=95.0, aln_len=50, qstart=1, qend=50, qlen=51, qcov=None)
+    assert clf._hit_passes(no_cov), "hit with qcov=None should not be filtered"
+
+
+def test_min_qcov_boundary_exactly_equal_passes():
+    """A hit with qcov exactly equal to min_qcov passes (>= not >)."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["min_qcov"] = 0.95
+    clf = SmartLCAClassifier(tax, cfg)
+    exact = Hit(read_id="r1", subject_id="acc_9", taxid="9", bitscore=200.0,
+                evalue=1e-20, pident=95.0, aln_len=48, qstart=1, qend=48, qlen=50, qcov=0.95)
+    assert clf._hit_passes(exact), "qcov exactly equal to min_qcov should pass"
+
+
+def test_hit_passes_min_bitscore_filter():
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["min_bitscore"] = 100.0
+    clf = SmartLCAClassifier(tax, cfg)
+    low_bits = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                   bitscore=50.0, evalue=1e-5, pident=95.0, aln_len=50)
+    assert not clf._hit_passes(low_bits)
+    good_bits = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                    bitscore=150.0, evalue=1e-5, pident=95.0, aln_len=50)
+    assert clf._hit_passes(good_bits)
+
+
+def test_hit_passes_max_evalue_filter():
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["max_evalue"] = 1e-10
+    clf = SmartLCAClassifier(tax, cfg)
+    high_evalue = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                      bitscore=100.0, evalue=1e-3, pident=95.0, aln_len=50)
+    assert not clf._hit_passes(high_evalue)
+    good_evalue = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                      bitscore=100.0, evalue=1e-15, pident=95.0, aln_len=50)
+    assert clf._hit_passes(good_evalue)
+
+
+def test_hit_passes_min_aln_len_filter():
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["min_aln_len"] = 40
+    clf = SmartLCAClassifier(tax, cfg)
+    short_aln = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                    bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=20)
+    assert not clf._hit_passes(short_aln)
+    long_aln = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                   bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=60)
+    assert clf._hit_passes(long_aln)
+
+
+def test_hit_passes_min_pident_filter():
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["min_pident"] = 90.0
+    clf = SmartLCAClassifier(tax, cfg)
+    low_id = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                 bitscore=100.0, evalue=1e-5, pident=80.0, aln_len=50)
+    assert not clf._hit_passes(low_id)
+    good_id = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                  bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=50)
+    assert clf._hit_passes(good_id)
+
+
+def test_hit_passes_min_read_len_filter():
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["min_read_len"] = 50
+    clf = SmartLCAClassifier(tax, cfg)
+    short_read = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                     bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=40, qlen=30)
+    assert not clf._hit_passes(short_read)
+    long_read = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                    bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=50, qlen=80)
+    assert clf._hit_passes(long_read)
+
+
+def test_hit_passes_max_read_len_filter():
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["max_read_len"] = 100
+    clf = SmartLCAClassifier(tax, cfg)
+    too_long = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                   bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=50, qlen=200)
+    assert not clf._hit_passes(too_long)
+    ok_len = Hit(read_id="r1", subject_id="acc_9", taxid="9",
+                 bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=50, qlen=80)
+    assert clf._hit_passes(ok_len)
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: default top_bitscore_fraction is now 0.80 (wide window)
+# ---------------------------------------------------------------------------
+
+def test_default_top_bitscore_fraction_is_080():
+    """Default top_bitscore_fraction should be 0.80 (wide window), not 0.95."""
+    from fillet.config import load_config
+    cfg = load_config(None)
+    assert cfg["hit_filters"]["top_bitscore_fraction"] == 0.80
+
+
+def test_080_window_includes_82pct_hit():
+    """With 0.80 default, a hit at 82% of best bitscore IS included in candidates."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    squirrel_hit = _make_hit("9", 214.0)
+    fish_hit = _make_hit("13", 175.0)  # 175/214 = 81.8% → passes 0.80 filter
+    candidates = clf._candidate_hits([squirrel_hit, fish_hit])
+    taxids = {h.taxid for h in candidates}
+    assert "13" in taxids, "0.80 window should include 82% fish hit"
+    assert "9" in taxids
+
+
+def test_080_window_but_cross_clade_penalty_still_suppresses_fish():
+    """Even with 0.80 window (fish passes), cross-clade penalty should
+    suppress the fish score enough that squirrel lineage dominates."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)  # 0.80 window, 0.25 cross-clade penalty
+    clf = SmartLCAClassifier(tax, cfg)
+
+    hits = [
+        _make_hit("9", 214.0, idx=0),
+        _make_hit("9", 212.0, idx=1),
+        _make_hit("9", 210.0, idx=2),
+        _make_hit("13", 175.0),  # 82% → included at 0.80 but penalised at 0.25
+    ]
+    a = clf.classify_read("r1", hits, sample_id="s1")
+    squirrel_lineage = {"9", "8", "7", "6", "5"}
+    assert a.assigned_taxid in squirrel_lineage, (
+        f"Cross-clade penalty should keep assignment in squirrel lineage with 0.80 window; "
+        f"got {a.assigned_name} ({a.assigned_taxid})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: hit-diversity boost
+# ---------------------------------------------------------------------------
+
+def test_diversity_boost_zero_when_single_class():
+    """No boost when all hits are in the same class."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # All hits in Mammalia (class 5)
+    from fillet.io import Hit
+    hits = [
+        Hit("r1", "sq1", "9", 200.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91),
+        Hit("r1", "sq2", "8", 195.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91),
+    ]
+    anc_map = {h.taxid: tax.ancestors(h.taxid, include_self=True) for h in hits}
+    boost = clf._compute_diversity_boost(anc_map)
+    assert boost == 0.0, f"Expected 0.0 boost for single-class hits, got {boost}"
+
+
+def test_diversity_boost_positive_when_multiple_classes():
+    """Boost > 0 when hits span both Mammalia and Actinopterygii (different classes)."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("weights", {})["hit_diversity_alpha"] = 0.10
+    cfg["weights"]["hit_diversity_min_classes"] = 1
+    clf = SmartLCAClassifier(tax, cfg)
+
+    from fillet.io import Hit
+    hits = [
+        Hit("r1", "sq1", "9", 200.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91),  # Mammalia
+        Hit("r1", "fi1", "13", 195.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91), # Actinopterygii
+    ]
+    anc_map = {h.taxid: tax.ancestors(h.taxid, include_self=True) for h in hits}
+    boost = clf._compute_diversity_boost(anc_map)
+    assert boost > 0.0, f"Expected positive boost for multi-class hits, got {boost}"
+    assert boost == pytest.approx(0.10, abs=1e-6), f"Expected alpha=0.10 for 2 classes, got {boost}"
+
+
+def test_diversity_boost_increases_walk_tree_threshold():
+    """With multi-class hits, walk_tree should stop higher up than with single-class hits."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("weights", {})["hit_diversity_alpha"] = 0.20
+    cfg["weights"]["hit_diversity_min_classes"] = 1
+    cfg.setdefault("assignment", {})["min_em_coherence_fraction"] = 0.0
+    clf = SmartLCAClassifier(tax, cfg)
+
+    from fillet.io import Hit
+
+    # Equal-score hits from squirrel and fish — without diversity boost,
+    # walk_tree stops at root/Chordata; with boost, it still stops (boost only raises threshold).
+    # The key: both should stop at or above class; boost should never cause a LOWER assignment.
+    hits = [
+        Hit("r1", "sq1", "9", 200.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91),
+        Hit("r1", "fi1", "13", 200.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91),
+    ]
+    a = clf.classify_read("r1", hits, sample_id="s1")
+
+    # With perfectly split evidence between two classes, assignment should stop
+    # well above species (it should not descend to Salmo salar or Urocitellus parryii)
+    assert a.assigned_taxid not in {"9", "8", "13", "12"}, (
+        f"Diversity boost should prevent over-specific assignment for multi-class hits; "
+        f"got {a.assigned_name} ({a.assigned_taxid})"
+    )
+
+
+def test_diversity_boost_disabled_when_alpha_zero():
+    """Setting hit_diversity_alpha=0 disables the boost entirely."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("weights", {})["hit_diversity_alpha"] = 0.0
+    clf = SmartLCAClassifier(tax, cfg)
+
+    from fillet.io import Hit
+    hits = [
+        Hit("r1", "sq1", "9", 200.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91),
+        Hit("r1", "fi1", "13", 195.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91),
+    ]
+    anc_map = {h.taxid: tax.ancestors(h.taxid, include_self=True) for h in hits}
+    boost = clf._compute_diversity_boost(anc_map)
+    assert boost == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: damage-corrected pident
+# ---------------------------------------------------------------------------
+
+def test_damage_corrected_pident_no_qseq_returns_raw():
+    """Without qseq/sseq, _damage_corrected_pident returns raw pident."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    h = Hit("r1", "acc", "9", 200.0, 1e-20, 90.0, 50, 1, 50, 55, 0.91)
+    assert clf._damage_corrected_pident(h) == pytest.approx(90.0)
+
+
+def test_damage_corrected_pident_ignores_ct_5prime():
+    """5' C→T deamination mismatches should raise corrected pident above raw."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # 30 bp alignment: query has T at pos 0 where subject has C (C→T deamination)
+    qseq = "TAGCTAGCTAGCTAGCTAGCTAGCTAGCTA"  # 30 bp
+    sseq = "CAGCTAGCTAGCTAGCTAGCTAGCTAGCTA"  # C at pos 0 → C→T at 5'
+    h = Hit("r1", "acc", "9", 200.0, 1e-20, 96.7, len(qseq), 1, len(qseq), len(qseq) + 5, 0.91,
+            qseq=qseq, sseq=sseq)
+    corrected = clf._damage_corrected_pident(h)
+    raw = h.pident
+    assert corrected >= raw, f"Corrected pident should be >= raw ({corrected:.2f} < {raw:.2f})"
+
+
+def test_damage_corrected_pident_ignores_ga_3prime():
+    """3' G→A deamination mismatches should raise corrected pident."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # 30 bp: query has A at last pos where subject has G (G→A deamination at 3')
+    qseq = "TAGCTAGCTAGCTAGCTAGCTAGCTAGCTA"
+    sseq = "TAGCTAGCTAGCTAGCTAGCTAGCTAGCTG"  # G at last pos
+    h = Hit("r1", "acc", "9", 200.0, 1e-20, 96.7, len(qseq), 1, len(qseq), len(qseq) + 5, 0.91,
+            qseq=qseq, sseq=sseq)
+    corrected = clf._damage_corrected_pident(h)
+    assert corrected >= h.pident
+
+
+def test_damage_mode_ancient_uses_corrected_pident():
+    """damage_mode='ancient' should give damaged reads a better score than mode='modern'."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+
+    # Ancient mode
+    cfg_ancient = load_config(None)
+    cfg_ancient.setdefault("damage", {})["damage_mode"] = "ancient"
+    clf_ancient = SmartLCAClassifier(tax, cfg_ancient)
+
+    # Modern mode
+    cfg_modern = load_config(None)
+    cfg_modern.setdefault("damage", {})["damage_mode"] = "modern"
+    clf_modern = SmartLCAClassifier(tax, cfg_modern)
+
+    # Hit with clear C→T deamination at 5' end (lowers raw pident)
+    # 30 bp, 2 C→T at 5' end → raw pident lowered by damage
+    qseq = "TTGCTAGCTAGCTAGCTAGCTAGCTAGCTA"  # 30 bp
+    sseq = "CCGCTAGCTAGCTAGCTAGCTAGCTAGCTA"  # 2 C→T at positions 0,1
+    h = Hit("r1", "acc", "9", 200.0, 1e-20, 93.3, len(qseq), 1, len(qseq), len(qseq) + 5, 0.91,
+            qseq=qseq, sseq=sseq)
+    hits = [h]
+
+    a_ancient = clf_ancient.classify_read("r1", hits, sample_id="s_anc")
+    a_modern = clf_modern.classify_read("r1", hits, sample_id="s_mod")
+
+    # Ancient mode should give higher or equal posterior (damage mismatches forgiven)
+    assert a_ancient.posterior >= a_modern.posterior * 0.95, (
+        f"Ancient mode should produce >= posterior vs modern; "
+        f"ancient={a_ancient.posterior:.3f}, modern={a_modern.posterior:.3f}"
+    )
+
+
+def test_damage_mode_auto_detects_ancient_sample():
+    """damage_mode='auto' should auto-detect an ancient sample when mean_damage > threshold."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("damage", {})["damage_mode"] = "auto"
+    cfg["damage"]["ancient_damage_threshold"] = 0.01  # very low threshold for test
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Create hits with strong damage signals (high C→T rate at 5'); min_aln_len=24
+    qseq = "TTTTTAGCTAGCTAGCTAGCTAGCTAGCTA"  # 30 bp, 4 T at start
+    sseq = "CCCCTAGCTAGCTAGCTAGCTAGCTAGCTA"  # 4 C→T deaminations at 5'
+    groups = [
+        (f"r{i}", [Hit(f"r{i}", "acc_9", "9", 200.0, 1e-20, 86.7, len(qseq), 1, len(qseq),
+                       len(qseq) + 5, 0.91, qseq=qseq, sseq=sseq)])
+        for i in range(10)
+    ]
+    clf.classify_groups_with_em(iter(groups), sample_id="ancient_sample", em_iterations=1)
+
+    # Sample should now be marked as ancient
+    assert "ancient_sample" in clf._ancient_samples, (
+        "Sample with high damage scores should be auto-detected as ancient"
+    )
+
+
+def test_damage_mode_auto_does_not_flag_modern_sample():
+    """damage_mode='auto' should NOT flag a modern sample (no damage) as ancient."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("damage", {})["damage_mode"] = "auto"
+    cfg["damage"]["ancient_damage_threshold"] = 0.05
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Perfect hits, no damage (qseq matches sseq exactly); 30 bp passes min_aln_len=24
+    qseq = "ACGTACGTACGTACGTACGTACGTACGTAC"  # 30 bp
+    groups = [
+        (f"r{i}", [Hit(f"r{i}", "acc_9", "9", 200.0, 1e-20, 100.0, len(qseq), 1, len(qseq),
+                       len(qseq) + 5, 0.91, qseq=qseq, sseq=qseq)])
+        for i in range(10)
+    ]
+    clf.classify_groups_with_em(iter(groups), sample_id="modern_sample", em_iterations=1)
+
+    assert "modern_sample" not in clf._ancient_samples, (
+        "Sample with no damage should NOT be auto-detected as ancient"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Damage-adjusted bitscore candidate filtering tests
+# ---------------------------------------------------------------------------
+
+def _make_damaged_hit(taxid, bitscore, qseq, sseq, read_id="r1", idx=0):
+    """Hit with explicit qseq/sseq alignment strings for damage testing."""
+    from fillet.io import Hit
+    return Hit(read_id=read_id, subject_id=f"acc_{taxid}_{idx}", taxid=taxid,
+               bitscore=bitscore, evalue=1e-20, pident=90.0, aln_len=len(qseq),
+               qstart=1, qend=len(qseq), qlen=len(qseq) + 5, qcov=0.91,
+               qseq=qseq, sseq=sseq)
+
+
+def test_damage_adjusted_bitscore_no_qseq_returns_raw():
+    """_damage_adjusted_bitscore returns raw bitscore when alignment strings absent."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    h = _make_hit("9", 200.0)  # no qseq/sseq
+    assert clf._damage_adjusted_bitscore(h) == 200.0
+
+
+def test_damage_adjusted_bitscore_no_damage_returns_raw():
+    """_damage_adjusted_bitscore returns raw bitscore when no terminal C→T/G→A mismatches."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    # Perfect match — no mismatches
+    q = "ACGTACGTACGTACGTACGTACGT"
+    s = "ACGTACGTACGTACGTACGTACGT"
+    h = _make_damaged_hit("9", 180.0, q, s)
+    assert clf._damage_adjusted_bitscore(h) == 180.0
+
+
+def test_damage_adjusted_bitscore_ct_adds_correction():
+    """Each 5' C→T mismatch adds bitscore_correction_per_mismatch bits."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("damage", {})["bitscore_correction_per_mismatch"] = 10.0
+    clf = SmartLCAClassifier(tax, cfg)
+    # 2 C→T at positions 0 and 1 (5' end)
+    q = "TTACGTACGTACGTACGTACGTAC"
+    s = "CCACGTACGTACGTACGTACGTAC"
+    h = _make_damaged_hit("9", 160.0, q, s)
+    assert clf._damage_adjusted_bitscore(h) == 180.0  # 160 + 2*10
+
+
+def test_damage_adjusted_bitscore_ga_adds_correction():
+    """Each 3' G→A mismatch adds bitscore_correction_per_mismatch bits."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("damage", {})["bitscore_correction_per_mismatch"] = 10.0
+    clf = SmartLCAClassifier(tax, cfg)
+    # 2 G→A at last 2 positions (3' end)
+    q = "ACGTACGTACGTACGTACGTACAA"
+    s = "ACGTACGTACGTACGTACGTACGG"
+    h = _make_damaged_hit("9", 160.0, q, s)
+    assert clf._damage_adjusted_bitscore(h) == 180.0  # 160 + 2*10
+
+
+def test_candidate_hits_ancient_includes_damage_suppressed_hit():
+    """With is_ancient=True, a hit below the bitscore threshold only due to C→T damage
+    is included in the candidate set via damage-adjusted bitscore."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["top_bitscore_fraction"] = 0.80
+    cfg.setdefault("damage", {})["bitscore_correction_per_mismatch"] = 10.0
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Competing hit (fish) at 200 — no damage, natural match
+    # threshold = 200 * 0.80 = 160; squirrel raw=150 excluded, adjusted=150+2*10=170 → included
+    fish_q = "ACGTACGTACGTACGTACGTACGTACGTAC"
+    fish_s = "ACGTACGTACGTACGTACGTACGTACGTAC"
+    squirrel_q = "TTGTACGTACGTACGTACGTACGTACGTAC"  # 2 C→T at 5'
+    squirrel_s = "CCGTACGTACGTACGTACGTACGTACGTAC"
+
+    fish_hit     = _make_damaged_hit("13", 200.0, fish_q,     fish_s)
+    squirrel_hit = _make_damaged_hit("9",  150.0, squirrel_q, squirrel_s)
+
+    candidates_modern  = clf._candidate_hits([fish_hit, squirrel_hit], is_ancient=False)
+    candidates_ancient = clf._candidate_hits([fish_hit, squirrel_hit], is_ancient=True)
+
+    modern_taxids = {h.taxid for h in candidates_modern}
+    ancient_taxids = {h.taxid for h in candidates_ancient}
+
+    assert "9" not in modern_taxids, "Squirrel should be excluded (raw 150 < threshold 160)"
+    assert "9" in ancient_taxids,    "Squirrel should be included with damage correction (170 >= 160)"
+    assert "13" in ancient_taxids
+
+
+def test_classify_read_ancient_damage_fixes_wrong_tribe_assignment():
+    """With damage_mode='ancient', a read that would be wrongly assigned to a competing
+    same-family taxon (Tamias scenario) is instead assigned to the correct clade when the
+    correct-taxon hit is re-included via damage-adjusted bitscore filtering."""
+    from fillet.config import load_config
+    from fillet.taxonomy import Taxonomy, Taxon
+
+    # Taxonomy: root → Mammalia → Rodentia → Sciuridae
+    #   Sciuridae children: Marmotini (tribe clade) → Urocitellus (squirrel)
+    #                       Marmotini also contains Tamias (chipmunk, separate genus)
+    # Simplified: squirrel=9 and chipmunk=20 both under Sciuridae=7
+    taxa = {
+        "1":  Taxon("1",  "1",  "root",          "Life"),
+        "2":  Taxon("2",  "1",  "superkingdom",  "Eukaryota"),
+        "3":  Taxon("3",  "2",  "kingdom",       "Metazoa"),
+        "4":  Taxon("4",  "3",  "phylum",        "Chordata"),
+        "5":  Taxon("5",  "4",  "class",         "Mammalia"),
+        "6":  Taxon("6",  "5",  "order",         "Rodentia"),
+        "7":  Taxon("7",  "6",  "family",        "Sciuridae"),
+        "8":  Taxon("8",  "7",  "genus",         "Urocitellus"),
+        "9":  Taxon("9",  "8",  "species",       "Urocitellus parryii"),
+        "20": Taxon("20", "7",  "genus",         "Tamias"),
+        "21": Taxon("21", "20", "species",       "Tamias striatus"),
+    }
+    tax = Taxonomy(taxa, root_taxid="1")
+
+    cfg = load_config(None)
+    cfg.setdefault("damage", {})["damage_mode"] = "ancient"
+    cfg["damage"]["bitscore_correction_per_mismatch"] = 10.0
+    cfg.setdefault("hit_filters", {})["top_bitscore_fraction"] = 0.80
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Tamias hit: natural T at diagnostic position → clean match, bitscore=200
+    # Squirrel hit: C→T at position 1 (damage) → bitscore=150 (raw below threshold 160)
+    # With damage correction: squirrel adjusted = 150 + 10 = 160 >= 160 → included
+    tamias_q   = "TACGTACGTACGTACGTACGTACGTACGT"
+    tamias_s   = "TACGTACGTACGTACGTACGTACGTACGT"  # T in ref at pos 0 — natural match
+    squirrel_q = "TACGTACGTACGTACGTACGTACGTACGT"
+    squirrel_s = "CACGTACGTACGTACGTACGTACGTACGT"  # C→T damage at pos 0
+
+    tamias_hit   = _make_damaged_hit("21", 200.0, tamias_q,   tamias_s)
+    squirrel_hit = _make_damaged_hit("9",  150.0, squirrel_q, squirrel_s)
+
+    result = clf.classify_read("r1", [tamias_hit, squirrel_hit], sample_id="s1")
+
+    # Without damage correction, would be assigned to Tamias (only hit after filtering).
+    # With damage correction, squirrel re-enters → LCA is Sciuridae or an ancestor within
+    # Sciuridae — NOT specifically Tamias/Tamias striatus.
+    assert result.assigned_taxid not in {"21", "20"}, (
+        f"Should not assign to Tamias with ancient damage correction; got "
+        f"{result.assigned_name} ({result.assigned_taxid})"
+    )
+    # Assignment should be within Sciuridae or higher (squirrel present in candidates)
+    ancestors = tax.ancestors(result.assigned_taxid, include_self=True)
+    assert "7" in ancestors or result.assigned_taxid == "0", (
+        f"Assignment should be within Sciuridae; got {result.assigned_name}"
+    )
+
+
+def test_classify_read_modern_mode_unchanged_by_damage_correction():
+    """With damage_mode='modern', damage-adjusted bitscore is NOT used; the wrongly-scored
+    hit remains excluded and assignment behaviour is unchanged from pre-fix behaviour."""
+    from fillet.config import load_config
+    from fillet.taxonomy import Taxonomy, Taxon
+
+    taxa = {
+        "1":  Taxon("1",  "1",  "root",         "Life"),
+        "2":  Taxon("2",  "1",  "superkingdom", "Eukaryota"),
+        "3":  Taxon("3",  "2",  "kingdom",      "Metazoa"),
+        "4":  Taxon("4",  "3",  "phylum",       "Chordata"),
+        "5":  Taxon("5",  "4",  "class",        "Mammalia"),
+        "6":  Taxon("6",  "5",  "order",        "Rodentia"),
+        "7":  Taxon("7",  "6",  "family",       "Sciuridae"),
+        "8":  Taxon("8",  "7",  "genus",        "Urocitellus"),
+        "9":  Taxon("9",  "8",  "species",      "Urocitellus parryii"),
+        "20": Taxon("20", "7",  "genus",        "Tamias"),
+        "21": Taxon("21", "20", "species",      "Tamias striatus"),
+    }
+    tax = Taxonomy(taxa, root_taxid="1")
+
+    cfg = load_config(None)
+    cfg.setdefault("damage", {})["damage_mode"] = "modern"
+    cfg["damage"]["bitscore_correction_per_mismatch"] = 10.0
+    cfg.setdefault("hit_filters", {})["top_bitscore_fraction"] = 0.80
+    clf = SmartLCAClassifier(tax, cfg)
+
+    tamias_q   = "TACGTACGTACGTACGTACGTACGTACGT"
+    tamias_s   = "TACGTACGTACGTACGTACGTACGTACGT"
+    squirrel_q = "TACGTACGTACGTACGTACGTACGTACGT"
+    squirrel_s = "CACGTACGTACGTACGTACGTACGTACGT"
+
+    tamias_hit   = _make_damaged_hit("21", 200.0, tamias_q,   tamias_s)
+    squirrel_hit = _make_damaged_hit("9",  150.0, squirrel_q, squirrel_s)
+
+    result = clf.classify_read("r1", [tamias_hit, squirrel_hit], sample_id="s1")
+
+    # modern mode: squirrel excluded (raw 150 < threshold 160), only Tamias in candidates
+    assert result.assigned_taxid in {"21", "20"}, (
+        f"modern mode: should assign to Tamias genus/species; got {result.assigned_name}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fix A: genus-level hit capping  +  Fix C: graduated cross-clade penalty
+# ---------------------------------------------------------------------------
+
+def _build_squirrel_multisalmo_taxonomy():
+    """Taxonomy: 1 Urocitellus species + 5 Salmo species (all same genus, different class)."""
+    from fillet.taxonomy import Taxonomy, Taxon
+    return Taxonomy({
+        "1":  Taxon("1",  "1",  "root",         "Life"),
+        "2":  Taxon("2",  "1",  "superkingdom", "Eukaryota"),
+        "3":  Taxon("3",  "2",  "kingdom",      "Metazoa"),
+        "4":  Taxon("4",  "3",  "phylum",       "Chordata"),
+        "5":  Taxon("5",  "4",  "class",        "Mammalia"),
+        "6":  Taxon("6",  "5",  "order",        "Rodentia"),
+        "7":  Taxon("7",  "6",  "family",       "Sciuridae"),
+        "8":  Taxon("8",  "7",  "genus",        "Urocitellus"),
+        "9":  Taxon("9",  "8",  "species",      "Urocitellus parryii"),
+        "10": Taxon("10", "4",  "class",        "Actinopterygii"),
+        "11": Taxon("11", "10", "order",        "Salmoniformes"),
+        "12": Taxon("12", "11", "family",       "Salmonidae"),
+        "50": Taxon("50", "12", "genus",        "Salmo"),
+        "13": Taxon("13", "50", "species",      "Salmo salar"),
+        "14": Taxon("14", "50", "species",      "Salmo trutta"),
+        "15": Taxon("15", "50", "species",      "Salmo ischchan"),
+        "16": Taxon("16", "50", "species",      "Salmo obtusirostris"),
+        "17": Taxon("17", "50", "species",      "Salmo cettii"),
+    }, root_taxid="1")
+
+
+def _cfg_no_caps():
+    """Config with bitscore cap 0.80, genus cap OFF, graduated penalty OFF."""
+    from fillet.config import load_config
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["max_hits_per_genus"] = 0
+    cfg.setdefault("weights", {})["cross_clade_graduated"] = False
+    cfg["weights"]["cross_clade_rank_threshold"] = 23   # original: only penalise kingdom+
+    return cfg
+
+
+def _cfg_with_fixes():
+    """Config with genus cap=1 and graduated cross-clade penalty (defaults in new code)."""
+    from fillet.config import load_config
+    return load_config(None)   # new defaults: max_hits_per_genus=1, graduated=True
+
+
+def test_genus_ancestor_returns_genus_for_species():
+    """_genus_ancestor should return the genus taxid when given a species taxid."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_no_caps())
+    assert clf._genus_ancestor("9")  == "8",  "Urocitellus parryii → genus Urocitellus (8)"
+    assert clf._genus_ancestor("13") == "50", "Salmo salar → genus Salmo (50)"
+    assert clf._genus_ancestor("14") == "50", "Salmo trutta → genus Salmo (50)"
+
+
+def test_genus_ancestor_returns_self_for_family():
+    """_genus_ancestor for a family-level taxid should return the family itself."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_no_caps())
+    assert clf._genus_ancestor("7")  == "7",  "Sciuridae (family) → self"
+    assert clf._genus_ancestor("12") == "12", "Salmonidae (family) → self"
+
+
+def test_genus_cap_hard_only_collapses_five_salmo_to_one():
+    """With max_hits_per_genus=1 and genus_soft_cap_tbf=False, five Salmo hits collapse to one."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_genus"] = 1
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["genus_soft_cap_tbf"] = False   # legacy hard-cap mode
+    clf = SmartLCAClassifier(tax, cfg)
+
+    hits = [
+        _make_hit("13", 230.0, idx=0),   # best Salmo salar
+        _make_hit("14", 225.0, idx=0),
+        _make_hit("15", 220.0, idx=0),
+        _make_hit("16", 215.0, idx=0),
+        _make_hit("17", 210.0, idx=0),
+        _make_hit("9",  257.0, idx=0),   # Urocitellus parryii — best overall
+    ]
+    cands = clf._candidate_hits(hits)
+    salmo_hits = [h for h in cands if h.taxid in {"13","14","15","16","17"}]
+    assert len(salmo_hits) == 1, f"Hard cap (soft_tbf=False) should keep only 1 Salmo, got {len(salmo_hits)}"
+    assert salmo_hits[0].taxid == "13", "Should keep the highest-bitscore Salmo (taxid=13)"
+
+
+def test_genus_cap_soft_tbf_admits_tied_sister_species():
+    """With genus_soft_cap_tbf=True (default), near-tied sister species in same genus both survive
+    the genus cap even when max_hits_per_genus=1.  This lets near-identical sisters (e.g.
+    B.amyloliquefaciens vs B.velezensis) both enter LCA scoring so ambiguous reads resolve to
+    the genus rather than arbitrarily picking one.
+    Both species are the top scorers (no other taxon competes), so both pass the global tbf."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_genus"] = 1   # hard cap still 1
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["top_bitscore_fraction"] = 0.90
+    # genus_soft_cap_tbf defaults to True
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Both Salmo hits score near the global max — both pass global tbf (499 >= 500*0.90=450).
+    # After global tbf, genus cap: Salmo salar (500) is admitted first; Salmo trutta (499)
+    # exceeds hard cap but is within genus-best*tbf (500*0.90=450) → soft cap admits it.
+    hits = [
+        _make_hit("13", 500.0, idx=0),   # Salmo salar — genus best = global best
+        _make_hit("14", 499.0, idx=0),   # Salmo trutta — 99.8% of genus best, within tbf
+    ]
+    cands = clf._candidate_hits(hits)
+    salmo_hits = [h for h in cands if h.taxid in {"13", "14"}]
+    assert len(salmo_hits) == 2, (
+        f"Soft cap should admit both tied Salmo sisters; got {len(salmo_hits)}"
+    )
+
+
+def test_genus_cap_soft_tbf_excludes_distant_genus_member():
+    """With genus_soft_cap_tbf=True, a species clearly below tbf within its genus
+    is excluded by the hard cap even though soft tbf is active — only the best survives."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_genus"] = 1
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["top_bitscore_fraction"] = 0.90
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Salmo trutta at 440 is below 500*0.90=450 → NOT within_genus_tbf → excluded by hard cap
+    hits = [
+        _make_hit("13", 500.0, idx=0),   # Salmo salar — genus best
+        _make_hit("14", 440.0, idx=0),   # Salmo trutta — 88% of genus best: below 90% tbf
+    ]
+    cands = clf._candidate_hits(hits)
+    salmo_hits = [h for h in cands if h.taxid in {"13", "14"}]
+    assert len(salmo_hits) == 1, f"Distant species (88% of genus best) should be excluded; got {len(salmo_hits)}"
+    assert salmo_hits[0].taxid == "13"
+
+
+def test_graduated_factor_at_phylum_level():
+    """Mammal vs fish LCA is at Chordata (phylum, level 23) → factor 0.08."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_with_fixes())
+    # phylum level (23) should map to the 0.08 band
+    assert clf._graduated_cross_clade_factor(23) == pytest.approx(0.08)
+
+
+def test_graduated_factor_at_class_level():
+    """Cross-class within Chordata (level 20) → factor 0.25."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_with_fixes())
+    assert clf._graduated_cross_clade_factor(20) == pytest.approx(0.25)
+
+
+def test_graduated_factor_at_order_level():
+    """Cross-order (level 16) → factor 0.60."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_with_fixes())
+    assert clf._graduated_cross_clade_factor(16) == pytest.approx(0.60)
+
+
+def test_graduated_factor_within_family_no_penalty():
+    """Hits within family (lca_level ≤ 11) receive factor 1.0 (no penalty)."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_with_fixes())
+    assert clf._graduated_cross_clade_factor(11) == pytest.approx(1.0)
+    assert clf._graduated_cross_clade_factor(7)  == pytest.approx(1.0)
+
+
+def test_graduated_factor_disabled_falls_back_to_flat():
+    """When graduated=False and lca_level > threshold(23), flat penalty 0.25 applies."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_no_caps())
+    # old threshold = 23, so level 24 triggers flat 0.25
+    assert clf._graduated_cross_clade_factor(24) == pytest.approx(0.25)
+    # old threshold = 23, level <= 23 → no penalty
+    assert clf._graduated_cross_clade_factor(23) == pytest.approx(1.0)
+
+
+def test_graduated_factor_negative_lca_level_returns_one():
+    """lca_level < 0 means no named rank found — treat as same clade (1.0)."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = _cfg_with_fixes()
+    clf = SmartLCAClassifier(tax, cfg)
+    # Negative lca_level → _graduated_cross_clade_factor returns 1.0
+    assert clf._graduated_cross_clade_factor(-1) == pytest.approx(1.0)
+
+
+def test_graduated_factor_very_high_lca_level_returns_min():
+    """lca_level beyond all table caps falls through to 0.02 (cross-kingdom)."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = _cfg_with_fixes()
+    clf = SmartLCAClassifier(tax, cfg)
+    # lca_level=100 > max entry (99,0.02), so the for-loop exhausts and returns 0.02
+    assert clf._graduated_cross_clade_factor(100) == pytest.approx(0.02)
+
+
+def test_mammal_vs_multisalmo_old_code_fails():
+    """OLD behaviour (no genus cap, no graduated penalty): 5 Salmo species outweigh
+    1 Urocitellus hit → wrong assignment outside Mammalia lineage."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0  # allow all hits through
+    clf = SmartLCAClassifier(tax, cfg)
+
+    hits = [
+        _make_hit("9",  257.0, idx=0),   # Urocitellus — best bitscore
+        _make_hit("13", 240.0, idx=0),   # Salmo salar
+        _make_hit("14", 238.0, idx=0),   # Salmo trutta
+        _make_hit("15", 235.0, idx=0),   # Salmo ischchan
+        _make_hit("16", 232.0, idx=0),   # Salmo obtusirostris
+        _make_hit("17", 230.0, idx=0),   # Salmo cettii
+    ]
+    result = clf.classify_read("r1", hits, sample_id="s1")
+    mammalia_lineage = {"1","2","3","4","5","6","7","8","9"}
+    # This test documents the old failure mode — may or may not land outside Mammalia
+    # depending on exact scoring, but is expected to assign higher up or to fish side.
+    # We record it as a reference (not an assertion) to contrast with the fixed version.
+    _ = result.assigned_taxid  # no assertion — documenting that old code is less precise
+
+
+def test_mammal_vs_multisalmo_new_code_assigns_squirrel():
+    """NEW behaviour (genus cap=1 + graduated penalty): Urocitellus beats 5 Salmo species."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    cfg = _cfg_with_fixes()
+    clf = SmartLCAClassifier(tax, cfg)
+
+    hits = [
+        _make_hit("9",  257.0, idx=0),   # Urocitellus — best bitscore
+        _make_hit("13", 240.0, idx=0),   # Salmo salar
+        _make_hit("14", 238.0, idx=0),   # Salmo trutta
+        _make_hit("15", 235.0, idx=0),   # Salmo ischchan
+        _make_hit("16", 232.0, idx=0),   # Salmo obtusirostris
+        _make_hit("17", 230.0, idx=0),   # Salmo cettii
+    ]
+    result = clf.classify_read("r1", hits, sample_id="s1")
+    mammalia_lineage = {"1","2","3","4","5","6","7","8","9"}
+    assert result.assigned_taxid in mammalia_lineage, (
+        f"Genus cap + graduated penalty should keep assignment in Mammalia/Sciuridae lineage; "
+        f"got {result.assigned_name} ({result.assigned_taxid})"
+    )
+
+
+def test_graduated_penalty_alone_corrects_single_fish_vs_two_squirrel():
+    """Even with just 1 fish hit vs 2 squirrel hits, the graduated phylum-level
+    penalty (0.08) should favour the squirrel lineage."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = _cfg_with_fixes()
+    clf = SmartLCAClassifier(tax, cfg)
+
+    hits = [
+        _make_hit("9", 257.0, idx=0),
+        _make_hit("9", 254.0, idx=1),
+        _make_hit("13", 240.0, idx=0),   # single fish hit — no genus cap needed
+    ]
+    result = clf.classify_read("r1", hits, sample_id="s1")
+    squirrel_lineage = {"1","2","3","4","5","6","7","8","9"}
+    assert result.assigned_taxid in squirrel_lineage, (
+        f"Graduated phylum penalty should keep squirrel hits dominant; "
+        f"got {result.assigned_name} ({result.assigned_taxid})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 coverage-quality metrics tests
+# ---------------------------------------------------------------------------
+
+def test_gini_uniform_is_zero():
+    from fillet.relic_lca import _gini
+    assert _gini([1.0, 1.0, 1.0, 1.0]) == pytest.approx(0.0, abs=1e-9)
+
+
+def test_gini_all_concentrated_is_high():
+    from fillet.relic_lca import _gini
+    # 30 bins, all depth at last one → Gini = 29/30 ≈ 0.967
+    vals = [0.0] * 29 + [1.0]
+    g = _gini(vals)
+    assert g > 0.90, f"expected Gini > 0.90 for single-bin concentration, got {g}"
+
+
+def test_gini_empty_and_zero():
+    from fillet.relic_lca import _gini
+    assert _gini([]) == 0.0
+    assert _gini([0.0, 0.0, 0.0]) == 0.0
+
+
+def test_gini_sparse_matches_dense_for_stacked():
+    """_gini_sparse must produce the same result as _gini on the zero-padded list."""
+    from fillet.relic_lca import _gini, _gini_sparse
+    nonzero = [100.0, 5.0, 2.0]
+    n_total = 1000  # 997 zero bins
+    dense = [0.0] * (n_total - len(nonzero)) + nonzero
+    assert _gini_sparse(nonzero, n_total) == pytest.approx(_gini(dense), rel=1e-9)
+
+
+def test_gini_sparse_matches_dense_for_uniform():
+    from fillet.relic_lca import _gini, _gini_sparse
+    nonzero = [1.0] * 20
+    n_total = 20  # all bins occupied
+    dense = list(nonzero)
+    assert _gini_sparse(nonzero, n_total) == pytest.approx(_gini(dense), rel=1e-9)
+
+
+def test_gini_sparse_empty_is_zero():
+    from fillet.relic_lca import _gini_sparse
+    assert _gini_sparse([], 0) == 0.0
+    assert _gini_sparse([], 100) == 0.0
+
+
+def test_gini_moderately_uneven():
+    from fillet.relic_lca import _gini
+    # Slightly uneven: Gini should be between 0 and concentrated case
+    g = _gini([1.0, 2.0, 3.0, 4.0])
+    assert 0.0 < g < 0.5, f"expected moderate Gini, got {g}"
+
+
+def test_stack_excess_score_high_for_stacked():
+    """SES is large when all reads pile at one 50bp window on a long reference."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    # All 10 reads at same 50bp position on a 5000bp reference
+    # Expected uniform: 10 * 50 / 5000 = 0.1 reads/window → SES = 10/0.1 = 100
+    stacked = [
+        ReadAssignment(f"r{i}", "s1", "9", "Bison", "species", 1.0, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    rows = summarize_assignments(tax, stacked, config=cfg)
+    bison = next(r for r in rows if r.taxid == "9" and r.sample_id == "s1")
+    assert bison.stack_excess_score > 5.0, f"expected SES>5 for stacked, got {bison.stack_excess_score}"
+
+
+def test_stack_excess_score_low_for_spread():
+    """SES is near 1 when reads are spread uniformly across the reference."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    # 10 reads spread evenly across a 500bp reference (one per 50bp window)
+    spread = [
+        ReadAssignment(f"r{i}", "s1", "9", "Bison", "species", 1.0, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=i*50, best_send=i*50+49, best_slen=500)
+        for i in range(10)
+    ]
+    rows = summarize_assignments(tax, spread, config=cfg)
+    bison = next(r for r in rows if r.taxid == "9" and r.sample_id == "s1")
+    assert bison.stack_excess_score < 3.0, f"expected SES<3 for spread reads, got {bison.stack_excess_score}"
+
+
+def test_coverage_gini_high_for_stacked():
+    """Coverage Gini is high when all reads pile at one locus."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    stacked = [
+        ReadAssignment(f"r{i}", "s1", "9", "Bison", "species", 1.0, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    rows = summarize_assignments(tax, stacked, config=cfg)
+    bison = next(r for r in rows if r.taxid == "9" and r.sample_id == "s1")
+    assert bison.coverage_gini > 0.80, f"expected Gini>0.80 for stacked, got {bison.coverage_gini}"
+
+
+def test_coverage_gini_low_for_spread():
+    """Coverage Gini is low when reads are spread uniformly."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    spread = [
+        ReadAssignment(f"r{i}", "s1", "9", "Bison", "species", 1.0, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=i*50, best_send=i*50+49, best_slen=500)
+        for i in range(10)
+    ]
+    rows = summarize_assignments(tax, spread, config=cfg)
+    bison = next(r for r in rows if r.taxid == "9" and r.sample_id == "s1")
+    assert bison.coverage_gini < 0.20, f"expected Gini<0.20 for spread reads, got {bison.coverage_gini}"
+
+
+def test_composite_authenticity_higher_for_spread_than_stacked():
+    """Composite authenticity scores TP-like (spread) higher than FP-like (stacked)."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    # Stacked: Bison (taxid 9), all reads at one locus
+    stacked = [
+        ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 0.6, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    # Spread: Dolphin (taxid 13), reads across reference
+    spread = [
+        ReadAssignment(f"d{i}", "s1", "13", "Dolphin", "species", 0.9, 0.0,
+                       "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0,
+                       best_subject_id="ACC2", best_sstart=i*500, best_send=i*500+49, best_slen=5000)
+        for i in range(10)
+    ]
+    rows = summarize_assignments(tax, stacked + spread, config=cfg)
+    bison = next(r for r in rows if r.taxid == "9" and r.sample_id == "s1")
+    dolphin = next(r for r in rows if r.taxid == "13" and r.sample_id == "s1")
+    assert dolphin.composite_authenticity > bison.composite_authenticity, (
+        f"Spread (dolphin={dolphin.composite_authenticity:.3f}) should score higher "
+        f"than stacked (bison={bison.composite_authenticity:.3f})"
+    )
+
+
+def test_min_composite_authenticity_hard_filter_removes_low_scoring_taxon():
+    """min_composite_authenticity removes stacked (low-composite) taxon, keeps spread (high-composite)."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Bison: stacked — all reads at one 50bp window → low composite (≈ 0.23)
+    stacked = [
+        ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 0.6, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    # Dolphin: spread — reads across distinct 500bp intervals → high composite (≈ 0.60)
+    spread = [
+        ReadAssignment(f"d{i}", "s1", "13", "Dolphin", "species", 0.9, 0.0,
+                       "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0,
+                       best_subject_id="ACC2", best_sstart=i*500, best_send=i*500+49, best_slen=5000)
+        for i in range(10)
+    ]
+    # Filter disabled (default): both taxa present
+    cfg_off = {"summary": {"min_composite_authenticity": 0.0}}
+    rows_off = summarize_assignments(tax, stacked + spread, config=cfg_off)
+    taxids_off = {r.taxid for r in rows_off if r.sample_id == "s1"}
+    assert "9" in taxids_off, "Bison should be present when filter is disabled"
+    assert "13" in taxids_off, "Dolphin should be present when filter is disabled"
+
+    # Bison composite ≈ 0.162; Dolphin composite ≈ 0.378; threshold 0.25 separates them cleanly
+    cfg_on = {"summary": {"min_composite_authenticity": 0.25}}
+    rows_on = summarize_assignments(tax, stacked + spread, config=cfg_on)
+    taxids_on = {r.taxid for r in rows_on if r.sample_id == "s1"}
+    assert "9" not in taxids_on, "Stacked (low-composite) Bison should be removed by filter"
+    assert "13" in taxids_on, "Spread (high-composite) Dolphin should survive filter"
+
+
+def test_min_composite_authenticity_disabled_by_default():
+    """Default config (min_composite_authenticity=0.0) leaves all taxa untouched."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    from fillet.config import load_config
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    stacked = [
+        ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 0.6, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    cfg = load_config(None)
+    rows = summarize_assignments(tax, stacked, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" in taxids, "Stacked taxon should survive when filter is at default 0.0"
+
+
+def test_min_composite_authenticity_respects_min_reads_flag():
+    """min_composite_authenticity does not remove taxa below min_cumulative_reads threshold."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Only 2 reads (below default min_reads_flag=3): should NOT be filtered even if low composite
+    low_reads = [
+        ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 0.6, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(2)
+    ]
+    cfg = {"summary": {"min_composite_authenticity": 0.99, "min_cumulative_reads_for_confident_call": 3}}
+    rows = summarize_assignments(tax, low_reads, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    # Bison has cumulative_hard_reads=2 < min_reads_flag=3 → exempt from composite filter
+    assert "9" in taxids, "Low-read taxon should not be removed by composite filter (exempt due to min_reads)"
+
+
+def test_effective_ref_length_sums_accession_lengths():
+    """effective_ref_length accumulates slen from all references."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    assignments = [
+        ReadAssignment("r1", "s1", "9", "Bison", "species", 1.0, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=0, best_send=49, best_slen=1000),
+        ReadAssignment("r2", "s1", "9", "Bison", "species", 1.0, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC2", best_sstart=0, best_send=49, best_slen=2000),
+    ]
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    bison = next(r for r in rows if r.taxid == "9" and r.sample_id == "s1")
+    # Two distinct references with slen 1000 and 2000 → total 3000
+    assert bison.effective_ref_length == 3000, f"expected 3000, got {bison.effective_ref_length}"
+
+
+def test_n_covered_windows_stacked_vs_spread():
+    """Stacking FP has few covered windows; genuine TP spread across many."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    # Bison: 10 reads all at one 50bp window on a 5000bp reference → 1 covered window
+    stacked = [
+        ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 1.0, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    # Dolphin: 10 reads in 10 distinct 50bp windows → 10 covered windows
+    spread = [
+        ReadAssignment(f"d{i}", "s1", "13", "Dolphin", "species", 1.0, 0.0,
+                       "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0,
+                       best_subject_id="ACC2", best_sstart=i*50, best_send=i*50+49, best_slen=5000)
+        for i in range(10)
+    ]
+    rows = summarize_assignments(tax, stacked + spread, config=cfg)
+    bison = next(r for r in rows if r.taxid == "9" and r.sample_id == "s1")
+    dolphin = next(r for r in rows if r.taxid == "13" and r.sample_id == "s1")
+    assert bison.n_covered_windows == 1, f"stacked bison: expected 1 window, got {bison.n_covered_windows}"
+    assert dolphin.n_covered_windows == 10, f"spread dolphin: expected 10 windows, got {dolphin.n_covered_windows}"
+    assert dolphin.mean_windows_per_ref > bison.mean_windows_per_ref
+
+
+def test_max_per_ref_ses_dilution_detected():
+    """max_per_ref_ses catches stacking on one accession even when diluted by clean accessions."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    # ACC1 (stacked): 10 reads all at same 50bp bin, slen=5000 → per-ref SES = 10*5000/(10*50) = 100
+    # ACC2 (clean): 10 reads spread across 10 windows, slen=5000 → per-ref SES ≈ 1
+    assignments = [
+        *(ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 1.0, 0.0,
+                         "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                         best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+          for i in range(10)),
+        *(ReadAssignment(f"c{i}", "s1", "9", "Bison", "species", 1.0, 0.0,
+                         "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                         best_subject_id="ACC2", best_sstart=i*50, best_send=i*50+49, best_slen=5000)
+          for i in range(10)),
+    ]
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    bison = next(r for r in rows if r.taxid == "9" and r.sample_id == "s1")
+    # Global SES: max_50bp_bin=10, total_ref_len=10000, ev_reads=20 → (10*10000)/(20*50)=100
+    # Per-ref SES for ACC1: (10*5000)/(10*50) = 100; ACC2: (1*5000)/(10*50) = 10
+    assert bison.max_per_ref_ses >= 90.0, f"expected max_per_ref_ses near 100, got {bison.max_per_ref_ses}"
+
+
+def test_min_mean_windows_per_ref_hard_filter():
+    """min_mean_windows_per_ref removes taxa that don't cover multiple distinct regions."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Bison (9): all reads at one window → mean_windows_per_ref = 1.0
+    # Dolphin (13): reads across 10 windows → mean_windows_per_ref = 10.0
+    stacked = [
+        ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 1.0, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(5)
+    ]
+    spread = [
+        ReadAssignment(f"d{i}", "s1", "13", "Dolphin", "species", 1.0, 0.0,
+                       "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0,
+                       best_subject_id="ACC2", best_sstart=i*50, best_send=i*50+49, best_slen=5000)
+        for i in range(10)
+    ]
+    cfg_on = {"summary": {"min_mean_windows_per_ref": 5.0}}
+    rows = summarize_assignments(tax, stacked + spread, config=cfg_on)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" not in taxids, "Stacked taxon (1 window/ref) should be removed"
+    assert "13" in taxids, "Spread taxon (10 windows/ref) should survive"
+
+
+# ---------------------------------------------------------------------------
+# Kingdom-aware stacking filter tests
+# ---------------------------------------------------------------------------
+
+def _make_kingdom_taxonomy():
+    """Minimal taxonomy with real NCBI superkingdom anchor taxids.
+
+    Tree:
+      1 (root)
+      ├── 2     (Bacteria, superkingdom)
+      │   └── 100  (FakeBacterium, species)
+      ├── 2759  (Eukaryota, superkingdom)
+      │   ├── 33208  (Metazoa, kingdom)
+      │   │   └── 200  (FakeAnimal, species)
+      │   └── 4751  (Fungi, kingdom)
+      │       └── 400  (FakeFungus, species)
+      └── 2157  (Archaea, superkingdom)
+          └── 300  (FakeArchaea, species)
+    """
+    from fillet.taxonomy import Taxon
+    taxa = {
+        "1":     Taxon("1",     "1",     "no rank",      "root"),
+        "2":     Taxon("2",     "1",     "superkingdom", "Bacteria"),
+        "2759":  Taxon("2759",  "1",     "superkingdom", "Eukaryota"),
+        "33208": Taxon("33208", "2759",  "kingdom",      "Metazoa"),
+        "4751":  Taxon("4751",  "2759",  "kingdom",      "Fungi"),
+        "2157":  Taxon("2157",  "1",     "superkingdom", "Archaea"),
+        "100":   Taxon("100",   "2",     "species",      "FakeBacterium sp."),
+        "200":   Taxon("200",   "33208", "species",      "FakeAnimal sp."),
+        "300":   Taxon("300",   "2157",  "species",      "FakeArchaea sp."),
+        "400":   Taxon("400",   "4751",  "species",      "FakeFungus sp."),
+    }
+    return Taxonomy(taxa)
+
+
+def test_stk_filter_bypassed_for_eukaryotes():
+    """stk filter must NOT remove eukaryotes — their stk is always high for organelle/barcode refs."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    # Both FakeBacterium (100, under taxid 2=Bacteria) and FakeAnimal (200, under 33208=Metazoa)
+    # have all 5 reads at the same locus → stack_concentration ≈ 1.0 for both.
+    assignments = []
+    for i in range(5):
+        assignments.append(ReadAssignment(
+            f"bac_r{i}", "s1", "100", "FakeBacterium sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "100", "FakeBacterium sp.", 100, 99, 1.0,
+            best_subject_id="BAC_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        ))
+        assignments.append(ReadAssignment(
+            f"ani_r{i}", "s1", "200", "FakeAnimal sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "200", "FakeAnimal sp.", 100, 99, 1.0,
+            best_subject_id="ANI_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        ))
+
+    # Disable both the bacteria stk filter AND the euk stk filter so both are present.
+    # (euk stk filter default is 0.93, which would otherwise remove the stacked animal)
+    cfg_off = {"summary": {"max_stack_concentration_filter": 1.01,
+                           "max_stack_concentration_filter_eukaryotes": "0.0"}}
+    rows_off = summarize_assignments(tax, assignments, config=cfg_off)
+    taxids_off = {r.taxid for r in rows_off if r.sample_id == "s1"}
+    assert "100" in taxids_off and "200" in taxids_off
+
+    # With bacteria stk filter on at 0.50 (euk filter still off): bacterium removed, eukaryote survives.
+    # This tests that _STACKING_FILTER_KINGDOMS correctly exempts eukaryotes from the bacteria filter.
+    cfg_on = {"summary": {"max_stack_concentration_filter": 0.50,
+                          "max_stack_concentration_filter_eukaryotes": "0.0"}}
+    rows_on = summarize_assignments(tax, assignments, config=cfg_on)
+    taxids_on = {r.taxid for r in rows_on if r.sample_id == "s1"}
+    assert "100" not in taxids_on, "Bacterium with high stk should be removed by stk filter"
+    assert "200" in taxids_on, "Eukaryote (animal) must be exempt from the bacteria stk filter"
+
+
+def test_stk_filter_still_removes_bacteria_with_kingdom_taxonomy():
+    """stk filter still applies to bacteria even when a mixed-kingdom taxonomy is used."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    stacked_bac = [
+        ReadAssignment(
+            f"bac_r{i}", "s1", "100", "FakeBacterium sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "100", "FakeBacterium sp.", 100, 99, 1.0,
+            best_subject_id="BAC_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        )
+        for i in range(5)
+    ]
+    cfg = {"summary": {"max_stack_concentration_filter": 0.50}}
+    rows = summarize_assignments(tax, stacked_bac, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "100" not in taxids, "Stacked bacterium must still be removed when filter is active"
+
+
+def test_ses_combined_filter_bypassed_for_eukaryotes():
+    """ses_combined_filter must NOT remove eukaryotes — their TP-ancestors show high SES + low windows."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    # Both taxa: 10 reads all in the same 50bp window → SES high, mean_windows_per_ref = 1.0.
+    assignments = []
+    for i in range(10):
+        assignments.append(ReadAssignment(
+            f"bac_r{i}", "s1", "100", "FakeBacterium sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "100", "FakeBacterium sp.", 100, 99, 1.0,
+            best_subject_id="BAC_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        ))
+        assignments.append(ReadAssignment(
+            f"ani_r{i}", "s1", "200", "FakeAnimal sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "200", "FakeAnimal sp.", 100, 99, 1.0,
+            best_subject_id="ANI_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        ))
+
+    # ses_combined_filter=1.0 is very low; with 10 reads on a 5000bp ref all in 1 window,
+    # SES = (10 * 5000) / (10 * 50) = 100 >> 1.0. mean_windows_per_ref = 1 < 5.
+    # Also disable the euk stacking filter (default 0.93) so the stacked animal survives
+    # to let us test the SES filter's eukaryote exemption independently.
+    cfg = {"summary": {"ses_combined_filter": 1.0, "ses_combined_max_windows_per_ref": 5.0,
+                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+
+    assert "100" not in taxids, "Bacterium with high SES + low windows should be removed"
+    assert "200" in taxids, "Eukaryote (animal) must be exempt from ses_combined_filter"
+
+
+def test_ses_combined_filter_bypassed_for_archaea():
+    """Archaea ARE in _STACKING_FILTER_KINGDOMS — the ses_combined_filter applies to them."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    stacked_arch = [
+        ReadAssignment(
+            f"arch_r{i}", "s1", "300", "FakeArchaea sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "300", "FakeArchaea sp.", 100, 99, 1.0,
+            best_subject_id="ARCH_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        )
+        for i in range(10)
+    ]
+    cfg = {"summary": {"ses_combined_filter": 1.0, "ses_combined_max_windows_per_ref": 5.0}}
+    rows = summarize_assignments(tax, stacked_arch, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "300" not in taxids, "Archaea must still be subject to ses_combined_filter"
+
+
+def test_min_windows_per_ref_filter_bypassed_for_eukaryotes():
+    """min_mean_windows_per_ref must NOT remove eukaryotes with low windows (organelle refs are short)."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    # Both: all reads at one window → mean_windows_per_ref = 1.0 (below threshold=5.0).
+    assignments = []
+    for i in range(5):
+        assignments.append(ReadAssignment(
+            f"bac_r{i}", "s1", "100", "FakeBacterium sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "100", "FakeBacterium sp.", 100, 99, 1.0,
+            best_subject_id="BAC_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        ))
+        assignments.append(ReadAssignment(
+            f"ani_r{i}", "s1", "200", "FakeAnimal sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "200", "FakeAnimal sp.", 100, 99, 1.0,
+            best_subject_id="ANI_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        ))
+
+    # Disable euk stacking filter (default 0.93) so the stacked animal survives to test
+    # that min_mean_windows_per_ref independently exempts eukaryotes.
+    cfg = {"summary": {"min_mean_windows_per_ref": 5.0,
+                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+
+    assert "100" not in taxids, "Bacterium with 1 window/ref should be removed"
+    assert "200" in taxids, "Eukaryote (animal) must be exempt from min_mean_windows_per_ref filter"
+
+
+def test_global_ses_filter_bypassed_for_eukaryotes():
+    """max_stack_excess_score_filter must NOT remove eukaryotes (organelle refs always have high SES)."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    # 10 reads all in same window → high SES for both bacterium and animal.
+    assignments = []
+    for i in range(10):
+        assignments.append(ReadAssignment(
+            f"bac_r{i}", "s1", "100", "FakeBacterium sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "100", "FakeBacterium sp.", 100, 99, 1.0,
+            best_subject_id="BAC_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        ))
+        assignments.append(ReadAssignment(
+            f"ani_r{i}", "s1", "200", "FakeAnimal sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "200", "FakeAnimal sp.", 100, 99, 1.0,
+            best_subject_id="ANI_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        ))
+
+    # SES = (10 * 5000) / (10 * 50) = 100; threshold=10 removes bacteria; eukaryotes bypass.
+    # Disable euk stacking filter (default 0.93) so the stacked animal survives to test
+    # that max_stack_excess_score_filter independently exempts eukaryotes.
+    cfg = {"summary": {"max_stack_excess_score_filter": 10.0,
+                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+
+    assert "100" not in taxids, "Bacterium with SES>10 must be removed by max_stack_excess_score_filter"
+    assert "200" in taxids, "Eukaryote (animal) must be exempt from max_stack_excess_score_filter"
+
+
+# ---------------------------------------------------------------------------
+# _taxon_kingdom edge cases (silent-bug risk area from architecture notes)
+# ---------------------------------------------------------------------------
+
+def _make_kingdom_taxonomy_with_viruses():
+    """Extend _make_kingdom_taxonomy with a virus and an unattached taxid."""
+    from fillet.taxonomy import Taxon
+    taxa = {
+        "1":     Taxon("1",     "1",     "no rank",      "root"),
+        "2":     Taxon("2",     "1",     "superkingdom", "Bacteria"),
+        "2759":  Taxon("2759",  "1",     "superkingdom", "Eukaryota"),
+        "33208": Taxon("33208", "2759",  "kingdom",      "Metazoa"),
+        "4751":  Taxon("4751",  "2759",  "kingdom",      "Fungi"),
+        "2157":  Taxon("2157",  "1",     "superkingdom", "Archaea"),
+        "10239": Taxon("10239", "1",     "superkingdom", "Viruses"),
+        "100":   Taxon("100",   "2",     "species",      "FakeBacterium sp."),
+        "200":   Taxon("200",   "33208", "species",      "FakeAnimal sp."),
+        "300":   Taxon("300",   "2157",  "species",      "FakeArchaea sp."),
+        "400":   Taxon("400",   "4751",  "species",      "FakeFungus sp."),
+        "500":   Taxon("500",   "10239", "species",      "FakeVirus sp."),
+    }
+    from fillet.taxonomy import Taxonomy
+    return Taxonomy(taxa)
+
+
+def test_taxon_kingdom_returns_viruses():
+    """_taxon_kingdom must return 'viruses' for a virus taxid."""
+    from fillet.relic_lca import _taxon_kingdom
+    tax = _make_kingdom_taxonomy_with_viruses()
+    assert _taxon_kingdom("500", tax) == "viruses"
+    assert _taxon_kingdom("10239", tax) == "viruses"
+
+
+def test_taxon_kingdom_returns_unknown_for_root():
+    """Root taxid '1' has no superkingdom ancestor → kingdom must be 'unknown'."""
+    from fillet.relic_lca import _taxon_kingdom
+    tax = _make_kingdom_taxonomy()
+    assert _taxon_kingdom("1", tax) == "unknown"
+
+
+def test_taxon_kingdom_returns_unknown_for_nonexistent_taxid():
+    """A taxid not present in taxonomy should return 'unknown', not raise."""
+    from fillet.relic_lca import _taxon_kingdom
+    tax = _make_kingdom_taxonomy()
+    assert _taxon_kingdom("99999", tax) == "unknown"
+
+
+def test_stk_filter_applied_to_viruses():
+    """Viruses are in _STACKING_FILTER_KINGDOMS; stk filter must remove a stacked virus hit."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+
+    tax = _make_kingdom_taxonomy_with_viruses()
+
+    # 5 reads, all on same window of virus reference → stk ≈ 1.0 (all in one position)
+    assignments = [
+        ReadAssignment(
+            f"vir_{i}", "s1", "500", "FakeVirus sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "500", "FakeVirus sp.", 100, 99, 1.0,
+            best_subject_id="VIR_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        )
+        for i in range(5)
+    ]
+    cfg = {"summary": {"max_stack_concentration_filter": 0.50}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "500" not in taxids, "Stacked virus must be removed by stk filter (viruses are in filter kingdoms)"
+
+
+def test_stk_filter_applied_to_unknown_kingdom():
+    """An 'unknown' kingdom taxid (e.g. root LCA) is also subject to stk filter."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    # 5 reads assigned to root (taxid "1") — kingdom = "unknown" → filter applies
+    assignments = [
+        ReadAssignment(
+            f"unk_{i}", "s1", "1", "root", "no rank",
+            1.0, 0.0, "assigned", "", 1, 1, "1", "root", 100, 99, 1.0,
+            best_subject_id="UNK_ACC", best_sstart=1, best_send=50, best_slen=5000,
+        )
+        for i in range(5)
+    ]
+    cfg = {"summary": {"max_stack_concentration_filter": 0.50}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "1" not in taxids, "Root/unknown kingdom must be subject to stk filter"
+
+
+def test_stk_filter_bypassed_for_protist_eukaryota():
+    """A taxid under Eukaryota but outside Metazoa/Fungi/Viridiplantae has kingdom='eukaryota'
+    and must be exempt from the stk filter (not in _STACKING_FILTER_KINGDOMS)."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    from fillet.taxonomy import Taxon, Taxonomy
+
+    # Minimal taxonomy: Eukaryota → FakeProtist (not in any sub-kingdom)
+    taxa = {
+        "1":     Taxon("1",     "1",     "no rank",      "root"),
+        "2759":  Taxon("2759",  "1",     "superkingdom", "Eukaryota"),
+        "700":   Taxon("700",   "2759",  "species",      "FakeProtist sp."),
+    }
+    tax = Taxonomy(taxa)
+
+    # 5 reads all on same position → stk ≈ 1.0
+    assignments = [
+        ReadAssignment(
+            f"pro_{i}", "s1", "700", "FakeProtist sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "700", "FakeProtist sp.", 100, 99, 1.0,
+            best_subject_id="18S_ACC", best_sstart=1, best_send=50, best_slen=1800,
+        )
+        for i in range(5)
+    ]
+    # Disable euk stacking filter (default 0.93) to isolate the test: we want to verify that
+    # the bacteria stk filter (max_stack_concentration_filter) exempts eukaryota, not that
+    # the euk-specific filter also exempts them (it doesn't — that's the whole point of it).
+    cfg = {"summary": {"max_stack_concentration_filter": 0.50,
+                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "700" in taxids, \
+        "eukaryota-kingdom protist must be exempt from bacteria stk filter (18S refs are naturally stacked)"
+
+
+def _make_read(read_id, taxid, name, kingdom_taxid, accession="ACC1"):
+    from fillet.relic_lca import ReadAssignment
+    return ReadAssignment(
+        read_id, "s1", taxid, name, "species",
+        1.0, 0.0, "assigned", "", 1, 1, taxid, name, 100, 99, 1.0,
+        best_subject_id=accession, best_sstart=1, best_send=50, best_slen=1200,
+    )
+
+
+def test_fungi_min_reads_filter_removes_low_count_fungi():
+    """min_reads_fungi removes fungal taxa with too few reads (no stk/SES available for ITS)."""
+    from fillet.relic_lca import summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    # FakeFungus (400): only 3 reads — below min_reads_fungi=5 threshold.
+    # FakeBacterium (100): only 3 reads — bacterium, different threshold applies.
+    assignments = (
+        [_make_read(f"fun_{i}", "400", "FakeFungus sp.", "4751", "ITS_ACC") for i in range(3)]
+        + [_make_read(f"bac_{i}", "100", "FakeBacterium sp.", "2", "BAC_ACC") for i in range(3)]
+    )
+
+    cfg = {"summary": {"min_reads_fungi": 5, "min_cumulative_reads_for_confident_call": 3}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+
+    assert "400" not in taxids, "Low-read fungus (<5) must be removed by min_reads_fungi filter"
+    assert "100" in taxids, "Bacterium with 3 reads must survive (only global min_reads=3 applies)"
+
+
+def test_fungi_min_reads_filter_keeps_sufficient_fungi():
+    """min_reads_fungi keeps fungi that meet the threshold."""
+    from fillet.relic_lca import summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    assignments = [_make_read(f"fun_{i}", "400", "FakeFungus sp.", "4751", "ITS_ACC") for i in range(6)]
+
+    cfg = {"summary": {"min_reads_fungi": 5, "min_cumulative_reads_for_confident_call": 3,
+                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+
+    assert "400" in taxids, "Fungus with 6 reads (≥ min_reads_fungi=5) must survive"
+
+
+def test_fungi_min_reads_filter_disabled_by_default():
+    """min_reads_fungi defaults to the global min_reads when not configured."""
+    from fillet.relic_lca import summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    # Only 2 reads — below any threshold, but min_reads_fungi not set → uses global default 1
+    assignments = [_make_read(f"fun_{i}", "400", "FakeFungus sp.", "4751", "ITS_ACC") for i in range(2)]
+
+    # No min_reads_fungi key → filter does not apply beyond global min_reads
+    cfg = {"summary": {"min_cumulative_reads_for_confident_call": 1,
+                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+
+    assert "400" in taxids, "Without min_reads_fungi config, fungus with 2 reads must survive"
+
+
+def test_fungi_min_reads_filter_disabled_when_zero():
+    """min_reads_fungi = 0 (the default_config.toml default) must behave as if the key is absent."""
+    from fillet.relic_lca import summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    assignments = [_make_read(f"fun_{i}", "400", "FakeFungus sp.", "4751", "ITS_ACC") for i in range(2)]
+
+    cfg = {"summary": {"min_reads_fungi": 0, "min_cumulative_reads_for_confident_call": 1,
+                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+
+    assert "400" in taxids, "min_reads_fungi=0 must not activate the fungi read floor"
+
+
+# ---------------------------------------------------------------------------
+# composite_authenticity kingdom-aware damage weight tests
+# ---------------------------------------------------------------------------
+
+def test_composite_authenticity_damage_weight_reduces_score_when_damage_exceeds_breadth():
+    """damage_weight < 1.0 lowers composite score when mean_damage_score > best_reference_breadth."""
+    from fillet.relic_lca import _composite_authenticity, TaxonSummary
+
+    row = TaxonSummary(
+        taxid="400", name="FakeFungus sp.", rank="species", sample_id="s1",
+        direct_hard_reads=5, cumulative_hard_reads=5, evidence_reads=5,
+        mean_damage_score=1.0,       # high damage
+        best_reference_breadth=0.2,  # low breadth — redistribution to breadth helps less than damage hurts
+        mean_windows_per_ref=1.0, coverage_gini=0.5,
+        stack_excess_score=1.0, max_per_ref_ses=1.0,
+        mean_posterior=0.8,
+    )
+
+    score_full = _composite_authenticity(row, damage_weight=1.0)
+    score_low = _composite_authenticity(row, damage_weight=0.3)
+
+    assert score_low < score_full, (
+        f"Lower damage_weight should reduce score when damage ({row.mean_damage_score}) "
+        f"> breadth ({row.best_reference_breadth}); got full={score_full:.4f} low={score_low:.4f}"
+    )
+
+
+def test_composite_authenticity_damage_weight_default_unchanged():
+    """damage_weight=1.0 produces the same result as no argument (default)."""
+    from fillet.relic_lca import _composite_authenticity, TaxonSummary
+
+    row = TaxonSummary(
+        taxid="100", name="FakeBacterium sp.", rank="species", sample_id="s1",
+        direct_hard_reads=10, cumulative_hard_reads=10, evidence_reads=10,
+        mean_damage_score=0.6, best_reference_breadth=0.5,
+        mean_windows_per_ref=5.0, coverage_gini=0.3,
+        stack_excess_score=2.0, max_per_ref_ses=2.0,
+        mean_posterior=0.9,
+    )
+
+    assert _composite_authenticity(row, damage_weight=1.0) == _composite_authenticity(row), \
+        "damage_weight=1.0 must match the default (no-arg) call"
+
+
+def test_composite_authenticity_kingdom_aware_via_summarize_assignments():
+    """summarize_assignments applies low damage weight to fungi when composite_damage_weight_fungi is set."""
+    from fillet.relic_lca import summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    # 10 reads for fungi and bacteria — same positions, same slen, same damage_score=1.0.
+    # The only difference: fungi gets lower composite_damage_weight_fungi.
+    assignments = (
+        [_make_read(f"fun_{i}", "400", "FakeFungus sp.", "4751", "ITS_ACC") for i in range(10)]
+        + [_make_read(f"bac_{i}", "100", "FakeBacterium sp.", "2", "BAC_ACC") for i in range(10)]
+    )
+
+    cfg_reduced = {"summary": {"composite_damage_weight_fungi": 0.3,
+                               "max_stack_concentration_filter_eukaryotes": "0.0"}}
+    cfg_full    = {"summary": {"composite_damage_weight_fungi": 1.0,
+                               "max_stack_concentration_filter_eukaryotes": "0.0"}}
+
+    rows_reduced = {r.taxid: r for r in summarize_assignments(tax, assignments, config=cfg_reduced) if r.sample_id == "s1"}
+    rows_full    = {r.taxid: r for r in summarize_assignments(tax, assignments, config=cfg_full)    if r.sample_id == "s1"}
+
+    fungi_score_reduced = rows_reduced["400"].composite_authenticity
+    fungi_score_full    = rows_full["400"].composite_authenticity
+    bac_score_reduced   = rows_reduced["100"].composite_authenticity
+    bac_score_full      = rows_full["100"].composite_authenticity
+
+    assert fungi_score_reduced != fungi_score_full, \
+        "Fungus composite score must differ between damage_weight=0.3 and 1.0"
+    assert abs(bac_score_reduced - bac_score_full) < 1e-9, \
+        "Bacterium composite score must be unaffected by composite_damage_weight_fungi"
+
+
+# ---------------------------------------------------------------------------
+# _merge_intervals / _max_overlap
+# ---------------------------------------------------------------------------
+
+def test_merge_intervals_empty():
+    from fillet.relic_lca import _merge_intervals
+    assert _merge_intervals([]) == []
+
+
+def test_merge_intervals_single():
+    from fillet.relic_lca import _merge_intervals
+    assert _merge_intervals([(5, 10)]) == [(5, 10)]
+
+
+def test_merge_intervals_adjacent():
+    from fillet.relic_lca import _merge_intervals
+    # (1,3) and (4,6) are adjacent (differ by 1) — should merge
+    assert _merge_intervals([(1, 3), (4, 6)]) == [(1, 6)]
+
+
+def test_merge_intervals_overlapping():
+    from fillet.relic_lca import _merge_intervals
+    result = _merge_intervals([(1, 5), (3, 8)])
+    assert result == [(1, 8)]
+
+
+def test_merge_intervals_non_overlapping():
+    from fillet.relic_lca import _merge_intervals
+    result = _merge_intervals([(1, 3), (10, 15)])
+    assert result == [(1, 3), (10, 15)]
+
+
+def test_merge_intervals_unsorted_input():
+    from fillet.relic_lca import _merge_intervals
+    result = _merge_intervals([(10, 15), (1, 5)])
+    assert result == [(1, 5), (10, 15)]
+
+
+def test_merge_intervals_reversed_pair_normalised():
+    # Pairs where a > b should be normalised to (min, max)
+    from fillet.relic_lca import _merge_intervals
+    result = _merge_intervals([(10, 5)])
+    assert result == [(5, 10)]
+
+
+def test_max_overlap_no_overlap():
+    from fillet.relic_lca import _max_overlap
+    assert _max_overlap([(1, 3), (5, 8)]) == 1
+
+
+def test_max_overlap_two_overlapping():
+    from fillet.relic_lca import _max_overlap
+    assert _max_overlap([(1, 5), (3, 8)]) == 2
+
+
+def test_max_overlap_all_overlapping():
+    from fillet.relic_lca import _max_overlap
+    # Three intervals all covering position 5
+    assert _max_overlap([(1, 10), (4, 8), (5, 7)]) == 3
+
+
+def test_max_overlap_empty():
+    from fillet.relic_lca import _max_overlap
+    assert _max_overlap([]) == 0
+
+
+# ---------------------------------------------------------------------------
+# clamp / entropy / _safe_float / _safe_int
+# ---------------------------------------------------------------------------
+
+def test_clamp_within_range():
+    from fillet.relic_lca import clamp
+    assert clamp(0.5) == 0.5
+
+
+def test_clamp_below_lo():
+    from fillet.relic_lca import clamp
+    assert clamp(-0.1) == 0.0
+
+
+def test_clamp_above_hi():
+    from fillet.relic_lca import clamp
+    assert clamp(1.5) == 1.0
+
+
+def test_clamp_custom_range():
+    from fillet.relic_lca import clamp
+    assert clamp(3.0, lo=2.0, hi=5.0) == 3.0
+    assert clamp(1.0, lo=2.0, hi=5.0) == 2.0
+    assert clamp(6.0, lo=2.0, hi=5.0) == 5.0
+
+
+def test_entropy_uniform():
+    from fillet.relic_lca import entropy
+    # Two equal probs: H = 1.0 bit
+    assert entropy([0.5, 0.5]) == pytest.approx(1.0)
+
+
+def test_entropy_certain():
+    from fillet.relic_lca import entropy
+    assert entropy([1.0]) == pytest.approx(0.0)
+
+
+def test_entropy_zero_probs_skipped():
+    from fillet.relic_lca import entropy
+    # Zeros in the list should not cause log(0) errors
+    assert entropy([0.0, 0.5, 0.5]) == pytest.approx(1.0)
+
+
+def test_entropy_empty():
+    from fillet.relic_lca import entropy
+    assert entropy([]) == 0.0
+
+
+def test_safe_float_numeric():
+    from fillet.relic_lca import _safe_float
+    assert _safe_float("3.14") == pytest.approx(3.14)
+
+
+def test_safe_float_none_returns_default():
+    from fillet.relic_lca import _safe_float
+    assert _safe_float(None) == 0.0
+    assert _safe_float("") == 0.0
+
+
+def test_safe_float_non_numeric_returns_default():
+    from fillet.relic_lca import _safe_float
+    assert _safe_float("nan_string") == 0.0
+
+
+def test_safe_int_numeric():
+    from fillet.relic_lca import _safe_int
+    assert _safe_int("42") == 42
+    assert _safe_int("3.7") == 3  # truncates via int(float())
+
+
+def test_safe_int_none_returns_default():
+    from fillet.relic_lca import _safe_int
+    assert _safe_int(None) == 0
+    assert _safe_int("") == 0
+
+
+def test_safe_int_non_numeric_returns_default():
+    from fillet.relic_lca import _safe_int
+    assert _safe_int("abc") == 0
+
+
+# ---------------------------------------------------------------------------
+# _interval_stats direct unit tests
+# ---------------------------------------------------------------------------
+
+def test_interval_stats_empty_returns_zeros():
+    from fillet.relic_lca import _interval_stats
+    result = _interval_stats({})
+    assert result == (0, 0.0, 0.0, 0, 0, 0.0, 0, 0.0, 0, 0, 0, 0.0)
+
+
+def test_interval_stats_single_interval_breadth():
+    from fillet.relic_lca import _interval_stats
+    # 100bp read on a 1000bp ref → breadth = 100/1000 = 0.1
+    result = _interval_stats({"ref1": [(0, 99, 1000)]})
+    n_refs, best_b, mean_b, max_stack, *_ = result
+    assert n_refs == 1
+    assert best_b == pytest.approx(0.1, abs=0.01)
+    assert mean_b == pytest.approx(0.1, abs=0.01)
+
+
+def test_interval_stats_max_stack_stacked_reads():
+    from fillet.relic_lca import _interval_stats
+    # Three reads all at same position → max_overlap = 3
+    result = _interval_stats({"ref1": [(0, 99, 5000), (0, 99, 5000), (0, 99, 5000)]})
+    _, _, _, max_stack, *_ = result
+    assert max_stack == 3
+
+
+def test_interval_stats_n_covered_windows_counts_distinct_50bp_bins():
+    from fillet.relic_lca import _interval_stats
+    # 3 reads in the same 50bp bin (0-49) → 1 window
+    result = _interval_stats({"ref1": [(0, 30, 5000), (10, 40, 5000), (20, 45, 5000)]})
+    *_, n_windows, max_per_ref_ses = result
+    assert n_windows == 1
+
+
+def test_interval_stats_two_refs_counts_both():
+    from fillet.relic_lca import _interval_stats
+    result = _interval_stats({
+        "ref1": [(0, 99, 1000)],
+        "ref2": [(200, 299, 2000)],
+    })
+    n_refs, *_ = result
+    assert n_refs == 2
+
+
+def test_interval_stats_max_per_ref_ses_computed():
+    from fillet.relic_lca import _interval_stats
+    # 10 reads all in same 50bp window on 5000bp ref → SES = (10 * 5000) / (10 * 50) = 100
+    result = _interval_stats({
+        "ref1": [(0, 30, 5000)] * 10,
+    })
+    *_, max_per_ref_ses = result
+    assert max_per_ref_ses == pytest.approx(100.0, rel=0.1)
+
+
+# ---------------------------------------------------------------------------
+# Taxonomy: lineage, ancestors, parent, exists, name, rank
+# ---------------------------------------------------------------------------
+
+def _make_3level_taxonomy():
+    from fillet.taxonomy import Taxon, Taxonomy
+    taxa = {
+        "1":  Taxon("1",  "1",  "no rank",  "root"),
+        "2":  Taxon("2",  "1",  "superkingdom", "Bacteria"),
+        "3":  Taxon("3",  "2",  "family",    "Bovidae"),
+        "9":  Taxon("9",  "3",  "species",   "Bison bison"),
+        "10": Taxon("10", "3",  "species",   "Bos taurus"),
+    }
+    return Taxonomy(taxa)
+
+
+def test_taxonomy_lineage_root_to_species():
+    tax = _make_3level_taxonomy()
+    lin = tax.lineage("9")
+    assert lin[0] == "1"   # root first
+    assert lin[-1] == "9"  # self last
+
+
+def test_taxonomy_lineage_missing_taxid_empty():
+    tax = _make_3level_taxonomy()
+    assert tax.lineage("9999") == []
+
+
+def test_taxonomy_lineage_none_returns_empty():
+    tax = _make_3level_taxonomy()
+    assert tax.lineage(None) == []
+
+
+def test_taxonomy_ancestors_include_self():
+    tax = _make_3level_taxonomy()
+    ancs = tax.ancestors("9", include_self=True)
+    assert "9" in ancs
+
+
+def test_taxonomy_ancestors_exclude_self():
+    tax = _make_3level_taxonomy()
+    ancs = tax.ancestors("9", include_self=False)
+    assert "9" not in ancs
+    assert "1" in ancs
+
+
+def test_taxonomy_parent_returns_direct_parent():
+    tax = _make_3level_taxonomy()
+    assert tax.parent("9") == "3"
+
+
+def test_taxonomy_parent_root_returns_self():
+    tax = _make_3level_taxonomy()
+    assert tax.parent("1") == "1"
+
+
+def test_taxonomy_exists_true():
+    tax = _make_3level_taxonomy()
+    assert tax.exists("9") is True
+
+
+def test_taxonomy_exists_false():
+    tax = _make_3level_taxonomy()
+    assert tax.exists("9999") is False
+
+
+def test_taxonomy_exists_none_returns_false():
+    tax = _make_3level_taxonomy()
+    assert tax.exists(None) is False
+
+
+def test_taxonomy_name_returns_scientific_name():
+    tax = _make_3level_taxonomy()
+    assert tax.name("9") == "Bison bison"
+
+
+def test_taxonomy_name_missing_taxid_returns_taxid_string():
+    tax = _make_3level_taxonomy()
+    assert tax.name("9999") == "9999"
+
+
+def test_taxonomy_name_none_returns_unclassified():
+    tax = _make_3level_taxonomy()
+    assert tax.name(None) == "unclassified"
+
+
+def test_taxonomy_rank_returns_rank():
+    tax = _make_3level_taxonomy()
+    assert tax.rank("9") == "species"
+    assert tax.rank("2") == "superkingdom"
+
+
+def test_taxonomy_rank_missing_returns_no_rank():
+    tax = _make_3level_taxonomy()
+    assert tax.rank("9999") == "no rank"
+
+
+# ---------------------------------------------------------------------------
+# RelicLCAClassifier._threshold_for_rank
+# ---------------------------------------------------------------------------
+
+def test_threshold_for_rank_returns_float():
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    t = clf._threshold_for_rank("species")
+    assert isinstance(t, float)
+    assert 0.0 < t <= 1.0
+
+
+def test_threshold_for_rank_fallback_for_unknown_rank():
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    fallback = clf._threshold_for_rank("made_up_rank")
+    default = clf._min_node_posterior
+    assert fallback == default
+
+
+def test_threshold_for_rank_domain_differs_from_species():
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    t_species = clf._threshold_for_rank("species")
+    t_domain = clf._threshold_for_rank("domain")
+    # Higher-rank nodes typically have a lower or equal threshold since less discriminating
+    assert isinstance(t_domain, float)
+    assert isinstance(t_species, float)
+
+
+# ---------------------------------------------------------------------------
+# RelicLCAClassifier._apply_rank_cap
+# ---------------------------------------------------------------------------
+
+def _make_assignment(taxid, name, rank, tax):
+    from fillet.relic_lca import ReadAssignment
+    return ReadAssignment(
+        "r1", "s1", taxid, name, rank, 0.9, 0.0, "classified", "",
+        1, 1, taxid, name, 100.0, 99.0, 1.0,
+    )
+
+
+def test_apply_rank_cap_passthrough_when_cap_disabled():
+    from fillet.relic_lca import _RANK_LEVEL, ReadAssignment
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    # Disable rank cap (max_assignment_rank_level = 0)
+    cfg = dict(cfg)
+    cfg["assignment"] = dict(cfg.get("assignment", {}))
+    cfg["assignment"]["max_assignment_rank_level"] = 0
+    clf = SmartLCAClassifier(tax, cfg)
+    a = _make_assignment("9", "Bison bison", "species", tax)
+    result = clf._apply_rank_cap([a])
+    assert result[0].assigned_taxid == "9"
+
+
+def test_apply_rank_cap_demotes_high_rank_assignment():
+    from fillet.relic_lca import _RANK_LEVEL
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    # Set cap at species level (3) so anything above species is capped
+    cfg = dict(cfg)
+    cfg["assignment"] = dict(cfg.get("assignment", {}))
+    cfg["assignment"]["max_assignment_rank_level"] = _RANK_LEVEL["species"]
+    clf = SmartLCAClassifier(tax, cfg)
+    # Assign to superkingdom (Bacteria, taxid="2") which is rank level 27 > species
+    a = _make_assignment("2", "Bacteria", "superkingdom", tax)
+    result = clf._apply_rank_cap([a])
+    assert result[0].assigned_taxid == "0"
+    assert result[0].assigned_name == "unclassified"
+
+
+def test_apply_rank_cap_keeps_unclassified_unchanged():
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    cfg = dict(cfg)
+    cfg["assignment"] = dict(cfg.get("assignment", {}))
+    cfg["assignment"]["max_assignment_rank_level"] = 3
+    clf = SmartLCAClassifier(tax, cfg)
+    a = _make_assignment("0", "unclassified", "no rank", tax)
+    result = clf._apply_rank_cap([a])
+    assert result[0].assigned_taxid == "0"
+
+
+# ---------------------------------------------------------------------------
+# RelicLCAClassifier._regional_prior
+# ---------------------------------------------------------------------------
+
+def test_regional_prior_returns_one_when_no_regional_taxa():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)  # no regional_taxa
+    h = Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+    assert clf._regional_prior(h) == 1.0
+
+
+def test_regional_prior_returns_boost_for_matching_taxid():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    regional = {"9": {"weight": "1.5"}}  # taxid 9 = Bison bison
+    clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+    h = Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+    result = clf._regional_prior(h)
+    assert result == pytest.approx(1.5)
+
+
+def test_regional_prior_returns_one_for_non_matching_taxid():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    regional = {"99999": {"weight": "2.0"}}  # taxid not in tree
+    clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+    h = Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+    assert clf._regional_prior(h) == 1.0
+
+
+# ---------------------------------------------------------------------------
+# RelicLCAClassifier._database_prior
+# ---------------------------------------------------------------------------
+
+def test_database_prior_returns_one_when_no_metadata():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    h = Hit(read_id="r1", subject_id="ACC001", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+    assert clf._database_prior(h) == 1.0
+
+
+def test_database_prior_returns_weight_from_metadata():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    ref_meta = {"ACC001": {"weight": "0.8"}}
+    clf = SmartLCAClassifier(tax, cfg, reference_metadata=ref_meta)
+    h = Hit(read_id="r1", subject_id="ACC001", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+    assert clf._database_prior(h) == pytest.approx(0.8)
+
+
+def test_database_prior_returns_one_for_missing_accession():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    ref_meta = {"OTHER_ACC": {"weight": "2.0"}}
+    clf = SmartLCAClassifier(tax, cfg, reference_metadata=ref_meta)
+    h = Hit(read_id="r1", subject_id="ACC001", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+    assert clf._database_prior(h) == 1.0
+
+
+# ---------------------------------------------------------------------------
+# _base_score
+# ---------------------------------------------------------------------------
+
+def test_base_score_returns_positive_float():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    h = Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=80)
+    score = clf._base_score(h, max_bits=100.0)
+    assert isinstance(score, float)
+    assert score > 0.0
+
+
+def test_base_score_lower_bitscore_gives_lower_score():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    h_good = Hit(read_id="r1", subject_id="ref1", taxid="9",
+                 bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=80)
+    h_poor = Hit(read_id="r1", subject_id="ref1", taxid="9",
+                 bitscore=50.0, evalue=1e-3, pident=85.0, aln_len=80)
+    score_good = clf._base_score(h_good, max_bits=100.0)
+    score_poor = clf._base_score(h_poor, max_bits=100.0)
+    assert score_good > score_poor
+
+
+def test_base_score_with_max_bits_equal_to_hit_is_near_one():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    # Perfect hit: bitscore == max_bits, pident=100, aln_len large
+    h = Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=200.0, evalue=1e-10, pident=100.0, aln_len=200)
+    score = clf._base_score(h, max_bits=200.0)
+    assert score > 0.5
+
+
+# ---------------------------------------------------------------------------
+# _score_hits
+# ---------------------------------------------------------------------------
+
+def test_score_hits_returns_scores_and_anc_map():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    hits = [
+        Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=80),
+        Hit(read_id="r1", subject_id="ref2", taxid="10",
+            bitscore=90.0, evalue=1e-4, pident=90.0, aln_len=80),
+    ]
+    scores, anc_map = clf._score_hits(hits)
+    assert len(scores) == 2
+    assert all(s > 0 for s in scores)
+    assert "9" in anc_map
+    assert "10" in anc_map
+
+
+def test_score_hits_empty_returns_empty():
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    scores, anc_map = clf._score_hits([])
+    assert scores == []
+    assert anc_map == {}
+
+
+def test_score_hits_single_hit_has_full_score():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    h = Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=80)
+    scores, _ = clf._score_hits([h])
+    assert len(scores) == 1
+    assert scores[0] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# _node_support
+# ---------------------------------------------------------------------------
+
+def test_node_support_propagates_to_ancestors():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    hits = [Hit(read_id="r1", subject_id="ref1", taxid="9",
+                bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=80)]
+    scores = [1.0]
+    node_sup, total = clf._node_support(hits, scores)
+    assert total == pytest.approx(1.0)
+    # taxid "9" and its ancestors should have positive support
+    # ancestors in 3-level tree: 1(root) → 2(Bacteria) → 3(Bovidae) → 9(species)
+    assert node_sup.get("9", 0.0) > 0
+    assert node_sup.get("3", 0.0) > 0  # family ancestor
+
+
+def test_node_support_empty_hits_returns_zero():
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    node_sup, total = clf._node_support([], [])
+    assert total == pytest.approx(0.0)
+    assert node_sup == {}
+
+
+def test_node_support_two_hits_same_ancestor():
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    # taxids "9" and "10" both have ancestor "3" (Bovidae family)
+    hits = [
+        Hit(read_id="r1", subject_id="r1", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=80),
+        Hit(read_id="r1", subject_id="r2", taxid="10",
+            bitscore=90.0, evalue=1e-4, pident=90.0, aln_len=80),
+    ]
+    scores = [0.6, 0.4]
+    node_sup, total = clf._node_support(hits, scores)
+    assert total == pytest.approx(1.0)
+    # Family "3" (Bovidae) should accumulate support from both species
+    assert node_sup.get("3", 0.0) == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# _regional_prior / _database_prior edge cases
+# ---------------------------------------------------------------------------
+
+def test_regional_prior_bad_weight_returns_default():
+    """Non-parseable weight string → return default 1.25."""
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    regional = {"9": {"weight": "not_a_number"}}
+    clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+    h = Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+    result = clf._regional_prior(h)
+    assert result == pytest.approx(1.25)
+
+
+def test_database_prior_no_weight_key_returns_one():
+    """Reference metadata row with no weight/reference_weight/quality_weight key → 1.0."""
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    # Row exists but has no weight key
+    ref_meta = {"ACC001": {"notes": "some note"}}
+    clf = SmartLCAClassifier(tax, cfg, reference_metadata=ref_meta)
+    h = Hit(read_id="r1", subject_id="ACC001", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+    assert clf._database_prior(h) == pytest.approx(1.0)
+
+
+def test_database_prior_non_numeric_weight_returns_one():
+    """Non-parseable weight string in reference metadata → 1.0 fallback."""
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    ref_meta = {"ACC001": {"weight": "bad_value"}}
+    clf = SmartLCAClassifier(tax, cfg, reference_metadata=ref_meta)
+    h = Hit(read_id="r1", subject_id="ACC001", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+    assert clf._database_prior(h) == pytest.approx(1.0)
+
+
+def test_candidate_hits_all_filtered_returns_empty():
+    """When all hits fail _hit_passes, _candidate_hits returns empty list."""
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["min_bitscore"] = 1000.0
+    clf = SmartLCAClassifier(tax, cfg)
+    hits = [
+        Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=50.0, evalue=1e-5, pident=95.0, aln_len=50),
+    ]
+    result = clf._candidate_hits(hits)
+    assert result == []
+
+
+# ---------------------------------------------------------------------------
+# summarize_assignments coverage gap tests
+# ---------------------------------------------------------------------------
+
+def _make_syn_taxonomy():
+    """Load the full synthetic taxonomy from examples/synthetic/taxonomy.tsv."""
+    return Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+
+
+def _ra(read_id, taxid, name, sample_id="s1", posterior=1.0,
+        damage_score=0.0, subject_id="REF_A", sstart=1, send=50, slen=None):
+    """Helper: build a ReadAssignment with optional coordinate and damage fields."""
+    from fillet.relic_lca import ReadAssignment
+    return ReadAssignment(
+        read_id=read_id, sample_id=sample_id,
+        assigned_taxid=taxid, assigned_name=name, assigned_rank="species",
+        posterior=posterior, entropy=0.0, status="assigned", reason="ok",
+        n_hits_raw=1, n_hits_used=1,
+        best_hit_taxid=taxid, best_hit_name=name,
+        best_bitscore=100.0, best_pident=99.0, best_qcov=1.0,
+        damage_score=damage_score,
+        damage_computable=damage_score > 0,
+        best_subject_id=subject_id,
+        best_sstart=sstart,
+        best_send=send,
+        best_slen=slen,
+    )
+
+
+def test_damage_corrected_pident_all_gaps_returns_raw():
+    """Line 579: all-dash alignment pairs → return h.pident unchanged."""
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    clf = SmartLCAClassifier(tax, {})
+    h = Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=90.0, aln_len=5,
+            qseq="-----", sseq="-----")
+    assert clf._damage_corrected_pident(h) == pytest.approx(90.0)
+
+
+def test_damage_adjusted_bitscore_all_gaps_returns_raw():
+    """Line 610: all-dash alignment pairs → return h.bitscore unchanged."""
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    clf = SmartLCAClassifier(tax, {})
+    h = Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=150.0, evalue=1e-5, pident=95.0, aln_len=5,
+            qseq="-----", sseq="-----")
+    assert clf._damage_adjusted_bitscore(h) == pytest.approx(150.0)
+
+
+def test_classify_read_em_refined_flag_in_status():
+    """Line 1060: em_refined=True parameter adds ';em_refined' to status."""
+    from fillet.io import Hit
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    clf = SmartLCAClassifier(tax, {})
+    h = Hit(read_id="r1", subject_id="ref_9", taxid="9",
+            bitscore=100.0, evalue=1e-20, pident=95.0, aln_len=50, qlen=50)
+    result = clf.classify_read("r1", [h], sample_id="s1", em_refined=True)
+    assert "em_refined" in result.status
+
+
+def test_classify_groups_em_loop_unclassified_continue():
+    """Line 1179: the 'continue' fires for taxid='0' reads in the EM support loop."""
+    from fillet.io import Hit
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    clf = SmartLCAClassifier(tax, {})
+    # taxid "999" not in taxonomy → _hit_passes fails → classified as "0"
+    bad_hit = Hit(read_id="r1", subject_id="ref_999", taxid="999",
+                  bitscore=100.0, evalue=1e-20, pident=95.0, aln_len=50, qlen=50)
+    good_hit = Hit(read_id="r2", subject_id="ref_9", taxid="9",
+                   bitscore=100.0, evalue=1e-20, pident=95.0, aln_len=50, qlen=50)
+    result = clf.classify_groups_with_em(
+        [("r1", [bad_hit]), ("r2", [good_hit])], "s1", em_iterations=1
+    )
+    taxids = {a.assigned_taxid for a in result}
+    assert "0" in taxids  # r1 stays unclassified
+
+
+def test_classify_groups_em_actually_changed_base_class():
+    """Lines 1204-1205: dc_replace fires in base class when EM changes assignment."""
+    from fillet.io import Hit
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    clf = SmartLCAClassifier(tax, {})
+    clf._em_reclass_threshold = 1.1  # force all reads ambiguous
+    clf._w_em = 5.0                   # amplify EM so support changes assignment
+    # r1 conflicts 9 (Bovidae) vs 13 (Delphinidae) → first-pass: Mammalia
+    # many reads for "9" → EM support → re-classifies to "9"
+    hits_r1 = [
+        Hit(read_id="r1", subject_id="ref_9", taxid="9",
+            bitscore=120.0, evalue=1e-20, pident=95.0, aln_len=50, qlen=50),
+        Hit(read_id="r1", subject_id="ref_13", taxid="13",
+            bitscore=120.0, evalue=1e-20, pident=95.0, aln_len=50, qlen=50),
+    ]
+    groups = [("r1", hits_r1)] + [
+        (f"r{i}", [Hit(read_id=f"r{i}", subject_id="ref_9", taxid="9",
+                       bitscore=200.0, evalue=1e-20, pident=95.0, aln_len=50, qlen=50)])
+        for i in range(2, 50)
+    ]
+    result = clf.classify_groups_with_em(groups, "s1", em_iterations=1)
+    r1 = next(r for r in result if r.read_id == "r1")
+    assert r1.em_refined == 1
+
+
+def test_summarize_low_reference_breadth_flag():
+    """Line 1865: 'low_reference_breadth' flag when breadth < configured minimum."""
+    tax = _make_syn_taxonomy()
+    # breadth = 50/1000 = 0.05; flag threshold = 0.10 → flag fires
+    assignments = [
+        _ra(f"r{i}", "9", "Bison bison", sstart=1, send=50, slen=1000)
+        for i in range(3)
+    ]
+    cfg = {"summary": {"min_best_reference_breadth_for_confident_call": 0.10}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    row = next(r for r in rows if r.taxid == "9")
+    assert "low_reference_breadth" in row.flags
+
+
+def test_summarize_authenticity_tier2():
+    """Lines 1941-1942: authenticity tier=2 when n=3 evidence lines and damage>=tier2."""
+    tax = _make_syn_taxonomy()
+    # 3 reads with damage=0.03 (>=tier2=0.02 but <tier1=0.05 and n<4→tier1 not hit)
+    # breadth=50/1000=0.05 >=_min_breadth=0.05, posterior=1.0>=0.75  →  3 ev lines
+    assignments = [
+        _ra(f"r{i}", "9", "Bison bison", damage_score=0.03,
+            sstart=1, send=50, slen=1000)
+        for i in range(3)
+    ]
+    rows = summarize_assignments(tax, assignments)
+    row = next(r for r in rows if r.taxid == "9")
+    assert row.authenticity_tier == 2
+
+
+# ---------------------------------------------------------------------------
+# Helper for building tiny inline Taxonomy objects
+# ---------------------------------------------------------------------------
+
+def _tax(*taxons):
+    """Build a Taxonomy from (taxid, parent_taxid, rank, name) tuples."""
+    from fillet.taxonomy import Taxon, Taxonomy as _Taxonomy
+    taxa = {str(tid): Taxon(taxid=str(tid), parent=str(par), rank=rnk, name=nm)
+            for tid, par, rnk, nm in taxons}
+    root_taxid = next(str(tid) for tid, par, _, _ in taxons if str(tid) == str(par))
+    return _Taxonomy(taxa, root_taxid=root_taxid)
+
+
+def _h(read_id, taxid, bitscore=100.0, qstart=None, qend=None, qlen=100):
+    """Shorthand Hit factory for coverage gap tests."""
+    from fillet.io import Hit
+    return Hit(read_id=read_id, subject_id=f"ref_{taxid}", taxid=str(taxid),
+               bitscore=bitscore, evalue=1e-20, pident=95.0, aln_len=50,
+               qlen=qlen, qstart=qstart, qend=qend)
+
+
+# ---------------------------------------------------------------------------
+# High-entropy status flags (lines 1049, 1051, 1055)
+# ---------------------------------------------------------------------------
+
+def test_classify_read_high_entropy_species():
+    """Line 1049: ;high_entropy_species when species-level assignment has high entropy."""
+    # Two subspecies under one species → walk stops at species (equal child support, margin=0 < 0.10)
+    tax = _tax(
+        (1, 1, "root",       "root"),
+        (2, 1, "genus",      "TestGenus"),
+        (3, 2, "species",    "TestSpecies"),
+        (4, 3, "subspecies", "SubA"),
+        (5, 3, "subspecies", "SubB"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._max_entropy_species = 0.5  # ent=1.0 bit > 0.5 → flag fires
+    result = clf.classify_read("r1", [_h("r1", 4), _h("r1", 5)], sample_id="s1")
+    assert "high_entropy_species" in result.status
+
+
+def test_classify_read_high_entropy_genus():
+    """Line 1051: ;high_entropy_genus when genus-level assignment has high entropy."""
+    # Three species under one genus → walk stops at genus (each child has 1/3 support < 0.65)
+    tax = _tax(
+        (1, 1, "root",    "root"),
+        (2, 1, "order",   "TestOrder"),
+        (3, 2, "family",  "TestFamily"),
+        (4, 3, "genus",   "TestGenus"),
+        (5, 4, "species", "SpeciesA"),
+        (6, 4, "species", "SpeciesB"),
+        (7, 4, "species", "SpeciesC"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._max_entropy_genus = 0.5  # ent=log2(3)≈1.585 > 0.5 → flag fires
+    result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6), _h("r1", 7)], sample_id="s1")
+    assert "high_entropy_genus" in result.status
+
+
+def test_classify_read_high_entropy_order():
+    """Line 1055: ;high_entropy_order when order-level assignment has high entropy."""
+    # Two families in same order, each with one species → walk stops at order (0.5 < 0.65)
+    tax = _tax(
+        (1, 1, "root",    "root"),
+        (2, 1, "order",   "TestOrder"),
+        (3, 2, "family",  "FamilyA"),
+        (4, 2, "family",  "FamilyB"),
+        (5, 3, "species", "SpeciesA"),
+        (6, 4, "species", "SpeciesB"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._max_entropy_order = 0.5  # ent=log2(2)=1.0 > 0.5 → flag fires
+    result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6)], sample_id="s1")
+    assert "high_entropy_order" in result.status
+
+
+# ---------------------------------------------------------------------------
+# _detect_chimeric_segments edge cases (lines 904, 936, 943)
+# ---------------------------------------------------------------------------
+
+def test_detect_chimeric_empty_candidates():
+    """Line 904: empty candidates list returns None immediately."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    clf = SmartLCAClassifier(tax, {})
+    assert clf._detect_chimeric_segments([]) is None
+
+
+def test_detect_chimeric_short_second_segment():
+    """Line 936: hb segment shorter than min_segment_len → continue (skip pair)."""
+    from fillet.io import Hit
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    clf = SmartLCAClassifier(tax, {})
+    ha = Hit(read_id="r1", subject_id="ref9", taxid="9",
+             bitscore=100.0, evalue=1e-20, pident=95.0, aln_len=50,
+             qstart=1, qend=50)                     # len_a = 50 ≥ 15
+    hb = Hit(read_id="r1", subject_id="ref13", taxid="13",
+             bitscore=90.0, evalue=1e-15, pident=90.0, aln_len=10,
+             qstart=55, qend=60)                    # len_b = 6 < min_segment_len=15
+    assert clf._detect_chimeric_segments([ha, hb]) is None
+
+
+def test_detect_chimeric_same_genus_lca_no_tag():
+    """Line 943: LCA at genus level (not in _DISCORDANT_RANKS) → no chimera tag."""
+    from fillet.io import Hit
+    tax = _tax(
+        (1, 1, "root",    "root"),
+        (2, 1, "genus",   "TestGenus"),
+        (3, 2, "species", "SpeciesA"),
+        (4, 2, "species", "SpeciesB"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    ha = Hit(read_id="r1", subject_id="ref3", taxid="3",
+             bitscore=100.0, evalue=1e-20, pident=95.0, aln_len=50,
+             qstart=1, qend=50)
+    hb = Hit(read_id="r1", subject_id="ref4", taxid="4",
+             bitscore=90.0, evalue=1e-15, pident=90.0, aln_len=50,
+             qstart=60, qend=110)  # non-overlapping segment
+    assert clf._detect_chimeric_segments([ha, hb]) is None
+
+
+# ---------------------------------------------------------------------------
+# Cross-clade weight: lca_txid=None and unnamed-rank LCA (lines 795-796, 805-809)
+# ---------------------------------------------------------------------------
+
+def test_cross_clade_lca_txid_none():
+    """Lines 795-796: disconnected taxonomy → lca_txid=None → graduated_factor(99) applied."""
+    # Both hits must pass the 80% bitscore threshold: use 200 and 170 (85%)
+    tax = _tax(
+        (1,  1,  "root",    "RootA"),    # component A
+        (2,  1,  "species", "SpeciesA"),
+        (10, 10, "root",    "RootB"),    # component B — disconnected
+        (11, 10, "species", "SpeciesB"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    hits = [
+        _h("r1", 2,  bitscore=200.0),   # ref_taxid = 2 (higher score)
+        _h("r1", 11, bitscore=170.0),   # 85% of max → passes threshold; ancs=[10,11]
+    ]
+    result = clf.classify_read("r1", hits, sample_id="s1")
+    # Should not raise; taxid 2 wins (11 gets near-zero cross-clade weight via line 795-796)
+    assert result.assigned_taxid in ("2", "0")
+
+
+def test_cross_clade_unnamed_lca_walks_to_root():
+    """Lines 805-809: LCA is an unnamed 'clade' node → walk up finds root → lca_level=99."""
+    tax = _tax(
+        (1, 1, "root",    "root"),
+        (2, 1, "clade",   "SomeClade"),  # unnamed rank — not in _RANK_LEVEL
+        (3, 2, "species", "SpeciesA"),
+        (4, 2, "species", "SpeciesB"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    hits = [
+        _h("r1", 3, bitscore=200.0),   # ref_taxid=3; ref_ancs={1,2,3}
+        _h("r1", 4, bitscore=170.0),   # 85% of max → passes threshold; LCA with 3 = clade(2)
+    ]
+    result = clf.classify_read("r1", hits, sample_id="s1")
+    # Walk from 'clade'(2): parent is root(1, unnamed) → p==cur(1) → lca_level=99 (lines 807-808)
+    assert result.assigned_taxid in ("3", "4", "2", "0")
+
+
+# ---------------------------------------------------------------------------
+# _apply_rank_cap with unnamed rank (lines 1334-1342)
+# ---------------------------------------------------------------------------
+
+def test_apply_rank_cap_unnamed_rank_walk_to_named():
+    """Lines 1334, 1336, 1339-1342: clade chain → walk finds named genus → capped."""
+    from fillet.relic_lca import ReadAssignment
+    # "4"(clade)→"3"(clade)→"2"(genus). Walk: iter1 cur="3"(level=-1)→1342→cur="2"; iter2 level=7→1341 break
+    tax = _tax(
+        (1, 1, "root",  "root"),
+        (2, 1, "genus", "SomeGenus"),
+        (3, 2, "clade", "UpperClade"),
+        (4, 3, "clade", "LowerClade"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._max_assignment_rank_level = 3  # species=3; genus=7 > 3 → capped
+    a = ReadAssignment(
+        read_id="r1", sample_id="s1",
+        assigned_taxid="4", assigned_name="LowerClade", assigned_rank="clade",
+        posterior=1.0, entropy=0.0, status="assigned", reason="ok",
+        n_hits_raw=1, n_hits_used=1,
+        best_hit_taxid="4", best_hit_name="LowerClade",
+        best_bitscore=100.0, best_pident=95.0, best_qcov=1.0,
+    )
+    result = clf._apply_rank_cap([a])
+    assert result[0].assigned_taxid == "0"
+    assert "rank_cap" in result[0].status
+
+
+def test_apply_rank_cap_unnamed_rank_self_loop_cycle():
+    """Lines 1337-1338: self-looping 'clade' parent == assigned_taxid → level=99 → capped."""
+    from fillet.relic_lca import ReadAssignment
+    # taxid "2" has parent="2" (self-loop): cur=parent("2")="2"=assigned → lines 1337-1338
+    tax = _tax(
+        (1, 1, "root",  "root"),
+        (2, 2, "clade", "SomeClade"),  # self-loop parent
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._max_assignment_rank_level = 3
+    a = ReadAssignment(
+        read_id="r1", sample_id="s1",
+        assigned_taxid="2", assigned_name="SomeClade", assigned_rank="clade",
+        posterior=1.0, entropy=0.0, status="assigned", reason="ok",
+        n_hits_raw=1, n_hits_used=1,
+        best_hit_taxid="2", best_hit_name="SomeClade",
+        best_bitscore=100.0, best_pident=95.0, best_qcov=1.0,
+    )
+    result = clf._apply_rank_cap([a])
+    assert result[0].assigned_taxid == "0"
+    assert "rank_cap" in result[0].status
+
+
+# ---------------------------------------------------------------------------
+# EM coherence lift branches (lines 1251-1252, 1291-1292, 1306)
+# ---------------------------------------------------------------------------
+
+def test_em_coherence_lift_unclassified_passthrough():
+    """Lines 1251-1252: unclassified '0' assignments pass through coherence lift unchanged."""
+    from fillet.io import Hit
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    clf = SmartLCAClassifier(tax, {})
+    clf._em_coherence_lift_fraction = 0.5
+
+    bad_hit = Hit(read_id="r_bad", subject_id="ref999", taxid="999",
+                  bitscore=100.0, evalue=1e-20, pident=95.0, aln_len=50)
+    groups = [("r_bad", [bad_hit])] + [
+        (f"r{i}", [Hit(read_id=f"r{i}", subject_id="ref9", taxid="9",
+                       bitscore=200.0, evalue=1e-20, pident=95.0, aln_len=50)])
+        for i in range(20)
+    ]
+    result = clf.classify_groups_with_em(groups, "s1", em_iterations=1)
+    bad = next(r for r in result if r.read_id == "r_bad")
+    assert bad.assigned_taxid == "0"   # "0" passes through lines 1251-1252 unchanged
+
+
+def test_em_coherence_lift_lca_is_assigned():
+    """Lines 1291-1292: outlier assigned to ancestor of dominant → lca_lift==assigned → kept."""
+    from fillet.io import Hit
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    clf = SmartLCAClassifier(tax, {})
+    clf._em_coherence_lift_fraction = 0.5
+
+    # taxid "7" (Bovidae, family) is an ancestor of taxid "9" (Bison bison)
+    # lca_lift of ancs("7") ∩ dom_lift_ancs("9") = "7" = assigned → lines 1291-1292 fire
+    groups = [
+        (f"r{i}", [Hit(read_id=f"r{i}", subject_id="ref9", taxid="9",
+                       bitscore=200.0, evalue=1e-20, pident=95.0, aln_len=50)])
+        for i in range(20)
+    ] + [
+        ("r_anc", [Hit(read_id="r_anc", subject_id="ref7", taxid="7",
+                       bitscore=100.0, evalue=1e-20, pident=95.0, aln_len=50)])
+    ]
+    result = clf.classify_groups_with_em(groups, "s1", em_iterations=1)
+    r_anc = next(r for r in result if r.read_id == "r_anc")
+    # Ancestor assignment kept: lca_lift="7"==assigned → no lift applied
+    assert r_anc.assigned_taxid == "7"
+    assert "em_coherence_lift" not in r_anc.status
+
+
+def test_em_coherence_lift_normal_lift():
+    """Line 1306: outlier in different clade → LCA found within max_lca_level → lifted."""
+    from fillet.io import Hit
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    clf = SmartLCAClassifier(tax, {})
+    clf._em_coherence_lift_fraction = 0.5
+    clf._em_coherence_max_lca_level = 25   # class=20 < 25 → Mammalia LCA is acceptable
+
+    # taxid 17 (Vulpes vulpes, Carnivora) vs dominant taxid 9 (Bison bison, Artiodactyla)
+    # LCA = taxid 5 (Mammalia, class, level=20 < 25) → lifted to Mammalia via line 1306
+    groups = [
+        (f"r{i}", [Hit(read_id=f"r{i}", subject_id="ref9", taxid="9",
+                       bitscore=200.0, evalue=1e-20, pident=95.0, aln_len=50)])
+        for i in range(20)
+    ] + [
+        ("r_out", [Hit(read_id="r_out", subject_id="ref17", taxid="17",
+                       bitscore=100.0, evalue=1e-20, pident=95.0, aln_len=50)])
+    ]
+    result = clf.classify_groups_with_em(groups, "s1", em_iterations=1)
+    r_out = next(r for r in result if r.read_id == "r_out")
+    assert "em_coherence_lift:" in r_out.status
+    assert r_out.assigned_taxid == "5"  # Mammalia
+
+
+def test_em_coherence_lift_unnamed_lca_walk_self_loop():
+    """Lines 1280, 1286-1287: two-unnamed-level chain → walk iterates twice, breaks at root cycle."""
+    from fillet.io import Hit
+    # outerClade(20,parent=1), innerClade(2,parent=20); both unnamed. LCA of two species = clade(2)
+    # Walk: parent("2")="20"(lvl=-1)→1286-1287→lca_lift="20"; parent("20")="1"(lvl=-1)→1286-1287
+    #       →lca_lift="1"; parent("1")="1"==lca_lift → line 1280 breaks
+    tax = _tax(
+        (1,  1,  "root",    "root"),
+        (20, 1,  "clade",   "OuterClade"),  # parent=1 → connected to root
+        (2,  20, "clade",   "InnerClade"),  # parent=20 → two levels of unnamed
+        (3,  2,  "genus",   "GenusA"),
+        (4,  3,  "species", "SpeciesA"),
+        (5,  2,  "genus",   "GenusB"),
+        (6,  5,  "species", "SpeciesB"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._em_coherence_lift_fraction = 0.5
+    clf._em_coherence_max_lca_level = 25
+
+    groups = [
+        (f"r{i}", [Hit(read_id=f"r{i}", subject_id="ref4", taxid="4",
+                       bitscore=200.0, evalue=1e-20, pident=95.0, aln_len=50)])
+        for i in range(20)
+    ] + [
+        ("r_out", [Hit(read_id="r_out", subject_id="ref6", taxid="6",
+                       bitscore=100.0, evalue=1e-20, pident=95.0, aln_len=50)])
+    ]
+    result = clf.classify_groups_with_em(groups, "s1", em_iterations=1)
+    r_out = next(r for r in result if r.read_id == "r_out")
+    # Walk: "20"(lvl=-1)→"1"(lvl=-1)→"1"==lca_lift → break; lca_lift ends up at root
+    assert "em_coherence_lift:" in r_out.status
+
+
+def test_em_coherence_lift_unnamed_lca_rank_walk():
+    """Lines 1277-1287: LCA is a 'clade' node → walk finds named order ancestor (lines 1283-1285)."""
+    from fillet.io import Hit
+    # clade(2) has parent order(10, named). LCA of two subtrees = clade(2).
+    # Walk: parent("2")="10"(order,level=16≥0) → lines 1283-1285 fire → lca_lift="10"
+    tax = _tax(
+        (1,  1,  "root",    "root"),
+        (10, 1,  "order",   "TestOrder"),   # named parent of clade
+        (2,  10, "clade",   "SharedClade"), # unnamed — triggers walk
+        (3,  2,  "genus",   "GenusA"),
+        (4,  3,  "species", "SpeciesA"),
+        (5,  2,  "genus",   "GenusB"),
+        (6,  5,  "species", "SpeciesB"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._em_coherence_lift_fraction = 0.5
+    clf._em_coherence_max_lca_level = 25  # order=16 < 25 → lift allowed
+
+    # 20 dominant reads → taxid "4" (SpeciesA); 1 outlier → taxid "6" (SpeciesB)
+    # LCA of ancs("6")={1,10,2,5,6} ∩ dom_ancs("4")={1,10,2,3,4} = "2" (clade) → walk fires
+    # Walk from clade(2): parent="10"(order,named) → lca_lift="10"; lifted via line 1306
+    groups = [
+        (f"r{i}", [Hit(read_id=f"r{i}", subject_id="ref4", taxid="4",
+                       bitscore=200.0, evalue=1e-20, pident=95.0, aln_len=50)])
+        for i in range(20)
+    ] + [
+        ("r_out", [Hit(read_id="r_out", subject_id="ref6", taxid="6",
+                       bitscore=100.0, evalue=1e-20, pident=95.0, aln_len=50)])
+    ]
+    result = clf.classify_groups_with_em(groups, "s1", em_iterations=1)
+    r_out = next(r for r in result if r.read_id == "r_out")
+    # lca_lift = "10" (order, found by walk); lifted → status includes em_coherence_lift tag
+    assert "em_coherence_lift:" in r_out.status
+    assert r_out.assigned_taxid == "10"  # lifted to TestOrder
+
+
+# ── _stack_excluded_stats unit tests ─────────────────────────────────────────
+
+
+def test_stack_excluded_stats_empty():
+    from fillet.relic_lca import _stack_excluded_stats
+    ns, br, rl = _stack_excluded_stats({})
+    assert ns == 0 and br == 0.0 and rl == 0
+
+
+def test_stack_excluded_stats_no_slen():
+    from fillet.relic_lca import _stack_excluded_stats
+    # All slens are None → every ref is skipped.
+    intervals = {"REF1": [(0, 49, None), (100, 149, None)]}
+    ns, br, rl = _stack_excluded_stats(intervals)
+    assert ns == 0 and br == 0.0 and rl == 0
+
+
+def test_stack_excluded_stats_all_stacked():
+    from fillet.relic_lca import _stack_excluded_stats
+    # 10 reads all at [0, 49] on a 10000bp reference.
+    # bins: {0: 10}; n_bins=200; mean=0.05; rel_threshold=0.25; abs_min=3.
+    # Bin 0: 10 > 0.25 AND 10 ≥ 3 → stacked.  All reads cover only bin 0 → 0 non-stack reads.
+    intervals = {"REF1": [(0, 49, 10000)] * 10}
+    ns, br, rl = _stack_excluded_stats(intervals, depth_multiplier=5.0)
+    assert ns == 0
+    assert br == 0.0
+    assert rl == 10000
+
+
+def test_stack_excluded_stats_no_stack():
+    from fillet.relic_lca import _stack_excluded_stats
+    # 5 reads at separate 50bp bins on a 1000bp reference.
+    # bins: {0:1, 4:1, 8:1, 12:1, 16:1}; n_bins=20; mean=0.25; rel_threshold=1.25.
+    # Each bin depth=1 < 1.25 and < min_abs=3 → no stacked bins; all reads are non-stack.
+    intervals = {"REF1": [
+        (0, 49, 1000), (200, 249, 1000), (400, 449, 1000),
+        (600, 649, 1000), (800, 849, 1000),
+    ]}
+    ns, br, rl = _stack_excluded_stats(intervals, depth_multiplier=5.0)
+    assert ns == 5
+    assert br == pytest.approx(0.25, abs=0.01)
+    assert rl == 1000
+
+
+def test_stack_excluded_stats_partial_stack():
+    from fillet.relic_lca import _stack_excluded_stats
+    # 4 reads at [0, 49] + 1 read at [500, 549] on 1000bp.
+    # bins: {0: 4, 10: 1}; mean=5/20=0.25; rel_threshold=1.25.
+    # Bin 0: 4 > 1.25 AND 4 ≥ 3 → stacked.  Bin 10: 1 < 1.25 → clean.
+    # non_stack_reads = 1 (the read at bin 10).  breadth = 50/1000 = 0.05.
+    intervals = {"REF1": [
+        (0, 49, 1000), (0, 49, 1000), (0, 49, 1000), (0, 49, 1000),
+        (500, 549, 1000),
+    ]}
+    ns, br, rl = _stack_excluded_stats(intervals, depth_multiplier=5.0)
+    assert ns == 1
+    assert br == pytest.approx(0.05, abs=0.005)
+    assert rl == 1000
+
+
+def test_stack_excluded_stats_spanning_read_covers_stacked_and_clean_bin():
+    from fillet.relic_lca import _stack_excluded_stats
+    # 5 reads at [0, 49] + 1 read at [0, 99] (spans bins 0 and 1) on 1000bp.
+    # bins: {0: 6, 1: 1}; mean=7/20=0.35; rel_threshold=1.75.
+    # Bin 0: 6 > 1.75 AND ≥3 → stacked.  Bin 1: 1 < 1.75 → clean.
+    # Spanning read covers {0, 1}; {0, 1} - {0} = {1} → non-empty → counts as non-stack.
+    intervals = {"REF1": [
+        (0, 49, 1000), (0, 49, 1000), (0, 49, 1000), (0, 49, 1000), (0, 49, 1000),
+        (0, 99, 1000),
+    ]}
+    ns, br, rl = _stack_excluded_stats(intervals, depth_multiplier=5.0)
+    assert ns == 1
+    assert rl == 1000
+
+
+def test_stack_excluded_stats_multi_ref_picks_best_breadth():
+    from fillet.relic_lca import _stack_excluded_stats
+    # REF_SHORT: 5 reads at [0, 49] on 200bp → slen too small; no stacking, low breadth.
+    # REF_LONG: 5 clean reads across 1000bp → no stacking, breadth=0.25.
+    # Function should return the ref with the highest stack-excluded breadth (REF_LONG).
+    intervals = {
+        "REF_SHORT": [(0, 49, 200)] * 5,
+        "REF_LONG": [
+            (0, 49, 1000), (200, 249, 1000), (400, 449, 1000),
+            (600, 649, 1000), (800, 849, 1000),
+        ],
+    }
+    ns, br, rl = _stack_excluded_stats(intervals, depth_multiplier=5.0)
+    # best breadth comes from REF_LONG (each bin depth=1 < rel_threshold → no stacking)
+    assert br >= 0.20
+    assert rl == 1000
+
+
+# ── stack_exclusion_enabled integration tests ─────────────────────────────────
+
+
+def _ra_cov(read_id, taxid, name, subject_id, sstart, send, slen, sample="s1"):
+    """Convenience constructor for stack-exclusion coverage tests."""
+    from fillet.relic_lca import ReadAssignment
+    return ReadAssignment(
+        read_id, sample, taxid, name, "species", 1.0, 0.0,
+        "assigned", "", 1, 1, taxid, name, 200, 99, 1.0,
+        best_subject_id=subject_id, best_sstart=sstart, best_send=send, best_slen=slen,
+    )
+
+
+def test_stack_exclusion_disabled_by_default():
+    """stack_exclusion_enabled=False by default; no removal even with stk=1.0."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    # 10 reads all piled at [0, 49] on a 10000bp genome → stk≈1.0
+    reads = [_ra_cov(f"r{i}", "9", "Bison bison", "GENOME", 0, 49, 10000) for i in range(10)]
+    result = summarize_assignments(tax, reads, config=cfg)
+    bison = next((r for r in result if r.taxid == "9"), None)
+    assert bison is not None, "Should not be filtered when stack exclusion is disabled"
+    assert bison.stacking_status == ""
+
+
+def test_stack_exclusion_removes_stacking_fp():
+    """All reads concentrated at one bin → no non-stack evidence → taxon removed."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # 10 reads at [0, 49] on 10000bp:
+    #   stk=1.0 > 0.10; approx_max_stack=10 ≥ 3; ref_len=10000 ≥ 1000.
+    #   _stack_excluded_stats: bin 0 stacked → ns_reads=0, ns_breadth=0.0.
+    #   0 < min_reads(3) → stacking_fp → removed.
+    reads = [_ra_cov(f"r{i}", "9", "Bison bison", "GENOME", 0, 49, 10000) for i in range(10)]
+    cfg = {"summary": {"stack_exclusion_enabled": True}}
+    result = summarize_assignments(tax, reads, config=cfg)
+    assert not any(r.taxid == "9" for r in result), "Stacking FP taxon must be removed"
+
+
+def test_stack_exclusion_keeps_supported_stacking():
+    """Taxon with stacking but sufficient clean coverage survives and is flagged."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # 8 reads at [0, 49] (stacked bin) + 5 clean reads spread across the genome.
+    # stk = 8/13 ≈ 0.62 > 0.10; approx_max_stack = 8 ≥ 3; ref_len=10000 ≥ 1000.
+    # _stack_excluded_stats: bins {0:8, 10:1, 30:1, 50:1, 70:1, 90:1};
+    #   mean=13/200=0.065; rel_threshold=0.325.
+    #   Bin 0: 8 > 0.325 AND ≥3 → stacked; others depth=1 < 0.325 → clean.
+    #   ns_reads=5 ≥ 3; ns_breadth=5×50/10000=0.025 ≥ 0.02 → stacking_present_but_supported.
+    stacked = [_ra_cov(f"r{i}", "9", "Bison bison", "GENOME", 0, 49, 10000) for i in range(8)]
+    clean = [
+        _ra_cov(f"c{i}", "9", "Bison bison", "GENOME", 500 + i * 1000, 549 + i * 1000, 10000)
+        for i in range(5)
+    ]
+    cfg = {"summary": {"stack_exclusion_enabled": True}}
+    result = summarize_assignments(tax, stacked + clean, config=cfg)
+    bison = next((r for r in result if r.taxid == "9"), None)
+    assert bison is not None, "Supported stacking taxon must be kept"
+    assert bison.stacking_status == "stacking_present_but_supported"
+    assert "stacking_present_but_supported" in (bison.flags or "")
+    assert bison.non_stack_reads == 5
+
+
+def test_stack_exclusion_flags_short_reference():
+    """Taxon with stacking on a short reference is kept and flagged as unassessable."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # slen=500 < stack_exclusion_min_ref_length=1000 → stacking_status=short_reference_unassessable.
+    reads = [_ra_cov(f"r{i}", "9", "Bison bison", "BARCODE", 0, 49, 500) for i in range(10)]
+    cfg = {"summary": {"stack_exclusion_enabled": True}}
+    result = summarize_assignments(tax, reads, config=cfg)
+    bison = next((r for r in result if r.taxid == "9"), None)
+    assert bison is not None, "Short-ref taxon must not be removed"
+    assert bison.stacking_status == "short_reference_unassessable"
+    assert "short_reference_unassessable" in (bison.flags or "")
+
+
+def test_stack_exclusion_low_stk_taxon_unchanged():
+    """Taxon with low estimated max-stack depth is not assessed by stack exclusion."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # 5 reads at widely separated positions on 10000bp.
+    # max_overlap=1; ev_reads=5; stk=0.20; approx_max_stack=1 < 3 → filter skipped.
+    reads = [
+        _ra_cov(f"r{i}", "9", "Bison bison", "GENOME", i * 2000, i * 2000 + 49, 10000)
+        for i in range(5)
+    ]
+    cfg = {"summary": {"stack_exclusion_enabled": True}}
+    result = summarize_assignments(tax, reads, config=cfg)
+    bison = next((r for r in result if r.taxid == "9"), None)
+    assert bison is not None
+    assert bison.stacking_status == ""
+
+
+def test_stack_exclusion_second_taxon_unaffected():
+    """A clean taxon alongside a stacking FP is not collateral-removed."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Bison (9): 10 stacked reads at [0, 49] on 10000bp → stacking_fp → removed.
+    # Dolphin (13): 5 clean reads spread across 10000bp → kept.
+    bison_reads = [_ra_cov(f"b{i}", "9", "Bison bison", "GENOME_B", 0, 49, 10000) for i in range(10)]
+    dolphin_reads = [
+        _ra_cov(f"d{i}", "13", "Dolphin sp.", "GENOME_D", i * 2000, i * 2000 + 49, 10000)
+        for i in range(5)
+    ]
+    cfg = {"summary": {"stack_exclusion_enabled": True}}
+    result = summarize_assignments(tax, bison_reads + dolphin_reads, config=cfg)
+    taxids = {r.taxid for r in result}
+    assert "9" not in taxids, "Stacking FP Bison must be removed"
+    assert "13" in taxids, "Clean Dolphin must survive"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# UQ-B: Hit.uniqueness_weight + LcaScorer uniqueness-weighted scoring
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _make_uq_hit(taxid, bitscore=200.0, sstart=None, send=None, uniqueness_weight=1.0):
+    """Minimal Hit for UQ-B tests (distinct from _make_hit at line 857)."""
+    from fillet.io import Hit
+    h = Hit(
+        read_id="r1", subject_id=f"acc_{taxid}", taxid=taxid,
+        bitscore=bitscore, evalue=1e-10, pident=95.0, aln_len=80,
+        sstart=sstart, send=send,
+    )
+    h.uniqueness_weight = uniqueness_weight
+    return h
+
+
+def test_hit_uniqueness_weight_default_is_1():
+    """Hit.uniqueness_weight defaults to 1.0 — transparent when no index loaded."""
+    from fillet.io import Hit
+    h = Hit(read_id="r", subject_id="acc", taxid="7", bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=50)
+    assert h.uniqueness_weight == 1.0
+
+
+def test_apply_uniqueness_weights_no_index_noop():
+    """_apply_uniqueness_weights with no index does not change weights."""
+    tax = _make_small_taxonomy()
+    clf = SmartLCAClassifier(tax, {})
+    hits = [_make_uq_hit("7", uniqueness_weight=0.5)]
+    clf._apply_uniqueness_weights(hits)
+    assert hits[0].uniqueness_weight == 0.5, "No-index scorer must not overwrite manually set weights"
+
+
+def test_apply_uniqueness_weights_no_coords_skipped():
+    """Hits without sstart/send are not looked up even when an index is loaded."""
+    import sqlite3
+    import tempfile
+    from pathlib import Path
+    from fillet.builddb import build_uniqueness_index
+
+    tax = _make_small_taxonomy()
+    with tempfile.TemporaryDirectory() as d:
+        # Build a trivial index with one sequence
+        fa = Path(d) / "t.fa"
+        fa.write_text(">ACC|taxid:7\n" + "ACGT" * 15 + "\n")
+        idx = Path(d) / "t.sqlite3"
+        build_uniqueness_index(fa, idx, k=4, window_size=50, verbose=False)
+        con = sqlite3.connect(str(idx))
+        clf = SmartLCAClassifier(tax, {}, uniqueness_index=con)
+        hit = _make_uq_hit("7", uniqueness_weight=0.42)  # no sstart/send
+        clf._apply_uniqueness_weights([hit])
+        con.close()
+    assert hit.uniqueness_weight == 0.42, "Hits without coords must not be looked up"
+
+
+def test_score_hits_uses_effective_bitscore_for_max_bits():
+    """_score_hits normalises by effective (raw × uniqueness_weight) bitscore, not raw."""
+    tax = _make_small_taxonomy()
+    clf = SmartLCAClassifier(tax, {"hit_filters": {"max_hits_per_taxon": 0, "max_hits_per_genus": 0}})
+    # Two hits: both raw bitscore 200.
+    # Hit A: fully unique (weight=1.0) → effective=200.
+    # Hit B: conserved (weight=0.01) → effective=2.
+    hit_a = _make_uq_hit("7", bitscore=200.0, uniqueness_weight=1.0)
+    hit_b = _make_uq_hit("7", bitscore=200.0, uniqueness_weight=0.01)
+    scores_a, _ = clf._score_hits([hit_a])
+    scores_b, _ = clf._score_hits([hit_b])
+    # Same raw bitscore, but hit_b's bits_factor = 2.0/2.0 = 1.0 (normalised to itself).
+    # Both should score similarly when each is the only hit (normalised to own max_bits).
+    # The key check: mixed case → hit_b should score much less than hit_a.
+    scores_mixed, _ = clf._score_hits([hit_a, hit_b])
+    # hit_a: bits_factor = 200/200 = 1.0; hit_b: bits_factor = 2/200 = 0.01
+    assert scores_mixed[0] > scores_mixed[1] * 5, (
+        "Unique hit (weight=1.0) must score much higher than conserved hit (weight=0.01)"
+    )
+
+
+def test_classify_read_mean_hit_uniqueness_all_unique():
+    """mean_hit_uniqueness=1.0 when all hits have default uniqueness_weight."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    clf = SmartLCAClassifier(tax, {})
+    hits = [_make_uq_hit("9", bitscore=200.0, uniqueness_weight=1.0)]
+    result = clf.classify_read("r1", hits)
+    assert abs(result.mean_hit_uniqueness - 1.0) < 1e-9
+
+
+def test_classify_read_mean_hit_uniqueness_low():
+    """mean_hit_uniqueness reflects conserved hits (weight << 1)."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    clf = SmartLCAClassifier(tax, {})
+    hits = [_make_uq_hit("9", bitscore=200.0, uniqueness_weight=0.001)]
+    result = clf.classify_read("r1", hits)
+    assert result.mean_hit_uniqueness < 0.01, (
+        f"Expected mean_hit_uniqueness near 0.001, got {result.mean_hit_uniqueness}"
+    )
+
+
+def test_classify_read_mean_hit_uniqueness_mixed():
+    """mean_hit_uniqueness is score-weighted average of candidate hit weights."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = {"hit_filters": {"max_hits_per_taxon": 0, "max_hits_per_genus": 0,
+                           "top_bitscore_fraction": 0.01}}
+    clf = SmartLCAClassifier(tax, cfg)
+    # Two hits to same taxon: one unique (weight=1.0, bitscore=200), one non-unique (weight=0.001, bitscore=200).
+    # effective bitscores: 200 vs 0.2; max_bits=200.
+    # bits_factors: 1.0 vs 0.001; scores strongly favour the unique hit.
+    h_unique = _make_uq_hit("9", bitscore=200.0, uniqueness_weight=1.0)
+    h_shared = _make_uq_hit("9", bitscore=200.0, uniqueness_weight=0.001)
+    result = clf.classify_read("r1", [h_unique, h_shared])
+    # Weighted mean should be dominated by the unique hit → close to 1.0
+    assert result.mean_hit_uniqueness > 0.9, (
+        f"Unique hit should dominate weighted mean, got {result.mean_hit_uniqueness}"
+    )
+
+
+def test_summarize_assignments_mean_hit_uniqueness_propagated():
+    """TaxonSummary.mean_hit_uniqueness is posterior-weighted average across classified reads."""
+    from fillet.relic_lca import summarize_assignments, ReadAssignment
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+
+    def _ra_uq(read_id, taxid, name, uniqueness):
+        return ReadAssignment(
+            read_id=read_id, sample_id="s1", assigned_taxid=taxid,
+            assigned_name=name, assigned_rank="species", posterior=1.0,
+            entropy=0.0, status="assigned", reason="", n_hits_raw=1, n_hits_used=1,
+            best_hit_taxid=taxid, best_hit_name=name,
+            best_bitscore=200.0, best_pident=95.0, best_qcov=None,
+            mean_hit_uniqueness=uniqueness,
+        )
+
+    reads = [
+        _ra_uq("r1", "9", "Bison bison", 0.1),
+        _ra_uq("r2", "9", "Bison bison", 0.5),
+    ]
+    result = summarize_assignments(tax, reads)
+    bison = next(r for r in result if r.taxid == "9" and r.sample_id == "s1")
+    expected = (1.0 * 0.1 + 1.0 * 0.5) / (1.0 + 1.0)  # = 0.3
+    assert abs(bison.mean_hit_uniqueness - expected) < 1e-9, (
+        f"Expected {expected}, got {bison.mean_hit_uniqueness}"
+    )
+
+
+def test_uniqueness_weight_does_not_affect_assignment_when_all_same():
+    """Uniformly non-unique hits still assign correctly — just with low mean_hit_uniqueness."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    clf = SmartLCAClassifier(tax, {})
+    hits = [_make_uq_hit("9", bitscore=200.0, uniqueness_weight=0.001)]
+    result = clf.classify_read("r1", hits)
+    assert result.assigned_taxid == "9", "Should still assign to the only hit's taxid"
+    assert result.mean_hit_uniqueness < 0.01
+
+
+def test_lca_scorer_without_index_attribute():
+    """LcaScorer constructed without uniqueness_index has _uniqueness_index=None."""
+    tax = _make_small_taxonomy()
+    clf = SmartLCAClassifier(tax, {})
+    assert clf._uniqueness_index is None

@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Fillet Viewer</title>
+<style>
+:root { --bg:#0f172a; --panel:#111827; --card:#182033; --text:#e5e7eb; --muted:#94a3b8; --accent:#38bdf8; --line:#263244; --good:#86efac; --warn:#fbbf24; --bad:#fca5a5; --purple:#c4b5fd; }
+* { box-sizing:border-box; }
+body { margin:0; font-family:Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--text); }
+header { padding:16px 22px; border-bottom:1px solid var(--line); background:#0b1220; }
+h1 { margin:0; font-size:24px; }
+header p { margin:6px 0 0; color:var(--muted); }
+main { display:grid; grid-template-columns: 39% 61%; min-height:calc(100vh - 80px); }
+#sidebar { border-right:1px solid var(--line); padding:14px; overflow:auto; }
+#content { padding:16px 20px; overflow:auto; }
+.controls { display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-bottom:12px; }
+.controls .wide { grid-column: 1 / -1; }
+input, select, button, textarea { background:#0b1220; color:var(--text); border:1px solid var(--line); padding:8px 10px; border-radius:10px; }
+button { cursor:pointer; }
+button:hover { border-color:var(--accent); }
+.card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px; margin-bottom:14px; box-shadow:0 8px 24px rgba(0,0,0,0.18); }
+.kpis { display:grid; grid-template-columns: repeat(4, 1fr); gap:10px; }
+.kpi { background:#0b1220; border:1px solid var(--line); border-radius:14px; padding:12px; }
+.kpi .label { color:var(--muted); font-size:12px; }
+.kpi .value { font-size:23px; font-weight:700; margin-top:4px; }
+h2 { margin:0 0 10px 0; font-size:18px; }
+h3 { margin:14px 0 8px 0; font-size:15px; }
+.tree ul { list-style:none; margin:0; padding-left:17px; border-left:1px dotted #334155; }
+.tree li { margin:2px 0; }
+.node { display:flex; align-items:center; gap:6px; padding:5px 6px; border-radius:8px; cursor:pointer; white-space:nowrap; user-select:none; }
+.node:hover { background:#1f2937; }
+.node.selected { background:#164e63; }
+.node.multi { outline:1px solid var(--purple); }
+.twisty { width:18px; color:var(--accent); display:inline-block; cursor:pointer; text-align:center; }
+.badge { font-size:11px; padding:2px 6px; border-radius:999px; background:#0b1220; color:var(--muted); border:1px solid var(--line); }
+.ellipsis { color:var(--muted); font-size:12px; padding:4px 8px; }
+.bar { height:10px; background:#0b1220; border-radius:999px; overflow:hidden; min-width:80px; border:1px solid var(--line); }
+.bar > span { display:block; height:100%; background:linear-gradient(90deg,#38bdf8,#86efac); }
+table { width:100%; border-collapse:collapse; font-size:13px; }
+th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--muted); font-weight:600; position:sticky; top:0; background:var(--card); z-index:1; }
+tr.clickable { cursor:pointer; }
+tr.clickable:hover { background:#1f2937; }
+tr.selectedRead { background:#12344a; }
+.small { color:var(--muted); font-size:12px; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; overflow-wrap:anywhere; }
+.pill { display:inline-block; padding:3px 7px; border:1px solid var(--line); border-radius:999px; margin:2px; color:#cbd5e1; font-size:12px; }
+.flag { color:var(--warn); }
+.badflag { color:var(--bad); }
+.tabs { display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap; }
+.tab { padding:7px 10px; border-radius:999px; border:1px solid var(--line); cursor:pointer; color:var(--muted); }
+.tab.active { color:var(--text); border-color:var(--accent); background:#0b1220; }
+.navWrap { height:520px; border:1px solid var(--line); border-radius:14px; overflow:hidden; background:#08111f; position:relative; }
+.navHint { position:absolute; top:8px; left:10px; color:var(--muted); font-size:12px; background:rgba(0,0,0,0.35); padding:4px 7px; border-radius:8px; z-index:2; }
+svg text { fill:var(--text); font-size:12px; dominant-baseline:middle; pointer-events:none; }
+svg .edge { stroke:#334155; stroke-width:1.25; fill:none; }
+svg .gnode circle { fill:#0b1220; stroke:#38bdf8; stroke-width:1.5; cursor:pointer; }
+svg .gnode.selected circle { fill:#164e63; stroke:#86efac; stroke-width:2.4; }
+svg .gnode.multi circle { stroke:#c4b5fd; stroke-width:2.4; }
+.kronaSlice { stroke:#0b1220; stroke-width:1; cursor:pointer; opacity:.88; }
+.kronaSlice:hover { opacity:1; stroke:#e5e7eb; stroke-width:1.5; }
+.kronaSlice.selected { stroke:#86efac; stroke-width:2.4; opacity:1; }
+.kronaSlice.multi { stroke:#c4b5fd; stroke-width:2.4; opacity:1; }
+.seqbox { background:#0b1220; border:1px solid var(--line); border-radius:10px; padding:10px; max-height:160px; overflow:auto; white-space:pre-wrap; }
+.readInspect { margin-top:10px; }
+.hitCard { background:#0b1220; border:1px solid var(--line); border-radius:12px; padding:12px; margin:10px 0; }
+.hitHeader { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.alignBlock { margin-top:8px; background:#050b14; border:1px solid #1e293b; border-radius:10px; padding:10px; overflow:auto; }
+.alignLine { white-space:pre; line-height:1.45; font-size:13px; }
+.matchLine { color:var(--good); }
+.warnBox { border-left:4px solid var(--warn); padding:8px 10px; background:#1d2434; border-radius:8px; color:#fde68a; }
+.inlineControls { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+.inlineControls label { color:var(--muted); font-size:12px; }
+.footer { color:var(--muted); font-size:12px; margin-top:20px; }
+.drawer { display:none; margin-top:10px; }
+.drawer.open { display:block; }
+.covPanel { background:#050b14; border:1px solid var(--line); border-radius:12px; overflow:hidden; margin:12px 0; }
+.covHeader { padding:8px 10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px; background:#0a1525; border-bottom:1px solid var(--line); }
+.covSvg { display:block; width:100%; }
+.covAxis { display:flex; justify-content:space-between; padding:2px 6px 6px; }
+.readTrack { padding:4px 6px; overflow:hidden; cursor:pointer; }
+.readTrack:hover { background:#111827; }
+.readBar { height:8px; border-radius:2px; min-width:2px; position:absolute; }
+.refTrackArea { position:relative; overflow:hidden; }
+.copyBtn { cursor:pointer; padding:2px 7px; border:1px solid var(--line); border-radius:6px; font-size:12px; background:#0b1220; color:var(--muted); }
+.copyBtn:hover { border-color:var(--accent); color:var(--text); }
+.dmgPlot { display:flex; gap:2px; align-items:flex-end; height:36px; margin:4px 0; }
+.dmgBar { width:18px; border-radius:2px 2px 0 0; flex-shrink:0; }
+.dmgPatternPanel { background:#050b14; border:1px solid var(--line); border-radius:12px; overflow:hidden; margin:12px 0; }
+.dmgPatternHeader { padding:8px 10px; background:#0a1525; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; }
+.dmgPatternSvg { display:block; width:100%; }
+tr.chimericRead { background:#2a1500; }
+tr.chimericRead:hover { background:#3d2200; }
+.implausTag { display:inline-block; padding:1px 5px; border-radius:4px; font-size:11px; background:#3d0000; color:var(--bad); border:1px solid #7f0000; margin-left:6px; cursor:default; }
+.implausNode { opacity:0.4; }
+.implausNode .node { text-decoration:line-through; }
+@media (max-width: 1050px) { main { grid-template-columns: 1fr; } #sidebar { border-right:0; border-bottom:1px solid var(--line); max-height:65vh; } .kpis { grid-template-columns: repeat(2,1fr); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Fillet Viewer</h1>
+  <p>RELIC-LCA taxonomic tree with on-demand read inspection, sample-aware counts, Krona-style navigation, node extraction, and MEGAN-like alignment evidence.</p>
+</header>
+<main>
+  <aside id="sidebar">
+    <div class="controls">
+      <input id="search" class="wide" placeholder="Search taxon name or taxid..." />
+      <select id="sampleSelect"></select>
+      <select id="metricSelect"><option value="weighted_reads">Weighted reads</option><option value="hard_reads">Hard reads</option><option value="best_reference_breadth">Best breadth</option><option value="best_reference_span">Ref span (bp)</option><option value="stack_concentration">Stack conc.</option><option value="mean_damage_score">Damage (mean)</option><option value="max_damage_score">Damage (max)</option></select>
+      <select id="treeMode"><option value="all">Tree: all ranks</option><option value="eco">Tree: ecological ranks</option><option value="supported">Tree: supported only</option><option value="clean">Tree: no flagged taxa</option></select>
+      <input id="minReads" type="number" value="0" min="0" step="1" title="Hide nodes below this hard-read count unless they are on a selected/search path" />
+      <input id="maxChildren" type="number" value="80" min="10" step="10" title="Maximum children shown per expanded node" />
+      <button id="expandBtn">Expand supported</button>
+      <button id="collapseBtn">Collapse all</button>
+      <button id="extractBtn">Extract selected reads</button>
+      <button id="clearSelectBtn">Clear multi-select</button>
+    </div>
+    <div class="small">Click a node to inspect. Ctrl/Cmd-click to multi-select. Double-click a tree node to collapse/expand. Krona double-click re-roots that wedge to 100%.</div>
+    <div class="tabs"><div id="listTab" class="tab active">Hierarchical list</div><div id="graphTab" class="tab">Pan/zoom tree</div><div id="kronaTab" class="tab">Krona-style plot</div></div>
+    <div class="inlineControls"><button id="openPlotBtn">Open current plot in new window</button><button id="kronaZoomBtn">Krona: zoom to selected</button><button id="kronaResetBtn">Krona: reset</button></div>
+    <div class="tree" id="tree"></div>
+    <div id="graphWrap" class="navWrap" style="display:none"><div class="navHint">Drag background to pan · wheel to zoom · click nodes to inspect · Ctrl/Cmd-click to multi-select</div><svg id="graph" width="100%" height="100%"><g id="graphLayer"></g></svg></div>
+    <div id="kronaWrap" class="navWrap" style="display:none"><div class="navHint">Click wedges to inspect · double-click to re-root as 100% · Ctrl/Cmd-click to multi-select</div><svg id="krona" width="100%" height="100%"><g id="kronaLayer"></g></svg></div>
+  </aside>
+  <section id="content">
+    <div class="card"><div class="kpis" id="kpis"></div></div>
+    <div class="card" id="detail"></div>
+    <div class="card"><h2>Select nodes by name/taxid</h2><div class="inlineControls"><input id="nodeList" style="min-width:520px" placeholder="e.g. Bovidae, Bison, 9901; comma-separated" /><button id="selectListBtn">Add to selection</button></div><div id="selectionStatus" class="small"></div></div>
+    <div class="card"><h2>Top taxa</h2><div class="inlineControls"><label>Show:</label><select id="topRankSelect"><option value="all">all ranks</option><option value="order">order and below</option><option value="family" selected>family and below</option><option value="genus">genus and below</option><option value="species">species/subspecies only</option></select><label>Sample order:</label><input id="sampleOrder" style="min-width:340px" placeholder="comma-separated sample IDs" /><button id="exportTopCsvBtn" class="copyBtn">Export CSV</button></div><div id="topTable"></div></div>
+    <div class="card"><h2>Sample comparison for selected node</h2><div id="sampleComparison"></div></div>
+    <div class="card"><h2>Alpha diversity</h2><div class="small" style="margin-bottom:6px">Per-sample Shannon entropy (H), Simpson (1−D), and observed taxon richness (taxa with ≥1 directly-assigned hard read). Click a row to filter the view by that sample.</div><div id="alphaDivSection"></div></div>
+    <div class="card"><h2>Beta diversity (PCoA)</h2><div class="small" style="margin-bottom:6px">Bray-Curtis dissimilarity between samples, classical multidimensional scaling (PCoA). Requires ≥3 samples. Click points to select sample.</div><div id="pcoaSection"></div></div>
+    <div class="card"><h2>Terminal damage pattern</h2><div class="small" style="margin-bottom:8px">Per-position C→T (5') and G→A (3') misincorporation rates — mapDamage style. Requires BLAST output with qseq/sseq columns.</div><div id="dmgPatternSection"></div></div>
+    <div class="card"><h2>Reference coverage pileup</h2><div class="small" style="margin-bottom:8px">Position coverage histogram for the top references used by assigned reads. Select a taxon and load reads to see coverage.</div><div id="covSection"></div></div>
+    <div class="card"><h2>Supporting reads and alignments</h2><div class="inlineControls"><label>Read limit:</label><input id="readLimit" type="number" value="250" min="10" step="50" /><label>Status:</label><select id="readStatusFilter"><option value="all">All reads</option><option value="assigned">Assigned</option><option value="chimeric">Chimeric segments</option><option value="high_entropy">High entropy</option><option value="em_refined">EM-refined</option><option value="conflicted">Conflicted cross-clade</option></select><button id="refreshReadsBtn">Refresh reads</button><button id="toggleInspectBtn">Toggle alignments</button></div><div id="readTable" class="small">Select a taxon to show example reads assigned to or below it.</div><div id="readInspect" class="readInspect"></div></div>
+    <div class="footer" id="footer"></div>
+  </section>
+</main>
+<script id="fillet-data" type="application/json">__FILLET_DATA_PAYLOAD__</script>
+<script>
+const DATA_EMBEDDED_MODE = true;
+let DATA = null;
+let selected = "1";
+let selectedSet = new Set();
+let selectedReadKey = null;
+let expanded = new Set();
+let sample = "__ALL__";
+let activeMode = 'list';
+let implausibleTaxids = new Set();
+let graphScale = 1, graphX = 20, graphY = 30, dragging=false, moved=false, lastPt=null;
+let kronaRoot = null;
+let currentReads = [];
+const byId = new Map();
+function escapeHtml(s){ return String(s??'').replace(/[&<>"']/g, m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+function qs(id){ return document.getElementById(id); }
+async function api(path){ const r = await fetch(path); if(!r.ok) throw new Error(await r.text()); return await r.json(); }
+async function init(){
+  let raw = document.getElementById('fillet-data').textContent.trim();
+  try {
+    if(DATA_EMBEDDED_MODE && raw && raw !== 'null' && raw !== '__FILLET_NO_EMBEDDED_DATA__') {
+      DATA = JSON.parse(raw);
+    } else {
+      DATA = await api('/api/payload');
+    }
+  } catch (err) {
+    document.body.innerHTML = '<div style="max-width:900px;margin:40px auto;padding:24px;border:1px solid #ddd;border-radius:14px;font-family:system-ui"><h1>Fillet viewer could not load data</h1><p>This usually means this is the SQLite/server viewer HTML opened directly, or the hosting link is unavailable. For SQLite-backed projects, run <code>fillet serve-viewer --db your.viewer.sqlite --port 8765</code> and open the localhost URL. For standalone HTML, regenerate with embedded viewer data.</p><pre style="white-space:pre-wrap;background:#f7f7f7;padding:12px;border-radius:10px">' + escapeHtml(String(err && err.message ? err.message : err)) + '</pre></div>';
+    throw err;
+  }
+  selected = String(DATA.root_taxid || '1'); selectedSet.add(selected); expanded.add(selected); kronaRoot = selected;
+  indexNode(DATA.tree); setupControls(); applyHash(); await renderAll();
+}
+function indexNode(n, parent=null) { n.parent = parent; byId.set(String(n.taxid), n); (n.children||[]).forEach(c => indexNode(c,n)); }
+function setupControls(){
+  const samples = ['__ALL__'].concat(DATA.samples||[]); const ssel=qs('sampleSelect'); ssel.innerHTML='';
+  samples.forEach(s=>{ const o=document.createElement('option'); o.value=s; o.textContent=s==='__ALL__'?'All samples':s; ssel.appendChild(o); });
+  ssel.onchange = async e => { sample=e.target.value; selectedReadKey=null; await renderAll(); };
+  ['metricSelect','treeMode','minReads','maxChildren','topRankSelect','sampleOrder'].forEach(id=> qs(id).addEventListener('change', ()=>renderAll()));
+  qs('search').addEventListener('input', ()=>renderAll());
+  qs('expandBtn').onclick = () => { expandSupported(DATA.tree); renderAll(); };
+  qs('collapseBtn').onclick = () => { expanded = new Set([selected]); renderAll(); };
+  qs('clearSelectBtn').onclick = () => { selectedSet = new Set([selected]); renderAll(); };
+  qs('extractBtn').onclick = () => extractSelected('fasta');
+  qs('selectListBtn').onclick = () => selectFromList();
+  qs('refreshReadsBtn').onclick = () => renderReads(true);
+  qs('readStatusFilter').addEventListener('change', () => renderReads(false));
+  qs('exportTopCsvBtn').onclick = () => exportTopCsv();
+  qs('toggleInspectBtn').onclick = () => { const el=qs('readInspect'); el.style.display = el.style.display==='none'?'block':'none'; };
+  qs('openPlotBtn').onclick = () => openPlotWindow(activeMode);
+  qs('kronaZoomBtn').onclick = () => { kronaRoot = selected; activeMode='krona'; showMode('krona'); renderAll(); };
+  qs('kronaResetBtn').onclick = () => { kronaRoot = String(DATA.root_taxid || '1'); renderKrona(); };
+  qs('listTab').onclick = () => showMode('list'); qs('graphTab').onclick = () => showMode('graph'); qs('kronaTab').onclick = () => showMode('krona');
+  window.addEventListener('resize', ()=>{ renderGraph(); renderKrona(); });
+}
+function applyHash(){ const h=new URLSearchParams(location.hash.replace(/^#/,'')); if(h.get('mode')) showMode(h.get('mode')); if(h.get('selected') && byId.has(h.get('selected'))) selectTaxon(h.get('selected'), false); }
+function showMode(m){ activeMode=m; ['list','graph','krona'].forEach(x=>qs(x+'Tab').classList.toggle('active', x===m)); qs('tree').style.display=m==='list'?'block':'none'; qs('graphWrap').style.display=m==='graph'?'block':'none'; qs('kronaWrap').style.display=m==='krona'?'block':'none'; renderGraph(); renderKrona(); }
+function metricName(){ return qs('metricSelect').value; }
+function getMetric(n, k){ const m=n.metrics||{}; if(sample !== '__ALL__') return Number(((m.by_sample||{})[sample]||{})[k]||0); return Number(m[k]||0); }
+function nodeValue(n){ return Math.max(0, Number(getMetric(n, metricName()))); }
+function sampleOrder(){ const raw=qs('sampleOrder').value.trim(); if(!raw) return DATA.samples || []; const wanted=raw.split(',').map(s=>s.trim()).filter(Boolean); const have=new Set(DATA.samples||[]); return wanted.filter(s=>have.has(s)).concat((DATA.samples||[]).filter(s=>!wanted.includes(s))); }
+function rankRank(rank){ const order=['no rank','root','superkingdom','kingdom','subkingdom','infrakingdom','superphylum','phylum','subphylum','infraphylum','superclass','class','subclass','infraclass','cohort','superorder','order','suborder','infraorder','parvorder','superfamily','family','subfamily','tribe','subtribe','genus','subgenus','section','subsection','species group','species subgroup','species','subspecies','varietas','forma','strain']; const i=order.indexOf(rank||''); return i<0?-1:i; }
+function passesTopRank(n, minRank){ if(minRank==='all') return true; if(minRank==='species') return ['species','subspecies','strain'].includes(n.rank); return rankRank(n.rank)>=rankRank(minRank); }
+function ecologicalRank(n){ return ['root','superkingdom','kingdom','phylum','class','order','family','genus','species','subspecies'].includes(n.rank); }
+function matches(n){ const q=qs('search').value.trim().toLowerCase(); return !q || String(n.name||'').toLowerCase().includes(q) || String(n.taxid).includes(q); }
+function childHasMatch(n){ return (n.children||[]).some(c => matches(c) || childHasMatch(c)); }
+function descendantSelected(n){ return (n.children||[]).some(c=>selectedSet.has(String(c.taxid)) || descendantSelected(c)); }
+function nodeFlags(n){ return new Set(n.flags||[]); }
+function isSuspect(n){ const f=nodeFlags(n); return f.has('incongruent_with_dominant')||f.has('low_read_support'); }
+function confidenceColor(n){ const f=nodeFlags(n); if(f.has('incongruent_with_dominant')) return 'var(--bad)'; if(f.has('stacked_locus_warning') && getMetric(n,'stack_concentration')>0.5) return 'var(--warn)'; if(f.has('negative_control_overlap')) return '#f97316'; if(f.has('low_read_support')) return 'var(--muted)'; return ''; }
+function visibleByMode(n){ const mode=qs('treeMode').value; if(mode==='eco' && !ecologicalRank(n) && !selectedSet.has(String(n.taxid)) && !childHasMatch(n)) return false; if(mode==='supported' && nodeValue(n)<=0 && !selectedSet.has(String(n.taxid)) && !childHasMatch(n)) return false; if(mode==='clean' && (nodeValue(n)<=0||isSuspect(n)) && !selectedSet.has(String(n.taxid)) && !childHasMatch(n)) return false; const min=Number(qs('minReads').value||0); if(min && getMetric(n,'hard_reads')<min && !selectedSet.has(String(n.taxid)) && !descendantSelected(n) && !childHasMatch(n)) return false; return true; }
+function expandSupported(n){ if(nodeValue(n)>0 || selectedSet.has(String(n.taxid))) expanded.add(String(n.taxid)); (n.children||[]).forEach(expandSupported); }
+function selectTaxon(taxid, replace=true, ev=null){ taxid=String(taxid); if(!byId.has(taxid)) return; if(ev && (ev.ctrlKey || ev.metaKey)){ if(selectedSet.has(taxid)) selectedSet.delete(taxid); else selectedSet.add(taxid); selected=taxid; } else if(replace){ selectedSet = new Set([taxid]); selected=taxid; } else { selected=taxid; selectedSet.add(taxid); } expandAncestors(taxid); selectedReadKey=null; location.hash=`mode=${activeMode}&selected=${encodeURIComponent(selected)}`; renderAll(); }
+function expandAncestors(t){ let n=byId.get(String(t)); while(n){ expanded.add(String(n.taxid)); n=n.parent; } }
+function toggleNode(t){ t=String(t); if(expanded.has(t)) expanded.delete(t); else expanded.add(t); renderAll(false); }
+function renderTree(){ const el=qs('tree'); el.innerHTML=''; el.appendChild(renderNode(DATA.tree,0)); }
+function renderNode(n, depth){ const li=document.createElement('li'); if(!visibleByMode(n) && !matches(n) && !childHasMatch(n)) return li; if(implausibleTaxids.has(String(n.taxid))) li.className='implausNode'; const row=document.createElement('div'); row.className='node'+(String(n.taxid)===String(selected)?' selected':'')+(selectedSet.has(String(n.taxid))?' multi':''); row.title='Click to inspect; Ctrl/Cmd-click for multi-select; double-click to collapse/expand';
+  const tw=document.createElement('span'); tw.className='twisty'; tw.textContent=(n.children||[]).length?(expanded.has(String(n.taxid))?'▾':'▸'):'•'; tw.onclick=(ev)=>{ev.stopPropagation(); toggleNode(n.taxid);};
+  const label=document.createElement('span'); label.innerHTML=`${escapeHtml(n.name)} <span class="small">${escapeHtml(n.rank)} · ${escapeHtml(n.taxid)}</span>`;
+  const badge=document.createElement('span'); badge.className='badge'; badge.textContent=`${getMetric(n,'hard_reads')} reads / ${Number(getMetric(n,'weighted_reads')).toFixed(2)} w`;
+  const ccol=confidenceColor(n); const dot=document.createElement('span'); dot.style.cssText=`display:inline-block;width:8px;height:8px;border-radius:50%;background:${ccol||'var(--good)'};margin-left:4px;flex-shrink:0;vertical-align:middle`; dot.title=ccol?`Flags: ${(n.flags||[]).join(', ')}`:'No quality flags';
+  row.append(tw,label,badge,dot); row.onclick=(ev)=>selectTaxon(n.taxid,true,ev); row.ondblclick=(ev)=>{ev.stopPropagation(); toggleNode(n.taxid);}; li.appendChild(row);
+  if(expanded.has(String(n.taxid)) || qs('search').value.trim()){ const ul=document.createElement('ul'); let kids=(n.children||[]).filter(c=>visibleByMode(c)||matches(c)||childHasMatch(c)||selectedSet.has(String(c.taxid))||descendantSelected(c)); kids.sort((a,b)=>nodeValue(b)-nodeValue(a)); const max=Number(qs('maxChildren').value||80); kids.slice(0,max).forEach(c=>ul.appendChild(renderNode(c,depth+1))); if(kids.length>max){ const more=document.createElement('li'); more.className='ellipsis'; more.textContent=`… ${kids.length-max} more children hidden here. Increase max children or search to reveal.`; ul.appendChild(more); } li.appendChild(ul); }
+  return li; }
+function selectedNode(){ return byId.get(String(selected)) || DATA.tree; }
+function selectedTaxids(){ return Array.from(selectedSet); }
+function descendants(n, out=[]){ out.push(n); (n.children||[]).forEach(c=>descendants(c,out)); return out; }
+function selectedDescendantTaxids(){ const s=new Set(); selectedTaxids().forEach(t=>{ const n=byId.get(String(t)); if(n) descendants(n,[]).forEach(x=>s.add(String(x.taxid))); }); return s; }
+function renderKpis(){ const nodes=selectedTaxids().map(t=>byId.get(String(t))).filter(Boolean); const hard=nodes.reduce((a,n)=>a+getMetric(n,'hard_reads'),0); const w=nodes.reduce((a,n)=>a+getMetric(n,'weighted_reads'),0); const breadth=Math.max(0,...nodes.map(n=>getMetric(n,'best_reference_breadth'))); const sc=Math.max(0,...nodes.map(n=>getMetric(n,'stack_concentration'))); const span=Math.max(0,...nodes.map(n=>getMetric(n,'best_reference_span'))); qs('kpis').innerHTML = kpi('Selected hard reads',hard)+kpi('Selected weighted reads',w.toFixed(2))+kpi('Best breadth',breadth.toFixed(3))+kpi('Ref span',span>0?span.toLocaleString()+' bp':'—')+kpi('Stack conc.',sc.toFixed(3)); }
+function kpi(label,value){ return `<div class="kpi"><div class="label">${escapeHtml(label)}</div><div class="value">${escapeHtml(value)}</div></div>`; }
+function renderDetail(){ const n=selectedNode(); const flags=(n.flags||[]).map(f=>`<span class="pill flag">${escapeHtml(f)}</span>`).join(''); const dmgVal=getMetric(n,'mean_damage_score'); const dmgRow=dmgVal>0?`<tr><td>Mean damage score</td><td>${Number(getMetric(n,'mean_damage_score')).toFixed(3)}</td><td>Max damage score</td><td>${Number(getMetric(n,'max_damage_score')).toFixed(3)} ${damageBar(getMetric(n,'mean_damage_score'),getMetric(n,'mean_damage_score'))}</td></tr>`:''; const isImpl=implausibleTaxids.has(String(n.taxid)); const implBtn=`<div style="margin-top:10px;display:flex;align-items:center;gap:8px"><button onclick="toggleImplausible('${String(n.taxid).replace(/'/g,"\\'")}')"> ${isImpl?'Clear implausible flag':'Mark as regionally implausible'}</button>${isImpl?'<span class="implausTag">⚠ Flagged — re-run with --blacklist '+escapeHtml(n.taxid)+' to reclassify</span>':''}</div>`; const sc=Number(getMetric(n,'stack_concentration')); const scCol=sc>0.5?'var(--bad)':sc>0.1?'var(--warn)':'var(--good)'; const spanBp=Number(getMetric(n,'best_reference_span')); qs('detail').innerHTML = `<h2>${escapeHtml(n.name)} <span class="small">${escapeHtml(n.rank)} · taxid ${escapeHtml(n.taxid)}</span></h2><div>${flags||'<span class="small">No flags for this node.</span>'}</div><table><tr><td>Hard reads</td><td>${getMetric(n,'hard_reads')}</td><td>Weighted reads</td><td>${Number(getMetric(n,'weighted_reads')).toFixed(3)}</td></tr><tr><td>Mean posterior</td><td>${Number(getMetric(n,'mean_posterior')).toFixed(3)}</td><td>Blank fraction</td><td>${Number(getMetric(n,'blank_fraction')).toFixed(3)}</td></tr><tr><td>Best breadth</td><td>${Number(getMetric(n,'best_reference_breadth')).toFixed(4)}</td><td>Ref span (bp)</td><td title="max(send)−min(sstart) on most-covered reference — narrow span with many reads = stacking">${spanBp>0?spanBp.toLocaleString()+' bp':'—'}</td></tr><tr><td>Stack conc.</td><td colspan="3"><span style="color:${scCol}">${sc.toFixed(3)}</span> <span class="small" style="color:var(--muted)">(peak depth / total reads — near 1 = stacked on single locus, near 0 = well spread)</span></td></tr>${dmgRow}</table>${implBtn}`; qs('selectionStatus').textContent = `${selectedSet.size} selected node(s): ` + selectedTaxids().map(t=>byId.get(t)?.name||t).join(', '); }
+function blankFractionBadge(bf){ const pct=Number(bf||0); if(!pct) return '-'; const col=pct>0.5?'var(--bad)':pct>0.2?'var(--warn)':'#86efac'; return `<span title="Blank fraction: ${(pct*100).toFixed(1)}%" style="display:inline-block;padding:1px 5px;border-radius:4px;background:${col};color:#0f172a;font-size:11px;font-weight:700">${(pct*100).toFixed(0)}%</span>`; }
+function renderTop(){ const min=qs('topRankSelect').value; const rows=Array.from(byId.values()).filter(n=>passesTopRank(n,min)&&getMetric(n,'hard_reads')>0).sort((a,b)=>getMetric(b,'weighted_reads')-getMetric(a,'weighted_reads')).slice(0,80); const samples=sampleOrder(); const hasDmg=rows.some(n=>getMetric(n,'mean_damage_score')>0); const hasBf=rows.some(n=>getMetric(n,'blank_fraction')>0); let html='<table><tr><th>Taxon</th><th>Rank</th><th>Hard</th><th>Weighted</th>'; samples.forEach(s=>html+=`<th title="${escapeHtml(s)}">${escapeHtml(s.length>14?s.slice(0,12)+'…':s)}</th>`); if(hasBf) html+='<th title="Blank/negative-control fraction">Blank</th>'; if(hasDmg) html+='<th title="Mean aDNA damage score (5\'C→T + 3\'G→A) / 2">Damage</th>'; html+='<th>Flags</th></tr>'; rows.forEach(n=>{ html+=`<tr class="clickable" onclick="selectTaxon('${String(n.taxid).replace(/'/g,"\\'")}')"><td>${escapeHtml(n.name)}</td><td>${escapeHtml(n.rank)}</td><td>${getMetric(n,'hard_reads')}</td><td>${Number(getMetric(n,'weighted_reads')).toFixed(2)}</td>`; samples.forEach(s=>{ const old=sample; sample=s; html+=`<td>${getMetric(n,'hard_reads')}</td>`; sample=old; }); if(hasBf){ const old=sample; sample='__ALL__'; const bf=getMetric(n,'blank_fraction'); sample=old; html+=`<td>${blankFractionBadge(bf)}</td>`; } if(hasDmg){ const d=getMetric(n,'mean_damage_score'); html+=`<td>${d>0?damageBar(d,d)+' '+Number(d).toFixed(2):'-'}</td>`; } const impl=implausibleTaxids.has(String(n.taxid))?'<span class="implausTag">implausible</span>':''; html+=`<td>${(n.flags||[]).map(escapeHtml).join('; ')}${impl}</td></tr>`; }); html+='</table>'; qs('topTable').innerHTML=html; }
+function exportTopCsv(){ const min=qs('topRankSelect').value; const rows=Array.from(byId.values()).filter(n=>passesTopRank(n,min)&&getMetric(n,'hard_reads')>0).sort((a,b)=>getMetric(b,'weighted_reads')-getMetric(a,'weighted_reads')).slice(0,200); const samples=sampleOrder(); const header=['taxid','name','rank','hard_reads','weighted_reads',...samples.map(s=>s+'_hard'),'blank_fraction','mean_damage_score','flags']; const lines=[header.join(',')]; rows.forEach(n=>{ const row=[n.taxid,'"'+String(n.name||'').replace(/"/g,'""')+'"',n.rank,getMetric(n,'hard_reads'),Number(getMetric(n,'weighted_reads')).toFixed(4)]; samples.forEach(s=>{ const old=sample; sample=s; row.push(getMetric(n,'hard_reads')); sample=old; }); const old=sample; sample='__ALL__'; row.push(Number(getMetric(n,'blank_fraction')).toFixed(4)); sample=old; row.push(Number(getMetric(n,'mean_damage_score')).toFixed(4)); row.push('"'+(n.flags||[]).join(';').replace(/"/g,'""')+'"'); lines.push(row.join(',')); }); downloadText(lines.join('\n')+'\n','fillet_top_taxa.csv','text/csv'); }
+function renderSampleComparison(){ const n=selectedNode(); let html='<table><tr><th>Sample</th><th>Hard</th><th>Weighted</th><th>Breadth</th><th>Ref span</th><th title="Peak stack depth / total reads">Stack conc.</th><th>Blank frac.</th></tr>'; sampleOrder().forEach(s=>{ const old=sample; sample=s; const sc=Number(getMetric(n,'stack_concentration')); const scCol=sc>0.5?'var(--bad)':sc>0.1?'var(--warn)':'var(--good)'; const sp=Number(getMetric(n,'best_reference_span')); html+=`<tr><td>${escapeHtml(s)}</td><td>${getMetric(n,'hard_reads')}</td><td>${Number(getMetric(n,'weighted_reads')).toFixed(3)}</td><td>${Number(getMetric(n,'best_reference_breadth')).toFixed(4)}</td><td>${sp>0?sp.toLocaleString()+' bp':'—'}</td><td style="color:${scCol}">${sc.toFixed(3)}</td><td>${Number(getMetric(n,'blank_fraction')).toFixed(3)}</td></tr>`; sample=old; }); html+='</table>'; qs('sampleComparison').innerHTML=html; }
+async function loadReads(force=false){ const limit=Number(qs('readLimit').value||250); if(!force && currentReads._for===selected+'|'+sample+'|'+limit+'|'+Array.from(selectedSet).join(',')) return currentReads; if(DATA_EMBEDDED_MODE && DATA.reads){ const wanted=selectedDescendantTaxids(); let arr=DATA.reads.filter(r=>wanted.has(String(r.assigned_taxid)) && (sample==='__ALL__'||r.sample_id===sample)); arr.sort((a,b)=>(b.posterior||0)-(a.posterior||0)); currentReads=arr.slice(0,limit); currentReads._for=selected+'|'+sample+'|'+limit+'|'+Array.from(selectedSet).join(','); return currentReads; } const taxids=encodeURIComponent(selectedTaxids().join(',')); const js=await api(`/api/reads?taxids=${taxids}&sample=${encodeURIComponent(sample)}&limit=${limit}`); currentReads=js.reads||[]; currentReads._for=selected+'|'+sample+'|'+limit+'|'+Array.from(selectedSet).join(','); return currentReads; }
+function damageBar(ct, ga){ if(ct===undefined && ga===undefined) return ''; const c=Number(ct||0).toFixed(2), g=Number(ga||0).toFixed(2); const pct=Math.round(Math.min(100,(Number(ct||0)+Number(ga||0))/2*100)); const col=pct>30?'var(--warn)':pct>10?'#fbbf24':'var(--muted)'; return `<span title="5\'C→T: ${c}  3\'G→A: ${g}" style="display:inline-block;width:36px;height:8px;background:#0b1220;border:1px solid var(--line);border-radius:3px;overflow:hidden;vertical-align:middle"><span style="display:block;height:100%;width:${pct}%;background:${col}"></span></span>`; }
+function ncbiLink(sid){ if(!sid) return ''; const m=String(sid).match(/^([A-Z]{1,2}_?[0-9]{5,}(\.[0-9]+)?)/i); if(!m) return escapeHtml(sid); return `<a href="https://www.ncbi.nlm.nih.gov/nucleotide/${encodeURIComponent(m[1])}" target="_blank" rel="noopener" style="color:var(--accent)">${escapeHtml(sid)}</a>`; }
+function copyText(text){ navigator.clipboard&&navigator.clipboard.writeText(text).then(()=>{}); }
+function renderCoveragePanel(reads){
+  const subs=new Map();
+  for(const r of reads){
+    const sid=r.best_subject_id; if(!sid||!r.best_sstart||!r.best_send) continue;
+    if(!subs.has(sid)) subs.set(sid,{name:r.best_hit_name||r.best_subject_name||sid,slen:r.best_slen||0,intervals:[]});
+    subs.get(sid).intervals.push({a:Math.min(r.best_sstart,r.best_send),b:Math.max(r.best_sstart,r.best_send),post:r.posterior||0,rid:r.read_id,idx:reads.indexOf(r)});
+  }
+  if(!subs.size){qs('covSection').innerHTML='<div class="small">No positional coverage data in current read set. Re-run BLAST with sstart/send columns to enable this panel.</div>'; return;}
+  const sorted=[...subs.entries()].sort((a,b)=>b[1].intervals.length-a[1].intervals.length);
+  let html='';
+  for(const[sid,data] of sorted.slice(0,3)) html+=renderRefCov(sid,data,reads);
+  qs('covSection').innerHTML=html||'<div class="small">No reads with reference position data found.</div>';
+}
+function renderRefCov(sid,data,reads){
+  const BINS=120; const intervals=data.intervals;
+  const slen=data.slen>0?data.slen:Math.max(...intervals.map(i=>i.b),1);
+  const bins=new Array(BINS).fill(0);
+  for(const{a,b} of intervals){ const bA=Math.max(0,Math.floor((a-1)/slen*BINS)),bB=Math.min(BINS-1,Math.floor((b-1)/slen*BINS)); for(let i=bA;i<=bB;i++) bins[i]++; }
+  const maxD=Math.max(...bins,1);
+  const starts={};
+  for(const{a} of intervals) starts[a]=(starts[a]||0)+1;
+  const maxStack=Math.max(...Object.values(starts),0);
+  const covered=bins.filter(v=>v>0).length;
+  const breadth=(covered/BINS).toFixed(3);
+  const svgW=600,svgH=64; const bw=svgW/BINS;
+  let bars=`<rect width="${svgW}" height="${svgH}" fill="#050b14"/>`;
+  for(let i=0;i<BINS;i++){
+    if(!bins[i]) continue;
+    const h=Math.max(2,(bins[i]/maxD)*svgH);
+    const frac=bins[i]/maxD;
+    const hue=Math.round(195-frac*130); const lit=Math.round(35+frac*18);
+    bars+=`<rect x="${(i*bw).toFixed(1)}" y="${(svgH-h).toFixed(1)}" width="${(bw+0.5).toFixed(1)}" height="${h.toFixed(1)}" fill="hsl(${hue},70%,${lit}%)"/>`;
+  }
+  // Depth axis label
+  bars+=`<text x="4" y="12" fill="#64748b" font-size="10">max ${maxD}</text>`;
+  const stackWarn=maxStack>5?`<span class="pill flag">⚠ ${maxStack}× stack</span>`:'';
+  const shortSid=sid.length>50?sid.slice(0,47)+'…':sid;
+  // Read interval track (up to 40 reads, stacked rows to avoid overlap)
+  const TRACK_H=10, maxTracks=6;
+  let trackSvg=''; let trackRows=[]; // each row: array of [a,b] intervals already placed
+  const showIntervals=intervals.slice(0,50);
+  for(const{a,b,post,rid,idx} of showIntervals){
+    const x1=(a-1)/slen*svgW, x2=(b-1)/slen*svgW;
+    const w=Math.max(2,x2-x1);
+    let row=-1;
+    for(let r=0;r<trackRows.length;r++){ const last=trackRows[r].at(-1); if(!last||last[1]+2<=x1){row=r;break;} }
+    if(row<0&&trackRows.length<maxTracks){row=trackRows.length;trackRows.push([]);}
+    if(row<0) continue;
+    trackRows[row].push([x1,x1+w]);
+    const alpha=0.3+post*0.7; const hue=Math.round(120+post*80);
+    trackSvg+=`<rect x="${x1.toFixed(1)}" y="${(row*TRACK_H+1).toFixed(1)}" width="${w.toFixed(1)}" height="${(TRACK_H-2).toFixed(1)}" fill="hsl(${hue},60%,45%)" opacity="${alpha.toFixed(2)}" rx="1" onclick="inspectRead(${idx},'${rid.replace(/'/g,"\\'")}:'+${idx})"/>`;
+  }
+  const trackH=Math.max(TRACK_H,(trackRows.length||1)*TRACK_H+4);
+  const trackArea=trackSvg?`<svg viewBox="0 0 ${svgW} ${trackH}" style="width:100%;height:${trackH}px;border-top:1px solid var(--line)" preserveAspectRatio="none">${trackSvg}</svg>`:'';
+  return `<div class="covPanel"><div class="covHeader"><span class="mono" style="font-size:12px;color:var(--accent)">${ncbiLink(shortSid)}</span><div style="display:flex;gap:4px;flex-wrap:wrap">${stackWarn}<span class="pill">breadth ${breadth}</span><span class="pill">${intervals.length} reads</span><span class="pill">depth ≤${maxD}</span></div></div><svg viewBox="0 0 ${svgW} ${svgH}" class="covSvg" style="height:${svgH}px" preserveAspectRatio="none">${bars}</svg>${trackArea}<div class="covAxis small"><span>1</span><span>${escapeHtml(data.name||sid)}</span><span>${slen>0?slen.toLocaleString()+' bp':'normalized'}</span></div></div>`;
+}
+async function renderCoveragePanelFromServer(){ try { const taxids=encodeURIComponent(selectedTaxids().join(',')); const js=await api(`/api/coverage?taxids=${taxids}&sample=${encodeURIComponent(sample)}&limit=5000`); if(!js.subjects||!js.subjects.length){qs('covSection').innerHTML='<div class="small">No positional coverage data for selected node(s).</div>'; return;} let html=''; for(const s of js.subjects.slice(0,3)) html+=renderRefCov(s.subject_id,{name:s.name,slen:s.slen||0,intervals:s.intervals},[]); qs('covSection').innerHTML=html; } catch(e){ qs('covSection').innerHTML=''; } }
+function renderDamagePatternChart(ct5p, ga3p, nReads){ const nPos=ct5p.length; const W=560, H=110, pad={top:14,right:12,bottom:26,left:38}; const iW=W-pad.left-pad.right, iH=H-pad.top-pad.bottom; const maxY=Math.max(0.05, ...ct5p, ...ga3p)*1.1; function px(i){ return pad.left + (i/(nPos-1||1))*iW; } function py(v){ return pad.top + iH*(1-v/maxY); } function polyline(vals,col){ const pts=vals.map((v,i)=>`${px(i).toFixed(1)},${py(v).toFixed(1)}`).join(' '); return `<polyline points="${pts}" fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="round"/>`; } function dots(vals,col){ return vals.map((v,i)=>`<circle cx="${px(i).toFixed(1)}" cy="${py(v).toFixed(1)}" r="3" fill="${col}"/>`).join(''); } const gridY=[0,maxY*0.25,maxY*0.5,maxY*0.75,maxY]; const gridLines=gridY.map(v=>`<line x1="${pad.left}" y1="${py(v).toFixed(1)}" x2="${pad.left+iW}" y2="${py(v).toFixed(1)}" stroke="#1e293b" stroke-width="1"/><text x="${pad.left-4}" y="${(py(v)+4).toFixed(1)}" text-anchor="end" font-size="9" fill="#64748b">${(v*100).toFixed(0)}%</text>`).join(''); const xLabels=[1,5,10,15].filter(x=>x<=nPos).map(x=>`<text x="${px(x-1).toFixed(1)}" y="${H-8}" text-anchor="middle" font-size="9" fill="#64748b">${x}</text>`).join(''); return `<div class="dmgPatternPanel"><div class="dmgPatternHeader"><span class="small"><b>${nReads}</b> reads contributing</span><span class="small"><span style="color:#06b6d4">■</span> 5'C→T &nbsp; <span style="color:#f97316">■</span> 3'G→A &nbsp; <span class="small">position from terminus</span></span></div><svg class="dmgPatternSvg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${gridLines}${polyline(ct5p,'#06b6d4')}${dots(ct5p,'#06b6d4')}${polyline(ga3p,'#f97316')}${dots(ga3p,'#f97316')}${xLabels}<text x="${pad.left}" y="${H-8}" text-anchor="middle" font-size="9" fill="#64748b">1</text></svg></div>`; }
+function computeDamagePatternFromReads(reads){ const N=15; const ct_c=new Array(N).fill(0), ct_d=new Array(N).fill(0), ga_c=new Array(N).fill(0), ga_d=new Array(N).fill(0); let nReads=0; for(const r of reads){ const hits=r.hits||[]; let qseq='', sseq=''; for(const h of hits){ if(h.qseq&&h.sseq){ qseq=h.qseq.toUpperCase(); sseq=h.sseq.toUpperCase(); break; } } if(!qseq||qseq.length!==sseq.length) continue; const pairs=[]; for(let i=0;i<qseq.length;i++){ if(qseq[i]!=='-'&&sseq[i]!=='-') pairs.push([qseq[i],sseq[i]]); } if(!pairs.length) continue; nReads++; for(let i=0;i<Math.min(N,pairs.length);i++){ if(pairs[i][1]==='C'){ ct_d[i]++; if(pairs[i][0]==='T') ct_c[i]++; } } const rev=[...pairs].reverse(); for(let i=0;i<Math.min(N,rev.length);i++){ if(rev[i][1]==='G'){ ga_d[i]++; if(rev[i][0]==='A') ga_c[i]++; } } } const ct5p=ct_d.map((d,i)=>d>0?ct_c[i]/d:0); const ga3p=ga_d.map((d,i)=>d>0?ga_c[i]/d:0); return {ct_5p:ct5p, ga_3p:ga3p, n_reads:nReads}; }
+function renderDamagePatternFromReads(reads){ const p=computeDamagePatternFromReads(reads); if(!p.n_reads){ qs('dmgPatternSection').innerHTML='<div class="small" style="padding:8px">No qseq/sseq data in read hits. Re-run BLAST with --with-inspection-fields to enable this panel.</div>'; return; } qs('dmgPatternSection').innerHTML=renderDamagePatternChart(p.ct_5p,p.ga_3p,p.n_reads); }
+async function renderDamagePatternFromServer(){ try { const taxids=encodeURIComponent(selectedTaxids().join(',')); const js=await api(`/api/damage_pattern?taxids=${taxids}&sample=${encodeURIComponent(sample)}&limit=10000`); if(!js||!js.n_reads){ qs('dmgPatternSection').innerHTML='<div class="small" style="padding:8px">No qseq/sseq data available for selected node(s). Re-run BLAST with --with-inspection-fields to enable this panel.</div>'; return; } qs('dmgPatternSection').innerHTML=renderDamagePatternChart(js.ct_5p,js.ga_3p,js.n_reads); } catch(e){ qs('dmgPatternSection').innerHTML=''; } }
+async function renderReads(force=false){ const allReads=await loadReads(force); if(!allReads.length){ qs('readTable').innerHTML='<div class="small">No reads embedded/fetched for selected node(s). Increase viewer read limits or use the SQLite viewer for on-demand loading.</div>'; qs('readInspect').innerHTML=''; qs('covSection').innerHTML=''; qs('dmgPatternSection').innerHTML=''; return; } if(DATA_EMBEDDED_MODE){ renderCoveragePanel(allReads); renderDamagePatternFromReads(allReads); } else { renderCoveragePanelFromServer(); renderDamagePatternFromServer(); } const reads=applyReadStatusFilter(allReads); const hasDmg=reads.some(r=>r.damage_score>0); const filterNote=reads.length<allReads.length?`<div class="small" style="margin-bottom:6px">Showing ${reads.length} of ${allReads.length} reads (filtered by status).</div>`:''; let html=`<table><tr><th>Read</th><th>Sample</th><th>Taxon</th><th>Posterior</th><th>Len</th>${hasDmg?'<th title="aDNA damage: 5\'C→T and 3\'G→A terminal deamination">Damage</th>':''}<th>Status</th><th>Best hit</th></tr>`; reads.forEach((r,i)=>{ const key=`${r.sample_id}::${r.read_id}::${i}`; const isChimeric=(r.status||'').includes('chimeric_segments:'); const dmgCell=hasDmg?`<td>${damageBar(r.damage_ct_5p,r.damage_ga_3p)} <span class="small">${r.damage_score>0?Number(r.damage_score).toFixed(2):'-'}</span></td>`:''; const shortStatus=(r.status||'').split(';').map(s=>s.startsWith('chimeric_segments:')?'<span class="flag" title="'+escapeHtml(s)+'">⚠ chimeric</span>':escapeHtml(s)).join(' '); html+=`<tr class="clickable ${selectedReadKey===key?'selectedRead':''} ${isChimeric?'chimericRead':''}" onclick="inspectRead(${i}, '${key.replace(/'/g,"\\'")}')"><td class="mono">${escapeHtml(r.read_id)}</td><td>${escapeHtml(r.sample_id)}</td><td>${escapeHtml(r.assigned_name)}</td><td>${Number(r.posterior||0).toFixed(3)}</td><td>${escapeHtml(r.read_len||'')}</td>${dmgCell}<td class="small">${shortStatus}</td><td>${escapeHtml(r.best_subject_id||'')}</td></tr>`; }); html+='</table>'; qs('readTable').innerHTML=filterNote+html; if(selectedReadKey===null && reads.length) inspectRead(0, `${reads[0].sample_id}::${reads[0].read_id}::0`); }
+window.inspectRead = function(i,key){ const r=currentReads[i]; if(!r) return; selectedReadKey=key; let seq=''; if(r.read_sequence){ const fa=`>${r.read_id}\n${wrapText(r.read_sequence,80)}`; seq=`<h3>Read sequence <button class="copyBtn" onclick="copyText(${JSON.stringify(fa)})">Copy FASTA</button></h3><div class="seqbox mono">${escapeHtml(fa)}</div>`; } let dmgRow=''; if(r.damage_score>0||r.damage_ct_5p>0||r.damage_ga_3p>0){ dmgRow=`<tr><td>aDNA damage</td><td>${damageBar(r.damage_ct_5p,r.damage_ga_3p)} 5'C→T: <b>${Number(r.damage_ct_5p||0).toFixed(3)}</b> · 3'G→A: <b>${Number(r.damage_ga_3p||0).toFixed(3)}</b> · score: <b>${Number(r.damage_score||0).toFixed(3)}</b></td></tr>`; } let emRow = r.em_refined ? `<tr><td>EM refined</td><td>Yes — assignment updated by sample-level EM pass</td></tr>` : ''; let html=`<h3>Read ${escapeHtml(r.read_id)}</h3><table><tr><th>Field</th><th>Value</th></tr><tr><td>Sample</td><td>${escapeHtml(r.sample_id||'')}</td></tr><tr><td>RELIC-LCA assignment</td><td><b>${escapeHtml(r.assigned_name||'')}</b> <span class="small">${escapeHtml(r.assigned_rank||'')} · taxid ${escapeHtml(r.assigned_taxid||'')}</span></td></tr><tr><td>Posterior / entropy</td><td>${Number(r.posterior||0).toFixed(4)} / ${Number(r.entropy||0).toFixed(4)}</td></tr><tr><td>Classic LCA of retained hits</td><td>${escapeHtml(r.lca_name||'')} <span class="small">${escapeHtml(r.lca_taxid||'')}</span></td></tr><tr><td>Status</td><td>${escapeHtml(r.status||'')}</td></tr>${dmgRow}${emRow}<tr><td>Reason</td><td>${escapeHtml(r.reason||'')}</td></tr></table>${seq}<h3>MEGAN-like retained alignment view</h3>`; const hits=r.hits||[]; if(!hits.length) html+='<div class="small">No retained alignment details were embedded/fetched for this read.</div>'; hits.forEach((h,idx)=>html+=renderHitCard(h,idx)); qs('readInspect').innerHTML=html; renderReads(false); }
+function renderHitCard(h, idx){ const ident=(h.aln_len ? `${Number(h.aln_len||0)-Number(h.mismatch||0)}/${Number(h.aln_len||0)}` : '')+` (${Number(h.pident||0).toFixed(2)}%)`; const dmgPill = h.damage_score>0 ? `<span class="pill" title="aDNA damage score: 5'C→T=${Number(h.damage_ct_5p||0).toFixed(3)}, 3'G→A=${Number(h.damage_ga_3p||0).toFixed(3)}">${damageBar(h.damage_ct_5p,h.damage_ga_3p)} dmg ${Number(h.damage_score||0).toFixed(2)}</span>` : ''; let html=`<div class="hitCard"><div class="hitHeader"><div><b>${idx+1}. ${escapeHtml(h.taxon_name||'unknown taxon')}</b> <span class="small">${escapeHtml(h.rank||'')} · taxid ${escapeHtml(h.taxid||'')}</span><div class="small mono">${ncbiLink(h.subject_id||'')}</div></div><div><span class="pill">posterior ${Number(h.hit_posterior||0).toFixed(3)}</span><span class="pill">score ${Number(h.bitscore||0).toFixed(1)}</span>${dmgPill}</div></div><div class="small" style="margin-top:6px">${escapeHtml(h.subject_name||h.subject_id||'')}</div><table><tr><td>Length</td><td>${escapeHtml(h.slen||'unknown')}</td><td>Expect</td><td>${escapeHtml(h.evalue??'')}</td></tr><tr><td>Identities</td><td>${ident}</td><td>Gaps</td><td>${escapeHtml(h.gapopen??'')}</td></tr><tr><td>Query</td><td>${escapeHtml(h.qstart??'')}-${escapeHtml(h.qend??'')} / ${escapeHtml(h.qlen??'')}</td><td>Subject</td><td>${escapeHtml(h.sstart??'')}-${escapeHtml(h.send??'')} / ${escapeHtml(h.slen??'')} ${escapeHtml(h.sstrand||'')}</td></tr></table>`; return html+renderAlignmentBlock(h)+'</div>'; }
+function renderAlignmentBlock(h){ const q=h.qseq||'', s=h.sseq||''; if(!q||!s) return `<div class="warnBox">No qseq/sseq stored for this hit. Re-run BLAST with <span class="mono">fillet run-align --with-inspection-fields 1</span>.</div>${coverageBar(h.qstart,h.qend,h.qlen)}`; const width=64; let qPos=Number(h.qstart||1), sPos=Number(h.sstart||1); const qStep=Number(h.qend||qPos)<Number(h.qstart||qPos)?-1:1, sStep=Number(h.send||sPos)<Number(h.sstart||sPos)?-1:1; let out='<div class="alignBlock mono">'; for(let i=0;i<Math.max(q.length,s.length);i+=width){ const qc=q.slice(i,i+width), sc=s.slice(i,i+width); const qStart=qPos, sStart=sPos; const qNon=countNonGap(qc), sNon=countNonGap(sc); const qEnd=qNon?qPos+qStep*(qNon-1):qPos, sEnd=sNon?sPos+sStep*(sNon-1):sPos; out+=`<div class="alignLine">Query ${padLeft(qStart,7)}  ${escapeHtml(qc)}  ${padLeft(qEnd,7)}</div><div class="alignLine matchLine">${' '.repeat(14)}${escapeHtml(midline(qc,sc))}</div><div class="alignLine">Sbjct ${padLeft(sStart,7)}  ${escapeHtml(sc)}  ${padLeft(sEnd,7)}</div><br/>`; if(qNon) qPos=qEnd+qStep; if(sNon) sPos=sEnd+sStep; } return out+'</div>'; }
+function countNonGap(x){ return Array.from(String(x||'')).filter(c=>c!=='-').length; } function midline(q,s){ let out=''; for(let i=0;i<Math.max(q.length,s.length);i++){ const a=q[i]||' ', b=s[i]||' '; out+=(a===b&&a!=='-'&&a!==' ')?'|':' '; } return out; } function padLeft(x,n){ return String(x).padStart(n,' '); } function wrapText(s,n){ const out=[]; for(let i=0;i<s.length;i+=n) out.push(s.slice(i,i+n)); return out.join('\n'); } function coverageBar(qs,qe,ql){ if(!qs||!qe||!ql) return ''; let a=Math.min(Number(qs),Number(qe)), b=Math.max(Number(qs),Number(qe)); let left=100*(a-1)/Number(ql), width=100*(b-a+1)/Number(ql); return `<div class="bar" title="query coverage"><span style="margin-left:${left}%;width:${Math.min(100-left,width)}%"></span></div>`; }
+function visibleNodes(){ const arr=[]; function rec(n,depth){ if(!visibleByMode(n)&&!matches(n)&&!childHasMatch(n)&&!selectedSet.has(String(n.taxid))) return; arr.push({n,depth}); if(expanded.has(String(n.taxid)) || qs('search').value.trim()) (n.children||[]).forEach(c=>rec(c,depth+1)); } rec(DATA.tree,0); return arr; }
+function renderGraph(){ if(activeMode!=='graph') return; const layer=qs('graphLayer'); layer.innerHTML=''; layer.setAttribute('transform',`translate(${graphX},${graphY}) scale(${graphScale})`); const rows=visibleNodes(); const pos=new Map(); rows.forEach((o,i)=>pos.set(String(o.n.taxid),{x:o.depth*210,y:i*34+20,n:o.n})); rows.forEach(o=>{ const p=pos.get(String(o.n.taxid)); if(o.n.parent && pos.has(String(o.n.parent.taxid))){ const pp=pos.get(String(o.n.parent.taxid)); const path=document.createElementNS('http://www.w3.org/2000/svg','path'); path.setAttribute('class','edge'); path.setAttribute('d',`M${pp.x+8},${pp.y} C${pp.x+70},${pp.y} ${p.x-70},${p.y} ${p.x-8},${p.y}`); layer.appendChild(path); } }); rows.forEach(o=>{ const p=pos.get(String(o.n.taxid)); const g=document.createElementNS('http://www.w3.org/2000/svg','g'); g.setAttribute('class','gnode'+(String(o.n.taxid)===String(selected)?' selected':'')+(selectedSet.has(String(o.n.taxid))?' multi':'')); g.setAttribute('transform',`translate(${p.x},${p.y})`); const c=document.createElementNS('http://www.w3.org/2000/svg','circle'); c.setAttribute('r','8'); const t=document.createElementNS('http://www.w3.org/2000/svg','text'); t.setAttribute('x','14'); t.setAttribute('y','0'); t.textContent=`${o.n.name} (${getMetric(o.n,'hard_reads')})`; g.append(c,t); g.addEventListener('pointerdown', ev=>ev.stopPropagation()); g.addEventListener('click', ev=>{ ev.stopPropagation(); selectTaxon(o.n.taxid,true,ev); }); layer.appendChild(g); }); }
+const svg = document.getElementById('graph'); svg.addEventListener('wheel', ev=>{ ev.preventDefault(); graphScale=Math.max(0.2,Math.min(4,graphScale*(ev.deltaY<0?1.12:0.88))); renderGraph(); }); svg.addEventListener('pointerdown', ev=>{ dragging=true; moved=false; lastPt=[ev.clientX,ev.clientY]; svg.setPointerCapture(ev.pointerId); }); svg.addEventListener('pointermove', ev=>{ if(!dragging) return; const dx=ev.clientX-lastPt[0], dy=ev.clientY-lastPt[1]; if(Math.abs(dx)+Math.abs(dy)>3) moved=true; graphX+=dx; graphY+=dy; lastPt=[ev.clientX,ev.clientY]; renderGraph(); }); svg.addEventListener('pointerup', ev=>{ dragging=false; setTimeout(()=>{moved=false;},0); });
+function renderKrona(){ if(activeMode!=='krona') return; const svgEl=qs('krona'), layer=qs('kronaLayer'); const w=svgEl.clientWidth||600, h=svgEl.clientHeight||500; layer.innerHTML=''; layer.setAttribute('transform',`translate(${w/2},${h/2})`); const root=byId.get(String(kronaRoot)) || DATA.tree; const maxDepth=Math.max(1,...descendants(root,[]).map(n=>depthFrom(root,n))); const ring=Math.min(w,h)/(2*(maxDepth+1)); layoutSlices(root,0,Math.PI*2,0,ring,layer,root); }
+function depthFrom(root,n){ let d=0,c=n; while(c&&c!==root){d++; c=c.parent;} return d; }
+function layoutSlices(n,a0,a1,depth,ring,layer,root){ const r0=depth*ring, r1=(depth+1)*ring; const path=document.createElementNS('http://www.w3.org/2000/svg','path'); path.setAttribute('d',arcPath(r0,r1,a0,a1)); path.setAttribute('class','kronaSlice'+(String(n.taxid)===String(selected)?' selected':'')+(selectedSet.has(String(n.taxid))?' multi':'')); path.setAttribute('fill',colorForDepth(depth)); path.addEventListener('click',ev=>{ev.stopPropagation(); selectTaxon(n.taxid,true,ev);}); path.addEventListener('dblclick',ev=>{ev.stopPropagation(); kronaRoot=String(n.taxid); selected=String(n.taxid); selectedSet=new Set([selected]); renderAll();}); const title=document.createElementNS('http://www.w3.org/2000/svg','title'); title.textContent=`${n.name} (${n.rank})\nreads: ${getMetric(n,'hard_reads')}\nweighted: ${Number(getMetric(n,'weighted_reads')).toFixed(3)}`; path.appendChild(title); layer.appendChild(path); const mid=(a0+a1)/2; if((a1-a0)>0.11 && r1>25){ const label=document.createElementNS('http://www.w3.org/2000/svg','text'); const rr=(r0+r1)/2; label.setAttribute('x',Math.cos(mid)*rr); label.setAttribute('y',Math.sin(mid)*rr); label.setAttribute('text-anchor',Math.cos(mid)>0?'start':'end'); label.textContent=n.name.slice(0,24); layer.appendChild(label); } const kids=(n.children||[]).filter(c=>nodeValue(c)>0); const total=kids.reduce((s,c)=>s+Math.max(0.0001,nodeValue(c)),0); let cur=a0; kids.forEach(c=>{ const span=(a1-a0)*(Math.max(0.0001,nodeValue(c))/Math.max(0.0001,total)); layoutSlices(c,cur,cur+span,depth+1,ring,layer,root); cur+=span; }); }
+function polar(r,a){ return [r*Math.cos(a), r*Math.sin(a)]; } function arcPath(r0,r1,a0,a1){ if(a1-a0>=Math.PI*2-1e-6) a1-=1e-6; const p0=polar(r1,a0), p1=polar(r1,a1), p2=polar(r0,a1), p3=polar(r0,a0); const large=(a1-a0)>Math.PI?1:0; return `M${p0[0]},${p0[1]} A${r1},${r1} 0 ${large} 1 ${p1[0]},${p1[1]} L${p2[0]},${p2[1]} A${r0},${r0} 0 ${large} 0 ${p3[0]},${p3[1]} Z`; } function colorForDepth(d){ const hues=[199,150,260,45,8,300,110,180,25,230]; return `hsl(${hues[d%hues.length]} 70% ${38+Math.min(16,d*3)}%)`; }
+async function extractSelected(fmt){ const taxids=selectedTaxids(); if(!taxids.length) return; if(!DATA_EMBEDDED_MODE){ window.open(`/api/extract?taxids=${encodeURIComponent(taxids.join(','))}&sample=${encodeURIComponent(sample)}&format=${fmt}`,'_blank'); return; } const reads=await loadReads(true); const lines=[]; reads.forEach(r=>{ if(r.read_sequence){ lines.push(`>${r.sample_id}|${r.read_id}|taxid=${r.assigned_taxid}|posterior=${Number(r.posterior||0).toFixed(4)}`); lines.push(r.read_sequence); } }); downloadText(lines.join('\n')+'\n', 'fillet_selected_reads.fasta', 'text/plain'); }
+function downloadText(text,name,type){ const blob=new Blob([text],{type}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000); }
+function selectFromList(){ const vals=qs('nodeList').value.split(/[;,]/).map(x=>x.trim().toLowerCase()).filter(Boolean); vals.forEach(v=>{ byId.forEach(n=>{ if(String(n.taxid).toLowerCase()===v || String(n.name).toLowerCase()===v) selectedSet.add(String(n.taxid)); }); }); if(selectedSet.size) selected=Array.from(selectedSet).at(-1); expandAncestors(selected); renderAll(); }
+function openPlotWindow(mode){ const url=location.href.split('#')[0]+`#mode=${encodeURIComponent(mode)}&selected=${encodeURIComponent(selected)}`; window.open(url, '_blank'); }
+async function renderAll(updateTree=true){ renderKpis(); renderDetail(); renderTop(); renderSampleComparison(); renderAlphaDiversity(); renderPCoA(); if(updateTree) renderTree(); renderGraph(); renderKrona(); await renderReads(false); qs('footer').textContent = `${DATA.viewer_note||''} ${DATA_EMBEDDED_MODE?'Standalone HTML mode.':'SQLite-backed mode: reads are loaded on demand.'}`; }
+// ---------- per-sample metric helper (avoids mutating global `sample`) ----------
+function getMetricS(n, s, k){ if(s==='__ALL__') return Number((n.metrics||{})[k]||0); return Number((((n.metrics||{}).by_sample||{})[s]||{})[k]||0); }
+
+// ---------- Alpha diversity ----------
+function computeAlphaDiversity(){
+  const rows=[];
+  for(const s of (DATA.samples||[])){
+    const counts=[];
+    byId.forEach(n=>{ const hr=getMetricS(n,s,'hard_reads'); if(hr>0) counts.push(hr); });
+    const total=counts.reduce((a,b)=>a+b,0);
+    if(!total) continue;
+    const probs=counts.map(c=>c/total);
+    const H=-probs.reduce((acc,p)=>p>0?acc+p*Math.log(p):acc,0);
+    const D=1-probs.reduce((acc,p)=>acc+p*p,0);
+    rows.push({s,total,obs:counts.length,H:H.toFixed(3),D:D.toFixed(3)});
+  }
+  return rows;
+}
+function renderAlphaDiversity(){
+  const rows=computeAlphaDiversity();
+  if(!rows.length){qs('alphaDivSection').innerHTML='<div class="small">No per-sample data. Run fillet classify with multiple samples.</div>';return;}
+  const maxH=Math.max(...rows.map(r=>parseFloat(r.H)),0.001);
+  let html='<table><tr><th>Sample</th><th>S (observed)</th><th>Shannon H</th><th>Simpson 1−D</th><th>Reads</th></tr>';
+  rows.forEach(r=>{
+    const bw=(parseFloat(r.H)/maxH*100).toFixed(0);
+    html+=`<tr class="clickable" onclick="selectSample('${r.s.replace(/'/g,"\\'")}')"><td>${escapeHtml(r.s)}</td><td>${r.obs}</td><td><div class="bar" style="min-width:110px;display:inline-block"><span style="width:${bw}%"></span></div> ${r.H}</td><td>${r.D}</td><td>${r.total}</td></tr>`;
+  });
+  html+='</table>';
+  qs('alphaDivSection').innerHTML=html;
+}
+function selectSample(s){ qs('sampleSelect').value=s; sample=s; selectedReadKey=null; renderAll(); }
+
+// ---------- Beta diversity / PCoA ----------
+function computePCoA(){
+  const samples=DATA.samples||[];
+  if(samples.length<3) return null;
+  const allTaxa=Array.from(byId.values());
+  const mat=samples.map(s=>allTaxa.map(n=>getMetricS(n,s,'hard_reads')));
+  const n=samples.length;
+  // Bray-Curtis dissimilarity matrix
+  const D=Array.from({length:n},()=>new Array(n).fill(0));
+  for(let i=0;i<n;i++) for(let j=i+1;j<n;j++){
+    let num=0,denom=0;
+    for(let k=0;k<allTaxa.length;k++){num+=Math.abs(mat[i][k]-mat[j][k]);denom+=mat[i][k]+mat[j][k];}
+    D[i][j]=D[j][i]=denom>0?num/denom:0;
+  }
+  // Classical MDS: double-centre D² to get B
+  const D2=D.map(r=>r.map(v=>v*v));
+  const rm=D2.map(r=>r.reduce((a,b)=>a+b,0)/n);
+  const gm=rm.reduce((a,b)=>a+b,0)/n;
+  const B=D2.map((r,i)=>r.map((v,j)=>-0.5*(v-rm[i]-rm[j]+gm)));
+  // Power iteration for top 2 eigenvectors (deflation for 2nd)
+  function pEig(M){
+    let v=M.map((_,i)=>i===0?1:0.01); let lam=0;
+    for(let it=0;it<400;it++){
+      const w=M.map(r=>r.reduce((s,x,j)=>s+x*v[j],0));
+      const nr=Math.sqrt(w.reduce((s,x)=>s+x*x,0)); if(nr<1e-14) break;
+      const nv=w.map(x=>x/nr);
+      lam=nv.reduce((s,x,i)=>s+M[i].reduce((ss,y,j)=>ss+y*nv[j],0)*x,0);
+      if(v.reduce((s,x,i)=>s+(x-nv[i])**2,0)<1e-14){v=nv;break;} v=nv;
+    }
+    return {v,lam};
+  }
+  const {v:v1,lam:l1}=pEig(B);
+  const B2=B.map((r,i)=>r.map((x,j)=>x-l1*v1[i]*v1[j]));
+  const {v:v2,lam:l2}=pEig(B2);
+  const trace=B.reduce((s,r,i)=>s+r[i],0);
+  const pct1=trace>0?(Math.max(0,l1)/trace*100).toFixed(1):'?';
+  const pct2=trace>0?(Math.max(0,l2)/trace*100).toFixed(1):'?';
+  return {samples,pc1:v1.map(x=>x*Math.sqrt(Math.max(0,l1))),pc2:v2.map(x=>x*Math.sqrt(Math.max(0,l2))),pct1,pct2};
+}
+function renderPCoA(){
+  const r=computePCoA();
+  if(!r){qs('pcoaSection').innerHTML='<div class="small">PCoA requires ≥3 samples. This dataset has '+((DATA.samples||[]).length)+' sample(s).</div>';return;}
+  const {samples,pc1,pc2,pct1,pct2}=r;
+  const W=500,H=340,pad=46;
+  const iW=W-2*pad,iH=H-2*pad;
+  const mnX=Math.min(...pc1),mxX=Math.max(...pc1),rX=(mxX-mnX)||1;
+  const mnY=Math.min(...pc2),mxY=Math.max(...pc2),rY=(mxY-mnY)||1;
+  const sx=v=>pad+(v-mnX)/rX*iW;
+  const sy=v=>H-pad-(v-mnY)/rY*iH;
+  const hues=[199,150,260,45,8,300,110,180,25,230,55,340];
+  let g=`<line x1="${pad}" y1="${sy(0).toFixed(1)}" x2="${W-pad}" y2="${sy(0).toFixed(1)}" stroke="#1e293b" stroke-width="1"/>`;
+  g+=`<line x1="${sx(0).toFixed(1)}" y1="${pad}" x2="${sx(0).toFixed(1)}" y2="${H-pad}" stroke="#1e293b" stroke-width="1"/>`;
+  g+=`<text x="${W/2}" y="${H-8}" text-anchor="middle" font-size="11" fill="#64748b">PC1 (${pct1}% variance)</text>`;
+  g+=`<text x="12" y="${H/2}" text-anchor="middle" font-size="11" fill="#64748b" transform="rotate(-90,12,${H/2})">PC2 (${pct2}%)</text>`;
+  samples.forEach((s,i)=>{
+    const cx=sx(pc1[i]).toFixed(1),cy=sy(pc2[i]).toFixed(1);
+    const col=`hsl(${hues[i%hues.length]},72%,55%)`;
+    const lbl=s.length>18?s.slice(0,16)+'…':s;
+    g+=`<circle cx="${cx}" cy="${cy}" r="7" fill="${col}" stroke="#0b1220" stroke-width="1.5" style="cursor:pointer" onclick="selectSample('${s.replace(/'/g,"\\'")}')"><title>${escapeHtml(s)}</title></circle>`;
+    g+=`<text x="${(Number(cx)+10).toFixed(1)}" y="${(Number(cy)+4).toFixed(1)}" font-size="10" fill="${col}" style="pointer-events:none">${escapeHtml(lbl)}</text>`;
+  });
+  qs('pcoaSection').innerHTML=`<div class="small" style="margin-bottom:4px">Bray-Curtis · ${samples.length} samples · classical MDS</div><svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px;height:${H}px;overflow:visible">${g}</svg>`;
+}
+
+// ---------- Implausible taxon marking (view-only; cue for --blacklist rerun) ----------
+function toggleImplausible(taxid){
+  taxid=String(taxid);
+  if(implausibleTaxids.has(taxid)) implausibleTaxids.delete(taxid); else implausibleTaxids.add(taxid);
+  renderAll();
+}
+
+// ---------- Read status filter ----------
+function applyReadStatusFilter(reads){
+  const f=(qs('readStatusFilter')||{}).value||'all';
+  if(f==='all') return reads;
+  if(f==='chimeric') return reads.filter(r=>(r.status||'').includes('chimeric_segments:'));
+  if(f==='high_entropy') return reads.filter(r=>(r.status||'').includes('high_entropy'));
+  if(f==='em_refined') return reads.filter(r=>(r.status||'').includes('em_refined'));
+  if(f==='conflicted') return reads.filter(r=>(r.status||'').includes('conflicted_cross_clade'));
+  if(f==='assigned') return reads.filter(r=>(r.status||'').startsWith('assigned'));
+  return reads;
+}
+
+init().catch(e=>{ document.body.innerHTML='<pre style="color:#fca5a5;padding:20px">Fillet viewer error: '+escapeHtml(e.stack||e)+'</pre>'; });
+</script>
+</body>
+</html>

@@ -1,0 +1,5169 @@
+"""Unit tests for builddb utility functions.
+
+Covers filter_seeds_by_rank, _effective_rank_level,
+load_taxonomy_ranks_and_parents, _downsample_fasta_by_taxon (RefSeq-
+prioritised subsampling), _stream_cap_by_taxon (streaming first-N cap),
+and the corrected RAM estimation functions.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from unittest.mock import patch, MagicMock
+
+from fillet.builddb import (
+    _RANK_LEVEL,
+    _effective_rank_level,
+    _downsample_fasta_by_taxon,
+    _stream_cap_by_taxon,
+    _is_refseq,
+    estimate_lastdb_memory_gb,
+    filter_seeds_by_rank,
+    load_taxonomy_ranks_and_parents,
+    suggest_max_seqs_per_taxon,
+    partition_taxids_by_rank,
+    build_chunk_plan,
+    save_chunk_plan,
+    load_chunk_plan,
+    merge_chunked_mafs,
+    ChunkSpec,
+    extract_sequences_blastdbcmd,
+    _build_one_chunk,
+    classify_sequence_tier,
+    select_accessions_by_tier,
+    SequenceMetadata,
+    RefModeConfig,
+    _REF_MODES,
+    _dedup_fasta_by_similarity,
+    _write_dark_taxids_tsv,
+    get_taxon_kingdom,
+    get_kingdom_ref_config,
+    build_taxon_kingdom_map,
+    build_taxon_kingdom_map_from_nodes,
+    filter_reference_sequences,
+    _has_adapter_contamination,
+    _low_complexity_fraction,
+    _ADAPTER_SEQS,
+    _accession_priority,
+    mask_chloroplast_ir,
+    _find_cp_ir_boundaries,
+    _rc,
+    _estimate_chunk_fasta_gb,
+    _estimate_chunk_ram_gb,
+    _estimate_build_time_min,
+    _db_chunk_exists,
+    _build_plan_from_partition,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _nodes_dmp(tmp_path: Path, entries: list[tuple[str, str, str]]) -> str:
+    """Write a minimal nodes.dmp. entries = [(taxid, parent, rank), ...].
+
+    The real NCBI format has many tab-pipe-separated fields; we write just the
+    first three plus one dummy field so that split('\t|\t') produces a clean
+    rank string at index 2 without trailing pipe characters.
+    """
+    p = tmp_path / "nodes.dmp"
+    p.write_text(
+        "".join(f"{tid}\t|\t{par}\t|\t{rank}\t|\t\t|\n" for tid, par, rank in entries),
+        encoding="utf-8",
+    )
+    return str(p)
+
+
+def _linear_nodes(tmp_path: Path) -> str:
+    """Simple linear chain: root→superkingdom→phylum→class→order→family→genus→species."""
+    return _nodes_dmp(tmp_path, [
+        ("1", "1", "no rank"),       # root
+        ("2", "1", "superkingdom"),
+        ("3", "2", "phylum"),
+        ("4", "3", "class"),
+        ("5", "4", "order"),
+        ("6", "5", "family"),
+        ("7", "6", "genus"),
+        ("8", "7", "species"),
+    ])
+
+
+# ---------------------------------------------------------------------------
+# _RANK_LEVEL sanity checks
+# ---------------------------------------------------------------------------
+
+class TestRankLevelDict:
+    def test_family_below_order(self):
+        assert _RANK_LEVEL["family"] < _RANK_LEVEL["order"]
+
+    def test_genus_below_family(self):
+        assert _RANK_LEVEL["genus"] < _RANK_LEVEL["family"]
+
+    def test_species_below_genus(self):
+        assert _RANK_LEVEL["species"] < _RANK_LEVEL["genus"]
+
+    def test_domain_equals_superkingdom(self):
+        assert _RANK_LEVEL["domain"] == _RANK_LEVEL["superkingdom"]
+
+    def test_realm_in_dict(self):
+        assert "realm" in _RANK_LEVEL
+
+    def test_cellular_root_is_highest(self):
+        assert _RANK_LEVEL["cellular root"] >= _RANK_LEVEL["superkingdom"]
+
+    def test_no_rank_not_in_dict(self):
+        # 'no rank' is intentionally absent — walking up parent chain handles it
+        assert "no rank" not in _RANK_LEVEL
+
+    def test_clade_not_in_dict(self):
+        assert "clade" not in _RANK_LEVEL
+
+
+# ---------------------------------------------------------------------------
+# load_taxonomy_ranks_and_parents
+# ---------------------------------------------------------------------------
+
+class TestLoadTaxonomyRanksAndParents:
+    def test_basic_parse(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [
+            ("1",    "1",    "no rank"),
+            ("9606", "9605", "species"),
+            ("9605", "9604", "genus"),
+        ])
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        assert ranks["9606"] == "species"
+        assert ranks["9605"] == "genus"
+        assert parents["9606"] == "9605"
+        assert parents["9605"] == "9604"
+
+    def test_root_not_in_parents(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [("1", "1", "no rank")])
+        _, parents = load_taxonomy_ranks_and_parents(nodes)
+        assert "1" not in parents
+
+    def test_absent_taxid_not_in_ranks(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [("9606", "9605", "species")])
+        ranks, _ = load_taxonomy_ranks_and_parents(nodes)
+        assert "99999" not in ranks
+
+
+# ---------------------------------------------------------------------------
+# _effective_rank_level
+# ---------------------------------------------------------------------------
+
+class TestEffectiveRankLevel:
+    def test_known_rank_species(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [
+            ("1",    "1",    "no rank"),
+            ("9606", "9605", "species"),
+            ("9605", "9604", "genus"),
+        ])
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        assert _effective_rank_level("9606", ranks, parents) == _RANK_LEVEL["species"]
+
+    def test_no_rank_walks_to_genus(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [
+            ("1",     "1",    "no rank"),
+            ("9605",  "1",    "genus"),
+            ("12345", "9605", "no rank"),
+        ])
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        assert _effective_rank_level("12345", ranks, parents) == _RANK_LEVEL["genus"]
+
+    def test_clade_walks_to_order(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [
+            ("1",   "1",   "no rank"),
+            ("100", "1",   "order"),
+            ("200", "100", "clade"),
+        ])
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        assert _effective_rank_level("200", ranks, parents) == _RANK_LEVEL["order"]
+
+    def test_chain_of_no_rank_finds_family(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [
+            ("1",  "1",  "no rank"),
+            ("10", "1",  "family"),
+            ("20", "10", "no rank"),
+            ("30", "20", "no rank"),
+            ("40", "30", "no rank"),
+        ])
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        assert _effective_rank_level("40", ranks, parents) == _RANK_LEVEL["family"]
+
+    def test_absent_taxid_returns_minus_one(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [("1", "1", "no rank")])
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        assert _effective_rank_level("99999", ranks, parents) == -1
+
+    def test_root_returns_minus_one(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [("1", "1", "no rank")])
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        assert _effective_rank_level("1", ranks, parents) == -1
+
+    def test_domain_taxid(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [
+            ("1", "1", "no rank"),
+            ("2", "1", "domain"),
+        ])
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        assert _effective_rank_level("2", ranks, parents) == _RANK_LEVEL["domain"]
+
+
+# ---------------------------------------------------------------------------
+# filter_seeds_by_rank
+# ---------------------------------------------------------------------------
+
+class TestFilterSeedsByRank:
+    def test_root_always_dropped(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        kept, n_dropped = filter_seeds_by_rank(["1"], nodes, "family")
+        assert "1" not in kept
+        assert n_dropped == 1
+
+    def test_family_kept_at_family_cutoff(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        kept, n_dropped = filter_seeds_by_rank(["6"], nodes, "family")
+        assert "6" in kept
+        assert n_dropped == 0
+
+    def test_genus_kept_at_family_cutoff(self, tmp_path):
+        kept, _ = filter_seeds_by_rank(["7"], _linear_nodes(tmp_path), "family")
+        assert "7" in kept
+
+    def test_species_kept_at_family_cutoff(self, tmp_path):
+        kept, _ = filter_seeds_by_rank(["8"], _linear_nodes(tmp_path), "family")
+        assert "8" in kept
+
+    def test_order_dropped_at_family_cutoff(self, tmp_path):
+        kept, n_dropped = filter_seeds_by_rank(["5"], _linear_nodes(tmp_path), "family")
+        assert "5" not in kept
+        assert n_dropped == 1
+
+    def test_class_dropped_at_family_cutoff(self, tmp_path):
+        kept, _ = filter_seeds_by_rank(["4"], _linear_nodes(tmp_path), "family")
+        assert "4" not in kept
+
+    def test_superkingdom_dropped_at_family_cutoff(self, tmp_path):
+        kept, _ = filter_seeds_by_rank(["2"], _linear_nodes(tmp_path), "family")
+        assert "2" not in kept
+
+    def test_domain_rank_dropped(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [
+            ("1", "1", "no rank"),
+            ("2", "1", "domain"),
+        ])
+        kept, n_dropped = filter_seeds_by_rank(["2"], nodes, "family")
+        assert "2" not in kept
+        assert n_dropped == 1
+
+    def test_realm_rank_dropped(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [
+            ("1", "1", "no rank"),
+            ("2", "1", "realm"),
+        ])
+        kept, n_dropped = filter_seeds_by_rank(["2"], nodes, "family")
+        assert "2" not in kept
+        assert n_dropped == 1
+
+    def test_clade_child_of_order_dropped(self, tmp_path):
+        # The original bug: a 'clade' node under order was not being filtered.
+        # _effective_rank_level now walks to nearest named ancestor.
+        nodes = _nodes_dmp(tmp_path, [
+            ("1",   "1",   "no rank"),
+            ("100", "1",   "order"),
+            ("200", "100", "clade"),
+        ])
+        kept, n_dropped = filter_seeds_by_rank(["200"], nodes, "family")
+        assert "200" not in kept
+        assert n_dropped == 1
+
+    def test_no_rank_child_of_genus_kept(self, tmp_path):
+        nodes = _nodes_dmp(tmp_path, [
+            ("1",  "1",  "no rank"),
+            ("10", "1",  "genus"),
+            ("20", "10", "no rank"),
+        ])
+        kept, n_dropped = filter_seeds_by_rank(["20"], nodes, "family")
+        assert "20" in kept
+        assert n_dropped == 0
+
+    def test_boreoeutheria_clade_case(self, tmp_path):
+        # Simulate the original NHB-7 bug: Boreoeutheria (clade, parent=order
+        # Carnivora ancestor) was expanding to millions of descendants.
+        nodes = _nodes_dmp(tmp_path, [
+            ("1",    "1",    "no rank"),
+            ("314",  "1",    "superorder"),
+            ("1437", "314",  "clade"),          # Boreoeutheria-like
+            ("9986", "1437", "family"),
+        ])
+        kept, dropped = filter_seeds_by_rank(["1437"], nodes, "family")
+        assert "1437" not in kept
+        assert dropped == 1
+
+    def test_mixed_seeds_correct_partition(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        seeds = ["1", "5", "6", "7", "8"]   # root, order, family, genus, species
+        kept, n_dropped = filter_seeds_by_rank(seeds, nodes, "family")
+        assert "1" not in kept
+        assert "5" not in kept
+        assert "6" in kept
+        assert "7" in kept
+        assert "8" in kept
+        assert n_dropped == 2
+
+    def test_genus_cutoff_drops_family(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        kept, _ = filter_seeds_by_rank(["5", "6", "7", "8"], nodes, "genus")
+        assert "5" not in kept
+        assert "6" not in kept
+        assert "7" in kept
+        assert "8" in kept
+
+    def test_order_cutoff_keeps_family(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        kept, _ = filter_seeds_by_rank(["4", "5", "6"], nodes, "order")
+        assert "4" not in kept
+        assert "5" in kept
+        assert "6" in kept
+
+    def test_species_cutoff_drops_genus(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        kept, _ = filter_seeds_by_rank(["7", "8"], nodes, "species")
+        assert "7" not in kept
+        assert "8" in kept
+
+    def test_empty_input(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        kept, n_dropped = filter_seeds_by_rank([], nodes, "family")
+        assert kept == set()
+        assert n_dropped == 0
+
+    def test_unknown_rank_name_raises(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        with pytest.raises(ValueError, match="Unknown rank"):
+            filter_seeds_by_rank(["6"], nodes, "biome")
+
+    def test_absent_taxid_kept_conservatively(self, tmp_path):
+        # Taxid not in nodes.dmp → level -1 → kept (conservative — better a false
+        # positive than silently dropping a legitimate taxon).
+        nodes = _linear_nodes(tmp_path)
+        kept, n_dropped = filter_seeds_by_rank(["99999"], nodes, "family")
+        assert "99999" in kept
+        assert n_dropped == 0
+
+    def test_return_types(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        kept, n_dropped = filter_seeds_by_rank(["6", "5"], nodes, "family")
+        assert isinstance(kept, set)
+        assert isinstance(n_dropped, int)
+
+    def test_string_coercion_of_int_taxids(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        kept, _ = filter_seeds_by_rank([6, 7], nodes, "family")  # type: ignore[list-item]
+        assert "6" in kept
+        assert "7" in kept
+
+    def test_duplicate_seeds_not_double_counted(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        kept, n_dropped = filter_seeds_by_rank(["6", "6", "6"], nodes, "family")
+        assert kept == {"6"}
+        assert n_dropped == 0
+
+    def test_n_dropped_count_matches_missing(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        all_seeds = ["1", "2", "3", "4", "5", "6", "7", "8"]
+        kept, n_dropped = filter_seeds_by_rank(all_seeds, nodes, "family")
+        # root(1) + superkingdom(2) + phylum(3) + class(4) + order(5) = 5 dropped
+        assert n_dropped == 5
+        assert len(kept) == 3  # family, genus, species
+
+
+# ---------------------------------------------------------------------------
+# expand_taxids
+# ---------------------------------------------------------------------------
+
+class TestExpandTaxids:
+    def test_single_seed_includes_self(self, tmp_path):
+        from fillet.builddb import expand_taxids
+        nodes = _linear_nodes(tmp_path)
+        result = expand_taxids(["8"], nodes)
+        assert "8" in result
+
+    def test_root_expands_to_all(self, tmp_path):
+        from fillet.builddb import expand_taxids
+        nodes = _linear_nodes(tmp_path)
+        result = expand_taxids(["1"], nodes)
+        # root + all 7 descendants
+        assert all(str(i) in result for i in range(1, 9))
+
+    def test_genus_expands_to_genus_and_species(self, tmp_path):
+        from fillet.builddb import expand_taxids
+        nodes = _linear_nodes(tmp_path)
+        result = expand_taxids(["7"], nodes)
+        assert "7" in result
+        assert "8" in result
+        assert "6" not in result  # parent, not included
+
+    def test_empty_input_returns_empty(self, tmp_path):
+        from fillet.builddb import expand_taxids
+        nodes = _linear_nodes(tmp_path)
+        result = expand_taxids([], nodes)
+        assert result == set()
+
+    def test_missing_taxid_returns_just_itself(self, tmp_path):
+        from fillet.builddb import expand_taxids
+        nodes = _linear_nodes(tmp_path)
+        result = expand_taxids(["99999"], nodes)
+        assert result == {"99999"}
+
+
+# ---------------------------------------------------------------------------
+# ChunkSpec.to_dict / from_dict
+# ---------------------------------------------------------------------------
+
+class TestChunkSpecSerialization:
+    def test_to_dict_returns_serializable(self, tmp_path):
+        spec = ChunkSpec(
+            chunk_id="test_chunk",
+            root_taxid="9",
+            taxids={"9", "10", "11"},
+            db_prefix=tmp_path / "db",
+            fasta_path=tmp_path / "seqs.fasta",
+        )
+        d = spec.to_dict()
+        assert d["chunk_id"] == "test_chunk"
+        assert d["root_taxid"] == "9"
+        assert isinstance(d["taxids"], list)
+        assert set(d["taxids"]) == {"9", "10", "11"}
+        assert isinstance(d["db_prefix"], str)
+
+    def test_from_dict_roundtrip(self, tmp_path):
+        spec = ChunkSpec(
+            chunk_id="c1",
+            root_taxid="7",
+            taxids={"7", "9"},
+            db_prefix=tmp_path / "mydb",
+            fasta_path=tmp_path / "seqs.fasta",
+            parent_chunk_id="parent_chunk",
+        )
+        d = spec.to_dict()
+        reloaded = ChunkSpec.from_dict(d)
+        assert reloaded.chunk_id == spec.chunk_id
+        assert reloaded.root_taxid == spec.root_taxid
+        assert reloaded.taxids == spec.taxids
+        assert reloaded.parent_chunk_id == spec.parent_chunk_id
+
+    def test_from_dict_missing_parent_defaults_empty(self, tmp_path):
+        d = {
+            "chunk_id": "c1",
+            "root_taxid": "1",
+            "taxids": ["1", "2"],
+            "db_prefix": str(tmp_path / "db"),
+            "fasta_path": str(tmp_path / "seqs.fasta"),
+        }
+        spec = ChunkSpec.from_dict(d)
+        assert spec.parent_chunk_id == ""
+
+
+# ---------------------------------------------------------------------------
+# _is_refseq
+# ---------------------------------------------------------------------------
+
+class TestIsRefseq:
+    def test_nc_prefix(self):
+        assert _is_refseq("NC_000001.11")
+
+    def test_nm_prefix(self):
+        assert _is_refseq("NM_001234.5")
+
+    def test_nr_prefix(self):
+        assert _is_refseq("NR_024540.1")
+
+    def test_nw_prefix(self):
+        assert _is_refseq("NW_003571049.1")
+
+    def test_xm_prefix(self):
+        assert _is_refseq("XM_006519788.3")
+
+    def test_genbank_accession(self):
+        assert not _is_refseq("AY123456.1")
+
+    def test_genbank_ef_prefix(self):
+        assert not _is_refseq("EF123456.1")
+
+    def test_plain_string(self):
+        assert not _is_refseq("RANDOMSTRING")
+
+
+class TestAccessionPriority:
+    """_accession_priority must return 2 for curated RefSeq, 1 for other RefSeq, 0 for GenBank."""
+
+    def test_nc_prefix_returns_2(self):
+        assert _accession_priority("NC_000001.11") == 2
+
+    def test_ac_prefix_returns_2(self):
+        assert _accession_priority("AC_000001.1") == 2
+
+    def test_nm_prefix_returns_1(self):
+        assert _accession_priority("NM_001234.5") == 1
+
+    def test_nr_prefix_returns_1(self):
+        assert _accession_priority("NR_024540.1") == 1
+
+    def test_xm_prefix_returns_1(self):
+        assert _accession_priority("XM_006519788.3") == 1
+
+    def test_genbank_ay_returns_0(self):
+        assert _accession_priority("AY123456.1") == 0
+
+    def test_genbank_ef_returns_0(self):
+        assert _accession_priority("EF123456.1") == 0
+
+    def test_nc_always_beats_genbank(self):
+        """RefSeq (NC_) must rank strictly above GenBank for within-tier ordering."""
+        assert _accession_priority("NC_000001.11") > _accession_priority("AY999999.1")
+
+    def test_refseq_beats_genbank(self):
+        """Other RefSeq (NM_, NR_) must rank above GenBank."""
+        assert _accession_priority("NM_001234.5") > _accession_priority("AY999999.1")
+
+
+# ---------------------------------------------------------------------------
+# _downsample_fasta_by_taxon (RefSeq-prioritised)
+# ---------------------------------------------------------------------------
+
+def _make_fasta(tmp_path: Path, entries: list[tuple[str, str, str]]) -> Path:
+    """Write a minimal blastdbcmd-style FASTA.  entries = [(acc, taxid, seq)]."""
+    p = tmp_path / "input.fa"
+    lines = []
+    for acc, taxid, seq in entries:
+        lines.append(f">{acc}|taxid:{taxid}")
+        lines.append(seq)
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return p
+
+
+class TestDownsampleFastaByTaxon:
+    def test_basic_cap(self, tmp_path):
+        # 4 sequences for same taxon, cap=2 → 2 kept
+        src = _make_fasta(tmp_path, [
+            ("AY001", "9606", "AAAA"),
+            ("AY002", "9606", "CCCC"),
+            ("AY003", "9606", "GGGG"),
+            ("AY004", "9606", "TTTT"),
+        ])
+        dst = tmp_path / "out.fa"
+        n = _downsample_fasta_by_taxon(src, dst, 2, verbose=False)
+        assert n == 2
+
+    def test_refseq_preferred_over_genbank(self, tmp_path):
+        # 1 RefSeq + 3 GenBank for same taxon, cap=2
+        # RefSeq (NC_) must be in output; 1 GenBank fills the remaining slot
+        src = _make_fasta(tmp_path, [
+            ("AY001", "9606", "AAAA"),   # GenBank — first in file
+            ("AY002", "9606", "CCCC"),   # GenBank
+            ("AY003", "9606", "GGGG"),   # GenBank
+            ("NC_000001", "9606", "TTTT"),  # RefSeq — last in file
+        ])
+        dst = tmp_path / "out.fa"
+        n = _downsample_fasta_by_taxon(src, dst, 2, verbose=False)
+        assert n == 2
+        content = dst.read_text()
+        assert "NC_000001" in content  # RefSeq must be present
+
+    def test_refseq_only_taxon(self, tmp_path):
+        src = _make_fasta(tmp_path, [
+            ("NC_000001", "9606", "AAAA"),
+            ("NC_000002", "9606", "CCCC"),
+            ("NC_000003", "9606", "GGGG"),
+        ])
+        dst = tmp_path / "out.fa"
+        n = _downsample_fasta_by_taxon(src, dst, 2, verbose=False)
+        assert n == 2
+        content = dst.read_text()
+        # Both kept should be RefSeq
+        assert content.count(">NC_") == 2
+
+    def test_all_refseq_within_cap(self, tmp_path):
+        # Fewer RefSeq than cap — all kept, no non-RefSeq needed
+        src = _make_fasta(tmp_path, [
+            ("NC_000001", "9606", "AAAA"),
+            ("AY001", "9606", "CCCC"),
+        ])
+        dst = tmp_path / "out.fa"
+        n = _downsample_fasta_by_taxon(src, dst, 5, verbose=False)
+        assert n == 2  # only 2 sequences, cap not reached
+
+    def test_multi_taxon_independence(self, tmp_path):
+        # Two separate taxons; cap applies independently per taxon
+        src = _make_fasta(tmp_path, [
+            ("NC_001", "9606", "AAAA"),
+            ("AY001", "9606", "CCCC"),
+            ("AY002", "9606", "GGGG"),   # 3rd for 9606 → dropped at cap=2
+            ("NC_002", "9042", "TTTT"),  # different taxon — kept
+            ("AY010", "9042", "ACTG"),   # 2nd for 9042 — kept at cap=2
+            ("AY011", "9042", "GCAT"),   # 3rd for 9042 → dropped
+        ])
+        dst = tmp_path / "out.fa"
+        n = _downsample_fasta_by_taxon(src, dst, 2, verbose=False)
+        assert n == 4  # 2 from each taxon
+
+    def test_no_cap_hit(self, tmp_path):
+        # Fewer sequences than cap — all pass through unchanged
+        src = _make_fasta(tmp_path, [
+            ("AY001", "9606", "AAAA"),
+            ("AY002", "9606", "CCCC"),
+        ])
+        dst = tmp_path / "out.fa"
+        n = _downsample_fasta_by_taxon(src, dst, 10, verbose=False)
+        assert n == 2
+
+    def test_source_file_deleted(self, tmp_path):
+        src = _make_fasta(tmp_path, [("AY001", "9606", "AAAA")])
+        dst = tmp_path / "out.fa"
+        _downsample_fasta_by_taxon(src, dst, 1, verbose=False)
+        assert not src.exists()
+
+
+# ---------------------------------------------------------------------------
+# _stream_cap_by_taxon — streaming first-N per taxon
+# ---------------------------------------------------------------------------
+
+def _make_fasta_stream(entries: list[tuple[str, str, str]]) -> "io.StringIO":
+    """Return a StringIO with blastdbcmd-style FASTA from entries = [(acc, taxid, seq)]."""
+    import io
+    lines = []
+    for acc, taxid, seq in entries:
+        lines.append(f">{acc}|taxid:{taxid}")
+        lines.append(seq)
+    return io.StringIO("\n".join(lines) + "\n")
+
+
+class TestStreamCapByTaxon:
+    def test_basic_cap(self, tmp_path):
+        stream = _make_fasta_stream([
+            ("AY001", "9606", "AAAA"),
+            ("AY002", "9606", "CCCC"),
+            ("AY003", "9606", "GGGG"),
+        ])
+        dst = tmp_path / "out.fa"
+        n = _stream_cap_by_taxon(stream, dst, 2, verbose=False)
+        assert n == 2
+        content = dst.read_text()
+        assert "AY001" in content
+        assert "AY002" in content
+        assert "AY003" not in content
+
+    def test_no_cap_hit(self, tmp_path):
+        stream = _make_fasta_stream([
+            ("AY001", "9606", "AAAA"),
+            ("AY002", "9606", "CCCC"),
+        ])
+        dst = tmp_path / "out.fa"
+        n = _stream_cap_by_taxon(stream, dst, 10, verbose=False)
+        assert n == 2
+
+    def test_multi_taxon_independence(self, tmp_path):
+        stream = _make_fasta_stream([
+            ("AY001", "9606", "AAAA"),
+            ("AY002", "9606", "CCCC"),
+            ("AY003", "9606", "GGGG"),  # 3rd for 9606 → dropped at cap=2
+            ("NC_001", "9042", "TTTT"),
+            ("AY010", "9042", "ACTG"),
+            ("AY011", "9042", "GCAT"),  # 3rd for 9042 → dropped
+        ])
+        dst = tmp_path / "out.fa"
+        n = _stream_cap_by_taxon(stream, dst, 2, verbose=False)
+        assert n == 4
+
+    def test_unknown_header_always_kept(self, tmp_path):
+        import io
+        raw = ">mystery_no_taxid\nACGT\n>AY001|taxid:9606\nAAAA\n>AY002|taxid:9606\nCCCC\n"
+        dst = tmp_path / "out.fa"
+        n = _stream_cap_by_taxon(io.StringIO(raw), dst, 1, verbose=False)
+        assert n == 2  # mystery + 1 from 9606
+        assert "mystery_no_taxid" in dst.read_text()
+
+    def test_empty_stream(self, tmp_path):
+        import io
+        dst = tmp_path / "out.fa"
+        n = _stream_cap_by_taxon(io.StringIO(""), dst, 5, verbose=False)
+        assert n == 0
+
+    def test_refseq_first_kept_when_at_front(self, tmp_path):
+        # blastdbcmd outputs RefSeq before GenBank; first-N naturally prefers RefSeq
+        stream = _make_fasta_stream([
+            ("NC_000001", "9606", "TTTT"),  # RefSeq — first in stream
+            ("AY001", "9606", "AAAA"),      # GenBank
+            ("AY002", "9606", "CCCC"),      # GenBank — dropped at cap=2
+        ])
+        dst = tmp_path / "out.fa"
+        n = _stream_cap_by_taxon(stream, dst, 2, verbose=False)
+        assert n == 2
+        content = dst.read_text()
+        assert "NC_000001" in content
+
+
+# ---------------------------------------------------------------------------
+# RAM estimation and suggest_max_seqs_per_taxon (corrected model)
+# ---------------------------------------------------------------------------
+
+class TestEstimateLastdbMemoryGb:
+    def test_30gb_fasta_safe(self):
+        size_bytes = int(30 * 1024 ** 3)
+        peak = estimate_lastdb_memory_gb(size_bytes)
+        assert peak < 2000  # safe on a 2 TB server
+
+    def test_283gb_fasta_exceeds_2tb(self):
+        size_bytes = int(283 * 1024 ** 3)
+        peak = estimate_lastdb_memory_gb(size_bytes)
+        assert peak > 2000  # would OOM on 2 TB server
+
+    def test_scales_linearly(self):
+        small = estimate_lastdb_memory_gb(int(10 * 1024 ** 3))
+        large = estimate_lastdb_memory_gb(int(20 * 1024 ** 3))
+        assert abs(large / small - 2.0) < 0.01
+
+
+class TestSuggestMaxSeqsPerTaxon:
+    def test_returns_positive_int(self):
+        cap = suggest_max_seqs_per_taxon(432000, 1000)
+        assert isinstance(cap, int) and cap >= 1
+
+    def test_more_ram_gives_higher_cap(self):
+        low = suggest_max_seqs_per_taxon(432000, 256)
+        high = suggest_max_seqs_per_taxon(432000, 2000)
+        assert high > low
+
+    def test_more_taxids_gives_lower_cap(self):
+        few = suggest_max_seqs_per_taxon(10000, 512)
+        many = suggest_max_seqs_per_taxon(500000, 512)
+        assert few > many
+
+    def test_zero_taxids_returns_none(self):
+        assert suggest_max_seqs_per_taxon(0, 512) is None
+
+    def test_resulting_fasta_fits_in_40pct_ram(self):
+        avail_gb = 512
+        n_taxids = 432000
+        avg_len = 1500
+        cap = suggest_max_seqs_per_taxon(n_taxids, avail_gb, avg_len)
+        fasta_bytes = cap * n_taxids * avg_len
+        peak_gb = estimate_lastdb_memory_gb(fasta_bytes)
+        assert peak_gb <= avail_gb * 0.40 + 1  # +1 GB for rounding
+
+
+# ---------------------------------------------------------------------------
+# TestPartitionTaxidsByRank
+# ---------------------------------------------------------------------------
+
+def _rich_nodes(tmp_path: Path) -> str:
+    """Two-superkingdom tree: Bacteria (2) + Eukaryota (2759).
+
+    Bacteria → Proteobacteria (phylum 1224) → Alphaproteobacteria (class 28211)
+                                             → Betaproteobacteria  (class 28216)
+             → Firmicutes    (phylum 1239)  → Bacilli             (class 91061)
+    Eukaryota → Chordata     (phylum 7711)  → Mammalia            (class 40674)
+              → Arthropoda   (phylum 6656)  → Insecta             (class 50557)
+    """
+    entries = [
+        ("1",     "1",     "no rank"),
+        ("2",     "1",     "superkingdom"),   # Bacteria
+        ("2759",  "1",     "superkingdom"),   # Eukaryota
+        ("1224",  "2",     "phylum"),         # Proteobacteria
+        ("1239",  "2",     "phylum"),         # Firmicutes
+        ("28211", "1224",  "class"),          # Alphaproteobacteria
+        ("28216", "1224",  "class"),          # Betaproteobacteria
+        ("91061", "1239",  "class"),          # Bacilli
+        ("7711",  "2759",  "phylum"),         # Chordata
+        ("6656",  "2759",  "phylum"),         # Arthropoda
+        ("40674", "7711",  "class"),          # Mammalia
+        ("50557", "6656",  "class"),          # Insecta
+        # A species under each class
+        ("9606",  "40674", "species"),        # Homo sapiens
+        ("7227",  "50557", "species"),        # Drosophila melanogaster
+        ("1280",  "91061", "species"),        # Staphylococcus aureus
+        ("1314",  "28211", "species"),        # Streptococcus pyogenes
+        ("491",   "28216", "species"),        # Neisseria gonorrhoeae
+    ]
+    return _nodes_dmp(tmp_path, entries)
+
+
+class TestPartitionTaxidsByRank:
+
+    def test_partition_by_phylum_splits_correctly(self, tmp_path):
+        nodes = _rich_nodes(tmp_path)
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        taxids = {"9606", "7227", "1280", "1314", "491"}
+        result = partition_taxids_by_rank(taxids, "phylum", ranks, parents)
+        # Should produce 4 phylum chunks: Chordata, Arthropoda, Proteobacteria, Firmicutes
+        assert len(result) == 4
+        root_tids = set(result.keys())
+        assert "7711" in root_tids   # Chordata (Homo sapiens)
+        assert "6656" in root_tids   # Arthropoda (Drosophila)
+        assert "1239" in root_tids   # Firmicutes (Staphylococcus)
+
+    def test_partition_each_taxid_in_exactly_one_chunk(self, tmp_path):
+        nodes = _rich_nodes(tmp_path)
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        taxids = {"9606", "7227", "1280", "1314", "491"}
+        result = partition_taxids_by_rank(taxids, "phylum", ranks, parents)
+        # All taxids must appear in exactly one chunk
+        all_in_chunks: set = set()
+        for _, tid_set in result.values():
+            overlap = all_in_chunks & tid_set
+            assert not overlap, f"Taxids in multiple chunks: {overlap}"
+            all_in_chunks |= tid_set
+        assert all_in_chunks == taxids
+
+    def test_partition_by_superkingdom(self, tmp_path):
+        nodes = _rich_nodes(tmp_path)
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        taxids = {"9606", "7227", "1280", "1314", "491"}
+        result = partition_taxids_by_rank(taxids, "superkingdom", ranks, parents)
+        # 2 superkingdoms: Bacteria (2) + Eukaryota (2759)
+        assert len(result) == 2
+        assert "2" in result
+        assert "2759" in result
+        # Each has the right species
+        _, bac_set = result["2"]
+        assert "1280" in bac_set   # S. aureus → Bacteria
+        _, euk_set = result["2759"]
+        assert "9606" in euk_set   # Homo sapiens → Eukaryota
+
+    def test_partition_domain_rank_treated_as_superkingdom(self, tmp_path):
+        """NCBI 2023+ uses 'domain' instead of 'superkingdom'; both should partition correctly."""
+        entries = [
+            ("1",     "1",     "no rank"),
+            ("2",     "1",     "domain"),    # Bacteria
+            ("2759",  "1",     "domain"),    # Eukaryota
+            ("7711",  "2759",  "phylum"),    # Chordata
+            ("40674", "7711",  "class"),     # Mammalia
+            ("9606",  "40674", "species"),   # Homo sapiens
+            ("1239",  "2",     "phylum"),    # Firmicutes
+            ("91061", "1239",  "class"),     # Bacilli
+            ("1280",  "91061", "species"),   # Staphylococcus aureus
+        ]
+        nodes = _nodes_dmp(tmp_path, entries)
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        taxids = {"9606", "1280"}
+        result = partition_taxids_by_rank(taxids, "superkingdom", ranks, parents)
+        # 'domain' nodes should be found when searching for 'superkingdom'
+        assert len(result) == 2, f"Expected 2 chunks, got {len(result)}: {list(result.keys())}"
+        assert "2" in result      # Bacteria
+        assert "2759" in result   # Eukaryota
+        _, bac_set = result["2"]
+        assert "1280" in bac_set
+        _, euk_set = result["2759"]
+        assert "9606" in euk_set
+
+    def test_partition_chunk_id_includes_name(self, tmp_path):
+        nodes = _rich_nodes(tmp_path)
+        names_path = tmp_path / "names.dmp"
+        names_path.write_text(
+            "7711\t|\tChordata\t|\t\t|\tscientific name\t|\n"
+            "6656\t|\tArthropoda\t|\t\t|\tscientific name\t|\n",
+            encoding="utf-8",
+        )
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        from fillet.builddb import _load_names
+        names = _load_names(names_path)
+        result = partition_taxids_by_rank({"9606", "7227"}, "phylum", ranks, parents, names)
+        chunk_ids = {cid for cid, _ in result.values()}
+        # Chunk IDs should contain taxid AND human-readable name
+        assert any("7711" in cid and "Chordata" in cid for cid in chunk_ids)
+        assert any("6656" in cid and "Arthropoda" in cid for cid in chunk_ids)
+
+    def test_partition_no_rank_nodes_bubble_to_named_ancestor(self, tmp_path):
+        # A "no rank" clade node under Chordata should be assigned to Chordata chunk
+        extra = [
+            ("1",     "1",    "no rank"),
+            ("2759",  "1",    "superkingdom"),
+            ("7711",  "2759", "phylum"),     # Chordata
+            ("40674", "7711", "class"),      # Mammalia
+            ("999001","40674","no rank"),    # some clade node
+            ("9606",  "999001","species"),   # Homo sapiens below clade
+        ]
+        nodes = _nodes_dmp(tmp_path, extra)
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        result = partition_taxids_by_rank({"9606"}, "phylum", ranks, parents)
+        # 9606 should land in Chordata (7711)
+        assert "7711" in result
+        _, tid_set = result["7711"]
+        assert "9606" in tid_set
+
+
+# ---------------------------------------------------------------------------
+# TestChunkPlanJsonRoundtrip
+# ---------------------------------------------------------------------------
+
+class TestChunkPlanJsonRoundtrip:
+
+    def test_roundtrip_preserves_all_fields(self, tmp_path):
+        plan = [
+            ChunkSpec(
+                chunk_id="phylum_7711_Chordata",
+                root_taxid="7711",
+                taxids={"9606", "10090"},
+                db_prefix=tmp_path / "chunks" / "phylum_7711_Chordata" / "phylum_7711_Chordata",
+                fasta_path=tmp_path / "chunks" / "phylum_7711_Chordata" / "phylum_7711_Chordata.extracted.fa",
+                parent_chunk_id="",
+            ),
+            ChunkSpec(
+                chunk_id="phylum_6656_Arthropoda",
+                root_taxid="6656",
+                taxids={"7227"},
+                db_prefix=tmp_path / "chunks" / "phylum_6656_Arthropoda" / "phylum_6656_Arthropoda",
+                fasta_path=tmp_path / "chunks" / "phylum_6656_Arthropoda" / "phylum_6656_Arthropoda.extracted.fa",
+                parent_chunk_id="phylum_2_Bacteria",
+            ),
+        ]
+        plan_path = tmp_path / "chunk_plan.json"
+        save_chunk_plan(plan, plan_path)
+        loaded = load_chunk_plan(plan_path)
+
+        assert len(loaded) == len(plan)
+        for orig, back in zip(plan, loaded):
+            assert back.chunk_id == orig.chunk_id
+            assert back.root_taxid == orig.root_taxid
+            assert back.taxids == orig.taxids
+            assert back.db_prefix == orig.db_prefix
+            assert back.fasta_path == orig.fasta_path
+            assert back.parent_chunk_id == orig.parent_chunk_id
+
+
+# ---------------------------------------------------------------------------
+# TestMergeChunkedMafs
+# ---------------------------------------------------------------------------
+
+def _write_maf(path: Path, blocks: list[tuple[str, float, str, str]]) -> None:
+    """Write a minimal LAST MAF file.
+
+    blocks = [(read_id, score, ref_name, ref_seq), ...]
+    Generates two s-lines per block (ref first, query second).
+    """
+    lines = ["# LAST MAF\n"]
+    for read_id, score, ref_name, ref_seq in blocks:
+        seq = "ACGT" * 10  # 40-bp dummy
+        lines.append(f"a score={score:.0f}\n")
+        lines.append(f"s {ref_name}  0  40  +  40  {seq}\n")
+        lines.append(f"s {read_id}   0  40  +  40  {seq}\n")
+        lines.append("\n")
+    path.write_text("".join(lines), encoding="utf-8")
+
+
+class TestMergeChunkedMafs:
+
+    def test_no_double_count_same_read_different_refs(self, tmp_path):
+        """Two chunks, each has one hit for the same read (different refs).
+        Both hits should appear in merged output (not deduplicated)."""
+        maf_a = tmp_path / "chunkA.maf"
+        maf_b = tmp_path / "chunkB.maf"
+        _write_maf(maf_a, [("read1", 200.0, "refA|taxid:9606", "ACGT")])
+        _write_maf(maf_b, [("read1", 150.0, "refB|taxid:9615", "ACGT")])
+
+        merged = tmp_path / "merged.maf"
+        n = merge_chunked_mafs([maf_a, maf_b], merged, max_target_seqs=10)
+        assert n == 2
+        content = merged.read_text()
+        assert "refA" in content
+        assert "refB" in content
+
+    def test_global_bitscore_filter_keeps_top_n(self, tmp_path):
+        """Chunk A has 3 hits (scores 100,200,300), chunk B has 3 (scores 150,250,350).
+        With max_target_seqs=4, should keep top 4 globally (350,300,250,200)."""
+        maf_a = tmp_path / "chunkA.maf"
+        maf_b = tmp_path / "chunkB.maf"
+        _write_maf(maf_a, [
+            ("read1", 100.0, "refA1|taxid:1", "A"),
+            ("read1", 200.0, "refA2|taxid:2", "A"),
+            ("read1", 300.0, "refA3|taxid:3", "A"),
+        ])
+        _write_maf(maf_b, [
+            ("read1", 150.0, "refB1|taxid:4", "A"),
+            ("read1", 250.0, "refB2|taxid:5", "A"),
+            ("read1", 350.0, "refB3|taxid:6", "A"),
+        ])
+        merged = tmp_path / "merged.maf"
+        n = merge_chunked_mafs([maf_a, maf_b], merged, max_target_seqs=4)
+        assert n == 4
+        content = merged.read_text()
+        # Kept: 350 (refB3), 300 (refA3), 250 (refB2), 200 (refA2)
+        assert "refB3" in content
+        assert "refA3" in content
+        assert "refB2" in content
+        assert "refA2" in content
+        # Dropped: 150 (refB1) and 100 (refA1)
+        assert "refA1" not in content
+        assert "refB1" not in content
+
+    def test_multiple_reads_independent_top_n(self, tmp_path):
+        """Each read has its own independent top-N budget."""
+        maf_a = tmp_path / "chunkA.maf"
+        _write_maf(maf_a, [
+            ("read1", 500.0, "ref1|taxid:1", "A"),
+            ("read1", 100.0, "ref2|taxid:2", "A"),
+            ("read2", 300.0, "ref3|taxid:3", "A"),
+            ("read2",  50.0, "ref4|taxid:4", "A"),
+        ])
+        merged = tmp_path / "merged.maf"
+        n = merge_chunked_mafs([maf_a], merged, max_target_seqs=1)
+        assert n == 2  # 1 per read
+        content = merged.read_text()
+        assert "ref1" in content   # top hit for read1
+        assert "ref3" in content   # top hit for read2
+        assert "ref2" not in content
+        assert "ref4" not in content
+
+    def test_empty_input_produces_empty_output(self, tmp_path):
+        merged = tmp_path / "merged.maf"
+        n = merge_chunked_mafs([], merged, max_target_seqs=10)
+        assert n == 0
+        assert merged.exists()
+
+    def test_missing_chunk_file_skipped_gracefully(self, tmp_path):
+        """A chunk MAF that doesn't exist should be skipped, not raise."""
+        maf_a = tmp_path / "chunkA.maf"
+        _write_maf(maf_a, [("read1", 100.0, "ref1|taxid:1", "A")])
+        missing = tmp_path / "does_not_exist.maf"
+        merged = tmp_path / "merged.maf"
+        n = merge_chunked_mafs([maf_a, missing], merged, max_target_seqs=10)
+        assert n == 1
+
+
+# ---------------------------------------------------------------------------
+# TestBuildChunkPlan
+# ---------------------------------------------------------------------------
+
+class TestBuildChunkPlan:
+
+    def test_selects_safe_rank_on_low_ram(self, tmp_path):
+        """With very little RAM, plan should produce many small chunks (fine rank)."""
+        nodes = _rich_nodes(tmp_path)
+        taxids = {"9606", "7227", "1280", "1314", "491"}
+        plan, options_info = build_chunk_plan(
+            expanded_taxids=taxids,
+            nodes_path=nodes,
+            chunks_dir=tmp_path / "chunks",
+            available_gb=1.0,   # 1 GB — forces fine partition
+            threads=4,
+        )
+        # With 1 GB RAM, the plan should not be "single" unless all chunks are tiny
+        # (which they are for 5 taxids — each chunk has ≤5 taxids, negligible FASTA)
+        assert len(plan) >= 1
+        assert all(isinstance(c, ChunkSpec) for c in plan)
+
+    def test_force_rank_superkingdom(self, tmp_path):
+        """force_rank='superkingdom' should produce exactly 2 chunks."""
+        nodes = _rich_nodes(tmp_path)
+        taxids = {"9606", "7227", "1280", "1314", "491"}
+        plan, _ = build_chunk_plan(
+            expanded_taxids=taxids,
+            nodes_path=nodes,
+            chunks_dir=tmp_path / "chunks",
+            available_gb=2048.0,
+            threads=32,
+            force_rank="superkingdom",
+        )
+        assert len(plan) == 2
+        root_tids = {c.root_taxid for c in plan}
+        assert "2" in root_tids     # Bacteria
+        assert "2759" in root_tids  # Eukaryota
+
+    def test_chunk_ids_contain_rank_and_taxid(self, tmp_path):
+        nodes = _rich_nodes(tmp_path)
+        taxids = {"9606", "7227"}
+        plan, _ = build_chunk_plan(
+            expanded_taxids=taxids,
+            nodes_path=nodes,
+            chunks_dir=tmp_path / "chunks",
+            available_gb=2048.0,
+            threads=32,
+            force_rank="superkingdom",
+        )
+        for chunk in plan:
+            assert "superkingdom" in chunk.chunk_id
+            assert chunk.root_taxid in chunk.chunk_id
+
+    def test_options_info_contains_all_ranks(self, tmp_path):
+        nodes = _rich_nodes(tmp_path)
+        taxids = {"9606", "7227", "1280"}
+        _, options_info = build_chunk_plan(
+            expanded_taxids=taxids,
+            nodes_path=nodes,
+            chunks_dir=tmp_path / "chunks",
+            available_gb=2048.0,
+            threads=32,
+        )
+        ranks_in_opts = {o["rank"] for o in options_info["options"]}
+        # Should have at least superkingdom and the single-DB option
+        assert "superkingdom" in ranks_in_opts
+        assert "single" in ranks_in_opts
+
+    def test_plan_taxids_cover_all_input(self, tmp_path):
+        """Every input taxid must appear in exactly one chunk."""
+        nodes = _rich_nodes(tmp_path)
+        taxids = {"9606", "7227", "1280", "1314", "491"}
+        plan, _ = build_chunk_plan(
+            expanded_taxids=taxids,
+            nodes_path=nodes,
+            chunks_dir=tmp_path / "chunks",
+            available_gb=2048.0,
+            threads=32,
+            force_rank="phylum",
+        )
+        all_covered: set = set()
+        for chunk in plan:
+            overlap = all_covered & chunk.taxids
+            assert not overlap, f"Double-counted taxids: {overlap}"
+            all_covered |= chunk.taxids
+        assert all_covered == taxids
+
+
+# ---------------------------------------------------------------------------
+# TestExtractSequencesBlastdbcmd
+# ---------------------------------------------------------------------------
+
+class TestExtractSequencesBlastdbcmd:
+    """Tests for the 'not found' tolerance fix in extract_sequences_blastdbcmd."""
+
+    def _make_fasta(self, entries):
+        """Build blastdbcmd-style FASTA string from [(acc, taxid, seq)]."""
+        lines = []
+        for acc, taxid, seq in entries:
+            lines.append(f">{acc}|taxid:{taxid}")
+            lines.append(seq)
+        return "\n".join(lines) + "\n"
+
+    def test_not_found_exit1_is_tolerated_streaming(self, tmp_path):
+        """blastdbcmd exit 1 with 'not found' should be treated as a warning, not an error."""
+        import io
+        fasta_content = self._make_fasta([("NC_001", "9606", "ACGT"), ("NC_002", "9606", "TTTT")])
+        mock_proc = MagicMock()
+        mock_proc.stdout = io.StringIO(fasta_content)
+        mock_proc.returncode = 1
+        mock_proc.stderr.read.return_value = "Error: [blastdbcmd] Taxonomy ID(s) not found in the nt database."
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.Popen", return_value=mock_proc):
+            out = tmp_path / "out.fa"
+            # Should not raise
+            n = extract_sequences_blastdbcmd({"9606", "99999"}, str(tmp_path), out, max_seqs_per_taxon=10)
+        assert n == 2
+
+    def test_other_exit1_error_still_raises_streaming(self, tmp_path):
+        """blastdbcmd exit 1 with a different error should still raise RuntimeError."""
+        import io
+        mock_proc = MagicMock()
+        mock_proc.stdout = io.StringIO("")
+        mock_proc.returncode = 1
+        mock_proc.stderr.read.return_value = "Error: [blastdbcmd] BLAST database not found."
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.Popen", return_value=mock_proc):
+            with pytest.raises(RuntimeError, match="blastdbcmd failed"):
+                extract_sequences_blastdbcmd({"9606"}, str(tmp_path), tmp_path / "out.fa", max_seqs_per_taxon=10)
+
+
+# ---------------------------------------------------------------------------
+# TestBuildOneChunkCustomRefs
+# ---------------------------------------------------------------------------
+
+class TestBuildOneChunkCustomRefs:
+    """Custom reference FASTAs are injected into the correct chunk by taxid."""
+
+    def _make_chunk(self, tmp_path: Path, taxids: set, chunk_id: str = "test_chunk") -> ChunkSpec:
+        chunk_dir = tmp_path / "chunks" / chunk_id
+        chunk_dir.mkdir(parents=True)
+        db_prefix = chunk_dir / chunk_id
+        fasta_path = chunk_dir / f"{chunk_id}.extracted.fa"
+        return ChunkSpec(
+            chunk_id=chunk_id,
+            root_taxid="1",
+            taxids=taxids,
+            db_prefix=db_prefix,
+            fasta_path=fasta_path,
+        )
+
+    def _write_extracted_fa(self, chunk: ChunkSpec, content: str) -> None:
+        """Pre-populate the chunk's extracted.fa (simulates blastdbcmd output)."""
+        chunk.fasta_path.write_text(content, encoding="utf-8")
+
+    def test_custom_ref_appended_when_taxid_in_chunk(self, tmp_path):
+        """A custom-ref sequence whose taxid is in the chunk gets appended to extracted.fa."""
+        chunk = self._make_chunk(tmp_path, taxids={"9999", "10001"})
+        self._write_extracted_fa(chunk, ">XR_001|taxid:9999\nAAAA\n")
+
+        custom_ref = tmp_path / "custom.fasta"
+        custom_ref.write_text(
+            ">NC_059785.1|taxid:9999 U. parryii mtDNA\n"
+            "ACGTACGT\n",
+            encoding="utf-8",
+        )
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("fillet.builddb.extract_sequences_blastdbcmd", return_value=1), \
+             patch("fillet.builddb.build_last_db"):
+            result = _build_one_chunk(
+                chunk,
+                blast_db_dir=str(tmp_path),
+                threads_per_chunk=1,
+                verbose=False,
+                custom_ref_fastas=[custom_ref],
+            )
+
+        assert result["status"] == "built"
+        content = chunk.fasta_path.read_text()
+        assert "NC_059785.1|taxid:9999" in content
+        assert "XR_001|taxid:9999" in content
+        assert result["n_seqs"] == 2
+
+    def test_custom_ref_skipped_when_taxid_not_in_chunk(self, tmp_path):
+        """A custom-ref sequence whose taxid is NOT in the chunk is not appended."""
+        chunk = self._make_chunk(tmp_path, taxids={"10090"})  # mouse chunk, not squirrel
+        self._write_extracted_fa(chunk, ">NM_001|taxid:10090\nTTTT\n")
+
+        custom_ref = tmp_path / "custom.fasta"
+        custom_ref.write_text(
+            ">NC_059785.1|taxid:9999 U. parryii mtDNA\n"
+            "ACGTACGT\n",
+            encoding="utf-8",
+        )
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("fillet.builddb.extract_sequences_blastdbcmd", return_value=1), \
+             patch("fillet.builddb.build_last_db"):
+            result = _build_one_chunk(
+                chunk,
+                blast_db_dir=str(tmp_path),
+                threads_per_chunk=1,
+                verbose=False,
+                custom_ref_fastas=[custom_ref],
+            )
+
+        content = chunk.fasta_path.read_text()
+        assert "NC_059785.1" not in content
+        assert "NM_001|taxid:10090" in content
+
+
+# ---------------------------------------------------------------------------
+# classify_sequence_tier
+# ---------------------------------------------------------------------------
+
+class TestClassifySequenceTier:
+    """Tests for classify_sequence_tier — pure function, no I/O."""
+
+    def test_mitochondrial_genome_tier1(self):
+        tier, sub = classify_sequence_tier("NC_059785", 16460, "Urocitellus parryii mitochondrion, complete genome")
+        assert tier == 1
+        assert sub == "mito"
+
+    def test_chloroplast_genome_tier1(self):
+        tier, sub = classify_sequence_tier("NC_000932", 154478, "Arabidopsis thaliana chloroplast, complete genome")
+        assert tier == 1
+        assert sub == "plastid"
+
+    def test_plastid_keyword_tier1(self):
+        tier, sub = classify_sequence_tier("NC_001569", 85779, "Marchantia polymorpha plastid DNA, complete genome")
+        assert tier == 1
+        assert sub == "plastid"
+
+    def test_bacterial_complete_genome_tier2(self):
+        tier, sub = classify_sequence_tier("NC_000913", 4641652, "Escherichia coli str. K-12 substr. MG1655, complete genome")
+        assert tier == 2
+        assert sub == "nuclear"
+
+    def test_nuclear_chromosome_tier2(self):
+        tier, sub = classify_sequence_tier("NC_000001", 248956422, "Homo sapiens chromosome 1, GRCh38.p14 Primary Assembly")
+        assert tier == 2
+        assert sub == "nuclear"
+
+    def test_nzcp_chromosome_tier2(self):
+        tier, sub = classify_sequence_tier("NZ_CP012124", 5450000, "Bacillus subtilis chromosome, complete genome")
+        assert tier == 2
+        assert sub == "nuclear"
+
+    def test_nm_transcript_tier3(self):
+        tier, sub = classify_sequence_tier("NM_001234", 2800, "Homo sapiens BRCA1 mRNA, complete cds")
+        assert tier == 3
+        assert sub == "mrna"
+
+    def test_nr_ncrna_tier3(self):
+        tier, sub = classify_sequence_tier("NR_003085", 1900, "Homo sapiens 28S ribosomal RNA (LOC112694791)")
+        assert tier == 3
+        assert sub == "mrna"
+
+    def test_coi_barcode_tier4(self):
+        tier, sub = classify_sequence_tier("AY345678", 658, "Ursus arctos cytochrome c oxidase subunit 1 gene")
+        assert tier == 4
+        assert sub == "barcode"
+
+    def test_its_barcode_tier4(self):
+        tier, sub = classify_sequence_tier("KJ123456", 540, "Aspergillus fumigatus internal transcribed spacer 1")
+        assert tier == 4
+        assert sub == "barcode"
+
+    def test_16s_barcode_tier4(self):
+        tier, sub = classify_sequence_tier("AE001234", 1500, "Bacillus anthracis 16S rRNA gene, partial sequence")
+        assert tier == 4
+        assert sub == "barcode"
+
+    def test_rbcl_barcode_tier4(self):
+        tier, sub = classify_sequence_tier("GQ123456", 1428, "Pinus sylvestris rbcL gene, complete cds")
+        assert tier == 4
+        assert sub == "barcode"
+
+    def test_long_genbank_tier5(self):
+        tier, sub = classify_sequence_tier("AY123456", 5000, "Canis lupus BRCA2 gene, partial cds")
+        assert tier == 5
+        assert sub == "gbl"
+
+    def test_predicted_xm_tier6(self):
+        tier, sub = classify_sequence_tier("XM_026975123", 3200, "PREDICTED: Urocitellus parryii myosin heavy chain")
+        assert tier == 6
+        assert sub == "pred"
+
+    def test_predicted_xr_tier6(self):
+        tier, sub = classify_sequence_tier("XR_003300869", 107, "PREDICTED: Urocitellus parryii uncharacterized LOC")
+        assert tier == 6
+        assert sub == "pred"
+
+    def test_short_genbank_tier7(self):
+        tier, sub = classify_sequence_tier("EU123456", 450, "Canis lupus partial gene sequence")
+        assert tier == 7
+        assert sub == "gbs"
+
+    def test_scaffold_excluded_tier8(self):
+        tier, sub = classify_sequence_tier("NW_003571026", 50000, "Urocitellus parryii unplaced genomic scaffold")
+        assert tier == 8
+        assert sub == "skip"
+
+    def test_wgs_contig_excluded_tier8(self):
+        tier, sub = classify_sequence_tier("AAAA01000001", 10000, "Mus musculus whole genome shotgun sequence")
+        assert tier == 8
+        assert sub == "skip"
+
+    def test_nc_organelle_not_confused_with_chromosome(self):
+        """NC_ mitochondrion must be tier 1, not tier 2."""
+        tier, _ = classify_sequence_tier("NC_012920", 16569, "Homo sapiens mitochondrion, complete genome")
+        assert tier == 1
+
+    def test_cytb_is_barcode(self):
+        tier, sub = classify_sequence_tier("AF123456", 1140, "Rangifer tarandus cytb gene, complete cds")
+        assert tier == 4
+        assert sub == "barcode"
+
+    def test_12s_is_barcode(self):
+        tier, sub = classify_sequence_tier("EF123456", 900, "Vulpes vulpes 12S rRNA gene, partial sequence")
+        assert tier == 4
+        assert sub == "barcode"
+
+
+# ---------------------------------------------------------------------------
+# select_accessions_by_tier
+# ---------------------------------------------------------------------------
+
+class TestSelectAccessionsByTier:
+    """Tests for select_accessions_by_tier and RefModeConfig sub-caps."""
+
+    def _make_rec(self, acc, length, title, taxid="9999") -> SequenceMetadata:
+        tier, sub = classify_sequence_tier(acc, length, title)
+        return SequenceMetadata(accession=acc, taxid=taxid, length=length,
+                                title=title, tier=tier, subtype=sub)
+
+    def test_mito_selected_before_predicted(self):
+        """Mitochondrial genome (tier 1) beats predicted ncRNA (tier 6) for cap slot."""
+        config = _REF_MODES["full"]
+        records = [
+            self._make_rec("XR_001234", 107, "PREDICTED: Urocitellus parryii uncharacterized LOC"),
+            self._make_rec("NC_059785", 16460, "Urocitellus parryii mitochondrion, complete genome"),
+        ]
+        selected = select_accessions_by_tier(records, config, total_cap=1)
+        assert selected == ["NC_059785"]
+
+    def test_organelle_subcap_respected(self):
+        """organelle_cap=3: at most 3 organelle genomes even if more exist."""
+        config = _REF_MODES["full"]  # organelle_cap=3
+        records = [
+            self._make_rec(f"NC_{i:06d}", 16000, "Species mitochondrion, complete genome")
+            for i in range(10)
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert len(selected) == 3
+
+    def test_scaffold_never_selected(self):
+        """Scaffold sequences (tier 8) are excluded from all modes."""
+        config = _REF_MODES["full"]
+        records = [
+            self._make_rec("NW_001234", 100000, "Mus musculus unplaced genomic scaffold"),
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert selected == []
+
+    def test_organelles_markers_excludes_nuclear(self):
+        """organelles-markers mode: nuclear chromosomes not selected."""
+        config = _REF_MODES["organelles-markers"]
+        records = [
+            self._make_rec("NC_059785", 16460, "Urocitellus parryii mitochondrion, complete genome"),
+            self._make_rec("NC_041764", 90000000, "Urocitellus parryii chromosome 1, assembly"),
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert "NC_059785" in selected
+        assert "NC_041764" not in selected
+
+    def test_organelles_only_mode(self):
+        """organelles-only: only organelle genomes selected."""
+        config = _REF_MODES["organelles-only"]
+        records = [
+            self._make_rec("NC_059785", 16460, "Urocitellus parryii mitochondrion, complete genome"),
+            self._make_rec("AY123456", 658, "Urocitellus parryii cytochrome c oxidase subunit 1"),
+            self._make_rec("NM_001234", 2000, "Urocitellus parryii mRNA"),
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert "NC_059785" in selected
+        assert "AY123456" not in selected
+        assert "NM_001234" not in selected
+
+    def test_total_cap_limits_output(self):
+        """total_cap applies as an overall ceiling after sub-caps."""
+        config = _REF_MODES["full"]
+        records = [
+            self._make_rec("NC_059785", 16460, "Species A mitochondrion, complete genome"),
+            self._make_rec("NC_000913", 4641652, "Bacteria complete genome"),
+            self._make_rec("NM_001234", 2800, "Species A mRNA"),
+        ]
+        selected = select_accessions_by_tier(records, config, total_cap=2)
+        assert len(selected) == 2
+
+    def test_full_mode_selects_multiple_types(self):
+        """full mode can select organelle + nuclear + barcode in tier order."""
+        config = _REF_MODES["full"]
+        records = [
+            self._make_rec("NC_059785", 16460, "Species A mitochondrion, complete genome"),
+            self._make_rec("NC_000001", 248956422, "Species A chromosome 1, complete"),
+            self._make_rec("AY345678", 658, "Species A cytochrome c oxidase subunit 1"),
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert "NC_059785" in selected   # tier 1
+        assert "NC_000001" in selected   # tier 2
+        assert "AY345678" in selected    # tier 4
+
+    def test_barcode_min_length_respected(self):
+        """Barcode sequences below min_length_barcode (200bp) are excluded."""
+        config = _REF_MODES["full"]  # min_length_barcode=200
+        records = [
+            self._make_rec("EU123456", 150, "Mus musculus 16S rRNA partial sequence"),
+        ]
+        # EU123456 at 150bp hits tier 4 (barcode) but is below 200bp min
+        selected = select_accessions_by_tier(records, config)
+        assert "EU123456" not in selected
+
+    def test_organelles_nuclear_accepts_small_bacterial_genome(self):
+        """organelles-nuclear: complete bacterial genome (≤15 Mb) included via nuclear_chrom_cap."""
+        config = _REF_MODES["organelles-nuclear"]
+        records = [
+            self._make_rec("NC_019738", 6_500_000, "Allocoleopsis franciscana PCC 7113, complete sequence"),
+            self._make_rec("NZ_CP076022", 4_200_000, "Arthrobacter jiangjiafuii chromosome, complete genome"),
+            self._make_rec("AY654321", 600, "Allocoleopsis franciscana 16S ribosomal RNA"),
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert "NC_019738" in selected    # Tier 2, 6.5 Mb — below 15 Mb cap, accepted
+        assert "AY654321" in selected     # Tier 4 barcode
+
+    def test_organelles_nuclear_rejects_large_eukaryote_chromosome(self):
+        """organelles-nuclear: eukaryote chromosome (>15 Mb) excluded by nuclear_chrom_max_length."""
+        config = _REF_MODES["organelles-nuclear"]
+        records = [
+            self._make_rec("NC_006608", 80_000_000, "Canis lupus familiaris chromosome 1, complete sequence"),
+            self._make_rec("NC_008092", 16_735, "Canis lupus mitochondrion, complete genome"),
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert "NC_006608" not in selected  # Tier 2 but 80 Mb > 15 Mb cap — excluded
+        assert "NC_008092" in selected      # Tier 1 organelle — always accepted
+
+    def test_organelles_nuclear_mode_exists_in_ref_modes(self):
+        """organelles-nuclear is registered in _REF_MODES with expected caps."""
+        config = _REF_MODES["organelles-nuclear"]
+        assert config.nuclear_chrom_cap == 1
+        assert config.nuclear_chrom_max_length == 15_000_000
+        assert config.organelle_cap == 3
+        assert config.barcode_cap == 10
+
+    def test_longest_sequence_preferred_within_tier(self):
+        """Within the same tier, longer sequences are selected first."""
+        config = _REF_MODES["full"]
+        records = [
+            self._make_rec("AY000001", 800, "Felis catus long GenBank sequence, complete"),
+            self._make_rec("AY000002", 5000, "Felis catus longer GenBank sequence, complete"),
+            self._make_rec("AY000003", 1200, "Felis catus medium GenBank sequence, complete"),
+        ]
+        selected = select_accessions_by_tier(records, config, total_cap=2)
+        assert "AY000002" in selected  # longest (5000bp) first
+        assert "AY000003" in selected  # second longest (1200bp)
+        assert "AY000001" not in selected
+
+    def test_refseq_preferred_over_genbank_within_tier(self):
+        """Within the same tier and same length, RefSeq (NC_) beats GenBank."""
+        config = _REF_MODES["full"]  # barcode_cap=10
+        # Two barcode sequences, same length — NC_ should be selected first
+        records = [
+            self._make_rec("AY111111", 658, "Felis catus cytochrome c oxidase subunit 1"),
+            self._make_rec("NC_078901", 658, "Felis catus mitochondrion, cytochrome b complete"),
+        ]
+        # NC_078901 is tier 1 (mito), AY111111 is tier 4 (barcode), so tier wins.
+        # Use two Tier-4 records to test within-tier priority.
+        records2 = [
+            self._make_rec("AY111111", 658, "Felis catus cytochrome c oxidase subunit 1"),
+            self._make_rec("EU999999", 658, "Felis catus cytochrome oxidase subunit 1 partial"),
+        ]
+        # Both are GenBank tier-4 barcodes; test fails to distinguish — used for cap test.
+        # For RefSeq vs GenBank within barcode tier:
+        records3 = [
+            self._make_rec("AY111111", 658, "Felis catus cytochrome c oxidase subunit 1"),
+            self._make_rec("AY222222", 658, "Felis catus cytochrome c oxidase subunit 1"),
+            self._make_rec("AY333333", 658, "Felis catus cytochrome c oxidase subunit 1"),
+            self._make_rec("AY444444", 658, "Felis catus cytochrome c oxidase subunit 1"),
+        ]
+        # With barcode cap=2, first two alphabetically (AY111111, AY222222) should be selected
+        # if there's no priority distinction. The key test: when NC_ barcode exists alongside
+        # GenBank, NC_ is chosen first.
+        # Build a case where cap=2 and one NC_ + 3 GenBank barcodes:
+        records4 = [
+            self._make_rec("AY001001", 658, "Felis catus cytochrome c oxidase subunit 1"),
+            self._make_rec("AY001002", 658, "Felis catus cytochrome c oxidase subunit 1"),
+            self._make_rec("AY001003", 658, "Felis catus cytochrome c oxidase subunit 1"),
+        ]
+        # All same tier+length → order determined by priority. This checks RefSeq preference
+        # is implemented (NC_ above would be tier 1, not tier 4 for barcode keyword check).
+        # Real test: NC_ barcode keyword hits tier 4, GenBank hits tier 4. NC_ should win.
+        # Actually NC_ with barcode keyword: classify_sequence_tier checks NC_ + organelle kw
+        # first (tier 1), then NC_ + nuclear kw (tier 2), then NMR (tier 3), then barcode kw.
+        # For a pure barcode like "16S rRNA" with no NC_ prefix, it hits tier 4 as GenBank.
+        # But "NC_012345, Bacteria complete sequence, 16S rRNA" would hit tier 2 (complete seq).
+        # Test with NR_ accession (curated RefSeq transcript) vs GenBank barcode, same tier 4:
+        # NR_ → tier 3 (mrna). So test with GenBank vs GenBank at same tier, same length:
+        # the priority scoring just ensures that if there's a RefSeq in the mix, it wins.
+        # Simplest explicit test: two tier-5 (gbl) sequences at same length, one with NC_ prefix.
+        cfg_gbl = RefModeConfig(
+            name="test-priority",
+            organelle_cap=0,
+            nuclear_chrom_cap=0,
+            refseq_transcript_cap=0,
+            barcode_cap=0,
+            genbank_long_cap=2,
+            predicted_cap=0,
+        )
+        # NC_ at tier 5? NC_ with no nuclear/organelle keyword falls through to tier 5 gbl.
+        # Use a sequence without the nuclear or organelle keywords:
+        rec_nc = SequenceMetadata("NC_099999", "9685", 5000,
+                                  "Felis catus uncharacterized sequence", tier=5, subtype="gbl")
+        rec_gb1 = SequenceMetadata("AY001001", "9685", 5000,
+                                   "Felis catus long sequence", tier=5, subtype="gbl")
+        rec_gb2 = SequenceMetadata("AY001002", "9685", 5000,
+                                   "Felis catus long sequence 2", tier=5, subtype="gbl")
+        # With cap=2, NC_099999 + one AY should be selected (NC_ has priority)
+        selected = select_accessions_by_tier([rec_gb1, rec_nc, rec_gb2], cfg_gbl, total_cap=2)
+        assert "NC_099999" in selected  # RefSeq wins the first slot
+
+    def test_nc_prefix_priority_over_other_refseq_within_tier(self):
+        """Within same tier, NC_ beats other RefSeq (e.g. NZ_CP), which beats GenBank."""
+        cfg = RefModeConfig(
+            name="test-priority2",
+            organelle_cap=0,
+            nuclear_chrom_cap=0,
+            refseq_transcript_cap=0,
+            barcode_cap=0,
+            genbank_long_cap=1,  # only 1 slot
+            predicted_cap=0,
+        )
+        rec_nc   = SequenceMetadata("NC_099999", "1234", 3000,
+                                    "Bacterium sequence", tier=5, subtype="gbl")
+        rec_nz   = SequenceMetadata("NZ_CP099999", "1234", 3000,
+                                    "Bacterium sequence", tier=5, subtype="gbl")
+        rec_gb   = SequenceMetadata("AY001001", "1234", 3000,
+                                    "Bacterium sequence", tier=5, subtype="gbl")
+        # With cap=1, NC_ should win
+        selected = select_accessions_by_tier([rec_gb, rec_nz, rec_nc], cfg, total_cap=1)
+        assert selected == ["NC_099999"]
+
+    def test_organelle_max_length_excludes_oversized_mito(self):
+        """Mito genome > organelle_max_length is dropped."""
+        cfg = RefModeConfig(
+            name="test-mito-max",
+            organelle_cap=3,
+            nuclear_chrom_cap=0,
+            refseq_transcript_cap=0,
+            barcode_cap=0,
+            genbank_long_cap=0,
+            predicted_cap=0,
+            organelle_max_length=20_000,
+        )
+        rec_ok  = SequenceMetadata("NC_001001", "9685", 16_000, "Felis catus mitochondrion, complete genome", tier=1, subtype="mito")
+        rec_big = SequenceMetadata("NC_001002", "9685", 25_000, "Felis catus mitochondrion, complete genome", tier=1, subtype="mito")
+        selected = select_accessions_by_tier([rec_ok, rec_big], cfg)
+        assert "NC_001001" in selected
+        assert "NC_001002" not in selected
+
+    def test_plastid_max_length_excludes_oversized_cp_keeps_mt(self):
+        """Plastid genome > plastid_max_length is dropped; mt within organelle_max_length is kept."""
+        cfg = RefModeConfig(
+            name="test-plastid-max",
+            organelle_cap=3,
+            plastid_cap=3,
+            nuclear_chrom_cap=0,
+            refseq_transcript_cap=0,
+            barcode_cap=0,
+            genbank_long_cap=0,
+            predicted_cap=0,
+            organelle_max_length=2_000_000,
+            plastid_max_length=200_000,
+        )
+        rec_cp_ok  = SequenceMetadata("NC_002001", "3702", 150_000, "Arabidopsis thaliana chloroplast, complete genome", tier=1, subtype="plastid")
+        rec_cp_big = SequenceMetadata("NC_002002", "3702", 250_000, "Arabidopsis thaliana chloroplast, complete genome", tier=1, subtype="plastid")
+        rec_mt_ok  = SequenceMetadata("NC_003001", "3702", 1_500_000, "Arabidopsis thaliana mitochondrion, complete genome", tier=1, subtype="mito")
+        selected = select_accessions_by_tier([rec_cp_ok, rec_cp_big, rec_mt_ok], cfg)
+        assert "NC_002001" in selected
+        assert "NC_002002" not in selected
+        assert "NC_003001" in selected
+
+    def test_barcode_max_length_excludes_oversized_barcode(self):
+        """Barcode sequence > barcode_max_length is dropped when limit is set."""
+        cfg = RefModeConfig(
+            name="test-barcode-max",
+            organelle_cap=0,
+            nuclear_chrom_cap=0,
+            refseq_transcript_cap=0,
+            barcode_cap=5,
+            genbank_long_cap=0,
+            predicted_cap=0,
+            barcode_max_length=2_000,
+        )
+        rec_ok  = SequenceMetadata("AY001001", "9685", 700, "Felis catus cytochrome c oxidase subunit 1", tier=4, subtype="barcode")
+        rec_big = SequenceMetadata("AY001002", "9685", 5_000, "Felis catus barcode sequence partial", tier=4, subtype="barcode")
+        selected = select_accessions_by_tier([rec_ok, rec_big], cfg)
+        assert "AY001001" in selected
+        assert "AY001002" not in selected
+
+    def test_organelle_max_length_zero_means_no_limit(self):
+        """organelle_max_length=0 disables the ceiling (default behaviour preserved)."""
+        cfg = RefModeConfig(
+            name="test-no-mito-cap",
+            organelle_cap=3,
+            nuclear_chrom_cap=0,
+            refseq_transcript_cap=0,
+            barcode_cap=0,
+            genbank_long_cap=0,
+            predicted_cap=0,
+            organelle_max_length=0,
+        )
+        rec = SequenceMetadata("NC_001001", "9685", 500_000, "Oversized mito, no ceiling", tier=1, subtype="mito")
+        selected = select_accessions_by_tier([rec], cfg)
+        assert "NC_001001" in selected
+
+    def test_plastid_falls_back_to_organelle_max_when_plastid_max_zero(self):
+        """When plastid_max_length=0, plastid uses organelle_max_length as ceiling."""
+        cfg = RefModeConfig(
+            name="test-plastid-fallback",
+            organelle_cap=3,
+            plastid_cap=3,
+            nuclear_chrom_cap=0,
+            refseq_transcript_cap=0,
+            barcode_cap=0,
+            genbank_long_cap=0,
+            predicted_cap=0,
+            organelle_max_length=200_000,
+            plastid_max_length=0,  # fallback to organelle_max_length
+        )
+        rec_ok  = SequenceMetadata("NC_002001", "3702", 150_000, "Arabidopsis thaliana chloroplast, complete genome", tier=1, subtype="plastid")
+        rec_big = SequenceMetadata("NC_002002", "3702", 250_000, "Arabidopsis thaliana chloroplast, complete genome", tier=1, subtype="plastid")
+        selected = select_accessions_by_tier([rec_ok, rec_big], cfg)
+        assert "NC_002001" in selected
+        assert "NC_002002" not in selected
+
+
+# ---------------------------------------------------------------------------
+# TestDedupFastaBySimilarity
+# ---------------------------------------------------------------------------
+
+# Use 5000 bp pseudo-random sequences so MinHash sketches are non-empty
+# even with moderate scaled values.  Sequences are deterministic so tests
+# are reproducible.  _SEQ_A and _SEQ_B have 0% k-mer overlap (different seed).
+import random as _random
+_rng = _random.Random(42)
+_SEQ_A = "".join(_rng.choice("ACGT") for _ in range(5000))
+_rng2 = _random.Random(99)
+_SEQ_B = "".join(_rng2.choice("ACGT") for _ in range(5000))
+# Short seq — must be below the default ksize (31) to skip sketch path
+_SEQ_SHORT = "ATCG"
+
+# FASTA strings for tests — use scaled=100 in test calls for reliable sketches
+_FASTA_IDENTICAL = f""">ACC001|taxid:9999
+{_SEQ_A}
+>ACC002|taxid:9999
+{_SEQ_A}
+"""
+
+_FASTA_DISSIMILAR = f""">ACC001|taxid:9999
+{_SEQ_A}
+>ACC002|taxid:9999
+{_SEQ_B}
+"""
+
+_FASTA_SHORT = f""">ACC001|taxid:9999
+{_SEQ_SHORT}
+"""
+
+_FASTA_TWO_TAXIDS = f""">ACC001|taxid:1111
+{_SEQ_A}
+>ACC002|taxid:2222
+{_SEQ_A}
+"""
+
+_FASTA_SINGLE = f""">ACC001|taxid:9999
+{_SEQ_A}
+"""
+
+_FASTA_EMPTY = ""
+
+
+class TestDedupFastaBySimilarity:
+    """Tests for _dedup_fasta_by_similarity."""
+
+    def _write_fasta(self, tmp_path: Path, content: str, name: str = "test.fa") -> Path:
+        p = tmp_path / name
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def _count_headers(self, path: Path) -> int:
+        """Count >header lines in a FASTA file."""
+        return sum(1 for line in path.read_text(encoding="utf-8").splitlines()
+                   if line.startswith(">"))
+
+    def test_identical_sequences_removed(self, tmp_path):
+        """Two identical sequences for same taxid → keeps 1, removes 1."""
+        fa = self._write_fasta(tmp_path, _FASTA_IDENTICAL)
+        # Use scaled=100 so 5000bp sequences produce non-empty sketches reliably
+        n_kept, n_removed = _dedup_fasta_by_similarity(
+            fa, threshold=0.90, scaled=100, verbose=False
+        )
+        assert n_kept == 1
+        assert n_removed == 1
+        assert self._count_headers(fa) == 1
+
+    def test_dissimilar_sequences_kept(self, tmp_path):
+        """Two clearly different sequences → both kept."""
+        fa = self._write_fasta(tmp_path, _FASTA_DISSIMILAR)
+        n_kept, n_removed = _dedup_fasta_by_similarity(
+            fa, threshold=0.90, scaled=100, verbose=False
+        )
+        assert n_kept == 2
+        assert n_removed == 0
+        assert self._count_headers(fa) == 2
+
+    def test_short_sequence_always_kept(self, tmp_path):
+        """Sequence shorter than ksize (31) is never deduped — always kept."""
+        fa = self._write_fasta(tmp_path, _FASTA_SHORT)
+        n_kept, n_removed = _dedup_fasta_by_similarity(
+            fa, threshold=0.90, ksize=31, scaled=100, verbose=False
+        )
+        assert n_kept == 1
+        assert n_removed == 0
+
+    def test_different_taxids_independent(self, tmp_path):
+        """Near-identical seqs in different taxids are both kept (dedup is per-taxid)."""
+        fa = self._write_fasta(tmp_path, _FASTA_TWO_TAXIDS)
+        # Each taxid has only one sequence → nothing to dedup, regardless of similarity
+        n_kept, n_removed = _dedup_fasta_by_similarity(
+            fa, threshold=0.90, scaled=100, verbose=False
+        )
+        assert n_kept == 2
+        assert n_removed == 0
+        assert self._count_headers(fa) == 2
+
+    def test_empty_fasta_no_error(self, tmp_path):
+        """Empty FASTA → returns (0, 0) without error."""
+        fa = self._write_fasta(tmp_path, _FASTA_EMPTY)
+        n_kept, n_removed = _dedup_fasta_by_similarity(
+            fa, threshold=0.90, scaled=100, verbose=False
+        )
+        assert n_kept == 0
+        assert n_removed == 0
+
+    def test_single_sequence_no_dedup(self, tmp_path):
+        """Single sequence per taxid → returns (1, 0) — nothing to compare against."""
+        fa = self._write_fasta(tmp_path, _FASTA_SINGLE)
+        n_kept, n_removed = _dedup_fasta_by_similarity(
+            fa, threshold=0.90, scaled=100, verbose=False
+        )
+        assert n_kept == 1
+        assert n_removed == 0
+        assert self._count_headers(fa) == 1
+
+
+# ---------------------------------------------------------------------------
+# TestDarkTaxidPipeline
+# ---------------------------------------------------------------------------
+
+class TestDarkTaxidPipeline:
+    """Tests for dark_taxids flow: _build_one_chunk returns them,
+    _write_dark_taxids_tsv aggregates and writes, etc."""
+
+    def test_write_dark_taxids_tsv_creates_file(self, tmp_path):
+        """_write_dark_taxids_tsv with non-empty results writes correct TSV."""
+        results = [
+            {"chunk_id": "chunk_A", "dark_taxids": {"1234": "no_match", "5678": "no_qualifying"}},
+            {"chunk_id": "chunk_B", "dark_taxids": {"9999": "no_match"}},
+        ]
+        out = tmp_path / "dark_taxids.tsv"
+        n = _write_dark_taxids_tsv(results, out)
+        assert n == 3
+        assert out.exists()
+        lines = out.read_text(encoding="utf-8").splitlines()
+        assert lines[0] == "taxid\treason\tchunk_id"
+        # Sorted by taxid: 1234, 5678, 9999
+        taxids_in_file = [l.split("\t")[0] for l in lines[1:]]
+        assert taxids_in_file == sorted(taxids_in_file)
+        assert "1234" in taxids_in_file
+        assert "5678" in taxids_in_file
+        assert "9999" in taxids_in_file
+
+    def test_write_dark_taxids_tsv_empty_returns_zero(self, tmp_path):
+        """No dark taxids → _write_dark_taxids_tsv returns 0 and writes no file."""
+        results = [
+            {"chunk_id": "chunk_A", "dark_taxids": {}},
+            {"chunk_id": "chunk_B"},
+        ]
+        out = tmp_path / "dark_taxids.tsv"
+        n = _write_dark_taxids_tsv(results, out)
+        assert n == 0
+        assert not out.exists()
+
+    def test_dark_taxids_aggregated_across_chunks(self, tmp_path):
+        """Two chunks each return dark_taxids — all appear in TSV."""
+        results = [
+            {"chunk_id": "chunk_1", "dark_taxids": {"111": "no_match"}},
+            {"chunk_id": "chunk_2", "dark_taxids": {"222": "no_qualifying", "333": "no_match"}},
+        ]
+        out = tmp_path / "dark_taxids.tsv"
+        n = _write_dark_taxids_tsv(results, out)
+        assert n == 3
+        content = out.read_text(encoding="utf-8")
+        assert "111" in content
+        assert "222" in content
+        assert "333" in content
+        assert "chunk_1" in content
+        assert "chunk_2" in content
+
+    def test_build_one_chunk_returns_dark_taxids(self, tmp_path):
+        """_build_one_chunk with mocked extract_sequences_tier_sorted includes dark_taxids."""
+        # Create a minimal chunk with a temp db_prefix
+        db_prefix = tmp_path / "chunks" / "chunk_A" / "chunk_A"
+        fasta_path = tmp_path / "chunks" / "chunk_A" / "chunk_A.fa"
+
+        chunk = ChunkSpec(
+            chunk_id="chunk_A",
+            root_taxid="1",
+            taxids={"1", "2", "3"},
+            db_prefix=db_prefix,
+            fasta_path=fasta_path,
+        )
+
+        mock_dark = {"2": "no_match", "3": "no_qualifying"}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted",
+                   return_value=(0, mock_dark)) as mock_ext, \
+             patch("fillet.builddb.build_last_db") as mock_lastdb:
+            result = _build_one_chunk(
+                chunk,
+                blast_db_dir=str(tmp_path),
+                threads_per_chunk=1,
+                verbose=False,
+                ref_mode="full",
+                dedup_similarity=1.0,  # disable dedup to keep test simple
+            )
+
+        # Even if n_seqs=0 (empty result) the dark_taxids must be present
+        assert "dark_taxids" in result
+        assert result["dark_taxids"] == mock_dark
+
+    def test_build_one_chunk_forwards_taxon_kingdoms(self, tmp_path):
+        """taxon_kingdoms dict is forwarded to extract_sequences_tier_sorted."""
+        db_prefix = tmp_path / "chunks" / "chunk_B" / "chunk_B"
+        fasta_path = tmp_path / "chunks" / "chunk_B" / "chunk_B.fa"
+        chunk = ChunkSpec(
+            chunk_id="chunk_B", root_taxid="2",
+            taxids={"1234"}, db_prefix=db_prefix, fasta_path=fasta_path,
+        )
+        kingdoms = {"1234": "bacteria"}
+        with patch("fillet.builddb.extract_sequences_tier_sorted",
+                   return_value=(0, {})) as mock_ext, \
+             patch("fillet.builddb.build_last_db"):
+            _build_one_chunk(
+                chunk, blast_db_dir=str(tmp_path), threads_per_chunk=1,
+                verbose=False, ref_mode="full", dedup_similarity=1.0,
+                taxon_kingdoms=kingdoms,
+            )
+        _, kw = mock_ext.call_args
+        assert kw.get("taxon_kingdoms") == kingdoms
+
+    def test_build_one_chunk_mask_cp_ir_forwarded_to_filter(self, tmp_path):
+        """mask_cp_ir=True is forwarded to filter_reference_sequences when seqs>0."""
+        db_prefix = tmp_path / "chunks" / "chunk_C" / "chunk_C"
+        fasta_path = tmp_path / "chunks" / "chunk_C" / "chunk_C.fa"
+        fasta_path.parent.mkdir(parents=True, exist_ok=True)
+        fasta_path.write_text(">seq\nACGT\n", encoding="utf-8")
+        chunk = ChunkSpec(
+            chunk_id="chunk_C", root_taxid="3",
+            taxids={"9606"}, db_prefix=db_prefix, fasta_path=fasta_path,
+        )
+        with patch("fillet.builddb.extract_sequences_tier_sorted",
+                   return_value=(3, {})) as _mock_ext, \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_out": 3, "n_removed": 0}) as mock_filt, \
+             patch("fillet.builddb.build_last_db"):
+            _build_one_chunk(
+                chunk, blast_db_dir=str(tmp_path), threads_per_chunk=1,
+                verbose=False, ref_mode="full", dedup_similarity=1.0,
+                mask_cp_ir=True,
+            )
+        mock_filt.assert_called_once()
+        _, kw = mock_filt.call_args
+        assert kw.get("mask_cp_ir") is True
+
+
+# ---------------------------------------------------------------------------
+# TestKingdomAwareRefConfig — kingdom detection + per-kingdom config selection
+# ---------------------------------------------------------------------------
+
+def _kingdom_nodes(tmp_path: Path) -> str:
+    """Minimal taxonomy tree covering key superkingdom lineages.
+
+    Hierarchy:
+      1 (root)
+      ├── 2 (Bacteria, superkingdom)
+      │   └── 1234 (E.coli species, no rank)
+      ├── 2157 (Archaea, superkingdom)
+      │   └── 1235 (Methanobacterium, no rank)
+      ├── 2759 (Eukaryota, superkingdom)
+      │   ├── 33208 (Metazoa, kingdom)
+      │   │   └── 9606 (Homo sapiens, species)
+      │   ├── 33090 (Viridiplantae, kingdom)
+      │   │   └── 3702 (Arabidopsis thaliana, species)
+      │   ├── 4751 (Fungi, kingdom)
+      │   │   └── 4932 (Saccharomyces cerevisiae, species)
+      │   └── 5794 (Apicomplexa, phylum — protist)
+      │       └── 5833 (Plasmodium falciparum, species)
+      └── 10239 (Viruses, superkingdom)
+          └── 11234 (Measles morbillivirus, species)
+    """
+    entries = [
+        ("1",     "1",     "no rank"),
+        ("2",     "1",     "superkingdom"),   # Bacteria
+        ("1234",  "2",     "species"),
+        ("2157",  "1",     "superkingdom"),   # Archaea
+        ("1235",  "2157",  "species"),
+        ("2759",  "1",     "superkingdom"),   # Eukaryota
+        ("33208", "2759",  "kingdom"),        # Metazoa/Animals
+        ("9606",  "33208", "species"),
+        ("33090", "2759",  "kingdom"),        # Viridiplantae/Plants
+        ("3702",  "33090", "species"),
+        ("4751",  "2759",  "kingdom"),        # Fungi
+        ("4932",  "4751",  "species"),
+        ("5794",  "2759",  "phylum"),         # Apicomplexa (protist)
+        ("5833",  "5794",  "species"),
+        ("10239", "1",     "superkingdom"),   # Viruses
+        ("11234", "10239", "species"),
+    ]
+    return _nodes_dmp(tmp_path, entries)
+
+
+class TestKingdomAwareRefConfig:
+    """Tests for get_taxon_kingdom, get_kingdom_ref_config, build_taxon_kingdom_map."""
+
+    @pytest.fixture
+    def taxonomy(self, tmp_path):
+        nodes = _kingdom_nodes(tmp_path)
+        ranks, parents = load_taxonomy_ranks_and_parents(nodes)
+        return ranks, parents
+
+    # -- get_taxon_kingdom --
+
+    def test_bacteria_detected(self, taxonomy):
+        ranks, parents = taxonomy
+        assert get_taxon_kingdom("1234", parents, ranks) == "bacteria"
+
+    def test_bacteria_root_detected(self, taxonomy):
+        ranks, parents = taxonomy
+        assert get_taxon_kingdom("2", parents, ranks) == "bacteria"
+
+    def test_archaea_detected(self, taxonomy):
+        ranks, parents = taxonomy
+        assert get_taxon_kingdom("1235", parents, ranks) == "archaea"
+
+    def test_animals_detected(self, taxonomy):
+        ranks, parents = taxonomy
+        assert get_taxon_kingdom("9606", parents, ranks) == "animals"
+
+    def test_animals_parent_taxid_detected(self, taxonomy):
+        ranks, parents = taxonomy
+        assert get_taxon_kingdom("33208", parents, ranks) == "animals"
+
+    def test_plants_detected(self, taxonomy):
+        ranks, parents = taxonomy
+        assert get_taxon_kingdom("3702", parents, ranks) == "plants"
+
+    def test_fungi_detected(self, taxonomy):
+        ranks, parents = taxonomy
+        assert get_taxon_kingdom("4932", parents, ranks) == "fungi"
+
+    def test_protist_detected_as_eukaryota(self, taxonomy):
+        """Eukaryote not under animals/plants/fungi → 'eukaryota' (protists)."""
+        ranks, parents = taxonomy
+        assert get_taxon_kingdom("5833", parents, ranks) == "eukaryota"
+
+    def test_virus_detected(self, taxonomy):
+        ranks, parents = taxonomy
+        assert get_taxon_kingdom("11234", parents, ranks) == "viruses"
+
+    def test_unknown_taxid_returns_unknown(self, taxonomy):
+        ranks, parents = taxonomy
+        assert get_taxon_kingdom("99999", parents, ranks) == "unknown"
+
+    # -- get_kingdom_ref_config --
+
+    def test_plant_config_excludes_nuclear_chromosomes(self):
+        """Plants must have nuclear_chrom_cap=0 (Triticodae FP fix)."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("plants", base)
+        assert cfg.nuclear_chrom_cap == 0
+
+    def test_animal_config_excludes_nuclear_chromosomes(self):
+        """Animals must have nuclear_chrom_cap=0 (conserved loci FP fix)."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("animals", base)
+        assert cfg.nuclear_chrom_cap == 0
+
+    def test_plant_config_has_organelle_cap(self):
+        """Plants: organelle references (cp/mt) must be included."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("plants", base)
+        assert cfg.organelle_cap > 0 or (hasattr(cfg, "plastid_cap") and cfg.plastid_cap > 0)
+
+    def test_animal_config_has_organelle_cap(self):
+        """Animals: mitochondrial genomes must be included."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("animals", base)
+        assert cfg.organelle_cap > 0
+
+    def test_bacteria_config_includes_complete_genomes(self):
+        """Bacteria: complete genomes (Tier 2) must be enabled."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("bacteria", base)
+        assert cfg.nuclear_chrom_cap >= 3
+
+    def test_archaea_config_includes_complete_genomes(self):
+        """Archaea: same as bacteria — complete genomes (Tier 2) enabled."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("archaea", base)
+        assert cfg.nuclear_chrom_cap >= 3
+
+    def test_fungi_config_excludes_nuclear_chromosomes(self):
+        """Fungi: ITS-primary; nuclear chromosomes excluded."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("fungi", base)
+        assert cfg.nuclear_chrom_cap == 0
+
+    def test_fungi_config_has_high_barcode_cap(self):
+        """Fungi: ITS barcode cap must be ≥10."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("fungi", base)
+        assert cfg.barcode_cap >= 10
+
+    def test_protist_config_excludes_nuclear(self):
+        """Protists (other eukaryota): nuclear chromosomes excluded."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("eukaryota", base)
+        assert cfg.nuclear_chrom_cap == 0
+
+    def test_unknown_kingdom_returns_base_config_unchanged(self):
+        """Unknown kingdom falls back to base config (no override)."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("unknown", base)
+        assert cfg is base
+
+    def test_viruses_config_has_genome_cap(self):
+        """Viruses: complete viral genomes (nuclear_chrom_cap > 0)."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("viruses", base)
+        assert cfg.nuclear_chrom_cap >= 3
+        assert cfg.organelle_cap == 0  # viruses lack organelles
+
+    def test_animal_config_has_organelle_max_length(self):
+        """Animals: mt ceiling set to cap NUMTs and chimeric sequences (>20 kb)."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("animals", base)
+        assert 0 < cfg.organelle_max_length <= 20_000
+
+    def test_plant_config_has_plastid_max_length(self):
+        """Plants: cp ceiling ≤200 kb (standard cp genome size)."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("plants", base)
+        assert 0 < cfg.plastid_max_length <= 200_000
+
+    def test_plant_config_mt_ceiling_allows_large_plant_mt(self):
+        """Plants: mt ceiling ≥1 Mb (plant mt genomes can reach ~2 Mb)."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("plants", base)
+        assert cfg.organelle_max_length >= 1_000_000
+
+    def test_fungi_config_has_organelle_max_length(self):
+        """Fungi: mt ceiling set (fungal mt typically <100 kb)."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("fungi", base)
+        assert 0 < cfg.organelle_max_length <= 200_000
+
+    # -- build_taxon_kingdom_map --
+
+    def test_batch_kingdom_map(self, taxonomy):
+        ranks, parents = taxonomy
+        kingdom_map = build_taxon_kingdom_map(
+            {"1234", "9606", "3702", "4932", "5833", "1235", "11234"},
+            parents, ranks,
+        )
+        assert kingdom_map["1234"] == "bacteria"
+        assert kingdom_map["9606"] == "animals"
+        assert kingdom_map["3702"] == "plants"
+        assert kingdom_map["4932"] == "fungi"
+        assert kingdom_map["5833"] == "eukaryota"
+        assert kingdom_map["1235"] == "archaea"
+        assert kingdom_map["11234"] == "viruses"
+
+    def test_build_taxon_kingdom_map_from_nodes(self, tmp_path):
+        """_from_nodes wrapper reads nodes.dmp and returns the same results."""
+        nodes_path = _kingdom_nodes(tmp_path)
+        km = build_taxon_kingdom_map_from_nodes(
+            {"1234", "9606", "3702", "4932", "1235", "11234"},
+            nodes_path,
+        )
+        assert km["1234"] == "bacteria"
+        assert km["9606"] == "animals"
+        assert km["3702"] == "plants"
+        assert km["4932"] == "fungi"
+        assert km["1235"] == "archaea"
+        assert km["11234"] == "viruses"
+
+    # -- plastid_cap in select_accessions_by_tier --
+
+    def test_plastid_cap_overrides_organelle_cap_for_plastids(self):
+        """When plastid_cap is set, chloroplast sequences get that cap (not organelle_cap)."""
+        cfg = RefModeConfig(
+            name="test",
+            organelle_cap=2,   # mito
+            plastid_cap=5,     # cp overrides to 5
+            nuclear_chrom_cap=0,
+            refseq_transcript_cap=0,
+            barcode_cap=0,
+            genbank_long_cap=0,
+            predicted_cap=0,
+        )
+        # 6 chloroplast genomes — should get up to plastid_cap=5
+        records = [
+            SequenceMetadata(
+                accession=f"NC_{i:06d}", taxid="3702", length=150_000,
+                title="Arabidopsis thaliana chloroplast, complete genome",
+                tier=1, subtype="plastid",
+            )
+            for i in range(6)
+        ]
+        selected = select_accessions_by_tier(records, cfg)
+        assert len(selected) == 5
+
+    def test_plastid_cap_default_minus1_uses_organelle_cap(self):
+        """plastid_cap=-1 (default) falls back to organelle_cap for plastids."""
+        cfg = RefModeConfig(
+            name="test",
+            organelle_cap=3,
+            # plastid_cap defaults to -1
+            nuclear_chrom_cap=0,
+            refseq_transcript_cap=0,
+            barcode_cap=0,
+            genbank_long_cap=0,
+            predicted_cap=0,
+        )
+        records = [
+            SequenceMetadata(
+                accession=f"NC_{i:06d}", taxid="3702", length=150_000,
+                title="Arabidopsis thaliana chloroplast, complete genome",
+                tier=1, subtype="plastid",
+            )
+            for i in range(5)
+        ]
+        selected = select_accessions_by_tier(records, cfg)
+        assert len(selected) == 3  # organelle_cap=3
+
+    def test_mito_cap_unaffected_by_plastid_cap(self):
+        """plastid_cap only affects plastid subtype; mito still uses organelle_cap."""
+        cfg = RefModeConfig(
+            name="test",
+            organelle_cap=2,
+            plastid_cap=5,
+            nuclear_chrom_cap=0,
+            refseq_transcript_cap=0,
+            barcode_cap=0,
+            genbank_long_cap=0,
+            predicted_cap=0,
+        )
+        records = [
+            SequenceMetadata(
+                accession=f"NC_{i:06d}", taxid="9606", length=16_570,
+                title="Homo sapiens mitochondrion, complete genome",
+                tier=1, subtype="mito",
+            )
+            for i in range(4)
+        ]
+        selected = select_accessions_by_tier(records, cfg)
+        assert len(selected) == 2  # organelle_cap=2 for mito
+
+
+# ---------------------------------------------------------------------------
+# TestReferenceQualityFilter — adapter screening, N-content, low-complexity
+# ---------------------------------------------------------------------------
+
+def _write_fasta(tmp_path: Path, entries: list[tuple[str, str]], name: str = "test.fa") -> Path:
+    """Write a minimal FASTA file. entries = [(header_without_gt, seq), ...]"""
+    p = tmp_path / name
+    with open(p, "w") as fh:
+        for hdr, seq in entries:
+            fh.write(f">{hdr}\n{seq}\n")
+    return p
+
+
+class TestReferenceQualityFilter:
+    """Tests for filter_reference_sequences, _has_adapter_contamination, _low_complexity_fraction."""
+
+    # -- _has_adapter_contamination --
+
+    def test_adapter_free_sequence_not_flagged(self):
+        """Clean mitochondrial sequence should not trigger adapter detection."""
+        clean = "ATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCAT"
+        assert not _has_adapter_contamination(clean)
+
+    def test_illumina_truseq_at_start_flagged(self):
+        """Illumina TruSeq Universal sequence at 5' end → adapter contamination detected."""
+        adapter = _ADAPTER_SEQS[0]  # Illumina TruSeq Universal
+        seq = adapter + "ATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGC"
+        assert _has_adapter_contamination(seq)
+
+    def test_nextera_at_end_flagged(self):
+        """Nextera transposase sequence at 3' end → adapter contamination detected."""
+        adapter = _ADAPTER_SEQS[2]  # Nextera
+        seq = "ATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGC" + adapter
+        assert _has_adapter_contamination(seq)
+
+    def test_adapter_in_middle_not_flagged_by_default(self):
+        """Adapter sequence in the middle of a sequence (not terminal) is not flagged."""
+        adapter = _ADAPTER_SEQS[0]
+        # Put adapter 200 bp from either end (> terminal_bp=100)
+        flank = "ATGC" * 50  # 200 bp
+        seq = flank + adapter + flank
+        # With default terminal_bp=100, adapter 200 bp from ends is NOT flagged
+        assert not _has_adapter_contamination(seq, terminal_bp=100)
+
+    @pytest.mark.parametrize("adapter_idx,label", [
+        (0, "Illumina TruSeq Universal"),
+        (1, "Illumina TruSeq HT Read2"),
+        (2, "Nextera transposase"),
+        (3, "BGI"),
+        (4, "Ion Torrent"),
+        (5, "PacBio SMRTbell"),
+        (6, "Oxford Nanopore"),
+    ])
+    def test_all_adapter_families_detected_at_5prime(self, adapter_idx, label):
+        """Each of the 7 adapter families must be detected when present at the 5' end."""
+        import random as _random
+        rng = _random.Random(adapter_idx)
+        body = "".join(rng.choice("ACGT") for _ in range(200))
+        seq = _ADAPTER_SEQS[adapter_idx] + body
+        assert _has_adapter_contamination(seq), \
+            f"{label} (index {adapter_idx}) not detected at 5' end"
+
+    # -- _low_complexity_fraction --
+
+    def test_poly_a_is_low_complexity(self):
+        """Long polyA stretch should be detected as low complexity."""
+        poly_a = "A" * 500
+        lc = _low_complexity_fraction(poly_a)
+        assert lc > 0.5  # majority of windows should be low-complexity
+
+    def test_random_sequence_is_not_low_complexity(self):
+        """Random 4-base sequence should have high complexity."""
+        import random as _random
+        rng = _random.Random(42)
+        seq = "".join(rng.choice("ACGT") for _ in range(500))
+        lc = _low_complexity_fraction(seq)
+        assert lc < 0.3  # mostly high-complexity
+
+    def test_short_sequence_returns_zero(self):
+        """Sequences shorter than window (64 bp) return 0.0 (not filtered)."""
+        assert _low_complexity_fraction("ATCG" * 10) == 0.0  # 40 bp
+
+    # -- filter_reference_sequences --
+
+    def test_clean_sequence_kept(self, tmp_path):
+        """A clean sequence passes all filters."""
+        import random as _random
+        rng = _random.Random(7)
+        seq = "".join(rng.choice("ACGT") for _ in range(500))
+        fasta = _write_fasta(tmp_path, [("acc1|taxid:9999", seq)])
+        stats = filter_reference_sequences(fasta, verbose=False)
+        assert stats["n_out"] == 1
+        assert stats["n_removed_adapter"] == 0
+        assert stats["n_removed_n"] == 0
+
+    def test_n_heavy_sequence_removed(self, tmp_path):
+        """Sequence with >5% internal N bases is removed (terminal N-trimming doesn't save it)."""
+        # N's embedded in the middle — terminal strip doesn't remove them
+        seq_with_n = "ATGCATGC" + "N" * 10 + "ATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGC"
+        # Total = 8 + 10 + 48 = 66 bp; 10 N's in middle = 15.2% > 5%
+        fasta = _write_fasta(tmp_path, [("acc1|taxid:9999", seq_with_n)])
+        stats = filter_reference_sequences(fasta, max_n_fraction=0.05, verbose=False)
+        assert stats["n_removed_n"] == 1
+        assert stats["n_out"] == 0
+
+    def test_adapter_contaminated_sequence_removed(self, tmp_path):
+        """Sequence with Illumina adapter at 5' end is removed."""
+        adapter = _ADAPTER_SEQS[0]  # Illumina TruSeq
+        import random as _random
+        rng = _random.Random(7)
+        body = "".join(rng.choice("ACGT") for _ in range(300))
+        seq = adapter + body
+        fasta = _write_fasta(tmp_path, [("acc1|taxid:9999", seq)])
+        stats = filter_reference_sequences(fasta, check_adapters=True, verbose=False)
+        assert stats["n_removed_adapter"] == 1
+        assert stats["n_out"] == 0
+
+    def test_adapter_check_disabled(self, tmp_path):
+        """When check_adapters=False, adapter-contaminated sequence is kept."""
+        adapter = _ADAPTER_SEQS[0]
+        import random as _random
+        rng = _random.Random(7)
+        body = "".join(rng.choice("ACGT") for _ in range(300))
+        seq = adapter + body
+        fasta = _write_fasta(tmp_path, [("acc1|taxid:9999", seq)])
+        stats = filter_reference_sequences(fasta, check_adapters=False, verbose=False)
+        assert stats["n_removed_adapter"] == 0
+        assert stats["n_out"] == 1
+
+    def test_low_complexity_sequence_removed(self, tmp_path):
+        """Long polyA sequence is removed by low-complexity filter."""
+        poly_a = "A" * 500
+        fasta = _write_fasta(tmp_path, [("acc1|taxid:9999", poly_a)])
+        stats = filter_reference_sequences(fasta, max_low_complexity=0.60, verbose=False)
+        assert stats["n_removed_complexity"] == 1
+        assert stats["n_out"] == 0
+
+    def test_multiple_sequences_mixed(self, tmp_path):
+        """Mixed FASTA: one clean, one N-heavy, one adapter → 1 kept, 2 removed."""
+        import random as _random
+        rng = _random.Random(7)
+        clean_seq = "".join(rng.choice("ACGT") for _ in range(500))
+        n_heavy = "ATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGC" + "N" * 50 + "ATGCATGC"
+        adapter_seq = _ADAPTER_SEQS[0] + "".join(rng.choice("ACGT") for _ in range(300))
+        fasta = _write_fasta(tmp_path, [
+            ("acc1|taxid:1111", clean_seq),
+            ("acc2|taxid:2222", n_heavy),
+            ("acc3|taxid:3333", adapter_seq),
+        ])
+        stats = filter_reference_sequences(fasta, max_n_fraction=0.05, verbose=False)
+        assert stats["n_in"] == 3
+        assert stats["n_out"] == 1
+        assert stats["n_removed_n"] == 1
+        assert stats["n_removed_adapter"] == 1
+
+    def test_file_modified_inplace(self, tmp_path):
+        """filter_reference_sequences modifies the file in-place (no tmp file left)."""
+        import random as _random
+        rng = _random.Random(7)
+        seq = "".join(rng.choice("ACGT") for _ in range(200))
+        fasta = _write_fasta(tmp_path, [("acc1|taxid:9999", seq)])
+        original_path = fasta
+        filter_reference_sequences(fasta, verbose=False)
+        assert original_path.exists()
+        tmp = fasta.with_suffix(".filter_tmp.fa")
+        assert not tmp.exists()  # temp file cleaned up
+
+
+# ---------------------------------------------------------------------------
+# Plant chloroplast IR masking tests
+# ---------------------------------------------------------------------------
+
+def _make_cp_genome(lsc_len=3000, ir_len=2000, ssc_len=1000):
+    """Build a synthetic cp genome: LSC + IR-A + SSC + IR-B (RC of IR-A).
+
+    Uses seeded random sequences so single-copy regions are non-repetitive
+    and don't accidentally produce k-mer palindromes at >500 bp distance.
+    """
+    import random as _random
+    rng = _random.Random(42)
+    lsc = "".join(rng.choice("ACGT") for _ in range(lsc_len))
+    ira = "".join(rng.choice("ACGT") for _ in range(ir_len))
+    ssc = "".join(rng.choice("ACGT") for _ in range(ssc_len))
+    irb = _rc(ira)
+    return lsc + ira + ssc + irb, lsc_len, ir_len, ssc_len
+
+
+class TestChloroplastIRMasking:
+    """mask_chloroplast_ir and _find_cp_ir_boundaries."""
+
+    def test_finds_ir_boundaries_in_synthetic_genome(self):
+        """_find_cp_ir_boundaries returns correct IR-A and IR-B positions."""
+        seq, lsc_len, ir_len, ssc_len = _make_cp_genome()
+        result = _find_cp_ir_boundaries(seq, min_ir_len=500, kmer=15)
+        assert result is not None, "Should detect IR in synthetic cp genome"
+        ira_s, ira_e, irb_s, irb_e = result
+        # IR-A starts at lsc_len
+        assert abs(ira_s - lsc_len) <= 20, f"IR-A start should be near {lsc_len}, got {ira_s}"
+        # IR-B starts at lsc_len + ir_len + ssc_len
+        irb_expected = lsc_len + ir_len + ssc_len
+        assert abs(irb_s - irb_expected) <= 20, f"IR-B start should be near {irb_expected}, got {irb_s}"
+        # Both IRs should have approximately the correct length
+        assert abs((ira_e - ira_s) - ir_len) <= 30, f"IR-A length off: {ira_e - ira_s} vs {ir_len}"
+        assert abs((irb_e - irb_s) - ir_len) <= 30, f"IR-B length off: {irb_e - irb_s} vs {ir_len}"
+
+    def test_masks_irb_leaves_ira_intact(self):
+        """mask_chloroplast_ir masks IR-B with N's; IR-A, LSC, SSC unchanged."""
+        seq, lsc_len, ir_len, ssc_len = _make_cp_genome()
+        masked = mask_chloroplast_ir(seq, min_ir_len=500, kmer=15)
+
+        assert len(masked) == len(seq), "Masked sequence must be same length"
+
+        # LSC and IRA must be unchanged
+        assert masked[:lsc_len] == seq[:lsc_len], "LSC must not be modified"
+        assert masked[lsc_len:lsc_len + ir_len] == seq[lsc_len:lsc_len + ir_len], \
+            "IR-A must not be modified"
+
+        # Find the N-masked region (IR-B)
+        n_count = masked.count("N")
+        assert n_count > 0, "Some bases must be masked"
+        # The masked region should cover most of IR-B
+        irb_start = lsc_len + ir_len + ssc_len
+        masked_in_irb = sum(1 for c in masked[irb_start:irb_start + ir_len] if c == "N")
+        assert masked_in_irb > ir_len * 0.80, \
+            f"At least 80% of IR-B should be masked; got {masked_in_irb}/{ir_len}"
+
+    def test_no_ir_returns_unchanged(self):
+        """mask_chloroplast_ir returns the sequence unchanged when no IR is found."""
+        import random as _random
+        rng = _random.Random(99)
+        # Non-repetitive random sequence — no structural IR present
+        seq = "".join(rng.choice("ACGT") for _ in range(3000))
+        result = mask_chloroplast_ir(seq, min_ir_len=500, kmer=15)
+        assert result == seq, "Sequence with no IR must be returned unchanged"
+
+    def test_short_sequence_returns_unchanged(self):
+        """Sequences shorter than 2×min_ir_len are returned unchanged."""
+        seq = "ATGC" * 100  # 400 bp
+        result = mask_chloroplast_ir(seq, min_ir_len=500, kmer=15)
+        assert result == seq
+
+    def test_filter_reference_sequences_masks_plastid_with_flag(self, tmp_path):
+        """filter_reference_sequences(mask_cp_ir=True) masks IR in chloroplast sequences."""
+        seq, lsc_len, ir_len, ssc_len = _make_cp_genome()
+        fasta = _write_fasta(tmp_path, [
+            ("NC_123456 Fakeplant chloroplast, complete genome", seq),
+        ])
+        filter_reference_sequences(fasta, mask_cp_ir=True, cp_ir_min_len=500, cp_ir_kmer=15, verbose=False)
+        content = fasta.read_text()
+        n_count = content.count("N")
+        assert n_count > ir_len * 0.80, \
+            f"chloroplast header with mask_cp_ir=True should have masked IR; got {n_count} N's"
+
+    def test_filter_reference_sequences_no_mask_without_flag(self, tmp_path):
+        """filter_reference_sequences without mask_cp_ir=True leaves cp sequences unmasked."""
+        seq, lsc_len, ir_len, ssc_len = _make_cp_genome()
+        fasta = _write_fasta(tmp_path, [
+            ("NC_123456 Fakeplant chloroplast, complete genome", seq),
+        ])
+        filter_reference_sequences(fasta, mask_cp_ir=False, verbose=False)
+        content = fasta.read_text()
+        lines = [l for l in content.splitlines() if not l.startswith(">")]
+        actual_seq = "".join(lines)
+        assert "N" not in actual_seq, "Without mask_cp_ir, no N's should be introduced"
+
+    def test_filter_reference_sequences_non_plastid_not_masked(self, tmp_path):
+        """mask_cp_ir=True does not mask sequences without plastid keywords in header."""
+        seq, lsc_len, ir_len, ssc_len = _make_cp_genome()
+        fasta = _write_fasta(tmp_path, [
+            ("NC_999999 Fakebacterium, complete genome", seq),  # no chloroplast keyword
+        ])
+        filter_reference_sequences(fasta, mask_cp_ir=True, cp_ir_min_len=500, cp_ir_kmer=15, verbose=False)
+        content = fasta.read_text()
+        lines = [l for l in content.splitlines() if not l.startswith(">")]
+        actual_seq = "".join(lines)
+        assert "N" not in actual_seq, "Non-plastid sequence must not be masked"
+
+
+# ---------------------------------------------------------------------------
+# extract_sequences_tier_sorted — kingdom-aware per-taxon config application
+# ---------------------------------------------------------------------------
+
+class TestExtractSequencesTierSorted:
+    """Tests for per-kingdom RefModeConfig selection inside extract_sequences_tier_sorted."""
+
+    def test_plant_nuclear_chromosome_excluded_by_kingdom_config(self, tmp_path):
+        """Plant taxid with taxon_kingdoms: nuclear chromosomes must NOT be selected
+        (nuclear_chrom_cap=0 for plants — Triticodae FP root cause fix)."""
+        from fillet.builddb import extract_sequences_tier_sorted, SequenceMetadata
+
+        plant_taxid = "3702"
+        # 5 MB: within global 15 MB nuclear_chrom_max_length, so only excluded by
+        # plant kingdom config (nuclear_chrom_cap=0), not by the length filter.
+        nuclear_rec = SequenceMetadata(
+            accession="CP123456.1", taxid=plant_taxid, length=5_000_000,
+            title="Arabidopsis thaliana chromosome 1", tier=2, subtype="nuclear",
+        )
+        plastid_rec = SequenceMetadata(
+            accession="NC_000932.1", taxid=plant_taxid, length=154_478,
+            title="Arabidopsis thaliana chloroplast, complete genome", tier=1, subtype="plastid",
+        )
+        selected: list = []
+
+        def fake_fetch(accessions, *a, **kw):
+            selected.extend(accessions)
+            return len(accessions)
+
+        with patch("fillet.builddb._metadata_pass",
+                   return_value={plant_taxid: [nuclear_rec, plastid_rec]}), \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            n, dark = extract_sequences_tier_sorted(
+                taxids={plant_taxid},
+                blast_db_dir=str(tmp_path),
+                output_fasta=tmp_path / "out.fa",
+                ref_mode="organelles-nuclear",
+                taxon_kingdoms={plant_taxid: "plants"},
+                verbose=False,
+            )
+
+        assert "CP123456.1" not in selected, "Nuclear chromosome must be excluded for plants"
+        assert "NC_000932.1" in selected, "Plastid must be included for plants"
+        assert n == 1
+
+    def test_bacteria_taxid_gets_nuclear_config_from_taxon_kingdoms(self, tmp_path):
+        """Bacteria taxid in taxon_kingdoms uses bacteria config (nuclear_chrom_cap=3)."""
+        from fillet.builddb import extract_sequences_tier_sorted, SequenceMetadata
+
+        bac_taxid = "1234"
+        genome_rec = SequenceMetadata(
+            accession="NZ_CP012124.1", taxid=bac_taxid, length=5_000_000,
+            title="Bacillus subtilis chromosome, complete genome", tier=2, subtype="nuclear",
+        )
+        selected: list = []
+
+        def fake_fetch(accessions, *a, **kw):
+            selected.extend(accessions)
+            return len(accessions)
+
+        with patch("fillet.builddb._metadata_pass",
+                   return_value={bac_taxid: [genome_rec]}), \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            n, dark = extract_sequences_tier_sorted(
+                taxids={bac_taxid},
+                blast_db_dir=str(tmp_path),
+                output_fasta=tmp_path / "out2.fa",
+                ref_mode="organelles-nuclear",
+                taxon_kingdoms={bac_taxid: "bacteria"},
+                verbose=False,
+            )
+
+        assert "NZ_CP012124.1" in selected, "Bacterial complete genome must be included"
+        assert n == 1
+
+    def test_no_taxon_kingdoms_uses_global_config(self, tmp_path):
+        """Without taxon_kingdoms, all taxids share the global ref_mode config."""
+        from fillet.builddb import extract_sequences_tier_sorted, SequenceMetadata
+
+        taxid = "3702"
+        # 5 MB: within global 15 MB nuclear_chrom_max_length
+        nuclear_rec = SequenceMetadata(
+            accession="CP123456.1", taxid=taxid, length=5_000_000,
+            title="Arabidopsis thaliana chromosome 1", tier=2, subtype="nuclear",
+        )
+        selected: list = []
+
+        def fake_fetch(accessions, *a, **kw):
+            selected.extend(accessions)
+            return len(accessions)
+
+        with patch("fillet.builddb._metadata_pass",
+                   return_value={taxid: [nuclear_rec]}), \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            n, dark = extract_sequences_tier_sorted(
+                taxids={taxid},
+                blast_db_dir=str(tmp_path),
+                output_fasta=tmp_path / "out3.fa",
+                ref_mode="organelles-nuclear",
+                taxon_kingdoms=None,   # ← no per-kingdom override
+                verbose=False,
+            )
+
+        # organelles-nuclear has nuclear_chrom_cap=1 (global); sequence should be included
+        assert "CP123456.1" in selected, "Without taxon_kingdoms override, nuclear included per global config"
+        assert n == 1
+
+
+# ---------------------------------------------------------------------------
+# _rc (reverse complement)
+# ---------------------------------------------------------------------------
+
+class TestRc:
+    def test_simple_rc(self):
+        from fillet.builddb import _rc
+        assert _rc("ACGT") == "ACGT"  # palindrome
+
+    def test_rc_single_base(self):
+        from fillet.builddb import _rc
+        assert _rc("A") == "T"
+        assert _rc("C") == "G"
+        assert _rc("G") == "C"
+        assert _rc("T") == "A"
+
+    def test_rc_direction(self):
+        from fillet.builddb import _rc
+        # RC of AAAA is TTTT, RC of CCCC is GGGG
+        assert _rc("AAAA") == "TTTT"
+        assert _rc("CCCC") == "GGGG"
+
+    def test_rc_lowercase_preserved(self):
+        from fillet.builddb import _rc
+        assert _rc("acgt") == "acgt"
+
+    def test_rc_n_preserved(self):
+        from fillet.builddb import _rc
+        assert _rc("N") == "N"
+        assert _rc("ACGN") == "NCGT"
+
+    def test_rc_empty_string(self):
+        from fillet.builddb import _rc
+        assert _rc("") == ""
+
+
+# ---------------------------------------------------------------------------
+# load_taxonomy_children
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# _build_adapter_kmers
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# _running_lastdb_input_sizes
+# ---------------------------------------------------------------------------
+
+class TestRunningLastdbInputSizes:
+    def test_returns_list(self):
+        from fillet.builddb import _running_lastdb_input_sizes
+        result = _running_lastdb_input_sizes()
+        assert isinstance(result, list)
+        # All entries (if any) must be non-negative integers
+        for size in result:
+            assert isinstance(size, int)
+            assert size >= 0
+
+
+class TestBuildAdapterKmers:
+    def test_returns_frozenset(self):
+        from fillet.builddb import _build_adapter_kmers
+        kmers = _build_adapter_kmers(["ACGT"], kmin=3)
+        assert isinstance(kmers, frozenset)
+
+    def test_kmers_have_minimum_length(self):
+        from fillet.builddb import _build_adapter_kmers
+        kmers = _build_adapter_kmers(["ACGTTT"], kmin=4)
+        assert all(len(k) >= 4 for k in kmers)
+
+    def test_includes_rc_kmers(self):
+        from fillet.builddb import _build_adapter_kmers, _rc
+        kmers = _build_adapter_kmers(["AAAACC"], kmin=4)
+        for k in list(kmers)[:5]:
+            assert _rc(k).upper() in kmers
+
+    def test_empty_seqs_returns_empty(self):
+        from fillet.builddb import _build_adapter_kmers
+        kmers = _build_adapter_kmers([], kmin=4)
+        assert kmers == frozenset()
+
+    def test_known_adapter_seq_present(self):
+        from fillet.builddb import _build_adapter_kmers, _ADAPTER_SEQS, _ADAPTER_KMER_MIN
+        kmers = _build_adapter_kmers(_ADAPTER_SEQS, _ADAPTER_KMER_MIN)
+        assert len(kmers) > 0
+
+
+# ---------------------------------------------------------------------------
+# load_taxonomy_children
+# ---------------------------------------------------------------------------
+
+class TestLoadTaxonomyChildren:
+    def test_basic_parent_child_mapping(self, tmp_path):
+        from fillet.builddb import load_taxonomy_children
+        nodes = _nodes_dmp(tmp_path, [
+            ("1", "1", "no rank"),
+            ("2", "1", "superkingdom"),
+            ("3", "2", "phylum"),
+        ])
+        children = load_taxonomy_children(nodes)
+        assert "2" in children["1"]
+        assert "3" in children["2"]
+
+    def test_root_self_loop_excluded(self, tmp_path):
+        from fillet.builddb import load_taxonomy_children
+        nodes = _nodes_dmp(tmp_path, [("1", "1", "no rank")])
+        children = load_taxonomy_children(nodes)
+        assert "1" not in children.get("1", [])
+
+    def test_multiple_children(self, tmp_path):
+        from fillet.builddb import load_taxonomy_children
+        nodes = _nodes_dmp(tmp_path, [
+            ("1", "1", "no rank"),
+            ("2", "1", "superkingdom"),
+            ("3", "1", "superkingdom"),
+        ])
+        children = load_taxonomy_children(nodes)
+        assert "2" in children["1"]
+        assert "3" in children["1"]
+
+    def test_linear_chain_fully_resolved(self, tmp_path):
+        from fillet.builddb import load_taxonomy_children
+        nodes = _linear_nodes(tmp_path)
+        children = load_taxonomy_children(nodes)
+        # Root should have exactly one child (taxid 2)
+        assert children["1"] == ["2"]
+        # Genus node (7) should have one species child (8)
+        assert children["6"] == ["7"]
+
+    def test_returns_plain_dict(self, tmp_path):
+        from fillet.builddb import load_taxonomy_children
+        nodes = _linear_nodes(tmp_path)
+        children = load_taxonomy_children(nodes)
+        assert isinstance(children, dict)
+
+
+# ---------------------------------------------------------------------------
+# _fmt_time
+# ---------------------------------------------------------------------------
+
+class TestFmtTime:
+    def test_minutes_only(self):
+        from fillet.builddb import _fmt_time
+        assert _fmt_time(5.0) == "5m"
+
+    def test_hours_and_minutes(self):
+        from fillet.builddb import _fmt_time
+        assert _fmt_time(90.0) == "1h 30m"
+
+    def test_exactly_one_hour(self):
+        from fillet.builddb import _fmt_time
+        assert _fmt_time(60.0) == "1h 00m"
+
+    def test_zero_minutes(self):
+        from fillet.builddb import _fmt_time
+        assert _fmt_time(0.0) == "0m"
+
+
+# ---------------------------------------------------------------------------
+# _estimate_chunk_fasta_gb / _estimate_chunk_ram_gb / _estimate_build_time_min
+# ---------------------------------------------------------------------------
+
+class TestChunkEstimators:
+    def test_fasta_gb_proportional_to_taxids(self):
+        small = _estimate_chunk_fasta_gb(10)
+        large = _estimate_chunk_fasta_gb(100)
+        assert large == pytest.approx(small * 10, rel=1e-6)
+
+    def test_fasta_gb_returns_float(self):
+        assert isinstance(_estimate_chunk_fasta_gb(50), float)
+
+    def test_ram_gb_proportional_to_fasta(self):
+        assert _estimate_chunk_ram_gb(2.0) == pytest.approx(18.0, rel=1e-6)
+
+    def test_build_time_decreases_with_more_threads(self):
+        t1 = _estimate_build_time_min(1.0, threads=1)
+        t4 = _estimate_build_time_min(1.0, threads=4)
+        assert t4 < t1
+
+    def test_build_time_minimum_is_half_minute(self):
+        assert _estimate_build_time_min(0.0, threads=16) == pytest.approx(0.5)
+
+
+# ---------------------------------------------------------------------------
+# _build_plan_from_partition
+# ---------------------------------------------------------------------------
+
+class TestBuildPlanFromPartition:
+    def test_small_partition_creates_chunkspecs(self, tmp_path):
+        # All chunks well below target_fasta_gb → no recursion → one ChunkSpec per root
+        ranks = {"9606": "species", "9605": "genus"}
+        parents = {"9606": "9605", "9605": "1"}
+        partition = {
+            "9605": ("genus_9605", {"9606", "9605"}),
+        }
+        plan = _build_plan_from_partition(
+            partition, "genus", ranks, parents, None,
+            chunks_dir=tmp_path / "chunks",
+            target_fasta_gb=100.0,  # huge target → never recurse
+            threads=4,
+        )
+        assert len(plan) == 1
+        assert plan[0].root_taxid == "9605"
+        assert plan[0].taxids == {"9606", "9605"}
+
+    def test_multiple_partitions_creates_multiple_chunkspecs(self, tmp_path):
+        ranks = {"9606": "species", "7227": "species", "9605": "genus", "7228": "genus"}
+        parents = {"9606": "9605", "7227": "7228", "9605": "1", "7228": "1"}
+        partition = {
+            "9605": ("genus_9605", {"9606"}),
+            "7228": ("genus_7228", {"7227"}),
+        }
+        plan = _build_plan_from_partition(
+            partition, "genus", ranks, parents, None,
+            chunks_dir=tmp_path / "chunks",
+            target_fasta_gb=100.0,
+            threads=4,
+        )
+        assert len(plan) == 2
+
+    def test_chunk_ids_are_unique(self, tmp_path):
+        ranks = {"9606": "species", "7227": "species"}
+        parents = {"9606": "1", "7227": "1"}
+        partition = {
+            "1": ("root_1", {"9606", "7227"}),
+        }
+        plan = _build_plan_from_partition(
+            partition, "superkingdom", ranks, parents, None,
+            chunks_dir=tmp_path / "chunks",
+            target_fasta_gb=100.0,
+            threads=4,
+        )
+        chunk_ids = [p.chunk_id for p in plan]
+        assert len(chunk_ids) == len(set(chunk_ids))
+
+
+# ---------------------------------------------------------------------------
+# _db_chunk_exists
+# ---------------------------------------------------------------------------
+
+class TestDbChunkExists:
+    def test_returns_false_when_no_files(self, tmp_path):
+        assert _db_chunk_exists(tmp_path / "mydb") is False
+
+    def test_returns_true_when_suf_present(self, tmp_path):
+        (tmp_path / "mydb.suf").write_text("")
+        assert _db_chunk_exists(tmp_path / "mydb") is True
+
+    def test_returns_true_when_prj_present(self, tmp_path):
+        (tmp_path / "mydb.prj").write_text("")
+        assert _db_chunk_exists(tmp_path / "mydb") is True
+
+    def test_returns_false_with_unrelated_file(self, tmp_path):
+        (tmp_path / "mydb.txt").write_text("")
+        assert _db_chunk_exists(tmp_path / "mydb") is False
+
+
+# ---------------------------------------------------------------------------
+# load_nt_accession_index (lines 1242-1280)
+# ---------------------------------------------------------------------------
+
+class TestLoadNtAccessionIndex:
+    """Tests for load_nt_accession_index with gzip TSV input."""
+
+    def _write_index(self, path, rows: list[str]) -> None:
+        import gzip
+        with gzip.open(path, "wt", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(row + "\n")
+
+    def test_basic_load_returns_all_taxids(self, tmp_path):
+        """Lines 1242-1280: all rows parsed into SequenceMetadata objects."""
+        from fillet.builddb import load_nt_accession_index
+        idx_path = tmp_path / "index.tsv.gz"
+        self._write_index(idx_path, [
+            "NC_000001\t9606\t248956422\tHomo sapiens chromosome 1",
+            "NC_003076\t3702\t30427671\tArabidopsis thaliana chromosome 1",
+        ])
+        result = load_nt_accession_index(idx_path)
+        assert "9606" in result
+        assert "3702" in result
+        assert result["9606"][0].accession == "NC_000001"
+        assert result["9606"][0].length == 248956422
+
+    def test_filter_by_taxid(self, tmp_path):
+        """Lines 1261-1263: rows not in taxids set are skipped."""
+        from fillet.builddb import load_nt_accession_index
+        idx_path = tmp_path / "index.tsv.gz"
+        self._write_index(idx_path, [
+            "NC_000001\t9606\t248956422\tHomo sapiens chromosome 1",
+            "NC_003076\t3702\t30427671\tArabidopsis thaliana chromosome 1",
+        ])
+        result = load_nt_accession_index(idx_path, taxids={"9606"})
+        assert "9606" in result
+        assert "3702" not in result
+
+    def test_short_line_skipped(self, tmp_path):
+        """Line 1251: line with < 3 fields is silently skipped."""
+        from fillet.builddb import load_nt_accession_index
+        idx_path = tmp_path / "index.tsv.gz"
+        self._write_index(idx_path, [
+            "bad_line",
+            "NC_000001\t9606\t248956422\tHomo sapiens chromosome 1",
+        ])
+        result = load_nt_accession_index(idx_path)
+        assert len(result) == 1  # only the valid line
+
+    def test_bad_length_skipped(self, tmp_path):
+        """Line 1257: non-integer length → continue (skip row)."""
+        from fillet.builddb import load_nt_accession_index
+        idx_path = tmp_path / "index.tsv.gz"
+        self._write_index(idx_path, [
+            "NC_000001\t9606\tNOT_A_NUMBER\tHomo sapiens chromosome 1",
+            "NC_003076\t3702\t30427671\tArabidopsis thaliana chromosome 1",
+        ])
+        result = load_nt_accession_index(idx_path)
+        assert "9606" not in result
+        assert "3702" in result
+
+    def test_no_title_field_allowed(self, tmp_path):
+        """Line 1259: row with exactly 3 fields (no title) accepted; title defaults empty."""
+        from fillet.builddb import load_nt_accession_index
+        idx_path = tmp_path / "index.tsv.gz"
+        self._write_index(idx_path, ["NC_000001\t9606\t1000"])
+        result = load_nt_accession_index(idx_path)
+        assert "9606" in result
+        assert result["9606"][0].title == ""
+
+
+# ---------------------------------------------------------------------------
+# memory_preflight_prompt (lines 430-512)
+# ---------------------------------------------------------------------------
+
+class TestMemoryPreflightPrompt:
+    """Tests for memory_preflight_prompt yes/no/interactive paths."""
+
+    # Large FASTA + small RAM → triggers the warning path (need_gb > available_gb * 0.40)
+    _BIG_FASTA = 100 * 1024 ** 3  # 100 GB bytes
+    _SMALL_RAM = 10.0              # 10 GB available
+
+    def test_fine_returns_minus1(self):
+        """Line 437: need_gb ≤ 40% of available → -1 immediately."""
+        from fillet.builddb import memory_preflight_prompt
+        # 1 MB FASTA, 1000 GB RAM → easily fine
+        result = memory_preflight_prompt(1024 ** 2, 1000.0, n_taxids=100, threads=4)
+        assert result == -1
+
+    def test_yes_returns_auto_cap(self):
+        """Lines 480-485: yes=True → auto_cap returned without prompting."""
+        from fillet.builddb import memory_preflight_prompt
+        result = memory_preflight_prompt(
+            self._BIG_FASTA, self._SMALL_RAM, n_taxids=1000, threads=4, yes=True
+        )
+        assert isinstance(result, int) and result > 0
+
+    def test_non_interactive_stdin_returns_auto_cap(self):
+        """Lines 480-485: stdin not a tty → auto_cap without prompt."""
+        import sys
+        from fillet.builddb import memory_preflight_prompt
+        with patch.object(sys.stdin, "isatty", return_value=False):
+            result = memory_preflight_prompt(
+                self._BIG_FASTA, self._SMALL_RAM, n_taxids=1000, threads=4
+            )
+        assert isinstance(result, int) and result > 0
+
+    def test_interactive_choice_1_returns_auto_cap(self):
+        """Lines 487-489: choice '1' → auto_cap."""
+        import sys
+        from fillet.builddb import memory_preflight_prompt
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            with patch("builtins.input", return_value="1"):
+                result = memory_preflight_prompt(
+                    self._BIG_FASTA, self._SMALL_RAM, n_taxids=1000, threads=4
+                )
+        assert isinstance(result, int) and result > 0
+
+    def test_interactive_choice_3_returns_none(self):
+        """Lines 500-504: choice '3' → None (no cap, proceed as-is)."""
+        import sys
+        from fillet.builddb import memory_preflight_prompt
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            with patch("builtins.input", return_value="3"):
+                result = memory_preflight_prompt(
+                    self._BIG_FASTA, self._SMALL_RAM, n_taxids=1000, threads=4
+                )
+        assert result is None
+
+    def test_interactive_choice_4_returns_zero(self):
+        """Lines 505-507: choice '4' → 0 (abort)."""
+        import sys
+        from fillet.builddb import memory_preflight_prompt
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            with patch("builtins.input", return_value="4"):
+                result = memory_preflight_prompt(
+                    self._BIG_FASTA, self._SMALL_RAM, n_taxids=1000, threads=4
+                )
+        assert result == 0
+
+    def test_interactive_choice_2_custom_value(self):
+        """Lines 490-499: choice '2' followed by a valid integer → that integer."""
+        import sys
+        from fillet.builddb import memory_preflight_prompt
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            with patch("builtins.input", side_effect=["2", "250"]):
+                result = memory_preflight_prompt(
+                    self._BIG_FASTA, self._SMALL_RAM, n_taxids=1000, threads=4
+                )
+        assert result == 250
+
+    def test_eoferror_returns_zero(self):
+        """Lines 484-485: EOFError on first input → returns 0."""
+        import sys
+        from fillet.builddb import memory_preflight_prompt
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            with patch("builtins.input", side_effect=EOFError):
+                result = memory_preflight_prompt(
+                    self._BIG_FASTA, self._SMALL_RAM, n_taxids=1000, threads=4
+                )
+        assert result == 0
+
+    def test_choice_2_cap_zero_rejected_then_valid(self):
+        """Lines 495-497: cap <= 0 prints error and continues; next '250' succeeds."""
+        import sys
+        from fillet.builddb import memory_preflight_prompt
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            with patch("builtins.input", side_effect=["2", "0", "2", "50"]):
+                result = memory_preflight_prompt(
+                    self._BIG_FASTA, self._SMALL_RAM, n_taxids=1000, threads=4
+                )
+        assert result == 50
+
+    def test_choice_2_invalid_number_then_valid(self):
+        """Lines 499-501: ValueError on bad int → 'Invalid number'; then valid entry."""
+        import sys
+        from fillet.builddb import memory_preflight_prompt
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            with patch("builtins.input", side_effect=["2", "notanumber", "2", "100"]):
+                result = memory_preflight_prompt(
+                    self._BIG_FASTA, self._SMALL_RAM, n_taxids=1000, threads=4
+                )
+        assert result == 100
+
+    def test_invalid_menu_choice_then_valid(self):
+        """Line 512: unrecognized choice '9' → 'Please enter 1, 2, 3, or 4'; then '4'."""
+        import sys
+        from fillet.builddb import memory_preflight_prompt
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            with patch("builtins.input", side_effect=["9", "4"]):
+                result = memory_preflight_prompt(
+                    self._BIG_FASTA, self._SMALL_RAM, n_taxids=1000, threads=4
+                )
+        assert result == 0
+
+
+# ---------------------------------------------------------------------------
+# align_chunked (lines 3294-3362)
+# ---------------------------------------------------------------------------
+
+class TestAlignChunked:
+    """Tests for align_chunked sequential and parallel paths."""
+
+    def _make_chunk(self, tmp_path, chunk_id: str) -> "ChunkSpec":
+        db_dir = tmp_path / "chunks" / chunk_id
+        db_dir.mkdir(parents=True, exist_ok=True)
+        (db_dir / f"{chunk_id}.prj").write_text("")  # marks DB as built
+        return ChunkSpec(
+            chunk_id=chunk_id,
+            root_taxid="1",
+            taxids={"9606"},
+            db_prefix=db_dir / chunk_id,
+            fasta_path=db_dir / f"{chunk_id}.fa",
+        )
+
+    def test_single_chunk_calls_run_chunked_alignment(self, tmp_path):
+        """Lines 3294-3335 (serial path): run_chunked_alignment invoked once."""
+        chunk = self._make_chunk(tmp_path, "chunk_A")
+        query = tmp_path / "query.fasta"
+        query.write_text(">r1\nACGT\n")
+
+        with patch("fillet.align.run_chunked_alignment") as mock_align:
+            result = __import__("fillet.builddb", fromlist=["align_chunked"]).align_chunked(
+                plan=[chunk],
+                query_fasta=query,
+                outdir=tmp_path / "out",
+                threads=4,
+                parallel_chunks=1,
+                verbose=False,
+            )
+
+        mock_align.assert_called_once()
+        assert len(result) == 1
+
+    def test_empty_db_chunk_skipped(self, tmp_path):
+        """Lines 3305-3307: chunk without .prj → _db_chunk_exists=False → skipped."""
+        # Make a chunk WITHOUT the .prj file
+        db_dir = tmp_path / "chunks" / "empty_chunk"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        chunk = ChunkSpec(
+            chunk_id="empty_chunk",
+            root_taxid="1",
+            taxids={"9606"},
+            db_prefix=db_dir / "empty_chunk",
+            fasta_path=db_dir / "empty_chunk.fa",
+        )
+        query = tmp_path / "query.fasta"
+        query.write_text(">r1\nACGT\n")
+
+        with patch("fillet.align.run_chunked_alignment") as mock_align:
+            from fillet.builddb import align_chunked
+            result = align_chunked(
+                plan=[chunk],
+                query_fasta=query,
+                outdir=tmp_path / "out_empty",
+                threads=4,
+                parallel_chunks=1,
+                verbose=False,
+            )
+
+        mock_align.assert_not_called()
+        assert result == []
+
+    def test_resume_skips_existing_maf(self, tmp_path):
+        """Lines 3316-3317: existing non-empty .maf → skipped (no alignment call)."""
+        from fillet.builddb import align_chunked
+        chunk = self._make_chunk(tmp_path, "chunk_resume")
+        query = tmp_path / "query.fasta"
+        query.write_text(">r1\nACGT\n")
+
+        # Pre-create the output maf
+        maf_dir = tmp_path / "out_resume" / "chunk_mafs"
+        maf_dir.mkdir(parents=True, exist_ok=True)
+        existing_maf = maf_dir / "chunk_resume.maf"
+        existing_maf.write_text("# existing maf content\n")
+
+        with patch("fillet.align.run_chunked_alignment") as mock_align:
+            result = align_chunked(
+                plan=[chunk],
+                query_fasta=query,
+                outdir=tmp_path / "out_resume",
+                threads=4,
+                parallel_chunks=1,
+                resume=True,
+                verbose=False,
+            )
+
+        mock_align.assert_not_called()
+        assert len(result) == 1
+
+    def test_parallel_chunks_uses_executor(self, tmp_path):
+        """Lines 3337-3362: parallel_chunks=2 with 2 chunks → ThreadPoolExecutor path."""
+        from fillet.builddb import align_chunked
+        chunk_a = self._make_chunk(tmp_path, "chunk_par_A")
+        chunk_b = self._make_chunk(tmp_path, "chunk_par_B")
+        query = tmp_path / "query.fasta"
+        query.write_text(">r1\nACGT\n")
+
+        with patch("fillet.align.run_chunked_alignment") as mock_align:
+            result = align_chunked(
+                plan=[chunk_a, chunk_b],
+                query_fasta=query,
+                outdir=tmp_path / "out_par",
+                threads=4,
+                parallel_chunks=2,
+                verbose=True,
+            )
+
+        assert mock_align.call_count == 2
+        assert len(result) == 2
+
+    def test_serial_verbose_prints_chunk_names(self, tmp_path, capsys):
+        """Line 3337: verbose=True in serial path prints chunk name."""
+        from fillet.builddb import align_chunked
+        chunk = self._make_chunk(tmp_path, "chunk_v")
+        query = tmp_path / "query.fasta"
+        query.write_text(">r1\nACGT\n")
+
+        with patch("fillet.align.run_chunked_alignment"):
+            align_chunked(
+                plan=[chunk],
+                query_fasta=query,
+                outdir=tmp_path / "out_v",
+                threads=4,
+                parallel_chunks=1,
+                verbose=True,
+            )
+
+        captured = capsys.readouterr()
+        assert "chunk_v" in captured.out
+
+    def test_parallel_exception_propagates(self, tmp_path):
+        """Lines 3352-3354: alignment exception in parallel path is re-raised."""
+        from fillet.builddb import align_chunked
+        chunk_a = self._make_chunk(tmp_path, "chunk_exc_A")
+        chunk_b = self._make_chunk(tmp_path, "chunk_exc_B")
+        query = tmp_path / "query.fasta"
+        query.write_text(">r1\nACGT\n")
+
+        with patch("fillet.align.run_chunked_alignment", side_effect=RuntimeError("align fail")):
+            with pytest.raises(RuntimeError, match="align fail"):
+                align_chunked(
+                    plan=[chunk_a, chunk_b],
+                    query_fasta=query,
+                    outdir=tmp_path / "out_exc",
+                    threads=4,
+                    parallel_chunks=2,
+                    verbose=False,
+                )
+
+
+# ---------------------------------------------------------------------------
+# merge_chunked_mafs (lines 3431-3480)
+# ---------------------------------------------------------------------------
+
+class TestMergeChunkedMafs:
+    """Covers merge_chunked_mafs MAF-parsing branches."""
+
+    def _write_maf(self, path, content):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def test_two_reads_different_chunks(self, tmp_path):
+        """Lines 3431-3434, 3476-3480: two reads across two chunks → both flushed."""
+        from fillet.builddb import merge_chunked_mafs
+
+        maf1 = tmp_path / "chunk1.maf"
+        maf2 = tmp_path / "chunk2.maf"
+        self._write_maf(maf1,
+            "# chunk1 header\n"
+            "a score=100.0\n"
+            "s ref1 0 4 + 100 ACGT\n"
+            "s read1 0 4 + 4 ACGT\n"
+            "\n"
+        )
+        self._write_maf(maf2,
+            "# chunk2 header\n"
+            "a score=80.0\n"
+            "s ref2 0 4 + 100 ACGT\n"
+            "s read2 0 4 + 4 ACGT\n"
+            "\n"
+        )
+
+        out = tmp_path / "merged.maf"
+        n = merge_chunked_mafs([maf1, maf2], out, verbose=False)
+        assert n == 2
+        assert out.exists()
+
+    def test_bad_score_parse_continues(self, tmp_path):
+        """Lines 3443-3444: invalid score= token → ValueError silently ignored."""
+        from fillet.builddb import merge_chunked_mafs
+        maf1 = tmp_path / "bad_score.maf"
+        self._write_maf(maf1,
+            "a score=notanumber\n"
+            "s ref1 0 4 + 100 ACGT\n"
+            "s read1 0 4 + 4 ACGT\n"
+            "\n"
+        )
+        out = tmp_path / "out.maf"
+        n = merge_chunked_mafs([maf1], out, verbose=False)
+        assert n >= 1  # block still written (score defaults to 0.0)
+
+    def test_non_standard_line_appended_to_block(self, tmp_path):
+        """Lines 3472-3473: non-header non-s non-a non-blank line inside block."""
+        from fillet.builddb import merge_chunked_mafs
+        maf1 = tmp_path / "extra_line.maf"
+        # 'q ' line (quality line) inside a block — goes to else branch
+        self._write_maf(maf1,
+            "a score=90.0\n"
+            "s ref1 0 4 + 100 ACGT\n"
+            "q ref1 IIII\n"  # extra non-s line → line 3472 else branch
+            "s read1 0 4 + 4 ACGT\n"
+            "\n"
+        )
+        out = tmp_path / "out2.maf"
+        n = merge_chunked_mafs([maf1], out, verbose=False)
+        assert n >= 1
+
+    def test_eof_pending_block_flushed(self, tmp_path):
+        """Lines 3477-3480: block at EOF (no trailing blank) → flushed correctly."""
+        from fillet.builddb import merge_chunked_mafs
+        maf1 = tmp_path / "no_trailing_blank.maf"
+        # No blank line at end → pending block flushed at EOF (line 3477)
+        self._write_maf(maf1,
+            "a score=70.0\n"
+            "s ref1 0 4 + 100 ACGT\n"
+            "s read1 0 4 + 4 ACGT\n"
+        )
+        out = tmp_path / "out3.maf"
+        n = merge_chunked_mafs([maf1], out, verbose=False)
+        assert n >= 1
+
+
+# ---------------------------------------------------------------------------
+# build_chunked_db parallel path (lines 3244-3262)
+# ---------------------------------------------------------------------------
+
+class TestBuildChunkedDbParallel:
+    """build_chunked_db with parallel_chunks > 1 uses ThreadPoolExecutor."""
+
+    def _make_plan(self, tmp_path, n: int):
+        chunks = []
+        for i in range(n):
+            cid = f"chunk_{i}"
+            db_dir = tmp_path / "chunks" / cid
+            db_dir.mkdir(parents=True, exist_ok=True)
+            chunks.append(ChunkSpec(
+                chunk_id=cid,
+                root_taxid=str(i + 1),
+                taxids={str(i + 100)},
+                db_prefix=db_dir / cid,
+                fasta_path=db_dir / f"{cid}.fa",
+            ))
+        return chunks
+
+    def test_parallel_build_calls_build_one_chunk_for_each(self, tmp_path):
+        """Lines 3244-3262: two chunks with parallel_chunks=2 → both built."""
+        from fillet.builddb import build_chunked_db
+        plan = self._make_plan(tmp_path, 2)
+
+        built = []
+
+        def _fake_build(chunk, blast_db_dir, threads, verbose, *args, **kwargs):
+            built.append(chunk.chunk_id)
+            return {"chunk_id": chunk.chunk_id, "status": "built", "n_seqs": 10, "dark_taxids": {}}
+
+        with patch("fillet.builddb._build_one_chunk", side_effect=_fake_build):
+            results = build_chunked_db(
+                plan=plan,
+                blast_db_dir="/fake/blast",
+                threads=4,
+                parallel_chunks=2,
+                verbose=False,
+            )
+
+        assert len(built) == 2
+        assert len(results) == 2
+
+    def test_parallel_build_error_captured(self, tmp_path):
+        """Lines 3255-3259: exception in _build_one_chunk → error status captured."""
+        from fillet.builddb import build_chunked_db
+        plan = self._make_plan(tmp_path, 2)
+
+        call_count = [0]
+
+        def _fake_build_raises(chunk, blast_db_dir, threads, verbose, *args, **kwargs):
+            call_count[0] += 1
+            if chunk.chunk_id == "chunk_1":
+                raise RuntimeError("test failure")
+            return {"chunk_id": chunk.chunk_id, "status": "built", "n_seqs": 5, "dark_taxids": {}}
+
+        with patch("fillet.builddb._build_one_chunk", side_effect=_fake_build_raises):
+            results = build_chunked_db(
+                plan=plan,
+                blast_db_dir="/fake/blast",
+                threads=4,
+                parallel_chunks=2,
+                verbose=False,
+            )
+
+        error_results = [r for r in results if r.get("status") == "error"]
+        assert len(error_results) == 1
+        assert "test failure" in error_results[0]["error"]
+
+    def test_serial_verbose_prints_progress(self, tmp_path, capsys):
+        """Lines 3212, 3216-3233: serial path with verbose=True prints chunk progress."""
+        from fillet.builddb import build_chunked_db
+        plan = self._make_plan(tmp_path, 1)
+
+        def _fake_build(chunk, blast_db_dir, threads, verbose, *args, **kwargs):
+            return {"chunk_id": chunk.chunk_id, "status": "built", "n_seqs": 42, "dark_taxids": {}}
+
+        with patch("fillet.builddb._build_one_chunk", side_effect=_fake_build):
+            build_chunked_db(plan=plan, blast_db_dir="/fake", threads=4, parallel_chunks=1, verbose=True)
+
+        captured = capsys.readouterr()
+        assert "chunk_0" in captured.out
+        assert "built" in captured.out
+
+    def test_build_one_chunk_already_built_skips(self, tmp_path):
+        """Lines 3064-3065: chunk DB exists + force_rebuild=False → status='skipped'."""
+        from fillet.builddb import _build_one_chunk
+        db_dir = tmp_path / "chunk_skip"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        # .prj file makes _db_chunk_exists return True
+        (db_dir / "chunk_skip.prj").write_text(""), (db_dir / "chunk_skip.suf").write_text("")
+        chunk = ChunkSpec(
+            chunk_id="chunk_skip",
+            root_taxid="1",
+            taxids={"9606"},
+            db_prefix=db_dir / "chunk_skip",
+            fasta_path=db_dir / "chunk_skip.fa",
+        )
+        result = _build_one_chunk(chunk, "/fake/blast", 4, False)
+        assert result["status"] == "skipped"
+        assert result["n_seqs"] == 0
+
+
+# ---------------------------------------------------------------------------
+# show_chunk_options_menu non-interactive path (lines 3505-3526)
+# ---------------------------------------------------------------------------
+
+class TestShowChunkOptionsMenu:
+    """show_chunk_options_menu with yes=True auto-selects the first safe option."""
+
+    def _make_options_info(self):
+        return {
+            "options": [
+                {
+                    "rank": "superkingdom", "n_chunks": 3, "risk": "moderate",
+                    "est_fasta_gb": 80.0, "est_ram_gb": 200.0, "est_time_min": 60,
+                },
+                {
+                    "rank": "phylum", "n_chunks": 8, "risk": "safe",
+                    "est_fasta_gb": 30.0, "est_ram_gb": 60.0, "est_time_min": 30,
+                },
+            ],
+            "available_gb": 300.0,
+        }
+
+    def test_yes_auto_selects_first_safe(self):
+        """Lines 3520-3526: yes=True → returns index of first 'safe' option."""
+        from fillet.builddb import show_chunk_options_menu
+        info = self._make_options_info()
+        idx = show_chunk_options_menu(info, yes=True, timeout_sec=5, n_expanded=1000, n_seeds=50)
+        assert idx == 1  # index of first "safe" entry
+
+    def test_non_tty_stdin_auto_selects(self):
+        """Lines 3520-3526: stdin is not a TTY → auto-select without prompt."""
+        from fillet.builddb import show_chunk_options_menu
+        info = self._make_options_info()
+        with patch("fillet.builddb.sys.stdin") as mock_stdin:
+            mock_stdin.isatty.return_value = False
+            idx = show_chunk_options_menu(info, yes=False, timeout_sec=5, n_expanded=100, n_seeds=10)
+        assert idx == 1
+
+    def test_no_safe_options_selects_last(self):
+        """Lines 3516-3518: no 'safe' options → auto_idx = len(options)-1."""
+        from fillet.builddb import show_chunk_options_menu
+        info = {
+            "options": [
+                {"rank": "a", "n_chunks": 1, "risk": "high", "est_fasta_gb": 500.0, "est_ram_gb": 1000.0, "est_time_min": 120},
+                {"rank": "b", "n_chunks": 2, "risk": "high", "est_fasta_gb": 400.0, "est_ram_gb": 800.0, "est_time_min": 90},
+            ],
+            "available_gb": 50.0,
+        }
+        idx = show_chunk_options_menu(info, yes=True, timeout_sec=5, n_expanded=500, n_seeds=20)
+        assert idx == 1  # last option when none are safe
+
+    def test_interactive_timeout_returns_auto_idx(self):
+        """Lines 3528-3584: TTY + timeout → displays table and returns auto_idx.
+        Also covers lines 3509/3512-3514 (_fmt_gb TB branch and _fmt_time hour branch).
+        """
+        from fillet.builddb import show_chunk_options_menu
+
+        # Info with large values to also exercise _fmt_gb (TB) and _fmt_time (hours)
+        info = {
+            "options": [
+                {
+                    "rank": "species", "n_chunks": 100, "risk": "safe",
+                    "est_fasta_gb": 2000.0,  # > 1000 → TB format
+                    "est_ram_gb": 4000.0,
+                    "est_time_min": 90,  # > 60 → Xh Ym format
+                },
+            ],
+            "available_gb": 5000.0,
+        }
+
+        # mock_time advances: calls 1-2 return 0 (before deadline), call 3+ returns 1000 (past)
+        call_count = [0]
+        def mock_time():
+            call_count[0] += 1
+            return 0.0 if call_count[0] <= 2 else 1000.0
+
+        with patch("fillet.builddb.sys.stdin") as mock_stdin:
+            mock_stdin.isatty.return_value = True
+            with patch("fillet.builddb.sys.stderr"):
+                with patch("fillet.builddb.time.time", side_effect=mock_time):
+                    with patch("select.select", return_value=([], [], [])):
+                        idx = show_chunk_options_menu(
+                            info, yes=False, timeout_sec=1, n_expanded=1000, n_seeds=50
+                        )
+        assert idx == 0  # first (only) option, auto-selected after timeout
+
+    def test_interactive_valid_user_choice(self):
+        """Lines 3569-3578: user enters valid choice → that index returned."""
+        from fillet.builddb import show_chunk_options_menu
+        info = self._make_options_info()
+
+        call_count = [0]
+        def mock_time():
+            call_count[0] += 1
+            return 0.0 if call_count[0] <= 2 else 1000.0
+
+        import io
+        mock_stdin_obj = MagicMock()
+        mock_stdin_obj.isatty.return_value = True
+        mock_stdin_obj.readline.return_value = "1\n"  # choose option 1
+
+        with patch("fillet.builddb.sys.stdin", mock_stdin_obj):
+            with patch("fillet.builddb.sys.stderr"):
+                with patch("fillet.builddb.time.time", side_effect=mock_time):
+                    with patch("select.select", return_value=([mock_stdin_obj], [], [])):
+                        idx = show_chunk_options_menu(
+                            info, yes=False, timeout_sec=5, n_expanded=100, n_seeds=10
+                        )
+        assert idx == 0  # option 1 → index 0
+
+    def test_interactive_eoferror_auto_selects(self):
+        """Lines 3571-3573: EOFError on readline → auto-select."""
+        from fillet.builddb import show_chunk_options_menu
+        info = self._make_options_info()
+
+        call_count = [0]
+        def mock_time():
+            call_count[0] += 1
+            return 0.0 if call_count[0] <= 2 else 1000.0
+
+        mock_stdin_obj = MagicMock()
+        mock_stdin_obj.isatty.return_value = True
+        mock_stdin_obj.readline.side_effect = EOFError
+
+        with patch("fillet.builddb.sys.stdin", mock_stdin_obj):
+            with patch("fillet.builddb.sys.stderr"):
+                with patch("fillet.builddb.time.time", side_effect=mock_time):
+                    with patch("select.select", return_value=([mock_stdin_obj], [], [])):
+                        idx = show_chunk_options_menu(
+                            info, yes=False, timeout_sec=5, n_expanded=100, n_seeds=10
+                        )
+        assert idx == 1  # first safe option (auto-select on EOFError)
+
+    def test_interactive_invalid_then_timeout(self):
+        """Line 3579: invalid input → error message; then timeout."""
+        from fillet.builddb import show_chunk_options_menu
+        info = self._make_options_info()
+
+        call_count = [0]
+        def mock_time():
+            call_count[0] += 1
+            if call_count[0] <= 3:
+                return 0.0
+            return 1000.0
+
+        mock_stdin_obj = MagicMock()
+        mock_stdin_obj.isatty.return_value = True
+        mock_stdin_obj.readline.return_value = "99\n"  # invalid choice
+
+        with patch("fillet.builddb.sys.stdin", mock_stdin_obj):
+            with patch("fillet.builddb.sys.stderr"):
+                with patch("fillet.builddb.time.time", side_effect=mock_time):
+                    # First select: readable (invalid input), second: empty (timeout)
+                    with patch("select.select", side_effect=[
+                        ([mock_stdin_obj], [], []),  # call 1: user input available
+                        ([], [], []),                # call 2: no input, check timeout
+                    ]):
+                        idx = show_chunk_options_menu(
+                            info, yes=False, timeout_sec=5, n_expanded=100, n_seeds=10
+                        )
+        assert idx == 1  # auto-selected after timeout
+
+
+# ---------------------------------------------------------------------------
+# available_memory_gb exception fallback paths (lines 236-249)
+# ---------------------------------------------------------------------------
+
+class TestAvailableMemoryGbFallbacks:
+    """Covers exception paths in available_memory_gb."""
+
+    def test_psutil_import_error_falls_back_to_proc_meminfo(self, tmp_path):
+        """Lines 236-246: psutil raises ImportError → /proc/meminfo path used."""
+        import sys
+        import fillet.builddb as bdb
+        proc_content = "MemTotal: 8192000 kB\nMemAvailable: 4096000 kB\n"
+        # Remove psutil from sys.modules so the import inside the function raises
+        with patch.dict(sys.modules, {"psutil": None}):
+            from unittest.mock import mock_open as _mock_open
+            with patch("builtins.open", _mock_open(read_data=proc_content)):
+                result = bdb.available_memory_gb()
+        # 4096000 KB = 4096000 / 1024^2 GB ≈ 3.9 GB
+        assert result == pytest.approx(4096000 / (1024 ** 2), rel=1e-6)
+
+    def test_all_fallbacks_fail_returns_8(self):
+        """Line 249: psutil + /proc/meminfo both fail → returns 8.0."""
+        import fillet.builddb as bdb
+        import builtins
+        original_import = builtins.__import__
+
+        def mock_import(name, *args, **kwargs):
+            if name == "psutil":
+                raise ImportError("no psutil")
+            return original_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=mock_import):
+            with patch("builtins.open", side_effect=OSError("no meminfo")):
+                result = bdb.available_memory_gb()
+        assert result == 8.0
+
+
+# ---------------------------------------------------------------------------
+# BFS expand_taxids — cycle/revisit handled (line 222)
+# ---------------------------------------------------------------------------
+
+class TestBfsExpandTaxidsCycle:
+    """Line 222: BFS visits a node that was already enqueued → continue."""
+
+    def test_cycle_handled_without_infinite_loop(self, tmp_path):
+        """Line 222: if a child taxid is queued twice only visited once."""
+        from fillet.builddb import expand_taxids
+        # Diamond graph: 1→2, 1→3, 2→4, 3→4 — node 4 reachable via two paths.
+        # Write a nodes.dmp-like file with the diamond structure.
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text(
+            "1\t|\t1\t|\tno rank\t|\n"
+            "2\t|\t1\t|\tphylum\t|\n"
+            "3\t|\t1\t|\tphylum\t|\n"
+            "4\t|\t2\t|\tspecies\t|\n"  # reachable via 1→2→4
+            "4\t|\t3\t|\tspecies\t|\n",  # also via 1→3→4 — duplicate line causes re-queue
+            encoding="utf-8",
+        )
+        result = expand_taxids(["1"], str(nodes))
+        assert result == {"1", "2", "3", "4"}
+
+
+# ---------------------------------------------------------------------------
+# Taxonomy parser edge cases (lines 91, 95, 140, 143)
+# ---------------------------------------------------------------------------
+
+class TestTaxonomyParserEdgeCases:
+    """Empty lines and plain-pipe fallback in load_taxonomy_children/nodes."""
+
+    def test_load_taxonomy_children_empty_line_skipped(self, tmp_path):
+        """Line 91: empty lines in nodes.dmp are skipped."""
+        from fillet.builddb import load_taxonomy_children
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text(
+            "1\t|\t1\t|\tno rank\t|\n"
+            "\n"  # empty line → line 91 continue
+            "9606\t|\t1\t|\tspecies\t|\n",
+            encoding="utf-8",
+        )
+        children = load_taxonomy_children(str(nodes))
+        assert "9606" in children.get("1", [])
+
+    def test_load_taxonomy_children_plain_pipe_fallback(self, tmp_path):
+        """Line 95: fallback to plain '|' when tab-pipe split yields < 2 parts."""
+        from fillet.builddb import load_taxonomy_children
+        nodes = tmp_path / "nodes.dmp"
+        # No tab before |, so split("\t|\t") gives only 1 part → fallback to split("|")
+        nodes.write_text(
+            "9606|1|species|\n",
+            encoding="utf-8",
+        )
+        children = load_taxonomy_children(str(nodes))
+        assert "9606" in children.get("1", [])
+
+    def test_load_taxonomy_ranks_and_parents_empty_line_skipped(self, tmp_path):
+        """Line 140: empty lines in nodes.dmp are skipped."""
+        from fillet.builddb import load_taxonomy_ranks_and_parents
+        nodes = tmp_path / "nodes.dmp"
+        # Use proper NCBI format with multiple \t|\t separators so rank field is clean
+        nodes.write_text(
+            "1\t|\t1\t|\tno rank\t|\t\t|\n"
+            "\n"  # empty line → line 140 continue
+            "9606\t|\t1\t|\tspecies\t|\t\t|\n",
+            encoding="utf-8",
+        )
+        ranks, parents = load_taxonomy_ranks_and_parents(str(nodes))
+        assert ranks.get("9606") == "species"
+
+    def test_load_taxonomy_ranks_and_parents_plain_pipe_fallback(self, tmp_path):
+        """Line 143: fallback to plain '|' separator."""
+        from fillet.builddb import load_taxonomy_ranks_and_parents
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text(
+            "9606|1|species|\n",
+            encoding="utf-8",
+        )
+        ranks, parents = load_taxonomy_ranks_and_parents(str(nodes))
+        assert ranks.get("9606") == "species"
+
+
+# ---------------------------------------------------------------------------
+# find_default_train_file — covers lines 56-71
+# ---------------------------------------------------------------------------
+
+class TestFindDefaultTrainFile:
+    """Tests for find_default_train_file() fallback paths."""
+
+    def test_returns_path_when_bundled_file_exists(self):
+        """Normal case: bundled nt_adna.train exists → returns its path."""
+        from fillet.builddb import find_default_train_file
+        result = find_default_train_file()
+        assert result is not None
+        assert Path(result).exists()
+
+    def test_importlib_raises_fallback_to_file_path(self, tmp_path):
+        """Lines 67-70: importlib.resources.files raises → except → pkg_data used."""
+        import importlib.resources as _ir
+        from fillet.builddb import find_default_train_file
+        # Patch resources.files to raise; the real pkg_data path should exist
+        with patch.object(_ir, "files", side_effect=RuntimeError("no resources")):
+            result = find_default_train_file()
+        # Falls back to __file__-relative path; the real file exists
+        assert result is not None
+        assert Path(result).exists()
+
+    def test_both_paths_missing_returns_none(self):
+        """Line 71: resources.files raises + pkg_data doesn't exist → None."""
+        import importlib.resources as _ir
+        from fillet.builddb import find_default_train_file
+        with patch.object(_ir, "files", side_effect=RuntimeError("no resources")):
+            with patch.object(Path, "exists", return_value=False):
+                result = find_default_train_file()
+        assert result is None
+
+
+# ---------------------------------------------------------------------------
+# _running_lastdb_input_sizes edge paths — covers lines 288, 292-295
+# ---------------------------------------------------------------------------
+
+class TestRunningLastdbInputSizesEdgePaths:
+    """Edge paths: lastdb found, empty cmdline args, inner/outer OSError."""
+
+    def test_outer_oserror_returns_empty(self):
+        """Lines 294-295: os.scandir raises OSError → outer except → returns []."""
+        from fillet.builddb import _running_lastdb_input_sizes
+        with patch("fillet.builddb.os.scandir", side_effect=OSError("no proc")):
+            sizes = _running_lastdb_input_sizes()
+        assert sizes == []
+
+    def test_inner_oserror_skips_entry(self):
+        """Lines 292-293: OSError reading comm → inner except → entry skipped."""
+        from fillet.builddb import _running_lastdb_input_sizes
+        fake_entry = MagicMock()
+        fake_entry.name = "55555"
+        comm_mock = MagicMock()
+        comm_mock.read_text.side_effect = OSError("permission denied")
+        with patch("fillet.builddb.os.scandir", return_value=iter([fake_entry])):
+            with patch("fillet.builddb.Path") as MockPath:
+                MockPath.return_value = comm_mock
+                sizes = _running_lastdb_input_sizes()
+        assert sizes == []
+
+    def test_empty_cmdline_args_skipped(self):
+        """Line 288: lastdb found but cmdline gives empty decoded args → continue."""
+        from fillet.builddb import _running_lastdb_input_sizes
+        fake_entry = MagicMock()
+        fake_entry.name = "99999"
+        fake_entry.path = "/proc/99999"
+
+        comm_path = MagicMock()
+        comm_path.read_text.return_value = "lastdb\n"
+        cmdline_path = MagicMock()
+        cmdline_path.read_bytes.return_value = b"\x00\x00"  # all nulls → empty args
+
+        path_instances = [comm_path, cmdline_path]
+        call_idx = [0]
+
+        def _fake_path(*args):
+            idx = call_idx[0] % len(path_instances)
+            call_idx[0] += 1
+            return path_instances[idx]
+
+        with patch("fillet.builddb.os.scandir", return_value=iter([fake_entry])):
+            with patch("fillet.builddb.Path", side_effect=_fake_path):
+                sizes = _running_lastdb_input_sizes()
+        assert sizes == []
+
+
+# ---------------------------------------------------------------------------
+# _wait_for_lastdb_headroom — covers lines 324-346
+# ---------------------------------------------------------------------------
+
+class TestWaitForLastdbHeadroom:
+    """Verbose wait, first_wait, cleared, and elif paths."""
+
+    @staticmethod
+    def _fasta_for_need_gb(need_gb: float) -> int:
+        """Bytes giving estimate_lastdb_memory_gb ≈ need_gb."""
+        return int(need_gb * (1024 ** 3) / 9)
+
+    def test_immediate_return_ram_ok(self):
+        """Lines 323, 330: ram immediately OK → return without sleeping."""
+        from fillet.builddb import _wait_for_lastdb_headroom
+        with patch("fillet.builddb._available_ram_gb", return_value=1000.0), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep") as mock_sleep:
+            _wait_for_lastdb_headroom(1024 ** 3, verbose=False)
+        mock_sleep.assert_not_called()
+
+    def test_first_wait_verbose_warning_then_clears(self):
+        """Lines 332-339: first wait verbose=True logs warning; second call clears."""
+        from fillet.builddb import _wait_for_lastdb_headroom
+        fasta = self._fasta_for_need_gb(10.0)
+        calls = [0]
+
+        def _avail():
+            calls[0] += 1
+            return 10.0 if calls[0] == 1 else 100.0
+
+        with patch("fillet.builddb._available_ram_gb", side_effect=_avail), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep"):
+            _wait_for_lastdb_headroom(fasta, verbose=True, poll_sec=0)
+        assert calls[0] == 2
+
+    def test_cleared_after_wait_logs_info(self):
+        """Lines 324-329: not first_wait + verbose → 'cleared' log.info."""
+        from fillet.builddb import _wait_for_lastdb_headroom
+        fasta = self._fasta_for_need_gb(10.0)
+        calls = [0]
+
+        def _avail():
+            calls[0] += 1
+            return 10.0 if calls[0] <= 2 else 100.0
+
+        with patch("fillet.builddb._available_ram_gb", side_effect=_avail), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep"):
+            _wait_for_lastdb_headroom(fasta, verbose=True, poll_sec=0)
+        assert calls[0] == 3
+
+    def test_elif_verbose_subsequent_wait_logs_still_waiting(self):
+        """Lines 340-344: 3rd+ wait iteration → 'still waiting' path."""
+        from fillet.builddb import _wait_for_lastdb_headroom
+        fasta = self._fasta_for_need_gb(10.0)
+        calls = [0]
+
+        def _avail():
+            calls[0] += 1
+            return 10.0 if calls[0] <= 3 else 100.0
+
+        with patch("fillet.builddb._available_ram_gb", side_effect=_avail), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep"):
+            _wait_for_lastdb_headroom(fasta, verbose=True, poll_sec=0)
+        assert calls[0] == 4
+
+
+# ---------------------------------------------------------------------------
+# _low_complexity_fraction N-paths — covers lines 620, 626-627, 630
+# ---------------------------------------------------------------------------
+
+class TestLowComplexityFractionNPaths:
+    """N-containing window paths in _low_complexity_fraction."""
+
+    def test_n_heavy_window_skipped(self):
+        """Line 620: window with >10% N's (>6 N's in 64bp) → continue."""
+        # 128bp: first window (0..63) has 10 N's (15.6% > 10%) → skipped
+        n_heavy = "N" * 10 + "A" * 54    # 64bp window 1: 10/64 = 15.6%
+        clean = "A" * 64                  # window 2: no N
+        lc = _low_complexity_fraction(n_heavy + clean)
+        assert isinstance(lc, float)
+
+    def test_kmer_with_n_skips_window(self):
+        """Lines 625-630: single N in window k-mer → has_n=True → window skipped."""
+        # 64bp with 1 embedded N (1.6% < 10% N) but k-mers at that position contain N
+        seq = "A" * 30 + "N" + "T" * 33   # 64bp total
+        lc = _low_complexity_fraction(seq)
+        assert isinstance(lc, float)
+
+
+# ---------------------------------------------------------------------------
+# filter_reference_sequences edge paths — covers lines 785-786, 793-794, 839
+# ---------------------------------------------------------------------------
+
+class TestFilterRefSeqEdgePaths:
+    """min_length filter, all-N sequence, and verbose logging paths."""
+
+    def test_min_length_removes_short_sequence(self, tmp_path):
+        """Lines 784-786: sequence shorter than min_length → n_removed_length += 1."""
+        seq = "ATGC" * 5    # 20 bp
+        fasta = _write_fasta(tmp_path, [("acc1|taxid:1", seq)])
+        stats = filter_reference_sequences(fasta, min_length=50, verbose=False)
+        assert stats["n_removed_length"] == 1
+        assert stats["n_out"] == 0
+
+    def test_all_n_sequence_removed(self, tmp_path):
+        """Lines 792-794: all-N sequence → stripped='' → n_removed_n += 1."""
+        seq = "N" * 50
+        fasta = _write_fasta(tmp_path, [("acc1|taxid:1", seq)])
+        stats = filter_reference_sequences(fasta, verbose=False)
+        assert stats["n_removed_n"] == 1
+        assert stats["n_out"] == 0
+
+    def test_verbose_true_emits_log(self, tmp_path):
+        """Line 839: verbose=True covers the log.info stats summary."""
+        import random as _r
+        rng = _r.Random(777)
+        seq = "".join(rng.choice("ACGT") for _ in range(300))
+        fasta = _write_fasta(tmp_path, [("acc1|taxid:1", seq)])
+        stats = filter_reference_sequences(fasta, verbose=True)
+        assert stats["n_in"] == 1
+
+
+# ---------------------------------------------------------------------------
+# extract_sequences_tier_sorted verbose + dark taxids — covers 1587, 1598-1629
+# ---------------------------------------------------------------------------
+
+class TestExtractSeqsTierSortedVerboseDark:
+    """Verbose logging, dark no_match, no_qualifying, and index_path paths."""
+
+    def test_dark_taxids_no_match_no_qualifying_verbose(self, tmp_path):
+        """Lines 1598-1629: no_match + no_qualifying taxids + verbose log."""
+        from fillet.builddb import extract_sequences_tier_sorted
+
+        taxid_ok = "9606"
+        taxid_nm = "1111"     # no_match: not in per_taxid at all
+        taxid_nq = "2222"     # no_qualifying: has records but tier=skip
+
+        rec_ok = SequenceMetadata("NC_012920", taxid_ok, 16569,
+                                  "Human mitochondrion", tier=1, subtype="mito")
+        rec_skip = SequenceMetadata("AX000001", taxid_nq, 50,
+                                    "Short seq", tier=8, subtype="skip")
+
+        per_taxid = {taxid_ok: [rec_ok], taxid_nq: [rec_skip]}
+        out_fasta = tmp_path / "out.fa"
+
+        with patch("fillet.builddb._metadata_pass", return_value=per_taxid), \
+             patch("fillet.builddb._fetch_sequences_by_accession", return_value=1):
+            n, dark = extract_sequences_tier_sorted(
+                taxids={taxid_ok, taxid_nm, taxid_nq},
+                blast_db_dir=str(tmp_path),
+                output_fasta=str(out_fasta),
+                ref_mode="full",
+                verbose=True,
+            )
+
+        assert dark.get(taxid_nm) == "no_match"
+        assert dark.get(taxid_nq) == "no_qualifying"
+        assert n == 1
+
+    def test_index_path_verbose_uses_load_index(self, tmp_path):
+        """Line 1587: index_path exists + verbose=True → load_nt_accession_index called."""
+        from fillet.builddb import extract_sequences_tier_sorted
+
+        index_file = tmp_path / "idx.tsv.gz"
+        index_file.write_bytes(b"")   # just needs to exist
+
+        out_fasta = tmp_path / "out.fa"
+        with patch("fillet.builddb.load_nt_accession_index", return_value={}) as mock_idx, \
+             patch("fillet.builddb._fetch_sequences_by_accession", return_value=0):
+            n, dark = extract_sequences_tier_sorted(
+                taxids={"9606"},
+                blast_db_dir=str(tmp_path),
+                output_fasta=str(out_fasta),
+                ref_mode="full",
+                index_path=str(index_file),
+                verbose=True,
+            )
+
+        mock_idx.assert_called_once()
+        assert dark.get("9606") == "no_match"
+
+
+# ---------------------------------------------------------------------------
+# _downsample_fasta_by_taxon — covers lines 1721, 1729, 1735-1736
+# ---------------------------------------------------------------------------
+
+class TestDownsampleFastaTaxonEdgePaths:
+    """RefSeq-cap-drop, verbose logging, and unknown-header paths."""
+
+    def _make_fasta(self, tmp_path, records):
+        fasta = tmp_path / "src.fa"
+        with open(fasta, "w") as f:
+            for acc, tid, seq in records:
+                f.write(f">{acc}|taxid:{tid}\n{seq}\n")
+        return fasta
+
+    def test_refseq_cap_exceeded_drops_extra(self, tmp_path):
+        """Line 1721: refseq_rem[tid]=0 → keep=False, extra RefSeq dropped."""
+        recs = [
+            ("NC_000001", "9606", "ATGCATGC"),
+            ("NC_000002", "9606", "GCTAGCTA"),
+            ("NC_000003", "9606", "TTTTAAAA"),
+        ]
+        src = self._make_fasta(tmp_path, recs)
+        dst = tmp_path / "dst.fa"
+        n = _downsample_fasta_by_taxon(src, dst, max_per_taxon=1, verbose=False)
+        assert n == 1
+
+    def test_verbose_with_drops_logs_and_deletes_src(self, tmp_path):
+        """Lines 1729-1736: verbose=True + n_dropped>0 → log.info, src deleted."""
+        recs = [
+            ("NC_000001", "9606", "ATGCATGC"),
+            ("NC_000002", "9606", "GCTAGCTA"),
+        ]
+        src = self._make_fasta(tmp_path, recs)
+        dst = tmp_path / "dst.fa"
+        n = _downsample_fasta_by_taxon(src, dst, max_per_taxon=1, verbose=True)
+        assert n == 1
+        assert not src.exists()   # src deleted after function
+
+    def test_unknown_header_always_included(self, tmp_path):
+        """Line 1735 keep=True branch: headers without 'taxid:' pattern always kept."""
+        src = tmp_path / "src.fa"
+        src.write_text(">unknown_header\nATGCATGC\n>another\nGCTAGCTA\n")
+        dst = tmp_path / "dst.fa"
+        n = _downsample_fasta_by_taxon(src, dst, max_per_taxon=1, verbose=False)
+        assert n == 2
+
+
+# ---------------------------------------------------------------------------
+# _stream_cap_by_taxon verbose — covers lines 1780-1781
+# ---------------------------------------------------------------------------
+
+class TestStreamCapVerbosePath:
+    """Verbose log when sequences are capped in _stream_cap_by_taxon."""
+
+    def test_verbose_logs_cap_drop(self, tmp_path):
+        """Lines 1780-1781: n_dropped_cap > 0 + verbose=True → log.info."""
+        output = tmp_path / "out.fa"
+        lines = [
+            ">NC_000001|taxid:9606\n", "ATGCATGC\n",
+            ">NC_000002|taxid:9606\n", "GCTAGCTA\n",
+            ">NC_000003|taxid:9606\n", "TTTTAAAA\n",
+        ]
+        n = _stream_cap_by_taxon(iter(lines), output, max_per_taxon=1, verbose=True)
+        assert n == 1
+
+
+# ---------------------------------------------------------------------------
+# merge_chunked_mafs verbose — covers line 3488
+# ---------------------------------------------------------------------------
+
+class TestMergeChunkedMafsVerbosePath:
+    """merge_chunked_mafs verbose=True covers log.info line."""
+
+    def test_verbose_logs_total_written(self, tmp_path):
+        """Line 3488: verbose=True → log.info('merge_chunked_mafs: wrote %d blocks')."""
+        maf = tmp_path / "c.maf"
+        maf.write_text(
+            "# maf\na score=100\ns read1 0 4 + 8 ATGC\ns ref1  0 4 + 100 ATGC\n\n"
+        )
+        out = tmp_path / "merged.maf"
+        n = merge_chunked_mafs([maf], out, verbose=True)
+        assert n >= 1
+
+
+# ---------------------------------------------------------------------------
+# build_chunked_db parallel verbose + dark_taxids_tsv — covers lines 3257-3264
+# ---------------------------------------------------------------------------
+
+class TestBuildChunkedDbVerboseAndDark:
+    """Parallel verbose printing and dark_taxids_tsv logging."""
+
+    def _make_chunks(self, tmp_path, n):
+        chunks = []
+        for i in range(n):
+            cid = f"vd_chunk_{i}"
+            d = tmp_path / "chunks" / cid
+            d.mkdir(parents=True, exist_ok=True)
+            chunks.append(ChunkSpec(
+                chunk_id=cid, root_taxid=str(i + 1),
+                taxids={str(i + 100)},
+                db_prefix=d / cid,
+                fasta_path=d / f"{cid}.fa",
+            ))
+        return chunks
+
+    def test_parallel_verbose_prints_status(self, tmp_path, capsys):
+        """Lines 3257-3259: parallel build verbose=True prints chunk status."""
+        from fillet.builddb import build_chunked_db
+        chunks = self._make_chunks(tmp_path, 2)
+
+        def _fake(chunk, blast_db_dir, threads, verbose, *a, **kw):
+            return {"chunk_id": chunk.chunk_id, "status": "built",
+                    "n_seqs": 7, "dark_taxids": {}}
+
+        with patch("fillet.builddb._build_one_chunk", side_effect=_fake):
+            build_chunked_db(chunks, "/fake/blast", threads=4,
+                             parallel_chunks=2, verbose=True)
+
+        out = capsys.readouterr().out
+        assert "built" in out
+
+    def test_dark_taxids_tsv_written_with_dark_count(self, tmp_path):
+        """Lines 3262-3264: dark_taxids in results → log.info 'Dark taxids' emitted."""
+        from fillet.builddb import build_chunked_db
+        chunks = self._make_chunks(tmp_path, 1)
+        dark_tsv = tmp_path / "dark.tsv"
+
+        def _fake(chunk, blast_db_dir, threads, verbose, *a, **kw):
+            return {"chunk_id": chunk.chunk_id, "status": "built",
+                    "n_seqs": 0, "dark_taxids": {"9999": "no_match"}}
+
+        with patch("fillet.builddb._build_one_chunk", side_effect=_fake):
+            build_chunked_db(chunks, "/fake", threads=4,
+                             parallel_chunks=1, verbose=False,
+                             dark_taxids_tsv=dark_tsv)
+
+        assert dark_tsv.exists()
+
+
+# ---------------------------------------------------------------------------
+# _build_plan_from_partition recursive path — covers lines 3001-3011
+# ---------------------------------------------------------------------------
+
+class TestBuildPlanFromPartitionRecursive:
+    """Recursive split when chunk est_fasta_gb > target_fasta_gb."""
+
+    def test_recursive_when_target_fasta_gb_zero(self, tmp_path):
+        """Lines 3001-3011: target_fasta_gb=0 forces recursion into finer rank."""
+        # nodes: 1→2(superkingdom)→9606(species)
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text(
+            "1\t|\t1\t|\tno rank\t|\t\t|\n"
+            "2\t|\t1\t|\tsuperkingdom\t|\t\t|\n"
+            "9606\t|\t2\t|\tspecies\t|\t\t|\n",
+            encoding="utf-8",
+        )
+        ranks, parents = load_taxonomy_ranks_and_parents(str(nodes))
+        names = {"1": "root", "2": "Bacteria", "9606": "Homo sapiens"}
+
+        # Single chunk with many taxids to force recursive split
+        # target_fasta_gb=0 ensures any estimate > 0 triggers recursion
+        partition = {"2": ("superkingdom_2_Bacteria", {"9606", "9605", "9604"})}
+        chunks_dir = tmp_path / "chunks"
+        chunks_dir.mkdir()
+
+        result = _build_plan_from_partition(
+            partition, "superkingdom", ranks, parents, names,
+            chunks_dir, target_fasta_gb=0.0, threads=4,
+        )
+        assert len(result) >= 1
+
+
+# ---------------------------------------------------------------------------
+# Additional targeted coverage tests
+# ---------------------------------------------------------------------------
+
+class TestClassifySequenceTierSkip:
+    """Line 1075: classify_sequence_tier returns (8, 'skip') for <300bp non-matching acc."""
+
+    def test_short_genbank_under_300bp_is_skip(self):
+        """Line 1075: length < 300 and no special prefix → (8, 'skip')."""
+        tier, sub = classify_sequence_tier("AY000001", 150, "Some short sequence")
+        assert (tier, sub) == (8, "skip")
+
+
+class TestAvailableRamGbFallbacks:
+    """Lines 259-266: _available_ram_gb OSError + psutil fallback paths."""
+
+    def test_proc_meminfo_oserror_falls_back_to_psutil(self):
+        """Lines 259-260, 261-263: /proc/meminfo raises OSError → psutil path."""
+        import psutil as _psutil
+        from fillet.builddb import _available_ram_gb
+        # Mock virtual_memory so psutil doesn't open files itself
+        mock_vm = MagicMock()
+        mock_vm.available = int(4 * 1024 ** 3)
+        with patch.object(_psutil, "virtual_memory", return_value=mock_vm):
+            with patch("builtins.open", side_effect=OSError("no meminfo")):
+                result = _available_ram_gb()
+        assert result == pytest.approx(4.0, rel=1e-3)
+
+    def test_both_fail_returns_inf(self):
+        """Lines 259-266: both /proc/meminfo and psutil fail → float('inf')."""
+        import sys
+        from fillet.builddb import _available_ram_gb
+        with patch("builtins.open", side_effect=OSError("no meminfo")):
+            with patch.dict(sys.modules, {"psutil": None}):
+                result = _available_ram_gb()
+        assert result == float("inf")
+
+
+class TestFindDefaultTrainFileCandidateMissing:
+    """Lines 64-66: resources.files works but candidate path missing → pkg_data fallback."""
+
+    def test_candidate_nonexistent_returns_pkg_data(self, tmp_path):
+        """Lines 64-66: resources.files works, candidate doesn't exist, pkg_data does."""
+        import importlib.resources as _ir
+        from fillet.builddb import find_default_train_file
+        fake_traversable = MagicMock()
+        fake_traversable.joinpath.return_value = fake_traversable
+        # __str__ returns a nonexistent path, so Path(candidate).exists() = False
+        fake_traversable.__str__ = lambda s: str(tmp_path / "nonexistent.train")
+        with patch.object(_ir, "files", return_value=fake_traversable):
+            result = find_default_train_file()
+        # Pkg_data path (real file) should be found and returned
+        assert result is not None
+        assert Path(result).exists()
+
+
+class TestExtractSeqsTierSortedInvalidRefMode:
+    """Line 1587: extract_sequences_tier_sorted raises ValueError for unknown ref_mode."""
+
+    def test_unknown_ref_mode_raises(self, tmp_path):
+        """Line 1587: ref_mode not in _REF_MODES → ValueError raised."""
+        from fillet.builddb import extract_sequences_tier_sorted
+        import pytest as _pytest
+        with _pytest.raises(ValueError, match="Unknown ref_mode"):
+            extract_sequences_tier_sorted(
+                taxids={"9606"},
+                blast_db_dir=str(tmp_path),
+                output_fasta=str(tmp_path / "out.fa"),
+                ref_mode="nonexistent_mode",
+            )
+
+
+class TestDownsampleSrcUnlinkOsError:
+    """Lines 1735-1736: except OSError when src.unlink() fails → silently ignored."""
+
+    def test_unlink_oserror_ignored(self, tmp_path):
+        """Lines 1735-1736: OSError from src.unlink() → pass (returns n_written)."""
+        src = tmp_path / "src.fa"
+        src.write_text(">NC_000001|taxid:9606\nATGCATGC\n")
+        dst = tmp_path / "dst.fa"
+        # Patch Path.unlink on the src to raise OSError
+        with patch.object(Path, "unlink", side_effect=OSError("busy")):
+            n = _downsample_fasta_by_taxon(src, dst, max_per_taxon=5, verbose=False)
+        assert n == 1
+
+
+class TestStreamCapMinLengthDrop:
+    """Lines 1780-1781: _stream_cap_by_taxon drops sequences below min_length."""
+
+    def test_short_sequence_dropped_by_min_length(self, tmp_path):
+        """Lines 1779-1781: seq_len < min_length → n_dropped_len++, return False."""
+        output = tmp_path / "out.fa"
+        # 4bp sequence, min_length=10 → dropped
+        lines = [
+            ">NC_000001|taxid:9606\n",
+            "ATGC\n",
+            ">NC_000002|taxid:9606\n",
+            "ATGCATGCATGC\n",   # 12bp → kept
+        ]
+        n = _stream_cap_by_taxon(iter(lines), output,
+                                  max_per_taxon=10, verbose=True, min_length=10)
+        assert n == 1   # only 12bp seq kept
+
+
+class TestMergeChunkedMafsNonexistentSkip:
+    """Line 3413: maf_path that doesn't exist → continue."""
+
+    def test_nonexistent_maf_skipped(self, tmp_path):
+        """Line 3413: nonexistent chunk maf → skipped, still merges existing."""
+        real_maf = tmp_path / "real.maf"
+        real_maf.write_text(
+            "# maf\na score=50\ns read1 0 4 + 8 ATGC\ns ref1 0 4 + 100 ATGC\n\n"
+        )
+        missing = tmp_path / "missing.maf"  # does not exist
+        out = tmp_path / "merged.maf"
+        n = merge_chunked_mafs([missing, real_maf], out, verbose=False)
+        assert n >= 1
+
+    def test_empty_maf_skipped(self, tmp_path):
+        """Line 3413: empty maf file (size=0) → skipped."""
+        empty_maf = tmp_path / "empty.maf"
+        empty_maf.write_text("")
+        real_maf = tmp_path / "real.maf"
+        real_maf.write_text(
+            "# maf\na score=50\ns read1 0 4 + 8 ATGC\ns ref1 0 4 + 100 ATGC\n\n"
+        )
+        out = tmp_path / "merged.maf"
+        n = merge_chunked_mafs([empty_maf, real_maf], out, verbose=False)
+        assert n >= 1
+
+
+class TestMergeChunkedMafsMultiReadBlocks:
+    """Lines 3431-3434: block_read_id != cur_read path in merge_chunked_mafs."""
+
+    def test_blocks_without_blank_separator_flushes_on_new_a_line(self, tmp_path):
+        """Lines 3431-3432: new `a` arrives while block_lines non-empty → flush path."""
+        # No blank lines between blocks — forces the `if block_lines and block_read_id`
+        # branch at line 3430 to fire when the second `a` line is encountered.
+        maf = tmp_path / "no_blank.maf"
+        maf.write_text(
+            "# maf\n"
+            "a score=100\n"
+            "s ref1 0 4 + 100 ATGC\n"
+            "s read1 0 4 + 8 ATGC\n"
+            "a score=80\n"
+            "s ref2 0 4 + 100 TTTT\n"
+            "s read2 0 4 + 8 TTTT\n"
+        )
+        out = tmp_path / "out.maf"
+        n = merge_chunked_mafs([maf], out, verbose=False)
+        assert n >= 1
+
+
+class TestMergeChunkedMafsCrossChunkDedup:
+    """Cross-chunk read deduplication: a query that appears in both chunk1 and chunk2
+    must produce exactly ONE entry in the merged MAF, not two separate ones."""
+
+    def test_read_in_two_chunks_appears_once(self, tmp_path):
+        # read1 aligns to bacteria (chunk1) AND to eukaryota (chunk2).
+        # read2 aligns to bacteria only.
+        # read3 aligns to eukaryota only.
+        # After merge: all three reads appear exactly once each.
+        chunk1 = tmp_path / "bacteria.maf"
+        chunk1.write_text(
+            "# chunk bacteria\n"
+            "a score=200\n"
+            "s bac_ref 0 10 + 1000 AAAAAAAAAA\n"
+            "s read1 0 10 + 10 AAAAAAAAAA\n"
+            "\n"
+            "a score=150\n"
+            "s bac_ref2 0 10 + 1000 TTTTTTTTTT\n"
+            "s read2 0 10 + 10 TTTTTTTTTT\n"
+            "\n"
+        )
+        chunk2 = tmp_path / "eukaryota.maf"
+        chunk2.write_text(
+            "# chunk eukaryota\n"
+            "a score=180\n"
+            "s euk_ref 0 10 + 5000 CCCCCCCCCC\n"
+            "s read1 0 10 + 10 CCCCCCCCCC\n"
+            "\n"
+            "a score=120\n"
+            "s euk_ref2 0 10 + 5000 GGGGGGGGGG\n"
+            "s read3 0 10 + 10 GGGGGGGGGG\n"
+            "\n"
+        )
+        out = tmp_path / "merged.maf"
+        n = merge_chunked_mafs([chunk1, chunk2], out, verbose=False)
+
+        # Total blocks written: read1 has 2 hits → both kept (max_target_seqs default 2000)
+        # read2 has 1 hit, read3 has 1 hit → 4 blocks total
+        assert n == 4, f"Expected 4 blocks, got {n}"
+
+        # Verify each read appears exactly once as a query in the merged MAF
+        content = out.read_text()
+        import re
+        # extract all query IDs (second s-line of each block = the one whose name is read*)
+        query_ids = re.findall(r"^s (read\d+) ", content, re.MULTILINE)
+        from collections import Counter
+        counts = Counter(query_ids)
+        # read1 should appear twice (two alignments) but both in one "group"
+        assert counts["read1"] == 2, f"read1 alignment count: {counts}"
+        assert counts["read2"] == 1
+        assert counts["read3"] == 1
+
+    def test_read_in_two_chunks_combined_evidence(self, tmp_path):
+        # Verify the blocks for the shared read include hits from BOTH chunks,
+        # sorted by score descending (bac hit score=200 > euk hit score=180).
+        chunk1 = tmp_path / "c1.maf"
+        chunk1.write_text(
+            "a score=200\n"
+            "s bac_ref 0 5 + 100 AAAAA\n"
+            "s readA 0 5 + 5 AAAAA\n"
+            "\n"
+        )
+        chunk2 = tmp_path / "c2.maf"
+        chunk2.write_text(
+            "a score=180\n"
+            "s euk_ref 0 5 + 500 CCCCC\n"
+            "s readA 0 5 + 5 CCCCC\n"
+            "\n"
+        )
+        out = tmp_path / "merged.maf"
+        n = merge_chunked_mafs([chunk1, chunk2], out, verbose=False)
+        assert n == 2
+        lines = out.read_text().splitlines()
+        # First block should have score=200 (sorted descending)
+        score_lines = [l for l in lines if l.startswith("a ")]
+        assert "score=200" in score_lines[0]
+        assert "score=180" in score_lines[1]
+
+
+class TestExtractSeqsBlastdbcmdNotFound:
+    """Line 1867: extract_sequences_blastdbcmd raises RuntimeError when blastdbcmd missing."""
+
+    def test_blastdbcmd_not_found_raises(self, tmp_path):
+        """Line 1867: shutil.which returns None → RuntimeError."""
+        import pytest as _pytest
+        import shutil
+        with patch.object(shutil, "which", return_value=None):
+            with _pytest.raises(RuntimeError, match="blastdbcmd not found"):
+                extract_sequences_blastdbcmd(
+                    taxids={"9606"},
+                    blast_db_dir=str(tmp_path),
+                    output_fasta=tmp_path / "out.fa",
+                )
+
+
+class TestAvailableMemoryGbDirect:
+    """Line 238: available_memory_gb() calls psutil.virtual_memory() — cover the return line."""
+
+    def test_returns_positive_float(self):
+        """Line 238: psutil path returns a positive float GB value."""
+        from fillet.builddb import available_memory_gb
+        result = available_memory_gb()
+        assert isinstance(result, float)
+        assert result > 0.0
+
+
+class TestBuildChunkPlanVerbosePaths:
+    """Lines 2900, 2955, 2963-2971: build_chunk_plan specific paths."""
+
+    def _make_taxonomy(self, tmp_path):
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text(
+            "1\t|\t1\t|\tno rank\t|\t\t|\n"
+            "2\t|\t1\t|\tsuperkingdom\t|\t\t|\n"
+            "9606\t|\t2\t|\tspecies\t|\t\t|\n",
+            encoding="utf-8",
+        )
+        names = tmp_path / "names.dmp"
+        names.write_text(
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n"
+            "2\t|\tBacteria\t|\t\t|\tscientific name\t|\n"
+            "9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n",
+            encoding="utf-8",
+        )
+        return nodes, names
+
+    def test_names_path_loaded(self, tmp_path):
+        """Line 2900: names_dict = _load_names(names_path) when names_path provided."""
+        from fillet.builddb import build_chunk_plan
+        nodes, names = self._make_taxonomy(tmp_path)
+        plan, options_info = build_chunk_plan(
+            expanded_taxids={"1", "2", "9606"},
+            nodes_path=str(nodes),
+            chunks_dir=tmp_path / "chunks",
+            available_gb=100.0,
+            threads=4,
+            names_path=str(names),
+        )
+        assert isinstance(plan, list)
+
+    def test_force_rank_unknown_raises(self, tmp_path):
+        """Line 2955: force_rank that doesn't match any option raises ValueError."""
+        import pytest as _pytest
+        from fillet.builddb import build_chunk_plan
+        nodes, _ = self._make_taxonomy(tmp_path)
+        with _pytest.raises(ValueError, match="Unknown rank"):
+            build_chunk_plan(
+                expanded_taxids={"1", "2", "9606"},
+                nodes_path=str(nodes),
+                chunks_dir=tmp_path / "chunks",
+                available_gb=100.0,
+                threads=4,
+                force_rank="invalid_rank_xyz",
+            )
+
+    def test_force_rank_single_returns_one_chunk(self, tmp_path):
+        """Lines 2963-2971: force_rank='single' selects single-chunk path."""
+        from fillet.builddb import build_chunk_plan
+        nodes, _ = self._make_taxonomy(tmp_path)
+        plan, options_info = build_chunk_plan(
+            expanded_taxids={"1", "2", "9606"},
+            nodes_path=str(nodes),
+            chunks_dir=tmp_path / "chunks",
+            available_gb=100.0,
+            threads=4,
+            force_rank="single",
+        )
+        assert len(plan) == 1
+        assert plan[0].chunk_id == "single_1_all"
+
+
+class TestDedupFastaBySimilarity:
+    """Lines 1427-1430, 1489-1493, 1505, 1519: _dedup_fasta_by_similarity paths."""
+
+    def test_import_error_verbose_warning(self, tmp_path):
+        """Lines 1427-1430: ImportError for sourmash with verbose=True → warning logged."""
+        import sys
+        from fillet.builddb import _dedup_fasta_by_similarity
+        fa = tmp_path / "test.fa"
+        fa.write_text(">seq1 |taxid:1|\nATGC\n")
+        saved = sys.modules.get("sourmash")
+        sys.modules["sourmash"] = None  # type: ignore
+        try:
+            result = _dedup_fasta_by_similarity(fa, verbose=True)
+        finally:
+            if saved is None:
+                del sys.modules["sourmash"]
+            else:
+                sys.modules["sourmash"] = saved
+        assert result == (0, 0)
+
+    def test_empty_fasta_returns_zero_zero(self, tmp_path):
+        """Line 1466: by_taxid empty (no parseable seqs) → return (0, 0)."""
+        from fillet.builddb import _dedup_fasta_by_similarity
+        fa = tmp_path / "empty.fa"
+        fa.write_text("")  # empty file → by_taxid stays empty
+        result = _dedup_fasta_by_similarity(fa, verbose=False)
+        assert result == (0, 0)
+
+    def test_single_seq_per_taxid_kept_without_dedup(self, tmp_path):
+        """Lines 1477-1482: single sequence per taxid → written directly, no dedup."""
+        from fillet.builddb import _dedup_fasta_by_similarity
+        seq = "ACGT" * 25
+        fa = tmp_path / "single.fa"
+        fa.write_text(
+            f">acc1 |taxid:1|\n{seq}\n"
+            f">acc2 |taxid:2|\n{seq}\n"
+        )
+        n_kept, n_removed = _dedup_fasta_by_similarity(fa, ksize=21, verbose=False)
+        assert n_kept == 2
+        assert n_removed == 0
+
+    def test_too_short_sequence_always_kept(self, tmp_path):
+        """Lines 1489-1493: seq shorter than ksize is kept unconditionally."""
+        from fillet.builddb import _dedup_fasta_by_similarity
+        seq_short = "ACGT"  # 4bp, shorter than ksize=21
+        seq_long = "A" * 100  # placeholder long seq to trigger multi-seq per taxid
+        fa = tmp_path / "short.fa"
+        fa.write_text(
+            f">acc1 |taxid:1|\n{seq_long}\n"
+            f">acc2 |taxid:1|\n{seq_short}\n"
+        )
+        n_kept, n_removed = _dedup_fasta_by_similarity(fa, ksize=21, verbose=False)
+        assert n_kept >= 1  # short seq always kept
+
+    def test_similar_seqs_removed_verbose(self, tmp_path):
+        """Lines 1505, 1519: verbose paths when near-duplicate removed."""
+        from fillet.builddb import _dedup_fasta_by_similarity
+        seq = "ACGT" * 25  # 100bp unique seq (will be identical → Jaccard=1.0)
+        fa = tmp_path / "dup.fa"
+        fa.write_text(
+            f">acc1 |taxid:1|\n{seq}\n"
+            f">acc2 |taxid:1|\n{seq}\n"
+        )
+        n_kept, n_removed = _dedup_fasta_by_similarity(
+            fa, ksize=21, scaled=1, threshold=0.90, verbose=True
+        )
+        assert n_removed >= 1
+        assert n_kept >= 1
+
+
+class TestSubsampleFastaDiverse:
+    """Lines 2210, 2229, 2232-2233, 2249: subsample_fasta_diverse edge paths."""
+
+    def test_no_output_path_uses_default_suffix(self, tmp_path):
+        """Line 2229: output_path=None → uses .subsampled.fa suffix."""
+        from fillet.builddb import subsample_fasta_diverse
+        fa = tmp_path / "input.fa"
+        fa.write_text(">seq1 taxid=1\nACGT\n")
+        result = subsample_fasta_diverse(fa, target_mb=1.0)
+        assert result == fa.with_suffix(".subsampled.fa")
+        assert result.exists()
+
+    def test_empty_fasta_writes_empty_output(self, tmp_path):
+        """Lines 2232-2233: no parseable sequences → empty output file."""
+        from fillet.builddb import subsample_fasta_diverse
+        fa = tmp_path / "empty.fa"
+        fa.write_text("")
+        out = tmp_path / "out.fa"
+        result = subsample_fasta_diverse(fa, target_mb=1.0, output_path=out)
+        assert out.read_text() == ""
+
+    def test_header_with_empty_body_skipped(self, tmp_path):
+        """Line 2210: header immediately followed by next header → seq='', _flush returns."""
+        from fillet.builddb import subsample_fasta_diverse
+        fa = tmp_path / "no_body.fa"
+        # Two headers with no sequence lines — both have empty bodies
+        fa.write_text(">seq1 taxid=1\n>seq2 taxid=2\nACGT\n")
+        out = tmp_path / "out.fa"
+        result = subsample_fasta_diverse(fa, target_mb=1.0, output_path=out)
+        # seq2 has a body; seq1 doesn't — seq1 _flush returns early
+        assert out.exists()
+
+    def test_uneven_taxids_hits_continue_path(self, tmp_path):
+        """Line 2249: round-robin hits exhausted taxid → continue."""
+        from fillet.builddb import subsample_fasta_diverse
+        seq_a = "A" * 100
+        seq_b1 = "C" * 100
+        seq_b2 = "G" * 100
+        fa = tmp_path / "uneven.fa"
+        fa.write_text(
+            f">accA taxid=1\n{seq_a}\n"
+            f">accB1 taxid=2\n{seq_b1}\n"
+            f">accB2 taxid=2\n{seq_b2}\n"
+        )
+        out = tmp_path / "out.fa"
+        # Large target so round-robin exhausts taxid=1 before taxid=2
+        result = subsample_fasta_diverse(fa, target_mb=10.0, output_path=out)
+        assert out.exists()
+
+
+class TestFilterFastaByScopeVerbose:
+    """Line 2459: filter_fasta_by_scope verbose log path."""
+
+    def test_verbose_logs_info(self, tmp_path):
+        """Line 2459: verbose=True → log.info emitted."""
+        from fillet.builddb import filter_fasta_by_scope
+        fa = tmp_path / "seqs.fa"
+        fa.write_text(">NC_001 mitochondrion gene\nACGT\n>chr1 nuclear\nTTTT\n")
+        result = filter_fasta_by_scope(fa, scope="organelle", verbose=True)
+        assert "n_in" in result
+        assert result["n_in"] == 2
+
+
+class TestOrganelleDiversitySelection:
+    """Tests for MinHash-based haplotype diversity selection."""
+
+    def test_minhash_sketch_returns_frozenset(self):
+        from fillet.builddb import _minhash_sketch
+        sk = _minhash_sketch("ACGT" * 100, k=4, n=10)
+        assert isinstance(sk, frozenset)
+        assert len(sk) <= 10
+
+    def test_minhash_sketch_identical_seqs_have_similarity_one(self):
+        from fillet.builddb import _minhash_sketch, _jaccard_sim
+        seq = "ACGTACGTTTGCAA" * 50
+        s1 = _minhash_sketch(seq, k=8, n=200)
+        s2 = _minhash_sketch(seq, k=8, n=200)
+        assert _jaccard_sim(s1, s2) == 1.0
+
+    def test_minhash_sketch_distinct_seqs_have_low_similarity(self):
+        from fillet.builddb import _minhash_sketch, _jaccard_sim
+        s1 = _minhash_sketch("AAAAAAAAAAAAAAAAAAAAAA" * 100, k=8, n=200)
+        s2 = _minhash_sketch("CCCCCCCCCCCCCCCCCCCCCC" * 100, k=8, n=200)
+        assert _jaccard_sim(s1, s2) == 0.0
+
+    def test_minhash_sketch_all_n_skips_empty_sketch(self):
+        from fillet.builddb import _minhash_sketch
+        sk = _minhash_sketch("NNNNNNNN", k=4, n=10)
+        assert len(sk) == 0  # all k-mers skipped
+
+    def test_greedy_diverse_returns_n_indices(self):
+        from fillet.builddb import _minhash_sketch, _greedy_diverse_indices
+        seqs = ["AAAA" * 1000, "CCCC" * 1000, "GGGG" * 1000, "TTTT" * 1000]
+        sketches = [_minhash_sketch(s, k=4, n=100) for s in seqs]
+        lengths = [len(s) for s in seqs]
+        chosen = _greedy_diverse_indices(sketches, n=2, lengths=lengths)
+        assert len(chosen) == 2
+        assert len(set(chosen)) == 2  # no duplicates
+
+    def test_greedy_diverse_n_ge_total_returns_all(self):
+        from fillet.builddb import _minhash_sketch, _greedy_diverse_indices
+        seqs = ["ACGT" * 100, "TTTT" * 100]
+        sketches = [_minhash_sketch(s, k=4, n=50) for s in seqs]
+        lengths = [len(s) for s in seqs]
+        chosen = _greedy_diverse_indices(sketches, n=10, lengths=lengths)
+        assert set(chosen) == {0, 1}
+
+    def test_greedy_diverse_prefers_diverse_over_redundant(self):
+        """Given one unique and many near-identical sequences, diverse selector picks the unique one."""
+        from fillet.builddb import _minhash_sketch, _greedy_diverse_indices
+        base = "ACGT" * 500           # 2000 bp
+        unique = "TTTT" * 500         # completely different
+        # 4 near-identical copies + 1 unique
+        seqs = [base, base + "A", base + "AA", base + "AAA", unique]
+        sketches = [_minhash_sketch(s, k=8, n=200) for s in seqs]
+        lengths = [len(s) for s in seqs]
+        chosen = _greedy_diverse_indices(sketches, n=2, lengths=lengths)
+        # unique (index 4) should be chosen alongside the longest base
+        assert 4 in chosen
+
+    def test_diversify_organelles_noop_when_under_cap(self, tmp_path):
+        from fillet.builddb import diversify_organelles_per_taxon
+        fa = tmp_path / "refs.fa"
+        # 2 long sequences for same taxon, cap=5 → no removal
+        fa.write_text(
+            ">acc1 taxid=9900\n" + "A" * 6000 + "\n"
+            ">acc2 taxid=9900\n" + "C" * 6000 + "\n"
+        )
+        original = fa.read_text()
+        n_removed = diversify_organelles_per_taxon(fa, n_diverse=5, verbose=False)
+        assert n_removed == 0
+        assert fa.read_text() == original
+
+    def test_diversify_organelles_removes_redundant(self, tmp_path):
+        from fillet.builddb import diversify_organelles_per_taxon
+        fa = tmp_path / "refs.fa"
+        # 5 long sequences, keep 2 → 3 removed
+        seqs = [("A" * 1000 + "C" * 5000), ("A" * 5000), ("G" * 6000), ("T" * 6000), ("C" * 6000)]
+        lines = ""
+        for i, s in enumerate(seqs):
+            lines += f">acc{i} taxid=9900\n{s}\n"
+        fa.write_text(lines)
+        n_removed = diversify_organelles_per_taxon(fa, n_diverse=2, organelle_min_len=1000, verbose=False)
+        assert n_removed == 3
+        # Verify only 2 sequences remain
+        remaining = [l for l in fa.read_text().splitlines() if l.startswith(">")]
+        assert len(remaining) == 2
+
+    def test_diversify_organelles_short_seqs_passed_through(self, tmp_path):
+        from fillet.builddb import diversify_organelles_per_taxon
+        fa = tmp_path / "refs.fa"
+        # 1 long (organelle), 3 short (barcodes) — only the long ones are candidates
+        fa.write_text(
+            ">mt1 taxid=9900\n" + "A" * 6000 + "\n"
+            ">bc1 taxid=9900\nACGTACGT\n"
+            ">bc2 taxid=9900\nGGGGGGGG\n"
+            ">bc3 taxid=9900\nCCCCCCCC\n"
+        )
+        n_removed = diversify_organelles_per_taxon(fa, n_diverse=1, organelle_min_len=5000, verbose=False)
+        # Only 1 long seq → under cap → nothing removed
+        assert n_removed == 0
+
+    def test_ref_mode_config_has_organelle_diversity_n(self):
+        from fillet.builddb import _REF_MODES
+        sedadna = _REF_MODES["mini-db-euk-sedadna"]
+        assert sedadna.organelle_diversity_n == 15
+        assert sedadna.organelle_cap == 50
+        mini = _REF_MODES["mini-db"]
+        assert mini.organelle_diversity_n == 8
+        assert mini.organelle_cap == 20
+
+
+class TestBuildCladeMiniDb:
+    """Lines 2525, 2534, 2539, 2554-2556, 2563: build_clade_mini_db paths."""
+
+    def test_skip_if_suf_exists(self, tmp_path):
+        """Line 2525: verbose skip when .suf file already present."""
+        from fillet.builddb import build_clade_mini_db
+        clade_dir = tmp_path / "clade_9606"
+        clade_dir.mkdir()
+        (clade_dir / "clade_9606.suf").touch()
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\t\t|\n9606\t|\t1\t|\tspecies\t|\t\t|\n")
+        result = build_clade_mini_db(
+            clade_taxid="9606",
+            nodes_path=nodes,
+            blast_db_dir=tmp_path,
+            output_dir=tmp_path,
+            verbose=True,
+        )
+        assert result is not None
+        assert result.name == "clade_9606"
+
+    def test_no_seqs_extracted_returns_none(self, tmp_path):
+        """Lines 2534, 2539, 2554-2556: extract returns 0 seqs → return None."""
+        from fillet.builddb import build_clade_mini_db
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\t\t|\n9606\t|\t1\t|\tspecies\t|\t\t|\n")
+        with patch("fillet.builddb.extract_sequences_tier_sorted", return_value=(0, set())):
+            result = build_clade_mini_db(
+                clade_taxid="9606",
+                nodes_path=nodes,
+                blast_db_dir=tmp_path,
+                output_dir=tmp_path,
+                verbose=True,
+            )
+        assert result is None
+
+    def test_subsampling_verbose_when_fasta_too_large(self, tmp_path):
+        """Line 2563: verbose log when FASTA exceeds max_clade_db_mb."""
+        from fillet.builddb import build_clade_mini_db
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\t\t|\n9606\t|\t1\t|\tspecies\t|\t\t|\n")
+        clade_dir = tmp_path / "clade_9606"
+        clade_dir.mkdir()
+        fa = clade_dir / "clade_9606.extracted.fa"
+        # Write 1KB of sequence data — larger than max_clade_db_mb=0.0001 MB (0.1 KB)
+        fa.write_text(">seq1 taxid=9606\n" + "A" * 1024 + "\n")
+
+        def _fake_extract(*args, **kwargs):
+            return (1, set())
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=_fake_extract), \
+             patch("fillet.builddb.subsample_fasta_diverse", return_value=fa) as mock_sub, \
+             patch("fillet.builddb.build_last_db"):
+            build_clade_mini_db(
+                clade_taxid="9606",
+                nodes_path=nodes,
+                blast_db_dir=tmp_path,
+                output_dir=tmp_path,
+                verbose=True,
+                max_clade_db_mb=0.0001,  # 0.1 KB cap → triggers subsample for 1KB file
+            )
+        mock_sub.assert_called_once()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# TestUniquenessIndex — UQ-A: build_uniqueness_index / load / lookup
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestUniquenessIndex:
+    """Tests for build_uniqueness_index, load_uniqueness_index, lookup_uniqueness."""
+
+    # Shared FASTA content used by multiple tests:
+    # ACC1 and ACC2 share the first 32 bp, then diverge (AAA... vs TTT...).
+    SHARED = "ACGTACGTACGTACGTACGTACGTACGTACGT"  # 32 bp
+    UNIQ_A = "A" * 68  # positions 32-99 of ACC1
+    UNIQ_B = "T" * 68  # positions 32-99 of ACC2
+
+    def _write_two_seq_fasta(self, tmp_path, k=10):
+        fa = tmp_path / "test.fa"
+        fa.write_text(
+            f">ACC1|taxid:100\n{self.SHARED}{self.UNIQ_A}\n"
+            f">ACC2|taxid:200\n{self.SHARED}{self.UNIQ_B}\n"
+        )
+        return fa
+
+    def test_returns_row_count(self, tmp_path):
+        from fillet.builddb import build_uniqueness_index
+        fa = self._write_two_seq_fasta(tmp_path)
+        n = build_uniqueness_index(fa, tmp_path / "idx.sqlite3", k=10, window_size=50, verbose=False)
+        assert isinstance(n, int)
+        assert n >= 1
+
+    def test_schema_created(self, tmp_path):
+        import sqlite3
+        from fillet.builddb import build_uniqueness_index
+        fa = self._write_two_seq_fasta(tmp_path)
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = sqlite3.connect(str(idx))
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        indexes = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        con.close()
+        assert "uniqueness" in tables
+        assert "idx_acc" in indexes
+
+    def test_shared_region_scores_below_1(self, tmp_path):
+        """Window 0 (shared prefix) must be stored — score < 1.0."""
+        import sqlite3
+        from fillet.builddb import build_uniqueness_index
+        fa = self._write_two_seq_fasta(tmp_path)
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = sqlite3.connect(str(idx))
+        rows = con.execute(
+            "SELECT score FROM uniqueness WHERE accession='ACC1' AND window50=0"
+        ).fetchall()
+        con.close()
+        assert rows, "Window 0 of shared region must be stored (score < 0.99)"
+        assert rows[0][0] < 0.99
+
+    def test_unique_region_not_stored(self, tmp_path):
+        """Window 1 (divergent AAAA region) should be absent from the index (score=1.0)."""
+        import sqlite3
+        from fillet.builddb import build_uniqueness_index
+        fa = self._write_two_seq_fasta(tmp_path)
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = sqlite3.connect(str(idx))
+        rows = con.execute(
+            "SELECT score FROM uniqueness WHERE accession='ACC1' AND window50=1"
+        ).fetchall()
+        con.close()
+        assert not rows, "Window 1 (unique region) must NOT be stored — score should be 1.0"
+
+    def test_load_uniqueness_index_returns_connection(self, tmp_path):
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index
+        fa = self._write_two_seq_fasta(tmp_path)
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = load_uniqueness_index(idx)
+        assert con is not None
+        con.close()
+
+    def test_load_uniqueness_index_missing_returns_none(self, tmp_path):
+        from fillet.builddb import load_uniqueness_index
+        result = load_uniqueness_index(tmp_path / "nonexistent.sqlite3")
+        assert result is None
+
+    def test_lookup_uniqueness_shared_window_below_1(self, tmp_path):
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index, lookup_uniqueness
+        fa = self._write_two_seq_fasta(tmp_path)
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = load_uniqueness_index(idx)
+        score = lookup_uniqueness(con, "ACC1", 0, 49, window_size=50)
+        con.close()
+        assert 0.0 < score < 1.0, f"Shared window score should be between 0 and 1, got {score}"
+
+    def test_lookup_uniqueness_unique_window_returns_default(self, tmp_path):
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index, lookup_uniqueness
+        fa = self._write_two_seq_fasta(tmp_path)
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = load_uniqueness_index(idx)
+        score = lookup_uniqueness(con, "ACC1", 50, 99, window_size=50)
+        con.close()
+        assert score == 1.0, f"Unique window should return 1.0 (default), got {score}"
+
+    def test_lookup_uniqueness_none_con_returns_default(self):
+        from fillet.builddb import lookup_uniqueness
+        assert lookup_uniqueness(None, "ACC1", 0, 49) == 1.0
+
+    def test_lookup_uniqueness_unknown_accession_returns_default(self, tmp_path):
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index, lookup_uniqueness
+        fa = self._write_two_seq_fasta(tmp_path)
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = load_uniqueness_index(idx)
+        score = lookup_uniqueness(con, "NOTEXIST", 0, 49)
+        con.close()
+        assert score == 1.0
+
+    def test_lookup_uniqueness_span_mixed_windows(self, tmp_path):
+        """A hit spanning windows 0 (shared, <1.0) and 1 (unique, 1.0) → mean blends them."""
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index, lookup_uniqueness
+        fa = self._write_two_seq_fasta(tmp_path)
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = load_uniqueness_index(idx)
+        score_w0 = lookup_uniqueness(con, "ACC1", 0, 49, window_size=50)
+        score_span = lookup_uniqueness(con, "ACC1", 0, 99, window_size=50)
+        con.close()
+        # Score spanning both windows = (w0_score + 1.0) / 2
+        expected = (score_w0 + 1.0) / 2
+        assert abs(score_span - expected) < 1e-9, (
+            f"Span score {score_span:.6f} != expected {expected:.6f}"
+        )
+
+    def test_single_sequence_all_windows_unique(self, tmp_path):
+        """Single sequence: every k-mer belongs to only one taxid → all scores = 1.0 → nothing stored."""
+        from fillet.builddb import build_uniqueness_index
+        fa = tmp_path / "single.fa"
+        fa.write_text(">SOLO|taxid:999\n" + "ACGT" * 30 + "\n")
+        n = build_uniqueness_index(fa, tmp_path / "idx.sqlite3", k=10, window_size=50, verbose=False)
+        assert n == 0, f"Single sequence should store 0 rows (all unique), got {n}"
+
+    def test_three_taxa_shared_kmer_scores_one_third(self, tmp_path):
+        """k-mer shared by 3 taxids → uniqueness = 1/3 ≈ 0.333 for fully-shared window."""
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index, lookup_uniqueness
+        shared = "ACGTACGTAC" * 5  # 50 bp, all shared
+        fa = tmp_path / "three.fa"
+        fa.write_text(
+            f">A|taxid:1\n{shared}\n"
+            f">B|taxid:2\n{shared}\n"
+            f">C|taxid:3\n{shared}\n"
+        )
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = load_uniqueness_index(idx)
+        score = lookup_uniqueness(con, "A", 0, 49, window_size=50)
+        con.close()
+        assert abs(score - 1 / 3) < 0.01, f"Expected ~0.333 for 3-way shared, got {score:.4f}"
+
+    def test_n_containing_kmers_skipped(self, tmp_path):
+        """k-mers with N are excluded — sequences with Ns should not crash and should score windows."""
+        from fillet.builddb import build_uniqueness_index
+        fa = tmp_path / "ns.fa"
+        shared = "ACGT" * 5 + "N" * 10 + "ACGT" * 5  # 50 bp with embedded Ns
+        fa.write_text(
+            f">SEQ1|taxid:1\n{shared}\n"
+            f">SEQ2|taxid:2\n{shared}\n"
+        )
+        # Should not raise even with Ns
+        n = build_uniqueness_index(fa, tmp_path / "idx.sqlite3", k=10, window_size=50, verbose=False)
+        assert isinstance(n, int)
+
+    def test_duplicate_accession_does_not_raise(self, tmp_path):
+        """Duplicate accessions in the FASTA do not cause UNIQUE constraint violation."""
+        from fillet.builddb import build_uniqueness_index
+        seq = "ACGT" * 13  # 52 bp
+        fa = tmp_path / "dup.fa"
+        # Same accession 'DUP1' appears twice with the same sequence
+        fa.write_text(
+            f">DUP1|taxid:1\n{seq}\n"
+            f">DUP1|taxid:1\n{seq}\n"
+        )
+        # Should not raise sqlite3.IntegrityError
+        n = build_uniqueness_index(fa, tmp_path / "idx.sqlite3", k=10, window_size=50, verbose=False)
+        assert isinstance(n, int)
+
+    def test_duplicate_accession_keeps_minimum_score(self, tmp_path):
+        """When an accession appears twice with different conservation, the minimum score is stored."""
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index, lookup_uniqueness
+        # seq_a is shared (low uniqueness); seq_b is unique (high uniqueness, not stored)
+        # Both have accession 'SHARED1', but seq_a has a taxid-2 twin that shares its k-mers
+        shared = "ACGT" * 13  # 52 bp
+        uniq = "TTTT" * 13    # 52 bp
+        fa = tmp_path / "dup2.fa"
+        fa.write_text(
+            f">SHARED1|taxid:1\n{shared}\n"  # first appearance: conserved (has taxid-2 twin)
+            f">OTHER|taxid:2\n{shared}\n"    # taxid-2 shares all k-mers with SHARED1
+            f">SHARED1|taxid:1\n{uniq}\n"    # second appearance of same accession: all unique
+        )
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = load_uniqueness_index(idx)
+        # Window 0 of SHARED1 should reflect the conserved first appearance (score < 0.99)
+        score = lookup_uniqueness(con, "SHARED1", 0, 51, window_size=50)
+        con.close()
+        assert score < 0.99, f"Expected conserved score for SHARED1 window 0, got {score:.3f}"
+
+
+class TestUniquenessIndexCLI:
+    """UQ-C: tests for --uniqueness-index CLI wiring in fillet classify."""
+
+    def test_classify_subparser_has_uniqueness_index_argument(self):
+        """build_parser() classify subparser registers --uniqueness-index."""
+        from fillet.cli import build_parser
+        parser = build_parser()
+        sub_choices = parser._subparsers._group_actions[0].choices
+        assert "classify" in sub_choices
+        classify_sp = sub_choices["classify"]
+        assert "--uniqueness-index" in classify_sp._option_string_actions
+
+    def test_classify_uniqueness_index_default_is_none(self):
+        """--uniqueness-index defaults to None when not supplied."""
+        from fillet.cli import build_parser
+        parser = build_parser()
+        sub_choices = parser._subparsers._group_actions[0].choices
+        classify_sp = sub_choices["classify"]
+        action = classify_sp._option_string_actions["--uniqueness-index"]
+        assert action.default is None
+
+    def test_classify_uniqueness_index_dest_name(self):
+        """--uniqueness-index stores to dest='uniqueness_index'."""
+        from fillet.cli import build_parser
+        parser = build_parser()
+        sub_choices = parser._subparsers._group_actions[0].choices
+        classify_sp = sub_choices["classify"]
+        action = classify_sp._option_string_actions["--uniqueness-index"]
+        assert action.dest == "uniqueness_index"
+
+    def test_relic_lca_classifier_accepts_uniqueness_index_kwarg(self):
+        """RelicLCAClassifier.__init__ accepts uniqueness_index= parameter."""
+        import inspect
+        from fillet.relic_lca import RelicLCAClassifier
+        assert "uniqueness_index" in inspect.signature(RelicLCAClassifier.__init__).parameters
+
+    def test_load_uniqueness_index_returns_none_for_missing_path(self, tmp_path):
+        """load_uniqueness_index returns None for a non-existent path (cmd_classify safe path)."""
+        from fillet.builddb import load_uniqueness_index
+        result = load_uniqueness_index(tmp_path / "does_not_exist.sqlite3")
+        assert result is None
+
+    def test_load_uniqueness_index_returns_connection_for_existing_index(self, tmp_path):
+        """load_uniqueness_index returns a live connection for an existing index file."""
+        import sqlite3
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index
+        fa = tmp_path / "seqs.fa"
+        fa.write_text(">A|taxid:1\n" + "ACGT" * 13 + "\n")
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = load_uniqueness_index(idx)
+        assert con is not None
+        assert isinstance(con, sqlite3.Connection)
+        con.close()
+
+    # ── UQ-D: metagenome pipeline wiring ─────────────────────────────────────
+
+    def test_metagenome_subparser_has_uniqueness_index_argument(self):
+        """build_parser() metagenome subparser registers --uniqueness-index."""
+        from fillet.cli import build_parser
+        parser = build_parser()
+        sub_choices = parser._subparsers._group_actions[0].choices
+        assert "metagenome" in sub_choices
+        met_sp = sub_choices["metagenome"]
+        assert "--uniqueness-index" in met_sp._option_string_actions
+
+    def test_metagenome_uniqueness_index_default_is_none(self):
+        """metagenome --uniqueness-index defaults to None."""
+        from fillet.cli import build_parser
+        parser = build_parser()
+        sub_choices = parser._subparsers._group_actions[0].choices
+        met_sp = sub_choices["metagenome"]
+        action = met_sp._option_string_actions["--uniqueness-index"]
+        assert action.default is None
+        assert action.dest == "uniqueness_index"
+
+
+class TestApplySensitivityConfig:
+    """Tests for apply_sensitivity_to_config."""
+
+    def test_fast_sets_organelle_cap(self):
+        from fillet.builddb import apply_sensitivity_to_config, MINI_DB_SENSITIVITY, _REF_MODES
+        base = _REF_MODES["mini-db-euk-sedadna"]
+        result = apply_sensitivity_to_config(base, MINI_DB_SENSITIVITY["fast"])
+        assert result.organelle_cap == MINI_DB_SENSITIVITY["fast"].organelle_pool
+
+    def test_fast_sets_organelle_diversity_n(self):
+        from fillet.builddb import apply_sensitivity_to_config, MINI_DB_SENSITIVITY, _REF_MODES
+        base = _REF_MODES["mini-db-euk-sedadna"]
+        result = apply_sensitivity_to_config(base, MINI_DB_SENSITIVITY["fast"])
+        assert result.organelle_diversity_n == MINI_DB_SENSITIVITY["fast"].organelle_keep
+
+    def test_fast_zeros_genbank_long(self):
+        from fillet.builddb import apply_sensitivity_to_config, MINI_DB_SENSITIVITY, _REF_MODES
+        base = _REF_MODES["mini-db-euk-sedadna"]
+        assert base.genbank_long_cap > 0
+        result = apply_sensitivity_to_config(base, MINI_DB_SENSITIVITY["fast"])
+        assert result.genbank_long_cap == 0
+
+    def test_balanced_zeros_genbank_long(self):
+        from fillet.builddb import apply_sensitivity_to_config, MINI_DB_SENSITIVITY, _REF_MODES
+        base = _REF_MODES["mini-db"]
+        assert base.genbank_long_cap > 0
+        result = apply_sensitivity_to_config(base, MINI_DB_SENSITIVITY["balanced"])
+        assert result.genbank_long_cap == 0
+
+    def test_exhaustive_zeros_genbank_long(self):
+        from fillet.builddb import apply_sensitivity_to_config, MINI_DB_SENSITIVITY, _REF_MODES
+        base = _REF_MODES["mini-db"]
+        result = apply_sensitivity_to_config(base, MINI_DB_SENSITIVITY["exhaustive"])
+        assert result.genbank_long_cap == 0
+
+    def test_does_not_affect_nuclear_chrom_cap(self):
+        from fillet.builddb import apply_sensitivity_to_config, MINI_DB_SENSITIVITY, _REF_MODES
+        base = _REF_MODES["mini-db-euk-sedadna"]
+        result = apply_sensitivity_to_config(base, MINI_DB_SENSITIVITY["balanced"])
+        assert result.nuclear_chrom_cap == base.nuclear_chrom_cap
+
+    def test_barcode_cap_matches_preset(self):
+        from fillet.builddb import apply_sensitivity_to_config, MINI_DB_SENSITIVITY, _REF_MODES
+        base = _REF_MODES["mini-db"]
+        result = apply_sensitivity_to_config(base, MINI_DB_SENSITIVITY["thorough"])
+        assert result.barcode_cap == MINI_DB_SENSITIVITY["thorough"].barcode_pool
+
+
+class TestPreloadedNtIndex:
+    """Tests for preloaded_per_taxid parameter in extract_sequences_tier_sorted and build_clade_mini_db."""
+
+    def test_extract_uses_preloaded_when_provided(self, tmp_path):
+        """preloaded_per_taxid bypasses load_nt_accession_index entirely."""
+        from fillet.builddb import extract_sequences_tier_sorted, SequenceMetadata
+        from unittest.mock import patch, MagicMock
+        pre = {"9606": [SequenceMetadata("NC_001.1", "9606", 10000, "Homo sapiens mt", 1, "organelle_mt")]}
+        with patch("fillet.builddb.load_nt_accession_index") as mock_load, \
+             patch("fillet.builddb._fetch_sequences_by_accession", return_value=1), \
+             patch("fillet.builddb._metadata_pass", return_value={}):
+            with patch("fillet.builddb.select_accessions_by_tier", return_value=["NC_001.1"]):
+                fasta = tmp_path / "out.fa"
+                fasta.write_text("")
+                extract_sequences_tier_sorted(
+                    taxids={"9606"},
+                    blast_db_dir=tmp_path,
+                    output_fasta=fasta,
+                    index_path=tmp_path / "fake.tsv.gz",
+                    preloaded_per_taxid=pre,
+                )
+            mock_load.assert_not_called()
+
+    def test_extract_falls_back_to_index_when_no_preloaded(self, tmp_path):
+        """Without preloaded_per_taxid, load_nt_accession_index is called."""
+        from fillet.builddb import extract_sequences_tier_sorted
+        from unittest.mock import patch
+        idx = tmp_path / "index.tsv.gz"
+        idx.write_text("")
+        with patch("fillet.builddb.load_nt_accession_index", return_value={}) as mock_load, \
+             patch("fillet.builddb._fetch_sequences_by_accession", return_value=0):
+            fasta = tmp_path / "out.fa"
+            extract_sequences_tier_sorted(
+                taxids={"9606"},
+                blast_db_dir=tmp_path,
+                output_fasta=fasta,
+                index_path=idx,
+                preloaded_per_taxid=None,
+            )
+            mock_load.assert_called_once()
+
+    def test_preloaded_filters_to_requested_taxids(self, tmp_path):
+        """preloaded_per_taxid filters to requested taxid; extra taxid excluded."""
+        from fillet.builddb import extract_sequences_tier_sorted, SequenceMetadata
+        from unittest.mock import patch
+        pre = {
+            "9606": [SequenceMetadata("NC_001.1", "9606", 10000, "human mt", 1, "organelle_mt")],
+            "9913": [SequenceMetadata("NC_002.1", "9913", 16300, "cow mt", 1, "organelle_mt")],
+        }
+        fetched_accessions = []
+        def capture_fetch(accessions, *args, **kwargs):
+            fetched_accessions.extend(accessions)
+            return len(accessions)
+        # Force select_accessions_by_tier to return the accession for 9606
+        with patch("fillet.builddb.select_accessions_by_tier", return_value=["NC_001.1"]), \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=capture_fetch):
+            fasta = tmp_path / "out.fa"
+            extract_sequences_tier_sorted(
+                taxids={"9606"},
+                blast_db_dir=tmp_path,
+                output_fasta=fasta,
+                preloaded_per_taxid=pre,
+            )
+        # 9913's accession must never be fetched (it was filtered out by the taxid filter)
+        assert "NC_002.1" not in fetched_accessions

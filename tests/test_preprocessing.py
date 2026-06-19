@@ -1,0 +1,721 @@
+"""Tests for fillet.preprocessing — pure Python functions (no subprocess calls)."""
+from __future__ import annotations
+
+import gzip
+import io
+import textwrap
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+import fillet.preprocessing as pp
+from fillet.preprocessing import (
+    _hamming_contains,
+    dedup_fasta,
+    fastq_to_fasta,
+    filter_adapters_fasta,
+    find_preprocessor,
+    _find_samtools,
+    bam_to_fasta,
+    run_fastp,
+    run_adapterremoval,
+    preprocess_reads,
+)
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def write_fasta(path: Path, records: list[tuple[str, str]]) -> None:
+    with path.open("w") as fh:
+        for name, seq in records:
+            fh.write(f">{name}\n{seq}\n")
+
+
+def write_fastq(path: Path, records: list[tuple[str, str]]) -> None:
+    """Write a minimal FASTQ file (quality = all 'I')."""
+    with path.open("w") as fh:
+        for name, seq in records:
+            fh.write(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n")
+
+
+def read_fasta(path: Path) -> list[tuple[str, str]]:
+    records = []
+    name = seq = ""
+    for line in path.read_text().splitlines():
+        if line.startswith(">"):
+            if name:
+                records.append((name, seq))
+            name = line[1:]
+            seq = ""
+        else:
+            seq += line
+    if name:
+        records.append((name, seq))
+    return records
+
+
+# ── _hamming_contains ────────────────────────────────────────────────────────
+
+class TestHammingContains:
+    def test_exact_match(self):
+        assert _hamming_contains("AAACCCAGATCGGAAGGG", "AGATCGGAA", 0)
+
+    def test_no_match(self):
+        assert not _hamming_contains("AAACCCGGGTTTCCCGGG", "AGATCGGAA", 0)
+
+    def test_one_mismatch_allowed(self):
+        # Change one char in the pattern
+        assert _hamming_contains("AAACCCBGATCGGAAGGG", "AGATCGGAA", 1)
+
+    def test_one_mismatch_not_allowed(self):
+        assert not _hamming_contains("AAACCCBGATCGGAAGGG", "AGATCGGAA", 0)
+
+    def test_pattern_at_start(self):
+        assert _hamming_contains("AGATCGGAAXXX", "AGATCGGAA", 0)
+
+    def test_pattern_at_end(self):
+        assert _hamming_contains("XXXAGATCGGAA", "AGATCGGAA", 0)
+
+    def test_pattern_longer_than_seq(self):
+        assert not _hamming_contains("AGAT", "AGATCGGAA", 0)
+
+    def test_empty_seq(self):
+        assert not _hamming_contains("", "AGATCGGAA", 0)
+
+
+# ── fastq_to_fasta ───────────────────────────────────────────────────────────
+
+class TestFastqToFasta:
+    def test_basic_conversion(self, tmp_path):
+        fq = tmp_path / "reads.fastq"
+        fa = tmp_path / "reads.fasta"
+        write_fastq(fq, [("read1", "ACGTACGT"), ("read2", "TTTTTTTT")])
+        n = fastq_to_fasta(fq, fa, min_length=1)
+        records = read_fasta(fa)
+        assert n == 2
+        assert records[0] == ("read1", "ACGTACGT")
+        assert records[1] == ("read2", "TTTTTTTT")
+
+    def test_min_length_filter(self, tmp_path):
+        fq = tmp_path / "reads.fastq"
+        fa = tmp_path / "reads.fasta"
+        write_fastq(fq, [
+            ("short", "ACGT"),        # len 4 — filtered
+            ("ok", "ACGTACGTACGTACGTACGTACGTACGT"),  # len 28 — kept
+        ])
+        n = fastq_to_fasta(fq, fa, min_length=24)
+        records = read_fasta(fa)
+        assert n == 1
+        assert records[0][0] == "ok"
+
+    def test_header_trimmed_at_space(self, tmp_path):
+        fq = tmp_path / "reads.fastq"
+        fa = tmp_path / "reads.fasta"
+        write_fastq(fq, [("read1 extra info", "ACGTACGT")])
+        fastq_to_fasta(fq, fa, min_length=1)
+        records = read_fasta(fa)
+        assert records[0][0] == "read1"   # space-split, first token only
+
+    def test_empty_input(self, tmp_path):
+        fq = tmp_path / "empty.fastq"
+        fa = tmp_path / "out.fasta"
+        fq.write_text("")
+        n = fastq_to_fasta(fq, fa, min_length=1)
+        assert n == 0
+        assert fa.read_text() == ""
+
+    def test_all_filtered(self, tmp_path):
+        fq = tmp_path / "reads.fastq"
+        fa = tmp_path / "reads.fasta"
+        write_fastq(fq, [("r1", "AC"), ("r2", "TT")])
+        n = fastq_to_fasta(fq, fa, min_length=100)
+        assert n == 0
+
+    def test_output_dir_created(self, tmp_path):
+        fq = tmp_path / "reads.fastq"
+        write_fastq(fq, [("r1", "ACGT")])
+        fa = tmp_path / "subdir" / "out.fasta"
+        fastq_to_fasta(fq, fa, min_length=1)
+        assert fa.exists()
+
+    def test_gzipped_input(self, tmp_path):
+        fq_gz = tmp_path / "reads.fastq.gz"
+        fa = tmp_path / "reads.fasta"
+        content = "@read1\nACGTACGT\n+\nIIIIIIII\n"
+        with gzip.open(fq_gz, "wt") as fh:
+            fh.write(content)
+        n = fastq_to_fasta(fq_gz, fa, min_length=1)
+        assert n == 1
+        records = read_fasta(fa)
+        assert records[0] == ("read1", "ACGTACGT")
+
+
+# ── filter_adapters_fasta ────────────────────────────────────────────────────
+
+_ADAPTER_SEQ = "AGATCGGAA"          # TruSeq R1 9-mer
+_ADAPTER_RC   = "TTCCGATCT"          # RC of _ADAPTER_SEQ
+
+class TestFilterAdaptersFasta:
+    def test_clean_reads_pass_through(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        write_fasta(inp, [
+            ("read1", "ACGTACGTACGTACGTACGT"),
+            ("read2", "TTTTGGGGCCCCAAAACCCC"),
+        ])
+        n_in, n_removed = filter_adapters_fasta(inp, out)
+        assert n_in == 2
+        assert n_removed == 0
+        assert len(read_fasta(out)) == 2
+
+    def test_adapter_read_removed(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        adapter_read = "ACGTACGT" + _ADAPTER_SEQ + "TTTTT"
+        write_fasta(inp, [
+            ("clean", "ACGTACGTACGTACGTACGT"),
+            ("contaminated", adapter_read),
+        ])
+        n_in, n_removed = filter_adapters_fasta(inp, out)
+        assert n_in == 2
+        assert n_removed == 1
+        records = read_fasta(out)
+        assert len(records) == 1
+        assert records[0][0] == "clean"
+
+    def test_rc_adapter_removed(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        rc_read = "GCGCGCGC" + _ADAPTER_RC + "AAAA"
+        write_fasta(inp, [("rc_contaminated", rc_read)])
+        n_in, n_removed = filter_adapters_fasta(inp, out)
+        assert n_removed == 1
+
+    def test_one_mismatch_still_removed(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        # Change one char in the adapter sequence
+        near_adapter = "ACGT" + "BGATCGGAA" + "TTTTT"   # 1 mm
+        write_fasta(inp, [("near", near_adapter)])
+        n_in, n_removed = filter_adapters_fasta(inp, out, max_mismatches=1)
+        assert n_removed == 1
+
+    def test_two_mismatches_not_removed_by_default(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        # 2 mismatches — should pass through at max_mismatches=1
+        two_mm = "ACGT" + "BGATCGBAA" + "TTTTT"
+        write_fasta(inp, [("two_mm", two_mm)])
+        n_in, n_removed = filter_adapters_fasta(inp, out, max_mismatches=1)
+        assert n_removed == 0
+
+    def test_all_contaminated(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        write_fasta(inp, [
+            ("r1", "ACGT" + _ADAPTER_SEQ + "TTTT"),
+            ("r2", "GGGG" + _ADAPTER_SEQ + "CCCC"),
+        ])
+        n_in, n_removed = filter_adapters_fasta(inp, out)
+        assert n_in == 2
+        assert n_removed == 2
+        assert read_fasta(out) == []
+
+    def test_empty_fasta(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        inp.write_text("")
+        n_in, n_removed = filter_adapters_fasta(inp, out)
+        assert n_in == 0
+        assert n_removed == 0
+
+
+# ── dedup_fasta ──────────────────────────────────────────────────────────────
+
+class TestDedupFasta:
+    def test_unique_reads_unchanged(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        write_fasta(inp, [("r1", "ACGT"), ("r2", "TTTT")])
+        n_in, n_unique = dedup_fasta(inp, out)
+        assert n_in == 2
+        assert n_unique == 2
+        assert len(read_fasta(out)) == 2
+
+    def test_duplicate_removed(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        write_fasta(inp, [
+            ("r1", "ACGT"),
+            ("r2", "ACGT"),   # exact duplicate
+            ("r3", "TTTT"),
+        ])
+        n_in, n_unique = dedup_fasta(inp, out)
+        assert n_in == 3
+        assert n_unique == 2
+        records = read_fasta(out)
+        seqs = [s for _, s in records]
+        assert "ACGT" in seqs
+        assert "TTTT" in seqs
+
+    def test_case_insensitive_dedup(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        write_fasta(inp, [
+            ("r1", "acgt"),
+            ("r2", "ACGT"),   # same sequence, different case
+        ])
+        n_in, n_unique = dedup_fasta(inp, out)
+        assert n_unique == 1
+
+    def test_first_occurrence_kept(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        write_fasta(inp, [
+            ("first", "ACGT"),
+            ("second", "ACGT"),
+        ])
+        dedup_fasta(inp, out)
+        records = read_fasta(out)
+        assert records[0][0] == "first"
+
+    def test_all_duplicates(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        write_fasta(inp, [("r1", "AAAA"), ("r2", "AAAA"), ("r3", "AAAA")])
+        n_in, n_unique = dedup_fasta(inp, out)
+        assert n_in == 3
+        assert n_unique == 1
+
+    def test_empty_input(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        inp.write_text("")
+        n_in, n_unique = dedup_fasta(inp, out)
+        assert n_in == 0
+        assert n_unique == 0
+
+    def test_large_unique_set(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        bases = "ACGT"
+        records = [(f"r{i}", bases[i % 4] * 20 + str(i).zfill(4))
+                   for i in range(200)]
+        write_fasta(inp, records)
+        n_in, n_unique = dedup_fasta(inp, out)
+        assert n_in == 200
+        assert n_unique == 200
+
+    def test_output_same_dir(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        write_fasta(inp, [("r1", "ACGT")])
+        dedup_fasta(inp, out)
+        assert out.exists()
+
+    def test_multi_line_fasta(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        # Multi-line FASTA sequence (80-char wrapping)
+        inp.write_text(">r1\nACGT\nACGT\n>r2\nTTTT\n")
+        n_in, n_unique = dedup_fasta(inp, out)
+        assert n_in == 2
+        records = read_fasta(out)
+        seqs = {name: seq for name, seq in records}
+        assert seqs["r1"] == "ACGTACGT"
+        assert seqs["r2"] == "TTTT"
+
+
+# ── find_preprocessor ─────────────────────────────────────────────────────────
+
+class TestFindPreprocessor:
+    def test_found_in_path(self):
+        """Lines 44-54: shutil.which returns binary path."""
+        with patch("fillet.preprocessing.shutil.which", return_value="/usr/bin/fastp"):
+            path, name = find_preprocessor()
+        assert path == "/usr/bin/fastp"
+        assert name == "fastp"
+
+    def test_specific_preference(self):
+        """Line 50: preference != 'auto' uses only that tool."""
+        with patch("fillet.preprocessing.shutil.which", return_value="/usr/bin/AdapterRemoval"):
+            path, name = find_preprocessor(preference="AdapterRemoval")
+        assert name == "AdapterRemoval"
+
+    def test_fallback_to_conda_base(self, tmp_path):
+        """Lines 55-58: shutil.which fails, finds binary in conda base."""
+        miniforge = tmp_path / "miniforge3" / "bin"
+        miniforge.mkdir(parents=True)
+        fastp_bin = miniforge / "fastp"
+        fastp_bin.touch()
+        with patch("fillet.preprocessing.shutil.which", return_value=None):
+            with patch("fillet.preprocessing.Path.home", return_value=tmp_path):
+                path, name = find_preprocessor()
+        assert name == "fastp"
+        assert "fastp" in path
+
+    def test_not_found_raises(self):
+        """Lines 59-63: nothing found → RuntimeError."""
+        with patch("fillet.preprocessing.shutil.which", return_value=None):
+            with patch("pathlib.Path.exists", return_value=False):
+                with pytest.raises(RuntimeError, match="No read preprocessor"):
+                    find_preprocessor()
+
+
+# ── _find_samtools ────────────────────────────────────────────────────────────
+
+class TestFindSamtools:
+    def test_found_in_path(self):
+        """Lines 67-69: samtools in PATH."""
+        with patch("fillet.preprocessing.shutil.which", return_value="/usr/bin/samtools"):
+            result = _find_samtools()
+        assert result == "/usr/bin/samtools"
+
+    def test_found_in_miniforge(self, tmp_path):
+        """Lines 70-73: samtools in miniforge3/bin."""
+        miniforge = tmp_path / "miniforge3" / "bin"
+        miniforge.mkdir(parents=True)
+        st_bin = miniforge / "samtools"
+        st_bin.touch()
+        with patch("fillet.preprocessing.shutil.which", return_value=None):
+            with patch("fillet.preprocessing.Path.home", return_value=tmp_path):
+                result = _find_samtools()
+        assert "samtools" in result
+
+    def test_not_found_raises(self):
+        """Line 74: not found → RuntimeError."""
+        with patch("fillet.preprocessing.shutil.which", return_value=None):
+            with patch("pathlib.Path.exists", return_value=False):
+                with pytest.raises(RuntimeError, match="samtools not found"):
+                    _find_samtools()
+
+
+# ── bam_to_fasta ──────────────────────────────────────────────────────────────
+
+class TestBamToFasta:
+    def _make_fake_proc(self, sam_lines):
+        """Return a mock Popen-like object yielding bytes lines."""
+        proc = MagicMock()
+        raw_lines = [line if isinstance(line, bytes) else line.encode() for line in sam_lines]
+        proc.stdout.__iter__ = MagicMock(return_value=iter(raw_lines))
+        proc.returncode = 0
+        proc.wait.return_value = 0
+        return proc
+
+    def test_basic_extraction(self, tmp_path):
+        """Lines 93-121: reads are extracted above min_length."""
+        sam_line = b"\t".join([
+            b"read1", b"0", b"chr1", b"1", b"255", b"30M", b"*", b"0", b"0",
+            b"ACGTACGTACGTACGTACGTACGTACGTAC",
+        ] + [b"*"] * 5) + b"\n"
+        proc = self._make_fake_proc([sam_line])
+        with patch("fillet.preprocessing._find_samtools", return_value="/usr/bin/samtools"):
+            with patch("fillet.preprocessing.subprocess.Popen", return_value=proc):
+                n = bam_to_fasta(tmp_path / "test.bam", tmp_path / "out.fasta", min_length=24)
+        assert n == 1
+        assert (tmp_path / "out.fasta").read_text().startswith(">read1")
+
+    def test_short_reads_skipped(self, tmp_path):
+        """Lines 115-116: reads shorter than min_length are excluded."""
+        sam_line = b"\t".join([
+            b"read1", b"0", b"chr1", b"1", b"255", b"10M", b"*", b"0", b"0",
+            b"ACGTACGTAC",  # 10 bp < min_length=24
+        ] + [b"*"] * 5) + b"\n"
+        proc = self._make_fake_proc([sam_line])
+        with patch("fillet.preprocessing._find_samtools", return_value="/usr/bin/samtools"):
+            with patch("fillet.preprocessing.subprocess.Popen", return_value=proc):
+                n = bam_to_fasta(tmp_path / "test.bam", tmp_path / "out.fasta", min_length=24)
+        assert n == 0
+
+    def test_short_fields_skipped(self, tmp_path):
+        """Lines 111-112: SAM line with < 10 fields is skipped."""
+        sam_line = b"read1\t0\tchrom\n"
+        proc = self._make_fake_proc([sam_line])
+        with patch("fillet.preprocessing._find_samtools", return_value="/usr/bin/samtools"):
+            with patch("fillet.preprocessing.subprocess.Popen", return_value=proc):
+                n = bam_to_fasta(tmp_path / "test.bam", tmp_path / "out.fasta")
+        assert n == 0
+
+    def test_nonzero_returncode_raises(self, tmp_path):
+        """Lines 119-120: non-zero returncode raises RuntimeError."""
+        proc = self._make_fake_proc([])
+        proc.returncode = 1
+        with patch("fillet.preprocessing._find_samtools", return_value="/usr/bin/samtools"):
+            with patch("fillet.preprocessing.subprocess.Popen", return_value=proc):
+                with pytest.raises(RuntimeError, match="samtools view failed"):
+                    bam_to_fasta(tmp_path / "test.bam", tmp_path / "out.fasta")
+
+    def test_mapped_only_flag(self, tmp_path):
+        """Lines 100-101: mapped_only adds -F 4 flag."""
+        proc = self._make_fake_proc([])
+        with patch("fillet.preprocessing._find_samtools", return_value="/usr/bin/samtools"):
+            with patch("fillet.preprocessing.subprocess.Popen", return_value=proc) as mock_popen:
+                bam_to_fasta(tmp_path / "test.bam", tmp_path / "out.fasta", mapped_only=True)
+        cmd = mock_popen.call_args[0][0]
+        assert "-F" in cmd and "4" in cmd
+
+    def test_unmapped_only_flag(self, tmp_path):
+        """Lines 102: unmapped_only adds -f 4 flag."""
+        proc = self._make_fake_proc([])
+        with patch("fillet.preprocessing._find_samtools", return_value="/usr/bin/samtools"):
+            with patch("fillet.preprocessing.subprocess.Popen", return_value=proc) as mock_popen:
+                bam_to_fasta(tmp_path / "test.bam", tmp_path / "out.fasta", unmapped_only=True)
+        cmd = mock_popen.call_args[0][0]
+        assert "-f" in cmd and "4" in cmd
+
+
+# ── run_fastp ─────────────────────────────────────────────────────────────────
+
+class TestRunFastp:
+    def test_single_end(self, tmp_path):
+        """Lines 279-327: run_fastp SE mode writes correct command."""
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            merged, ur1, ur2 = run_fastp(
+                r1=tmp_path / "r1.fastq.gz",
+                r2=None,
+                outdir=tmp_path / "out",
+                prefix="samp",
+            )
+        assert ur1 is None and ur2 is None
+        cmd = mock_cc.call_args[0][0]
+        assert "fastp" in cmd[0]
+        assert "--out1" in cmd
+
+    def test_paired_end(self, tmp_path):
+        """Lines 296-307: run_fastp PE mode includes merge and out1/out2."""
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            merged, ur1, ur2 = run_fastp(
+                r1=tmp_path / "r1.fastq.gz",
+                r2=tmp_path / "r2.fastq.gz",
+                outdir=tmp_path / "out",
+                prefix="samp",
+            )
+        cmd = mock_cc.call_args[0][0]
+        assert "--merge" in cmd
+        assert "--out1" in cmd
+        assert "--out2" in cmd
+        assert ur1 is not None and ur2 is not None
+
+    def test_with_dedup(self, tmp_path):
+        """Line 313: dedup=True adds --dedup flag."""
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            run_fastp(tmp_path / "r1.fq", None, tmp_path / "out", "s", dedup=True)
+        cmd = mock_cc.call_args[0][0]
+        assert "--dedup" in cmd
+
+    def test_with_poly_g(self, tmp_path):
+        """Lines 315-317: poly_g_trim=True adds trim_poly_g flags."""
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            run_fastp(tmp_path / "r1.fq", None, tmp_path / "out", "s", poly_g_trim=True)
+        cmd = mock_cc.call_args[0][0]
+        assert "--trim_poly_g" in cmd
+
+    def test_with_log(self, tmp_path):
+        """Lines 319-323: log_path writes log entry."""
+        log = tmp_path / "fastp.log"
+        with patch("fillet.preprocessing.subprocess.check_call"):
+            run_fastp(tmp_path / "r1.fq", None, tmp_path / "out", "s", log_path=log)
+        assert log.exists()
+        assert "fastp" in log.read_text()
+
+
+# ── run_adapterremoval ────────────────────────────────────────────────────────
+
+class TestRunAdapterRemoval:
+    def test_single_end(self, tmp_path):
+        """Lines 348-392: run_adapterremoval SE mode."""
+        with patch("fillet.preprocessing.subprocess.check_call"):
+            merged, p1, p2 = run_adapterremoval(
+                r1=tmp_path / "r1.fq",
+                r2=None,
+                outdir=tmp_path / "out",
+                prefix="samp",
+            )
+        assert p1 is None and p2 is None
+        assert "truncated" in str(merged)
+
+    def test_paired_end_merges_collapsed(self, tmp_path):
+        """Lines 377-390: PE mode concatenates collapsed+truncated into merged."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        # Write fake collapsed gz files that AR2 would produce
+        for suffix in [".collapsed.gz", ".collapsed.truncated.gz"]:
+            with gzip.open(outdir / f"samp{suffix}", "wb") as f:
+                f.write(b"@r1\nACGT\n+\nIIII\n")
+        with patch("fillet.preprocessing.subprocess.check_call"):
+            merged, p1, p2 = run_adapterremoval(
+                r1=tmp_path / "r1.fq",
+                r2=tmp_path / "r2.fq",
+                outdir=outdir,
+                prefix="samp",
+            )
+        assert merged.exists()
+        assert "merged" in str(merged)
+
+    def test_with_log(self, tmp_path):
+        """Lines 369-373: log_path writes log entry."""
+        log = tmp_path / "ar.log"
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        with patch("fillet.preprocessing.subprocess.check_call"):
+            run_adapterremoval(tmp_path / "r1.fq", None, outdir, "s", log_path=log)
+        assert log.exists()
+        assert "AdapterRemoval" in log.read_text()
+
+
+# ── preprocess_reads ──────────────────────────────────────────────────────────
+
+class TestPreprocessReads:
+    def _make_fastq_gz(self, path: Path, records: list[tuple[str, str]]) -> None:
+        with gzip.open(path, "wt", encoding="utf-8") as f:
+            for name, seq in records:
+                f.write(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n")
+
+    def test_no_input_raises(self, tmp_path):
+        """Line 474: no r1/r2/bam raises ValueError."""
+        with pytest.raises(ValueError, match="r1/r2.*bam"):
+            preprocess_reads(tmp_path, "s")
+
+    def test_bam_path(self, tmp_path):
+        """Lines 430-436: BAM input path."""
+        raw = tmp_path / "raw.fasta"
+        raw.write_text(">r1\n" + "A" * 30 + "\n")
+        with patch("fillet.preprocessing.bam_to_fasta", return_value=1) as mock_bam:
+            with patch("fillet.preprocessing.filter_adapters_fasta",
+                       return_value=(1, 0)) as mock_check:
+                with patch("fillet.preprocessing.dedup_fasta",
+                           side_effect=lambda inp, out: (1, 1) or shutil.copy(str(inp), str(out))):
+                    # Create expected intermediate files
+                    (tmp_path / "s.from_bam.fasta").write_text(">r1\n" + "A" * 30 + "\n")
+                    (tmp_path / "s.adapter-checked.fasta").write_text(">r1\n" + "A" * 30 + "\n")
+                    (tmp_path / "s.dedup.fasta").write_text(">r1\n" + "A" * 30 + "\n")
+                    fasta, stats = preprocess_reads(
+                        tmp_path, "s", bam=tmp_path / "test.bam",
+                    )
+        assert stats["raw_reads"] == 1
+        assert stats["after_trim"] == 1
+
+    def test_fastq_fastp_path(self, tmp_path):
+        """Lines 438-471: FASTQ → fastp → FASTA pipeline."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        # Write a tiny merged FASTQ.gz that fastq_to_fasta can parse
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=False, adapter_check=False,
+                )
+        assert stats["after_trim"] == 1
+
+    def test_adapter_check_no_removal(self, tmp_path):
+        """Lines 477-482: adapter_check=True with no adapters found → work_fasta unchanged."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=False, adapter_check=True,
+                )
+        assert stats.get("after_adapter_check") == 1
+
+    def test_no_dedup(self, tmp_path):
+        """Lines 492-493: dedup=False skips deduplication."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=False, adapter_check=False,
+                )
+        # dedup=False: final fasta is the trimmed fasta, not a .dedup.fasta
+        assert fasta.name == "s.trimmed.fasta"
+
+    def test_adapterremoval_path(self, tmp_path):
+        """Lines 450-455: FASTQ → AdapterRemoval pipeline."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30)])
+
+        def fake_ar(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/AdapterRemoval", "AdapterRemoval")):
+            with patch("fillet.preprocessing.run_adapterremoval", side_effect=fake_ar):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=False, adapter_check=False,
+                )
+        assert stats["after_trim"] == 1
+
+    def test_unmerged_reads_appended(self, tmp_path):
+        """Lines 464-470: unmerged FASTQ files are appended to trimmed FASTA."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        unmerged_r1 = outdir / "s.unmerged_r1.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("m1", "A" * 30)])
+        self._make_fastq_gz(unmerged_r1, [("u1", "T" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, unmerged_r1, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=False, adapter_check=False,
+                )
+        # 1 merged + 1 unmerged = 2 reads
+        assert stats["after_trim"] == 2
+        assert stats.get("unmerged_reads") == 1
+
+    def test_adapter_check_with_removal(self, tmp_path):
+        """Line 482: when adapters are removed, work_fasta switches to checked file."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        # Write a read with adapter sequence AGATCGGAA
+        self._make_fastq_gz(merged_fq, [("r_adap", "AGATCGGAAGAGCACACGT" + "A" * 20)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=False, adapter_check=True,
+                )
+        # The adapter read is removed
+        assert stats["after_adapter_check"] == 0
+        # work_fasta became adapter-checked file
+        assert fasta.name == "s.adapter-checked.fasta"

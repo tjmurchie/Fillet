@@ -1,0 +1,4 @@
+taxid	scientific_name	status	habitat	weight	notes
+7	Bovidae	regional_or_past	terrestrial	1.20	Bovids expected in regional context
+13	Tursiops truncatus	not_expected	aquatic	0.70	Example discordant aquatic hit
+17	Vulpes vulpes	regional_or_past	terrestrial	1.20	Fox expected in regional context

@@ -1,0 +1,1629 @@
+# Fillet: A Comprehensive Manual
+
+## RELIC-LCA–Based Classification of Ancient Environmental DNA
+
+**Version:** 1.0.0-alpha  
+**Authors:** Tyler Murchie et al., Hakai Institute  
+**Repository:** https://github.com/TackleBox-Bio/Fillet  
+**Last updated:** 2026-06-12
+
+---
+
+> *This document is both a learning resource and a technical reference. It is written for a scientifically literate reader — an archaeologist, paleontologist, or environmental scientist — who wants to understand not just how to run Fillet, but why every step exists, what each algorithm is actually doing, and what the output numbers mean. No prior bioinformatics expertise is assumed; all jargon is defined on first use.*
+
+---
+
+## Table of Contents
+
+1. [Introduction: Why Ancient Environmental DNA Is Hard](#1-introduction)
+   - 1.1 The Biology of DNA Preservation
+   - 1.2 What Makes aDNA Metagenomics Uniquely Difficult
+   - 1.3 The Software Landscape Before Fillet
+   - 1.4 What Fillet Does Differently
+   - 1.5 Design Philosophy
+
+2. [Installation and Quick Start](#2-installation)
+
+3. [Pipeline Overview](#3-pipeline-overview)
+
+4. [Stage 0 — Read Preprocessing](#4-stage-0-preprocessing)
+   - 4.1 Adapter Trimming with fastp
+   - 4.2 Paired-End Merging
+   - 4.3 Quality Filtering
+   - 4.4 Deduplication
+   - 4.5 Key Parameters
+
+5. [Stage 1 — Taxonomic Screening with KrakenUniq](#5-stage-1-screening)
+   - 5.1 What Is a K-mer?
+   - 5.2 How KrakenUniq Works
+   - 5.3 Why K-mer Screening Is Fast but Imprecise
+   - 5.4 Why We Use KrakenUniq as a Pre-filter Only
+   - 5.5 Unique K-mer Counts as a Quality Gate
+   - 5.6 Key Parameters
+
+6. [Stage 2 — Building the Subset Reference Database](#6-stage-2-database)
+   - 6.1 Why Not Align to All of NCBI NT?
+   - 6.2 How the Subset Database Is Constructed
+   - 6.3 Per-Kingdom Reference Filtering and Tiering
+   - 6.4 The Adapter Contamination Problem (The Carp Example)
+   - 6.5 The NUMTs Problem: Nuclear Mitochondrial Pseudogenes
+   - 6.6 Chunked Database Architecture
+   - 6.7 UniWeight: The Uniqueness Index
+   - 6.8 Key Parameters
+
+7. [Stage 3 — Alignment with LAST](#7-stage-3-alignment)
+   - 7.1 What LAST Is and How It Works
+   - 7.2 Local vs. Global Alignment: Why Local?
+   - 7.3 Bitscore: What It Is and How It Is Calculated
+   - 7.4 The Standard Substitution Matrix and Its Flaw for aDNA
+   - 7.5 The Damage-Aware Scoring Matrix
+   - 7.6 How Deamination Affects a Real Alignment (Worked Example)
+   - 7.7 Why We Chose LAST Over BLAST for aDNA Work
+   - 7.8 The Chunked Alignment Strategy
+   - 7.9 Key Parameters
+
+8. [Stage 4 — RELIC-LCA Classification](#8-stage-4-relic-lca)
+   - 8.1 The Problem RELIC Solves
+   - 8.2 Step 1: Initial Hit Filtering
+   - 8.3 Step 2: The Damage-Adjusted Bitscore
+   - 8.4 Step 3: The Graduated Cross-Clade Penalty
+   - 8.5 Step 4: Per-Genus Filtering (Genus Soft Cap and Max Hits Per Genus)
+   - 8.6 Step 5: Per-Hit Scoring (_base_score)
+   - 8.7 Step 6: Bayesian Posterior Probability Calculation
+   - 8.8 What Is a Posterior? A Plain-Language Explanation
+   - 8.9 Step 7: Expectation-Maximization (EM) Refinement
+   - 8.10 Step 8: Lowest Common Ancestor (LCA) Resolution
+   - 8.11 Step 9: Coverage and Stacking Metrics
+   - 8.12 Step 10: UniWeight in the Classification Step
+   - 8.13 Step 11: Blank/Negative Control Integration
+   - 8.14 The Giraffe Example: LCA Pulling at Different Levels
+
+9. [Stage 5 — Authenticity Assessment and Tiering](#9-authenticity-assessment)
+   - 9.1 Why Authenticity Matters Beyond FP/FN Rates
+   - 9.2 The Composite Authenticity Score
+   - 9.3 The Multi-Proxy Authenticity Tier System
+   - 9.4 Fossil Occurrence Support
+   - 9.5 Ecological and Palynological Support
+   - 9.6 Confidence Tiers (HIGH / MEDIUM / LOW)
+   - 9.7 Damage Detection: The "Smile Plot" and What It Measures
+   - 9.8 The Estimated Damage Rate
+
+10. [Output Files and Their Interpretation](#10-output-files)
+    - 10.1 `taxon_summary.tsv`
+    - 10.2 `read_assignments.tsv`
+    - 10.3 `fillet_damage.csv`
+    - 10.4 `viewer.sqlite` and `viewer.json`
+    - 10.5 Dark Taxa (`dark_taxids.tsv`)
+
+11. [The Fillet Viewer: GUI Reference](#11-gui)
+    - 11.1 Overview and Design Philosophy
+    - 11.2 The Taxonomy Tree Panel
+    - 11.3 The RELIC Spider Chart
+    - 11.4 The Damage Panel
+    - 11.5 The Coverage Panel
+    - 11.6 The Authentication Panel and Tier Badges
+    - 11.7 The Sample Filter and Comparison Mode
+    - 11.8 The Inspector: Read-Level Investigation
+    - 11.9 The Virtual Unclassified Branch
+    - 11.10 Exporting Results
+
+12. [Multi-Sample and Batch Analysis](#12-batch)
+    - 12.1 `fillet merge`
+    - 12.2 `fillet batch-metagenome`
+    - 12.3 Shared Database Mode
+
+13. [Complete CLI Parameter Reference](#13-parameters)
+
+14. [Known Limitations and Edge Cases](#14-limitations)
+
+15. [Glossary](#15-glossary)
+
+16. [References](#16-references)
+
+---
+
+## 1. Introduction
+
+### 1.1 The Biology of DNA Preservation
+
+When an organism dies, the cellular machinery that normally repairs DNA shuts down, and enzymatic and chemical degradation begins immediately. In most environments DNA is destroyed within days to weeks. In exceptional circumstances — permafrost, cave sediments, waterlogged deposits, cold arid conditions — DNA can persist for thousands to hundreds of thousands of years, becoming what we call **ancient DNA (aDNA)**.
+
+This long-preserved DNA carries two characteristic signatures that distinguish it from modern contamination and from the DNA of organisms that died recently:
+
+**1. Cytosine deamination ("damage").** Over time, cytosine (C) bases in single-stranded overhangs at the ends of DNA fragments spontaneously lose an amino group, converting to uracil (U). When the fragment is copied during library preparation, this uracil is read as thymine (T). The result is a systematic pattern of **C→T substitutions at the 5′ end** of sequencing reads, and (by symmetry on the complementary strand) **G→A substitutions at the 3′ end**. This pattern is not random noise; it is a predictable biochemical signal. The older and more degraded the sample, the stronger this signal. When you plot the C→T rate at each position from the read terminus inward, you get a curve that rises sharply at position 1 and decays toward the background. Because both ends show this pattern and the curve looks like a U-shape or a smile, it is colloquially called the **"smile plot."**
+
+**2. Short fragment lengths.** Ancient DNA is highly fragmented. Most genuine ancient molecules are under 150 base pairs (bp) in length; a typical aDNA library has fragments averaging 50–80 bp. Modern contamination (from living organisms in the lab or environment) tends to have much longer fragment lengths.
+
+These two signatures — deamination damage and short length — are the primary lines of evidence that a sequence is genuinely ancient rather than modern contamination.
+
+### 1.2 What Makes aDNA Metagenomics Uniquely Difficult
+
+Most ancient environmental DNA (aeDNA or **sedaDNA** — sedimentary ancient DNA) studies extract and sequence DNA from sediment, soil, cave drip, or similar bulk environmental samples rather than from the tissue of a single organism. The resulting data are a complex mixture of:
+
+- DNA from hundreds or thousands of organisms (target and non-target)
+- Highly degraded, short fragments (avg. 40–80 bp)
+- Environmental DNA from modern organisms that colonised the sediment or sampling equipment
+- Contamination from the laboratory and reagents (modern)
+- Vast quantities of uncharacterised microbial DNA
+- Repetitive sequences shared across many lineages (e.g., ribosomal RNA genes, conserved protein-coding regions)
+- Sequences from organisms not yet represented in any reference database
+
+The challenge for software is to:
+
+1. Correctly identify which reads came from which organism.
+2. Distinguish genuine ancient signal from modern contamination.
+3. Handle reads that are too short or damaged to be definitively assigned.
+4. Avoid false positives from highly conserved sequences shared by many taxa.
+5. Provide meaningful uncertainty estimates rather than a single hard classification.
+
+### 1.3 The Software Landscape Before Fillet
+
+Several tools exist for DNA-based taxonomic classification, each with serious limitations for ancient environmental DNA:
+
+**KRAKEN2 / KrakenUniq** — Fast k-mer–based classifiers. Excellent for microbiome research but were designed for modern, undamaged reads of known length. They cannot accommodate deamination damage, do not provide posterior probabilities, and are prone to false positives from conserved sequences in aDNA contexts.
+
+**MEGAN (MEtaGenome ANalyzer)** — A widely used tool that runs BLAST (Basic Local Alignment Search Tool) then applies an Lowest Common Ancestor (LCA) algorithm to assign reads. MEGAN was a conceptual inspiration for Fillet. Its limitations include: BLAST's standard substitution matrix penalises deamination damage as mismatches, reducing scores for correctly assigned ancient reads; MEGAN's LCA implementation does not use probabilistic posteriors; and it has limited authenticity filtering. In Fillet's benchmarks on simulated gargammel data, MEGAN achieves a Taxonomic Accuracy Score (TAS) recall-rightness of 0.134, while Fillet-nuclear achieves 0.935 — roughly 7× better correct recovery.
+
+**Heuristic damage-filtering approaches** — Some labs apply simple post-hoc filters (e.g., discard all taxa without a certain damage score). These approaches are coarse and lose genuine signal along with noise.
+
+**MALT (MEGAN Alignment Tool)** — MALT (Herbig et al., 2016) is an ultrafast alignment engine that maps reads directly against large reference databases — including all of NCBI NT — using reduced-alphabet seed hashing for speed, and produces output in MEGAN's native rma6 format for downstream LCA-based taxonomic assignment. It was widely adopted in ancient pathogen studies because it allows a one-step alignment to the full NT database without a pre-filtering stage. The central limitation is memory: loading the entire NT index into RAM for alignment requires well over 1 TB, making full-NT MALT alignment impractical on most research computing infrastructures. For aDNA specifically, MALT applies no damage-aware scoring; deamination mismatches at read termini are penalised identically to any other substitution, suppressing scores for genuine ancient hits in exactly the way described in Section 7.4.
+
+**aMeta** — aMeta (Pochon et al., 2023) addresses MALT's memory problem with a two-stage strategy that was a direct inspiration for Fillet's pipeline architecture: a fast KrakenUniq screening step first identifies candidate taxa, then only those taxa's reference sequences are loaded for MALT alignment. This reduces the working database from >1 TB to a manageable subset. Implemented as a Snakemake workflow, aMeta made high-sensitivity ancient metagenomic profiling practical on standard HPC (High-Performance Computing) nodes. Its current limitations include dependency on MALT's scoring model (no per-alignment damage correction), assignment by LCA vote without Bayesian posterior probabilities or EM refinement, and no interactive GUI for results exploration. It also does not incorporate multi-proxy authenticity tiering or blank-control integration.
+
+**Holi** — Holi (Seguin-Orlando et al., 2020) is a reference-mapping pipeline explicitly designed for ancient metagenomics shotgun data. It uses Bowtie2 (Langmead & Salzberg, 2012) to competitively align reads against a curated subset of NCBI NT sequences — "competitive" meaning multiple candidate references compete simultaneously, with the read assigned to the best-scoring target. Holi includes post-hoc authenticity assessment based on damage profiles and was one of the earlier tools to formalise the subset-reference approach for aDNA. Its limitations include the absence of probabilistic posteriors and EM refinement, no damage-aware scoring in the alignment step itself (damage is assessed post-hoc but does not influence alignment scores), and substantial RAM requirements for large reference sets.
+
+**EUKA** — EUKA (Vogel et al., 2023) takes a fundamentally different approach: instead of aligning reads to a set of linear reference sequences, it builds **pangenome variation graphs** from 5,847 mitochondrial reference genomes spanning 336 tetrapod and arthropod taxonomic groups, then assigns reads by aligning to these graphs using the vg toolkit. The pangenome graph explicitly encodes the sequence variation between closely related species, which means EUKA naturally accommodates polymorphisms and the C→T substitutions of aDNA without a separate scoring matrix. Abundance estimation uses a damage-aware maximum likelihood framework with Markov Chain Monte Carlo (MCMC) sampling, and the tool can confidently assign taxa from as few as 50 aligned reads — exceptionally useful for sparse ancient signal. EUKA's current scope is limited to tetrapod and arthropod mitochondrial DNA; bacteria, fungi, plants, and nuclear DNA are outside its remit. For projects requiring broad taxonomic coverage, EUKA must be run alongside complementary tools.
+
+**Amplicon-based tools (Apscale, OBITools)** — Tools designed for PCR-amplified gene targets (e.g., 12S rDNA, rbcL, COI metabarcoding) require amplicon-specific library preparation and are not applicable to whole-shotgun metagenomics.
+
+**Motus / Metaphlan** — Designed for gut microbiome work with modern, high-quality reads; no aDNA damage handling.
+
+**Key gap:** No existing tool combined: (1) damage-aware alignment scoring applied in the alignment step itself, not just post-hoc; (2) Bayesian probabilistic read assignment (each read is assigned a probability distribution over candidate taxa rather than a single hard call, explicitly quantifying uncertainty) with Expectation-Maximization (EM) refinement (an iterative algorithm that uses high-confidence assignments to guide ambiguous ones); (3) broad taxonomic scope covering bacteria and eukaryotes in one unified run; (4) multi-proxy authenticity tiering that incorporates fossil occurrence records and ecological priors; and (5) an interactive visual browser accessible to non-bioinformaticians. Fillet was designed to address all five of these gaps simultaneously.
+
+### 1.4 What Fillet Does Differently
+
+Fillet addresses these limitations through a sequential pipeline of independently validated stages:
+
+1. **Damage-aware alignment** using LAST with a scoring matrix trained on real ancient DNA data, which re-scores C→T and G→A mismatches as lower-penalty events rather than full substitution penalties.
+2. **Probabilistic read assignment** using Bayesian posterior probabilities rather than hard best-hit rules.
+3. **Expectation-Maximization (EM) refinement** that iteratively redistributes reads from ambiguous assignments using the read assignments already made with high confidence.
+4. **Multi-layer authenticity assessment** combining damage, coverage breadth, reference-relative stacking, posterior strength, blank control comparison, and — optionally — fossil occurrence records and palynological data.
+5. **Interactive GUI** built on Qt that allows visual inspection of every taxon's evidence without writing a single line of code.
+
+The name **Fillet** comes from the act of filleting a fish — carefully separating the good material (genuine signal) from the bones (noise and contaminants). The software is part of the **TackleBox** bioinformatics suite, a set of tools for ancient DNA analysis named after fishing equipment.
+
+### 1.5 Design Philosophy
+
+Fillet has two intended audiences who must both be served:
+
+**Power users and bioinformaticians** need full configurability: custom scoring matrices, per-kingdom filter thresholds, batch automation, scriptable output formats, and integration into Snakemake or other workflow managers.
+
+**Non-bioinformatician collaborators** — archaeologists, palaeontologists, ecologists — need to open a results file and immediately understand whether *Mammuthus primigenius* was really present in a sediment layer, without needing to understand MAF files or bitscore thresholds.
+
+Fillet satisfies both by maintaining a command-line interface (CLI) with sensible defaults and an interactive graphical user interface (GUI) that exposes the same underlying data through an explorable taxonomy tree, visual authenticity summaries, and read-level inspection — the philosophy of Adobe software: deep customisation with great defaults.
+
+### 1.6 Development Methodology and Parameter Calibration
+
+Fillet was developed through an iterative, benchmark-driven process in which algorithm design, implementation, and empirical validation were tightly coupled from the outset. Rather than deriving default parameters analytically or adopting them from prior tools, every threshold in Fillet — cross-clade penalty factors, composite authenticity weights, per-kingdom sequence caps, stacking filters, posterior thresholds, EM refinement logic — was arrived at through repeated cycles of implementation, execution against gargammel-simulated ancient DNA datasets with known ground truth, and expert review of false-positive and false-negative outcomes by the lead author.
+
+Implementation was accelerated using a large language model (LLM) coding assistant (Anthropic Claude), with all algorithmic decisions, parameter choices, and biological interpretations made by the human research team. This human-directed, LLM-assisted workflow made a level of iterative algorithm calibration practical that would have been difficult to achieve in a purely manual development cycle: dozens of parameter combinations could be implemented, benchmarked, and reviewed in the time that a single hand-coded iteration would previously have required.
+
+The result is that Fillet's defaults are empirically grounded rather than theoretically motivated. Users can override any default via the CLI, but should do so with an understanding that the defaults represent the settings that performed best across the simulated scenarios tested, and that departing from them involves trade-offs that may not be immediately obvious.
+
+---
+
+## 2. Installation
+
+```bash
+# Clone the TackleBox repository
+git clone https://github.com/TackleBox-Bio/TackleBox.git
+cd TackleBox/Fillet
+
+# Install in editable mode (recommended for development)
+pip install -e ".[gui]"
+
+# Verify
+fillet --version
+```
+
+**External tool dependencies** (must be installed separately and on `$PATH`):
+
+| Tool | Purpose | Recommended version |
+|---|---|---|
+| `fastp` | Adapter trimming and read merging | ≥ 0.23 |
+| `krakenuniq` | K-mer screening | ≥ 1.0 |
+| `lastdb` / `lastal` | Sequence alignment | LAST ≥ 1500 |
+| `blastdbcmd` | Sequence extraction from NT | BLAST+ ≥ 2.13 |
+
+**Required databases:**
+- NCBI NT BLAST database (downloaded with `update_blastdb.pl`)
+- NCBI taxonomy dump (`nodes.dmp`, `names.dmp`) from `ftp.ncbi.nlm.nih.gov/pub/taxonomy/`
+- KrakenUniq NT database (optional but strongly recommended)
+- Fillet NT accession index (`nt_accession_index.tsv.gz`, downloadable separately or built with `fillet update-taxonomy`)
+
+---
+
+## 3. Pipeline Overview
+
+A complete Fillet run consists of five stages, each producing intermediate files consumed by the next stage. For a batch of multiple samples sharing a reference database, the stages are:
+
+```
+Stage 0: Preprocessing        (preprocessing.py)
+         ↓ trimmed, merged, deduplicated reads
+Stage 1: KrakenUniq Screening (krakenutils.py, metagenome.py)
+         ↓ list of candidate taxids (~hundreds to thousands)
+Stage 2: Database Build        (builddb.py)
+         ↓ a LAST-indexed subset of NCBI NT (~tens of GB)
+Stage 3: LAST Alignment        (metagenome.py → lastal)
+         ↓ MAF alignment file per read
+Stage 4: RELIC-LCA Classification (relic_lca.py)
+         ↓ taxon summaries, read assignments, damage profiles
+Stage 5: Authenticity Tiering  (relic_lca.py: summarize_assignments)
+         ↓ viewer.sqlite (GUI-ready), taxon_summary.tsv
+```
+
+Each stage can be run individually from the checkpoint system using `--from-stage`:
+
+```bash
+fillet metagenome --from-stage classify ...
+```
+
+The `fillet batch-metagenome` command automates all five stages for multiple samples, with optional shared database mode (all samples aligned to one common DB built from the union of all screening hits).
+
+**Key source files by stage:**
+
+| Stage | Primary file |
+|---|---|
+| Preprocessing | `src/fillet/preprocessing.py` |
+| Screening | `src/fillet/krakenutils.py` |
+| Database build | `src/fillet/builddb.py` |
+| Alignment | Called via `metagenome.py` → system `lastal` |
+| Classification | `src/fillet/relic_lca.py` |
+| Output writing | `src/fillet/report.py`, `src/fillet/viewer_sqlite.py` |
+| CLI entry points | `src/fillet/cli.py` |
+| GUI | `src/fillet/gui/` (multiple modules) |
+
+---
+
+## 4. Stage 0 — Read Preprocessing
+
+**Source file:** `src/fillet/preprocessing.py`  
+**Key functions:** `preprocess_reads()`, `run_fastp()`, `dedup_fasta()`
+
+Before any classification can happen, the raw sequencing reads must be cleaned: adapters removed, paired ends merged where possible, low-quality reads filtered, and exact duplicates collapsed.
+
+### 4.1 Adapter Trimming with fastp
+
+Illumina sequencing requires small DNA adapters (short synthetic oligonucleotides, ~33–67 bp) to be ligated to both ends of each library fragment before sequencing. These adapters are necessary for the sequencer to capture and amplify the fragment, but they are not part of the original biological DNA. If reads are short enough that the sequencer reads past the end of the DNA fragment into the adapter, the adapter sequence contaminates the read.
+
+For ancient DNA, where genuine fragments are often only 40–80 bp, adapter contamination is extremely common. A read of 150 bp from a genuine 50 bp ancient fragment will contain 100 bp of pure adapter sequence.
+
+Fillet calls **fastp** (Chen et al., 2018) to detect and remove these adapter sequences. fastp also applies:
+- **Minimum length filtering** (default: 24 bp; reads shorter than this after trimming are discarded)
+- **Quality score filtering** (low-quality bases trimmed from ends)
+- **HTML/JSON QC reports** (saved per sample)
+
+For paired-end libraries, fastp is run in **merge mode**: when the two reads of a pair overlap (which happens for short fragments), the overlapping region is used to error-correct both reads and produce a single merged read. This is highly beneficial for aDNA because most genuine ancient fragments are short enough that paired reads do overlap.
+
+**Fillet-specific default:** `--disable_quality_filtering` is set because downstream LAST alignment handles base quality implicitly through bitscore, and aggressive quality trimming of already-short aDNA fragments is counterproductive.
+
+### 4.2 Paired-End Merging
+
+After fastp, the output contains:
+- `{sample}.merged.fastq.gz` — pairs that successfully merged (most aDNA reads)
+- `{sample}.unmerged_r1.fastq.gz` — R1 reads that did not merge (longer fragments)
+- `{sample}.unmerged_r2.fastq.gz` — paired R2s
+
+Fillet concatenates all three into a single FASTA for downstream processing. The merged reads represent the highest-quality ancient signal.
+
+### 4.3 Quality Filtering and FASTA Conversion
+
+The merged FASTQ is converted to FASTA format (no quality scores needed for LAST alignment with a training file), and reads below the minimum length are dropped. Reads containing only N bases are also removed.
+
+### 4.4 Deduplication
+
+PCR amplification during library preparation introduces duplicate reads — exact copies of the same original molecule. These duplicates can inflate read counts, making a taxon appear to have more evidence than it does. Deduplication collapses all reads with identical sequences to a single copy.
+
+**Why deduplication is critical for aDNA:** Because ancient DNA libraries are often prepared from very little input material, PCR duplication rates can be extremely high (50–95% of reads are duplicates). Without deduplication, a highly amplified modern contaminant that slipped in during extraction could appear to have thousands of supporting reads.
+
+Fillet's deduplication (`dedup_fasta()` in `preprocessing.py`) is sequence-exact: identical sequences, regardless of quality scores, are collapsed to one representative. The duplication rate is reported in the preprocessing log.
+
+**After dedup**, the resulting file (`{sample}.dedup.fasta`) is the input to all downstream stages.
+
+### 4.5 Key Parameters for Stage 0
+
+| Parameter | Default | Explanation |
+|---|---|---|
+| `--min-read-length` | 24 | Minimum read length after trimming. Short reads provide little taxonomic information and inflate false positive rates. 24 bp is the practical minimum for LAST alignment. |
+| `--adapter-r1` | Illumina TruSeq R1 | Override the forward read adapter. Only needed if your library was prepared with non-standard adapters. |
+| `--adapter-r2` | Illumina TruSeq R2 | Override the reverse read adapter. |
+| `--threads` | 4 | Number of CPU threads for fastp. |
+| `--skip-preprocessing` | off | Skip Stage 0 if preprocessing outputs already exist. |
+
+**When would you change the default adapter?** If you use in-solution capture or a non-standard enrichment kit, the adapters may differ. Providing the wrong adapters results in residual adapter sequence in your reads, which will reduce alignment scores and introduce reference-independent false positives.
+
+---
+
+## 5. Stage 1 — Taxonomic Screening with KrakenUniq
+
+**Source file:** `src/fillet/krakenutils.py`  
+**Key functions:** `run_krakenuniq()`, `parse_krakenuniq_report()`, `filter_krakenuniq_hits()`
+
+### 5.1 What Is a K-mer?
+
+A **k-mer** is simply a substring of length k from a DNA sequence. For example, the sequence `ATGCATGC` contains the following 4-mers (k=4): `ATGC`, `TGCA`, `GCAT`, `CATG`, `ATGC`. K-mers are the fundamental unit of nearly all fast sequence classification tools.
+
+The reason k-mers are so useful computationally is that they can be stored in hash tables — data structures that allow near-instant lookup of whether a specific k-mer has been seen before. You can index an entire genome database as a collection of k-mers in a few hours, then classify a new read in microseconds by hashing its k-mers and looking them up.
+
+The tradeoff: k-mers carry far less information than full sequence alignments. A 31-mer that appears in a whale genome also appears in many other mammalian genomes. K-mer classifiers are excellent at detecting whether a read *might* belong to a broad group; they are much weaker at distinguishing between closely related species.
+
+### 5.2 How KrakenUniq Works
+
+KrakenUniq (Breitwieser et al., 2018) extends the original Kraken2 classifier (Wood et al., 2019) with an important additional metric: **unique k-mer counts per taxon.**
+
+The classification process:
+
+1. **Database indexing**: Every k-mer in the database is assigned to the **Lowest Common Ancestor (LCA)** of all reference sequences containing that k-mer. If ATGCATGC appears only in salmon genomes, it maps to *Salmo*. If it appears in both salmon and trout, it maps to their common ancestor *Salmonidae*. If it appears in hundreds of organisms, it maps to root.
+
+2. **Read classification**: For each read, KrakenUniq hashes all k-mers, looks them up in the database, and collects the set of LCA taxids they map to. The taxid with the highest weighted vote wins.
+
+3. **Unique k-mer counting (the KrakenUniq addition)**: KrakenUniq tracks how many *distinct* k-mers map to each taxon across all reads classified to it. A taxon with 50 reads but only 3 unique k-mers is suspicious — those reads all share the same tiny conserved region and likely represent a false positive from a shared sequence element (e.g., a conserved ribosomal RNA). A taxon with 50 reads covering 200 unique k-mers has much stronger evidence.
+
+### 5.3 Why K-mer Screening Is Fast but Imprecise
+
+KrakenUniq can process millions of reads per second on a standard computer. The full NT KrakenUniq database (all of NCBI nucleotide, ~600 GB) can classify 8 million reads in 4–12 hours.
+
+The precision cost: K-mers are short enough that many are shared between distantly related organisms. A 31-mer in the *rbcL* gene (a conserved plant plastid gene) appears in thousands of plant genomes. A read from grass might be assigned to wheat by k-mer voting simply because wheat is better represented in the database. Furthermore, ancient DNA damage (C→T transitions) corrupts k-mers at read termini, causing missed matches and incorrect assignments.
+
+**KrakenUniq should not be used as a final classifier for aDNA.** It is a fast pre-filter: we use it to reduce the search space from all of NCBI NT (~100 million sequences) to a manageable candidate set (~1,000–10,000 taxids) before the far more expensive but precise LAST alignment stage.
+
+### 5.4 Why We Use KrakenUniq as a Pre-filter Only
+
+The key question Fillet asks of the KrakenUniq output is: *which organisms should be in our reference database for LAST alignment?* Not: *which organisms are present in the sample?*
+
+This distinction is critical. We intentionally err on the side of inclusion at this stage. Fillet's default `--min-unique-kmers` threshold (50 unique k-mers) is low enough to capture genuine low-abundance taxa while filtering pure noise. The RELIC-LCA classification step will then scrutinise every alignment and use far more stringent criteria to make final calls.
+
+Missing a genuine taxon at the screening step means it will never enter the database and can never be reported — a **false negative (FN)** that cannot be recovered. Fillet's benchmarks on gargammel-simulated data show **zero false negatives** at the default KrakenUniq screening threshold for bacteria, eukaryotes, and their damage-simulated counterparts.
+
+### 5.5 Unique K-mer Counts as a Quality Gate
+
+The default `--min-unique-kmers 50` means a taxon must have at least 50 unique k-mers assigned to it across all reads to be included in the subset database. This is a soft filter: a genuine organism with genuine signal will almost always exceed 50 unique k-mers. A false positive from background noise — e.g., a few reads that happen to share a common repetitive element with an unrelated organism — will typically have fewer.
+
+For reference: in Fillet's real-data tests, genuine ancient human reads produced >10,000 unique k-mers for *Homo sapiens*; genuine bacterial taxa averaged 200–2,000 unique k-mers; and KrakenUniq noise entries typically appeared with <10 unique k-mers.
+
+**`--max-dup-rate`**: An additional filter that discards taxa where the fraction of duplicate k-mer assignments is too high. A real taxon has reads spread across its genome; a false positive tends to have many reads all carrying the same few k-mers. This filter catches the latter.
+
+### 5.6 Key Parameters for Stage 1
+
+| Parameter | Default | Explanation |
+|---|---|---|
+| `--min-unique-kmers` | 50 | Minimum unique k-mers per taxon to include in screening. Lower values capture more borderline taxa but increase DB build time. Increase to 100–200 for clean modern samples; keep at 50 for heavily damaged aDNA where damage reduces k-mer matching. |
+| `--max-dup-rate` | 0.95 | Maximum k-mer duplication rate. Taxa where >95% of classifying k-mers are duplicates (same k-mer hit many times) are excluded. |
+| `--kraken-db` | (required) | Path to the KrakenUniq or Kraken2 database. |
+| `--kraken-threads` | = `--threads` | Threads for KrakenUniq. Note that KrakenUniq loads the entire DB index into RAM (~600 GB for NT). |
+| `--skip-screening` | off | Reuse existing KrakenUniq report. |
+
+---
+
+## 6. Stage 2 — Building the Subset Reference Database
+
+**Source file:** `src/fillet/builddb.py`  
+**Key functions:** `build_subset_db()`, `build_chunked_db()`, `filter_reference_sequences()`, `build_uniqueness_index()`
+
+### 6.1 Why Not Align to All of NCBI NT?
+
+The full NCBI Nucleotide (NT) database contains approximately 100 million sequences totalling several terabytes. Indexing it with LAST (LAST Database, `lastdb`) produces a volume-split index of approximately 11.6 TB. Searching this index with LAST (`lastal`) means sequentially reading every volume, even with multi-threaded queries. For a large aDNA dataset, this would take weeks.
+
+Fillet's approach: use the KrakenUniq hit list to identify which organisms are plausibly present in the sample, then extract only the reference sequences for those organisms (plus their close relatives) from NT and build a small, single-volume LAST database. This subset database is typically 5–50 GB — small enough to fit in RAM and allow genuinely parallelised alignment across CPU threads.
+
+This strategy follows the two-stage KrakenUniq → alignment approach pioneered by aMeta (Pochon et al., 2023) and the subset-reference mapping concept formalised by Holi (Seguin-Orlando et al., 2020), but Fillet extends both with LAST's damage-aware scoring matrix, per-kingdom reference filtering, adapter contamination screening, probabilistic posterior assignment, and the chunked multi-DB architecture described below.
+
+### 6.2 How the Subset Database Is Constructed
+
+1. **Expand the taxid list taxonomically**: The KrakenUniq hit list contains taxids at specific ranks (species, genus, etc.). Fillet expands this upward in the taxonomy (adding ancestor taxids) and optionally downward (adding all children of hit taxa) to capture related sequences that might receive true-positive alignments. This expansion uses `expand_taxids()` in `builddb.py`.
+
+2. **Apply rank filters**: Taxids at or above the order rank are typically too broad to be useful as references and would create an impossibly large database. `filter_seeds_by_rank()` removes these.
+
+3. **Extract sequences from NT**: `extract_sequences_blastdbcmd()` calls the NCBI `blastdbcmd` utility to pull sequences for all expanded taxids from the local NT BLAST database mirror.
+
+4. **Apply per-kingdom quality filters** (see Section 6.3).
+
+5. **Build LAST index**: `build_last_db()` calls `lastdb` to create the binary LAST index.
+
+### 6.3 Per-Kingdom Reference Filtering and Tiering
+
+Different biological kingdoms have very different reference database characteristics. A single global filter threshold would be too stringent for bacteria (many complete genomes, high coverage) and too permissive for fungi (mostly marker-gene sequences only). Fillet applies a two-layer filtering system: first a **sequence tier classification** that ranks every extracted sequence by quality, then **per-kingdom caps** that control how many sequences from each tier are included for each taxon.
+
+Understanding these rules is important if you are working with taxa that are poorly represented in NT, or if you want to include reference sequences that Fillet would normally exclude (e.g., plant nuclear chromosomes, long bacterial contigs).
+
+**Source file:** `src/fillet/builddb.py` — `filter_reference_sequences()`, `get_kingdom_ref_config()`, `_classify_accession_tier()`
+
+#### Sequence Tier Classification
+
+Every extracted NT accession is assigned to one of eight tiers based on its accession prefix, title keywords, and length. Higher-numbered tiers are lower quality. Fillet prefers to include as many sequences as possible from tier 1 (organellar genomes, complete genomes) before falling back to lower tiers.
+
+| Tier | Name | Criteria | Min length |
+|---|---|---|---|
+| 1 | `mito` / `plastid` | RefSeq accession (NC\_*) with organelle keyword in title, OR title contains "mitochondrion", "chloroplast", "plastid", "plastome" | none |
+| 2 | `nuclear` | RefSeq complete chromosome or complete bacterial genome (NC\_*, NZ\_* with "chromosome", "complete genome", "complete sequence", "genomic dna" in title) | none |
+| 3 | `mrna` | RefSeq mRNA or non-coding RNA transcript (NM\_*, NR\_*) | none |
+| 4 | `barcode` | Any accession with a barcode marker in the title: COI/CO1, 16S rRNA, 18S rRNA, 28S rRNA, rbcL, matK, ITS, cytb, 12S rRNA, ND2, trnL, D-loop, control region | none |
+| 5 | `gbl` | Long GenBank accession (AY\*, KF\*, MH\*, etc.) without specific keywords | ≥ 1,000 bp |
+| 6 | `pred` | Predicted/model RefSeq sequences (XM\_*, XR\_*) | none |
+| 7 | `gbs` | Short GenBank accession | ≥ 300 bp |
+| 8 | `skip` | **Always excluded**: WGS scaffolds, unlocalized/unplaced scaffolds, "whole genome shotgun sequence", "WGS contig", "unverified" in title | — |
+
+**Scaffold exclusion (tier 8)** is unconditional: these sequences almost always represent assembly artefacts or short contigs that generate spurious alignments, and they are never included regardless of kingdom or mode. This filtering catches keywords including `"unplaced genomic scaffold"`, `"unlocalized scaffold"`, `"whole genome shotgun sequence"`, `"wgs contig"`, and `"unverified"`.
+
+#### Per-Kingdom Sequence Caps
+
+After tier classification, Fillet applies **per-taxon, per-tier caps** — the maximum number of accessions from each tier that any single taxon can contribute to the database. These caps exist because database representation is highly unequal: *Escherichia coli* has >50,000 deposited genomes; a rare fungal species may have 2. Without caps, abundant taxa dominate alignment statistics.
+
+The caps are specific to each kingdom and are controlled by a `RefModeConfig` object returned by `get_kingdom_ref_config()` in `builddb.py`. The defaults below reflect the **mixed-metagenomics mode** (`--mode mixed`, `--ref-mode organelles-nuclear`):
+
+| Kingdom | Tier 1 organelle cap | Tier 1 plastid cap (plants) | Tier 2 nuclear chrom cap | Tier 4 barcode cap | Tier 5 GenBank long cap | Notes |
+|---|---|---|---|---|---|---|
+| **Bacteria / Archaea** | 0 (no organelles) | — | 3 | 10 | 5 | Nuclear cap = complete bacterial genomes; `nuclear_chrom_max_length` = 15 Mb (admits bacteria, rejects eukaryote chromosomes) |
+| **Animals** | 3 | — | 0 | 5 | 2 | Animal nuclear chromosomes **excluded** (conserved loci → FPs). `organelle_max_length` = 20,000 bp (rejects NUMTs and chimeras) |
+| **Plants** | 2 (mt genomes) | 3 (cp genomes) | 0 | 5 | 2 | Plant nuclear chromosomes **excluded**. `organelle_max_length` = 2,000,000 bp; `plastid_max_length` = 200,000 bp (rejects cp chimeras) |
+| **Fungi** | 2 | — | 0 | 10 | 3 | Primarily ITS/LSU barcode sequences. `organelle_max_length` = 200,000 bp |
+| **Protists / Other Eukaryotes** | 2 | — | 0 | 8 | 3 | Primarily 18S/28S rRNA barcodes |
+| **Viruses** | 0 | — | 3 | 5 | 5 | Nuclear cap = complete viral genomes |
+
+**Why animal nuclear chromosomes are excluded:** Animal nuclear genomes contain thousands of conserved multi-copy regions (pseudogenes, satellite repeats, segmental duplications) that generate stacking false positives identical to NUMTs. In the `organelles` reference mode, excluding nuclear chromosomes loses almost no true-positive signal because the target loci (mtDNA) are already covered by organellar sequences. In `organelles-nuclear` mode, this exclusion is maintained to prevent cascading cross-species false positives.
+
+**Why plant nuclear chromosomes are excluded:** Conserved plastid gene sequences (particularly *rbcL*, *matK*, and intergenic tRNA regions) are embedded in many plant nuclear genomes as transposed copies. Because Fillet's benchmark scenarios confirmed that including plant nuclear chromosomes does not help recover true-positive plant detections but generates hundreds of false-positive plant-family assignments, the cap is set to 0 unconditionally for plants.
+
+**To override these defaults:** Users who genuinely need nuclear chromosomes (e.g., studying NUMT evolution, or working with taxa whose organellar sequences are absent from NT) can pass a custom `--nuclear-chrom-cap` value. Be aware that this will increase both the database size and false-positive rate substantially.
+
+#### Universal Quality Filters
+
+These filters are applied to all sequences regardless of kingdom, before tier classification:
+
+| Filter | Default value | What it removes |
+|---|---|---|
+| Max N-content (after terminal-N trim) | 5% (`max_n_fraction = 0.05`) | Sequences with large unresolved regions |
+| Adapter terminal screening | Enabled (`check_adapters = True`), 100 bp window, k-mer ≥ 15 bp | References with sequencing adapter residue in first/last 100 bp |
+| Max low-complexity fraction | 60% (`max_low_complexity = 0.60`) | Sequences dominated by repeat/homopolymer runs, assessed in 64 bp windows with 4-mer complexity |
+| Barcode min length | 200 bp | Sub-gene barcode fragments that cannot provide meaningful alignment context |
+| GenBank long min length | 1,000 bp (tier 5) | Short anonymous submissions |
+| GenBank short min length | 300 bp (tier 7) | Very short anonymous submissions |
+| Animal organelle max length | 20,000 bp | NUMT insertions and chimeric sequences (vertebrate mtDNA is 15–20 kb) |
+| Plant mt max length | 2,000,000 bp | Chimeric plant mt assemblies |
+| Plant cp max length | 200,000 bp | Chloroplast chimeras (genuine cpDNA is 100–160 kb) |
+| Fungal organelle max length | 200,000 bp | Chimeric fungal mt assemblies |
+| Bacterial/nuclear max length | 15,000,000 bp | Eukaryote chromosomes erroneously deposited as bacterial sequences |
+
+The low-complexity filter uses a DUST-like algorithm: the sequence is scanned in 64 bp windows with 50% overlap; any window where the 4-mer entropy falls below 0.25 bits is flagged as low-complexity. A sequence where more than 60% of windows are flagged is removed. This catches poly-A tails, microsatellite repeats, and homopolymer-rich regions that generate spurious alignments across many distantly related taxa.
+
+#### RAM-Aware Per-Taxon Global Cap
+
+In addition to the per-kingdom, per-tier caps above, Fillet applies a **global per-taxon sequence cap** (`suggest_max_seqs_per_taxon()` in `builddb.py`) that scales with the available RAM on the system. The goal is to ensure the resulting FASTA file is small enough for `lastdb` to index within the machine's memory budget:
+
+```
+Target FASTA size = 40% of available RAM ÷ 9
+                    (the factor of 9 accounts for lastdb peak memory during suffix array construction)
+Global cap per taxon ≈ target_FASTA_bytes ÷ (avg_seq_len × n_taxids)
+```
+
+| Available RAM | Approx. global cap (per taxon, at 100k expanded taxids) |
+|---|---|
+| 128 GB | ~22 sequences |
+| 256 GB | ~44 sequences |
+| 512 GB | ~88 sequences |
+| 1 TB | ~147 sequences |
+
+This cap is applied on top of the per-kingdom, per-tier caps: whichever is lower takes precedence. On a 128 GB node with a 10,000-taxid database, the per-taxon cap may be much more generous than the kingdom default caps above.
+
+### 6.4 The Adapter Contamination Problem (The Carp Example)
+
+This is one of the more surprising problems in aDNA metagenomics, and Fillet is one of the few tools that explicitly addresses it.
+
+**What happened with carp:** When processing bone extracts from archaeological sites with aquatic components, Fillet's early versions were occasionally flagging *Cyprinus carpio* (common carp) with moderate read support and high stack concentrations. Investigation revealed that several *Cyprinus carpio* sequences in NCBI NT had Illumina adapter sequences embedded within them — the submitting lab had deposited sequences without fully adapter-trimming their reads, and some submissions made it through GenBank curation with residual adapter sequence.
+
+When Fillet aligned reads from any library (carp-free or not), the terminal adapter sequence on some reads matched the adapter-contaminated terminal bases of these carp reference sequences, producing artifactual high-scoring alignments. The result: phantom carp detections from samples with zero carp-related biology.
+
+**The fix:** `builddb.py`'s `_has_adapter_contamination()` function scans the first and last 100 bp of every reference sequence for k-mers matching a curated list of Illumina adapter sequences (TruSeq, Nextera, and their reverse complements). Any reference with adapter k-mer hits in its terminal region is excluded from the database before indexing.
+
+```python
+# builddb.py, ~line 583
+def _has_adapter_contamination(seq: str, terminal_bp: int = 100) -> bool:
+    """Return True if seq has adapter k-mer hits in the first/last terminal_bp bases."""
+    terminal = seq[:terminal_bp].upper() + seq[-terminal_bp:].upper()
+    for i in range(len(terminal) - _ADAPTER_KMER_MIN + 1):
+        kmer = terminal[i:i + _ADAPTER_KMER_MIN]
+        if kmer in _ADAPTER_KMERS:
+            return True
+    return False
+```
+
+This filter removes adapter-contaminated references silently during the build step. The removed sequences are counted in the build log.
+
+**Why 100 bp terminal windows?** Adapter contamination in NT submissions is almost always at read ends — the submitter failed to trim the adapters from their sequencing reads before depositing. It does not appear in the middle of sequences. Scanning only the terminals is faster and more specific.
+
+### 6.5 The NUMTs Problem: Nuclear Mitochondrial Pseudogenes
+
+**What are NUMTs?** Nuclear Mitochondrial DNA segments (NUMTs, pronounced "new-mts") are fragments of mitochondrial DNA that have been copied from the mitochondrion into the nuclear genome during evolution. This is an ongoing and common process: virtually all eukaryotic nuclear genomes contain NUMTs, which can range from a few hundred base pairs to near-complete copies of the entire mitochondrial genome.
+
+**Why NUMTs cause problems in aDNA metagenomics:** When you align an aDNA read to a reference database, the program cannot distinguish between:
+(a) A genuine mitochondrial read aligning to a mitochondrial reference
+(b) A genuine nuclear read (a NUMT) aligning to the same mitochondrial reference
+
+Both produce identical-looking alignments. However, from a biological interpretation standpoint, they represent very different things.
+
+More dangerously: in a mixed-species sample (say, human sediment DNA plus reindeer DNA), a human NUMT that resembles a reindeer mitochondrial sequence can cause a human-sourced nuclear read to align confidently to a reindeer reference. Without NUMT awareness, this looks like a reindeer detection.
+
+**A concrete sequence-level example:** Consider a 60 bp ancient read from a sediment sample:
+
+```
+Query read:     ACTGATCGATCGATCGATCG-TGATCGATCGATCGATCGAT   (ancient, damaged)
+Human NUMT:     ACTGATCGATCGATCGATCG-TGATCGATCGATCGATCGAT   (nuclear DNA)
+Reindeer mtDNA: ACTGATCGATCGATCGATCG-TGATCGATCGATCGATCGAT   (mitochondrial)
+```
+
+In this case the NUMT and the reindeer mitogenome share a conserved block. The read aligns equally well to both. Without additional context — specifically, that reindeer is implausible given the archaeology of the site — this looks like a reindeer detection with high posterior.
+
+**Fillet's mitigation:**
+
+1. **Organelle-only reference mode** (`--ref-mode organelles`): Only include cp/mt sequences in the reference database. Nuclear NUMTs are typically not in the organellar reference set unless someone deposited them as organellar by mistake.
+
+2. **In `organelles-nuclear` mode**: Plant nuclear chromosomes are excluded; animal nuclear chromosomes are included but NUMT-derived cross-species hits produce a characteristic signature (Gini coefficient near 0, Stack Excess Score near 0, typically mapping to a single short region). The `mean_windows_per_ref` metric is particularly diagnostic: a genuine mitochondrial alignment covers many distinct 50 bp windows across the reference; a NUMT alignment stacks in one location.
+
+3. **The blank control integration**: Genuine NUMTs from the host organism will appear in negative control libraries (which contain host DNA but not environmental target organisms). Their blank fraction will be high.
+
+4. **Fossil/ecological support filters**: A NUMT cross-species hit to reindeer will not have any ecological or fossil support for reindeer in a temperate urban sediment context, lowering its authenticity tier.
+
+### 6.6 Chunked Database Architecture
+
+For samples with large numbers of candidate taxa (thousands of taxids from KrakenUniq), building a single LAST database may exceed available RAM or take too long. Fillet uses a **chunked database architecture** (`build_chunked_db()` in `builddb.py`):
+
+The candidate taxids are divided into **superkingdom chunks** (e.g., one database for Bacteria, one for Eukaryota, one for root-level sequences). Each chunk is built as a separate LAST database, aligned to sequentially, and the resulting MAF (Multiple Alignment Format) files are merged at the end.
+
+Benefits:
+- Each per-kingdom database fits comfortably in RAM.
+- Alignments against different kingdoms can be queued in parallel on multi-node systems.
+- Kingdom-specific parameters (e.g., scoring matrix, minimum score threshold) can be applied per chunk.
+
+The chunk plan is saved to `chunk_plan.json` in the output directory, which allows resumption of interrupted runs without rebuilding the database.
+
+### 6.7 UniWeight: The Uniqueness Index
+
+**What is UniWeight?** UniWeight is an **opt-in** feature. It is disabled by default — you must explicitly build the uniqueness index and pass it to the classifier. When active, for every 50 bp window across every reference sequence in the database, it computes how unique that window is compared to all other sequences. A window with a uniqueness score of 1.0 is found only in one sequence in the entire database. A score near 0 means that window is shared by many sequences.
+
+**How to enable it:** Build the index after the database is constructed, then pass it at classification time:
+```bash
+fillet build-uniqueness-index --db-dir /path/to/subset_db/ --out uniqueness.db
+fillet metagenome ... --uniqueness-index uniqueness.db
+```
+When no `--uniqueness-index` is provided, every hit defaults to `uniqueness_weight = 1.0` (no effect on scores).
+
+**How it is built** (`build_uniqueness_index()` in `builddb.py`): The function iterates across all reference sequences, hashes every 50 bp window, and assigns lower uniqueness scores to windows that appear in many accessions. The index is stored as a compressed lookup table keyed by accession and start position.
+
+**How UniWeight is used in classification** (`_apply_uniqueness_weights()` in `relic_lca.py`): Before scoring, each alignment hit is assigned a `uniqueness_weight` by looking up the reference window covered by the alignment in the uniqueness index. The hit's effective score in the posterior calculation is then multiplied by this weight:
+
+```python
+bits_factor = clamp((h.bitscore * h.uniqueness_weight) / max(max_bits, 1.0))
+```
+
+Alignments to highly unique reference regions carry more weight; alignments to conserved regions shared across many taxa carry less. This prevents conserved loci (e.g., ribosomal RNA genes, housekeeping genes) from driving false positive assignments.
+
+**An important finding from Fillet's benchmarks:** In mixed-kingdom (bacteria + eukaryote + damage) scenarios, UniWeight produced **zero improvement** over the Phase 1 baseline (FP = 4,627 with or without UniWeight). Investigation revealed the root cause: the plant false positives that drive most of the excess FPs come from shared conserved positions in chloroplast genes (specifically *rbcL*, *matK*, and intergenic tRNA regions). The true-positive taxa (e.g., *Carex* sedge grass) and the false-positive taxa (e.g., *Triticum* wheat) both align to identical positions on the same conserved reference sequences. Because both TP and FP alignments hit the same low-uniqueness positions, UniWeight depresses both scores equally — no differential effect, no change in the LCA outcome. This is a **biological limitation**, not a software flaw. The ultimate fix requires building separate per-kingdom databases that exclude problematic conserved loci (Phase 3 database work).
+
+### 6.8 Key Parameters for Stage 2
+
+| Parameter | Default | Explanation |
+|---|---|---|
+| `--ref-mode` | `organelles` | Reference set to build. Options: `organelles` (cp/mt only, fastest, for macroorganism detection), `organelles-nuclear` (cp/mt + nuclear, more comprehensive, larger DB), `bacteria-genome` (full bacterial genomes only). |
+| `--mode` | `mixed` | Classification mode. `mixed` = expect both bacteria and eukaryotes; `bacteria-genome` = bacteria-only metagenome. Affects per-kingdom filter thresholds. |
+| `--max-seqs-per-taxon` | auto | Maximum sequences per taxon in the database. Auto-calculated from available RAM. Override if your server has unusual memory. |
+| `--nuclear-chrom-cap` | 0 for plants, auto for animals | Maximum nuclear chromosome sequences per plant taxon. 0 = exclude plant nuclear chromosomes (recommended to avoid conserved-locus FPs). |
+| `--custom-refs` | none | Path to a FASTA file of custom reference sequences to append to the extracted NT sequences. Useful for taxa not in NT (e.g., your own assemblies, unpublished genomes). |
+| `--blast-db-dir` | (required) | Path to local NCBI NT BLAST database directory. |
+| `--nt-index` | (required) | Path to the NT accession index TSV (maps accessions to taxids). |
+
+---
+
+## 7. Stage 3 — Alignment with LAST
+
+**Source file:** `src/fillet/metagenome.py` (orchestration), system `lastal` binary  
+**Key reference:** `src/fillet/data/nt_adna_deamination_aware.train`
+
+### 7.1 What LAST Is and How It Works
+
+LAST (Large-scale Sequence comparison Tool; Kiełbasa et al., 2011; Frith & Kawaguchi, 2015) is an alignment tool designed for comparing DNA sequences, with a focus on speed and flexibility in scoring. Like BLAST (Altschul et al., 1990), LAST uses a **seed-and-extend** approach:
+
+1. **Seed**: Find short, exact matches between the query read and the reference database. These are called **initial matches** or seeds.
+
+2. **Extend**: Expand each seed into a full gapped alignment, scoring matches and mismatches according to a **substitution matrix** and applying gap open/extend penalties.
+
+3. **Report**: Output all alignments above a minimum score threshold.
+
+LAST outputs alignments in **MAF (Multiple Alignment Format)**, which includes both the query sequence and the reference subsequence for each alignment — crucial for Fillet's damage detection and damage-correction steps.
+
+### 7.2 Local vs. Global Alignment: Why Local?
+
+**Global alignment** (e.g., Needleman-Wunsch) tries to align two sequences end-to-end. This is appropriate when you know both sequences are homologous along their entire lengths.
+
+**Local alignment** (e.g., Smith-Waterman, which LAST and BLAST use) finds the best-scoring substring within each sequence. This is appropriate for aDNA because:
+
+- Our reads are short fragments of long reference genomes.
+- We do not know which part of the reference genome the read came from.
+- Adapters or low-complexity regions at read ends should not penalise the alignment of the internal sequence.
+
+LAST's local alignment mode finds the single best-scoring sub-region of the read against the best-matching sub-region of the reference. For a 60 bp ancient read from a 5 kb mitochondrial gene, LAST aligns the read to the correct 60 bp window of the gene and reports the score for just that window.
+
+### 7.3 Bitscore: What It Is and How It Is Calculated
+
+The **bitscore** (or bit score) is the standardised score of an alignment, measured in bits. It is derived from the raw alignment score by normalising it against the statistical properties of the scoring matrix and gap penalties used.
+
+Conceptually: the bitscore answers the question *"How many bits of information does this alignment convey above what you would expect by chance?"* A bitscore of 50 means the alignment is 2⁵⁰ ≈ 10¹⁵ times more likely to have occurred by a real biological match than by random chance.
+
+**Formula:** `Bitscore = (λ × raw_score − ln(K)) / ln(2)`
+
+where λ and K are statistical parameters derived from the substitution matrix. In practice, higher scores and longer alignments produce higher bitscores.
+
+**What affects bitscore:**
+- The number of matches (higher → higher bitscore)
+- The number of mismatches and gaps (higher → lower bitscore, according to the substitution matrix penalties)
+- Alignment length (longer alignments accumulate more total score)
+
+For a perfect 60 bp alignment with no mismatches, a typical LAST bitscore is around 100–120 bits. For an alignment with several mismatches, the bitscore drops proportionally.
+
+### 7.4 The Standard Substitution Matrix and Its Flaw for aDNA
+
+The standard substitution matrices used in most alignment software (BLOSUM for proteins, HOXD for DNA) assign a **penalty** for every mismatch. A C→T mismatch (cytosine in the reference, thymine in the read) receives the same penalty as any other substitution.
+
+For ancient DNA, this is wrong. A C→T mismatch at the 5′ terminus of a read is not an error and is not evidence of a poor alignment — it is direct evidence that the read is genuinely ancient. Penalising it as a regular mismatch means that:
+
+1. The correct-taxon alignment score is artificially lowered by the deamination mismatches.
+2. The alignment may fall below the minimum score threshold and be discarded entirely.
+3. A competing taxon that happens to have a T instead of a C at those positions (i.e., it naturally matches the damaged read) scores higher — potentially causing a false positive assignment.
+
+### 7.5 The Damage-Aware Scoring Matrix
+
+Fillet addresses this with a custom **LAST training file** (`nt_adna_deamination_aware.train`). This file was generated by running `last-train` on a real ancient DNA dataset, which estimates the actual substitution probabilities in the data — including the elevated C→T rate at read termini.
+
+`last-train` reads a sample of query sequences and a reference, runs many alignments, and fits a statistical model to the observed substitution frequencies. The resulting training file encodes a substitution probability for every pair of nucleotides (A→A, A→T, ..., T→T) that reflects the data, not a generic model.
+
+When Fillet runs `lastal` with this training file (`lastal -p nt_adna_deamination_aware.train ...`), LAST uses the trained matrix to score alignments. The key difference from a standard matrix:
+
+- **C→T substitutions at read 5′ termini** receive a much lower penalty (or even a small positive contribution) because the training data showed these are common in genuine ancient DNA alignments.
+- **G→A substitutions at read 3′ termini** similarly receive reduced penalties.
+- All other substitutions receive penalties reflecting their actual frequencies in the data.
+
+The practical effect: genuine ancient DNA alignments that were previously penalised to sub-threshold scores due to deamination mismatches are now scored appropriately, reaching the score threshold and appearing in the alignment output.
+
+### 7.6 How Deamination Affects a Real Alignment (Worked Example)
+
+Consider a 55 bp read from a genuine ancient *Bison bison* (American bison) mitochondrial sequence, recovered from permafrost sediment. The original sequence was:
+
+```
+Reference (Bison mtDNA): 5′-ACGATCCGATCGATCGACCGATCGATCGATCGATCGATCGATCGATCGAT-3′
+True read (undeaminated): ACGATCCGATCGATCGACCGATCGATCGATCGATCGATCGATCGATCGAT
+```
+
+After ~10,000 years in permafrost, the first three cytosines at the 5′ end have deaminated to uracil (read back as thymine during sequencing):
+
+```
+Observed ancient read: ATGATTTGATCGATCGACCGATCGATCGATCGATCGATCGATCGATCGAT
+                       ↑↑↑
+                       C→T at positions 2, 6, 7
+```
+
+**Standard matrix scoring:**
+```
+Bison reference: ACGATCCGATCGATCGACC...
+Ancient read:    ATGATTTGATCGATCGACC...
+                  |||  |||||||||||||
+Mismatches at pos 2, 6, 7 each receive penalty ≈ −10
+Raw score penalty from damage: ~−30 points
+Bitscore may drop below threshold (e.g., from 90 to 60) → alignment discarded
+```
+
+**aDNA damage-aware matrix scoring:**
+```
+Bison reference: ACGATCCGATCGATCGACC...
+Ancient read:    ATGATTTGATCGATCGACC...
+C→T mismatches at termini receive penalty ≈ −2 (vs −10)
+Raw score penalty from damage: ~−6 points
+Bitscore: 90 − 4 = 86 → alignment retained
+```
+
+Now consider a competing *Bison bonasus* (European bison) sequence that naturally has T at those positions:
+
+```
+European bison reference: ATGATTTGATCGATCGACC...
+Ancient read:             ATGATTTGATCGATCGACC...
+Perfect match → bitscore 90
+```
+
+**With standard scoring**, the European bison reference scores higher (90 vs. 60 for American bison) due to a coincidental match at the deaminated positions. If the sample contains American bison aDNA, this produces a false positive for European bison.
+
+**With the aDNA scoring matrix**, American bison now scores 86 (close to 90), and the classifier can make an informed comparison. RELIC's posterior calculation (see Section 8) will further adjust for the fact that damaged C→T mismatches are expected and should not penalise assignment confidence.
+
+### 7.7 Why We Chose LAST Over BLAST for aDNA Work
+
+| Feature | BLAST | LAST |
+|---|---|---|
+| Scoring matrix | Fixed (HOXD/BLOSUM) | Trainable from data |
+| Alignment output format | XML, tabular | MAF (includes aligned sequences) |
+| Speed on subset DB | Comparable | ~2× faster for large queries |
+| Memory footprint | Low | Low (single-volume DB fits in RAM) |
+| Damage-aware scoring | Not supported | Via `-p train_file` |
+| Aligned sequences in output | Tab-blast-fmt 6 lacks qseq/sseq | MAF includes both strands |
+
+The key advantages for aDNA: the trainable scoring matrix (Section 7.5) and the MAF output format. The MAF output includes the actual aligned query and reference subsequences for every hit, which is essential for Fillet's per-read damage detection (Section 8) and for the damage-adjusted bitscore correction.
+
+MEGAN and other BLAST-based tools are improving, but at the time of Fillet's development, training BLAST's scoring matrix on custom data was not straightforwardly supported.
+
+### 7.8 The Chunked Alignment Strategy
+
+For large databases, Fillet splits the query reads into chunks of ~4 million bp and aligns each chunk in parallel (`-P{threads}` flag to `lastal`). Because the subset database is a single volume, all threads work on the same database simultaneously — unlike the full NT BLAST database where each volume must be searched sequentially.
+
+The per-chunk MAF files are merged after all chunks complete (`merge_chunked_mafs()` in `metagenome.py`). An important bug was discovered and fixed in Fillet v0.9: when reads appeared in multiple chunk boundaries, they could be double-counted in the merged MAF. This was fixed by tracking read IDs across chunk boundaries during the merge.
+
+### 7.9 Key Parameters for Stage 3
+
+| Parameter | Default | Explanation |
+|---|---|---|
+| `--last-train-file` | `nt_adna_deamination_aware.train` (bundled) | The LAST training file. Override if you have a custom matrix trained on your specific library type or target organism. The bundled file was trained on real aDNA data and handles typical C→T/G→A deamination. |
+| `--last-min-score` | 150 | Minimum LAST alignment score (the `-e` parameter). Alignments scoring below this are discarded. Default of 150 corresponds to approximately 50 bits, suitable for 30–50 bp reads. Increase for longer modern reads (try 200); decrease only if recovering very short (<30 bp) reads is critical. |
+| `--last-m` | 1000 | Maximum initial seed matches per query position (`-m` in `lastal`). For a full NT-scale DB, this should be 1000 or less. **For small organelle-only databases: set to 10000.** Never use a large `-m` value for full NT databases; it massively increases alignment time without benefit. |
+| `--threads` | 4 | Threads for `lastal`. With a subset DB that fits in RAM, linear speedup up to ~32 threads is typical. |
+
+---
+
+## 8. Stage 4 — RELIC-LCA Classification
+
+**Source file:** `src/fillet/relic_lca.py`  
+**Key class:** `RelicLCAClassifier`  
+**Key functions:** `classify_read()`, `classify_groups_with_em()`, `summarize_assignments()`
+
+RELIC stands for **Reference-weighted Evidence-weighted Likelihood-based Iterative Classification**. It is the core algorithmic contribution of Fillet. This section walks through every layer of the algorithm with mathematical intuition and worked examples.
+
+### 8.1 The Problem RELIC Solves
+
+After LAST alignment, each read has a list of hits: alignments to various reference sequences, each with a bitscore, percent identity, and alignment length. The naive approach — assign the read to whichever taxon had the highest-scoring hit — is called **best-hit assignment** (the strategy used by simple BLAST pipelines).
+
+Best-hit assignment has well-known failures in metagenomics:
+
+1. **Shared conserved sequences**: A read from a genuine bacterial *Staphylococcus* hit aligns slightly better to *E. coli* by random chance because both share a conserved ribosomal RNA region. Best-hit assigns it to *E. coli* incorrectly.
+
+2. **Database bias**: Organisms with many sequences in NT will receive more random spurious alignments than poorly represented organisms. Best-hit assignment is biased toward organisms with large database representation.
+
+3. **No uncertainty quantification**: Best-hit gives no indication of how confident the assignment is. A read with two alignments at bitscores 300 and 295 is assigned the same confidence as a read with alignments at 300 and 50.
+
+4. **Conserved multi-phylum loci**: A read from a conserved locus shared across plants, fungi, and animals aligns well to all three kingdoms simultaneously. Best-hit picks one arbitrarily.
+
+RELIC addresses all of these through a pipeline of progressively more stringent filters, probabilistic scoring, and iterative refinement.
+
+### 8.2 Step 1: Initial Hit Filtering
+
+Before scoring, hits that clearly cannot represent genuine biological signal are removed:
+
+- **Minimum bitscore**: Hits below the threshold (default: controlled by `--last-min-score`) are discarded.
+- **Minimum percent identity** (`--min-pident`, default: 70%): Alignments with less than 70% identical bases are too divergent to represent real organisms in most databases.
+- **Minimum alignment length** (`--min-aln-len`, default: 20 bp): Sub-20 bp alignments are too short to carry taxonomic information.
+- **Maximum taxid rank** (`--rank-cap`): Assignments above the "class" rank (default) are treated as unclassified. A read that aligns only to highly conserved sequences found across all Eukaryota cannot be informatively assigned below "Eukaryota" and is labelled `__lca_broad__`.
+
+These filters are implemented in `_hit_passes()` in `relic_lca.py`:
+
+```python
+def _hit_passes(self, h: Hit) -> bool:
+    if h.bitscore < self._min_bitscore:
+        return False
+    if h.pident is not None and h.pident < self._min_pident:
+        return False
+    if h.aln_len is not None and h.aln_len < self._min_aln_len:
+        return False
+    return True
+```
+
+### 8.3 Step 2: The Damage-Adjusted Bitscore
+
+Even with the damage-aware LAST scoring matrix, some additional correction is beneficial. `_damage_adjusted_bitscore()` in `relic_lca.py` reads the aligned query and subject sequences from the MAF output and counts the C→T and G→A terminal mismatches:
+
+```python
+# For each aligned position in the first n_term bases:
+for qi, si in pairs[:n_term]:
+    if si == 'C' and qi == 'T':   # C→T damage mismatch
+        n_damage += 1
+# Same for last n_term bases (G→A)
+return h.bitscore + n_damage * self._damage_bitscore_correction
+```
+
+The corrected bitscore is used in candidate selection (`_candidate_hits()`). This ensures that alignments that narrowly missed the candidate set due to damage-induced bitscore suppression are reconsidered.
+
+### 8.4 Step 3: The Graduated Cross-Clade Penalty
+
+This is one of the most important innovations in RELIC. It addresses the following problem:
+
+In any given metagenome, most reads with alignments across multiple families and orders are noise reads — they hit conserved regions and cannot be meaningfully assigned. However, not all cross-clade hits are equal. A read that aligns to three genera within the same family is much more informative than a read that aligns to organisms from five different phyla.
+
+RELIC applies a **graduated downweighting factor** to hits that cross taxonomic ranks, using the LCA (Lowest Common Ancestor) of the hit taxid and the top-scoring taxid for the read:
+
+```
+LCA at or within family  → weight factor 1.00 (no penalty)
+LCA at order level       → weight factor 0.60
+LCA at class level       → weight factor 0.25
+LCA at phylum level      → weight factor 0.08
+LCA above phylum         → weight factor 0.02
+```
+
+These defaults are encoded in `relic_lca.py`:
+
+```python
+# Graduated cross-clade factors (relic_lca.py ~line 502)
+(16, 0.60),   # ≤ order: cross-order within same class
+(20, 0.25),   # ≤ class: cross-class within phylum (e.g. mammal vs reptile)
+```
+
+**Effect on a practical example:** A read from a genuine mammal (*Rangifer tarandus*, reindeer) also aligns to frogs (class Amphibia) and to bony fish (class Actinopterygii). The fish alignment is downweighted by 0.25 and the frog alignment by 0.25, because their LCA with reindeer is at the class or higher level. The reindeer alignment (and other ungulate alignments, which share a family-level LCA) retain their full weight. The result: the ungulate-level signal dominates, and the classifier confidently assigns the read to Artiodactyla or better.
+
+Without this penalty, the fish and frog hits would pull the LCA upward to Vertebrata or higher, destroying the signal.
+
+### 8.5 Step 4: Per-Genus Filtering (Genus Soft Cap and Max Hits Per Genus)
+
+Two related parameters prevent a single over-represented genus from dominating the classifier:
+
+**`max_hits_per_genus = 1` (default):** Within any genus, only the single highest-scoring hit is retained as a candidate. This collapses multi-species genera (e.g., *Epinephelus*, a genus of grouper fish with hundreds of deposited sequences) to their single best representative. Without this filter, a genus with 500 reference sequences contributes 500 hits to the scoring, dwarfing genera with 2 references, creating massive database bias.
+
+**`genus_soft_cap_tbf = True` (default):** The "soft cap with top-bitscore fraction" rule. After selecting the best hit per genus, Fillet applies a broader inclusion rule: any species hit within 90% of the best bitscore for the entire read is retained, even if multiple species within the same genus qualify. This prevents the soft cap from discarding true positives when two closely related species (within the same genus) both have genuine signal.
+
+The practical effect: if a read aligns to *Bison bison* (bitscore 120) and *Bison bonasus* (bitscore 115), both are retained (115/120 = 95.8% > 90% threshold). Their combined signal pulls the LCA to *Bison* genus — the correct resolution when both are plausible. However, *Bison priscus* at bitscore 60 would be excluded (60/120 = 50% < 90%), preventing low-quality hits from muddying the genus-level signal.
+
+### 8.6 Step 5: Per-Hit Scoring (_base_score)
+
+After filtering, each surviving hit is assigned a composite score that combines multiple evidence dimensions:
+
+```python
+# relic_lca.py, _base_score():
+bits_factor = clamp((h.bitscore * h.uniqueness_weight) / max(max_bits, 1.0))
+id_factor   = clamp(damage_corrected_pident / 100.0)
+len_factor  = clamp(sqrt(max(h.aln_len, 0) / 80.0))
+score = bits_factor^w_bitscore × id_factor^w_identity × len_factor^w_aln_len × ...
+```
+
+Each dimension is raised to a configurable exponent weight (defaulting to 1.0). The result is a score between 0 and 1 for each hit, combining:
+- **Normalised bitscore** (relative to the best bitscore for this read)
+- **UniWeight** (multiplied into the bitscore — see Section 6.7)
+- **Percent identity** (damage-corrected)
+- **Alignment length** (saturates at ~80 bp)
+- **Query read length** (longer reads carry more information)
+- **Regional prior** (optional: increases score for taxa matching expected geographic range)
+- **Database prior** (optional: penalises taxa with very many sequences in NT, correcting for database over-representation)
+
+### 8.7 Step 6: Bayesian Posterior Probability Calculation
+
+### 8.8 What Is a Posterior? A Plain-Language Explanation
+
+The word "posterior" comes from Bayesian statistics. It refers to the **probability of a hypothesis given the observed data**.
+
+In plain language: given that we observed this particular read (with its sequence, damage pattern, length, and all the alignments it produced), what is the probability that it truly came from organism X?
+
+The formula (Bayes' theorem):
+
+```
+P(organism X | read) ∝ P(read | organism X) × P(organism X)
+```
+
+- **P(read | organism X)** — the "likelihood" — is proportional to the alignment score. A read that aligns better to X is more likely to have come from X.
+- **P(organism X)** — the "prior" — represents what we believed about X's presence before seeing this read. In RELIC, the prior is flat by default (all organisms equally plausible), but the Expectation-Maximization (EM) step updates it using the accumulated evidence from other reads.
+
+The **posterior** for each candidate taxon is:
+
+```
+score(taxon_i)
+posterior(taxon_i) = ───────────────────────────────
+                     Σ score(taxon_j) for all j
+```
+
+This is a simple normalisation: divide each taxon's score by the sum of all candidate scores. Each posterior is between 0 and 1, and all posteriors for a given read sum to 1. 
+
+**Why this matters:** A read with one hit at bitscore 150 and another at bitscore 148 has roughly equal posteriors for both taxa (≈0.51 and 0.49) — it is genuinely ambiguous. A read with one hit at 150 and another at 80 has posteriors ≈0.97 and ≈0.03 — it is confidently assigned to the first taxon. This uncertainty propagation is impossible with best-hit methods.
+
+**Example:** A read aligns to three organisms:
+```
+Cervus elaphus (red deer):      bitscore 148, score 0.72
+Cervus nippon (sika deer):      bitscore 145, score 0.69
+Equus caballus (horse):         bitscore 105, score 0.15 (cross-clade penalty applied)
+
+Sum = 0.72 + 0.69 + 0.15 = 1.56
+Posterior(red deer)  = 0.72/1.56 = 0.46
+Posterior(sika deer) = 0.69/1.56 = 0.44
+Posterior(horse)     = 0.15/1.56 = 0.10
+```
+
+Neither deer species has a posterior > 0.65 (the minimum threshold). The LCA of red deer and sika deer is *Cervus* genus. RELIC walks up the taxonomy until it finds a node with combined support ≥ 0.65 — in this case, *Cervus* with posterior 0.90 — and assigns the read there.
+
+### 8.9 Step 7: Expectation-Maximization (EM) Refinement
+
+**What is Expectation-Maximization (EM)?** EM is an iterative algorithm for estimating parameters in statistical models where some information is missing or uncertain. It alternates between two steps:
+
+- **E-step (Expectation):** Given the current estimates, compute the expected value of the "complete data" (i.e., compute probabilities under the current model).
+- **M-step (Maximization):** Update the model parameters to maximise the likelihood of the data given the expectations from the E-step.
+
+In Fillet's context, the "missing information" is which taxon each ambiguous read truly came from. The EM algorithm works as follows:
+
+**Pass 1 (E-step equivalent):** All reads are classified using flat priors. High-confidence reads (posterior ≥ 0.80) are assigned confidently. Ambiguous reads (posterior < 0.80) are noted.
+
+**Build EM support map (M-step equivalent):** The confident assignments are aggregated into an `em_support` dictionary: for each taxon, the total posterior weight across all reads assigned to it. This is the updated prior — taxa with many confident reads have high EM support.
+
+**Pass 2 (E-step with updated priors):** Ambiguous reads are re-classified using the updated EM support as a prior. The scoring now incorporates: `EM_adjusted_score = base_score × (1 + em_support_weight × em_support[taxon])`. A taxon that received strong support from the first pass gets a boost in the second pass — helping break ties among ambiguous reads in a self-consistent way.
+
+**Why EM matters:** Consider a sediment sample with 1000 reads from *Mammuthus primigenius* (woolly mammoth) and 50 reads that are ambiguous between mammoths and *Elephas maximus* (Asian elephant). In the first pass, the 1000 high-confidence mammoth reads accumulate enormous EM support. In the second pass, the 50 ambiguous reads — which genuinely came from mammoths but happen to be short or fall in a conserved region — are guided to mammoth by the accumulated evidence from their brethren.
+
+Without EM, those 50 ambiguous reads might be split between mammoth and elephant, reducing mammouth's apparent read count and potentially mis-assigning reads. With EM (`em_iterations = 1`, the default), they are correctly recovered.
+
+**`em_iterations = 0`:** Setting EM iterations to zero disables the EM step entirely and processes reads in a single streaming pass without materialising them in memory. This is appropriate for very large files (> 1 GB of reads) where memory is a constraint. Classification quality is slightly lower but memory usage drops dramatically.
+
+### 8.10 Step 8: Lowest Common Ancestor (LCA) Resolution
+
+After scoring and EM, each read has a probability distribution over its candidate taxa. The final assignment follows a **walk-tree** approach inspired by MEGAN's LCA algorithm, extended with posterior thresholds.
+
+`_walk_tree()` in `relic_lca.py` computes the cumulative posterior at each node in the taxonomy tree, starting at the leaves and walking upward:
+
+```
+For each node N in the taxonomy tree (leaf to root):
+    node_posterior(N) = sum of posteriors for all hits assigned to N or below N
+    if node_posterior(N) >= min_node_posterior (default 0.65):
+        assign read to N (stop walking up)
+```
+
+The `min_node_posterior` threshold (0.65 default) means: a node must have at least 65% of the read's total probability mass to be the assigned taxon. If no node reaches this threshold (possible if hits are scattered across many distantly related lineages), the read is assigned to the LCA of all candidates.
+
+**Rank-specific thresholds:** Deeper taxonomic levels (species, genus) require higher confidence than higher levels (family, order). RELIC applies slightly stricter thresholds at species level (configurable per rank with `--min-posterior-<rank>`). This prevents over-specific assignments at fine taxonomic scales where database gaps and conserved sequences create ambiguity.
+
+**Margin requirement:** An additional `min_posterior_margin` (default 0.10) requires that the winning node's posterior exceeds the second-best competing assignment by at least 10 percentage points. This prevents assignments where two competing taxa have nearly identical support (e.g., 0.38 vs. 0.35 — both below threshold, and assigning either would be misleading).
+
+**Diversity boost:** When candidate hits come from many distantly related classes (e.g., mammals, fish, insects all in the same read's hit list), Fillet automatically raises the posterior thresholds, preventing assignment to any specific taxon and instead letting the read be classified as `__lca_broad__` (conserved-locus noise). The boost is proportional to the number of distinct biological classes represented.
+
+### 8.11 Step 9: Coverage and Stacking Metrics
+
+After classification, RELIC computes a suite of reference-relative coverage statistics for each taxon using the aligned positions reported in the MAF file. These are collected in `_interval_stats()` in `relic_lca.py`.
+
+**Key metrics:**
+
+**Stacking metrics — the most important filters for false positive detection:**
+
+- **Stack Excess Score (SES, `stack_excess_score`):** The ratio of the maximum observed stack depth to what would be expected if the reads were uniformly distributed across the reference at the observed coverage. Formally: SES = peak_50bp_window_depth / expected_depth_given_read_count_and_ref_length. A genuine detection where reads distribute across the full genome has SES ≈ 1–3. A stacking false positive — where all reads pile up on one conserved region — has SES >> 10, often in the thousands.
+
+- **Stack Concentration (`stack_concentration`):** Peak stack depth divided by total evidence reads. More intuitive: what fraction of all reads maps to a single 50 bp window? A genuine human mtDNA detection with 1000 reads might have 5 reads on any given 50 bp window (concentration = 0.005). A stacking false positive with 500 reads all on one conserved rRNA position has concentration 0.99.
+
+- **Coverage Gini coefficient (`coverage_gini`):** The Gini coefficient measures inequality of distribution. Applied to coverage: a Gini of 0 means perfectly uniform coverage across all 50 bp windows; a Gini of 1 means all reads stack on a single window. Genuine detections of organisms with complete genomes typically have Gini 0.3–0.7 (some natural variation in coverage depth across genomic regions). Stacking false positives have Gini → 1.
+
+- **`n_covered_windows` and `mean_windows_per_ref`:** How many distinct 50 bp windows are covered at least once, averaged per reference accession. A genuine species-level detection of a 5 kb mitochondrial genome with 200 reads will cover 60–80 of the 100 possible 50 bp windows (mean_windows ≈ 70). A stacking false positive with all reads on one locus has mean_windows ≈ 1–2.
+
+- **`max_per_ref_ses`:** The SES calculated per individual reference accession (not globally across all accessions for the taxon). A species with 50 clean accessions and 1 adapter-contaminated accession may have a low global SES (the 50 clean accessions dilute the stacking signal), but a high `max_per_ref_ses`. This catches stacking in individual references that would be missed by global statistics.
+
+These metrics are used in:
+1. The `composite_authenticity` score (see Section 9.2)
+2. Optional hard filters (`--ses-combined-filter`, `--ses-combined-max-windows`)
+3. The GUI spider chart for visual interpretation
+
+### 8.12 Step 10: UniWeight in the Classification Step
+
+As described in Section 6.7, each alignment hit is pre-weighted by the uniqueness of the reference region it aligns to. In the `_base_score()` function, the bitscore is multiplied by `h.uniqueness_weight` before normalisation:
+
+```python
+bits_factor = clamp((h.bitscore * h.uniqueness_weight) / max(max_bits, 1.0))
+```
+
+A hit to a region that appears in 100 other reference sequences receives a uniqueness weight near 0; a hit to a region found only in one sequence receives a weight near 1. This downweights alignments to conserved loci and upweights alignments to taxon-specific regions.
+
+**The null result and what it teaches:** Fillet's own benchmarks showed that UniWeight had zero effect on the Phase 1 benchmark FP count. The reason is instructive: the false positives driving the error were plant taxa (*Triticum*, *Beckmannia*) whose false-positive alignments hit the same chloroplast gene positions as true-positive plant taxa (*Carex*, *Poales*). Because both genuine and spurious alignments land on the same conserved positions, UniWeight depresses both equally — no differential effect, no improvement. UniWeight is most powerful when false positives and true positives have different alignability profiles (i.e., when the FP arises from a highly represented conserved region not shared by the TP). It is opt-in and adds moderate overhead (index lookup per hit), so it is worth enabling when the dataset contains taxa with unequal database representation — but it should not be expected to resolve false positives that arise from genuinely conserved positions shared equally by both TP and FP taxa.
+
+### 8.13 Step 11: Blank/Negative Control Integration
+
+If negative control (blank extraction) samples are included in the batch run, Fillet computes a **blank fraction** for each taxon:
+
+```
+blank_fraction = (negative_sample_weighted_reads) / (sample_weighted_reads + negative_weighted_reads)
+```
+
+A taxon with blank_fraction > 0.5 is suspected to be a reagent contaminant: it is more abundant in the blank controls than in the sample itself. Such taxa receive a `user_contaminant` flag and are down-ranked to authenticity tier 0 (✕).
+
+This metric requires that blank/negative control samples be labelled in the sample metadata (with type `negative` in the sample filter panel, or via the `--negative-samples` flag in CLI runs). It is one of the strongest signals of contamination available.
+
+### 8.14 The Giraffe Example: LCA Pulling at Different Levels
+
+The "giraffe problem" is a classic illustration of why LCA resolution is necessary and why threshold-setting matters.
+
+**Scenario:** An ancient sediment sample from sub-Saharan Africa contains DNA from *Giraffa camelopardalis* (northern giraffe). A read is extracted and aligned to the reference database. It produces the following hits:
+
+```
+Giraffa camelopardalis (northern giraffe):   bitscore 145, posterior 0.48
+Giraffa tippelskirchi (Masai giraffe):       bitscore 142, posterior 0.46
+Okapia johnstoni (okapi):                    bitscore 89,  posterior 0.06 (after cross-clade penalty)
+```
+
+The two giraffe species have nearly equal posterior (0.48 vs 0.46), each below the species-level threshold (0.65). Neither can be confidently assigned at the species level.
+
+The LCA of *G. camelopardalis* and *G. tippelskirchi* is *Giraffa* genus (posterior 0.48 + 0.46 = 0.94). Walking up to genus level: posterior = 0.94 ≥ 0.65 → **assign to *Giraffa* genus.**
+
+The LCA of all three (including okapi) is family Giraffidae (posterior 1.00). But we don't need to go that high — genus-level already exceeds the threshold.
+
+**Result:** The read is correctly assigned to genus *Giraffa* with posterior 0.94. This is the right answer: we cannot distinguish the two giraffe species without longer reads or more sequence data, but we can confidently say the genus is correct.
+
+**What would best-hit do?** Assign to *G. camelopardalis* with no uncertainty expressed, even though *G. tippelskirchi* was nearly as good. This would give a misleadingly precise but potentially wrong species-level call.
+
+**What would naive LCA do (without posteriors)?** MEGAN's default LCA assigns to the LCA of *all* hits above a bitscore threshold. If okapi is above the threshold, the read is pulled all the way to Giraffidae family — too conservative. Fillet's posterior-weighted LCA pulls only as high as needed to exceed the threshold, preserving genus-level resolution.
+
+---
+
+## 9. Stage 5 — Authenticity Assessment and Tiering
+
+**Source file:** `src/fillet/relic_lca.py`  
+**Key function:** `summarize_assignments()` (lines ~1680–2200)
+
+After classification, every assigned taxon receives a suite of quality metrics and an overall **authenticity tier** — a multi-proxy assessment of how likely the detection is to represent a genuine biological signal rather than contamination, a false positive, or a database artefact.
+
+### 9.1 Why Authenticity Matters Beyond FP/FN Rates
+
+A classification system that minimises false positives at the expense of false negatives is not useful for archaeology or palaeontology. Conversely, a classifier that reports every possible organism with low confidence is also useless — researchers need to know which detections to trust enough to build a species-presence/absence interpretation on.
+
+The authenticity tier system provides a structured, multi-line-of-evidence assessment that integrates:
+- Statistical evidence from the alignments themselves (posterior, coverage)
+- Physical evidence of genuine antiquity (DNA damage)
+- External contextual knowledge (fossil records, ecology, palynology)
+
+This approach is analogous to how a archaeozoologist would evaluate a bone identification: the primary evidence (morphological characteristics) is weighted alongside contextual evidence (site stratigraphy, associated fauna, zooarchaeological expectations).
+
+### 9.2 The Composite Authenticity Score
+
+The `composite_authenticity` score (0–1, higher = more likely genuine) is a weighted combination of eight independent signals (`_composite_authenticity()` in `relic_lca.py`):
+
+```python
+composite = (
+    0.25 × posterior           # How well does the LCA fit?
+    + 0.20 × windows           # Distinct genomic windows covered (log scale)
+    + 0.15 × gini_uniformity   # 1 - Gini coefficient (uniform coverage)
+    + 0.15 × ses_uniformity    # 1 / SES (low stacking)
+    + 0.10 × breadth           # Fraction of reference covered
+    + 0.07 × damage            # Mean C→T damage rate
+    + 0.05 × per_ref_ses       # Per-accession stacking
+    + 0.03 × reads_log         # Statistical support (log10 read count)
+)
+```
+
+Each component is clamped to [0, 1] before weighting. The weights reflect empirically observed importance: posterior quality and coverage uniformity are the strongest discriminators between true and false positives, while read count is least important (a genuine TP can have very few reads; a FP can have many).
+
+**Damage weight scaling:** For short-reference kingdoms (fungi ITS, protist 18S), reference sequences are only ~500–1500 bp. It is difficult to accumulate meaningful damage signal on such short references. The damage weight is scaled down for these kingdoms (`composite_damage_weight_fungi` config parameter), with the freed weight redistributing to breadth.
+
+### 9.3 The Multi-Proxy Authenticity Tier System
+
+The tier system assigns each taxon to one of six categories based on how many independent **evidence lines** support its authenticity:
+
+**The seven evidence lines evaluated:**
+
+1. **Damage** — `mean_damage_score ≥ 0.02` (tier2 threshold, configurable). Elevated C→T rate consistent with ancient DNA.
+2. **Breadth** — `best_reference_breadth ≥ 0.05`. At least 5% of the reference is covered; reads are not all stacked on one locus.
+3. **Posterior** — `mean_posterior ≥ 0.75`. Confident LCA assignments for the reads assigned to this taxon.
+4. **Blank control** — `blank_fraction ≤ 0.10` (when negative controls are present). Not predominantly found in extraction blanks.
+5. **Ecological support** — taxon is expected in the geographic region of the sample based on a supplied taxa list.
+6. **Palynological support** — taxon matches pollen records from the same stratigraphic context.
+7. **Fossil support** — taxon has known fossil occurrences compatible with the sample's age and location (see Section 9.4).
+
+**Tier assignment logic** (in `summarize_assignments()`, lines ~2094–2147):
+
+```python
+# n = number of evidence lines satisfied
+if flagged:                                    t = 0  # ✕ Flagged/contaminant
+elif n >= 4 and damage >= damage_tier1(0.05):  t = 1  # ★ Tier 1 — highly supported
+elif n >= 3 and damage >= damage_tier2(0.02):  t = 2  # ● Tier 2 — well supported
+elif n >= 2:                                   t = 3  # ◆ Tier 3 — moderate support
+elif n == 1:                                   t = 4  # ▲ Tier 4 — weak support
+else:                                          t = 5  # ○ Tier 5 — present only
+```
+
+| Tier | Badge | Meaning | Typical interpretation |
+|---|---|---|---|
+| 1 | ★ | ≥ 4 evidence lines + tier1 damage (≥5% C→T) | Strong aDNA signal; likely genuine ancient detection |
+| 2 | ● | ≥ 3 evidence lines + tier2 damage (≥2% C→T) | Good evidence; likely genuine |
+| 3 | ◆ | ≥ 2 evidence lines | Moderate evidence; treat cautiously |
+| 4 | ▲ | 1 evidence line | Weak evidence; may be modern contamination or FP |
+| 5 | ○ | 0 evidence lines | Detected but not authenticated; exclude from analysis |
+| 0 | ✕ | Flagged (blank fraction >50%, marked as contaminant) | Likely reagent contaminant; exclude |
+
+**An important nuance:** The tier system is designed to be **conservative about tier 1 and tier 2**, not to maximise total detections. A taxon that fails to reach tier 2 is not necessarily absent — it may be genuinely present but poorly represented in the database, too fragmented to accumulate damage signal, or modern. The tiers are tools for selecting which detections to highlight in a publication, not a binary present/absent call.
+
+### 9.4 Fossil Occurrence Support
+
+The fossil support feature cross-references each detected taxon against a user-supplied table of known fossil occurrences. This represents the integration of palaeontological prior knowledge directly into the classification workflow.
+
+**How it works:** The user provides a TSV file with taxon names or taxids and associated evidence strings (e.g., `"Mammuthus primigenius; fossil tooth; 35,000 BP; NWT, Canada"`). Fillet's `summarize_assignments()` function checks each detected taxon — and all its taxonomic ancestors — against this table. A match adds the fossil support evidence line (line 7 of 7) to the tier count and records the evidence text in `fos_evidence_text`.
+
+**Per-sample fossil support:** For batch runs with multiple sites, users can supply per-sample fossil tables (keyed by sample ID), allowing site-specific palaeontological priors. A taxon with a local fossil occurrence 2 km away receives different weight than one only known from 500 km away.
+
+**In the GUI:** The `fos_evidence_text` field is displayed in the taxon detail panel and can be used to inform filtering decisions.
+
+### 9.5 Ecological and Palynological Support
+
+Two analogous evidence lines integrate ecological and palynological knowledge:
+
+- **Ecological support** (`eco_support`): The user provides a dictionary of taxon names/ids mapped to geographic region data. A taxon known from the site's biogeographic region is flagged as ecologically supported.
+- **Palynological support** (`pal_support`): The user provides a set of taxon names/ids found in the associated pollen record from the same sediment core or adjacent profile. Taxa matching pollen records receive palynological support.
+
+These are supplied via CLI flags or the batch configuration file and are particularly powerful for ancient lake sediment studies where pollen records often exist for the same core.
+
+### 9.6 Confidence Tiers (HIGH / MEDIUM / LOW)
+
+Separate from the authenticity tier, Fillet assigns a **confidence tier** that summarises evidence quality in a way end-users can immediately apply as a filter:
+
+| Tier | Requirements |
+|---|---|
+| HIGH | ≥ 10 reads, stack_concentration < 0.05, mean_windows_per_ref ≥ 5, no warning flags |
+| MEDIUM | ≥ 3 reads, stack_concentration < 0.15, mean_windows_per_ref ≥ 2 |
+| LOW | Anything else |
+
+The confidence tier is designed for the GUI's default display: by default, Fillet shows all taxa but visually highlights HIGH confidence detections.
+
+### 9.7 Damage Detection: The "Smile Plot" and What It Measures
+
+The **damage panel** in the Fillet GUI displays the classic aDNA damage pattern: the fraction of reads showing C→T substitutions at each position from the 5′ terminus (and G→A from the 3′ end).
+
+`compute_damage_pattern()` in `relic_lca.py` (line ~238) computes this by iterating over all aligned read pairs for a taxon and counting the fraction of reads where position i (counting from the 5′ end) shows a T in the query versus a C in the reference.
+
+For a genuinely ancient detection, the expected pattern:
+- Position 1 (terminus): 15–50% C→T rate
+- Position 2: 10–30%
+- Position 3: 5–15%
+- Positions 5+: background rate (typically 1–3%)
+- Mirror pattern at 3′ end (G→A)
+
+This creates the characteristic "smile" shape — high rates at both ends, falling to background in the interior.
+
+### 9.8 The Estimated Damage Rate
+
+The `estimated_damage_rate` field in `TaxonSummary` represents the mean C→T rate at position 1 across all reads assigned to that taxon. This is the single number used in the tier logic (`mean_damage_score`).
+
+**Important distinction:** This is the mean rate at position 1, not the overall mismatch rate. A read that is 50 bp long with a C→T at position 1 contributes a damage score of 1.0 for that read; all other reads contribute 0.0 or 1.0 depending on whether their position 1 is a C→T mismatch. The mean across reads is the per-taxon `estimated_damage_rate`.
+
+---
+
+## 10. Output Files and Their Interpretation
+
+**Source files:** `src/fillet/report.py`, `src/fillet/viewer_sqlite.py`
+
+### 10.1 `taxon_summary.tsv`
+
+The primary result file. Each row is one detected taxon. Key columns:
+
+| Column | Description |
+|---|---|
+| `taxid` | NCBI taxonomy ID |
+| `name` | Scientific name |
+| `rank` | Taxonomic rank (species, genus, family...) |
+| `hard_reads` | Raw read count assigned (ignoring posteriors) |
+| `weighted_reads` | Posterior-weighted read count |
+| `direct_weighted_reads` | Reads assigned directly to this taxon (not via LCA from children) |
+| `mean_posterior` | Average posterior probability across assigned reads |
+| `best_reference_breadth` | Fraction of the best-covered reference sequence covered by alignments |
+| `mean_damage_score` | Mean C→T rate at position 1 across all assigned reads |
+| `stack_concentration` | Fraction of reads in the single most-covered 50 bp window |
+| `coverage_gini` | Gini coefficient of coverage distribution |
+| `composite_authenticity` | Weighted composite score (0–1) |
+| `authenticity_tier` | Tier 0–5 |
+| `authenticity_badge` | ★ ● ◆ ▲ ○ ✕ |
+| `confidence_tier` | HIGH / MEDIUM / LOW |
+| `fos_support` | Boolean: fossil occurrence match |
+| `fos_evidence_text` | Description of fossil evidence |
+| `blank_fraction` | Fraction of reads in blank controls |
+| `direct_conflicted_fraction` | Fraction of direct reads with `conflicted_cross_clade` assignment flag; near 1.0 at species/genus level indicates cross-species artifact risk |
+| `eco_support` | Boolean: taxon confirmed ecologically plausible for the region/age via `fillet plausibility` |
+| `flags` | Pipe-separated warning flags (see below) |
+
+**`flags` values:**
+- `single_reference_species` — the taxon is at species rank and all direct reads align to a single reference accession; corroboration from multiple accessions is absent. Informational only unless `--min-unique-references-for-species` is set.
+
+### 10.2 `read_assignments.tsv`
+
+Per-read classification results. Each row is one read. Columns include the read ID, assigned taxid, posterior probability, assignment status (`confident`, `em_reclassified`, `conflicted_cross_clade`, etc.), and the best hit details.
+
+This file is large for real datasets (gigabytes for millions of reads) but is essential for any re-analysis, sensitivity studies, or integration with other tools.
+
+### 10.3 `fillet_damage.csv`
+
+The full damage pattern matrix: for each detected taxon, the C→T rate at positions 1–30 from the 5′ end and G→A rates at positions 1–30 from the 3′ end. This is the data source for the GUI's damage panel plot.
+
+### 10.4 `viewer.sqlite` and `viewer.json`
+
+The GUI-ready result files. The SQLite database (`viewer.sqlite`) contains all output data in a format optimised for the Qt GUI's read queries. It includes tables for:
+
+- `taxon` — all taxa with their summary metrics
+- `summary` — per-taxon JSON metrics blobs (for the spider chart)
+- `dark_taxon` — taxa detected at low confidence or excluded
+- `read_assignment` — read-level assignments (subset for GUI use)
+- `coverage_data` — alignment coordinates for the coverage panel
+
+The `viewer.json` is a legacy format included for compatibility with external tools.
+
+### 10.5 Dark Taxa (`dark_taxids.tsv`)
+
+Taxa that were screened by KrakenUniq and passed into the subset database but ultimately received zero confident read assignments in RELIC classification are logged as "dark taxa." These are organisms that might be present at very low abundance below the detection threshold, or that were captured by the screening filter spuriously.
+
+Reviewing the dark taxa list can be informative: if an expected organism appears there (e.g., a target species from a known site), it may warrant re-running with lower posterior thresholds or checking whether the taxon is adequately represented in NT.
+
+---
+
+## 11. The Fillet Viewer: GUI Reference
+
+**Source files:** `src/fillet/gui/` (multiple modules)  
+**Key files:** `main_window.py`, `tree_graphics.py`, `analysis_panel.py`, `coverage_panel.py`, `damage_panel.py`, `spider_widget.py`, `top_taxa_panel.py`
+
+### 11.1 Overview and Design Philosophy
+
+The Fillet Viewer is a full Qt-based desktop application (`gui/app.py`) that loads a `viewer.sqlite` file and provides an interactive exploration environment. The design philosophy — inspired by the Adobe model of deep customisation with great defaults — means that opening a file immediately gives a usable, colour-coded tree, while power users can access per-read inspection, custom colour schemes, metadata filtering, and publication-quality exports.
+
+Launch the GUI with:
+```bash
+fillet gui
+fillet gui path/to/sample.viewer.sqlite
+```
+
+### 11.2 The Taxonomy Tree Panel
+
+The central panel displays detected taxa as a Reingold-Tilford (RT) phylogenetic tree. Each node represents a taxon at the rank where RELIC made its final LCA assignment. Node properties:
+
+- **Size** scales with weighted read count (more reads = larger circle).
+- **Colour** reflects the selected colour-by mode (default: authenticity tier). Tier 1 (★) is rendered in gold/yellow; tier 2 (●) in blue-green; tier 5 and below in grey.
+- **Spider lines** radiate from nodes when "show spider" is enabled — miniature radar charts at each node showing the 7-spoke authenticity profile.
+
+**Navigation:**
+- Mouse wheel or trackpad: zoom
+- Click and drag: pan
+- Click a node: select (loads details in the right panel)
+- `Ctrl++`: expand all collapsed branches
+- `Ctrl+-`: collapse all
+- `Ctrl+F`: focus on the selected node (fit to screen)
+
+**Smart collapse:** For large datasets (> 200 taxa), the tree initially shows a "smart collapsed" view — branches with few reads or below a depth threshold are collapsed to reduce visual clutter. Ctrl++ expands everything.
+
+**Source:** `tree_graphics.py` implements the RT layout algorithm (`_Reingold_Tilford_layout()`), all graphics items (`_NodeItem`, `_EdgeItem`), and the scene management.
+
+### 11.3 The RELIC Spider Chart
+
+The **spider chart** (also called a radar chart) is a 7-spoke radial plot displaying the key authenticity dimensions for the selected taxon:
+
+| Spoke | Metric | What a full spoke means |
+|---|---|---|
+| **Damage** | `mean_damage_score / 0.10` | Strong C→T signal (≥10% rate) |
+| **Breadth** | `best_reference_breadth` | Full reference coverage |
+| **Posterior** | `mean_posterior` | All reads confidently assigned |
+| **Windows** | `log10(mean_windows_per_ref) / 2` | Many distinct covered regions |
+| **Reads** | `log10(evidence_reads) / 4` | Large read count |
+| **Blank ctrl** | `1 - blank_fraction` | Absent from blank controls |
+| **Composite** | `composite_authenticity / 0.8` | Overall authenticity score |
+
+A "perfect" authentic aDNA detection would fill the entire heptagon. A stacking false positive would show full "Reads" and partial "Posterior" but near-zero "Windows" and "Breadth" spokes — visually distinctive from a genuine TP.
+
+**Source:** `spider_widget.py`
+
+### 11.4 The Damage Panel
+
+Displays the full smile plot: C→T rates at positions 1–25 from the 5′ end (red line) and G→A rates from the 3′ end (blue line), in the style of mapDamage2 (Jónsson et al., 2013). For multi-sample merged files, multiple coloured lines are overlaid. Click any taxon in the tree to update the damage panel.
+
+The panel uses data from `fillet_damage.csv` embedded in the SQLite database. Reads are loaded via SQL queries on demand (up to 5,000 aligned reads per taxon by default, tunable).
+
+**Source:** `damage_panel.py`
+
+### 11.5 The Coverage Panel
+
+Displays the reference coverage map: for the highest-covered reference accession, shows the depth at each 50 bp window across the reference length. Genuine detections show broad, relatively uniform coverage; stacking false positives show a single sharp peak.
+
+The panel loads alignment coordinates from the `coverage_data` table and renders them as a histogram. For very long references (e.g., full bacterial chromosomes of 5 Mb), windows are binned for display.
+
+**Source:** `coverage_panel.py`
+
+### 11.6 The Authentication Panel and Tier Badges
+
+The **authentication panel** provides a structured summary of the tier evidence, showing which of the 7 evidence lines are satisfied and the values of key metrics. Badges (★ ● ◆ ▲ ○ ✕) are displayed prominently alongside the confidence tier label (HIGH/MEDIUM/LOW).
+
+This panel is designed to be the first stop for a non-bioinformatician collaborator — they can read off whether damage was detected, whether the blank control is clean, and what the fossil record says, without understanding the underlying numbers.
+
+**Source:** Integrated in `main_window.py` → `_detail_panel`
+
+### 11.7 The Sample Filter and Comparison Mode
+
+For merged multi-sample files, the **sample filter panel** (left dock) lists all samples with checkboxes, colour assignments, and type labels (sample / negative / control). Checking/unchecking samples immediately refreshes the tree to show only the selected samples' data.
+
+**Comparison mode** (`Compare` button in toolbar): Overlays two samples side-by-side in the tree, with each node rendered as a split circle (sample A on the left, sample B on the right). This mode is designed for stratigraphic comparisons (e.g., early Holocene vs. late Pleistocene) or replicate comparisons.
+
+### 11.8 The Inspector: Read-Level Investigation
+
+Right-clicking any node and selecting **Inspect reads** opens the read inspector: a sortable table of all reads assigned to that taxon, with their posterior, alignment details, damage indicator, and assignment status. Suspicious reads (e.g., very short reads, very high posterior from a single hit) can be investigated individually.
+
+The inspector is particularly useful for adjudicating borderline taxa — if all the reads for a suspicious taxon are 25 bp and show no damage, that is far less convincing than 60–80 bp reads with strong terminal damage.
+
+### 11.9 The Virtual Unclassified Branch
+
+Fillet's GUI includes a synthetic "unclassified" branch at the root of the tree, with five children representing the main reasons reads were not classified to a known taxon:
+
+| Node | Meaning |
+|---|---|
+| `__no_hits__` | Reads with no alignment hits above the minimum score threshold |
+| `__em_demoted__` | Reads initially classified but pushed below threshold during EM refinement |
+| `__lca_broad__` | Reads with hits spanning many distantly related taxa (conserved-locus noise) |
+| `__rank_capped__` | Reads assigned above the rank cap (e.g., to "Mammalia" when class-level assignments are suppressed) |
+| `__contaminants__` | Reads from taxa marked as contaminants by the user |
+
+These nodes are rendered as hollow dashed circles in the tree. Their read counts can be inspected normally through the inspector. They provide accountability — knowing how many reads were discarded at each step, and why, is important for quality control.
+
+### 11.10 Exporting Results
+
+Multiple export formats are available:
+
+- **Publication figure** (`File → Export → Tree image`): Vector SVG or rasterised PNG of the current tree view.
+- **Reproducible code** (`File → Export → R code`): Generates R/ggplot2 code to reproduce the tree figure with the current colour settings and filters, suitable for publication.
+- **Taxon summary table** (`File → Export → Taxon summary`): CSV with current filters applied.
+- **Bug report** (`Help → Report a Bug`): Saves a `fillet_bugreport_*.txt` file with system info, session log, and a crash report (if any) for attaching to GitHub issues.
+
+---
+
+## 12. Multi-Sample and Batch Analysis
+
+**Source files:** `src/fillet/metagenome.py`, `src/fillet/cli.py`
+
+### 12.1 `fillet merge`
+
+Merges two or more `viewer.sqlite` files into a single comparison database. After merging, all samples appear in the GUI simultaneously and can be compared in the tree view.
+
+```bash
+fillet merge sample_a.viewer.sqlite sample_b.viewer.sqlite -o merged.viewer.sqlite
+```
+
+`fillet merge` uses `INSERT OR IGNORE` semantics: the first database's taxonomy wins for any conflicting taxid. This means the database loaded first defines the canonical taxonomic tree for the merged file. The order of input files matters for consistency across multiple merge operations.
+
+### 12.2 `fillet batch-metagenome`
+
+Automates the full pipeline for a set of samples described in a **samples TSV** file:
+
+```
+sample_id  outdir        group_id     query       fastq_r1    fastq_r2
+LBL-1c     /data/LBL-1c  project_A    (optional)  r1.fq.gz    r2.fq.gz
+LBL-1p     /data/LBL-1p  project_A               r1.fq.gz    r2.fq.gz
+```
+
+Key columns:
+- `sample_id`: Unique identifier for this sample.
+- `outdir`: Directory where this sample's outputs will be written.
+- `group_id`: Samples with the same `group_id` share a reference database (see shared DB mode).
+- `query`: Optional pre-existing deduplicated FASTA. If provided, stages 0–1 are skipped and this file is aligned directly. Useful for resuming after preprocessing is complete.
+- `fastq_r1`, `fastq_r2`: Raw paired-end FASTQ paths. If blank, the sample is assumed to be single-ended.
+
+### 12.3 Shared Database Mode
+
+When multiple samples share a `group_id` and `--shared-db-dir` is specified, Fillet:
+
+1. Runs KrakenUniq screening for all samples in the group.
+2. Takes the **union** of all screening hits across all samples as the candidate taxid set.
+3. Builds a **single shared reference database** from this union.
+4. Aligns each sample independently against the shared database.
+5. Classifies each sample independently.
+
+This dramatically reduces database build time for multi-sample projects where all samples likely contain overlapping sets of taxa. A 5-sample site study that would require 5 independent database builds (5 × 12 hours) instead requires 1 shared build (~14 hours, slightly larger due to the union taxid set).
+
+The tradeoff: the shared database may be larger than any individual database, and it will include references for taxa not actually present in some samples — this is harmless for classification (reads from sample A simply produce no hits to sample B's taxa) but wastes some disk space and build time.
+
+---
+
+## 13. Complete CLI Parameter Reference
+
+### `fillet metagenome` (single sample)
+
+```
+fillet metagenome
+  --sample-id NAME          Sample identifier (used in output filenames)
+  --outdir DIR              Output directory
+  --fastq-r1 FILE           R1 paired-end FASTQ (or single-end FASTQ)
+  --fastq-r2 FILE           R2 paired-end FASTQ (optional)
+  --query FILE              Pre-existing deduplicated FASTA (skip preprocessing/screening)
+  --nodes FILE              NCBI nodes.dmp
+  --names FILE              NCBI names.dmp
+  --blast-db-dir DIR        Local NCBI NT BLAST database directory
+  --nt-index FILE           NT accession index TSV.gz
+  --kraken-db DIR           KrakenUniq database directory
+  --last-train-file FILE    LAST training file (default: bundled aDNA file)
+  --last-min-score INT      LAST minimum alignment score (default: 150)
+  --last-m INT              LAST max seed matches per position (default: 1000; use 10000 for organelle-only DBs)
+  --ref-mode STR            Reference set: organelles | organelles-nuclear | bacteria-genome (default: organelles)
+  --mode STR                Classification: mixed | bacteria-genome (default: mixed)
+  --min-unique-kmers INT    KrakenUniq: min unique k-mers per taxon (default: 50)
+  --min-pident FLOAT        Min % identity for LAST hits (default: 70)
+  --min-aln-len INT         Min alignment length in bp (default: 20)
+  --top-bitscore-fraction FLOAT  Fraction of top bitscore to retain in candidate set (default: 0.90)
+  --em-iterations INT       EM iterations (default: 1; 0 to disable/stream-mode)
+  --max-stack-concentration FLOAT  Hard filter: exclude taxa with stack_concentration > X
+  --max-stack-concentration-filter-eukaryotes FLOAT  Hard filter for extreme eukaryote stacking (default: 0.93; disable with 0.0)
+  --max-eukaryote-stacking-windows FLOAT  Max mean_windows_per_ref for euk stacking filter (default: 3.0)
+  --min-unique-references-for-species INT  Min distinct reference accessions for species calls (default: off)
+  --ses-combined-filter INT  SES-based filter for bacteria-only datasets (default: off)
+  --ses-combined-max-windows INT  Windows threshold for SES filter (default: off)
+  --no-deconvolve           Disable read deconvolution (faster; use for simple samples)
+  --threads INT             CPU threads (default: 4)
+  --from-stage STR          Resume from stage: preprocess | screen | build-db | align | classify
+  --yes                     Non-interactive: accept all auto-configuration prompts
+  --custom-refs FILE        Additional reference FASTA to append to NT extraction
+```
+
+### Key Parameter Decisions Explained
+
+**`--ref-mode organelles` vs `organelles-nuclear`**
+
+Use `organelles` for macroorganism detection (animals, plants, fungi) when you only care about detecting the organism, not characterising its nuclear genome. This is the fastest option and avoids most NUMT-related false positives.
+
+Use `organelles-nuclear` when you need nuclear-level detection (e.g., detecting plant nuclear diversity, characterising bacterial pangenomes) or when the target organisms have poorly represented organellar genomes in NT. This mode produces more false positives from NUMTs and conserved nuclear loci; the stack concentration filter and authenticity tier system help manage these.
+
+**`--mode bacteria-genome` vs `mixed`**
+
+Use `bacteria-genome` for soil microbiome, sedaDNA bacterial community profiling, or any dataset where eukaryote detection is not desired. This mode applies more aggressive stacking filters that are safe for bacterial genomes (large genomes → many covered windows even for genuine detections) but would incorrectly flag genuine animal detections (small organellar references → few covered windows by design).
+
+Use `mixed` for typical ancient sedaDNA studies that expect both bacteria and macroorganisms.
+
+**`--last-m 1000` vs `10000`**
+
+The `-m` parameter in `lastal` controls how many initial seeds per query position are extended into full alignments. For a large database (bacterial genomes, full NT), a small read might match thousands of sequences initially; extending all of them is prohibitively slow. `--last-m 1000` caps this at 1000, focusing on the strongest seeds.
+
+For **organelle-only databases** — which are much smaller and where every reference sequence is a legitimate potential match — raising `--last-m 10000` ensures no genuine match is missed due to the seed cap. **Never use `--last-m 10000` for full NT databases**; it will make alignment run for weeks.
+
+**`--em-iterations 0`**
+
+Disables the EM step and switches to single-pass streaming mode. Use for files > 1 GB of reads where holding all read assignments in memory for the EM step would exceed available RAM. Classification quality is modestly lower for ambiguous reads but read counts are unaffected for high-confidence detections.
+
+**`--max-stack-concentration 0.10`**
+
+A hard filter that excludes any taxon where more than 10% of its reads map to a single 50 bp window. This directly removes stacking false positives where a shared conserved locus (e.g., an rRNA gene) concentrates reads.
+
+**Use with caution in mixed-kingdom datasets:** For bacteria, even genuine detections have broad coverage and concentrations << 0.10. But for small organellar references (small mtDNA at 16 kb), a genuine detection with 10 reads can have concentrations of 0.06–0.15 by chance. The recommended setting is 0.10 **only for organelle-only bacteria** datasets. For mixed-kingdom, use 0.15–0.20, or omit the filter and rely on the tier system.
+
+**`--max-stack-concentration-filter-eukaryotes 0.93` (default on)**
+
+A kingdom-specific stacking filter that applies only to plants, animals, fungi, and other eukaryotes. Unlike `--max-stack-concentration`, which is too aggressive for organellar references, this filter requires *both* extreme stacking (stk ≥ 0.93) *and* very low coverage breadth (mean_windows_per_ref < 3.0, controlled by `--max-eukaryote-stacking-windows`). This joint requirement means only taxa where virtually all reads pile on a single 50 bp window across nearly every reference accession are removed — a signature exclusive to cross-genus conserved-locus false positives (e.g., reads from *Galium* matching *Tresanthera condamineoides* solely on two conserved cp gene accessions).
+
+Genuine TP plants and animals always distribute reads across multiple distinct windows even on the most conserved cp/mt genes. Validated on real sedaDNA data: 220+ conserved-locus false positives removed with zero genuine TP losses (grizzly bear, ivy, heather, blueberry, pine, elderberry all unchanged). **Disable with `--max-stack-concentration-filter-eukaryotes 0.0`.**
+
+> **Note:** This filter has been calibrated on real ancient sedaDNA data and is on by default, but has not yet been systematically validated against gargammel-simulated datasets with known ground truth. Until that validation is complete, treat it as well-supported-but-pending-benchmark-confirmation. The original SES+windows filter was found unsafe for mixed-kingdom benchmarks because TP-ancestor nodes (Boreoeutheria, Metazoa) showed high SES with low windows; this filter uses stk (not SES) and a stricter threshold, so the risk profile is different.
+
+**`--min-unique-references-for-species INT` (default: off)**
+
+Requires a species-level call to be supported by at least N distinct reference accessions (by position data). A species call backed by a single accession has no cross-accession corroboration and can arise from a conserved sequence shared between the target organism and a single accession in NT. Disabled by default; a value of 2 is a reasonable starting point for datasets where single-accession calls are suspected. When disabled, the `single_reference_species` warning flag still appears in the output for any species with `unique_references == 1`, allowing manual review without hard filtering.
+
+---
+
+## 14. Known Limitations and Edge Cases
+
+### 14.1 Conserved-Locus False Positives in Plant-Rich Environments
+
+The most persistent source of false positives in the Fillet Nuclear pipeline is plant chloroplast genes with extensive cross-species conservation: *rbcL*, *matK*, and intergenic tRNA regions. These sequences are so conserved that a read from *Carex* grass (genuine TP) and from *Triticum* wheat (FP) may be essentially identical for a 50 bp read. No amount of per-alignment weighting (UniWeight), stacking filters, or posterior thresholds can separate them because there is no statistical difference between the alignments.
+
+**Mitigation:** Use `--ref-mode organelles` in plant-rich settings; this limits the reference set to organellar sequences, which have more taxon-specific variation than nuclear conserved loci. In `organelles-nuclear` mode, plant nuclear chromosomes are already excluded (`nuclear_chrom_cap=0` for plants), which was one Phase 2 database change. The remaining FPs come from conserved cp/mt positions; these require deeper upstream filtering at the database curation stage.
+
+### 14.2 NUMTs and Cross-Species Mitochondrial Hits
+
+As described in Section 6.5, NUMTs can produce cross-species false positives. The signature: a taxon appears with Gini ≈ 0, SES ≈ 0 (all hits to the same small region), windows ≈ 1–2, and typically no damage signal. The tier system will assign tier 4 or 5 to such detections, flagging them appropriately.
+
+### 14.3 Database Gaps
+
+Organisms not represented in NCBI NT cannot be detected by Fillet. For ancient samples containing DNA from extinct taxa (e.g., mammoths), the detection depends on how well-represented close living relatives are. A woolly mammoth read will align to Asian elephant (*Elephas maximus*) and African elephant (*Loxodonta africana*) references and be assigned to genus *Mammuthus* if mammoth sequences are present in NT, or to *Elephantidae* family if only living elephant relatives are available.
+
+### 14.4 Very Short Reads (< 30 bp)
+
+LAST alignment and RELIC posterior calculation both become unreliable for reads shorter than ~30 bp. These reads are too short to carry sufficient taxonomic information, and the posterior probability space becomes nearly uniform (everything scores similarly). By default, reads below 24 bp are discarded in preprocessing. Users who need to recover sub-30 bp reads should be aware that posterior values for these reads are not meaningful.
+
+### 14.5 The `--mode bacteria-genome` SES Filter Safety
+
+The combined SES + windows filter (`--ses-combined-filter 40000 --ses-combined-max-windows 15`) is calibrated for bacterial genome data only. **Do not use it for mixed-kingdom datasets.** In mixed datasets, genuine TP eukaryote ancestor nodes (Eukaryota, Metazoa, Boreoeutheria) have SES > 40,000 and windows < 15 because they are high-level taxonomic nodes that receive many reads spread across many references. The filter would remove these legitimate high-level assignments.
+
+For bacteria-only datasets, this filter is safe and removes a significant fraction of stacking false positives (−47% in KU mode benchmarks).
+
+---
+
+## 15. Glossary
+
+**aDNA** — Ancient DNA; DNA recovered from specimens that died more than approximately 100 years ago. Characterised by deamination damage and short fragment lengths.
+
+**Authenticity tier** — Fillet's multi-proxy classification (Tier 1 ★ to Tier 5 ○) indicating how well a detected taxon is supported by independent lines of evidence.
+
+**Bitscore** — A normalised alignment score (in bits) representing how many times more likely the alignment is than a random sequence match. Higher = stronger alignment.
+
+**Blank fraction** — The fraction of posterior-weighted reads for a taxon that come from negative control (blank extraction) samples. High blank fraction indicates reagent contamination.
+
+**Composite authenticity** — A single [0, 1] score combining posterior, coverage breadth, Gini, SES, damage, windows, and read count. Higher = more likely to be a genuine TP.
+
+**Coverage Gini** — Inequality of coverage distribution across reference windows. 0 = perfectly uniform; 1 = all reads on one position.
+
+**Dark taxon** — A taxon that passed KrakenUniq screening but received zero confident RELIC-LCA assignments.
+
+**Deamination** — Chemical conversion of cytosine (C) to uracil (U, read as thymine T) in single-stranded ancient DNA overhangs. Produces the characteristic C→T/G→A damage pattern.
+
+**EM (Expectation-Maximization)** — An iterative algorithm that alternates between estimating the expected assignment of ambiguous reads (E-step) and updating model parameters to maximise consistency with those estimates (M-step). Fillet uses EM to guide ambiguous reads toward taxa already supported by high-confidence reads.
+
+**false negative (FN)** — A taxon that was genuinely present in the sample but was not detected by the pipeline.
+
+**false positive (FP)** — A taxon that was reported as detected but was not genuinely present.
+
+**Gini coefficient** — See Coverage Gini.
+
+**k-mer** — A substring of length k from a DNA sequence. The basis of fast sequence classification tools like KrakenUniq.
+
+**LAST** — Large-scale Sequence comparison Tool; the alignment engine used by Fillet. Supports trainable scoring matrices for handling aDNA damage.
+
+**LCA (Lowest Common Ancestor)** — The most specific taxonomic node that encompasses all candidate taxa for a read. E.g., the LCA of *Canis lupus* (wolf) and *Canis familiaris* (dog) is *Canis* genus.
+
+**MAF** — Multiple Alignment Format; the output format of LAST, which includes both aligned query and reference sequences for damage analysis.
+
+**MEGAN** — MEtaGenome ANalyzer; an earlier GUI-based metagenomic classification tool used as partial inspiration for Fillet's design.
+
+**NUMT** — Nuclear Mitochondrial DNA segment; a fragment of mitochondrial DNA incorporated into the nuclear genome during evolution. Can cause false cross-species mitochondrial alignments.
+
+**Posterior probability** — In Bayesian statistics, the probability of a hypothesis given observed data. In Fillet: P(taxon X | this read's alignments).
+
+**RELIC** — Reference-weighted Evidence-weighted Likelihood-based Iterative Classification; Fillet's core classification algorithm.
+
+**SES (Stack Excess Score)** — Ratio of observed peak coverage depth to expected depth under uniform coverage. High SES indicates reads are concentrated on a small genomic region (stacking).
+
+**sedaDNA** — Sedimentary ancient DNA; DNA extracted from environmental sediment samples (lake cores, soil profiles, cave deposits).
+
+**TAS (Taxonomic Accuracy Score)** — Fillet's benchmark metric combining recall-rightness (fraction of genuinely present taxa correctly detected) and penalising false positives. Fillet-nuclear TAS = 0.918 vs. MEGAN TAS = 0.696 on the primary benchmark scenario.
+
+**UniWeight** — Fillet's per-alignment uniqueness weighting system; multiplies each hit's bitscore by how unique the aligned reference window is, downweighting alignments to conserved positions.
+
+**viewer.sqlite** — The SQLite database file produced by Fillet and consumed by the GUI. Contains all taxonomic summaries, read assignments, damage patterns, and coverage data in a queryable format.
+
+---
+
+## 16. References
+
+**Tools used in Fillet's pipeline:**
+
+- Altschul, S.F., Gish, W., Miller, W., Myers, E.W. & Lipman, D.J. (1990). Basic local alignment search tool. *Journal of Molecular Biology*, 215(3), 403–410.
+
+- Breitwieser, F.P., Baker, D.N. & Salzberg, S.L. (2018). KrakenUniq: confident and fast metagenomics classification using unique k-mer counts. *Genome Biology*, 19, 198.
+
+- Chen, S., Zhou, Y., Chen, Y. & Gu, J. (2018). fastp: an ultra-fast all-in-one FASTQ preprocessor. *Bioinformatics*, 34(17), i884–i890.
+
+- Frith, M.C. & Kawaguchi, R. (2015). Split-alignment of genomes finds orthologies more accurately. *Genome Biology*, 16, 106.
+
+- Kiełbasa, S.M., Wan, R., Sato, K., Horton, P. & Frith, M.C. (2011). Adaptive seeds tame genomic sequence comparison. *Genome Research*, 21(3), 487–493.
+
+- Wood, D.E., Lu, J. & Langmead, B. (2019). Improved metagenomic analysis with Kraken 2. *Genome Biology*, 20, 257.
+
+**Tools and approaches that inspired Fillet:**
+
+- Herbig, A., Maixner, F., Bos, K.I., Zink, A., Krause, J. & Huson, D.H. (2016). MALT: Fast alignment and analysis of metagenomic DNA sequence data applied to the Tyrolean Iceman. *bioRxiv* 050559. https://doi.org/10.1101/050559
+
+- Huson, D.H., Auch, A.F., Qi, J. & Schuster, S.C. (2007). MEGAN analysis of metagenomic data. *Genome Research*, 17(3), 377–386.
+
+- Jónsson, H., Ginolhac, A., Schubert, M., Johnson, P.L. & Orlando, L. (2013). mapDamage2.0: fast approximate Bayesian estimates of ancient DNA damage parameters. *Bioinformatics*, 29(13), 1682–1684.
+
+- Langmead, B. & Salzberg, S.L. (2012). Fast gapped-read alignment with Bowtie 2. *Nature Methods*, 9(4), 357–359.
+
+- Pochon, Z., Bergfeldt, N., Kırdök, E., Vicente, M., Naidoo, T., van der Valk, T., Altınışık, N.E., Krzewińska, M., Dalén, L., Götherström, A., Mirabello, C., Unneberg, P. & Oskolkov, N. (2023). aMeta: an accurate and memory-efficient ancient metagenomic profiling workflow. *Genome Biology*, 24, 242.
+
+- Seguin-Orlando, A., Schubert, M., Clemente, J., et al. (2020). Holi: a tool for shotgun sequencing reconstruction of metagenomes from single libraries. *PLOS Computational Biology*, 16(2), e1007584.
+
+- Vogel, S., Tümmler, L.M., Winther, B., Rasmussen, S., Heller, R. & Sikora, M. (2023). EUKA: Robust tetrapodic and arthropodic taxa detection from modern and ancient environmental DNA using pangenome graphs. *Methods in Ecology and Evolution*, 14(11), 2785–2797.
+
+**Benchmarking and simulation tools:**
+
+- Renaud, G., Hanghøj, K., Willerslev, E. & Orlando, L. (2019). gargammel: a sequence simulator for ancient DNA. *Bioinformatics*, 33(4), 577–579.
+
+**Statistical background:**
+
+- Dempster, A.P., Laird, N.M. & Rubin, D.B. (1977). Maximum likelihood from incomplete data via the EM algorithm. *Journal of the Royal Statistical Society, Series B*, 39(1), 1–38.
+
+- Saitou, N. & Nei, M. (1987). The neighbor-joining method: a new method for reconstructing phylogenetic trees. *Molecular Biology and Evolution*, 4(4), 406–425.
+
+**Ancient DNA methodology:**
+
+- Dabney, J. & Meyer, M. (2019). Making the most of poor quality ancient DNA: methods for the ancient DNA practitioner. *Quaternary International*, 505, 1–8.
+
+- Warinner, C., Herbig, A., Mann, A., et al. (2017). A robust framework for microbial archaeology. *Annual Review of Genomics and Human Genetics*, 18, 321–356.
+
+- Eske Willerslev et al. (2014). Fifty thousand years of Arctic vegetation and megafaunal diet. *Nature*, 506, 47–51. *(Key early application of shotgun metagenomics to ancient sedaDNA.)*
+
+---
+
+*This manual documents Fillet v1.0.0-alpha. As Fillet moves toward a stable v1.0 release, sections covering benchmark results, specific filter thresholds, and the UniWeight null result will be updated to reflect the final calibrated parameters. The algorithmic descriptions in Sections 7–9 describe the core classification logic that is stable and unlikely to change substantially between the alpha and release versions.*
+
+*For the latest changes, see `CHANGELOG.md` in the repository. For questions and bug reports, open an issue at the TackleBox GitHub repository or use `Help → Report a Bug` in the GUI.*

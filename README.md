@@ -1,0 +1,292 @@
+<p align="center">
+  <img src="docs/assets/Fillet.png" alt="TackleBox: Fillet — aDNA Metagenomic Browser" width="900"/>
+</p>
+
+# TackleBox: Fillet
+
+**RELIC-LCA metagenomics pipeline and interactive browser for ancient environmental DNA**
+
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+[![Python ≥3.10](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](https://www.python.org)
+[![Tests](https://img.shields.io/badge/tests-1595%20passing-brightgreen)](#tests)
+[![Version](https://img.shields.io/badge/version-0.9.0-orange)](CHANGELOG.md)
+
+Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite of targeted
+ancient DNA research tools developed at the [Hakai Institute](https://www.hakai.org/).
+
+Fillet classifies ancient DNA metagenomes accurately — recovering reads that standard
+LCA classifiers discard because cytosine deamination (the hallmark of ancient DNA) reduces
+alignment scores below hard acceptance thresholds. The RELIC-LCA algorithm treats alignment
+evidence as continuous rather than binary, retaining damaged authentic reads while a
+two-condition descent gate prevents the false-positive inflation that a simple threshold
+reduction would cause.
+
+**Benchmark result (most complex scenario — bacteria + eukaryotes + ancient damage):**
+
+| Classifier | TAS | Recall-weighted Recall | Classified reads |
+|---|---|---|---|
+| **Fillet-RefKing-RELIC** | **0.918** | **0.935** | 870,520 |
+| MEGAN | 0.696 | 0.134 | 196,636 |
+| aMeta-MALT | 0.490 | 0.443 | 768,575 |
+| HoLi | 0.305 | 0.768† | 2,897,169 |
+| MALT | −0.275 | 0.228 | 979,550 |
+| Kraken2 | −0.286 | 0.254 | 1,136,202 |
+
+_TAS = Lineage Recall − Lineage Divergence ∈ [−1, +1]. † HoLi over-classifies by 2.5×._
+
+---
+
+## Features
+
+- **RELIC-LCA**: probabilistic, EM-refined Lowest Common Ancestor classifier with continuous hit weighting, two-condition descent gate, and within-sample abundance priors
+- **RefKing-RELIC reference architecture**: kingdom-partitioned NCBI NT database (complete bacterial genomes + organelles for eukaryotes), subset dynamically per sample from KrakenUniq screening
+- **Complete 5-stage pipeline**: paired FASTQ → preprocessing → KrakenUniq screening → subset LAST DB → LAST alignment → RELIC-LCA classification
+- **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + blank fraction (negative controls) + ecological prior → composite score per taxon
+- **Interactive Qt GUI**: MEGAN-like taxonomy tree, Krona sunburst, per-read alignment inspection, damage plots, 7-spoke spider charts, virtual unclassified branch
+- **Batch mode**: full-run metadata spreadsheet → all samples processed → merged SQLite viewer
+- **Resumable**: every stage writes `.done` markers; interrupted runs resume from the last complete chunk
+
+---
+
+## Quick Start
+
+```bash
+# Install
+pip install -e ".[gui]"         # Qt GUI + core
+# or
+pip install -e "."              # core pipeline only (no GUI)
+
+# Run full pipeline on paired-end FASTQ
+fillet metagenome \
+    --sample-id  MySample \
+    --outdir     results/MySample \
+    --fastq-r1   MySample_R1.fastq.gz \
+    --fastq-r2   MySample_R2.fastq.gz \
+    --nodes      /path/to/ncbi_taxonomy/nodes.dmp \
+    --names      /path/to/ncbi_taxonomy/names.dmp \
+    --kraken-db  /path/to/kraken_db/ \
+    --blast-db-dir /path/to/ncbi_nt/ \
+    --ref-mode   organelles-nuclear \
+    --mode       mixed \
+    --damage-mode ancient \
+    --threads    16
+
+# Open results in GUI
+fillet gui results/MySample/Libraries/MySample.fillet
+```
+
+See [docs/QUICKSTART.md](docs/QUICKSTART.md) for a worked example and [docs/INSTALLATION.md](docs/INSTALLATION.md) for dependency setup.
+
+---
+
+## Installation
+
+### Requirements
+
+- Python ≥ 3.10
+- [LAST](https://gitlab.com/mcfrith/last) (tested with v1454+) — `lastal`, `lastdb`, `last-train`
+- [NCBI BLAST+](https://www.ncbi.nlm.nih.gov/books/NBK569861/) — `blastdbcmd`
+- [KrakenUniq](https://github.com/fbreitwieser/krakenuniq) or [Kraken2](https://ccb.jhu.edu/software/kraken2/) (auto-detected)
+- [fastp](https://github.com/OpenGene/fastp) or [AdapterRemoval2](https://github.com/MikkelSchubert/adapterremoval) for preprocessing
+
+### Conda (recommended)
+
+```bash
+conda env create -f environment.yml
+conda activate fillet
+pip install -e ".[gui]"
+```
+
+### pip (pipeline only, no GUI)
+
+```bash
+pip install fillet
+```
+
+### From source
+
+```bash
+git clone https://github.com/tjmurchie/fillet.git
+cd fillet
+pip install -e ".[dev,gui]"
+```
+
+Full dependency details: [docs/INSTALLATION.md](docs/INSTALLATION.md)
+
+---
+
+## Databases required
+
+| Database | Source | Notes |
+|---|---|---|
+| NCBI NT (BLAST format) | NCBI FTP | ~700 GB; used by `blastdbcmd` to extract sequences |
+| NCBI Taxonomy | NCBI FTP | `nodes.dmp` + `names.dmp` |
+| KrakenUniq / Kraken2 NT DB | SciLifeLab [1] or build with `krakenuniq-build` | Used for fast first-pass screening |
+| NT accession index | Generated by `fillet update-taxonomy` | `nt_accession_index.tsv.gz`; enables RefKing-RELIC per-kingdom filtering |
+
+[1] Mirabello & Oskolkov 2022 KrakenUniq NT database: https://doi.org/10.17044/scilifelab.20205504.v2
+
+---
+
+## CLI Reference
+
+```
+fillet metagenome   Full pipeline: FASTQ → screen → build DB → align → classify
+fillet classify     Classification-only (from MAF or existing DB)
+fillet merge        Merge multiple viewer.sqlite databases
+fillet batch        Run pipeline on all samples from a metadata spreadsheet
+fillet batch-status Show progress of a running batch
+fillet gui          Open interactive Qt desktop viewer
+fillet plot         Generate stratigraphic or comparative plots
+fillet update-taxonomy  Rebuild NT accession index from a new NCBI NT release
+```
+
+### Key `fillet metagenome` options
+
+| Option | Default | Description |
+|---|---|---|
+| `--ref-mode` | `organelles-nuclear` | Reference selection strategy. `organelles-nuclear`: bacteria=complete genomes, eukaryotes=organelles+nuclear bacteria DB. `organelles-only`: eukaryotes=organelles only. `full`: all NT sequences matching screened taxa. |
+| `--mode` | `mixed` | Classification parameter set. `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`, `mixed`. |
+| `--damage-mode` | `auto` | `ancient`: apply aDNA-trained substitution matrix. `modern`: standard matrix. `auto`: detect from damage statistics. |
+| `--threads` | 4 | Number of CPU threads for alignment and DB build. |
+| `--kraken-db` | (required) | Path to KrakenUniq/Kraken2 database directory. |
+| `--blast-db-dir` | (required) | Directory containing NCBI NT BLAST+ database files. |
+| `--last-m` | 100 | Max seed matches per query position. Use 1000 for organelle-only DBs. |
+| `--last-min-score` | 50 | Minimum LAST alignment score. Use 150 for ancient samples. |
+| `--min-composite-authenticity` | None | Post-classification filter: remove taxa with composite authenticity < X. Safe default: 0.25. |
+| `--from-stage` | (stage 0) | Resume from `screen`, `build-db`, `align`, or `classify`. |
+| `--em-iterations` | 3 | EM refinement iterations. Use 0 for streaming mode (files > 1 GB). |
+
+Full option reference: `fillet metagenome --help`
+
+---
+
+## How RELIC-LCA works
+
+Standard LCA classifiers (MEGAN, MALT) accept alignment hits above a hard bitscore fraction
+of the best hit (e.g. 95%). Ancient DNA reads with C→T deamination have reduced alignment
+scores to their true taxon — often landing just below this threshold while a spurious hit
+to an unrelated taxon scores higher by chance.
+
+RELIC-LCA instead assigns each hit a continuous weight proportional to `(bitscore / best_bitscore)²`,
+propagates weights to all NCBI taxonomy ancestors, and descends greedily from root. Descent to
+a child node requires **both**:
+1. The child holds ≥ 50% of the current node's weight (evidence concentration), **and**
+2. The child's margin over the second-best sibling exceeds 15% (competitive margin).
+
+When either fails, the read is assigned to the current node — the correct LCA. Three rounds
+of EM refinement re-weight evidence using within-sample abundance estimates: a taxon with
+200,000 reads exerts a strong prior for borderline ambiguous reads; a spurious 5-read assignment
+is suppressed.
+
+**Effect on benchmark**: in the primary scenario (up+bac+euk+damage ★), only ~2,700 reads
+are assigned to wrong-branch organisms out of 1.16M classified. MALT assigns 75% of its
+classified reads to wrong-branch organisms in the same scenario.
+
+---
+
+## RefKing-RELIC reference database architecture
+
+The subset LAST database is built dynamically per sample from the KrakenUniq screening seed set.
+Kingdom-specific filtering rules control which NT sequences are included:
+
+- **Bacteria/Archaea**: complete or chromosome-level genomes preferred; ≤ 3 sequences per taxon;
+  length cap 10 Mb; short amplicons (≤ 1,500 bp) excluded
+- **Eukaryotes (animals)**: mitochondria only (`--ref-mode organelles-nuclear`) or
+  mitochondria + nuclear chromosomes capped by length
+- **Plants**: chloroplasts only (`nuclear_chrom_cap=0`); prevents conserved nuclear gene FPs
+- **Viruses**: all qualifying sequences
+
+This architecture reduces FP taxa by 47% in bacteria-only scenarios at zero false-negative
+cost, while keeping the subset DB small enough to fit in RAM for parallel alignment.
+
+---
+
+## Output files
+
+| File | Description |
+|---|---|
+| `{prefix}.taxon_summary.tsv` | Per-taxon: reads (direct/cumulative/weighted), damage, breadth, posterior, blank fraction, composite authenticity, RPM, quality flags |
+| `{prefix}.read_assignments.tsv` | Per-read: assigned taxid, posterior, entropy, damage scores, EM refinement flag, alignment evidence |
+| `Libraries/{prefix}.fillet` | Fillet database for interactive GUI viewer (self-contained SQLite) |
+| `{prefix}.viewer.html` | Standalone embedded web viewer for small datasets |
+| `pipeline.log` | Full pipeline log with per-stage timing |
+| `pipeline_runtime.json` | Machine-readable stage timing and read counts |
+
+---
+
+## Interactive GUI
+
+```bash
+fillet gui path/to/Libraries/sample.fillet
+```
+
+**Panels:**
+- **Taxonomy tree**: Reingold-Tilford layout, pie-chart nodes, per-sample proportions, authenticity tier badges (⬡⬠■◆▲✕), sqrt/linear/log radius scaling
+- **Top taxa table**: switchable normalisation (reads / RPM / relative abundance), quality flags, damage scores, review marks
+- **Coverage panel**: per-reference read depth tracks for any selected taxon
+- **Damage panel**: C→T 5′ / G→A 3′ frequency, fragment length distribution
+- **Spider chart**: 7-spoke radar per taxon (Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite)
+- **Alignment inspector**: per-read qseq/sseq alignment with damage highlighting, full SQLite-backed search
+- **Virtual unclassified branch**: `__no_hits__` / `__em_demoted__` / `__lca_broad__` / `__rank_capped__` / `__contaminants__` — every unclassified read is visible and inspectable
+
+---
+
+## Batch processing
+
+```bash
+# Create a metadata spreadsheet (Excel or TSV) with columns:
+#   sample_id, r1, r2, [r1_umi_file], [control_type], [platform], ...
+fillet batch \
+    --sample-sheet  samples.xlsx \
+    --outdir        results/ \
+    --nodes         /path/to/nodes.dmp \
+    --names         /path/to/names.dmp \
+    --kraken-db     /path/to/kraken_db/ \
+    --blast-db-dir  /path/to/ncbi_nt/ \
+    --threads       16
+
+# Monitor progress
+fillet batch-status results/
+
+# Open merged viewer for all samples
+fillet gui results/Comparisons/batch.fltcomp
+```
+
+---
+
+## Tests
+
+```bash
+cd tests
+python -m pytest -x -q
+```
+
+1,595+ tests pass. Coverage: `relic_lca.py` 97%, `metagenome.py` 91%, `builddb.py` 85%.
+
+---
+
+## Citation
+
+If you use Fillet, please cite:
+
+> Murchie TJ et al. (2026) Fillet: accurate ancient environmental DNA metagenomics
+> classification using RELIC-LCA. *[journal TBD]*
+
+The aDNA-trained LAST substitution matrix (`nt_adna_deamination_aware.train`) bundled
+with Fillet was derived within an NBIS/SciLifeLab long-term support project. Please also
+cite: Mirabello C, Oskolkov N (2022). KrakenUniq database based on full NCBI NT from
+December 2020. SciLifeLab. https://doi.org/10.17044/scilifelab.20205504.v2
+
+---
+
+## License
+
+AGPL-3.0-or-later. See [LICENSE](LICENSE).
+
+---
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Bug reports and feature requests:
+[GitHub Issues](https://github.com/tjmurchie/fillet/issues).

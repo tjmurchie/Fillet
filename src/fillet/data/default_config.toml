@@ -1,0 +1,140 @@
+# Fillet RELIC-LCA default configuration.
+# Conservative ancient/sedaDNA defaults.
+# Interpretation: hit_filters are hard junk filters/floors. Assignment values are
+# soft confidence targets. RELIC-LCA uses the values as guidance while scoring all
+# retained hits continuously and can stop at a stable ancestor if a deeper call is brittle.
+
+[hit_filters]
+min_bitscore = 40.0
+max_evalue = 1e-5
+min_aln_len = 24
+min_pident = 80.0
+# Read-length filtering is applied when qlen is available from FASTA or BLAST qlen.
+min_read_len = 24
+# 0 disables a maximum read length filter.
+max_read_len = 0
+# Keep candidate hits near the best hit, but do not let this become the LCA decision itself.
+# 0.95 mirrors MEGAN's top-10% filter, preventing spurious cross-clade hits from
+# contaminating the posterior (e.g. fish hits at 82% of a squirrel bitscore).
+top_bitscore_fraction = 0.80
+max_hits_per_read = 5000
+# Limit retained hits per unique taxon ID to reduce reference-database representation
+# bias (e.g., from BLAST cap-N-per-taxon outputs such as cap40).
+# 0 = disabled (default). For cap40 BLAST, try 1–3.
+max_hits_per_taxon = 0
+
+[weights]
+bitscore = 1.0
+query_coverage = 0.85
+identity = 0.65
+alignment_length = 0.30
+read_length = 0.20
+taxonomic_coherence = 0.60
+regional_prior = 0.35
+habitat_prior = 0.15
+control_penalty = 0.80
+isolated_hit_penalty = 0.45
+# Multiply score of hits whose LCA with the best hit is above order rank.
+# This suppresses cross-clade contaminants (e.g. fish in a squirrel sample) that
+# survive the top_bitscore_fraction filter due to conserved regions.
+cross_clade_hit_penalty = 0.25
+# LCA rank level above which a hit is considered cross-clade (vs the plurality-winner taxid).
+# 23 = phylum: penalises fish-vs-mammal but not bat-vs-squirrel or dolphin-vs-bovid.
+cross_clade_rank_threshold = 23
+database_weight = 0.40
+# EM support: boost hits to taxa already supported by other reads in the same sample.
+# Set to 0 to disable. Effective only when --em-iterations >= 1.
+em_support = 0.30
+# Hit-diversity boost: raise walk-tree thresholds when candidate hits span many
+# distinct classes (conserved-region reads map to fungi, fish, mammals, etc.).
+# Boost = alpha × max(0, n_distinct_classes - min_classes).
+# With alpha=0.10 and min_classes=1: 2 classes → +0.10, 3 classes → +0.20.
+# Set alpha to 0 to disable.
+hit_diversity_alpha = 0.10
+hit_diversity_min_classes = 1
+
+[assignment]
+# Base RELIC-LCA targets. These are not brittle MEGAN-style gates; they guide how
+# far down the tree Fillet descends before returning a stable ancestor.
+min_node_posterior = 0.65
+min_posterior_margin = 0.10
+min_best_hit_support = 0.03
+max_entropy_for_species = 1.80
+max_entropy_for_genus = 2.20
+max_entropy_for_family = 3.00
+max_entropy_for_order = 3.50
+allow_unresolved = true
+prefer_stable_ancestor = true
+min_posterior_species = 0.78
+min_posterior_genus = 0.72
+min_posterior_family = 0.66
+# EM pass: only re-classify reads whose initial posterior is below this threshold
+# (or that are flagged conflicted). Set to 1.0 to re-classify everything.
+em_reclass_posterior_threshold = 0.80
+# Sample-coherence lift (requires em_iterations >= 1).
+# After EM, reads assigned to taxa whose lineage em_support is below this fraction
+# of the dominant taxon's support are lifted to their LCA with the dominant taxon.
+# 0 disables (default). Try 0.01 to suppress isolated contaminant assignments.
+min_em_coherence_fraction = 0.0
+# Rank level cap for the coherence lift LCA. If the LCA of the assigned taxon
+# with the dominant taxon is at or above this rank level, the read is set to
+# unclassified rather than a very broad ancestor. Default: 20 (class).
+# Set to 0 to always assign to LCA. Rank levels: order=16, class=20, phylum=23.
+em_coherence_max_lca_level = 20
+# Hard rank cap: after all EM/coherence-lift processing, any direct assignment whose
+# rank level exceeds this value is demoted to unclassified.
+# 0 = disabled (default). 11 = family cap (keeps genus/tribe/family, drops order+).
+# Rank levels: subfamily=10, family=11, order=16, class=20.
+# Use when the sample is expected to contain only one target taxon.
+max_assignment_rank_level = 0
+
+[summary]
+min_weighted_reads_report = 0.01
+min_hard_reads_report = 1
+include_zero_regional_taxa = false
+# Taxa below this count are shown, but flagged as low support.
+min_cumulative_reads_for_confident_call = 3
+# Stricter read-count floor for fungi and other eukaryotes aligned to short barcodes (ITS, 18S).
+# Stacking/SES filters are disabled for these kingdoms, so this is the primary quality gate.
+# 0 = use the global min_cumulative_reads_for_confident_call. Recommended: 5 for ITS-based runs.
+min_reads_fungi = 0
+# 0 disables breadth warning. For targeted organelles, try e.g. 0.005 to require at least 0.5% breadth.
+min_best_reference_breadth_for_confident_call = 0.0
+# Warn when most reads pile onto one narrow locus/bin.
+max_top_locus_fraction = 0.80
+# Remove NCBI taxonomy bucket nodes from output: "X (in: Y)", "uncultured X",
+# "environmental samples", "unclassified sequences", etc. These are never informative
+# target taxa and their removal cannot cause false negatives.
+suppress_unclassified_nodes = false
+# Flag low-count taxa whose family is absent from the sample's dominant clades.
+# A taxon is "dominant" if it has >= factor × min_cumulative_reads_for_confident_call reads.
+# E.g. default factor=10 → 30 reads needed to be dominant. Set to 0 to disable.
+incongruent_with_dominant_dominant_factor = 10
+# Minimum fraction of total sample direct reads a family must have to count as "dominant".
+# Prevents rare off-target families from self-qualifying and flagging legitimate low-count taxa.
+incongruent_dominant_fraction = 0.01
+# Scale the damage component of composite_authenticity for fungi and eukaryota.
+# 1.0 = standard weighting; 0.3 = down-weight damage, shift weight to breadth/coverage.
+# Use 0.3 for fungi ITS / protist 18S runs where 1–5 reads on a ~1 kb reference cannot
+# produce a statistically reliable damage estimate. Requires Phase 2 calibration.
+composite_damage_weight_fungi = 1.0
+
+[damage]
+# aDNA deamination damage detection from BLAST qseq/sseq alignment fields.
+# Only applies when blastn is run with --with-inspection-fields 1.
+# Number of terminal bases to examine for 5'-C→T and 3'-G→A substitutions.
+n_terminal_bases = 5
+# Damage-aware scoring mode.
+# "auto"   — detect antiquity from first-pass damage stats (requires em_iterations >= 1).
+# "ancient" — always treat the sample as ancient (correct pident for deamination).
+# "modern"  — never apply damage correction (standard pident scoring).
+damage_mode = "auto"
+# Mean damage score threshold for auto-detection. Samples whose mean_damage_score
+# exceeds this value (across classified reads) are treated as ancient.
+ancient_damage_threshold = 0.05
+
+[viewer]
+# Maximum retained alignment rows per read in the HTML/JSON evidence panel.
+max_alignment_hits_per_read = 80
+# Default display: top taxa starts at family and lower in the HTML; users can change this interactively.
+default_top_rank = "family"

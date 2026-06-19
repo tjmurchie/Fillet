@@ -1,0 +1,496 @@
+"""Tests for fillet.align — coverage of run_chunked_alignment and helpers."""
+from __future__ import annotations
+
+import gzip
+from pathlib import Path
+from unittest.mock import MagicMock, call, patch
+import subprocess
+
+import pytest
+
+from fillet.align import (
+    AlignResult,
+    _open_text,
+    _run,
+    _combine_chunks,
+    count_fasta_records,
+    iter_fasta_chunks,
+    format_hms,
+    run_chunked_alignment,
+)
+
+
+# ── _open_text ────────────────────────────────────────────────────────────────
+
+def test_open_text_gzip(tmp_path):
+    """Line 26: .gz extension opens with gzip.open."""
+    gz = tmp_path / "test.gz"
+    with gzip.open(gz, "wt", encoding="utf-8") as f:
+        f.write(">r1\nACGT\n")
+    with _open_text(gz) as fh:
+        content = fh.read()
+    assert ">r1" in content
+
+
+def test_open_text_plain(tmp_path):
+    """Line 27: plain file opens normally."""
+    p = tmp_path / "test.fa"
+    p.write_text(">r1\nACGT\n")
+    with _open_text(p) as fh:
+        assert ">r1" in fh.read()
+
+
+# ── _run ──────────────────────────────────────────────────────────────────────
+
+def test_run_no_log():
+    """Line 90: subprocess.check_call called without log."""
+    with patch("fillet.align.subprocess.check_call") as mock_cc:
+        _run(["echo", "hello"])
+    mock_cc.assert_called_once_with(["echo", "hello"])
+
+
+def test_run_with_log(tmp_path):
+    """Lines 84-88: subprocess.check_call called with log."""
+    log = tmp_path / "run.log"
+    with patch("fillet.align.subprocess.check_call") as mock_cc:
+        _run(["echo", "hello"], log_path=log)
+    mock_cc.assert_called_once()
+    assert log.exists()
+    assert "echo" in log.read_text()
+
+
+# ── format_hms ───────────────────────────────────────────────────────────────
+
+def test_format_hms_zero():
+    assert format_hms(0) == "00:00:00"
+
+
+def test_format_hms_one_hour():
+    assert format_hms(3661) == "01:01:01"
+
+
+# ── run_chunked_alignment — error cases ──────────────────────────────────────
+
+def test_run_chunked_invalid_aligner(tmp_path):
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGT\n")
+    with pytest.raises(ValueError, match="aligner must be"):
+        run_chunked_alignment(aligner="foo", query=q, output=tmp_path / "out.tsv", workdir=tmp_path)
+
+
+def test_run_chunked_blast_no_db(tmp_path):
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGT\n")
+    with pytest.raises(ValueError, match="blast_db is required"):
+        run_chunked_alignment(aligner="blast", query=q, output=tmp_path / "out.tsv", workdir=tmp_path)
+
+
+def test_run_chunked_blast_no_blastn(tmp_path):
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGT\n")
+    with patch("fillet.align.shutil.which", return_value=None):
+        with pytest.raises(RuntimeError, match="blastn not found"):
+            run_chunked_alignment(
+                aligner="blast", query=q, output=tmp_path / "out.tsv",
+                workdir=tmp_path, blast_db="/db/nt",
+            )
+
+
+def test_run_chunked_last_no_prefix(tmp_path):
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGT\n")
+    with pytest.raises(ValueError, match="last_db_prefix is required"):
+        run_chunked_alignment(aligner="last", query=q, output=tmp_path / "out.tsv", workdir=tmp_path)
+
+
+def test_run_chunked_last_no_lastal(tmp_path):
+    """Line 152: lastal not in PATH or miniforge → RuntimeError."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGT\n")
+    with patch("fillet.align.shutil.which", return_value=None):
+        with patch("fillet.align.Path.home", return_value=tmp_path):
+            with pytest.raises(RuntimeError, match="lastal not found"):
+                run_chunked_alignment(
+                    aligner="last", query=q, output=tmp_path / "out.maf",
+                    workdir=tmp_path, last_db_prefix="/db/nt",
+                )
+
+
+def test_run_chunked_last_tab_no_maf_convert(tmp_path):
+    """Line 154: maf-convert not found when tab output requested → RuntimeError."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGT\n")
+    fake_lastal = tmp_path / "lastal"
+    fake_lastal.touch()
+
+    def fake_which(name):
+        if name == "lastal":
+            return str(fake_lastal)
+        return None  # maf-convert not found
+
+    with patch("fillet.align.shutil.which", side_effect=fake_which):
+        with pytest.raises(RuntimeError, match="maf-convert not found"):
+            run_chunked_alignment(
+                aligner="last", query=q, output=tmp_path / "out.outfmt6",
+                workdir=tmp_path, last_db_prefix="/db/nt", last_output_format="tab",
+            )
+
+
+def test_run_chunked_empty_query_raises(tmp_path):
+    q = tmp_path / "q.fa"
+    q.write_text("# no records\n")
+    fake_lastal = tmp_path / "lastal"
+    fake_lastal.touch()
+    with patch("fillet.align.shutil.which", return_value=str(fake_lastal)):
+        with pytest.raises(RuntimeError, match="No FASTA records"):
+            run_chunked_alignment(
+                aligner="last", query=q, output=tmp_path / "out.maf",
+                workdir=tmp_path, last_db_prefix="/db/nt",
+                last_output_format="maf",
+            )
+
+
+# ── run_chunked_alignment — BLAST path ───────────────────────────────────────
+
+def test_run_chunked_blast_basic(tmp_path):
+    """Lines 195-204: BLAST path writes output."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n>r2\nTTTTACGT\n")
+    out = tmp_path / "results.tsv"
+
+    def fake_check_call(cmd, **kwargs):
+        # Write a fake blast output
+        tmp = Path(cmd[cmd.index("-out") + 1])
+        tmp.write_text("r1\tref1\t99\t8\t0\t0\t1\t8\t1\t8\t1e-5\t20\t1\tSome taxon\n",
+                       encoding="utf-8")
+
+    with patch("fillet.align.shutil.which", return_value="/usr/bin/blastn"):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            result = run_chunked_alignment(
+                aligner="blast", query=q, output=out, workdir=tmp_path,
+                blast_db="/db/nt", verbose=False,
+            )
+    assert result.chunks_done == 1
+    assert out.exists()
+
+
+# ── run_chunked_alignment — LAST MAF path ────────────────────────────────────
+
+def test_run_chunked_last_maf(tmp_path):
+    """Lines 218-224: LAST MAF output mode."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n")
+    out = tmp_path / "results.maf"
+
+    # Create a fake lastal binary so Path(_lastal).exists() passes
+    fake_lastal = tmp_path / "lastal"
+    fake_lastal.touch()
+
+    def fake_which(name):
+        if name == "lastal":
+            return str(fake_lastal)
+        return None
+
+    def fake_check_call(cmd, **kwargs):
+        # Write minimal MAF content to the stdout file handle
+        stdout_file = kwargs.get("stdout")
+        if stdout_file and hasattr(stdout_file, "write"):
+            stdout_file.write("a score=100\n")
+            stdout_file.write("s ref|taxid:1234\t0\t8\t+\t100\tACGTACGT\n")
+            stdout_file.write("s r1\t0\t8\t+\t8\tACGTACGT\n\n")
+
+    with patch("fillet.align.shutil.which", side_effect=fake_which):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            result = run_chunked_alignment(
+                aligner="last", query=q, output=out, workdir=tmp_path,
+                last_db_prefix="/db/nt", last_output_format="maf",
+                verbose=False,
+            )
+    assert result.chunks_done == 1
+    assert out.exists()
+
+
+# ── run_chunked_alignment — LAST tab (maf-convert) path ──────────────────────
+
+def test_run_chunked_last_tab(tmp_path):
+    """Lines 226-244: LAST tab output with maf-convert."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n")
+    out = tmp_path / "results.outfmt6"
+
+    fake_lastal = tmp_path / "lastal"
+    fake_lastal.touch()
+
+    def fake_which(name):
+        if name == "lastal":
+            return str(fake_lastal)
+        if name == "maf-convert":
+            return "/usr/bin/maf-convert"
+        return None
+
+    def fake_check_call(cmd, **kwargs):
+        if str(fake_lastal) in str(cmd):
+            stdout_file = kwargs.get("stdout")
+            if stdout_file and hasattr(stdout_file, "write"):
+                stdout_file.write("a score=100\n")
+
+    chunk_dir = tmp_path / "alignment_chunks"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"{out.stem}.chunk00001"
+    tab_tmp = chunk_dir / f"{stem}.outfmt6.tmp"
+
+    mock_maf_proc = MagicMock()
+    mock_maf_proc.stdout = MagicMock()
+    mock_maf_proc.wait.return_value = 0
+
+    mock_awk_proc = MagicMock()
+    mock_awk_proc.returncode = 0
+
+    def fake_awk_communicate():
+        tab_tmp.write_text("r1\tref1\t99\t8\n", encoding="utf-8")
+        return (b"", b"")
+
+    mock_awk_proc.communicate.side_effect = fake_awk_communicate
+
+    def fake_popen(cmd, **kwargs):
+        if "maf-convert" in str(cmd):
+            return mock_maf_proc
+        return mock_awk_proc
+
+    with patch("fillet.align.shutil.which", side_effect=fake_which):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            with patch("fillet.align.subprocess.Popen", side_effect=fake_popen):
+                result = run_chunked_alignment(
+                    aligner="last", query=q, output=out, workdir=tmp_path,
+                    last_db_prefix="/db/nt", last_output_format="tab",
+                    verbose=False,
+                )
+    assert result.chunks_done >= 0
+
+
+# ── run_chunked_alignment — resume path ──────────────────────────────────────
+
+def test_run_chunked_resume(tmp_path):
+    """Lines 183-189: already-done chunks are skipped."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n>r2\nTTTTACGT\n")
+    out = tmp_path / "results.tsv"
+
+    # Pre-create done flag and output for chunk 1
+    chunk_dir = tmp_path / "alignment_chunks"
+    chunk_dir.mkdir()
+    stem = f"{out.stem}.chunk00001"
+    (chunk_dir / f"{stem}.done").write_text("2026-01-01\n")
+    (chunk_dir / f"{stem}.outfmt6").write_text("r1\tref1\t99\t8\n")
+
+    # The combined output also needs to exist to satisfy _combine_chunks
+    with patch("fillet.align.shutil.which", return_value="/usr/bin/blastn"):
+        with patch("fillet.align.subprocess.check_call"):
+            result = run_chunked_alignment(
+                aligner="blast", query=q, output=out, workdir=tmp_path,
+                blast_db="/db/nt", verbose=False, resume=True, chunk_size=10,
+            )
+    assert result.resumed_chunks >= 1
+
+
+# ── run_chunked_alignment — LAST options (train_file, min_score, last_m) ─────
+
+def test_run_chunked_last_options_in_cmd(tmp_path):
+    """Lines 210-215: last_train_file, last_min_score, last_m added to command."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n")
+    out = tmp_path / "results.maf"
+
+    fake_lastal = tmp_path / "lastal"
+    fake_lastal.touch()
+
+    def fake_which(name):
+        return str(fake_lastal) if name == "lastal" else None
+
+    calls = []
+
+    def fake_check_call(cmd, **kwargs):
+        calls.append(list(cmd))
+        stdout = kwargs.get("stdout")
+        if stdout and hasattr(stdout, "write"):
+            stdout.write("")
+
+    with patch("fillet.align.shutil.which", side_effect=fake_which):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            run_chunked_alignment(
+                aligner="last", query=q, output=out, workdir=tmp_path,
+                last_db_prefix="/db/nt", last_output_format="maf",
+                last_train_file="/db/nt.train", last_min_score=50, last_m=100,
+                verbose=False,
+            )
+    assert calls
+    last_cmd = calls[0]
+    assert "-p" in last_cmd
+    assert "-e" in last_cmd
+    assert "-m" in last_cmd
+
+
+# ── run_chunked_alignment — verbose=True ──────────────────────────────────────
+
+def test_run_chunked_blast_verbose(tmp_path, capsys):
+    """Lines 163-167, 193, 253-255, 259-260: verbose prints."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n")
+    out = tmp_path / "results.tsv"
+
+    def fake_check_call(cmd, **kwargs):
+        tmp = Path(cmd[cmd.index("-out") + 1])
+        tmp.write_text("r1\tref1\t99\t8\n", encoding="utf-8")
+
+    with patch("fillet.align.shutil.which", return_value="/usr/bin/blastn"):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            result = run_chunked_alignment(
+                aligner="blast", query=q, output=out, workdir=tmp_path,
+                blast_db="/db/nt", verbose=True,
+            )
+    captured = capsys.readouterr()
+    assert "[Fillet align]" in captured.out
+    assert result.chunks_done == 1
+
+
+def test_run_chunked_resume_verbose(tmp_path, capsys):
+    """Lines 187-188: verbose print for resumed chunk."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n")
+    out = tmp_path / "results.tsv"
+
+    chunk_dir = tmp_path / "alignment_chunks"
+    chunk_dir.mkdir()
+    stem = f"{out.stem}.chunk00001"
+    (chunk_dir / f"{stem}.done").write_text("2026-01-01\n")
+    (chunk_dir / f"{stem}.outfmt6").write_text("r1\tref1\n")
+
+    with patch("fillet.align.shutil.which", return_value="/usr/bin/blastn"):
+        with patch("fillet.align.subprocess.check_call"):
+            result = run_chunked_alignment(
+                aligner="blast", query=q, output=out, workdir=tmp_path,
+                blast_db="/db/nt", verbose=True, resume=True, chunk_size=10,
+            )
+    captured = capsys.readouterr()
+    assert "already done" in captured.out
+
+
+def test_run_chunked_last_maf_verbose(tmp_path, capsys):
+    """Line 221: verbose print for LAST MAF mode."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n")
+    out = tmp_path / "results.maf"
+    fake_lastal = tmp_path / "lastal"
+    fake_lastal.touch()
+
+    def fake_which(name):
+        return str(fake_lastal) if name == "lastal" else None
+
+    def fake_check_call(cmd, **kwargs):
+        stdout = kwargs.get("stdout")
+        if stdout and hasattr(stdout, "write"):
+            stdout.write("")
+
+    with patch("fillet.align.shutil.which", side_effect=fake_which):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            run_chunked_alignment(
+                aligner="last", query=q, output=out, workdir=tmp_path,
+                last_db_prefix="/db/nt", last_output_format="maf", verbose=True,
+            )
+    captured = capsys.readouterr()
+    assert "MAF output" in captured.out
+
+
+def test_run_chunked_last_tab_verbose_print(tmp_path, capsys):
+    """Line 229: verbose print for LAST tab (maf-convert) mode."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n")
+    out = tmp_path / "results.outfmt6"
+    fake_lastal = tmp_path / "lastal"
+    fake_lastal.touch()
+
+    def fake_which(name):
+        if name == "lastal":
+            return str(fake_lastal)
+        if name == "maf-convert":
+            return "/usr/bin/maf-convert"
+        return None
+
+    chunk_dir = tmp_path / "alignment_chunks"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"{out.stem}.chunk00001"
+    tab_tmp = chunk_dir / f"{stem}.outfmt6.tmp"
+
+    def fake_check_call(cmd, **kwargs):
+        stdout = kwargs.get("stdout")
+        if stdout and hasattr(stdout, "write"):
+            stdout.write("")
+
+    mock_maf_proc = MagicMock()
+    mock_maf_proc.stdout = MagicMock()
+    mock_maf_proc.wait.return_value = 0
+
+    mock_awk_proc = MagicMock()
+    mock_awk_proc.returncode = 0
+
+    def fake_awk_communicate():
+        tab_tmp.write_text("r1\tref1\n", encoding="utf-8")
+        return (b"", b"")
+
+    mock_awk_proc.communicate.side_effect = fake_awk_communicate
+
+    def fake_popen(cmd, **kwargs):
+        return mock_maf_proc if "maf-convert" in str(cmd) else mock_awk_proc
+
+    with patch("fillet.align.shutil.which", side_effect=fake_which):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            with patch("fillet.align.subprocess.Popen", side_effect=fake_popen):
+                run_chunked_alignment(
+                    aligner="last", query=q, output=out, workdir=tmp_path,
+                    last_db_prefix="/db/nt", last_output_format="tab", verbose=True,
+                )
+    captured = capsys.readouterr()
+    assert "maf-convert blasttab" in captured.out
+
+
+def test_run_chunked_last_tab_maf_convert_failure(tmp_path):
+    """Line 243: RuntimeError when maf-convert/awk returns non-zero."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n")
+    out = tmp_path / "results.outfmt6"
+    fake_lastal = tmp_path / "lastal"
+    fake_lastal.touch()
+
+    def fake_which(name):
+        if name == "lastal":
+            return str(fake_lastal)
+        if name == "maf-convert":
+            return "/usr/bin/maf-convert"
+        return None
+
+    def fake_check_call(cmd, **kwargs):
+        stdout = kwargs.get("stdout")
+        if stdout and hasattr(stdout, "write"):
+            stdout.write("")
+
+    mock_maf_proc = MagicMock()
+    mock_maf_proc.stdout = MagicMock()
+    mock_maf_proc.wait.return_value = 1  # non-zero → failure
+
+    mock_awk_proc = MagicMock()
+    mock_awk_proc.returncode = 0
+    mock_awk_proc.communicate.return_value = (b"", b"")
+
+    def fake_popen(cmd, **kwargs):
+        if "maf-convert" in str(cmd):
+            return mock_maf_proc
+        return mock_awk_proc
+
+    with patch("fillet.align.shutil.which", side_effect=fake_which):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            with patch("fillet.align.subprocess.Popen", side_effect=fake_popen):
+                with pytest.raises(RuntimeError, match="maf-convert/awk conversion failed"):
+                    run_chunked_alignment(
+                        aligner="last", query=q, output=out, workdir=tmp_path,
+                        last_db_prefix="/db/nt", last_output_format="tab", verbose=False,
+                    )

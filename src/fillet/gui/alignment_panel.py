@@ -1,0 +1,802 @@
+"""AlignmentViewerPanel — pairwise BLAST alignment viewer for Fillet GUI."""
+from __future__ import annotations
+
+from typing import Dict, List, Optional
+
+try:
+    from qtpy.QtWidgets import (
+        QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
+        QTableWidget, QTableWidgetItem, QLabel, QLineEdit,
+        QTextEdit, QPushButton, QHeaderView, QAbstractItemView,
+        QApplication, QDoubleSpinBox,
+    )
+    from qtpy.QtGui import QFont, QBrush, QColor
+    from qtpy.QtCore import Qt, Signal, QThread, QObject
+except ImportError:
+    raise
+
+from .main_window import C_BG, C_TEXT, C_DIM, C_RED, C_GREEN, C_BLUE, C_YELLOW, C_ORANGE, SAMPLE_PALETTE
+
+
+# ─── Damage pattern computation ───────────────────────────────────────────────
+
+def _compute_damage_pattern(reads: List[dict], n_pos: int = 15) -> Optional[dict]:
+    """Compute per-position C→T / G→A rates (mapDamage-style) from loaded reads.
+
+    Denominators are C-positions (5') and G-positions (3') only, matching the
+    relic_lca.compute_damage_pattern() implementation.
+    """
+    ct_counts = [0] * n_pos   # C→T observations
+    ct_denoms = [0] * n_pos   # C observations (reference C at 5' pos i)
+    ga_counts = [0] * n_pos   # G→A observations
+    ga_denoms = [0] * n_pos   # G observations (reference G at 3' pos i)
+    n_reads = 0
+    for r in reads:
+        for hit in (r.get("hits") or []):
+            qseq = (hit.get("qseq") or "").upper()
+            sseq = (hit.get("sseq") or "").upper()
+            if not qseq or not sseq or len(qseq) != len(sseq):
+                continue
+            # Strip gap positions (match relic_lca behaviour)
+            pairs = [(qi, si) for qi, si in zip(qseq, sseq) if qi != "-" and si != "-"]
+            if not pairs:
+                continue
+            n_reads += 1
+            # 5' C→T: positions 1..n_pos from 5' end (gap-stripped)
+            for pos_idx, (qi, si) in enumerate(pairs[:n_pos]):
+                if si == "C":
+                    ct_denoms[pos_idx] += 1
+                    if qi == "T":
+                        ct_counts[pos_idx] += 1
+            # 3' G→A: positions 1..n_pos from 3' end (gap-stripped)
+            for pos_idx, (qi, si) in enumerate(reversed(pairs[-n_pos:])):
+                if si == "G":
+                    ga_denoms[pos_idx] += 1
+                    if qi == "A":
+                        ga_counts[pos_idx] += 1
+            break  # best hit only
+    if n_reads == 0:
+        return None
+    ct_rates = [c / d if d > 0 else 0.0 for c, d in zip(ct_counts, ct_denoms)]
+    ga_rates = [c / d if d > 0 else 0.0 for c, d in zip(ga_counts, ga_denoms)]
+    return {"ct_5p": ct_rates, "ga_3p": ga_rates, "n_reads": n_reads}
+
+
+def _render_damage_chart_html(pattern: dict) -> str:
+    """Render a compact inline damage pattern chart as HTML."""
+    ct = pattern["ct_5p"]
+    ga = pattern["ga_3p"]
+    n_pos = len(ct)
+    n_reads = pattern.get("n_reads", 0)
+    max_rate = max(max(ct), max(ga), 0.01)
+
+    bar_max_w = 24  # max bar width in pixels
+
+    def bar(rate: float, color: str) -> str:
+        w = max(1, int(bar_max_w * rate / max_rate))
+        pct = f"{rate * 100:.0f}%"
+        return (
+            f"<td style='padding:0 1px;'>"
+            f"<div style='width:{bar_max_w}px;height:10px;background:#30363d;'>"
+            f"<div style='width:{w}px;height:10px;background:{color};'></div>"
+            f"</div>"
+            f"<div style='font-size:7pt;color:#8b949e;text-align:center;'>{pct}</div>"
+            f"</td>"
+        )
+
+    # Build table: pos 1..n_pos for C→T (5') and G→A (3')
+    rows = []
+    rows.append(
+        "<table style='border-collapse:collapse; font-size:8pt;'>"
+        "<tr>"
+        "<td style='color:#4fc3f7; padding-right:8px; vertical-align:top;'>C→T 5':</td>"
+    )
+    for i in range(n_pos):
+        rows.append(bar(ct[i], "#f85149"))
+    rows.append("</tr><tr>")
+    rows.append("<td style='color:#3fb950; padding-right:8px; vertical-align:top;'>G→A 3':</td>")
+    for i in range(n_pos):
+        rows.append(bar(ga[i], "#3fb950"))
+    rows.append("</tr>")
+
+    # Position labels
+    rows.append("<tr><td></td>")
+    for i in range(n_pos):
+        rows.append(
+            f"<td style='font-size:7pt;color:#8b949e;text-align:center;padding:0 1px;'>{i+1}</td>"
+        )
+    rows.append("</tr></table>")
+    rows.append(f"<span style='color:#8b949e;font-size:8pt;'>{n_reads} reads with alignment data</span>")
+    return "".join(rows)
+
+
+def _render_length_histogram_html(reads: List[dict]) -> str:
+    """Render a read-length histogram as an HTML vertical bar chart."""
+    lengths = [int(r.get("read_len") or 0) for r in reads if r.get("read_len")]
+    if not lengths:
+        return f"<span style='color:#8b949e; font-size:8pt;'>No length data</span>"
+
+    # 7 bins: 0-29, 30-59, 60-89, 90-119, 120-149, 150-199, ≥200
+    edges = [0, 30, 60, 90, 120, 150, 200]
+    labels = ["0", "30", "60", "90", "120", "150", "≥200"]
+    bins = [0] * len(edges)
+    for ln in lengths:
+        idx = len(edges) - 1
+        for i, e in enumerate(edges):
+            if ln < (edges[i + 1] if i + 1 < len(edges) else 10**9):
+                idx = i
+                break
+        bins[idx] += 1
+
+    max_count = max(bins) if bins else 1
+    bar_max_h = 30   # px, height of tallest bar
+    bar_w = 14       # px per bar
+    col = "#4fc3f7"
+    DIM = "#8b949e"
+
+    # Build nested-table bars (outer row = vertical bars, inner table = space + bar)
+    cells = []
+    for i, count in enumerate(bins):
+        bar_h = max(1, int(bar_max_h * count / max_count)) if count > 0 else 0
+        space_h = bar_max_h - bar_h
+        cells.append(
+            f"<td style='width:{bar_w}px; padding:0 1px; vertical-align:bottom;'>"
+            f"<table width='{bar_w}' cellpadding='0' cellspacing='0'>"
+            f"<tr><td style='height:{space_h}px;'></td></tr>"
+            f"<tr><td style='height:{bar_h}px; background:{col};'></td></tr>"
+            f"</table></td>"
+        )
+
+    label_cells = "".join(
+        f"<td style='text-align:center; font-size:6pt; color:{DIM}; padding:0 1px;'>{lbl}</td>"
+        for lbl in labels
+    )
+    count_cells = "".join(
+        f"<td style='text-align:center; font-size:6pt; color:{DIM}; padding:0 1px;'>{c}</td>"
+        for c in bins
+    )
+
+    n = len(lengths)
+    mean_len = sum(lengths) // n if n else 0
+    return (
+        f"<span style='font-size:8pt; color:{DIM};'>Lengths (n={n}, mean={mean_len}bp):</span>"
+        f"<table cellpadding='0' cellspacing='0'>"
+        f"<tr>{''.join(cells)}</tr>"
+        f"<tr>{label_cells}</tr>"
+        f"</table>"
+    )
+
+
+class _NumericItem(QTableWidgetItem):
+    """QTableWidgetItem that sorts numerically (missing/dash → 0)."""
+    def __lt__(self, other):
+        def _v(item):
+            try:
+                return float(item.text().replace("—", "0"))
+            except (ValueError, AttributeError):
+                return 0.0
+        return _v(self) < _v(other)
+
+
+# ─── Worker ───────────────────────────────────────────────────────────────────
+
+_READ_CAP = 500
+
+
+class _LoadWorker(QObject):
+    finished = Signal(list, int)   # (reads, total_before_sample_filter)
+    error    = Signal(str)
+    progress = Signal(int, int)    # (current_step, total_steps)
+
+    def __init__(self, db_path: str, taxids: List[str], selected_samples: Optional[List[str]]):
+        super().__init__()
+        self._db_path = db_path
+        self._taxids = taxids
+        self._selected = selected_samples
+
+    def run(self) -> None:
+        import logging
+        _log = logging.getLogger("fillet.gui.alignment")
+        _log.debug("_LoadWorker starting taxids=%s", self._taxids)
+        try:
+            from ..viewer_sqlite import ViewerDB
+            db = ViewerDB(self._db_path)
+            try:
+                self.progress.emit(0, 3)
+                reads = db.reads(self._taxids, sample="__ALL__", limit=_READ_CAP, descendants=True)
+                self.progress.emit(2, 3)
+                total_fetched = len(reads)
+                if self._selected is not None:
+                    sel = set(self._selected)
+                    reads = [r for r in reads if r.get("sample_id") in sel]
+                _log.debug("_LoadWorker done: %d reads", len(reads))
+                self.progress.emit(3, 3)
+                self.finished.emit(reads, total_fetched)
+            finally:
+                db.con.close()
+        except Exception as exc:
+            import traceback as _tb
+            _log.error("_LoadWorker error: %s\n%s", exc, _tb.format_exc())
+            self.error.emit(str(exc))
+
+
+# ─── Alignment rendering ──────────────────────────────────────────────────────
+
+def _html_escape(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _render_alignment_html(read: dict) -> str:
+    """Return HTML string for the alignment display area."""
+    rid = read.get("read_id") or "?"
+    rlen = read.get("read_len") or 0
+    post = float(read.get("posterior") or 0)
+    dmg = float(read.get("damage_score") or 0)
+    sid = read.get("sample_id") or "?"
+    assigned = read.get("assigned_name") or read.get("assigned_taxid") or "?"
+    status = read.get("status") or ""
+    em = read.get("em_refined", False)
+
+    em_tag = " <span style='color:#bc8cff;'>[em_refined]</span>" if em else ""
+    status_tag = (
+        f"  <span style='color:#d29922;'>{_html_escape(status)}</span>" if status else ""
+    )
+
+    lines: List[str] = [
+        f"<span style='color:#4fc3f7;'>Read:</span>   {_html_escape(rid)}"
+        f" | {rlen}bp"
+        f" | posterior=<b>{post:.3f}</b>"
+        f" | damage={dmg:.3f}{em_tag}",
+        f"<span style='color:#4fc3f7;'>Sample:</span> {_html_escape(sid)}"
+        f"  →  {_html_escape(assigned)}{status_tag}",
+    ]
+
+    hits = read.get("hits") or []
+    if not hits:
+        lines.append("")
+        lines.append("<span style='color:#8b949e;'>No alignment data (cap40 BLAST format)</span>")
+        return "<br>".join(lines)
+
+    n_hits = len(hits)
+    for hit_i, hit in enumerate(hits):
+        qseq: str = hit.get("qseq") or ""
+        sseq: str = hit.get("sseq") or ""
+
+        subj_title = (hit.get("subject_name") or hit.get("stitle") or hit.get("sscinames")
+                      or (read.get("best_hit_name") if hit_i == 0 else None)
+                      or hit.get("sacc") or hit.get("sseqid") or "?")
+        pident = float(hit.get("pident") or (read.get("best_pident") if hit_i == 0 else 0) or 0)
+        bitscore = float(hit.get("bitscore") or (read.get("best_bitscore") if hit_i == 0 else 0) or 0)
+        strand = hit.get("sstrand") or "plus"
+        sstart = int(hit.get("sstart") or (read.get("best_sstart") if hit_i == 0 else 0) or 0)
+        send = int(hit.get("send") or (read.get("best_send") if hit_i == 0 else 0) or 0)
+        taxon_name = hit.get("taxon_name") or hit.get("sscinames") or ""
+
+        if len(subj_title) > 60:
+            subj_title = subj_title[:57] + "..."
+
+        taxon_suffix = f"  [{_html_escape(taxon_name)}]" if taxon_name else ""
+        hit_label = (
+            f"Hit {hit_i + 1}/{n_hits}" if n_hits > 1 else "Hit"
+        )
+        sep_color = "#4fc3f7" if hit_i == 0 else "#586e75"
+        lines.append(
+            f"<span style='color:{sep_color};'>"
+            f"─── {hit_label} ───────────────────────</span>"
+        )
+        lines.append(
+            f"<span style='color:#4fc3f7;'>{hit_label}:</span>   "
+            f"{_html_escape(subj_title)}{taxon_suffix}"
+            f" | pident={pident:.1f}%"
+            f" | bs={bitscore:.1f}"
+        )
+        lines.append(
+            f"<span style='color:#4fc3f7;'>Strand:</span> {strand}"
+            f" | Ref pos: {sstart}–{send}"
+        )
+
+        if not qseq or not sseq:
+            lines.append("<span style='color:#8b949e;'>  (no sequence data — cap40 format)</span>")
+        else:
+            lines.append("")
+            lines.extend(_render_pairwise(qseq, sseq))
+
+    return "<br>".join(lines)
+
+
+def _render_pairwise(qseq: str, sseq: str, width: int = 80) -> List[str]:
+    """Render a BLAST pairwise alignment with damage highlighting.
+
+    C→T at 5' (first 10 pos): ref C red, query T cyan.
+    G→A at 3' (last 10 pos):  ref G red, query A cyan.
+    Returned as a list of HTML strings (one per logical row).
+    """
+    n = min(len(qseq), len(sseq))
+    if n == 0:
+        return ["<span style='color:#8b949e;'>Empty alignment</span>"]
+
+    q = qseq[:n].upper()
+    s = sseq[:n].upper()
+
+    # Pre-compute damage position sets
+    ct5p: set = set()   # positions (0-based) of C→T at 5' end (first 10)
+    ga3p: set = set()   # positions (0-based) of G→A at 3' end (last 10)
+
+    for i in range(min(10, n)):
+        if s[i] == "C" and q[i] == "T":
+            ct5p.add(i)
+
+    for j in range(min(10, n)):
+        i = n - 1 - j
+        if s[i] == "G" and q[i] == "A":
+            ga3p.add(i)
+
+    # Build per-character HTML for ref (sseq) and query (qseq)
+    ref_html: List[str] = []
+    qry_html: List[str] = []
+    mch_html: List[str] = []
+
+    for i in range(n):
+        sc = s[i]
+        qc = q[i]
+
+        if i in ct5p:
+            ref_html.append(f"<span style='color:#f85149;'>{sc}</span>")
+            qry_html.append(f"<span style='color:#4fc3f7;'>{qc}</span>")
+        elif i in ga3p:
+            ref_html.append(f"<span style='color:#f85149;'>{sc}</span>")
+            qry_html.append(f"<span style='color:#4fc3f7;'>{qc}</span>")
+        else:
+            ref_html.append(_html_escape(sc))
+            qry_html.append(_html_escape(qc))
+
+        if sc == "-" or qc == "-":
+            mch_html.append(" ")
+        elif sc == qc:
+            mch_html.append("|")
+        else:
+            mch_html.append(".")
+
+    # Wrap to `width` characters per block
+    prefix_ref = "Ref  5'-"
+    prefix_mch = "        "
+    prefix_qry = "Read 5'-"
+    suffix = "-3'"
+    indent = " " * len(prefix_ref)
+    result_lines: List[str] = []
+
+    for start in range(0, n, width):
+        end = min(start + width, n)
+        ref_block = "".join(ref_html[start:end])
+        mch_block = "".join(mch_html[start:end])
+        qry_block = "".join(qry_html[start:end])
+
+        result_lines.append(
+            f"<span style='color:#8b949e;'>{prefix_ref}</span>{ref_block}"
+            f"<span style='color:#8b949e;'>{suffix}</span>"
+        )
+        result_lines.append(
+            f"<span style='color:#30363d;'>{prefix_mch}</span>"
+            f"<span style='color:#8b949e;'>{_html_escape(mch_block)}</span>"
+        )
+        result_lines.append(
+            f"<span style='color:#8b949e;'>{prefix_qry}</span>{qry_block}"
+            f"<span style='color:#8b949e;'>{suffix}</span>"
+        )
+        result_lines.append("")  # blank line between blocks
+
+    # Damage annotation
+    dmg_notes: List[str] = []
+    if ct5p:
+        pos_str = ",".join(str(p + 1) for p in sorted(ct5p))
+        dmg_notes.append(f"C→T damage at 5' pos {pos_str}")
+    if ga3p:
+        pos_str = ",".join(str(n - p) for p in sorted(ga3p, reverse=True))
+        dmg_notes.append(f"G→A damage at 3' pos {pos_str}")
+    if dmg_notes:
+        result_lines.append(
+            f"<span style='color:#8b949e;'>{indent}[{'; '.join(dmg_notes)}]</span>"
+        )
+
+    return result_lines
+
+
+# ─── Main panel ───────────────────────────────────────────────────────────────
+
+class AlignmentViewerPanel(QWidget):
+    """Pairwise alignment viewer: top = read table, bottom = alignment display."""
+
+    read_selected = Signal(dict)
+    load_finished = Signal()
+    progress      = Signal(int, int)   # (current_step, total_steps)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+        self._reads: List[dict] = []
+        self._filtered: List[dict] = []
+        self._thread: Optional[QThread] = None
+        self._worker: Optional[_LoadWorker] = None
+        self._taxon_name: str = ""
+        self._min_damage_filter: float = 0.0
+        self._db = None   # set by load_reads; used by find_by_id
+        self._total_fetched: int = 0
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+
+        # ── Top controls bar ─────────────────────────────────────────────────
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(8)
+
+        self._count_label = QLabel("No reads loaded")
+        self._count_label.setStyleSheet(f"color: {C_DIM.name()};")
+        self._count_label.setToolTip(
+            "Number of reads shown / total loaded for this taxon.\n"
+            "The table is capped at 10,000 rows; use filters to narrow results."
+        )
+        ctrl.addWidget(self._count_label)
+
+        ctrl.addStretch()
+
+        self._filter_edit = QLineEdit()
+        self._filter_edit.setPlaceholderText("Filter by read ID…")
+        self._filter_edit.setFixedWidth(180)
+        self._filter_edit.setFixedHeight(26)
+        self._filter_edit.setToolTip(
+            "Type to filter the read table by partial read ID match.\n"
+            "Use 'Find by ID' to search the full database for a specific read."
+        )
+        self._filter_edit.textChanged.connect(self._apply_filter)
+        ctrl.addWidget(self._filter_edit)
+
+        dmg_lbl = QLabel("Min damage:")
+        dmg_lbl.setStyleSheet(f"color: {C_DIM.name()};")
+        ctrl.addWidget(dmg_lbl)
+        self._dmg_spin = QDoubleSpinBox()
+        self._dmg_spin.setRange(0.0, 1.0)
+        self._dmg_spin.setSingleStep(0.05)
+        self._dmg_spin.setDecimals(2)
+        self._dmg_spin.setValue(0.0)
+        self._dmg_spin.setFixedHeight(26)
+        self._dmg_spin.setFixedWidth(70)
+        self._dmg_spin.setToolTip("Show only reads with damage ≥ this value (0 = show all)")
+        self._dmg_spin.valueChanged.connect(self._on_min_damage_changed)
+        ctrl.addWidget(self._dmg_spin)
+
+        self._find_btn = QPushButton("Find by ID…")
+        self._find_btn.setFixedHeight(26)
+        self._find_btn.setToolTip("Search the database for a read by exact or partial ID")
+        self._find_btn.clicked.connect(self._find_read_by_id)
+        ctrl.addWidget(self._find_btn)
+
+        self._copy_btn = QPushButton("Copy FASTA")
+        self._copy_btn.setFixedHeight(26)
+        self._copy_btn.setToolTip(
+            "Copy the selected read's sequence to the clipboard in FASTA format."
+        )
+        self._copy_btn.clicked.connect(self._copy_fasta)
+        ctrl.addWidget(self._copy_btn)
+
+        layout.addLayout(ctrl)
+
+        # ── Splitter ─────────────────────────────────────────────────────────
+        splitter = QSplitter(Qt.Vertical)
+        layout.addWidget(splitter, stretch=1)
+
+        # Top half: read table
+        self._table = QTableWidget()
+        self._table.setColumnCount(9)
+        self._table.setHorizontalHeaderLabels(
+            ["Sample", "Read ID", "Length", "Assignment", "LCA taxid", "Posterior", "Damage", "Alns", "Status"]
+        )
+        self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._table.setAlternatingRowColors(True)
+        self._table.setSortingEnabled(True)
+        self._table.verticalHeader().setVisible(False)
+        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self._table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self._table.horizontalHeader().setSectionResizeMode(8, QHeaderView.Stretch)
+        # Set tooltips on column headers
+        headers = self._table.horizontalHeader()
+        _col_tips = [
+            "Sample ID this read belongs to",
+            "Unique read identifier",
+            "Read length (bp)",
+            "Taxon name assigned by RELIC-LCA",
+            "NCBI taxon ID of the LCA assignment",
+            "Posterior probability of the LCA assignment (0–1)",
+            "Ancient DNA damage score (C→T / G→A rate)",
+            "Number of LAST alignment hits for this read",
+            "Assignment status: assigned, conflicted, or unclassified",
+        ]
+        for i, tip in enumerate(_col_tips):
+            item = self._table.horizontalHeaderItem(i)
+            if item:
+                item.setToolTip(tip)
+        self._table.itemSelectionChanged.connect(self._on_row_selected)
+        splitter.addWidget(self._table)
+
+        # Bottom half: alignment display
+        self._aln_view = QTextEdit()
+        self._aln_view.setReadOnly(True)
+        self._aln_view.setFont(QFont("Consolas", 9))
+        self._aln_view.setStyleSheet("background: #0d1117; color: #e6edf3;")
+        self._aln_view.setPlaceholderText("Select a read to view its alignment.")
+        self._aln_view.setToolTip(
+            "LAST alignment detail for the selected read.\n"
+            "Each block shows: read sequence (top), reference sequence (bottom), "
+            "match line (middle), score, E-value, identity, and alignment length.\n"
+            "Multiple blocks = multiple alignment hits to different references."
+        )
+        splitter.addWidget(self._aln_view)
+
+        splitter.setSizes([300, 220])
+
+    # ─── Public API ───────────────────────────────────────────────────────────
+
+    def load_reads(
+        self,
+        taxids: List[str],
+        taxon_name: str,
+        db,
+        selected_samples: Optional[List[str]] = None,
+    ) -> None:
+        """Load reads asynchronously; populate table on completion."""
+        self._db = db
+        self._taxon_name = taxon_name
+        self._count_label.setText("Loading…")
+        self._table.setRowCount(0)
+        self._aln_view.clear()
+        self._reads = []
+        self._filtered = []
+
+        # Cancel any running thread (requestInterruption so the worker can exit its
+        # query loop; short wait only — don't block the UI thread)
+        try:
+            if self._thread is not None and self._thread.isRunning():
+                self._thread.requestInterruption()
+                self._thread.quit()
+                self._thread.wait(300)
+        except RuntimeError:
+            pass
+        self._thread = None
+        self._worker = None
+
+        thread = QThread(self)
+        worker = _LoadWorker(db.path, taxids, selected_samples)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_loaded)
+        worker.error.connect(self._on_load_error)
+        worker.progress.connect(self.progress)
+        worker.finished.connect(thread.quit)
+        worker.error.connect(thread.quit)
+        thread.finished.connect(self._clear_thread)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        self._thread = thread
+        self._worker = worker
+        thread.start()
+
+    def _clear_thread(self) -> None:
+        self._thread = None
+        self._worker = None
+
+    def clear(self) -> None:
+        """Clear all data and show placeholder state."""
+        try:
+            if self._thread is not None and self._thread.isRunning():
+                self._thread.quit()
+                self._thread.wait(1000)
+        except RuntimeError:
+            pass
+        self._thread = None
+        self._worker = None
+        self._reads = []
+        self._filtered = []
+        self._taxon_name = ""
+        self._min_damage_filter = 0.0
+        self._total_fetched = 0
+        self._table.setRowCount(0)
+        self._aln_view.clear()
+        self._count_label.setText("No reads loaded")
+        self._filter_edit.clear()
+        self._dmg_spin.setValue(0.0)
+
+    # ─── Slots ────────────────────────────────────────────────────────────────
+
+    def _on_loaded(self, reads: List[dict], total_fetched: int) -> None:
+        reads.sort(key=lambda r: float(r.get("posterior") or 0), reverse=True)
+        self._reads = reads
+        self._total_fetched = total_fetched
+        self._apply_filter(self._filter_edit.text())
+        self.load_finished.emit()
+
+    def _on_load_error(self, msg: str) -> None:
+        self._count_label.setText(f"Error: {msg}")
+        self.load_finished.emit()
+
+    def _on_min_damage_changed(self, value: float) -> None:
+        self._min_damage_filter = value
+        self._apply_filter(self._filter_edit.text())
+
+    def _apply_filter(self, text: str) -> None:
+        q = text.strip().lower()
+        min_dmg = self._min_damage_filter
+        self._filtered = [
+            r for r in self._reads
+            if (not q or q in (r.get("read_id") or "").lower())
+            and float(r.get("damage_score") or 0) >= min_dmg
+        ]
+        self._populate_table()
+
+    def _populate_table(self) -> None:
+        reads = self._filtered
+        name = self._taxon_name or "selected taxon"
+        n = len(reads)
+        total = len(self._reads)
+        cap_suffix = f" — cap {_READ_CAP}" if self._total_fetched >= _READ_CAP else ""
+        if n == total:
+            self._count_label.setText(
+                f"{n} read{'s' if n != 1 else ''} for {name} (descendants incl.{cap_suffix})"
+            )
+        else:
+            self._count_label.setText(
+                f"{n} of {total} read{'s' if total != 1 else ''} for {name} (filtered{cap_suffix})"
+            )
+
+        self._table.setSortingEnabled(False)
+        self._table.setRowCount(n)
+
+        for row, r in enumerate(reads):
+            post = float(r.get("posterior") or 0)
+            dmg = float(r.get("damage_score") or 0)
+            status = r.get("status") or ""
+            read_len = r.get("read_len") or 0
+
+            color = _read_color(post, dmg, status)
+
+            n_alns = len(r.get("hits") or [])
+
+            cell_specs = [
+                (QTableWidgetItem, r.get("sample_id") or ""),
+                (QTableWidgetItem, r.get("read_id") or ""),
+                (_NumericItem, str(read_len)),
+                (QTableWidgetItem, r.get("assigned_name") or r.get("assigned_taxid") or "?"),
+                (QTableWidgetItem, str(r.get("assigned_taxid") or "")),
+                (_NumericItem, f"{post:.3f}"),
+                (_NumericItem, f"{dmg:.3f}" if dmg > 0 else "—"),
+                (_NumericItem, str(n_alns)),
+                (QTableWidgetItem, status),
+            ]
+
+            for col, (cls, text) in enumerate(cell_specs):
+                item = cls(text)
+                item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+                item.setForeground(QBrush(color))
+                item.setData(Qt.UserRole, r)
+                self._table.setItem(row, col, item)
+
+        self._table.setSortingEnabled(True)
+        self._table.resizeColumnsToContents()
+        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self._table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self._table.horizontalHeader().setSectionResizeMode(8, QHeaderView.Stretch)
+        self._aln_view.clear()
+
+    def _on_row_selected(self) -> None:
+        rows = self._table.selectedItems()
+        if not rows:
+            return
+        read = rows[0].data(Qt.UserRole)
+        if read is None:
+            return
+        self.read_selected.emit(read)
+        html = _render_alignment_html(read)
+        self._aln_view.setHtml(
+            f"<html><body style='background:#0d1117; color:#e6edf3; "
+            f"font-family:Consolas,monospace; font-size:9pt; white-space:pre;'>"
+            f"{html}</body></html>"
+        )
+
+    def _find_read_by_id(self) -> None:
+        """Prompt for a read ID, search the DB, and display the matching read."""
+        from qtpy.QtWidgets import QInputDialog, QMessageBox
+        if self._db is None:
+            QMessageBox.information(self, "No data", "Open a taxon in the alignment viewer first.")
+            return
+        read_id, ok = QInputDialog.getText(
+            self, "Find read by ID", "Enter read ID (exact or partial):"
+        )
+        if not ok or not read_id.strip():
+            return
+        query = read_id.strip().lower()
+        # First search among already-loaded reads
+        for r in self._reads:
+            if query in (r.get("read_id") or "").lower():
+                self._show_read_in_view(r)
+                return
+        # Fall back: query DB directly via SQL
+        try:
+            rows = self._db.con.execute(
+                "SELECT payload_json FROM read_assignment WHERE read_id LIKE ? LIMIT 50",
+                (f"%{read_id.strip()}%",),
+            ).fetchall()
+        except Exception as exc:
+            QMessageBox.warning(self, "Search error", str(exc))
+            return
+        if not rows:
+            QMessageBox.information(self, "Not found", f"No reads matching '{read_id}' found in database.")
+            return
+        import json as _json
+        found = [_json.loads(r[0]) for r in rows]
+        # If multiple matches, show all in table; highlight first
+        if len(found) == 1:
+            self._reads = found
+            self._filtered = found
+            self._populate_table()
+            self._show_read_in_view(found[0])
+        else:
+            self._reads = found
+            self._apply_filter("")
+            self._count_label.setText(f"{len(found)} reads matching '{read_id}'")
+
+    def _show_read_in_view(self, read: dict) -> None:
+        """Select and display a single read in the alignment view."""
+        html = _render_alignment_html(read)
+        self._aln_view.setHtml(
+            f"<html><body style='background:#0d1117; color:#e6edf3; "
+            f"font-family:Consolas,monospace; font-size:9pt; white-space:pre;'>"
+            f"{html}</body></html>"
+        )
+        # Highlight in table if visible
+        rid = read.get("read_id") or ""
+        for row in range(self._table.rowCount()):
+            item = self._table.item(row, 1)
+            if item and item.text() == rid:
+                self._table.selectRow(row)
+                self._table.scrollToItem(item)
+                break
+        self.read_selected.emit(read)
+
+    def _copy_fasta(self) -> None:
+        rows = self._table.selectedItems()
+        reads_to_copy = (
+            [rows[0].data(Qt.UserRole)]
+            if rows and rows[0].data(Qt.UserRole)
+            else self._filtered
+        )
+        if not reads_to_copy:
+            return
+        lines: List[str] = []
+        for r in reads_to_copy:
+            rid = r.get("read_id") or "read"
+            sid = r.get("sample_id") or ""
+            taxid = r.get("assigned_taxid") or ""
+            post = float(r.get("posterior") or 0)
+            seq = r.get("read_sequence") or ""
+            lines.append(
+                f">{sid}|{rid}|taxid={taxid}|posterior={post:.4f}"
+            )
+            lines.append(seq or "N")
+        QApplication.clipboard().setText("\n".join(lines))
+
+
+# ─── Helper ───────────────────────────────────────────────────────────────────
+
+def _read_color(posterior: float, damage: float, status: str) -> QColor:
+    if "phylo_isolated" in status or "low_read_support" in status:
+        return C_RED
+    if "conflicted" in status or "incongruent" in status or "chimeric" in status:
+        return QColor("#f0883e")  # C_ORANGE
+    if posterior >= 0.9 and damage >= 0.1:
+        return C_GREEN
+    if posterior >= 0.9:
+        return C_BLUE
+    if posterior >= 0.5:
+        return C_YELLOW
+    return C_DIM

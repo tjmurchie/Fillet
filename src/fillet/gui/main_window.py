@@ -1,0 +1,8299 @@
+"""Fillet main application window — MEGAN7-style aDNA browser."""
+from __future__ import annotations
+
+import hashlib
+import math
+import json
+from pathlib import Path
+from typing import Dict, List, Optional, Set
+
+from qtpy.QtWidgets import (
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QTreeWidget, QTreeWidgetItem, QTableWidget, QTableWidgetItem,
+    QListWidget, QListWidgetItem,
+    QDockWidget, QLabel, QComboBox, QFrame, QSizePolicy,
+    QPushButton, QToolBar, QFileDialog, QMessageBox,
+    QScrollArea, QHeaderView, QAbstractItemView,
+    QStackedWidget, QTextEdit, QApplication,
+    QCheckBox, QProgressBar, QGraphicsView, QLineEdit,
+    QShortcut, QSpinBox, QDoubleSpinBox, QInputDialog, QMenu, QAction,
+    QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QTabWidget,
+    QPlainTextEdit,
+)
+from qtpy.QtGui import (
+    QIcon, QPixmap, QPainter, QColor, QBrush, QPen,
+    QFont, QKeySequence, QDesktopServices,
+)
+from qtpy.QtCore import Qt, QSize, QRect, QPoint, QSettings, Signal, QTimer, QUrl, QObject, QThread
+
+
+# ─── Colour scheme ────────────────────────────────────────────────────────────
+C_BG      = QColor("#0d1220")   # deep navy — logo background
+C_PANEL   = QColor("#131a28")   # slightly lighter navy — panel surfaces
+C_BORDER  = QColor("#2c3a4a")   # blue-grey border
+C_TEXT    = QColor("#e6edf3")   # near-white text
+C_DIM     = QColor("#7890a0")   # muted blue-grey — empty/unclassified nodes
+C_BLUE    = QColor("#3498e0")   # logo blue (mammoth / left DNA strand)
+C_GREEN   = QColor("#50b840")   # logo green (plant / upper DNA strand)
+C_YELLOW  = QColor("#c8a010")   # logo gold (chanterelle mushroom)
+C_ORANGE  = QColor("#e08028")   # logo orange (ant / fish highlight accents)
+C_RED     = QColor("#e03838")   # logo red (Amanita mushroom cap)
+C_PURPLE  = QColor("#20c0b0")   # logo teal (right DNA strand / teal fish)
+
+# Tree-panel-specific color overrides (can differ from main panel theme)
+# apply_tree_style() mutates these; tree_graphics.py imports and uses them.
+C_TREE_BG   = QColor("#0d1220")
+C_TREE_TEXT = QColor("#e6edf3")
+C_TREE_DIM  = QColor("#7890a0")
+
+# Sample colours follow the logo's visual circuit: blue → teal → green → orange
+# → gold → red, then lighter muted variants for samples 7-12.
+SAMPLE_PALETTE = [
+    QColor("#3498e0"),   # logo blue
+    QColor("#20c0b0"),   # logo teal
+    QColor("#50b840"),   # logo green
+    QColor("#e08028"),   # logo orange
+    QColor("#c8a010"),   # logo gold
+    QColor("#e03838"),   # logo red
+    QColor("#6ab8ec"),   # light blue
+    QColor("#78d490"),   # light green
+    QColor("#f0a858"),   # light orange
+    QColor("#50d0c0"),   # light teal
+    QColor("#a8c840"),   # yellow-green
+    QColor("#e88888"),   # light red
+]
+
+# ─── Colour themes ────────────────────────────────────────────────────────────
+# Each theme mutates the QColor singletons above in-place, so imported
+# references in tree_graphics.py etc. see the change without re-import.
+
+THEMES: Dict[str, dict] = {
+    "Dark Navy": {
+        "C_BG":    "#0d1220", "C_PANEL": "#131a28",
+        "C_BORDER":"#2c3a4a", "C_TEXT":  "#e6edf3", "C_DIM": "#7890a0",
+        "qt_window":"#1c1c2a", "qt_base": "#16161f", "qt_alt": "#23233a",
+        "qt_tip":  "#2c2c3e", "qt_btn":  "#2c2c3e",
+        "qt_high": "#0078d7", "qt_text": "#dcdce0",
+    },
+    "Dark Graphite": {
+        "C_BG":    "#1e1e1e", "C_PANEL": "#252526",
+        "C_BORDER":"#4a4a4a", "C_TEXT":  "#d4d4d4", "C_DIM": "#858585",
+        "qt_window":"#252526", "qt_base": "#1e1e1e", "qt_alt": "#2a2a2b",
+        "qt_tip":  "#3c3c3c", "qt_btn":  "#3c3c3c",
+        "qt_high": "#007acc", "qt_text": "#d4d4d4",
+    },
+    "Solarized Dark": {
+        "C_BG":    "#002b36", "C_PANEL": "#073642",
+        "C_BORDER":"#586e75", "C_TEXT":  "#eee8d5", "C_DIM": "#93a1a1",
+        "qt_window":"#073642", "qt_base": "#002b36", "qt_alt": "#073642",
+        "qt_tip":  "#0a4555", "qt_btn":  "#0a4555",
+        "qt_high": "#268bd2", "qt_text": "#eee8d5",
+    },
+    "Dracula": {
+        "C_BG":    "#282a36", "C_PANEL": "#313244",
+        "C_BORDER":"#44475a", "C_TEXT":  "#f8f8f2", "C_DIM": "#6272a4",
+        "qt_window":"#313244", "qt_base": "#282a36", "qt_alt": "#343645",
+        "qt_tip":  "#3c3e4e", "qt_btn":  "#44475a",
+        "qt_high": "#bd93f9", "qt_text": "#f8f8f2",
+    },
+    "Light Classic": {
+        "C_BG":    "#ffffff", "C_PANEL": "#f5f7fa",
+        "C_BORDER":"#d0d7de", "C_TEXT":  "#24292f", "C_DIM": "#6e7781",
+        "qt_window":"#f0f2f5", "qt_base": "#ffffff", "qt_alt": "#f6f8fa",
+        "qt_tip":  "#fffbe6", "qt_btn":  "#eaeef2",
+        "qt_high": "#0969da", "qt_text": "#24292f",
+    },
+    "Solarized Light": {
+        "C_BG":    "#fdf6e3", "C_PANEL": "#eee8d5",
+        "C_BORDER":"#cdc9bc", "C_TEXT":  "#073642", "C_DIM": "#93a1a1",
+        "qt_window":"#eee8d5", "qt_base": "#fdf6e3", "qt_alt": "#f4efdc",
+        "qt_tip":  "#fdf6e3", "qt_btn":  "#e5dfc8",
+        "qt_high": "#268bd2", "qt_text": "#073642",
+    },
+}
+
+# Per-panel tree view style presets — override C_TREE_BG/TEXT/DIM independent of main theme.
+_TREE_STYLES: Dict[str, Optional[dict]] = {
+    "Auto (match theme)": None,
+    "White":             {"bg": "#ffffff", "text": "#24292f", "dim": "#6e7781"},
+    "Light grey":        {"bg": "#f0f2f5", "text": "#24292f", "dim": "#6e7781"},
+    "Dark navy":         {"bg": "#0d1220", "text": "#e6edf3", "dim": "#7890a0"},
+    "Dark graphite":     {"bg": "#1e1e1e", "text": "#d4d4d4", "dim": "#858585"},
+}
+
+
+def apply_theme(name: str) -> None:
+    """Mutate the module-level QColor singletons to match the named theme and update Qt palette."""
+    t = THEMES.get(name, THEMES["Dark Navy"])
+    C_BG.setNamedColor(t["C_BG"])
+    C_PANEL.setNamedColor(t["C_PANEL"])
+    C_BORDER.setNamedColor(t["C_BORDER"])
+    C_TEXT.setNamedColor(t["C_TEXT"])
+    C_DIM.setNamedColor(t["C_DIM"])
+    # Default: tree panel follows main theme (apply_tree_style may override afterward)
+    C_TREE_BG.setNamedColor(t["C_BG"])
+    C_TREE_TEXT.setNamedColor(t["C_TEXT"])
+    C_TREE_DIM.setNamedColor(t["C_DIM"])
+
+    from qtpy.QtWidgets import QApplication
+    from qtpy.QtGui import QPalette
+    app = QApplication.instance()
+    if app is None:
+        return
+    pal = QPalette()
+    pal.setColor(QPalette.Window,          QColor(t["qt_window"]))
+    pal.setColor(QPalette.WindowText,      QColor(t["qt_text"]))
+    pal.setColor(QPalette.Base,            QColor(t["qt_base"]))
+    pal.setColor(QPalette.AlternateBase,   QColor(t["qt_alt"]))
+    pal.setColor(QPalette.ToolTipBase,     QColor(t["qt_tip"]))
+    pal.setColor(QPalette.ToolTipText,     QColor(t["qt_text"]))
+    pal.setColor(QPalette.Text,            QColor(t["qt_text"]))
+    pal.setColor(QPalette.Button,          QColor(t["qt_btn"]))
+    pal.setColor(QPalette.ButtonText,      QColor(t["qt_text"]))
+    pal.setColor(QPalette.BrightText,      QColor("#ff6464"))
+    pal.setColor(QPalette.Link,            QColor("#4fc3f7"))
+    pal.setColor(QPalette.Highlight,       QColor(t["qt_high"]))
+    pal.setColor(QPalette.HighlightedText, QColor("#ffffff"))
+    pal.setColor(QPalette.Mid,             QColor(t["qt_btn"]))
+    pal.setColor(QPalette.Shadow,          QColor("#000000"))
+    app.setPalette(pal)
+
+
+def apply_tree_style(style: str, theme_name: str = "Dark Navy") -> None:
+    """Mutate C_TREE_BG/TEXT/DIM to reflect the chosen tree-panel style.
+
+    Call this after apply_theme() so overrides take effect.
+    'Auto (match theme)' syncs to whatever the main theme set.
+    """
+    ts = _TREE_STYLES.get(style)
+    if ts is None:
+        # Auto: re-sync from main theme (apply_theme already did this, nothing extra needed)
+        t = THEMES.get(theme_name, THEMES["Dark Navy"])
+        C_TREE_BG.setNamedColor(t["C_BG"])
+        C_TREE_TEXT.setNamedColor(t["C_TEXT"])
+        C_TREE_DIM.setNamedColor(t["C_DIM"])
+    else:
+        C_TREE_BG.setNamedColor(ts["bg"])
+        C_TREE_TEXT.setNamedColor(ts["text"])
+        C_TREE_DIM.setNamedColor(ts["dim"])
+
+
+RANK_ORDER = [
+    "no rank", "root", "superkingdom", "kingdom", "subkingdom", "infrakingdom",
+    "superphylum", "phylum", "subphylum", "infraphylum", "superclass", "class",
+    "subclass", "infraclass", "cohort", "superorder", "order", "suborder",
+    "infraorder", "parvorder", "superfamily", "family", "subfamily", "tribe",
+    "subtribe", "genus", "subgenus", "section", "subsection",
+    "species group", "species subgroup", "species", "subspecies",
+    "varietas", "forma", "strain",
+]
+
+
+def _rank_idx(rank: str) -> int:
+    try:
+        return RANK_ORDER.index(rank or "")
+    except ValueError:
+        return -1  # "clade", etc. — treated as too broad
+
+
+def _support_color(flags: list, hard_reads: int) -> QColor:
+    if hard_reads <= 0:
+        return C_BORDER
+    if any(f in ("phylo_isolated", "low_read_support") for f in flags):
+        return C_RED
+    if "conflicted_reads_present" in flags or "incongruent_with_dominant" in flags:
+        return C_ORANGE
+    if hard_reads >= 100:
+        return C_GREEN
+    if hard_reads >= 10:
+        return C_YELLOW
+    return C_ORANGE
+
+
+def _node_radius(reads: int, max_reads: int, r_min: int = 5, r_max: int = 14) -> int:
+    if max_reads <= 0 or reads <= 0:
+        return r_min
+    return int(r_min + (r_max - r_min) * math.sqrt(reads) / math.sqrt(max_reads))
+
+
+def _make_node_icon(reads: int, max_reads: int, color: QColor,
+                    by_sample: Dict[str, int],
+                    sample_colors: Dict[str, QColor],
+                    size: int = 28) -> QPixmap:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    r = _node_radius(reads, max_reads, r_min=4, r_max=size // 2 - 2)
+    cx, cy = size // 2, size // 2
+    rect = QRect(cx - r, cy - r, r * 2, r * 2)
+
+    sample_counts = [(sid, cnt) for sid, cnt in by_sample.items() if cnt > 0]
+    if len(sample_counts) <= 1 or not sample_colors:
+        p.setBrush(QBrush(color))
+        p.setPen(QPen(color.darker(140), 1))
+        p.drawEllipse(rect)
+    else:
+        total = sum(cnt for _, cnt in sample_counts)
+        angle = 90 * 16
+        for sid, cnt in sample_counts:
+            span = int(round(360 * 16 * cnt / total))
+            sc = sample_colors.get(sid, color)
+            p.setBrush(QBrush(sc))
+            p.setPen(QPen(Qt.NoPen))
+            p.drawPie(rect, angle, span)
+            angle += span
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(color.darker(140), 1))
+        p.drawEllipse(rect)
+    p.end()
+    return pm
+
+
+# ─── Tree widget ──────────────────────────────────────────────────────────────
+
+class TaxonTreeItem(QTreeWidgetItem):
+    def __init__(self, node: dict, parent=None):
+        super().__init__(parent)
+        self.node = node
+        self.taxid = str(node.get("taxid", ""))
+        self._reads = int((node.get("metrics") or {}).get("hard_reads") or 0)
+        self._wt = float((node.get("metrics") or {}).get("weighted_reads") or 0)
+
+    def reads(self) -> int:
+        return self._reads
+
+    def weighted(self) -> float:
+        return self._wt
+
+
+class TaxonTreeWidget(QTreeWidget):
+    node_selected = Signal(dict)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setColumnCount(4)
+        self.setHeaderLabels(["Taxon", "Rank", "Reads", "Weighted"])
+        self.setAlternatingRowColors(True)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setUniformRowHeights(False)
+        self.setAnimated(True)
+        self.setIconSize(QSize(28, 28))
+        self.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.header().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.itemSelectionChanged.connect(self._on_selection)
+        self._items: Dict[str, TaxonTreeItem] = {}
+        self._max_reads = 1
+        self._sample_colors: Dict[str, QColor] = {}
+
+    def load_tree(self, tree: dict, samples: List[str]) -> None:
+        self.clear()
+        self._items.clear()
+        self._sample_colors = {sid: SAMPLE_PALETTE[i % len(SAMPLE_PALETTE)] for i, sid in enumerate(samples)}
+        self._max_reads = max(1, _max_reads_in_tree(tree))
+        root_item = self._build_item(tree, None)
+        if root_item:
+            self.addTopLevelItem(root_item)
+            self._auto_expand(root_item)
+
+    def _build_item(self, node: dict, parent: Optional[QTreeWidgetItem]) -> Optional[TaxonTreeItem]:
+        reads = int((node.get("metrics") or {}).get("hard_reads") or 0)
+        item = TaxonTreeItem(node, parent)
+        self._items[str(node.get("taxid", ""))] = item
+        flags = node.get("flags") or []
+        color = _support_color(flags, reads)
+        by_sample = (node.get("metrics") or {}).get("by_sample") or {}
+        by_sample_reads = {sid: int((m or {}).get("hard_reads") or 0) for sid, m in by_sample.items()}
+        icon_pm = _make_node_icon(reads, self._max_reads, color, by_sample_reads, self._sample_colors)
+        item.setIcon(0, QIcon(icon_pm))
+        name = node.get("name") or node.get("taxid") or "?"
+        rank = node.get("rank") or "no rank"
+        item.setText(0, name)
+        item.setText(1, rank)
+        item.setText(2, str(reads) if reads > 0 else "—")
+        wt = float((node.get("metrics") or {}).get("weighted_reads") or 0)
+        item.setText(3, f"{wt:.1f}" if wt > 0 else "—")
+        for col in range(4):
+            item.setForeground(col, QBrush(color if reads > 0 else C_DIM))
+        if flags:
+            item.setToolTip(0, "Flags: " + ", ".join(flags))
+        for child in (node.get("children") or []):
+            self._build_item(child, item)
+        return item
+
+    def _auto_expand(self, item: QTreeWidgetItem, depth: int = 0) -> bool:
+        has_reads = isinstance(item, TaxonTreeItem) and item.reads() > 0
+        child_has_reads = False
+        for i in range(item.childCount()):
+            child_has_reads |= self._auto_expand(item.child(i), depth + 1)
+        if has_reads or child_has_reads:
+            item.setExpanded(True)
+            return True
+        return False
+
+    def _on_selection(self) -> None:
+        items = self.selectedItems()
+        if items and isinstance(items[0], TaxonTreeItem):
+            self.node_selected.emit(items[0].node)
+
+    def select_taxid(self, taxid: str) -> None:
+        item = self._items.get(str(taxid))
+        if item:
+            self.setCurrentItem(item)
+            self.scrollToItem(item)
+
+    def get_selected_taxids(self) -> List[str]:
+        return [item.taxid for item in self.selectedItems() if isinstance(item, TaxonTreeItem)]
+
+
+def _max_reads_in_tree(node: dict) -> int:
+    r = int((node.get("metrics") or {}).get("hard_reads") or 0)
+    for child in (node.get("children") or []):
+        r = max(r, _max_reads_in_tree(child))
+    return r
+
+
+# ─── Top taxa list ────────────────────────────────────────────────────────────
+
+class TopTaxaTable(QTableWidget):
+    node_selected = Signal(dict)
+    show_in_tree_requested = Signal(str)  # taxid
+    extract_requested = Signal(str)       # taxid
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._nodes: List[dict] = []
+        self._rank_filter = "family"
+        self._name_filter = ""
+        self._min_reads = 0
+        self._min_damage = 0.0
+        self._norm_mode = "reads"   # "reads" | "rpm" | "rel_abund"
+        self._sample_colors: Dict[str, QColor] = {}
+        self._review_marks: Dict[str, str] = {}
+        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.setAlternatingRowColors(True)
+        self.itemSelectionChanged.connect(self._on_sel)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
+
+    def _show_context_menu(self, pos) -> None:
+        from qtpy.QtWidgets import QAction, QMenu
+        rows = self.selectedItems()
+        if not rows:
+            return
+        node = rows[0].data(Qt.UserRole)
+        if not node:
+            return
+        taxid = str(node.get("taxid") or "")
+        name = node.get("name") or taxid
+        menu = QMenu(self)
+        act_tree = QAction(f"Show '{name}' in tree", self)
+        act_tree.triggered.connect(lambda: self.show_in_tree_requested.emit(taxid))
+        menu.addAction(act_tree)
+        act_extract = QAction(f"Extract reads for '{name}'…", self)
+        act_extract.triggered.connect(lambda: self.extract_requested.emit(taxid))
+        menu.addAction(act_extract)
+        menu.addSeparator()
+        act_copy_name = QAction("Copy name", self)
+        act_copy_name.triggered.connect(lambda: QApplication.clipboard().setText(name))
+        menu.addAction(act_copy_name)
+        act_copy_id = QAction("Copy taxid", self)
+        act_copy_id.triggered.connect(lambda: QApplication.clipboard().setText(taxid))
+        menu.addAction(act_copy_id)
+        act_ncbi = QAction("View on NCBI Taxonomy…", self)
+        act_ncbi.triggered.connect(
+            lambda: QDesktopServices.openUrl(
+                QUrl(f"https://www.ncbi.nlm.nih.gov/Taxonomy/Browser/wwwtax.cgi?id={taxid}")
+            )
+        )
+        menu.addAction(act_ncbi)
+        menu.exec(self.viewport().mapToGlobal(pos))
+
+    def load(self, tree: dict, samples: List[str], rank_filter: str = "family",
+             support_filter: str = "all") -> None:
+        self._rank_filter = rank_filter
+        self._support_filter = support_filter
+        self._sample_colors = {sid: SAMPLE_PALETTE[i % len(SAMPLE_PALETTE)] for i, sid in enumerate(samples)}
+        self._total_reads = int((tree.get("metrics") or {}).get("hard_reads") or 0)
+        self._nodes = []
+        _collect_nodes(tree, self._nodes)
+        self._render()
+
+    def _render(self) -> None:
+        min_rank_idx = _rank_idx(self._rank_filter)
+        sf = getattr(self, "_support_filter", "all")
+
+        def _passes_support(n: dict) -> bool:
+            reads = int((n.get("metrics") or {}).get("hard_reads") or 0)
+            flags = n.get("flags") or []
+            if sf == "all":
+                return True
+            if sf == "confident":
+                return reads >= 10 and "low_read_support" not in flags
+            if sf == "high":
+                return reads >= 100 and "low_read_support" not in flags
+            if sf == "flagged":
+                return len(flags) > 0
+            return True
+
+        nm = self._name_filter
+        min_r = self._min_reads
+        min_d = self._min_damage
+
+        def _node_damage(n: dict) -> float:
+            m = n.get("metrics") or {}
+            d = float(m.get("mean_damage_score") or 0)
+            if d == 0:
+                by_s = m.get("by_sample") or {}
+                if by_s:
+                    vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
+                    d = sum(vals) / len(vals) if vals else 0
+            return d
+
+        filtered = [
+            n for n in self._nodes
+            if int((n.get("metrics") or {}).get("hard_reads") or 0) > 0
+            and (min_r <= 0 or int((n.get("metrics") or {}).get("hard_reads") or 0) >= min_r)
+            and (min_d <= 0 or _node_damage(n) >= min_d)
+            and (self._rank_filter == "all" or _rank_idx(n.get("rank") or "") >= min_rank_idx)
+            and _passes_support(n)
+            and (not nm or nm in (n.get("name") or "").lower())
+        ]
+        norm = getattr(self, "_norm_mode", "reads")
+        _norm_key = {"reads": "hard_reads", "rpm": "reads_per_million", "rel_abund": "relative_abundance"}
+        sort_key = _norm_key.get(norm, "hard_reads")
+        filtered.sort(key=lambda n: float((n.get("metrics") or {}).get(sort_key) or 0), reverse=True)
+        filtered = filtered[:100]
+        total = getattr(self, "_total_reads", 0)
+        self.clear()
+        _count_col = {"reads": "Hard reads", "rpm": "RPM", "rel_abund": "Rel. abund."}
+        cols = ["Taxon", "Rank", _count_col.get(norm, "Hard reads"), "%", "Weighted", "Mark", "Flags"]
+        self.setColumnCount(len(cols))
+        self.setHorizontalHeaderLabels(cols)
+        self.setRowCount(len(filtered))
+        _mark_labels = {"reviewed": "✓", "uncertain": "?", "rejected": "✗"}
+        _mark_colors = {"reviewed": C_GREEN, "uncertain": C_YELLOW, "rejected": C_RED}
+        for row, n in enumerate(filtered):
+            reads = int((n.get("metrics") or {}).get("hard_reads") or 0)
+            wt = float((n.get("metrics") or {}).get("weighted_reads") or 0)
+            flags = n.get("flags") or []
+            color = _support_color(flags, reads)
+            taxid = str(n.get("taxid") or "")
+            mark = self._review_marks.get(taxid, "")
+            mark_lbl = _mark_labels.get(mark, "")
+            mark_color = _mark_colors.get(mark, C_DIM)
+            # Count column and % column vary by norm_mode
+            m = n.get("metrics") or {}
+            if norm == "rpm":
+                rpm = float(m.get("reads_per_million") or 0)
+                count_str = f"{rpm:.1f}"
+                pct_str = f"{rpm:.1f}"
+            elif norm == "rel_abund":
+                rel = float(m.get("relative_abundance") or 0)
+                count_str = f"{rel:.4f}"
+                pct_str = f"{rel * 100:.2f}%"
+            else:
+                count_str = str(reads)
+                pct_str = f"{reads / total * 100:.2f}%" if total > 0 else ""
+            items = [
+                QTableWidgetItem(n.get("name") or "?"),
+                QTableWidgetItem(n.get("rank") or ""),
+                QTableWidgetItem(count_str),
+                QTableWidgetItem(pct_str),
+                QTableWidgetItem(f"{wt:.2f}"),
+                QTableWidgetItem(mark_lbl),
+                QTableWidgetItem("; ".join(flags)),
+            ]
+            for col, it in enumerate(items):
+                if col == 5:  # Mark column — use mark color
+                    it.setForeground(QBrush(mark_color))
+                    it.setTextAlignment(Qt.AlignCenter)
+                else:
+                    it.setForeground(QBrush(color if reads > 0 else C_DIM))
+                it.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+                it.setData(Qt.UserRole, n)
+                self.setItem(row, col, it)
+        self.resizeColumnsToContents()
+        self.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+
+    def _on_sel(self) -> None:
+        rows = self.selectedItems()
+        if rows:
+            n = rows[0].data(Qt.UserRole)
+            if n:
+                self.node_selected.emit(n)
+
+    def set_rank_filter(self, rank: str) -> None:
+        self._rank_filter = rank
+        self._render()
+
+    def set_support_filter(self, support: str) -> None:
+        self._support_filter = support
+        self._render()
+
+    def set_name_filter(self, text: str) -> None:
+        self._name_filter = text.lower()
+        self._render()
+
+    def set_min_reads(self, min_reads: int) -> None:
+        self._min_reads = min_reads
+        self._render()
+
+    def set_min_damage(self, min_damage: float) -> None:
+        self._min_damage = min_damage
+        self._render()
+
+    def set_norm_mode(self, mode: str) -> None:
+        """Set display normalisation: 'reads', 'rpm', or 'rel_abund'."""
+        if mode != self._norm_mode:
+            self._norm_mode = mode
+            self._render()
+
+    def set_review_marks(self, marks: Dict[str, str]) -> None:
+        self._review_marks = dict(marks)
+        self._render()
+
+    def select_first(self) -> None:
+        if self.rowCount() > 0:
+            self.selectRow(0)
+            self._on_sel()
+
+
+def _collect_nodes(node: dict, out: list) -> None:
+    out.append(node)
+    for child in (node.get("children") or []):
+        _collect_nodes(child, out)
+
+
+def _hash_path(path: str) -> str:
+    return hashlib.md5(path.encode()).hexdigest()[:12]
+
+
+def _render_scene_to_svg(scene, rect, path: str) -> None:
+    """Render a QGraphicsScene to an SVG file via QSvgGenerator."""
+    from qtpy.QtSvg import QSvgGenerator
+    gen = QSvgGenerator()
+    gen.setFileName(path)
+    gen.setSize(QSize(max(1, int(rect.width())), max(1, int(rect.height()))))
+    gen.setViewBox(rect)
+    gen.setTitle("Fillet taxonomy tree")
+    gen.setDescription("Generated by Fillet")
+    painter = QPainter(gen)
+    painter.setRenderHint(QPainter.Antialiasing)
+    scene.render(painter, source=rect)
+    painter.end()
+
+
+# ─── Taxon detail panel ───────────────────────────────────────────────────────
+
+class TaxonDetailPanel(QWidget):
+    navigate_requested = Signal(str)  # taxid — emitted when a breadcrumb link is clicked
+
+    # Field tooltip definitions — shown when tips are enabled
+    _FIELD_TIPS: Dict[str, str] = {
+        "Hard reads":
+            "Number of reads directly assigned to this taxon (not inherited from children). "
+            "A read counts here only when RELIC-LCA's final LCA descent stops at exactly this node.",
+        "Weighted reads":
+            "Sum of per-read posterior probabilities at this node. More reliable than hard reads — "
+            "a read assigned with 0.7 confidence contributes 0.7, not 1.",
+        "Mean posterior":
+            "Average posterior probability across all assigned reads. "
+            "1.0 = perfectly unambiguous; 0.5 = read evidence was split equally between two taxa.",
+        "Conflicted reads":
+            "Reads where two or more alignment paths pointed to incompatible taxa. "
+            "Assigned to their LCA but flagged as uncertain.",
+        "Blank fraction":
+            "Fraction of this taxon's weighted reads that also appear in negative controls "
+            "(extraction blanks, field blanks, library blanks). Values >0.1 suggest laboratory contamination.",
+        "Best breadth":
+            "Fraction of the best-covered reference sequence covered by at least one read. "
+            "Values near 1.0 = reads spread across the reference (genuine signal); "
+            "near 0 = pile-up on one region (suspicious).",
+        "Mean breadth":
+            "Average reference breadth across all reference sequences for this taxon.",
+        "Max stack depth":
+            "Maximum number of reads covering any single nucleotide position on any reference. "
+            "High depth with low breadth indicates pile-up artefact.",
+        "Stack concentration":
+            "Peak stack depth divided by total evidence reads. "
+            "Near 1 = almost all reads pile on one locus (suspicious); "
+            "near 0 = reads spread evenly (credible).",
+        "Unique refs":
+            "Number of distinct reference sequences that received at least one aligned read.",
+        "Mean damage":
+            "Average ancient DNA damage score across all assigned reads. "
+            "Computed as mean of C→T rate at the 5' terminus and G→A rate at 3' terminus. "
+            "Values >0.1 are consistent with genuine ancient DNA.",
+        "Max damage":
+            "Highest single-read damage score. Useful for detecting individual highly-damaged reads "
+            "that may anchor the damage estimate.",
+        "Authenticity":
+            "Multi-proxy authenticity tier (★/●/◆/▲/○/✕). "
+            "Tier 1 (★) = 4+ independent lines of evidence incl. strong damage; Tier 0 (✕) = flagged/unreliable. "
+            "Evidence lines: damage, breadth, LCA posterior, blank fraction, "
+            "ecological prior, palynology, fossil record.",
+        "RPM":
+            "Reads per million — hard reads normalised by total input reads × 10⁶. "
+            "Enables comparison across libraries with different sequencing depths.",
+        "Rel. abundance":
+            "This taxon's weighted reads as a fraction of all assigned weighted reads in the sample.",
+        "Eco support":
+            "Whether this taxon (or an ancestor) appears in the user-supplied regional reference database, "
+            "indicating it is ecologically plausible for this location and time period.",
+        "Pal support":
+            "Whether palynological evidence (pollen/spore identifications from the same core) "
+            "supports this taxon's presence.",
+        "Fos support":
+            "Whether this taxon has a fossil record consistent with the sample's estimated age "
+            "and geographic location.",
+        "Bayes proportion":
+            "Bayesian posterior mean proportion of this taxon in the sample, with 95% credible interval. "
+            "Computed using a Dirichlet-multinomial model from the experimental "
+            "--dirichlet-alpha EM extension.",
+        "Est. damage rate":
+            "Per-taxon C→T damage rate estimated from high-confidence read assignments during the "
+            "EM refinement pass. Only present when --damage-weight > 0.",
+        "Deconvolution":
+            "Within-clade mixture model result (from post-classification deconvolution). "
+            "Shows which species within this genus/family are most probable and at what proportions, "
+            "with Bayes factor relative to a uniform prior.",
+        "Child distribution":
+            "Fraction of this taxon's cumulative reads in each direct child sub-clade. "
+            "Only shown for LCA-collapsed nodes where most reads were assigned to a higher rank "
+            "because they matched multiple sub-clades equally. "
+            "A high fraction for one child (e.g. Mustelidae 72%) suggests that clade is the "
+            "likely source, but the LCA algorithm conservatively collapsed to the parent rank "
+            "because reads also hit sister clades.",
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._sample_colors: Dict[str, QColor] = {}
+        self._tips_enabled: bool = True
+        self._field_labels: Dict[str, QLabel] = {}
+        self._settings = QSettings("TackleBox", "Fillet")
+        self._notes_taxid: Optional[str] = None
+        self._notes_db_hash: str = ""
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(3)
+
+        # Collapsible lineage breadcrumb
+        _bc_row = QHBoxLayout()
+        _bc_row.setContentsMargins(0, 0, 0, 0)
+        _bc_row.setSpacing(2)
+        self._breadcrumb_toggle = QPushButton("▶ Lineage")
+        self._breadcrumb_toggle.setFlat(True)
+        self._breadcrumb_toggle.setFixedHeight(18)
+        self._breadcrumb_toggle.setStyleSheet(
+            "color: #5a7090; font-size: 8pt; text-align: left; padding: 0;"
+        )
+        self._breadcrumb_toggle.setToolTip("Click to show/hide taxonomic lineage")
+        self._breadcrumb_toggle.setVisible(False)
+        self._breadcrumb_toggle.clicked.connect(self._toggle_breadcrumb)
+        _bc_row.addWidget(self._breadcrumb_toggle)
+        _bc_row.addStretch()
+        outer.addLayout(_bc_row)
+
+        self._breadcrumb = QLabel()
+        self._breadcrumb.setWordWrap(True)
+        self._breadcrumb.setOpenExternalLinks(False)
+        self._breadcrumb.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        self._breadcrumb.linkActivated.connect(self.navigate_requested.emit)
+        self._breadcrumb.setStyleSheet("color: #7890a0; font-size: 8pt; padding-left: 10px;")
+        self._breadcrumb.setVisible(False)
+        outer.addWidget(self._breadcrumb)
+
+        self._title = QLabel("No selection")
+        self._title.setFont(QFont("Segoe UI", 12, QFont.Bold))
+        self._title.setWordWrap(True)
+        outer.addWidget(self._title)
+
+        # Scroll area holds the dynamic content rebuilt on each show_node()
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        outer.addWidget(self._scroll, 1)
+
+        # Spider graph — authenticity radar chart (updates on each node selection)
+        from .spider_widget import SpiderGraphWidget
+        self._spider = SpiderGraphWidget()
+        outer.addWidget(self._spider)
+
+        # Notes section — collapsible single-line header with ▶/▼ expand arrow
+        from qtpy.QtWidgets import QPlainTextEdit
+        notes_hdr_row = QHBoxLayout()
+        notes_hdr_row.setContentsMargins(0, 2, 0, 0)
+        notes_hdr_row.setSpacing(4)
+        self._notes_toggle = QPushButton("▶ Notes")
+        self._notes_toggle.setFlat(True)
+        self._notes_toggle.setFixedHeight(18)
+        self._notes_toggle.setStyleSheet(
+            "color: #7890a0; font-size: 8pt; text-align: left; padding: 0;"
+        )
+        self._notes_toggle.setToolTip("Click to expand/collapse notes")
+        self._notes_toggle.clicked.connect(self._toggle_notes)
+        notes_hdr_row.addWidget(self._notes_toggle)
+        notes_hdr_row.addStretch()
+        outer.addLayout(notes_hdr_row)
+
+        self._notes_edit = QPlainTextEdit()
+        self._notes_edit.setPlaceholderText("Type notes about this taxon here…")
+        self._notes_edit.setMaximumHeight(70)
+        self._notes_edit.setMinimumHeight(0)
+        self._notes_edit.setStyleSheet(
+            "background: #131a28; color: #e6edf3; "
+            "border: 1px solid #2c3a4a; font-size: 8pt; border-radius: 3px;"
+        )
+        self._notes_edit.textChanged.connect(self._save_notes)
+        self._notes_edit.setVisible(False)   # collapsed by default
+        outer.addWidget(self._notes_edit)
+
+        # Placeholder inner widget — replaced on each show_node()
+        self._inner = QWidget()
+        self._scroll.setWidget(self._inner)
+
+    def set_sample_colors(self, colors: Dict[str, QColor]) -> None:
+        self._sample_colors = colors
+
+    def set_db_hash(self, db_hash: str) -> None:
+        """Set the current DB hash for notes persistence scoping."""
+        self._notes_db_hash = db_hash
+
+    def _toggle_breadcrumb(self) -> None:
+        visible = not self._breadcrumb.isVisible()
+        self._breadcrumb.setVisible(visible)
+        self._breadcrumb_toggle.setText("▼ Lineage" if visible else "▶ Lineage")
+
+    def _toggle_notes(self) -> None:
+        visible = not self._notes_edit.isVisible()
+        self._notes_edit.setVisible(visible)
+        self._notes_toggle.setText("▼ Notes" if visible else "▶ Notes")
+
+    def _save_notes(self) -> None:
+        if self._notes_taxid and self._notes_db_hash:
+            key = f"taxonNotes/{self._notes_db_hash}/{self._notes_taxid}"
+            self._settings.setValue(key, self._notes_edit.toPlainText())
+
+    def _load_notes(self, taxid: str) -> str:
+        if not taxid or not self._notes_db_hash:
+            return ""
+        key = f"taxonNotes/{self._notes_db_hash}/{taxid}"
+        return self._settings.value(key, "")
+
+    def set_tips_enabled(self, enabled: bool) -> None:
+        """Toggle hover tips on all currently-shown field name labels."""
+        self._tips_enabled = enabled
+        cursor = Qt.WhatsThisCursor if enabled else Qt.ArrowCursor
+        for name, lbl in self._field_labels.items():
+            lbl.setToolTip(self._FIELD_TIPS.get(name, "") if enabled else "")
+            lbl.setCursor(cursor)
+
+    # ── helpers ────────────────────────────────────────────────────────────────
+
+    def _make_field_label(self, name: str) -> QLabel:
+        """Create a dim-coloured field-name label and register it for tip toggling."""
+        lbl = QLabel(name)
+        lbl.setStyleSheet("color: #7890a0; font-size: 9pt;")
+        lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        lbl.setMaximumWidth(130)
+        lbl.setWordWrap(False)
+        if self._tips_enabled:
+            lbl.setToolTip(self._FIELD_TIPS.get(name, ""))
+            lbl.setCursor(Qt.WhatsThisCursor)
+        self._field_labels[name] = lbl
+        return lbl
+
+    @staticmethod
+    def _make_value_label(text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setStyleSheet(
+            "color: #e6edf3; font-family: Consolas, monospace; font-size: 9pt;"
+        )
+        lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lbl.setTextInteractionFlags(
+            Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
+        )
+        return lbl
+
+    @staticmethod
+    def _make_section_header(title: str, tooltip: str = "") -> QWidget:
+        """Thin rule + small-caps section label between metric groups."""
+        w = QWidget()
+        row = QHBoxLayout(w)
+        row.setContentsMargins(0, 6, 0, 2)
+        row.setSpacing(6)
+        lbl = QLabel(title)
+        lbl.setStyleSheet(
+            "color: #3d5570; font-size: 7pt; letter-spacing: 1px; text-transform: uppercase;"
+        )
+        lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        if tooltip:
+            lbl.setToolTip(tooltip)
+            w.setToolTip(tooltip)
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        line.setStyleSheet("background: #2c3a4a; max-height: 1px; margin-top: 4px;")
+        row.addWidget(lbl)
+        row.addWidget(line, 1)
+        return w
+
+    @staticmethod
+    def _make_grid() -> QGridLayout:
+        g = QGridLayout()
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setHorizontalSpacing(12)
+        g.setVerticalSpacing(2)
+        g.setColumnStretch(1, 1)
+        return g
+
+    @staticmethod
+    def _make_separator() -> QFrame:
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        line.setFrameShadow(QFrame.Plain)
+        line.setStyleSheet("color: #2c3a4a;")
+        return line
+
+    def _add_metric_row(self, grid: QGridLayout, row: int, name: str, value: str) -> None:
+        fl = self._make_field_label(name)
+        vl = self._make_value_label(value)
+        tip = self._FIELD_TIPS.get(name, "")
+        if tip:
+            vl.setToolTip(tip)
+        grid.addWidget(fl, row, 0)
+        grid.addWidget(vl, row, 1)
+
+    # ── main rebuild ───────────────────────────────────────────────────────────
+
+    def show_node(self, node: dict, lineage: List[dict] = None) -> None:
+        self._ensure_notes_enabled()
+        name = node.get("name") or node.get("taxid") or "?"
+        rank = node.get("rank") or "no rank"
+        taxid = node.get("taxid") or "?"
+        self._title.setText(f"{name}\n{rank}  ·  taxid {taxid}")
+
+        # Load persisted notes for this taxon (block signals to avoid saving empty note)
+        self._notes_taxid = str(taxid)
+        self._notes_edit.blockSignals(True)
+        self._notes_edit.setPlainText(self._load_notes(str(taxid)))
+        self._notes_edit.blockSignals(False)
+
+        if lineage:
+            crumbs = " › ".join(
+                f'<a href="{n.get("taxid", "")}" style="color:#7890a0; text-decoration:none;">'
+                f'{n.get("name") or n.get("taxid", "?")}</a>'
+                for n in lineage
+                if n.get("name") or n.get("taxid")
+            )
+            self._breadcrumb.setText(crumbs)
+            self._breadcrumb.setVisible(False)  # collapsed by default; toggle button reveals it
+            self._breadcrumb_toggle.setVisible(bool(crumbs))
+            self._breadcrumb_toggle.setText("▶ Lineage")
+        else:
+            self._breadcrumb.setVisible(False)
+            self._breadcrumb_toggle.setVisible(False)
+
+        # Clear registered field labels — they'll be rebuilt below
+        self._field_labels.clear()
+
+        m = node.get("metrics") or {}
+        flags = node.get("flags") or []
+        by_sample = m.get("by_sample") or {}
+
+        top_dmg = float(m.get("mean_damage_score") or 0)
+        top_max_dmg = float(m.get("max_damage_score") or 0)
+        if top_dmg == 0 and by_sample:
+            dmg_vals = [float((sm or {}).get("mean_damage_score") or 0)
+                        for sm in by_sample.values()]
+            top_dmg = sum(dmg_vals) / len(dmg_vals) if dmg_vals else 0
+            top_max_dmg = max(
+                (float((sm or {}).get("max_damage_score") or 0) for sm in by_sample.values()),
+                default=0,
+            )
+
+        stk = float(m.get("stack_concentration") or m.get("top_locus_fraction") or 0)
+
+        # ── Build new inner widget ────────────────────────────────────────────
+        inner = QWidget()
+        inner.setStyleSheet("background: #131a28;")
+        vbox = QVBoxLayout(inner)
+        vbox.setContentsMargins(4, 4, 4, 8)
+        vbox.setSpacing(2)
+
+        # ── Classification ────────────────────────────────────────────────────
+        vbox.addWidget(self._make_section_header(
+            "Classification",
+            "RELIC-LCA classification metrics: read counts and posterior probability "
+            "scores from the read-evidence-weighted LCA algorithm."
+        ))
+        g1 = self._make_grid()
+        r = 0
+        clade_reads  = int(m.get('hard_reads') or 0)
+        direct_reads = int(m.get('direct_hard_reads') or 0)
+        if direct_reads == 0 and clade_reads > 0:
+            # Infer for old SQLite files: if no child has any reads, all clade reads are direct
+            children_with_reads = [
+                c for c in (node.get("children") or [])
+                if int((c.get("metrics") or {}).get("hard_reads") or 0) > 0
+            ]
+            if not children_with_reads:
+                direct_reads = clade_reads
+        self._add_metric_row(g1, r, "Direct reads",
+                             f"{direct_reads:,}"); r += 1
+        self._add_metric_row(g1, r, "Clade reads",
+                             f"{clade_reads:,}"); r += 1
+        self._add_metric_row(g1, r, "Weighted reads",
+                             f"{float(m.get('weighted_reads') or 0):.3f}"); r += 1
+        self._add_metric_row(g1, r, "Mean posterior",
+                             f"{float(m.get('mean_posterior') or 0):.3f}"); r += 1
+        self._add_metric_row(g1, r, "Conflicted reads",
+                             str(int(m.get('conflicted_reads') or 0))); r += 1
+        dcf = float(m.get("direct_conflicted_fraction") or 0.0)
+        if dcf > 0.0:
+            dcf_label = f"{dcf:.1%}"
+            if dcf >= 0.50:
+                dcf_label += "  [~]"
+            self._add_metric_row(g1, r, "Conflicted fraction", dcf_label); r += 1
+        vbox.addLayout(g1)
+
+        # ── Coverage / Quality ────────────────────────────────────────────────
+        vbox.addWidget(self._make_section_header(
+            "Coverage",
+            "Reference genome coverage metrics: how evenly reads spread across "
+            "the reference sequence (breadth), read pile-up depth, and contamination fraction."
+        ))
+        g2 = self._make_grid()
+        r = 0
+        self._add_metric_row(g2, r, "Blank fraction",
+                             f"{float(m.get('blank_fraction') or 0):.4f}"); r += 1
+        self._add_metric_row(g2, r, "Best breadth",
+                             f"{float(m.get('best_reference_breadth') or 0):.4f}"); r += 1
+        self._add_metric_row(g2, r, "Mean breadth",
+                             f"{float(m.get('mean_reference_breadth') or 0):.4f}"); r += 1
+        self._add_metric_row(g2, r, "Max stack depth",
+                             str(int(m.get('max_stack_depth') or 0))); r += 1
+        self._add_metric_row(g2, r, "Stack concentration",
+                             f"{stk:.3f}"); r += 1
+        self._add_metric_row(g2, r, "Unique refs",
+                             str(int(m.get('unique_references') or 0))); r += 1
+        self._add_metric_row(g2, r, "Covered windows",
+                             str(int(m.get('n_covered_windows') or 0))); r += 1
+        self._add_metric_row(g2, r, "Win/ref (mean)",
+                             f"{float(m.get('mean_windows_per_ref') or 0):.2f}"); r += 1
+        self._add_metric_row(g2, r, "Max per-ref SES",
+                             f"{float(m.get('max_per_ref_ses') or 0):.1f}"); r += 1
+        vbox.addLayout(g2)
+
+        # ── Damage (only if > 0) ──────────────────────────────────────────────
+        _raw_tier = m.get("authenticity_tier")
+        if _raw_tier is None:
+            _tier_vals = [
+                int((sm or {}).get("authenticity_tier"))
+                for sm in by_sample.values()
+                if (sm or {}).get("authenticity_tier") is not None
+            ]
+            _raw_tier = min(_tier_vals) if _tier_vals else None
+        auth_tier = int(_raw_tier) if _raw_tier is not None else 0
+        auth_badge = str(m.get("authenticity_badge") or "")
+        if not auth_badge and auth_tier > 0:
+            for _sm in by_sample.values():
+                _b = (_sm or {}).get("authenticity_badge") or ""
+                if _b:
+                    auth_badge = str(_b)
+                    break
+        rpm = float(m.get("reads_per_million") or 0)
+        rel_ab = float(m.get("relative_abundance") or 0)
+        eco = bool(m.get("eco_support"))
+        pal = bool(m.get("pal_support"))
+        fos = bool(m.get("fos_support"))
+        bayes_mean = float(m.get("proportion_posterior_mean") or 0)
+        est_dmg = float(m.get("estimated_damage_rate") or 0)
+
+        if top_dmg > 0 or (auth_tier > 0 and auth_badge):
+            vbox.addWidget(self._make_section_header(
+                "Authenticity",
+                "Ancient DNA authenticity evidence: damage scores (C→T deamination), "
+                "authenticity tier (★ tier 1 = strongest evidence), and estimated damage rate."
+            ))
+            g3 = self._make_grid()
+            r = 0
+            if top_dmg > 0:
+                self._add_metric_row(g3, r, "Mean damage", f"{top_dmg:.3f}"); r += 1
+                self._add_metric_row(g3, r, "Max damage",  f"{top_max_dmg:.3f}"); r += 1
+            if auth_tier > 0 and auth_badge:
+                self._add_metric_row(g3, r, "Authenticity",
+                                     f"{auth_badge}  tier {auth_tier}"); r += 1
+            if est_dmg > 0:
+                self._add_metric_row(g3, r, "Est. damage rate", f"{est_dmg:.4f}"); r += 1
+            vbox.addLayout(g3)
+
+        # ── Normalisation + Evidence ──────────────────────────────────────────
+        if rpm > 0 or rel_ab > 0 or eco or pal or fos or bayes_mean > 0:
+            vbox.addWidget(self._make_section_header(
+                "Abundance",
+                "Normalised abundance metrics: reads-per-million (RPM) for cross-library "
+                "comparison, relative abundance within this sample, and external support evidence "
+                "(ecological reference, palynology, fossil record)."
+            ))
+            g4 = self._make_grid()
+            r = 0
+            if rpm > 0:
+                self._add_metric_row(g4, r, "RPM", f"{rpm:.2f}"); r += 1
+            if rel_ab > 0:
+                self._add_metric_row(g4, r, "Rel. abundance",
+                                     f"{rel_ab:.6f}"); r += 1
+            if bayes_mean > 0:
+                ci_lo = float(m.get("proportion_ci_low") or 0)
+                ci_hi = float(m.get("proportion_ci_high") or 0)
+                self._add_metric_row(g4, r, "Bayes proportion",
+                                     f"{bayes_mean:.4f}  [{ci_lo:.4f}–{ci_hi:.4f}]"); r += 1
+            if eco:
+                self._add_metric_row(g4, r, "Eco support", "yes"); r += 1
+            if pal:
+                self._add_metric_row(g4, r, "Pal support", "yes"); r += 1
+            if fos:
+                self._add_metric_row(g4, r, "Fos support", "yes"); r += 1
+            vbox.addLayout(g4)
+
+        # ── Deconvolution (only if present) ───────────────────────────────────
+        deconv = node.get("deconvolution")
+        if deconv:
+            vbox.addWidget(self._make_section_header(
+                "Deconvolution",
+                "Within-clade mixture model: species-level proportions within this genus/family, "
+                "inferred by comparing alignment scores against a per-clade mini reference database."
+            ))
+            deconv_grid = QGridLayout()
+            deconv_grid.setContentsMargins(0, 0, 0, 0)
+            deconv_grid.setHorizontalSpacing(10)
+            deconv_grid.setVerticalSpacing(2)
+            deconv_grid.setColumnStretch(1, 1)
+            for di, drow in enumerate(deconv):
+                sp_name = str(drow.get("name") or "?")
+                prop = float(drow.get("proportion") or 0)
+                ci_lo = float(drow.get("ci_low") or 0)
+                ci_hi = float(drow.get("ci_high") or 0)
+                bf = float(drow.get("bayes_factor") or 0)
+                name_lbl = QLabel(sp_name)
+                name_lbl.setStyleSheet("color: #7890a0; font-size: 9pt;")
+                val_lbl = QLabel(
+                    f"{prop:.3f}  [{ci_lo:.3f}–{ci_hi:.3f}]  BF={bf:.1f}"
+                )
+                val_lbl.setStyleSheet(
+                    "color: #e6edf3; font-family: Consolas, monospace; font-size: 9pt;"
+                )
+                val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                deconv_grid.addWidget(name_lbl, di, 0)
+                deconv_grid.addWidget(val_lbl, di, 1)
+                # Register "Deconvolution" tip on the first entry's label only
+                if di == 0:
+                    self._field_labels["Deconvolution"] = name_lbl
+                    if self._tips_enabled:
+                        name_lbl.setToolTip(self._FIELD_TIPS.get("Deconvolution", ""))
+                        name_lbl.setCursor(Qt.WhatsThisCursor)
+            vbox.addLayout(deconv_grid)
+
+        # ── Child distribution (LCA soft-call) ────────────────────────────────
+        # Show when cumulative >> direct (reads collapsed to this rank by LCA)
+        child_dist_raw = m.get("child_distribution") or ""
+        top_child_name = str(m.get("top_child_name") or "")
+        top_child_frac = float(m.get("top_child_fraction") or 0)
+        if child_dist_raw and top_child_frac > 0:
+            import json as _json
+            try:
+                child_dist = _json.loads(child_dist_raw)
+            except (ValueError, TypeError):
+                child_dist = {}
+            if child_dist:
+                vbox.addWidget(self._make_section_header(
+                    "Child distribution",
+                    "Fraction of this taxon's clade reads in each direct child sub-clade. "
+                    "High values indicate a probable sub-clade source despite conservative LCA assignment."
+                ))
+                # Register tip on the section header's label
+                cd_grid = QGridLayout()
+                cd_grid.setContentsMargins(0, 0, 0, 0)
+                cd_grid.setHorizontalSpacing(8)
+                cd_grid.setVerticalSpacing(3)
+                cd_grid.setColumnStretch(2, 1)
+                # Resolve child taxid → name from node children if available
+                children_by_taxid: Dict[str, str] = {}
+                for c in (node.get("children") or []):
+                    ctid = str(c.get("taxid") or "")
+                    cname = str(c.get("name") or ctid)
+                    if ctid:
+                        children_by_taxid[ctid] = cname
+                for ci, (taxid, frac) in enumerate(
+                    sorted(child_dist.items(), key=lambda kv: -kv[1])
+                ):
+                    child_name = children_by_taxid.get(taxid, taxid)
+                    name_lbl = QLabel(child_name)
+                    name_lbl.setStyleSheet("color: #7890a0; font-size: 9pt;")
+                    name_lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+                    if ci == 0:
+                        # Register tip on first entry
+                        self._field_labels["Child distribution"] = name_lbl
+                        if self._tips_enabled:
+                            name_lbl.setToolTip(self._FIELD_TIPS.get("Child distribution", ""))
+                            name_lbl.setCursor(Qt.WhatsThisCursor)
+                    # Proportional bar
+                    bar_outer = QFrame()
+                    bar_outer.setFixedHeight(10)
+                    bar_outer.setStyleSheet("background: #1e2a38; border-radius: 3px;")
+                    bar_inner = QFrame(bar_outer)
+                    bar_inner.setFixedHeight(10)
+                    bar_w = max(4, int(frac * 120))
+                    bar_inner.setFixedWidth(bar_w)
+                    hue = int(200 - frac * 140)  # blue→orange as fraction increases
+                    bar_inner.setStyleSheet(
+                        f"background: hsl({hue}, 70%, 55%); border-radius: 3px;"
+                    )
+                    pct_lbl = QLabel(f"{frac * 100:.1f}%")
+                    pct_lbl.setStyleSheet(
+                        "color: #e6edf3; font-family: Consolas, monospace; font-size: 9pt;"
+                    )
+                    pct_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    cd_grid.addWidget(name_lbl,  ci, 0)
+                    cd_grid.addWidget(bar_outer,  ci, 1)
+                    cd_grid.addWidget(pct_lbl,    ci, 2)
+                vbox.addLayout(cd_grid)
+
+        # ── Flags ──────────────────────────────────────────────────────────────
+        vbox.addWidget(self._make_section_header("Flags"))
+        if flags:
+            for flag in flags:
+                fl_lbl = QLabel(flag)
+                fl_lbl.setStyleSheet("color: #e6edf3; font-size: 9pt; margin-left: 8px;")
+                vbox.addWidget(fl_lbl)
+        else:
+            no_flags = QLabel("No flags.")
+            no_flags.setStyleSheet("color: #7890a0; font-style: italic; font-size: 9pt;")
+            vbox.addWidget(no_flags)
+
+        # ── Per-sample reads ───────────────────────────────────────────────────
+        sample_rows_with_reads = [
+            (sid, int((sm or {}).get("hard_reads") or 0),
+             float((sm or {}).get("mean_damage_score") or 0))
+            for sid, sm in sorted(by_sample.items())
+        ]
+        sample_rows_with_reads = [(s, r2, d) for s, r2, d in sample_rows_with_reads if r2 > 0]
+        if sample_rows_with_reads:
+            vbox.addWidget(self._make_section_header("Per Sample"))
+
+            max_sr = max(r2 for _, r2, _ in sample_rows_with_reads)
+            samp_grid = QGridLayout()
+            samp_grid.setContentsMargins(0, 2, 0, 2)
+            samp_grid.setHorizontalSpacing(6)
+            samp_grid.setVerticalSpacing(3)
+            samp_grid.setColumnStretch(3, 1)
+
+            BAR_MAX_W = 120
+
+            for si, (sid, sr, dmg_s) in enumerate(sample_rows_with_reads):
+                col_qc = self._sample_colors.get(sid, C_BLUE)
+                col_hex = col_qc.name()
+
+                # Colour dot
+                dot = QLabel()
+                dot.setFixedSize(10, 10)
+                dot.setStyleSheet(
+                    f"background-color: {col_hex}; border-radius: 2px;"
+                )
+                samp_grid.addWidget(dot, si, 0, Qt.AlignCenter)
+
+                # Sample name — elided to avoid expanding the panel
+                name_lbl = QLabel(sid)
+                name_lbl.setStyleSheet(f"color: {col_hex}; font-size: 9pt;")
+                name_lbl.setWordWrap(False)
+                name_lbl.setMaximumWidth(90)
+                name_lbl.setToolTip(sid)
+                samp_grid.addWidget(name_lbl, si, 1)
+
+                # Read count; damage moved to tooltip to keep column narrow
+                count_lbl = QLabel(f"{sr:,}")
+                count_lbl.setStyleSheet(
+                    "color: #e6edf3; font-family: Consolas, monospace; font-size: 9pt;"
+                )
+                count_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                count_lbl.setMaximumWidth(75)
+                if dmg_s > 0:
+                    count_lbl.setToolTip(f"dmg = {dmg_s:.3f}")
+                samp_grid.addWidget(count_lbl, si, 2)
+
+                # Horizontal bar (styled QFrame, width proportional to reads)
+                bar_w = max(2, int(BAR_MAX_W * sr / max_sr)) if max_sr > 0 else 2
+                bar = QFrame()
+                bar.setFixedHeight(8)
+                bar.setFixedWidth(bar_w)
+                bar.setStyleSheet(
+                    f"background-color: {col_hex}; border-radius: 2px;"
+                )
+                samp_grid.addWidget(bar, si, 3, Qt.AlignLeft | Qt.AlignVCenter)
+
+            vbox.addLayout(samp_grid)
+
+        vbox.addStretch()
+
+        # Swap in the new inner widget
+        self._inner = inner
+        self._scroll.setWidget(inner)
+
+        # Update spider graph with this node's metrics
+        self._spider.set_node(m, label=name)
+
+    def show_multi_nodes(self, nodes: List[dict]) -> None:
+        """Show aggregate stats for multiple selected taxa."""
+        n = len(nodes)
+        self._title.setText(f"{n} taxa selected")
+        self._notes_taxid = ""
+        self._notes_edit.blockSignals(True)
+        self._notes_edit.clear()
+        self._notes_edit.blockSignals(False)
+        self._notes_edit.setEnabled(False)
+        self._notes_edit.setPlaceholderText("Notes not available for multi-selection.")
+        self._breadcrumb.setVisible(False)
+        self._breadcrumb_toggle.setVisible(False)
+        self._field_labels.clear()
+
+        # Aggregate totals
+        total_reads = sum(int((n_.get("metrics") or {}).get("hard_reads") or 0) for n_ in nodes)
+        total_weighted = sum(float((n_.get("metrics") or {}).get("weighted_reads") or 0) for n_ in nodes)
+        dmg_vals = [float((n_.get("metrics") or {}).get("mean_damage_score") or 0) for n_ in nodes]
+        mean_dmg = sum(dmg_vals) / len(dmg_vals) if dmg_vals else 0.0
+
+        inner = QWidget()
+        inner.setStyleSheet("background: #131a28;")
+        vbox = QVBoxLayout(inner)
+        vbox.setContentsMargins(4, 4, 4, 8)
+        vbox.setSpacing(2)
+
+        vbox.addWidget(self._make_section_header("Selection Summary"))
+        g = self._make_grid()
+        self._add_metric_row(g, 0, "Total reads", f"{total_reads:,}")
+        self._add_metric_row(g, 1, "Total weighted", f"{total_weighted:.1f}")
+        self._add_metric_row(g, 2, "Mean damage", f"{mean_dmg:.3f}")
+        vbox.addLayout(g)
+
+        vbox.addWidget(self._make_section_header("Selected Taxa"))
+
+        # Per-node table: name | rank | reads | damage | tier
+        tbl = QTableWidget(n, 5)
+        tbl.setHorizontalHeaderLabels(["Name", "Rank", "Reads", "Damage", "Tier"])
+        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tbl.setSelectionMode(QAbstractItemView.NoSelection)
+        tbl.verticalHeader().setVisible(False)
+        tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        tbl.setAlternatingRowColors(True)
+        tbl.setStyleSheet(
+            "font-size: 8pt; color: #e6edf3; background: #131a28; alternate-background-color: #192030;"
+        )
+        # Let the table expand to fill available scroll area (no hard max)
+        tbl.setMinimumHeight(min(n * 24 + 32, 120))
+
+        for row, nd in enumerate(nodes):
+            m = nd.get("metrics") or {}
+            nd_reads = int(m.get("hard_reads") or 0)
+            nd_dmg = float(m.get("mean_damage_score") or 0)
+            nd_tier = m.get("authenticity_tier")
+            nd_badge = m.get("authenticity_badge") or ""
+            tier_str = f"{nd_tier}{nd_badge}" if nd_tier is not None else "—"
+            color_hex = {1: "#50b840", 2: "#3498e0", 3: "#c8a010",
+                         4: "#e08028", 5: "#7890a0", 0: "#e03838"}.get(
+                nd_tier if nd_tier is not None else -1, "#e6edf3"
+            )
+            cells = [
+                nd.get("name") or str(nd.get("taxid") or "?"),
+                nd.get("rank") or "no rank",
+                f"{nd_reads:,}",
+                f"{nd_dmg:.3f}" if nd_dmg > 0 else "—",
+                tier_str,
+            ]
+            for col, txt in enumerate(cells):
+                item = QTableWidgetItem(txt)
+                if col == 4 and nd_tier is not None:
+                    item.setForeground(QBrush(QColor(color_hex)))
+                tbl.setItem(row, col, item)
+
+        vbox.addWidget(tbl)
+        # No addStretch() — table expands to fill the scroll area
+
+        self._inner = inner
+        self._scroll.setWidget(inner)
+
+        # Update spider with averaged metrics across selected nodes
+        all_metrics = [nd.get("metrics") or {} for nd in nodes]
+        self._spider.set_nodes(all_metrics)
+
+    def _ensure_notes_enabled(self) -> None:
+        """Re-enable notes area (called when single node shown after multi-select)."""
+        self._notes_edit.setEnabled(True)
+        self._notes_edit.setPlaceholderText("Type notes about this taxon here…")
+
+    def clear(self) -> None:
+        """Reset panel to 'No selection' state."""
+        self._title.setText("No selection")
+        self._breadcrumb.setText("")
+        self._breadcrumb.setVisible(False)
+        self._breadcrumb_toggle.setVisible(False)
+        self._breadcrumb_toggle.setText("▶ Lineage")
+        self._notes_taxid = None
+        self._notes_edit.blockSignals(True)
+        self._notes_edit.clear()
+        self._notes_edit.blockSignals(False)
+        self._ensure_notes_enabled()
+        self._spider.clear()
+        inner = QWidget()
+        self._scroll.setWidget(inner)
+        self._inner = inner
+
+
+# ─── Sample metadata dialog ───────────────────────────────────────────────────
+
+_META_FIELDS = [
+    ("depth",        "Depth (m)",         "Sediment depth or stratigraphic position (metres)"),
+    ("age",          "Age (BP)",          "Radiocarbon / calibrated age before present"),
+    ("site",         "Site / location",   "Site name or geographic location"),
+    ("type",         "Sample type",       "e.g. sediment, bone, environmental, coprolite"),
+    ("notes",        "Notes",             "Free-text notes"),
+]
+
+
+class _SampleMetadataDialog(QDialog):
+    """View and edit per-sample metadata stored in QSettings."""
+
+    def __init__(self, sample_id: str, db_hash: str,
+                 settings: QSettings, parent=None) -> None:
+        super().__init__(parent)
+        self._sample_id = sample_id
+        self._db_hash = db_hash
+        self._settings = settings
+        self.setWindowTitle(f"Metadata — {sample_id}")
+        self.setMinimumWidth(420)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        title = QLabel(f"<b>{sample_id}</b>")
+        title.setStyleSheet("font-size: 12pt;")
+        layout.addWidget(title)
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight)
+        form.setSpacing(6)
+
+        self._edits: Dict[str, QLineEdit] = {}
+        for key, label, tip in _META_FIELDS:
+            edit = QLineEdit()
+            edit.setToolTip(tip)
+            edit.setPlaceholderText(tip)
+            val = self._load(key)
+            if val:
+                edit.setText(val)
+            self._edits[key] = edit
+            form.addRow(f"{label}:", edit)
+
+        layout.addLayout(form)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        btns.accepted.connect(self._save)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def _key(self, field: str) -> str:
+        return f"sampleMeta/{self._db_hash}/{self._sample_id}/{field}"
+
+    def _load(self, field: str) -> str:
+        if not self._db_hash:
+            return ""
+        return self._settings.value(self._key(field), "")
+
+    def _save(self) -> None:
+        for key, edit in self._edits.items():
+            val = edit.text().strip()
+            if val:
+                self._settings.setValue(self._key(key), val)
+            else:
+                self._settings.remove(self._key(key))
+        self.accept()
+
+
+# ─── Sample filter dock ───────────────────────────────────────────────────────
+
+# ─── Sample panel column indices ──────────────────────────────────────────────
+_COL_SAMPLE = 0   # sample name + checkbox
+_COL_COLOR  = 1   # colour swatch (narrow, click to pick)
+_COL_TYPE   = 2   # type badge
+_COL_SITE   = 3
+_COL_STRAT  = 4
+_COL_DEPTH  = 5
+_COL_AGE    = 6
+_N_SAMPLE_COLS = 7
+_COL_TO_META = {_COL_SITE: "site", _COL_STRAT: "stratum",
+                _COL_DEPTH: "depth", _COL_AGE: "age"}
+_META_TO_COL = {v: k for k, v in _COL_TO_META.items()}
+
+
+class _SampleTreeWidget(QTreeWidget):
+    """Sortable, drag-reorderable sample list with metadata columns."""
+
+    order_changed = Signal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setHeaderLabels(
+            ["Sample", "", "Type", "Site", "Stratum/Unit", "Depth (m)", "Age (cal BP)"]
+        )
+        self.setColumnCount(_N_SAMPLE_COLS)
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setSortingEnabled(False)
+        self.setIndentation(0)
+        self.setRootIsDecorated(False)
+        self.setAlternatingRowColors(True)
+        self.setSelectionMode(QAbstractItemView.NoSelection)
+        self.setFrameShape(QFrame.NoFrame)
+        hdr = self.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(_COL_SAMPLE, QHeaderView.Stretch)
+        self.setColumnWidth(_COL_COLOR, 18)
+        self.setColumnWidth(_COL_TYPE,  34)
+        self.setColumnWidth(_COL_SITE,  60)
+        self.setColumnWidth(_COL_STRAT, 60)
+        self.setColumnWidth(_COL_DEPTH, 54)
+        self.setColumnWidth(_COL_AGE,   60)
+
+    def dropEvent(self, event) -> None:
+        super().dropEvent(event)
+        order = [
+            self.topLevelItem(i).data(_COL_SAMPLE, Qt.UserRole)
+            for i in range(self.topLevelItemCount())
+        ]
+        self.order_changed.emit([s for s in order if s])
+
+
+class _SampleTypePickerDialog(QDialog):
+    """Modal type-picker: scrollable grid of badge + name + description."""
+
+    def __init__(self, current_type: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Select Sample Type")
+        self.setMinimumWidth(500)
+        self._chosen = current_type
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+
+        lbl = QLabel("Choose a sample type:")
+        lbl.setFont(QFont("Segoe UI", 9))
+        layout.addWidget(lbl)
+
+        self._list = QListWidget()
+        self._list.setAlternatingRowColors(True)
+        self._list.setFrameShape(QFrame.NoFrame)
+        self._list.setSpacing(1)
+
+        for key, badge, color, desc in SampleFilterPanel._SAMPLE_TYPES:
+            if key == "unset":
+                continue
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, key)
+
+            row = QWidget()
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(4, 3, 4, 3)
+            rl.setSpacing(8)
+
+            bdg = QLabel(badge)
+            bdg.setFixedSize(32, 18)
+            bdg.setAlignment(Qt.AlignCenter)
+            bdg.setStyleSheet(
+                f"background:{color}; color:#000; border-radius:3px; "
+                f"font-size:7pt; font-weight:bold;"
+            )
+            rl.addWidget(bdg)
+
+            name_lbl = QLabel(key.replace("_", " ").title())
+            name_lbl.setFixedWidth(150)
+            name_lbl.setFont(QFont("Segoe UI", 9, QFont.Bold))
+            rl.addWidget(name_lbl)
+
+            desc_lbl = QLabel(desc)
+            desc_lbl.setStyleSheet(f"color:{C_DIM.name()}; font-size:8pt;")
+            desc_lbl.setWordWrap(True)
+            rl.addWidget(desc_lbl, 1)
+
+            item.setSizeHint(QSize(0, 28))
+            self._list.addItem(item)
+            self._list.setItemWidget(item, row)
+
+            if key == current_type:
+                self._list.setCurrentItem(item)
+
+        self._list.itemDoubleClicked.connect(self._on_double_click)
+        layout.addWidget(self._list)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(self._on_ok)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def _on_double_click(self, item) -> None:
+        self._chosen = item.data(Qt.UserRole)
+        self.accept()
+
+    def _on_ok(self) -> None:
+        item = self._list.currentItem()
+        if item:
+            self._chosen = item.data(Qt.UserRole)
+        self.accept()
+
+    def chosen_type(self) -> str:
+        return self._chosen
+
+
+class SampleFilterPanel(QWidget):
+    filter_changed = Signal()
+    types_changed = Signal()
+    order_changed = Signal(list)
+
+    # Each entry: (key, badge_text, hex_color, description)
+    _SAMPLE_TYPES = [
+        ("unset",              "?",   "#7890a0", "Not yet assigned"),
+        # ── Skeletal / hard tissue ──────────────────────────────────────────
+        ("bone",               "BON", "#e08028", "Cortical or trabecular bone; primary aDNA substrate in bioarchaeology"),
+        ("tooth",              "TOO", "#d4a040", "Dental tissue (cementum, dentine, enamel); often better-preserved than bone"),
+        ("dental_calculus",    "CAL", "#c8b830", "Calcified dental plaque; direct source of ancient oral microbiome"),
+        ("eggshell",           "EGG", "#a8c870", "Archaeological or sub-fossil eggshell; inorganic carbonate matrix"),
+        # ── Soft / preserved tissue ─────────────────────────────────────────
+        ("mummified_tissue",   "MUM", "#9050c8", "Desiccated, frozen, or chemically preserved soft tissue"),
+        ("hair",               "HAI", "#20b8c0", "Keratinous hair or feather; good for mitochondrial DNA"),
+        ("coprolite",          "COP", "#8b4513", "Fossilised or desiccated feces; dietary and gut microbiome evidence"),
+        ("intestinal_content", "INT", "#c03820", "Gut content from mummified or frozen specimens"),
+        # ── Plant material ───────────────────────────────────────────────────
+        ("seed",               "SEE", "#50b840", "Archaeobotanical seeds or grains"),
+        ("leaf",               "LEA", "#38a030", "Herbarium specimen or sub-fossil leaf"),
+        ("wood",               "WOD", "#9c6020", "Timber, charred, or waterlogged wood"),
+        ("plant_tissue",       "PLT", "#60c850", "General plant tissue — root, tuber, fruit, or stem"),
+        ("bark",               "BRK", "#7a5030", "Bark or bark-derived product"),
+        # ── Environmental substrates ─────────────────────────────────────────
+        ("sediment",           "SED", "#3498e0", "Lake, marine, or cave sediment; palaeoenvironmental archive"),
+        ("soil",               "SOI", "#5870a0", "Pedogenic soil or archaeological fill; higher microbial background than sediment"),
+        ("ice",                "ICE", "#a0d8f0", "Ice core or permafrost cryogenic sample"),
+        ("water",              "WAT", "#2870c0", "Filtered lake, river, or marine water; environmental DNA survey"),
+        ("air_filter",         "AIR", "#8898b0", "Aerosol filtration membrane; airborne eDNA, pollen, or fungal spores"),
+        ("speleothem",         "SPL", "#b0c8d8", "Cave speleothem with trapped biological particles (stalagmite/stalactite)"),
+        ("web",                "WEB", "#e8d840", "Spider web as passive environmental collector for airborne eDNA"),
+        # ── Archaeological residues ──────────────────────────────────────────
+        ("ceramic_residue",    "CER", "#c07850", "Organic residue from ceramic vessel interior (food, drink, processing)"),
+        ("lithic_residue",     "LIT", "#909090", "Protein or DNA residue on stone tool surfaces (use-wear analysis)"),
+        ("parchment",          "PRC", "#d4c090", "Parchment or vellum; mammalian skin-derived writing substrate"),
+        ("adhesive",           "ADH", "#b87020", "Ancient adhesive — birch tar, mastic, pitch, or plant resin"),
+        # ── Controls ────────────────────────────────────────────────────────
+        ("positive_ctrl",      "POS", "#20c0b0", "Known positive control with defined reference taxa"),
+        ("negative_ctrl",      "NEG", "#e03838", "Extraction blank or PCR negative control; no expected biological signal"),
+        ("environmental_ctrl", "ENC", "#3060c0", "Field blank or environmental swab; background contamination reference"),
+        # ── Catch-all ───────────────────────────────────────────────────────
+        ("other",              "OTH", "#c8a010", "Custom or unclassified sample type"),
+    ]
+    _COLOR_BY_OPTIONS = [
+        ("manual",  "Manual"),
+        ("type",    "By type"),
+        ("site",    "By site"),
+        ("stratum", "By stratum"),
+        ("depth",   "By depth"),
+        ("age",     "By age"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._settings = QSettings("TackleBox", "Fillet")
+        self._db_hash: str = ""
+        self._db_path: str = ""
+        self._samples: List[str] = []
+        self._colors: Dict[str, QColor] = {}
+        self._items: Dict[str, QTreeWidgetItem] = {}
+        self._groups: Dict[str, List[str]] = {}
+        self._active_group: Optional[str] = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+
+        # ── Header ────────────────────────────────────────────────────────────
+        hdr = QHBoxLayout()
+        lbl = QLabel("Samples")
+        lbl.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        hdr.addWidget(lbl)
+        hdr.addStretch()
+        btn_sheet = QPushButton("Add Samples…")
+        btn_sheet.setFixedHeight(22)
+        btn_sheet.setToolTip(
+            "Load TSV/CSV with columns: sample_id, type, site, stratum, depth, age, group"
+        )
+        btn_sheet.clicked.connect(self._load_samplesheet)
+        hdr.addWidget(btn_sheet)
+        layout.addLayout(hdr)
+
+        # ── Sort / Color-by controls ──────────────────────────────────────────
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(4)
+        _dim = f"color: {C_DIM.name()}; font-size: 8pt;"
+        lbl_s = QLabel("Sort:")
+        lbl_s.setStyleSheet(_dim)
+        ctrl.addWidget(lbl_s)
+        self._sort_combo = QComboBox()
+        self._sort_combo.setFixedHeight(20)
+        self._sort_combo.setToolTip("Sort order (Manual = drag to reorder)")
+        for label, col in [("Manual", -1), ("Sample", _COL_SAMPLE), ("Site", _COL_SITE),
+                            ("Stratum", _COL_STRAT), ("Depth", _COL_DEPTH), ("Age", _COL_AGE)]:
+            self._sort_combo.addItem(label, col)
+        self._sort_combo.currentIndexChanged.connect(self._on_sort_by_changed)
+        ctrl.addWidget(self._sort_combo)
+        ctrl.addSpacing(6)
+        lbl_c = QLabel("Color:")
+        lbl_c.setStyleSheet(_dim)
+        ctrl.addWidget(lbl_c)
+        self._color_by_combo = QComboBox()
+        self._color_by_combo.setFixedHeight(20)
+        self._color_by_combo.setToolTip(
+            "Auto-assign sample colours based on a metadata field.\n"
+            "Affects the tree colour-by-sample view, damage overlay, and all other plots."
+        )
+        for key, label in self._COLOR_BY_OPTIONS:
+            self._color_by_combo.addItem(label, key)
+        self._color_by_combo.currentIndexChanged.connect(self._on_color_by_changed)
+        ctrl.addWidget(self._color_by_combo)
+        ctrl.addStretch()
+        layout.addLayout(ctrl)
+
+        # ── Group filter row ──────────────────────────────────────────────────
+        self._group_row = QHBoxLayout()
+        self._group_row.setSpacing(3)
+        layout.addLayout(self._group_row)
+
+        # ── Tree widget ───────────────────────────────────────────────────────
+        self._tree = _SampleTreeWidget()
+        self._tree.order_changed.connect(self._on_order_changed)
+        self._tree.itemChanged.connect(self._on_item_changed)
+        self._tree.itemClicked.connect(self._on_item_clicked)
+        self._tree.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self._tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._tree.customContextMenuRequested.connect(self._on_tree_context_menu)
+        layout.addWidget(self._tree)
+
+        # ── Bottom buttons ────────────────────────────────────────────────────
+        btn_row = QHBoxLayout()
+        btn_all = QPushButton("All")
+        btn_all.setFixedHeight(20)
+        btn_all.clicked.connect(self._select_all)
+        btn_none = QPushButton("None")
+        btn_none.setFixedHeight(20)
+        btn_none.clicked.connect(self._select_none)
+        btn_new_grp = QPushButton("+ Group")
+        btn_new_grp.setFixedHeight(20)
+        btn_new_grp.setToolTip("Create a named group from checked samples")
+        btn_new_grp.clicked.connect(self._new_group_from_selection)
+        btn_row.addWidget(btn_all)
+        btn_row.addWidget(btn_none)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_new_grp)
+        layout.addLayout(btn_row)
+
+        self._rebuild_group_row()
+
+    # ── Backward-compat shim so external code can test `sid in _checks` ───────
+    @property
+    def _checks(self):
+        return self._items
+
+    # ── Public API ────────────────────────────────────────────────────────────
+
+    def set_samples(self, samples: List[str], colors: Dict[str, QColor],
+                    db_path: str = "") -> None:
+        self._db_hash = _hash_path(db_path) if db_path else ""
+        self._db_path = db_path
+        self._samples = list(samples)
+        self._colors = dict(colors)
+        self._groups = {}
+        if self._db_hash:
+            raw = self._settings.value(f"sampleMeta/{self._db_hash}/groups", None)
+            if raw:
+                try:
+                    self._groups = json.loads(raw)
+                except Exception:
+                    pass
+        self._active_group = None
+        self._rebuild_sample_rows()
+        self._rebuild_group_row()
+
+    def selected_samples(self) -> List[str]:
+        return [
+            self._tree.topLevelItem(i).data(_COL_SAMPLE, Qt.UserRole)
+            for i in range(self._tree.topLevelItemCount())
+            if (self._tree.topLevelItem(i).checkState(_COL_SAMPLE) == Qt.Checked
+                and bool(self._tree.topLevelItem(i).flags() & Qt.ItemIsEnabled))
+        ]
+
+    def get_typed_colors(self) -> Dict[str, QColor]:
+        mode = self._color_by_combo.currentData()
+        if mode == "type":
+            type_map = {k: QColor(c) for k, _, c, *__ in self._SAMPLE_TYPES if k != "unset"}
+            return {sid: type_map.get(self._get_type(sid), self._colors.get(sid, C_BLUE))
+                    for sid in self._samples}
+        if mode in ("site", "stratum", "depth", "age"):
+            unique: List[str] = []
+            for sid in self._samples:
+                v = self._get_meta(sid, mode) or ""
+                if v not in unique:
+                    unique.append(v)
+            val_col = {v: QColor(SAMPLE_PALETTE[i % len(SAMPLE_PALETTE)])
+                       for i, v in enumerate(unique)}
+            return {sid: val_col.get(self._get_meta(sid, mode) or "", C_BLUE)
+                    for sid in self._samples}
+        # "manual"
+        return {sid: self._colors.get(sid, C_BLUE) for sid in self._samples}
+
+    # ── Internal build / update ───────────────────────────────────────────────
+
+    def _rebuild_sample_rows(self) -> None:
+        self._tree.blockSignals(True)
+        self._tree.clear()
+        self._items.clear()
+        effective = self.get_typed_colors()
+        for sid in self._samples:
+            item = QTreeWidgetItem()
+            item.setData(_COL_SAMPLE, Qt.UserRole, sid)
+            item.setText(_COL_SAMPLE, sid)
+            item.setCheckState(_COL_SAMPLE, Qt.Checked)
+            item.setFlags(
+                Qt.ItemIsEnabled | Qt.ItemIsUserCheckable
+                | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled
+            )
+            # Color swatch column — background filled, click to pick
+            c = effective.get(sid, C_BLUE)
+            item.setBackground(_COL_COLOR, QBrush(c))
+            item.setToolTip(_COL_COLOR, "Click to change sample colour")
+            item.setForeground(_COL_SAMPLE, QBrush(c))
+            # Type badge
+            type_key = self._get_type(sid)
+            badge_text, badge_color = self._type_info(type_key)
+            item.setText(_COL_TYPE, badge_text)
+            item.setTextAlignment(_COL_TYPE, Qt.AlignCenter)
+            item.setBackground(_COL_TYPE, QBrush(QColor(badge_color)))
+            item.setForeground(_COL_TYPE, QBrush(QColor("#000000")))
+            item.setToolTip(_COL_TYPE, f"Type: {type_key} — click to cycle")
+            # Metadata columns
+            for col, field in _COL_TO_META.items():
+                item.setText(col, self._get_meta(sid, field))
+                item.setForeground(col, QBrush(C_DIM))
+            self._tree.addTopLevelItem(item)
+            self._items[sid] = item
+        self._tree.blockSignals(False)
+
+    def _update_swatches(self) -> None:
+        """Repaint all colour-column cells to reflect the current Color-by setting."""
+        effective = self.get_typed_colors()
+        self._tree.blockSignals(True)
+        for sid, item in self._items.items():
+            c = effective.get(sid, C_BLUE)
+            item.setBackground(_COL_COLOR, QBrush(c))
+            item.setForeground(_COL_SAMPLE, QBrush(c))
+        self._tree.blockSignals(False)
+
+    # ── Item event handlers ───────────────────────────────────────────────────
+
+    def _on_item_changed(self, item, col: int) -> None:
+        if col == _COL_SAMPLE:
+            self.filter_changed.emit()
+
+    def _on_item_clicked(self, item, col: int) -> None:
+        sid = item.data(_COL_SAMPLE, Qt.UserRole)
+        if not sid:
+            return
+        if col == _COL_COLOR:
+            self._pick_sample_color(sid)
+        elif col == _COL_TYPE:
+            self._show_type_dialog(sid)
+
+    def _on_item_double_clicked(self, item, col: int) -> None:
+        sid = item.data(_COL_SAMPLE, Qt.UserRole)
+        if not sid or col not in _COL_TO_META:
+            return
+        field = _COL_TO_META[col]
+        field_name = self._tree.headerItem().text(col)
+        new_val, ok = QInputDialog.getText(
+            self, f"Edit {field_name}", f"{field_name} for {sid}:",
+            text=item.text(col),
+        )
+        if not ok:
+            return
+        self._tree.blockSignals(True)
+        item.setText(col, new_val)
+        self._tree.blockSignals(False)
+        self._set_meta(sid, field, new_val)
+        if self._color_by_combo.currentData() == field:
+            self._update_swatches()
+            self.filter_changed.emit()
+
+    def _on_tree_context_menu(self, pos) -> None:
+        item = self._tree.itemAt(pos)
+        if not item:
+            return
+        sid = item.data(_COL_SAMPLE, Qt.UserRole)
+        if sid:
+            self._sample_context_menu(sid, self._tree.viewport().mapToGlobal(pos))
+
+    def _on_order_changed(self, new_order: list) -> None:
+        self._samples = new_order
+        self.order_changed.emit(new_order)
+        self.filter_changed.emit()
+
+    def _on_sort_by_changed(self) -> None:
+        col = self._sort_combo.currentData()
+        if col == -1:
+            self._tree.setSortingEnabled(False)
+            self._tree.setDragDropMode(QAbstractItemView.InternalMove)
+        else:
+            self._tree.setDragDropMode(QAbstractItemView.NoDragDrop)
+            self._tree.setSortingEnabled(True)
+            self._tree.sortItems(col, Qt.AscendingOrder)
+        self.filter_changed.emit()
+
+    def _on_color_by_changed(self) -> None:
+        self._update_swatches()
+        self.filter_changed.emit()
+
+    # ── Metadata get / set (stored in QSettings) ─────────────────────────────
+
+    def _get_meta(self, sample_id: str, field: str) -> str:
+        if not self._db_hash:
+            return ""
+        return self._settings.value(f"sampleMeta/{self._db_hash}/{sample_id}/{field}", "") or ""
+
+    def _set_meta(self, sample_id: str, field: str, value: str) -> None:
+        if self._db_hash:
+            self._settings.setValue(f"sampleMeta/{self._db_hash}/{sample_id}/{field}", value)
+        item = self._items.get(sample_id)
+        if item and field in _META_TO_COL:
+            self._tree.blockSignals(True)
+            item.setText(_META_TO_COL[field], value)
+            self._tree.blockSignals(False)
+
+    # ── Group row ─────────────────────────────────────────────────────────────
+
+    def _rebuild_group_row(self) -> None:
+        while self._group_row.count():
+            w_item = self._group_row.takeAt(0)
+            w = w_item.widget()
+            if w:
+                w.deleteLater()
+
+        all_btn = QPushButton("All")
+        all_btn.setFixedHeight(20)
+        all_btn.setCheckable(True)
+        all_btn.setChecked(self._active_group is None)
+        all_btn.clicked.connect(lambda: self._activate_group(None))
+        self._group_row.addWidget(all_btn)
+
+        for gname in self._groups:
+            gbtn = QPushButton(gname)
+            gbtn.setFixedHeight(20)
+            gbtn.setCheckable(True)
+            gbtn.setChecked(self._active_group == gname)
+            gbtn.setContextMenuPolicy(Qt.CustomContextMenu)
+            gbtn.customContextMenuRequested.connect(
+                lambda pos, g=gname, b=gbtn: self._group_context_menu(g, b.mapToGlobal(pos))
+            )
+            gbtn.clicked.connect(lambda _c, g=gname: self._activate_group(g))
+            self._group_row.addWidget(gbtn)
+
+        self._group_row.addStretch()
+
+    def _activate_group(self, group_name: Optional[str]) -> None:
+        self._active_group = group_name
+        self._rebuild_group_row()
+        self._tree.blockSignals(True)
+        if group_name is None:
+            for item in self._items.values():
+                item.setFlags(item.flags() | Qt.ItemIsEnabled)
+        else:
+            members = set(self._groups.get(group_name, []))
+            for sid, item in self._items.items():
+                if sid in members:
+                    item.setFlags(item.flags() | Qt.ItemIsEnabled)
+                    item.setCheckState(_COL_SAMPLE, Qt.Checked)
+                else:
+                    item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
+        self._tree.blockSignals(False)
+        self.filter_changed.emit()
+
+    def _group_context_menu(self, group_name: str, global_pos) -> None:
+        menu = QMenu(self)
+        act_del = QAction(f"Delete '{group_name}'", self)
+        act_del.triggered.connect(lambda: self._delete_group(group_name))
+        menu.addAction(act_del)
+        menu.exec(global_pos)
+
+    def _delete_group(self, group_name: str) -> None:
+        self._groups.pop(group_name, None)
+        self._save_groups()
+        if self._active_group == group_name:
+            self._active_group = None
+        self._rebuild_group_row()
+
+    # ── Type helpers ──────────────────────────────────────────────────────────
+
+    def _get_type(self, sample_id: str) -> str:
+        if not self._db_hash:
+            return "unset"
+        return self._settings.value(f"sampleMeta/{self._db_hash}/{sample_id}/type", "unset") or "unset"
+
+    def _set_type(self, sample_id: str, type_key: str) -> None:
+        if self._db_hash:
+            self._settings.setValue(f"sampleMeta/{self._db_hash}/{sample_id}/type", type_key)
+        item = self._items.get(sample_id)
+        if item:
+            badge_text, badge_color = self._type_info(type_key)
+            self._tree.blockSignals(True)
+            item.setText(_COL_TYPE, badge_text)
+            item.setBackground(_COL_TYPE, QBrush(QColor(badge_color)))
+            item.setToolTip(_COL_TYPE, f"Type: {type_key} — click to cycle")
+            self._tree.blockSignals(False)
+        if self._color_by_combo.currentData() == "type":
+            self._update_swatches()
+        self.types_changed.emit()
+
+    def _type_info(self, type_key: str):
+        for key, badge, color, *_ in self._SAMPLE_TYPES:
+            if key == type_key:
+                return badge, color
+        return "?", "#7890a0"
+
+    def _show_type_dialog(self, sample_id: str) -> None:
+        dlg = _SampleTypePickerDialog(self._get_type(sample_id), self)
+        if dlg.exec() == QDialog.Accepted:
+            self._set_type(sample_id, dlg.chosen_type())
+
+    def _type_context_menu(self, sample_id: str, global_pos) -> None:
+        menu = QMenu(self)
+        current = self._get_type(sample_id)
+        for key, badge, color, *_ in self._SAMPLE_TYPES:
+            act = QAction(f"{badge}  {key.replace('_', ' ')}", self)
+            if key == current:
+                act.setCheckable(True)
+                act.setChecked(True)
+            act.triggered.connect(lambda _c, k=key: self._set_type(sample_id, k))
+            menu.addAction(act)
+        menu.exec(global_pos)
+
+    # ── Sample context menu ───────────────────────────────────────────────────
+
+    def _sample_context_menu(self, sample_id: str, global_pos) -> None:
+        menu = QMenu(self)
+
+        act_copy_path = QAction("Copy SQLite path", self)
+        act_copy_path.setToolTip("Copy the path to the open SQLite database to clipboard")
+        act_copy_path.triggered.connect(lambda: QApplication.clipboard().setText(self._db_path))
+        act_copy_path.setEnabled(bool(self._db_path))
+        menu.addAction(act_copy_path)
+
+        act_copy_id = QAction(f"Copy sample ID: {sample_id}", self)
+        act_copy_id.triggered.connect(lambda: QApplication.clipboard().setText(sample_id))
+        menu.addAction(act_copy_id)
+
+        menu.addSeparator()
+
+        act_color = QAction("Set color…", self)
+        act_color.triggered.connect(lambda: self._pick_sample_color(sample_id))
+        menu.addAction(act_color)
+
+        menu.addSeparator()
+
+        act_type_dlg = QAction("Set type…", self)
+        act_type_dlg.triggered.connect(lambda: self._show_type_dialog(sample_id))
+        menu.addAction(act_type_dlg)
+
+        menu.addSeparator()
+
+        act_check = QAction("Check only this sample", self)
+        act_check.triggered.connect(lambda: self._check_only(sample_id))
+        menu.addAction(act_check)
+
+        act_meta = QAction("View / edit metadata…", self)
+        act_meta.triggered.connect(lambda: self._open_metadata_dialog(sample_id))
+        menu.addAction(act_meta)
+
+        menu.exec(global_pos)
+
+    def _check_only(self, sample_id: str) -> None:
+        self._tree.blockSignals(True)
+        for sid, item in self._items.items():
+            if item.flags() & Qt.ItemIsEnabled:
+                item.setCheckState(_COL_SAMPLE,
+                                   Qt.Checked if sid == sample_id else Qt.Unchecked)
+        self._tree.blockSignals(False)
+        self.filter_changed.emit()
+
+    def _pick_sample_color(self, sample_id: str) -> None:
+        from qtpy.QtWidgets import QColorDialog
+        current = self._colors.get(sample_id, C_BLUE)
+        new_color = QColorDialog.getColor(
+            current, self, f"Pick color for {sample_id}",
+            QColorDialog.ShowAlphaChannel,
+        )
+        if not new_color.isValid():
+            return
+        self._colors[sample_id] = new_color
+        item = self._items.get(sample_id)
+        if item and self._color_by_combo.currentData() == "manual":
+            self._tree.blockSignals(True)
+            item.setBackground(_COL_COLOR, QBrush(new_color))
+            item.setForeground(_COL_SAMPLE, QBrush(new_color))
+            self._tree.blockSignals(False)
+        self.filter_changed.emit()
+
+    def _open_metadata_dialog(self, sample_id: str) -> None:
+        dlg = _SampleMetadataDialog(sample_id, self._db_hash, self._settings, self)
+        dlg.exec()
+
+    # ── Group management ──────────────────────────────────────────────────────
+
+    def _new_group_from_selection(self) -> None:
+        checked = [
+            self._tree.topLevelItem(i).data(_COL_SAMPLE, Qt.UserRole)
+            for i in range(self._tree.topLevelItemCount())
+            if (self._tree.topLevelItem(i).checkState(_COL_SAMPLE) == Qt.Checked
+                and bool(self._tree.topLevelItem(i).flags() & Qt.ItemIsEnabled))
+        ]
+        if not checked:
+            QMessageBox.information(self, "No samples",
+                                    "Check samples to include in the group first.")
+            return
+        name, ok = QInputDialog.getText(self, "New sample group", "Group name:")
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        self._groups[name] = checked
+        self._save_groups()
+        self._rebuild_group_row()
+
+    def _save_groups(self) -> None:
+        if self._db_hash:
+            self._settings.setValue(f"sampleMeta/{self._db_hash}/groups",
+                                    json.dumps(self._groups))
+
+    # ── Samplesheet import ────────────────────────────────────────────────────
+
+    def _load_samplesheet(self) -> None:
+        import csv as _csv
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load samplesheet", "",
+            "TSV/CSV (*.tsv *.csv *.txt);;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            delim = "\t" if path.lower().endswith((".tsv", ".txt")) else ","
+            _type_aliases = {
+                # skeletal
+                "bone": "bone", "cortical": "bone", "trabecular": "bone",
+                "tooth": "tooth", "teeth": "tooth", "dentine": "tooth",
+                "enamel": "tooth", "cementum": "tooth",
+                "dental_calculus": "dental_calculus", "calculus": "dental_calculus",
+                "cal": "dental_calculus", "tartar": "dental_calculus",
+                "eggshell": "eggshell", "egg": "eggshell",
+                # soft tissue
+                "mummified_tissue": "mummified_tissue", "mummy": "mummified_tissue",
+                "mummified": "mummified_tissue", "soft_tissue": "mummified_tissue",
+                "hair": "hair", "fur": "hair", "feather": "hair",
+                "coprolite": "coprolite", "feces": "coprolite", "faeces": "coprolite",
+                "intestinal_content": "intestinal_content", "gut": "intestinal_content",
+                # plant
+                "seed": "seed", "grain": "seed", "seeds": "seed",
+                "leaf": "leaf", "leaves": "leaf",
+                "wood": "wood", "charcoal": "wood", "timber": "wood",
+                "plant_tissue": "plant_tissue", "plant": "plant_tissue",
+                "bark": "bark",
+                # environmental
+                "sed": "sediment", "sediment": "sediment",
+                "soil": "soil",
+                "ice": "ice", "permafrost": "ice",
+                "water": "water",
+                "air_filter": "air_filter", "air": "air_filter", "filter": "air_filter",
+                "speleothem": "speleothem", "stalagmite": "speleothem",
+                "web": "web", "spider_web": "web",
+                # residues
+                "ceramic_residue": "ceramic_residue", "ceramic": "ceramic_residue",
+                "lithic_residue": "lithic_residue", "lithic": "lithic_residue",
+                "stone_tool": "lithic_residue",
+                "parchment": "parchment", "vellum": "parchment",
+                "adhesive": "adhesive", "tar": "adhesive", "resin": "adhesive",
+                # controls
+                "pos": "positive_ctrl", "positive": "positive_ctrl",
+                "positive_ctrl": "positive_ctrl",
+                "neg": "negative_ctrl", "negative": "negative_ctrl",
+                "negative_ctrl": "negative_ctrl", "blank": "negative_ctrl",
+                "env": "environmental_ctrl", "environmental": "environmental_ctrl",
+                "environmental_ctrl": "environmental_ctrl", "field_blank": "environmental_ctrl",
+                "enc": "environmental_ctrl",
+                "other": "other",
+            }
+            # Accepted column name variants → internal field name
+            _col_map = {
+                "site": "site", "location": "site",
+                "stratum": "stratum", "unit": "stratum", "stratum_unit": "stratum",
+                "depth": "depth", "depth_m": "depth",
+                "age": "age", "age_cal_bp": "age", "age_bp": "age",
+            }
+            with open(path, newline="", encoding="utf-8") as fh:
+                reader = _csv.DictReader(fh, delimiter=delim)
+                # Build a lowercase → actual header map once
+                header_map = {h.lower().strip(): h for h in (reader.fieldnames or [])}
+                for row in reader:
+                    sid = (row.get("sample_id") or row.get("SampleID") or
+                           row.get("sample") or "").strip()
+                    if not sid or sid not in self._items:
+                        continue
+                    type_val = (row.get("type") or "").strip().lower()
+                    if type_val:
+                        self._set_type(sid, _type_aliases.get(type_val, "other"))
+                    for col_lower, field in _col_map.items():
+                        actual_col = header_map.get(col_lower)
+                        if actual_col:
+                            val = (row.get(actual_col) or "").strip()
+                            if val:
+                                self._set_meta(sid, field, val)
+                    grp = (row.get("group") or "").strip()
+                    if grp:
+                        self._groups.setdefault(grp, [])
+                        if sid not in self._groups[grp]:
+                            self._groups[grp].append(sid)
+            self._save_groups()
+            self._rebuild_group_row()
+            if self._color_by_combo.currentData() != "manual":
+                self._update_swatches()
+                self.filter_changed.emit()
+        except Exception as exc:
+            QMessageBox.critical(self, "Error loading samplesheet", str(exc))
+
+    # ── Select all / none ─────────────────────────────────────────────────────
+
+    def _select_all(self) -> None:
+        self._tree.blockSignals(True)
+        for item in self._items.values():
+            if item.flags() & Qt.ItemIsEnabled:
+                item.setCheckState(_COL_SAMPLE, Qt.Checked)
+        self._tree.blockSignals(False)
+        self.filter_changed.emit()
+
+    def _select_none(self) -> None:
+        self._tree.blockSignals(True)
+        for item in self._items.values():
+            if item.flags() & Qt.ItemIsEnabled:
+                item.setCheckState(_COL_SAMPLE, Qt.Unchecked)
+        self._tree.blockSignals(False)
+        self.filter_changed.emit()
+
+
+# ─── Organism lookup panel ────────────────────────────────────────────────────
+
+class OrganismLookupPanel(QWidget):
+    """Dock panel that fetches taxon summary from NCBI Taxonomy via eutils."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+
+        hdr = QHBoxLayout()
+        lbl = QLabel("Organism Lookup")
+        lbl.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        hdr.addWidget(lbl)
+        hdr.addStretch()
+        self._btn_fetch = QPushButton("Fetch")
+        self._btn_fetch.setFixedHeight(22)
+        self._btn_fetch.setToolTip("Fetch NCBI summary for the current taxid")
+        self._btn_fetch.clicked.connect(self._fetch)
+        hdr.addWidget(self._btn_fetch)
+        layout.addLayout(hdr)
+
+        self._taxid_lbl = QLabel("No taxon selected")
+        self._taxid_lbl.setStyleSheet("color: #7890a0; font-size: 8pt;")
+        layout.addWidget(self._taxid_lbl)
+
+        self._text = QTextEdit()
+        self._text.setReadOnly(True)
+        layout.addWidget(self._text)
+
+        self._current_taxid: Optional[str] = None
+        self._current_name: str = ""
+
+    def set_taxon(self, taxid: str, name: str) -> None:
+        self._current_taxid = taxid
+        self._current_name = name
+        self._taxid_lbl.setText(f"taxid {taxid}  ·  {name}")
+        self._text.setPlainText("")
+
+    def _fetch(self) -> None:
+        if not self._current_taxid:
+            return
+        self._text.setPlainText("Fetching…")
+        try:
+            import urllib.request
+            url = (
+                f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+                f"?db=taxonomy&id={self._current_taxid}&retmode=json"
+            )
+            with urllib.request.urlopen(url, timeout=8) as resp:  # noqa: S310
+                data = json.loads(resp.read().decode())
+            doc = data.get("result", {}).get(self._current_taxid, {})
+            if not doc:
+                self._text.setPlainText("No results from NCBI.")
+                return
+            lines = []
+            for key in ("scientificname", "commonname", "rank", "division",
+                        "lineage", "gencode", "mitogencode"):
+                val = doc.get(key, "")
+                if val:
+                    lines.append(f"{key}: {val}")
+            self._text.setPlainText("\n".join(lines) if lines else str(doc))
+        except Exception as exc:
+            self._text.setPlainText(f"Error: {exc}")
+
+
+# ─── Bookmark panel ───────────────────────────────────────────────────────────
+
+class BookmarkPanel(QWidget):
+    """Dock panel for bookmarking taxa of interest for quick navigation."""
+
+    navigate_requested = Signal(str)  # taxid
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._settings = QSettings("TackleBox", "Fillet")
+        self._db_hash: str = ""
+        self._bookmarks: List[dict] = []   # [{taxid, name}]
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+
+        hdr = QHBoxLayout()
+        lbl = QLabel("Bookmarks")
+        lbl.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        hdr.addWidget(lbl)
+        hdr.addStretch()
+        btn_clear = QPushButton("Clear all")
+        btn_clear.setFixedHeight(20)
+        btn_clear.clicked.connect(self._clear_all)
+        hdr.addWidget(btn_clear)
+        layout.addLayout(hdr)
+
+        self._list = QListWidget()
+        self._list.setFrameShape(QFrame.NoFrame)
+        self._list.itemDoubleClicked.connect(self._on_double_click)
+        self._list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._list.customContextMenuRequested.connect(self._show_context_menu)
+        self._list.setToolTip("Double-click to navigate to taxon in tree")
+        layout.addWidget(self._list)
+
+    def set_db_hash(self, db_hash: str) -> None:
+        self._db_hash = db_hash
+        self._load()
+
+    def add_bookmark(self, taxid: str, name: str) -> None:
+        if any(b["taxid"] == taxid for b in self._bookmarks):
+            return
+        self._bookmarks.append({"taxid": taxid, "name": name})
+        self._save()
+        self._rebuild()
+
+    def _clear_all(self) -> None:
+        self._bookmarks.clear()
+        self._save()
+        self._rebuild()
+
+    def _on_double_click(self, item: QListWidgetItem) -> None:
+        taxid = item.data(Qt.UserRole)
+        if taxid:
+            self.navigate_requested.emit(taxid)
+
+    def _show_context_menu(self, pos) -> None:
+        item = self._list.itemAt(pos)
+        if item is None:
+            return
+        taxid = item.data(Qt.UserRole)
+        menu = QMenu(self)
+        act_nav = QAction("Navigate to taxon in tree", self)
+        act_nav.triggered.connect(lambda: self.navigate_requested.emit(taxid))
+        menu.addAction(act_nav)
+        act_del = QAction("Remove bookmark", self)
+        act_del.triggered.connect(lambda: self._remove(taxid))
+        menu.addAction(act_del)
+        menu.exec(self._list.viewport().mapToGlobal(pos))
+
+    def _remove(self, taxid: str) -> None:
+        self._bookmarks = [b for b in self._bookmarks if b["taxid"] != taxid]
+        self._save()
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        self._list.clear()
+        for b in self._bookmarks:
+            item = QListWidgetItem(b["name"])
+            item.setData(Qt.UserRole, b["taxid"])
+            item.setToolTip(f"taxid: {b['taxid']}")
+            self._list.addItem(item)
+
+    def _save(self) -> None:
+        if self._db_hash:
+            self._settings.setValue(
+                f"bookmarks/{self._db_hash}",
+                json.dumps(self._bookmarks)
+            )
+
+    def _load(self) -> None:
+        if not self._db_hash:
+            self._bookmarks = []
+        else:
+            raw = self._settings.value(f"bookmarks/{self._db_hash}", "[]")
+            try:
+                self._bookmarks = json.loads(raw)
+            except Exception:
+                self._bookmarks = []
+        self._rebuild()
+
+
+# ─── Dark Taxid panel ────────────────────────────────────────────────────────
+
+class DarkTaxidPanel(QWidget):
+    """Shows taxids that had no reference sequences in the DB during this run.
+
+    Dark taxa have reads, but all reads were LCA-assigned to the nearest
+    represented ancestor — no direct assignment is possible until a reference
+    sequence is added for these organisms.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._rows: List[dict] = []
+
+        lbl = QLabel("Dark Taxa — no reference sequences in DB")
+        lbl.setStyleSheet("font-weight: bold; color: #aaaaaa;")
+
+        self._table = QTableWidget(0, 3)
+        self._table.setHorizontalHeaderLabels(["Taxid", "Reason", "Chunk"])
+        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._table.setAlternatingRowColors(True)
+
+        hint = QLabel(
+            "These organisms have reads in this sample but no reference sequences\n"
+            "were available in the DB. Re-run with an updated NT database or add\n"
+            "custom reference sequences to get species-level resolution."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #888888; font-size: 11px;")
+
+        self._count_lbl = QLabel("0 dark taxa")
+        self._count_lbl.setStyleSheet("color: #666666;")
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(lbl)
+        lay.addWidget(self._table)
+        lay.addWidget(hint)
+        lay.addWidget(self._count_lbl)
+
+    def load_from_db(self, con) -> None:
+        """Load dark taxa from an open viewer SQLite connection."""
+        self._rows = []
+        try:
+            rows = list(con.execute(
+                "SELECT taxid, reason, chunk_id FROM dark_taxon ORDER BY taxid"
+            ))
+        except Exception:
+            rows = []
+        self._table.setRowCount(len(rows))
+        for i, row in enumerate(rows):
+            for j, val in enumerate(row):
+                self._table.setItem(i, j, QTableWidgetItem(str(val or "")))
+        self._count_lbl.setText(f"{len(rows)} dark taxa")
+        self._rows = [dict(zip(("taxid", "reason", "chunk_id"), r)) for r in rows]
+
+    def clear(self) -> None:
+        self._table.setRowCount(0)
+        self._count_lbl.setText("0 dark taxa")
+        self._rows = []
+
+
+# ─── Sample metadata panel ────────────────────────────────────────────────────
+
+class MetadataPanel(QWidget):
+    """Scrollable, editable sample metadata table shown in the Metadata dock.
+
+    Columns: Sample | Depth | Age | Site | Type | Notes (all editable inline).
+    Data persists to QSettings keyed by db_hash.  An "Expand / Collapse" toggle
+    doubles the dock width for easier editing.  Ctrl+C on a cell copies its value.
+    """
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._settings = QSettings("TackleBox", "Fillet")
+        self._db_hash: str = ""
+        self._samples: List[str] = []
+
+        from qtpy.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView
+        self._QTableWidget = QTableWidget
+        self._QTableWidgetItem = QTableWidgetItem
+        self._QHeaderView = QHeaderView
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(3)
+
+        # Header bar
+        hdr = QHBoxLayout()
+        lbl = QLabel("Sample Metadata")
+        lbl.setStyleSheet("font-weight: bold; font-size: 9pt;")
+        hdr.addWidget(lbl)
+        hdr.addStretch()
+        btn_save = QPushButton("Save all")
+        btn_save.setFixedHeight(22)
+        btn_save.setFixedWidth(60)
+        btn_save.setToolTip("Save all metadata edits to persistent settings")
+        btn_save.clicked.connect(self._save_all)
+        hdr.addWidget(btn_save)
+        layout.addLayout(hdr)
+
+        # Table
+        self._table = QTableWidget(0, len(_META_FIELDS) + 1)
+        self._table.setHorizontalHeaderLabels(["Sample"] + [f for _, f, _ in _META_FIELDS])
+        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        for i in range(1, len(_META_FIELDS) + 1):
+            self._table.horizontalHeader().setSectionResizeMode(i, QHeaderView.Stretch)
+        self._table.verticalHeader().setVisible(False)
+        self._table.setAlternatingRowColors(True)
+        self._table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._table.setEditTriggers(QAbstractItemView.AllEditTriggers)
+        self._table.setStyleSheet(
+            "QTableWidget { border: 1px solid #2c3a4a; gridline-color: #2c3a4a; "
+            "alternate-background-color: #182030; font-size: 8pt; }"
+            "QTableWidget::item { padding: 2px 4px; }"
+            "QHeaderView::section { background: #1a2535; color: #90caf9; "
+            "font-size: 8pt; border: 1px solid #2c3a4a; padding: 2px; }"
+        )
+        self._table.itemChanged.connect(self._on_item_changed)
+        layout.addWidget(self._table, 1)
+
+        # Hint
+        hint = QLabel("Click a cell to edit. Changes auto-save when you press Enter or click away.")
+        hint.setStyleSheet("color: #7890a0; font-size: 7pt;")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+    def populate(self, samples: List[str], db_hash: str) -> None:
+        """Repopulate table from sample list and QSettings."""
+        self._db_hash = db_hash
+        self._samples = list(samples)
+        self._table.blockSignals(True)
+        self._table.setRowCount(len(samples))
+        for row, sid in enumerate(samples):
+            # Sample name (read-only)
+            item0 = self._QTableWidgetItem(sid)
+            item0.setFlags(item0.flags() & ~Qt.ItemIsEditable)
+            item0.setForeground(QColor("#90caf9"))
+            self._table.setItem(row, 0, item0)
+            # Editable fields
+            for col, (key, _label, tip) in enumerate(_META_FIELDS, start=1):
+                val = self._settings.value(
+                    f"sampleMeta/{db_hash}/{sid}/{key}", ""
+                ) if db_hash else ""
+                cell = self._QTableWidgetItem(str(val or ""))
+                cell.setData(Qt.UserRole, (sid, key))
+                cell.setToolTip(tip)
+                self._table.setItem(row, col, cell)
+        self._table.blockSignals(False)
+
+    def _on_item_changed(self, item) -> None:
+        info = item.data(Qt.UserRole)
+        if not info or not self._db_hash:
+            return
+        sid, key = info
+        val = item.text().strip()
+        settings_key = f"sampleMeta/{self._db_hash}/{sid}/{key}"
+        if val:
+            self._settings.setValue(settings_key, val)
+        else:
+            self._settings.remove(settings_key)
+
+    def _save_all(self) -> None:
+        """Trigger a re-read and save of all visible cells."""
+        for row in range(self._table.rowCount()):
+            for col in range(1, self._table.columnCount()):
+                item = self._table.item(row, col)
+                if item:
+                    self._on_item_changed(item)
+
+    def clear(self) -> None:
+        self._db_hash = ""
+        self._samples = []
+        self._table.setRowCount(0)
+
+
+# ─── Color legend panel ───────────────────────────────────────────────────────
+
+class ColorLegendPanel(QWidget):
+    """Read-only dock showing sample→color mapping and sample-type key."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+        lbl = QLabel("Legend")
+        lbl.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        layout.addWidget(lbl)
+        self._text = QTextEdit()
+        self._text.setReadOnly(True)
+        self._text.setMinimumWidth(160)
+        layout.addWidget(self._text)
+        self._render({}, {})
+
+    def update_legend(self, sample_colors: Dict[str, QColor],
+                      sample_types: Dict[str, str] = None) -> None:
+        self._render(sample_colors, sample_types or {})
+
+    # Authenticity tier shapes and colours (unified with relic_lca.py badges)
+    _AUTH_TIERS = [
+        (1, "★", "#50b840", "Tier 1 — Highest authenticity"),
+        (2, "●", "#3498e0", "Tier 2 — High authenticity"),
+        (3, "◆", "#c8a010", "Tier 3 — Moderate authenticity"),
+        (4, "▲", "#e08028", "Tier 4 — Marginal authenticity"),
+        (5, "○", "#7890a0", "Tier 5 — Minimal evidence"),
+        (0, "✕", "#e03838", "Tier 0 — Not authenticated / flagged"),
+    ]
+
+    def _render(self, sample_colors: Dict[str, QColor],
+                sample_types: Dict[str, str]) -> None:
+        BG  = "#131a28"
+        DIM = "#7890a0"
+        FG  = "#e6edf3"
+
+        sample_rows = []
+        for sid, color in sample_colors.items():
+            type_key = sample_types.get(sid, "unset")
+            badge_html = ""
+            if type_key != "unset":
+                for k, badge, bc, *_ in SampleFilterPanel._SAMPLE_TYPES:
+                    if k == type_key:
+                        badge_html = (
+                            f' <span style="background:{bc}; color:#000; '
+                            f'border-radius:2px; padding:0 3px; font-size:7pt;">{badge}</span>'
+                        )
+                        break
+            sq = color.name()
+            sample_rows.append(
+                f'<tr>'
+                f'<td style="width:14px; padding-right:4px;">'
+                f'<span style="display:inline-block; width:12px; height:12px; '
+                f'background:{sq}; border-radius:2px; vertical-align:middle;"></span>'
+                f'</td>'
+                f'<td style="color:{FG}; white-space:nowrap;">{sid}{badge_html}</td>'
+                f'</tr>'
+            )
+
+        # Only show the types that are actually in use for this dataset
+        active_types = set((sample_types or {}).values()) - {"unset"}
+        type_rows = []
+        for key, badge, bc, desc in SampleFilterPanel._SAMPLE_TYPES:
+            if key == "unset" or key not in active_types:
+                continue
+            type_rows.append(
+                f'<tr>'
+                f'<td style="padding-right:6px; vertical-align:top;">'
+                f'<span style="background:{bc}; color:#000; border-radius:2px; '
+                f'padding:0 4px; font-size:7pt; font-weight:bold;">{badge}</span>'
+                f'</td>'
+                f'<td style="color:{FG}; font-size:8pt; font-weight:bold;">'
+                f'{key.replace("_", " ").title()}</td>'
+                f'<td style="color:{DIM}; font-size:7pt; padding-left:6px;">{desc}</td>'
+                f'</tr>'
+            )
+
+        auth_rows = []
+        for _tier, shape, color, label in self._AUTH_TIERS:
+            auth_rows.append(
+                f'<tr>'
+                f'<td style="padding-right:8px; font-size:11pt; color:{color}; '
+                f'text-align:center; vertical-align:middle;">{shape}</td>'
+                f'<td style="color:{FG}; font-size:8pt; white-space:nowrap;">{label}</td>'
+                f'</tr>'
+            )
+
+        html = (
+            f'<html><body style="background:{BG}; color:{FG}; '
+            f'font-family:Segoe UI,sans-serif; font-size:9pt; margin:0;">'
+        )
+        if sample_rows:
+            html += (
+                f'<p style="color:{DIM}; margin:2px 0 4px 0; font-weight:bold;">Samples</p>'
+                f'<table cellpadding="2" cellspacing="0">{"".join(sample_rows)}</table>'
+            )
+            if type_rows:
+                html += (
+                    f'<p style="color:{DIM}; margin:10px 0 4px 0; font-weight:bold;">'
+                    f'Sample metadata types</p>'
+                    f'<p style="color:{DIM}; font-size:7pt; margin:0 0 4px 0;">'
+                    f'(badges shown on sample entries above)</p>'
+                    f'<table cellpadding="2" cellspacing="0">{"".join(type_rows)}</table>'
+                )
+        if not sample_rows:
+            html += f'<p style="color:{DIM}; font-style:italic;">No database loaded.</p>'
+
+        html += (
+            f'<p style="color:{DIM}; margin:10px 0 4px 0; font-weight:bold;">'
+            f'Authenticity badges</p>'
+            f'<p style="color:{DIM}; font-size:7pt; margin:0 0 4px 0;">'
+            f'(shown on tree nodes; based on aDNA damage + read support)</p>'
+            f'<table cellpadding="2" cellspacing="0">{"".join(auth_rows)}</table>'
+        )
+
+        html += '</body></html>'
+        self._text.setHtml(html)
+
+
+# ─── Batch status panel ───────────────────────────────────────────────────────
+
+class BatchStatusPanel(QWidget):
+    """Live view of batch_progress.json with auto-refresh."""
+
+    _STATUS_COLORS = {
+        "complete": QColor("#50b840"),
+        "running":  QColor("#3498e0"),
+        "failed":   QColor("#e03838"),
+        "pending":  QColor("#7890a0"),
+    }
+    _COLS = [
+        ("library_id",       "Library_ID"),
+        ("pipeline_status",  "Status"),
+        ("current_stage",    "Stage"),
+        ("raw_reads",        "Raw_Reads"),
+        ("after_dedup",      "Dedup"),
+        ("reads_classified", "Classified"),
+        ("reads_assigned",   "Assigned"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._batch_dir: Optional[str] = None
+        self._auto_refresh = True
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+
+        # Top bar
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        btn_browse = QPushButton("Browse batch dir…")
+        btn_browse.setFixedHeight(28)
+        btn_browse.clicked.connect(self._browse)
+        top.addWidget(btn_browse)
+
+        self._path_label = QLabel("No batch directory selected")
+        self._path_label.setStyleSheet("color: #7890a0;")
+        self._path_label.setWordWrap(False)
+        top.addWidget(self._path_label, 1)
+
+        self._btn_refresh_toggle = QPushButton("Auto-refresh: ON")
+        self._btn_refresh_toggle.setFixedHeight(28)
+        self._btn_refresh_toggle.setCheckable(True)
+        self._btn_refresh_toggle.setChecked(True)
+        self._btn_refresh_toggle.clicked.connect(self._toggle_refresh)
+        top.addWidget(self._btn_refresh_toggle)
+
+        btn_now = QPushButton("Refresh now")
+        btn_now.setFixedHeight(28)
+        btn_now.clicked.connect(self._refresh)
+        top.addWidget(btn_now)
+
+        layout.addLayout(top)
+
+        self._summary_label = QLabel("")
+        self._summary_label.setStyleSheet("color: #e6edf3; font-size: 10pt;")
+        layout.addWidget(self._summary_label)
+
+        self._table = QTableWidget()
+        self._table.setColumnCount(len(self._COLS))
+        self._table.setHorizontalHeaderLabels([d for _, d in self._COLS])
+        self._table.setAlternatingRowColors(True)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._table.verticalHeader().setVisible(False)
+        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in range(1, len(self._COLS)):
+            self._table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        layout.addWidget(self._table)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(5000)
+        self._timer.timeout.connect(self._refresh)
+        self._timer.start()
+
+        self._show_placeholder("Select a batch output directory to begin.")
+
+    def set_batch_dir(self, path: str) -> None:
+        self._batch_dir = path
+        self._path_label.setText(path)
+        self._refresh()
+
+    def _browse(self) -> None:
+        start = self._batch_dir or ""
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Open batch output directory", start
+        )
+        if chosen:
+            self.set_batch_dir(chosen)
+
+    def _toggle_refresh(self, checked: bool) -> None:
+        self._auto_refresh = checked
+        self._btn_refresh_toggle.setText(
+            "Auto-refresh: ON" if checked else "Auto-refresh: OFF"
+        )
+        if checked:
+            self._timer.start()
+        else:
+            self._timer.stop()
+
+    def _refresh(self) -> None:
+        if not self._batch_dir:
+            return
+        json_path = Path(self._batch_dir) / "batch_progress.json"
+        if not json_path.exists():
+            self._show_placeholder(f"batch_progress.json not found in:\n{self._batch_dir}")
+            return
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            self._show_placeholder(f"Error reading batch_progress.json:\n{exc}")
+            return
+        if not isinstance(data, dict):
+            self._show_placeholder("batch_progress.json has unexpected format.")
+            return
+        self._populate(data)
+
+    def _show_placeholder(self, msg: str) -> None:
+        self._table.setRowCount(0)
+        self._summary_label.setText(msg)
+
+    def _populate(self, data: dict) -> None:
+        rows = list(data.items())
+        n_complete = sum(1 for _, v in rows if (v or {}).get("pipeline_status") == "complete")
+        n_failed   = sum(1 for _, v in rows if (v or {}).get("pipeline_status") == "failed")
+        n_running  = sum(1 for _, v in rows if (v or {}).get("pipeline_status") == "running")
+        total = len(rows)
+        self._summary_label.setText(
+            f"{n_complete}/{total} complete  ·  {n_failed} failed  ·  {n_running} running"
+        )
+
+        self._table.setRowCount(total)
+        for row_i, (lib_id, info) in enumerate(rows):
+            info = info or {}
+            status = str(info.get("pipeline_status") or info.get("status") or "pending")
+            color = self._STATUS_COLORS.get(status, self._STATUS_COLORS["pending"])
+
+            stage_val = info.get("current_stage")
+            stage_str = str(stage_val) if stage_val is not None else "—"
+
+            def _fmt_int(v) -> str:
+                if v is None:
+                    return "—"
+                try:
+                    return f"{int(float(v)):,}"
+                except (ValueError, TypeError):
+                    return str(v)
+
+            values = [
+                lib_id,
+                status,
+                stage_str,
+                _fmt_int(info.get("raw_reads")),
+                _fmt_int(info.get("after_dedup")),
+                _fmt_int(info.get("reads_classified")),
+                _fmt_int(info.get("reads_assigned")),
+            ]
+            for col_i, val in enumerate(values):
+                item = QTableWidgetItem(val)
+                item.setForeground(QBrush(color))
+                item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+                self._table.setItem(row_i, col_i, item)
+
+
+# ─── Full metrics data table ──────────────────────────────────────────────────
+
+class _NumericItem(QTableWidgetItem):
+    """QTableWidgetItem that sorts numerically using UserRole value."""
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        try:
+            return float(self.data(Qt.UserRole) or 0) < float(other.data(Qt.UserRole) or 0)
+        except (ValueError, TypeError):
+            return super().__lt__(other)
+
+
+class TaxaDataTable(QWidget):
+    """Full-metrics data table — all taxa, all columns, fully sortable.
+
+    Equivalent to the spreadsheet/RStudio data view: every metric as a column,
+    sortable by clicking header, with copy-to-clipboard and CSV export.
+    """
+
+    node_selected = Signal(dict)
+
+    _COLS = [
+        ("Taxon",        "name",                      "str"),
+        ("Rank",         "rank",                      "str"),
+        ("Taxid",        "taxid",                     "str"),
+        ("Hard Reads",   "hard_reads",                "int"),
+        ("Weighted",     "weighted_reads",            "float2"),
+        ("Mean Post.",   "mean_posterior",            "float3"),
+        ("Blank Frac.",  "blank_fraction",            "float4"),
+        ("Best Breadth", "best_reference_breadth",    "float4"),
+        ("Mean Breadth", "mean_reference_breadth",    "float4"),
+        ("Max Stack",    "max_stack_depth",           "int"),
+        ("Stack Conc.",  "stack_concentration",       "float3"),
+        ("Unique Refs",  "unique_references",         "int"),
+        ("Mean Dmg",     "mean_damage_score",         "float3"),
+        ("Max Dmg",      "max_damage_score",          "float3"),
+        ("Auth Tier",    "authenticity_tier",         "int"),
+        ("RPM",          "reads_per_million",         "float2"),
+        ("Rel. Abund.",  "relative_abundance",        "float6"),
+        ("Eco",          "eco_support",               "bool"),
+        ("Pal",          "pal_support",               "bool"),
+        ("Fos",          "fos_support",               "bool"),
+        ("Flags",        "flags",                     "str"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._nodes: List[dict] = []
+        self._min_reads: int = 0
+        self._name_filter: str = ""
+        self._colored_cols: set = set()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+
+        # Toolbar row
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        self._count_label = QLabel("No data loaded")
+        self._count_label.setStyleSheet("color: #7890a0; font-size: 9pt;")
+        hdr.addWidget(self._count_label)
+        hdr.addStretch()
+        self._search_edit = QLineEdit()
+        self._search_edit.setPlaceholderText("Filter by name…")
+        self._search_edit.setFixedWidth(180)
+        self._search_edit.setFixedHeight(24)
+        self._search_edit.textChanged.connect(self._on_filter)
+        hdr.addWidget(self._search_edit)
+        btn_copy = QPushButton("Copy selected")
+        btn_copy.setFixedHeight(24)
+        btn_copy.setToolTip("Copy selected rows to clipboard as TSV")
+        btn_copy.clicked.connect(self._copy_selected)
+        hdr.addWidget(btn_copy)
+        btn_export = QPushButton("Export CSV…")
+        btn_export.setFixedHeight(24)
+        btn_export.clicked.connect(self._export_csv)
+        hdr.addWidget(btn_export)
+        layout.addLayout(hdr)
+
+        # Table
+        self._table = QTableWidget()
+        self._table.setColumnCount(len(self._COLS))
+        self._table.setHorizontalHeaderLabels([c[0] for c in self._COLS])
+        self._table.setAlternatingRowColors(True)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._table.setSortingEnabled(True)
+        self._table.verticalHeader().setVisible(False)
+        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in range(1, len(self._COLS)):
+            self._table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeToContents
+            )
+        self._table.itemSelectionChanged.connect(self._on_sel)
+        self._table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._table.customContextMenuRequested.connect(self._show_context_menu)
+        self._table.horizontalHeader().setContextMenuPolicy(Qt.CustomContextMenu)
+        self._table.horizontalHeader().customContextMenuRequested.connect(self._header_context_menu)
+        layout.addWidget(self._table)
+
+    def load(self, tree: dict, samples: List[str]) -> None:
+        self._nodes = []
+        _collect_nodes(tree, self._nodes)
+        self._render()
+
+    def set_min_reads(self, min_reads: int) -> None:
+        self._min_reads = min_reads
+        self._render()
+
+    def set_name_filter(self, text: str) -> None:
+        self._name_filter = text.lower()
+        self._render()
+
+    def _on_filter(self, text: str) -> None:
+        self._name_filter = text.lower()
+        self._render()
+
+    def _render(self) -> None:
+        filtered = [
+            n for n in self._nodes
+            if int((n.get("metrics") or {}).get("hard_reads") or 0) > 0
+            and (self._min_reads <= 0
+                 or int((n.get("metrics") or {}).get("hard_reads") or 0) >= self._min_reads)
+            and (not self._name_filter
+                 or self._name_filter in (n.get("name") or "").lower())
+        ]
+        self._table.setSortingEnabled(False)
+        self._table.setRowCount(len(filtered))
+        for row, n in enumerate(filtered):
+            m = n.get("metrics") or {}
+            flags = n.get("flags") or []
+            color = _support_color(flags, int(m.get("hard_reads") or 0))
+            vals = self._extract_row(n, m, flags)
+            for col, (val_str, num_val) in enumerate(vals):
+                if self._COLS[col][2] in ("int", "float2", "float3", "float4", "float6"):
+                    item = _NumericItem(val_str)
+                    item.setData(Qt.UserRole, num_val)
+                else:
+                    item = QTableWidgetItem(val_str)
+                item.setForeground(QBrush(color))
+                item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+                item.setData(Qt.UserRole + 1, n)
+                self._table.setItem(row, col, item)
+        self._table.setSortingEnabled(True)
+        self._apply_column_colors()
+        self._count_label.setText(
+            f"{len(filtered):,} taxa"
+            + (f" (filtered from {len(self._nodes):,})" if len(filtered) < len(self._nodes) else "")
+        )
+
+    def _extract_row(self, n: dict, m: dict, flags: list) -> List[tuple]:
+        """Return list of (display_str, numeric_val) for each column."""
+        stk = float(m.get("stack_concentration") or m.get("top_locus_fraction") or 0)
+        rows = []
+        for _, key, fmt in self._COLS:
+            if key == "name":
+                rows.append((str(n.get("name") or "?"), 0))
+            elif key == "rank":
+                rows.append((str(n.get("rank") or ""), 0))
+            elif key == "taxid":
+                rows.append((str(n.get("taxid") or ""), 0))
+            elif key == "flags":
+                rows.append(("; ".join(flags), 0))
+            elif key == "stack_concentration":
+                rows.append((f"{stk:.3f}", stk))
+            elif fmt == "bool":
+                v = bool(m.get(key))
+                rows.append(("yes" if v else "", 1.0 if v else 0.0))
+            elif fmt == "int":
+                v = int(m.get(key) or 0)
+                rows.append((f"{v:,}" if v != 0 else "", float(v)))
+            elif fmt == "float2":
+                v = float(m.get(key) or 0)
+                rows.append((f"{v:.2f}" if v != 0 else "", v))
+            elif fmt == "float3":
+                v = float(m.get(key) or 0)
+                rows.append((f"{v:.3f}" if v != 0 else "", v))
+            elif fmt == "float4":
+                v = float(m.get(key) or 0)
+                rows.append((f"{v:.4f}" if v != 0 else "", v))
+            elif fmt == "float6":
+                v = float(m.get(key) or 0)
+                rows.append((f"{v:.6f}" if v != 0 else "", v))
+            else:
+                rows.append((str(m.get(key) or ""), 0))
+        return rows
+
+    def _on_sel(self) -> None:
+        rows = self._table.selectedItems()
+        if rows:
+            n = rows[0].data(Qt.UserRole + 1)
+            if n:
+                self.node_selected.emit(n)
+
+    def _copy_selected(self) -> None:
+        rows = sorted(set(item.row() for item in self._table.selectedItems()))
+        if not rows:
+            QMessageBox.information(self, "Nothing selected", "Select rows first.")
+            return
+        header = "\t".join(c[0] for c in self._COLS)
+        lines = [header]
+        for row in rows:
+            cells = []
+            for col in range(len(self._COLS)):
+                item = self._table.item(row, col)
+                cells.append(item.text() if item else "")
+            lines.append("\t".join(cells))
+        QApplication.clipboard().setText("\n".join(lines))
+
+    def _export_csv(self) -> None:
+        if not self._nodes:
+            QMessageBox.information(self, "No data", "Load a database first.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export full metrics table", "fillet_metrics.csv",
+            "CSV (*.csv);;All files (*)",
+        )
+        if not path:
+            return
+        import csv
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow([c[0] for c in self._COLS])
+            for row in range(self._table.rowCount()):
+                cells = []
+                for col in range(len(self._COLS)):
+                    item = self._table.item(row, col)
+                    cells.append(item.text() if item else "")
+                w.writerow(cells)
+        QMessageBox.information(self, "Exported", f"Metrics table saved to:\n{path}")
+
+    # ── Column-header conditional formatting ───────────────────────────────
+
+    # Map metric key → highlight colour hex
+    _COL_COLOR_MAP: Dict[str, str] = {
+        "blank_fraction":          "#e03838",
+        "stack_concentration":     "#e03838",
+        "max_stack_depth":         "#e03838",
+        "mean_damage_score":       "#e08028",
+        "max_damage_score":        "#e08028",
+        "mean_posterior":          "#50b840",
+        "best_reference_breadth":  "#50b840",
+        "mean_reference_breadth":  "#50b840",
+    }
+    _COL_DEFAULT_COLOR: str = "#3498e0"
+
+    def _header_context_menu(self, pos) -> None:
+        """Right-click on a column header: toggle conditional colour scaling."""
+        col = self._table.horizontalHeader().logicalIndexAt(pos)
+        if col < 0 or col >= len(self._COLS):
+            return
+        _, metric_key, fmt = self._COLS[col]
+        # Only numeric columns are colourable
+        if fmt == "str":
+            return
+        menu = QMenu(self)
+        act_color = QAction("Color by value", self)
+        act_color.setCheckable(True)
+        act_color.setChecked(col in self._colored_cols)
+        def _toggle_color():
+            if col in self._colored_cols:
+                self._colored_cols.discard(col)
+            else:
+                self._colored_cols.add(col)
+            self._apply_column_colors()
+        act_color.triggered.connect(_toggle_color)
+        menu.addAction(act_color)
+        act_clear = QAction("Clear all colors", self)
+        def _clear_all():
+            self._colored_cols.clear()
+            self._apply_column_colors()
+        act_clear.triggered.connect(_clear_all)
+        menu.addAction(act_clear)
+        menu.exec(self._table.horizontalHeader().mapToGlobal(pos))
+
+    def _apply_column_colors(self) -> None:
+        """Apply Excel-style background gradient to every column in _colored_cols."""
+        n_rows = self._table.rowCount()
+        n_cols = len(self._COLS)
+        bg_base = QColor("#0d1220")
+
+        # First, reset background on ALL numeric cells so removing a col works
+        for col in range(n_cols):
+            _, _, fmt = self._COLS[col]
+            if fmt == "str":
+                continue
+            if col not in self._colored_cols:
+                for row in range(n_rows):
+                    item = self._table.item(row, col)
+                    if item is not None:
+                        item.setBackground(QBrush(bg_base))
+
+        for col in self._colored_cols:
+            if col >= n_cols:
+                continue
+            _, metric_key, fmt = self._COLS[col]
+            if fmt == "str":
+                continue
+
+            # Gather numeric values from UserRole
+            values = []
+            for row in range(n_rows):
+                item = self._table.item(row, col)
+                if item is not None:
+                    v = item.data(Qt.UserRole)
+                    if v is not None:
+                        values.append(float(v))
+                    else:
+                        values.append(0.0)
+                else:
+                    values.append(0.0)
+
+            min_val = min(values) if values else 0.0
+            max_val = max(values) if values else 0.0
+            val_range = max_val - min_val
+
+            # Skip column if all zeros or no meaningful range
+            if val_range < 1e-12 or max_val == 0.0:
+                continue
+
+            hi_hex = self._COL_COLOR_MAP.get(metric_key, self._COL_DEFAULT_COLOR)
+            hi_color = QColor(hi_hex)
+
+            for row, raw_val in enumerate(values):
+                item = self._table.item(row, col)
+                if item is None:
+                    continue
+                t = max(0.0, min(1.0, (raw_val - min_val) / val_range))
+                # Interpolate bg_base → hi_color
+                r = int(bg_base.red()   + t * (hi_color.red()   - bg_base.red()))
+                g = int(bg_base.green() + t * (hi_color.green() - bg_base.green()))
+                b = int(bg_base.blue()  + t * (hi_color.blue()  - bg_base.blue()))
+                item.setBackground(QBrush(QColor(r, g, b)))
+
+    def _show_context_menu(self, pos) -> None:
+        rows = self._table.selectedItems()
+        if not rows:
+            return
+        n = rows[0].data(Qt.UserRole + 1)
+        if not n:
+            return
+        taxid = str(n.get("taxid") or "")
+        name = n.get("name") or taxid
+        menu = QMenu(self)
+        act_copy = QAction(f"Copy name '{name}'", self)
+        act_copy.triggered.connect(lambda: QApplication.clipboard().setText(name))
+        menu.addAction(act_copy)
+        act_id = QAction("Copy taxid", self)
+        act_id.triggered.connect(lambda: QApplication.clipboard().setText(taxid))
+        menu.addAction(act_id)
+        act_ncbi = QAction("View on NCBI Taxonomy…", self)
+        act_ncbi.triggered.connect(
+            lambda: QDesktopServices.openUrl(
+                QUrl(f"https://www.ncbi.nlm.nih.gov/Taxonomy/Browser/wwwtax.cgi?id={taxid}")
+            )
+        )
+        menu.addAction(act_ncbi)
+        menu.exec(self._table.viewport().mapToGlobal(pos))
+
+
+# ─── Settings dialog ───────────────────────────────────────────────────────────
+
+class DeconvolveDialog(QDialog):
+    """After-action deconvolution dialog.
+
+    Lets the user pick specific LCA-collapsed clades to re-analyse with a
+    targeted mini reference database.  Runs 'fillet deconvolve' as a
+    subprocess and streams progress into a scrolling log widget.
+    """
+
+    #: emitted when deconvolution finishes and the SQLite DB was updated
+    finished_ok = Signal(str)  # path to updated SQLite
+
+    def __init__(self, parent=None, sample_dir: str = "", sqlite_path: str = "",
+                 clades: list = None):
+        """
+        Parameters
+        ----------
+        sample_dir : Fillet output directory containing taxon_summary.tsv etc.
+        sqlite_path : path to the .viewer.sqlite for this sample (may be "").
+        clades : list of (taxid, name, fraction) tuples for pre-population.
+        """
+        super().__init__(parent)
+        self.setWindowTitle("After-action Deconvolution")
+        self.setMinimumWidth(640)
+        self.setMinimumHeight(500)
+        self._sample_dir = sample_dir
+        self._sqlite_path = sqlite_path
+        self._clades = clades or []
+        self._process = None
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        from qtpy.QtWidgets import (
+            QPlainTextEdit, QListWidget, QListWidgetItem,
+            QGroupBox, QProgressBar,
+        )
+        from qtpy.QtCore import QProcess
+
+        outer = QVBoxLayout(self)
+        outer.setSpacing(8)
+
+        # ── Sample directory ──────────────────────────────────────────────
+        dir_row = QHBoxLayout()
+        dir_row.addWidget(QLabel("Sample dir:"))
+        self._dir_edit = QLineEdit(self._sample_dir)
+        self._dir_edit.setPlaceholderText("Path to Fillet output directory…")
+        dir_row.addWidget(self._dir_edit, 1)
+        browse_btn = QPushButton("Browse…")
+        browse_btn.clicked.connect(self._browse_dir)
+        dir_row.addWidget(browse_btn)
+        outer.addLayout(dir_row)
+
+        # ── Reference DB path (optional, enables mini-DB enrichment) ──────
+        db_row = QHBoxLayout()
+        db_row.addWidget(QLabel("LAST DB (optional):"))
+        self._db_edit = QLineEdit()
+        self._db_edit.setPlaceholderText("Path to LAST database (enables per-clade mini-DB enrichment)…")
+        db_row.addWidget(self._db_edit, 1)
+        db_browse = QPushButton("Browse…")
+        db_browse.clicked.connect(self._browse_db)
+        db_row.addWidget(db_browse)
+        outer.addLayout(db_row)
+
+        # ── Query reads path (optional) ───────────────────────────────────
+        q_row = QHBoxLayout()
+        q_row.addWidget(QLabel("Query reads (optional):"))
+        self._q_edit = QLineEdit()
+        self._q_edit.setPlaceholderText("Original query FASTQ/FASTA for mini-DB re-alignment…")
+        q_row.addWidget(self._q_edit, 1)
+        q_browse = QPushButton("Browse…")
+        q_browse.clicked.connect(self._browse_query)
+        q_row.addWidget(q_browse)
+        outer.addLayout(q_row)
+
+        # ── Clade checklist ───────────────────────────────────────────────
+        grp = QGroupBox("Clades to deconvolve (leave all unchecked to auto-detect)")
+        grp_lay = QVBoxLayout(grp)
+        self._clade_list = QListWidget()
+        self._clade_list.setMaximumHeight(130)
+        for taxid, name, frac in self._clades:
+            item = QListWidgetItem(f"{name}  ({frac * 100:.0f}% top child)  taxid={taxid}")
+            item.setData(Qt.UserRole, taxid)
+            item.setCheckState(Qt.Unchecked)
+            self._clade_list.addItem(item)
+        grp_lay.addWidget(self._clade_list)
+        chk_row = QHBoxLayout()
+        sel_all_btn = QPushButton("Select all")
+        sel_all_btn.clicked.connect(lambda: self._set_all_checks(Qt.Checked))
+        clr_all_btn = QPushButton("Clear all")
+        clr_all_btn.clicked.connect(lambda: self._set_all_checks(Qt.Unchecked))
+        chk_row.addWidget(sel_all_btn)
+        chk_row.addWidget(clr_all_btn)
+        chk_row.addStretch()
+        grp_lay.addLayout(chk_row)
+        outer.addWidget(grp)
+
+        # ── Sensitivity ───────────────────────────────────────────────────
+        sens_row = QHBoxLayout()
+        sens_row.addWidget(QLabel("Sensitivity:"))
+        self._sensitivity_combo = QComboBox()
+        _SENS_OPTIONS = [
+            ("fast",       "Fast  —  observed genera, 5 mt/taxon  (~1–3 min/clade)"),
+            ("balanced",   "Balanced  —  observed families, 15 mt/taxon  (~5–15 min/clade)  ★ recommended"),
+            ("thorough",   "Thorough  —  observed families, 30 mt/taxon  (~15–45 min/clade)"),
+            ("exhaustive", "Exhaustive  —  full clade, 50 mt/taxon  (~30–120 min/clade)"),
+        ]
+        for key, label in _SENS_OPTIONS:
+            self._sensitivity_combo.addItem(label, key)
+        self._sensitivity_combo.setCurrentIndex(1)  # "balanced" default
+        self._sensitivity_combo.setToolTip(
+            "Controls how deeply the per-clade mini-DB samples haplotype diversity.\n"
+            "Higher sensitivity = more diverse mt genomes per species + broader taxon scope.\n"
+            "Mini-DB is only built when a BLAST DB path is provided above."
+        )
+        sens_row.addWidget(self._sensitivity_combo, 1)
+        outer.addLayout(sens_row)
+
+        # ── Threads ───────────────────────────────────────────────────────
+        th_row = QHBoxLayout()
+        th_row.addWidget(QLabel("Threads:"))
+        self._threads_spin = QSpinBox()
+        self._threads_spin.setRange(1, 64)
+        self._threads_spin.setValue(8)
+        th_row.addWidget(self._threads_spin)
+        th_row.addStretch()
+        outer.addLayout(th_row)
+
+        # ── Progress bar + log ────────────────────────────────────────────
+        self._progress = QProgressBar()
+        self._progress.setRange(0, 0)  # indeterminate until running
+        self._progress.setVisible(False)
+        outer.addWidget(self._progress)
+
+        from qtpy.QtWidgets import QPlainTextEdit
+        self._log = QPlainTextEdit()
+        self._log.setReadOnly(True)
+        self._log.setMaximumBlockCount(2000)
+        self._log.setStyleSheet(
+            "background: #0d1117; color: #b0c4d0; "
+            "font-family: Consolas, monospace; font-size: 8pt;"
+        )
+        self._log.setMinimumHeight(120)
+        outer.addWidget(self._log, 1)
+
+        # ── Buttons ───────────────────────────────────────────────────────
+        btn_row = QHBoxLayout()
+        self._run_btn = QPushButton("Run deconvolution")
+        self._run_btn.setDefault(True)
+        self._run_btn.clicked.connect(self._run)
+        self._cancel_btn = QPushButton("Close")
+        self._cancel_btn.clicked.connect(self._on_close)
+        btn_row.addWidget(self._run_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(self._cancel_btn)
+        outer.addLayout(btn_row)
+
+    def _set_all_checks(self, state) -> None:
+        for i in range(self._clade_list.count()):
+            self._clade_list.item(i).setCheckState(state)
+
+    def _browse_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Select Fillet output directory",
+                                             self._dir_edit.text())
+        if d:
+            self._dir_edit.setText(d)
+
+    def _browse_db(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Select LAST database directory",
+                                             self._db_edit.text())
+        if d:
+            self._db_edit.setText(d)
+
+    def _browse_query(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select query reads", "",
+            "Reads (*.fastq *.fastq.gz *.fq *.fq.gz *.fasta *.fa *.fasta.gz);;All files (*)"
+        )
+        if path:
+            self._q_edit.setText(path)
+
+    def _run(self) -> None:
+        import sys
+        from qtpy.QtCore import QProcess
+
+        sample_dir = self._dir_edit.text().strip()
+        if not sample_dir:
+            self._log.appendPlainText("Error: no sample directory selected.")
+            return
+
+        # Build fillet deconvolve command
+        cmd = [sys.executable, "-m", "fillet", "deconvolve",
+               "--sample-dir", sample_dir]
+
+        # Collect checked clades
+        checked_taxids = []
+        for i in range(self._clade_list.count()):
+            item = self._clade_list.item(i)
+            if item.checkState() == Qt.Checked:
+                checked_taxids.append(item.data(Qt.UserRole))
+        if checked_taxids:
+            cmd += ["--clades"] + checked_taxids
+
+        # Taxonomy: try to find nodes.dmp near the sample dir
+        import os
+        taxdir = os.environ.get("TAXDIR", "")
+        nodes = os.path.join(taxdir, "nodes.dmp") if taxdir else ""
+        names = os.path.join(taxdir, "names.dmp") if taxdir else ""
+        if nodes and os.path.exists(nodes):
+            cmd += ["--nodes", nodes, "--names", names]
+        else:
+            self._log.appendPlainText(
+                "Warning: $TAXDIR not set or nodes.dmp not found. "
+                "Deconvolution will use in-memory taxonomy from the viewer."
+            )
+            # Try to use taxonomy TSV if available
+            import glob
+            tax_tsvs = glob.glob(os.path.join(sample_dir, "*.taxonomy.tsv"))
+            if tax_tsvs:
+                cmd += ["--taxonomy-tsv", tax_tsvs[0]]
+            else:
+                self._log.appendPlainText(
+                    "Error: no taxonomy found. Set $TAXDIR or ensure a *.taxonomy.tsv exists."
+                )
+                return
+
+        db = self._db_edit.text().strip()
+        query = self._q_edit.text().strip()
+        if db:
+            cmd += ["--db", db]
+            cmd += ["--sensitivity", self._sensitivity_combo.currentData()]
+        if query:
+            cmd += ["--query", query]
+        cmd += ["--threads", str(self._threads_spin.value())]
+
+        self._log.clear()
+        self._log.appendPlainText("Running: " + " ".join(cmd))
+        self._log.appendPlainText("")
+
+        self._run_btn.setEnabled(False)
+        self._progress.setVisible(True)
+        self._start_time = __import__("time").time()
+
+        self._process = QProcess(self)
+        self._process.setProcessChannelMode(QProcess.MergedChannels)
+        self._process.readyRead.connect(self._on_output)
+        self._process.finished.connect(self._on_finished)
+        self._process.start(cmd[0], cmd[1:])
+
+    def _on_output(self) -> None:
+        data = self._process.readAll()
+        text = bytes(data).decode("utf-8", errors="replace")
+        for line in text.splitlines():
+            self._log.appendPlainText(line)
+        # Scroll to bottom
+        sb = self._log.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _on_finished(self, exit_code: int, exit_status) -> None:
+        elapsed = __import__("time").time() - self._start_time
+        self._progress.setVisible(False)
+        self._run_btn.setEnabled(True)
+        if exit_code == 0:
+            self._log.appendPlainText(f"\nDone in {elapsed:.1f}s.")
+            self.finished_ok.emit(self._sqlite_path)
+        else:
+            self._log.appendPlainText(f"\nFailed (exit code {exit_code}).")
+
+    def _on_close(self) -> None:
+        if self._process and self._process.state() != 0:
+            self._process.kill()
+        self.accept()
+
+    def closeEvent(self, event) -> None:
+        if self._process and self._process.state() != 0:
+            self._process.kill()
+        super().closeEvent(event)
+
+
+class SettingsDialog(QDialog):
+    """Persistent preferences dialog covering display, filter defaults, and paths."""
+
+    def __init__(self, parent=None, settings: QSettings = None):
+        super().__init__(parent)
+        self.setWindowTitle("Fillet Settings")
+        self.setMinimumWidth(520)
+        self.setMinimumHeight(400)
+        self._settings = settings or QSettings("TackleBox", "Fillet")
+        self._build_ui()
+        self._load_values()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        tabs = QTabWidget()
+        layout.addWidget(tabs)
+
+        # ── Tab: Defaults ──────────────────────────────────────────────────
+        defaults_tab = QWidget()
+        form = QFormLayout(defaults_tab)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+
+        self._def_rank = QComboBox()
+        self._def_rank.addItems(["all", "order", "family", "genus", "species"])
+        form.addRow("Default rank filter:", self._def_rank)
+
+        self._def_scale = QComboBox()
+        self._def_scale.addItem("√ Sqrt (recommended)", "sqrt")
+        self._def_scale.addItem("Linear", "linear")
+        self._def_scale.addItem("Log", "log")
+        form.addRow("Default node scale:", self._def_scale)
+
+        self._def_layout = QComboBox()
+        self._def_layout.addItem("Cladogram", "cladogram")
+        self._def_layout.addItem("Dendrogram", "dendrogram")
+        form.addRow("Default tree layout:", self._def_layout)
+
+        self._def_node = QComboBox()
+        self._def_node.addItem("Pie chart", "pie")
+        self._def_node.addItem("Coxcomb", "coxcomb")
+        self._def_node.addItem("Spider web", "spider")
+        form.addRow("Default node display:", self._def_node)
+
+        self._def_norm = QComboBox()
+        self._def_norm.addItem("Hard reads", "reads")
+        self._def_norm.addItem("RPM", "rpm")
+        self._def_norm.addItem("Rel. abundance", "rel_abund")
+        form.addRow("Default normalisation:", self._def_norm)
+
+        self._def_color_by = QComboBox()
+        self._def_color_by.addItem("Auth tier (default)", "tier")
+        self._def_color_by.addItem("Support", "support")
+        self._def_color_by.addItem("Damage", "damage")
+        self._def_color_by.addItem("Blank fraction", "blank")
+        self._def_color_by.addItem("Posterior", "posterior")
+        self._def_color_by.addItem("Sample (dominant)", "sample")
+        form.addRow("Default node color:", self._def_color_by)
+
+        self._def_label_mode = QComboBox()
+        self._def_label_mode.addItem("Name + reads (default)", "name_reads")
+        self._def_label_mode.addItem("Name only", "name")
+        self._def_label_mode.addItem("Name + damage", "name_damage")
+        self._def_label_mode.addItem("Name + tier", "name_tier")
+        form.addRow("Default node labels:", self._def_label_mode)
+
+        self._def_min_reads = QSpinBox()
+        self._def_min_reads.setRange(0, 100000)
+        self._def_min_reads.setSuffix(" reads")
+        form.addRow("Default min reads:", self._def_min_reads)
+
+        self._def_min_dmg = QDoubleSpinBox()
+        self._def_min_dmg.setRange(0.0, 1.0)
+        self._def_min_dmg.setSingleStep(0.05)
+        self._def_min_dmg.setDecimals(2)
+        form.addRow("Default min damage:", self._def_min_dmg)
+
+        tabs.addTab(defaults_tab, "Defaults")
+
+        # ── Tab: Display ───────────────────────────────────────────────────
+        display_tab = QWidget()
+        dform = QFormLayout(display_tab)
+        dform.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+
+        self._theme_combo = QComboBox()
+        for theme_name in THEMES:
+            self._theme_combo.addItem(theme_name, theme_name)
+        dform.addRow("Colour theme:", self._theme_combo)
+
+        self._tree_style_combo = QComboBox()
+        for ts_name in _TREE_STYLES:
+            self._tree_style_combo.addItem(ts_name, ts_name)
+        self._tree_style_combo.setToolTip(
+            "Background and text colour for the central tree panel only.\n"
+            "'Auto' matches the main theme; the others let you mix — e.g. dark\n"
+            "panels with a white tree, or light panels with a dark tree."
+        )
+        dform.addRow("Tree panel style:", self._tree_style_combo)
+
+        self._ltr_check = QCheckBox("Tree grows left-to-right (root at left)")
+        dform.addRow("", self._ltr_check)
+
+        self._tips_default = QCheckBox("Enable hover tips by default")
+        dform.addRow("", self._tips_default)
+
+
+        tabs.addTab(display_tab, "Display")
+
+        # ── Tab: Paths ─────────────────────────────────────────────────────
+        paths_tab = QWidget()
+        pform = QFormLayout(paths_tab)
+        pform.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+
+        self._ncbi_tax_path = QLineEdit()
+        self._ncbi_tax_path.setPlaceholderText("e.g. /mnt/databases/NCBI_taxonomy/2025-01-01/")
+        self._ncbi_tax_path.setToolTip(
+            "Default path to NCBI taxonomy directory (used by --taxonomy-dir in run dialog)"
+        )
+        btn_tax = QPushButton("Browse…")
+        btn_tax.setFixedWidth(80)
+        btn_tax.clicked.connect(lambda: self._browse_dir(self._ncbi_tax_path))
+        row_tax = QHBoxLayout()
+        row_tax.addWidget(self._ncbi_tax_path)
+        row_tax.addWidget(btn_tax)
+        pform.addRow("Taxonomy dir:", row_tax)
+
+        self._blast_db_path = QLineEdit()
+        self._blast_db_path.setPlaceholderText("e.g. /mnt/databases/NCBI_NT/2025-01-01/nt")
+        self._blast_db_path.setToolTip("Default BLAST database path (pre-filled in Run dialog)")
+        btn_blast = QPushButton("Browse…")
+        btn_blast.setFixedWidth(80)
+        btn_blast.clicked.connect(lambda: self._browse_file(
+            self._blast_db_path, "BLAST DB (*.nal *.nin);;All files (*)"
+        ))
+        row_blast = QHBoxLayout()
+        row_blast.addWidget(self._blast_db_path)
+        row_blast.addWidget(btn_blast)
+        pform.addRow("BLAST database:", row_blast)
+
+        self._default_outdir = QLineEdit()
+        self._default_outdir.setPlaceholderText("Default output directory for new analyses")
+        btn_out = QPushButton("Browse…")
+        btn_out.setFixedWidth(80)
+        btn_out.clicked.connect(lambda: self._browse_dir(self._default_outdir))
+        row_out = QHBoxLayout()
+        row_out.addWidget(self._default_outdir)
+        row_out.addWidget(btn_out)
+        pform.addRow("Default output dir:", row_out)
+
+        tabs.addTab(paths_tab, "Paths")
+
+        # ── Buttons ────────────────────────────────────────────────────────
+        btns = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.Apply
+        )
+        btns.accepted.connect(self._accept)
+        btns.rejected.connect(self.reject)
+        btns.button(QDialogButtonBox.Apply).clicked.connect(self._apply)
+        layout.addWidget(btns)
+
+    def _browse_dir(self, edit: QLineEdit) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Select directory", edit.text())
+        if d:
+            edit.setText(d)
+
+    def _browse_file(self, edit: QLineEdit, filt: str) -> None:
+        f, _ = QFileDialog.getOpenFileName(self, "Select file", edit.text(), filt)
+        if f:
+            edit.setText(f)
+
+    def _load_values(self) -> None:
+        s = self._settings
+        self._def_rank.setCurrentText(s.value("defaults/rankFilter", "family"))
+        idx = self._def_scale.findData(s.value("defaults/scaleMode", "sqrt"))
+        if idx >= 0:
+            self._def_scale.setCurrentIndex(idx)
+        idx = self._def_layout.findData(s.value("defaults/layoutMode", "cladogram"))
+        if idx >= 0:
+            self._def_layout.setCurrentIndex(idx)
+        idx = self._def_node.findData(s.value("defaults/nodeDisplay", "pie"))
+        if idx >= 0:
+            self._def_node.setCurrentIndex(idx)
+        idx = self._def_norm.findData(s.value("defaults/normMode", "reads"))
+        if idx >= 0:
+            self._def_norm.setCurrentIndex(idx)
+        idx = self._def_color_by.findData(s.value("defaults/colorBy", "tier"))
+        if idx >= 0:
+            self._def_color_by.setCurrentIndex(idx)
+        idx = self._def_label_mode.findData(s.value("defaults/labelMode", "name_reads"))
+        if idx >= 0:
+            self._def_label_mode.setCurrentIndex(idx)
+        self._def_min_reads.setValue(s.value("defaults/minReads", 0, type=int))
+        self._def_min_dmg.setValue(s.value("defaults/minDamage", 0.0, type=float))
+        theme_name = s.value("display/theme", "Dark Navy")
+        idx = self._theme_combo.findData(theme_name)
+        if idx >= 0:
+            self._theme_combo.setCurrentIndex(idx)
+        ts = s.value("display/treeStyle", "Auto (match theme)")
+        idx = self._tree_style_combo.findData(ts)
+        if idx >= 0:
+            self._tree_style_combo.setCurrentIndex(idx)
+        self._ltr_check.setChecked(s.value("display/ltrLayout", True, type=bool))
+        self._tips_default.setChecked(s.value("defaults/tipsEnabled", True, type=bool))
+        self._ncbi_tax_path.setText(s.value("paths/ncbiTaxonomy", ""))
+        self._blast_db_path.setText(s.value("paths/blastDb", ""))
+        self._default_outdir.setText(s.value("paths/defaultOutdir", ""))
+
+    def _apply(self) -> None:
+        s = self._settings
+        s.setValue("defaults/rankFilter", self._def_rank.currentText())
+        s.setValue("defaults/scaleMode", self._def_scale.currentData())
+        s.setValue("defaults/layoutMode", self._def_layout.currentData())
+        s.setValue("defaults/nodeDisplay", self._def_node.currentData())
+        s.setValue("defaults/normMode", self._def_norm.currentData())
+        s.setValue("defaults/colorBy", self._def_color_by.currentData())
+        s.setValue("defaults/labelMode", self._def_label_mode.currentData())
+        s.setValue("defaults/minReads", self._def_min_reads.value())
+        s.setValue("defaults/minDamage", self._def_min_dmg.value())
+        s.setValue("defaults/tipsEnabled", self._tips_default.isChecked())
+        s.setValue("display/theme", self._theme_combo.currentData())
+        s.setValue("display/treeStyle", self._tree_style_combo.currentData())
+        s.setValue("display/ltrLayout", self._ltr_check.isChecked())
+        s.setValue("paths/ncbiTaxonomy", self._ncbi_tax_path.text())
+        s.setValue("paths/blastDb", self._blast_db_path.text())
+        s.setValue("paths/defaultOutdir", self._default_outdir.text())
+
+    def _accept(self) -> None:
+        self._apply()
+        self.accept()
+
+
+# ─── GUI log infrastructure ───────────────────────────────────────────────────
+
+import logging as _logging
+import html as _html
+_gui_log = _logging.getLogger("fillet.gui.actions")
+
+# Level → (label text, hex colour)
+_LOG_COLOURS = {
+    _logging.DEBUG:    ("DBG ",  "#5a7a9a"),
+    _logging.INFO:     ("INFO",  "#d0dde8"),
+    _logging.WARNING:  ("WARN",  "#c8a010"),
+    _logging.ERROR:    ("ERR ",  "#e03838"),
+    _logging.CRITICAL: ("CRIT",  "#ff4040"),
+}
+
+
+class _LogSignalEmitter(QObject):
+    """Thread-safe bridge: logging handler emits a Qt signal to update GUI safely."""
+    new_html = Signal(str)   # carries a pre-formatted HTML fragment
+
+
+class _GuiLogHandler(_logging.Handler):
+    """Routes fillet.* log records to the terminal log window as coloured HTML."""
+
+    def __init__(self, emitter: "_LogSignalEmitter"):
+        super().__init__()
+        self._emitter = emitter
+
+    def emit(self, record: _logging.LogRecord) -> None:
+        try:
+            import datetime as _dt
+            ts = _dt.datetime.fromtimestamp(record.created).strftime("%H:%M:%S")
+            label, colour = _LOG_COLOURS.get(record.levelno, ("INFO", "#d0dde8"))
+            msg_safe = _html.escape(record.getMessage())
+            bold_open  = "<b>" if record.levelno >= _logging.WARNING else ""
+            bold_close = "</b>" if record.levelno >= _logging.WARNING else ""
+            html = (
+                f'<span style="color:#3d5a6a;">{ts}</span> '
+                f'<span style="color:{colour};">{bold_open}[{label}]{bold_close}</span> '
+                f'<span style="color:{colour};">{bold_open}{msg_safe}{bold_close}</span>'
+            )
+            self._emitter.new_html.emit(html)
+        except Exception:
+            self.handleError(record)
+
+
+class _TerminalLogWindow(QWidget):
+    """Standalone terminal-log window — opens alongside main GUI at startup."""
+
+    # palette
+    _C_BG      = "#0d1117"
+    _C_BANNER  = "#4fc3f7"
+    _C_DIVIDER = "#1e3048"
+    _C_SUBTEXT = "#3d5a6a"
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.Window)
+        self.setWindowTitle("Fillet – Terminal Log")
+        self.setMinimumSize(500, 300)
+        self.resize(880, 420)
+
+        from qtpy.QtWidgets import QTextEdit
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+
+        # Header bar
+        hdr = QHBoxLayout()
+        self._path_label = QLabel("Session log → ~/.fillet/logs/")
+        self._path_label.setStyleSheet(f"color:{self._C_SUBTEXT}; font-size:8pt;")
+        hdr.addWidget(self._path_label)
+        hdr.addStretch()
+        btn_clear = QPushButton("Clear")
+        btn_clear.setFixedHeight(22)
+        btn_clear.clicked.connect(self._clear)
+        hdr.addWidget(btn_clear)
+        layout.addLayout(hdr)
+
+        self._text = QTextEdit()
+        self._text.setReadOnly(True)
+        self._text.setFont(QFont("Consolas", 8))
+        self._text.setStyleSheet(
+            f"background:{self._C_BG}; color:#d0dde8; border:none;"
+        )
+        self._text.document().setMaximumBlockCount(8000)
+        layout.addWidget(self._text)
+
+    # ── public API ─────────────────────────────────────────────────────────────
+
+    def show_startup_banner(self, version: str, log_path: str) -> None:
+        """Emit the startup banner. Called once from app.py after window creation."""
+        import datetime as _dt
+        import sys
+        import platform
+        try:
+            from qtpy import QT_VERSION
+            qt_ver = QT_VERSION
+        except Exception:
+            qt_ver = "?"
+        ts = _dt.datetime.now().strftime("%Y-%m-%d  %H:%M:%S")
+        short_log = log_path.replace(str(Path.home()), "~")
+        self._path_label.setText(f"Session log → {short_log}")
+        crash_dir = Path.home() / ".fillet" / "crashes"
+        try:
+            _crashes = sorted(crash_dir.glob("crash_*.txt"), key=lambda p: p.stat().st_mtime)
+            crash_note = f"  ({len(_crashes)} crash report(s) in ~/.fillet/crashes/)" if _crashes else ""
+        except Exception:
+            crash_note = ""
+
+        lines = [
+            self._divider(),
+            f'<span style="color:{self._C_BANNER};font-size:10pt;"><b>  Fillet  v{_html.escape(version)}</b></span>'
+            f'<span style="color:#7890a0;"> — aDNA Metagenomics Classifier &amp; Browser</span>',
+            self._kv("  Session ", ts),
+            self._kv("  Log     ", short_log),
+            self._kv("  Python  ", sys.version.split()[0]),
+            self._kv("  Qt      ", qt_ver),
+            self._kv("  Platform", platform.platform()),
+            self._divider(),
+            self._info_html(
+                "GUI ready — File → Open to load a database"
+                + (f"  <span style='color:#c8a010;'>{_html.escape(crash_note)}</span>" if crash_note else "")
+            ),
+        ]
+        for h in lines:
+            self._text.append(h)
+
+    def append_html(self, html: str) -> None:
+        """Append a pre-formatted HTML fragment and auto-scroll."""
+        self._text.append(html)
+        sb = self._text.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def append(self, msg: str) -> None:
+        """Plain-text fallback (used by legacy callers)."""
+        safe = _html.escape(str(msg))
+        colour = "#e03838" if ("ERROR" in msg or "CRITICAL" in msg) else "#d0dde8"
+        self.append_html(f'<span style="color:{colour};">{safe}</span>')
+        if "ERROR" in msg or "CRITICAL" in msg:
+            self.show()
+            self.raise_()
+
+    def log_db_opened(self, path: str, meta: dict, samples: list,
+                      n_reads: int, n_taxa: int, n_dark: int) -> None:
+        """Emit a formatted database-loaded summary block."""
+        import os
+        size_mb = os.path.getsize(path) / 1_048_576
+        size_str = f"{size_mb:.1f} MB" if size_mb < 1024 else f"{size_mb/1024:.2f} GB"
+        short_path = str(path).replace(str(Path.home()), "~")
+        tax_date = meta.get("nodes_dmp_date") or meta.get("taxonomy_date") or "unknown"
+        fillet_ver = meta.get("fillet_version") or "?"
+        created = meta.get("created") or "?"
+
+        sample_preview = ", ".join(samples[:5])
+        if len(samples) > 5:
+            sample_preview += f" … +{len(samples)-5} more"
+
+        lines = [
+            self._divider(),
+            self._banner_html(f"  Database loaded: {Path(path).name}"),
+            self._kv("  File    ", f"{Path(path).name}  ({size_str})"),
+            self._kv("  Path    ", short_path),
+            self._kv("  Samples ", f"{len(samples)}  — {sample_preview}"),
+            self._kv("  Reads   ", f"{n_reads:,}"),
+            self._kv("  Taxa    ", f"{n_taxa:,} classified"),
+            self._kv("  Dark    ", f"{n_dark} dark taxa" if n_dark else "none"),
+            self._kv("  Taxonomy", tax_date),
+            self._kv("  Built by", f"Fillet {fillet_ver}"),
+            self._kv("  Created ", created),
+            self._divider(),
+        ]
+        for h in lines:
+            self._text.append(h)
+        sb = self._text.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def force_close(self) -> None:
+        """Actually destroy the window (called when main window closes)."""
+        self._force_closing = True
+        self.close()
+
+    def closeEvent(self, event) -> None:
+        if getattr(self, "_force_closing", False):
+            event.accept()
+        else:
+            event.ignore()
+            self.hide()
+
+    # ── helpers ────────────────────────────────────────────────────────────────
+
+    def _clear(self) -> None:
+        self._text.clear()
+
+    def _divider(self) -> str:
+        return f'<span style="color:{self._C_DIVIDER};">{"─" * 72}</span>'
+
+    def _banner_html(self, text: str) -> str:
+        return f'<span style="color:{self._C_BANNER};"><b>{_html.escape(text)}</b></span>'
+
+    def _info_html(self, text: str) -> str:
+        return (
+            f'<span style="color:#3d5a6a;">[INFO]</span> '
+            f'<span style="color:#d0dde8;">{_html.escape(text)}</span>'
+        )
+
+    @staticmethod
+    def _kv(key: str, value: str) -> str:
+        return (
+            f'<span style="color:#3d7090;">{_html.escape(key)}:</span>'
+            f'<span style="color:#d0dde8;">  {_html.escape(str(value))}</span>'
+        )
+
+
+# ─── Tree display options floating panel ──────────────────────────────────────
+
+class _TreeOptionsPanel(QFrame):
+    """Floating options panel for tree display settings — opens from the Display button."""
+
+    def __init__(self, main_window, parent=None):
+        super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
+        self._mw = main_window
+        self.setFrameStyle(QFrame.Box | QFrame.Raised)
+        self.setLineWidth(1)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(6)
+
+        title = QLabel("Tree Display Options")
+        title.setStyleSheet("font-weight: bold; font-size: 9pt;")
+        outer.addWidget(title)
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight)
+        form.setSpacing(4)
+
+        self._layout_combo = QComboBox()
+        self._layout_combo.addItem("Cladogram", "cladogram")
+        self._layout_combo.addItem("Dendrogram", "dendrogram")
+        self._layout_combo.setFixedHeight(26)
+        self._layout_combo.setToolTip(
+            "Cladogram: equal branch lengths (topology only).\n"
+            "Dendrogram: branch lengths proportional to depth."
+        )
+        form.addRow("Layout:", self._layout_combo)
+
+        self._shape_combo = QComboBox()
+        self._shape_combo.addItem("Pie", "pie")
+        self._shape_combo.addItem("Coxcomb", "coxcomb")
+        self._shape_combo.addItem("Spider web", "spider")
+        self._shape_combo.setFixedHeight(26)
+        self._shape_combo.setToolTip(
+            "Pie: node area scales with reads; each sample is a pie sector.\n"
+            "Coxcomb: polar bar chart; each sample bar's length scales with reads.\n"
+            "Spider web: authenticity radar showing damage, breadth, posterior, and tier."
+        )
+        form.addRow("Node shape:", self._shape_combo)
+
+        self._color_combo = QComboBox()
+        self._color_combo.addItem("Auth tier", "tier")
+        self._color_combo.addItem("Support", "support")
+        self._color_combo.addItem("Damage", "damage")
+        self._color_combo.addItem("Blank frac", "blank")
+        self._color_combo.addItem("Posterior", "posterior")
+        self._color_combo.addItem("Sample (dominant)", "sample")
+        self._color_combo.setFixedHeight(26)
+        self._color_combo.setToolTip(
+            "What metric drives node colour:\n"
+            "Support: green=high reads, red=few.\n"
+            "Damage: blue→red by mean C→T damage score.\n"
+            "Auth tier: colour by authenticity tier 1–5.\n"
+            "Blank frac: red when contamination fraction is high.\n"
+            "Posterior: confidence of assignment (green=high).\n"
+            "Sample (dominant): colour each node by the sample that\n"
+            "  contributes the most reads to it."
+        )
+        form.addRow("Color by:", self._color_combo)
+
+        self._labels_combo = QComboBox()
+        self._labels_combo.addItem("Name + reads", "name_reads")
+        self._labels_combo.addItem("Name only", "name")
+        self._labels_combo.addItem("Name + damage", "name_damage")
+        self._labels_combo.addItem("Name + tier", "name_tier")
+        self._labels_combo.setFixedHeight(26)
+        self._labels_combo.setToolTip(
+            "Text shown next to each tree node label."
+        )
+        form.addRow("Labels:", self._labels_combo)
+
+        self._norm_combo = QComboBox()
+        self._norm_combo.addItem("Reads", "reads")
+        self._norm_combo.addItem("RPM", "rpm")
+        self._norm_combo.addItem("Rel. abund.", "rel_abund")
+        self._norm_combo.setFixedHeight(26)
+        self._norm_combo.setToolTip(
+            "What read-count metric controls node size:\n"
+            "Reads: raw hard-read counts.\n"
+            "RPM: reads-per-million (depth-normalised).\n"
+            "Rel. abund.: fraction of total assigned reads."
+        )
+        form.addRow("Norm:", self._norm_combo)
+
+        self._scale_combo = QComboBox()
+        self._scale_combo.addItem("√ Sqrt", "sqrt")
+        self._scale_combo.addItem("Linear", "linear")
+        self._scale_combo.addItem("Log", "log")
+        self._scale_combo.setFixedHeight(26)
+        self._scale_combo.setToolTip(
+            "How read counts map to node radius:\n"
+            "Sqrt: √(reads) — balanced for typical aDNA data.\n"
+            "Linear: direct proportional — emphasises dominant taxa.\n"
+            "Log: log(reads) — equalises very large differences."
+        )
+        form.addRow("Node scale:", self._scale_combo)
+
+        self._branches_check = QCheckBox("Rounded branches")
+        self._branches_check.setToolTip(
+            "Draw branch corners as gentle curves rather than right angles."
+        )
+        form.addRow("", self._branches_check)
+
+        self._count_combo = QComboBox()
+        self._count_combo.addItem("Cumulative (summed)", "cumulative")
+        self._count_combo.addItem("Direct (classified)", "direct")
+        self._count_combo.addItem("Both", "both")
+        self._count_combo.setFixedHeight(26)
+        self._count_combo.setToolTip(
+            "Which read count appears on each node label and controls node size:\n"
+            "Cumulative (summed): reads at this node + all descendants.\n"
+            "Direct (classified): only reads assigned directly to this taxon;\n"
+            "  node size scales with direct reads (ancestor nodes become smallest).\n"
+            "Both: label shows '<direct> / <cumulative>'; size uses cumulative."
+        )
+        form.addRow("Count:", self._count_combo)
+
+        self._label_filter_combo = QComboBox()
+        self._label_filter_combo.addItem("Direct reads + standard ranks", "direct_major")
+        self._label_filter_combo.addItem("Only nodes with direct reads", "direct")
+        self._label_filter_combo.addItem("All nodes", "all")
+        self._label_filter_combo.setFixedHeight(26)
+        self._label_filter_combo.setToolTip(
+            "Which nodes display a visible name label:\n"
+            "Direct reads + standard ranks: label taxa with reads assigned directly,\n"
+            "  plus genus/family/order/class/phylum/domain nodes as orientation anchors.\n"
+            "Only nodes with direct reads: label only taxa with reads classified to them.\n"
+            "All nodes: label every visible node (can be dense on large trees)."
+        )
+        form.addRow("Label filter:", self._label_filter_combo)
+
+        outer.addLayout(form)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet("color: #3a4a5a;")
+        outer.addWidget(sep)
+
+        filter_lbl = QLabel("Filters")
+        filter_lbl.setStyleSheet("font-weight: bold; font-size: 9pt;")
+        outer.addWidget(filter_lbl)
+
+        flt = QFormLayout()
+        flt.setLabelAlignment(Qt.AlignRight)
+        flt.setSpacing(4)
+
+        self._min_reads_spin = QSpinBox()
+        self._min_reads_spin.setRange(0, 100000)
+        self._min_reads_spin.setValue(0)
+        self._min_reads_spin.setFixedHeight(26)
+        self._min_reads_spin.setToolTip(
+            "Hide tree nodes with fewer hard reads than this threshold."
+        )
+        flt.addRow("Min reads:", self._min_reads_spin)
+
+        self._min_damage_spin = QDoubleSpinBox()
+        self._min_damage_spin.setRange(0.0, 1.0)
+        self._min_damage_spin.setSingleStep(0.05)
+        self._min_damage_spin.setDecimals(2)
+        self._min_damage_spin.setValue(0.0)
+        self._min_damage_spin.setFixedHeight(26)
+        self._min_damage_spin.setToolTip(
+            "Hide tree nodes with a mean damage score below this threshold.\n"
+            "Use 0.05–0.10 to show only taxa with detectable aDNA damage."
+        )
+        flt.addRow("Min damage:", self._min_damage_spin)
+
+        outer.addLayout(flt)
+
+        # Wire signals
+        self._layout_combo.currentIndexChanged.connect(self._on_layout)
+        self._shape_combo.currentIndexChanged.connect(self._on_shape)
+        self._color_combo.currentIndexChanged.connect(self._on_color)
+        self._labels_combo.currentIndexChanged.connect(self._on_labels)
+        self._norm_combo.currentIndexChanged.connect(self._on_norm)
+        self._scale_combo.currentIndexChanged.connect(self._on_scale)
+        self._branches_check.toggled.connect(self._on_branches)
+        self._count_combo.currentIndexChanged.connect(self._on_count_display)
+        self._label_filter_combo.currentIndexChanged.connect(self._on_label_filter)
+        self._min_reads_spin.valueChanged.connect(self._on_min_reads)
+        self._min_damage_spin.valueChanged.connect(self._on_min_damage)
+
+    # --- signal handlers call into main window ---
+    def _on_layout(self):
+        self._mw._on_layout_mode_changed()
+
+    def _on_shape(self):
+        self._mw._on_node_display_changed()
+
+    def _on_color(self):
+        self._mw._on_color_by_changed()
+
+    def _on_labels(self):
+        self._mw._on_label_mode_changed()
+
+    def _on_norm(self):
+        self._mw._on_norm_changed()
+
+    def _on_scale(self):
+        self._mw._on_scale_mode_changed()
+
+    def _on_branches(self, checked: bool):
+        self._mw._on_branch_style_changed(checked)
+
+    def _on_count_display(self):
+        self._mw._on_count_display_changed(self._count_combo.currentData())
+
+    def _on_label_filter(self):
+        self._mw._on_label_visibility_changed(self._label_filter_combo.currentData())
+
+    def _on_min_reads(self, v: int):
+        self._mw._on_min_reads_changed(v)
+
+    def _on_min_damage(self, v: float):
+        self._mw._on_min_damage_changed(v)
+
+    def show_near(self, btn) -> None:
+        """Position and show the panel below the given button."""
+        gp = btn.mapToGlobal(QPoint(0, btn.height()))
+        self.move(gp)
+        self.show()
+        self.raise_()
+
+    def mouseReleaseEvent(self, event) -> None:
+        # Close when clicking outside (Popup flag handles this but just in case)
+        super().mouseReleaseEvent(event)
+
+
+class _ComparePanel(QFrame):
+    """Floating comparison panel."""
+
+    def __init__(self, main_window, parent=None):
+        super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
+        self._mw = main_window
+        self.setFrameStyle(QFrame.Box | QFrame.Raised)
+        self.setLineWidth(1)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(6)
+
+        title = QLabel("Sample Comparison")
+        title.setStyleSheet("font-weight: bold; font-size: 9pt;")
+        outer.addWidget(title)
+
+        row = QHBoxLayout()
+        self._cmp_a_combo = QComboBox()
+        self._cmp_a_combo.setFixedHeight(26)
+        self._cmp_a_combo.setMinimumWidth(130)
+        self._cmp_a_combo.setToolTip("Sample A (blue nodes)")
+        row.addWidget(self._cmp_a_combo)
+        row.addWidget(QLabel(" vs "))
+        self._cmp_b_combo = QComboBox()
+        self._cmp_b_combo.setFixedHeight(26)
+        self._cmp_b_combo.setMinimumWidth(130)
+        self._cmp_b_combo.setToolTip("Sample B (orange nodes)")
+        row.addWidget(self._cmp_b_combo)
+        outer.addLayout(row)
+
+        self._cmp_btn = QPushButton("Enable comparison overlay")
+        self._cmp_btn.setCheckable(True)
+        self._cmp_btn.setFixedHeight(28)
+        self._cmp_btn.setToolTip(
+            "Blue = more reads in A, Orange = more reads in B, Grey = roughly equal"
+        )
+        self._cmp_btn.clicked.connect(self._mw._on_comparison_toggled)
+        outer.addWidget(self._cmp_btn)
+
+        self._cmp_a_combo.currentIndexChanged.connect(self._mw._on_comparison_changed)
+        self._cmp_b_combo.currentIndexChanged.connect(self._mw._on_comparison_changed)
+
+    def show_near(self, btn) -> None:
+        gp = btn.mapToGlobal(QPoint(0, btn.height()))
+        self.move(gp)
+        self.show()
+        self.raise_()
+
+
+# ─── Background DB loader ─────────────────────────────────────────────────────
+
+class _DbLoadWorker(QThread):
+    """Loads ViewerDB data off the UI thread to prevent UI freeze during open."""
+    done     = Signal(object, object, object)   # (db, meta_dict, payload_dict)
+    error    = Signal(str)
+    progress = Signal(int, int)                 # (current, total) for status bar
+
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self._path = path
+
+    def run(self) -> None:
+        try:
+            from ..viewer_sqlite import ViewerDB
+            self.progress.emit(5, 100)
+            db = ViewerDB(self._path)
+            self.progress.emit(15, 100)
+            meta = db.meta()
+            self.progress.emit(25, 100)
+            # payload() is the heaviest call — does all taxa + summary queries + tree build
+            payload = db.payload()
+            self.progress.emit(95, 100)
+            self.done.emit(db, meta, payload)
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class _MergeWorker(QThread):
+    """Merges SQLite databases off the UI thread and returns the loaded payload."""
+    done  = Signal(object, object, object, str)  # (db, meta, payload, tmp_path)
+    error = Signal(str)
+
+    def __init__(self, sources: list, new_path: str, tmp_path: str) -> None:
+        super().__init__()
+        self._sources = sources
+        self._new_path = new_path
+        self._tmp_path = tmp_path
+
+    def run(self) -> None:
+        try:
+            from ..viewer_sqlite import merge_viewer_dbs, ViewerDB
+            merge_viewer_dbs(self._sources + [self._new_path], self._tmp_path)
+            merged_db = ViewerDB(self._tmp_path)
+            merged_meta = merged_db.meta()
+            payload = merged_db.payload()
+            self.done.emit(merged_db, merged_meta, payload, self._tmp_path)
+        except Exception as exc:
+            import traceback as _tb
+            self.error.emit(f"{exc}\n{_tb.format_exc()}")
+
+
+# ─── Geneious-style bottom inspector bar ──────────────────────────────────────
+
+class _BottomInspectorBar(QWidget):
+    """Always-visible thin header bar with expandable Alignment/Coverage/Damage tabs.
+
+    Mimics Geneious's lower inspector: a compact strip showing the selected taxon name
+    and read count, with a Load button that expands the tabs on click.
+    """
+
+    load_requested     = Signal()   # user clicked Load All
+    load_aln_requested = Signal()   # Alignment only
+    load_cov_requested = Signal()   # Coverage only
+    load_dmg_requested = Signal()   # Damage only
+    expand_requested   = Signal()   # wants more height (main window calls resizeDocks)
+    shrink_requested   = Signal()   # wants less height (−120px step)
+    collapse_requested = Signal()   # wants full collapse to header-only height
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._expanded = False
+        self._pending  = True    # tabs not yet loaded
+        self._build_ui()
+
+    def set_panels(self, aln, cov, dmg, auth=None) -> None:
+        self._tabs.addTab(aln, "Alignment")
+        self._tabs.addTab(cov, "Coverage")
+        self._tabs.addTab(dmg, "Damage")
+        if auth is not None:
+            self._tabs.addTab(auth, "Authentication")
+            self._auth_panel = auth
+
+    def _build_ui(self) -> None:
+        vlay = QVBoxLayout(self)
+        vlay.setContentsMargins(0, 0, 0, 0)
+        vlay.setSpacing(0)
+
+        # ── header strip ─────────────────────────────────────────────────
+        hdr = QFrame()
+        hdr.setFixedHeight(42)
+        hdr.setStyleSheet(
+            "QFrame { background: #131a28; border-top: 1px solid #2c3a4a; }"
+        )
+        hlay = QHBoxLayout(hdr)
+        hlay.setContentsMargins(8, 0, 8, 0)
+        hlay.setSpacing(6)
+
+        _title_lbl = QLabel("Read Alignment Inspector")
+        _title_lbl.setStyleSheet(
+            "color: #4a6a8a; font-size: 8pt; font-weight: bold; "
+            "letter-spacing: 0.5px; background: transparent;"
+        )
+        _title_lbl.setToolTip(
+            "Read Alignment Inspector — tabs: Alignment · Coverage · Damage · Authentication"
+        )
+        hlay.addWidget(_title_lbl)
+
+        _sep = QLabel("│")
+        _sep.setStyleSheet("color: #2c3a4a; font-size: 9pt; background: transparent;")
+        hlay.addWidget(_sep)
+
+        self._toggle_btn = QPushButton("▶")
+        self._toggle_btn.setFixedSize(18, 18)
+        self._toggle_btn.setToolTip("Expand / collapse inspector")
+        self._toggle_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #7890a0; border: none; font-size: 9pt; }"
+            "QPushButton:hover { color: #e6edf3; }"
+        )
+        self._toggle_btn.clicked.connect(self._toggle)
+        hlay.addWidget(self._toggle_btn)
+
+        self._name_lbl = QLabel("No taxon selected")
+        self._name_lbl.setStyleSheet(
+            "color: #e6edf3; font-size: 9pt; font-weight: bold; background: transparent;"
+        )
+        self._name_lbl.setToolTip(
+            "Name of the currently selected taxon. Select a node in the tree or list to load."
+        )
+        hlay.addWidget(self._name_lbl)
+
+        self._reads_lbl = QLabel("")
+        self._reads_lbl.setStyleSheet(
+            "color: #7890a0; font-size: 9pt; background: transparent;"
+        )
+        self._reads_lbl.setToolTip(
+            "Total read count (hard reads) assigned to this taxon."
+        )
+        hlay.addWidget(self._reads_lbl)
+
+        hlay.addStretch()
+
+        _btn_ss = (
+            "QPushButton { background: #1c3050; color: #90caf9; "
+            "  border: 1px solid #3498e0; border-radius: 3px; "
+            "  font-size: 8pt; padding: 2px 8px; }"
+            "QPushButton:hover { background: #224060; }"
+            "QPushButton:disabled { color: #3a5060; border-color: #2a4060; background: #131a28; }"
+        )
+        load_lbl = QLabel("Load:")
+        load_lbl.setStyleSheet("color: #7890a0; font-size: 8pt;")
+        load_lbl.setToolTip("Load inspector panels for the selected taxon")
+        hlay.addWidget(load_lbl)
+
+        self._aln_btn = QPushButton("Aln")
+        self._aln_btn.setFixedHeight(24)
+        self._aln_btn.setEnabled(False)
+        self._aln_btn.setToolTip("Load Alignment panel for selected taxon")
+        self._aln_btn.setStyleSheet(_btn_ss)
+        self._aln_btn.clicked.connect(self._on_load_aln)
+        hlay.addWidget(self._aln_btn)
+
+        self._cov_btn = QPushButton("Cov")
+        self._cov_btn.setFixedHeight(24)
+        self._cov_btn.setEnabled(False)
+        self._cov_btn.setToolTip("Load Coverage panel for selected taxon")
+        self._cov_btn.setStyleSheet(_btn_ss)
+        self._cov_btn.clicked.connect(self._on_load_cov)
+        hlay.addWidget(self._cov_btn)
+
+        self._dmg_btn = QPushButton("Dmg")
+        self._dmg_btn.setFixedHeight(24)
+        self._dmg_btn.setEnabled(False)
+        self._dmg_btn.setToolTip("Load Damage panel for selected taxon")
+        self._dmg_btn.setStyleSheet(_btn_ss)
+        self._dmg_btn.clicked.connect(self._on_load_dmg)
+        hlay.addWidget(self._dmg_btn)
+
+        self._load_btn = QPushButton("All ▼")
+        self._load_btn.setFixedHeight(24)
+        self._load_btn.setEnabled(False)
+        self._load_btn.setToolTip("Load all three inspector panels")
+        self._load_btn.setStyleSheet(_btn_ss)
+        self._load_btn.clicked.connect(self._on_load)
+        hlay.addWidget(self._load_btn)
+
+        def _sz_btn(icon: str, tip: str) -> QPushButton:
+            b = QPushButton(icon)
+            b.setFixedSize(18, 18)
+            b.setStyleSheet(
+                "QPushButton { background: transparent; color: #7890a0; border: none; font-size: 9pt; }"
+                "QPushButton:hover { color: #e6edf3; }"
+            )
+            b.setToolTip(tip)
+            return b
+
+        grow_btn  = _sz_btn("▲", "Expand inspector (+100 px)")
+        shrink_btn = _sz_btn("▼", "Shrink inspector (−100 px)")
+        grow_btn.clicked.connect(self.expand_requested.emit)
+        shrink_btn.clicked.connect(self.shrink_requested.emit)
+        hlay.addWidget(grow_btn)
+        hlay.addWidget(shrink_btn)
+
+        vlay.addWidget(hdr)
+
+        # ── tab widget (hidden until Load clicked) ─────────────────────────
+        self._tabs = QTabWidget()
+        self._tabs.setStyleSheet(
+            "QTabWidget::pane { border: none; border-top: 1px solid #2c3a4a; }"
+            "QTabBar::tab { background: #131a28; color: #7890a0; "
+            "  padding: 4px 14px; border: none; border-right: 1px solid #2c3a4a; }"
+            "QTabBar::tab:selected { color: #e6edf3; border-bottom: 2px solid #3498e0; }"
+        )
+        self._tabs.hide()
+        vlay.addWidget(self._tabs)
+
+    # ── public API ──────────────────────────────────────────────────────────────
+
+    def set_selection(self, name: str, reads: int) -> None:
+        """Called on every node click to update the header strip."""
+        self._name_lbl.setText(name or "No taxon selected")
+        self._reads_lbl.setText(f"· {reads:,} reads" if reads > 0 else "")
+        enabled = bool(name)
+        self._aln_btn.setEnabled(enabled)
+        self._cov_btn.setEnabled(enabled)
+        self._dmg_btn.setEnabled(enabled)
+        self._load_btn.setEnabled(enabled)
+        self._load_btn.setText("All ▼")
+        self._pending = True
+
+    def mark_loaded(self) -> None:
+        """Call after panels have been populated to update button and show tabs."""
+        self._load_btn.setText("All ↺")
+        self._pending = False
+        self._tabs.show()
+        if not self._expanded:
+            self._expanded = True
+            self._toggle_btn.setText("▼")
+            self.expand_requested.emit()
+
+    def reset_for_new_db(self) -> None:
+        self._name_lbl.setText("No taxon selected")
+        self._reads_lbl.setText("")
+        self._aln_btn.setEnabled(False)
+        self._cov_btn.setEnabled(False)
+        self._dmg_btn.setEnabled(False)
+        self._load_btn.setEnabled(False)
+        self._load_btn.setText("All ▼")
+        self._pending = True
+        self._tabs.hide()
+        self._expanded = False
+        self._toggle_btn.setText("▶")
+
+    def switch_tab(self, index: int) -> None:
+        if 0 <= index < self._tabs.count():
+            self._tabs.setCurrentIndex(index)
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    # ── internal ────────────────────────────────────────────────────────────────
+
+    def _on_load(self) -> None:
+        self._tabs.show()
+        self._expanded = True
+        self._toggle_btn.setText("▼")
+        self.load_requested.emit()
+
+    def _on_load_aln(self) -> None:
+        self._tabs.show()
+        self._tabs.setCurrentIndex(0)
+        self._expanded = True
+        self._toggle_btn.setText("▼")
+        self.expand_requested.emit()
+        self.load_aln_requested.emit()
+
+    def _on_load_cov(self) -> None:
+        self._tabs.show()
+        self._tabs.setCurrentIndex(1)
+        self._expanded = True
+        self._toggle_btn.setText("▼")
+        self.expand_requested.emit()
+        self.load_cov_requested.emit()
+
+    def _on_load_dmg(self) -> None:
+        self._tabs.show()
+        self._tabs.setCurrentIndex(2)
+        self._expanded = True
+        self._toggle_btn.setText("▼")
+        self.expand_requested.emit()
+        self.load_dmg_requested.emit()
+
+    def _toggle(self) -> None:
+        if self._expanded:
+            self._tabs.hide()
+            self._expanded = False
+            self._toggle_btn.setText("▶")
+            self.collapse_requested.emit()   # full collapse to 42px, not just −120
+        else:
+            if not self._pending:
+                self._tabs.show()
+            self._expanded = True
+            self._toggle_btn.setText("▼")
+            self.expand_requested.emit()
+
+
+# ─── File dialog with editable path bar ──────────────────────────────────────
+
+def _open_file_with_path_bar(parent, title: str, start_dir: str, filter_str: str) -> str:
+    """QFileDialog (non-native) that includes an editable 'Go to path' bar at top.
+
+    Returns the selected file path, or '' if cancelled.
+    """
+    import os
+    from pathlib import Path as _P
+
+    dlg = QFileDialog(parent, title, str(start_dir), filter_str)
+    dlg.setOption(QFileDialog.DontUseNativeDialog, True)
+    dlg.setFileMode(QFileDialog.ExistingFile)
+
+    path_edit = QLineEdit(str(start_dir))
+    path_edit.setPlaceholderText("Type or paste a full path and press Enter to navigate")
+    path_edit.setToolTip("Type a directory or file path and press Enter (or click Go) to navigate")
+    go_btn = QPushButton("Go")
+    go_btn.setFixedWidth(40)
+
+    def _navigate():
+        p = path_edit.text().strip()
+        if os.path.isdir(p):
+            dlg.setDirectory(p)
+        elif os.path.isfile(p):
+            dlg.setDirectory(str(_P(p).parent))
+            dlg.selectFile(p)
+
+    path_edit.returnPressed.connect(_navigate)
+    go_btn.clicked.connect(_navigate)
+    dlg.directoryEntered.connect(path_edit.setText)
+
+    # Inject path row at the top of the non-native dialog's layout (QVBoxLayout).
+    try:
+        lay = dlg.layout()
+        from qtpy.QtWidgets import QBoxLayout
+        if isinstance(lay, QBoxLayout):
+            path_row = QHBoxLayout()
+            path_row.setSpacing(4)
+            path_row.addWidget(QLabel("Go to:"))
+            path_row.addWidget(path_edit, 1)
+            path_row.addWidget(go_btn)
+            lay.insertLayout(0, path_row)
+    except Exception:
+        pass  # Degrade silently — dialog still works without the path bar
+
+    if dlg.exec() == QFileDialog.Accepted:
+        files = dlg.selectedFiles()
+        return files[0] if files else ""
+    return ""
+
+
+# ─── Main window ──────────────────────────────────────────────────────────────
+
+class FilletMainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Fillet — aDNA Metagenomic Browser")
+        self.resize(1400, 900)
+        self._db = None
+        self._db_hash: str = ""
+        self._tree_data: Optional[dict] = None
+        self._samples: List[str] = []
+        self._sample_colors: Dict[str, QColor] = {}
+        self._last_selected_taxid: Optional[str] = None
+        self._last_selected_name: str = ""
+        self._last_selected_node: Optional[dict] = None
+        self._panel_load_timer: Optional[QTimer] = None
+        self._lineage_map: Dict[str, List[dict]] = {}
+        self._node_map: Dict[str, dict] = {}
+        self._merged_sources: List[str] = []   # paths of all merged SQLites
+        self._retiring_workers: List = []       # workers cleared but not yet finished
+        self._dirty_views: set = set()          # views that need (re)building before display
+        self._settings = QSettings("TackleBox", "Fillet")
+        self._filter_refresh_timer = QTimer(self)
+        self._filter_refresh_timer.setSingleShot(True)
+        self._filter_refresh_timer.setInterval(150)
+        self.setAcceptDrops(True)
+        self.log_window = _TerminalLogWindow()
+        self._build_ui()
+        self._restore_geometry()
+
+    def _build_ui(self) -> None:
+        self._build_menu()
+        self._build_toolbar()
+        self._build_toolbar2()
+        self._build_central()
+        self._build_docks()
+        self._build_statusbar()
+        self._build_shortcuts()
+        self._restore_toolbar_settings()
+
+    def _build_menu(self) -> None:
+        from qtpy.QtWidgets import QAction
+        mb = self.menuBar()
+
+        fm = mb.addMenu("&File")
+        act_open = QAction("&Load sample(s)…", self)
+        act_open.setShortcut(QKeySequence.Open)
+        act_open.triggered.connect(self.open_db_dialog)
+        fm.addAction(act_open)
+
+        self._recent_menu = fm.addMenu("Open &Recent")
+        self._update_recent_menu()
+
+        self._act_reload = QAction("&Reload database", self)
+        self._act_reload.setShortcut(QKeySequence("F5"))
+        self._act_reload.setEnabled(False)
+        self._act_reload.setToolTip("Reload from disk (useful after re-running classify on the same output path)")
+        self._act_reload.triggered.connect(self._reload_current_db)
+        fm.addAction(self._act_reload)
+
+        fm.addSeparator()
+        act_open_proj = QAction("Open &project…", self)
+        act_open_proj.setShortcut(QKeySequence("Ctrl+Shift+P"))
+        act_open_proj.triggered.connect(self.open_project)
+        fm.addAction(act_open_proj)
+
+        self._act_save_proj = QAction("&Save project…", self)
+        self._act_save_proj.setShortcut(QKeySequence.Save)
+        self._act_save_proj.setEnabled(False)
+        self._act_save_proj.triggered.connect(self.save_project)
+        fm.addAction(self._act_save_proj)
+
+        fm.addSeparator()
+        act_run = QAction("&Classify…", self)
+        act_run.setShortcut(QKeySequence("Ctrl+R"))
+        act_run.triggered.connect(self.run_analysis_dialog)
+        fm.addAction(act_run)
+
+        fm.addSeparator()
+        act_add = QAction("&Add samples from database…", self)
+        act_add.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        act_add.setToolTip("Merge another .viewer.sqlite into the current view")
+        act_add.triggered.connect(self.open_additional_db)
+        fm.addAction(act_add)
+
+        self._act_save_merged = QAction("&Save combined database…", self)
+        self._act_save_merged.setEnabled(False)
+        self._act_save_merged.setToolTip("Save the current merged view as a new .viewer.sqlite")
+        self._act_save_merged.triggered.connect(self.save_merged_db)
+        fm.addAction(self._act_save_merged)
+
+        self._act_merge_reclassify = QAction("&Merge samples && Rerun RELIC-LCA…", self)
+        self._act_merge_reclassify.setShortcut(QKeySequence("Ctrl+M"))
+        self._act_merge_reclassify.setToolTip(
+            "Pool alignment evidence from selected samples and re-run RELIC-LCA "
+            "as a single combined sample"
+        )
+        self._act_merge_reclassify.triggered.connect(self._open_merge_dialog)
+        fm.addAction(self._act_merge_reclassify)
+
+        fm.addSeparator()
+        act_batch = QAction("Open &batch output…", self)
+        act_batch.setShortcut(QKeySequence("Ctrl+B"))
+        act_batch.setToolTip("Open a batch output directory and show progress in the Batch panel")
+        act_batch.triggered.connect(self._open_batch_output)
+        fm.addAction(act_batch)
+
+        fm.addSeparator()
+        act_export = QAction("&Export top taxa CSV…", self)
+        act_export.triggered.connect(self.export_csv)
+        fm.addAction(act_export)
+
+        act_export_biom = QAction("Export &BIOM v1.0…", self)
+        act_export_biom.setToolTip("Export taxa table as BIOM v1.0 (JSON) format for use in QIIME2, phyloseq, etc.")
+        act_export_biom.triggered.connect(self.export_biom)
+        fm.addAction(act_export_biom)
+
+        act_export_html = QAction("Export &HTML report…", self)
+        act_export_html.setToolTip("Generate a self-contained HTML summary report with top taxa, stats, and damage overview")
+        act_export_html.triggered.connect(self.export_html_report)
+        fm.addAction(act_export_html)
+
+        fm.addSeparator()
+        act_export_sel = QAction("Export &selection as TSV…", self)
+        act_export_sel.setToolTip("Export currently selected taxa (Ctrl+click) as a TSV file")
+        act_export_sel.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        act_export_sel.triggered.connect(self._export_selection_tsv)
+        fm.addAction(act_export_sel)
+
+        act_save_sel = QAction("&Save selection…", self)
+        act_save_sel.setToolTip("Save current taxon selection by name for later recall")
+        act_save_sel.triggered.connect(self._save_named_selection)
+        fm.addAction(act_save_sel)
+
+        self._saved_sel_menu = fm.addMenu("Load saved &selection")
+        self._rebuild_saved_selections_menu()
+
+        fm.addSeparator()
+        act_quit = QAction("&Quit", self)
+        act_quit.setShortcut(QKeySequence.Quit)
+        act_quit.triggered.connect(self.close)
+        fm.addAction(act_quit)
+
+        vm = mb.addMenu("&View")
+        self._act_list = QAction("&List", self)
+        self._act_list.setCheckable(True)
+        self._act_tree = QAction("&Tree", self)
+        self._act_tree.setCheckable(True)
+        self._act_tree.setChecked(True)
+        self._act_krona = QAction("&Krona", self)
+        self._act_krona.setCheckable(True)
+        self._act_data = QAction("&Data table", self)
+        self._act_data.setCheckable(True)
+        self._act_analyze_view = QAction("&Analyze", self)
+        self._act_analyze_view.setCheckable(True)
+        self._act_analyze_view.setShortcut(QKeySequence("Ctrl+Shift+A"))
+        self._act_list.triggered.connect(lambda: self._switch_view("list"))
+        self._act_tree.triggered.connect(lambda: self._switch_view("tree"))
+        self._act_krona.triggered.connect(lambda: self._switch_view("krona"))
+        self._act_data.triggered.connect(lambda: self._switch_view("data"))
+        self._act_analyze_view.triggered.connect(lambda: self._switch_view("analyze"))
+        vm.addAction(self._act_list)
+        vm.addAction(self._act_tree)
+        vm.addAction(self._act_krona)
+        vm.addAction(self._act_data)
+        vm.addAction(self._act_analyze_view)
+        vm.addSeparator()
+        self._act_inspect_dock = QAction("&Inspector panels", self)
+        self._act_inspect_dock.setCheckable(True)
+        self._act_inspect_dock.setChecked(False)
+        self._act_inspect_dock.triggered.connect(
+            lambda checked: self._inspect_dock.setVisible(checked)
+        )
+        vm.addAction(self._act_inspect_dock)
+
+        self._act_tab_aln = QAction("Show &Alignment tab", self)
+        self._act_tab_aln.triggered.connect(lambda: self._show_inspector_tab(0))
+        vm.addAction(self._act_tab_aln)
+
+        self._act_tab_cov = QAction("Show &Coverage tab", self)
+        self._act_tab_cov.triggered.connect(lambda: self._show_inspector_tab(1))
+        vm.addAction(self._act_tab_cov)
+
+        self._act_tab_dmg = QAction("Show &Damage tab", self)
+        self._act_tab_dmg.triggered.connect(lambda: self._show_inspector_tab(2))
+        vm.addAction(self._act_tab_dmg)
+
+        self._act_tab_auth = QAction("Show &Authentication tab", self)
+        self._act_tab_auth.triggered.connect(lambda: self._show_inspector_tab(3))
+        vm.addAction(self._act_tab_auth)
+
+        self._act_lookup_dock = QAction("Organism &lookup", self)
+        self._act_lookup_dock.setCheckable(True)
+        self._act_lookup_dock.setChecked(False)
+        self._act_lookup_dock.triggered.connect(
+            lambda checked: self._lookup_dock.setVisible(checked)
+        )
+        vm.addAction(self._act_lookup_dock)
+
+        self._act_bookmarks_dock = QAction("&Bookmarks", self)
+        self._act_bookmarks_dock.setCheckable(True)
+        self._act_bookmarks_dock.setChecked(False)
+        self._act_bookmarks_dock.triggered.connect(
+            lambda checked: self._bookmarks_dock.setVisible(checked)
+        )
+        vm.addAction(self._act_bookmarks_dock)
+
+        self._act_dark_taxid_dock = QAction("&Dark Taxa", self)
+        self._act_dark_taxid_dock.setCheckable(True)
+        self._act_dark_taxid_dock.setChecked(False)
+        self._act_dark_taxid_dock.triggered.connect(
+            lambda checked: self._dark_taxid_dock.setVisible(checked)
+        )
+        vm.addAction(self._act_dark_taxid_dock)
+
+        self._act_detail_dock = QAction("&Taxon Details", self)
+        self._act_detail_dock.setCheckable(True)
+        self._act_detail_dock.setChecked(True)   # visible by default
+        self._act_detail_dock.triggered.connect(
+            lambda checked: self._detail_dock.setVisible(checked)
+        )
+        vm.addAction(self._act_detail_dock)
+
+        self._act_log_dock = QAction("&Terminal Log", self)
+        self._act_log_dock.setCheckable(True)
+        self._act_log_dock.setChecked(False)
+        self._act_log_dock.setShortcut(QKeySequence("Ctrl+Shift+L"))
+        self._act_log_dock.triggered.connect(
+            lambda checked: self.log_window.show() if checked else self.log_window.hide()
+        )
+        vm.addAction(self._act_log_dock)
+
+        vm.addSeparator()
+        self._act_branch_style = QAction("&Rounded branches", self)
+        self._act_branch_style.setCheckable(True)
+        self._act_branch_style.setChecked(False)
+        self._act_branch_style.triggered.connect(self._on_branch_style_changed)
+        vm.addAction(self._act_branch_style)
+
+        am = mb.addMenu("&Analysis")
+
+        self._act_analyze = QAction("Go to &Analyze view", self)
+        self._act_analyze.setCheckable(True)
+        self._act_analyze.setShortcut(QKeySequence("Ctrl+Shift+A"))
+        self._act_analyze.triggered.connect(lambda: self._switch_view("analyze"))
+        am.addAction(self._act_analyze)
+
+        am.addSeparator()
+
+        # Quick chart navigation submenu
+        quick_menu = am.addMenu("Quick &chart")
+        for _chart_name in [
+            "Heatmap", "Stacked Bar", "Bubble Plot", "Bar Chart",
+            "PCoA", "Alpha Diversity", "Rarefaction Curves",
+            "Sample Correlation", "Scatter Plot",
+            "Damage vs Reads", "Damage vs Breadth", "Tier Summary",
+        ]:
+            _act = QAction(_chart_name, self)
+            _act.triggered.connect(lambda checked, n=_chart_name: self._goto_chart(n))
+            quick_menu.addAction(_act)
+
+        am.addSeparator()
+
+        act_exp_png = QAction("Export chart as &PNG…", self)
+        act_exp_png.triggered.connect(lambda: self._analysis_panel._export("png"))
+        am.addAction(act_exp_png)
+
+        act_exp_svg = QAction("Export chart as &SVG…", self)
+        act_exp_svg.triggered.connect(lambda: self._analysis_panel._export("svg"))
+        am.addAction(act_exp_svg)
+
+        act_exp_csv = QAction("Export chart data as &CSV…", self)
+        act_exp_csv.triggered.connect(lambda: self._analysis_panel._export("csv"))
+        am.addAction(act_exp_csv)
+
+        act_copy_clip = QAction("&Copy chart to clipboard", self)
+        act_copy_clip.setShortcut(QKeySequence("Ctrl+Shift+C"))
+        act_copy_clip.triggered.connect(self._copy_chart_to_clipboard)
+        am.addAction(act_copy_clip)
+
+        am.addSeparator()
+
+        act_exp_all = QAction("Export &all charts to folder…", self)
+        act_exp_all.setToolTip("Render every chart type and save as PNG files to a chosen folder")
+        act_exp_all.triggered.connect(self._export_all_charts)
+        am.addAction(act_exp_all)
+
+        am.addSeparator()
+
+        act_extract = QAction("&Extract reads for selected…", self)
+        act_extract.setShortcut(QKeySequence("Ctrl+E"))
+        act_extract.triggered.connect(self.extract_reads)
+        am.addAction(act_extract)
+
+        am.addSeparator()
+
+        act_deconvolve = QAction("&Deconvolve ambiguous clades…", self)
+        act_deconvolve.setToolTip(
+            "After-action within-clade deconvolution: re-analyse specific LCA-collapsed clades "
+            "using a targeted mini reference database for sharper species-level resolution. "
+            "Recommended for bone samples with high endogenous content."
+        )
+        act_deconvolve.triggered.connect(self._open_deconvolve_dialog)
+        am.addAction(act_deconvolve)
+
+        am.addSeparator()
+
+        act_exp_sel = QAction("Export ta&xa selection as TSV…", self)
+        act_exp_sel.setToolTip("Export current multi-selected taxa as taxid+name TSV")
+        act_exp_sel.triggered.connect(self._export_selection_tsv)
+        am.addAction(act_exp_sel)
+
+        act_save_sel = QAction("&Save taxon selection…", self)
+        act_save_sel.setToolTip("Save current selection by name for later recall")
+        act_save_sel.triggered.connect(self._save_named_selection)
+        am.addAction(act_save_sel)
+
+        # ── Selection menu ────────────────────────────────────────────────────
+        self._sel_menu = mb.addMenu("Se&lection")
+
+        # Basic selection
+        act_sel_all = QAction("Select &All Nodes", self)
+        act_sel_all.setShortcut(QKeySequence("Ctrl+A"))
+        act_sel_all.setToolTip("Select all nodes in the current tree view")
+        act_sel_all.triggered.connect(self._sel_all_nodes)
+        self._sel_menu.addAction(act_sel_all)
+
+        act_sel_leaves = QAction("Select &Leaves", self)
+        act_sel_leaves.setToolTip("Select only leaf nodes (taxa with no visible children)")
+        act_sel_leaves.triggered.connect(self._sel_leaves)
+        self._sel_menu.addAction(act_sel_leaves)
+
+        act_sel_direct = QAction("Select Nodes with &Direct Reads", self)
+        act_sel_direct.setToolTip("Select taxa that have reads assigned directly (not via descendant counts)")
+        act_sel_direct.triggered.connect(self._sel_direct_reads)
+        self._sel_menu.addAction(act_sel_direct)
+
+        act_sel_clade = QAction("Select Nodes with &Clade Reads", self)
+        act_sel_clade.setToolTip("Select all taxa that have at least 1 clade read")
+        act_sel_clade.triggered.connect(self._sel_clade_reads)
+        self._sel_menu.addAction(act_sel_clade)
+
+        act_sel_invert = QAction("&Invert Selection", self)
+        act_sel_invert.setShortcut(QKeySequence("Ctrl+I"))
+        act_sel_invert.setToolTip("Toggle: select unselected nodes, deselect selected ones")
+        act_sel_invert.triggered.connect(self._sel_invert)
+        self._sel_menu.addAction(act_sel_invert)
+
+        act_sel_clear = QAction("&Clear Selection", self)
+        act_sel_clear.setShortcut(QKeySequence("Escape"))
+        act_sel_clear.setToolTip("Deselect all nodes")
+        act_sel_clear.triggered.connect(self._sel_clear)
+        self._sel_menu.addAction(act_sel_clear)
+
+        self._sel_menu.addSeparator()
+
+        # By rank submenu
+        rank_sub = self._sel_menu.addMenu("Select by &Rank…")
+        for _rank in ("kingdom", "phylum", "class", "order", "family", "genus", "species"):
+            _a = QAction(_rank.capitalize(), self)
+            _a.triggered.connect(lambda _c=False, r=_rank: self._sel_by_rank(r))
+            rank_sub.addAction(_a)
+
+        # Top N submenu
+        topn_sub = self._sel_menu.addMenu("Select Top &N by Reads…")
+        for _n in (10, 25, 50, 100):
+            _a = QAction(f"Top {_n}", self)
+            _a.triggered.connect(lambda _c=False, n=_n: self._sel_top_n(n))
+            topn_sub.addAction(_a)
+
+        act_sel_thresh = QAction("Select by &Read Threshold…", self)
+        act_sel_thresh.setToolTip("Select all nodes with clade reads ≥ a threshold you specify")
+        act_sel_thresh.triggered.connect(self._sel_by_reads_threshold)
+        self._sel_menu.addAction(act_sel_thresh)
+
+        act_sel_post = QAction("Select by &Posterior Threshold…", self)
+        act_sel_post.setToolTip("Select taxa with mean posterior probability ≥ threshold")
+        act_sel_post.triggered.connect(self._sel_by_posterior)
+        self._sel_menu.addAction(act_sel_post)
+
+        act_sel_auth = QAction("Select &Authentic (Tier 1–2)", self)
+        act_sel_auth.setToolTip("Select taxa classified as Tier 1 (Excellent) or Tier 2 (Strong)")
+        act_sel_auth.triggered.connect(self._sel_authentic)
+        self._sel_menu.addAction(act_sel_auth)
+
+        act_sel_dmg = QAction("Select &Damaged (CT > 0.02)", self)
+        act_sel_dmg.setToolTip("Select taxa with mean CT damage score > 0.02")
+        act_sel_dmg.triggered.connect(self._sel_damaged)
+        self._sel_menu.addAction(act_sel_dmg)
+
+        self._sel_menu.addSeparator()
+
+        # From primary node
+        act_sel_subtree = QAction("Select &Subtree of Primary Node", self)
+        act_sel_subtree.setToolTip("Select all descendants of the currently focused node")
+        act_sel_subtree.triggered.connect(self._sel_subtree_of_primary)
+        self._sel_menu.addAction(act_sel_subtree)
+
+        act_sel_ancestors = QAction("Select &Ancestors to Root", self)
+        act_sel_ancestors.setToolTip("Select the path from the focused node up to the root")
+        act_sel_ancestors.triggered.connect(self._sel_ancestors_of_primary)
+        self._sel_menu.addAction(act_sel_ancestors)
+
+        act_sel_siblings = QAction("Select Si&blings of Primary Node", self)
+        act_sel_siblings.setToolTip("Select other children of the focused node's parent")
+        act_sel_siblings.triggered.connect(self._sel_siblings_of_primary)
+        self._sel_menu.addAction(act_sel_siblings)
+
+        self._sel_menu.addSeparator()
+
+        act_save_sel2 = QAction("&Save Selection…", self)
+        act_save_sel2.setToolTip("Save current selection under a name for recall later")
+        act_save_sel2.triggered.connect(self._save_named_selection)
+        self._sel_menu.addAction(act_save_sel2)
+
+        self._sel_load_sub = self._sel_menu.addMenu("&Load Saved Selection")
+        self._rebuild_saved_selections_menu()   # also populates this
+
+        act_exp_sel2 = QAction("&Export Selection as TSV…", self)
+        act_exp_sel2.setToolTip("Export currently selected taxa as TSV")
+        act_exp_sel2.triggered.connect(self._export_selection_tsv)
+        self._sel_menu.addAction(act_exp_sel2)
+
+        self._sel_menu.addSeparator()
+
+        act_sel_panel = QAction("Show &Selection Panel", self)
+        act_sel_panel.setToolTip("Open the dedicated Selection panel dock")
+        act_sel_panel.setCheckable(True)
+        act_sel_panel.setChecked(False)
+        act_sel_panel.triggered.connect(
+            lambda checked: self._sel_panel_dock.setVisible(checked)
+        )
+        self._act_sel_panel = act_sel_panel
+        self._sel_menu.addAction(act_sel_panel)
+
+        hm = mb.addMenu("&Help")
+        act_shortcuts = QAction("&Keyboard shortcuts…", self)
+        act_shortcuts.triggered.connect(self._show_shortcuts)
+        hm.addAction(act_shortcuts)
+        act_settings = QAction("&Settings…", self)
+        act_settings.setShortcut(QKeySequence("Ctrl+,"))
+        act_settings.triggered.connect(self._show_settings)
+        hm.addAction(act_settings)
+        hm.addSeparator()
+        act_bug = QAction("Report a &Bug…", self)
+        act_bug.triggered.connect(self._show_bug_report)
+        hm.addAction(act_bug)
+        hm.addSeparator()
+        act_about = QAction("&About Fillet", self)
+        act_about.triggered.connect(self._show_about)
+        hm.addAction(act_about)
+
+    def _build_toolbar(self) -> None:
+        tb = QToolBar("Main toolbar")
+        tb.setObjectName("main_toolbar")
+        tb.setMovable(False)
+        tb.setIconSize(QSize(18, 18))
+        self.addToolBar(tb)
+
+        _logo_path = Path(__file__).parent / "resources" / "logo.png"
+        if _logo_path.exists():
+            _logo_pm = QPixmap(str(_logo_path)).scaledToHeight(22, Qt.SmoothTransformation)
+            _logo_lbl = QLabel()
+            _logo_lbl.setPixmap(_logo_pm)
+            _logo_lbl.setContentsMargins(4, 0, 4, 0)
+            tb.addWidget(_logo_lbl)
+            tb.addSeparator()
+
+        btn_open = QPushButton("Open…")
+        btn_open.clicked.connect(self.open_db_dialog)
+        btn_open.setFixedHeight(26)
+        tb.addWidget(btn_open)
+
+        btn_run = QPushButton("Run…")
+        btn_run.clicked.connect(self.run_analysis_dialog)
+        btn_run.setFixedHeight(26)
+        tb.addWidget(btn_run)
+
+        tb.addSeparator()
+
+        # View mode dropdown — compact single control replaces 6 separate buttons
+        tb.addWidget(QLabel(" View: "))
+        self._view_mode_combo = QComboBox()
+        for label, mode in [
+            ("Tree",      "tree"),
+            ("☰ List",    "list"),
+            ("◑ Krona",   "krona"),
+            ("⊞ Data",    "data"),
+            ("Analyze",   "analyze"),
+            ("◫ Batch",   "batch"),
+        ]:
+            self._view_mode_combo.addItem(label, mode)
+        self._view_mode_combo.setFixedHeight(26)
+        self._view_mode_combo.setMinimumWidth(100)
+        self._view_mode_combo.setToolTip(
+            "Switch the main view.\n"
+            "Tree — phylogenetic dendrogram\n"
+            "List — sortable top-taxa table\n"
+            "Krona — radial sunburst chart\n"
+            "Data — full metrics spreadsheet\n"
+            "Analyze — interactive charts & statistics\n"
+            "Batch — batch pipeline monitor"
+        )
+        self._view_mode_combo.currentIndexChanged.connect(
+            lambda i: self._switch_view(self._view_mode_combo.currentData())
+        )
+        tb.addWidget(self._view_mode_combo)
+
+        # Keep hidden button references so _switch_view stays compatible
+        self._btn_list    = QPushButton(); self._btn_list.setVisible(False);    self._btn_list.setCheckable(True)
+        self._btn_tree    = QPushButton(); self._btn_tree.setVisible(False);    self._btn_tree.setCheckable(True)
+        self._btn_krona   = QPushButton(); self._btn_krona.setVisible(False);   self._btn_krona.setCheckable(True)
+        self._btn_data    = QPushButton(); self._btn_data.setVisible(False);    self._btn_data.setCheckable(True)
+        self._btn_batch   = QPushButton(); self._btn_batch.setVisible(False);   self._btn_batch.setCheckable(True)
+        self._btn_analyze = QPushButton(); self._btn_analyze.setVisible(False); self._btn_analyze.setCheckable(True)
+
+        tb.addSeparator()
+
+        btn_colours = QPushButton("◆ Colours…")
+        btn_colours.setFixedHeight(26)
+        btn_colours.setToolTip(
+            "Colours & theme — customise GUI, tree, chart, sample and tier colours.\n"
+            "Full colour picker (wheel, HSV/RGB, hex, alpha). Includes theme switcher."
+        )
+        btn_colours.clicked.connect(self._show_colours_dialog)
+        tb.addWidget(btn_colours)
+
+        tb.addSeparator()
+
+        btn_settings = QPushButton("⚙ Settings")
+        btn_settings.setFixedHeight(26)
+        btn_settings.setToolTip("Open settings dialog (Ctrl+,)")
+        btn_settings.clicked.connect(self._show_settings)
+        tb.addWidget(btn_settings)
+
+        tb.addSeparator()
+
+        btn_bug = QPushButton("⚠ Bug…")
+        btn_bug.setFixedHeight(26)
+        btn_bug.setToolTip(
+            "Report a bug or suggest an improvement.\n"
+            "Collects your description + session log + system info into a report file."
+        )
+        btn_bug.clicked.connect(self._show_bug_report)
+        tb.addWidget(btn_bug)
+
+        # Theme combo — no longer in main toolbar but kept for programmatic access
+        self._theme_tb_combo = QComboBox()
+        for tn in THEMES:
+            self._theme_tb_combo.addItem(tn, tn)
+        self._theme_tb_combo.currentTextChanged.connect(self._on_theme_tb_changed)
+
+    def _on_theme_tb_changed(self, name: str) -> None:
+        apply_theme(name)
+        tree_style = self._settings.value("display/treeStyle", "Auto (match theme)")
+        apply_tree_style(tree_style, name)
+        self._settings.setValue("display/theme", name)
+        if hasattr(self, "_tree_widget"):
+            self._tree_widget.refresh_theme()
+
+    def _show_colours_dialog(self) -> None:
+        from .colours_dialog import ColoursDialog
+        dlg = ColoursDialog(self)
+        dlg.applied.connect(self._on_colours_applied)
+        dlg.exec()
+
+    def _on_colours_applied(self) -> None:
+        if hasattr(self, "_tree_widget"):
+            self._tree_widget.refresh_theme()
+        if hasattr(self, "_analysis_panel"):
+            self._analysis_panel.update_chart_colours()
+
+    def _build_toolbar2(self) -> None:
+        tb2 = QToolBar("Tree toolbar")
+        tb2.setObjectName("tree_toolbar")
+        tb2.setMovable(False)
+        tb2.setIconSize(QSize(18, 18))
+        self.addToolBar(tb2)
+
+        # Rank filter (expand/collapse/fit are in the floating overlay d-pad)
+        tb2.addWidget(QLabel(" Rank: "))
+        self._rank_combo = QComboBox()
+        self._rank_combo.addItems(["all", "order", "family", "genus", "species"])
+        self._rank_combo.setCurrentText("family")
+        self._rank_combo.currentTextChanged.connect(self._on_rank_filter)
+        self._rank_combo.setFixedHeight(26)
+        self._rank_combo.setToolTip(
+            "Collapse tree to show nodes at this rank and above.\n"
+            "'all' = show every node; 'family' = collapse below family level."
+        )
+        tb2.addWidget(self._rank_combo)
+
+        # Clade filter
+        tb2.addWidget(QLabel(" Clade: "))
+        self._clade_combo = QComboBox()
+        _clade_items = [
+            ("All",         None),
+            ("Bacteria",    2),
+            ("Archaea",     2157),
+            ("Eukaryota",   2759),
+            ("→ Animals",   33208),
+            ("→ Plants",    33090),
+            ("→ Fungi",     4751),
+            ("Viruses",     10239),
+        ]
+        for label, taxid in _clade_items:
+            self._clade_combo.addItem(label, taxid)
+        self._clade_combo.currentIndexChanged.connect(self._on_clade_filter)
+        self._clade_combo.setFixedHeight(26)
+        self._clade_combo.setToolTip(
+            "Focus the tree on a specific clade.\n"
+            "All nodes outside that clade are collapsed.\n"
+            "Works together with the Rank filter."
+        )
+        tb2.addWidget(self._clade_combo)
+
+        # Support filter
+        tb2.addWidget(QLabel(" Min. support: "))
+        self._support_combo = QComboBox()
+        self._support_combo.addItem("All", "all")
+        self._support_combo.addItem("≥3 reads", "minimal")
+        self._support_combo.addItem("≥10 reads", "low")
+        self._support_combo.addItem("Moderate", "moderate")
+        self._support_combo.addItem("Confident", "confident")
+        self._support_combo.addItem("High", "high")
+        self._support_combo.addItem("Flagged", "flagged")
+        self._support_combo.currentIndexChanged.connect(self._on_support_filter)
+        self._support_combo.setFixedHeight(26)
+        self._support_combo.setMinimumWidth(100)
+        self._support_combo.setToolTip(
+            "Filter taxa by minimum evidence level.\n"
+            "Moderate: reads≥10 AND (damage≥0.02 OR posterior≥0.70)\n"
+            "Confident: reads≥20 AND (damage≥0.05 OR posterior≥0.80) AND tier≤4\n"
+            "High: reads≥50 AND (damage≥0.10 OR posterior≥0.85) AND tier≤3"
+        )
+        tb2.addWidget(self._support_combo)
+
+        tb2.addSeparator()
+
+        # Search
+        self._search_box = QLineEdit()
+        self._search_box.setPlaceholderText("Search…")
+        self._search_box.setFixedWidth(150)
+        self._search_box.setFixedHeight(26)
+        self._search_box.setToolTip(
+            "Search taxa by name or taxid.\n"
+            "Type to highlight matching nodes; Enter to jump to next match."
+        )
+        self._search_box.textChanged.connect(self._on_search)
+        self._search_box.returnPressed.connect(self._on_search_enter)
+        tb2.addWidget(self._search_box)
+
+        tb2.addSeparator()
+
+        # Display options button (opens _TreeOptionsPanel)
+        self._btn_display_opts = QPushButton("◈ Display…")
+        self._btn_display_opts.setFixedHeight(26)
+        self._btn_display_opts.setToolTip(
+            "Tree visual options: layout, node shape, color, labels, norm, scale,\n"
+            "rounded branches, min reads/damage filters"
+        )
+        self._btn_display_opts.clicked.connect(self._show_display_opts)
+        tb2.addWidget(self._btn_display_opts)
+
+        # Presets dropdown
+        self._btn_presets = QPushButton("★ Presets▾")
+        self._btn_presets.setFixedHeight(26)
+        self._btn_presets.setToolTip("Apply a filter preset")
+        self._btn_presets.clicked.connect(self._show_presets_menu)
+        tb2.addWidget(self._btn_presets)
+
+        # Export dropdown
+        self._btn_export = QPushButton("↗ Export▾")
+        self._btn_export.setFixedHeight(26)
+        self._btn_export.setToolTip("Export tree data or image")
+        self._btn_export.clicked.connect(self._show_export_menu)
+        tb2.addWidget(self._btn_export)
+
+        tb2.addSeparator()
+
+        # ☰ Selection menu — quick multi-select options
+        self._btn_sel_menu = QPushButton("☰ Select▾")
+        self._btn_sel_menu.setFixedHeight(26)
+        self._btn_sel_menu.setToolTip("Quick selection: top taxa by reads, clear, save/load")
+        self._btn_sel_menu.clicked.connect(self._show_selection_menu)
+        tb2.addWidget(self._btn_sel_menu)
+
+        tb2.addSeparator()
+
+        # ⚙ Tools menu — consolidates tips, shortcuts, redraw, compare (frees toolbar space)
+        self._btn_tree_tools = QPushButton("⚙ Tools▾")
+        self._btn_tree_tools.setFixedHeight(26)
+        self._btn_tree_tools.setToolTip(
+            "Tree tools: tips toggle, keyboard shortcut overlay, redraw, compare samples"
+        )
+        self._btn_tree_tools.clicked.connect(self._show_tree_tools_menu)
+        tb2.addWidget(self._btn_tree_tools)
+
+        # Hidden tips button kept for programmatic toggling / settings restore
+        self._tips_btn = QPushButton("? Tips")
+        self._tips_btn.setVisible(False)
+        self._tips_btn.setCheckable(True)
+        self._tips_btn.setChecked(True)
+        self._tips_btn.clicked.connect(self._on_tips_toggled)
+
+        tb2.addSeparator()
+
+        # Subtree focus indicator — hidden by default
+        self._focus_label = QLabel("  Subtree view  ")
+        self._focus_label.setStyleSheet(
+            "color: #00e5ff; font-weight: bold; background: #1a3a3a; "
+            "border-radius: 4px; padding: 0 4px;"
+        )
+        self._focus_label.setToolTip("Subtree focus active. Right-click → Return to full tree.")
+        self._focus_label.setVisible(False)
+        tb2.addWidget(self._focus_label)
+
+        self._btn_clear_focus = QPushButton("Full tree")
+        self._btn_clear_focus.setFixedHeight(26)
+        self._btn_clear_focus.setToolTip("Return to full tree (clear subtree focus)")
+        self._btn_clear_focus.setStyleSheet("color: #00e5ff;")
+        self._btn_clear_focus.setVisible(False)
+        self._btn_clear_focus.clicked.connect(self._clear_tree_focus)
+        tb2.addWidget(self._btn_clear_focus)
+
+        # Initialize the floating panels (hidden)
+        self._display_opts_panel = _TreeOptionsPanel(self, self)
+        self._compare_panel_widget = _ComparePanel(self, self)
+
+        # Reference combos used by restore/save — point to panel's internal combos
+        self._layout_combo      = self._display_opts_panel._layout_combo
+        self._node_display_combo = self._display_opts_panel._shape_combo
+        self._color_by_combo    = self._display_opts_panel._color_combo
+        self._label_mode_combo  = self._display_opts_panel._labels_combo
+        self._norm_combo        = self._display_opts_panel._norm_combo
+        self._scale_combo       = self._display_opts_panel._scale_combo
+        self._count_combo         = self._display_opts_panel._count_combo
+        self._label_filter_combo  = self._display_opts_panel._label_filter_combo
+        self._min_reads_spin      = self._display_opts_panel._min_reads_spin
+        self._min_damage_spin   = self._display_opts_panel._min_damage_spin
+        self._cmp_a_combo       = self._compare_panel_widget._cmp_a_combo
+        self._cmp_b_combo       = self._compare_panel_widget._cmp_b_combo
+        self._cmp_btn           = self._compare_panel_widget._cmp_btn
+
+    def _on_tips_toggled(self, checked: bool) -> None:
+        if hasattr(self, '_detail_panel'):
+            self._detail_panel.set_tips_enabled(checked)
+
+    def _show_display_opts(self) -> None:
+        if self._display_opts_panel.isVisible():
+            self._display_opts_panel.hide()
+        else:
+            self._display_opts_panel.show_near(self._btn_display_opts)
+
+    def _show_compare_panel(self) -> None:
+        if self._compare_panel_widget.isVisible():
+            self._compare_panel_widget.hide()
+        else:
+            self._compare_panel_widget.show_near(self._btn_tree_tools)
+
+    def _show_presets_menu(self) -> None:
+        from qtpy.QtWidgets import QMenu
+        menu = QMenu(self)
+        menu.addAction("Authenticated taxa",  self._preset_authenticated)
+        menu.addAction("Damaged only (≥0.10)", self._preset_damaged)
+        menu.addAction("Flagged only",         self._preset_flagged)
+        menu.addSeparator()
+        menu.addAction("Reset all filters",    self._preset_reset)
+        menu.exec(self._btn_presets.mapToGlobal(
+            QPoint(0, self._btn_presets.height())
+        ))
+
+    def _show_export_menu(self) -> None:
+        from qtpy.QtWidgets import QMenu
+        menu = QMenu(self)
+        menu.addAction("Export taxa as CSV…", self.export_csv)
+        menu.addAction("Export tree as PNG / SVG…", self._export_tree_png)
+        menu.exec(self._btn_export.mapToGlobal(
+            QPoint(0, self._btn_export.height())
+        ))
+
+    def _toggle_shortcuts_overlay(self) -> None:
+        if hasattr(self, '_tree_widget'):
+            self._tree_widget.toggle_shortcuts_overlay()
+
+    def _build_central(self) -> None:
+        from .tree_graphics import TaxonGraphicsTree
+        from .krona_panel import KronaPanel
+
+        self._stack = QStackedWidget()
+        self._stack.setMinimumWidth(80)   # allow right dock to expand far left
+        self.setCentralWidget(self._stack)
+
+        self._top_table = TopTaxaTable()
+        self._top_table.node_selected.connect(self._on_node_selected)
+        self._top_table.show_in_tree_requested.connect(self._show_taxid_in_tree)
+        self._top_table.extract_requested.connect(lambda t: self.extract_reads_for_taxids([t]))
+        self._stack.addWidget(self._top_table)   # 0
+
+        self._tree_widget = TaxonGraphicsTree()
+        self._tree_widget.node_selected.connect(self._on_node_selected)
+        self._tree_widget.selection_cleared.connect(self._on_selection_cleared)
+        self._tree_widget.extract_requested.connect(self.extract_reads_for_taxids)
+        self._tree_widget.mark_changed.connect(self._on_mark_changed)
+        self._tree_widget.multi_selection_changed.connect(self._on_multi_selection_changed)
+        self._tree_widget.subtree_focus_changed.connect(self._on_subtree_focus_changed)
+        self._tree_widget.show_in_list_requested.connect(self._show_taxid_in_list)
+        self._tree_widget.rerun_requested.connect(self.run_analysis_dialog)
+        self._tree_widget.reclassify_requested.connect(self.reclassify_subtree_dialog)
+        self._tree_widget.bookmark_requested.connect(
+            lambda tid, nm: self._bookmarks_panel.add_bookmark(tid, nm)
+        )
+        self._stack.addWidget(self._tree_widget)  # 1
+
+        self._krona_panel = KronaPanel()
+        self._krona_panel.node_selected.connect(self._on_node_selected)
+        self._krona_panel.show_in_tree_requested.connect(self._show_taxid_in_tree)
+        self._stack.addWidget(self._krona_panel)  # 2
+
+        # Welcome screen shown before any DB is loaded
+        self._welcome = QWidget()
+        _wl = QVBoxLayout(self._welcome)
+        _wl.setAlignment(Qt.AlignCenter)
+        _icon_path = Path(__file__).parent / "resources" / "fillet_app_icon_simple-web.png"
+        if not _icon_path.exists():
+            _icon_path = Path(__file__).parent / "resources" / "splash.png"
+        if _icon_path.exists():
+            _spm = QPixmap(str(_icon_path)).scaledToHeight(
+                340, Qt.SmoothTransformation
+            )
+            _slbl = QLabel()
+            _slbl.setPixmap(_spm)
+            _slbl.setAlignment(Qt.AlignCenter)
+            _wl.addWidget(_slbl)
+        self._welcome_hint = QLabel(
+            "<p style='color:#7890a0; font-size:13pt; text-align:center;'>"
+            "Drop a <code style='color:#3498e0;'>.viewer.sqlite</code> file here,<br>"
+            "or use <b>File → Open</b> to load results.</p>"
+        )
+        self._welcome_hint.setAlignment(Qt.AlignCenter)
+        self._welcome_hint.setWordWrap(True)
+        _wl.addWidget(self._welcome_hint)
+        self._welcome_open_btn = QPushButton("Load sample(s)…")
+        self._welcome_open_btn.setFixedWidth(180)
+        self._welcome_open_btn.setFixedHeight(32)
+        self._welcome_open_btn.clicked.connect(self.open_db_dialog)
+        _wl.addWidget(self._welcome_open_btn, 0, Qt.AlignCenter)
+
+        # Loading state (hidden until a DB is being loaded)
+        self._welcome_loading_label = QLabel("")
+        self._welcome_loading_label.setAlignment(Qt.AlignCenter)
+        self._welcome_loading_label.setStyleSheet("color: #7890a0; font-size: 11pt;")
+        self._welcome_loading_label.hide()
+        _wl.addWidget(self._welcome_loading_label)
+
+        self._stack.addWidget(self._welcome)  # 3
+
+        self._batch_panel = BatchStatusPanel()
+        self._stack.addWidget(self._batch_panel)  # 4
+
+        self._data_table = TaxaDataTable()
+        self._data_table.node_selected.connect(self._on_node_selected)
+        self._stack.addWidget(self._data_table)   # 5
+
+        from .analysis_panel import AnalysisPanel
+        self._analysis_panel = AnalysisPanel()
+        self._stack.addWidget(self._analysis_panel)  # 6
+
+        self._stack.setCurrentIndex(3)  # start on welcome screen
+
+    def _build_docks(self) -> None:
+        from .alignment_panel import AlignmentViewerPanel
+        from .coverage_panel import CoveragePanel
+        from .damage_panel import DamagePanel
+        from .auth_panel import AuthenticationPanel
+        from .selection_panel import SelectionPanel
+
+        self._sample_dock = QDockWidget("Samples", self)
+        self._sample_dock.setObjectName("dock_samples")
+        self._sample_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self._sample_filter = SampleFilterPanel()
+        self._sample_filter.filter_changed.connect(self._filter_refresh_timer.start)
+        self._filter_refresh_timer.timeout.connect(self._refresh_views)
+        self._sample_filter.types_changed.connect(self._on_sample_types_changed)
+        self._sample_dock.setWidget(self._sample_filter)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self._sample_dock)
+
+        self._detail_dock = QDockWidget("Taxon details", self)
+        self._detail_dock.setObjectName("dock_taxon_details")
+        self._detail_dock.setAllowedAreas(
+            Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea | Qt.BottomDockWidgetArea
+        )
+        self._detail_panel = TaxonDetailPanel()
+        self._detail_panel.navigate_requested.connect(self._show_taxid_in_tree)
+
+        # Wrap detail panel and top-taxa panel in a tab widget
+        from .top_taxa_panel import TopTaxaPanel
+        self._top_taxa_panel = TopTaxaPanel()
+        self._top_taxa_panel.navigate_requested.connect(self._show_taxid_in_tree)
+
+        self._detail_tabs = QTabWidget()
+        self._detail_tabs.setTabPosition(QTabWidget.North)
+        self._detail_tabs.setStyleSheet(
+            "QTabBar::tab { font-size: 8pt; padding: 3px 8px; }"
+            "QTabBar::tab:selected { color: #50c86a; }"
+        )
+        self._detail_tabs.addTab(self._detail_panel, "Details")
+        self._detail_tabs.addTab(self._top_taxa_panel, "Top Taxa")
+
+        self._detail_dock.setWidget(self._detail_tabs)
+        self.addDockWidget(Qt.RightDockWidgetArea, self._detail_dock)
+        self._detail_dock.setVisible(True)
+        self._detail_dock.setMinimumWidth(200)
+
+        self._aln_panel = AlignmentViewerPanel()
+        self._cov_panel = CoveragePanel()
+        self._dmg_panel = DamagePanel()
+        self._dmg_panel.set_sample_colors(self._sample_colors)
+        self._auth_panel = AuthenticationPanel()
+
+        self._bottom_bar = _BottomInspectorBar()
+        self._bottom_bar.set_panels(self._aln_panel, self._cov_panel, self._dmg_panel,
+                                    self._auth_panel)
+        self._aln_panel.load_finished.connect(lambda: self._on_panel_done("aln"))
+        self._cov_panel.load_finished.connect(lambda: self._on_panel_done("cov"))
+        self._dmg_panel.load_finished.connect(lambda: self._on_panel_done("dmg"))
+        # Panel progress → combined progress bar
+        self._panel_progress: dict = {}
+        self._panels_expected: set = set()   # panels started in current load batch
+        self._panels_done: set = set()       # panels that have signalled finished
+        # Weights: dmg is much slower (2×n_samples steps) so counts 60%, aln+cov 20% each
+        self._panel_weights = {"aln": 0.20, "cov": 0.20, "dmg": 0.60}
+        self._aln_panel.progress.connect(lambda c, t: self._on_panel_progress("aln", c, t))
+        self._cov_panel.progress.connect(lambda c, t: self._on_panel_progress("cov", c, t))
+        self._dmg_panel.progress.connect(lambda c, t: self._on_panel_progress("dmg", c, t))
+        self._bottom_bar.load_requested.connect(self._on_inspector_load)
+        self._bottom_bar.load_aln_requested.connect(self._on_inspector_load_aln)
+        self._bottom_bar.load_cov_requested.connect(self._on_inspector_load_cov)
+        self._bottom_bar.load_dmg_requested.connect(self._on_inspector_load_dmg)
+        self._bottom_bar.expand_requested.connect(self._on_inspector_expand)
+        self._bottom_bar.shrink_requested.connect(self._on_inspector_shrink)
+        self._bottom_bar.collapse_requested.connect(self._on_inspector_collapse)
+
+        self._inspect_dock = QDockWidget("Inspector", self)
+        self._inspect_dock.setObjectName("dock_inspector")
+        self._inspect_dock.setAllowedAreas(Qt.BottomDockWidgetArea)
+        self._inspect_dock.setWidget(self._bottom_bar)
+        self._inspect_dock.setTitleBarWidget(QWidget())   # hide the default title bar
+        self.addDockWidget(Qt.BottomDockWidgetArea, self._inspect_dock)
+        self._inspect_dock.setVisible(False)
+        self._inspect_dock.visibilityChanged.connect(self._act_inspect_dock.setChecked)
+
+        self._legend_dock = QDockWidget("Legend", self)
+        self._legend_dock.setObjectName("dock_legend")
+        self._legend_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self._legend_panel = ColorLegendPanel()
+        self._legend_dock.setWidget(self._legend_panel)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self._legend_dock)
+        self.tabifyDockWidget(self._sample_dock, self._legend_dock)
+
+        self._metadata_dock = QDockWidget("Metadata", self)
+        self._metadata_dock.setObjectName("dock_metadata")
+        self._metadata_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self._metadata_panel = MetadataPanel()
+        self._metadata_dock.setWidget(self._metadata_panel)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self._metadata_dock)
+        self.tabifyDockWidget(self._legend_dock, self._metadata_dock)
+
+        self._lookup_dock = QDockWidget("Organism Lookup", self)
+        self._lookup_dock.setObjectName("dock_organism_lookup")
+        self._lookup_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self._lookup_panel = OrganismLookupPanel()
+        self._lookup_dock.setWidget(self._lookup_panel)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self._lookup_dock)
+        self.tabifyDockWidget(self._legend_dock, self._lookup_dock)
+        self._lookup_dock.setVisible(False)
+        self._lookup_dock.visibilityChanged.connect(self._act_lookup_dock.setChecked)
+
+        self._bookmarks_dock = QDockWidget("Bookmarks", self)
+        self._bookmarks_dock.setObjectName("dock_bookmarks")
+        self._bookmarks_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self._bookmarks_panel = BookmarkPanel()
+        self._bookmarks_panel.navigate_requested.connect(self._show_taxid_in_tree)
+        self._bookmarks_dock.setWidget(self._bookmarks_panel)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self._bookmarks_dock)
+        self.tabifyDockWidget(self._lookup_dock, self._bookmarks_dock)
+        self._bookmarks_dock.setVisible(False)
+        self._bookmarks_dock.visibilityChanged.connect(self._act_bookmarks_dock.setChecked)
+
+        self._dark_taxid_dock = QDockWidget("Dark Taxa", self)
+        self._dark_taxid_dock.setObjectName("dock_dark_taxid")
+        self._dark_taxid_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self._dark_taxid_panel = DarkTaxidPanel()
+        self._dark_taxid_dock.setWidget(self._dark_taxid_panel)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self._dark_taxid_dock)
+        self.tabifyDockWidget(self._bookmarks_dock, self._dark_taxid_dock)
+        self._dark_taxid_dock.setVisible(False)
+        self._dark_taxid_dock.visibilityChanged.connect(self._act_dark_taxid_dock.setChecked)
+
+        # Selection panel dock
+        self._sel_panel_dock = QDockWidget("Selection", self)
+        self._sel_panel_dock.setObjectName("dock_selection")
+        self._sel_panel_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self._sel_panel = SelectionPanel()
+        self._sel_panel.set_settings(self._settings)
+        self._sel_panel.selection_changed.connect(self._tree_widget.set_multi_selection)
+        self._sel_panel.save_requested.connect(self._on_sel_panel_save)
+        self._sel_panel.load_requested.connect(self._load_named_selection)
+        self._sel_panel_dock.setWidget(self._sel_panel)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self._sel_panel_dock)
+        self.tabifyDockWidget(self._dark_taxid_dock, self._sel_panel_dock)
+        self._sel_panel_dock.setVisible(False)
+        self._sel_panel_dock.visibilityChanged.connect(self._act_sel_panel.setChecked)
+
+        self._detail_dock.visibilityChanged.connect(self._act_detail_dock.setChecked)
+
+        # Wire up the logging handler → standalone terminal log window
+        self._log_emitter = _LogSignalEmitter()
+        self._log_handler = _GuiLogHandler(self._log_emitter)
+        self._log_handler.setLevel(_logging.INFO)
+        _logging.getLogger().addHandler(self._log_handler)
+        self._log_emitter.new_html.connect(self.log_window.append_html)
+
+        self.setTabPosition(Qt.LeftDockWidgetArea, QTabWidget.North)
+        self.setTabPosition(Qt.RightDockWidgetArea, QTabWidget.North)
+        self._sample_dock.raise_()  # keep Samples tab on top by default
+
+    def _build_statusbar(self) -> None:
+        import time as _time
+        sb = self.statusBar()
+        sb.setSizeGripEnabled(False)
+
+        # Single container spans the full status bar so we can control alignment.
+        _sb_container = QWidget()
+        _sb_lay = QHBoxLayout(_sb_container)
+        _sb_lay.setContentsMargins(6, 0, 6, 0)
+        _sb_lay.setSpacing(6)
+
+        self._status_label = QLabel("No database loaded")
+        self._status_label.setStyleSheet("font-size: 8pt;")
+        self._status_label.setToolTip(
+            "Currently loaded database — file path, number of samples, and read count."
+        )
+        _sb_lay.addWidget(self._status_label, 0)  # left-anchored, no stretch
+
+        _sb_lay.addStretch(1)  # equal-stretch spacer left of loading widget
+
+        # ── Loading indicator (centered in status bar) ──────────────────────
+        self._loading_widget = QWidget()
+        _lw_lay = QHBoxLayout(self._loading_widget)
+        _lw_lay.setContentsMargins(0, 0, 0, 0)
+        _lw_lay.setSpacing(4)
+
+        self._loading_lbl = QLabel()
+        self._loading_lbl.setStyleSheet("color: #90caf9; font-size: 8pt;")
+        self._loading_lbl.setMinimumWidth(110)
+        self._loading_lbl.setMaximumWidth(300)
+        _lw_lay.addWidget(self._loading_lbl)
+
+        self._progress = QProgressBar()
+        self._progress.setFixedWidth(240)
+        self._progress.setFixedHeight(14)
+        self._progress.setTextVisible(True)
+        self._progress.setFormat("%p%")
+        self._progress.setToolTip(
+            "Progress indicator for database loading, merging, and export operations."
+        )
+        self._progress.setStyleSheet(
+            "QProgressBar { border: 1px solid #2a4060; border-radius: 4px; "
+            "               background: #0d1220; color: #dde8f0; font-size: 8pt; }"
+            "QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+            "                      stop:0 #1565c0, stop:1 #4fc3f7); border-radius: 3px; }"
+        )
+        _lw_lay.addWidget(self._progress)
+
+        self._eta_lbl = QLabel()
+        self._eta_lbl.setStyleSheet("color: #7890a0; font-size: 8pt;")
+        self._eta_lbl.setFixedWidth(70)
+        _lw_lay.addWidget(self._eta_lbl)
+
+        # Keep the loading widget always visible; set to idle state initially.
+        self._loading_widget.setVisible(True)
+        _sb_lay.addWidget(self._loading_widget, 0)
+
+        _sb_lay.addStretch(1)  # equal-stretch spacer right of loading widget
+
+        # Logo pinned to right edge
+        _sb_logo = Path(__file__).parent / "resources" / "logo.png"
+        if _sb_logo.exists():
+            _sb_pm = QPixmap(str(_sb_logo)).scaledToHeight(20, Qt.SmoothTransformation)
+            _sb_lbl = QLabel()
+            _sb_lbl.setPixmap(_sb_pm)
+            _sb_lbl.setContentsMargins(0, 0, 2, 0)
+            _sb_lay.addWidget(_sb_lbl, 0)
+
+        sb.addWidget(_sb_container, 1)
+
+        # Internal load-state
+        self._load_start_time: Optional[float] = None
+        self._load_pulse_state: int = 0
+        self._load_timer = QTimer(self)
+        self._load_timer.setInterval(500)
+        self._load_timer.timeout.connect(self._on_load_tick)
+        import time as _t
+        self.__time_module = _t
+
+    def _loading_start(self, label: str = "Loading…",
+                       panels: "Optional[set]" = None) -> None:
+        """Begin a loading operation.
+
+        panels: set of panel names ("aln", "cov", "dmg") that will be loaded.
+        Pass None for non-panel loads (DB open, merge).  The bar stays
+        indeterminate until the first real progress event arrives.
+        """
+        import time as _t
+        self._load_start_time = _t.time()
+        self._load_pulse_state = 0
+        self._load_base_label = label.rstrip("…").rstrip(".")
+        self._loading_lbl.setText(label)
+        self._eta_lbl.setText("")
+        # Reset panel tracking
+        self._panel_progress.clear()
+        self._panels_expected = set(panels) if panels else set()
+        self._panels_done = set()
+        # Indeterminate until first progress event
+        self._progress.setRange(0, 0)
+        self._progress.setValue(0)
+        self._loading_widget.setVisible(True)
+        self._load_timer.start()
+
+    def _loading_update(self, value: int, max_value: Optional[int] = None) -> None:
+        """Advance progress bar to *value* out of *max_value*.
+
+        Switches to determinate mode the first time max_value is supplied.
+        Computes and shows an ETA once elapsed > 5 s and value > 0.
+        """
+        import time as _t
+        if max_value is not None and max_value > 0:
+            self._progress.setRange(0, max_value)
+        cur_max = self._progress.maximum()
+        if cur_max > 0:
+            self._progress.setValue(max(0, min(value, cur_max)))
+            if self._load_start_time is not None:
+                elapsed = _t.time() - self._load_start_time
+                if elapsed > 5.0 and value > 0:
+                    rate = elapsed / value
+                    remaining = (cur_max - value) * rate
+                    if remaining > 3600:
+                        h = int(remaining) // 3600
+                        m = (int(remaining) % 3600) // 60
+                        self._eta_lbl.setText(f"ETA {h}h{m:02d}m")
+                    elif remaining > 60:
+                        m = int(remaining) // 60
+                        s = int(remaining) % 60
+                        self._eta_lbl.setText(f"ETA {m}m{s:02d}s")
+                    else:
+                        self._eta_lbl.setText(f"ETA {int(remaining)}s")
+                elif elapsed <= 5.0:
+                    self._eta_lbl.setText("")
+
+    def _loading_idle(self) -> None:
+        """Set loading bar to idle/ready state (always visible, no activity)."""
+        if self._load_start_time is not None:
+            return  # a new load started before the 800ms timer fired
+        self._load_timer.stop()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._eta_lbl.setText("")
+        self._loading_lbl.setText("")
+        self._loading_widget.setVisible(True)
+
+    def _loading_done(self, briefly: bool = True) -> None:
+        """Finish loading: show 100% and stay there until the next load begins."""
+        self._load_timer.stop()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(100)
+        self._eta_lbl.setText("")
+        self._loading_lbl.setText("Done")
+        self._load_start_time = None
+        self._panels_expected = set()
+        self._panels_done = set()
+
+    def _on_panel_done(self, name: str) -> None:
+        """Called when an individual panel signals load_finished.
+
+        Marks that panel as 100% and records it as done.  Calls _loading_done
+        only when every panel that was started in this batch has finished.
+        """
+        # Mark panel at 100% so the progress bar reflects it
+        self._panel_progress[name] = (1, 1)
+        self._panels_done.add(name)
+        self._on_panel_progress(name, 1, 1)  # recompute bar
+
+        # Only declare fully done when all expected panels have finished
+        if self._panels_expected:
+            if self._panels_done >= self._panels_expected:
+                self._loading_done()
+        else:
+            # Non-batched call (individual button) — done immediately
+            self._loading_done()
+
+    def _on_panel_progress(self, name: str, current: int, total: int) -> None:
+        """Receive per-panel progress and update the shared progress bar.
+
+        Uses per-panel weights (dmg=60%, aln=20%, cov=20%) because damage is
+        the slowest step.  Only panels active in this batch are included.
+        If _loading_done has already been called (start_time is None) this
+        is a stale signal from a previous load and is ignored.
+        """
+        if self._load_start_time is None:
+            return   # stale signal from a panel that finished after _loading_done
+        if total > 0:
+            self._panel_progress[name] = (current, total)
+        weights = getattr(self, "_panel_weights", {})
+        # Denominator uses _panels_expected so a single completed panel doesn't
+        # erroneously scale to 100% of the bar while others are still loading.
+        expected = getattr(self, "_panels_expected", set()) or set(self._panel_progress.keys())
+        n_expected = max(len(expected), 1)
+        total_w = sum(weights.get(p, 1.0 / n_expected) for p in expected)
+        if total_w == 0:
+            return
+        weighted_pct = 0.0
+        for pname, (c, t) in self._panel_progress.items():
+            if t <= 0 or pname not in expected:
+                continue
+            w = weights.get(pname, 1.0 / n_expected)
+            weighted_pct += w * (c / t)
+        overall = int(100 * weighted_pct / total_w)
+        self._loading_update(overall, 100)
+
+    def _on_load_tick(self) -> None:
+        """Timer tick: update elapsed label and recompute ETA from real progress."""
+        import time as _t
+        base = getattr(self, "_load_base_label", "Loading")
+        n_dots = self._load_pulse_state % 4
+        elapsed = _t.time() - (self._load_start_time or _t.time())
+        elapsed_str = f" {int(elapsed)}s" if elapsed >= 3 else ""
+        self._loading_lbl.setText(base + "." * n_dots + elapsed_str)
+        self._load_pulse_state += 1
+        # ETA is updated in _loading_update(); tick only drives elapsed text.
+
+    def _build_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl++"), self).activated.connect(self._tree_expand_all)
+        QShortcut(QKeySequence("Ctrl+="), self).activated.connect(self._tree_expand_all)
+        QShortcut(QKeySequence("Ctrl+-"), self).activated.connect(self._tree_collapse_all)
+        QShortcut(QKeySequence("Home"), self).activated.connect(self._tree_fit)
+        QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._focus_search)
+        QShortcut(QKeySequence("J"), self).activated.connect(self._select_next_taxon)
+        QShortcut(QKeySequence("K"), self).activated.connect(self._select_prev_taxon)
+        QShortcut(QKeySequence("Ctrl+Shift+R"), self).activated.connect(self._redraw_tree)
+
+    def _tree_expand_all(self) -> None:
+        if hasattr(self._tree_widget, "expand_all"):
+            self._tree_widget.expand_all()
+            # Use auto-compact fit on expand: adjusts h/v spacing once so the tree
+            # fills the viewport at maximum zoom without distorting node circles.
+            if hasattr(self._tree_widget, "_auto_compact_fit"):
+                self._tree_widget._auto_compact_fit()
+            else:
+                self._tree_widget._fit_all()
+
+    def _tree_collapse_all(self) -> None:
+        if hasattr(self._tree_widget, "collapse_all"):
+            self._tree_widget.collapse_all()
+
+    def _tree_fit(self) -> None:
+        if hasattr(self._tree_widget, "_fit_all"):
+            self._tree_widget._fit_all()
+
+    def _redraw_tree(self) -> None:
+        """Force a full relayout and redraw of the tree graphic."""
+        if hasattr(self._tree_widget, "_relayout"):
+            self._tree_widget._relayout()
+
+    # ── Inspector bar (bottom dock) ────────────────────────────────────────────
+
+    def _confirm_load(self, panel_label: str, warn_threshold: int = 5_000) -> bool:
+        """Show a quick estimate dialog when clade reads are large.
+
+        Returns True if the user confirmed (or reads are below threshold).
+        """
+        from qtpy.QtWidgets import QMessageBox
+        node = getattr(self, "_last_selected_node", None)
+        if node is None:
+            return True
+        m = (node.get("metrics") or {})
+        reads = int(m.get("hard_reads") or 0)
+        if reads <= warn_threshold:
+            return True
+        # Rough estimate: ~10 s per 10 000 reads for full Aln/Cov/Dmg
+        secs = max(1, int(reads / 1_000))
+        if secs >= 120:
+            time_str = f"~{secs // 60}–{secs // 60 + 1} min"
+        elif secs >= 60:
+            time_str = f"~1–2 min"
+        else:
+            time_str = f"~{secs}–{secs + 15} s"
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Load inspector")
+        msg.setText(
+            f"<b>{panel_label}</b><br><br>"
+            f"This taxon has <b>{reads:,} reads</b> in its clade.<br>"
+            f"Estimated load time: <b>{time_str}</b><br><br>"
+            f"Proceed?"
+        )
+        msg.setIcon(QMessageBox.Question)
+        msg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        msg.setDefaultButton(QMessageBox.Yes)
+        return msg.exec_() == QMessageBox.Yes
+
+    def _show_inspector_tab(self, index: int) -> None:
+        """Switch to a specific inspector tab; show/expand if needed."""
+        self._inspect_dock.setVisible(True)
+        if hasattr(self, "_bottom_bar"):
+            self._bottom_bar.switch_tab(index)
+            if not self._bottom_bar.is_expanded():
+                self._bottom_bar._toggle()
+
+    def _get_inspector_taxids(self) -> tuple:
+        """Return (taxid_list, display_name) respecting multi-selection."""
+        multi = self._tree_widget._multi_selected_taxids
+        if len(multi) > 1:
+            return list(multi), f"{len(multi)} taxa"
+        taxid = self._last_selected_taxid
+        name  = self._last_selected_name
+        return ([taxid], name) if taxid else ([], name or "")
+
+    def _on_inspector_load(self) -> None:
+        taxids, name = self._get_inspector_taxids()
+        if not taxids or self._db is None:
+            return
+        selected = self._sample_filter.selected_samples() or None
+        self._loading_start("Loading…", panels={"aln", "cov", "dmg"})
+        self._aln_panel.load_reads(taxids, name, self._db, selected)
+        self._cov_panel.load_coverage(taxids, name, self._db, selected)
+        self._dmg_panel.load_damage(taxids, name, self._db, selected)
+        self._bottom_bar.mark_loaded()
+        # mark_loaded() skips expand_requested when _expanded is already True
+        # (set by _on_load() before emitting load_requested), so resize explicitly.
+        self._inspect_dock.setVisible(True)
+        cur = self._inspect_dock.height()
+        if cur < 180:
+            self.resizeDocks([self._inspect_dock], [260], Qt.Vertical)
+
+    def _on_inspector_load_aln(self) -> None:
+        taxids, name = self._get_inspector_taxids()
+        if not taxids or self._db is None:
+            return
+        if not self._confirm_load("Alignment panel"):
+            return
+        selected = self._sample_filter.selected_samples() or None
+        self._loading_start("Loading reads…", panels={"aln"})
+        self._aln_panel.load_reads(taxids, name, self._db, selected)
+        self._inspect_dock.setVisible(True)
+        cur = self._inspect_dock.height()
+        if cur < 180:
+            self.resizeDocks([self._inspect_dock], [260], Qt.Vertical)
+
+    def _on_inspector_load_cov(self) -> None:
+        taxids, name = self._get_inspector_taxids()
+        if not taxids or self._db is None:
+            return
+        if not self._confirm_load("Coverage panel"):
+            return
+        selected = self._sample_filter.selected_samples() or None
+        self._loading_start("Loading coverage…", panels={"cov"})
+        self._cov_panel.load_coverage(taxids, name, self._db, selected)
+        self._inspect_dock.setVisible(True)
+        cur = self._inspect_dock.height()
+        if cur < 180:
+            self.resizeDocks([self._inspect_dock], [260], Qt.Vertical)
+
+    def _on_inspector_load_dmg(self) -> None:
+        taxids, name = self._get_inspector_taxids()
+        if not taxids or self._db is None:
+            return
+        if not self._confirm_load("Damage panel"):
+            return
+        selected = self._sample_filter.selected_samples() or None
+        self._loading_start("Loading damage…", panels={"dmg"})
+        self._dmg_panel.load_damage(taxids, name, self._db, selected)
+        self._inspect_dock.setVisible(True)
+        cur = self._inspect_dock.height()
+        if cur < 180:
+            self.resizeDocks([self._inspect_dock], [260], Qt.Vertical)
+
+    def _on_inspector_expand(self) -> None:
+        cur = self._inspect_dock.height()
+        self.resizeDocks([self._inspect_dock], [max(260, cur + 120)], Qt.Vertical)
+
+    def _on_inspector_shrink(self) -> None:
+        cur = self._inspect_dock.height()
+        new_h = max(42, cur - 120)
+        self.resizeDocks([self._inspect_dock], [new_h], Qt.Vertical)
+        if new_h <= 42:
+            self._bottom_bar._tabs.hide()
+            self._bottom_bar._expanded = False
+            self._bottom_bar._toggle_btn.setText("▶")
+            QTimer.singleShot(30, lambda: self.resizeDocks([self._inspect_dock], [42], Qt.Vertical))
+
+    def _on_inspector_collapse(self) -> None:
+        """Fully collapse the inspector dock to header-strip height (~42px)."""
+        self.resizeDocks([self._inspect_dock], [42], Qt.Vertical)
+        # Second call after layout settles ensures minimum is respected
+        QTimer.singleShot(30, lambda: self.resizeDocks([self._inspect_dock], [42], Qt.Vertical))
+
+    def _show_selection_menu(self) -> None:
+        """Selection menu: quick multi-select by top-N reads, clear, save/load."""
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: #1a2535; color: #e6edf3; border: 1px solid #2c3a4a; }"
+            "QMenu::item:selected { background: #2c3a4a; }"
+        )
+
+        def _select_top_n(n: int) -> None:
+            if self._tree_data is None:
+                return
+            nodes: list = []
+            _collect_nodes(self._tree_data, nodes)
+            nodes.sort(key=lambda nd: int((nd.get("metrics") or {}).get("hard_reads") or 0),
+                       reverse=True)
+            top = [str(nd.get("taxid", "")) for nd in nodes[:n] if nd.get("taxid")]
+            self._tree_widget.set_multi_selection(top)
+
+        for n in (10, 20, 50):
+            act = menu.addAction(f"Select top {n} by reads")
+            act.triggered.connect(lambda _c=False, _n=n: _select_top_n(_n))
+
+        menu.addSeparator()
+
+        act_all = menu.addAction("Select all visible nodes")
+        act_all.triggered.connect(lambda: (
+            self._tree_widget.set_multi_selection(list(self._node_map.keys()))
+            if self._node_map else None
+        ))
+
+        act_clear = menu.addAction("Clear selection")
+        act_clear.triggered.connect(lambda: self._tree_widget._clear_multi_selection())
+
+        menu.addSeparator()
+
+        act_save = menu.addAction("Save selection…")
+        act_save.triggered.connect(self._save_named_selection)
+
+        act_load_sub = menu.addMenu("Load saved selection")
+        self._populate_load_selection_submenu(act_load_sub)
+
+        menu.exec(self._btn_sel_menu.mapToGlobal(
+            self._btn_sel_menu.rect().bottomLeft()
+        ))
+
+    def _populate_load_selection_submenu(self, submenu) -> None:
+        """Fill submenu with saved selections from QSettings."""
+        db_hash = getattr(self, "_db_hash", "global")
+        prefix = f"selections/{db_hash}/"
+        relevant = [k for k in self._settings.allKeys() if k.startswith(prefix)]
+        if not relevant:
+            act = submenu.addAction("(no saved selections)")
+            act.setEnabled(False)
+        else:
+            for key in relevant:
+                label = key[len(prefix):]
+                act = submenu.addAction(label)
+                act.triggered.connect(lambda _c=False, k=key: self._load_named_selection(k))
+
+    def _show_tree_tools_menu(self) -> None:
+        """Pop-up menu for tree tool actions that don't fit in the toolbar."""
+        from qtpy.QtWidgets import QMenu
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: #1a2535; color: #e6edf3; border: 1px solid #2c3a4a; }"
+            "QMenu::item:selected { background: #2c3a4a; }"
+        )
+
+        tips_checked = self._tips_btn.isChecked()
+        act_tips = menu.addAction(
+            ("✓ " if tips_checked else "  ") + "? Tips (hover explanations)"
+        )
+        act_tips.setToolTip("Toggle hover metric descriptions in the Taxon Details panel")
+        act_tips.triggered.connect(lambda: (
+            self._tips_btn.toggle(), self._on_tips_toggled(self._tips_btn.isChecked())
+        ))
+
+        act_keys = menu.addAction("⌨  Keyboard shortcuts overlay")
+        act_keys.setToolTip("Show/hide the keyboard shortcut reference overlay on the tree")
+        act_keys.triggered.connect(self._toggle_shortcuts_overlay)
+
+        act_redraw = menu.addAction("↺  Redraw tree")
+        act_redraw.setToolTip("Force a full relayout — fixes visual glitches after resizing")
+        act_redraw.triggered.connect(self._redraw_tree)
+
+        menu.addSeparator()
+
+        act_compare = menu.addAction("⇌  Compare samples…")
+        act_compare.setToolTip("Overlay two samples on the tree for direct comparison")
+        act_compare.triggered.connect(self._show_compare_panel)
+
+        menu.exec(self._btn_tree_tools.mapToGlobal(
+            self._btn_tree_tools.rect().bottomLeft()
+        ))
+
+    def _show_taxid_in_tree(self, taxid: str) -> None:
+        """Switch to tree view and navigate to the given taxid."""
+        self._switch_view("tree")
+        # Expand path first (rebuilds node_items), then select
+        self._tree_widget.expand_to_taxid(taxid)
+        self._tree_widget.select_taxid(taxid)
+
+    def _focus_search(self) -> None:
+        self._search_box.setFocus()
+        self._search_box.selectAll()
+
+    def _select_next_taxon(self) -> None:
+        """J key: select the next row in the active view (list or data table)."""
+        view = self._stack.currentIndex()
+        if view == 0:
+            cur = self._top_table.currentRow()
+            nxt = min(cur + 1, self._top_table.rowCount() - 1)
+            self._top_table.selectRow(nxt)
+        elif view == 5:
+            tbl = self._data_table._table
+            cur = tbl.currentRow()
+            nxt = min(cur + 1, tbl.rowCount() - 1)
+            tbl.selectRow(nxt)
+
+    def _select_prev_taxon(self) -> None:
+        """K key: select the previous row in the active view (list or data table)."""
+        view = self._stack.currentIndex()
+        if view == 0:
+            cur = self._top_table.currentRow()
+            prv = max(cur - 1, 0)
+            self._top_table.selectRow(prv)
+        elif view == 5:
+            tbl = self._data_table._table
+            cur = tbl.currentRow()
+            prv = max(cur - 1, 0)
+            tbl.selectRow(prv)
+
+    def _on_search(self, text: str) -> None:
+        """Live-filter the list view, data table, and highlight matching tree nodes."""
+        self._top_table.set_name_filter(text.strip())
+        self._data_table.set_name_filter(text.strip())
+        self._tree_widget.highlight_search(text)
+
+    def _on_search_enter(self) -> None:
+        """On Enter: switch to list view and select first visible result."""
+        self._switch_view("list")
+        self._top_table.select_first()
+
+    def open_db_dialog(self) -> None:
+        start_dir = self._settings.value("mainWindow/lastOpenDir", "")
+        path = _open_file_with_path_bar(
+            self, "Load sample(s)", str(start_dir),
+            "Fillet viewer (*.viewer.sqlite *.sqlite);;All files (*)",
+        )
+        if not path:
+            return
+        self._settings.setValue("mainWindow/lastOpenDir", str(Path(path).parent))
+
+        if self._db is not None:
+            from qtpy.QtWidgets import QDialog, QVBoxLayout, QLabel, QHBoxLayout
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Load sample(s)")
+            dlg.setMinimumWidth(380)
+            vbox = QVBoxLayout(dlg)
+            vbox.addWidget(QLabel(
+                f"<b>{Path(path).name}</b><br><br>"
+                "A database is already open. How would you like to load this file?"
+            ))
+            hbox = QHBoxLayout()
+            from qtpy.QtWidgets import QPushButton
+            btn_replace = QPushButton("Replace current")
+            btn_new_win = QPushButton("Open new window")
+            btn_cancel  = QPushButton("Cancel")
+            btn_replace.setDefault(True)
+            hbox.addWidget(btn_replace)
+            hbox.addWidget(btn_new_win)
+            hbox.addWidget(btn_cancel)
+            vbox.addLayout(hbox)
+            result = [None]
+            btn_replace.clicked.connect(lambda: [result.__setitem__(0, "replace"), dlg.accept()])
+            btn_new_win.clicked.connect(lambda: [result.__setitem__(0, "new_win"), dlg.accept()])
+            btn_cancel.clicked.connect(dlg.reject)
+            if dlg.exec() != QDialog.Accepted or result[0] is None:
+                return
+            if result[0] == "new_win":
+                new_win = FilletMainWindow()
+                new_win.show()
+                new_win.open_db(path)
+                self._child_windows = getattr(self, '_child_windows', [])
+                self._child_windows.append(new_win)
+                return
+            # else fall through to replace
+
+        self.open_db(path)
+
+    def open_db(self, path: str) -> None:
+        from ..viewer_sqlite import ViewerDB
+        _gui_log.info("Opening database: %s", path)
+        # Show loading indicator
+        self._stack.setCurrentIndex(3)
+        self._welcome_hint.hide()
+        self._welcome_open_btn.hide()
+        self._welcome_loading_label.setText(f"Loading {Path(path).name}…")
+        self._welcome_loading_label.show()
+        self._loading_start(f"Loading {Path(path).name[:24]}…")
+        QApplication.processEvents()
+
+        # Cancel any in-flight load worker.  Keep the Python object alive in
+        # _retiring_workers until Qt signals the thread has fully exited — dropping
+        # the reference while the thread is still running causes a segfault on
+        # some PyQt5 builds ("QThread: Destroyed while thread is still running").
+        if getattr(self, '_db_load_worker', None) is not None:
+            old = self._db_load_worker
+            self._db_load_worker = None
+            old.quit()
+            self._retiring_workers.append(old)
+            old.finished.connect(
+                lambda o=old: self._retiring_workers.remove(o)
+                if o in self._retiring_workers else None
+            )
+
+        worker = _DbLoadWorker(path)
+        self._db_load_worker = worker
+        self._db_load_path = path
+
+        def _retire(w=worker):
+            """Move worker to retiring list so it stays alive until Qt cleans up."""
+            if self._db_load_worker is w:
+                self._db_load_worker = None
+            self._retiring_workers.append(w)
+            w.finished.connect(
+                lambda ww=w: self._retiring_workers.remove(ww)
+                if ww in self._retiring_workers else None
+            )
+
+        def _on_loaded(db, meta, payload):
+            _retire()
+            self._finish_open_db(db, meta, payload, path)
+
+        def _on_error(msg):
+            _retire()
+            self._welcome_loading_label.hide()
+            self._welcome_hint.show()
+            self._welcome_open_btn.show()
+            self._loading_done(briefly=False)
+            QMessageBox.critical(self, "Error opening database", msg)
+            self._status_label.setText("Error opening database")
+
+        worker.done.connect(_on_loaded)
+        worker.error.connect(_on_error)
+        worker.progress.connect(self._loading_update)
+        worker.start()
+
+    def _finish_open_db(self, db, meta: dict, payload: dict, path: str) -> None:
+        try:
+            self._welcome_loading_label.setText(f"Rendering {Path(path).name}…")
+            QApplication.processEvents()
+
+            self._db = db
+            self._samples = json.loads(meta.get("samples", "[]"))
+            self._sample_colors = {
+                sid: SAMPLE_PALETTE[i % len(SAMPLE_PALETTE)]
+                for i, sid in enumerate(self._samples)
+            }
+            self._status_label.setText(f"Loading {Path(path).name}…")
+            QApplication.processEvents()
+
+            self._loading_update(96, 100)
+            self._tree_data = payload.get("tree")
+            self._lineage_map = {}
+            self._node_map = {}
+            if self._tree_data:
+                self._build_lineage_map(self._tree_data, [])
+            self._sync_sel_panel_node_map()
+            self.setWindowTitle(f"Fillet — {Path(path).name}")
+            self._merged_sources = [path]
+            self._act_save_merged.setEnabled(False)
+            self._act_reload.setEnabled(True)
+            self._act_save_proj.setEnabled(True)
+            self._settings.setValue("mainWindow/lastDb", path)
+            self._add_to_recent(path)
+            self._sample_filter.set_samples(self._samples, self._sample_colors, db_path=path)
+            effective = self._sample_filter.get_typed_colors()
+            self._sample_colors = effective
+            self._detail_panel.set_sample_colors(effective)
+            self._metadata_panel.populate(self._samples, self._db_hash)
+            marks = self._load_review_marks()
+            self._tree_widget.set_review_marks(marks)
+            self._top_table.set_review_marks(marks)
+            QApplication.processEvents()
+
+            self._loading_update(98, 100)
+            self._loading_lbl.setText("Building tree…")
+            QApplication.processEvents()
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self._refresh_views()
+            finally:
+                QApplication.restoreOverrideCursor()
+
+            # Show tree
+            QApplication.processEvents()
+            self._welcome_loading_label.hide()
+            self._welcome_hint.show()
+            self._welcome_open_btn.show()
+            self._switch_view("tree")
+            QApplication.processEvents()  # flush layout so viewport has correct size
+
+            # Auto-expand only for small single-sample datasets; large/multi-sample
+            # files stay smart-collapsed for a fast initial load (Ctrl++ to expand).
+            try:
+                _n_taxa = self._db.con.execute("SELECT COUNT(*) FROM taxon").fetchone()[0]
+            except Exception:
+                _n_taxa = 0
+            _render_cost = _n_taxa * max(len(self._samples), 1)
+            _tree_collapsed = _render_cost > 500
+            if not _tree_collapsed:
+                self._loading_update(99, 100)
+                self._loading_lbl.setText("Expanding tree…")
+                QApplication.processEvents()
+                self._tree_expand_all()
+            else:
+                # Fit the smart-collapsed tree to the viewport
+                if hasattr(self._tree_widget, "_auto_compact_fit"):
+                    self._tree_widget._auto_compact_fit()
+                elif hasattr(self._tree_widget, "_fit_all"):
+                    self._tree_widget._fit_all()
+
+            self._loading_done()
+
+            n_reads = int((self._tree_data or {}).get("metrics", {}).get("hard_reads") or 0)
+            # Reuse _n_taxa from the expand decision above (avoids a second COUNT query).
+            n_taxa = _n_taxa
+            try:
+                n_dark = self._db.con.execute("SELECT COUNT(*) FROM dark_taxon").fetchone()[0]
+            except Exception:
+                n_dark = 0
+            _gui_log.info(
+                "Database loaded: %s — %d sample(s), %d reads, %d taxa",
+                Path(path).name, len(self._samples), n_reads, n_taxa,
+            )
+            self.log_window.log_db_opened(
+                path, meta, self._samples, n_reads, n_taxa, n_dark,
+            )
+            _status_hint = "  ·  Ctrl++ to expand tree" if _tree_collapsed else ""
+            self._status_label.setText(
+                f"{Path(path).name}  ·  {len(self._samples)} sample(s)  ·  "
+                f"{n_reads:,} total reads{_status_hint}"
+            )
+            self._aln_panel.clear()
+            self._cov_panel.clear()
+            self._dmg_panel.clear()
+            self._dmg_panel.set_sample_colors(self._sample_colors)
+            self._top_taxa_panel.load_tree(self._tree_data, self._samples)
+            db_hash = _hash_path(path)
+            self._db_hash = db_hash
+            self._bookmarks_panel.set_db_hash(db_hash)
+            self._detail_panel.set_db_hash(db_hash)
+            if hasattr(self, "_sel_panel"):
+                self._sel_panel.set_db_hash(db_hash)
+            self._rebuild_saved_selections_menu()
+            self._dark_taxid_panel.load_from_db(self._db.con)
+            self._populate_comparison_combos()
+            self._cmp_btn.setChecked(False)
+            self._cmp_btn.setText("Compare")
+            self._tree_widget.set_comparison_mode(False)
+            self._bottom_bar.reset_for_new_db()
+            self._inspect_dock.setVisible(True)
+            QTimer.singleShot(200, lambda: self.resizeDocks(
+                [self._inspect_dock], [42], Qt.Vertical
+            ))
+            # Give the detail dock a comfortable default width on first launch
+            # (only if it's still at its minimum, meaning the user hasn't resized it).
+            def _maybe_widen_detail():
+                if self._detail_dock.width() < 260:
+                    self.resizeDocks([self._detail_dock], [340], Qt.Horizontal)
+            QTimer.singleShot(250, _maybe_widen_detail)
+            tax_warn = self._db.taxonomy_age_warning()
+            if tax_warn:
+                QMessageBox.warning(self, "Taxonomy may be outdated", tax_warn)
+        except Exception as e:
+            self._welcome_loading_label.hide()
+            self._welcome_hint.show()
+            self._welcome_open_btn.show()
+            self._loading_done(briefly=False)
+            QMessageBox.critical(self, "Error opening database", str(e))
+            self._status_label.setText("Error opening database")
+
+    def _refresh_views(self) -> None:
+        if self._tree_data is None:
+            return
+        rank = self._rank_combo.currentText()
+        selected = self._sample_filter.selected_samples()
+        support = self._support_combo.currentData()
+        effective = self._sample_filter.get_typed_colors()
+        self._sample_colors = effective
+        self._detail_panel.set_sample_colors(effective)
+        self._dmg_panel.set_sample_colors(effective)
+        sample_types = {sid: self._sample_filter._get_type(sid) for sid in self._samples}
+        self._legend_panel.update_legend(effective, sample_types)
+        self._tree_widget.load_tree(
+            self._tree_data, self._samples,
+            selected_samples=selected,
+            support_filter=support,
+            sample_colors=effective,
+        )
+        # Re-apply color mode and clade/rank filters — load_tree resets the scene
+        # but does not know about the toolbar combo state.
+        self._tree_widget.set_color_by(self._color_by_combo.currentData())
+        self._apply_tree_filters()
+        # Mark list/krona/data/analyze dirty — built lazily when the user first visits.
+        # For large multi-sample comparison files this avoids 20–60 s of upfront work.
+        self._dirty_views = {"list", "krona", "data", "analyze"}
+        # If a non-tree view is already on screen (e.g. filter changed while in list),
+        # reload it immediately so the visible content stays in sync.
+        _idx_to_mode = {0: "list", 2: "krona", 5: "data", 6: "analyze"}
+        _curr = _idx_to_mode.get(self._stack.currentIndex())
+        if _curr in self._dirty_views:
+            self._load_view(_curr)
+
+    def _load_view(self, mode: str) -> None:
+        """Build one non-tree view on demand (lazy-load on first visit after a data change)."""
+        if self._tree_data is None:
+            return
+        if mode not in getattr(self, "_dirty_views", set()):
+            return
+        rank = self._rank_combo.currentText()
+        selected = self._sample_filter.selected_samples()
+        support = self._support_combo.currentData()
+        effective = self._sample_colors
+        if mode == "list":
+            self._top_table.load(self._tree_data, self._samples,
+                                 rank_filter=rank, support_filter=support)
+        elif mode == "krona":
+            self._krona_panel.load_tree(self._tree_data, self._samples,
+                                        selected_samples=selected, support_filter=support)
+        elif mode == "data":
+            self._data_table.load(self._tree_data, self._samples)
+        elif mode == "analyze":
+            self._analysis_panel.set_data(self._tree_data, self._samples, effective,
+                                          active_samples=selected)
+        self._dirty_views.discard(mode)
+
+    def _switch_view(self, mode: str) -> None:
+        _gui_log.info("Switching to view: %s", mode)
+        idx = {"list": 0, "tree": 1, "krona": 2, "batch": 4, "data": 5, "analyze": 6}.get(mode, 1)
+        self._stack.setCurrentIndex(idx)
+        for btn, m in [
+            (self._btn_list,    "list"),
+            (self._btn_tree,    "tree"),
+            (self._btn_krona,   "krona"),
+            (self._btn_data,    "data"),
+            (self._btn_batch,   "batch"),
+            (self._btn_analyze, "analyze"),
+        ]:
+            btn.setChecked(m == mode)
+        # Sync view mode combo without re-triggering _switch_view
+        if hasattr(self, "_view_mode_combo"):
+            combo_idx = self._view_mode_combo.findData(mode)
+            if combo_idx >= 0:
+                self._view_mode_combo.blockSignals(True)
+                self._view_mode_combo.setCurrentIndex(combo_idx)
+                self._view_mode_combo.blockSignals(False)
+        for act, m in [
+            (self._act_list,         "list"),
+            (self._act_tree,         "tree"),
+            (self._act_krona,        "krona"),
+            (self._act_data,         "data"),
+            (self._act_analyze_view, "analyze"),
+            (self._act_analyze,      "analyze"),
+        ]:
+            act.setChecked(m == mode)
+        # Lazy-load view on first visit if it was deferred during the last data load.
+        if mode in getattr(self, "_dirty_views", set()):
+            self._load_view(mode)
+
+    def _apply_tree_filters(self) -> None:
+        """Apply rank + clade filters together (rank first, then clade on top)."""
+        if self._tree_data is None:
+            return
+        rank = self._rank_combo.currentText()
+        clade_taxid = self._clade_combo.currentData()
+        self._tree_widget.collapse_to_rank(rank)
+        if clade_taxid is not None:
+            self._tree_widget.collapse_to_clade(clade_taxid)
+
+    def _on_rank_filter(self, rank: str) -> None:
+        _gui_log.info("Rank filter → %s", rank)
+        self._top_table.set_rank_filter(rank)
+        self._apply_tree_filters()
+
+    def _on_clade_filter(self, _index: int) -> None:
+        clade_taxid = self._clade_combo.currentData()
+        clade_name = self._clade_combo.currentText()
+        _gui_log.info("Clade filter → %s (taxid=%s)", clade_name, clade_taxid)
+        self._apply_tree_filters()
+
+    def _on_support_filter(self, _index: int) -> None:
+        support = self._support_combo.currentData()
+        _gui_log.info("Support filter → %s", support)
+        self._top_table.set_support_filter(support)
+        # Multi-metric filter: rebuilds the tree, hiding leaves below the threshold
+        self._tree_widget.set_support_filter(support)
+
+    def _on_node_selected(self, node: dict) -> None:
+        # Re-entrancy guard: cross-widget sync (e.g. list→tree) can re-emit
+        # node_selected; the second call is redundant and causes the "1 behind" glitch.
+        if getattr(self, "_node_selection_active", False):
+            return
+        self._node_selection_active = True
+        try:
+            self._on_node_selected_impl(node)
+        finally:
+            self._node_selection_active = False
+
+    def _on_node_selected_impl(self, node: dict) -> None:
+        taxid = str(node.get("taxid", ""))
+        m = node.get("metrics") or {}
+        name = node.get("name") or taxid
+        rank = node.get("rank") or "no rank"
+        reads = int(m.get("hard_reads") or 0)
+        _tier  = m.get("authenticity_tier")
+        _badge = m.get("authenticity_badge") or ""
+        _tier_str = f"  tier {_tier}{_badge}" if _tier is not None else ""
+        _gui_log.info(
+            "Selected: %s  (taxid=%s  rank=%s  reads=%s%s)",
+            name, taxid, rank, f"{reads:,}", _tier_str,
+        )
+
+        # Fast path: update state + status bar immediately so UI feels responsive
+        if self._db is not None:
+            self._last_selected_taxid = taxid
+            self._last_selected_name = name
+            self._last_selected_node = node
+        dmg = float(m.get("mean_damage_score") or 0)
+        if dmg == 0:
+            by_s = m.get("by_sample") or {}
+            dmg_vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
+            dmg = sum(dmg_vals) / len(dmg_vals) if dmg_vals else 0
+        tier = m.get("authenticity_tier")
+        badge = m.get("authenticity_badge") or ""
+        parts = [f"{name}  ·  {rank}  ·  {reads:,} reads"]
+        if dmg > 0:
+            parts.append(f"dmg={dmg:.3f}")
+        if tier is not None:
+            parts.append(f"tier {tier} {badge}")
+        self._status_label.setText("  ".join(parts))
+        self._bottom_bar.set_selection(name, reads)
+
+        cur = self._stack.currentIndex()
+        if cur == 0:
+            self._tree_widget.select_taxid_silent(taxid)
+
+        # Defer heavy updates to after the event loop returns so the tree selection
+        # ring paints before we block the GUI thread on HTML/SQL work.
+        def _slow_updates() -> None:
+            lineage = self._lineage_map.get(taxid, [])
+            selected_samples = self._sample_filter.selected_samples()
+            deconv = self._load_deconvolution(taxid, selected_samples)
+            node["deconvolution"] = deconv
+            self._detail_panel.show_node(node, lineage=lineage)
+            if cur == 1:
+                self._sync_list_to_taxid(taxid)
+            self._sync_data_table_to_taxid(taxid)
+            if taxid:
+                self._lookup_panel.set_taxon(taxid, name)
+            self._analysis_panel.set_selection([taxid] if taxid else [])
+            if self._db is not None and hasattr(self, "_auth_panel"):
+                self._auth_panel.load_node(node)
+
+        QTimer.singleShot(0, _slow_updates)
+
+    def _on_selection_cleared(self) -> None:
+        """Handle click-on-empty-space deselection from the tree widget."""
+        self._detail_panel.clear()
+        _path = getattr(self, "_db_load_path", None)
+        self._status_label.setText(
+            f"Database: {Path(_path).name}" if _path else "No selection"
+        )
+        self._bottom_bar.set_selection("", 0)
+
+    def _load_deconvolution(
+        self, taxid: str, sample_ids: List[str]
+    ) -> Optional[List[dict]]:
+        """Query deconvolution results for taxid from the loaded DB, if available."""
+        if self._db is None or not taxid:
+            return None
+        try:
+            conn = self._db.con  # direct sqlite3 connection on ViewerDB
+            cur = conn.cursor()
+            # Check whether the deconvolution table exists
+            cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='deconvolution'"
+            )
+            if cur.fetchone() is None:
+                return None
+            if sample_ids:
+                placeholders = ",".join("?" * len(sample_ids))
+                cur.execute(
+                    f"SELECT species_name, proportion_mean, proportion_ci_low, "
+                    f"proportion_ci_high, bayes_factor "
+                    f"FROM deconvolution "
+                    f"WHERE clade_taxid=? AND sample_id IN ({placeholders}) "
+                    f"ORDER BY proportion_mean DESC",
+                    [taxid] + list(sample_ids),
+                )
+            else:
+                cur.execute(
+                    "SELECT species_name, proportion_mean, proportion_ci_low, "
+                    "proportion_ci_high, bayes_factor "
+                    "FROM deconvolution "
+                    "WHERE clade_taxid=? "
+                    "ORDER BY proportion_mean DESC",
+                    (taxid,),
+                )
+            rows = cur.fetchall()
+            if not rows:
+                return None
+            return [
+                {
+                    "name": r[0],
+                    "proportion": float(r[1] or 0),
+                    "ci_low": float(r[2] or 0),
+                    "ci_high": float(r[3] or 0),
+                    "bayes_factor": float(r[4] or 0),
+                }
+                for r in rows
+            ]
+        except Exception:
+            return None
+
+    # ── Multi-database merge ────────────────────────────────────────────────────
+
+    def _merge_db_path(self, path: str) -> bool:
+        """Internal: merge a single db path into the current view. Returns True on success."""
+        try:
+            import tempfile, os
+            from ..viewer_sqlite import ViewerDB, merge_viewer_dbs
+            new_meta = ViewerDB(path).meta()
+            new_samples: List[str] = json.loads(new_meta.get("samples", "[]"))
+            overlap = [s for s in new_samples if s in self._samples]
+            # skip duplicates silently when called non-interactively
+            with tempfile.NamedTemporaryFile(suffix=".viewer.sqlite", delete=False) as tf:
+                tmp_path = tf.name
+            merge_viewer_dbs(self._merged_sources + [path], tmp_path)
+            merged_db = ViewerDB(tmp_path)
+            merged_meta = merged_db.meta()
+            self._db = merged_db
+            self._samples = json.loads(merged_meta.get("samples", "[]"))
+            self._sample_colors = {
+                sid: SAMPLE_PALETTE[i % len(SAMPLE_PALETTE)]
+                for i, sid in enumerate(self._samples)
+            }
+            payload = merged_db.payload()
+            self._tree_data = payload.get("tree")
+            self._lineage_map = {}
+            self._node_map = {}
+            if self._tree_data:
+                self._build_lineage_map(self._tree_data, [])
+            self._sync_sel_panel_node_map()
+            self._merged_sources.append(path)
+            self._act_save_merged.setEnabled(True)
+            self._sample_filter.set_samples(
+                self._samples, self._sample_colors, db_path=self._merged_sources[0]
+            )
+            effective = self._sample_filter.get_typed_colors()
+            self._sample_colors = effective
+            self._detail_panel.set_sample_colors(effective)
+            self._metadata_panel.populate(self._samples, self._db_hash)
+            self._top_taxa_panel.load_tree(self._tree_data, self._samples)
+            self._populate_comparison_combos()
+            os.unlink(tmp_path)
+            return True
+        except Exception as exc:
+            QMessageBox.critical(self, "Error merging database", str(exc))
+            return False
+
+    def open_additional_db(self) -> None:
+        """Merge another .viewer.sqlite into the current in-memory view."""
+        if self._db is None:
+            QMessageBox.information(
+                self, "No database open",
+                "Open a primary database first, then use 'Add samples' to merge more.",
+            )
+            return
+        start = self._settings.value("mainWindow/lastOpenDir", "")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Add samples from database", str(start),
+            "Fillet viewer (*.viewer.sqlite *.sqlite);;All files (*)",
+        )
+        if not path:
+            return
+        self._settings.setValue("mainWindow/lastOpenDir", str(Path(path).parent))
+        if path in self._merged_sources:
+            QMessageBox.information(self, "Already loaded",
+                                    f"'{Path(path).name}' is already part of this view.")
+            return
+        try:
+            from ..viewer_sqlite import ViewerDB
+            new_db = ViewerDB(path)
+            new_meta = new_db.meta()
+            new_db.con.close()
+            new_samples: List[str] = json.loads(new_meta.get("samples", "[]"))
+            overlap = [s for s in new_samples if s in self._samples]
+            if overlap:
+                reply = QMessageBox.question(
+                    self, "Duplicate sample IDs",
+                    f"These sample IDs already exist in the current view:\n"
+                    f"{', '.join(overlap)}\n\n"
+                    f"The existing data will be kept and the duplicate(s) skipped.\n"
+                    f"Continue?",
+                    QMessageBox.Yes | QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    return
+
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix=".viewer.sqlite", delete=False) as tf:
+                tmp_path = tf.name
+
+            self._loading_start(f"Merging {Path(path).name[:20]}…")
+            self._status_label.setText(f"Merging {Path(path).name}…")
+
+            self._merge_worker = _MergeWorker(list(self._merged_sources), path, tmp_path)
+            self._merge_new_path = path
+            self._merge_worker.done.connect(self._on_additional_db_merged)
+            self._merge_worker.error.connect(self._on_merge_error)
+            self._merge_worker.start()
+
+        except Exception as exc:
+            self._loading_done(briefly=False)
+            QMessageBox.critical(self, "Error merging database", str(exc))
+            self._status_label.setText("Error merging database")
+
+    def _on_additional_db_merged(self, merged_db, merged_meta, payload, tmp_path: str) -> None:
+        import os
+        path = self._merge_new_path
+        self._db = merged_db
+        self._samples = json.loads(merged_meta.get("samples", "[]"))
+        self._sample_colors = {
+            sid: SAMPLE_PALETTE[i % len(SAMPLE_PALETTE)]
+            for i, sid in enumerate(self._samples)
+        }
+        self._tree_data = payload.get("tree")
+        self._lineage_map = {}
+        self._node_map = {}
+        if self._tree_data:
+            self._build_lineage_map(self._tree_data, [])
+        self._sync_sel_panel_node_map()
+
+        self._merged_sources.append(path)
+        self._act_save_merged.setEnabled(True)
+
+        self._sample_filter.set_samples(
+            self._samples, self._sample_colors,
+            db_path=self._merged_sources[0],
+        )
+        effective = self._sample_filter.get_typed_colors()
+        self._sample_colors = effective
+        self._detail_panel.set_sample_colors(effective)
+        self._metadata_panel.populate(self._samples, self._db_hash)
+        self._refresh_views()
+        if self._stack.currentIndex() == 3:
+            self._switch_view("tree")
+
+        src_names = " + ".join(Path(p).name for p in self._merged_sources)
+        n_reads = int((self._tree_data or {}).get("metrics", {}).get("hard_reads") or 0)
+        self.setWindowTitle(f"Fillet — {src_names}")
+        self._status_label.setText(
+            f"{len(self._merged_sources)} databases merged  ·  "
+            f"{len(self._samples)} sample(s)  ·  {n_reads:,} total reads"
+        )
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        self._loading_done()
+
+    def _on_merge_error(self, msg: str) -> None:
+        self._loading_done(briefly=False)
+        QMessageBox.critical(self, "Error merging database", msg)
+        self._status_label.setText("Error merging database")
+
+    def save_merged_db(self) -> None:
+        """Save the current merged in-memory view as a new .viewer.sqlite on disk."""
+        if self._db is None or len(self._merged_sources) < 2:
+            QMessageBox.information(self, "Nothing to save",
+                                    "Load multiple databases first to create a combined view.")
+            return
+        start = self._settings.value("mainWindow/lastSaveDir", "")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save combined database", str(start),
+            "Fillet viewer (*.viewer.sqlite);;All files (*)",
+        )
+        if not path:
+            return
+        self._settings.setValue("mainWindow/lastSaveDir", str(Path(path).parent))
+        try:
+            self._loading_start(f"Saving {Path(path).name[:20]}…")
+            QApplication.processEvents()
+            from ..viewer_sqlite import merge_viewer_dbs
+            result = merge_viewer_dbs(self._merged_sources, path)
+            skipped = result.get("conflicts", [])
+            self._loading_done()
+            msg = f"Combined database saved to:\n{path}\n\n{len(result['samples'])} samples included."
+            if skipped:
+                msg += f"\n\n{len(skipped)} duplicate sample(s) were skipped: {', '.join(skipped)}"
+            QMessageBox.information(self, "Saved", msg)
+            self._add_to_recent(path)
+        except Exception as exc:
+            self._loading_done(briefly=False)
+            QMessageBox.critical(self, "Error saving database", str(exc))
+
+    # ── Merge & Reclassify ────────────────────────────────────────────────────
+
+    def _open_merge_dialog(self) -> None:
+        from .merge_dialog import MergeSamplesDialog
+        dlg = MergeSamplesDialog(self._db, parent=self)
+        dlg.merge_done.connect(self._on_merge_done)
+        dlg.exec()
+
+    def _on_merge_done(self, out_path: str) -> None:
+        """Open merged output in the viewer after a successful reclassification."""
+        if Path(out_path).exists():
+            self.open_db(out_path)
+
+    # ── Reload ─────────────────────────────────────────────────────────────────
+
+    def _reload_current_db(self) -> None:
+        """Reload all merged sources from disk (useful after re-running classify)."""
+        if not self._merged_sources:
+            return
+        sources = list(self._merged_sources)
+        self.open_db(sources[0])
+        for extra in sources[1:]:
+            if Path(extra).exists():
+                self._merge_db_path(extra)
+        if len(sources) > 1:
+            self._refresh_views()
+            if self._stack.currentIndex() == 3:
+                self._switch_view("tree")
+
+    # ── Project file (save / load) ─────────────────────────────────────────────
+
+    def save_project(self) -> None:
+        """Save current workspace to a JSON project file.
+
+        Captures: database sources, sample ordering, sample types/groups,
+        review marks, per-taxon notes, and bookmarks.
+        """
+        if not self._merged_sources:
+            QMessageBox.information(self, "No database", "Open a database first.")
+            return
+        start = self._settings.value("mainWindow/lastSaveDir", "")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Fillet project", str(start),
+            "Fillet project (*.fillet_project.json);;JSON (*.json);;All (*)",
+        )
+        if not path:
+            return
+        self._settings.setValue("mainWindow/lastSaveDir", str(Path(path).parent))
+        db_hash = _hash_path(self._merged_sources[0])
+        sample_types = {
+            sid: self._sample_filter._get_type(sid)
+            for sid in self._samples
+            if self._sample_filter._get_type(sid) != "unset"
+        }
+        # Read review marks from QSettings
+        self._settings.beginGroup(f"reviewMarks/{db_hash}")
+        review_marks = {k: self._settings.value(k, "") for k in self._settings.childKeys()}
+        self._settings.endGroup()
+        # Read per-taxon notes from QSettings
+        self._settings.beginGroup(f"taxonNotes/{db_hash}")
+        notes = {k: self._settings.value(k, "") for k in self._settings.childKeys()}
+        self._settings.endGroup()
+        # Read bookmarks from QSettings
+        raw_bk = self._settings.value(f"bookmarks/{db_hash}", "[]")
+        try:
+            bookmarks = json.loads(raw_bk)
+        except Exception:
+            bookmarks = []
+        project = {
+            "version": 2,
+            "sources": self._merged_sources,
+            "sample_order": list(self._samples),
+            "sample_types": sample_types,
+            "sample_groups": dict(self._sample_filter._groups),
+            "review_marks": {k: v for k, v in review_marks.items() if v},
+            "taxon_notes": {k: v for k, v in notes.items() if v},
+            "bookmarks": bookmarks,
+        }
+        Path(path).write_text(json.dumps(project, indent=2, ensure_ascii=False), encoding="utf-8")
+        self._add_to_recent(path)
+        QMessageBox.information(self, "Project saved", f"Project saved to:\n{path}")
+
+    def open_project(self) -> None:
+        """Load a .fillet_project.json workspace file."""
+        start = self._settings.value("mainWindow/lastOpenDir", "")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Fillet project", str(start),
+            "Fillet project (*.fillet_project.json *.json);;All (*)",
+        )
+        if not path:
+            return
+        self._settings.setValue("mainWindow/lastOpenDir", str(Path(path).parent))
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            sources: List[str] = data.get("sources", [])
+            if not sources:
+                QMessageBox.warning(self, "Empty project", "No database sources found.")
+                return
+            missing = [s for s in sources if not Path(s).exists()]
+            if missing:
+                reply = QMessageBox.question(
+                    self, "Missing files",
+                    "These files could not be found:\n" + "\n".join(missing)
+                    + "\n\nContinue with the available files?",
+                    QMessageBox.Yes | QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    return
+                sources = [s for s in sources if Path(s).exists()]
+            if not sources:
+                return
+            self.open_db(sources[0])
+            for extra in sources[1:]:
+                self._merge_db_path(extra)
+            db_hash = _hash_path(sources[0])
+            # Restore sample ordering (v2+)
+            saved_order = data.get("sample_order") or []
+            if saved_order:
+                ordered = [s for s in saved_order if s in self._samples]
+                remaining = [s for s in self._samples if s not in ordered]
+                self._samples = ordered + remaining
+                self._sample_filter._samples = list(self._samples)
+                self._sample_filter._rebuild_sample_rows()
+            # Restore sample types
+            for sid, type_key in (data.get("sample_types") or {}).items():
+                if sid in self._sample_filter._checks:
+                    self._sample_filter._set_type(sid, type_key)
+            # Restore groups
+            groups = data.get("sample_groups") or {}
+            if groups:
+                self._sample_filter._groups = groups
+                self._sample_filter._save_groups()
+                self._sample_filter._rebuild_group_row()
+            # Restore review marks (v2+)
+            saved_marks = data.get("review_marks") or {}
+            if saved_marks:
+                for taxid, mark in saved_marks.items():
+                    self._settings.setValue(f"reviewMarks/{db_hash}/{taxid}", mark)
+                self._tree_widget.set_review_marks(saved_marks)
+                self._top_table.set_review_marks(saved_marks)
+            # Restore per-taxon notes (v2+)
+            for taxid, note in (data.get("taxon_notes") or {}).items():
+                self._settings.setValue(f"taxonNotes/{db_hash}/{taxid}", note)
+            # Restore bookmarks (v2+)
+            bookmarks = data.get("bookmarks") or []
+            if bookmarks:
+                self._settings.setValue(f"bookmarks/{db_hash}", json.dumps(bookmarks))
+                self._bookmarks_panel.set_db_hash(db_hash)
+            effective = self._sample_filter.get_typed_colors()
+            self._sample_colors = effective
+            self._detail_panel.set_sample_colors(effective)
+            sample_types = {sid: self._sample_filter._get_type(sid) for sid in self._samples}
+            self._legend_panel.update_legend(effective, sample_types)
+            self._refresh_views()
+            if self._stack.currentIndex() == 3:
+                self._switch_view("tree")
+            if len(sources) > 1:
+                self._act_save_merged.setEnabled(True)
+        except Exception as exc:
+            QMessageBox.critical(self, "Error opening project", str(exc))
+
+    # ── Keyboard shortcuts dialog ───────────────────────────────────────────────
+
+    def _show_shortcuts(self) -> None:
+        from qtpy.QtWidgets import (
+            QDialog, QVBoxLayout, QDialogButtonBox,
+            QTableWidget, QTableWidgetItem, QHeaderView,
+        )
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Keyboard Shortcuts")
+        dlg.setMinimumWidth(500)
+        dlg.setMinimumHeight(420)
+        lay = QVBoxLayout(dlg)
+
+        rows = [
+            ("", "File"),
+            ("Ctrl+O",              "Load sample(s)"),
+            ("Ctrl+Shift+O",        "Add samples from database"),
+            ("F5",                  "Reload current database"),
+            ("Ctrl+Shift+P",        "Open project"),
+            ("Ctrl+R",              "Classify…"),
+            ("Ctrl+E",              "Extract reads for selected taxon"),
+            ("Ctrl+,",              "Open Settings dialog"),
+            ("", "Views"),
+            ("Toolbar: List",       "Filtered top-taxa table (sortable, rank-filtered)"),
+            ("Toolbar: Tree",       "Interactive taxonomy tree (cladogram / dendrogram)"),
+            ("Toolbar: Krona",      "Radial sunburst chart (click to zoom)"),
+            ("Toolbar: Data",       "Full metrics spreadsheet — all taxa, all columns"),
+            ("Toolbar: Batch",      "Live batch progress monitor"),
+            ("View → Damage pattern","Show / hide damage frequency dock"),
+            ("", "Search & navigation"),
+            ("Ctrl+F",              "Focus search box"),
+            ("Enter  (in search)", "Switch to list and select first result"),
+            ("", "Tree view"),
+            ("Ctrl++  /  Ctrl+=",   "Expand all nodes"),
+            ("Ctrl+-",              "Collapse all nodes"),
+            ("Home",                "Fit tree to window"),
+            ("Ctrl+Scroll",         "Zoom"),
+            ("Middle-drag",         "Pan"),
+            ("Double-click node",   "Toggle collapse"),
+            ("Right-click node",    "Show in List view / mark / extract / NCBI / re-run"),
+            ("", "Krona sunburst"),
+            ("Alt+Left  /  Backspace", "Navigate back"),
+            ("Esc  /  Home",        "Return to root"),
+            ("Ctrl+Scroll",         "Zoom"),
+            ("", "Toolbar options"),
+            ("Node scale combo",    "Switch tree node sizing: √ Sqrt / Lin / Log"),
+            ("Layout combo",        "Switch tree layout: Cladogram / Dendrogram (right-aligned leaves)"),
+            ("Norm combo",          "Switch read count display: Raw reads / RPM / Rel. abund."),
+            ("? Tips button",       "Toggle hover explanations in the detail panel"),
+            ("Settings button",     "Open Settings dialog (defaults, paths, display)"),
+            ("PNG/SVG (toolbar)",   "Export tree view as PNG or SVG"),
+            ("PNG/SVG (Krona nav)", "Export Krona chart as PNG or SVG"),
+            ("PNG/SVG (Damage)",    "Export damage plot as PNG or SVG"),
+        ]
+
+        tbl = QTableWidget(len(rows), 2)
+        tbl.setHorizontalHeaderLabels(["Shortcut", "Action"])
+        tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        tbl.verticalHeader().setVisible(False)
+        tbl.setAlternatingRowColors(True)
+        tbl.setEditTriggers(QTableWidget.NoEditTriggers)
+        tbl.setSelectionMode(QTableWidget.NoSelection)
+
+        for i, (shortcut, action) in enumerate(rows):
+            if not shortcut and action:
+                # section header row
+                hdr = QTableWidgetItem(action)
+                hdr.setFont(QFont("Segoe UI", 9, QFont.Bold))
+                hdr.setForeground(QBrush(C_BLUE))
+                tbl.setItem(i, 0, hdr)
+                tbl.setItem(i, 1, QTableWidgetItem(""))
+                tbl.setRowHeight(i, 22)
+            else:
+                tbl.setItem(i, 0, QTableWidgetItem(shortcut))
+                tbl.setItem(i, 1, QTableWidgetItem(action))
+
+        lay.addWidget(tbl)
+        btns = QDialogButtonBox(QDialogButtonBox.Close)
+        btns.rejected.connect(dlg.accept)
+        lay.addWidget(btns)
+        dlg.exec()
+
+    # ── Lineage map ────────────────────────────────────────────────────────────
+
+    def _build_lineage_map(self, node: dict, path: List[dict]) -> None:
+        taxid = str(node.get("taxid", ""))
+        self._lineage_map[taxid] = list(path)
+        self._node_map[taxid] = node
+        child_path = path + [node]
+        for child in (node.get("children") or []):
+            self._build_lineage_map(child, child_path)
+
+    def _sync_sel_panel_node_map(self) -> None:
+        if hasattr(self, "_sel_panel"):
+            self._sel_panel.set_node_map(self._node_map)
+
+    # ── Sample type color cascade ───────────────────────────────────────────────
+
+    def _on_sample_types_changed(self) -> None:
+        effective = self._sample_filter.get_typed_colors()
+        self._sample_colors = effective
+        self._detail_panel.set_sample_colors(effective)
+        self._dmg_panel.set_sample_colors(effective)
+        sample_types = {sid: self._sample_filter._get_type(sid) for sid in self._samples}
+        self._legend_panel.update_legend(effective, sample_types)
+        if self._tree_data is not None:
+            selected = self._sample_filter.selected_samples()
+            support = self._support_combo.currentData()
+            self._tree_widget.load_tree(
+                self._tree_data, self._samples,
+                selected_samples=selected,
+                support_filter=support,
+                sample_colors=effective,
+            )
+            self._tree_widget.set_color_by(self._color_by_combo.currentData())
+            self._apply_tree_filters()
+
+    # ── Tree image export ───────────────────────────────────────────────────────
+
+    def _export_tree_png(self) -> None:
+        if self._tree_data is None:
+            QMessageBox.information(self, "No data", "Open a database first.")
+            return
+        start = self._settings.value("mainWindow/lastSaveDir", "")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export tree as PNG or SVG", str(start),
+            "PNG image (*.png);;SVG vector (*.svg);;All (*)"
+        )
+        if not path:
+            return
+        self._settings.setValue("mainWindow/lastSaveDir", str(Path(path).parent))
+        scene = self._tree_widget.scene()
+        if scene is None or scene.sceneRect().isEmpty():
+            QMessageBox.warning(self, "Empty tree", "Switch to the tree view first.")
+            return
+        rect = scene.sceneRect()
+        try:
+            if path.lower().endswith(".svg"):
+                _render_scene_to_svg(scene, rect, path)
+            else:
+                pm = QPixmap(max(1, int(rect.width())), max(1, int(rect.height())))
+                pm.fill(C_BG)
+                painter = QPainter(pm)
+                painter.setRenderHint(QPainter.Antialiasing)
+                scene.render(painter)
+                painter.end()
+                if not pm.save(path):
+                    raise OSError(f"QPixmap.save failed for {path}")
+            _gui_log.info("Export: tree image  →  %s", path)
+            QMessageBox.information(self, "Exported", f"Tree image saved to:\n{path}")
+        except Exception as exc:
+            _gui_log.error("Tree export failed: %s", exc)
+            QMessageBox.warning(self, "Export error", str(exc))
+
+    # ── Drag-and-drop ──────────────────────────────────────────────────────────
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                p = url.toLocalFile().lower()
+                if p.endswith(".sqlite") or p.endswith(".fillet_project.json"):
+                    event.acceptProposedAction()
+                    return
+
+    def dropEvent(self, event) -> None:
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if not Path(path).exists():
+                continue
+            pl = path.lower()
+            if pl.endswith(".fillet_project.json") or (pl.endswith(".json") and "project" in pl):
+                self.open_project_path(path)
+                break
+            if pl.endswith(".sqlite"):
+                self.open_db(path)
+                break
+
+    def open_project_path(self, path: str) -> None:
+        """Open a project file by path (called from drag-drop or recent)."""
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            sources: List[str] = [s for s in (data.get("sources") or []) if Path(s).exists()]
+            if not sources:
+                QMessageBox.warning(self, "Project", "No accessible source databases found.")
+                return
+            self.open_db(sources[0])
+            for extra in sources[1:]:
+                self._merge_db_path(extra)
+            for sid, tk in (data.get("sample_types") or {}).items():
+                if sid in self._sample_filter._checks:
+                    self._sample_filter._set_type(sid, tk)
+            groups = data.get("sample_groups") or {}
+            if groups:
+                self._sample_filter._groups = groups
+                self._sample_filter._save_groups()
+                self._sample_filter._rebuild_group_row()
+            self._refresh_views()
+            if self._stack.currentIndex() == 3:
+                self._switch_view("tree")
+        except Exception as exc:
+            QMessageBox.critical(self, "Error opening project", str(exc))
+
+    # ── Recent files ───────────────────────────────────────────────────────────
+
+    def _recent_files(self) -> List[str]:
+        raw = self._settings.value("mainWindow/recentDbs", None)
+        if raw:
+            try:
+                return json.loads(raw)
+            except Exception:
+                pass
+        return []
+
+    def _add_to_recent(self, path: str) -> None:
+        recent = self._recent_files()
+        if path in recent:
+            recent.remove(path)
+        recent.insert(0, path)
+        self._settings.setValue("mainWindow/recentDbs", json.dumps(recent[:10]))
+        self._update_recent_menu()
+
+    def _update_recent_menu(self) -> None:
+        self._recent_menu.clear()
+        recent = self._recent_files()
+        if not recent:
+            act = self._recent_menu.addAction("(none)")
+            act.setEnabled(False)
+        else:
+            for p in recent:
+                act = QAction(Path(p).name, self)
+                act.setToolTip(p)
+                act.triggered.connect(lambda _c, fp=p: self._open_recent_db(fp))
+                self._recent_menu.addAction(act)
+            self._recent_menu.addSeparator()
+            act_clear = QAction("Clear recent", self)
+            act_clear.triggered.connect(self._clear_recent)
+            self._recent_menu.addAction(act_clear)
+
+    def _open_recent_db(self, path: str) -> None:
+        if Path(path).exists():
+            self.open_db(path)
+        else:
+            QMessageBox.warning(self, "File not found", f"Could not find:\n{path}")
+            recent = self._recent_files()
+            if path in recent:
+                recent.remove(path)
+                self._settings.setValue("mainWindow/recentDbs", json.dumps(recent))
+                self._update_recent_menu()
+
+    def _clear_recent(self) -> None:
+        self._settings.remove("mainWindow/recentDbs")
+        self._update_recent_menu()
+
+    # ── Min-reads filter ───────────────────────────────────────────────────────
+
+    def _on_min_reads_changed(self, value: int) -> None:
+        self._top_table.set_min_reads(value)
+        self._data_table.set_min_reads(value)
+
+    def _on_min_damage_changed(self, value: float) -> None:
+        self._top_table.set_min_damage(value)
+
+    def _on_scale_mode_changed(self, _index: int = 0) -> None:
+        mode = self._scale_combo.currentData()
+        self._tree_widget.set_scale_mode(mode)
+
+    def _on_layout_mode_changed(self, _index: int = 0) -> None:
+        mode = self._layout_combo.currentData()
+        self._tree_widget.set_layout_mode(mode)
+
+    def _on_node_display_changed(self, _index: int = 0) -> None:
+        mode = self._node_display_combo.currentData()
+        self._tree_widget.set_node_display_mode(mode)
+
+    def _on_norm_changed(self, _index: int = 0) -> None:
+        norm = self._norm_combo.currentData()
+        self._top_table.set_norm_mode(norm)
+
+    def _on_color_by_changed(self, _index: int = 0) -> None:
+        mode = self._color_by_combo.currentData()
+        self._tree_widget.set_color_by(mode)
+
+    def _on_branch_style_changed(self, checked: bool = False) -> None:
+        style = "rounded" if checked else "square"
+        self._tree_widget.set_branch_style(style)
+        if hasattr(self, '_act_branch_style'):
+            self._act_branch_style.setChecked(checked)
+
+    def _on_label_mode_changed(self, _index: int = 0) -> None:
+        mode = self._label_mode_combo.currentData()
+        self._tree_widget.set_label_mode(mode)
+
+    def _on_count_display_changed(self, mode: str) -> None:
+        self._tree_widget.set_count_display(mode)
+
+    def _on_label_visibility_changed(self, mode: str = "direct_major") -> None:
+        self._tree_widget.set_label_visibility(mode)
+
+    def _on_cumulative_counts_changed(self, checked: bool) -> None:
+        """Backward-compat shim; prefer _on_count_display_changed."""
+        self._on_count_display_changed("cumulative" if checked else "direct")
+
+    # ── Filter presets ─────────────────────────────────────────────────────────
+
+    # ── Comparison mode ────────────────────────────────────────────────────────
+
+    def _on_comparison_changed(self, _index: int = 0) -> None:
+        """Re-apply comparison if the button is already active."""
+        if self._cmp_btn.isChecked():
+            self._apply_comparison()
+
+    def _on_comparison_toggled(self, checked: bool) -> None:
+        if checked:
+            self._apply_comparison()
+        else:
+            self._tree_widget.set_comparison_mode(False)
+            self._cmp_btn.setText("Compare")
+            self._status_label.setText("Comparison mode off")
+            _gui_log.info("Comparison mode: OFF")
+
+    def _apply_comparison(self) -> None:
+        a = self._cmp_a_combo.currentText()
+        b = self._cmp_b_combo.currentText()
+        if not a or not b or a == b:
+            self._cmp_btn.setChecked(False)
+            QMessageBox.information(self, "Compare", "Select two different samples to compare.")
+            return
+        _gui_log.info("Comparison mode: ON  —  %s vs %s", a, b)
+        self._tree_widget.set_comparison_mode(True, a, b)
+        self._cmp_btn.setText("Exit compare")
+        self._status_label.setText(
+            f"Comparison: {a} (blue) vs {b} (orange)  —  click 'Exit compare' to return"
+        )
+
+    def _populate_comparison_combos(self) -> None:
+        """Rebuild the A/B sample combos from the current sample list."""
+        a_cur = self._cmp_a_combo.currentText()
+        b_cur = self._cmp_b_combo.currentText()
+        self._cmp_a_combo.blockSignals(True)
+        self._cmp_b_combo.blockSignals(True)
+        self._cmp_a_combo.clear()
+        self._cmp_b_combo.clear()
+        for sid in self._samples:
+            self._cmp_a_combo.addItem(sid)
+            self._cmp_b_combo.addItem(sid)
+        # Restore previous selections if still valid
+        if a_cur and self._cmp_a_combo.findText(a_cur) >= 0:
+            self._cmp_a_combo.setCurrentText(a_cur)
+        if b_cur and self._cmp_b_combo.findText(b_cur) >= 0:
+            self._cmp_b_combo.setCurrentText(b_cur)
+        elif len(self._samples) >= 2:
+            self._cmp_b_combo.setCurrentIndex(1)
+        self._cmp_a_combo.blockSignals(False)
+        self._cmp_b_combo.blockSignals(False)
+
+    def _preset_authenticated(self) -> None:
+        """Show only taxa with tier 1–2 evidence (reads≥10, damage≥0.05, support=confident)."""
+        self._support_combo.setCurrentIndex(1)   # Confident (≥10 reads)
+        self._min_reads_spin.setValue(10)
+        self._min_damage_spin.setValue(0.05)
+        self._status_label.setText("Preset: Authenticated (reads≥10, damage≥0.05, confident support)")
+
+    def _preset_damaged(self) -> None:
+        """Show only taxa with mean damage ≥0.10."""
+        self._min_damage_spin.setValue(0.10)
+        self._min_reads_spin.setValue(0)
+        self._support_combo.setCurrentIndex(0)   # All
+        self._status_label.setText("Preset: Damaged (damage≥0.10)")
+
+    def _preset_flagged(self) -> None:
+        """Show only taxa that have at least one quality flag."""
+        self._support_combo.setCurrentIndex(3)   # Flagged only
+        self._min_reads_spin.setValue(0)
+        self._min_damage_spin.setValue(0.0)
+        self._status_label.setText("Preset: Flagged taxa only")
+
+    def _preset_reset(self) -> None:
+        """Reset all filters to show-all defaults."""
+        self._rank_combo.setCurrentText("family")
+        self._support_combo.setCurrentIndex(0)   # All
+        self._min_reads_spin.setValue(0)
+        self._min_damage_spin.setValue(0.0)
+        self._search_box.clear()
+        self._status_label.setText("Filters reset")
+
+    # ── Review marks ──────────────────────────────────────────────────────────
+
+    def _review_mark_settings_key(self, taxid: str) -> str:
+        db_hash = _hash_path(self._merged_sources[0] if self._merged_sources else "")
+        return f"reviewMarks/{db_hash}/{taxid}"
+
+    def _load_review_marks(self) -> Dict[str, str]:
+        if not self._merged_sources:
+            return {}
+        db_hash = _hash_path(self._merged_sources[0])
+        self._settings.beginGroup(f"reviewMarks/{db_hash}")
+        keys = self._settings.childKeys()
+        marks = {k: self._settings.value(k, "") for k in keys if self._settings.value(k, "")}
+        self._settings.endGroup()
+        return marks
+
+    def _on_mark_changed(self, taxid: str, mark: str) -> None:
+        key = self._review_mark_settings_key(taxid)
+        if mark:
+            self._settings.setValue(key, mark)
+        else:
+            self._settings.remove(key)
+        # Sync top taxa table to reflect the new mark
+        self._top_table.set_review_marks(self._tree_widget._review_marks)
+
+    # ── Analysis panel helpers ─────────────────────────────────────────────────
+
+    def _goto_chart(self, chart_name: str) -> None:
+        """Switch to Analyze view and select the named chart."""
+        self._switch_view("analyze")
+        self._analysis_panel.select_chart(chart_name)
+
+    def _copy_chart_to_clipboard(self) -> None:
+        """Copy the current analysis chart image to the clipboard."""
+        self._analysis_panel.copy_to_clipboard()
+
+    def _export_all_charts(self) -> None:
+        """Export all chart types as PNG files to a user-chosen folder."""
+        folder = QFileDialog.getExistingDirectory(
+            self, "Choose folder for chart export", "",
+        )
+        if folder:
+            self._analysis_panel.export_all_charts(folder)
+            QMessageBox.information(
+                self, "Export complete",
+                f"All charts exported to:\n{folder}",
+            )
+
+    # ── Multi-selection and subtree focus ──────────────────────────────────────
+
+    def _on_multi_selection_changed(self, taxids: list) -> None:
+        n = len(taxids)
+        if n > 1:
+            self._status_label.setText(
+                f"{n} taxa selected — Ctrl+click to add/remove; right-click for subtree focus"
+            )
+            _gui_log.info("Multi-selection: %d taxa", n)
+            # Show combined detail view
+            nodes = [self._node_map[str(t)] for t in taxids if str(t) in self._node_map]
+            if nodes:
+                self._detail_panel.show_multi_nodes(nodes)
+        elif n == 1:
+            self._status_label.setText("1 taxon selected — Ctrl+click to add more")
+        # else: leave status as-is (db loaded message)
+        str_ids = [str(t) for t in taxids]
+        self._analysis_panel.set_selection(str_ids)
+        # Cross-panel: highlight the same taxa in list and data views
+        self._highlight_taxids_in_list(str_ids)
+        self._highlight_taxids_in_data(str_ids)
+        # Keep selection panel in sync
+        if hasattr(self, "_sel_panel"):
+            self._sel_panel.update_selection(str_ids)
+
+    def _on_subtree_focus_changed(self, active: bool) -> None:
+        self._focus_label.setVisible(active)
+        self._btn_clear_focus.setVisible(active)
+        if active:
+            self._status_label.setText("Subtree view active — right-click or click 'Full tree' to return")
+
+    def _clear_tree_focus(self) -> None:
+        self._tree_widget.clear_focus()
+
+    # ── List / data table sync ─────────────────────────────────────────────────
+
+    def _show_taxid_in_list(self, taxid: str) -> None:
+        """Switch to list view and scroll to taxid (called from tree context menu)."""
+        self._switch_view("list")
+        self._sync_list_to_taxid(taxid)
+
+    def _sync_list_to_taxid(self, taxid: str) -> None:
+        """If taxid is visible in the top-taxa list, scroll to it without re-firing selection."""
+        for row in range(self._top_table.rowCount()):
+            item = self._top_table.item(row, 0)
+            if item is None:
+                continue
+            n = item.data(Qt.UserRole)
+            if n and str(n.get("taxid", "")) == taxid:
+                self._top_table.blockSignals(True)
+                self._top_table.selectRow(row)
+                self._top_table.scrollToItem(item)
+                self._top_table.blockSignals(False)
+                break
+
+    def _sync_data_table_to_taxid(self, taxid: str) -> None:
+        """Scroll the data table to taxid (if visible) without triggering selection."""
+        tbl = self._data_table._table
+        for row in range(tbl.rowCount()):
+            item = tbl.item(row, 0)
+            if item is None:
+                continue
+            n = item.data(Qt.UserRole + 1)
+            if n and str(n.get("taxid", "")) == taxid:
+                tbl.blockSignals(True)
+                tbl.selectRow(row)
+                tbl.scrollToItem(item)
+                tbl.blockSignals(False)
+                break
+
+    def _highlight_taxids_in_list(self, taxids: List[str]) -> None:
+        """Select rows in the top-taxa list that match any of *taxids*."""
+        tid_set = set(taxids)
+        tbl = self._top_table
+        tbl.blockSignals(True)
+        tbl.clearSelection()
+        for row in range(tbl.rowCount()):
+            item = tbl.item(row, 0)
+            if item is None:
+                continue
+            n = item.data(Qt.UserRole)
+            if n and str(n.get("taxid", "")) in tid_set:
+                tbl.selectRow(row)
+        tbl.blockSignals(False)
+
+    def _highlight_taxids_in_data(self, taxids: List[str]) -> None:
+        """Select rows in the data table that match any of *taxids*."""
+        tid_set = set(taxids)
+        tbl = self._data_table._table
+        tbl.blockSignals(True)
+        tbl.clearSelection()
+        for row in range(tbl.rowCount()):
+            item = tbl.item(row, 0)
+            if item is None:
+                continue
+            n = item.data(Qt.UserRole + 1)
+            if n and str(n.get("taxid", "")) in tid_set:
+                tbl.selectRow(row)
+        tbl.blockSignals(False)
+
+    def _export_selection_tsv(self) -> None:
+        """Export current multi-selection as a TSV of taxid + name."""
+        taxids = self._tree_widget.get_selected_taxids()
+        if not taxids:
+            QMessageBox.information(self, "No selection",
+                                    "No taxa selected. Ctrl+click nodes in the tree first.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export selection as TSV", "selection.tsv",
+            "Tab-separated (*.tsv);;All files (*)"
+        )
+        if not path:
+            return
+        # Build taxid → name map from tree
+        taxid_names: Dict[str, str] = {}
+        def _walk(node: dict) -> None:
+            tid = str(node.get("taxid", ""))
+            if tid:
+                taxid_names[tid] = node.get("name") or tid
+            for c in node.get("children") or []:
+                _walk(c)
+        if self._tree_data:
+            _walk(self._tree_data)
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("taxid\tname\n")
+                for tid in taxids:
+                    fh.write(f"{tid}\t{taxid_names.get(tid, '')}\n")
+            _gui_log.info("Export: selection TSV  —  %d taxa  →  %s", len(taxids), path)
+            QMessageBox.information(self, "Exported",
+                                    f"Selection ({len(taxids)} taxa) saved to:\n{path}")
+        except OSError as e:
+            _gui_log.error("Export failed: %s", e)
+            QMessageBox.warning(self, "Export failed", str(e))
+
+    # ── Selection menu / panel action methods ──────────────────────────────────
+
+    def _on_sel_panel_save(self, name: str, taxids: list) -> None:
+        """Called by SelectionPanel.save_requested signal."""
+        if not name or not taxids:
+            return
+        db_hash = getattr(self, "_db_hash", "global")
+        key = f"selections/{db_hash}/{name}"
+        self._settings.setValue(key, list(taxids))
+        _gui_log.info("Selection saved from panel: '%s' (%d taxa)", name, len(taxids))
+        self._rebuild_saved_selections_menu()
+        if hasattr(self, "_sel_panel"):
+            self._sel_panel._refresh_saved_list()
+
+    def _sel_all_nodes(self) -> None:
+        self._tree_widget.set_multi_selection(list(self._node_map.keys()))
+
+    def _sel_clear(self) -> None:
+        self._tree_widget._clear_multi_selection()
+
+    def _sel_invert(self) -> None:
+        current = set(self._tree_widget.get_selected_taxids() or [])
+        inverted = [tid for tid in self._node_map if str(tid) not in current]
+        self._tree_widget.set_multi_selection([str(t) for t in inverted])
+
+    def _sel_leaves(self) -> None:
+        ids = [tid for tid, nd in self._node_map.items()
+               if not (nd.get("children") or [])]
+        self._tree_widget.set_multi_selection(ids)
+
+    def _sel_direct_reads(self) -> None:
+        ids = []
+        for tid, nd in self._node_map.items():
+            m = nd.get("metrics") or {}
+            direct = int(m.get("direct_hard_reads") or 0)
+            # Leaf inference: if DB predates direct_hard_reads field, leaf reads = direct reads
+            if direct == 0 and not (nd.get("children") or []):
+                direct = int(m.get("hard_reads") or 0)
+            if direct > 0:
+                ids.append(tid)
+        self._tree_widget.set_multi_selection(ids)
+
+    def _sel_clade_reads(self) -> None:
+        ids = [tid for tid, nd in self._node_map.items()
+               if int((nd.get("metrics") or {}).get("hard_reads") or 0) > 0]
+        self._tree_widget.set_multi_selection(ids)
+
+    def _sel_by_rank(self, rank: str) -> None:
+        ids = [tid for tid, nd in self._node_map.items()
+               if (nd.get("rank") or "").lower() == rank]
+        self._tree_widget.set_multi_selection(ids)
+
+    def _sel_top_n(self, n: int) -> None:
+        nodes = list(self._node_map.items())
+        nodes.sort(key=lambda kv: int((kv[1].get("metrics") or {}).get("hard_reads") or 0),
+                   reverse=True)
+        self._tree_widget.set_multi_selection([tid for tid, _ in nodes[:n]])
+
+    def _sel_by_reads_threshold(self) -> None:
+        threshold, ok = QInputDialog.getInt(
+            self, "Select by reads", "Minimum clade reads:", value=100, min=0, max=10_000_000
+        )
+        if not ok:
+            return
+        ids = [tid for tid, nd in self._node_map.items()
+               if int((nd.get("metrics") or {}).get("hard_reads") or 0) >= threshold]
+        self._tree_widget.set_multi_selection(ids)
+
+    def _sel_by_posterior(self) -> None:
+        threshold, ok = QInputDialog.getDouble(
+            self, "Select by posterior", "Minimum posterior probability:", value=0.80,
+            min=0.0, max=1.0, decimals=2
+        )
+        if not ok:
+            return
+        ids = []
+        for tid, nd in self._node_map.items():
+            m = nd.get("metrics") or {}
+            post = m.get("mean_posterior") or m.get("posterior_probability")
+            if post is not None and float(post) >= threshold:
+                ids.append(tid)
+        self._tree_widget.set_multi_selection(ids)
+
+    def _sel_authentic(self) -> None:
+        ids = [tid for tid, nd in self._node_map.items()
+               if int((nd.get("metrics") or {}).get("authenticity_tier") or 99) <= 2]
+        self._tree_widget.set_multi_selection(ids)
+
+    def _sel_damaged(self) -> None:
+        ids = []
+        for tid, nd in self._node_map.items():
+            dmg = float((nd.get("metrics") or {}).get("mean_damage_score") or 0)
+            if dmg > 0.02:
+                ids.append(tid)
+        self._tree_widget.set_multi_selection(ids)
+
+    def _sel_subtree_of_primary(self) -> None:
+        primary = getattr(self._tree_widget, "_selected_taxid", None)
+        if not primary or primary not in self._node_map:
+            return
+        result = []
+        def _walk(nd):
+            result.append(str(nd.get("taxid", "")))
+            for ch in (nd.get("children") or []):
+                _walk(ch)
+        _walk(self._node_map[primary])
+        self._tree_widget.set_multi_selection(result)
+
+    def _sel_ancestors_of_primary(self) -> None:
+        primary = getattr(self._tree_widget, "_selected_taxid", None)
+        if not primary:
+            return
+        lineage = self._lineage_map.get(str(primary)) or []
+        ids = [str(nd.get("taxid", "")) for nd in lineage if nd.get("taxid")]
+        ids.append(str(primary))
+        self._tree_widget.set_multi_selection(ids)
+
+    def _sel_siblings_of_primary(self) -> None:
+        primary = getattr(self._tree_widget, "_selected_taxid", None)
+        if not primary:
+            return
+        lineage = self._lineage_map.get(str(primary)) or []
+        if not lineage:
+            return
+        parent = lineage[-1]
+        siblings = [str(ch.get("taxid", "")) for ch in (parent.get("children") or [])
+                    if str(ch.get("taxid", "")) != str(primary)]
+        self._tree_widget.set_multi_selection(siblings)
+
+    def _save_named_selection(self) -> None:
+        """Prompt for a name and save the current selection to QSettings."""
+        taxids = self._tree_widget.get_selected_taxids()
+        if not taxids:
+            QMessageBox.information(self, "No selection",
+                                    "No taxa selected. Ctrl+click nodes in the tree first.")
+            return
+        name, ok = QInputDialog.getText(
+            self, "Save selection", "Selection name:",
+            text=f"Selection {len(taxids)} taxa"
+        )
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        db_hash = getattr(self, '_db_hash', 'global')
+        key = f"selections/{db_hash}/{name}"
+        self._settings.setValue(key, list(taxids))
+        _gui_log.info("Selection saved: '%s'  (%d taxa)", name, len(taxids))
+        # Refresh saved-selections menu
+        self._rebuild_saved_selections_menu()
+        QMessageBox.information(self, "Saved",
+                                f"Selection '{name}' ({len(taxids)} taxa) saved.")
+
+    def _rebuild_saved_selections_menu(self) -> None:
+        """Rebuild the Saved Selections submenus from QSettings."""
+        db_hash = getattr(self, '_db_hash', 'global')
+        prefix = f"selections/{db_hash}/"
+        keys = [k for k in self._settings.allKeys() if k.startswith(prefix)]
+
+        def _populate_menu(menu) -> None:
+            menu.clear()
+            for key in keys:
+                sel_name = key[len(prefix):]
+                act = QAction(sel_name, self)
+                act.triggered.connect(
+                    lambda _c=False, k=key: self._load_named_selection(k)
+                )
+                menu.addAction(act)
+            if keys:
+                menu.addSeparator()
+                act_clear = QAction("Clear all saved selections…", self)
+                act_clear.triggered.connect(self._clear_all_saved_selections)
+                menu.addAction(act_clear)
+
+        if hasattr(self, '_saved_sel_menu'):
+            _populate_menu(self._saved_sel_menu)
+        if hasattr(self, '_sel_load_sub'):
+            _populate_menu(self._sel_load_sub)
+        if hasattr(self, '_sel_panel'):
+            self._sel_panel._refresh_saved_list()
+
+    def _load_named_selection(self, settings_key: str) -> None:
+        """Restore a previously saved selection in the tree."""
+        taxids = self._settings.value(settings_key, [])
+        if not taxids:
+            return
+        # Select each taxid in tree (switch to tree view first)
+        self._switch_view("tree")
+        self._tree_widget._clear_multi_selection(emit=False)
+        for tid in taxids:
+            node = self._tree_widget._node_items.get(str(tid))
+            if node:
+                self._tree_widget._multi_selected_taxids.add(str(tid))
+                node.set_multi_selected(True)
+        all_sel = set(self._tree_widget._multi_selected_taxids)
+        self._tree_widget.multi_selection_changed.emit(list(all_sel))
+
+    def _clear_all_saved_selections(self) -> None:
+        """Remove all saved selections from QSettings for this DB."""
+        db_hash = getattr(self, '_db_hash', 'global')
+        prefix = f"selections/{db_hash}/"
+        for key in [k for k in self._settings.allKeys() if k.startswith(prefix)]:
+            self._settings.remove(key)
+        self._rebuild_saved_selections_menu()
+
+    # ── Persistent toolbar settings ────────────────────────────────────────────
+
+    def _restore_toolbar_settings(self) -> None:
+        """Restore toolbar state from previous session."""
+        s = self._settings
+        # Apply theme and tree orientation
+        apply_theme(s.value("display/theme", "Dark Navy"))
+        ltr = s.value("display/ltrLayout", True, type=bool)
+        if hasattr(self, "_tree_widget"):
+            self._tree_widget.set_ltr_layout(ltr)
+            self._tree_widget.refresh_theme()
+        rank = s.value("defaults/rankFilter", s.value("toolbar/rankFilter", "family"))
+        if self._rank_combo.findText(rank) >= 0:
+            self._rank_combo.blockSignals(True)
+            self._rank_combo.setCurrentText(rank)
+            self._rank_combo.blockSignals(False)
+        idx = s.value("toolbar/supportFilter", 4, type=int)  # default: Confident
+        if 0 <= idx < self._support_combo.count():
+            self._support_combo.blockSignals(True)
+            self._support_combo.setCurrentIndex(idx)
+            self._support_combo.blockSignals(False)
+        # Scale/layout/node/norm/color/label/count: find by data value, fallback to index 0
+        for combo, key, default in [
+            (self._scale_combo,        "defaults/scaleMode",    "sqrt"),
+            (self._layout_combo,       "defaults/layoutMode",   "cladogram"),
+            (self._node_display_combo, "defaults/nodeDisplay",  "pie"),
+            (self._norm_combo,         "defaults/normMode",     "reads"),
+            (self._color_by_combo,     "defaults/colorBy",      "tier"),
+            (self._label_mode_combo,   "defaults/labelMode",    "name_reads"),
+            (self._count_combo,        "tree/count_display",    "cumulative"),
+            (self._label_filter_combo, "tree/label_visibility", "direct_major"),
+        ]:
+            val = s.value(key, default)
+            idx2 = combo.findData(val)
+            if idx2 >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx2)
+                combo.blockSignals(False)
+        self._min_reads_spin.blockSignals(True)
+        self._min_reads_spin.setValue(s.value("defaults/minReads", 0, type=int))
+        self._min_reads_spin.blockSignals(False)
+        self._min_damage_spin.blockSignals(True)
+        self._min_damage_spin.setValue(s.value("defaults/minDamage", 0.0, type=float))
+        self._min_damage_spin.blockSignals(False)
+        tips = s.value("defaults/tipsEnabled", True, type=bool)
+        self._tips_btn.setChecked(tips)
+        self._detail_panel.set_tips_enabled(tips)
+        # Sync theme toolbar combo with saved theme
+        saved_theme = s.value("display/theme", "Dark Navy")
+        idx_t = self._theme_tb_combo.findData(saved_theme)
+        if idx_t >= 0:
+            self._theme_tb_combo.blockSignals(True)
+            self._theme_tb_combo.setCurrentIndex(idx_t)
+            self._theme_tb_combo.blockSignals(False)
+        # Sync display panel's rounded-branches checkbox
+        branch_rounded = s.value("display/branchStyle", "square") == "rounded"
+        self._display_opts_panel._branches_check.blockSignals(True)
+        self._display_opts_panel._branches_check.setChecked(branch_rounded)
+        self._display_opts_panel._branches_check.blockSignals(False)
+        # Apply count display + label visibility to tree widget (signals were blocked above)
+        if hasattr(self, "_tree_widget"):
+            self._tree_widget.set_count_display(
+                s.value("tree/count_display", "cumulative")
+            )
+            self._tree_widget.set_label_visibility(
+                s.value("tree/label_visibility", "direct_major")
+            )
+
+    def _save_toolbar_settings(self) -> None:
+        """Persist current toolbar state so it survives across sessions."""
+        s = self._settings
+        s.setValue("toolbar/rankFilter", self._rank_combo.currentText())
+        s.setValue("toolbar/supportFilter", self._support_combo.currentIndex())
+        # Also update defaults/* keys so Settings dialog stays in sync
+        s.setValue("defaults/rankFilter", self._rank_combo.currentText())
+        s.setValue("defaults/scaleMode", self._scale_combo.currentData())
+        s.setValue("defaults/layoutMode", self._layout_combo.currentData())
+        s.setValue("defaults/nodeDisplay", self._node_display_combo.currentData())
+        s.setValue("defaults/normMode", self._norm_combo.currentData())
+        s.setValue("defaults/colorBy", self._color_by_combo.currentData())
+        s.setValue("defaults/labelMode", self._label_mode_combo.currentData())
+        s.setValue("tree/count_display", self._count_combo.currentData())
+        s.setValue("tree/label_visibility", self._label_filter_combo.currentData())
+        s.setValue("defaults/minReads", self._min_reads_spin.value())
+        s.setValue("defaults/minDamage", self._min_damage_spin.value())
+        s.setValue("defaults/tipsEnabled", self._tips_btn.isChecked())
+        s.setValue("display/branchStyle", "rounded" if self._act_branch_style.isChecked() else "square")
+
+    # ── Settings dialog ────────────────────────────────────────────────────────
+
+    def _post_init_log(self, session_log_path: str) -> None:
+        """Show startup banner in terminal window. Call once from app.py after window.show()."""
+        from qtpy.QtWidgets import QApplication as _QApp
+        version = _QApp.applicationVersion()
+        self.log_window.show_startup_banner(version, session_log_path)
+
+    def _append_log_line(self, msg: str) -> None:
+        self.log_window.append(msg)
+        self._act_log_dock.setChecked(self.log_window.isVisible())
+
+    def _show_settings(self) -> None:
+        dlg = SettingsDialog(self, self._settings)
+        if dlg.exec() == QDialog.Accepted:
+            theme_name = self._settings.value("display/theme", "Dark Navy")
+            apply_theme(theme_name)
+            tree_style = self._settings.value("display/treeStyle", "Auto (match theme)")
+            apply_tree_style(tree_style, theme_name)
+            ltr = self._settings.value("display/ltrLayout", True, type=bool)
+            self._tree_widget.set_ltr_layout(ltr)
+            self._tree_widget.refresh_theme()
+            self._restore_toolbar_settings()
+
+    # ── Batch output panel ─────────────────────────────────────────────────────
+
+    def _open_batch_output(self) -> None:
+        start = self._settings.value("mainWindow/lastBatchDir", "")
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Open batch output directory", str(start)
+        )
+        if chosen:
+            self._settings.setValue("mainWindow/lastBatchDir", chosen)
+            self._batch_panel.set_batch_dir(chosen)
+            self._switch_view("batch")
+
+    # ── Analysis dialogs ───────────────────────────────────────────────────────
+
+    def run_analysis_dialog(self) -> None:
+        from .run_dialog import RunAnalysisDialog
+        dlg = RunAnalysisDialog(self)
+        dlg.exec()
+
+    def reclassify_subtree_dialog(self, taxids: List[str], taxon_name: str) -> None:
+        if self._db is None:
+            QMessageBox.information(self, "No database", "Open a database first.")
+            return
+        from .run_dialog import ReclassifySubtreeDialog
+        dlg = ReclassifySubtreeDialog(self._db, taxids, taxon_name, parent=self)
+        result = dlg.exec()
+        if result == QDialog.Accepted and dlg.result_sqlite:
+            load_it = QMessageBox.question(
+                self, "Load result",
+                f"Load the re-classification result?\n\n{dlg.result_sqlite}",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if load_it == QMessageBox.Yes:
+                self.open_db(dlg.result_sqlite)
+
+    def _open_deconvolve_dialog(self) -> None:
+        """Open the after-action deconvolution dialog."""
+        # Infer sample_dir from the currently-loaded SQLite path
+        sqlite_path = ""
+        sample_dir = ""
+        if self._db is not None:
+            try:
+                sqlite_path = str(self._db.path)
+                sample_dir = str(Path(sqlite_path).parent)
+            except AttributeError:
+                pass
+
+        # Build clade list from currently-loaded taxa with child_distribution data
+        # Walk the tree widget's layout nodes to find LCA-collapsed clades
+        clades = []
+        try:
+            from .tree_graphics import _LayoutNode
+
+            def _walk(node: "_LayoutNode") -> None:
+                if not node.is_virtual_node:
+                    m = node.data.get("metrics") or {}
+                    frac = float(m.get("top_child_fraction") or 0)
+                    child_name = str(m.get("top_child_name") or "")
+                    cumul = node.reads
+                    direct = int(m.get("direct_hard_reads") or 0)
+                    lca_collapsed = cumul > 0 and direct < cumul * 0.5
+                    if frac >= 0.15 and child_name and lca_collapsed:
+                        clades.append((node.taxid, node.name, frac))
+                for c in node.children:
+                    _walk(c)
+
+            if hasattr(self._tree_widget, "_root") and self._tree_widget._root:
+                _walk(self._tree_widget._root)
+        except Exception:
+            pass
+        clades.sort(key=lambda x: -x[2])
+        clades = clades[:30]  # cap at 30 for UI readability
+
+        dlg = DeconvolveDialog(self, sample_dir=sample_dir, sqlite_path=sqlite_path,
+                               clades=clades)
+        dlg.finished_ok.connect(self._on_deconvolve_finished)
+        dlg.exec()
+
+    def _on_deconvolve_finished(self, sqlite_path: str) -> None:
+        """Reload the current database after successful deconvolution."""
+        if sqlite_path and Path(sqlite_path).exists():
+            from qtpy.QtWidgets import QMessageBox
+            reply = QMessageBox.question(
+                self, "Deconvolution complete",
+                "Deconvolution finished. Reload the database to show updated results?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply == QMessageBox.Yes:
+                self.open_db(sqlite_path)
+
+    def extract_reads(self) -> None:
+        if self._db is None:
+            QMessageBox.information(self, "No database", "Open a database first.")
+            return
+        taxids = self._tree_widget.get_selected_taxids()
+        if not taxids:
+            QMessageBox.information(self, "No selection", "Select a taxon in the tree first.")
+            return
+        self.extract_reads_for_taxids(taxids)
+
+    def extract_reads_for_taxids(self, taxids: List[str]) -> None:
+        """Extract reads for a list of taxids and save to file (called from tree context menu)."""
+        if self._db is None:
+            QMessageBox.information(self, "No database", "Open a database first.")
+            return
+        if not taxids:
+            return
+        start_dir = self._settings.value("mainWindow/lastSaveDir", "")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save extracted reads", str(start_dir),
+            "FASTA (*.fasta *.fa);;TSV (*.tsv);;All (*)",
+        )
+        if not path:
+            return
+        self._settings.setValue("mainWindow/lastSaveDir", str(Path(path).parent))
+        fmt = "tsv" if path.lower().endswith(".tsv") else "fasta"
+        _, content = self._db.extract(taxids, fmt=fmt, limit=1_000_000)
+        Path(path).write_text(content, encoding="utf-8")
+        QMessageBox.information(self, "Exported", f"Reads written to:\n{path}")
+
+    def export_csv(self) -> None:
+        if self._tree_data is None:
+            QMessageBox.information(self, "No data", "Open a database first.")
+            return
+        start_dir = self._settings.value("mainWindow/lastSaveDir", "")
+        path, _ = QFileDialog.getSaveFileName(self, "Export top taxa", str(start_dir), "CSV (*.csv);;All (*)")
+        if not path:
+            return
+        self._settings.setValue("mainWindow/lastSaveDir", str(Path(path).parent))
+        rank = self._rank_combo.currentText()
+        min_rank_idx = _rank_idx(rank)
+        nodes: List[dict] = []
+        _collect_nodes(self._tree_data, nodes)
+        rows = [
+            n for n in nodes
+            if int((n.get("metrics") or {}).get("hard_reads") or 0) > 0
+            and (rank == "all" or _rank_idx(n.get("rank") or "") >= min_rank_idx)
+        ]
+        rows.sort(key=lambda n: float((n.get("metrics") or {}).get("weighted_reads") or 0), reverse=True)
+        import csv
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["taxid", "name", "rank", "hard_reads", "weighted_reads",
+                         "mean_posterior", "blank_fraction", "mean_damage_score", "flags"])
+            for n in rows:
+                m = n.get("metrics") or {}
+                w.writerow([
+                    n.get("taxid"), n.get("name"), n.get("rank"),
+                    int(m.get("hard_reads") or 0),
+                    f"{float(m.get('weighted_reads') or 0):.4f}",
+                    f"{float(m.get('mean_posterior') or 0):.4f}",
+                    f"{float(m.get('blank_fraction') or 0):.4f}",
+                    f"{float(m.get('mean_damage_score') or 0):.4f}",
+                    ";".join(n.get("flags") or []),
+                ])
+        QMessageBox.information(self, "Exported", f"CSV written to:\n{path}")
+
+    def export_biom(self) -> None:
+        """Export taxa table as BIOM v1.0 JSON (compatible with QIIME2, phyloseq, etc.)."""
+        if self._tree_data is None:
+            QMessageBox.information(self, "No data", "Open a database first.")
+            return
+        start_dir = self._settings.value("mainWindow/lastSaveDir", "")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export BIOM", str(start_dir), "BIOM JSON (*.biom *.json);;All (*)"
+        )
+        if not path:
+            return
+        self._settings.setValue("mainWindow/lastSaveDir", str(Path(path).parent))
+        import time
+        nodes: List[dict] = []
+        _collect_nodes(self._tree_data, nodes)
+        rows = [n for n in nodes if int((n.get("metrics") or {}).get("hard_reads") or 0) > 0]
+        rows.sort(key=lambda n: float((n.get("metrics") or {}).get("hard_reads") or 0), reverse=True)
+        samples = self._samples or []
+        obs_ids = [str(n.get("taxid") or n.get("name") or i) for i, n in enumerate(rows)]
+        obs_meta = [
+            {"taxonomy": [n.get("rank") or "no rank", n.get("name") or "?"],
+             "name": n.get("name") or "?"}
+            for n in rows
+        ]
+        data = []
+        for r_idx, n in enumerate(rows):
+            by_sample = (n.get("metrics") or {}).get("by_sample") or {}
+            for s_idx, sid in enumerate(samples):
+                val = int((by_sample.get(sid) or {}).get("hard_reads") or 0)
+                if val > 0:
+                    data.append([r_idx, s_idx, val])
+        biom = {
+            "id": str(Path(path).stem),
+            "format": "Biological Observation Matrix 1.0.0",
+            "format_url": "http://biom-format.org",
+            "type": "OTU table",
+            "generated_by": "Fillet",
+            "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "rows": [{"id": obs_ids[i], "metadata": obs_meta[i]} for i in range(len(rows))],
+            "columns": [{"id": sid, "metadata": None} for sid in samples],
+            "matrix_type": "sparse",
+            "matrix_element_type": "int",
+            "shape": [len(rows), len(samples)],
+            "data": data,
+        }
+        Path(path).write_text(json.dumps(biom, indent=2), encoding="utf-8")
+        QMessageBox.information(self, "Exported", f"BIOM written to:\n{path}")
+
+    def export_html_report(self) -> None:
+        """Generate a self-contained HTML summary report."""
+        if self._tree_data is None:
+            QMessageBox.information(self, "No data", "Open a database first.")
+            return
+        start_dir = self._settings.value("mainWindow/lastSaveDir", "")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export HTML report", str(start_dir), "HTML (*.html);;All (*)"
+        )
+        if not path:
+            return
+        self._settings.setValue("mainWindow/lastSaveDir", str(Path(path).parent))
+        nodes: List[dict] = []
+        _collect_nodes(self._tree_data, nodes)
+        rows = [n for n in nodes if int((n.get("metrics") or {}).get("hard_reads") or 0) > 0]
+        rows.sort(key=lambda n: float((n.get("metrics") or {}).get("hard_reads") or 0), reverse=True)
+        samples = self._samples or []
+        total_reads = int((self._tree_data.get("metrics") or {}).get("hard_reads") or 0)
+        n_taxa = len(rows)
+        import time
+        date_str = time.strftime("%Y-%m-%d %H:%M")
+        db_name = Path(self._merged_sources[0]).name if self._merged_sources else "Unknown"
+
+        def _row_html(n: dict) -> str:
+            m = n.get("metrics") or {}
+            reads = int(m.get("hard_reads") or 0)
+            wt = float(m.get("weighted_reads") or 0)
+            dmg = float(m.get("mean_damage_score") or 0)
+            if dmg == 0:
+                by_s = m.get("by_sample") or {}
+                vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
+                dmg = sum(vals) / len(vals) if vals else 0
+            badge = m.get("authenticity_badge") or ""
+            tier = m.get("authenticity_tier")
+            flags = "; ".join(n.get("flags") or [])
+            pct = f"{reads / total_reads * 100:.2f}%" if total_reads > 0 else ""
+            tier_td = f'<td style="color:#50b840;">{badge}</td>' if tier == 1 else \
+                      f'<td style="color:#3498e0;">{badge}</td>' if tier == 2 else \
+                      f'<td style="color:#c8a010;">{badge}</td>' if tier is not None else "<td></td>"
+            flag_td = f'<td style="color:#e08028;">{flags}</td>' if flags else "<td></td>"
+            return (f"<tr><td>{n.get('name')}</td><td>{n.get('rank')}</td>"
+                    f"<td>{reads:,}</td><td>{pct}</td><td>{wt:.1f}</td>"
+                    f"<td>{dmg:.3f}</td>{tier_td}{flag_td}</tr>")
+
+        table_rows = "\n".join(_row_html(n) for n in rows[:200])
+        html = f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Fillet Report — {db_name}</title>
+<style>
+body{{background:#0d1220;color:#e6edf3;font-family:Consolas,monospace;font-size:11px;margin:20px}}
+h1{{color:#3498e0;font-size:18px}}h2{{color:#7890a0;font-size:13px;border-bottom:1px solid #2c3a4a}}
+table{{border-collapse:collapse;width:100%}}
+th{{background:#131a28;color:#7890a0;text-align:left;padding:4px 8px;position:sticky;top:0}}
+td{{padding:3px 8px;border-bottom:1px solid #21262d}}
+tr:hover{{background:#131a28}}
+.meta{{color:#7890a0;font-size:10px;margin-bottom:16px}}
+</style></head>
+<body>
+<h1>Fillet Classification Report</h1>
+<div class="meta">
+  Database: {db_name} &nbsp;|&nbsp;
+  Generated: {date_str} &nbsp;|&nbsp;
+  Samples: {len(samples)} &nbsp;|&nbsp;
+  Total reads: {total_reads:,} &nbsp;|&nbsp;
+  Classified taxa: {n_taxa}
+</div>
+<h2>Top taxa (by hard reads)</h2>
+<table>
+<tr><th>Taxon</th><th>Rank</th><th>Reads</th><th>%</th><th>Weighted</th>
+<th>Damage</th><th>Auth</th><th>Flags</th></tr>
+{table_rows}
+</table>
+</body></html>"""
+        Path(path).write_text(html, encoding="utf-8")
+        QMessageBox.information(self, "Exported", f"HTML report written to:\n{path}")
+
+    def _show_bug_report(self) -> None:
+        """Collect system info + log tail and export a bug report file."""
+        import datetime as _dt
+        import platform
+        import sys
+        from fillet import __version__ as _fv
+        from qtpy.QtWidgets import (
+            QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPlainTextEdit,
+            QDialogButtonBox, QPushButton, QFileDialog,
+        )
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Report a Bug")
+        dlg.setMinimumWidth(620)
+        dlg.setMinimumHeight(480)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+        lay.setContentsMargins(16, 16, 16, 12)
+
+        lay.addWidget(QLabel(
+            "<b>Describe what happened</b> "
+            "<span style='color:#7890a0;'>(optional — leave blank for a log-only report)</span>"
+        ))
+
+        desc_edit = QPlainTextEdit()
+        desc_edit.setPlaceholderText(
+            "Steps to reproduce:\n1. \n2. \n\nExpected: \nActual: "
+        )
+        desc_edit.setFixedHeight(140)
+        lay.addWidget(desc_edit)
+
+        # System info preview
+        _log_path_str = ""
+        try:
+            _log_dir = Path.home() / ".fillet" / "logs"
+            _logs = sorted(_log_dir.glob("fillet_*.log"), key=lambda p: p.stat().st_mtime)
+            if _logs:
+                _log_path_str = str(_logs[-1])
+        except Exception:
+            pass
+
+        _crash_path_str = ""
+        try:
+            _crash_dir = Path.home() / ".fillet" / "crashes"
+            _crashes = sorted(_crash_dir.glob("crash_*.txt"), key=lambda p: p.stat().st_mtime)
+            if _crashes:
+                _crash_path_str = str(_crashes[-1])
+        except Exception:
+            pass
+
+        sysinfo_lines = [
+            f"Fillet: {_fv}",
+            f"Python: {sys.version.split()[0]}",
+            f"Platform: {platform.platform()}",
+            f"Session log: {_log_path_str or '(not found)'}",
+            f"Last crash: {_crash_path_str or '(none)'}",
+        ]
+        _db = getattr(self, '_db', None)
+        if _db and getattr(_db, 'path', None):
+            sysinfo_lines.append(f"Open file: {_db.path}")
+        sysinfo_text = "\n".join(sysinfo_lines)
+
+        lay.addWidget(QLabel("<b>System information (auto-collected)</b>"))
+        sys_lbl = QPlainTextEdit()
+        sys_lbl.setReadOnly(True)
+        sys_lbl.setPlainText(sysinfo_text)
+        sys_lbl.setFixedHeight(100)
+        lay.addWidget(sys_lbl)
+
+        # Log tail
+        lay.addWidget(QLabel(
+            "<b>Recent log tail</b> "
+            "<span style='color:#7890a0;'>(last 60 lines of session log)</span>"
+        ))
+        log_edit = QPlainTextEdit()
+        log_edit.setReadOnly(True)
+        log_edit.setFixedHeight(140)
+        log_edit.setFont(log_edit.font())
+        try:
+            if _log_path_str:
+                with open(_log_path_str, encoding="utf-8", errors="replace") as _lf:
+                    lines = _lf.readlines()
+                log_edit.setPlainText("".join(lines[-60:]))
+        except Exception as e:
+            log_edit.setPlainText(f"(could not read log: {e})")
+        lay.addWidget(log_edit)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Cancel)
+        export_btn = QPushButton("Save Report…")
+        export_btn.setDefault(True)
+        btns.addButton(export_btn, QDialogButtonBox.AcceptRole)
+        btns.rejected.connect(dlg.reject)
+
+        def _do_export():
+            ts = _dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            default_name = f"fillet_bugreport_{ts}.txt"
+            save_path, _ = QFileDialog.getSaveFileName(
+                dlg, "Save Bug Report", str(Path.home() / default_name),
+                "Text files (*.txt)"
+            )
+            if not save_path:
+                return
+            try:
+                with open(save_path, "w", encoding="utf-8") as fh:
+                    fh.write(f"=== Fillet Bug Report {ts} ===\n\n")
+                    fh.write("--- User description ---\n")
+                    fh.write(desc_edit.toPlainText().strip() or "(none provided)")
+                    fh.write("\n\n--- System information ---\n")
+                    fh.write(sysinfo_text)
+                    fh.write("\n\n--- Session log tail ---\n")
+                    fh.write(log_edit.toPlainText())
+                    if _crash_path_str:
+                        fh.write("\n\n--- Last crash report ---\n")
+                        try:
+                            fh.write(Path(_crash_path_str).read_text(encoding="utf-8",
+                                                                      errors="replace"))
+                        except Exception as e:
+                            fh.write(f"(could not read crash file: {e})")
+                dlg.accept()
+                from qtpy.QtWidgets import QMessageBox
+                QMessageBox.information(
+                    self, "Bug Report Saved",
+                    f"Report saved to:\n{save_path}\n\n"
+                    "Please attach this file when reporting issues at:\n"
+                    "https://github.com/EvoGenomicsLab/TackleBox/issues"
+                )
+            except Exception as e:
+                from qtpy.QtWidgets import QMessageBox
+                QMessageBox.warning(dlg, "Save Failed", f"Could not save report:\n{e}")
+
+        export_btn.clicked.connect(_do_export)
+        lay.addWidget(btns)
+        dlg.exec()
+
+    def _show_about(self) -> None:
+        from qtpy.QtWidgets import QDialog, QVBoxLayout, QDialogButtonBox
+        dlg = QDialog(self)
+        dlg.setWindowTitle("About Fillet")
+        dlg.setMinimumWidth(560)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(14)
+        lay.setContentsMargins(20, 20, 20, 16)
+
+        logo_path = Path(__file__).parent / "resources" / "fillet_app_splash-vertical_simple-web.png.png"
+        if not logo_path.exists():
+            logo_path = Path(__file__).parent / "resources" / "banner.png"
+        if logo_path.exists():
+            raw_pm = QPixmap(str(logo_path))
+            if not raw_pm.isNull():
+                logo_pm = raw_pm.scaledToHeight(260, Qt.SmoothTransformation)
+                img_lbl = QLabel()
+                img_lbl.setPixmap(logo_pm)
+                img_lbl.setAlignment(Qt.AlignCenter)
+                lay.addWidget(img_lbl)
+
+        txt = QLabel(
+            "<p style='text-align:center; font-size:11pt;'>"
+            "<b>Fillet</b> — aDNA Metagenomic Classifier &amp; Browser<br>"
+            "<span style='font-size:9pt; color:#7890a0;'>"
+            "Part of the <b>TackleBox</b> suite &mdash; free &amp; open source.<br>"
+            "A smarter, aDNA-native alternative to MEGAN7 with full CLI parity."
+            "</span></p>"
+        )
+        txt.setWordWrap(True)
+        txt.setAlignment(Qt.AlignCenter)
+        lay.addWidget(txt)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok)
+        btns.accepted.connect(dlg.accept)
+        lay.addWidget(btns)
+        dlg.exec()
+
+    def _restore_geometry(self) -> None:
+        geom = self._settings.value("mainWindow/geometry")
+        state = self._settings.value("mainWindow/state")
+        if geom:
+            self.restoreGeometry(geom)
+        if state:
+            # version=3 matches two-toolbar no-break layout; older states are ignored
+            self.restoreState(state, 3)
+        # Restore dock visibilities independently — restoreState can silently hide them
+        detail_visible = self._settings.value("docks/detailVisible", True, type=bool)
+        self._detail_dock.setVisible(detail_visible)
+        self._act_detail_dock.setChecked(detail_visible)
+
+    def closeEvent(self, event) -> None:
+        self._settings.setValue("mainWindow/geometry", self.saveGeometry())
+        self._settings.setValue("mainWindow/state", self.saveState(3))
+        self._settings.setValue("docks/detailVisible", self._detail_dock.isVisible())
+        self._save_toolbar_settings()
+        self.log_window.force_close()
+        super().closeEvent(event)

@@ -1,0 +1,18 @@
+taxid	parent_taxid	rank	name
+1	1	root	Life
+2	1	superkingdom	Eukaryota
+3	2	kingdom	Metazoa
+4	3	phylum	Chordata
+5	4	class	Mammalia
+6	5	order	Artiodactyla
+7	6	family	Bovidae
+8	7	genus	Bison
+9	8	species	Bison bison
+10	7	species	Bos taurus
+11	5	order	Cetacea
+12	11	family	Delphinidae
+13	12	species	Tursiops truncatus
+14	5	order	Carnivora
+15	14	family	Canidae
+16	15	genus	Vulpes
+17	16	species	Vulpes vulpes

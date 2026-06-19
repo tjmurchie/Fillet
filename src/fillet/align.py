@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator, List, Optional
+import gzip
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+
+@dataclass
+class AlignResult:
+    output: Path
+    chunks_total: int
+    chunks_done: int
+    resumed_chunks: int
+
+
+def _open_text(path: str | Path):
+    path = str(path)
+    if path.endswith('.gz'):
+        return gzip.open(path, 'rt', encoding='utf-8', errors='replace')
+    return open(path, 'r', encoding='utf-8', errors='replace')
+
+
+def count_fasta_records(path: str | Path) -> int:
+    n = 0
+    with _open_text(path) as fh:
+        for line in fh:
+            if line.startswith('>'):
+                n += 1
+    return n
+
+
+def iter_fasta_chunks(path: str | Path, chunk_size: int) -> Iterator[List[str]]:
+    """Yield FASTA records as raw strings, chunked by number of records."""
+    chunk: List[str] = []
+    cur: List[str] = []
+    with _open_text(path) as fh:
+        for line in fh:
+            if line.startswith('>'):
+                if cur:
+                    chunk.append(''.join(cur))
+                    if len(chunk) >= chunk_size:
+                        yield chunk
+                        chunk = []
+                cur = [line]
+            else:
+                if cur:
+                    cur.append(line)
+        if cur:
+            chunk.append(''.join(cur))
+    if chunk:
+        yield chunk
+
+
+def write_fasta_chunk(records: List[str], path: str | Path) -> None:
+    Path(path).write_text(''.join(records), encoding='utf-8')
+
+
+def format_hms(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    h = seconds // 3600
+    m = (seconds % 3600) // 60
+    s = seconds % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def fillet_blast_fields(with_inspection_fields: bool = True) -> List[str]:
+    fields = [
+        'qseqid', 'saccver', 'pident', 'length', 'mismatch', 'gapopen',
+        'qstart', 'qend', 'sstart', 'send', 'evalue', 'bitscore', 'staxids', 'sscinames',
+    ]
+    if with_inspection_fields:
+        fields.extend(['qlen', 'qcovhsp', 'slen', 'qseq', 'sseq', 'stitle', 'btop', 'sstrand'])
+    return fields
+
+
+def _run(cmd: List[str], log_path: Optional[Path] = None) -> None:
+    if log_path:
+        with log_path.open('a', encoding='utf-8') as log:
+            log.write('[Fillet align] Running: ' + ' '.join(cmd) + '\n')
+            log.flush()
+            subprocess.check_call(cmd, stdout=log, stderr=subprocess.STDOUT)
+    else:
+        subprocess.check_call(cmd)
+
+
+def _combine_chunks(chunk_paths: List[Path], output: Path) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output.with_suffix(output.suffix + '.tmp')
+    with tmp.open('w', encoding='utf-8') as out:
+        for p in chunk_paths:
+            if p.exists() and p.stat().st_size > 0:
+                with p.open('r', encoding='utf-8', errors='replace') as fh:
+                    shutil.copyfileobj(fh, out)
+    tmp.replace(output)
+
+
+def run_chunked_alignment(
+    *,
+    aligner: str,
+    query: str | Path,
+    output: str | Path,
+    workdir: str | Path,
+    blast_db: str | None = None,
+    blast_task: str = 'blastn',
+    evalue: str = '1e-5',
+    max_target_seqs: int = 2000,
+    max_hsps: int = 1,
+    threads: int = 16,
+    chunk_size: int = 50000,
+    resume: bool = True,
+    with_inspection_fields: bool = True,
+    last_db_prefix: str | None = None,
+    last_train_file: str | None = None,
+    last_threads: Optional[int] = None,
+    last_output_format: str = 'tab',  # 'tab' (default, blasttab via maf-convert) or 'maf' (raw MAF, preserves qseq/sseq for damage)
+    last_min_score: Optional[int] = None,  # -e: minimum gapped alignment score (None = LAST auto)
+    last_m: Optional[int] = None,  # -m: max initial matches per query position (None = LAST default=10); increase for small DBs
+    verbose: bool = True,
+) -> AlignResult:
+    """Run BLAST or LAST in restartable chunks with progress/ETA.
+
+    Completion is tracked per chunk using .done flag files. Interrupted chunks are rerun.
+    The final output is concatenated from chunk outputs in FASTA order.
+    """
+    query = Path(query)
+    output = Path(output)
+    workdir = Path(workdir)
+    chunk_dir = workdir / 'alignment_chunks'
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    log_path = workdir / 'alignment.log'
+
+    aligner = aligner.lower()
+    if aligner not in {'blast', 'last'}:
+        raise ValueError("aligner must be 'blast' or 'last'")
+    if aligner == 'blast':
+        if not blast_db:
+            raise ValueError('blast_db is required for BLAST')
+        if not shutil.which('blastn'):
+            raise RuntimeError('blastn not found in PATH')
+    if aligner == 'last':
+        if not last_db_prefix:
+            raise ValueError('last_db_prefix is required for LAST')
+        _lastal = shutil.which('lastal') or str(Path.home() / 'miniforge3/bin/lastal')
+        if not Path(_lastal).exists():
+            raise RuntimeError('lastal not found in PATH')
+        if last_output_format == 'tab' and not shutil.which('maf-convert'):
+            raise RuntimeError('maf-convert not found in PATH (required for tab output; use last_output_format="maf" to skip)')
+        # Determine actual chunk output suffix
+        _last_suffix = '.maf' if last_output_format == 'maf' else '.outfmt6'
+
+    total_records = count_fasta_records(query)
+    if total_records == 0:
+        raise RuntimeError(f'No FASTA records found in {query}')
+    chunks_total = math.ceil(total_records / max(1, chunk_size))
+    if verbose:
+        print(f"[Fillet align] {aligner.upper()} restartable alignment")
+        print(f"[Fillet align] Query: {query}")
+        print(f"[Fillet align] Records: {total_records:,} | chunk size: {chunk_size:,} | chunks: {chunks_total:,}")
+        print(f"[Fillet align] Output: {output}")
+        print(f"[Fillet align] Workdir: {workdir}")
+
+    chunk_outputs: List[Path] = []
+    chunks_done = 0
+    resumed = 0
+    start = time.time()
+
+    # LAST: determine per-chunk output suffix based on output format
+    _chunk_suffix = '.maf' if (aligner == 'last' and last_output_format == 'maf') else '.outfmt6'
+
+    for idx, records in enumerate(iter_fasta_chunks(query, chunk_size), start=1):
+        stem = f"{output.stem}.chunk{idx:05d}"
+        chunk_fa = chunk_dir / f"{stem}.fasta"
+        chunk_out = chunk_dir / f"{stem}{_chunk_suffix}"
+        done_flag = chunk_dir / f"{stem}.done"
+        chunk_outputs.append(chunk_out)
+        if resume and done_flag.exists() and chunk_out.exists():
+            resumed += 1
+            chunks_done += 1
+            if verbose:
+                pct = 100 * chunks_done / chunks_total
+                print(f"[Fillet align] chunk {idx}/{chunks_total} already done ({pct:.1f}%)")
+            continue
+        write_fasta_chunk(records, chunk_fa)
+        chunk_start = time.time()
+        if verbose:
+            print(f"[Fillet align] running chunk {idx}/{chunks_total} ({len(records):,} reads)...")
+
+        if aligner == 'blast':
+            fields = fillet_blast_fields(with_inspection_fields)
+            cmd = [
+                'blastn', '-task', blast_task, '-query', str(chunk_fa), '-db', str(blast_db),
+                '-num_threads', str(threads), '-evalue', str(evalue),
+                '-max_target_seqs', str(max_target_seqs), '-max_hsps', str(max_hsps),
+                '-outfmt', '6 ' + ' '.join(fields), '-out', str(chunk_out) + '.tmp',
+            ]
+            _run(cmd, log_path=None)
+            Path(str(chunk_out) + '.tmp').replace(chunk_out)
+        else:
+            # LAST: always run lastal → MAF first
+            maf_tmp = chunk_dir / f"{stem}.maf.tmp"
+            _lastal_bin = shutil.which('lastal') or str(Path.home() / 'miniforge3/bin/lastal')
+            last_cmd = [_lastal_bin, '-P', str(last_threads or threads)]
+            if last_train_file:
+                last_cmd.extend(['-p', str(last_train_file)])
+            if last_min_score is not None:
+                last_cmd.extend(['-e', str(last_min_score)])
+            if last_m is not None:
+                last_cmd.extend(['-m', str(last_m)])
+            last_cmd.extend([str(last_db_prefix), str(chunk_fa)])
+
+            if last_output_format == 'maf':
+                # Keep raw MAF (preserves aligned sequences for damage detection)
+                if verbose:
+                    print('[Fillet align] Running:', ' '.join(last_cmd), '(MAF output)')
+                with maf_tmp.open('w', encoding='utf-8') as maf:
+                    subprocess.check_call(last_cmd, stdout=maf)
+                maf_tmp.replace(chunk_out)
+            else:
+                # Convert MAF → blasttab and cap at max_target_seqs
+                tab_tmp = Path(str(chunk_out) + '.tmp')
+                if verbose:
+                    print('[Fillet align] Running:', ' '.join(last_cmd), '| maf-convert blasttab')
+                with maf_tmp.open('w', encoding='utf-8') as maf:
+                    subprocess.check_call(last_cmd, stdout=maf)
+                with tab_tmp.open('w', encoding='utf-8') as tab:
+                    p1 = subprocess.Popen(['maf-convert', 'blasttab', str(maf_tmp)], stdout=subprocess.PIPE)
+                    assert p1.stdout is not None
+                    p2 = subprocess.Popen(
+                        ['awk', '-v', f'max={max_target_seqs}',
+                         'BEGIN{FS=OFS="\t"}{if(prev==""||$1!=prev){prev=$1;count=0} count++; if(count<=max) print}'],
+                        stdin=p1.stdout, stdout=tab,
+                    )
+                    p1.stdout.close()
+                    p2.communicate()
+                    if p1.wait() != 0 or p2.returncode != 0:
+                        raise RuntimeError('LAST maf-convert/awk conversion failed')
+                tab_tmp.replace(chunk_out)
+                maf_tmp.unlink(missing_ok=True)
+        done_flag.write_text(time.strftime('%Y-%m-%d %H:%M:%S') + '\n', encoding='utf-8')
+        chunks_done += 1
+        elapsed = time.time() - start
+        avg = elapsed / max(1, chunks_done - resumed if chunks_done != resumed else chunks_done)
+        remaining = chunks_total - chunks_done
+        eta = avg * remaining
+        if verbose:
+            dur = time.time() - chunk_start
+            pct = 100 * chunks_done / chunks_total
+            print(f"[Fillet align] finished chunk {idx}/{chunks_total} in {format_hms(dur)} | {pct:.1f}% | elapsed {format_hms(elapsed)} | ETA {format_hms(eta)}")
+
+    _combine_chunks(chunk_outputs, output)
+    if verbose:
+        print(f"[Fillet align] combined {len(chunk_outputs)} chunk outputs -> {output}")
+        print(f"[Fillet align] done chunks: {chunks_done}/{chunks_total}; reused from resume: {resumed}")
+    return AlignResult(output=output, chunks_total=chunks_total, chunks_done=chunks_done, resumed_chunks=resumed)

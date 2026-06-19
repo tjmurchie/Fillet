@@ -1,0 +1,87 @@
+# Fillet — .gitignore
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+*.whl
+pip-wheel-metadata/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+coverage.xml
+*.cover
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Fillet output files — never commit data
+*.fillet
+*.fltmerge
+*.fltcomp
+*.viewer.sqlite
+*.last.maf
+*.last.maf.gz
+*.maf
+*.maf.gz
+*.done
+pipeline_runtime.json
+pipeline.log
+*.log
+
+# Large database / index files
+*.nsq
+*.nin
+*.nhr
+*.nsi
+*.nsd
+*.nto
+*.not
+*.nos
+*.nog
+*.ndb
+*.nal
+*.idx
+*.tsv.gz
+*.fasta.gz
+*.fastq.gz
+*.fa.gz
+*.fq.gz
+
+# LAST DB files
+*.des
+*.prj
+*.sds
+*.ssp
+*.suf
+*.tis
+*.bck
+
+# Editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Environment
+.env
+*.env

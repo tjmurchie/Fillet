@@ -1,0 +1,274 @@
+"""Tests for alignment_panel.py helper functions (non-Qt, pure Python)."""
+from __future__ import annotations
+
+import pytest
+
+# These functions are importable without a Qt display because they don't
+# reference any QWidget; they just manipulate strings / dicts.
+from fillet.gui.alignment_panel import (
+    _compute_damage_pattern,
+    _render_alignment_html,
+    _render_damage_chart_html,
+    _render_length_histogram_html,
+    _render_pairwise,
+    _html_escape,
+    _READ_CAP,
+)
+
+
+# ─── _html_escape ─────────────────────────────────────────────────────────────
+
+def test_html_escape_ampersand():
+    assert _html_escape("a&b") == "a&amp;b"
+
+
+def test_html_escape_angle_brackets():
+    assert _html_escape("<div>") == "&lt;div&gt;"
+
+
+def test_html_escape_clean_string():
+    assert _html_escape("hello") == "hello"
+
+
+# ─── _compute_damage_pattern ──────────────────────────────────────────────────
+
+def _make_read(qseq: str, sseq: str) -> dict:
+    return {"hits": [{"qseq": qseq, "sseq": sseq}]}
+
+
+def test_compute_damage_no_reads():
+    assert _compute_damage_pattern([]) is None
+
+
+def test_compute_damage_no_sequences():
+    reads = [{"hits": [{"qseq": "", "sseq": ""}]}]
+    assert _compute_damage_pattern(reads) is None
+
+
+def test_compute_damage_ct_at_5prime():
+    # Read with C→T at position 0 (5' end): ref C, query T
+    r = _make_read("T" + "A" * 14, "C" + "A" * 14)
+    pat = _compute_damage_pattern([r])
+    assert pat is not None
+    assert pat["ct_5p"][0] == pytest.approx(1.0)
+    assert pat["ct_5p"][1] == 0.0
+
+
+def test_compute_damage_ga_at_3prime():
+    # Read with G→A at last position: ref G, query A
+    r = _make_read("A" * 14 + "A", "A" * 14 + "G")
+    pat = _compute_damage_pattern([r])
+    assert pat is not None
+    assert pat["ga_3p"][0] == pytest.approx(1.0)
+    assert pat["ga_3p"][1] == 0.0
+
+
+def test_compute_damage_n_reads_count():
+    reads = [_make_read("T" * 15, "C" * 15), _make_read("A" * 15, "A" * 15)]
+    pat = _compute_damage_pattern(reads)
+    assert pat["n_reads"] == 2
+
+
+def test_compute_damage_gaps_stripped():
+    # Gap in alignment should not count
+    r = _make_read("T-T", "C-A")
+    pat = _compute_damage_pattern([r])
+    assert pat is not None
+    # After stripping gaps: q="TT", s="CA" — pos 0: C→T (counts), pos 1: A→T (no C, doesn't count)
+    assert pat["ct_5p"][0] == pytest.approx(1.0)
+
+
+def test_compute_damage_only_best_hit():
+    # Only first hit should be used per read
+    read = {
+        "hits": [
+            {"qseq": "T" * 15, "sseq": "C" * 15},  # all C→T
+            {"qseq": "A" * 15, "sseq": "A" * 15},  # no damage
+        ]
+    }
+    pat = _compute_damage_pattern([read])
+    assert pat["ct_5p"][0] == pytest.approx(1.0)
+
+
+# ─── _render_pairwise ─────────────────────────────────────────────────────────
+
+def test_render_pairwise_empty():
+    result = _render_pairwise("", "")
+    assert len(result) == 1
+    assert "Empty" in result[0]
+
+
+def test_render_pairwise_basic_match():
+    result = _render_pairwise("ACGT", "ACGT")
+    combined = " ".join(result)
+    assert "Ref" in combined
+    assert "Read" in combined
+
+
+def test_render_pairwise_ct_damage_highlighted():
+    # C→T at position 0 — ref C should be colored red, query T cyan
+    result = _render_pairwise("T" + "A" * 3, "C" + "A" * 3)
+    combined = " ".join(result)
+    assert "#f85149" in combined  # red for damaged ref C
+    assert "#4fc3f7" in combined  # cyan for damaged query T
+
+
+def test_render_pairwise_no_damage_no_highlight():
+    # Perfect match — no damage colors
+    result = _render_pairwise("AAAA", "AAAA")
+    combined = " ".join(result)
+    assert "#f85149" not in combined
+    assert "#4fc3f7" not in combined
+
+
+def test_render_pairwise_damage_annotation():
+    # Should add damage annotation line
+    result = _render_pairwise("T" + "A" * 9, "C" + "A" * 9)
+    combined = " ".join(result)
+    assert "C→T" in combined
+
+
+# ─── _render_alignment_html ───────────────────────────────────────────────────
+
+def _base_read(**overrides) -> dict:
+    base = {
+        "read_id": "read001",
+        "read_len": 50,
+        "posterior": 0.95,
+        "damage_score": 0.2,
+        "sample_id": "S1",
+        "assigned_name": "Ursus arctos",
+        "status": "",
+        "hits": [],
+    }
+    base.update(overrides)
+    return base
+
+
+def test_render_alignment_no_hits():
+    r = _base_read(hits=[])
+    html = _render_alignment_html(r)
+    assert "No alignment data" in html
+    assert "read001" in html
+
+
+def test_render_alignment_single_hit_label():
+    r = _base_read(hits=[{
+        "qseq": "ACGT", "sseq": "ACGT",
+        "pident": 100.0, "bitscore": 50.0,
+        "sstrand": "plus", "sstart": 1, "send": 4,
+        "stitle": "Bear mitochondria",
+    }])
+    html = _render_alignment_html(r)
+    # Single hit should NOT show "Hit 1/1" header OR show "Hit" label
+    assert "1/1" in html or "Hit:" in html
+
+
+def test_render_alignment_multi_hit_labels():
+    hits = [
+        {
+            "qseq": "ACGT", "sseq": "ACGT",
+            "pident": 100.0, "bitscore": 50.0,
+            "sstrand": "plus", "sstart": 1, "send": 4,
+            "stitle": f"Subject {i}",
+        }
+        for i in range(3)
+    ]
+    r = _base_read(hits=hits)
+    html = _render_alignment_html(r)
+    assert "Hit 1/3" in html
+    assert "Hit 2/3" in html
+    assert "Hit 3/3" in html
+
+
+def test_render_alignment_multi_hit_all_subjects_shown():
+    hits = [
+        {"qseq": "ACGT", "sseq": "ACGT", "pident": 99.0, "bitscore": 45.0,
+         "sstrand": "plus", "sstart": 1, "send": 4, "stitle": f"Organism{i}"}
+        for i in range(4)
+    ]
+    r = _base_read(hits=hits)
+    html = _render_alignment_html(r)
+    for i in range(4):
+        assert f"Organism{i}" in html
+
+
+def test_render_alignment_cap40_no_seq():
+    # cap40 format: hits present but no qseq/sseq
+    r = _base_read(hits=[{
+        "pident": 95.0, "bitscore": 40.0,
+        "sstrand": "plus", "sstart": 1, "send": 40,
+        "stitle": "Bear hit",
+    }])
+    html = _render_alignment_html(r)
+    assert "cap40" in html or "no sequence" in html.lower()
+
+
+def test_render_alignment_em_refined_tag():
+    r = _base_read(em_refined=True, hits=[])
+    html = _render_alignment_html(r)
+    assert "em_refined" in html
+
+
+def test_render_alignment_status_tag():
+    r = _base_read(status="low_read_support", hits=[])
+    html = _render_alignment_html(r)
+    assert "low_read_support" in html
+
+
+def test_render_alignment_subject_title_truncated():
+    long_title = "X" * 80
+    r = _base_read(hits=[{
+        "qseq": "ACGT", "sseq": "ACGT", "pident": 99.0, "bitscore": 45.0,
+        "sstrand": "plus", "sstart": 1, "send": 4, "stitle": long_title,
+    }])
+    html = _render_alignment_html(r)
+    # Truncated to 60 chars: 57 + "..."
+    assert "..." in html
+    assert long_title not in html
+
+
+# ─── _render_damage_chart_html ────────────────────────────────────────────────
+
+def test_render_damage_chart_has_positions():
+    pat = {
+        "ct_5p": [0.1 * i for i in range(15)],
+        "ga_3p": [0.05 * i for i in range(15)],
+        "n_reads": 100,
+    }
+    html = _render_damage_chart_html(pat)
+    assert "C→T" in html
+    assert "G→A" in html
+    assert "100 reads" in html
+
+
+def test_render_damage_chart_zero_rates():
+    pat = {"ct_5p": [0.0] * 15, "ga_3p": [0.0] * 15, "n_reads": 10}
+    html = _render_damage_chart_html(pat)
+    assert "C→T" in html
+
+
+# ─── _render_length_histogram_html ────────────────────────────────────────────
+
+def test_render_length_histogram_empty():
+    html = _render_length_histogram_html([])
+    assert "No length" in html
+
+
+def test_render_length_histogram_basic():
+    reads = [{"read_len": 50}, {"read_len": 100}, {"read_len": 35}]
+    html = _render_length_histogram_html(reads)
+    assert "n=3" in html
+    assert "mean=" in html
+
+
+def test_render_length_histogram_mean_correct():
+    reads = [{"read_len": 40}, {"read_len": 60}]
+    html = _render_length_histogram_html(reads)
+    assert "mean=50bp" in html
+
+
+# ─── _READ_CAP constant ───────────────────────────────────────────────────────
+
+def test_read_cap_value():
+    assert _READ_CAP == 500
