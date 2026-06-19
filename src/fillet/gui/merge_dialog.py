@@ -76,7 +76,7 @@ def _detect_sample_info(db_path: str, sample_id: str) -> _SampleInfo:
     info = _SampleInfo(db_path=db_path, sample_id=sample_id)
     sqlite_dir = Path(db_path).parent
 
-    # pipeline_runtime.json lives in the run outdir; SQLite is {outdir}/{sample_id}.viewer.sqlite
+    # pipeline_runtime.json lives in the run outdir; .fillet is in Libraries/{sample_id}.fillet
     candidates = [
         sqlite_dir / "pipeline_runtime.json",
         sqlite_dir.parent / "pipeline_runtime.json",
@@ -577,7 +577,7 @@ class MergeWizardDialog(QDialog):
         path_row = QHBoxLayout()
         path_row.addWidget(QLabel("Output file:"))
         self._path_edit = QLineEdit()
-        self._path_edit.setPlaceholderText("merged_sample.viewer.sqlite")
+        self._path_edit.setPlaceholderText("merged_sample.fillet")
         browse = QPushButton("Browse…")
         browse.clicked.connect(self._browse_out)
         path_row.addWidget(self._path_edit, 1)
@@ -623,7 +623,7 @@ class MergeWizardDialog(QDialog):
     def _add_extra_db(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "Open viewer SQLite", "",
-            "Fillet viewer SQLite (*.viewer.sqlite *.sqlite);;All files (*)"
+            "Fillet viewer (*.fillet *.viewer.sqlite *.sqlite);;All files (*)"
         )
         if not path:
             return
@@ -643,8 +643,8 @@ class MergeWizardDialog(QDialog):
 
     def _browse_out(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save merged SQLite as…", "merged_sample.viewer.sqlite",
-            "Fillet viewer SQLite (*.viewer.sqlite);;All files (*)"
+            self, "Save merged database as…", "merged_sample.fillet",
+            "Fillet viewer (*.fillet);;All files (*)"
         )
         if path:
             self._path_edit.setText(path)

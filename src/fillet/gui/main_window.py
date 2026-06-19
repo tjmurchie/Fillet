@@ -4645,13 +4645,13 @@ class FilletMainWindow(QMainWindow):
         fm.addSeparator()
         act_add = QAction("&Add samples from database…", self)
         act_add.setShortcut(QKeySequence("Ctrl+Shift+O"))
-        act_add.setToolTip("Merge another .viewer.sqlite into the current view")
+        act_add.setToolTip("Merge another .fillet database into the current view")
         act_add.triggered.connect(self.open_additional_db)
         fm.addAction(act_add)
 
         self._act_save_merged = QAction("&Save combined database…", self)
         self._act_save_merged.setEnabled(False)
-        self._act_save_merged.setToolTip("Save the current merged view as a new .viewer.sqlite")
+        self._act_save_merged.setToolTip("Save the current merged view as a new .fillet database")
         self._act_save_merged.triggered.connect(self.save_merged_db)
         fm.addAction(self._act_save_merged)
 
@@ -5400,7 +5400,7 @@ class FilletMainWindow(QMainWindow):
             _wl.addWidget(_slbl)
         self._welcome_hint = QLabel(
             "<p style='color:#7890a0; font-size:13pt; text-align:center;'>"
-            "Drop a <code style='color:#3498e0;'>.viewer.sqlite</code> file here,<br>"
+            "Drop a <code style='color:#3498e0;'>.fillet</code> file here,<br>"
             "or use <b>File → Open</b> to load results.</p>"
         )
         self._welcome_hint.setAlignment(Qt.AlignCenter)
@@ -6117,7 +6117,7 @@ class FilletMainWindow(QMainWindow):
         start_dir = self._settings.value("mainWindow/lastOpenDir", "")
         path = _open_file_with_path_bar(
             self, "Load sample(s)", str(start_dir),
-            "Fillet viewer (*.viewer.sqlite *.sqlite);;All files (*)",
+            "Fillet viewer (*.fillet *.viewer.sqlite *.sqlite);;All files (*)",
         )
         if not path:
             return
@@ -6643,7 +6643,7 @@ class FilletMainWindow(QMainWindow):
             return False
 
     def open_additional_db(self) -> None:
-        """Merge another .viewer.sqlite into the current in-memory view."""
+        """Merge another .fillet into the current in-memory view."""
         if self._db is None:
             QMessageBox.information(
                 self, "No database open",
@@ -6653,7 +6653,7 @@ class FilletMainWindow(QMainWindow):
         start = self._settings.value("mainWindow/lastOpenDir", "")
         path, _ = QFileDialog.getOpenFileName(
             self, "Add samples from database", str(start),
-            "Fillet viewer (*.viewer.sqlite *.sqlite);;All files (*)",
+            "Fillet viewer (*.fillet *.viewer.sqlite *.sqlite);;All files (*)",
         )
         if not path:
             return
@@ -6749,7 +6749,7 @@ class FilletMainWindow(QMainWindow):
         self._status_label.setText("Error merging database")
 
     def save_merged_db(self) -> None:
-        """Save the current merged in-memory view as a new .viewer.sqlite on disk."""
+        """Save the current merged in-memory view as a new .fillet database on disk."""
         if self._db is None or len(self._merged_sources) < 2:
             QMessageBox.information(self, "Nothing to save",
                                     "Load multiple databases first to create a combined view.")
@@ -6757,7 +6757,7 @@ class FilletMainWindow(QMainWindow):
         start = self._settings.value("mainWindow/lastSaveDir", "")
         path, _ = QFileDialog.getSaveFileName(
             self, "Save combined database", str(start),
-            "Fillet viewer (*.viewer.sqlite);;All files (*)",
+            "Fillet viewer (*.fillet);;All files (*)",
         )
         if not path:
             return

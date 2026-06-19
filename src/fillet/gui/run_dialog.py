@@ -681,9 +681,10 @@ class ReclassifySubtreeDialog(QDialog):
     def _on_done(self, outdir: str) -> None:
         self._progress.setVisible(False)
         import glob
-        hits = glob.glob(str(Path(outdir) / "*.viewer.sqlite"))
+        hits = (glob.glob(str(Path(outdir) / "*.fillet"))
+                or glob.glob(str(Path(outdir) / "*.viewer.sqlite")))
         if hits:
             self.result_sqlite = hits[0]
             self.accept()
         else:
-            self._log.append("<b style='color:orange'>Done but no .viewer.sqlite found in output directory.</b>")
+            self._log.append("<b style='color:orange'>Done but no .fillet file found in output directory.</b>")

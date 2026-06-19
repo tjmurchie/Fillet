@@ -389,12 +389,12 @@ def build_parser() -> argparse.ArgumentParser:
                          "Columns: name, depth_cm, median_BP, lo68, hi68, lo95, hi95.")
 
     sv = sub.add_parser("serve-viewer", help="Serve a SQLite-backed Fillet viewer locally in your browser.")
-    sv.add_argument("--db", required=True, help="Fillet .viewer.sqlite database from classify/workflow/view.")
+    sv.add_argument("--db", required=True, help="Fillet .fillet database from classify/metagenome/batch.")
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8765)
 
     g = sub.add_parser("gui", help="Launch the Fillet interactive GUI viewer (requires PyQt6).")
-    g.add_argument("db", nargs="?", help="Optional .viewer.sqlite database to open on startup.")
+    g.add_argument("db", nargs="?", help="Optional .fillet database to open on startup.")
 
     # ── build-db ──────────────────────────────────────────────────────────────
     bd = sub.add_parser(
@@ -877,7 +877,7 @@ Example:
     dcv.add_argument(
         "--sample-dir", required=True, dest="sample_dir", metavar="DIR",
         help="Fillet output directory containing *.taxon_summary.tsv and *.read_assignments.tsv. "
-             "Also reads/updates *.viewer.sqlite if present.",
+             "Also reads/updates *.fillet if present (falls back to *.viewer.sqlite).",
     )
     dcv.add_argument(
         "--clades", nargs="+", dest="clades", metavar="TAXON",
@@ -954,20 +954,20 @@ Example:
 
     mg = sub.add_parser(
         "merge",
-        help="Merge two or more Fillet viewer databases (.viewer.sqlite) into one.",
+        help="Merge two or more Fillet databases (.fillet) into one.",
     )
     mg.add_argument(
         "--input", "-i",
         nargs="+",
         required=True,
         metavar="DB",
-        help="Two or more .viewer.sqlite files to merge (in order; first DB's taxonomy wins).",
+        help="Two or more .fillet files to merge (in order; first DB's taxonomy wins).",
     )
     mg.add_argument(
         "--output", "-o",
         required=True,
         metavar="OUT",
-        help="Path for the merged output .viewer.sqlite.",
+        help="Path for the merged output .fillet file.",
     )
     mg.add_argument(
         "--select-samples", nargs="+", metavar="SAMPLE",
@@ -984,6 +984,21 @@ Example:
         help="Show batch progress summary without re-running.",
     )
     bs.add_argument("--outdir", "-o", required=True, help="Batch output directory (contains batch_progress.json).")
+
+    # ── migrate-output ─────────────────────────────────────────────────────────
+    mig = sub.add_parser(
+        "migrate-output",
+        help="Migrate a pre-v0.9 Fillet output directory to the v0.9 directory layout.",
+        description=(
+            "Moves *.viewer.sqlite files into Libraries/ and renames them to *.fillet. "
+            "Moves per-sample subdirectories into RunData/. Creates Analyses/, Metadata/, "
+            "Comparisons/, and Merged-Replicates/ directories. All moves are non-destructive "
+            "(originals are only removed after successful copy). Use --dry-run to preview."
+        ),
+    )
+    mig.add_argument("outdir", metavar="OUTDIR", help="Batch or metagenome output directory to migrate.")
+    mig.add_argument("--dry-run", action="store_true", default=False,
+                     help="Print what would be moved without making changes.")
 
     # ── update-taxonomy ────────────────────────────────────────────────────────
     ut = sub.add_parser(
@@ -1087,7 +1102,7 @@ on every library listed in a metadata Excel/TSV/CSV file.
 Each library gets a numbered output directory (01_LibraryID/, 02_LibraryID/, ...).
 Progress is checkpointed after every sample so the batch can be resumed if interrupted.
 A live stats spreadsheet (batch_stats.tsv / .xlsx) is updated after each sample.
-At the end, all SQLite viewer databases are merged into batch.merged.viewer.sqlite.
+At the end, all Fillet databases are merged into Comparisons/batch.fltcomp.
 
 Metadata file format (one row per library):
   Required columns:  library_id, r1_path, platform
@@ -1411,7 +1426,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         write_viewer_json(payload, outdir / f"{args.prefix}.viewer.json")
         write_viewer_html(payload, outdir / f"{args.prefix}.viewer.html")
     if getattr(args, "sqlite_viewer", True):
-        sqlite_path = outdir / f"{args.prefix}.viewer.sqlite"
+        sqlite_path = outdir / f"{args.prefix}.fillet"
         _dark_tsv = outdir / "dark_taxids.tsv"
         write_viewer_sqlite(sqlite_path, tax, assignments, summaries,
                             nodes_dmp_path=getattr(args, "nodes", None),
@@ -1423,8 +1438,8 @@ def cmd_classify(args: argparse.Namespace) -> int:
     if not args.no_viewer:
         print(f"[Fillet] Wrote: {outdir / (args.prefix + '.viewer.html')}")
     if getattr(args, "sqlite_viewer", True):
-        print(f"[Fillet] Wrote: {outdir / (args.prefix + '.viewer.sqlite')}")
-        print(f"[Fillet] Serve large viewer with: fillet serve-viewer --db {outdir / (args.prefix + '.viewer.sqlite')} --port 8765")
+        print(f"[Fillet] Wrote: {outdir / (args.prefix + '.fillet')}")
+        print(f"[Fillet] Serve large viewer with: fillet serve-viewer --db {outdir / (args.prefix + '.fillet')} --port 8765")
     return 0
 
 
@@ -2558,8 +2573,8 @@ def cmd_deconvolve(args: argparse.Namespace) -> int:
     print(f"[fillet deconvolve] {len(deconv_results)} clade(s) deconvolved in {elapsed:.1f}s")
     print(f"[fillet deconvolve] Wrote: {deconv_path}")
 
-    # Update SQLite viewer if present
-    sqlite_files = sorted(sample_dir.glob("*.viewer.sqlite"))
+    # Update Fillet viewer if present (.fillet is primary; .viewer.sqlite for legacy)
+    sqlite_files = sorted(sample_dir.glob("*.fillet")) or sorted(sample_dir.glob("*.viewer.sqlite"))
     if sqlite_files:
         from .viewer_sqlite import update_deconvolution_in_sqlite
         sqlite_path = sqlite_files[0]
@@ -2619,6 +2634,88 @@ def cmd_plausibility(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_migrate_output(args: argparse.Namespace) -> int:
+    """Migrate a pre-v0.9 output directory to the v0.9 layout."""
+    import shutil as _shutil
+    outdir = Path(args.outdir)
+    if not outdir.is_dir():
+        print(f"Error: {outdir} is not a directory.", file=sys.stderr)
+        return 1
+
+    dry = args.dry_run
+    tag = "[dry-run] " if dry else ""
+    moved = 0
+    errors = 0
+
+    # 1. Create standard v0.9 directories
+    from .metagenome import (
+        _DIR_LIBRARIES, _DIR_RUNDATA, _DIR_ANALYSES,
+        _DIR_METADATA, _DIR_COMPS, _DIR_MERGED,
+        FILLET_EXT,
+    )
+    for d in (_DIR_LIBRARIES, _DIR_RUNDATA, _DIR_ANALYSES,
+              _DIR_METADATA, _DIR_COMPS, _DIR_MERGED):
+        dest = outdir / d
+        if not dest.exists():
+            print(f"{tag}mkdir  {dest}")
+            if not dry:
+                dest.mkdir(parents=True, exist_ok=True)
+
+    # 2. Rename *.viewer.sqlite → Libraries/*.fillet
+    lib_dir = outdir / _DIR_LIBRARIES
+    for old_sqlite in sorted(outdir.glob("*/*.viewer.sqlite")):
+        stem = old_sqlite.stem.replace(".viewer", "")
+        new_path = lib_dir / f"{stem}{FILLET_EXT}"
+        print(f"{tag}rename  {old_sqlite.relative_to(outdir)}  →  Libraries/{new_path.name}")
+        if not dry:
+            try:
+                _shutil.copy2(old_sqlite, new_path)
+                old_sqlite.unlink()
+                moved += 1
+            except Exception as exc:
+                print(f"  Error: {exc}", file=sys.stderr)
+                errors += 1
+
+    for old_sqlite in sorted(outdir.glob("*.viewer.sqlite")):
+        stem = old_sqlite.stem.replace(".viewer", "")
+        new_path = lib_dir / f"{stem}{FILLET_EXT}"
+        print(f"{tag}rename  {old_sqlite.name}  →  Libraries/{new_path.name}")
+        if not dry:
+            try:
+                _shutil.copy2(old_sqlite, new_path)
+                old_sqlite.unlink()
+                moved += 1
+            except Exception as exc:
+                print(f"  Error: {exc}", file=sys.stderr)
+                errors += 1
+
+    # 3. Move per-sample subdirs into RunData/ (skip the new standard dirs)
+    run_dir = outdir / _DIR_RUNDATA
+    skip = {_DIR_LIBRARIES, _DIR_RUNDATA, _DIR_ANALYSES,
+            _DIR_METADATA, _DIR_COMPS, _DIR_MERGED}
+    for sub in sorted(outdir.iterdir()):
+        if not sub.is_dir() or sub.name in skip:
+            continue
+        # Only move directories that look like numbered sample dirs
+        if not (sub.name[0].isdigit() or (len(sub.name) > 3 and "_" in sub.name)):
+            continue
+        dest = run_dir / sub.name
+        print(f"{tag}move    {sub.name}/  →  RunData/{sub.name}/")
+        if not dry:
+            try:
+                _shutil.move(str(sub), str(dest))
+                moved += 1
+            except Exception as exc:
+                print(f"  Error: {exc}", file=sys.stderr)
+                errors += 1
+
+    print()
+    print(f"Migration {'preview' if dry else 'complete'}: {moved} item(s) moved, {errors} error(s).")
+    if dry:
+        print("Re-run without --dry-run to apply changes.")
+    return 0 if errors == 0 else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -2667,6 +2764,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"NT accession index written: {out}", file=__import__("sys").stderr)
         return 0
+    if args.cmd == "migrate-output":
+        return cmd_migrate_output(args)
     if args.cmd == "merge":
         from .viewer_sqlite import merge_viewer_dbs
         if len(args.input) < 2:

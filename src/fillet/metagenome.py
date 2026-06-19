@@ -42,6 +42,82 @@ from .builddb import expand_taxids, filter_seeds_by_rank, extract_sequences_blas
 from .progress import PipelineDisplay, BatchSamplesDisplay, hms
 
 
+FILLET_EXT = ".fillet"       # single-sample viewer database
+FLTCOMP_EXT = ".fltcomp"    # cross-sample comparison database
+FLTMERGE_EXT = ".fltmerge"  # merged-replicate database
+
+# Standard sub-directory names under a batch/sample outdir
+_DIR_LIBRARIES = "Libraries"
+_DIR_RUNDATA   = "RunData"
+_DIR_ANALYSES  = "Analyses"
+_DIR_METADATA  = "Metadata"
+_DIR_COMPS     = "Comparisons"
+_DIR_MERGED    = "Merged-Replicates"
+
+
+class _SampleDirs:
+    """Derived paths for v0.9 output directory structure.
+
+    All intermediate files (preprocessing, screening, alignment) live under
+    RunData/<sample_id>/ so they do not clutter the top-level outdir and can
+    be archived or deleted without affecting the self-contained .fillet file.
+    """
+    __slots__ = (
+        "run_dir", "lib_dir", "analyses_dir", "metadata_dir",
+        "logs_dir", "prep_dir", "screen_dir", "align_dir",
+        "fillet_path", "prep_log", "screen_log", "build_log",
+        "maf_path", "align_work", "last_db_prefix",
+    )
+
+    def __init__(self, outdir: Path, sample_id: str) -> None:
+        self.run_dir      = outdir / _DIR_RUNDATA / sample_id
+        self.lib_dir      = outdir / _DIR_LIBRARIES
+        self.analyses_dir = outdir / _DIR_ANALYSES
+        self.metadata_dir = outdir / _DIR_METADATA
+        self.logs_dir     = self.run_dir / "logs"
+        self.prep_dir     = self.run_dir / "preprocessing"
+        self.screen_dir   = self.run_dir / "screening"
+        self.align_dir    = self.run_dir / "alignment"
+        self.fillet_path  = self.lib_dir / f"{sample_id}{FILLET_EXT}"
+        self.prep_log     = self.logs_dir / "preprocessing.log"
+        self.screen_log   = self.logs_dir / "screening.log"
+        self.build_log    = self.logs_dir / "builddb.log"
+        self.maf_path     = self.align_dir / f"{sample_id}.last.maf"
+        self.align_work   = self.align_dir / f"{sample_id}.align_work"
+        self.last_db_prefix = self.align_dir / "subset_last_db" / sample_id
+
+    def makedirs(self) -> None:
+        for d in (
+            self.run_dir, self.lib_dir, self.analyses_dir, self.metadata_dir,
+            self.logs_dir, self.prep_dir, self.screen_dir, self.align_dir,
+            self.last_db_prefix.parent,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+
+def _setup_batch_dirs(outdir: Path) -> None:
+    """Pre-create the top-level v0.9 batch directory structure."""
+    for d in (
+        outdir / _DIR_LIBRARIES,
+        outdir / _DIR_RUNDATA,
+        outdir / _DIR_ANALYSES,
+        outdir / _DIR_METADATA,
+        outdir / _DIR_COMPS,
+        outdir / _DIR_MERGED,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def _find_existing(new_path: Path, *legacy_paths: Path) -> Path:
+    """Return new_path if it exists, else the first legacy path that exists, else new_path."""
+    if new_path.exists():
+        return new_path
+    for lp in legacy_paths:
+        if lp.exists():
+            return lp
+    return new_path
+
+
 def _load_taxids_from_file(path: str | Path) -> Set[str]:
     taxids: Set[str] = set()
     with open(path, "r", encoding="utf-8") as fh:
@@ -112,14 +188,16 @@ def run_screening_phase(
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
+    _sdirs = _SampleDirs(outdir, sample_id)
+    _sdirs.makedirs()
     result: Dict[str, Any] = {"preprocess_stats": {}}
 
     do_preprocess = fastq_r1 is not None or bam is not None
 
     # ── Stage 0: Preprocessing ────────────────────────────────────────────────
     if do_preprocess:
-        prep_outdir = outdir / "preprocessing"
-        prep_log = outdir / "preprocessing.log"
+        prep_outdir = _sdirs.prep_dir
+        prep_log = _sdirs.prep_log
         if verbose:
             print(f"  [{sample_id}] Stage 0: preprocessing ...", flush=True)
         from .preprocessing import preprocess_reads, find_preprocessor
@@ -161,8 +239,8 @@ def run_screening_phase(
     else:
         if not kraken_db:
             raise ValueError(f"[{sample_id}] --kraken-db is required unless --taxid-file is given")
-        screen_outdir = outdir / "screening"
-        screen_log = outdir / "screening.log"
+        screen_outdir = _sdirs.screen_dir
+        screen_log = _sdirs.screen_log
         if verbose:
             print(f"  [{sample_id}] Stage 1: Kraken2 screening ...", flush=True)
         from .krakenutils import screen_reads
@@ -318,6 +396,8 @@ def run_metagenome_pipeline(
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
+    _dirs = _SampleDirs(outdir, sample_id)
+    _dirs.makedirs()
 
     # Auto-select bundled training file if not provided
     if last_train_file is None:
@@ -343,7 +423,10 @@ def run_metagenome_pipeline(
         # Resuming after preprocessing — query must be given or discoverable
         do_preprocess = False
         if query is None:
-            _auto_q = Path(outdir) / "preprocessing" / f"{sample_id}.dedup.fasta"
+            _auto_q = _find_existing(
+                _dirs.prep_dir / f"{sample_id}.dedup.fasta",
+                outdir / "preprocessing" / f"{sample_id}.dedup.fasta",  # legacy path
+            )
             if _auto_q.exists():
                 query = _auto_q
             else:
@@ -363,12 +446,21 @@ def run_metagenome_pipeline(
 
     # Pre-resolve last_db_prefix and MAF path (needed even for skipped stages)
     if last_db_prefix is None:
-        last_db_prefix = Path(outdir) / "subset_last_db" / sample_id
+        _legacy_db = outdir / "subset_last_db" / sample_id
+        if _db_exists(_dirs.last_db_prefix):
+            last_db_prefix = _dirs.last_db_prefix
+        elif _db_exists(_legacy_db):
+            last_db_prefix = _legacy_db  # backward compat: pre-v0.9 flat layout
+        else:
+            last_db_prefix = _dirs.last_db_prefix
     last_db_prefix = Path(last_db_prefix)
 
     _override_maf: Optional[Path] = None
     if _from == 4:
-        _override_maf = Path(maf_path) if maf_path else Path(outdir) / f"{sample_id}.last.maf"
+        _override_maf = Path(maf_path) if maf_path else _find_existing(
+            _dirs.maf_path,
+            outdir / f"{sample_id}.last.maf",  # legacy path
+        )
         if not _override_maf.exists():
             raise FileNotFoundError(
                 f"--from-stage classify requires an existing MAF file.\n"
@@ -418,7 +510,8 @@ def run_metagenome_pipeline(
         "bam": str(bam) if bam else None,
         "query": str(query) if query else None,
         "kraken_db": str(kraken_db) if kraken_db else None,
-        "maf_path": str(outdir / f"{sample_id}.last.maf"),
+        "maf_path": str(_dirs.maf_path),
+        "fillet_path": str(_dirs.fillet_path),
     }
     try:
         _prior = {}
@@ -457,8 +550,8 @@ def run_metagenome_pipeline(
     # ── STAGE 0: FASTQ / BAM preprocessing ───────────────────────────────────
     if do_preprocess:
         stage += 1
-        prep_outdir = outdir / "preprocessing"
-        prep_log = outdir / "preprocessing.log"
+        prep_outdir = _dirs.prep_dir
+        prep_log = _dirs.prep_log
         prep_label = "BAM → FASTA" if bam else ("Paired-end FASTQ preprocessing" if fastq_r2 else "Single-end FASTQ preprocessing")
 
         if verbose:
@@ -516,7 +609,7 @@ def run_metagenome_pipeline(
         # that runs inside preprocess_reads for FASTQ inputs.
         if adapter_check and _from <= 0:
             from .preprocessing import filter_adapters_fasta
-            prep_outdir = outdir / "preprocessing"
+            prep_outdir = _dirs.prep_dir
             prep_outdir.mkdir(parents=True, exist_ok=True)
             checked_fasta = prep_outdir / f"{sample_id}.adapter-checked.fasta"
             done_flag = prep_outdir / f"{sample_id}.adapter-checked.done"
@@ -556,8 +649,8 @@ def run_metagenome_pipeline(
         if do_screening:
             if not kraken_db:
                 raise ValueError("--kraken-db is required unless --taxid-file is given")
-            screen_outdir = outdir / "screening"
-            screen_log = outdir / "screening.log"
+            screen_outdir = _dirs.screen_dir
+            screen_log = _dirs.screen_log
 
             if verbose:
                 disp.stage_start(stage, "Taxonomic screening")
@@ -632,9 +725,15 @@ def run_metagenome_pipeline(
         if taxid_file:
             raw_taxids = _load_taxids_from_file(taxid_file)
         else:
-            _auto_report = outdir / "screening" / f"{sample_id}.krakenuniq.report.txt"
+            _auto_report = _find_existing(
+                _dirs.screen_dir / f"{sample_id}.krakenuniq.report.txt",
+                outdir / "screening" / f"{sample_id}.krakenuniq.report.txt",  # legacy
+            )
             if not _auto_report.exists():
-                _auto_report = outdir / "screening" / f"{sample_id}.kraken2.report.txt"
+                _auto_report = _find_existing(
+                    _dirs.screen_dir / f"{sample_id}.kraken2.report.txt",
+                    outdir / "screening" / f"{sample_id}.kraken2.report.txt",  # legacy
+                )
             if _auto_report.exists():
                 from .krakenutils import parse_krakenuniq_report
                 raw_taxids = parse_krakenuniq_report(
@@ -685,7 +784,7 @@ def run_metagenome_pipeline(
         if not blast_db_dir and not custom_ref_fastas:
             raise ValueError("--blast-db-dir or --custom-ref-fasta is required to build the LAST database")
 
-        build_log = outdir / "builddb.log"
+        build_log = _dirs.build_log
         fasta_path = last_db_prefix.parent / (last_db_prefix.name + ".combined.fa")
         fasta_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -887,12 +986,12 @@ def run_metagenome_pipeline(
                         min_seq_length=min_ref_length,
                         ref_mode=ref_mode,
                         nt_index_path=nt_index_path,
-                        dark_taxids_tsv=outdir / "dark_taxids.tsv",
+                        dark_taxids_tsv=_dirs.align_dir / "dark_taxids.tsv",
                         dedup_similarity=dedup_similarity,
                         taxon_kingdoms=_taxon_kingdoms,
                         mask_cp_ir=(_taxon_kingdoms is not None),
                     )
-                    _dark_tsv = outdir / "dark_taxids.tsv"
+                    _dark_tsv = _dirs.align_dir / "dark_taxids.tsv"
                     if _dark_tsv.exists() and _dark_tsv.stat().st_size > 0:
                         _n_dark = sum(1 for _l in open(_dark_tsv, encoding="utf-8") if _l.strip() and not _l.startswith("taxid"))
                         if verbose:
@@ -971,8 +1070,8 @@ def run_metagenome_pipeline(
 
     # ── STAGE: LAST alignment ────────────────────────────────────────────────
     # Pre-resolve MAF path (used by both alignment stage and classification)
-    aligned = _override_maf or outdir / f"{sample_id}.last.maf"
-    align_workdir = outdir / f"{sample_id}.align_work"
+    aligned = _override_maf or _dirs.maf_path
+    align_workdir = _dirs.align_work
 
     if _from <= 3:
         stage += 1
@@ -1132,8 +1231,9 @@ def run_metagenome_pipeline(
 
     cmd_classify(classify_args)
 
-    sqlite_path = outdir / f"{sample_id}.viewer.sqlite"
+    sqlite_path = _dirs.fillet_path
     result["sqlite_path"] = str(sqlite_path) if sqlite_path.exists() else None
+    result["fillet_path"] = result["sqlite_path"]  # alias with new name
 
     # Parse classify output for BatchStats
     assign_path = outdir / f"{sample_id}.read_assignments.tsv"
@@ -1163,8 +1263,8 @@ def run_metagenome_pipeline(
 
     if verbose:
         disp.stage_done(stage, "RELIC-LCA classification", [
-            f"SQLite viewer:  {sqlite_path}" if sqlite_path.exists() else "Classification complete.",
-            f"Serve with:     fillet serve-viewer --db {sqlite_path}" if sqlite_path.exists() else "",
+            f"Fillet viewer:  {sqlite_path}" if sqlite_path.exists() else "Classification complete.",
+            f"Open with:      fillet gui {sqlite_path}" if sqlite_path.exists() else "",
         ])
 
         n_screener = result.get("taxids_from_screener")
@@ -1180,7 +1280,7 @@ def run_metagenome_pipeline(
             f"Reads assigned:   {n_assigned:,}" if isinstance(n_assigned, int) else "",
             f"Taxa with reads:  {n_taxa:,}" if isinstance(n_taxa, int) else "",
             f"Mean damage:      {mean_dmg:.4f}" if isinstance(mean_dmg, float) else "",
-            f"SQLite viewer:    {result.get('sqlite_path') or 'N/A'}",
+            f"Fillet viewer:    {result.get('sqlite_path') or 'N/A'}",
         ])
 
     return result
@@ -1287,12 +1387,21 @@ def run_batch_metagenome_pipeline(
         sid = s["sample_id"]
         outdir = Path(s["outdir"])
 
-        # Check for an existing screening report to avoid re-running KrakenUniq
-        report = outdir / "screening" / f"{sid}.krakenuniq.report.txt"
+        # Check for an existing screening report (new path first, legacy fallback)
+        _sdirs2 = _SampleDirs(outdir, sid)
+        report = _find_existing(
+            _sdirs2.screen_dir / f"{sid}.krakenuniq.report.txt",
+            outdir / "screening" / f"{sid}.krakenuniq.report.txt",
+        )
         if not report.exists():
-            report = outdir / "screening" / f"{sid}.kraken2.report.txt"
-
-        auto_query = s.get("query") or str(outdir / "preprocessing" / f"{sid}.dedup.fasta")
+            report = _find_existing(
+                _sdirs2.screen_dir / f"{sid}.kraken2.report.txt",
+                outdir / "screening" / f"{sid}.kraken2.report.txt",
+            )
+        auto_query = s.get("query") or str(_find_existing(
+            _sdirs2.prep_dir / f"{sid}.dedup.fasta",
+            outdir / "preprocessing" / f"{sid}.dedup.fasta",
+        ))
         if report.exists() and Path(auto_query).exists():
             from .krakenutils import parse_krakenuniq_report
             raw_taxids = parse_krakenuniq_report(

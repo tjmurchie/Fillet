@@ -550,8 +550,9 @@ class TestReturnDict:
         outdir = tmp_path / "out"
 
         def _write_sqlite(*a, **kw):
-            outdir.mkdir(parents=True, exist_ok=True)
-            (outdir / "test_sample.viewer.sqlite").touch()
+            lib_dir = outdir / "Libraries"
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            (lib_dir / "test_sample.fillet").touch()
 
         mocks["classify"].side_effect = _write_sqlite
 
@@ -559,7 +560,7 @@ class TestReturnDict:
         result = run_metagenome_pipeline(**pipeline_kwargs)
 
         assert result["sqlite_path"] is not None
-        assert result["sqlite_path"].endswith(".viewer.sqlite")
+        assert result["sqlite_path"].endswith(".fillet")
 
 
 # ---------------------------------------------------------------------------

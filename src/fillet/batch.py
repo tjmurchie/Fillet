@@ -26,26 +26,32 @@ Usage::
       --names /data/taxonomy/names.dmp \\
       --threads 32 --resume -y
 
-Directory layout::
+Directory layout (v0.9+)::
 
     outdir/
-      batch_progress.json       — per-sample status (pending/screened/complete/failed)
-      batch_stats.tsv           — live-updated stats for all samples
-      batch_stats.xlsx          — same, Excel format (if openpyxl installed)
-      batch_metadata_copy.tsv   — copy of input metadata for audit trail
-      shared_last_db/           — single shared LAST DB (two-phase mode)
-        batch_shared.combined.fa
-        batch_shared.suf  ...
-        batch_union_taxids.txt
-      01_NHB-7-Lib1/            — outputs for library 1
-        preprocessing/
-        screening/
-        NHB-7-Lib1.last.maf
-        NHB-7-Lib1.viewer.sqlite
-      02_Blank-01/
-      ...
-      batch.merged.viewer.sqlite   — all samples merged (created at end)
-      batch.merged_samples.tsv     — sample manifest for merged DB
+      Libraries/                    — self-contained .fillet viewer databases
+        NHB-7-Lib1.fillet
+        Blank-01.fillet
+        ...
+      Comparisons/                  — cross-sample comparison files
+        batch.fltcomp               — all samples in one comparison view
+      Merged-Replicates/            — merged-replicate files (if defined in metadata)
+      Analyses/                     — default export target for plots and reports
+      Metadata/                     — pipeline parameters, software versions, manifests
+        batch_metadata_copy.tsv
+        software_versions.tsv
+      RunData/                      — intermediate pipeline files per sample
+        01_NHB-7-Lib1/
+          preprocessing/
+          screening/
+          alignment/
+            subset_last_db/
+            NHB-7-Lib1.last.maf
+            NHB-7-Lib1.align_work/
+          logs/
+      shared_last_db/               — single shared LAST DB (two-phase mode)
+      batch_progress.json           — per-sample status tracking
+      batch_stats.tsv / .xlsx / .json
 """
 from __future__ import annotations
 
@@ -286,9 +292,12 @@ def run_batch_pipeline(
         LAST DB.  Default: OUTDIR/shared_last_db/
     stop_on_error : if True, halt the batch on first failure. Default: continue.
     """
+    from .metagenome import _setup_batch_dirs, _SampleDirs, FILLET_EXT, FLTCOMP_EXT
+
     metadata_path = Path(metadata_path)
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
+    _setup_batch_dirs(outdir)
 
     # ── Load and validate metadata ───────────────────────────────────────────
     if verbose:
@@ -309,7 +318,7 @@ def run_batch_pipeline(
     if _fossil_records and verbose:
         print(f"  Loaded {len(_fossil_records)} fossil occurrence record(s) from {fossil_table}")
 
-    shutil.copy2(metadata_path, outdir / f"batch_metadata_copy{metadata_path.suffix}")
+    shutil.copy2(metadata_path, outdir / "Metadata" / f"batch_metadata_copy{metadata_path.suffix}")
 
     n_samples = len(samples)
     progress = BatchProgress(outdir / "batch_progress.json")
@@ -365,7 +374,7 @@ def run_batch_pipeline(
         for idx, sample in enumerate(samples, start=1):
             lib_id = sample["library_id"]
             dir_name = _numbered_dir(idx, n_samples, lib_id)
-            sample_outdir = outdir / dir_name
+            sample_outdir = outdir / "RunData" / dir_name
             cur_status = progress.status(lib_id)
 
             if resume and cur_status in ("screened", "complete"):
@@ -504,7 +513,7 @@ def run_batch_pipeline(
         for idx, sample in enumerate(samples, start=1):
             lib_id = sample["library_id"]
             dir_name = _numbered_dir(idx, n_samples, lib_id)
-            sample_outdir = outdir / dir_name
+            sample_outdir = outdir / "RunData" / dir_name
             cur_status = progress.status(lib_id)
 
             if resume and cur_status == "complete":
@@ -640,7 +649,7 @@ def run_batch_pipeline(
         for idx, sample in enumerate(samples, start=1):
             lib_id = sample["library_id"]
             dir_name = _numbered_dir(idx, n_samples, lib_id)
-            sample_outdir = outdir / dir_name
+            sample_outdir = outdir / "RunData" / dir_name
 
             if resume and progress.status(lib_id) == "complete":
                 n_complete += 1
@@ -777,13 +786,14 @@ def run_batch_pipeline(
                 next(i for i, x in enumerate(samples, 1) if x["library_id"] == s["library_id"]),
                 n_samples, s["library_id"]
             )
-            p = outdir / sdir_name / f"{s['library_id']}.viewer.sqlite"
+            p = outdir / "Libraries" / f"{s['library_id']}{FILLET_EXT}"
             if p.exists():
                 sqlite_paths.append(str(p))
 
         if len(sqlite_paths) >= 2:
             from .viewer_sqlite import merge_viewer_dbs
-            merged_sqlite = outdir / "batch.merged.viewer.sqlite"
+            merged_sqlite = outdir / "Comparisons" / f"batch{FLTCOMP_EXT}"
+            merged_sqlite.parent.mkdir(parents=True, exist_ok=True)
             if verbose:
                 print()
                 print(f"  Merging {len(sqlite_paths)} SQLite databases → {merged_sqlite}")
@@ -803,7 +813,7 @@ def run_batch_pipeline(
         print(f"  Libraries:  {n_samples}  |  Complete: {n_complete}  |  Failed: {n_failed}")
         print(f"  Stats:      {outdir / 'batch_stats.tsv'}")
         if merged_sqlite:
-            print(f"  Merged DB:  {merged_sqlite}")
+            print(f"  Comparison: {merged_sqlite}")
             print(f"  Open with:  fillet gui {merged_sqlite}")
         print("  " + "━" * 68)
         print()
