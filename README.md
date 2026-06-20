@@ -133,11 +133,14 @@ Full dependency details: [docs/INSTALLATION.md](docs/INSTALLATION.md)
 ```
 fillet metagenome   Full pipeline: FASTQ → screen → build DB → align → classify
 fillet classify     Classification-only (from MAF or existing DB)
-fillet merge        Merge multiple viewer.sqlite databases
-fillet batch        Run pipeline on all samples from a metadata spreadsheet
-fillet batch-status Show progress of a running batch
-fillet gui          Open interactive Qt desktop viewer
-fillet plot         Generate stratigraphic or comparative plots
+fillet merge            Merge multiple .fillet databases into a .fltcomp comparison file
+fillet batch            Run pipeline on all samples from a metadata spreadsheet
+fillet batch-status     Show progress of a running batch
+fillet gui              Open interactive Qt desktop viewer
+fillet plot             Generate stratigraphic or comparative plots
+fillet versions         Print software versions for methods-section reproducibility
+fillet export-unassigned  Export unclassified reads as TSV from a .fillet file
+fillet migrate-output   Migrate pre-v0.9 output directory layout to v0.9 structure
 fillet update-taxonomy  Rebuild NT accession index from a new NCBI NT release
 ```
 
@@ -204,13 +207,19 @@ cost, while keeping the subset DB small enough to fit in RAM for parallel alignm
 
 ## Output files
 
-| File | Description |
+v0.9 output uses a structured folder layout under `{outdir}`:
+
+| Path | Description |
 |---|---|
-| `{prefix}.taxon_summary.tsv` | Per-taxon: reads (direct/cumulative/weighted), damage, breadth, posterior, blank fraction, composite authenticity, RPM, quality flags |
-| `{prefix}.read_assignments.tsv` | Per-read: assigned taxid, posterior, entropy, damage scores, EM refinement flag, alignment evidence |
-| `Libraries/{prefix}.fillet` | Fillet database for interactive GUI viewer (self-contained SQLite) |
-| `{prefix}.viewer.html` | Standalone embedded web viewer for small datasets |
-| `pipeline.log` | Full pipeline log with per-stage timing |
+| `Libraries/{prefix}.fillet` | Self-contained SQLite: taxa, reads, damage, coverage, pipeline provenance |
+| `Libraries/{merged_group}.fltmerge` | Pre-LCA merged replicate database (MAF-merged across libraries) |
+| `Comparisons/batch.fltcomp` | Multi-sample comparison database (all samples merged) |
+| `RunData/{prefix}/` | Per-sample working files: screening, alignment chunks, subset DB |
+| `Analyses/` | Downstream outputs: stratigraphic plots, deconvolution results |
+| `Metadata/` | Batch metadata spreadsheets and plausibility tables |
+| `{prefix}.taxon_summary.tsv` | Per-taxon TSV: reads, damage, breadth, posterior, blank fraction, composite authenticity, RPM, quality flags |
+| `{prefix}.read_assignments.tsv` | Per-read TSV: assigned taxid, posterior, entropy, damage scores, EM refinement flag |
+| `{prefix}.viewer.html` | Standalone HTML viewer (embedded data, no server needed) |
 | `pipeline_runtime.json` | Machine-readable stage timing and read counts |
 
 ---

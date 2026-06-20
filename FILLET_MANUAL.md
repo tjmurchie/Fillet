@@ -92,8 +92,11 @@
     - 10.1 `taxon_summary.tsv`
     - 10.2 `read_assignments.tsv`
     - 10.3 `fillet_damage.csv`
-    - 10.4 `viewer.sqlite` and `viewer.json`
+    - 10.4 `.fillet` database (formerly `viewer.sqlite`)
     - 10.5 Dark Taxa (`dark_taxids.tsv`)
+    - 10.6 v0.9 Directory Layout
+    - 10.7 Replicate Merging (`.fltmerge`)
+    - 10.8 Multi-Sample Comparison (`.fltcomp`)
 
 11. [The Fillet Viewer: GUI Reference](#11-gui)
     - 11.1 Overview and Design Philosophy
@@ -259,7 +262,7 @@ Stage 3: LAST Alignment        (metagenome.py → lastal)
 Stage 4: RELIC-LCA Classification (relic_lca.py)
          ↓ taxon summaries, read assignments, damage profiles
 Stage 5: Authenticity Tiering  (relic_lca.py: summarize_assignments)
-         ↓ viewer.sqlite (GUI-ready), taxon_summary.tsv
+         ↓ Libraries/{prefix}.fillet (GUI-ready SQLite), taxon_summary.tsv
 ```
 
 Each stage can be run individually from the checkpoint system using `--from-stage`:
@@ -1233,23 +1236,74 @@ This file is large for real datasets (gigabytes for millions of reads) but is es
 
 The full damage pattern matrix: for each detected taxon, the C→T rate at positions 1–30 from the 5′ end and G→A rates at positions 1–30 from the 3′ end. This is the data source for the GUI's damage panel plot.
 
-### 10.4 `viewer.sqlite` and `viewer.json`
+### 10.4 `.fillet` database (formerly `viewer.sqlite`)
 
-The GUI-ready result files. The SQLite database (`viewer.sqlite`) contains all output data in a format optimised for the Qt GUI's read queries. It includes tables for:
+The primary output database. From v0.9 onwards the file is named `{prefix}.fillet` and placed in the `Libraries/` subdirectory.  The format is self-contained SQLite — every fact Fillet knows about a run is inside the file, including:
 
 - `taxon` — all taxa with their summary metrics
 - `summary` — per-taxon JSON metrics blobs (for the spider chart)
 - `dark_taxon` — taxa detected at low confidence or excluded
-- `read_assignment` — read-level assignments (subset for GUI use)
+- `read_assignment` — per-read assignments with status codes and payload JSON
 - `coverage_data` — alignment coordinates for the coverage panel
+- `pipeline_params` — parameters used at each pipeline stage (stage, key, value)
+- `meta` — versions JSON, sample ID list, run timestamp
 
-The `viewer.json` is a legacy format included for compatibility with external tools.
+The `pipeline_params` table captures the exact settings (e-value, DB paths, Fillet version, etc.) so results are reproducible and comparable across samples via `fillet export-unassigned` and `diff_pipeline_params()`.
+
+Pre-v0.9 files named `*.viewer.sqlite` are supported by the GUI and CLI; use `fillet migrate-output` to upgrade a directory in place.
 
 ### 10.5 Dark Taxa (`dark_taxids.tsv`)
 
 Taxa that were screened by KrakenUniq and passed into the subset database but ultimately received zero confident read assignments in RELIC classification are logged as "dark taxa." These are organisms that might be present at very low abundance below the detection threshold, or that were captured by the screening filter spuriously.
 
 Reviewing the dark taxa list can be informative: if an expected organism appears there (e.g., a target species from a known site), it may warrant re-running with lower posterior thresholds or checking whether the taxon is adequately represented in NT.
+
+### 10.6 v0.9 Directory Layout
+
+From v0.9, `fillet metagenome` and `fillet batch` place outputs in a standardised folder hierarchy under `{outdir}`:
+
+```
+{outdir}/
+├── Libraries/          # .fillet databases, one per library (and .fltmerge for merged replicates)
+│   ├── SAMPLE_A.fillet
+│   ├── SAMPLE_B.fillet
+│   └── REP_GROUP.fltmerge   # if merged_sample column used
+├── RunData/            # per-sample working files
+│   ├── SAMPLE_A/
+│   │   ├── screening/        # KrakenUniq report
+│   │   ├── subset_last_db/   # targeted LAST DB
+│   │   ├── alignment/        # merged MAF + chunk outputs
+│   │   └── pipeline_runtime.json
+│   └── SAMPLE_B/
+├── Analyses/           # downstream outputs: plots, deconvolution
+├── Metadata/           # batch CSV, plausibility tables
+└── Comparisons/        # .fltcomp multi-sample comparison files
+    └── batch.fltcomp
+```
+
+Pre-v0.9 runs have a flat layout (all files directly under `{outdir}/{sample_id}/`). Use `fillet migrate-output {outdir}` to restructure them in place. `--dry-run` shows what would move without doing it.
+
+### 10.7 Replicate Merging (`.fltmerge`)
+
+When a batch metadata spreadsheet includes a `merged_sample` column, `fillet batch` groups libraries by that column and creates one merged-replicate run per group.  The process:
+
+1. MAF files from each library in the group are concatenated, with query read IDs prefixed by `<library_id>:` to prevent collisions (`align.merge_mafs()`).
+2. RELIC-LCA is run on the merged MAF (`from_stage=classify`) — a single classification over all libraries combined.
+3. The output `.fillet` file is renamed to `Libraries/{merged_sample}.fltmerge` and tagged with provenance in the `meta` table.
+
+The `.fltmerge` file is a standard `.fillet` SQLite and can be opened in the GUI directly.  It effectively treats all libraries in the group as one larger library, increasing sensitivity for low-abundance taxa.
+
+### 10.8 Multi-Sample Comparison (`.fltcomp`)
+
+`fillet batch` and `fillet merge` produce `.fltcomp` (Fillet comparison) files.  These are SQLite databases created by merging two or more `.fillet` files:
+
+```bash
+fillet merge sample_a.fillet sample_b.fillet -o comparison.fltcomp
+```
+
+Inside the GUI, opening a `.fltcomp` shows all samples in the tree simultaneously. The tree uses pie-chart nodes to split read proportions by sample, and the Top Taxa table can switch between per-sample and combined views.
+
+Provenance columns (`file_type`, `comparison_type`) in the `meta` table record how the file was created.
 
 ---
 
@@ -1260,12 +1314,13 @@ Reviewing the dark taxa list can be informative: if an expected organism appears
 
 ### 11.1 Overview and Design Philosophy
 
-The Fillet Viewer is a full Qt-based desktop application (`gui/app.py`) that loads a `viewer.sqlite` file and provides an interactive exploration environment. The design philosophy — inspired by the Adobe model of deep customisation with great defaults — means that opening a file immediately gives a usable, colour-coded tree, while power users can access per-read inspection, custom colour schemes, metadata filtering, and publication-quality exports.
+The Fillet Viewer is a full Qt-based desktop application (`gui/app.py`) that loads a `.fillet` database and provides an interactive exploration environment. The design philosophy — inspired by the Adobe model of deep customisation with great defaults — means that opening a file immediately gives a usable, colour-coded tree, while power users can access per-read inspection, custom colour schemes, metadata filtering, and publication-quality exports.
 
 Launch the GUI with:
 ```bash
 fillet gui
-fillet gui path/to/sample.viewer.sqlite
+fillet gui path/to/Libraries/sample.fillet
+fillet gui path/to/comparison.fltcomp   # multi-sample view
 ```
 
 ### 11.2 The Taxonomy Tree Panel
@@ -1373,10 +1428,12 @@ Multiple export formats are available:
 
 ### 12.1 `fillet merge`
 
-Merges two or more `viewer.sqlite` files into a single comparison database. After merging, all samples appear in the GUI simultaneously and can be compared in the tree view.
+Merges two or more `.fillet` files into a single `.fltcomp` comparison database. After merging, all samples appear in the GUI simultaneously and can be compared in the tree view.
 
 ```bash
-fillet merge sample_a.viewer.sqlite sample_b.viewer.sqlite -o merged.viewer.sqlite
+fillet merge sample_a.fillet sample_b.fillet -o comparison.fltcomp
+# Legacy .viewer.sqlite files also accepted
+fillet merge sample_a.viewer.sqlite sample_b.viewer.sqlite -o merged.fltcomp
 ```
 
 `fillet merge` uses `INSERT OR IGNORE` semantics: the first database's taxonomy wins for any conflicting taxid. This means the database loaded first defines the canonical taxonomic tree for the merged file. The order of input files matters for consistency across multiple merge operations.
@@ -1398,7 +1455,51 @@ Key columns:
 - `query`: Optional pre-existing deduplicated FASTA. If provided, stages 0–1 are skipped and this file is aligned directly. Useful for resuming after preprocessing is complete.
 - `fastq_r1`, `fastq_r2`: Raw paired-end FASTQ paths. If blank, the sample is assumed to be single-ended.
 
-### 12.3 Shared Database Mode
+### 12.3 `fillet versions`
+
+Prints a table of all software components and their detected versions. Useful for methods-section writing and for verifying that dependencies are installed.
+
+```bash
+fillet versions                              # print to terminal
+fillet versions --export versions.tsv        # save as TSV
+fillet versions --methods                    # print methods-section paragraph
+fillet versions --nodes /path/to/nodes.dmp   # include NCBI taxonomy date
+fillet versions --blast-db-dir /path/to/nt   # include NT database date
+fillet versions --kraken-db /path/to/kraken  # include KrakenUniq DB date
+```
+
+The `--methods` output is a ready-to-paste paragraph for the Methods section of a paper, listing all tool versions in the order they are called by the pipeline.
+
+### 12.4 `fillet export-unassigned`
+
+Exports all unclassified reads from a `.fillet` database as a TSV file.
+
+```bash
+fillet export-unassigned sample.fillet                        # all unassigned reads → stdout
+fillet export-unassigned sample.fillet -o unassigned.tsv      # write to file
+fillet export-unassigned sample.fillet --status no_hits lca_broad  # filter by status
+fillet export-unassigned sample.fillet --max-reads 10000      # cap output size
+```
+
+Output columns: `read_id`, `sample_id`, `status`, `reason`, `read_len`, `top_hit_accession`, `top_hit_bitscore`, `top_hit_identity`, `top_hit_taxid`, `top_hit_taxname`, `read_sequence`.
+
+Status codes: `no_hits` (no BLAST/LAST hits), `lca_broad` (LCA above rank cap), `em_demoted` (posterior below threshold after EM), `rank_capped` (kingdom-level LCA above allowed rank), `contaminants` (manually marked).
+
+### 12.5 `fillet migrate-output`
+
+Migrates a pre-v0.9 output directory to the v0.9 folder structure.
+
+```bash
+fillet migrate-output /path/to/outdir           # migrate in place
+fillet migrate-output /path/to/outdir --dry-run # show what would move
+```
+
+Actions performed:
+1. Renames `*.viewer.sqlite` → `Libraries/*.fillet`
+2. Moves per-sample subdirectories into `RunData/`
+3. Creates empty `Analyses/`, `Metadata/`, `Comparisons/` folders if absent
+
+### 12.6 Shared Database Mode
 
 When multiple samples share a `group_id` and `--shared-db-dir` is specified, Fillet:
 
@@ -1575,7 +1676,13 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 **UniWeight** — Fillet's per-alignment uniqueness weighting system; multiplies each hit's bitscore by how unique the aligned reference window is, downweighting alignments to conserved positions.
 
-**viewer.sqlite** — The SQLite database file produced by Fillet and consumed by the GUI. Contains all taxonomic summaries, read assignments, damage patterns, and coverage data in a queryable format.
+**viewer.sqlite** — Legacy name for the Fillet SQLite database (pre-v0.9). Now called `.fillet`. The GUI and CLI accept both extensions.
+
+**`.fillet`** — The self-contained SQLite database produced by Fillet from v0.9 onwards. Placed in `Libraries/` within the output directory. Contains all taxonomic summaries, read assignments, damage patterns, coverage data, pipeline provenance (`pipeline_params` table), and software version snapshot.
+
+**`.fltcomp`** — Multi-sample comparison database produced by `fillet merge` or `fillet batch`. Contains merged data from two or more `.fillet` files for side-by-side GUI comparison.
+
+**`.fltmerge`** — Merged-replicate database produced when a `merged_sample` column is specified in batch metadata. Created from MAF-merged libraries before RELIC classification; treated as a single larger library in the GUI.
 
 ---
 
