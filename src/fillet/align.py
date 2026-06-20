@@ -259,3 +259,79 @@ def run_chunked_alignment(
         print(f"[Fillet align] combined {len(chunk_outputs)} chunk outputs -> {output}")
         print(f"[Fillet align] done chunks: {chunks_done}/{chunks_total}; reused from resume: {resumed}")
     return AlignResult(output=output, chunks_total=chunks_total, chunks_done=chunks_done, resumed_chunks=resumed)
+
+
+def merge_mafs(
+    maf_paths: List[str | Path],
+    output_path: str | Path,
+    sample_ids: Optional[List[str]] = None,
+    verbose: bool = False,
+) -> Path:
+    """Merge multiple MAF alignment files into one, prefixing query read IDs.
+
+    Each query sequence name in the merged output becomes ``<sample_id>:<original_name>``
+    so read IDs from different libraries cannot collide.  If sample_ids is None,
+    the stem of each maf_path is used as the prefix.
+
+    Only ``a`` (score) and ``s`` (sequence) lines are preserved; ``q`` (quality)
+    and ``p`` (probability) lines are dropped to keep the merged file compact.
+
+    Returns the output path.
+    """
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if sample_ids is None:
+        sample_ids = [Path(p).stem.split(".")[0] for p in maf_paths]
+    if len(sample_ids) != len(maf_paths):
+        raise ValueError("sample_ids length must match maf_paths length")
+
+    total_blocks = 0
+    _open = lambda p: gzip.open(p, "rt", encoding="utf-8") if str(p).endswith(".gz") else open(p, "r", encoding="utf-8")
+
+    with open(output_path, "w", encoding="utf-8") as out:
+        out.write(f"# merged MAF — {len(maf_paths)} source(s)\n")
+
+        for path, sid in zip(maf_paths, sample_ids):
+            path = Path(path)
+            if not path.exists():
+                if verbose:
+                    print(f"[merge_mafs] skipping missing: {path}")
+                continue
+
+            in_block = False
+            block_lines: List[str] = []
+
+            with _open(path) as fh:
+                for raw_line in fh:
+                    line = raw_line.rstrip("\n")
+                    if line.startswith("#"):
+                        continue
+                    if line.startswith("a"):
+                        in_block = True
+                        block_lines = [line]
+                    elif line.startswith("s") and in_block:
+                        parts = line.split(None, 6)
+                        if len(parts) >= 2:
+                            # parts[1] is the sequence name; prefix query reads (src != ref scaffold)
+                            # Convention: first s-line in a block is the reference; second is the query
+                            if len(block_lines) >= 2:
+                                parts[1] = f"{sid}:{parts[1]}"
+                            block_lines.append("\t".join(parts) if "\t" in line else " ".join(parts))
+                        else:
+                            block_lines.append(line)
+                    elif line == "" and in_block:
+                        out.write("\n".join(block_lines) + "\n\n")
+                        total_blocks += 1
+                        in_block = False
+                        block_lines = []
+                    # q/p lines are dropped
+
+                # flush last block if file doesn't end with blank line
+                if in_block and block_lines:
+                    out.write("\n".join(block_lines) + "\n\n")
+                    total_blocks += 1
+
+    if verbose:
+        print(f"[merge_mafs] {total_blocks} alignment blocks → {output_path}")
+    return output_path

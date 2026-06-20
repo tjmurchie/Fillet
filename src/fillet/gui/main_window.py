@@ -6117,7 +6117,7 @@ class FilletMainWindow(QMainWindow):
         start_dir = self._settings.value("mainWindow/lastOpenDir", "")
         path = _open_file_with_path_bar(
             self, "Load sample(s)", str(start_dir),
-            "Fillet viewer (*.fillet *.viewer.sqlite *.sqlite);;All files (*)",
+            "Fillet viewer (*.fillet *.fltcomp *.fltmerge *.viewer.sqlite *.sqlite);;All files (*)",
         )
         if not path:
             return
@@ -6653,7 +6653,7 @@ class FilletMainWindow(QMainWindow):
         start = self._settings.value("mainWindow/lastOpenDir", "")
         path, _ = QFileDialog.getOpenFileName(
             self, "Add samples from database", str(start),
-            "Fillet viewer (*.fillet *.viewer.sqlite *.sqlite);;All files (*)",
+            "Fillet viewer (*.fillet *.fltcomp *.fltmerge *.viewer.sqlite *.sqlite);;All files (*)",
         )
         if not path:
             return
@@ -6757,7 +6757,7 @@ class FilletMainWindow(QMainWindow):
         start = self._settings.value("mainWindow/lastSaveDir", "")
         path, _ = QFileDialog.getSaveFileName(
             self, "Save combined database", str(start),
-            "Fillet viewer (*.fillet);;All files (*)",
+            "Fillet viewer (*.fillet *.fltcomp);;All files (*)",
         )
         if not path:
             return

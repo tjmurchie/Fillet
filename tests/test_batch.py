@@ -180,3 +180,174 @@ class TestBatchProgress:
         bp = BatchProgress(tmp_path / "p.json")
         bp.set_status("lib1", "running")
         assert bp.get_field("lib1", "no_such_field") is None
+
+
+# ── batchmeta: merged_sample + sample_type columns ───────────────────────────
+
+class TestBatchmetaNewColumns:
+    def _make_row(self, **kwargs):
+        base = {
+            "library_id": "L1", "sample_id": "S1", "batch_id": "",
+            "platform": "NextSeq1000", "sequencing_type": "PE",
+            "library_type": "shotgun", "r1_path": "", "r2_path": "",
+            "sample_age_type": "ancient", "material_type": "sediment",
+            "material_category": "", "is_control": "FALSE", "control_type": "",
+            "age_bp": "", "age_uncertainty": "", "site_name": "", "context": "",
+            "latitude": "", "longitude": "", "country": "", "region": "",
+            "group": "", "notes": "", "include": "TRUE",
+        }
+        base.update(kwargs)
+        return base
+
+    def _load_row(self, tmp_path, **kwargs):
+        import csv
+        row = self._make_row(**kwargs)
+        tsv = tmp_path / "meta.tsv"
+        with open(tsv, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(row.keys()), delimiter="\t")
+            w.writeheader()
+            w.writerow(row)
+        from fillet.batchmeta import load_batch_metadata
+        samples = load_batch_metadata(tsv)
+        assert len(samples) == 1
+        return samples[0]
+
+    def test_merged_sample_parsed(self, tmp_path):
+        s = self._load_row(tmp_path, merged_sample="MyGroup", library_id="L1")
+        assert s["merged_sample"] == "MyGroup"
+
+    def test_merged_sample_blank_is_none(self, tmp_path):
+        s = self._load_row(tmp_path, merged_sample="", library_id="L1")
+        assert s["merged_sample"] is None
+
+    def test_sample_type_explicit(self, tmp_path):
+        s = self._load_row(tmp_path, sample_type="extraction_blank", library_id="L1")
+        assert s["sample_type"] == "extraction_blank"
+
+    def test_sample_type_inferred_from_control_type(self, tmp_path):
+        s = self._load_row(tmp_path, is_control="TRUE",
+                           control_type="field_negative", library_id="L1")
+        assert s["sample_type"] == "field_blank"
+
+    def test_sample_type_default_for_non_control(self, tmp_path):
+        s = self._load_row(tmp_path, is_control="FALSE", control_type="", library_id="L1")
+        assert s["sample_type"] == "sample"
+
+    def test_get_merged_groups_groups_by_name(self, tmp_path):
+        import csv
+        rows = [
+            {**self._make_row(library_id="L1", merged_sample="G1")},
+            {**self._make_row(library_id="L2", merged_sample="G1")},
+            {**self._make_row(library_id="L3", merged_sample="G2")},
+            {**self._make_row(library_id="L4", merged_sample="")},
+        ]
+        tsv = tmp_path / "meta.tsv"
+        with open(tsv, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()), delimiter="\t")
+            w.writeheader()
+            w.writerows(rows)
+        from fillet.batchmeta import load_batch_metadata, get_merged_groups
+        samples = load_batch_metadata(tsv)
+        groups = get_merged_groups(samples)
+        assert set(groups.keys()) == {"G1", "G2"}
+        assert [s["library_id"] for s in groups["G1"]] == ["L1", "L2"]
+        assert [s["library_id"] for s in groups["G2"]] == ["L3"]
+
+    def test_validate_rejects_unknown_sample_type(self, tmp_path):
+        import csv
+        row = self._make_row(library_id="L1", sample_type="garbage")
+        # sample_type gets stored verbatim when explicitly provided
+        tsv = tmp_path / "meta.tsv"
+        with open(tsv, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(row.keys()), delimiter="\t")
+            w.writeheader()
+            w.writerow(row)
+        from fillet.batchmeta import load_batch_metadata, validate_batch_metadata
+        samples = load_batch_metadata(tsv)
+        errors = validate_batch_metadata(samples)
+        assert any("unknown sample_type" in e for e in errors)
+
+
+# ── merge_mafs ───────────────────────────────────────────────────────────────
+
+class TestMergeMAFs:
+    _MAF_A = """\
+# MAF from sample A
+a score=100
+s ref_seq1  0 10 + 100 ACGT ACGT AC
+s read001   0 10 + 10  ACGT ACGT AC
+
+a score=80
+s ref_seq2  5 8  + 100 TTTTTTTT
+s read002   0 8  + 8   TTTTTTTT
+
+"""
+    _MAF_B = """\
+# MAF from sample B
+a score=90
+s ref_seq1  0 10 + 100 ACGT ACGT AC
+s read001   0 10 + 10  ACGT ACGT AC
+
+"""
+
+    def _write_maf(self, path: Path, content: str) -> None:
+        path.write_text(content)
+
+    def test_basic_merge_produces_output(self, tmp_path):
+        a = tmp_path / "a.maf"
+        b = tmp_path / "b.maf"
+        self._write_maf(a, self._MAF_A)
+        self._write_maf(b, self._MAF_B)
+        out = tmp_path / "merged.maf"
+        from fillet.align import merge_mafs
+        result = merge_mafs([a, b], out, sample_ids=["sA", "sB"])
+        assert result == out
+        assert out.exists()
+
+    def test_merge_prefixes_query_names(self, tmp_path):
+        a = tmp_path / "a.maf"
+        b = tmp_path / "b.maf"
+        self._write_maf(a, self._MAF_A)
+        self._write_maf(b, self._MAF_B)
+        out = tmp_path / "merged.maf"
+        from fillet.align import merge_mafs
+        merge_mafs([a, b], out, sample_ids=["sA", "sB"])
+        content = out.read_text()
+        assert "sA:read001" in content
+        assert "sB:read001" in content
+
+    def test_merge_preserves_all_blocks(self, tmp_path):
+        a = tmp_path / "a.maf"
+        b = tmp_path / "b.maf"
+        self._write_maf(a, self._MAF_A)
+        self._write_maf(b, self._MAF_B)
+        out = tmp_path / "merged.maf"
+        from fillet.align import merge_mafs
+        merge_mafs([a, b], out, sample_ids=["sA", "sB"])
+        content = out.read_text()
+        # 2 blocks from A + 1 from B = 3 total
+        assert content.count("a score=") == 3
+
+    def test_merge_skips_missing_file(self, tmp_path):
+        a = tmp_path / "a.maf"
+        self._write_maf(a, self._MAF_A)
+        missing = tmp_path / "missing.maf"
+        out = tmp_path / "merged.maf"
+        from fillet.align import merge_mafs
+        merge_mafs([a, missing], out, sample_ids=["sA", "sMissing"])
+        assert out.exists()
+        content = out.read_text()
+        assert "sA:read001" in content
+        # sMissing not in output
+        assert "sMissing:" not in content
+
+    def test_merge_infers_ids_from_stems(self, tmp_path):
+        a = tmp_path / "sampleA.maf"
+        b = tmp_path / "sampleB.maf"
+        self._write_maf(a, self._MAF_A)
+        self._write_maf(b, self._MAF_B)
+        out = tmp_path / "merged.maf"
+        from fillet.align import merge_mafs
+        merge_mafs([a, b], out)
+        content = out.read_text()
+        assert "sampleA:read001" in content or "sampleA:" in content

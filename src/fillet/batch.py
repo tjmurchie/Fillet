@@ -64,7 +64,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from .batchmeta import load_batch_metadata, validate_batch_metadata, is_two_color_platform
+from .batchmeta import (load_batch_metadata, validate_batch_metadata,
+                        is_two_color_platform, get_merged_groups)
 from .batchstats import BatchStats
 from .io import read_fossil_table_structured, filter_fossil_taxa_for_sample
 from .metagenome import run_metagenome_pipeline, run_screening_phase
@@ -292,7 +293,8 @@ def run_batch_pipeline(
         LAST DB.  Default: OUTDIR/shared_last_db/
     stop_on_error : if True, halt the batch on first failure. Default: continue.
     """
-    from .metagenome import _setup_batch_dirs, _SampleDirs, FILLET_EXT, FLTCOMP_EXT
+    from .metagenome import (_setup_batch_dirs, _SampleDirs,
+                             FILLET_EXT, FLTCOMP_EXT, FLTMERGE_EXT, _DIR_MERGED)
 
     metadata_path = Path(metadata_path)
     outdir = Path(outdir)
@@ -355,6 +357,7 @@ def run_batch_pipeline(
     results: List[Dict[str, Any]] = []
     n_complete = 0
     n_failed = 0
+    shared_db_prefix: Optional[Path] = None  # set in shared-DB mode
 
     # ═══════════════════════════════════════════════════════════════════════════
     # TWO-PHASE SHARED-DB MODE
@@ -777,15 +780,97 @@ def run_batch_pipeline(
 
             _write_batch_stats(stats, outdir, stats_json)
 
-    # ── Batch-level merge ────────────────────────────────────────────────────
+    # ── Merged-replicate files (.fltmerge) ───────────────────────────────────
+    merged_groups = get_merged_groups(samples)
+    fltmerge_paths: List[str] = []
+    if merged_groups and n_complete > 0:
+        from .align import merge_mafs
+        results_by_lib = {r["library_id"]: r for r in results if r.get("status") == "complete"}
+        merged_reps_dir = outdir / _DIR_MERGED
+        merged_reps_dir.mkdir(parents=True, exist_ok=True)
+
+        for group_name, group_samples in merged_groups.items():
+            lib_ids_in_group = [s["library_id"] for s in group_samples]
+            group_results = [results_by_lib[lid] for lid in lib_ids_in_group if lid in results_by_lib]
+            if len(group_results) < 2:
+                if verbose:
+                    print(f"  !  Skipping merged group '{group_name}': only {len(group_results)} completed sample(s)")
+                continue
+
+            maf_paths_for_group = [r["maf_path"] for r in group_results if r.get("maf_path")]
+            completed_lib_ids = [r["library_id"] for r in group_results if r.get("maf_path")]
+            if len(maf_paths_for_group) < 2:
+                continue
+
+            merged_maf = merged_reps_dir / f"{group_name}.last.maf"
+            fltmerge_out = outdir / _DIR_LIBRARIES / f"{group_name}{FLTMERGE_EXT}"
+
+            if verbose:
+                print()
+                print(f"  Merging {len(maf_paths_for_group)} MAFs for group '{group_name}' → {merged_maf.name}")
+
+            try:
+                merge_mafs(maf_paths_for_group, merged_maf,
+                           sample_ids=completed_lib_ids, verbose=verbose)
+
+                # Use shared DB (or first group member's DB) for LCA
+                db_prefix = (group_results[0].get("last_db_prefix")
+                             or (str(shared_db_prefix) if shared_db_prefix else None))
+
+                merge_result = run_metagenome_pipeline(
+                    query=None,
+                    sample_id=group_name,
+                    outdir=outdir,
+                    from_stage="classify",
+                    maf_path=str(merged_maf),
+                    nodes_path=nodes_path,
+                    names_path=names_path,
+                    blast_db_dir=blast_db_dir,
+                    last_db_prefix=db_prefix,
+                    skip_build_if_exists=True,
+                    taxonomy_tsv=taxonomy_tsv,
+                    root_taxid=root_taxid,
+                    config=config,
+                    em_iterations=em_iterations,
+                    max_viewer_reads=max_viewer_reads,
+                    sqlite_viewer=sqlite_viewer,
+                    verbose=verbose,
+                )
+                # Rename output .fillet → .fltmerge to distinguish merged type
+                fillet_out = Path(merge_result.get("fillet_path", ""))
+                if fillet_out.exists() and fillet_out != fltmerge_out:
+                    import shutil as _shutil
+                    _shutil.move(str(fillet_out), str(fltmerge_out))
+                elif not fltmerge_out.exists():
+                    # fillet_path already at correct location
+                    pass
+
+                # Store merged_from provenance in meta table
+                if fltmerge_out.exists():
+                    try:
+                        import sqlite3 as _sqlite3, json as _json
+                        con = _sqlite3.connect(str(fltmerge_out))
+                        con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                                    ("merged_from", _json.dumps(completed_lib_ids)))
+                        con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                                    ("file_type", "fltmerge"))
+                        con.commit()
+                        con.close()
+                    except Exception:
+                        pass
+                    fltmerge_paths.append(str(fltmerge_out))
+                    if verbose:
+                        print(f"  ✓  {group_name}.fltmerge — {len(completed_lib_ids)} libraries merged")
+
+            except Exception as exc:
+                if verbose:
+                    print(f"  !  Merged group '{group_name}' failed: {exc}", file=sys.stderr)
+
+    # ── Batch-level comparison (.fltcomp) ────────────────────────────────────
     merged_sqlite = None
     if merge_at_end and n_complete > 0:
         sqlite_paths = []
         for s in samples:
-            sdir_name = _numbered_dir(
-                next(i for i, x in enumerate(samples, 1) if x["library_id"] == s["library_id"]),
-                n_samples, s["library_id"]
-            )
             p = outdir / "Libraries" / f"{s['library_id']}{FILLET_EXT}"
             if p.exists():
                 sqlite_paths.append(str(p))
@@ -796,13 +881,44 @@ def run_batch_pipeline(
             merged_sqlite.parent.mkdir(parents=True, exist_ok=True)
             if verbose:
                 print()
-                print(f"  Merging {len(sqlite_paths)} SQLite databases → {merged_sqlite}")
+                print(f"  Merging {len(sqlite_paths)} databases → {merged_sqlite.name}")
             merge_result = merge_viewer_dbs(sqlite_paths, merged_sqlite)
+            # Tag the fltcomp with its type
+            try:
+                import sqlite3 as _sqlite3, json as _json
+                con = _sqlite3.connect(str(merged_sqlite))
+                con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                            ("file_type", "fltcomp"))
+                con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                            ("comparison_type", "individual"))
+                con.commit()
+                con.close()
+            except Exception:
+                pass
             if verbose:
                 samples_str = ", ".join(merge_result["samples"][:5])
                 if len(merge_result["samples"]) > 5:
                     samples_str += f" + {len(merge_result['samples'])-5} more"
-                print(f"  ✓  Merged: {samples_str}")
+                print(f"  ✓  Comparison: {samples_str}")
+
+        # Also produce a merged-replicates comparison if any .fltmerge were created
+        if fltmerge_paths and len(fltmerge_paths) >= 2:
+            from .viewer_sqlite import merge_viewer_dbs
+            merges_comp = outdir / "Comparisons" / f"batch.merged{FLTCOMP_EXT}"
+            merge_viewer_dbs(fltmerge_paths, merges_comp)
+            try:
+                import sqlite3 as _sqlite3
+                con = _sqlite3.connect(str(merges_comp))
+                con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                            ("file_type", "fltcomp"))
+                con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                            ("comparison_type", "merged_replicates"))
+                con.commit()
+                con.close()
+            except Exception:
+                pass
+            if verbose:
+                print(f"  ✓  Merged-replicates comparison → {merges_comp.name}")
 
     # ── Final summary ─────────────────────────────────────────────────────────
     elapsed = time.time() - batch_start

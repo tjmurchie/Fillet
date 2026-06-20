@@ -623,7 +623,7 @@ class MergeWizardDialog(QDialog):
     def _add_extra_db(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "Open viewer SQLite", "",
-            "Fillet viewer (*.fillet *.viewer.sqlite *.sqlite);;All files (*)"
+            "Fillet viewer (*.fillet *.fltcomp *.fltmerge *.viewer.sqlite *.sqlite);;All files (*)"
         )
         if not path:
             return

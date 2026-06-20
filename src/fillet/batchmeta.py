@@ -165,6 +165,33 @@ def _read_excel_rows(path: str | Path) -> List[Dict[str, str]]:
     return result
 
 
+_CONTROL_TYPE_TO_SAMPLE_TYPE: Dict[str, str] = {
+    "field_negative": "field_blank",
+    "field_blank": "field_blank",
+    "lab_negative_extraction": "extraction_blank",
+    "extraction_blank": "extraction_blank",
+    "lab_negative_library": "library_blank",
+    "library_blank": "library_blank",
+    "lab_positive": "positive_ctrl",
+    "positive_ctrl": "positive_ctrl",
+    "positive_control": "positive_ctrl",
+}
+
+_VALID_SAMPLE_TYPES = frozenset({
+    "sample", "extraction_blank", "library_blank", "field_blank", "positive_ctrl",
+})
+
+
+def _infer_sample_type(is_control: str, control_type: str) -> str:
+    """Infer sample_type from is_control + control_type when sample_type is not explicit."""
+    ct = control_type.strip().lower().replace(" ", "_").replace("-", "_")
+    if ct in _CONTROL_TYPE_TO_SAMPLE_TYPE:
+        return _CONTROL_TYPE_TO_SAMPLE_TYPE[ct]
+    if _normalise_bool(is_control):
+        return "extraction_blank"  # safe default for untyped controls
+    return "sample"
+
+
 def load_batch_metadata(path: str | Path) -> List[Dict[str, Any]]:
     """Read a batch metadata file and return a list of sample dicts.
 
@@ -232,6 +259,14 @@ def load_batch_metadata(path: str | Path) -> List[Dict[str, Any]]:
             "region": row.get("region", "").strip() or None,
             "group": row.get("group", "").strip() or None,
             "notes": row.get("notes", "").strip() or None,
+
+            # Replicate merging
+            "merged_sample": row.get("merged_sample", "").strip() or None,
+            "sample_type": (row.get("sample_type", "").strip().lower()
+                            or _infer_sample_type(
+                                row.get("is_control", "FALSE"),
+                                row.get("control_type", "")
+                            )),
         }
 
         # Derive material_category if not explicit
@@ -282,7 +317,33 @@ def validate_batch_metadata(samples: List[Dict[str, Any]]) -> List[str]:
         if s["is_control"] and not s.get("control_type"):
             errors.append(f"{lid}: is_control=TRUE but control_type is blank")
 
+        # sample_type must be a known value if explicit
+        st = s.get("sample_type", "sample")
+        if st and st not in _VALID_SAMPLE_TYPES:
+            errors.append(
+                f"{lid}: unknown sample_type '{st}' "
+                f"(valid: {', '.join(sorted(_VALID_SAMPLE_TYPES))})"
+            )
+
+    # merged_sample: no library can appear in two different groups (impossible
+    # since it's a single column per row, but validate for cross-library consistency)
+    merged_groups: Dict[str, str] = {}  # lib_id → merged_sample name
+    for s in samples:
+        mg = s.get("merged_sample")
+        if mg:
+            merged_groups[s["library_id"]] = mg
+
     return errors
+
+
+def get_merged_groups(samples: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """Return a mapping of merged_sample name → list of sample dicts in that group."""
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for s in samples:
+        mg = s.get("merged_sample")
+        if mg:
+            groups.setdefault(mg, []).append(s)
+    return groups
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +370,8 @@ _TEMPLATE_DESCRIPTIONS: Dict[str, str] = {
     "material_category": "discrete | mixed | environmental (auto-derived if blank)",
     "is_control":        "TRUE if this is a control library",
     "control_type":      "field_negative | lab_negative_extraction | lab_positive …",
+    "sample_type":       "sample | extraction_blank | library_blank | field_blank | positive_ctrl (auto-derived if blank)",
+    "merged_sample":     "Name of the merged group this library belongs to (blank = not merged)",
     "age_BP":            "Estimated age in years before present",
     "age_uncertainty":   "± years uncertainty on age_BP",
     "site_name":         "Site or locality name",
@@ -327,7 +390,7 @@ _TEMPLATE_HEADERS = [
     "platform", "sequencing_type", "library_type",
     "r1_path", "r2_path",
     "sample_age_type", "material_type", "material_category",
-    "is_control", "control_type",
+    "is_control", "control_type", "sample_type", "merged_sample",
     "age_BP", "age_uncertainty", "site_name", "context",
     "latitude", "longitude", "country", "region",
     "group", "notes", "include",
@@ -347,6 +410,8 @@ _TEMPLATE_EXAMPLE: Dict[str, str] = {
     "material_category": "environmental",
     "is_control": "FALSE",
     "control_type": "",
+    "sample_type": "sample",
+    "merged_sample": "",
     "age_BP": "15000",
     "age_uncertainty": "500",
     "site_name": "My Cave Site",
