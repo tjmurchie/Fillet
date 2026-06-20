@@ -31,6 +31,7 @@ hardware.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import time
 from contextlib import nullcontext
@@ -45,6 +46,25 @@ from .progress import PipelineDisplay, BatchSamplesDisplay, hms
 FILLET_EXT = ".fillet"       # single-sample viewer database
 FLTCOMP_EXT = ".fltcomp"    # cross-sample comparison database
 FLTMERGE_EXT = ".fltmerge"  # merged-replicate database
+
+
+def _auto_discover_nt_index(blast_db_dir: Optional[str | Path] = None) -> Optional[Path]:
+    """Return the NT accession index path if discoverable, else None.
+
+    Search order:
+    1. FILLET_NT_INDEX environment variable
+    2. nt_accession_index.tsv.gz alongside blast_db_dir
+    3. nt_accession_index.tsv.gz one level up from blast_db_dir
+    """
+    env = os.environ.get("FILLET_NT_INDEX")
+    if env and Path(env).exists():
+        return Path(env)
+    if blast_db_dir:
+        p = Path(blast_db_dir)
+        for candidate in (p / "nt_accession_index.tsv.gz", p.parent / "nt_accession_index.tsv.gz"):
+            if candidate.exists():
+                return candidate
+    return None
 
 # Standard sub-directory names under a batch/sample outdir
 _DIR_LIBRARIES = "Libraries"
@@ -355,6 +375,7 @@ def run_metagenome_pipeline(
     mode: str = "auto",
     # ── UniWeight uniqueness index ────────────────────────────────────────────
     uniqueness_index: Optional[str | Path] = None,
+    no_uniweight: bool = False,
     # ── Per-sample fossil support (site/age-resolved, injected by batch) ──────
     fossil_taxa_override: Optional[Set[str]] = None,
     fos_evidence_texts_override: Optional[List[str]] = None,
@@ -398,6 +419,14 @@ def run_metagenome_pipeline(
     outdir.mkdir(parents=True, exist_ok=True)
     _dirs = _SampleDirs(outdir, sample_id)
     _dirs.makedirs()
+
+    # Auto-discover NT accession index for UniWeight if not explicitly provided
+    if not no_uniweight and uniqueness_index is None:
+        uniqueness_index = _auto_discover_nt_index(blast_db_dir)
+        if uniqueness_index and verbose:
+            print(f"  [UniWeight] index auto-discovered: {uniqueness_index}", flush=True)
+    elif no_uniweight:
+        uniqueness_index = None
 
     # Auto-select bundled training file if not provided
     if last_train_file is None:
@@ -1373,6 +1402,7 @@ def run_batch_metagenome_pipeline(
     max_viewer_reads: int = 5000,
     lca_overrides: Optional[Dict[str, Any]] = None,
     uniqueness_index: Optional[str | Path] = None,
+    no_uniweight: bool = False,
     yes: bool = True,
     verbose: bool = True,
     threads_per_sample: int = 16,
@@ -1563,6 +1593,7 @@ def run_batch_metagenome_pipeline(
             max_viewer_reads=max_viewer_reads,
             lca_overrides=_sample_lca(first),
             uniqueness_index=uniqueness_index,
+            no_uniweight=no_uniweight,
             yes=yes,
             verbose=verbose,
         )
@@ -1661,6 +1692,7 @@ def run_batch_metagenome_pipeline(
                 max_viewer_reads=max_viewer_reads,
                 lca_overrides=_sample_lca(s),
                 uniqueness_index=uniqueness_index,
+                no_uniweight=no_uniweight,
                 yes=yes,
                 verbose=(verbose and _n_parallel == 1),
             )

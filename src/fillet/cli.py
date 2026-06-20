@@ -243,10 +243,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     c.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
-        help="SQLite uniqueness index from `fillet build-uniqueness-index`. "
-             "When provided, per-alignment uniqueness weights are applied before LCA scoring: "
-             "alignments to conserved loci shared by many taxa receive near-zero weight, "
-             "reducing false positives from distributed conserved-locus hits (e.g. plant cp genes).",
+        help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
+             "Auto-discovered from --blast-db-dir if not provided. "
+             "Applies UniWeight: per-alignment uniqueness weights reduce false positives from "
+             "conserved loci shared across many taxa (e.g. plant cp genes, rRNA).",
+    )
+    c.add_argument(
+        "--no-uniweight", dest="no_uniweight", action="store_true", default=False,
+        help="Disable UniWeight (per-alignment uniqueness weighting). "
+             "UniWeight is applied by default when the NT accession index is available.",
     )
     add_lca_override_args(c)
 
@@ -714,10 +719,13 @@ Example:
     met_clf.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false", default=True)
     met_clf.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
-        help="SQLite uniqueness index (built with `fillet build-uniqueness-index`). "
-             "Applies per-alignment uniqueness weights before LCA scoring — "
-             "suppresses conserved-locus FPs (e.g. cp gene reads assigned across plant families). "
-             "Pass the path to the .uniqueness.sqlite3 file produced for the Eukaryota chunk.",
+        help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
+             "Auto-discovered from --blast-db-dir if not provided. "
+             "Enables UniWeight: downweights conserved-locus alignments to reduce FPs.",
+    )
+    met_clf.add_argument(
+        "--no-uniweight", dest="no_uniweight", action="store_true", default=False,
+        help="Disable UniWeight. On by default when the NT accession index is discoverable.",
     )
     met_clf.add_argument("--verbose", "-v", action="store_true", default=True)
     met_clf.add_argument("--yes", "-y", action="store_true",
@@ -845,8 +853,13 @@ Example:
     bmet.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false", default=True)
     bmet.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
-        help="SQLite uniqueness index (from `fillet build-uniqueness-index`). "
-             "Passed to all samples in the batch; downweights conserved-locus hits before LCA scoring.",
+        help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
+             "Auto-discovered from --blast-db-dir if not provided. "
+             "Enables UniWeight for all samples in the batch.",
+    )
+    bmet.add_argument(
+        "--no-uniweight", dest="no_uniweight", action="store_true", default=False,
+        help="Disable UniWeight for all samples. On by default when index is discoverable.",
     )
     bmet.add_argument("--yes", "-y", action="store_true")
     bmet.add_argument("--verbose", "-v", action="store_true", default=True)
@@ -1243,6 +1256,15 @@ Example run:
     bt_clf.add_argument("--max-viewer-reads", type=int, default=5000)
     bt_clf.add_argument("--no-merge", dest="merge_at_end", action="store_false", default=True,
                         help="Skip merging all SQLite outputs at the end.")
+    bt_clf.add_argument(
+        "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
+        help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
+             "Auto-discovered from --blast-db-dir if not provided. Enables UniWeight.",
+    )
+    bt_clf.add_argument(
+        "--no-uniweight", dest="no_uniweight", action="store_true", default=False,
+        help="Disable UniWeight. On by default when the NT accession index is discoverable.",
+    )
 
     bt_prep = bt.add_argument_group("Stage 0: Preprocessing")
     bt_prep.add_argument("--min-length", type=int, default=24, metavar="N")
@@ -1331,12 +1353,18 @@ def cmd_classify(args: argparse.Namespace) -> int:
         fossil_taxa = read_support_table(getattr(args, "fossil_table", None))
     sample_depths = _read_depth_file(getattr(args, "depth_file", None))
     uq_con = None
-    uq_path = getattr(args, "uniqueness_index", None)
-    if uq_path:
-        from .builddb import load_uniqueness_index
-        uq_con = load_uniqueness_index(Path(uq_path))
-        if args.verbose:
-            print(f"[Fillet] Uniqueness index loaded: {uq_path}", file=sys.stderr)
+    if not getattr(args, "no_uniweight", False):
+        from .metagenome import _auto_discover_nt_index
+        uq_path = getattr(args, "uniqueness_index", None) or _auto_discover_nt_index(
+            getattr(args, "blast_db_dir", None)
+        )
+        if uq_path:
+            from .builddb import load_uniqueness_index
+            uq_con = load_uniqueness_index(Path(uq_path))
+            if getattr(args, "verbose", False):
+                print(f"[Fillet] UniWeight index: {uq_path}", file=sys.stderr)
+    else:
+        uq_path = None
     dirichlet_alpha = float(getattr(args, "dirichlet_alpha", 0.0))
     damage_weight = float(getattr(args, "damage_weight", 0.0))
     if dirichlet_alpha > 0.0 or damage_weight > 0.0:
@@ -1961,6 +1989,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
         stop_on_error=getattr(args, "stop_on_error", False),
         use_shared_db=getattr(args, "use_shared_db", True),
         fossil_table=getattr(args, "fossil_table", None),
+        uniqueness_index=getattr(args, "uniqueness_index", None),
+        no_uniweight=getattr(args, "no_uniweight", False),
         verbose=True,
     )
     return 0
@@ -2104,6 +2134,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         },
         mode=getattr(args, "mode", "auto"),
         uniqueness_index=getattr(args, "uniqueness_index", None),
+        no_uniweight=getattr(args, "no_uniweight", False),
     )
     return 0
 
@@ -2426,6 +2457,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         lca_overrides=global_lca_overrides,
         regional_taxa=getattr(args, "regional_taxa", None),
         uniqueness_index=getattr(args, "uniqueness_index", None),
+        no_uniweight=getattr(args, "no_uniweight", False),
         yes=getattr(args, "yes", True),
         verbose=getattr(args, "verbose", True),
         threads_per_sample=getattr(args, "threads_per_sample", 16),

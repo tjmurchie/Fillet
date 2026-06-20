@@ -280,6 +280,9 @@ def run_batch_pipeline(
     stop_on_error: bool = False,
     # Age/site-resolved fossil support
     fossil_table: Optional[str] = None,
+    # UniWeight
+    uniqueness_index: Optional[str | Path] = None,
+    no_uniweight: bool = False,
 ) -> Dict[str, Any]:
     """Run the full metagenomics pipeline on every library in the metadata file.
 
@@ -593,6 +596,8 @@ def run_batch_pipeline(
                     sqlite_viewer=sqlite_viewer,
                     fossil_taxa_override=_fos_taxa if _fos_taxa else None,
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
+                    uniqueness_index=uniqueness_index,
+                    no_uniweight=no_uniweight,
                     verbose=verbose,
                 )
 
@@ -726,6 +731,8 @@ def run_batch_pipeline(
                     sqlite_viewer=sqlite_viewer,
                     fossil_taxa_override=_fos_taxa if _fos_taxa else None,
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
+                    uniqueness_index=uniqueness_index,
+                    no_uniweight=no_uniweight,
                     verbose=verbose,
                 )
 
