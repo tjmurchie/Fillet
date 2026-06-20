@@ -8,7 +8,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Python ≥3.10](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/tests-1595%20passing-brightgreen)](#tests)
+[![Tests](https://img.shields.io/badge/tests-1667%20passing-brightgreen)](#tests)
 [![Version](https://img.shields.io/badge/version-0.9.0-orange)](CHANGELOG.md)
 
 Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite of targeted
@@ -16,16 +16,17 @@ ancient DNA research tools developed at the [Hakai Institute](https://www.hakai.
 
 Fillet classifies ancient DNA metagenomes accurately — recovering reads that standard
 LCA classifiers discard because cytosine deamination (the hallmark of ancient DNA) reduces
-alignment scores below hard acceptance thresholds. The RELIC-LCA algorithm treats alignment
-evidence as continuous rather than binary, retaining damaged authentic reads while a
-two-condition descent gate prevents the false-positive inflation that a simple threshold
+alignment scores below hard acceptance thresholds. The RELIC-LCA algorithm
+(**R**ead **E**vidence **L**ikelihoods for **I**nformed **C**lassifications — Lowest Common Ancestor)
+treats alignment evidence as continuous rather than binary, retaining damaged authentic reads
+while a multi-stage gating system prevents the false-positive inflation that a simple threshold
 reduction would cause.
 
 **Benchmark result (most complex scenario — bacteria + eukaryotes + ancient damage):**
 
-| Classifier | TAS | Recall-weighted Recall | Classified reads |
+| Classifier | TAS | Recall-weighted recall | Classified reads |
 |---|---|---|---|
-| **Fillet-RefKing-RELIC** | **0.918** | **0.935** | 870,520 |
+| **Fillet** | **0.918** | **0.935** | 870,520 |
 | MEGAN | 0.696 | 0.134 | 196,636 |
 | aMeta-MALT | 0.490 | 0.443 | 768,575 |
 | HoLi | 0.305 | 0.768† | 2,897,169 |
@@ -38,13 +39,14 @@ _TAS = Lineage Recall − Lineage Divergence ∈ [−1, +1]. † HoLi over-class
 
 ## Features
 
-- **RELIC-LCA**: probabilistic, EM-refined Lowest Common Ancestor classifier with continuous hit weighting, two-condition descent gate, and within-sample abundance priors
-- **RefKing-RELIC reference architecture**: kingdom-partitioned NCBI NT database (complete bacterial genomes + organelles for eukaryotes), subset dynamically per sample from KrakenUniq screening
-- **Complete 5-stage pipeline**: paired FASTQ → preprocessing → KrakenUniq screening → subset LAST DB → LAST alignment → RELIC-LCA classification
-- **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + blank fraction (negative controls) + ecological prior → composite score per taxon
-- **Interactive Qt GUI**: MEGAN-like taxonomy tree, Krona sunburst, per-read alignment inspection, damage plots, 7-spoke spider charts, virtual unclassified branch
-- **Batch mode**: full-run metadata spreadsheet → all samples processed → merged SQLite viewer
+- **RELIC-LCA**: probabilistic, EM-refined Lowest Common Ancestor classifier — see [How RELIC-LCA works](#how-relic-lca-works) for the full multi-stage pipeline
+- **RefKing reference database**: kingdom-partitioned NCBI NT subset (complete bacterial genomes; organelles for eukaryotes; chloroplasts for plants), built dynamically per sample
+- **Complete 5-stage pipeline**: paired FASTQ → preprocessing → KrakenUniq screening → RefKing LAST DB → alignment → RELIC-LCA classification
+- **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + blank fraction (negative controls) + stacking metrics + UniWeight + ecological prior → composite score per taxon
+- **Interactive Qt GUI**: MEGAN-like taxonomy tree, per-read alignment inspection, damage plots, 7-spoke spider charts, virtual unclassified branch, plausibility badges
+- **Batch mode**: metadata spreadsheet → all samples processed → `.filtcomp` multi-sample SQLite viewer, replicate merging
 - **Resumable**: every stage writes `.done` markers; interrupted runs resume from the last complete chunk
+- **Full provenance tracking**: `pipeline_params` table in every `.fillet` file; `fillet versions` generates methods-section text
 
 ---
 
@@ -75,7 +77,7 @@ fillet metagenome \
 fillet gui results/MySample/Libraries/MySample.fillet
 ```
 
-See [docs/QUICKSTART.md](docs/QUICKSTART.md) for a worked example and [docs/INSTALLATION.md](docs/INSTALLATION.md) for dependency setup.
+See [FILLET_MANUAL.md](FILLET_MANUAL.md) for the full technical reference, [docs/QUICKSTART.md](docs/QUICKSTART.md) for a worked example, and [docs/INSTALLATION.md](docs/INSTALLATION.md) for dependency setup.
 
 ---
 
@@ -106,8 +108,8 @@ pip install fillet
 ### From source
 
 ```bash
-git clone https://github.com/tjmurchie/fillet.git
-cd fillet
+git clone https://github.com/tjmurchie/Fillet.git
+cd Fillet
 pip install -e ".[dev,gui]"
 ```
 
@@ -122,7 +124,7 @@ Full dependency details: [docs/INSTALLATION.md](docs/INSTALLATION.md)
 | NCBI NT (BLAST format) | NCBI FTP | ~700 GB; used by `blastdbcmd` to extract sequences |
 | NCBI Taxonomy | NCBI FTP | `nodes.dmp` + `names.dmp` |
 | KrakenUniq / Kraken2 NT DB | SciLifeLab [1] or build with `krakenuniq-build` | Used for fast first-pass screening |
-| NT accession index | Generated by `fillet update-taxonomy` | `nt_accession_index.tsv.gz`; enables RefKing-RELIC per-kingdom filtering |
+| NT accession index | Generated by `fillet update-taxonomy` | `nt_accession_index.tsv.gz`; enables RefKing per-kingdom filtering |
 
 [1] Mirabello & Oskolkov 2022 KrakenUniq NT database: https://doi.org/10.17044/scilifelab.20205504.v2
 
@@ -131,27 +133,27 @@ Full dependency details: [docs/INSTALLATION.md](docs/INSTALLATION.md)
 ## CLI Reference
 
 ```
-fillet metagenome   Full pipeline: FASTQ → screen → build DB → align → classify
-fillet classify     Classification-only (from MAF or existing DB)
-fillet merge            Merge multiple .fillet databases into a .fltcomp comparison file
-fillet batch            Run pipeline on all samples from a metadata spreadsheet
-fillet batch-status     Show progress of a running batch
-fillet gui              Open interactive Qt desktop viewer
-fillet plot             Generate stratigraphic or comparative plots
-fillet versions         Print software versions for methods-section reproducibility
+fillet metagenome         Full pipeline: FASTQ → screen → build DB → align → classify
+fillet classify           Classification-only (from MAF or existing DB)
+fillet merge              Merge multiple .fillet databases into a .fltcomp comparison file
+fillet batch              Run pipeline on all samples from a metadata spreadsheet
+fillet batch-status       Show progress of a running batch
+fillet gui                Open interactive Qt desktop viewer
+fillet plot               Generate stratigraphic or comparative plots
+fillet versions           Print software versions for methods-section reproducibility
 fillet export-unassigned  Export unclassified reads as TSV from a .fillet file
-fillet migrate-output   Migrate pre-v0.9 output directory layout to v0.9 structure
-fillet update-taxonomy  Rebuild NT accession index from a new NCBI NT release
+fillet migrate-output     Migrate pre-v0.9 output directory layout to v0.9 structure
+fillet update-taxonomy    Rebuild NT accession index from a new NCBI NT release
 ```
 
 ### Key `fillet metagenome` options
 
 | Option | Default | Description |
 |---|---|---|
-| `--ref-mode` | `organelles-nuclear` | Reference selection strategy. `organelles-nuclear`: bacteria=complete genomes, eukaryotes=organelles+nuclear bacteria DB. `organelles-only`: eukaryotes=organelles only. `full`: all NT sequences matching screened taxa. |
+| `--ref-mode` | `organelles-nuclear` | Reference selection strategy. `organelles-nuclear`: bacteria=complete genomes, eukaryotes=organelles+nuclear. `organelles-only`: eukaryotes=organelles only. `full`: all NT sequences. |
 | `--mode` | `mixed` | Classification parameter set. `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`, `mixed`. |
 | `--damage-mode` | `auto` | `ancient`: apply aDNA-trained substitution matrix. `modern`: standard matrix. `auto`: detect from damage statistics. |
-| `--threads` | 4 | Number of CPU threads for alignment and DB build. |
+| `--threads` | 4 | Total CPU thread budget. In batch mode, automatically split across parallel samples (see [Parallelisation](#parallelisation)). |
 | `--kraken-db` | (required) | Path to KrakenUniq/Kraken2 database directory. |
 | `--blast-db-dir` | (required) | Directory containing NCBI NT BLAST+ database files. |
 | `--last-m` | 100 | Max seed matches per query position. Use 1000 for organelle-only DBs. |
@@ -159,6 +161,7 @@ fillet update-taxonomy  Rebuild NT accession index from a new NCBI NT release
 | `--min-composite-authenticity` | None | Post-classification filter: remove taxa with composite authenticity < X. Safe default: 0.25. |
 | `--from-stage` | (stage 0) | Resume from `screen`, `build-db`, `align`, or `classify`. |
 | `--em-iterations` | 3 | EM refinement iterations. Use 0 for streaming mode (files > 1 GB). |
+| `--threads-per-sample` | 16 | (batch only) Minimum threads per sample; controls how many samples run in parallel. See [Parallelisation](#parallelisation). |
 
 Full option reference: `fillet metagenome --help`
 
@@ -168,40 +171,289 @@ Full option reference: `fillet metagenome --help`
 
 Standard LCA classifiers (MEGAN, MALT) accept alignment hits above a hard bitscore fraction
 of the best hit (e.g. 95%). Ancient DNA reads with C→T deamination have reduced alignment
-scores to their true taxon — often landing just below this threshold while a spurious hit
-to an unrelated taxon scores higher by chance.
+scores to their true taxon — often landing just below this threshold while a spurious hit to
+an unrelated taxon scores higher by chance. RELIC-LCA (**R**ead **E**vidence **L**ikelihoods
+for **I**nformed **C**lassifications — Lowest Common Ancestor) addresses this with a
+multi-stage pipeline that operates at both the per-read and per-taxon levels.
 
-RELIC-LCA instead assigns each hit a continuous weight proportional to `(bitscore / best_bitscore)²`,
-propagates weights to all NCBI taxonomy ancestors, and descends greedily from root. Descent to
-a child node requires **both**:
-1. The child holds ≥ 50% of the current node's weight (evidence concentration), **and**
-2. The child's margin over the second-best sibling exceeds 15% (competitive margin).
+### Stage 1 — Hit filtering and per-kingdom identity/bitscore thresholds
 
-When either fails, the read is assigned to the current node — the correct LCA. Three rounds
-of EM refinement re-weight evidence using within-sample abundance estimates: a taxon with
-200,000 reads exerts a strong prior for borderline ambiguous reads; a spurious 5-read assignment
-is suppressed.
+Before any classification, raw LAST alignments are filtered by kingdom-specific minimum
+percent identity and minimum bitscore thresholds:
 
-**Effect on benchmark**: in the primary scenario (up+bac+euk+damage ★), only ~2,700 reads
-are assigned to wrong-branch organisms out of 1.16M classified. MALT assigns 75% of its
-classified reads to wrong-branch organisms in the same scenario.
+- **Bacteria/Archaea**: minimum 90% identity, minimum bitscore 50
+- **Eukaryotes (animals/fungi)**: minimum 95% identity (organelle alignments tolerate higher
+  divergence, nuclear alignments require stricter filtering)
+- **Plants**: minimum 85% identity for chloroplast loci (matK, rbcL are highly conserved
+  across families)
+
+Hits that pass these thresholds enter the RELIC weighting pipeline. Hits that fail are
+dropped completely — they cannot participate in LCA computation or EM refinement.
+
+### Stage 2 — Continuous bitscore weighting
+
+Rather than a binary accept/reject threshold, RELIC assigns each hit a continuous weight:
+
+```
+weight(hit) = (bitscore / best_bitscore_for_this_read)²
+```
+
+The quadratic form sharpens discrimination: a hit at 98% of best scores 0.96, a hit at 80%
+of best scores 0.64, and a hit at 50% of best scores 0.25. Weights are propagated up the
+full NCBI taxonomy lineage to all ancestor nodes, so every ancestor of every hit taxon
+accumulates evidence in proportion to how well-supported its descendants are.
+
+### Stage 3 — Cross-clade graduated penalty
+
+Hits to taxonomically distant organisms carry a graduated discount that reflects the
+biological implausibility of the read truly belonging to that clade:
+
+| Taxonomic distance of hit | Score multiplier |
+|---|---|
+| Same family or closer | 1.00 (no penalty) |
+| Different family, same order | 0.60 |
+| Different order, same class | 0.25 |
+| Different class, same phylum | 0.08 |
+| Different phylum | 0.02 |
+
+This means a cross-phylum spurious hit (e.g., a mammal read matching a bacterial sequence)
+contributes only 2% of its nominal weight. Cross-family hits within the same order are
+still penalised to 60% — bacteria with conserved loci cannot easily masquerade as closely
+related species in the same family.
+
+### Stage 4 — Genus soft-cap and per-genus hit deduplication
+
+Two mechanisms prevent over-representation of single over-sequenced genera:
+
+**Genus soft-cap**: Both the true positive species *and* any sister-FP species within 90%
+of the genus-best bitscore survive hit filtering. This ensures the LCA is pulled to the
+genus level (the correct ancestor) rather than to a false-positive species whose hit happens
+to edge out the true species by a small margin.
+
+**`max_hits_per_genus=1`** (default): Within any genus, only the single best-scoring hit
+per read is retained. This prevents genera with many sequenced species in NT (e.g., fish
+genera with 50+ assemblies) from dominating the weight distribution and pulling the LCA
+down to incorrect nodes.
+
+### Stage 5 — Bayesian LCA descent with two-condition gate
+
+The filtered, weighted hits are used to descend the taxonomy tree from the root. At each
+node, descent to a child requires **both** conditions simultaneously:
+
+1. **Evidence concentration**: the child holds ≥ 50% of the current node's accumulated weight
+2. **Competitive margin**: the child's weight exceeds the second-best child by ≥ 15%
+
+When either condition fails, the read is assigned to the current node — the most specific
+taxon the evidence can support without overreaching. A read with genuine evidence for a
+single species satisfies both conditions all the way down to species level. A read with
+ambiguous hits to multiple genera fails the competitive margin at genus level and is
+assigned to family or order — the true LCA.
+
+### Stage 6 — EM refinement (Expectation-Maximization)
+
+After an initial classification pass, three rounds of EM refinement re-weight all read
+assignments using within-sample abundance estimates as Bayesian priors:
+
+- **E-step**: given current taxon abundance estimates, compute the posterior probability
+  that each read belongs to each taxon it has hits to
+- **M-step**: update taxon abundance estimates as the sum of posterior probabilities across
+  all reads
+
+The effect is substantial: a taxon with 200,000 reads exerts a strong prior for borderline
+ambiguous reads — their hits are re-weighted toward the abundant taxon. A spurious 3-read
+assignment to an unlikely taxon has its posterior driven to near-zero by the EM prior,
+and is demoted to `__em_demoted__` in the virtual unclassified branch. This is the primary
+mechanism by which Fillet suppresses low-count false positives that survive the LCA gate.
+
+For files > 1 GB, use `--em-iterations 0` to run in streaming mode (no EM; reads processed
+once without materialising the full hit set in memory).
+
+### Stage 7 — DNA damage-aware alignment (aDNA substitution matrix)
+
+LAST alignment uses an aDNA-trained substitution matrix (`nt_adna_deamination_aware.train`)
+derived from empirically observed ancient DNA damage patterns. This matrix:
+
+- Assigns lower mismatch penalties to C→T substitutions at the 5′ end and G→A at the 3′ end
+- Allows genuinely deaminated reads to align at competitive bitscores to their true taxon,
+  rather than being outcompeted by a modern-like hit to an unrelated taxon
+
+After classification, Fillet computes per-taxon damage statistics independently:
+
+- **C→T 5′ rate**: frequency of C→T at each of positions 1–30 from the read 5′ end
+- **G→A 3′ rate**: frequency of G→A at each of positions 1–30 from the read 3′ end
+- **Mean damage score**: weighted average of the terminal substitution rates across all
+  reads assigned to the taxon
+
+These are displayed as the characteristic "smile plot" in the GUI's Damage panel.
+
+### Stage 8 — UniWeight: per-alignment uniqueness weighting
+
+UniWeight addresses a fundamental problem in metagenomic classification: many organisms
+share highly conserved genomic regions (the rbcL gene in plants, the 16S rRNA in bacteria,
+conserved mitochondrial loci across mammals). A read from *Carex* (sedge) aligning to a
+conserved chloroplast region will produce equally good alignments to every grass, wheat,
+and bamboo in the database — the bitscore carries no discriminatory information.
+
+UniWeight multiplies each alignment's bitscore by a **uniqueness weight** for the specific
+reference window the read maps to:
+
+```
+uniqueness_weight(window) = 1 / (number of database sequences with a hit to this window)
+```
+
+Alignments to highly-conserved windows (hit by thousands of sequences) are downweighted
+toward zero. Alignments to unique windows (hit by only one sequence) retain their full
+bitscore. The effect: LCA classification is driven by the discriminatory alignments, not
+by the noise of conserved-locus cross-hits.
+
+UniWeight operates at the per-position level — a 150 bp read may overlap both a conserved
+stem loop and a unique flanking region, and the uniqueness weight reflects the average
+across all overlapping windows.
+
+### Stage 9 — Reference-relative stacking metrics
+
+A common false-positive pattern in metagenomic alignment is **stacking**: reads pile
+onto one short hotspot of a reference (often a conserved locus or repetitive element)
+while the rest of the reference has zero coverage. Fillet tracks three reference-relative
+coverage metrics per taxon:
+
+**`n_covered_windows`**: The number of non-overlapping 500 bp windows across all
+reference sequences for this taxon that have at least one read mapping. A genuine
+taxon with reads spread across its genome will have dozens to thousands of covered
+windows. A stacking artifact will have 1–3 windows no matter how many reads it has.
+
+**`mean_windows_per_ref`**: The average covered windows across all reference sequences
+for this taxon. Values of 1–2 are stacking signatures; values of 10–1000 indicate
+genuine coverage breadth.
+
+**`max_per_ref_ses` (Saturated Evidence Score)**: The SES of the single highest-covered
+reference sequence. SES is the total aligned-position count across all reads mapping to
+that reference — a proxy for sequencing depth × reference length. Very high SES with
+very few windows (e.g., SES = 50,000, windows = 2) is the diagnostic signature of
+reads stacking onto a short conserved locus within a large genome.
+
+**`stack_concentration`**: The fraction of all reads mapping to the single most-covered
+locus. Values > 0.10 (more than 10% of reads at one spot) are flagged as potential
+stacking artifacts. Values > 0.93 for eukaryotes trigger automatic exclusion.
+
+**`gini_coefficient`**: Measures the evenness of read distribution across all reference
+positions using the Gini inequality index (0 = perfectly even, 1 = all reads at one
+position). Genuine taxa with reads spread across a genome have Gini ≈ 0.6–0.9 (some
+natural unevenness). Stacking artifacts have Gini ≈ 1.0. Used as a component of
+composite authenticity scoring.
+
+### Stage 10 — Blank/negative-control fraction
+
+If negative control libraries are included in the batch metadata (`sample_type =
+extraction_blank` or `library_blank`), Fillet computes for each taxon:
+
+```
+blank_fraction = neg_weighted_reads / (sample_weighted_reads + neg_weighted_reads)
+```
+
+A `blank_fraction` near 0 means the taxon is absent from negative controls — consistent
+with genuine environmental signal. A `blank_fraction` near 1 means the taxon appears as
+strongly in the blank as in the sample — almost certainly contamination. Values between
+0.1 and 0.5 are flagged as "borderline" and carry reduced composite authenticity scores.
+
+The blank fraction is displayed as one of the seven spokes on the spider chart (inverted:
+high spoke = low contamination risk).
+
+### Stage 11 — Ecological plausibility prior (optional)
+
+`fillet plausibility` queries GBIF occurrence records and palaeontological range databases
+to assess whether each detected taxon is ecologically plausible given the site coordinates,
+sediment age, and taxonomic group:
+
+```bash
+fillet plausibility \
+    --bbox  "minLon,minLat,maxLon,maxLat" \
+    --age-years 15000 \
+    --taxa  mammals plants fungi
+```
+
+Plausible taxa receive `eco_support = True` and a prior weight boost in classification.
+The output TSV can be passed to `fillet classify --regional-taxa` to incorporate the prior
+into the EM abundance estimates. In the GUI, plausible taxa show a green leaf badge; taxa
+that are geographically or temporally implausible are flagged with an amber globe badge.
+
+### Stage 12 — Composite authenticity score and authentication tiers
+
+All per-taxon metrics are combined into a single **composite authenticity score** ∈ [0, 1]:
+
+```
+composite = weighted combination of:
+  - mean_damage_score        (C→T + G→A deamination rates)
+  - reference_breadth        (fraction of reference covered by reads)
+  - mean_posterior           (average EM posterior across assigned reads)
+  - 1 − gini_coefficient     (read distribution evenness)
+  - 1 − stack_concentration  (absence of stacking)
+  - 1 − blank_fraction       (absence in negative controls)
+  - eco_support_weight       (ecological plausibility prior, if available)
+```
+
+Taxa are assigned to one of five **authentication tiers**:
+
+| Tier | Badge | Criteria |
+|------|-------|---------|
+| 1 — High confidence | ★ | composite ≥ 0.75, damage evidence, breadth > 20%, reads ≥ 50 |
+| 2 — Supported | ● | composite ≥ 0.50, some damage or breadth evidence |
+| 3 — Tentative | ■ | composite ≥ 0.30, limited supporting evidence |
+| 4 — Low confidence | ◆ | composite ≥ 0.15, one or more metrics borderline |
+| 5 — Reject | ✕ | composite < 0.15, or high blank fraction, or stacking artifact |
 
 ---
 
-## RefKing-RELIC reference database architecture
+## The 7-spoke spider chart
 
-The subset LAST database is built dynamically per sample from the KrakenUniq screening seed set.
-Kingdom-specific filtering rules control which NT sequences are included:
+Every taxon in the GUI has a radar chart summarising all RELIC evidence dimensions:
 
-- **Bacteria/Archaea**: complete or chromosome-level genomes preferred; ≤ 3 sequences per taxon;
-  length cap 10 Mb; short amplicons (≤ 1,500 bp) excluded
-- **Eukaryotes (animals)**: mitochondria only (`--ref-mode organelles-nuclear`) or
-  mitochondria + nuclear chromosomes capped by length
-- **Plants**: chloroplasts only (`nuclear_chrom_cap=0`); prevents conserved nuclear gene FPs
-- **Viruses**: all qualifying sequences
+| Spoke | Metric | What it shows |
+|---|---|---|
+| **Damage** | `mean_damage_score` | Terminal C→T and G→A deamination — the hallmark of ancient DNA |
+| **Breadth** | `reference_breadth` | Fraction of the reference genome covered by reads — distinguishes real organisms from hotspot stacking |
+| **Posterior** | `mean_posterior` | Average Bayesian posterior from RELIC-LCA — confidence of the LCA assignment |
+| **Windows** | `mean_windows_per_ref` | Number of non-overlapping reference windows covered — additional breadth metric robust to repeat regions |
+| **Reads** | `direct_weighted_reads` | EM-weighted reads assigned directly to this taxon (not via LCA pullup) |
+| **Blank ctrl** | `1 − blank_fraction` | Absence from negative controls — high spoke = not contamination |
+| **Composite** | `composite_authenticity / 0.8` | Scaled composite score combining Gini, SES, damage, breadth, posterior, and blank in one number |
 
-This architecture reduces FP taxa by 47% in bacteria-only scenarios at zero false-negative
-cost, while keeping the subset DB small enough to fit in RAM for parallel alignment.
+A taxon with all seven spokes extended to the outer ring has strong damage evidence, broad
+reference coverage across many windows, high EM confidence, abundant direct reads, is absent
+from blank controls, and has a high composite authenticity score. Real ancient DNA taxa
+typically show a distinctive "wing" shape: high Damage, Breadth, Windows, and Composite,
+with moderate Reads and Posterior (many reads are LCA-assigned to ancestor nodes, and EM
+posteriors are naturally < 1 in complex communities).
+
+---
+
+## RefKing reference database architecture
+
+The RefKing database is Fillet's kingdom-partitioned reference strategy. Rather than aligning
+against all of NCBI NT, Fillet dynamically builds a small, targeted LAST database per sample
+containing only the sequences relevant to the taxa screened by KrakenUniq. Kingdom-specific
+filtering rules ensure each kingdom is represented by its most informative reference sequences:
+
+- **Bacteria/Archaea**: complete or chromosome-level genomes preferred; ≤ 3 sequences per
+  taxon; length cap 10 Mb; short amplicons (≤ 1,500 bp) excluded. Complete genomes are
+  preferred because they provide full-genome breadth evidence, enabling stacking detection.
+- **Eukaryotes (animals)**: mitochondrial genomes only (`--ref-mode organelles-only`) or
+  mitochondria + nuclear chromosomes up to a length ceiling (`--ref-mode organelles-nuclear`).
+  Mitochondria are always included as they provide the richest ancient DNA signal for animals.
+- **Plants**: chloroplast genomes only (`nuclear_chrom_cap=0`). Plant nuclear chromosomes
+  are excluded because conserved nuclear loci (rbcL, matK, intergenic tRNAs) are shared
+  across entire plant families, making classification to species or genus impossible and
+  generating large numbers of false-positive family-level or order-level LCA assignments.
+- **Viruses**: all qualifying sequences passing the identity and length filters.
+
+The RefKing DB is built from scratch per sample using `blastdbcmd` to extract sequences
+for screened taxids, with BFS expansion through the taxonomy tree to collect complete
+lineages. The resulting LAST DB typically contains 50,000–500,000 sequences, fits in RAM,
+and aligns an entire aDNA library in minutes rather than hours.
+
+This architecture reduces false-positive taxa by **47% in bacteria-only scenarios** and
+**17–29% in mixed bacteria+eukaryote scenarios** compared to unrestricted NT alignment,
+at zero false-negative cost in all validated benchmark scenarios.
 
 ---
 
@@ -228,16 +480,18 @@ v0.9 output uses a structured folder layout under `{outdir}`:
 
 ```bash
 fillet gui path/to/Libraries/sample.fillet
+fillet gui path/to/Comparisons/batch.fltcomp   # multi-sample view
 ```
 
 **Panels:**
-- **Taxonomy tree**: Reingold-Tilford layout, pie-chart nodes, per-sample proportions, authenticity tier badges (⬡⬠■◆▲✕), sqrt/linear/log radius scaling
+- **Taxonomy tree**: Reingold-Tilford layout, pie-chart nodes, per-sample proportions, authentication tier badges (★●■◆✕), sqrt/linear/log radius scaling, smart collapse for large trees
+- **Spider chart**: 7-spoke radar (Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite) — at-a-glance RELIC evidence summary per taxon
 - **Top taxa table**: switchable normalisation (reads / RPM / relative abundance), quality flags, damage scores, review marks
-- **Coverage panel**: per-reference read depth tracks for any selected taxon
-- **Damage panel**: C→T 5′ / G→A 3′ frequency, fragment length distribution
-- **Spider chart**: 7-spoke radar per taxon (Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite)
-- **Alignment inspector**: per-read qseq/sseq alignment with damage highlighting, full SQLite-backed search
+- **Coverage panel**: per-reference read depth tracks for any selected taxon — visualise breadth vs stacking
+- **Damage panel**: C→T 5′ / G→A 3′ frequency curves, fragment length distribution
+- **Alignment inspector**: per-read query/subject alignment with damage highlighting, full SQLite-backed search
 - **Virtual unclassified branch**: `__no_hits__` / `__em_demoted__` / `__lca_broad__` / `__rank_capped__` / `__contaminants__` — every unclassified read is visible and inspectable
+- **Software versions panel**: exact versions of all tools used for this run, with methods-section export
 
 ---
 
@@ -245,15 +499,15 @@ fillet gui path/to/Libraries/sample.fillet
 
 ```bash
 # Create a metadata spreadsheet (Excel or TSV) with columns:
-#   sample_id, r1, r2, [r1_umi_file], [control_type], [platform], ...
+#   library_id, r1_path, r2_path, platform, [sample_type], [merged_sample], ...
 fillet batch \
-    --sample-sheet  samples.xlsx \
-    --outdir        results/ \
-    --nodes         /path/to/nodes.dmp \
-    --names         /path/to/names.dmp \
-    --kraken-db     /path/to/kraken_db/ \
-    --blast-db-dir  /path/to/ncbi_nt/ \
-    --threads       16
+    --metadata    samples.xlsx \
+    --outdir      results/ \
+    --nodes       /path/to/nodes.dmp \
+    --names       /path/to/names.dmp \
+    --kraken-db   /path/to/kraken_db/ \
+    --blast-db-dir /path/to/ncbi_nt/ \
+    --threads     16
 
 # Monitor progress
 fillet batch-status results/
@@ -264,6 +518,80 @@ fillet gui results/Comparisons/batch.fltcomp
 
 ---
 
+## Parallelisation
+
+Fillet automatically parallelises across samples during the alignment and classification
+phase of a batch run, using your total thread budget optimally.
+
+### How thread splitting works
+
+The key option is `--threads-per-sample` (default: 16). Given a total thread budget of N:
+
+```
+parallel_samples = floor(N ÷ threads_per_sample)
+threads_each     = floor(N ÷ parallel_samples)
+```
+
+So with `--threads 128 --threads-per-sample 16`:
+- 128 ÷ 16 = **8 samples run simultaneously**
+- Each sample gets 128 ÷ 8 = **16 threads for LAST alignment**
+
+With `--threads 128 --threads-per-sample 32`:
+- 128 ÷ 32 = **4 samples run simultaneously**
+- Each sample gets 128 ÷ 4 = **32 threads**
+
+The floor division means threads are always distributed evenly — no sample ever gets
+a fractional thread. Leftover threads (when N is not cleanly divisible) are allocated
+to each sample, so effective `threads_each` is always ≥ `threads_per_sample`.
+
+### Phases and thread usage
+
+| Batch phase | What runs | Thread usage |
+|---|---|---|
+| Phase 1 — preprocessing | fastp adapter trim + dedup (sequential per sample) | All N threads, one sample at a time |
+| Phase 1 — screening | KrakenUniq / Kraken2 (sequential per sample) | All N threads, one sample at a time |
+| Phase 2 — DB build | RefKing LAST DB via `lastdb` + `blastdbcmd` (shared DB built once) | All N threads |
+| Phase 3 — align + classify | `lastal` + RELIC-LCA (parallel across samples) | Split: `floor(N ÷ tps)` samples × `floor(N ÷ slots)` threads |
+
+Phases 1 and 2 use all threads on one task at a time because `lastdb`, `blastdbcmd`,
+and KrakenUniq each scale well to 100+ threads. Phase 3 splits the budget because LAST
+alignment shows diminishing returns above ~32 threads per sample, so it is faster to
+run multiple samples in parallel than to give one sample all threads.
+
+### Tuning recommendations
+
+| Server size | `--threads` | `--threads-per-sample` | Result |
+|---|---|---|---|
+| 4-core laptop | 4 | 4 | 1 sample at a time, 4t each |
+| 16-core workstation | 16 | 8 | 2 samples × 8t |
+| 32-core server | 32 | 16 | 2 samples × 16t |
+| 64-core server | 64 | 16 | 4 samples × 16t |
+| 128-core HPC node | 128 | 16 | 8 samples × 16t |
+| 128-core HPC node (fewer, faster) | 128 | 32 | 4 samples × 32t |
+
+**Rule of thumb**: `--threads-per-sample 16` is the sweet spot for most LAST databases.
+Increase to 32 only if your RefKing DB is very large (> 2 GB) and you have fewer than
+6 samples. The shared LAST DB is loaded into the OS page cache once and shared across
+all parallel `lastal` processes — RAM is not multiplied by the number of parallel samples.
+
+### Monitoring parallel progress
+
+When multiple samples run in parallel, Fillet displays a live slot progress display:
+
+```
+[batch] Phase 3 — 6 sample(s) to align & classify
+  Thread split: 128t total → 8 parallel × 16t each
+
+  slot 0  garg_up_bac_euk_damage   align  [████████░░░░]  67%   ETA 4m
+  slot 1  garg_up_bac_euk          align  [██████████░░]  82%   ETA 1m
+  slot 2  garg_up_bac_damage       classify  done ✓ 3m12s
+  ...
+```
+
+From another terminal, `fillet batch-status` gives a summary of completed vs. pending samples.
+
+---
+
 ## Tests
 
 ```bash
@@ -271,7 +599,7 @@ cd tests
 python -m pytest -x -q
 ```
 
-1,595+ tests pass. Coverage: `relic_lca.py` 97%, `metagenome.py` 91%, `builddb.py` 85%.
+1,667 tests pass. Coverage: `relic_lca.py` 97%, `metagenome.py` 91%, `builddb.py` 85%.
 
 ---
 
@@ -298,4 +626,4 @@ AGPL-3.0-or-later. See [LICENSE](LICENSE).
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Bug reports and feature requests:
-[GitHub Issues](https://github.com/tjmurchie/fillet/issues).
+[GitHub Issues](https://github.com/tjmurchie/Fillet/issues).

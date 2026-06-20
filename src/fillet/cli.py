@@ -1167,7 +1167,20 @@ Example run:
                     help="Write an empty metadata template to FILE and exit.")
     bt.add_argument("--outdir", metavar="DIR",
                     help="Batch output directory (required unless --generate-template).")
-    bt.add_argument("--threads", type=int, default=16)
+    bt.add_argument("--threads", type=int, default=16,
+                    help="Total CPU thread budget for the entire batch (default: 16). "
+                         "Phases 1–2 (screening, DB build) use all N threads. "
+                         "Phase 3 (align + classify) auto-splits into parallel slots: "
+                         "floor(--threads ÷ --threads-per-sample) samples run simultaneously. "
+                         "Example: --threads 128 --threads-per-sample 16 → 8 samples × 16t.")
+    bt.add_argument("--threads-per-sample", type=int, default=16, dest="threads_per_sample",
+                    metavar="N",
+                    help="Minimum threads per sample during Phase 3 align+classify (default: 16). "
+                         "Controls parallelism: floor(--threads ÷ N) samples run simultaneously, "
+                         "each receiving floor(--threads ÷ slots) threads. lastal scales well to "
+                         "16–32t; values above 32 give diminishing returns. The shared LAST DB is "
+                         "read-only page cache — not duplicated per parallel sample. "
+                         "Example: --threads 128 --threads-per-sample 16 → 8 parallel samples × 16t.")
     bt.add_argument("--resume", action="store_true", default=True,
                     help="Skip already-complete samples (default: on).")
     bt.add_argument("--no-resume", dest="resume", action="store_false")

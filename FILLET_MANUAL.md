@@ -2,10 +2,10 @@
 
 ## RELIC-LCA–Based Classification of Ancient Environmental DNA
 
-**Version:** 1.0.0-alpha  
+**Version:** 0.9.0-beta  
 **Authors:** Tyler Murchie et al., Hakai Institute  
-**Repository:** https://github.com/TackleBox-Bio/Fillet  
-**Last updated:** 2026-06-12
+**Repository:** https://github.com/tjmurchie/Fillet  
+**Last updated:** 2026-06-19
 
 ---
 
@@ -113,7 +113,11 @@
 12. [Multi-Sample and Batch Analysis](#12-batch)
     - 12.1 `fillet merge`
     - 12.2 `fillet batch-metagenome`
-    - 12.3 Shared Database Mode
+    - 12.3 `fillet versions`
+    - 12.4 `fillet export-unassigned`
+    - 12.5 `fillet migrate-output`
+    - 12.6 Shared Database Mode
+    - 12.7 Parallel Sample Processing (`--threads-per-sample`)
 
 13. [Complete CLI Parameter Reference](#13-parameters)
 
@@ -219,7 +223,7 @@ The result is that Fillet's defaults are empirically grounded rather than theore
 
 ```bash
 # Clone the TackleBox repository
-git clone https://github.com/TackleBox-Bio/TackleBox.git
+git clone https://github.com/tjmurchie/Fillet.git
 cd TackleBox/Fillet
 
 # Install in editable mode (recommended for development)
@@ -1513,6 +1517,41 @@ This dramatically reduces database build time for multi-sample projects where al
 
 The tradeoff: the shared database may be larger than any individual database, and it will include references for taxa not actually present in some samples — this is harmless for classification (reads from sample A simply produce no hits to sample B's taxa) but wastes some disk space and build time.
 
+### 12.7 Parallel Sample Processing (`--threads-per-sample`)
+
+Fillet automatically parallelises across samples during Phase 3 (alignment + classification) using a thread budget model. The key option is `--threads-per-sample` (default: 16):
+
+```
+parallel_samples = floor(--threads ÷ --threads-per-sample)
+threads_each     = floor(--threads ÷ parallel_samples)
+```
+
+**Example:** `--threads 128 --threads-per-sample 16` → 8 samples run simultaneously, each receiving 16 threads for `lastal`.
+
+**Phase breakdown:**
+
+| Phase | Thread behaviour |
+|-------|-----------------|
+| Phase 1 — preprocessing (fastp, dedup) | All threads, sequential per sample |
+| Phase 1 — screening (KrakenUniq/Kraken2) | All threads, sequential per sample |
+| Phase 2 — RefKing DB build (`lastdb`, `blastdbcmd`) | All threads (shared DB built once) |
+| Phase 3 — alignment + classification | Split: `floor(N ÷ tps)` parallel samples × `floor(N ÷ slots)` threads each |
+
+**Why this split?** `lastdb` and `blastdbcmd` scale linearly to 100+ threads. `lastal` shows diminishing returns above ~32 threads per sample because alignment is memory-bandwidth bound. It is therefore faster to run N/32 samples in parallel than to give one sample all threads.
+
+**Practical recommendations:**
+
+| Server | `--threads` | `--threads-per-sample` | Result |
+|--------|-------------|----------------------|--------|
+| Laptop (4 core) | 4 | 4 | 1 sample × 4t |
+| Workstation (16 core) | 16 | 8 | 2 samples × 8t |
+| Server (64 core) | 64 | 16 | 4 samples × 16t |
+| HPC node (128 core) | 128 | 16 | 8 samples × 16t |
+
+The shared LAST DB is loaded into the OS page cache once and shared read-only across all parallel `lastal` processes — RAM is not multiplied by the number of parallel samples.
+
+When multiple samples run in parallel, Fillet shows a live per-slot progress display with alignment percentage, ETA, and elapsed time per sample. Use `fillet batch-status` from another terminal for a summary view.
+
 ---
 
 ## 13. Complete CLI Parameter Reference
@@ -1738,6 +1777,6 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 ---
 
-*This manual documents Fillet v1.0.0-alpha. As Fillet moves toward a stable v1.0 release, sections covering benchmark results, specific filter thresholds, and the UniWeight null result will be updated to reflect the final calibrated parameters. The algorithmic descriptions in Sections 7–9 describe the core classification logic that is stable and unlikely to change substantially between the alpha and release versions.*
+*This manual documents Fillet v0.9.0-beta. Sections covering benchmark results and specific filter thresholds will be updated to reflect calibrated parameters when the V0.9 beta benchmark suite completes. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
 
 *For the latest changes, see `CHANGELOG.md` in the repository. For questions and bug reports, open an issue at the TackleBox GitHub repository or use `Help → Report a Bug` in the GUI.*
