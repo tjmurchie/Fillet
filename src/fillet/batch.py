@@ -149,7 +149,10 @@ def _build_shared_db(
     max_seqs_per_taxon: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Expand taxids from all samples, run blastdbcmd once, build shared lastdb."""
-    from .builddb import expand_taxids, filter_seeds_by_rank, extract_sequences_blastdbcmd, build_last_db
+    from .builddb import (
+        expand_taxids, filter_seeds_by_rank, extract_sequences_blastdbcmd, build_last_db,
+        estimate_lastdb_memory_gb, _available_ram_gb,
+    )
     import io as _io, logging
 
     shared_db_prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -190,6 +193,38 @@ def _build_shared_db(
                 max_seqs_per_taxon=max_seqs_per_taxon,
                 verbose=False,
             )
+
+            # Guard: if the extracted FASTA is too large for lastdb on this machine and
+            # the user did not explicitly set a cap, auto-compute one from the actual
+            # average sequence size and re-extract.  Without this, _wait_for_lastdb_headroom
+            # will poll indefinitely on servers where the DB is much larger than expected
+            # (e.g. the ncbi-nt-aDNA build has ~25 KB avg sequences vs ~1.5 KB for old NT).
+            if n_nt_seqs > 0 and max_seqs_per_taxon is None:
+                fasta_bytes = fasta_path.stat().st_size
+                need_gb = estimate_lastdb_memory_gb(fasta_bytes)
+                avail_gb = _available_ram_gb()
+                if need_gb > avail_gb * 0.90:
+                    avg_seq_bytes = fasta_bytes / n_nt_seqs
+                    target_bytes = (avail_gb * 0.40 / 9.0) * (1024 ** 3)
+                    auto_cap = max(1, int(target_bytes / avg_seq_bytes / n_expanded))
+                    if verbose:
+                        print(
+                            f"     WARNING: FASTA is {fasta_bytes / (1024**3):.0f} GB — lastdb "
+                            f"would need ~{need_gb:.0f} GB RAM (only {avail_gb:.0f} GB available).",
+                            flush=True,
+                        )
+                        print(
+                            f"     Auto-capping to {auto_cap} seqs/taxon and re-extracting ...",
+                            flush=True,
+                        )
+                    fasta_path.unlink()
+                    n_nt_seqs = extract_sequences_blastdbcmd(
+                        taxids=expanded,
+                        blast_db_dir=str(blast_db_dir),
+                        output_fasta=fasta_path,
+                        max_seqs_per_taxon=auto_cap,
+                        verbose=False,
+                    )
         else:
             fasta_path.write_text("", encoding="utf-8")
 
