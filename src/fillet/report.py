@@ -1,3 +1,20 @@
+"""report — Output writers for Fillet classification results.
+
+Writes the human-readable and machine-readable outputs produced at the end of
+each classification run: TSV summaries, read assignments, Krona-compatible
+counts, HOLI-compatible output, and the standalone HTML viewer.
+
+Key functions:
+  write_summaries()      — per-taxon TSV + JSON with all TaxonSummary fields
+  write_read2tax()       — per-read assignment TSV (read_id → taxon + posterior)
+  write_viewer_json()    — embedded JSON payload for the standalone HTML viewer
+  write_viewer_html()    — self-contained HTML viewer with embedded data
+  write_krona_like()     — tab-separated counts file for Krona input
+  write_holi_compat()    — HOLI-format compatibility output
+
+Called by: metagenome.py (Stage 4 — output), cli.py (cmd_classify)
+Calls:     relic_lca.py (ReadAssignment, TaxonSummary types)
+"""
 from __future__ import annotations
 
 from pathlib import Path

@@ -1,3 +1,32 @@
+"""relic_lca — RELIC-LCA classifier core for ancient-DNA metagenomics.
+
+RELIC-LCA (Ranked Evidence Likelihood Integrated Classification — Lowest Common
+Ancestor) assigns each aligned read a posterior probability distribution over
+taxonomy using a Bayesian EM model that accounts for aDNA damage patterns,
+reference breadth, edit distance, and bitscore quality.
+
+Algorithm overview:
+  1. Parse BLAST/LAST hits per read; apply kingdom-specific bitscore/identity
+     filters and genus soft-cap (``genus_soft_cap_tbf``).
+  2. Build an LCA candidate set per read; score candidates with graduated
+     cross-clade penalties (``cross_clade_graduated``).
+  3. EM iterations refine per-taxon expected abundances and per-read posteriors
+     until convergence or the iteration limit is reached.
+  4. Hard filters (stacking, SES+windows, blank fraction) prune FPs after EM.
+  5. Cascade ghost-node cleanup removes orphaned ancestor nodes.
+  6. Output: read assignments + per-taxon TaxonSummary objects.
+
+Key classes / functions:
+  RelicLCA          — top-level entry point; configure and call classify_reads()
+  TaxonSummary      — per-taxon metric bundle written to SQLite + TSV
+  ReadAssignment    — per-read LCA result
+  classify_reads()  — orchestrates EM + filters + output
+  _walk_tree()      — bottom-up LCA resolution
+  _gini_sparse()    — sparse Gini coefficient (357× faster than zero-padded list)
+
+Called by: metagenome.py (via cli.py cmd_classify), relic_lca CLI
+Calls:     taxonomy.py (tree traversal), io.py (BLAST/LAST hit parsing)
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict, replace as dc_replace

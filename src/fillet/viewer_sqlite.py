@@ -1,3 +1,23 @@
+"""viewer_sqlite — SQLite-backed Fillet viewer database schema and I/O.
+
+Writes and reads the self-contained ``.fillet`` SQLite files that store all
+classification results in a single portable database.  A ``.fillet`` file
+contains five main tables: ``meta`` (key/value run metadata), ``taxon``
+(taxonomy tree nodes), ``summary`` (per-taxon per-sample metrics),
+``read_assignment`` (per-read LCA result), and ``pipeline_params`` (pipeline
+provenance).  Optional tables: ``deconvolution``, ``dark_taxon``.
+
+Key classes / functions:
+  write_viewer_sqlite()    — create a new .fillet from taxonomy + assignments
+  ViewerDB                 — read-only query interface for the GUI
+  merge_viewer_dbs()       — merge multiple .fillet files into one .fltcomp
+  write_pipeline_params()  — upsert pipeline provenance params
+  diff_pipeline_params()   — find differing params across multiple .fillet files
+  serve_viewer()           — local HTTP server for the web-based viewer
+
+Called by: cli.py (cmd_classify, cmd_merge), metagenome.py, gui/main_window.py
+Calls:     taxonomy.py (Taxonomy object), io.py (ReadAssignment, TaxonSummary)
+"""
 from __future__ import annotations
 
 import argparse

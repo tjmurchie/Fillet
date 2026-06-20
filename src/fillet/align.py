@@ -1,3 +1,20 @@
+"""align — LAST alignment runner with chunked parallelism and resume support.
+
+Wraps ``lastdb`` and ``lastal`` to align ancient-DNA reads against a targeted
+LAST database.  Large query FASTAs are split into chunks so alignment can be
+parallelised and partially resumed if interrupted.  Chunk MAFs are merged after
+all chunks complete.
+
+Key classes / functions:
+  run_chunked_alignment()  — main entry point; chunks FASTA, runs lastal, merges
+  merge_mafs()             — concatenate MAF files from multiple libraries,
+                             prefixing query read IDs to prevent collisions
+  iter_fasta_chunks()      — generator yielding FASTA record batches
+  count_fasta_records()    — fast record count for progress display
+
+Called by: metagenome.py (Stage 3 — alignment)
+Calls:     lastdb, lastal (external); gzip (stdlib)
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass

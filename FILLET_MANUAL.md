@@ -270,18 +270,25 @@ fillet metagenome --from-stage classify ...
 
 The `fillet batch-metagenome` command automates all five stages for multiple samples, with optional shared database mode (all samples aligned to one common DB built from the union of all screening hits).
 
-**Key source files by stage:**
+**Pipeline Architecture: Stage → Script Mapping**
 
-| Stage | Primary file |
-|---|---|
-| Preprocessing | `src/fillet/preprocessing.py` |
-| Screening | `src/fillet/krakenutils.py` |
-| Database build | `src/fillet/builddb.py` |
-| Alignment | Called via `metagenome.py` → system `lastal` |
-| Classification | `src/fillet/relic_lca.py` |
-| Output writing | `src/fillet/report.py`, `src/fillet/viewer_sqlite.py` |
-| CLI entry points | `src/fillet/cli.py` |
-| GUI | `src/fillet/gui/` (multiple modules) |
+| Stage | CLI trigger | Primary script | Key functions |
+|-------|------------|----------------|---------------|
+| Batch orchestration | `fillet batch` | `batch.py` | `run_batch_pipeline()`, `_build_shared_db()` |
+| Single-sample pipeline | `fillet metagenome` | `metagenome.py` | `run_metagenome_pipeline()`, `run_classification_pipeline()` |
+| Preprocessing / dedup | internal Stage 0 | `preprocessing.py` | `preprocess_reads()`, `run_fastp()`, `dedup_fasta()` |
+| KrakenUniq screening | internal Stage 1 | `krakenutils.py` | `run_krakenuniq()`, `parse_kreport()`, `taxids_from_kreport()` |
+| DB construction | `fillet build-db` | `builddb.py` | `build_last_db()`, `expand_taxids_via_taxonomy()` |
+| LAST alignment | internal Stage 3 | `align.py` | `run_chunked_alignment()`, `merge_mafs()` |
+| RELIC-LCA classification | internal Stage 4 | `relic_lca.py` | `RelicLCA.classify_reads()`, `_walk_tree()`, `_gini_sparse()` |
+| Output writing | internal | `report.py`, `viewer_sqlite.py` | `write_summaries()`, `write_viewer_sqlite()` |
+| MAF merging (replicates) | auto at batch end | `align.py` | `merge_mafs()` |
+| Comparison file | auto at batch end | `viewer_sqlite.py` | `merge_viewer_dbs()` |
+| CLI entry points | all commands | `cli.py` | `main()`, `build_parser()`, `cmd_*()` |
+| GUI | `fillet gui` | `gui/main_window.py`, `gui/app.py` | `MainWindow`, `main()` |
+| Plausibility | `fillet plausibility` | `plausibility.py` | `generate_plausibility()` |
+| Deconvolution | `fillet deconvolve` | `deconvolution.py` | `run_deconvolution()` |
+| Version tracking | `fillet versions` | `versions.py` | `collect_versions()`, `versions_methods_paragraph()` |
 
 ---
 
