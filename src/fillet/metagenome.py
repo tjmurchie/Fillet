@@ -1235,6 +1235,29 @@ def run_metagenome_pipeline(
     result["sqlite_path"] = str(sqlite_path) if sqlite_path.exists() else None
     result["fillet_path"] = result["sqlite_path"]  # alias with new name
 
+    # Write pipeline provenance into the .fillet database
+    if sqlite_path.exists():
+        try:
+            from .viewer_sqlite import write_pipeline_params
+            import time as _time
+            _params: Dict[str, object] = {
+                "fillet_version": __import__("fillet").__version__,
+                "run_timestamp": _time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "sample_id": sample_id,
+                "nodes_path": str(nodes_path or ""),
+                "names_path": str(names_path or ""),
+                "blast_db_dir": str(blast_db_dir or ""),
+                "last_db_prefix": str(last_db_prefix),
+                "evalue": str(evalue),
+                "em_iterations": str(em_iterations),
+                "root_taxid": str(root_taxid),
+                "from_stage": str(from_stage or ""),
+                "kraken_db": str(kraken_db or ""),
+            }
+            write_pipeline_params(sqlite_path, "classify", _params)
+        except Exception:
+            pass  # non-fatal
+
     # Parse classify output for BatchStats
     assign_path = outdir / f"{sample_id}.read_assignments.tsv"
     if assign_path.exists():

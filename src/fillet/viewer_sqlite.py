@@ -130,6 +130,12 @@ def write_viewer_sqlite(
             reason TEXT NOT NULL,
             chunk_id TEXT
         );
+        CREATE TABLE IF NOT EXISTS pipeline_params(
+            stage TEXT NOT NULL,
+            param_key TEXT NOT NULL,
+            param_value TEXT,
+            PRIMARY KEY(stage, param_key)
+        );
         """
     )
     samples = sorted({a.sample_id for a in assignments} | {s.sample_id for s in summaries})
@@ -145,6 +151,12 @@ def write_viewer_sqlite(
         meta_rows.append(("nodes_dmp_date", nodes_date))
     if run_config:
         meta_rows.append(("run_config", _j(run_config)))
+    try:
+        from .versions import collect_versions
+        _vers = collect_versions(nodes_dmp_path=nodes_dmp_path)
+        meta_rows.append(("versions_json", _j(_vers)))
+    except Exception:
+        pass
     cur.executemany("INSERT INTO meta(key,value) VALUES(?,?)", meta_rows)
 
     supported: Set[str] = set()
@@ -1233,6 +1245,62 @@ def update_deconvolution_in_sqlite(
         return len(deconvolution_rows)
     finally:
         con.close()
+
+
+def write_pipeline_params(
+    db_path: str | Path,
+    stage: str,
+    params: Dict[str, object],
+) -> None:
+    """Upsert pipeline parameters for a given stage into the pipeline_params table.
+
+    ``params`` should be a flat dict of param_key → any JSON-serialisable value.
+    """
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS pipeline_params("
+            "stage TEXT NOT NULL, param_key TEXT NOT NULL, param_value TEXT, "
+            "PRIMARY KEY(stage, param_key))"
+        )
+        rows = [(stage, str(k), json.dumps(v) if not isinstance(v, str) else v)
+                for k, v in params.items()]
+        con.executemany(
+            "INSERT OR REPLACE INTO pipeline_params(stage, param_key, param_value) VALUES(?,?,?)",
+            rows,
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def diff_pipeline_params(db_paths: List[str | Path]) -> Dict[str, Dict[str, str]]:
+    """Compare pipeline_params across multiple .fillet databases.
+
+    Returns a dict of ``{param_key: {sample_id: value}}`` for all params that
+    differ across the input databases.  Identical params are excluded.
+    """
+    all_params: Dict[str, Dict[str, str]] = {}  # param_key → {sample_id: value}
+    for db_path in db_paths:
+        try:
+            con = sqlite3.connect(str(db_path))
+            # Derive sample_id from meta table
+            meta = dict(con.execute("SELECT key,value FROM meta").fetchall())
+            samples = json.loads(meta.get("samples", "[]"))
+            sample_id = samples[0] if samples else str(Path(db_path).stem)
+            rows = con.execute("SELECT stage, param_key, param_value FROM pipeline_params").fetchall()
+            con.close()
+            for stage, key, val in rows:
+                combined_key = f"{stage}.{key}"
+                all_params.setdefault(combined_key, {})[sample_id] = val or ""
+        except Exception:
+            pass
+
+    # Keep only keys where values differ
+    return {
+        k: v for k, v in all_params.items()
+        if len(set(v.values())) > 1
+    }
 
 
 def serve_viewer(db_path: str | Path, host: str = "127.0.0.1", port: int = 8765) -> None:

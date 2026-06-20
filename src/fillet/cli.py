@@ -1000,6 +1000,22 @@ Example:
     mig.add_argument("--dry-run", action="store_true", default=False,
                      help="Print what would be moved without making changes.")
 
+    # ── versions ──────────────────────────────────────────────────────────────
+    vr = sub.add_parser(
+        "versions",
+        help="Show versions of Fillet and all dependencies.",
+    )
+    vr.add_argument("--export", "-o", metavar="FILE", default=None,
+                    help="Write versions table to a TSV file.")
+    vr.add_argument("--methods", action="store_true", default=False,
+                    help="Print a methods-section paragraph ready for copy-paste.")
+    vr.add_argument("--nodes", metavar="NODES_DMP", default=None,
+                    help="Path to NCBI nodes.dmp (reports taxonomy DB date).")
+    vr.add_argument("--blast-db-dir", metavar="DIR", default=None, dest="blast_db_dir",
+                    help="NT BLAST database directory (reports NT DB date).")
+    vr.add_argument("--kraken-db", metavar="DIR", default=None, dest="kraken_db",
+                    help="KrakenUniq database directory (reports DB date).")
+
     # ── update-taxonomy ────────────────────────────────────────────────────────
     ut = sub.add_parser(
         "update-taxonomy",
@@ -2634,6 +2650,26 @@ def cmd_plausibility(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_versions(args: argparse.Namespace) -> int:
+    """Print software version table."""
+    from .versions import collect_versions, versions_as_tsv, versions_methods_paragraph
+    versions = collect_versions(
+        nodes_dmp_path=getattr(args, "nodes", None),
+        blast_db_dir=getattr(args, "blast_db_dir", None),
+        kraken_db=getattr(args, "kraken_db", None),
+    )
+    if getattr(args, "methods", False):
+        print(versions_methods_paragraph(versions))
+        return 0
+    tsv = versions_as_tsv(versions)
+    if getattr(args, "export", None):
+        Path(args.export).write_text(tsv, encoding="utf-8")
+        print(f"Versions written to: {args.export}", file=sys.stderr)
+    else:
+        print(tsv, end="")
+    return 0
+
+
 def cmd_migrate_output(args: argparse.Namespace) -> int:
     """Migrate a pre-v0.9 output directory to the v0.9 layout."""
     import shutil as _shutil
@@ -2764,6 +2800,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"NT accession index written: {out}", file=__import__("sys").stderr)
         return 0
+    if args.cmd == "versions":
+        return cmd_versions(args)
     if args.cmd == "migrate-output":
         return cmd_migrate_output(args)
     if args.cmd == "merge":

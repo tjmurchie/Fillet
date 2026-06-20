@@ -2675,6 +2675,118 @@ class ColorLegendPanel(QWidget):
 
 # ─── Batch status panel ───────────────────────────────────────────────────────
 
+class SoftwareVersionsPanel(QWidget):
+    """Software & Versions panel: lists all dependency versions from the loaded .fillet file."""
+
+    _COLS = ["Component", "Version", "Path / Notes"]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        self._banner = QLabel()
+        self._banner.setVisible(False)
+        self._banner.setWordWrap(True)
+        self._banner.setStyleSheet(
+            "background:#5c4000; color:#ffd050; padding:4px 8px; border-radius:4px;"
+        )
+        layout.addWidget(self._banner)
+
+        from qtpy.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView
+        self._table = QTableWidget(0, 3)
+        self._table.setHorizontalHeaderLabels(self._COLS)
+        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self._table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self._table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._table.setAlternatingRowColors(True)
+        self._table.setStyleSheet(
+            "QTableWidget { font-size: 8pt; }"
+            "QTableWidget::item { padding: 2px 4px; }"
+        )
+        layout.addWidget(self._table, 1)
+
+        btns = QHBoxLayout()
+        self._btn_export = QPushButton("Export TSV…")
+        self._btn_export.setFixedHeight(26)
+        self._btn_export.clicked.connect(self._export_tsv)
+        self._btn_methods = QPushButton("Copy Methods Text")
+        self._btn_methods.setFixedHeight(26)
+        self._btn_methods.clicked.connect(self._copy_methods)
+        self._btn_refresh = QPushButton("Refresh")
+        self._btn_refresh.setFixedHeight(26)
+        self._btn_refresh.clicked.connect(self._refresh_live)
+        btns.addWidget(self._btn_export)
+        btns.addWidget(self._btn_methods)
+        btns.addStretch()
+        btns.addWidget(self._btn_refresh)
+        layout.addLayout(btns)
+
+        self._versions: dict = {}
+        self._methods_text: str = ""
+
+    def load_from_meta(self, meta: dict) -> None:
+        """Populate from .fillet meta table (key 'versions_json')."""
+        import json as _json
+        from fillet import __version__ as cur_ver
+        raw = meta.get("versions_json")
+        if raw:
+            try:
+                self._versions = _json.loads(raw)
+            except Exception:
+                self._versions = {}
+        if not self._versions:
+            self._refresh_live()
+            return
+
+        # Version mismatch banner
+        file_ver = self._versions.get("fillet", {}).get("version", "")
+        if file_ver and file_ver != cur_ver:
+            self._banner.setText(
+                f"⚠ File was created with Fillet v{file_ver} — "
+                f"current version is v{cur_ver}."
+            )
+            self._banner.setVisible(True)
+        else:
+            self._banner.setVisible(False)
+
+        self._populate_table(self._versions)
+
+    def _refresh_live(self) -> None:
+        from fillet.versions import collect_versions, versions_methods_paragraph
+        self._versions = collect_versions()
+        self._populate_table(self._versions)
+        self._methods_text = versions_methods_paragraph(self._versions)
+
+    def _populate_table(self, versions: dict) -> None:
+        from fillet.versions import versions_as_rows, versions_methods_paragraph
+        rows = versions_as_rows(versions)
+        self._methods_text = versions_methods_paragraph(versions)
+        self._table.setRowCount(len(rows))
+        from qtpy.QtWidgets import QTableWidgetItem
+        for r, row in enumerate(rows):
+            self._table.setItem(r, 0, QTableWidgetItem(row["component"]))
+            self._table.setItem(r, 1, QTableWidgetItem(row["version"]))
+            notes = row["notes"] or row["path"]
+            self._table.setItem(r, 2, QTableWidgetItem(notes))
+        self._table.resizeRowsToContents()
+
+    def _export_tsv(self) -> None:
+        from qtpy.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getSaveFileName(self, "Export versions TSV", "software_versions.tsv",
+                                               "TSV files (*.tsv);;All files (*)")
+        if not path:
+            return
+        from fillet.versions import versions_as_tsv
+        Path(path).write_text(versions_as_tsv(self._versions), encoding="utf-8")
+
+    def _copy_methods(self) -> None:
+        from qtpy.QtWidgets import QApplication
+        QApplication.clipboard().setText(self._methods_text)
+
+
 class BatchStatusPanel(QWidget):
     """Live view of batch_progress.json with auto-refresh."""
 
@@ -5472,6 +5584,8 @@ class FilletMainWindow(QMainWindow):
         )
         self._detail_tabs.addTab(self._detail_panel, "Details")
         self._detail_tabs.addTab(self._top_taxa_panel, "Top Taxa")
+        self._software_panel = SoftwareVersionsPanel()
+        self._detail_tabs.addTab(self._software_panel, "Software")
 
         self._detail_dock.setWidget(self._detail_tabs)
         self.addDockWidget(Qt.RightDockWidgetArea, self._detail_dock)
@@ -6251,6 +6365,12 @@ class FilletMainWindow(QMainWindow):
             self._sample_colors = effective
             self._detail_panel.set_sample_colors(effective)
             self._metadata_panel.populate(self._samples, self._db_hash)
+            # Populate software panel from meta table (versions_json key)
+            try:
+                _meta = self._db.meta()
+                self._software_panel.load_from_meta(_meta)
+            except Exception:
+                pass
             marks = self._load_review_marks()
             self._tree_widget.set_review_marks(marks)
             self._top_table.set_review_marks(marks)
