@@ -642,12 +642,16 @@ class ViewerDB:
             stack.extend(self.children_map().get(t, []))
         return out
 
-    def payload(self) -> Dict[str, object]:
+    def payload(self, progress_fn=None) -> Dict[str, object]:
         meta = self.meta()
         root = meta.get("root_taxid", "1")
         samples = json.loads(meta.get("samples", "[]"))
         taxa = {str(r["taxid"]): dict(r) for r in self.con.execute("SELECT * FROM taxon")}
+        if progress_fn:
+            progress_fn(40, 100)  # taxa fetched
         summaries = self.con.execute("SELECT * FROM summary").fetchall()
+        if progress_fn:
+            progress_fn(70, 100)  # summaries fetched
         by_tax = {tid: _blank_metrics() for tid in taxa}
         flags: Dict[str, Set[str]] = {tid: set() for tid in taxa}
         for r in summaries:
@@ -692,6 +696,8 @@ class ViewerDB:
         except Exception:
             pass  # table absent in old-schema DBs
 
+        if progress_fn:
+            progress_fn(85, 100)  # building tree
         children = self.children_map()
         def node(tid: str) -> Dict[str, object]:
             tr = taxa[tid]

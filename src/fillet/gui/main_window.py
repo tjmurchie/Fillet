@@ -3902,6 +3902,9 @@ class _TerminalLogWindow(QWidget):
 
         self._text = QTextEdit()
         self._text.setReadOnly(True)
+        self._text.setTextInteractionFlags(
+            Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
+        )
         self._text.setFont(QFont("Consolas", 8))
         self._text.setStyleSheet(
             f"background:{self._C_BG}; color:#d0dde8; border:none;"
@@ -4338,8 +4341,9 @@ class _DbLoadWorker(QThread):
             self.progress.emit(15, 100)
             meta = db.meta()
             self.progress.emit(25, 100)
-            # payload() is the heaviest call — does all taxa + summary queries + tree build
-            payload = db.payload()
+            # payload() is the heaviest call — does all taxa + summary queries + tree build.
+            # Passes a callback so the progress bar advances during slow NFS reads.
+            payload = db.payload(progress_fn=lambda v, t: self.progress.emit(v, t))
             self.progress.emit(95, 100)
             self.done.emit(db, meta, payload)
         except Exception as exc:

@@ -2691,7 +2691,9 @@ class TaxonGraphicsTree(QGraphicsView):
         self._node_items.clear()
         self._placed_label_rects = []
         self._draw_counter = 0
+        self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
         self._draw_subtree(self._root, None)
+        self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
 
         vp = self.viewport().size()
         r = self._scene.itemsBoundingRect()
@@ -2730,7 +2732,9 @@ class TaxonGraphicsTree(QGraphicsView):
             self._node_items.clear()
             self._placed_label_rects = []
             self._draw_counter = 0
+            self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
             self._draw_subtree(self._root, None)
+            self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
             self._apply_search_highlights()
 
         r2 = self._scene.itemsBoundingRect()
@@ -2961,7 +2965,9 @@ class TaxonGraphicsTree(QGraphicsView):
         self._node_items.clear()
         self._placed_label_rects = []
         self._draw_counter = 0
+        self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
         self._draw_subtree(self._root, None)
+        self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
         self._scene.setSceneRect(self._scene.itemsBoundingRect().adjusted(-20, -20, 20, 20))
         self._apply_search_highlights()
 
