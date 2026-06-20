@@ -421,7 +421,7 @@ def run_batch_pipeline(
                     adapter_check=adapter_check,
                     poly_g_trim=sample_poly_g,
                     sample_id=lib_id,
-                    outdir=sample_outdir,
+                    outdir=outdir,
                     kraken_db=kraken_db,
                     screener=screener,
                     min_kraken_reads=min_kraken_reads,
@@ -557,7 +557,7 @@ def run_batch_pipeline(
                     # Supply preprocessed FASTA directly (skip Stage 0)
                     query=preprocessed_query,
                     sample_id=lib_id,
-                    outdir=sample_outdir,
+                    outdir=outdir,
                     # Supply union taxid file (skip Stage 1 Kraken2)
                     taxid_file=str(union_taxid_file),
                     kraken_db=None,
@@ -690,7 +690,7 @@ def run_batch_pipeline(
                     adapter_check=adapter_check,
                     poly_g_trim=sample_poly_g,
                     sample_id=lib_id,
-                    outdir=sample_outdir,
+                    outdir=outdir,
                     kraken_db=kraken_db,
                     screener=screener,
                     min_kraken_reads=min_kraken_reads,

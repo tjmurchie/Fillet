@@ -1231,6 +1231,13 @@ def run_metagenome_pipeline(
 
     cmd_classify(classify_args)
 
+    # cmd_classify writes the .fillet flat in outdir; if it landed there instead of
+    # Libraries/, move it so the v0.9 directory structure is correct.
+    _flat_fillet = outdir / f"{sample_id}.fillet"
+    if _flat_fillet.exists() and not _dirs.fillet_path.exists():
+        _dirs.lib_dir.mkdir(parents=True, exist_ok=True)
+        _flat_fillet.rename(_dirs.fillet_path)
+
     sqlite_path = _dirs.fillet_path
     result["sqlite_path"] = str(sqlite_path) if sqlite_path.exists() else None
     result["fillet_path"] = result["sqlite_path"]  # alias with new name

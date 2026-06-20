@@ -40,7 +40,7 @@ _TAS = Lineage Recall − Lineage Divergence ∈ [−1, +1]. † HoLi over-class
 ## Features
 
 - **RELIC-LCA**: probabilistic, EM-refined Lowest Common Ancestor classifier — see [How RELIC-LCA works](#how-relic-lca-works) for the full multi-stage pipeline
-- **RefKing reference database**: kingdom-partitioned NCBI NT subset (complete bacterial genomes; organelles for eukaryotes; chloroplasts for plants), built dynamically per sample
+- **RefKing reference database**: kingdom-partitioned NCBI NT subset (complete bacterial genomes; organelles for eukaryotes; chloroplasts for plants), built once per batch (or per sample in single-sample mode) — the DB build is the slowest step so batching multiple samples together saves hours
 - **Complete 5-stage pipeline**: paired FASTQ → preprocessing → KrakenUniq screening → RefKing LAST DB → alignment → RELIC-LCA classification
 - **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + blank fraction (negative controls) + stacking metrics + UniWeight + ecological prior → composite score per taxon
 - **Interactive Qt GUI**: MEGAN-like taxonomy tree, per-read alignment inspection, damage plots, 7-spoke spider charts, virtual unclassified branch, plausibility badges
@@ -430,9 +430,9 @@ posteriors are naturally < 1 in complex communities).
 ## RefKing reference database architecture
 
 The RefKing database is Fillet's kingdom-partitioned reference strategy. Rather than aligning
-against all of NCBI NT, Fillet dynamically builds a small, targeted LAST database per sample
-containing only the sequences relevant to the taxa screened by KrakenUniq. Kingdom-specific
-filtering rules ensure each kingdom is represented by its most informative reference sequences:
+against all of NCBI NT, Fillet dynamically builds a small, targeted LAST database containing
+only the sequences relevant to the taxa screened by KrakenUniq. Kingdom-specific filtering
+rules ensure each kingdom is represented by its most informative reference sequences:
 
 - **Bacteria/Archaea**: complete or chromosome-level genomes preferred; ≤ 3 sequences per
   taxon; length cap 10 Mb; short amplicons (≤ 1,500 bp) excluded. Complete genomes are
@@ -446,10 +446,44 @@ filtering rules ensure each kingdom is represented by its most informative refer
   generating large numbers of false-positive family-level or order-level LCA assignments.
 - **Viruses**: all qualifying sequences passing the identity and length filters.
 
-The RefKing DB is built from scratch per sample using `blastdbcmd` to extract sequences
-for screened taxids, with BFS expansion through the taxonomy tree to collect complete
-lineages. The resulting LAST DB typically contains 50,000–500,000 sequences, fits in RAM,
+### Per-batch shared DB (recommended)
+
+When running `fillet batch` or `fillet batch-metagenome`, the RefKing DB is built **once for
+the entire batch** from the union of taxids screened across all samples. All samples then align
+against this shared LAST DB. This is the recommended approach because:
+
+- **DB build is the single slowest step** — it can take 30–90 minutes for a full bacterial +
+  eukaryote DB. Building it once for 10 samples instead of 10 separate times saves hours.
+- The shared DB automatically contains the union of all relevant taxa across the whole study,
+  so cross-sample comparisons are on equal footing.
+- Memory usage is reduced: the shared LAST DB is loaded into OS page cache once and reused
+  across all samples in parallel during Phase 3.
+
+The shared DB is stored in `RunData/shared_last_db/` under the batch output directory and is
+reused on `--resume` restarts.
+
+### Per-sample DB (single-sample mode)
+
+Running `fillet metagenome` on a single sample builds its own DB from that sample's screened
+taxids. The resulting LAST DB typically contains 50,000–500,000 sequences, fits in RAM,
 and aligns an entire aDNA library in minutes rather than hours.
+
+### Custom local reference database
+
+You can supply your own curated FASTA files as additional reference sequences:
+
+```bash
+fillet batch --metadata samples.tsv --custom-ref-fastas custom_refs.fasta ...
+```
+
+This is useful for:
+- Including sequences not in NCBI NT (e.g. unpublished mitogenomes, lab reference sequences)
+- Forcing inclusion of specific sequences for targeted species
+- Replacing low-quality NT sequences with curated assemblies
+
+Custom sequences are merged with the NT-derived sequences during the DB build step and receive
+the same RELIC-LCA treatment as NT sequences. FASTA headers must include a valid NCBI taxid
+in the format `kraken:taxid|TAXID` or `|taxid|TAXID|`.
 
 This architecture reduces false-positive taxa by **47% in bacteria-only scenarios** and
 **17–29% in mixed bacteria+eukaryote scenarios** compared to unrestricted NT alignment,
