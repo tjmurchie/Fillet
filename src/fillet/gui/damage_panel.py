@@ -60,12 +60,14 @@ _DARK_PLOT_BG   = QColor("#131a28")   # matches C_PANEL
 _DARK_PLOT_AXIS = QColor("#7890a0")   # matches C_DIM
 _DARK_PLOT_GRID = QColor("#2c3a4a")   # matches C_BORDER
 
-_DMG_READ_LIMIT = 400      # max reads for damage pattern; 400 is plenty for stable CT/GA curves
+_DMG_READ_LIMIT = 400      # quick-load default; enough for stable CT/GA curves
+_DMG_READ_LIMIT_FULL = None  # full-load: no cap — all reads (slow on NFS)
 
 
 # ─── Async loader ──────────────────────────────────────────────────────────────
 
-_MAX_DESCENDANTS = 400   # cap on descendant taxids queried for damage
+_MAX_DESCENDANTS = 400   # cap on descendant taxids for quick mode
+_MAX_DESCENDANTS_FULL = 0  # no cap for full mode
 
 
 class _DmgWorker(QObject):
@@ -74,17 +76,20 @@ class _DmgWorker(QObject):
     progress = Signal(int, int)    # (current_step, total_steps)
 
     def __init__(self, db_path: str, taxids: List[str],
-                 selected_samples: Optional[List[str]]):
+                 selected_samples: Optional[List[str]],
+                 limit: Optional[int] = _DMG_READ_LIMIT):
         super().__init__()
         self._db_path = db_path
         self._taxids = taxids
         self._selected = selected_samples
+        self._limit = limit
+        self._max_desc = _MAX_DESCENDANTS if limit is not None else _MAX_DESCENDANTS_FULL
 
     def run(self) -> None:
         import logging
         _log = logging.getLogger("fillet.gui.damage")
-        _log.info("_DmgWorker.run started taxids=%s selected=%s",
-                  self._taxids, (self._selected or [])[:3])
+        _log.info("_DmgWorker.run started taxids=%s selected=%s limit=%s",
+                  self._taxids, (self._selected or [])[:3], self._limit)
         try:
             from ..viewer_sqlite import ViewerDB
             from ..relic_lca import compute_damage_pattern
@@ -94,8 +99,8 @@ class _DmgWorker(QObject):
                 # Single query for all samples — mirrors alignment panel approach
                 all_reads = db.reads(
                     self._taxids, sample="__ALL__",
-                    limit=_DMG_READ_LIMIT, descendants=True,
-                    ordered=False, max_desc=_MAX_DESCENDANTS,
+                    limit=self._limit, descendants=True,
+                    ordered=False, max_desc=self._max_desc,
                 )
                 _log.info("_DmgWorker.run fetched %d reads", len(all_reads))
                 self.progress.emit(2, 3)
@@ -677,6 +682,11 @@ class DamagePanel(QWidget):
         self._sample_colors: Dict[str, QColor] = {}
         self._load_finished_emitted: bool = True  # True = idle (no pending load)
         self._primary_taxid: str = ""             # taxid passed to load_damage()
+        # State for quick/full reload
+        self._last_taxids: Optional[List[str]] = None
+        self._last_db_path: Optional[str] = None
+        self._last_selected: Optional[List[str]] = None
+        self._current_limit: Optional[int] = _DMG_READ_LIMIT  # None = full load
 
         from qtpy.QtCore import QTimer as _QTimer
         self._timeout_timer = _QTimer(self)
@@ -706,9 +716,23 @@ class DamagePanel(QWidget):
         self._reads_label = QLabel("")
         self._reads_label.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
         self._reads_label.setToolTip(
-            "Number of reads used to compute the damage plot for this taxon."
+            "Number of reads used to compute the damage plot for this taxon.\n"
+            "Preview mode uses up to 400 reads for fast display.\n"
+            "Click 'Load All' for the full read set (may be slow on NFS)."
         )
         hdr.addWidget(self._reads_label)
+
+        self._btn_load_all = QPushButton("Load All")
+        self._btn_load_all.setFixedHeight(22)
+        self._btn_load_all.setEnabled(False)
+        self._btn_load_all.setToolTip(
+            "Reload the damage plot using ALL reads for this taxon.\n"
+            "Quick mode (default) uses 400 reads — sufficient for typical display.\n"
+            "Full mode is recommended before exporting for publication.\n"
+            "WARNING: may take several minutes on NFS-mounted databases."
+        )
+        self._btn_load_all.clicked.connect(self._reload_full)
+        hdr.addWidget(self._btn_load_all)
 
         self._font_scale: float = 1.3
 
@@ -780,10 +804,20 @@ class DamagePanel(QWidget):
         taxon_name: str,
         db,
         selected_samples: Optional[List[str]] = None,
+        limit: Optional[int] = _DMG_READ_LIMIT,
     ) -> None:
-        self._title_label.setText(f"Loading damage for {taxon_name}...")
+        # Store state for "Load All" reload
+        self._last_taxids = list(taxids)
+        self._last_db_path = db.path
+        self._last_selected = list(selected_samples) if selected_samples else None
+        self._current_limit = limit
+
+        loading_mode = "Loading all reads" if limit is None else f"Loading damage"
+        self._title_label.setText(f"{loading_mode} for {taxon_name}...")
         self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
         self._reads_label.setText("")
+        self._btn_load_all.setEnabled(False)
+        self._btn_load_all.setText("Load All")
         self._plot.clear()
         self._plot.set_loading(True)
         self._clear_legend()
@@ -803,7 +837,7 @@ class DamagePanel(QWidget):
         self._primary_taxid = taxids[0] if taxids else ""
         self._load_finished_emitted = False   # arm the guard for this load cycle
         thread = QThread(self)
-        worker = _DmgWorker(db.path, taxids, selected_samples or None)
+        worker = _DmgWorker(db.path, taxids, selected_samples or None, limit=limit)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.finished.connect(self._on_loaded)
@@ -849,6 +883,19 @@ class DamagePanel(QWidget):
         self._thread = None
         self._worker = None
 
+    def _reload_full(self) -> None:
+        """Reload damage plot using all reads (no cap). May be slow on NFS."""
+        if self._last_taxids is None or self._last_db_path is None:
+            return
+        from ..viewer_sqlite import ViewerDB
+        db = ViewerDB(self._last_db_path)
+        name = getattr(self, "_taxon_name", "?")
+        self.load_damage(
+            self._last_taxids, name, db,
+            selected_samples=self._last_selected,
+            limit=_DMG_READ_LIMIT_FULL,
+        )
+
     def clear(self) -> None:
         try:
             if self._thread is not None and self._thread.isRunning():
@@ -862,6 +909,12 @@ class DamagePanel(QWidget):
         self._title_label.setText("Damage pattern")
         self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
         self._reads_label.setText("")
+        self._btn_load_all.setEnabled(False)
+        self._btn_load_all.setText("Load All")
+        self._last_taxids = None
+        self._last_db_path = None
+        self._last_selected = None
+        self._current_limit = _DMG_READ_LIMIT
         self._clear_legend()
 
     def _clear_legend(self) -> None:
@@ -881,6 +934,9 @@ class DamagePanel(QWidget):
             for _, p in patterns
         )
 
+        is_full = self._current_limit is None
+        is_capped = (not is_full) and (total >= (self._current_limit or _DMG_READ_LIMIT))
+
         if not has_data:
             self._title_label.setText(
                 f"{name}  -  {total:,} reads (no per-base alignment data)"
@@ -888,7 +944,21 @@ class DamagePanel(QWidget):
         else:
             self._title_label.setText(f"{name}  -  {total:,} reads")
         self._title_label.setStyleSheet(f"color: {C_TEXT.name()};")
-        self._reads_label.setText("")
+
+        if is_full:
+            self._reads_label.setText("(all reads)")
+            self._reads_label.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
+            self._btn_load_all.setEnabled(False)
+            self._btn_load_all.setText("All Loaded")
+        elif is_capped:
+            self._reads_label.setText("(preview)")
+            self._reads_label.setStyleSheet(f"color: #c8a010; font-size: 8pt;")
+            self._btn_load_all.setEnabled(self._last_db_path is not None)
+            self._btn_load_all.setText("Load All")
+        else:
+            self._reads_label.setText("")
+            self._btn_load_all.setEnabled(False)
+            self._btn_load_all.setText("Load All")
 
         try:
             self._plot.set_data(patterns, self._sample_colors)

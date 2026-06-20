@@ -728,7 +728,7 @@ class ViewerDB:
         self,
         taxids: Iterable[str],
         sample: str = "__ALL__",
-        limit: int = 250,
+        limit: Optional[int] = 250,
         descendants: bool = True,
         ordered: bool = True,
         max_desc: int = 0,
@@ -780,17 +780,18 @@ class ViewerDB:
                 params.append(sample)
             if ordered:
                 sql += " ORDER BY posterior DESC, read_len DESC"
-            sql += " LIMIT ?"
-            params.append(int(limit))
+            if limit is not None:
+                sql += " LIMIT ?"
+                params.append(int(limit))
             with self._lock:
                 rows = self.con.execute(sql, params).fetchall()
             all_rows.extend(rows)
-            if len(all_rows) >= limit * 2:
+            if limit is not None and len(all_rows) >= limit * 2:
                 break
         result = [json.loads(r["payload_json"]) for r in all_rows]
         if ordered:
             result.sort(key=lambda r: (-(r.get("posterior") or 0), -(r.get("read_len") or 0)))
-        return result[:limit]
+        return result[:limit] if limit is not None else result
 
     def _reads_virtual(self, vtid: str, sample: str, limit: int) -> List[Dict[str, object]]:
         """Fetch reads for a virtual-branch category node (taxid starts with __)."""
