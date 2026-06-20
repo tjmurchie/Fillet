@@ -200,6 +200,14 @@ class TaxonSummary:
     # aDNA damage summary
     mean_damage_score: float = 0.0
     max_damage_score: float = 0.0
+    # Terminus-specific deamination rates (5-position average from read termini).
+    # terminus_ct_5p: mean C→T frequency across the first 5 positions of the 5′ end.
+    # terminus_ga_3p: mean G→A frequency across the last 5 positions of the 3′ end.
+    # These are the mapDamage-style aDNA authenticity signal. For genuine aDNA:
+    # terminus_ct_5p ≈ 0.05–0.25 (5–25%); mean_damage_score ≈ 0.01–0.05 (diluted).
+    # Only populated when qseq/sseq was present in the BLAST output.
+    terminus_ct_5p: float = 0.0
+    terminus_ga_3p: float = 0.0
     flags: str = ""
     # Normalized abundance (Item 17)
     reads_per_million: float = 0.0     # RPM (hard reads / total input reads × 1e6)
@@ -1769,6 +1777,9 @@ def summarize_assignments(
     cum_dmg_sum: Dict[Tuple[str, str], float] = {}
     cum_dmg_cnt: Dict[Tuple[str, str], int] = {}
     cum_dmg_max: Dict[Tuple[str, str], float] = {}
+    # Terminus-specific CT/GA accumulators (sum of per-read 5-pos-average rates).
+    cum_ct_sum: Dict[Tuple[str, str], float] = {}
+    cum_ga_sum: Dict[Tuple[str, str], float] = {}
     # Posterior-weighted sum of per-read mean_hit_uniqueness, for computing taxon-level mean.
     cum_uq_sum: Dict[Tuple[str, str], float] = {}
     coverage: Dict[Tuple[str, str], Dict[str, List[Tuple[int, int, Optional[int]]]]] = {}
@@ -1814,6 +1825,8 @@ def summarize_assignments(
                 d = a.damage_score
                 if d > cum_dmg_max.get(akey, 0.0):
                     cum_dmg_max[akey] = d
+                cum_ct_sum[akey] = cum_ct_sum.get(akey, 0.0) + a.damage_ct_5p
+                cum_ga_sum[akey] = cum_ga_sum.get(akey, 0.0) + a.damage_ga_3p
             cum_uq_sum[akey] = cum_uq_sum.get(akey, 0.0) + a.posterior * a.mean_hit_uniqueness
 
     rows: Dict[Tuple[str, str], TaxonSummary] = {}
@@ -1827,6 +1840,8 @@ def summarize_assignments(
             _interval_stats(coverage.get(key, {}))
         mean_dmg = cum_dmg_sum.get(key, 0.0) / dmg_cnt if dmg_cnt > 0 else 0.0
         max_dmg = cum_dmg_max.get(key, 0.0)
+        term_ct = cum_ct_sum.get(key, 0.0) / dmg_cnt if dmg_cnt > 0 else 0.0
+        term_ga = cum_ga_sum.get(key, 0.0) / dmg_cnt if dmg_cnt > 0 else 0.0
         _W = 50  # bin width for SES calculation
         _ses = (max_50bp_bin * total_ref_len) / (ev_reads * _W) if ev_reads > 0 and total_ref_len > 0 else 0.0
         rows[key] = TaxonSummary(
@@ -1860,6 +1875,8 @@ def summarize_assignments(
             effective_ref_length=total_ref_len,
             mean_damage_score=mean_dmg,
             max_damage_score=max_dmg,
+            terminus_ct_5p=term_ct,
+            terminus_ga_3p=term_ga,
             mean_hit_uniqueness=cum_uq_sum.get(key, post_sum) / post_sum if post_sum > 0 else 1.0,
         )
 

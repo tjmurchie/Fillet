@@ -215,6 +215,8 @@ def write_viewer_sqlite(
             "stack_concentration": s.stack_concentration,
             "mean_damage_score": s.mean_damage_score,
             "max_damage_score": s.max_damage_score,
+            "terminus_ct_5p": getattr(s, "terminus_ct_5p", 0.0),
+            "terminus_ga_3p": getattr(s, "terminus_ga_3p", 0.0),
             "direct_weighted_reads": s.direct_weighted_reads,
             "mean_windows_per_ref": getattr(s, "mean_windows_per_ref", 0.0),
             "n_covered_windows": getattr(s, "n_covered_windows", 0),

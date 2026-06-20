@@ -458,31 +458,33 @@ def _metric_color(
     """Return the fill color for a node given the current color-by mode."""
     m = node.data.get("metrics") or {}
     if color_by == "damage":
+        if node.reads == 0:
+            return C_BORDER
         dmg = float(m.get("mean_damage_score") or 0)
         if dmg == 0:
             by_s = m.get("by_sample") or {}
             vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
             dmg = sum(vals) / len(vals) if vals else 0
-        # Check terminus C→T cache if available (set by MainWindow after DmgWorker runs)
-        terminus_ct = float(m.get("_terminus_ct") or 0)
-        if node.reads == 0:
-            return C_BORDER
-        if terminus_ct > 0:
-            # Use terminus C→T: authentic aDNA typically 10-30% at 5′ pos-1
-            if terminus_ct >= 0.15:
-                return C_GREEN
-            if terminus_ct >= 0.075:
-                return C_YELLOW
-            if terminus_ct >= 0.03:
-                return C_ORANGE
+        # Prefer pre-computed terminus_ct_5p (5-pos-avg CT, v0.9+ files).
+        # Override with _terminus_ct (pos-1 CT injected by DmgWorker after loading).
+        tc = float(m.get("terminus_ct_5p") or 0)
+        if m.get("_terminus_ct"):
+            # DmgWorker pos-1 result overrides (more precise); thresholds for pos-1 CT
+            pos1_ct = float(m["_terminus_ct"])
+            if pos1_ct >= 0.15: return C_GREEN
+            if pos1_ct >= 0.075: return C_YELLOW
+            if pos1_ct >= 0.03: return C_ORANGE
             return C_RED
-        # Fallback: mean_damage_score (scale ~0-0.08 for typical aDNA)
-        if dmg >= 0.04:
-            return C_GREEN
-        if dmg >= 0.015:
-            return C_YELLOW
-        if dmg >= 0.004:
-            return C_ORANGE
+        if tc > 0:
+            # Pre-computed 5-pos-average terminus CT (thresholds ≈ ⅔ of pos-1 values)
+            if tc >= 0.10: return C_GREEN   # ≈15% pos-1
+            if tc >= 0.05: return C_YELLOW  # ≈7% pos-1
+            if tc >= 0.02: return C_ORANGE  # ≈3% pos-1
+            return C_RED
+        # Fallback: mean_damage_score for old files without terminus_ct_5p
+        if dmg >= 0.04: return C_GREEN
+        if dmg >= 0.015: return C_YELLOW
+        if dmg >= 0.004: return C_ORANGE
         return C_RED
     if color_by == "tier":
         tier = node.authenticity_tier
@@ -1461,7 +1463,6 @@ class TaxonGraphicsTree(QGraphicsView):
         self._draw_counter = 0
         self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
         self._draw_subtree(self._root, None)
-        self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
         self._scene.setSceneRect(self._scene.itemsBoundingRect().adjusted(-20, -20, 20, 20))
         self._apply_search_highlights()
         if hasattr(self, "_overlay_panel"):
@@ -1705,11 +1706,10 @@ class TaxonGraphicsTree(QGraphicsView):
         _assign_x(self._root, 0.0)
         self._apply_y_layout(self._root)
 
-        # Draw — disable BSP indexing during bulk insert for faster addItem()
+        # Draw — NoIndex is kept throughout; BSP rebuild would stall on large trees
         self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
         self._draw_counter = 0
         self._draw_subtree(self._root, None)
-        self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
 
         # Fit
         self.fitInView(self._scene.itemsBoundingRect().adjusted(-20, -20, 20, 20),
@@ -2705,7 +2705,6 @@ class TaxonGraphicsTree(QGraphicsView):
         self._draw_counter = 0
         self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
         self._draw_subtree(self._root, None)
-        self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
 
         vp = self.viewport().size()
         r = self._scene.itemsBoundingRect()
@@ -2746,7 +2745,6 @@ class TaxonGraphicsTree(QGraphicsView):
             self._draw_counter = 0
             self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
             self._draw_subtree(self._root, None)
-            self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
             self._apply_search_highlights()
 
         r2 = self._scene.itemsBoundingRect()
@@ -2979,7 +2977,6 @@ class TaxonGraphicsTree(QGraphicsView):
         self._draw_counter = 0
         self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
         self._draw_subtree(self._root, None)
-        self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
         self._scene.setSceneRect(self._scene.itemsBoundingRect().adjusted(-20, -20, 20, 20))
         self._apply_search_highlights()
 

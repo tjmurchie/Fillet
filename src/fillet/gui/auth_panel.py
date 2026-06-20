@@ -70,10 +70,13 @@ class AuthenticationPanel(QWidget):
         self._fig = None
         self._canvas = None
         self._font_scale: float = 1.0
-        # Terminus C→T / G→A rates injected by MainWindow after DmgWorker completes.
-        # When set, right scatter uses these instead of mean_damage_score.
+        # Terminus C→T / G→A rates used for the right scatter's Y-axis.
+        # Source is tracked so the correct thresholds / labels can be shown.
+        # _terminus_ct_is_pos1=True → DmgWorker pos-1 value (more precise)
+        # _terminus_ct_is_pos1=False → pre-computed 5-pos-average from metrics
         self._terminus_ct: Optional[float] = None
         self._terminus_ga: Optional[float] = None
+        self._terminus_ct_is_pos1: bool = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -196,21 +199,22 @@ class AuthenticationPanel(QWidget):
                 w.deleteLater()
 
     def update_terminus_ct(self, ct_pos1: float, ga_pos1: float) -> None:
-        """Update the authentication scatter with live terminus C→T data from DmgWorker.
-
-        Called by MainWindow after the Damage panel finishes loading.  Replaces the
-        mean_damage_score proxy on the right scatter's Y-axis with the mapDamage-style
-        5′ terminus C→T frequency, which is the correct aDNA deamination metric.
-        """
+        """Update scatter with DmgWorker pos-1 C→T (more precise than pre-computed 5-pos-avg)."""
         self._terminus_ct = ct_pos1
         self._terminus_ga = ga_pos1
+        self._terminus_ct_is_pos1 = True
         self._redraw_scatter()
 
     def load_node(self, node: dict) -> None:
         """Populate authentication panel from a tree node dict (no DB required)."""
-        # Reset live terminus metrics — new node means previous DmgWorker data is stale
-        self._terminus_ct = None
-        self._terminus_ga = None
+        m_pre = (node.get("metrics") or {})
+        # Initialise terminus values from pre-computed metrics (v0.9+ files).
+        # DmgWorker can override these later with the more precise pos-1 value.
+        tc = float(m_pre.get("terminus_ct_5p") or 0)
+        tg = float(m_pre.get("terminus_ga_3p") or 0)
+        self._terminus_ct = tc if tc > 0 else None
+        self._terminus_ga = tg if tg > 0 else None
+        self._terminus_ct_is_pos1 = False   # 5-pos-average from pre-computed metrics
         self._node = node
         self._init_canvas()
         m = node.get("metrics") or {}
@@ -258,11 +262,22 @@ class AuthenticationPanel(QWidget):
         _row("Posterior", f"{float(post):.3f}" if post is not None else "—",
              "Posterior probability that this assignment is correct (RELIC-LCA)")
         dmg = m.get("mean_damage_score")
+        tc5p = m.get("terminus_ct_5p")
+        tg3p = m.get("terminus_ga_3p")
+        if tc5p is not None and float(tc5p) > 0:
+            _row("Terminal C→T", f"{float(tc5p)*100:.1f}%",
+                 "Mean C→T substitution rate across the first 5 positions of the 5′ read terminus\n"
+                 "(5-position average, pre-computed during classification).\n"
+                 "The primary aDNA deamination signal — authentic aDNA: 5–25%.\n"
+                 "Slightly lower than the position-1-only value shown in the Damage panel.")
+            if tg3p is not None and float(tg3p) > 0:
+                _row("Terminal G→A", f"{float(tg3p)*100:.1f}%",
+                     "Mean G→A substitution rate across the last 5 positions of the 3′ read terminus.\n"
+                     "Complementary to C→T; expected in genuine aDNA (minus-strand deamination).")
         _row("Mean dmg score", f"{float(dmg):.4f}" if dmg is not None else "—",
-             "Mean per-read deamination score (all reads, all positions).\n"
-             "NOT the terminus C→T frequency — load the Damage panel to see\n"
-             "position-1 C→T and G→A rates (the aDNA authentication signal).\n"
-             "Typical range: 0.01–0.06 for authentic aDNA.")
+             "Mean per-read deamination score averaged over all alignment positions.\n"
+             "Diluted ~10× relative to the terminus peak — use Terminal C→T above.\n"
+             "Retained for backward compatibility. Typical range: 0.01–0.06 for authentic aDNA.")
         stk = m.get("stack_concentration")
         if stk is None:
             stk = m.get("top_locus_fraction")
@@ -429,20 +444,26 @@ class AuthenticationPanel(QWidget):
                  fontsize=int(5 * fs), color="#a0b8d0", ha="right", va="bottom")
 
         # ── Right: Authentication — damage vs breadth ───────────────────────────
-        # Prefer live terminus C→T (mapDamage-style) over mean_damage_score proxy.
+        # Y-axis priority (best available):
+        #   1. DmgWorker pos-1 CT (self._terminus_ct_is_pos1=True): mapDamage-style
+        #   2. Pre-computed terminus_ct_5p from metrics (is_pos1=False): 5-pos average
+        #   3. mean_damage_score fallback for old files
         use_terminus = self._terminus_ct is not None
-        if use_terminus:
-            # All samples share the cross-sample terminus measurement from DmgWorker.
+        if use_terminus and self._terminus_ct_is_pos1:
             ys2 = [self._terminus_ct] * len(breadths)
             dmg_ylabel = "Terminal C→T (5′ pos.1)"
-            # Threshold lines for terminus C→T (typical aDNA: 10-25%)
-            thr_low  = (0.05, "#c8a010", ":")   # weak signal
-            thr_mid  = (0.10, "#e08028", "--")  # moderate aDNA
-            thr_high = (0.20, "#50b840", "--")  # strong aDNA
+            thr_low  = (0.05, "#c8a010", ":")   # 5% pos-1 — weak
+            thr_mid  = (0.10, "#e08028", "--")  # 10% — moderate aDNA
+            thr_high = (0.20, "#50b840", "--")  # 20% — strong aDNA
+        elif use_terminus:
+            ys2 = [self._terminus_ct] * len(breadths)
+            dmg_ylabel = "Terminal C→T (5-pos avg)"
+            thr_low  = (0.02, "#c8a010", ":")   # 2% 5-pos-avg (≈3% pos-1)
+            thr_mid  = (0.05, "#e08028", "--")  # 5% (≈8% pos-1)
+            thr_high = (0.10, "#50b840", "--")  # 10% (≈15% pos-1)
         else:
             ys2 = list(damages)
             dmg_ylabel = "Mean dmg score"
-            # Threshold lines for mean_damage_score (scale ~0–0.08 for typical aDNA)
             thr_low  = (0.008, "#c8a010", ":")
             thr_mid  = (0.02,  "#e08028", "--")
             thr_high = (0.04,  "#50b840", "--")
@@ -454,7 +475,12 @@ class AuthenticationPanel(QWidget):
                     edgecolors="#0d1220", linewidths=0.5, zorder=3)
         ax2.set_xlabel("Breadth of coverage", fontsize=int(7 * fs))
         ax2.set_ylabel(dmg_ylabel, fontsize=int(7 * fs))
-        title_suffix = " (terminus C→T)" if use_terminus else ""
+        if use_terminus and self._terminus_ct_is_pos1:
+            title_suffix = " (pos-1 C→T)"
+        elif use_terminus:
+            title_suffix = " (terminus C→T)"
+        else:
+            title_suffix = ""
         ax2.set_title(f"Authentication{title_suffix}", fontsize=int(8 * fs))
         ax2.set_xlim(-0.02, 1.05)
         # Threshold lines

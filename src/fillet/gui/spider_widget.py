@@ -74,13 +74,15 @@ def _zone_solid(v: float) -> QColor:
 _SPOKES: List[Tuple[str, str, str]] = [
     (
         "Damage", "Dmg",
-        "aDNA deamination damage (C→T at 5′ terminus).\n"
-        "When the Damage panel has been loaded, shows the C→T substitution\n"
-        "frequency at position 1 of the 5′ terminus — the mapDamage signal.\n"
-        "Otherwise shows a proxy from the mean per-read damage score.\n"
-        "Terminus C→T norms: <7.5% → red, 7.5–15% → amber, 15%+ → green.\n"
-        "Mean score norms: <1.6% → red, 1.6–3.3% → amber, 3.3%+ → green.\n"
-        "Higher is stronger evidence of authentic ancient DNA."
+        "aDNA deamination damage — terminal C→T and G→A misincorporation.\n"
+        "Uses terminus_ct_5p (5-position-average C→T rate at 5′ terminus) when\n"
+        "available in the classification metrics (all files classified by Fillet v0.9+).\n"
+        "For older files, falls back to the mean per-read deamination score.\n\n"
+        "Terminus C→T norms (5-pos avg): <2% → red, 2–5% → amber, 5%+ → green.\n"
+        "  (≈ pos-1 values: <3%, 3–8%, 8%+; i.e. '8% deaminated' = amber/green)\n"
+        "Mean score fallback norms: <1.6% → red, 1.6–3.3% → amber, 3.3%+ → green.\n"
+        "Higher is stronger evidence of authentic ancient DNA.\n"
+        "Load the Damage panel to see full per-position C→T and G→A plots."
     ),
     (
         "Breadth", "Brd",
@@ -148,8 +150,9 @@ def metrics_to_values(m: dict, terminus_ct: float = None) -> List[float]:
       0.33 = amber/yellow (borderline)
       0.67 = green (good evidence)
 
-    terminus_ct: if provided (from live DmgWorker result), use the 5′ pos-1 C→T
-    frequency for the Damage spoke instead of mean_damage_score.
+    terminus_ct: optional override (from live DmgWorker pos-1 result) for the
+    Damage spoke.  When None, uses terminus_ct_5p from the metrics dict if
+    present (pre-computed 5-pos-average), else falls back to mean_damage_score.
     """
     m = m or {}
 
@@ -171,13 +174,21 @@ def metrics_to_values(m: dict, terminus_ct: float = None) -> List[float]:
     blank   = _best("blank_fraction")
     comp    = _best("composite_authenticity")
 
-    # Damage spoke normalisation.
-    # Live terminus C→T (5′ pos-1): amber at 7.5%, green at 15%, full at 22.5%.
-    # Fallback mean_damage_score: amber at 1.6%, green at 3.3%, full at 5%.
+    # Damage spoke normalisation (three tiers, best available metric wins):
+    #   1. DmgWorker pos-1 CT (most precise; only available after Damage panel loads)
+    #      Norms: 5% pos-1 = amber, 15% = green, 22.5% = full.
+    #   2. Pre-computed terminus_ct_5p (5-pos average; always in v0.9+ files)
+    #      Norms: 2% = amber (≈3% pos-1), 5% = green (≈8%), 10% = full (≈15%).
+    #   3. mean_damage_score fallback for old files without terminus_ct_5p.
+    #      Norms: 1.6% = amber, 3.3% = green, 5% = full.
     if terminus_ct is not None:
         v_dmg = min(terminus_ct / 0.225, 1.0)
     else:
-        v_dmg = min(dmg / 0.05, 1.0)
+        tc = _best("terminus_ct_5p")
+        if tc > 0:
+            v_dmg = min(tc / 0.10, 1.0)   # 10% 5-pos-avg (≈15% pos-1) = full spoke
+        else:
+            v_dmg = min(dmg / 0.05, 1.0)
     v_breadth = max(0.0, min(1.0, breadth))
     v_post    = max(0.0, min(1.0, post))
     # Windows (mean_windows_per_ref) on log scale — 5+ = green zone (0.67):

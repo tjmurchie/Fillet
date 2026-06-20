@@ -295,6 +295,28 @@ def test_taxon_summary_damage_fields_populated():
     bison = [s for s in summaries if s.taxid == "9" and s.sample_id == "s1"][0]
     assert bison.mean_damage_score == pytest.approx(0.5, abs=0.01)
     assert bison.max_damage_score == pytest.approx(0.7, abs=0.01)
+    # Terminus CT/GA are 5-pos-average rates accumulated across reads
+    assert bison.terminus_ct_5p == pytest.approx(0.6, abs=0.01)  # mean(0.8, 0.4)
+    assert bison.terminus_ga_3p == pytest.approx(0.4, abs=0.01)  # mean(0.6, 0.2)
+
+
+def test_terminus_ct_not_populated_when_not_computable():
+    """terminus_ct_5p must remain 0.0 when damage_computable=False."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    assignments = [
+        ReadAssignment(
+            "r1", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,
+            "9", "Bison bison", 200.0, 99.0, 1.0,
+            damage_ct_5p=0.5, damage_ga_3p=0.5, damage_score=0.3,
+            damage_computable=False,
+        ),
+    ]
+    summaries = summarize_assignments(tax, assignments, config=cfg)
+    bison = [s for s in summaries if s.taxid == "9"][0]
+    assert bison.terminus_ct_5p == 0.0
+    assert bison.terminus_ga_3p == 0.0
 
 
 def test_damage_mean_unbiased_includes_zero_damage_reads():

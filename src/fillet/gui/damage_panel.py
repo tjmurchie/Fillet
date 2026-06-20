@@ -60,7 +60,7 @@ _DARK_PLOT_BG   = QColor("#131a28")   # matches C_PANEL
 _DARK_PLOT_AXIS = QColor("#7890a0")   # matches C_DIM
 _DARK_PLOT_GRID = QColor("#2c3a4a")   # matches C_BORDER
 
-_DMG_READ_LIMIT = 5000     # max reads per sample for damage computation
+_DMG_READ_LIMIT = 400      # max reads for damage pattern; 400 is plenty for stable CT/GA curves
 
 
 # ─── Async loader ──────────────────────────────────────────────────────────────
