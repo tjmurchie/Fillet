@@ -1000,6 +1000,27 @@ Example:
     mig.add_argument("--dry-run", action="store_true", default=False,
                      help="Print what would be moved without making changes.")
 
+    # ── export-unassigned ─────────────────────────────────────────────────────
+    eu = sub.add_parser(
+        "export-unassigned",
+        help="Export all unassigned/unclassified reads from a .fillet file as TSV.",
+        description=(
+            "Queries the read_assignment table in a .fillet database and writes all reads "
+            "with status other than 'assigned' to a TSV file. Useful for inspecting why "
+            "reads were not classified and for LCA parameter tuning."
+        ),
+    )
+    eu.add_argument("db", metavar="FILLET_DB", help="Path to the .fillet database.")
+    eu.add_argument("--output", "-o", metavar="FILE", default=None,
+                    help="Output TSV file (default: stdout).")
+    eu.add_argument("--status", nargs="+", metavar="STATUS", default=None,
+                    help="Filter to specific statuses: no_hits em_demoted lca_broad "
+                         "rank_capped pre_filter contaminant (default: all unassigned).")
+    eu.add_argument("--sample", metavar="SAMPLE_ID", default=None,
+                    help="Restrict to a single sample_id.")
+    eu.add_argument("--max-reads", type=int, default=0, metavar="N",
+                    help="Limit output to N reads (0 = no limit).")
+
     # ── versions ──────────────────────────────────────────────────────────────
     vr = sub.add_parser(
         "versions",
@@ -2650,6 +2671,85 @@ def cmd_plausibility(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export_unassigned(args: argparse.Namespace) -> int:
+    """Export unassigned/unclassified reads from a .fillet file as TSV."""
+    import csv
+    import io
+    import json as _json
+    import sqlite3
+
+    db_path = args.db
+    if not Path(db_path).exists():
+        print(f"Error: {db_path} not found.", file=sys.stderr)
+        return 1
+
+    # Unassigned statuses that are not 'assigned'
+    assigned_statuses = {"assigned"}
+    filter_statuses = getattr(args, "status", None) or None
+    sample_filter = getattr(args, "sample", None)
+    max_reads = getattr(args, "max_reads", 0) or 0
+
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+
+    where_clauses = ["status != 'assigned'"]
+    params = []
+    if filter_statuses:
+        placeholders = ",".join("?" * len(filter_statuses))
+        where_clauses.append(f"status IN ({placeholders})")
+        params.extend(filter_statuses)
+    if sample_filter:
+        where_clauses.append("sample_id = ?")
+        params.append(sample_filter)
+
+    limit_clause = f"LIMIT {max_reads}" if max_reads > 0 else ""
+    sql = (f"SELECT read_id, sample_id, status, reason, read_len, read_sequence, "
+           f"payload_json FROM read_assignment "
+           f"WHERE {' AND '.join(where_clauses)} "
+           f"ORDER BY status, read_id {limit_clause}")
+
+    cols = ["read_id", "sample_id", "status", "reason", "read_len",
+            "top_hit_accession", "top_hit_bitscore", "top_hit_identity",
+            "top_hit_taxid", "top_hit_taxname", "read_sequence"]
+
+    out_fh = open(args.output, "w", newline="", encoding="utf-8") if getattr(args, "output", None) else sys.stdout
+    try:
+        writer = csv.DictWriter(out_fh, fieldnames=cols, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        n = 0
+        for row in con.execute(sql, params):
+            payload = {}
+            try:
+                payload = _json.loads(row["payload_json"] or "{}")
+            except Exception:
+                pass
+            # Extract top hit from payload or from the ReadAssignment fields stored in payload
+            top_hits = payload.get("top_hits") or []
+            top = top_hits[0] if top_hits else {}
+            writer.writerow({
+                "read_id": row["read_id"],
+                "sample_id": row["sample_id"],
+                "status": row["status"],
+                "reason": row["reason"],
+                "read_len": row["read_len"] or "",
+                "top_hit_accession": top.get("accession", payload.get("best_subject_id", "")),
+                "top_hit_bitscore": top.get("bitscore", payload.get("best_bitscore", "")),
+                "top_hit_identity": top.get("identity", payload.get("best_pident", "")),
+                "top_hit_taxid": top.get("taxid", payload.get("best_hit_taxid", "")),
+                "top_hit_taxname": top.get("taxname", payload.get("best_hit_name", "")),
+                "read_sequence": row["read_sequence"] or "",
+            })
+            n += 1
+    finally:
+        if getattr(args, "output", None):
+            out_fh.close()
+        con.close()
+
+    if getattr(args, "output", None):
+        print(f"[fillet export-unassigned] {n} reads → {args.output}", file=sys.stderr)
+    return 0
+
+
 def cmd_versions(args: argparse.Namespace) -> int:
     """Print software version table."""
     from .versions import collect_versions, versions_as_tsv, versions_methods_paragraph
@@ -2800,6 +2900,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"NT accession index written: {out}", file=__import__("sys").stderr)
         return 0
+    if args.cmd == "export-unassigned":
+        return cmd_export_unassigned(args)
     if args.cmd == "versions":
         return cmd_versions(args)
     if args.cmd == "migrate-output":

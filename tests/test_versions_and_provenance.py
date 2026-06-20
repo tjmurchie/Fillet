@@ -187,6 +187,14 @@ class TestDiffPipelineParams:
         assert "S1" in diff["classify.evalue"]
         assert "S2" in diff["classify.evalue"]
 
+    def test_three_dbs_all_same(self, tmp_path):
+        db1 = self._make_db(tmp_path, "S1", "1e-5", "/db")
+        db2 = self._make_db(tmp_path, "S2", "1e-5", "/db")
+        db3 = self._make_db(tmp_path, "S3", "1e-5", "/db")
+        from fillet.viewer_sqlite import diff_pipeline_params
+        diff = diff_pipeline_params([db1, db2, db3])
+        assert diff == {}
+
     def test_missing_params_table_graceful(self, tmp_path):
         import sqlite3
         db = tmp_path / "noparam.fillet"
@@ -201,3 +209,94 @@ class TestDiffPipelineParams:
         from fillet.viewer_sqlite import diff_pipeline_params
         diff = diff_pipeline_params([db, db2])
         assert isinstance(diff, dict)
+
+
+# ── export-unassigned CLI ────────────────────────────────────────────────────
+
+class TestExportUnassigned:
+    def _make_fillet(self, tmp_path: Path) -> Path:
+        import sqlite3, json as _json
+        db = tmp_path / "sample.fillet"
+        con = sqlite3.connect(str(db))
+        con.executescript(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            "INSERT INTO meta VALUES('samples','[\"S1\"]');"
+            "CREATE TABLE read_assignment("
+            "read_key TEXT PRIMARY KEY, read_id TEXT, sample_id TEXT,"
+            "assigned_taxid TEXT, assigned_name TEXT, assigned_rank TEXT,"
+            "posterior REAL, entropy REAL, status TEXT, reason TEXT,"
+            "read_len INTEGER, read_sequence TEXT, payload_json TEXT NOT NULL);"
+        )
+        rows = [
+            ("S1:r1", "r1", "S1", "9606", "Homo sapiens", "species", 0.95, 0.1, "assigned", "", 100, "ACGT", "{}"),
+            ("S1:r2", "r2", "S1", "", "", "", 0.0, 1.0, "no_hits", "no_blast_hits", 80, "TTTT", "{}"),
+            ("S1:r3", "r3", "S1", "", "", "", 0.0, 1.0, "lca_broad", "lca_above_rank_cap", 90, "CCCC",
+             _json.dumps({"top_hits": [{"accession": "NC_001.1", "bitscore": 150.0, "identity": 0.95,
+                                        "taxid": "9606", "taxname": "Homo sapiens"}]})),
+        ]
+        con.executemany("INSERT INTO read_assignment VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        con.commit()
+        con.close()
+        return db
+
+    def test_exports_unassigned_reads(self, tmp_path):
+        import argparse, csv, io
+        db = self._make_fillet(tmp_path)
+        out = tmp_path / "out.tsv"
+        args = argparse.Namespace(db=str(db), output=str(out), status=None, sample=None, max_reads=0)
+        from fillet.cli import cmd_export_unassigned
+        rc = cmd_export_unassigned(args)
+        assert rc == 0
+        lines = out.read_text().splitlines()
+        assert len(lines) == 3  # header + 2 unassigned reads
+        assert "r2" in lines[1] or "r2" in lines[2]
+
+    def test_excludes_assigned_reads(self, tmp_path):
+        import argparse
+        db = self._make_fillet(tmp_path)
+        out = tmp_path / "out.tsv"
+        args = argparse.Namespace(db=str(db), output=str(out), status=None, sample=None, max_reads=0)
+        from fillet.cli import cmd_export_unassigned
+        cmd_export_unassigned(args)
+        content = out.read_text()
+        assert "r1" not in content  # assigned read should not appear
+
+    def test_status_filter(self, tmp_path):
+        import argparse
+        db = self._make_fillet(tmp_path)
+        out = tmp_path / "out.tsv"
+        args = argparse.Namespace(db=str(db), output=str(out), status=["no_hits"], sample=None, max_reads=0)
+        from fillet.cli import cmd_export_unassigned
+        cmd_export_unassigned(args)
+        lines = out.read_text().splitlines()
+        assert len(lines) == 2  # header + only no_hits read
+        assert "r2" in lines[1]
+
+    def test_top_hit_fields_populated_from_payload(self, tmp_path):
+        import argparse, csv as _csv
+        db = self._make_fillet(tmp_path)
+        out = tmp_path / "out.tsv"
+        args = argparse.Namespace(db=str(db), output=str(out), status=["lca_broad"], sample=None, max_reads=0)
+        from fillet.cli import cmd_export_unassigned
+        cmd_export_unassigned(args)
+        lines = out.read_text().splitlines()
+        row = dict(zip(lines[0].split("\t"), lines[1].split("\t")))
+        assert row["top_hit_accession"] == "NC_001.1"
+        assert row["top_hit_taxname"] == "Homo sapiens"
+
+    def test_max_reads_limit(self, tmp_path):
+        import argparse
+        db = self._make_fillet(tmp_path)
+        out = tmp_path / "out.tsv"
+        args = argparse.Namespace(db=str(db), output=str(out), status=None, sample=None, max_reads=1)
+        from fillet.cli import cmd_export_unassigned
+        cmd_export_unassigned(args)
+        lines = out.read_text().splitlines()
+        assert len(lines) == 2  # header + exactly 1 read
+
+    def test_missing_db_returns_error(self, tmp_path):
+        import argparse
+        args = argparse.Namespace(db=str(tmp_path / "missing.fillet"), output=None, status=None, sample=None, max_reads=0)
+        from fillet.cli import cmd_export_unassigned
+        rc = cmd_export_unassigned(args)
+        assert rc == 1
