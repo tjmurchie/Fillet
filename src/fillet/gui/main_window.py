@@ -3894,6 +3894,10 @@ class _TerminalLogWindow(QWidget):
         self._path_label.setStyleSheet(f"color:{self._C_SUBTEXT}; font-size:8pt;")
         hdr.addWidget(self._path_label)
         hdr.addStretch()
+        btn_copy = QPushButton("Copy All")
+        btn_copy.setFixedHeight(22)
+        btn_copy.clicked.connect(self._copy_all)
+        hdr.addWidget(btn_copy)
         btn_clear = QPushButton("Clear")
         btn_clear.setFixedHeight(22)
         btn_clear.clicked.connect(self._clear)
@@ -4014,6 +4018,10 @@ class _TerminalLogWindow(QWidget):
             self.hide()
 
     # ── helpers ────────────────────────────────────────────────────────────────
+
+    def _copy_all(self) -> None:
+        from qtpy.QtWidgets import QApplication as _QApp
+        _QApp.clipboard().setText(self._text.toPlainText())
 
     def _clear(self) -> None:
         self._text.clear()
@@ -5139,15 +5147,6 @@ class FilletMainWindow(QMainWindow):
         tb.setIconSize(QSize(18, 18))
         self.addToolBar(tb)
 
-        _logo_path = Path(__file__).parent / "resources" / "logo.png"
-        if _logo_path.exists():
-            _logo_pm = QPixmap(str(_logo_path)).scaledToHeight(22, Qt.SmoothTransformation)
-            _logo_lbl = QLabel()
-            _logo_lbl.setPixmap(_logo_pm)
-            _logo_lbl.setContentsMargins(4, 0, 4, 0)
-            tb.addWidget(_logo_lbl)
-            tb.addSeparator()
-
         btn_open = QPushButton("Open…")
         btn_open.clicked.connect(self.open_db_dialog)
         btn_open.setFixedHeight(26)
@@ -5503,13 +5502,15 @@ class FilletMainWindow(QMainWindow):
         self._welcome = QWidget()
         _wl = QVBoxLayout(self._welcome)
         _wl.setAlignment(Qt.AlignCenter)
-        _icon_path = Path(__file__).parent / "resources" / "fillet_app_icon_simple-web.png"
+        _icon_path = Path(__file__).parent / "resources" / "fillet_app_splash_simple-web.png"
+        if not _icon_path.exists():
+            _icon_path = Path(__file__).parent / "resources" / "fillet_app_icon_simple-web.png"
         if not _icon_path.exists():
             _icon_path = Path(__file__).parent / "resources" / "splash.png"
         if _icon_path.exists():
-            _spm = QPixmap(str(_icon_path)).scaledToHeight(
-                340, Qt.SmoothTransformation
-            )
+            _raw_pm = QPixmap(str(_icon_path))
+            # Banner image is wide — scale to fill width, cap height at 220px
+            _spm = _raw_pm.scaledToHeight(220, Qt.SmoothTransformation)
             _slbl = QLabel()
             _slbl.setPixmap(_spm)
             _slbl.setAlignment(Qt.AlignCenter)
@@ -5590,6 +5591,7 @@ class FilletMainWindow(QMainWindow):
         self._detail_tabs.addTab(self._top_taxa_panel, "Top Taxa")
         self._software_panel = SoftwareVersionsPanel()
         self._detail_tabs.addTab(self._software_panel, "Software")
+        self._detail_tabs.currentChanged.connect(self._on_detail_tab_changed)
 
         self._detail_dock.setWidget(self._detail_tabs)
         self.addDockWidget(Qt.RightDockWidgetArea, self._detail_dock)
@@ -5680,6 +5682,7 @@ class FilletMainWindow(QMainWindow):
         self.tabifyDockWidget(self._bookmarks_dock, self._dark_taxid_dock)
         self._dark_taxid_dock.setVisible(False)
         self._dark_taxid_dock.visibilityChanged.connect(self._act_dark_taxid_dock.setChecked)
+        self._dark_taxid_dock.visibilityChanged.connect(self._on_dark_taxid_dock_visibility)
 
         # Selection panel dock
         self._sel_panel_dock = QDockWidget("Selection", self)
@@ -5768,13 +5771,16 @@ class FilletMainWindow(QMainWindow):
 
         _sb_lay.addStretch(1)  # equal-stretch spacer right of loading widget
 
-        # Logo pinned to right edge
-        _sb_logo = Path(__file__).parent / "resources" / "logo.png"
+        # Logo pinned to right edge — bear skull with transparent background
+        _sb_logo = Path(__file__).parent / "resources" / "bear_skull.png"
+        if not _sb_logo.exists():
+            _sb_logo = Path(__file__).parent / "resources" / "logo.png"
         if _sb_logo.exists():
-            _sb_pm = QPixmap(str(_sb_logo)).scaledToHeight(20, Qt.SmoothTransformation)
+            _sb_pm = QPixmap(str(_sb_logo)).scaledToHeight(22, Qt.SmoothTransformation)
             _sb_lbl = QLabel()
             _sb_lbl.setPixmap(_sb_pm)
-            _sb_lbl.setContentsMargins(0, 0, 2, 0)
+            _sb_lbl.setContentsMargins(0, 0, 4, 0)
+            _sb_lbl.setAttribute(Qt.WA_TranslucentBackground, True)
             _sb_lay.addWidget(_sb_lbl, 0)
 
         sb.addWidget(_sb_container, 1)
@@ -6231,6 +6237,19 @@ class FilletMainWindow(QMainWindow):
         self._switch_view("list")
         self._top_table.select_first()
 
+    def _on_dark_taxid_dock_visibility(self, visible: bool) -> None:
+        """Lazy-load dark taxa panel when the dock is first shown — avoids blocking the
+        main thread with 100K+ QTableWidgetItem creations at file-open time."""
+        if visible and getattr(self, "_dark_taxa_needs_load", False) and self._db is not None:
+            self._dark_taxa_needs_load = False
+            self._dark_taxid_panel.load_from_db(self._db.con)
+
+    def _on_detail_tab_changed(self, index: int) -> None:
+        """Lazy-load Top Taxa panel on first visit to avoid blocking at file-open time."""
+        if index == 1 and getattr(self, "_top_taxa_needs_load", False) and self._tree_data is not None:
+            self._top_taxa_needs_load = False
+            self._top_taxa_panel.load_tree(self._tree_data, self._samples)
+
     def open_db_dialog(self) -> None:
         start_dir = self._settings.value("mainWindow/lastOpenDir", "")
         path = _open_file_with_path_bar(
@@ -6442,7 +6461,7 @@ class FilletMainWindow(QMainWindow):
             self._cov_panel.clear()
             self._dmg_panel.clear()
             self._dmg_panel.set_sample_colors(self._sample_colors)
-            self._top_taxa_panel.load_tree(self._tree_data, self._samples)
+            self._top_taxa_needs_load = True  # loaded lazily on first "Top Taxa" tab visit
             db_hash = _hash_path(path)
             self._db_hash = db_hash
             self._bookmarks_panel.set_db_hash(db_hash)
@@ -6450,7 +6469,7 @@ class FilletMainWindow(QMainWindow):
             if hasattr(self, "_sel_panel"):
                 self._sel_panel.set_db_hash(db_hash)
             self._rebuild_saved_selections_menu()
-            self._dark_taxid_panel.load_from_db(self._db.con)
+            self._dark_taxa_needs_load = True  # loaded lazily when the dock is first shown
             self._populate_comparison_combos()
             self._cmp_btn.setChecked(False)
             self._cmp_btn.setText("Compare")

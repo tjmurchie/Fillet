@@ -191,7 +191,9 @@ def main(db_path: str | None = None) -> int:
     except Exception:
         pass
 
-    logo_path = Path(__file__).parent / "resources" / "logo.png"
+    logo_path = Path(__file__).parent / "resources" / "bear_skull.png"
+    if not logo_path.exists():
+        logo_path = Path(__file__).parent / "resources" / "logo.png"
     if logo_path.exists():
         app.setWindowIcon(QIcon(str(logo_path)))
 

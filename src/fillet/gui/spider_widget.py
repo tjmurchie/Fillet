@@ -162,7 +162,8 @@ def metrics_to_values(m: dict) -> List[float]:
     breadth = _best("best_reference_breadth")
     post    = _best("mean_posterior")
     windows = _best("mean_windows_per_ref")
-    reads   = _best("direct_weighted_reads")
+    # Prefer direct_weighted_reads (new files); fall back to hard_reads for old schemas
+    reads   = _best("direct_weighted_reads") or _best("direct_hard_reads") or _best("hard_reads")
     blank   = _best("blank_fraction")
     comp    = _best("composite_authenticity")
 
