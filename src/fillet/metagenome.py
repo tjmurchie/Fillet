@@ -1275,6 +1275,7 @@ def run_metagenome_pipeline(
     if sqlite_path.exists():
         try:
             from .viewer_sqlite import write_pipeline_params
+            from .cli import QUICK_LCA_FLAGS
             import time as _time
             _params: Dict[str, object] = {
                 "fillet_version": __import__("fillet").__version__,
@@ -1289,7 +1290,25 @@ def run_metagenome_pipeline(
                 "root_taxid": str(root_taxid),
                 "from_stage": str(from_stage or ""),
                 "kraken_db": str(kraken_db or ""),
+                # LAST alignment settings
+                "last_min_score": str(getattr(classify_args, "last_min_score", "") or ""),
+                "last_m": str(getattr(classify_args, "last_m", "") or ""),
+                "last_train_file": str(getattr(classify_args, "last_train_file", "") or ""),
+                "mode": str(getattr(classify_args, "mode", "") or ""),
+                "ref_mode": str(getattr(classify_args, "ref_mode", "") or ""),
+                # Soft caps / algorithmic flags
+                "cross_clade_graduated": str(not bool(getattr(classify_args, "cross_clade_graduated_off", False))),
+                "genus_soft_cap_tbf": str(getattr(classify_args, "genus_soft_cap_tbf", "") or ""),
+                "max_hits_per_genus": str(getattr(classify_args, "max_hits_per_genus", "") or ""),
+                "damage_mode": str(getattr(classify_args, "damage_mode", "") or ""),
+                "regional_prior": str(getattr(classify_args, "regional_prior", "") or ""),
+                "regional_taxa": str(getattr(classify_args, "regional_taxa", "") or ""),
             }
+            # All QUICK_LCA_FLAGS — stores the explicitly-set value or empty string for default
+            for _flag, _section, _key, _caster in QUICK_LCA_FLAGS:
+                if _key not in _params:
+                    val = getattr(classify_args, _key, None)
+                    _params[_key] = str(val) if val is not None else ""
             write_pipeline_params(sqlite_path, "classify", _params)
         except Exception:
             pass  # non-fatal

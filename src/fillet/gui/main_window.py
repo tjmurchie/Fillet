@@ -2704,7 +2704,10 @@ class SoftwareVersionsPanel(QWidget):
         self._table.setHorizontalHeaderLabels(self._COLS)
         self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self._table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self._table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Interactive)
+        self._table.horizontalHeader().setStretchLastSection(False)
+        self._table.setColumnWidth(2, 320)
+        self._table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._table.setAlternatingRowColors(True)
         self._table.setStyleSheet(
@@ -2790,6 +2793,195 @@ class SoftwareVersionsPanel(QWidget):
     def _copy_methods(self) -> None:
         from qtpy.QtWidgets import QApplication
         QApplication.clipboard().setText(self._methods_text)
+
+
+class PipelineParamsPanel(QWidget):
+    """Pipeline Parameters tab: shows all LCA / filter settings stored in the .fillet file."""
+
+    # (section_title, [(display_name, param_key), ...])
+    _SECTIONS = [
+        ("Run Info", [
+            ("Stage",              "stage"),
+            ("Timestamp",          "run_timestamp"),
+            ("Sample ID",          "sample_id"),
+            ("Fillet version",     "fillet_version"),
+        ]),
+        ("Paths / Database", [
+            ("BLAST DB dir",       "blast_db_dir"),
+            ("LAST DB prefix",     "last_db_prefix"),
+            ("Taxonomy nodes",     "nodes_path"),
+            ("Taxonomy names",     "names_path"),
+            ("Kraken DB",          "kraken_db"),
+            ("Regional taxa file", "regional_taxa"),
+            ("LAST train file",    "last_train_file"),
+        ]),
+        ("Alignment", [
+            ("Mode",               "mode"),
+            ("Ref mode",           "ref_mode"),
+            ("LAST min score",     "last_min_score"),
+            ("LAST max seed hits (−m)", "last_m"),
+            ("E-value ceiling",    "evalue"),
+            ("EM iterations",      "em_iterations"),
+            ("Root taxid",         "root_taxid"),
+        ]),
+        ("Hit Filters", [
+            ("Min bitscore",            "min_bitscore"),
+            ("Max e-value",             "max_evalue"),
+            ("Min alignment length",    "min_aln_len"),
+            ("Min % identity",          "min_pident"),
+            ("Min query coverage",      "min_qcov"),
+            ("Min read length",         "min_read_len"),
+            ("Max read length",         "max_read_len"),
+            ("Top bitscore fraction",   "top_bitscore_fraction"),
+            ("Max hits / read",         "max_hits_per_read"),
+            ("Max hits / taxon",        "max_hits_per_taxon"),
+            ("Max hits / genus (hard cap)", "max_hits_per_genus"),
+        ]),
+        ("LCA / Assignment", [
+            ("Min node posterior",          "min_node_posterior"),
+            ("Min posterior margin",        "min_posterior_margin"),
+            ("Max assignment rank",         "max_assignment_rank_level"),
+            ("Min EM coherence fraction",   "min_em_coherence_fraction"),
+            ("EM coherence max LCA level",  "em_coherence_max_lca_level"),
+        ]),
+        ("Soft Caps & Algorithmic Flags", [
+            ("Cross-clade graduated penalty", "cross_clade_graduated"),
+            ("Genus soft cap (TBF)",          "genus_soft_cap_tbf"),
+        ]),
+        ("Summary Filters", [
+            ("Min cumulative reads",           "min_cumulative_reads"),
+            ("Min reference breadth",          "min_best_reference_breadth"),
+            ("Max top locus fraction",         "max_top_locus_fraction"),
+            ("Max stack concentration",        "max_stack_concentration_filter"),
+            ("Max stack concentration (euk)",  "max_stack_concentration_filter_eukaryotes"),
+            ("Max euk stacking windows",       "max_eukaryote_stacking_windows"),
+            ("Min unique refs (species)",      "min_unique_references_for_species"),
+            ("Min mean windows / ref",         "min_mean_windows_per_ref"),
+            ("Max per-ref SES filter",         "max_per_ref_ses_filter"),
+            ("SES filter",                     "ses_filter"),
+            ("SES combined filter",            "ses_combined_filter"),
+            ("SES combined max windows",       "ses_combined_max_windows"),
+            ("Min reads (fungi)",              "min_reads_fungi"),
+            ("Min composite authenticity",     "min_composite_authenticity"),
+            ("Composite damage weight (fungi)","composite_damage_weight_fungi"),
+            ("Incongruent dominant fraction",  "incongruent_dominant_fraction"),
+            ("Min confident read fraction",    "min_confident_read_fraction"),
+        ]),
+        ("Damage & Weights", [
+            ("Damage mode",          "damage_mode"),
+            ("Regional prior weight","regional_prior"),
+        ]),
+    ]
+
+    _SECTION_BG   = QColor("#2a3540")
+    _SECTION_FG   = QColor("#90c8f0")
+    _EMPTY_COLOR  = QColor("#5a6870")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        self._banner = QLabel("No parameters stored — open a .fillet file created with Fillet v0.9+")
+        self._banner.setWordWrap(True)
+        self._banner.setStyleSheet(
+            "color: #7890a0; font-style: italic; padding: 4px;"
+        )
+        layout.addWidget(self._banner)
+
+        from qtpy.QtWidgets import QTableWidget, QHeaderView
+        self._table = QTableWidget(0, 2)
+        self._table.setHorizontalHeaderLabels(["Parameter", "Value"])
+        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
+        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.setColumnWidth(0, 230)
+        self._table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._table.setAlternatingRowColors(False)
+        self._table.verticalHeader().setVisible(False)
+        self._table.setStyleSheet(
+            "QTableWidget { font-size: 8pt; }"
+            "QTableWidget::item { padding: 2px 6px; }"
+        )
+        self._table.setVisible(False)
+        layout.addWidget(self._table, 1)
+
+        btns = QHBoxLayout()
+        self._btn_export = QPushButton("Export TSV…")
+        self._btn_export.setFixedHeight(26)
+        self._btn_export.clicked.connect(self._export_tsv)
+        self._btn_export.setEnabled(False)
+        btns.addWidget(self._btn_export)
+        btns.addStretch()
+        layout.addLayout(btns)
+
+        self._params: Dict[str, str] = {}
+
+    def load_params(self, params: Dict[str, str]) -> None:
+        """Populate from pipeline_params dict (param_key → param_value)."""
+        self._params = params
+        if not params:
+            self._banner.setVisible(True)
+            self._table.setVisible(False)
+            self._btn_export.setEnabled(False)
+            return
+
+        self._banner.setVisible(False)
+        self._table.setVisible(True)
+        self._btn_export.setEnabled(True)
+
+        from qtpy.QtWidgets import QTableWidgetItem
+        rows: list = []
+        for section_title, entries in self._SECTIONS:
+            rows.append(("_SECTION_", section_title))
+            for display_name, key in entries:
+                val = params.get(key, "")
+                rows.append((display_name, val))
+
+        self._table.setRowCount(len(rows))
+        for r, (name, val) in enumerate(rows):
+            if name == "_SECTION_":
+                item = QTableWidgetItem(f"  {val}")
+                item.setBackground(self._SECTION_BG)
+                item.setForeground(self._SECTION_FG)
+                font = item.font()
+                font.setBold(True)
+                font.setPointSize(font.pointSize() - 1)
+                item.setFont(font)
+                self._table.setItem(r, 0, item)
+                spacer = QTableWidgetItem("")
+                spacer.setBackground(self._SECTION_BG)
+                self._table.setItem(r, 1, spacer)
+                self._table.setRowHeight(r, 20)
+            else:
+                name_item = QTableWidgetItem(f"  {name}")
+                val_item = QTableWidgetItem(val if val else "")
+                if not val:
+                    val_item.setForeground(self._EMPTY_COLOR)
+                    val_item.setText("(default)")
+                self._table.setItem(r, 0, name_item)
+                self._table.setItem(r, 1, val_item)
+                self._table.setRowHeight(r, 18)
+
+        self._table.resizeColumnToContents(0)
+
+    def _export_tsv(self) -> None:
+        from qtpy.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export pipeline parameters", "pipeline_params.tsv",
+            "TSV files (*.tsv);;All files (*)"
+        )
+        if not path:
+            return
+        lines = ["parameter\tvalue"]
+        for section_title, entries in self._SECTIONS:
+            lines.append(f"# {section_title}\t")
+            for display_name, key in entries:
+                val = self._params.get(key, "")
+                lines.append(f"{display_name}\t{val}")
+        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 class BatchStatusPanel(QWidget):
@@ -5599,6 +5791,8 @@ class FilletMainWindow(QMainWindow):
         self._detail_tabs.addTab(self._top_taxa_panel, "Top Taxa")
         self._software_panel = SoftwareVersionsPanel()
         self._detail_tabs.addTab(self._software_panel, "Software")
+        self._params_panel = PipelineParamsPanel()
+        self._detail_tabs.addTab(self._params_panel, "Parameters")
         self._detail_tabs.currentChanged.connect(self._on_detail_tab_changed)
 
         self._detail_dock.setWidget(self._detail_tabs)
@@ -6428,6 +6622,14 @@ class FilletMainWindow(QMainWindow):
                 self._software_panel.load_from_meta(_meta)
             except Exception:
                 pass
+            # Populate pipeline parameters panel
+            try:
+                _pp_rows = self._db.con.execute(
+                    "SELECT param_key, param_value FROM pipeline_params WHERE stage='classify'"
+                ).fetchall()
+                self._params_panel.load_params({r[0]: r[1] for r in _pp_rows})
+            except Exception:
+                self._params_panel.load_params({})
             marks = self._load_review_marks()
             self._tree_widget.set_review_marks(marks)
             self._top_table.set_review_marks(marks)
