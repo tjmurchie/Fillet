@@ -70,6 +70,10 @@ class AuthenticationPanel(QWidget):
         self._fig = None
         self._canvas = None
         self._font_scale: float = 1.0
+        # Terminus C→T / G→A rates injected by MainWindow after DmgWorker completes.
+        # When set, right scatter uses these instead of mean_damage_score.
+        self._terminus_ct: Optional[float] = None
+        self._terminus_ga: Optional[float] = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -191,8 +195,22 @@ class AuthenticationPanel(QWidget):
             if w:
                 w.deleteLater()
 
+    def update_terminus_ct(self, ct_pos1: float, ga_pos1: float) -> None:
+        """Update the authentication scatter with live terminus C→T data from DmgWorker.
+
+        Called by MainWindow after the Damage panel finishes loading.  Replaces the
+        mean_damage_score proxy on the right scatter's Y-axis with the mapDamage-style
+        5′ terminus C→T frequency, which is the correct aDNA deamination metric.
+        """
+        self._terminus_ct = ct_pos1
+        self._terminus_ga = ga_pos1
+        self._redraw_scatter()
+
     def load_node(self, node: dict) -> None:
         """Populate authentication panel from a tree node dict (no DB required)."""
+        # Reset live terminus metrics — new node means previous DmgWorker data is stale
+        self._terminus_ct = None
+        self._terminus_ga = None
         self._node = node
         self._init_canvas()
         m = node.get("metrics") or {}
@@ -240,8 +258,11 @@ class AuthenticationPanel(QWidget):
         _row("Posterior", f"{float(post):.3f}" if post is not None else "—",
              "Posterior probability that this assignment is correct (RELIC-LCA)")
         dmg = m.get("mean_damage_score")
-        _row("CT damage", f"{float(dmg):.3f}" if dmg is not None else "—",
-             "Mean 5' C→T misincorporation rate (proxy for aDNA damage)")
+        _row("Mean dmg score", f"{float(dmg):.4f}" if dmg is not None else "—",
+             "Mean per-read deamination score (all reads, all positions).\n"
+             "NOT the terminus C→T frequency — load the Damage panel to see\n"
+             "position-1 C→T and G→A rates (the aDNA authentication signal).\n"
+             "Typical range: 0.01–0.06 for authentic aDNA.")
         stk = m.get("stack_concentration")
         if stk is None:
             stk = m.get("top_locus_fraction")
@@ -408,34 +429,48 @@ class AuthenticationPanel(QWidget):
                  fontsize=int(5 * fs), color="#a0b8d0", ha="right", va="bottom")
 
         # ── Right: Authentication — damage vs breadth ───────────────────────────
+        # Prefer live terminus C→T (mapDamage-style) over mean_damage_score proxy.
+        use_terminus = self._terminus_ct is not None
+        if use_terminus:
+            # All samples share the cross-sample terminus measurement from DmgWorker.
+            ys2 = [self._terminus_ct] * len(breadths)
+            dmg_ylabel = "Terminal C→T (5′ pos.1)"
+            # Threshold lines for terminus C→T (typical aDNA: 10-25%)
+            thr_low  = (0.05, "#c8a010", ":")   # weak signal
+            thr_mid  = (0.10, "#e08028", "--")  # moderate aDNA
+            thr_high = (0.20, "#50b840", "--")  # strong aDNA
+        else:
+            ys2 = list(damages)
+            dmg_ylabel = "Mean dmg score"
+            # Threshold lines for mean_damage_score (scale ~0–0.08 for typical aDNA)
+            thr_low  = (0.008, "#c8a010", ":")
+            thr_mid  = (0.02,  "#e08028", "--")
+            thr_high = (0.04,  "#50b840", "--")
+
         colors2 = [_posterior_color(p) for p in posteriors]
         sizes2 = [max(20, min(200, math.sqrt(r + 1) * 5)) for r in reads]
         xs2 = list(breadths)
-        ys2 = list(damages)
         ax2.scatter(xs2, ys2, c=colors2, s=sizes2, alpha=0.80,
                     edgecolors="#0d1220", linewidths=0.5, zorder=3)
         ax2.set_xlabel("Breadth of coverage", fontsize=int(7 * fs))
-        ax2.set_ylabel("CT damage", fontsize=int(7 * fs))
-        ax2.set_title("Authentication", fontsize=int(8 * fs))
+        ax2.set_ylabel(dmg_ylabel, fontsize=int(7 * fs))
+        title_suffix = " (terminus C→T)" if use_terminus else ""
+        ax2.set_title(f"Authentication{title_suffix}", fontsize=int(8 * fs))
         ax2.set_xlim(-0.02, 1.05)
         # Threshold lines
-        ax2.axhline(0.02, color="#c8a010", linewidth=0.8, linestyle=":", alpha=0.7)
-        ax2.axhline(0.05, color="#e08028", linewidth=0.8, linestyle="--", alpha=0.6)
-        ax2.axhline(0.15, color="#50b840", linewidth=0.8, linestyle="--", alpha=0.6)
+        ax2.axhline(thr_low[0],  color=thr_low[1],  linewidth=0.8, linestyle=thr_low[2],  alpha=0.7)
+        ax2.axhline(thr_mid[0],  color=thr_mid[1],  linewidth=0.8, linestyle=thr_mid[2],  alpha=0.6)
+        ax2.axhline(thr_high[0], color=thr_high[1], linewidth=0.8, linestyle=thr_high[2], alpha=0.6)
         ax2.axvline(0.05, color="#7890a0", linewidth=0.8, linestyle=":", alpha=0.5)
         ax2.axvline(0.20, color="#7890a0", linewidth=0.8, linestyle="--", alpha=0.4)
         ax2.grid(True, alpha=0.12, color="#3a4a5e")
-        # Zone annotations — breadth (x) close to 1 = good coverage; damage (y) > 0.05 = ancient
-        # Top-right: high breadth + high damage = AUTHENTIC ✓
+        # Zone annotations — breadth (x) close to 1 = good coverage; high Y = aDNA signal
         ax2.text(0.98, 0.98, "Authentic", transform=ax2.transAxes,
                  fontsize=int(6 * fs), color="#60d850", va="top", ha="right", fontweight="bold")
-        # Top-left: low breadth + high damage = damaged but poor coverage (uncertain)
         ax2.text(0.02, 0.98, "Damaged\npoor coverage", transform=ax2.transAxes,
                  fontsize=int(6 * fs), color="#e0c040", va="top", fontweight="bold")
-        # Bottom-left: low breadth + low damage = not enough evidence
         ax2.text(0.02, 0.02, "Insufficient\nevidence", transform=ax2.transAxes,
                  fontsize=int(6 * fs), color="#f05050", va="bottom", fontweight="bold")
-        # Bottom-right: high breadth + low damage = modern or contaminant
         ax2.text(0.98, 0.02, "Modern /\ncontaminant?", transform=ax2.transAxes,
                  fontsize=int(6 * fs), color="#e0c040", va="bottom", ha="right", fontweight="bold")
         ax2.text(0.50, 0.02, "size ∝ reads  ·  color = posterior", transform=ax2.transAxes,

@@ -788,6 +788,11 @@ class TaxonDetailPanel(QWidget):
         key = f"taxonNotes/{self._notes_db_hash}/{taxid}"
         return self._settings.value(key, "")
 
+    def update_spider_terminus_ct(self, metrics: dict, name: str, terminus_ct: float) -> None:
+        """Refresh the spider Damage spoke using live terminus C→T from DmgWorker."""
+        if self._spider is not None:
+            self._spider.set_node(metrics, label=name, terminus_ct=terminus_ct)
+
     def set_tips_enabled(self, enabled: bool) -> None:
         """Toggle hover tips on all currently-shown field name labels."""
         self._tips_enabled = enabled
@@ -4703,6 +4708,9 @@ class FilletMainWindow(QMainWindow):
         self._last_selected_taxid: Optional[str] = None
         self._last_selected_name: str = ""
         self._last_selected_node: Optional[dict] = None
+        # Cache of {taxid: {sample_id: ct_pos1}} populated after DmgWorker runs.
+        # Used to update spider Damage spoke and auth panel Y-axis with real terminus C→T.
+        self._dmg_terminus_cache: Dict[str, dict] = {}
         self._panel_load_timer: Optional[QTimer] = None
         self._lineage_map: Dict[str, List[dict]] = {}
         self._node_map: Dict[str, dict] = {}
@@ -5610,6 +5618,7 @@ class FilletMainWindow(QMainWindow):
         self._aln_panel.load_finished.connect(lambda: self._on_panel_done("aln"))
         self._cov_panel.load_finished.connect(lambda: self._on_panel_done("cov"))
         self._dmg_panel.load_finished.connect(lambda: self._on_panel_done("dmg"))
+        self._dmg_panel.terminus_ready.connect(self._on_terminus_ready)
         # Panel progress → combined progress bar
         self._panel_progress: dict = {}
         self._panels_expected: set = set()   # panels started in current load batch
@@ -5888,6 +5897,31 @@ class FilletMainWindow(QMainWindow):
         else:
             # Non-batched call (individual button) — done immediately
             self._loading_done()
+
+    def _on_terminus_ready(self, taxid: str, per_sample_ct: object) -> None:
+        """Receive live terminus C→T rates from DmgWorker and update spider + auth panel.
+
+        per_sample_ct: dict {sample_id: ct_pos1_rate} from DamagePanel.terminus_ready.
+        Uses max across samples as the representative value so the strongest-damage
+        sample drives the spider Damage spoke (conservative, most informative).
+        """
+        if not taxid or not isinstance(per_sample_ct, dict):
+            return
+        self._dmg_terminus_cache[taxid] = per_sample_ct
+        # Only update displayed panels if this taxid is still selected
+        if self._last_selected_taxid != taxid:
+            return
+        ct_max = max(per_sample_ct.values()) if per_sample_ct else 0.0
+        ga_max = 0.0  # ga_pos1 not yet cached; reserved for future
+
+        # Update spider Damage spoke via TaxonDetailPanel
+        if self._last_selected_node is not None:
+            m = (self._last_selected_node.get("metrics") or {})
+            name = self._last_selected_node.get("name") or ""
+            self._detail_panel.update_spider_terminus_ct(m, name, ct_max)
+
+        # Update auth panel right scatter Y-axis with terminus C→T
+        self._auth_panel.update_terminus_ct(ct_max, ga_max)
 
     def _on_panel_progress(self, name: str, current: int, total: int) -> None:
         """Receive per-panel progress and update the shared progress bar.

@@ -658,14 +658,17 @@ class _DamagePlot(QWidget):
 
 # ─── Main panel widget ─────────────────────────────────────────────────────────
 
-_DMG_TIMEOUT_MS = 90_000   # 90 s — kill stalled damage worker
+_DMG_TIMEOUT_MS = 300_000  # 5 min — NFS cold-cache reads can take 2+ min for large files
 
 
 class DamagePanel(QWidget):
     """mapDamage-style per-position C→T / G→A + FLD damage panel."""
 
-    load_finished = Signal()
-    progress      = Signal(int, int)   # (current_step, total_steps) — forwarded from worker
+    load_finished  = Signal()
+    progress       = Signal(int, int)    # (current_step, total_steps) — forwarded from worker
+    # Emitted after a successful load: (primary_taxid, per_sample_ct_pos1_dict)
+    # per_sample_ct_pos1_dict = {sample_id: ct_pos1_rate}  (C→T rate at 5′ pos-1)
+    terminus_ready = Signal(str, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -673,6 +676,7 @@ class DamagePanel(QWidget):
         self._worker: Optional[_DmgWorker] = None
         self._sample_colors: Dict[str, QColor] = {}
         self._load_finished_emitted: bool = True  # True = idle (no pending load)
+        self._primary_taxid: str = ""             # taxid passed to load_damage()
 
         from qtpy.QtCore import QTimer as _QTimer
         self._timeout_timer = _QTimer(self)
@@ -796,6 +800,7 @@ class DamagePanel(QWidget):
         self._worker = None
 
         self._taxon_name = taxon_name
+        self._primary_taxid = taxids[0] if taxids else ""
         self._load_finished_emitted = False   # arm the guard for this load cycle
         thread = QThread(self)
         worker = _DmgWorker(db.path, taxids, selected_samples or None)
@@ -900,6 +905,15 @@ class DamagePanel(QWidget):
                     self._legend_row.addWidget(dot)
                     self._legend_row.addWidget(lbl)
                 self._legend_row.addStretch()
+
+            # Emit per-sample terminus C→T rates for spider/auth panel updates.
+            # Use the first position of ct_5p (5′ terminus) — the aDNA signal position.
+            if self._primary_taxid and has_data:
+                per_sample_ct: dict = {}
+                for sid, pat in patterns:
+                    ct_list = pat.get("ct_5p") or []
+                    per_sample_ct[sid] = float(ct_list[0]) if ct_list else 0.0
+                self.terminus_ready.emit(self._primary_taxid, per_sample_ct)
         except Exception as exc:
             self._title_label.setText(f"Render error: {exc}")
             self._title_label.setStyleSheet(f"color: {C_DIM.name()};")

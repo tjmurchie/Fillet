@@ -463,13 +463,25 @@ def _metric_color(
             by_s = m.get("by_sample") or {}
             vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
             dmg = sum(vals) / len(vals) if vals else 0
+        # Check terminus C→T cache if available (set by MainWindow after DmgWorker runs)
+        terminus_ct = float(m.get("_terminus_ct") or 0)
         if node.reads == 0:
             return C_BORDER
-        if dmg >= 0.25:
+        if terminus_ct > 0:
+            # Use terminus C→T: authentic aDNA typically 10-30% at 5′ pos-1
+            if terminus_ct >= 0.15:
+                return C_GREEN
+            if terminus_ct >= 0.075:
+                return C_YELLOW
+            if terminus_ct >= 0.03:
+                return C_ORANGE
+            return C_RED
+        # Fallback: mean_damage_score (scale ~0-0.08 for typical aDNA)
+        if dmg >= 0.04:
             return C_GREEN
-        if dmg >= 0.10:
+        if dmg >= 0.015:
             return C_YELLOW
-        if dmg >= 0.03:
+        if dmg >= 0.004:
             return C_ORANGE
         return C_RED
     if color_by == "tier":

@@ -74,11 +74,12 @@ def _zone_solid(v: float) -> QColor:
 _SPOKES: List[Tuple[str, str, str]] = [
     (
         "Damage", "Dmg",
-        "aDNA damage score (C→T deamination at read termini).\n"
-        "Computed from ALL reads where qseq was available — zero-damage reads\n"
-        "are included so the mean is unbiased.\n"
-        "Normalised: 0 = no damage, 0.05 = borderline ancient (amber zone),\n"
-        "0.10+ = good ancient signal (green zone), 0.15+ = fully ancient.\n"
+        "aDNA deamination damage (C→T at 5′ terminus).\n"
+        "When the Damage panel has been loaded, shows the C→T substitution\n"
+        "frequency at position 1 of the 5′ terminus — the mapDamage signal.\n"
+        "Otherwise shows a proxy from the mean per-read damage score.\n"
+        "Terminus C→T norms: <7.5% → red, 7.5–15% → amber, 15%+ → green.\n"
+        "Mean score norms: <1.6% → red, 1.6–3.3% → amber, 3.3%+ → green.\n"
         "Higher is stronger evidence of authentic ancient DNA."
     ),
     (
@@ -140,12 +141,15 @@ _RINGS = [_ZONE_AMBER_THR, _ZONE_GREEN_THR, 1.00]
 
 # ── normalisation ─────────────────────────────────────────────────────────────
 
-def metrics_to_values(m: dict) -> List[float]:
+def metrics_to_values(m: dict, terminus_ct: float = None) -> List[float]:
     """Convert a node metrics dict to 7 normalised [0, 1] spoke values.
 
     Larger spoke = better evidence.  Zone thresholds:
       0.33 = amber/yellow (borderline)
       0.67 = green (good evidence)
+
+    terminus_ct: if provided (from live DmgWorker result), use the 5′ pos-1 C→T
+    frequency for the Damage spoke instead of mean_damage_score.
     """
     m = m or {}
 
@@ -167,8 +171,13 @@ def metrics_to_values(m: dict) -> List[float]:
     blank   = _best("blank_fraction")
     comp    = _best("composite_authenticity")
 
-    # Damage: tier2 min (0.02) → 0.20, tier1 min (0.05) → 0.50 (amber), 0.067 → green, 0.10+ = 1.0
-    v_dmg    = min(dmg / 0.10, 1.0)
+    # Damage spoke normalisation.
+    # Live terminus C→T (5′ pos-1): amber at 7.5%, green at 15%, full at 22.5%.
+    # Fallback mean_damage_score: amber at 1.6%, green at 3.3%, full at 5%.
+    if terminus_ct is not None:
+        v_dmg = min(terminus_ct / 0.225, 1.0)
+    else:
+        v_dmg = min(dmg / 0.05, 1.0)
     v_breadth = max(0.0, min(1.0, breadth))
     v_post    = max(0.0, min(1.0, post))
     # Windows (mean_windows_per_ref) on log scale — 5+ = green zone (0.67):
@@ -235,8 +244,8 @@ class SpiderGraphWidget(QWidget):
 
     # ── public API ────────────────────────────────────────────────────────────
 
-    def set_node(self, metrics: dict, label: str = "") -> None:
-        self._values = metrics_to_values(metrics)
+    def set_node(self, metrics: dict, label: str = "", terminus_ct: float = None) -> None:
+        self._values = metrics_to_values(metrics, terminus_ct=terminus_ct)
         self._tier   = (metrics or {}).get("authenticity_tier")
         if self._tier is None:
             by_s = (metrics or {}).get("by_sample") or {}

@@ -62,6 +62,9 @@ def main(db_path: str | None = None) -> int:
     )
     logging.getLogger().setLevel(logging.DEBUG)
     logging.getLogger().addHandler(_file_handler)
+    # Silence noisy third-party DEBUG output — these produce hundreds of lines per render
+    logging.getLogger("matplotlib").setLevel(logging.WARNING)
+    logging.getLogger("PIL").setLevel(logging.WARNING)
 
     _session_log = logging.getLogger("fillet.gui")
     _session_log.info("=== Fillet GUI session started (log: %s) ===", session_log_path)
