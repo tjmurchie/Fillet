@@ -1339,6 +1339,61 @@ def run_metagenome_pipeline(
         result["reads_with_damage"] = reads_with_damage
         result["mean_damage_score"] = sum(damage_scores) / len(damage_scores) if damage_scores else 0.0
 
+    # ── Write pipeline_summary.json ─────────────────────────────────────────
+    try:
+        from .read_fate import build_pipeline_summary
+        import csv as _csv2
+        _classify_counts: Dict[str, int] = {}
+        _assign_path2 = outdir / f"{sample_id}.read_assignments.tsv"
+        if _assign_path2.exists():
+            from .read_fate import _status_to_fate
+            with _assign_path2.open("r", encoding="utf-8") as _fh2:
+                for _row2 in _csv2.DictReader(_fh2, delimiter="\t"):
+                    _fate = _status_to_fate(_row2.get("status", "") or "")
+                    _classify_counts[_fate] = _classify_counts.get(_fate, 0) + 1
+        _ps_dict = build_pipeline_summary(
+            sample_id=sample_id,
+            preprocess_stats=result.get("preprocess_stats"),
+            screen_stats={
+                "taxids_from_screener": result.get("taxids_from_screener"),
+                "screener_unclassified_fraction": result.get("screener_unclassified_fraction"),
+            },
+            classify_counts=_classify_counts,
+        )
+        _ps_path = _dirs.run_dir / "pipeline_summary.json"
+        _ps_path.parent.mkdir(parents=True, exist_ok=True)
+        _ps_path.write_text(json.dumps(_ps_dict, indent=2, default=str), encoding="utf-8")
+        result["pipeline_summary_path"] = str(_ps_path)
+    except Exception:
+        pass  # non-fatal
+
+    # ── Write read_fate_summary to SQLite ───────────────────────────────────
+    if sqlite_path.exists():
+        try:
+            from .read_fate import fate_counts_from_assignments as _fca
+            from .viewer_sqlite import write_read_fate_summary as _wrf
+            import csv as _csv3
+            _assign_path3 = outdir / f"{sample_id}.read_assignments.tsv"
+            if _assign_path3.exists():
+                _fake_assignments: list = []
+                class _FakeAssign:
+                    __slots__ = ("sample_id", "status")
+                    def __init__(self, s, st): self.sample_id = s; self.status = st
+                with _assign_path3.open("r", encoding="utf-8") as _fh3:
+                    for _row3 in _csv3.DictReader(_fh3, delimiter="\t"):
+                        _fake_assignments.append(_FakeAssign(sample_id, _row3.get("status", "") or ""))
+                _fate_counts = _fca(
+                    _fake_assignments,
+                    preprocess_stats=result.get("preprocess_stats"),
+                    screen_stats={
+                        "taxids_from_screener": result.get("taxids_from_screener"),
+                        "screener_unclassified_fraction": result.get("screener_unclassified_fraction"),
+                    },
+                )
+                _wrf(sqlite_path, _fate_counts)
+        except Exception:
+            pass  # non-fatal
+
     if verbose:
         disp.stage_done(stage, "RELIC-LCA classification", [
             f"Fillet viewer:  {sqlite_path}" if sqlite_path.exists() else "Classification complete.",

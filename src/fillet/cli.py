@@ -1039,6 +1039,114 @@ Example:
     eu.add_argument("--max-reads", type=int, default=0, metavar="N",
                     help="Limit output to N reads (0 = no limit).")
 
+    # ── assembly-candidates ───────────────────────────────────────────────────
+    ac = sub.add_parser(
+        "assembly-candidates",
+        help="Identify organisms with sufficient coverage for genome assembly.",
+        formatter_class=__import__("argparse").RawDescriptionHelpFormatter,
+        description="""
+Assess which classified organisms have sufficient read depth and breadth of
+reference coverage to warrant reference-mapped (or de novo) genome assembly.
+
+Fillet's classified reads are a conservative subset of the reads that would
+actually map in a direct reference-mapping approach (conserved regions get
+LCA-elevated, not called at species level). Depth and breadth estimates use
+genome-type-specific correction factors to approximate true mappable coverage.
+
+IMPORTANT — DB scope: viability can only be assessed for genome types that
+are in the LAST database. If you ran in --ref-mode organelles, nuclear assembly
+viability CANNOT be estimated (and is flagged as a limitation in the output).
+To assess nuclear viability, re-run with a nuclear reference database.
+
+Assembly tiers:
+  A — High confidence: reference-mapped assembly viable now
+  B — Partial: worth attempting; partial assembly likely
+  C — Low coverage: pool replicates or lower thresholds
+  D — De novo viable: very high coverage (rare in aDNA; primarily bacteria)
+  ⚡ — Competitive: 2+ species in same genus both Tier A/B with high conflict;
+       do NOT assemble independently — use competitive mapping first
+
+Output includes:
+  - Primary reference accession (best hit accession from alignments)
+  - Alternative accessions (ranked by alignment score)
+  - Sibling species alternatives (for improved reference matching, e.g. Equus lambei
+    may be a better reference than modern E. caballus for Yukon horse reads)
+  - Competitive mapping recommendation when cross-genus conflicts detected
+
+Examples:
+  fillet assembly-candidates LBL-1c.fillet
+  fillet assembly-candidates NHB-7.fillet --kingdom animals --min-tier A
+  fillet assembly-candidates run/ --sample LBL-1c --format tsv > assembly.tsv
+  fillet assembly-candidates study.fillet --nt-index /path/to/nt_accession_index.tsv.gz
+""",
+    )
+    ac.add_argument("input", metavar="PATH",
+                    help=".fillet database or batch output directory.")
+    ac.add_argument("--sample", metavar="SAMPLE_ID", default=None,
+                    help="Restrict to a specific sample_id.")
+    ac.add_argument("--kingdom", metavar="KINGDOM", default=None,
+                    choices=["animals", "plants", "bacteria", "fungi", "archaea", "other"],
+                    help="Filter by kingdom.")
+    ac.add_argument("--genome-type", metavar="TYPE", default=None,
+                    choices=["mito", "chloroplast", "bacteria", "nuclear"],
+                    dest="genome_type",
+                    help="Filter to a specific genome type.")
+    ac.add_argument("--min-tier", metavar="TIER", default="B",
+                    choices=["A", "B", "C", "D"],
+                    dest="ac_min_tier",
+                    help="Minimum tier to include (default: B).")
+    ac.add_argument("--format", "-f", choices=["table", "tsv", "json"], default="table",
+                    metavar="FMT", dest="ac_fmt",
+                    help="Output format: table (default), tsv, json.")
+    ac.add_argument("--output", "-o", metavar="FILE", default=None,
+                    help="Write to FILE instead of stdout.")
+    ac.add_argument("--nt-index", metavar="FILE", default=None,
+                    dest="ac_nt_index",
+                    help="Path to nt_accession_index.tsv.gz for precise genome size estimates.")
+    ac.add_argument("--threshold", metavar="KEY=VALUE", action="append", default=[],
+                    dest="ac_thresholds",
+                    help="Override a threshold, e.g. mito.tier_a_reads=30. Repeatable.")
+
+    # ── read-fate ─────────────────────────────────────────────────────────────
+    rf = sub.add_parser(
+        "read-fate",
+        help="Report what happened to every read through the pipeline.",
+        formatter_class=__import__("argparse").RawDescriptionHelpFormatter,
+        description="""
+Report the fate of every read input to the Fillet pipeline, from raw sequencer
+output through preprocessing, screening, alignment, and RELIC-LCA classification.
+
+Sources (combined automatically):
+  pipeline_summary.json  — pre-classification stage counts (in RunData/<sample>/)
+  .fillet SQLite         — per-read classification fates (read_fate_summary table)
+  read_assignment table  — per-read detail for reads that reached classification
+
+Outputs a funnel table showing counts and percentages at each stage:
+  Input → [dedup/adapter/length dropped] → Alignment →
+  [Classified | EM demoted | LCA broad | Rank capped | No hits | Novel]
+
+Per-read name tracking for preprocessing drops is NOT yet available (counts only).
+Reads that reach RELIC-LCA are fully traceable by read name via the read_assignment
+table (`fillet export-unassigned` for unclassified reads).
+
+Examples:
+  fillet read-fate myrun/Libraries/sample.fillet
+  fillet read-fate myrun/ --sample LBL-1c --format tsv
+  fillet read-fate myrun/ --all-samples --format table > fate_report.txt
+""",
+    )
+    rf.add_argument("input", metavar="PATH",
+                    help=".fillet database or batch output directory.")
+    rf.add_argument("--sample", metavar="SAMPLE_ID", default=None,
+                    help="Restrict to a specific sample_id.")
+    rf.add_argument("--all-samples", action="store_true",
+                    help="Report all samples (default when no --sample given).")
+    rf.add_argument("--format", "-f", choices=["table", "tsv", "json"], default="table",
+                    metavar="FMT", dest="fate_fmt",
+                    help="Output format: table (default), tsv, json.")
+    rf.add_argument("--output", "-o", metavar="FILE", default=None,
+                    help="Write to FILE instead of stdout.")
+
     # ── compress ──────────────────────────────────────────────────────────────
     cmp = sub.add_parser(
         "compress",
@@ -2975,6 +3083,108 @@ def cmd_migrate_output(args: argparse.Namespace) -> int:
     return 0 if errors == 0 else 1
 
 
+def cmd_assembly_candidates(args: argparse.Namespace) -> int:
+    """Assess assembly readiness for classified taxa."""
+    from .assembly_readiness import get_assembly_candidates, format_candidates_table
+
+    path = Path(args.input)
+
+    # Find .fillet files if given a directory
+    if path.is_dir():
+        fillet_files = (
+            list((path / "Libraries").glob("*.fillet")) +
+            list(path.glob("*.fillet"))
+        )
+        fillet_files = list({f.resolve(): f for f in fillet_files}.values())
+        if not fillet_files:
+            print(f"Error: no .fillet files found in {path}", file=sys.stderr)
+            return 1
+        db_path = fillet_files[0]
+        if len(fillet_files) > 1 and not args.sample:
+            print(f"Found {len(fillet_files)} .fillet files; using {db_path.name}. "
+                  f"Use --sample to select a specific sample.", file=sys.stderr)
+    else:
+        db_path = path
+
+    # Parse threshold overrides: "mito.tier_a_reads=30"
+    thr_overrides: dict = {}
+    for item in (args.ac_thresholds or []):
+        try:
+            key, val = item.split("=", 1)
+            gt, param = key.split(".", 1)
+            thr_overrides.setdefault(gt, {})[param] = float(val)
+        except Exception:
+            print(f"Warning: ignoring malformed --threshold '{item}' (expected genome_type.key=value)",
+                  file=sys.stderr)
+
+    try:
+        candidates = get_assembly_candidates(
+            db_path=db_path,
+            sample_id=args.sample,
+            kingdom_filter=args.kingdom,
+            min_tier=args.ac_min_tier,
+            genome_type_filter=args.genome_type,
+            thresholds=thr_overrides or None,
+            accession_index_path=args.ac_nt_index,
+        )
+    except FileNotFoundError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    if not candidates:
+        print("No assembly candidates found at the requested tier threshold.", file=sys.stderr)
+        return 0
+
+    output = format_candidates_table(candidates, fmt=args.ac_fmt)
+
+    if args.output:
+        Path(args.output).write_text(output, encoding="utf-8")
+        print(f"Assembly candidates written to {args.output} ({len(candidates)} taxa)",
+              file=sys.stderr)
+    else:
+        print(output)
+    return 0
+
+
+def cmd_read_fate(args: argparse.Namespace) -> int:
+    """Report read fate funnel for one or more samples."""
+    from .read_fate import read_fate_from_sqlite, read_fate_from_outdir, format_fate_table
+    import io
+
+    path = Path(args.input)
+    sample_id = getattr(args, "sample", None)
+
+    if path.is_file() and path.suffix in (".fillet", ".fltcomp", ".fltmerge", ".sqlite"):
+        reports = read_fate_from_sqlite(path, sample_id=sample_id)
+    elif path.is_dir():
+        reports = read_fate_from_outdir(path, sample_id=sample_id)
+    else:
+        print(f"Error: {path} is not a .fillet file or output directory.", file=sys.stderr)
+        return 1
+
+    if not reports:
+        print("No read fate data found. Run the pipeline first (pipeline_summary.json required for full detail).",
+              file=sys.stderr)
+        return 1
+
+    fmt = getattr(args, "fate_fmt", "table")
+    out_lines: list[str] = []
+
+    for report in reports:
+        out_lines.append(format_fate_table(report, fmt=fmt))
+        if fmt == "table":
+            out_lines.append("")  # blank line between samples
+
+    output = "\n".join(out_lines)
+
+    if args.output:
+        Path(args.output).write_text(output, encoding="utf-8")
+        print(f"Read fate report written to {args.output}", file=sys.stderr)
+    else:
+        print(output)
+    return 0
+
+
 def cmd_compress(args: argparse.Namespace) -> int:
     """Compress one or more Fillet databases."""
     import glob as _glob
@@ -3203,6 +3413,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"NT accession index written: {out}", file=__import__("sys").stderr)
         return 0
+    if args.cmd == "assembly-candidates":
+        return cmd_assembly_candidates(args)
+    if args.cmd == "read-fate":
+        return cmd_read_fate(args)
     if args.cmd == "compress":
         return cmd_compress(args)
     if args.cmd == "decompress":

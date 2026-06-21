@@ -156,6 +156,14 @@ def write_viewer_sqlite(
             param_value TEXT,
             PRIMARY KEY(stage, param_key)
         );
+        CREATE TABLE IF NOT EXISTS read_fate_summary(
+            sample_id TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            fate TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(sample_id, stage, fate)
+        );
+        CREATE INDEX IF NOT EXISTS idx_fate_sample ON read_fate_summary(sample_id);
         """
     )
     samples = sorted({a.sample_id for a in assignments} | {s.sample_id for s in summaries})
@@ -1296,6 +1304,55 @@ def write_pipeline_params(
                 for k, v in params.items()]
         con.executemany(
             "INSERT OR REPLACE INTO pipeline_params(stage, param_key, param_value) VALUES(?,?,?)",
+            rows,
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def write_read_fate_summary(
+    db_path: str | Path,
+    per_sample_counts: "Dict[str, Dict[str, int]]",
+) -> None:
+    """Upsert per-sample read fate counts into the read_fate_summary table.
+
+    per_sample_counts: {sample_id: {fate_key: count}}
+    Fate keys match fillet.read_fate.FATE_LABELS keys.
+    """
+    from .read_fate import FATE_LABELS  # local import to avoid circular
+
+    # Stage mapping: fate_key → stage name for grouping in the table
+    _FATE_STAGE: Dict[str, str] = {
+        "input": "preprocessing", "dropped_dedup": "preprocessing",
+        "dropped_adapter": "preprocessing", "dropped_short": "preprocessing",
+        "dropped_quality": "preprocessing", "passed_preprocessing": "preprocessing",
+        "screen_taxa_found": "screening", "screen_no_hit_pct": "screening",
+        "with_alignments": "alignment", "no_alignments": "alignment",
+        "assigned": "classification", "unclassified_no_hits": "classification",
+        "unclassified_em_demoted": "classification", "unclassified_lca_broad": "classification",
+        "unclassified_rank_capped": "classification", "unclassified_other": "classification",
+        "contamination_flagged": "classification",
+    }
+
+    rows = []
+    for sid, fate_counts in per_sample_counts.items():
+        for fate, count in fate_counts.items():
+            stage = _FATE_STAGE.get(fate, "other")
+            rows.append((sid, stage, fate, int(count)))
+
+    if not rows:
+        return
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS read_fate_summary("
+            "sample_id TEXT NOT NULL, stage TEXT NOT NULL, fate TEXT NOT NULL, "
+            "count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(sample_id, stage, fate))"
+        )
+        con.executemany(
+            "INSERT OR REPLACE INTO read_fate_summary(sample_id, stage, fate, count) VALUES(?,?,?,?)",
             rows,
         )
         con.commit()
