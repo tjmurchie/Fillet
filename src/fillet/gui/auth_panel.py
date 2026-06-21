@@ -505,3 +505,117 @@ class AuthenticationPanel(QWidget):
         self._canvas.draw()
         self._canvas.flush_events()
         self._canvas.update()
+
+    def load_nodes(self, nodes: List[dict], overlay_colors: Dict[str, str]) -> None:
+        """Multi-node overlay view: one scatter point per node, each colored by overlay color."""
+        if not nodes:
+            return
+        self._init_canvas()
+        # Show metrics sidebar for first node only
+        self._node = nodes[0]
+        first_m = nodes[0].get("metrics") or {}
+        name = nodes[0].get("name") or str(nodes[0].get("taxid", "?"))
+        self._title_lbl.setText(f"Overlay: {len(nodes)} taxa")
+        self._title_lbl.setStyleSheet("color: #e6edf3; font-size: 9pt; font-weight: bold;")
+        self._tier_badge.hide()
+        self._draw_multi_scatter(nodes, overlay_colors)
+
+    def _draw_multi_scatter(self, nodes: List[dict], overlay_colors: Dict[str, str]) -> None:
+        """Scatter showing one aggregate point per node, colored by overlay_colors."""
+        fs = self._font_scale
+        self._fig.clear()
+        self._fig.set_facecolor("#0d1220")
+
+        pts = []
+        for nd in nodes:
+            taxid = str(nd.get("taxid", ""))
+            name = (nd.get("name") or taxid)[:22]
+            m = nd.get("metrics") or {}
+            post = float(m.get("mean_posterior") or m.get("posterior_probability") or 0)
+            breadth = float(m.get("best_reference_breadth") or m.get("breadth_of_coverage") or 0)
+            reads = int(m.get("hard_reads") or 0)
+            tc = float(m.get("terminus_ct_5p") or 0)
+            if tc == 0:
+                tc = float(m.get("mean_damage_score") or 0)
+            color = overlay_colors.get(taxid, "#7890a0")
+            pts.append((name, color, post, breadth, reads, tc))
+
+        if not pts:
+            return
+
+        ax1 = self._fig.add_subplot(121)
+        ax2 = self._fig.add_subplot(122)
+        _TEXT = "#e8f0fa"
+        for ax in (ax1, ax2):
+            ax.set_facecolor("#131a28")
+            for sp in ax.spines.values():
+                sp.set_color("#3a4a5e")
+            ax.tick_params(colors=_TEXT, labelsize=int(7 * fs))
+            ax.xaxis.label.set_color(_TEXT)
+            ax.yaxis.label.set_color(_TEXT)
+            ax.title.set_color(_TEXT)
+
+        names = [p[0] for p in pts]
+        colors = [p[1] for p in pts]
+        posteriors = [p[2] for p in pts]
+        breadths = [p[3] for p in pts]
+        reads = [p[4] for p in pts]
+        damages = [p[5] for p in pts]
+
+        sizes1 = [max(60, min(320, 60 + b * 320)) for b in breadths]
+        sizes2 = [max(60, min(320, math.sqrt(r + 1) * 8)) for r in reads]
+
+        # Left: posterior vs reads
+        ax1.scatter(reads or [1], posteriors, c=colors, s=sizes1,
+                    alpha=0.85, edgecolors="#0d1220", linewidths=1.2, zorder=3)
+        max_r = max(reads) if reads else 0
+        if max_r > 0:
+            ax1.set_xscale("log")
+            import matplotlib.ticker as mticker
+            ax1.xaxis.set_major_formatter(mticker.FuncFormatter(
+                lambda x, _: f"{int(x):,}" if x >= 1 else f"{x:.1g}"
+            ))
+        ax1.set_ylim(-0.05, 1.10)
+        ax1.axhline(0.80, color="#50b840", linewidth=0.8, linestyle="--", alpha=0.6)
+        ax1.axhline(0.50, color="#c8a010", linewidth=0.8, linestyle="--", alpha=0.6)
+        ax1.set_xlabel("Reads", fontsize=int(7 * fs))
+        ax1.set_ylabel("Posterior probability", fontsize=int(7 * fs))
+        ax1.set_title("Classification Evidence", fontsize=int(8 * fs))
+        ax1.grid(True, alpha=0.12, color="#3a4a5e")
+        ax1.text(0.02, 0.97, "Strong", transform=ax1.transAxes,
+                 fontsize=int(6 * fs), color="#60d850", va="top", fontweight="bold")
+        ax1.text(0.02, 0.55, "Moderate", transform=ax1.transAxes,
+                 fontsize=int(6 * fs), color="#e0c040", va="top", fontweight="bold")
+
+        # Right: damage vs breadth
+        ax2.scatter(breadths, damages, c=colors, s=sizes2,
+                    alpha=0.85, edgecolors="#0d1220", linewidths=0.8, zorder=3)
+        ax2.set_xlim(-0.02, 1.05)
+        ax2.axhline(0.05, color="#e08028", linewidth=0.8, linestyle="--", alpha=0.6)
+        ax2.axhline(0.10, color="#50b840", linewidth=0.8, linestyle="--", alpha=0.6)
+        ax2.axvline(0.05, color="#7890a0", linewidth=0.8, linestyle=":", alpha=0.5)
+        ax2.set_xlabel("Breadth of coverage", fontsize=int(7 * fs))
+        ax2.set_ylabel("Terminal C→T", fontsize=int(7 * fs))
+        ax2.set_title("Authentication (overlay)", fontsize=int(8 * fs))
+        ax2.grid(True, alpha=0.12, color="#3a4a5e")
+        ax2.text(0.98, 0.98, "Authentic", transform=ax2.transAxes,
+                 fontsize=int(6 * fs), color="#60d850", va="top", ha="right", fontweight="bold")
+        ax2.text(0.02, 0.02, "Insufficient", transform=ax2.transAxes,
+                 fontsize=int(6 * fs), color="#f05050", va="bottom", fontweight="bold")
+
+        # Node legend
+        import matplotlib.patches as mpatches
+        patches = [mpatches.Patch(color=c, label=n) for n, c, *_ in pts]
+        ncol = min(4, max(1, len(pts)))
+        self._fig.legend(handles=patches, fontsize=int(6 * fs),
+                         loc="lower center", ncol=ncol,
+                         framealpha=0.5, facecolor="#1c2a3a", edgecolor="#3a4a5e",
+                         labelcolor=_TEXT, bbox_to_anchor=(0.5, 0.0))
+
+        try:
+            self._fig.tight_layout(pad=1.0, rect=[0, 0.10, 1, 1])
+        except Exception:
+            pass
+        self._canvas.draw()
+        self._canvas.flush_events()
+        self._canvas.update()

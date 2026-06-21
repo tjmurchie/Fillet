@@ -166,6 +166,93 @@ class _DmgWorker(QObject):
             self.error.emit(str(exc))
 
 
+# ─── Multi-node overlay loader ─────────────────────────────────────────────────
+
+class _OverlayLoader(QObject):
+    """Chains N _DmgWorker calls sequentially; emits all_done when all complete."""
+    all_done = Signal(list)   # List[Tuple[str, QColor, List[Tuple[str, dict]]]]
+    error    = Signal(str)
+    progress = Signal(int, int)   # (groups_done, groups_total)
+
+    def __init__(
+        self,
+        groups: List[Tuple],          # (name, QColor, taxids)
+        db_path: str,
+        selected_samples: Optional[List[str]],
+        limit: Optional[int],
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._groups = list(groups)
+        self._db_path = db_path
+        self._selected = selected_samples
+        self._limit = limit
+        self._results: list = []
+        self._idx: int = 0
+        self._thread = None
+        self._worker = None
+        self._cancelled = False
+
+    def start(self) -> None:
+        self._results = []
+        self._idx = 0
+        self._cancelled = False
+        self._start_next()
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        try:
+            if self._thread is not None and self._thread.isRunning():
+                self._thread.requestInterruption()
+                self._thread.quit()
+                self._thread.wait(300)
+        except RuntimeError:
+            pass
+        self._thread = None
+        self._worker = None
+
+    def _start_next(self) -> None:
+        if self._cancelled:
+            return
+        if self._idx >= len(self._groups):
+            self.all_done.emit(list(self._results))
+            return
+        name, color, taxids = self._groups[self._idx]
+        thread = QThread()
+        worker = _DmgWorker(self._db_path, taxids, self._selected, limit=self._limit)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(
+            lambda pats, _n=name, _c=color: self._on_group_done(_n, _c, pats)
+        )
+        worker.error.connect(self._on_group_error)
+        worker.finished.connect(thread.quit)
+        worker.error.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        self._thread = thread
+        self._worker = worker
+        thread.start()
+        self.progress.emit(self._idx, len(self._groups))
+
+    def _on_group_done(self, name: str, color, patterns: list) -> None:
+        if self._cancelled:
+            return
+        self._results.append((name, color, patterns))
+        self._idx += 1
+        self.progress.emit(self._idx, len(self._groups))
+        self._start_next()
+
+    def _on_group_error(self, msg: str) -> None:
+        if self._cancelled:
+            return
+        import logging
+        logging.getLogger("fillet.gui.damage").warning("Overlay group %d error: %s", self._idx, msg)
+        self._idx += 1
+        self.progress.emit(self._idx, len(self._groups))
+        self._start_next()
+
+
 # ─── Plot widget (QPainter-based, three panels) ────────────────────────────────
 
 class _DamagePlot(QWidget):
@@ -179,6 +266,8 @@ class _DamagePlot(QWidget):
         self._loading_n_reads: int = 0
         self._font_scale: float = 1.3
         self._light_mode: bool = False
+        self._overlay_groups: list = []   # List[(name, QColor, patterns)]
+        self._overlay_mode: bool = False
         self.setMinimumHeight(160)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
@@ -186,10 +275,24 @@ class _DamagePlot(QWidget):
                  sample_colors: Dict[str, QColor]) -> None:
         self._patterns = patterns
         self._sample_colors = sample_colors
+        self._overlay_mode = False
+        self._overlay_groups = []
+        self.update()
+
+    def set_overlay_data(
+        self,
+        groups: List[Tuple],  # (node_name, QColor, List[Tuple[str, dict]])
+    ) -> None:
+        """Switch to overlay mode: draw CT/GA/FLD for multiple node groups."""
+        self._overlay_groups = list(groups)
+        self._overlay_mode = True
+        self._patterns = []
         self.update()
 
     def clear(self) -> None:
         self._patterns = []
+        self._overlay_groups = []
+        self._overlay_mode = False
         self.update()
 
     def set_loading(self, v: bool, n_reads: int = 0) -> None:
@@ -242,6 +345,10 @@ class _DamagePlot(QWidget):
         return self._sample_colors.get(sid, QColor(SAMPLE_PALETTE[si % len(SAMPLE_PALETTE)]))
 
     def _paint_impl(self, p: QPainter) -> None:
+        if self._overlay_mode and self._overlay_groups:
+            self._paint_overlay_impl(p)
+            return
+
         p.setRenderHint(QPainter.Antialiasing)
 
         W = self.width()
@@ -651,6 +758,169 @@ class _DamagePlot(QWidget):
         for px, pw in [(ct_x0, ct_w), (ga_x0, ga_w), (fld_x0, fld_w)]:
             p.drawRect(QRectF(px, _MARGIN_T, pw, plot_h))
 
+    # ── Overlay mode painting ──────────────────────────────────────────────────
+
+    def _paint_overlay_impl(self, p: QPainter) -> None:
+        """Draw CT/GA/FLD for multiple node groups, each with a distinct base color."""
+        p.setRenderHint(QPainter.Antialiasing)
+        W, H = self.width(), self.height()
+        p.fillRect(0, 0, W, H, QBrush(self._pb if self._light_mode else C_BG))
+
+        groups = self._overlay_groups
+        if not groups:
+            return
+
+        # Pre-compute per-group averaged CT/GA/FLD
+        avg_groups = []
+        for name, color, patterns in groups:
+            if not patterns:
+                continue
+            n_p = len(patterns)
+            ct_sum = [0.0] * _N_POS
+            ga_sum = [0.0] * _N_POS
+            fld_merged: Dict[int, float] = {}
+            total_reads = 0
+            for _, pat in patterns:
+                total_reads += pat.get("total_reads", 0)
+                for i, v in enumerate(pat.get("ct_5p") or []):
+                    if i < _N_POS:
+                        ct_sum[i] += float(v or 0)
+                for i, v in enumerate(pat.get("ga_3p") or []):
+                    if i < _N_POS:
+                        ga_sum[i] += float(v or 0)
+                for k, v in (pat.get("fld") or {}).items():
+                    fld_merged[int(k)] = fld_merged.get(int(k), 0.0) + float(v or 0)
+            ct_avg = [v / n_p for v in ct_sum]
+            ga_avg = [v / n_p for v in ga_sum]
+            fld_total = sum(fld_merged.values())
+            fld_norm = {k: v / fld_total for k, v in fld_merged.items()} if fld_total > 0 else {}
+            avg_groups.append((name, color, ct_avg, ga_avg, fld_norm, total_reads))
+
+        if not avg_groups:
+            return
+
+        # Layout identical to normal mode
+        avail_w = W - _MARGIN_L - _MARGIN_R - 2 * _PANEL_GAP
+        ct_w  = int(avail_w * 0.37)
+        ga_w  = int(avail_w * 0.37)
+        fld_w = avail_w - ct_w - ga_w
+        plot_h = H - _MARGIN_T - _MARGIN_B
+        ct_x0  = _MARGIN_L
+        ga_x0  = ct_x0 + ct_w + _PANEL_GAP
+        fld_x0 = ga_x0 + ga_w + _PANEL_GAP
+        base_y = H - _MARGIN_B
+
+        for px, pw in [(ct_x0, ct_w), (ga_x0, ga_w), (fld_x0, fld_w)]:
+            p.fillRect(QRectF(px, _MARGIN_T, pw, plot_h), QBrush(self._pb))
+
+        # y_max across all groups
+        max_rate = _MIN_Y_DMG
+        for _, _, ct_avg, ga_avg, _, _ in avg_groups:
+            for r in ct_avg + ga_avg:
+                if r > max_rate:
+                    max_rate = r
+        y_max = max(min(1.0, max_rate * 1.15), _MIN_Y_DMG)
+
+        self._draw_grid(p, ct_x0, ct_w, plot_h, base_y, y_max)
+        self._draw_grid(p, ga_x0, ga_w, plot_h, base_y, y_max)
+        self._draw_y_axis(p, ct_x0, plot_h, base_y, y_max, axis_title="C→T frequency", left_offset=0)
+        self._draw_y_axis(p, ga_x0, plot_h, base_y, y_max, axis_title="", left_offset=ct_x0 + ct_w)
+
+        n_groups = len(avg_groups)
+        for gi, (name, color, ct_avg, ga_avg, fld_norm, _) in enumerate(avg_groups):
+            alpha = max(0.5, 0.85 - gi * 0.08) if n_groups > 1 else 0.85
+            ct_col = QColor(color)
+            ct_col.setAlphaF(alpha)
+            ga_col = QColor(color)
+            ga_col.setAlphaF(alpha)
+            self._draw_line_panel(p, ct_avg, ct_x0, ct_w, plot_h, base_y, y_max, ct_col, reversed_x=False)
+            self._draw_line_panel(p, ga_avg, ga_x0, ga_w, plot_h, base_y, y_max, ga_col, reversed_x=True)
+
+        self._draw_overlay_fld(p, avg_groups, fld_x0, fld_w, plot_h, base_y)
+        self._draw_x_labels_ct(p, ct_x0, ct_w, base_y)
+        self._draw_x_labels_ga(p, ga_x0, ga_w, base_y)
+        self._draw_axes_labels(p, ct_x0, ga_x0, fld_x0, ct_w, ga_w, fld_w, base_y, plot_h, y_max)
+        self._draw_overlay_legend(p, ct_x0, ct_w, avg_groups)
+
+    def _draw_overlay_fld(
+        self, p: QPainter, avg_groups: list,
+        x0: int, pw: int, plot_h: int, base_y: int,
+    ) -> None:
+        p.fillRect(QRectF(x0, base_y - plot_h, pw, plot_h), QBrush(self._pb))
+        # Gather all FLD data
+        all_max = {}
+        for _, _, _, _, fld_norm, _ in avg_groups:
+            for k, v in (fld_norm or {}).items():
+                if int(k) not in all_max or v > all_max[int(k)]:
+                    all_max[int(k)] = v
+        if not all_max:
+            p.setPen(QPen(self._pa))
+            p.setFont(QFont("Segoe UI", max(1, int(8 * self._font_scale))))
+            p.drawText(QRectF(x0, base_y - plot_h, pw, plot_h), Qt.AlignCenter, "No\nlength\ndata")
+            return
+        y_max = max(all_max.values()) if all_max else 1.0
+        if y_max <= 0:
+            y_max = 1.0
+        x_lo, x_hi = float(_FLD_MIN_LEN), float(_FLD_MAX_LEN)
+        x_span = x_hi - x_lo
+        bar_w = pw / x_span
+        for _, color, _, _, fld_norm, _ in avg_groups:
+            for fl, freq in (fld_norm or {}).items():
+                fl = int(fl)
+                if fl < _FLD_MIN_LEN or fl > _FLD_MAX_LEN:
+                    continue
+                bx = x0 + (fl - x_lo) * bar_w
+                bh = max(1.0, (freq / y_max) * plot_h)
+                fill = QColor(color)
+                fill.setAlphaF(0.45)
+                p.fillRect(QRectF(bx, base_y - bh, max(1.0, bar_w - 0.5), bh), QBrush(fill))
+        p.setPen(QPen(self._pa, 0.8))
+        p.drawLine(int(x0), int(base_y), int(x0 + pw), int(base_y))
+        # Ticks
+        p.setFont(QFont("Consolas", max(1, int(7 * self._font_scale))))
+        p.setPen(QPen(self._pa))
+        for tick_val in range(30, 91, 10):
+            cx = x0 + (tick_val - x_lo) / x_span * pw
+            p.drawText(QRectF(cx - 14, base_y + 3, 28, 13), Qt.AlignCenter, str(tick_val))
+            p.setPen(QPen(self._pa, 1))
+            p.drawLine(int(cx), int(base_y), int(cx), int(base_y + 3))
+            p.setPen(QPen(self._pa))
+        p.setFont(QFont("Segoe UI", max(1, int(7 * self._font_scale))))
+        p.drawText(QRectF(x0, base_y + 18, pw, 16), Qt.AlignCenter, "Fragment length (bp)")
+
+    def _draw_overlay_legend(
+        self, p: QPainter, ct_x0: int, ct_w: int, avg_groups: list,
+    ) -> None:
+        """Node legend box in the top-right corner of the CT panel."""
+        if not avg_groups:
+            return
+        font_sz = max(6, int(7 * self._font_scale))
+        p.setFont(QFont("Segoe UI", font_sz))
+        fm = p.fontMetrics()
+        lh = fm.height() + 3
+        max_label_w = max((fm.horizontalAdvance(name) for name, _, _, _, _, _ in avg_groups), default=40)
+        box_w = min(max_label_w + 22, ct_w - 10)
+        box_h = len(avg_groups) * lh + 8
+        box_x = ct_x0 + ct_w - box_w - 6
+        box_y = _MARGIN_T + 4
+        bg = QColor(self._pb)
+        bg.setAlphaF(0.88)
+        p.fillRect(QRectF(box_x, box_y, box_w, box_h), QBrush(bg))
+        border_pen = QPen(self._pg, 0.8)
+        p.setPen(border_pen)
+        p.drawRect(QRectF(box_x, box_y, box_w, box_h))
+        for i, (name, color, _, _, _, _) in enumerate(avg_groups):
+            cy = box_y + 4 + i * lh
+            p.fillRect(QRectF(box_x + 4, cy + (lh - 8) / 2, 8, 8), QBrush(color))
+            p.setPen(QPen(self._pa))
+            avail_w = box_w - 18
+            nm = name
+            while len(nm) > 3 and fm.horizontalAdvance(nm + "…") > avail_w:
+                nm = nm[:-1]
+            if len(nm) < len(name):
+                nm += "…"
+            p.drawText(QRectF(box_x + 14, cy, box_w - 16, lh), Qt.AlignVCenter | Qt.AlignLeft, nm)
+
     def render_to_pixmap(self):
         from qtpy.QtGui import QPixmap
         pm = QPixmap(self.size())
@@ -687,6 +957,7 @@ class DamagePanel(QWidget):
         self._last_db_path: Optional[str] = None
         self._last_selected: Optional[List[str]] = None
         self._current_limit: Optional[int] = _DMG_READ_LIMIT  # None = full load
+        self._overlay_loader: Optional[_OverlayLoader] = None
 
         from qtpy.QtCore import QTimer as _QTimer
         self._timeout_timer = _QTimer(self)
@@ -896,7 +1167,87 @@ class DamagePanel(QWidget):
             limit=_DMG_READ_LIMIT_FULL,
         )
 
+    def load_overlay(
+        self,
+        groups: List[Tuple],            # [(node_name, hex_color, taxids)]
+        db,
+        selected_samples: Optional[List[str]] = None,
+        limit: Optional[int] = _DMG_READ_LIMIT,
+    ) -> None:
+        """Load damage patterns for multiple node groups and render as a color overlay."""
+        # Cancel any prior overlay load
+        if self._overlay_loader is not None:
+            self._overlay_loader.cancel()
+            self._overlay_loader = None
+        # Cancel any single-node load in progress
+        self._timeout_timer.stop()
+        try:
+            if self._thread is not None and self._thread.isRunning():
+                self._thread.requestInterruption()
+                self._thread.quit()
+                self._thread.wait(300)
+        except RuntimeError:
+            pass
+        self._thread = None
+        self._worker = None
+
+        self._plot.clear()
+        self._plot.set_loading(True)
+        self._clear_legend()
+        self._reads_label.setText("")
+        self._btn_load_all.setEnabled(False)
+        n = len(groups)
+        self._title_label.setText(f"Loading overlay ({n} node{'s' if n != 1 else ''})…")
+        self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
+
+        node_groups = [(name, QColor(hexc), taxids) for name, hexc, taxids in groups]
+        loader = _OverlayLoader(node_groups, db.path, selected_samples, limit, parent=self)
+        loader.all_done.connect(self._on_overlay_loaded)
+        loader.error.connect(self._on_overlay_error)
+        self._overlay_loader = loader
+        self._load_finished_emitted = False
+        loader.start()
+
+    def _on_overlay_loaded(self, results: list) -> None:
+        self._plot.set_loading(False)
+        if not results:
+            self._title_label.setText("No overlay data")
+            self._ensure_load_finished()
+            return
+        try:
+            self._plot.set_overlay_data(results)
+            self._clear_legend()
+            for name, color, pats in results:
+                total = sum(p.get("total_reads", 0) for _, p in pats)
+                dot = QLabel("■")
+                dot.setStyleSheet(f"color: {color.name()}; font-size: 10pt;")
+                lbl = QLabel(f"{name} ({total:,} reads)")
+                lbl.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
+                self._legend_row.addWidget(dot)
+                self._legend_row.addWidget(lbl)
+            self._legend_row.addStretch()
+            total_all = sum(p.get("total_reads", 0) for _, pats in
+                            [(n, pats) for n, _, pats in results] for _, p in pats)
+            self._title_label.setText(
+                f"Damage overlay — {len(results)} nodes, {total_all:,} reads"
+            )
+            self._title_label.setStyleSheet(f"color: {C_TEXT.name()};")
+        except Exception as exc:
+            self._title_label.setText(f"Overlay render error: {exc}")
+            self._title_label.setStyleSheet(f"color: {C_DIM.name()};")
+        finally:
+            self._ensure_load_finished()
+
+    def _on_overlay_error(self, msg: str) -> None:
+        self._plot.set_loading(False)
+        self._title_label.setText(f"Overlay load error: {msg}")
+        self._title_label.setStyleSheet(f"color: {C_DIM.name()};")
+        self._ensure_load_finished()
+
     def clear(self) -> None:
+        if self._overlay_loader is not None:
+            self._overlay_loader.cancel()
+            self._overlay_loader = None
         try:
             if self._thread is not None and self._thread.isRunning():
                 self._thread.quit()

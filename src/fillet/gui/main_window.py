@@ -63,6 +63,18 @@ SAMPLE_PALETTE = [
     QColor("#e88888"),   # light red
 ]
 
+# Per-node overlay palette — 8 distinct colors for multi-node inspector overlay
+OVERLAY_PALETTE: List[str] = [
+    "#4e9fd5",  # sky blue
+    "#e06840",  # coral
+    "#50b840",  # green
+    "#e0c040",  # gold
+    "#a060d0",  # purple
+    "#d05080",  # pink
+    "#40c8c0",  # teal
+    "#c09040",  # amber
+]
+
 # ─── Colour themes ────────────────────────────────────────────────────────────
 # Each theme mutates the QColor singletons above in-place, so imported
 # references in tree_graphics.py etc. see the change without re-import.
@@ -4579,6 +4591,154 @@ class _MergeWorker(QThread):
             self.error.emit(f"{exc}\n{_tb.format_exc()}")
 
 
+# ─── Multi-node overlay strip ─────────────────────────────────────────────────
+
+class _NodeChip(QWidget):
+    """A single chip in the overlay strip: color swatch + name checkbox + remove button."""
+    toggled           = Signal()
+    color_requested   = Signal(str, str)   # taxid, current_hex
+    remove_requested  = Signal(str)        # taxid
+
+    def __init__(self, taxid: str, name: str, hex_color: str, parent=None):
+        super().__init__(parent)
+        self._taxid = taxid
+        self._hex_color = hex_color
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(4, 2, 4, 2)
+        lay.setSpacing(3)
+        self.setFixedHeight(24)
+
+        self._swatch = QPushButton()
+        self._swatch.setFixedSize(14, 14)
+        self._update_swatch()
+        self._swatch.setToolTip("Click to change node color")
+        self._swatch.clicked.connect(lambda: self.color_requested.emit(self._taxid, self._hex_color))
+        lay.addWidget(self._swatch)
+
+        from qtpy.QtWidgets import QCheckBox
+        self._cb = QCheckBox(name[:20] + ("…" if len(name) > 20 else ""))
+        self._cb.setChecked(True)
+        self._cb.setToolTip(f"Toggle {name} in overlay plots")
+        self._cb.setStyleSheet(
+            "QCheckBox { color: #c8d8e8; font-size: 8pt; background: transparent; }"
+            "QCheckBox::indicator { width: 12px; height: 12px; }"
+        )
+        self._cb.toggled.connect(lambda _: self.toggled.emit())
+        lay.addWidget(self._cb)
+
+        rm = QPushButton("×")
+        rm.setFixedSize(14, 14)
+        rm.setToolTip(f"Remove {name} from overlay")
+        rm.setStyleSheet(
+            "QPushButton { color: #6a8a9a; background: transparent; border: none; font-size: 9pt; }"
+            "QPushButton:hover { color: #e05050; }"
+        )
+        rm.clicked.connect(lambda: self.remove_requested.emit(self._taxid))
+        lay.addWidget(rm)
+
+        self.setStyleSheet(
+            "background: #202e40; border: 1px solid #2c3a4a; border-radius: 4px;"
+        )
+
+    def _update_swatch(self) -> None:
+        self._swatch.setStyleSheet(
+            f"QPushButton {{ background: {self._hex_color}; border: 1px solid rgba(255,255,255,0.15); border-radius: 2px; }}"
+            "QPushButton:hover { border: 1px solid rgba(255,255,255,0.4); }"
+        )
+
+    def is_active(self) -> bool:
+        return self._cb.isChecked()
+
+    def set_color(self, hex_color: str) -> None:
+        self._hex_color = hex_color
+        self._update_swatch()
+
+
+class _OverlayStrip(QWidget):
+    """Scrollable strip of node chips shown below the inspector bar in multi-node mode."""
+    visibility_changed = Signal(list)   # list of currently active taxids
+    color_changed      = Signal(str, str)   # taxid, new_hex_color
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._chips: dict = {}
+        vlay = QVBoxLayout(self)
+        vlay.setContentsMargins(0, 0, 0, 0)
+        vlay.setSpacing(0)
+
+        bar = QFrame()
+        bar.setFixedHeight(32)
+        bar.setStyleSheet(
+            "QFrame { background: #1a2535; border-top: 1px solid #2c3a4a; }"
+        )
+        hlay = QHBoxLayout(bar)
+        hlay.setContentsMargins(8, 0, 8, 0)
+        hlay.setSpacing(4)
+
+        lbl = QLabel("Overlay:")
+        lbl.setStyleSheet("color: #4a6a8a; font-size: 7pt; font-weight: bold; background: transparent;")
+        hlay.addWidget(lbl)
+
+        self._scroll = QScrollArea()
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setFixedHeight(28)
+        self._scroll.setStyleSheet("background: transparent; border: none;")
+
+        self._chip_container = QWidget()
+        self._chip_container.setStyleSheet("background: transparent;")
+        self._chip_layout = QHBoxLayout(self._chip_container)
+        self._chip_layout.setContentsMargins(0, 2, 0, 2)
+        self._chip_layout.setSpacing(4)
+        self._chip_layout.addStretch()
+        self._scroll.setWidget(self._chip_container)
+        hlay.addWidget(self._scroll, 1)
+
+        vlay.addWidget(bar)
+        self.hide()
+
+    def set_nodes(self, groups: List[Tuple]) -> None:
+        """groups: [(taxid, name, hex_color)]"""
+        while self._chip_layout.count() > 1:
+            item = self._chip_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._chips = {}
+        for i, (taxid, name, hexc) in enumerate(groups):
+            chip = _NodeChip(str(taxid), name, hexc, self)
+            chip.toggled.connect(self._emit_visibility)
+            chip.color_requested.connect(self._on_color_requested)
+            chip.remove_requested.connect(self._on_chip_removed)
+            self._chip_layout.insertWidget(i, chip)
+            self._chips[str(taxid)] = chip
+        self.setVisible(len(groups) > 1)
+
+    def active_taxids(self) -> List[str]:
+        return [tid for tid, chip in self._chips.items() if chip.is_active()]
+
+    def _emit_visibility(self) -> None:
+        self.visibility_changed.emit(self.active_taxids())
+
+    def _on_color_requested(self, taxid: str, current_hex: str) -> None:
+        from qtpy.QtWidgets import QColorDialog
+        color = QColorDialog.getColor(QColor(current_hex), self, "Node color")
+        if color.isValid():
+            if taxid in self._chips:
+                self._chips[taxid].set_color(color.name())
+            self.color_changed.emit(taxid, color.name())
+
+    def _on_chip_removed(self, taxid: str) -> None:
+        if taxid in self._chips:
+            chip = self._chips.pop(taxid)
+            chip.deleteLater()
+        self._emit_visibility()
+        if len(self._chips) <= 1:
+            self.hide()
+
+
 # ─── Geneious-style bottom inspector bar ──────────────────────────────────────
 
 class _BottomInspectorBar(QWidget):
@@ -4588,13 +4748,14 @@ class _BottomInspectorBar(QWidget):
     and read count, with a Load button that expands the tabs on click.
     """
 
-    load_requested     = Signal()   # user clicked Load All
-    load_aln_requested = Signal()   # Alignment only
-    load_cov_requested = Signal()   # Coverage only
-    load_dmg_requested = Signal()   # Damage only
-    expand_requested   = Signal()   # wants more height (main window calls resizeDocks)
-    shrink_requested   = Signal()   # wants less height (−120px step)
-    collapse_requested = Signal()   # wants full collapse to header-only height
+    load_requested        = Signal()   # user clicked Load All
+    load_aln_requested    = Signal()   # Alignment only
+    load_cov_requested    = Signal()   # Coverage only
+    load_dmg_requested    = Signal()   # Damage only
+    expand_requested      = Signal()   # wants more height (main window calls resizeDocks)
+    shrink_requested      = Signal()   # wants less height (−120px step)
+    collapse_requested    = Signal()   # wants full collapse to header-only height
+    overlay_nodes_changed = Signal(list)   # active overlay taxids changed
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -4732,6 +4893,12 @@ class _BottomInspectorBar(QWidget):
 
         vlay.addWidget(hdr)
 
+        # ── overlay node strip (shown when >1 node selected) ────────────────
+        self._overlay_strip = _OverlayStrip(self)
+        self._overlay_strip.visibility_changed.connect(self.overlay_nodes_changed)
+        self._overlay_strip.color_changed.connect(self._on_overlay_color_changed)
+        vlay.addWidget(self._overlay_strip)
+
         # ── tab widget (hidden until Load clicked) ─────────────────────────
         self._tabs = QTabWidget()
         self._tabs.setStyleSheet(
@@ -4787,7 +4954,21 @@ class _BottomInspectorBar(QWidget):
     def is_expanded(self) -> bool:
         return self._expanded
 
+    def set_overlay_nodes(self, groups) -> None:
+        """Update the overlay strip with the given node groups [(taxid, name, hex_color)]."""
+        self._overlay_strip.set_nodes(groups)
+
+    def active_overlay_taxids(self) -> List[str]:
+        return self._overlay_strip.active_taxids()
+
+    def update_overlay_color(self, taxid: str, hex_color: str) -> None:
+        if hasattr(self._overlay_strip, "_chips") and taxid in self._overlay_strip._chips:
+            self._overlay_strip._chips[taxid].set_color(hex_color)
+
     # ── internal ────────────────────────────────────────────────────────────────
+
+    def _on_overlay_color_changed(self, taxid: str, hex_color: str) -> None:
+        self.overlay_nodes_changed.emit(self.active_overlay_taxids())
 
     def _on_load(self) -> None:
         self._tabs.show()
@@ -5829,6 +6010,11 @@ class FilletMainWindow(QMainWindow):
         self._bottom_bar.expand_requested.connect(self._on_inspector_expand)
         self._bottom_bar.shrink_requested.connect(self._on_inspector_shrink)
         self._bottom_bar.collapse_requested.connect(self._on_inspector_collapse)
+        self._bottom_bar.overlay_nodes_changed.connect(self._on_overlay_visibility_changed)
+
+        # Multi-node overlay state: [(taxid, name, hex_color)]
+        self._overlay_groups: List[Tuple] = []
+        self._overlay_colors: Dict[str, str] = {}   # taxid → hex_color
 
         self._inspect_dock = QDockWidget("Inspector", self)
         self._inspect_dock.setObjectName("dock_inspector")
@@ -6244,6 +6430,10 @@ class FilletMainWindow(QMainWindow):
         return ([taxid], name) if taxid else ([], name or "")
 
     def _on_inspector_load(self) -> None:
+        multi = self._tree_widget._multi_selected_taxids
+        if len(multi) > 1 and self._overlay_groups:
+            self._load_overlay_panels()
+            return
         taxids, name = self._get_inspector_taxids()
         if not taxids or self._db is None:
             return
@@ -6253,12 +6443,61 @@ class FilletMainWindow(QMainWindow):
         self._cov_panel.load_coverage(taxids, name, self._db, selected)
         self._dmg_panel.load_damage(taxids, name, self._db, selected)
         self._bottom_bar.mark_loaded()
-        # mark_loaded() skips expand_requested when _expanded is already True
-        # (set by _on_load() before emitting load_requested), so resize explicitly.
         self._inspect_dock.setVisible(True)
         cur = self._inspect_dock.height()
         if cur < 180:
             self.resizeDocks([self._inspect_dock], [260], Qt.Vertical)
+
+    def _load_overlay_panels(self) -> None:
+        """Load all bottom panels in overlay mode for the current multi-node selection."""
+        if not self._overlay_groups or self._db is None:
+            return
+        active = self._bottom_bar.active_overlay_taxids()
+        if active:
+            groups = [(tid, name, hexc) for tid, name, hexc in self._overlay_groups
+                      if tid in set(active)]
+        else:
+            groups = list(self._overlay_groups)
+        if not groups:
+            return
+        selected = self._sample_filter.selected_samples() or None
+        # Format for panel.load_overlay: [(name, hex_color, taxids)]
+        dmg_groups = [(name, hexc, [tid]) for tid, name, hexc in groups]
+        cov_groups = [(name, hexc, [tid]) for tid, name, hexc in groups]
+        self._loading_start("Loading overlay…", panels={"cov", "dmg"})
+        self._cov_panel.load_overlay(cov_groups, self._db, selected)
+        self._dmg_panel.load_overlay(dmg_groups, self._db, selected)
+        # Auth scatter: show one point per node
+        node_list = [self._node_map.get(tid) for tid, _, _ in groups if tid in self._node_map]
+        node_list = [n for n in node_list if n]
+        if node_list:
+            overlay_colors = {tid: hexc for tid, _, hexc in groups}
+            self._auth_panel.load_nodes(node_list, overlay_colors)
+        self._bottom_bar.mark_loaded()
+        self._inspect_dock.setVisible(True)
+        cur = self._inspect_dock.height()
+        if cur < 180:
+            self.resizeDocks([self._inspect_dock], [260], Qt.Vertical)
+
+    def _on_overlay_visibility_changed(self, active_taxids: list) -> None:
+        """User toggled a node chip — reload overlay panels with updated active set."""
+        if not active_taxids or self._db is None:
+            return
+        active_set = set(active_taxids)
+        groups = [(tid, name, hexc) for tid, name, hexc in self._overlay_groups
+                  if tid in active_set]
+        if not groups:
+            return
+        selected = self._sample_filter.selected_samples() or None
+        dmg_groups = [(name, hexc, [tid]) for tid, name, hexc in groups]
+        cov_groups = [(name, hexc, [tid]) for tid, name, hexc in groups]
+        self._dmg_panel.load_overlay(dmg_groups, self._db, selected)
+        self._cov_panel.load_overlay(cov_groups, self._db, selected)
+        node_list = [self._node_map.get(tid) for tid, _, _ in groups if tid in self._node_map]
+        node_list = [n for n in node_list if n]
+        if node_list:
+            overlay_colors = {tid: hexc for tid, _, hexc in groups}
+            self._auth_panel.load_nodes(node_list, overlay_colors)
 
     def _on_inspector_load_aln(self) -> None:
         taxids, name = self._get_inspector_taxids()
@@ -7761,19 +8000,30 @@ class FilletMainWindow(QMainWindow):
                 f"{n} taxa selected — Ctrl+click to add/remove; right-click for subtree focus"
             )
             _gui_log.info("Multi-selection: %d taxa", n)
-            # Show combined detail view
             nodes = [self._node_map[str(t)] for t in taxids if str(t) in self._node_map]
             if nodes:
                 self._detail_panel.show_multi_nodes(nodes)
+            # Build overlay groups, preserving existing colors where possible
+            new_groups = []
+            for nd in nodes:
+                tid = str(nd.get("taxid", ""))
+                if tid not in self._overlay_colors:
+                    idx = len(self._overlay_colors) % len(OVERLAY_PALETTE)
+                    self._overlay_colors[tid] = OVERLAY_PALETTE[idx]
+                new_groups.append((tid, nd.get("name") or tid, self._overlay_colors[tid]))
+            self._overlay_groups = new_groups
+            if hasattr(self, "_bottom_bar"):
+                self._bottom_bar.set_overlay_nodes(new_groups)
         elif n == 1:
             self._status_label.setText("1 taxon selected — Ctrl+click to add more")
+            self._overlay_groups = []
+            if hasattr(self, "_bottom_bar"):
+                self._bottom_bar.set_overlay_nodes([])
         # else: leave status as-is (db loaded message)
         str_ids = [str(t) for t in taxids]
         self._analysis_panel.set_selection(str_ids)
-        # Cross-panel: highlight the same taxa in list and data views
         self._highlight_taxids_in_list(str_ids)
         self._highlight_taxids_in_data(str_ids)
-        # Keep selection panel in sync
         if hasattr(self, "_sel_panel"):
             self._sel_panel.update_selection(str_ids)
 

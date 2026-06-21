@@ -7,7 +7,7 @@ rendering.
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 try:
     from qtpy.QtWidgets import (
@@ -198,6 +198,86 @@ class _CovWorker(QObject):
             self.error.emit(str(exc))
 
 
+# ─── Multi-node coverage overlay loader ───────────────────────────────────────
+
+class _CovOverlayLoader(QObject):
+    """Chains N _CovWorker calls sequentially; emits all_done when complete."""
+    all_done = Signal(list)   # List[Tuple[str, QColor, dict]]  (name, color, cov_dict)
+    progress = Signal(int, int)
+
+    def __init__(
+        self,
+        groups: List[Tuple],           # (name, QColor, taxids)
+        db_path: str,
+        selected_samples: Optional[List[str]],
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._groups = list(groups)
+        self._db_path = db_path
+        self._selected = selected_samples
+        self._results: list = []
+        self._idx: int = 0
+        self._thread = None
+        self._worker = None
+        self._cancelled = False
+
+    def start(self) -> None:
+        self._results = []
+        self._idx = 0
+        self._cancelled = False
+        self._start_next()
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        try:
+            if self._thread is not None and self._thread.isRunning():
+                self._thread.requestInterruption()
+                self._thread.quit()
+                self._thread.wait(300)
+        except RuntimeError:
+            pass
+
+    def _start_next(self) -> None:
+        if self._cancelled or self._idx >= len(self._groups):
+            if not self._cancelled:
+                self.all_done.emit(list(self._results))
+            return
+        name, color, taxids = self._groups[self._idx]
+        thread = QThread()
+        worker = _CovWorker(self._db_path, taxids, self._selected)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(
+            lambda cov, _n=name, _c=color: self._on_group_done(_n, _c, cov)
+        )
+        worker.error.connect(self._on_group_error)
+        worker.finished.connect(thread.quit)
+        worker.error.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        self._thread = thread
+        self._worker = worker
+        thread.start()
+        self.progress.emit(self._idx, len(self._groups))
+
+    def _on_group_done(self, name: str, color, cov: dict) -> None:
+        if self._cancelled:
+            return
+        self._results.append((name, color, cov))
+        self._idx += 1
+        self.progress.emit(self._idx, len(self._groups))
+        self._start_next()
+
+    def _on_group_error(self, msg: str) -> None:
+        if self._cancelled:
+            return
+        import logging
+        logging.getLogger("fillet.gui.coverage").warning("Overlay group %d error: %s", self._idx, msg)
+        self._idx += 1
+        self._start_next()
+
+
 # ─── Coverage graphics view ────────────────────────────────────────────────────
 
 class CoverageGraphicsView(QGraphicsView):
@@ -284,6 +364,85 @@ class CoverageGraphicsView(QGraphicsView):
         self._draw_grid_lines(tick_xs, total_h)
 
         # Fit width only — preserve natural row height (no vertical squish)
+        vp_w = self.viewport().width()
+        if vp_w > 0 and scene_w > 0:
+            self.resetTransform()
+            self.scale(max(0.1, vp_w / scene_w), 1.0)
+        self.verticalScrollBar().setValue(0)
+
+    def load_coverage_multi(
+        self,
+        groups: List[Tuple],   # (node_name, QColor, subjects_list)
+        max_per_node: int = 5,
+    ) -> None:
+        """Overlay view: show coverage tracks for multiple nodes, separated by colored headers."""
+        self._scene.clear()
+        if not groups:
+            lbl = QGraphicsTextItem("No coverage data")
+            lbl.setDefaultTextColor(C_DIM)
+            lbl.setFont(QFont("Segoe UI", 10))
+            self._scene.addItem(lbl)
+            return
+
+        # Compute global max_slen across all groups
+        max_slen = 1
+        for _, _, subjects in groups:
+            for s in (subjects or []):
+                slen = s.get("slen") or 1
+                if slen > max_slen:
+                    max_slen = slen
+
+        scene_w = max(_MIN_VIEW_W, _LABEL_W + max_slen)
+        track_w = scene_w - _LABEL_W
+        tick_xs = self._draw_axis(max_slen, track_w)
+
+        y = _AXIS_H
+        _HDR_H = 28  # section header height
+        from qtpy.QtWidgets import QApplication as _QApp
+
+        for node_name, color, subjects in groups:
+            subjects = (subjects or [])[:max_per_node]
+            # Colored section header
+            hdr_bg = QColor(color)
+            hdr_bg.setAlphaF(0.18)
+            hdr_rect = QGraphicsRectItem(0, y, scene_w, _HDR_H)
+            hdr_rect.setBrush(QBrush(hdr_bg))
+            hdr_rect.setPen(QPen(Qt.NoPen))
+            self._scene.addItem(hdr_rect)
+            # Left color stripe
+            stripe = QGraphicsRectItem(0, y, 4, _HDR_H)
+            stripe.setBrush(QBrush(color))
+            stripe.setPen(QPen(Qt.NoPen))
+            self._scene.addItem(stripe)
+            # Node name label
+            hdr_lbl = QGraphicsTextItem(node_name[:50])
+            hdr_lbl.setFont(self._bold_font)
+            hdr_lbl.setDefaultTextColor(color)
+            hdr_lbl.setPos(8, y + 4)
+            hdr_lbl.setFlag(hdr_lbl.ItemIgnoresTransformations, True)
+            self._scene.addItem(hdr_lbl)
+            y += _HDR_H
+
+            if not subjects:
+                no_data = QGraphicsTextItem("  No coverage data for this node")
+                no_data.setFont(self._dim_font)
+                no_data.setDefaultTextColor(C_DIM)
+                no_data.setPos(0, y)
+                no_data.setFlag(no_data.ItemIgnoresTransformations, True)
+                self._scene.addItem(no_data)
+                y += _ROW_H
+            else:
+                for i, subj in enumerate(subjects):
+                    self._draw_row(subj, max_slen, track_w, y)
+                    y += _ROW_H + _ROW_GAP
+                    if i % 3 == 0:
+                        _QApp.processEvents()
+
+            y += 4  # gap between groups
+
+        total_h = y + 10
+        self._scene.setSceneRect(QRectF(0, 0, scene_w, total_h))
+        self._draw_grid_lines(tick_xs, total_h)
         vp_w = self.viewport().width()
         if vp_w > 0 and scene_w > 0:
             self.resetTransform()
@@ -658,6 +817,7 @@ class CoveragePanel(QWidget):
         super().__init__(parent)
         self._thread: Optional[QThread] = None
         self._worker: Optional[_CovWorker] = None
+        self._overlay_loader: Optional[_CovOverlayLoader] = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -809,6 +969,64 @@ class CoveragePanel(QWidget):
     def _clear_thread(self) -> None:
         self._thread = None
         self._worker = None
+
+    def load_overlay(
+        self,
+        groups: List[Tuple],             # [(node_name, hex_color, taxids)]
+        db,
+        selected_samples: Optional[List[str]] = None,
+    ) -> None:
+        """Load coverage for multiple node groups and render in grouped-section view."""
+        if self._overlay_loader is not None:
+            self._overlay_loader.cancel()
+            self._overlay_loader = None
+        try:
+            if self._thread is not None and self._thread.isRunning():
+                self._thread.requestInterruption()
+                self._thread.quit()
+                self._thread.wait(300)
+        except RuntimeError:
+            pass
+        self._thread = None
+        self._worker = None
+
+        n = len(groups)
+        self._title_label.setText(f"Loading coverage overlay ({n} node{'s' if n != 1 else ''})…")
+        self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
+        self._score_badge.hide()
+
+        node_groups = [(name, QColor(hexc), taxids) for name, hexc, taxids in groups]
+        loader = _CovOverlayLoader(node_groups, db.path, selected_samples, parent=self)
+        loader.all_done.connect(self._on_overlay_all_loaded)
+        loader.progress.connect(self.progress)
+        self._overlay_loader = loader
+        loader.start()
+
+    def _on_overlay_all_loaded(self, results: list) -> None:
+        """results: List[(node_name, QColor, cov_dict)]"""
+        if not results:
+            self._title_label.setText("No overlay coverage data")
+            self.load_finished.emit()
+            return
+        # Build view_groups: (name, color, subjects_list)
+        view_groups = []
+        total_refs = 0
+        for name, color, cov in results:
+            subjects = (cov.get("subjects") or [])[:5]
+            total_refs += len(subjects)
+            view_groups.append((name, color, subjects))
+        try:
+            self._view.load_coverage_multi(view_groups)
+            n_nodes = len(results)
+            self._title_label.setText(
+                f"Coverage overlay — {n_nodes} nodes, {total_refs} reference sequences"
+            )
+            self._title_label.setStyleSheet(f"color: {C_TEXT.name()};")
+        except Exception as exc:
+            self._title_label.setText(f"Overlay render error: {exc}")
+            self._title_label.setStyleSheet(f"color: {C_DIM.name()};")
+        finally:
+            self.load_finished.emit()
 
     def clear(self) -> None:
         try:
