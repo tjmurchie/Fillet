@@ -7083,6 +7083,7 @@ class FilletMainWindow(QMainWindow):
         elif mode == "data":
             self._data_table.load(self._tree_data, self._samples)
         elif mode == "analyze":
+            self._analysis_panel.set_db_path(self._db_path)
             self._analysis_panel.set_data(self._tree_data, self._samples, effective,
                                           active_samples=selected)
         self._dirty_views.discard(mode)

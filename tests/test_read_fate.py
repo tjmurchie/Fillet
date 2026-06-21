@@ -557,3 +557,87 @@ def test_cli_assembly_candidates_min_tier_A(db_path):
     from fillet.cli import main
     rc = main(["assembly-candidates", db_path, "--min-tier", "A"])
     assert rc == 0
+
+
+# ── GUI panel module tests (no Qt display required) ───────────────────────────
+
+def test_assembly_panel_module_constants():
+    """Assembly panel module loads and exposes expected tier constants."""
+    import importlib
+    import importlib.util
+    import sys
+    # Import without instantiating Qt widgets
+    spec = importlib.util.spec_from_file_location(
+        "assembly_panel",
+        Path(__file__).parent.parent / "src" / "fillet" / "gui" / "assembly_panel.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert "A" in mod._TIER_COLORS
+    assert "B" in mod._TIER_COLORS
+    assert "COMPETITIVE" in mod._TIER_COLORS
+    assert set(mod._TIER_ORDER) == {"A", "B", "C", "D", "COMPETITIVE"}
+    assert len(mod._COLUMNS) >= 10
+    assert "Any tier" in mod._MIN_TIER_MAP
+
+
+def test_read_fate_panel_module_constants():
+    """Read fate panel module loads and exposes expected fate color constants."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "read_fate_panel",
+        Path(__file__).parent.parent / "src" / "fillet" / "gui" / "read_fate_panel.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert "assigned" in mod._FATE_COLORS
+    assert "novel" in mod._FATE_COLORS
+    assert "no_hit" in mod._FATE_COLORS
+    assert len(mod._COLUMNS) >= 6
+
+
+def test_assembly_panel_set_db_path_interface():
+    """AssemblyPanel.set_db_path accepts a string path (interface check)."""
+    import inspect
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "assembly_panel",
+        Path(__file__).parent.parent / "src" / "fillet" / "gui" / "assembly_panel.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sig = inspect.signature(mod.AssemblyPanel.set_db_path)
+    params = list(sig.parameters.keys())
+    assert "db_path" in params
+    assert "self" in params
+
+
+def test_read_fate_panel_set_db_path_interface():
+    """ReadFatePanel.set_db_path accepts a string path (interface check)."""
+    import inspect
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "read_fate_panel",
+        Path(__file__).parent.parent / "src" / "fillet" / "gui" / "read_fate_panel.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sig = inspect.signature(mod.ReadFatePanel.set_db_path)
+    params = list(sig.parameters.keys())
+    assert "db_path" in params
+    assert "self" in params
+
+
+def test_analysis_panel_set_db_path_interface():
+    """AnalysisPanel.set_db_path method exists and accepts db_path."""
+    import inspect
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "analysis_panel",
+        Path(__file__).parent.parent / "src" / "fillet" / "gui" / "analysis_panel.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert hasattr(mod.AnalysisPanel, "set_db_path")
+    sig = inspect.signature(mod.AnalysisPanel.set_db_path)
+    assert "db_path" in sig.parameters

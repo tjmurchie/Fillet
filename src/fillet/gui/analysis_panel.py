@@ -819,6 +819,18 @@ class AnalysisPanel(QWidget):
         # Forward to Community Analysis tab
         if getattr(self, "_community_panel", None) is not None:
             self._community_panel.set_data(tree_data, samples, sample_colors, active_samples)
+        # Forward samples to db-aware panels (db_path forwarded separately via set_db_path)
+        if getattr(self, "_assembly_panel", None) is not None:
+            self._assembly_panel.set_data(tree_data, samples, sample_colors, active_samples)
+        if getattr(self, "_read_fate_panel", None) is not None:
+            self._read_fate_panel.set_data(tree_data, samples, sample_colors, active_samples)
+
+    def set_db_path(self, db_path: str) -> None:
+        """Forward db_path to panels that query the SQLite database directly."""
+        if getattr(self, "_assembly_panel", None) is not None:
+            self._assembly_panel.set_db_path(db_path)
+        if getattr(self, "_read_fate_panel", None) is not None:
+            self._read_fate_panel.set_db_path(db_path)
 
     def set_selection(self, taxids: List[str]) -> None:
         self._taxa_sel.set_auto_taxids(taxids)
@@ -1140,6 +1152,30 @@ class AnalysisPanel(QWidget):
             _ph.setAlignment(Qt.AlignCenter)
             self._community_panel = None
             self._main_tabs.addTab(_ph, "Community Analysis")
+
+        # ── Assembly Candidates tab ───────────────────────────────────────────
+        try:
+            from .assembly_panel import AssemblyPanel
+            self._assembly_panel = AssemblyPanel()
+            self._main_tabs.addTab(self._assembly_panel, "Assembly Candidates")
+        except Exception as _ae:
+            from qtpy.QtWidgets import QLabel as _QL
+            _ph = _QL(f"Assembly Candidates unavailable:\n{_ae}")
+            _ph.setAlignment(Qt.AlignCenter)
+            self._assembly_panel = None
+            self._main_tabs.addTab(_ph, "Assembly Candidates")
+
+        # ── Read Fate tab ─────────────────────────────────────────────────────
+        try:
+            from .read_fate_panel import ReadFatePanel
+            self._read_fate_panel = ReadFatePanel()
+            self._main_tabs.addTab(self._read_fate_panel, "Read Fate")
+        except Exception as _re:
+            from qtpy.QtWidgets import QLabel as _QL
+            _ph = _QL(f"Read Fate unavailable:\n{_re}")
+            _ph.setAlignment(Qt.AlignCenter)
+            self._read_fate_panel = None
+            self._main_tabs.addTab(_ph, "Read Fate")
 
         # Select first chart
         for i in range(self._chart_list.count()):
