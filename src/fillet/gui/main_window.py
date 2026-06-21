@@ -5258,6 +5258,26 @@ class FilletMainWindow(QMainWindow):
         self._rebuild_saved_selections_menu()
 
         fm.addSeparator()
+        act_open_compressed = QAction("Open &compressed database…", self)
+        act_open_compressed.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        act_open_compressed.setToolTip(
+            "Open a compressed .fillet.zip or .fillet.zst archive — "
+            "decompresses to a temp file and loads it automatically"
+        )
+        act_open_compressed.triggered.connect(self._open_compressed_db)
+        fm.addAction(act_open_compressed)
+
+        self._act_export_compressed = QAction("E&xport compressed archive…", self)
+        self._act_export_compressed.setShortcut(QKeySequence("Ctrl+Shift+E"))
+        self._act_export_compressed.setToolTip(
+            "Save the current .fillet database as a compressed archive "
+            "(.fillet.zip ~10× smaller; or .fillet.zst if zstandard is installed)"
+        )
+        self._act_export_compressed.setEnabled(False)
+        self._act_export_compressed.triggered.connect(self._export_compressed_db)
+        fm.addAction(self._act_export_compressed)
+
+        fm.addSeparator()
         act_quit = QAction("&Quit", self)
         act_quit.setShortcut(QKeySequence.Quit)
         act_quit.triggered.connect(self.close)
@@ -6909,6 +6929,7 @@ class FilletMainWindow(QMainWindow):
             self._act_save_merged.setEnabled(False)
             self._act_reload.setEnabled(True)
             self._act_save_proj.setEnabled(True)
+            self._act_export_compressed.setEnabled(True)
             self._settings.setValue("mainWindow/lastDb", path)
             self._add_to_recent(path)
             self._sample_filter.set_samples(self._samples, self._sample_colors, db_path=path)
@@ -8634,6 +8655,98 @@ class FilletMainWindow(QMainWindow):
         _, content = self._db.extract(taxids, fmt=fmt, limit=1_000_000)
         Path(path).write_text(content, encoding="utf-8")
         QMessageBox.information(self, "Exported", f"Reads written to:\n{path}")
+
+    def _export_compressed_db(self) -> None:
+        """File → Export compressed archive… — compress current .fillet to zip/zst."""
+        if not self._db_path:
+            QMessageBox.information(self, "No database", "Open a .fillet database first.")
+            return
+        from pathlib import Path as _Path
+        import os
+        try:
+            from fillet.compress import compress, detect_format as _df
+            _zst_ok = False
+            try:
+                import zstandard  # noqa: F401
+                _zst_ok = True
+            except ImportError:
+                pass
+        except ImportError as e:
+            QMessageBox.critical(self, "Compress unavailable", str(e))
+            return
+
+        if _zst_ok:
+            filters = "Zstandard (*.fillet.zst);;Zip archive (*.fillet.zip);;All files (*)"
+        else:
+            filters = "Zip archive (*.fillet.zip);;All files (*)"
+
+        default_name = _Path(self._db_path).stem + (".fillet.zst" if _zst_ok else ".fillet.zip")
+        save_dir = self._settings.value("mainWindow/lastSaveDir", str(_Path(self._db_path).parent))
+        path, _ = QFileDialog.getSaveFileName(self, "Export compressed archive",
+                                               str(_Path(save_dir) / default_name), filters)
+        if not path:
+            return
+
+        fmt = "zst" if path.endswith(".zst") else "zip"
+        try:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            out = compress(self._db_path, output_path=path, fmt=fmt)
+            orig_mb = os.path.getsize(self._db_path) / 1_048_576
+            comp_mb = os.path.getsize(out) / 1_048_576
+            ratio = orig_mb / comp_mb if comp_mb else 0
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Export failed", str(exc))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        QMessageBox.information(
+            self, "Exported",
+            f"Compressed archive saved to:\n{out}\n\n"
+            f"{orig_mb:.1f} MB → {comp_mb:.1f} MB  ({ratio:.1f}× compression)"
+        )
+        self._settings.setValue("mainWindow/lastSaveDir", str(_Path(path).parent))
+
+    def _open_compressed_db(self) -> None:
+        """File → Open compressed database… — decompress and load a .fillet.zip/.fillet.zst."""
+        try:
+            from fillet.compress import decompress, detect_format
+        except ImportError as e:
+            QMessageBox.critical(self, "Decompress unavailable", str(e))
+            return
+
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open compressed database", "",
+            "Compressed Fillet (*.fillet.zip *.fillet.zst);;All files (*)"
+        )
+        if not path:
+            return
+
+        try:
+            fmt = detect_format(path)
+            if fmt not in ("zip", "zst"):
+                QMessageBox.warning(self, "Unknown format",
+                                    f"Cannot decompress: unrecognised format for {path}")
+                return
+        except Exception as exc:
+            QMessageBox.warning(self, "Format error", str(exc))
+            return
+
+        import tempfile, os
+        from pathlib import Path as _Path
+        tmp_dir = tempfile.mkdtemp(prefix="fillet_decomp_")
+        try:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            out_path = decompress(path, output_dir=tmp_dir)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Decompress failed", str(exc))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        self.open_db(out_path)
 
     def export_csv(self) -> None:
         if self._tree_data is None:
