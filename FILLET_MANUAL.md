@@ -109,6 +109,7 @@
     - 11.8 The Inspector: Read-Level Investigation
     - 11.9 The Virtual Unclassified Branch
     - 11.10 Exporting Results
+    - 11.11 The Activity Log
 
 12. [Multi-Sample and Batch Analysis](#12-batch)
     - 12.1 `fillet merge`
@@ -351,7 +352,7 @@ Fillet's deduplication (`dedup_fasta()` in `preprocessing.py`) is sequence-exact
 | `--min-read-length` | 24 | Minimum read length after trimming. Short reads provide little taxonomic information and inflate false positive rates. 24 bp is the practical minimum for LAST alignment. |
 | `--adapter-r1` | Illumina TruSeq R1 | Override the forward read adapter. Only needed if your library was prepared with non-standard adapters. |
 | `--adapter-r2` | Illumina TruSeq R2 | Override the reverse read adapter. |
-| `--threads` | 4 | Number of CPU threads for fastp. |
+| `--threads` | 80% of CPUs (min 4) | Number of CPU threads for fastp. |
 | `--skip-preprocessing` | off | Skip Stage 0 if preprocessing outputs already exist. |
 
 **When would you change the default adapter?** If you use in-solution capture or a non-standard enrichment kit, the adapters may differ. Providing the wrong adapters results in residual adapter sequence in your reads, which will reduce alignment scores and introduce reference-independent false positives.
@@ -783,7 +784,7 @@ The per-chunk MAF files are merged after all chunks complete (`merge_chunked_maf
 | `--last-train-file` | `nt_adna_deamination_aware.train` (bundled) | The LAST training file. Override if you have a custom matrix trained on your specific library type or target organism. The bundled file was trained on real aDNA data and handles typical C→T/G→A deamination. |
 | `--last-min-score` | 150 | Minimum LAST alignment score (the `-e` parameter). Alignments scoring below this are discarded. Default of 150 corresponds to approximately 50 bits, suitable for 30–50 bp reads. Increase for longer modern reads (try 200); decrease only if recovering very short (<30 bp) reads is critical. |
 | `--last-m` | 1000 | Maximum initial seed matches per query position (`-m` in `lastal`). For a full NT-scale DB, this should be 1000 or less. **For small organelle-only databases: set to 10000.** Never use a large `-m` value for full NT databases; it massively increases alignment time without benefit. |
-| `--threads` | 4 | Threads for `lastal`. With a subset DB that fits in RAM, linear speedup up to ~32 threads is typical. |
+| `--threads` | 80% of CPUs (min 4) | Threads for `lastal`. With a subset DB that fits in RAM, linear speedup up to ~32 threads is typical. |
 
 ---
 
@@ -1369,7 +1370,9 @@ A "perfect" authentic aDNA detection would fill the entire heptagon. A stacking 
 
 Displays the full smile plot: C→T rates at positions 1–25 from the 5′ end (red line) and G→A rates from the 3′ end (blue line), in the style of mapDamage2 (Jónsson et al., 2013). For multi-sample merged files, multiple coloured lines are overlaid. Click any taxon in the tree to update the damage panel.
 
-The panel uses data from `fillet_damage.csv` embedded in the SQLite database. Reads are loaded via SQL queries on demand (up to 5,000 aligned reads per taxon by default, tunable).
+**Fast preview mode:** When a taxon is selected, the damage panel loads immediately using a ≤ 400-read preview for speed — no confirmation dialog is shown. An amber indicator labelled "≤400-read preview" appears in the panel header when preview mode is active. To compute the damage profile from the full read set, click the **Load All Reads** button in the panel header. The tooltip explains: *"Damage is computed from a ≤400-read preview for speed. Click 'Load All Reads' to reload using the full read set."* For most taxa the preview and full-read profiles are visually identical; the full-read button is most useful for taxa with thousands of reads where the damage curve is noisy at 400 reads.
+
+The panel uses data from `fillet_damage.csv` embedded in the SQLite database. Reads are loaded via SQL queries on demand.
 
 **Source:** `damage_panel.py`
 
@@ -1422,7 +1425,19 @@ Multiple export formats are available:
 - **Publication figure** (`File → Export → Tree image`): Vector SVG or rasterised PNG of the current tree view.
 - **Reproducible code** (`File → Export → R code`): Generates R/ggplot2 code to reproduce the tree figure with the current colour settings and filters, suitable for publication.
 - **Taxon summary table** (`File → Export → Taxon summary`): CSV with current filters applied.
-- **Bug report** (`Help → Report a Bug`): Saves a `fillet_bugreport_*.txt` file with system info, session log, and a crash report (if any) for attaching to GitHub issues.
+- **Bug report** (`Help → Report a Bug`): Saves a `fillet_bugreport_*.txt` file with system info, a 150-line session log tail, and a crash report (if any). The dialog also has an **Open Full Log…** button to open the complete session log file directly.
+
+### 11.11 The Activity Log
+
+The **Activity Log** window (formerly "Terminal Log") displays events from the current GUI session. Open it via `View → Terminal Log` or the keyboard shortcut **Ctrl+Shift+L**.
+
+**INFO / DEBUG level toggle:** Click the toggle in the Activity Log toolbar to switch between:
+- **INFO** (default): shows user-facing events only — file opens, panel loads, merge operations, errors.
+- **DEBUG** (beta testing): shows all internal worker messages including SQL queries, thread events, and detailed timing. A green **"DEBUG MODE"** badge appears in the log header when this level is active.
+
+**"Open Log Folder" button:** Opens `~/.fillet/logs/` in the system file manager. Each GUI session writes a timestamped log file there, which persists after the window is closed and is included automatically when you submit a bug report.
+
+**Loading indicator:** All loading operations — opening a `.fillet` database, switching panels, running a merge — display a spinning **BusyCursor** (the system's "busy" pointer) while in progress. This appears in addition to the status-bar progress indicator and provides immediate visual feedback on slower machines or NFS-mounted databases.
 
 ---
 
@@ -1587,7 +1602,7 @@ fillet metagenome
   --ses-combined-filter INT  SES-based filter for bacteria-only datasets (default: off)
   --ses-combined-max-windows INT  Windows threshold for SES filter (default: off)
   --no-deconvolve           Disable read deconvolution (faster; use for simple samples)
-  --threads INT             CPU threads (default: 4)
+  --threads INT             CPU threads (default: max(4, int(cpu_count() × 0.8)) — 80% of available CPUs, keeping ≥20% free for other users)
   --from-stage STR          Resume from stage: preprocess | screen | build-db | align | classify
   --yes                     Non-interactive: accept all auto-configuration prompts
   --custom-refs FILE        Additional reference FASTA to append to NT extraction

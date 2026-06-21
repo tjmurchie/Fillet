@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from typing import Any, Dict, Generator, Iterable, List, Optional, Sequence, Tuple
 import shutil
 import subprocess
 import sys
 import time
+
+# Default to 80% of available CPUs so at least 20% remains for other users on
+# shared servers.  Always at least 4 so tiny machines still get useful parallelism.
+_DEFAULT_THREADS: int = max(4, int((os.cpu_count() or 4) * 0.8))
 
 from . import __version__
 from .align import run_chunked_alignment, fillet_blast_fields
@@ -271,7 +276,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--query", required=True, help="Input FASTA.")
     a.add_argument("--out", required=True, help="Combined output BLAST-like table.")
     a.add_argument("--workdir", help="Working directory for chunks/logs. Default: OUT.parent/fillet_align_work.")
-    a.add_argument("--threads", type=int, default=16)
+    a.add_argument("--threads", type=int, default=_DEFAULT_THREADS)
     a.add_argument("--chunk-size", type=int, default=50000)
     a.add_argument("--resume", action="store_true", default=True, help="Resume from completed alignment chunks (default: on).")
     a.add_argument("--no-resume", dest="resume", action="store_false", help="Rerun all chunks from scratch.")
@@ -294,7 +299,7 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--out", required=True)
     b.add_argument("--workdir", help="Working directory for chunks/logs. Default: OUT.parent/fillet_blast_work.")
     b.add_argument("--task", default="blastn", choices=["blastn", "megablast"])
-    b.add_argument("--threads", type=int, default=16)
+    b.add_argument("--threads", type=int, default=_DEFAULT_THREADS)
     b.add_argument("--evalue", default="1e-5")
     b.add_argument("--max-target-seqs", type=int, default=2000)
     b.add_argument("--max-hsps", type=int, default=1)
@@ -310,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--sample-id", required=True)
     w.add_argument("--outdir", required=True)
     w.add_argument("--prefix", default=None, help="Output prefix. Default: sample-id.")
-    w.add_argument("--threads", type=int, default=16)
+    w.add_argument("--threads", type=int, default=_DEFAULT_THREADS)
     w.add_argument("--chunk-size", type=int, default=50000)
     w.add_argument("--resume", action="store_true", default=True)
     w.add_argument("--no-resume", dest="resume", action="store_false")
@@ -451,8 +456,8 @@ Example:
         help="Do not expand seed taxids to descendants (use seeds only).",
     )
     bd.add_argument(
-        "--threads", type=int, default=16, metavar="N",
-        help="Threads for lastdb indexing (default: 16).",
+        "--threads", type=int, default=_DEFAULT_THREADS, metavar="N",
+        help=f"Threads for lastdb indexing (default: {_DEFAULT_THREADS} = 80%% of available CPUs).",
     )
     bd.add_argument(
         "--verbose", "-v", action="store_true", default=True,
@@ -495,7 +500,7 @@ Example:
                                 "No re-trimming: BAM reads are assumed to be already processed by eager.")
     met.add_argument("--sample-id", required=True)
     met.add_argument("--outdir", required=True)
-    met.add_argument("--threads", type=int, default=16)
+    met.add_argument("--threads", type=int, default=_DEFAULT_THREADS)
 
     met_resume = met.add_argument_group("Step-into / resume controls")
     met_resume.add_argument(
@@ -771,8 +776,8 @@ Example:
     bmet.add_argument("--shared-db-dir", required=True, metavar="DIR", dest="shared_db_dir",
                       help="Directory where shared LAST DBs are written (one sub-dir per group).")
     bmet.add_argument(
-        "--threads", type=int, default=16, metavar="N",
-        help="Total CPU thread budget for the entire batch (default: 16). "
+        "--threads", type=int, default=_DEFAULT_THREADS, metavar="N",
+        help=f"Total CPU thread budget for the entire batch (default: {_DEFAULT_THREADS} = 80%% of available CPUs). "
              "Phases 1–2 (screening, DB build) use all N threads. "
              "Phase 3 (align + classify) auto-splits into parallel slots: "
              "N ÷ --threads-per-sample slots run simultaneously, each using "
@@ -914,7 +919,7 @@ Example:
         help="Original query reads (FASTA/FASTQ). Optional — mini-DB re-alignment uses "
              "read sequences stored in read_assignments.tsv (read_sequence field).",
     )
-    dcv.add_argument("--threads", type=int, default=8)
+    dcv.add_argument("--threads", type=int, default=_DEFAULT_THREADS)
     dcv.add_argument(
         "--max-clade-seqs", type=int, default=5000, dest="max_clade_seqs_per_taxon", metavar="N",
         help="Max reference sequences per taxon in mini DBs (default: 5000).",
@@ -1180,8 +1185,8 @@ Example run:
                     help="Write an empty metadata template to FILE and exit.")
     bt.add_argument("--outdir", metavar="DIR",
                     help="Batch output directory (required unless --generate-template).")
-    bt.add_argument("--threads", type=int, default=16,
-                    help="Total CPU thread budget for the entire batch (default: 16). "
+    bt.add_argument("--threads", type=int, default=_DEFAULT_THREADS,
+                    help=f"Total CPU thread budget for the entire batch (default: {_DEFAULT_THREADS} = 80%% of available CPUs). "
                          "Phases 1–2 (screening, DB build) use all N threads. "
                          "Phase 3 (align + classify) auto-splits into parallel slots: "
                          "floor(--threads ÷ --threads-per-sample) samples run simultaneously. "

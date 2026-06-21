@@ -4049,7 +4049,8 @@ _LOG_COLOURS = {
 
 class _LogSignalEmitter(QObject):
     """Thread-safe bridge: logging handler emits a Qt signal to update GUI safely."""
-    new_html = Signal(str)   # carries a pre-formatted HTML fragment
+    new_html        = Signal(str)   # carries a pre-formatted HTML fragment
+    level_changed   = Signal(int)   # emitted when user changes the display level
 
 
 class _GuiLogHandler(_logging.Handler):
@@ -4078,7 +4079,11 @@ class _GuiLogHandler(_logging.Handler):
 
 
 class _TerminalLogWindow(QWidget):
-    """Standalone terminal-log window — opens alongside main GUI at startup."""
+    """Standalone terminal-log window — opens alongside main GUI at startup.
+
+    Normal users see INFO+ (user-facing actions, DB events, warnings/errors).
+    Beta testers can switch to DEBUG mode to see internal worker messages.
+    """
 
     # palette
     _C_BG      = "#0d1117"
@@ -4086,13 +4091,16 @@ class _TerminalLogWindow(QWidget):
     _C_DIVIDER = "#1e3048"
     _C_SUBTEXT = "#3d5a6a"
 
+    # Emitted when the user changes the display log level so the handler updates
+    level_changed = Signal(int)
+
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Window)
-        self.setWindowTitle("Fillet – Terminal Log")
+        self.setWindowTitle("Fillet – Activity Log")
         self.setMinimumSize(500, 300)
-        self.resize(880, 420)
+        self.resize(900, 440)
 
-        from qtpy.QtWidgets import QTextEdit
+        from qtpy.QtWidgets import QTextEdit, QComboBox as _QCB
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
@@ -4103,6 +4111,35 @@ class _TerminalLogWindow(QWidget):
         self._path_label.setStyleSheet(f"color:{self._C_SUBTEXT}; font-size:8pt;")
         hdr.addWidget(self._path_label)
         hdr.addStretch()
+
+        # Log-level selector — INFO for normal users, DEBUG for beta testing
+        self._level_lbl = QLabel("Level:")
+        self._level_lbl.setStyleSheet(f"color:{self._C_SUBTEXT}; font-size:8pt;")
+        hdr.addWidget(self._level_lbl)
+        self._level_combo = _QCB()
+        self._level_combo.addItem("INFO  (normal)", _logging.INFO)
+        self._level_combo.addItem("DEBUG (beta testing)", _logging.DEBUG)
+        self._level_combo.setFixedHeight(22)
+        self._level_combo.setToolTip(
+            "INFO: shows user-facing events — database loads, filter changes, warnings, errors.\n"
+            "DEBUG: shows all internal messages including worker details (for beta testing / bug hunting)."
+        )
+        self._level_combo.currentIndexChanged.connect(self._on_level_changed)
+        hdr.addWidget(self._level_combo)
+
+        self._debug_badge = QLabel("  DEBUG MODE  ")
+        self._debug_badge.setStyleSheet(
+            "background:#1a3020; color:#40c860; font-size:8pt; font-weight:bold;"
+            "border:1px solid #40c860; border-radius:3px; padding:1px 4px;"
+        )
+        self._debug_badge.setVisible(False)
+        hdr.addWidget(self._debug_badge)
+
+        btn_open = QPushButton("Open Log Folder")
+        btn_open.setFixedHeight(22)
+        btn_open.setToolTip("Open ~/.fillet/logs/ in the file manager")
+        btn_open.clicked.connect(self._open_log_folder)
+        hdr.addWidget(btn_open)
         btn_copy = QPushButton("Copy All")
         btn_copy.setFixedHeight(22)
         btn_copy.clicked.connect(self._copy_all)
@@ -4234,6 +4271,20 @@ class _TerminalLogWindow(QWidget):
 
     def _clear(self) -> None:
         self._text.clear()
+
+    def _on_level_changed(self, _idx: int) -> None:
+        level = self._level_combo.currentData()
+        is_debug = (level == _logging.DEBUG)
+        self._debug_badge.setVisible(is_debug)
+        self.level_changed.emit(level)
+
+    def _open_log_folder(self) -> None:
+        import subprocess as _sp
+        log_dir = str(Path.home() / ".fillet" / "logs")
+        try:
+            _sp.Popen(["xdg-open", log_dir])
+        except Exception:
+            pass
 
     def _divider(self) -> str:
         return f'<span style="color:{self._C_DIVIDER};">{"─" * 72}</span>'
@@ -6093,9 +6144,11 @@ class FilletMainWindow(QMainWindow):
         # Wire up the logging handler → standalone terminal log window
         self._log_emitter = _LogSignalEmitter()
         self._log_handler = _GuiLogHandler(self._log_emitter)
-        self._log_handler.setLevel(_logging.INFO)
+        self._log_handler.setLevel(_logging.INFO)  # default: INFO for normal use
         _logging.getLogger().addHandler(self._log_handler)
         self._log_emitter.new_html.connect(self.log_window.append_html)
+        # Level toggle in the log window adjusts handler level in real-time
+        self.log_window.level_changed.connect(self._log_handler.setLevel)
 
         self.setTabPosition(Qt.LeftDockWidgetArea, QTabWidget.North)
         self.setTabPosition(Qt.RightDockWidgetArea, QTabWidget.North)
@@ -6177,6 +6230,7 @@ class FilletMainWindow(QMainWindow):
         # Internal load-state
         self._load_start_time: Optional[float] = None
         self._load_pulse_state: int = 0
+        self._load_cursor_set: bool = False   # True while BusyCursor is pushed
         self._load_timer = QTimer(self)
         self._load_timer.setInterval(500)
         self._load_timer.timeout.connect(self._on_load_tick)
@@ -6206,6 +6260,9 @@ class FilletMainWindow(QMainWindow):
         self._progress.setValue(0)
         self._loading_widget.setVisible(True)
         self._load_timer.start()
+        if not self._load_cursor_set:
+            QApplication.setOverrideCursor(Qt.BusyCursor)
+            self._load_cursor_set = True
 
     def _loading_update(self, value: int, max_value: Optional[int] = None) -> None:
         """Advance progress bar to *value* out of *max_value*.
@@ -6247,6 +6304,9 @@ class FilletMainWindow(QMainWindow):
         self._eta_lbl.setText("")
         self._loading_lbl.setText("")
         self._loading_widget.setVisible(True)
+        if self._load_cursor_set:
+            QApplication.restoreOverrideCursor()
+            self._load_cursor_set = False
 
     def _loading_done(self, briefly: bool = True) -> None:
         """Finish loading: show 100% and stay there until the next load begins."""
@@ -6258,6 +6318,9 @@ class FilletMainWindow(QMainWindow):
         self._load_start_time = None
         self._panels_expected = set()
         self._panels_done = set()
+        if self._load_cursor_set:
+            QApplication.restoreOverrideCursor()
+            self._load_cursor_set = False
 
     def _on_panel_done(self, name: str) -> None:
         """Called when an individual panel signals load_finished.
@@ -6530,8 +6593,6 @@ class FilletMainWindow(QMainWindow):
     def _on_inspector_load_dmg(self) -> None:
         taxids, name = self._get_inspector_taxids()
         if not taxids or self._db is None:
-            return
-        if not self._confirm_load("Damage panel"):
             return
         selected = self._sample_filter.selected_samples() or None
         self._loading_start("Loading damage…", panels={"dmg"})
@@ -8747,8 +8808,8 @@ tr:hover{{background:#131a28}}
 
         dlg = QDialog(self)
         dlg.setWindowTitle("Report a Bug")
-        dlg.setMinimumWidth(620)
-        dlg.setMinimumHeight(480)
+        dlg.setMinimumWidth(660)
+        dlg.setMinimumHeight(560)
         lay = QVBoxLayout(dlg)
         lay.setSpacing(10)
         lay.setContentsMargins(16, 16, 16, 12)
@@ -8803,23 +8864,36 @@ tr:hover{{background:#131a28}}
         sys_lbl.setFixedHeight(100)
         lay.addWidget(sys_lbl)
 
-        # Log tail
-        lay.addWidget(QLabel(
-            "<b>Recent log tail</b> "
-            "<span style='color:#7890a0;'>(last 60 lines of session log)</span>"
+        # Log tail — last N lines from session log
+        _log_hdr = QHBoxLayout()
+        _log_hdr.addWidget(QLabel(
+            "<b>Recent session log</b> "
+            "<span style='color:#7890a0;'>(last 150 lines)</span>"
         ))
+        _log_hdr.addStretch()
+        if _log_path_str:
+            btn_open_log = QPushButton("Open Full Log…")
+            btn_open_log.setFixedHeight(22)
+            def _open_log_file(p=_log_path_str):
+                import subprocess as _sp
+                try:
+                    _sp.Popen(["xdg-open", p])
+                except Exception:
+                    pass
+            btn_open_log.clicked.connect(_open_log_file)
+            _log_hdr.addWidget(btn_open_log)
+        lay.addLayout(_log_hdr)
         log_edit = QPlainTextEdit()
         log_edit.setReadOnly(True)
-        log_edit.setFixedHeight(140)
-        log_edit.setFont(log_edit.font())
+        log_edit.setMinimumHeight(180)
         try:
             if _log_path_str:
                 with open(_log_path_str, encoding="utf-8", errors="replace") as _lf:
                     lines = _lf.readlines()
-                log_edit.setPlainText("".join(lines[-60:]))
+                log_edit.setPlainText("".join(lines[-150:]))
         except Exception as e:
             log_edit.setPlainText(f"(could not read log: {e})")
-        lay.addWidget(log_edit)
+        lay.addWidget(log_edit, 1)
 
         btns = QDialogButtonBox(QDialogButtonBox.Cancel)
         export_btn = QPushButton("Save Report…")

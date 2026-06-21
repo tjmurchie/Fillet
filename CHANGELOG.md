@@ -2,6 +2,35 @@
 
 All notable changes to Fillet are documented here.
 
+## [Unreleased] — 2026-06-20
+
+### Added
+
+**GUI: Activity Log (formerly Terminal Log)**
+- Renamed from "Terminal Log" to "Activity Log" (window title: "Fillet – Activity Log"). Accessible via `View → Terminal Log` (Ctrl+Shift+L).
+- INFO / DEBUG level toggle: INFO (default) shows user-facing events only; DEBUG (beta testing) shows all internal worker messages. A green "DEBUG MODE" badge is displayed when DEBUG level is active.
+- "Open Log Folder" button opens `~/.fillet/logs/` in the system file manager.
+
+**GUI: loading cursor**
+- All loading operations (DB open, panel loads, merge dialog) now display a spinning `BusyCursor` while in progress, in addition to the status-bar progress bar.
+
+### Changed
+
+**GUI: damage panel — no confirmation popup**
+- Removed the "this will take a while" confirmation dialog that previously appeared when loading the damage panel for a taxon with many reads. Damage always loads immediately using a fast ≤ 400-read preview.
+- Preview indicator now shows "≤400-read preview" (amber) instead of "(preview)".
+- "Load All Reads" button (was "Load All") in the damage panel header loads the full read set on demand. Tooltip: "Damage is computed from a ≤400-read preview for speed. Click 'Load All Reads' to reload using the full read set."
+
+**GUI: Bug Report dialog**
+- Log tail in the auto-populated bug report increased from 60 → 150 lines.
+- Added "Open Full Log…" button to open the current session log file directly.
+- Minimum dialog height increased to 560 px.
+
+**CLI: `--threads` default changed to 80 % of available CPUs**
+- All `fillet` CLI commands now default `--threads` to `max(4, int(os.cpu_count() * 0.8))` instead of the previous hardcoded value of 16. This ensures at least 20 % of CPU capacity remains available for other users on shared servers. The computed default is shown in the `--help` output for `fillet batch`.
+
+---
+
 ## [Unreleased] — 2026-06-19
 
 ### Added

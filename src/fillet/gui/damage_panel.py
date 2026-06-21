@@ -88,8 +88,8 @@ class _DmgWorker(QObject):
     def run(self) -> None:
         import logging
         _log = logging.getLogger("fillet.gui.damage")
-        _log.info("_DmgWorker.run started taxids=%s selected=%s limit=%s",
-                  self._taxids, (self._selected or [])[:3], self._limit)
+        _log.debug("_DmgWorker.run started taxids=%s selected=%s limit=%s",
+                   self._taxids, (self._selected or [])[:3], self._limit)
         try:
             from ..viewer_sqlite import ViewerDB
             from ..relic_lca import compute_damage_pattern
@@ -102,7 +102,7 @@ class _DmgWorker(QObject):
                     limit=self._limit, descendants=True,
                     ordered=False, max_desc=self._max_desc,
                 )
-                _log.info("_DmgWorker.run fetched %d reads", len(all_reads))
+                _log.debug("_DmgWorker.run fetched %d reads", len(all_reads))
                 self.progress.emit(2, 3)
 
                 # Group by sample_id in Python (filter to selected if specified)
@@ -156,7 +156,7 @@ class _DmgWorker(QObject):
                     results.append((sid, pat))
 
                 self.progress.emit(3, 3)
-                _log.info("_DmgWorker.run done: %d groups", len(results))
+                _log.debug("_DmgWorker.run done: %d groups", len(results))
                 self.finished.emit(results)
             finally:
                 db.con.close()
@@ -993,13 +993,13 @@ class DamagePanel(QWidget):
         )
         hdr.addWidget(self._reads_label)
 
-        self._btn_load_all = QPushButton("Load All")
+        self._btn_load_all = QPushButton("Load All Reads")
         self._btn_load_all.setFixedHeight(22)
         self._btn_load_all.setEnabled(False)
         self._btn_load_all.setToolTip(
             "Reload the damage plot using ALL reads for this taxon.\n"
-            "Quick mode (default) uses 400 reads — sufficient for typical display.\n"
-            "Full mode is recommended before exporting for publication.\n"
+            "Default quick-load uses ≤400 reads — sufficient for most display purposes.\n"
+            "Use this before exporting for publication.\n"
             "WARNING: may take several minutes on NFS-mounted databases."
         )
         self._btn_load_all.clicked.connect(self._reload_full)
@@ -1088,7 +1088,7 @@ class DamagePanel(QWidget):
         self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
         self._reads_label.setText("")
         self._btn_load_all.setEnabled(False)
-        self._btn_load_all.setText("Load All")
+        self._btn_load_all.setText("Load All Reads")
         self._plot.clear()
         self._plot.set_loading(True)
         self._clear_legend()
@@ -1261,7 +1261,7 @@ class DamagePanel(QWidget):
         self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
         self._reads_label.setText("")
         self._btn_load_all.setEnabled(False)
-        self._btn_load_all.setText("Load All")
+        self._btn_load_all.setText("Load All Reads")
         self._last_taxids = None
         self._last_db_path = None
         self._last_selected = None
@@ -1299,17 +1299,24 @@ class DamagePanel(QWidget):
         if is_full:
             self._reads_label.setText("(all reads)")
             self._reads_label.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
+            self._reads_label.setToolTip("Full read set loaded.")
             self._btn_load_all.setEnabled(False)
-            self._btn_load_all.setText("All Loaded")
+            self._btn_load_all.setText("All Reads Loaded")
         elif is_capped:
-            self._reads_label.setText("(preview)")
-            self._reads_label.setStyleSheet(f"color: #c8a010; font-size: 8pt;")
+            self._reads_label.setText("≤400-read preview")
+            self._reads_label.setStyleSheet("color: #c8a010; font-size: 8pt;")
+            self._reads_label.setToolTip(
+                "Damage is computed from a ≤400-read preview for speed.\n"
+                "Click 'Load All Reads' to reload using the full read set.\n"
+                "The preview is sufficient for most analysis; use full load before exporting."
+            )
             self._btn_load_all.setEnabled(self._last_db_path is not None)
-            self._btn_load_all.setText("Load All")
+            self._btn_load_all.setText("Load All Reads")
         else:
             self._reads_label.setText("")
+            self._reads_label.setToolTip("")
             self._btn_load_all.setEnabled(False)
-            self._btn_load_all.setText("Load All")
+            self._btn_load_all.setText("Load All Reads")
 
         try:
             self._plot.set_data(patterns, self._sample_colors)

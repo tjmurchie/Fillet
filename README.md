@@ -153,7 +153,7 @@ fillet update-taxonomy    Rebuild NT accession index from a new NCBI NT release
 | `--ref-mode` | `organelles-nuclear` | Reference selection strategy. `organelles-nuclear`: bacteria=complete genomes, eukaryotes=organelles+nuclear. `organelles-only`: eukaryotes=organelles only. `full`: all NT sequences. |
 | `--mode` | `mixed` | Classification parameter set. `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`, `mixed`. |
 | `--damage-mode` | `auto` | `ancient`: apply aDNA-trained substitution matrix. `modern`: standard matrix. `auto`: detect from damage statistics. |
-| `--threads` | 4 | Total CPU thread budget. In batch mode, automatically split across parallel samples (see [Parallelisation](#parallelisation)). |
+| `--threads` | 80% of CPUs (min 4) | Total CPU thread budget. Default reserves ≥20% of CPUs for other users on shared servers. In batch mode, automatically split across parallel samples (see [Parallelisation](#parallelisation)). |
 | `--kraken-db` | (required) | Path to KrakenUniq/Kraken2 database directory. |
 | `--blast-db-dir` | (required) | Directory containing NCBI NT BLAST+ database files. |
 | `--last-m` | 100 | Max seed matches per query position. Use 1000 for organelle-only DBs. |
@@ -522,7 +522,7 @@ fillet gui path/to/Comparisons/batch.fltcomp   # multi-sample view
 - **Spider chart**: 7-spoke radar (Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite) — at-a-glance RELIC evidence summary per taxon
 - **Top taxa table**: switchable normalisation (reads / RPM / relative abundance), quality flags, damage scores, review marks
 - **Coverage panel**: per-reference read depth tracks for any selected taxon — visualise breadth vs stacking
-- **Damage panel**: C→T 5′ / G→A 3′ frequency curves, fragment length distribution
+- **Damage panel**: C→T 5′ / G→A 3′ frequency curves, fragment length distribution; loads a ≤ 400-read fast preview immediately — click "Load All Reads" for the full profile
 - **Alignment inspector**: per-read query/subject alignment with damage highlighting, full SQLite-backed search
 - **Virtual unclassified branch**: `__no_hits__` / `__em_demoted__` / `__lca_broad__` / `__rank_capped__` / `__contaminants__` — every unclassified read is visible and inspectable
 - **Software versions panel**: exact versions of all tools used for this run, with methods-section export
