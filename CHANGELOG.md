@@ -27,6 +27,19 @@ All notable changes to Fillet are documented here.
 - `scikit-learn`, `scipy`, `numpy`, `matplotlib` added to `gui` optional dependency group.
 - 83 new unit tests for `community_engine.py` covering all statistics, distance metrics, alpha diversity, ordination, and group filtering.
 
+**CLI: `fillet compress` / `fillet decompress`**
+- `fillet compress <file> [files…]` compresses Fillet databases (`.fillet`, `.fltcomp`, `.viewer.sqlite`) to compact archives for sharing.
+- Default format: **zip** (deflate-9) — universally readable on Windows/macOS/Linux with no extra software. Embeds `metadata.json` sidecar (fillet version, sample list, taxon count, total reads, pipeline params).
+- Optional format: **zst** (zstandard) — faster and slightly smaller; uses all available CPU cores; requires `pip install zstandard`.
+- Typical compression ratio: ~10× (SQLite page structure + alignment data compress extremely well).
+- `fillet decompress <archive>` restores the original database; auto-detects format from magic bytes.
+- `--info` flag: prints metadata from an existing zip archive without decompressing the database.
+- Batch mode: `fillet compress *.fillet --outdir /share/` compresses all matching files.
+- `--overwrite` flag (default: skip existing outputs).
+- Progress display: per-file MB/ratio/time shown for all files.
+- `fillet.compress` module: `compress()`, `decompress()`, `build_metadata()`, `read_metadata()`, `detect_format()` public API.
+- 37 new unit tests in `tests/test_compress.py`.
+
 ### Added (continued)
 
 **GUI: Activity Log (formerly Terminal Log)**

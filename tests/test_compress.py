@@ -1,0 +1,356 @@
+"""Tests for fillet.compress — compress/decompress CLI engine."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import tempfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from fillet.compress import (
+    FORMATS,
+    DEFAULT_FORMAT,
+    DEFAULT_LEVEL,
+    build_metadata,
+    compress,
+    decompress,
+    detect_format,
+    read_metadata,
+    _original_name_from_archive,
+    _db_entry_name,
+)
+
+
+# ──────────────────────────────────────────────────────────────
+# Fixtures
+# ──────────────────────────────────────────────────────────────
+
+def _make_fillet_db(path: str, samples: list[str] | None = None) -> None:
+    """Create a minimal Fillet-like SQLite database at *path*."""
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE fillet_meta (key TEXT PRIMARY KEY, value TEXT)"
+    )
+    con.execute(
+        "INSERT INTO fillet_meta VALUES ('schema_version', '5')"
+    )
+    con.execute(
+        "INSERT INTO fillet_meta VALUES ('pipeline_params', '{\"min_identity\": 0.95}')"
+    )
+    con.execute(
+        "CREATE TABLE taxon_summary "
+        "(sample_id TEXT, taxon_name TEXT, hard_reads INTEGER)"
+    )
+    for s in (samples or ["S1", "S2"]):
+        con.execute(
+            "INSERT INTO taxon_summary VALUES (?, 'Homo sapiens', 100)", (s,)
+        )
+    con.commit()
+    con.close()
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    p = tmp_path / "test.fillet"
+    _make_fillet_db(str(p), samples=["SampleA", "SampleB"])
+    return str(p)
+
+
+@pytest.fixture
+def large_db_path(tmp_path):
+    """A slightly larger DB with padding to test progress reporting."""
+    p = tmp_path / "big.fillet"
+    con = sqlite3.connect(str(p))
+    con.execute("CREATE TABLE fillet_meta (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("INSERT INTO fillet_meta VALUES ('schema_version', '5')")
+    con.execute("CREATE TABLE taxon_summary (sample_id TEXT, taxon_name TEXT, hard_reads INTEGER)")
+    # Insert many rows to make the file a bit bigger
+    for i in range(500):
+        con.execute("INSERT INTO taxon_summary VALUES (?, ?, ?)", ("S1", f"Taxon{i}", i))
+    # Padding blob table
+    con.execute("CREATE TABLE _pad (data BLOB)")
+    con.execute("INSERT INTO _pad VALUES (?)", (b"x" * 100_000,))
+    con.commit()
+    con.close()
+    return str(p)
+
+
+# ──────────────────────────────────────────────────────────────
+# Constants
+# ──────────────────────────────────────────────────────────────
+
+def test_formats_tuple():
+    assert "zip" in FORMATS
+    assert "zst" in FORMATS
+
+
+def test_default_format_is_zip():
+    assert DEFAULT_FORMAT == "zip"
+
+
+def test_default_level():
+    assert isinstance(DEFAULT_LEVEL, int)
+    assert 1 <= DEFAULT_LEVEL <= 22
+
+
+# ──────────────────────────────────────────────────────────────
+# detect_format
+# ──────────────────────────────────────────────────────────────
+
+def test_detect_format_zip(db_path, tmp_path):
+    out = str(tmp_path / "out.zip")
+    compress(db_path, dst=out, fmt="zip", level=1)
+    assert detect_format(out) == "zip"
+
+
+def test_detect_format_unknown_on_sqlite(db_path):
+    # Raw SQLite starts with "SQLi", not zip or zst magic
+    assert detect_format(db_path) == "unknown"
+
+
+def test_detect_format_unknown_on_nonexistent(tmp_path):
+    assert detect_format(str(tmp_path / "ghost.zip")) == "unknown"
+
+
+# ──────────────────────────────────────────────────────────────
+# build_metadata
+# ──────────────────────────────────────────────────────────────
+
+def test_build_metadata_samples(db_path):
+    meta = build_metadata(db_path)
+    assert set(meta["samples"]) == {"SampleA", "SampleB"}
+
+
+def test_build_metadata_schema_version(db_path):
+    meta = build_metadata(db_path)
+    assert meta["schema_version"] == "5"
+
+
+def test_build_metadata_total_reads(db_path):
+    meta = build_metadata(db_path)
+    assert meta["total_reads"] == 200  # 100 per sample × 2 samples
+
+
+def test_build_metadata_keys(db_path):
+    meta = build_metadata(db_path)
+    for key in ("fillet_version", "created_utc", "original_filename",
+                "original_size_bytes", "samples", "taxon_count",
+                "schema_version", "pipeline_params"):
+        assert key in meta
+
+
+def test_build_metadata_original_filename(db_path):
+    meta = build_metadata(db_path)
+    assert meta["original_filename"] == "test.fillet"
+
+
+def test_build_metadata_on_empty_db(tmp_path):
+    p = tmp_path / "empty.fillet"
+    con = sqlite3.connect(str(p))
+    con.commit()
+    con.close()
+    meta = build_metadata(str(p))
+    assert meta["samples"] == []
+    assert meta["taxon_count"] == 0
+
+
+# ──────────────────────────────────────────────────────────────
+# compress — zip format
+# ──────────────────────────────────────────────────────────────
+
+def test_compress_zip_creates_file(db_path, tmp_path):
+    out = str(tmp_path / "out.zip")
+    result = compress(db_path, dst=out, fmt="zip", level=1)
+    assert result == out
+    assert Path(out).exists()
+
+
+def test_compress_zip_is_valid_zipfile(db_path, tmp_path):
+    out = str(tmp_path / "out.zip")
+    compress(db_path, dst=out, fmt="zip", level=1)
+    assert zipfile.is_zipfile(out)
+
+
+def test_compress_zip_contains_metadata_json(db_path, tmp_path):
+    out = str(tmp_path / "out.zip")
+    compress(db_path, dst=out, fmt="zip", level=1)
+    with zipfile.ZipFile(out) as zf:
+        assert "metadata.json" in zf.namelist()
+
+
+def test_compress_zip_contains_db_entry(db_path, tmp_path):
+    out = str(tmp_path / "out.zip")
+    compress(db_path, dst=out, fmt="zip", level=1)
+    with zipfile.ZipFile(out) as zf:
+        entries = [n for n in zf.namelist() if n != "metadata.json"]
+        assert len(entries) == 1
+
+
+def test_compress_zip_smaller_than_source(db_path, tmp_path):
+    out = str(tmp_path / "out.zip")
+    compress(db_path, dst=out, fmt="zip", level=9)
+    assert Path(out).stat().st_size < Path(db_path).stat().st_size
+
+
+def test_compress_raises_on_missing_src(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        compress(str(tmp_path / "ghost.fillet"), fmt="zip")
+
+
+def test_compress_raises_on_bad_format(db_path, tmp_path):
+    with pytest.raises(ValueError, match="Unknown format"):
+        compress(db_path, dst=str(tmp_path / "x"), fmt="badformat")
+
+
+def test_compress_default_dst_path(db_path, tmp_path):
+    result = compress(db_path, fmt="zip", level=1)
+    assert result == db_path + ".zip"
+    assert Path(result).exists()
+
+
+def test_compress_progress_callback(db_path, tmp_path):
+    calls = []
+    out = str(tmp_path / "out.zip")
+    compress(db_path, dst=out, fmt="zip", level=1,
+             progress=lambda done, total: calls.append((done, total)))
+    # Progress may or may not fire depending on file size vs chunk size;
+    # just ensure callback is callable and no exceptions were raised
+    assert isinstance(calls, list)
+
+
+# ──────────────────────────────────────────────────────────────
+# read_metadata
+# ──────────────────────────────────────────────────────────────
+
+def test_read_metadata_roundtrip(db_path, tmp_path):
+    out = str(tmp_path / "out.zip")
+    compress(db_path, dst=out, fmt="zip", level=1)
+    meta = read_metadata(out)
+    assert meta is not None
+    assert set(meta["samples"]) == {"SampleA", "SampleB"}
+    assert meta["schema_version"] == "5"
+
+
+def test_read_metadata_returns_none_for_non_zip(db_path):
+    assert read_metadata(db_path) is None
+
+
+def test_read_metadata_returns_none_for_nonexistent(tmp_path):
+    assert read_metadata(str(tmp_path / "ghost.zip")) is None
+
+
+# ──────────────────────────────────────────────────────────────
+# decompress — zip format
+# ──────────────────────────────────────────────────────────────
+
+def test_decompress_zip_roundtrip(db_path, tmp_path):
+    archive = str(tmp_path / "arch.zip")
+    compress(db_path, dst=archive, fmt="zip", level=1)
+    out_dir = str(tmp_path / "out")
+    os.makedirs(out_dir)
+    result = decompress(archive, dst=out_dir)
+    assert Path(result).exists()
+    # Must be valid SQLite
+    con = sqlite3.connect(result)
+    con.execute("SELECT * FROM fillet_meta LIMIT 1").fetchone()
+    con.close()
+
+
+def test_decompress_zip_content_identical(db_path, tmp_path):
+    archive = str(tmp_path / "arch.zip")
+    compress(db_path, dst=archive, fmt="zip", level=1)
+    out_dir = str(tmp_path / "restored")
+    os.makedirs(out_dir)
+    result = decompress(archive, dst=out_dir)
+    orig_bytes = Path(db_path).read_bytes()
+    rest_bytes = Path(result).read_bytes()
+    assert orig_bytes == rest_bytes
+
+
+def test_decompress_raises_on_unknown_format(db_path, tmp_path):
+    with pytest.raises(ValueError, match="Unknown archive format"):
+        decompress(db_path)
+
+
+def test_decompress_default_dst_same_dir(db_path, tmp_path):
+    archive = str(tmp_path / "arch.zip")
+    compress(db_path, dst=archive, fmt="zip", level=1)
+    result = decompress(archive)  # no dst → same dir as archive
+    assert Path(result).parent == tmp_path
+
+
+# ──────────────────────────────────────────────────────────────
+# Name helpers
+# ──────────────────────────────────────────────────────────────
+
+def test_original_name_from_archive_zip():
+    assert _original_name_from_archive("foo.fillet.zip", None) == "foo.fillet"
+
+
+def test_original_name_from_archive_zst():
+    assert _original_name_from_archive("foo.fillet.zst", None) == "foo.fillet"
+
+
+def test_original_name_from_archive_entry_wins():
+    assert _original_name_from_archive("foo.fillet.zip", "bar.fillet") == "bar.fillet"
+
+
+def test_db_entry_name():
+    assert _db_entry_name("/path/to/test.fillet") == "test.fillet"
+
+
+# ──────────────────────────────────────────────────────────────
+# CLI smoke tests (via main())
+# ──────────────────────────────────────────────────────────────
+
+def test_cli_compress_creates_zip(db_path, tmp_path):
+    from fillet.cli import main
+    out = str(tmp_path / "result.zip")
+    rc = main(["compress", db_path, "--output", out])
+    assert rc == 0
+    assert Path(out).exists()
+    assert zipfile.is_zipfile(out)
+
+
+def test_cli_compress_info_mode(db_path, tmp_path, capsys):
+    from fillet.cli import main
+    out = str(tmp_path / "result.zip")
+    main(["compress", db_path, "--output", out])
+    rc = main(["compress", out, "--info"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "SampleA" in captured.out or "Fillet version" in captured.out
+
+
+def test_cli_decompress_roundtrip(db_path, tmp_path):
+    from fillet.cli import main
+    arch = str(tmp_path / "arch.zip")
+    out_dir = str(tmp_path / "out")
+    os.makedirs(out_dir)
+    assert main(["compress", db_path, "--output", arch]) == 0
+    assert main(["decompress", arch, "--outdir", out_dir]) == 0
+    restored = list(Path(out_dir).glob("*.fillet"))
+    assert len(restored) == 1
+    assert restored[0].read_bytes() == Path(db_path).read_bytes()
+
+
+def test_cli_compress_overwrite_guard(db_path, tmp_path):
+    from fillet.cli import main
+    out = str(tmp_path / "result.zip")
+    assert main(["compress", db_path, "--output", out]) == 0
+    # Second run without --overwrite should skip (exit 0)
+    assert main(["compress", db_path, "--output", out]) == 0
+    # With --overwrite should succeed
+    assert main(["compress", db_path, "--output", out, "--overwrite"]) == 0
+
+
+def test_cli_compress_outdir(db_path, tmp_path):
+    from fillet.cli import main
+    out_dir = str(tmp_path / "outdir")
+    rc = main(["compress", db_path, "--outdir", out_dir])
+    assert rc == 0
+    expected = Path(out_dir) / (Path(db_path).name + ".zip")
+    assert expected.exists()

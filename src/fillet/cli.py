@@ -1039,6 +1039,79 @@ Example:
     eu.add_argument("--max-reads", type=int, default=0, metavar="N",
                     help="Limit output to N reads (0 = no limit).")
 
+    # ── compress ──────────────────────────────────────────────────────────────
+    cmp = sub.add_parser(
+        "compress",
+        help="Compress a .fillet or .fltcomp database for sharing or archiving.",
+        formatter_class=__import__("argparse").RawDescriptionHelpFormatter,
+        description="""
+Compress a Fillet database (.fillet / .fltcomp / .viewer.sqlite) into a compact
+archive for sharing with collaborators or long-term storage.
+
+Fillet databases compress extremely well (~10× typical ratio) because SQLite page
+structure and alignment records are highly repetitive.
+
+Formats:
+  zip (default) — Standard ZIP archive (zip + metadata.json sidecar). Readable
+                  on Windows/macOS/Linux without any special software.
+                  Python stdlib only; no extra dependencies.
+
+  zst            — Zstandard stream. Slightly smaller and faster than zip; uses
+                   all available CPU cores. Requires: pip install zstandard
+
+A metadata.json sidecar is embedded in the zip archive (not available for .zst).
+It contains: fillet version, creation date, sample list, taxon count, total reads.
+
+Examples:
+  fillet compress LBL-1c.fillet
+  fillet compress NHB-7.fillet --format zst --level 9
+  fillet compress *.fillet --outdir /share/collaborators/
+  fillet compress study.fltcomp --info   # show what's inside without decompressing
+""",
+    )
+    cmp.add_argument("input", nargs="+", metavar="FILE",
+                     help="One or more .fillet / .fltcomp / .viewer.sqlite files to compress.")
+    cmp.add_argument("--output", "-o", metavar="FILE", default=None,
+                     help="Output archive path (only valid for a single input file).")
+    cmp.add_argument("--outdir", metavar="DIR", default=None,
+                     help="Output directory for compressed files (batch mode).")
+    cmp.add_argument("--format", "-f", choices=("zip", "zst"), default="zip",
+                     dest="compress_fmt",
+                     help="Archive format: zip (default, portable) or zst (fastest/smallest).")
+    cmp.add_argument("--level", "-l", type=int, default=9, metavar="N",
+                     help="Compression level: 1–9 for zip; 1–22 for zst (default: 9).")
+    cmp.add_argument("--info", action="store_true", default=False,
+                     help="Print metadata from an existing archive without decompressing it.")
+    cmp.add_argument("--overwrite", action="store_true", default=False,
+                     help="Overwrite existing output files.")
+
+    # ── decompress ────────────────────────────────────────────────────────────
+    dcmp = sub.add_parser(
+        "decompress",
+        help="Decompress a .fillet.zip or .fillet.zst archive back to a SQLite database.",
+        formatter_class=__import__("argparse").RawDescriptionHelpFormatter,
+        description="""
+Decompress a compressed Fillet archive (.zip or .zst) back to a SQLite database.
+
+Supports both zip (--format zip) and zstandard (.zst) archives created by
+`fillet compress`. The decompressed file is a regular .fillet / .fltcomp / .viewer.sqlite
+that can be opened by `fillet gui`, `fillet view`, or any SQLite browser.
+
+Examples:
+  fillet decompress LBL-1c.fillet.zip
+  fillet decompress NHB-7.fillet.zst --outdir /data/
+  fillet decompress *.fillet.zip --outdir /data/working/
+""",
+    )
+    dcmp.add_argument("input", nargs="+", metavar="FILE",
+                      help="One or more .zip or .zst archives to decompress.")
+    dcmp.add_argument("--output", "-o", metavar="FILE", default=None,
+                      help="Output file path (only valid for a single input file).")
+    dcmp.add_argument("--outdir", metavar="DIR", default=None,
+                      help="Output directory (batch mode).")
+    dcmp.add_argument("--overwrite", action="store_true", default=False,
+                      help="Overwrite existing output files.")
+
     # ── versions ──────────────────────────────────────────────────────────────
     vr = sub.add_parser(
         "versions",
@@ -2902,6 +2975,186 @@ def cmd_migrate_output(args: argparse.Namespace) -> int:
     return 0 if errors == 0 else 1
 
 
+def cmd_compress(args: argparse.Namespace) -> int:
+    """Compress one or more Fillet databases."""
+    import glob as _glob
+    from .compress import (
+        compress, read_metadata, detect_format, FORMATS,
+    )
+
+    inputs = []
+    for pattern in args.input:
+        expanded = _glob.glob(pattern)
+        inputs.extend(expanded if expanded else [pattern])
+
+    if not inputs:
+        print("Error: no input files found.", file=sys.stderr)
+        return 1
+
+    # --info mode: show metadata from existing archives
+    if args.info:
+        for path in inputs:
+            fmt = detect_format(path)
+            print(f"\n{path}  [{fmt}]")
+            if fmt == "zip":
+                meta = read_metadata(path)
+                if meta:
+                    print(f"  Fillet version : {meta.get('fillet_version', '?')}")
+                    print(f"  Created        : {meta.get('created_utc', '?')}")
+                    print(f"  Original file  : {meta.get('original_filename', '?')}")
+                    sz = meta.get('original_size_bytes', 0)
+                    print(f"  Original size  : {sz / 1024**3:.2f} GB")
+                    print(f"  Compressed size: {Path(path).stat().st_size / 1024**2:.0f} MB")
+                    print(f"  Ratio          : {sz / max(Path(path).stat().st_size, 1):.1f}×")
+                    print(f"  Samples        : {', '.join(meta.get('samples', []))}")
+                    print(f"  Taxa           : {meta.get('taxon_count', '?')}")
+                    print(f"  Total reads    : {meta.get('total_reads', '?'):,}" if isinstance(meta.get('total_reads'), int) else f"  Total reads    : ?")
+                else:
+                    print("  (no metadata.json found in archive)")
+            else:
+                print("  (use --format zip to embed readable metadata)")
+        return 0
+
+    # Validate argument combinations
+    if args.output and len(inputs) > 1:
+        print("Error: --output can only be used with a single input file.", file=sys.stderr)
+        return 1
+    if args.output and args.outdir:
+        print("Error: --output and --outdir are mutually exclusive.", file=sys.stderr)
+        return 1
+    if args.compress_fmt not in FORMATS:
+        print(f"Error: unknown format '{args.compress_fmt}'. Choose: {FORMATS}", file=sys.stderr)
+        return 1
+
+    ext_map = {"zip": ".zip", "zst": ".zst"}
+    total = len(inputs)
+    errors = 0
+
+    for idx, src in enumerate(inputs, 1):
+        if not Path(src).exists():
+            print(f"  [{idx}/{total}] Error: not found: {src}", file=sys.stderr)
+            errors += 1
+            continue
+
+        # Determine destination
+        if args.output:
+            dst = args.output
+        elif args.outdir:
+            Path(args.outdir).mkdir(parents=True, exist_ok=True)
+            dst = str(Path(args.outdir) / (Path(src).name + ext_map[args.compress_fmt]))
+        else:
+            dst = src + ext_map[args.compress_fmt]
+
+        if Path(dst).exists() and not args.overwrite:
+            print(f"  [{idx}/{total}] Skip (exists): {dst}  (use --overwrite to replace)")
+            continue
+
+        src_size = Path(src).stat().st_size
+        _last_pct = [0]
+
+        def _prog(done: int, total_b: int, _idx=idx, _total=total, _src=src) -> None:
+            pct = int(done / max(total_b, 1) * 100)
+            if pct >= _last_pct[0] + 5:
+                _last_pct[0] = pct
+                print(f"\r  [{_idx}/{_total}] Compressing {Path(_src).name}  {pct:3d}%", end="", flush=True)
+
+        print(f"  [{idx}/{total}] Compressing {Path(src).name}  ({src_size / 1024**3:.2f} GB → {args.compress_fmt}) ...", end="", flush=True)
+        t0 = time.time()
+        try:
+            out = compress(src, dst=dst, fmt=args.compress_fmt, level=args.level, progress=_prog)
+            elapsed = time.time() - t0
+            out_size = Path(out).stat().st_size
+            ratio = src_size / max(out_size, 1)
+            print(f"\r  [{idx}/{total}] {Path(src).name}  →  {Path(out).name}  "
+                  f"({src_size / 1024**3:.2f} GB → {out_size / 1024**2:.0f} MB  "
+                  f"{ratio:.1f}×  in {elapsed:.1f}s)")
+        except Exception as exc:
+            print(f"\r  [{idx}/{total}] Error: {exc}", file=sys.stderr)
+            errors += 1
+
+    if errors:
+        print(f"\n{errors} error(s) occurred.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_decompress(args: argparse.Namespace) -> int:
+    """Decompress one or more compressed Fillet archives."""
+    import glob as _glob
+    from .compress import decompress, detect_format
+
+    inputs = []
+    for pattern in args.input:
+        expanded = _glob.glob(pattern)
+        inputs.extend(expanded if expanded else [pattern])
+
+    if not inputs:
+        print("Error: no input files found.", file=sys.stderr)
+        return 1
+    if args.output and len(inputs) > 1:
+        print("Error: --output can only be used with a single input file.", file=sys.stderr)
+        return 1
+
+    total = len(inputs)
+    errors = 0
+
+    for idx, src in enumerate(inputs, 1):
+        if not Path(src).exists():
+            print(f"  [{idx}/{total}] Error: not found: {src}", file=sys.stderr)
+            errors += 1
+            continue
+
+        fmt = detect_format(src)
+        if fmt == "unknown":
+            print(f"  [{idx}/{total}] Error: unrecognised format: {src}", file=sys.stderr)
+            errors += 1
+            continue
+
+        # Determine destination path
+        dst_arg = args.output if (args.output and idx == 1) else None
+        dst_dir = args.outdir
+
+        # Check if output would overwrite
+        if dst_arg:
+            dst_check = dst_arg
+        else:
+            from .compress import _original_name_from_archive
+            name = _original_name_from_archive(src, None)
+            check_dir = dst_dir if dst_dir else str(Path(src).parent)
+            dst_check = str(Path(check_dir) / name)
+
+        if Path(dst_check).exists() and not args.overwrite:
+            print(f"  [{idx}/{total}] Skip (exists): {dst_check}  (use --overwrite to replace)")
+            continue
+
+        src_size = Path(src).stat().st_size
+        _last_pct = [0]
+
+        def _prog(done: int, total_b: int, _idx=idx, _total=total, _src=src) -> None:
+            pct = int(done / max(total_b, 1) * 100)
+            if pct >= _last_pct[0] + 5:
+                _last_pct[0] = pct
+                print(f"\r  [{_idx}/{_total}] Decompressing {Path(_src).name}  {pct:3d}%", end="", flush=True)
+
+        print(f"  [{idx}/{total}] Decompressing {Path(src).name}  ({src_size / 1024**2:.0f} MB) ...", end="", flush=True)
+        t0 = time.time()
+        try:
+            out = decompress(src, dst=dst_arg or dst_dir, progress=_prog)
+            elapsed = time.time() - t0
+            out_size = Path(out).stat().st_size
+            print(f"\r  [{idx}/{total}] {Path(src).name}  →  {Path(out).name}  "
+                  f"({src_size / 1024**2:.0f} MB → {out_size / 1024**3:.2f} GB  "
+                  f"in {elapsed:.1f}s)")
+        except Exception as exc:
+            print(f"\r  [{idx}/{total}] Error: {exc}", file=sys.stderr)
+            errors += 1
+
+    if errors:
+        print(f"\n{errors} error(s) occurred.", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -2950,6 +3203,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"NT accession index written: {out}", file=__import__("sys").stderr)
         return 0
+    if args.cmd == "compress":
+        return cmd_compress(args)
+    if args.cmd == "decompress":
+        return cmd_decompress(args)
     if args.cmd == "export-unassigned":
         return cmd_export_unassigned(args)
     if args.cmd == "versions":
