@@ -1,0 +1,2045 @@
+"""Fillet Community Analysis Panel — multi-plot workspace for aDNA community ecology.
+
+Provides the "Community Analysis" tab inside the main AnalysisPanel.  Features:
+  - Scope wizard (kingdom × rank × authenticity × min-reads filter)
+  - sedaDNA mode (defaults to Horn-Morisita distance; Bray-Curtis otherwise)
+  - 1×1 / 1×2 / 2×1 / 2×2 multi-plot canvas
+  - 9 chart types with per-slot options
+  - Sample grouping from batch metadata or user-supplied CSV
+  - Group confidence ellipses, convex hulls, biplot arrows, envfit vectors
+  - PERMANOVA / ANOSIM / betadisper stats bar (background thread)
+  - SIMPER contribution chart
+  - Extended alpha diversity (Shannon, Simpson, Pielou J′, Chao1, ACE, Fisher α,
+    Good's coverage, Observed richness) with Kruskal-Wallis significance brackets
+  - Rarefaction curves with plateau detection
+  - Sample metadata import dialog + template generator
+  - Scope preset library
+  - Rich per-control tooltips (help buttons)
+  - Export: PNG / SVG / PDF per slot or all slots; count matrix; stats TSV
+"""
+from __future__ import annotations
+
+import json
+import os
+import io
+import math
+import csv
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from qtpy.QtWidgets import (
+    QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QSplitter,
+    QLabel, QPushButton, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox,
+    QFileDialog, QSizePolicy, QFrame, QDialog, QDialogButtonBox,
+    QTableWidget, QTableWidgetItem, QGroupBox, QScrollArea, QToolButton,
+    QMessageBox, QTextEdit, QTabWidget, QLineEdit, QAbstractItemView,
+    QListWidget, QListWidgetItem, QColorDialog, QMenu, QAction,
+    QApplication,
+)
+from qtpy.QtCore import Qt, QThread, Signal, QTimer
+from qtpy.QtGui import QColor, QFont, QIcon, QPixmap, QCursor
+
+from .community_engine import (
+    CommunityScope, SampleGroupRegistry,
+    build_kingdom_map, build_scoped_matrix,
+    compute_distance, alpha_diversity, rarefaction_curve, rarefaction_plateau,
+    run_pcoa, run_nmds, run_permanova, run_anosim, run_betadisper,
+    run_simper, species_scores, run_envfit, alpha_significance,
+    KINGDOM_FILTER_LABELS, RANK_FILTER_LABELS, AUTH_FILTER_LABELS,
+    DISTANCE_METRICS, ALPHA_METRICS, SCOPE_PRESETS,
+)
+
+# ── Matplotlib imports ────────────────────────────────────────────────────────
+try:
+    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+    import matplotlib.pyplot as plt
+    import matplotlib.colors as mcolors
+    import matplotlib.patches as mpatches
+    from matplotlib.figure import Figure
+    _MPL_OK = True
+except ImportError:
+    _MPL_OK = False
+
+# ── Chart catalogue for community slots ───────────────────────────────────────
+_COMMUNITY_CHARTS: List[Tuple[str, str]] = [
+    ("PCoA",              "Principal Coordinates Analysis (Bray-Curtis or selectable distance)"),
+    ("NMDS",              "Non-metric MDS — preserves rank-order of distances (preferred for non-linear structure)"),
+    ("PCA",               "Principal Component Analysis on Hellinger-transformed counts"),
+    ("Alpha Diversity",   "Per-sample diversity (Shannon, Simpson, Pielou J′, Chao1, ACE, …)"),
+    ("Rarefaction",       "Species accumulation by read depth; plateau detection"),
+    ("SIMPER",            "Taxa contributing most to between-group Bray-Curtis dissimilarity"),
+    ("Stacked Bar",       "Proportional community composition stacked by taxon"),
+    ("Heatmap",           "Taxa × samples read-count heatmap"),
+    ("Bubble Plot",       "Grid: taxon vs sample; bubble area ∝ reads"),
+]
+_CHART_NAMES = [c[0] for c in _COMMUNITY_CHARTS]
+
+# ── Tooltip texts ─────────────────────────────────────────────────────────────
+_TT: Dict[str, str] = {
+    "scope_kingdom": (
+        "<b>Kingdom / Clade Filter</b><br>"
+        "Restrict the analysis to taxa within a specific group.<br>"
+        "<i>All organisms</i>: no filter — includes bacteria, archaea, eukaryotes, viruses.<br>"
+        "<i>Bacteria / Eukaryotes / etc.</i>: only taxa whose lineage passes through that clade.<br>"
+        "<b>aDNA note:</b> Consider comparing bacteria-only vs eukaryotes-only PCoA — "
+        "the community structure drivers are often kingdom-specific."
+    ),
+    "scope_rank": (
+        "<b>Rank Filter</b><br>"
+        "Only include taxa at or below the selected rank level.<br>"
+        "<i>Genus and below</i> (default): includes genus, species, and subspecies. "
+        "Removes phylum/class hits that are too broad for community analysis.<br>"
+        "<i>Species only</i>: maximum specificity; may lose many aDNA assignments with insufficient resolution.<br>"
+        "<b>Leaf-priority</b> is on by default: if a species is reported, its parent genus "
+        "is suppressed to avoid double-counting."
+    ),
+    "scope_auth": (
+        "<b>Authenticity Filter</b><br>"
+        "Only include taxa that meet the selected authentication threshold.<br>"
+        "<i>Supported (Tier 1–3)</i> (default): authenticated taxa — sufficient evidence "
+        "to be a genuine ancient DNA signal.<br>"
+        "<i>All assigned</i>: includes everything including very low-confidence hits "
+        "(not recommended for publication-grade analysis).<br>"
+        "<b>aDNA note:</b> For community composition, Tier 1–3 is usually the best balance "
+        "between sensitivity and specificity."
+    ),
+    "scope_sedadna": (
+        "<b>sedaDNA Mode</b><br>"
+        "When enabled, changes the default distance metric to <b>Horn-Morisita</b>, "
+        "which outperforms Bray-Curtis for sedimentary ancient DNA in a 2025 ISME "
+        "Communications benchmark of 464 metric/ordination combinations.<br>"
+        "Bray-Curtis was never among the top performers for degraded DNA — Horn-Morisita "
+        "is more robust to unequal sequencing depth and preservation heterogeneity."
+    ),
+    "grouping": (
+        "<b>Sample Grouping</b><br>"
+        "Groups samples by a metadata field for coloring/shaping ordination points "
+        "and for statistical tests (PERMANOVA, ANOSIM, SIMPER).<br>"
+        "<i>site_name</i>: color by collection site — for spatial comparisons.<br>"
+        "<i>batch_id</i>: color by sequencing batch — check for batch effects.<br>"
+        "<i>age_BP_bin</i>: color by age quartile — temporal succession analysis.<br>"
+        "<i>Manual groups</i>: define groups manually via the Edit button.<br>"
+        "<b>Tip:</b> Import sample metadata from your batch TSV or a custom CSV."
+    ),
+    "pcoa": (
+        "<b>PCoA — Principal Coordinates Analysis</b><br>"
+        "Embeds samples in low-dimensional space preserving pairwise distances. "
+        "Axis % = variance explained. Best with a biologically meaningful distance "
+        "(Bray-Curtis, Horn-Morisita).<br>"
+        "<b>aDNA note:</b> Horn-Morisita (sedaDNA mode) is recommended — outperforms "
+        "Bray-Curtis for degraded DNA per the 2025 ISME benchmark."
+    ),
+    "nmds": (
+        "<b>NMDS — Non-metric Multidimensional Scaling</b><br>"
+        "Preserves rank-order (not magnitude) of distances. More robust than PCoA for "
+        "non-Euclidean, non-linear community data. No eigenvalues → axes have no "
+        "absolute meaning; compare sample clusters, not individual axis values.<br>"
+        "<b>Stress:</b> <0.05 excellent · <0.10 very good · <0.20 acceptable · >0.20 suspect<br>"
+        "<b>aDNA note:</b> Run 20 starts (default); convergence check included. "
+        "NMDS is the standard ordination in plant ecology and sedaDNA meta-analyses."
+    ),
+    "pca": (
+        "<b>PCA — Principal Component Analysis</b><br>"
+        "Linear method applied to Hellinger-transformed counts (√proportion), "
+        "which attenuates dominant taxa and makes raw counts suitable for Euclidean space. "
+        "Axis % = variance explained."
+    ),
+    "alpha": (
+        "<b>Alpha Diversity</b><br>"
+        "Measures diversity within each sample. Displayed as boxplots per group with "
+        "Kruskal-Wallis significance (H statistic, p-value) and Dunn's post-hoc compact "
+        "letter display (different letters = p < 0.05 after BH correction).<br>"
+        "<b>aDNA note:</b> Shannon H′ is most commonly reported; Simpson 1-D is more "
+        "robust to rare singletons (which may be false positives in aDNA). "
+        "Chao1 ⚠ is flagged — singletons in aDNA often reflect noise, not rare taxa."
+    ),
+    "rarefaction": (
+        "<b>Rarefaction Curves</b><br>"
+        "Sub-samples each sample at increasing read depths to show species discovery rate. "
+        "A flattened curve confirms sufficient coverage; a rising curve signals "
+        "incomplete community sampling.<br>"
+        "Samples not reaching plateau (slope > 0.5 sp/100 reads at 90–100% depth) "
+        "are flagged with ⚠."
+    ),
+    "simper": (
+        "<b>SIMPER — Similarity Percentages</b><br>"
+        "Decomposes between-group Bray-Curtis dissimilarity into per-taxon contributions. "
+        "Shows which taxa drive differences between two groups. Bars show average "
+        "contribution %; the ratio = avg/SD measures consistency of contribution.<br>"
+        "<b>Note:</b> SIMPER identifies contributors, not statistically significant drivers. "
+        "For significance, use PERMANOVA + IndVal (planned future feature)."
+    ),
+    "permanova": (
+        "<b>PERMANOVA — Permutational MANOVA</b><br>"
+        "Tests whether group centroids differ significantly in community space. "
+        "R² = proportion of total variance explained (effect size). "
+        "p-value from 999 permutations.<br>"
+        "<b>Assumption:</b> groups must have homogeneous within-group dispersion "
+        "(checked by betadisper below). A significant betadisper means PERMANOVA "
+        "results are ambiguous."
+    ),
+    "anosim": (
+        "<b>ANOSIM — Analysis of Similarities</b><br>"
+        "R statistic: 0 = no difference, 1 = complete separation. "
+        ">0.25 is considered meaningful ecological separation. "
+        "Less powerful than PERMANOVA but more robust to unequal dispersion."
+    ),
+    "betadisper": (
+        "<b>betadisper — Homogeneity of Dispersion</b><br>"
+        "Tests whether groups have equal within-group spread in ordination space. "
+        "p < 0.05 = unequal spread → PERMANOVA result may reflect variability "
+        "differences rather than centroid differences. "
+        "Always check betadisper before interpreting PERMANOVA."
+    ),
+    "chao1_warning": (
+        "<b>Chao1 ⚠</b><br>"
+        "Chao1 uses singletons and doubletons to estimate true richness. "
+        "In aDNA, singletons are often false positives (random alignments, "
+        "contaminants) rather than genuinely rare taxa. "
+        "Chao1 systematically over-estimates richness in aDNA samples. "
+        "Prefer ACE, Observed richness, or Shannon on authenticated taxa only."
+    ),
+    "bray_curtis": (
+        "<b>Bray-Curtis Dissimilarity</b><br>"
+        "1 − 2·min(a,b)/(a+b). Range 0 (identical) to 1 (no overlap). "
+        "Handles unequal depth well and is intuitive, but it performs poorly for "
+        "sedaDNA under DNA degradation (2025 ISME benchmark). "
+        "Use Horn-Morisita in sedaDNA mode for better results."
+    ),
+    "horn": (
+        "<b>Horn-Morisita Distance</b><br>"
+        "1 − Morisita-Horn overlap index. Robust to unequal sequencing depth and "
+        "preservation heterogeneity. Recommended for sedimentary ancient DNA "
+        "per the 2025 ISME Communications 464-combination benchmark. "
+        "Often outperforms Bray-Curtis for degraded DNA samples."
+    ),
+    "aitchison": (
+        "<b>Aitchison Distance (CLR)</b><br>"
+        "Euclidean distance after centred log-ratio transformation. "
+        "Treats compositional data correctly (relative vs absolute abundances). "
+        "Requires a pseudocount for zero entries (0.5 added here). "
+        "Good for high-throughput shotgun metagenomics where absolute counts are not meaningful."
+    ),
+    "ellipses": (
+        "<b>Group Confidence Ellipses</b><br>"
+        "95% bivariate normal confidence ellipses per group (or convex hulls). "
+        "Ellipses represent the 95% CI of the group centroid, NOT individual points. "
+        "Overlapping ellipses do not mean the groups are not significantly different — "
+        "check PERMANOVA for statistical inference."
+    ),
+    "biplot": (
+        "<b>Biplot Arrows</b><br>"
+        "Arrows show which taxa correlate most strongly with the ordination axes. "
+        "Arrow direction = which axis the taxon drives. Arrow length ∝ correlation strength (r). "
+        "Colored by kingdom (blue=Bacteria, green=Plants, red=Animals, orange=Fungi)."
+    ),
+    "envfit": (
+        "<b>envfit — Environmental Variable Fitting</b><br>"
+        "Fits a continuous metadata variable (age, depth, latitude) onto the ordination "
+        "as a vector. Arrow direction = increasing variable. Length ∝ correlation strength (r²). "
+        "p-value from 999 permutations. "
+        "A significant envfit result means the variable correlates with community turnover."
+    ),
+}
+
+# Kingdom colors for biplot arrows
+_KINGDOM_COLORS = {
+    "Bacteria": "#4e79a7",
+    "Archaea":  "#f28e2b",
+    "Eukaryota": "#59a14f",
+    "Viridiplantae": "#76b7b2",
+    "Metazoa":  "#e15759",
+    "Fungi":    "#edc948",
+    "Viruses":  "#b07aa1",
+    "": "#9e9e9e",
+}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Small UI helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _lbl(text: str, bold: bool = False) -> QLabel:
+    l = QLabel(text)
+    if bold:
+        f = l.font()
+        f.setBold(True)
+        l.setFont(f)
+    l.setStyleSheet("color: #c0cfe0;")
+    return l
+
+
+def _vsep() -> QFrame:
+    f = QFrame()
+    f.setFrameShape(QFrame.VLine)
+    f.setFrameShadow(QFrame.Sunken)
+    f.setFixedWidth(2)
+    f.setStyleSheet("background: #2c3a4a;")
+    return f
+
+
+def _hsep() -> QFrame:
+    f = QFrame()
+    f.setFrameShape(QFrame.HLine)
+    f.setFrameShadow(QFrame.Sunken)
+    f.setFixedHeight(2)
+    f.setStyleSheet("background: #2c3a4a;")
+    return f
+
+
+class _HelpButton(QToolButton):
+    """Small (?) button that shows a rich tooltip popup."""
+    def __init__(self, tooltip_html: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setText("?")
+        self.setFixedSize(18, 18)
+        self.setStyleSheet(
+            "QToolButton { background: #2c3a4a; color: #7890a0; "
+            "border: 1px solid #3d5060; border-radius: 9px; font-size: 9px; font-weight: bold; }"
+            "QToolButton:hover { color: #64b5f6; border-color: #64b5f6; }"
+        )
+        self.setToolTip(tooltip_html)
+        self.setToolTipDuration(10000)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Background stats worker
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _StatsWorker(QThread):
+    """Compute PERMANOVA / ANOSIM / betadisper in background."""
+    result_ready = Signal(dict)
+
+    def __init__(self, D, groups, n_perm=999):
+        super().__init__()
+        self._D = D
+        self._groups = groups
+        self._n_perm = n_perm
+
+    def run(self) -> None:
+        out = {}
+        try:
+            out["permanova"] = run_permanova(self._D, self._groups, self._n_perm)
+        except Exception as e:
+            out["permanova"] = {"error": str(e)}
+        try:
+            out["anosim"] = run_anosim(self._D, self._groups, min(self._n_perm, 499))
+        except Exception as e:
+            out["anosim"] = {"error": str(e)}
+        try:
+            out["betadisper"] = run_betadisper(self._D, self._groups)
+        except Exception as e:
+            out["betadisper"] = None
+        self.result_ready.emit(out)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Metadata import dialog
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _MetadataImportDialog(QDialog):
+    """Import sample metadata from a CSV/TSV, or generate a template."""
+
+    _COLUMNS = [
+        ("library_id",      "Library/Sample ID (required — must match sample names in Fillet)"),
+        ("sample_id",       "Biological sample ID (may differ from library_id)"),
+        ("site_name",       "Site or locality name"),
+        ("batch_id",        "Sequencing batch identifier"),
+        ("library_type",    "shotgun | enriched | amplicon"),
+        ("control_type",    "sample | extraction_blank | library_blank | field_blank"),
+        ("sample_age_type", "ancient | modern"),
+        ("age_BP",          "Estimated age in years Before Present (numeric)"),
+        ("age_uncertainty", "Age uncertainty ± years (numeric)"),
+        ("latitude",        "Latitude decimal degrees (numeric)"),
+        ("longitude",       "Longitude decimal degrees (numeric)"),
+        ("depth_cm",        "Depth in core/section in cm (numeric)"),
+        ("notes",           "Free-text notes"),
+    ]
+
+    metadata_imported = Signal(dict)  # sample_id → metadata dict
+
+    def __init__(self, current_samples: List[str], parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Import Sample Metadata")
+        self.setMinimumSize(600, 400)
+        self._samples = list(current_samples)
+        self._imported: Dict[str, Dict[str, Any]] = {}
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+
+        # Instructions
+        lay.addWidget(_lbl(
+            "Import metadata from a CSV/TSV file, or generate a blank template to fill in."
+        ))
+
+        # Button row
+        btn_row = QHBoxLayout()
+        btn_import = QPushButton("Browse for CSV/TSV…")
+        btn_import.clicked.connect(self._import_file)
+        btn_row.addWidget(btn_import)
+
+        btn_tmpl = QPushButton("Generate Template…")
+        btn_tmpl.setToolTip("Creates a template TSV pre-filled with your current sample names.")
+        btn_tmpl.clicked.connect(self._generate_template)
+        btn_row.addWidget(btn_tmpl)
+        btn_row.addStretch()
+        lay.addLayout(btn_row)
+
+        lay.addWidget(_hsep())
+
+        # Preview table
+        lay.addWidget(_lbl("Preview:"))
+        self._table = QTableWidget(0, len(self._COLUMNS))
+        self._table.setHorizontalHeaderLabels([c[0] for c in self._COLUMNS])
+        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._table.setSelectionMode(QAbstractItemView.SingleSelection)
+        lay.addWidget(self._table, 1)
+
+        self._status = QLabel("")
+        self._status.setStyleSheet("color: #7890a0; font-size: 9px;")
+        lay.addWidget(self._status)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(self._on_ok)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def _import_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Metadata File", "", "Metadata files (*.csv *.tsv *.txt);;All files (*)"
+        )
+        if not path:
+            return
+        try:
+            self._load_file(path)
+        except Exception as e:
+            QMessageBox.warning(self, "Import error", str(e))
+
+    def _load_file(self, path: str) -> None:
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            sample = f.read(4096)
+            f.seek(0)
+            dialect = csv.Sniffer().sniff(sample, delimiters=",\t")
+            reader = csv.DictReader(f, dialect=dialect)
+            rows = list(reader)
+
+        if not rows:
+            raise ValueError("File is empty or has no data rows.")
+
+        # Normalize column names (case-insensitive)
+        norm_rows = []
+        for row in rows:
+            norm_rows.append({k.strip().lower().replace(" ", "_"): v.strip()
+                               for k, v in row.items()})
+
+        # Build metadata dict
+        imported: Dict[str, Dict[str, Any]] = {}
+        for row in norm_rows:
+            lid = row.get("library_id") or row.get("sample_id") or row.get("id")
+            if not lid:
+                continue
+            imported[lid] = dict(row)
+
+        self._imported = imported
+        self._populate_table(norm_rows)
+        self._status.setText(
+            f"Loaded {len(imported)} samples from {os.path.basename(path)}"
+        )
+
+    def _populate_table(self, rows: List[Dict[str, str]]) -> None:
+        col_keys = [c[0] for c in self._COLUMNS]
+        self._table.setRowCount(len(rows))
+        for ri, row in enumerate(rows):
+            for ci, key in enumerate(col_keys):
+                self._table.setItem(ri, ci, QTableWidgetItem(row.get(key, "")))
+
+    def _generate_template(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Save template to folder")
+        if not folder:
+            return
+        path = os.path.join(folder, "fillet_sample_metadata_template.tsv")
+        col_keys = [c[0] for c in self._COLUMNS]
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f, delimiter="\t")
+            # Header row with column names
+            writer.writerow(col_keys)
+            # Comment row (second row, starts with #)
+            writer.writerow(["# " + c[1] for c in self._COLUMNS])
+            # One row per current sample
+            for sid in self._samples:
+                row = [sid] + [""] * (len(col_keys) - 1)
+                writer.writerow(row)
+        QMessageBox.information(
+            self, "Template saved",
+            f"Template saved to:\n{path}\n\n"
+            f"Fill in the metadata columns and re-import the file."
+        )
+        # Open the folder
+        try:
+            import subprocess
+            subprocess.Popen(["xdg-open", folder])
+        except Exception:
+            pass
+
+    def _on_ok(self) -> None:
+        if self._imported:
+            self.metadata_imported.emit(self._imported)
+        self.accept()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Group editor dialog
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _GroupEditorDialog(QDialog):
+    """Define manual sample groups with custom names, colors, and shapes."""
+
+    groups_changed = Signal(dict)  # group_name → [sample_ids]
+
+    _SHAPES = ["● Circle", "■ Square", "▲ Triangle up", "▼ Triangle down",
+               "◆ Diamond", "✦ Star", "+ Plus", "× Cross", "⬟ Pentagon",
+               "⬡ Hexagon"]
+    _SHAPE_CODES = ["o", "s", "^", "v", "D", "*", "P", "X", "p", "h"]
+
+    def __init__(self, samples: List[str],
+                 current_groups: Dict[str, List[str]],
+                 parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Edit Sample Groups")
+        self.setMinimumSize(700, 480)
+        self._samples = list(samples)
+        self._groups: Dict[str, List[str]] = {k: list(v) for k, v in current_groups.items()}
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        lay = QHBoxLayout(self)
+
+        # Left: sample list
+        left = QVBoxLayout()
+        left.addWidget(_lbl("Samples (drag to group):"))
+        self._sample_list = QListWidget()
+        self._sample_list.setDragEnabled(True)
+        for sid in self._samples:
+            it = QListWidgetItem(sid)
+            it.setData(Qt.UserRole, sid)
+            self._sample_list.addItem(it)
+        left.addWidget(self._sample_list)
+        lay.addLayout(left, 1)
+
+        # Center: group list
+        center = QVBoxLayout()
+        center.addWidget(_lbl("Groups:"))
+        self._group_list = QListWidget()
+        self._group_list.currentRowChanged.connect(self._on_group_selected)
+        center.addWidget(self._group_list, 1)
+
+        btn_row = QHBoxLayout()
+        btn_add = QPushButton("+ New Group")
+        btn_add.clicked.connect(self._add_group)
+        btn_del = QPushButton("− Remove")
+        btn_del.clicked.connect(self._del_group)
+        btn_row.addWidget(btn_add)
+        btn_row.addWidget(btn_del)
+        center.addLayout(btn_row)
+        lay.addLayout(center, 1)
+
+        # Right: group properties
+        right = QVBoxLayout()
+        right.addWidget(_lbl("Group properties:"))
+        self._prop_name = QLineEdit()
+        self._prop_name.setPlaceholderText("Group name")
+        self._prop_name.textChanged.connect(self._on_name_changed)
+        right.addWidget(self._prop_name)
+
+        col_row = QHBoxLayout()
+        col_row.addWidget(_lbl("Color:"))
+        self._color_btn = QPushButton("  ")
+        self._color_btn.setFixedSize(32, 22)
+        self._color_btn.clicked.connect(self._pick_color)
+        col_row.addWidget(self._color_btn)
+        col_row.addStretch()
+        right.addLayout(col_row)
+
+        right.addWidget(_lbl("Members (current group):"))
+        self._member_list = QListWidget()
+        self._member_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        right.addWidget(self._member_list, 1)
+
+        btn_row2 = QHBoxLayout()
+        btn_add_m = QPushButton("← Add selected samples")
+        btn_add_m.clicked.connect(self._add_members)
+        btn_rem_m = QPushButton("× Remove selected")
+        btn_rem_m.clicked.connect(self._rem_members)
+        btn_row2.addWidget(btn_add_m)
+        btn_row2.addWidget(btn_rem_m)
+        right.addLayout(btn_row2)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(self._on_ok)
+        btns.rejected.connect(self.reject)
+        right.addWidget(btns)
+        lay.addLayout(right, 1)
+
+        self._refresh_group_list()
+        self._current_group: Optional[str] = None
+        self._group_colors: Dict[str, str] = {}
+
+    def _refresh_group_list(self) -> None:
+        self._group_list.clear()
+        for g in self._groups:
+            it = QListWidgetItem(f"{g}  ({len(self._groups[g])} samples)")
+            it.setData(Qt.UserRole, g)
+            self._group_list.addItem(it)
+
+    def _on_group_selected(self, row: int) -> None:
+        if row < 0:
+            return
+        item = self._group_list.item(row)
+        if item is None:
+            return
+        g = item.data(Qt.UserRole)
+        self._current_group = g
+        self._prop_name.blockSignals(True)
+        self._prop_name.setText(g)
+        self._prop_name.blockSignals(False)
+        c = self._group_colors.get(g, "#4e79a7")
+        self._color_btn.setStyleSheet(f"background: {c};")
+        self._member_list.clear()
+        for sid in self._groups.get(g, []):
+            self._member_list.addItem(QListWidgetItem(sid))
+
+    def _on_name_changed(self, new_name: str) -> None:
+        g = self._current_group
+        if g is None or g == new_name or not new_name.strip():
+            return
+        # Rename in-place
+        members = self._groups.pop(g, [])
+        color = self._group_colors.pop(g, "#4e79a7")
+        new_name = new_name.strip()
+        self._groups[new_name] = members
+        self._group_colors[new_name] = color
+        self._current_group = new_name
+        self._refresh_group_list()
+
+    def _pick_color(self) -> None:
+        c = QColorDialog.getColor(
+            QColor(self._group_colors.get(self._current_group or "", "#4e79a7")),
+            self, "Group color"
+        )
+        if c.isValid() and self._current_group:
+            self._group_colors[self._current_group] = c.name()
+            self._color_btn.setStyleSheet(f"background: {c.name()};")
+
+    def _add_group(self) -> None:
+        name = f"Group {len(self._groups) + 1}"
+        self._groups[name] = []
+        self._refresh_group_list()
+
+    def _del_group(self) -> None:
+        if self._current_group:
+            self._groups.pop(self._current_group, None)
+            self._current_group = None
+            self._refresh_group_list()
+
+    def _add_members(self) -> None:
+        if not self._current_group:
+            return
+        for item in self._sample_list.selectedItems():
+            sid = item.data(Qt.UserRole)
+            if sid not in self._groups[self._current_group]:
+                self._groups[self._current_group].append(sid)
+        self._on_group_selected(self._group_list.currentRow())
+
+    def _rem_members(self) -> None:
+        if not self._current_group:
+            return
+        to_remove = {item.text() for item in self._member_list.selectedItems()}
+        self._groups[self._current_group] = [
+            s for s in self._groups[self._current_group] if s not in to_remove
+        ]
+        self._on_group_selected(self._group_list.currentRow())
+
+    def _on_ok(self) -> None:
+        self.groups_changed.emit({k: v for k, v in self._groups.items() if v})
+        self.accept()
+
+    def get_colors(self) -> Dict[str, str]:
+        return dict(self._group_colors)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Individual plot slot
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _PlotSlot(QWidget):
+    """One configurable plot within the community multi-plot canvas."""
+
+    def __init__(self, slot_id: int, parent=None) -> None:
+        super().__init__(parent)
+        self._slot_id = slot_id
+        self._chart = _CHART_NAMES[0]
+        self._fig: Optional[Any] = None
+        self._canvas: Optional[Any] = None
+        # Cached data (set by parent panel)
+        self._taxa_labels: List[str] = []
+        self._mat: np.ndarray = np.zeros((0, 0), dtype=np.int64)
+        self._samples: List[str] = []
+        self._grouping: Dict[str, str] = {}
+        self._group_colors: Dict[str, str] = {}
+        self._group_shapes: Dict[str, str] = {}
+        self._kingdom_map: Dict[str, Dict[str, str]] = {}
+        self._nodes: List[dict] = []
+        self._sedadna_mode: bool = True
+        # Per-slot options
+        self._sync_scope: bool = True
+        self._distance_metric: str = "Horn-Morisita (sedaDNA)"
+        self._n_arrows: int = 0   # 0 = off
+        self._show_ellipses: bool = True
+        self._hull_mode: str = "Ellipse"  # "Ellipse" | "Hull"
+        self._show_labels: bool = True
+        self._alpha_metric: str = "Shannon H′"
+        self._envfit_field: str = "None"
+        self._envfit_values: Optional[List[float]] = None
+        self._pub_mode: bool = False
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setSpacing(2)
+
+        # Title bar
+        title_bar = QHBoxLayout()
+        self._chart_combo = QComboBox()
+        for name, desc in _COMMUNITY_CHARTS:
+            self._chart_combo.addItem(name)
+            self._chart_combo.setItemData(self._chart_combo.count() - 1, desc, Qt.ToolTipRole)
+        self._chart_combo.setFixedHeight(24)
+        self._chart_combo.currentTextChanged.connect(self._on_chart_changed)
+        title_bar.addWidget(self._chart_combo, 1)
+
+        self._sync_cb = QCheckBox("Sync")
+        self._sync_cb.setChecked(True)
+        self._sync_cb.setToolTip("Use global scope filter. Uncheck to set an independent scope for this slot.")
+        self._sync_cb.setFixedHeight(20)
+        self._sync_cb.stateChanged.connect(lambda: setattr(self, "_sync_scope", self._sync_cb.isChecked()))
+        title_bar.addWidget(self._sync_cb)
+
+        btn_export = QToolButton()
+        btn_export.setText("⊞")
+        btn_export.setFixedSize(22, 22)
+        btn_export.setToolTip("Export this plot (PNG / SVG / PDF)")
+        btn_export.clicked.connect(self._export_single)
+        title_bar.addWidget(btn_export)
+        lay.addLayout(title_bar)
+
+        # Options bar (dynamic)
+        self._opts_w = QWidget()
+        self._opts_lay = QHBoxLayout(self._opts_w)
+        self._opts_lay.setContentsMargins(0, 0, 0, 0)
+        self._opts_lay.setSpacing(4)
+        self._opts_w.setFixedHeight(28)
+        lay.addWidget(self._opts_w)
+        self._build_opts()
+
+        # Canvas
+        if _MPL_OK:
+            self._fig = Figure(figsize=(4, 3))
+            self._canvas = FigureCanvasQTAgg(self._fig)
+            self._canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            lay.addWidget(self._canvas, 1)
+        else:
+            lay.addWidget(_lbl("matplotlib not available"), 1)
+
+    def _clear_opts(self) -> None:
+        while self._opts_lay.count():
+            item = self._opts_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+    def _build_opts(self) -> None:
+        self._clear_opts()
+        chart = self._chart
+        if chart in ("PCoA", "NMDS", "PCA"):
+            self._opts_lay.addWidget(_lbl("Dist:"))
+            self._dist_combo = QComboBox()
+            for m in DISTANCE_METRICS:
+                self._dist_combo.addItem(m)
+            self._dist_combo.setCurrentText(
+                self._distance_metric if self._distance_metric in DISTANCE_METRICS
+                else DISTANCE_METRICS[0]
+            )
+            self._dist_combo.setFixedHeight(22)
+            self._dist_combo.currentTextChanged.connect(self._on_dist_changed)
+            self._opts_lay.addWidget(self._dist_combo)
+
+            self._opts_lay.addWidget(_vsep())
+            self._ellipse_cb = QCheckBox("Ellipses")
+            self._ellipse_cb.setChecked(self._show_ellipses)
+            self._ellipse_cb.setFixedHeight(20)
+            self._ellipse_cb.setToolTip(_TT["ellipses"])
+            self._ellipse_cb.stateChanged.connect(lambda v: setattr(self, "_show_ellipses", bool(v)) or self.render())
+            self._opts_lay.addWidget(self._ellipse_cb)
+
+            self._opts_lay.addWidget(_lbl("Arrows:"))
+            self._arrows_spin = QSpinBox()
+            self._arrows_spin.setRange(0, 20)
+            self._arrows_spin.setValue(self._n_arrows)
+            self._arrows_spin.setFixedSize(46, 22)
+            self._arrows_spin.setToolTip(_TT["biplot"] + "\n0 = off")
+            self._arrows_spin.valueChanged.connect(lambda v: setattr(self, "_n_arrows", v) or self.render())
+            self._opts_lay.addWidget(self._arrows_spin)
+
+            self._labels_cb = QCheckBox("Labels")
+            self._labels_cb.setChecked(self._show_labels)
+            self._labels_cb.setFixedHeight(20)
+            self._labels_cb.stateChanged.connect(lambda v: setattr(self, "_show_labels", bool(v)) or self.render())
+            self._opts_lay.addWidget(self._labels_cb)
+
+            self._opts_lay.addWidget(_HelpButton(_TT.get(chart.lower(), "")))
+
+        elif chart == "Alpha Diversity":
+            self._opts_lay.addWidget(_lbl("Metric:"))
+            self._alpha_combo = QComboBox()
+            for m in ALPHA_METRICS:
+                self._alpha_combo.addItem(m)
+            self._alpha_combo.setCurrentText(self._alpha_metric)
+            self._alpha_combo.setFixedHeight(22)
+            self._alpha_combo.currentTextChanged.connect(self._on_alpha_changed)
+            self._opts_lay.addWidget(self._alpha_combo)
+            self._opts_lay.addWidget(_HelpButton(_TT["alpha"]))
+
+        elif chart == "Rarefaction":
+            self._labels_cb2 = QCheckBox("Labels")
+            self._labels_cb2.setChecked(True)
+            self._labels_cb2.setFixedHeight(20)
+            self._opts_lay.addWidget(self._labels_cb2)
+            self._opts_lay.addWidget(_HelpButton(_TT["rarefaction"]))
+
+        elif chart == "SIMPER":
+            self._opts_lay.addWidget(_HelpButton(_TT["simper"]))
+
+        self._opts_lay.addStretch()
+
+    def _on_chart_changed(self, name: str) -> None:
+        self._chart = name
+        self._build_opts()
+        self.render()
+
+    def _on_dist_changed(self, metric: str) -> None:
+        self._distance_metric = metric
+        self.render()
+
+    def _on_alpha_changed(self, metric: str) -> None:
+        self._alpha_metric = metric
+        self.render()
+
+    def set_data(
+        self,
+        taxa_labels: List[str],
+        mat: np.ndarray,
+        samples: List[str],
+        grouping: Dict[str, str],
+        group_colors: Dict[str, str],
+        group_shapes: Dict[str, str],
+        nodes: List[dict],
+        kingdom_map: Dict[str, Dict[str, str]],
+        sedadna_mode: bool = True,
+        envfit_field: str = "None",
+        envfit_values: Optional[List[float]] = None,
+    ) -> None:
+        self._taxa_labels = taxa_labels
+        self._mat = mat
+        self._samples = samples
+        self._grouping = grouping
+        self._group_colors = group_colors
+        self._group_shapes = group_shapes
+        self._nodes = nodes
+        self._kingdom_map = kingdom_map
+        self._sedadna_mode = sedadna_mode
+        self._envfit_field = envfit_field
+        self._envfit_values = envfit_values
+        if sedadna_mode and not hasattr(self, "_dist_combo"):
+            self._distance_metric = "Horn-Morisita (sedaDNA)"
+        self.render()
+
+    def render(self) -> None:
+        if not _MPL_OK or self._fig is None:
+            return
+        bg = "#0d1117" if not self._pub_mode else "white"
+        self._fig.clear()
+        self._fig.set_facecolor(bg)
+        if self._mat.size == 0 or len(self._samples) == 0:
+            ax = self._fig.add_subplot(111)
+            ax.set_facecolor(bg)
+            ax.text(0.5, 0.5, "No data\n(check scope / loaded file)",
+                    ha="center", va="center", transform=ax.transAxes,
+                    color="#7890a0", fontsize=9)
+            ax.set_axis_off()
+            self._canvas.draw()
+            return
+        try:
+            fn = {
+                "PCoA":           self._render_pcoa,
+                "NMDS":           self._render_nmds,
+                "PCA":            self._render_pca,
+                "Alpha Diversity": self._render_alpha,
+                "Rarefaction":    self._render_rarefaction,
+                "SIMPER":         self._render_simper,
+                "Stacked Bar":    self._render_stacked_bar,
+                "Heatmap":        self._render_heatmap,
+                "Bubble Plot":    self._render_bubble,
+            }.get(self._chart)
+            if fn:
+                fn()
+        except Exception as exc:
+            ax = self._fig.add_subplot(111)
+            ax.text(0.5, 0.5, f"Render error:\n{exc}",
+                    ha="center", va="center", transform=ax.transAxes,
+                    color="#e03838", fontsize=8)
+            ax.set_axis_off()
+        try:
+            self._fig.tight_layout(pad=0.8)
+        except Exception:
+            pass
+        self._canvas.draw()
+
+    # ── Axis styling ──────────────────────────────────────────────────────────
+
+    def _ax_style(self, ax) -> None:
+        if self._pub_mode:
+            ax.set_facecolor("white")
+            for sp in ax.spines.values():
+                sp.set_color("#333")
+            ax.tick_params(colors="#222")
+            ax.xaxis.label.set_color("#111")
+            ax.yaxis.label.set_color("#111")
+            ax.title.set_color("#111")
+        else:
+            ax.set_facecolor("#131a28")
+            for sp in ax.spines.values():
+                sp.set_color("#2c3a4a")
+            ax.tick_params(colors="#c0cfe0")
+            ax.xaxis.label.set_color("#c0cfe0")
+            ax.yaxis.label.set_color("#c0cfe0")
+            ax.title.set_color("#e6edf3")
+
+    # ── Ordination helpers ────────────────────────────────────────────────────
+
+    def _get_dist_metric(self) -> str:
+        if hasattr(self, "_dist_combo"):
+            return self._dist_combo.currentText()
+        return self._distance_metric
+
+    def _scatter_ordination(self, ax, coords: np.ndarray, title: str,
+                            xlabel: str, ylabel: str) -> None:
+        """Draw ordination scatter with group colors, shapes, ellipses, labels."""
+        groups_list = [self._grouping.get(s, "Ungrouped") for s in self._samples]
+        unique_g = sorted(set(groups_list))
+
+        for g in unique_g:
+            idx = [i for i, gg in enumerate(groups_list) if gg == g]
+            if not idx:
+                continue
+            pts = coords[idx]
+            c = self._group_colors.get(g, "#9e9e9e")
+            m = self._group_shapes.get(g, "o")
+            ax.scatter(pts[:, 0], pts[:, 1], c=c, marker=m, s=55,
+                       edgecolors="white" if not self._pub_mode else "black",
+                       linewidths=0.5, label=g, zorder=3)
+
+            if self._show_labels:
+                for i, pt in zip(idx, pts):
+                    ax.annotate(self._samples[i], (pt[0], pt[1]),
+                                fontsize=6, color=c,
+                                xytext=(3, 3), textcoords="offset points", zorder=4)
+
+            if self._show_ellipses and len(pts) >= 3:
+                self._draw_ellipse(ax, pts, c)
+
+        # Biplot arrows
+        if self._n_arrows > 0 and self._mat.size > 0:
+            self._draw_biplot(ax, coords)
+
+        # envfit
+        if self._envfit_values and self._envfit_field != "None":
+            self._draw_envfit(ax, coords)
+
+        ax.set_xlabel(xlabel, fontsize=8)
+        ax.set_ylabel(ylabel, fontsize=8)
+        ax.set_title(title, fontsize=9, fontweight="bold")
+        if unique_g and len(unique_g) > 1:
+            ax.legend(fontsize=7, framealpha=0.6,
+                      facecolor="#1a2233" if not self._pub_mode else "white",
+                      edgecolor="#3d5060")
+        ax.axhline(0, color="#3d5060", lw=0.5, zorder=1)
+        ax.axvline(0, color="#3d5060", lw=0.5, zorder=1)
+
+    def _draw_ellipse(self, ax, pts: np.ndarray, color: str) -> None:
+        from matplotlib.patches import Ellipse
+        import matplotlib.transforms as transforms
+        mean = pts.mean(axis=0)
+        if self._hull_mode == "Hull":
+            from matplotlib.patches import Polygon
+            from scipy.spatial import ConvexHull
+            try:
+                hull = ConvexHull(pts)
+                poly = Polygon(pts[hull.vertices], closed=True,
+                               fill=True, alpha=0.08, color=color,
+                               edgecolor=color, linewidth=1, linestyle="--")
+                ax.add_patch(poly)
+            except Exception:
+                pass
+            return
+
+        # Covariance ellipse (95% CI)
+        cov = np.cov(pts.T)
+        vals, vecs = np.linalg.eigh(cov)
+        order = np.argsort(vals)[::-1]
+        vals, vecs = vals[order], vecs[:, order]
+        # chi2 2-DOF 95% quantile ≈ 5.991
+        width = 2 * math.sqrt(5.991 * max(vals[0], 0))
+        height = 2 * math.sqrt(5.991 * max(vals[1], 0))
+        angle = math.degrees(math.atan2(*vecs[:, 0][::-1]))
+        ell = Ellipse(xy=mean, width=width, height=height, angle=angle,
+                      fill=True, alpha=0.10, color=color,
+                      edgecolor=color, linewidth=1.2, linestyle="--", zorder=2)
+        ax.add_patch(ell)
+
+    def _draw_biplot(self, ax, coords: np.ndarray) -> None:
+        scores = species_scores(self._mat, coords, self._taxa_labels, self._n_arrows)
+        if not scores:
+            return
+        # Scale arrows to fit plot
+        xr = ax.get_xlim()
+        yr = ax.get_ylim()
+        if xr[1] == xr[0]:
+            scale = 1.0
+        else:
+            scale = min(abs(xr[1] - xr[0]), abs(yr[1] - yr[0])) * 0.4
+
+        for sc in scores:
+            if sc["r2_total"] < 0.1:
+                continue
+            dx = sc["r1"] * scale
+            dy = sc["r2"] * scale
+            node_idx = self._taxa_labels.index(sc["label"]) if sc["label"] in self._taxa_labels else -1
+            if node_idx >= 0 and node_idx < len(self._nodes):
+                nd = self._nodes[node_idx]
+                tid = str(nd.get("taxid", ""))
+                kinfo = (self._kingdom_map.get(tid) or {})
+                kcolor = _KINGDOM_COLORS.get(kinfo.get("superkingdom", ""), "#9e9e9e")
+            else:
+                kcolor = "#9e9e9e"
+            ax.annotate("", xy=(dx, dy), xytext=(0, 0),
+                        arrowprops=dict(arrowstyle="->", color=kcolor, lw=1.2))
+            ax.text(dx * 1.1, dy * 1.1, sc["label"], fontsize=6, color=kcolor,
+                    ha="center", va="center")
+
+    def _draw_envfit(self, ax, coords: np.ndarray) -> None:
+        vals = self._envfit_values
+        if not vals or len(vals) != len(self._samples):
+            return
+        result = run_envfit(coords[:, :2], vals, label=self._envfit_field, n_perm=199)
+        if result["r2_total"] < 0.01:
+            return
+        xr = ax.get_xlim()
+        yr = ax.get_ylim()
+        scale = min(abs(xr[1] - xr[0]), abs(yr[1] - yr[0])) * 0.45
+        vec = result["vec"]
+        dx = vec[0] * scale
+        dy = vec[1] * scale
+        p = result["p"]
+        lstyle = "-" if p < 0.05 else "--"
+        ax.annotate("", xy=(dx, dy), xytext=(0, 0),
+                    arrowprops=dict(arrowstyle="->", color="#f5c518", lw=1.8, linestyle=lstyle))
+        sig = "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "ns"
+        ax.text(dx * 1.12, dy * 1.12,
+                f"{result['label']}\n(r²={result['r2_total']:.2f}, {sig})",
+                fontsize=6, color="#f5c518", ha="center", va="center")
+
+    # ── Renderers ─────────────────────────────────────────────────────────────
+
+    def _render_pcoa(self) -> None:
+        metric = self._get_dist_metric()
+        D = compute_distance(self._mat, metric)
+        coords, var_exp = run_pcoa(D)
+        if coords.shape[1] < 2:
+            return
+        ax = self._fig.add_subplot(111)
+        self._ax_style(ax)
+        pct1 = var_exp[0] * 100 if len(var_exp) > 0 else 0
+        pct2 = var_exp[1] * 100 if len(var_exp) > 1 else 0
+        self._scatter_ordination(
+            ax, coords, f"PCoA — {metric}",
+            f"PC1 ({pct1:.1f}%)", f"PC2 ({pct2:.1f}%)"
+        )
+
+    def _render_nmds(self) -> None:
+        metric = self._get_dist_metric()
+        D = compute_distance(self._mat, metric)
+        n = D.shape[0]
+        if n < 3:
+            return
+        coords, stress = run_nmds(D)
+        ax = self._fig.add_subplot(111)
+        self._ax_style(ax)
+        # Stress badge
+        stress_color = ("#27ae60" if stress < 0.1 else
+                        "#f39c12" if stress < 0.2 else "#e74c3c")
+        stress_label = (f"Stress = {stress:.3f} ✓" if stress < 0.2
+                        else f"Stress = {stress:.3f} ⚠")
+        ax.text(0.98, 0.02, stress_label, transform=ax.transAxes,
+                ha="right", va="bottom", fontsize=7, color=stress_color,
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="#1a2233", edgecolor=stress_color))
+        self._scatter_ordination(ax, coords, f"NMDS — {metric}", "NMDS1", "NMDS2")
+
+    def _render_pca(self) -> None:
+        # Hellinger transform → PCA
+        totals = self._mat.sum(axis=0, keepdims=True).astype(float)
+        totals[totals == 0] = 1
+        hell = np.sqrt(self._mat.astype(float) / totals)
+        # Euclidean distance in Hellinger space → run PCoA
+        from scipy.spatial.distance import pdist, squareform
+        D = squareform(pdist(hell.T, "euclidean"))
+        coords, var_exp = run_pcoa(D)
+        if coords.shape[1] < 2:
+            return
+        ax = self._fig.add_subplot(111)
+        self._ax_style(ax)
+        pct1 = var_exp[0] * 100 if len(var_exp) > 0 else 0
+        pct2 = var_exp[1] * 100 if len(var_exp) > 1 else 0
+        self._scatter_ordination(
+            ax, coords, "PCA (Hellinger)",
+            f"PC1 ({pct1:.1f}%)", f"PC2 ({pct2:.1f}%)"
+        )
+
+    def _render_alpha(self) -> None:
+        metric = self._alpha_metric
+        vals = alpha_diversity(self._mat, metric)
+        groups_list = [self._grouping.get(s, "Ungrouped") for s in self._samples]
+        unique_g = sorted(set(groups_list))
+
+        ax = self._fig.add_subplot(111)
+        self._ax_style(ax)
+
+        # Group data
+        g_data = {g: [float(vals[i]) for i, gg in enumerate(groups_list) if gg == g]
+                  for g in unique_g}
+
+        x_pos = range(len(unique_g))
+        for xi, g in enumerate(unique_g):
+            c = self._group_colors.get(g, "#4e79a7")
+            d = g_data[g]
+            if not d:
+                continue
+            vp = ax.violinplot([d], positions=[xi], showmedians=True)
+            for part in vp["bodies"]:
+                part.set_facecolor(c)
+                part.set_alpha(0.5)
+            for part in ("cmedians", "cbars", "cmins", "cmaxes"):
+                if part in vp:
+                    vp[part].set_color(c)
+            # Jitter points
+            jitter = np.random.default_rng(42).uniform(-0.08, 0.08, len(d))
+            ax.scatter([xi + j for j in jitter], d, color=c, s=18, alpha=0.8, zorder=3)
+
+        # Significance test
+        if len(unique_g) >= 2:
+            sig = alpha_significance(g_data)
+            H, p_kw = sig["H"], sig["p_kw"]
+            letters = sig["letters"]
+            sig_text = f"H={H:.2f}, p={p_kw:.4f}"
+            ax.set_title(f"{metric}\n{sig_text}", fontsize=9)
+            # Compact letter display above each group
+            ymax = max(v for d in g_data.values() for v in d) if g_data else 1
+            for xi, g in enumerate(unique_g):
+                ltr = letters.get(g, "")
+                ax.text(xi, ymax * 1.05, ltr, ha="center", va="bottom",
+                        fontsize=8, color=self._group_colors.get(g, "#9e9e9e"))
+        else:
+            ax.set_title(metric, fontsize=9)
+
+        ax.set_xticks(list(x_pos))
+        ax.set_xticklabels(unique_g, rotation=30, ha="right", fontsize=7)
+        ax.set_ylabel(metric, fontsize=8)
+
+        # Chao1 warning
+        if "Chao1" in metric:
+            ax.text(0.01, 0.99, "⚠ Chao1 unreliable for aDNA",
+                    transform=ax.transAxes, fontsize=7, color="#f39c12",
+                    va="top", ha="left")
+
+    def _render_rarefaction(self) -> None:
+        ax = self._fig.add_subplot(111)
+        self._ax_style(ax)
+        show_labels = getattr(self, "_labels_cb2", None)
+        show_labels = show_labels.isChecked() if show_labels else True
+        rng = np.random.default_rng(42)
+
+        for j, sid in enumerate(self._samples):
+            col = self._mat[:, j]
+            depths, richness = rarefaction_curve(col, steps=25, rng=rng)
+            g = self._grouping.get(sid, "Ungrouped")
+            c = self._group_colors.get(g, "#4e79a7")
+            at_plateau = rarefaction_plateau(depths, richness)
+            lw = 1.5 if at_plateau else 1.0
+            ls = "-" if at_plateau else "--"
+            ax.plot(depths, richness, color=c, lw=lw, ls=ls, alpha=0.8)
+            if show_labels:
+                label = sid
+                if not at_plateau:
+                    label += " ⚠"
+                if depths:
+                    ax.text(depths[-1], richness[-1], label,
+                            fontsize=6, color=c, ha="left", va="center")
+
+        ax.set_xlabel("Read depth", fontsize=8)
+        ax.set_ylabel("Observed richness", fontsize=8)
+        ax.set_title("Rarefaction curves (⚠ = not at plateau)", fontsize=9)
+        ax.text(0.01, 0.99, "Solid = plateau reached  --  Dashed = not at plateau",
+                transform=ax.transAxes, fontsize=6, color="#7890a0", va="top")
+
+    def _render_simper(self) -> None:
+        groups_list = [self._grouping.get(s, "Ungrouped") for s in self._samples]
+        unique_g = sorted(set(groups_list))
+        if len(unique_g) < 2:
+            ax = self._fig.add_subplot(111)
+            self._ax_style(ax)
+            ax.text(0.5, 0.5, "Need ≥ 2 groups for SIMPER.\nSet a grouping variable.",
+                    ha="center", va="center", transform=ax.transAxes,
+                    color="#7890a0", fontsize=9)
+            ax.set_axis_off()
+            return
+
+        results = run_simper(self._mat, self._taxa_labels, groups_list, top_n=15)
+        if not results:
+            return
+
+        # Show first pair
+        pair = list(results.keys())[0]
+        entries = results[pair]
+        g1, g2 = pair
+
+        ax = self._fig.add_subplot(111)
+        self._ax_style(ax)
+
+        names = [e["taxon"] for e in entries]
+        pcts = [e["pct"] for e in entries]
+        ratios = [min(e["ratio"], 5.0) for e in entries]
+
+        y = range(len(names))
+        c1 = self._group_colors.get(g1, "#4e79a7")
+        bars = ax.barh(list(y), pcts, color=c1, alpha=0.75)
+        for bar, ratio in zip(bars, ratios):
+            alpha = 0.3 + ratio / 5.0 * 0.7
+            bar.set_alpha(alpha)
+
+        ax.set_yticks(list(y))
+        ax.set_yticklabels(names, fontsize=7)
+        ax.set_xlabel("Contribution to dissimilarity (%)", fontsize=8)
+        ax.set_title(f"SIMPER: {g1} vs {g2}", fontsize=9)
+        ax.invert_yaxis()
+
+        # Cumulative line
+        cum = np.cumsum(pcts)
+        ax2 = ax.twiny()
+        ax2.plot(cum, list(y), color="#f5c518", lw=1.2, ls="--", alpha=0.8)
+        ax2.set_xlabel("Cumulative %", fontsize=7, color="#f5c518")
+        ax2.tick_params(colors="#f5c518", labelsize=6)
+        ax2.axvline(50, color="#f5c518", lw=0.8, alpha=0.5)
+
+    def _render_stacked_bar(self) -> None:
+        ax = self._fig.add_subplot(111)
+        self._ax_style(ax)
+        mat = self._mat.astype(float)
+        totals = mat.sum(axis=0, keepdims=True)
+        totals[totals == 0] = 1
+        props = mat / totals
+        n_taxa = min(props.shape[0], 20)
+        top_idx = np.argsort(props.sum(axis=1))[::-1][:n_taxa]
+
+        palette = ["#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f",
+                   "#edc948", "#b07aa1", "#ff9da7", "#9c755f", "#bab0ac",
+                   "#17becf", "#bcbd22", "#d62728", "#9467bd", "#8c564b",
+                   "#e377c2", "#7f7f7f", "#dbdb8d", "#c5b0d5", "#c49c94"]
+
+        bottom = np.zeros(props.shape[1])
+        for k, ti in enumerate(top_idx):
+            c = palette[k % len(palette)]
+            ax.bar(range(props.shape[1]), props[ti], bottom=bottom,
+                   color=c, label=self._taxa_labels[ti] if ti < len(self._taxa_labels) else str(ti))
+            bottom += props[ti]
+
+        ax.set_xticks(range(props.shape[1]))
+        ax.set_xticklabels(self._samples, rotation=40, ha="right", fontsize=7)
+        ax.set_ylabel("Proportion", fontsize=8)
+        ax.set_title("Stacked Bar (proportions, top 20 taxa)", fontsize=9)
+        ax.set_ylim(0, 1)
+        if n_taxa <= 12:
+            ax.legend(fontsize=6, bbox_to_anchor=(1.01, 1), loc="upper left",
+                      framealpha=0.5,
+                      facecolor="#1a2233" if not self._pub_mode else "white")
+
+    def _render_heatmap(self) -> None:
+        ax = self._fig.add_subplot(111)
+        self._ax_style(ax)
+        mat = np.log1p(self._mat.astype(float))
+        n_show = min(mat.shape[0], 40)
+        top_rows = np.argsort(mat.sum(axis=1))[::-1][:n_show]
+        data = mat[top_rows]
+        labels = [self._taxa_labels[i] for i in top_rows if i < len(self._taxa_labels)]
+        cmap = "Blues" if self._pub_mode else "viridis"
+        im = ax.imshow(data, aspect="auto", cmap=cmap)
+        ax.set_xticks(range(len(self._samples)))
+        ax.set_xticklabels(self._samples, rotation=40, ha="right", fontsize=7)
+        ax.set_yticks(range(len(labels)))
+        ax.set_yticklabels(labels, fontsize=7)
+        ax.set_title("Heatmap (log1p reads, top 40 taxa)", fontsize=9)
+        try:
+            self._fig.colorbar(im, ax=ax, fraction=0.03, pad=0.02, label="log1p reads")
+        except Exception:
+            pass
+
+    def _render_bubble(self) -> None:
+        ax = self._fig.add_subplot(111)
+        self._ax_style(ax)
+        n_show = min(self._mat.shape[0], 30)
+        top_rows = np.argsort(self._mat.sum(axis=1))[::-1][:n_show]
+        labels = [self._taxa_labels[i] for i in top_rows if i < len(self._taxa_labels)]
+        data = self._mat[top_rows].astype(float)
+        dmax = data.max()
+        if dmax > 0:
+            data = data / dmax * 800
+        for yi in range(data.shape[0]):
+            for xi in range(data.shape[1]):
+                if data[yi, xi] > 0:
+                    g = self._grouping.get(self._samples[xi], "Ungrouped")
+                    c = self._group_colors.get(g, "#4e79a7")
+                    ax.scatter(xi, yi, s=data[yi, xi], color=c, alpha=0.7, zorder=3)
+        ax.set_xticks(range(len(self._samples)))
+        ax.set_xticklabels(self._samples, rotation=40, ha="right", fontsize=7)
+        ax.set_yticks(range(len(labels)))
+        ax.set_yticklabels(labels, fontsize=7)
+        ax.set_title("Bubble Plot (bubble area ∝ reads)", fontsize=9)
+        ax.set_xlim(-0.5, len(self._samples) - 0.5)
+        ax.set_ylim(-0.5, len(labels) - 0.5)
+
+    # ── Export ────────────────────────────────────────────────────────────────
+
+    def _export_single(self) -> None:
+        if self._fig is None:
+            return
+        path, filt = QFileDialog.getSaveFileName(
+            self, "Export Plot", f"community_{self._chart.lower().replace(' ', '_')}.png",
+            "PNG (*.png);;SVG (*.svg);;PDF (*.pdf)"
+        )
+        if not path:
+            return
+        ext = os.path.splitext(path)[1].lower() or ".png"
+        dpi = 300 if ext == ".png" else None
+        self._fig.savefig(path, dpi=dpi, bbox_inches="tight",
+                          facecolor=self._fig.get_facecolor())
+
+    def get_figure_bytes(self, fmt: str = "png") -> bytes:
+        if self._fig is None:
+            return b""
+        buf = io.BytesIO()
+        self._fig.savefig(buf, format=fmt, dpi=150,
+                          bbox_inches="tight", facecolor=self._fig.get_facecolor())
+        return buf.getvalue()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main Community Analysis Panel
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CommunityAnalysisPanel(QWidget):
+    """Community Analysis tab — the top-level widget added to AnalysisPanel."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._tree_data: Optional[dict] = None
+        self._all_samples: List[str] = []
+        self._all_nodes: List[dict] = []
+        self._kingdom_map: Dict[str, Dict[str, str]] = {}
+        self._scope = CommunityScope()
+        self._registry = SampleGroupRegistry()
+        self._grouping_field: str = "None"
+        self._grouping: Dict[str, str] = {}
+        self._group_colors: Dict[str, str] = {}
+        self._group_shapes: Dict[str, str] = {}
+        self._envfit_field: str = "None"
+        self._stats_worker: Optional[_StatsWorker] = None
+        self._debounce = QTimer()
+        self._debounce.setSingleShot(True)
+        self._debounce.timeout.connect(self._update_all_slots)
+        self._stats_debounce = QTimer()
+        self._stats_debounce.setSingleShot(True)
+        self._stats_debounce.timeout.connect(self._start_stats)
+        # Cached filtered matrix
+        self._taxa_labels: List[str] = []
+        self._mat: np.ndarray = np.zeros((0, 0), dtype=np.int64)
+        self._filtered_nodes: List[dict] = []
+        self._layout_mode: str = "2x2"   # "1x1" | "1x2" | "2x1" | "2x2"
+        self._slots: List[_PlotSlot] = []
+        self._build_ui()
+
+    # ── Public API ────────────────────────────────────────────────────────────
+
+    def set_data(
+        self,
+        tree_data: Optional[dict],
+        samples: List[str],
+        sample_colors: Dict[str, QColor],
+        active_samples: Optional[List[str]] = None,
+    ) -> None:
+        self._tree_data = tree_data
+        self._all_samples = list(active_samples or samples)
+        self._all_nodes = []
+        if tree_data:
+            from .community_engine import _walk_tree_all
+            _walk_tree_all(tree_data, self._all_nodes)
+        self._kingdom_map = build_kingdom_map(tree_data)
+        self._registry.set_samples(self._all_samples)
+        # Update sample selector
+        self._sample_list.clear()
+        for sid in self._all_samples:
+            it = QListWidgetItem(sid)
+            it.setCheckState(Qt.Checked)
+            self._sample_list.addItem(it)
+        # Refresh grouping field dropdown
+        self._refresh_grouping_fields()
+        self._on_scope_changed()
+
+    # ── UI construction ───────────────────────────────────────────────────────
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(4)
+
+        # Scope bar
+        root.addWidget(self._build_scope_bar())
+        root.addWidget(_hsep())
+
+        # Grouping bar + metadata
+        root.addWidget(self._build_grouping_bar())
+        root.addWidget(_hsep())
+
+        # Stats bar
+        self._stats_bar = self._build_stats_bar()
+        root.addWidget(self._stats_bar)
+        root.addWidget(_hsep())
+
+        # Layout controls
+        root.addWidget(self._build_layout_bar())
+
+        # Multi-plot canvas
+        self._canvas_widget = QWidget()
+        self._canvas_grid = QGridLayout(self._canvas_widget)
+        self._canvas_grid.setSpacing(4)
+        self._canvas_grid.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self._canvas_widget, 1)
+
+        # Export bar
+        root.addWidget(_hsep())
+        root.addWidget(self._build_export_bar())
+
+        # Build default 2x2 layout
+        self._rebuild_canvas("2x2")
+
+    def _build_scope_bar(self) -> QWidget:
+        w = QWidget()
+        w.setFixedHeight(38)
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(4, 2, 4, 2)
+        lay.setSpacing(6)
+
+        lay.addWidget(_lbl("Scope:", bold=True))
+
+        # Kingdom
+        lay.addWidget(_lbl("Kingdom:"))
+        self._kingdom_combo = QComboBox()
+        for l in KINGDOM_FILTER_LABELS:
+            self._kingdom_combo.addItem(l)
+        self._kingdom_combo.setCurrentText(self._scope.kingdom_filter)
+        self._kingdom_combo.setFixedHeight(24)
+        self._kingdom_combo.currentTextChanged.connect(self._on_scope_changed)
+        lay.addWidget(self._kingdom_combo)
+        lay.addWidget(_HelpButton(_TT["scope_kingdom"]))
+
+        lay.addWidget(_vsep())
+
+        # Rank
+        lay.addWidget(_lbl("Rank:"))
+        self._rank_combo = QComboBox()
+        for key, label in RANK_FILTER_LABELS.items():
+            self._rank_combo.addItem(label, key)
+        idx = self._rank_combo.findData(self._scope.rank_filter)
+        if idx >= 0:
+            self._rank_combo.setCurrentIndex(idx)
+        self._rank_combo.setFixedHeight(24)
+        self._rank_combo.currentIndexChanged.connect(self._on_scope_changed)
+        lay.addWidget(self._rank_combo)
+        lay.addWidget(_HelpButton(_TT["scope_rank"]))
+
+        lay.addWidget(_vsep())
+
+        # Auth
+        lay.addWidget(_lbl("Auth:"))
+        self._auth_combo = QComboBox()
+        for l in AUTH_FILTER_LABELS:
+            self._auth_combo.addItem(l)
+        self._auth_combo.setCurrentText(self._scope.auth_filter)
+        self._auth_combo.setFixedHeight(24)
+        self._auth_combo.currentTextChanged.connect(self._on_scope_changed)
+        lay.addWidget(self._auth_combo)
+        lay.addWidget(_HelpButton(_TT["scope_auth"]))
+
+        lay.addWidget(_vsep())
+
+        # Min reads
+        lay.addWidget(_lbl("Min reads:"))
+        self._min_reads_spin = QSpinBox()
+        self._min_reads_spin.setRange(1, 100)
+        self._min_reads_spin.setValue(self._scope.min_reads)
+        self._min_reads_spin.setFixedSize(52, 24)
+        self._min_reads_spin.setToolTip("Minimum direct reads a taxon must have in at least one sample.")
+        self._min_reads_spin.valueChanged.connect(self._on_scope_changed)
+        lay.addWidget(self._min_reads_spin)
+
+        lay.addWidget(_vsep())
+
+        # sedaDNA mode
+        self._sedadna_cb = QCheckBox("sedaDNA mode")
+        self._sedadna_cb.setChecked(self._scope.sedadna_mode)
+        self._sedadna_cb.setToolTip(_TT["scope_sedadna"])
+        self._sedadna_cb.stateChanged.connect(self._on_scope_changed)
+        lay.addWidget(self._sedadna_cb)
+
+        lay.addWidget(_vsep())
+
+        # Preset
+        lay.addWidget(_lbl("Preset:"))
+        self._preset_combo = QComboBox()
+        self._preset_combo.addItem("— custom —", None)
+        for p in SCOPE_PRESETS:
+            self._preset_combo.addItem(p["name"], p)
+        self._preset_combo.setFixedHeight(24)
+        self._preset_combo.currentIndexChanged.connect(self._on_preset_selected)
+        lay.addWidget(self._preset_combo)
+
+        lay.addStretch()
+
+        # Taxon count badge
+        self._scope_badge = QLabel("0 taxa")
+        self._scope_badge.setStyleSheet("color: #64b5f6; font-size: 9px;")
+        lay.addWidget(self._scope_badge)
+
+        return w
+
+    def _build_grouping_bar(self) -> QWidget:
+        w = QWidget()
+        w.setFixedHeight(38)
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(4, 2, 4, 2)
+        lay.setSpacing(6)
+
+        lay.addWidget(_lbl("Group by:", bold=True))
+
+        self._group_combo = QComboBox()
+        self._group_combo.addItem("None", "None")
+        self._group_combo.setFixedHeight(24)
+        self._group_combo.currentIndexChanged.connect(self._on_grouping_changed)
+        lay.addWidget(self._group_combo)
+        lay.addWidget(_HelpButton(_TT["grouping"]))
+
+        lay.addWidget(_vsep())
+
+        btn_edit = QPushButton("Edit groups…")
+        btn_edit.setFixedHeight(26)
+        btn_edit.clicked.connect(self._show_group_editor)
+        lay.addWidget(btn_edit)
+
+        btn_import = QPushButton("Import metadata…")
+        btn_import.setFixedHeight(26)
+        btn_import.clicked.connect(self._show_metadata_import)
+        lay.addWidget(btn_import)
+
+        lay.addWidget(_vsep())
+
+        lay.addWidget(_lbl("envfit:"))
+        self._envfit_combo = QComboBox()
+        self._envfit_combo.addItem("None", "None")
+        self._envfit_combo.setFixedHeight(24)
+        self._envfit_combo.setToolTip(_TT["envfit"])
+        self._envfit_combo.currentIndexChanged.connect(self._on_envfit_changed)
+        lay.addWidget(self._envfit_combo)
+        lay.addWidget(_HelpButton(_TT["envfit"]))
+
+        # Sample selector (collapsible)
+        lay.addWidget(_vsep())
+        lay.addWidget(_lbl("Samples:"))
+        self._sample_list = QListWidget()
+        self._sample_list.setFixedHeight(26)
+        self._sample_list.setFixedWidth(140)
+        self._sample_list.itemChanged.connect(self._on_samples_changed)
+        lay.addWidget(self._sample_list)
+
+        lay.addStretch()
+        return w
+
+    def _build_stats_bar(self) -> QWidget:
+        w = QWidget()
+        w.setFixedHeight(34)
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(4, 2, 4, 2)
+        lay.setSpacing(8)
+
+        self._stats_permanova = QLabel("PERMANOVA: —")
+        self._stats_permanova.setStyleSheet("color: #c0cfe0; font-size: 9px;")
+        self._stats_permanova.setToolTip(_TT["permanova"])
+        lay.addWidget(self._stats_permanova)
+
+        lay.addWidget(_vsep())
+
+        self._stats_anosim = QLabel("ANOSIM: —")
+        self._stats_anosim.setStyleSheet("color: #c0cfe0; font-size: 9px;")
+        self._stats_anosim.setToolTip(_TT["anosim"])
+        lay.addWidget(self._stats_anosim)
+
+        lay.addWidget(_vsep())
+
+        self._stats_betadisper = QLabel("betadisper: —")
+        self._stats_betadisper.setStyleSheet("color: #c0cfe0; font-size: 9px;")
+        self._stats_betadisper.setToolTip(_TT["betadisper"])
+        lay.addWidget(self._stats_betadisper)
+
+        lay.addWidget(_vsep())
+
+        btn_recalc = QPushButton("↻ Recalc stats")
+        btn_recalc.setFixedHeight(26)
+        btn_recalc.clicked.connect(self._start_stats)
+        lay.addWidget(btn_recalc)
+
+        lay.addWidget(_lbl("Perms:"))
+        self._n_perm_spin = QSpinBox()
+        self._n_perm_spin.setRange(99, 9999)
+        self._n_perm_spin.setValue(999)
+        self._n_perm_spin.setFixedSize(66, 24)
+        self._n_perm_spin.setToolTip("Number of permutations for PERMANOVA/ANOSIM.")
+        lay.addWidget(self._n_perm_spin)
+
+        lay.addWidget(_HelpButton(
+            _TT["permanova"] + "<br>" + _TT["anosim"] + "<br>" + _TT["betadisper"]
+        ))
+
+        lay.addStretch()
+        return w
+
+    def _build_layout_bar(self) -> QWidget:
+        w = QWidget()
+        w.setFixedHeight(30)
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(4, 0, 4, 0)
+        lay.setSpacing(4)
+        lay.addWidget(_lbl("Layout:"))
+        for mode_label, mode_key in [("1×1", "1x1"), ("1×2", "1x2"), ("2×1", "2x1"), ("2×2", "2x2")]:
+            btn = QPushButton(mode_label)
+            btn.setFixedSize(36, 24)
+            btn.setCheckable(True)
+            btn.setChecked(mode_key == "2x2")
+            btn.clicked.connect(lambda chk, m=mode_key: self._rebuild_canvas(m))
+            lay.addWidget(btn)
+            if mode_key == "2x2":
+                self._layout_btn_default = btn
+        lay.addWidget(_vsep())
+        btn_redraw = QPushButton("↻ Redraw all")
+        btn_redraw.setFixedHeight(26)
+        btn_redraw.clicked.connect(self._update_all_slots)
+        lay.addWidget(btn_redraw)
+        lay.addStretch()
+        return w
+
+    def _build_export_bar(self) -> QWidget:
+        w = QWidget()
+        w.setFixedHeight(30)
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(4, 0, 4, 0)
+        lay.setSpacing(6)
+
+        btn_all = QPushButton("Export All Plots…")
+        btn_all.setFixedHeight(26)
+        btn_all.clicked.connect(self._export_all)
+        lay.addWidget(btn_all)
+
+        btn_mat = QPushButton("Export Count Matrix")
+        btn_mat.setFixedHeight(26)
+        btn_mat.setToolTip("Save the filtered taxa × samples count matrix as a TSV file.")
+        btn_mat.clicked.connect(self._export_matrix)
+        lay.addWidget(btn_mat)
+
+        btn_stats = QPushButton("Export Stats TSV")
+        btn_stats.setFixedHeight(26)
+        btn_stats.clicked.connect(self._export_stats)
+        lay.addWidget(btn_stats)
+
+        lay.addStretch()
+        return w
+
+    # ── Canvas management ─────────────────────────────────────────────────────
+
+    def _rebuild_canvas(self, mode: str) -> None:
+        self._layout_mode = mode
+        # Clear existing slots
+        for slot in self._slots:
+            slot.hide()
+            self._canvas_grid.removeWidget(slot)
+            slot.deleteLater()
+        self._slots.clear()
+
+        configs = {
+            "1x1": [(0, 0)],
+            "1x2": [(0, 0), (0, 1)],
+            "2x1": [(0, 0), (1, 0)],
+            "2x2": [(0, 0), (0, 1), (1, 0), (1, 1)],
+        }
+        default_charts = ["PCoA", "Alpha Diversity", "NMDS", "SIMPER"]
+        positions = configs.get(mode, configs["2x2"])
+
+        for idx, (row, col) in enumerate(positions):
+            slot = _PlotSlot(idx)
+            chart = default_charts[idx] if idx < len(default_charts) else _CHART_NAMES[0]
+            slot._chart_combo.setCurrentText(chart)
+            slot._chart = chart
+            self._canvas_grid.addWidget(slot, row, col)
+            self._slots.append(slot)
+
+        self._update_all_slots()
+
+    # ── Scope and grouping management ─────────────────────────────────────────
+
+    def _current_scope(self) -> CommunityScope:
+        scope = CommunityScope(
+            kingdom_filter=self._kingdom_combo.currentText(),
+            rank_filter=self._rank_combo.currentData() or "genus_below",
+            auth_filter=self._auth_combo.currentText(),
+            min_reads=self._min_reads_spin.value(),
+            sedadna_mode=self._sedadna_cb.isChecked(),
+            leaf_priority=True,
+        )
+        return scope
+
+    def _active_samples(self) -> List[str]:
+        result = []
+        for i in range(self._sample_list.count()):
+            it = self._sample_list.item(i)
+            if it and it.checkState() == Qt.Checked:
+                result.append(it.data(Qt.UserRole) or it.text())
+        return result or self._all_samples
+
+    def _on_scope_changed(self) -> None:
+        self._debounce.start(300)
+
+    def _on_samples_changed(self) -> None:
+        self._debounce.start(300)
+
+    def _on_preset_selected(self) -> None:
+        preset = self._preset_combo.currentData()
+        if preset is None:
+            return
+        self._kingdom_combo.blockSignals(True)
+        self._rank_combo.blockSignals(True)
+        self._auth_combo.blockSignals(True)
+        self._min_reads_spin.blockSignals(True)
+        self._sedadna_cb.blockSignals(True)
+
+        self._kingdom_combo.setCurrentText(preset.get("kingdom_filter", "All organisms"))
+        idx = self._rank_combo.findData(preset.get("rank_filter", "genus_below"))
+        if idx >= 0:
+            self._rank_combo.setCurrentIndex(idx)
+        self._auth_combo.setCurrentText(preset.get("auth_filter", "Supported (Tier 1–3)"))
+        self._min_reads_spin.setValue(preset.get("min_reads", 1))
+        self._sedadna_cb.setChecked(preset.get("sedadna_mode", True))
+
+        self._kingdom_combo.blockSignals(False)
+        self._rank_combo.blockSignals(False)
+        self._auth_combo.blockSignals(False)
+        self._min_reads_spin.blockSignals(False)
+        self._sedadna_cb.blockSignals(False)
+        self._on_scope_changed()
+
+    def _rebuild_matrix(self) -> None:
+        scope = self._current_scope()
+        samples = self._active_samples()
+        taxa_labels, mat, nodes = build_scoped_matrix(
+            self._tree_data, samples, scope, self._kingdom_map
+        )
+        self._taxa_labels = taxa_labels
+        self._mat = mat
+        self._filtered_nodes = nodes
+        self._scope_badge.setText(f"{len(taxa_labels)} taxa")
+
+    def _refresh_grouping_fields(self) -> None:
+        current = self._group_combo.currentData() or "None"
+        self._group_combo.blockSignals(True)
+        self._group_combo.clear()
+        self._group_combo.addItem("None", "None")
+        self._group_combo.addItem("Manual groups", "manual")
+        available = self._registry.available_group_fields()
+        for field in available:
+            self._group_combo.addItem(field, field)
+        idx = self._group_combo.findData(current)
+        if idx >= 0:
+            self._group_combo.setCurrentIndex(idx)
+        self._group_combo.blockSignals(False)
+
+        # envfit fields
+        current_ef = self._envfit_combo.currentData() or "None"
+        self._envfit_combo.blockSignals(True)
+        self._envfit_combo.clear()
+        self._envfit_combo.addItem("None", "None")
+        for field in ["age_BP", "depth_cm", "latitude", "longitude"]:
+            vals = self._registry.get_continuous_metadata(field)
+            if vals is not None:
+                self._envfit_combo.addItem(field, field)
+        idx = self._envfit_combo.findData(current_ef)
+        if idx >= 0:
+            self._envfit_combo.setCurrentIndex(idx)
+        self._envfit_combo.blockSignals(False)
+
+    def _on_grouping_changed(self) -> None:
+        field = self._group_combo.currentData() or "None"
+        self._grouping_field = field
+        if field == "None":
+            self._grouping = {}
+            self._group_colors = {}
+            self._group_shapes = {}
+        else:
+            self._grouping = self._registry.get_grouping(field)
+            self._group_colors = self._registry.group_colors(self._grouping)
+            self._group_shapes = self._registry.group_shapes(self._grouping)
+        self._update_all_slots()
+        self._stats_debounce.start(500)
+
+    def _on_envfit_changed(self) -> None:
+        field = self._envfit_combo.currentData() or "None"
+        self._envfit_field = field
+        if field != "None":
+            samples = self._active_samples()
+            self._registry.set_samples(samples)
+            self._envfit_values = self._registry.get_continuous_metadata(field)
+        else:
+            self._envfit_values = None
+        self._update_all_slots()
+
+    # ── Slot data push ────────────────────────────────────────────────────────
+
+    def _update_all_slots(self) -> None:
+        self._rebuild_matrix()
+        samples = self._active_samples()
+        # Rebuild grouping for active samples
+        if self._grouping_field and self._grouping_field != "None":
+            self._registry.set_samples(samples)
+            self._grouping = self._registry.get_grouping(self._grouping_field)
+            self._group_colors = self._registry.group_colors(self._grouping)
+            self._group_shapes = self._registry.group_shapes(self._grouping)
+
+        envfit_vals = None
+        if self._envfit_field != "None":
+            self._registry.set_samples(samples)
+            envfit_vals = self._registry.get_continuous_metadata(self._envfit_field)
+
+        for slot in self._slots:
+            slot.set_data(
+                taxa_labels=self._taxa_labels,
+                mat=self._mat,
+                samples=samples,
+                grouping=self._grouping,
+                group_colors=self._group_colors,
+                group_shapes=self._group_shapes,
+                nodes=self._filtered_nodes,
+                kingdom_map=self._kingdom_map,
+                sedadna_mode=self._sedadna_cb.isChecked(),
+                envfit_field=self._envfit_field,
+                envfit_values=envfit_vals,
+            )
+
+        # Schedule stats if grouping is set
+        if self._grouping:
+            self._stats_debounce.start(600)
+
+    # ── Statistics worker ─────────────────────────────────────────────────────
+
+    def _start_stats(self) -> None:
+        if self._mat.size == 0:
+            return
+        if not self._grouping:
+            self._stats_permanova.setText("PERMANOVA: no grouping set")
+            self._stats_anosim.setText("ANOSIM: —")
+            self._stats_betadisper.setText("betadisper: —")
+            return
+
+        samples = self._active_samples()
+        groups = [self._grouping.get(s, "Ungrouped") for s in samples]
+        if len(set(groups)) < 2:
+            self._stats_permanova.setText("PERMANOVA: need ≥ 2 groups")
+            return
+
+        # Use default distance metric from first slot
+        metric = self._slots[0]._get_dist_metric() if self._slots else "Bray-Curtis"
+        try:
+            D = compute_distance(self._mat, metric)
+        except Exception:
+            return
+
+        n_perm = self._n_perm_spin.value()
+        self._stats_permanova.setText("PERMANOVA: computing…")
+        self._stats_anosim.setText("ANOSIM: computing…")
+        self._stats_betadisper.setText("betadisper: computing…")
+
+        if self._stats_worker and self._stats_worker.isRunning():
+            self._stats_worker.quit()
+            self._stats_worker.wait(500)
+
+        self._stats_worker = _StatsWorker(D, groups, n_perm)
+        self._stats_worker.result_ready.connect(self._on_stats_result)
+        self._stats_worker.start()
+
+    def _on_stats_result(self, out: dict) -> None:
+        perm = out.get("permanova") or {}
+        if "error" in perm:
+            self._stats_permanova.setText(f"PERMANOVA: error — {perm['error']}")
+        else:
+            R2 = perm.get("R2", 0)
+            F = perm.get("F", 0)
+            p = perm.get("p", 1)
+            sig = "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "ns"
+            self._stats_permanova.setText(
+                f"PERMANOVA: R²={R2:.3f}  F={F:.2f}  p={p:.4f} {sig}"
+            )
+            # Color code by significance
+            color = "#27ae60" if p < 0.05 else "#7890a0"
+            self._stats_permanova.setStyleSheet(f"color: {color}; font-size: 9px;")
+
+        anosim = out.get("anosim") or {}
+        if "error" in anosim:
+            self._stats_anosim.setText("ANOSIM: error")
+        else:
+            R = anosim.get("R", 0)
+            p2 = anosim.get("p", 1)
+            sig2 = "***" if p2 < 0.001 else "**" if p2 < 0.01 else "*" if p2 < 0.05 else "ns"
+            self._stats_anosim.setText(f"ANOSIM: R={R:.3f}  p={p2:.4f} {sig2}")
+            color2 = "#27ae60" if p2 < 0.05 else "#7890a0"
+            self._stats_anosim.setStyleSheet(f"color: {color2}; font-size: 9px;")
+
+        bd = out.get("betadisper")
+        if bd is None:
+            self._stats_betadisper.setText("betadisper: —")
+        else:
+            F_bd = bd.get("F", 0)
+            p_bd = bd.get("p", 1)
+            if p_bd < 0.05:
+                msg = f"betadisper: ⚠ p={p_bd:.4f} (unequal spread — interpret PERMANOVA carefully)"
+                self._stats_betadisper.setStyleSheet("color: #f39c12; font-size: 9px;")
+            else:
+                msg = f"betadisper: p={p_bd:.4f} (homogeneous spread ✓)"
+                self._stats_betadisper.setStyleSheet("color: #27ae60; font-size: 9px;")
+            self._stats_betadisper.setText(msg)
+
+    # ── Dialogs ───────────────────────────────────────────────────────────────
+
+    def _show_group_editor(self) -> None:
+        current = {}
+        if self._grouping_field == "manual":
+            current = getattr(self._registry, "_manual_groups", {})
+        dlg = _GroupEditorDialog(self._active_samples(), current, self)
+        dlg.groups_changed.connect(self._on_manual_groups_changed)
+        dlg.exec_()
+
+    def _on_manual_groups_changed(self, groups: Dict[str, List[str]]) -> None:
+        self._registry.set_manual_groups(groups)
+        # Switch grouping combo to "Manual groups"
+        idx = self._group_combo.findData("manual")
+        if idx >= 0:
+            self._group_combo.setCurrentIndex(idx)
+        else:
+            self._on_grouping_changed()
+
+    def _show_metadata_import(self) -> None:
+        dlg = _MetadataImportDialog(self._active_samples(), self)
+        dlg.metadata_imported.connect(self._on_metadata_imported)
+        dlg.exec_()
+
+    def _on_metadata_imported(self, metadata: Dict[str, Dict[str, Any]]) -> None:
+        self._registry.load_metadata(metadata)
+        self._refresh_grouping_fields()
+        QMessageBox.information(
+            self, "Metadata imported",
+            f"Imported metadata for {len(metadata)} samples.\n"
+            "Select a grouping field in the 'Group by' dropdown to use it."
+        )
+
+    # ── Export ────────────────────────────────────────────────────────────────
+
+    def _export_all(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Export plots to folder")
+        if not folder:
+            return
+        fmt_choices = {"PNG (*.png)": "png", "SVG (*.svg)": "svg", "PDF (*.pdf)": "pdf"}
+        fmt = "png"
+        for slot_idx, slot in enumerate(self._slots):
+            chart_name = slot._chart.lower().replace(" ", "_")
+            path = os.path.join(folder, f"community_{slot_idx+1}_{chart_name}.{fmt}")
+            try:
+                slot._fig.savefig(path, dpi=300 if fmt == "png" else None,
+                                  bbox_inches="tight", facecolor=slot._fig.get_facecolor())
+            except Exception as e:
+                pass
+        QMessageBox.information(self, "Exported", f"Saved {len(self._slots)} plots to:\n{folder}")
+
+    def _export_matrix(self) -> None:
+        if self._mat.size == 0:
+            QMessageBox.warning(self, "No data", "Load a database first.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save count matrix", "community_count_matrix.tsv",
+            "TSV files (*.tsv);;All files (*)"
+        )
+        if not path:
+            return
+        scope = self._current_scope()
+        samples = self._active_samples()
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f, delimiter="\t")
+            # Header comment
+            f.write(f"# Fillet community count matrix\n")
+            f.write(f"# Scope: kingdom={scope.kingdom_filter}, rank={scope.rank_filter}, "
+                    f"auth={scope.auth_filter}, min_reads={scope.min_reads}\n")
+            writer.writerow(["taxon"] + list(samples))
+            for i, label in enumerate(self._taxa_labels):
+                writer.writerow([label] + self._mat[i].tolist())
+        QMessageBox.information(self, "Saved", f"Count matrix saved to:\n{path}")
+
+    def _export_stats(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save statistics", "community_stats.tsv",
+            "TSV files (*.tsv);;All files (*)"
+        )
+        if not path:
+            return
+        lines = [
+            ["Metric", "Statistic", "Value"],
+            ["PERMANOVA", "text", self._stats_permanova.text()],
+            ["ANOSIM", "text", self._stats_anosim.text()],
+            ["betadisper", "text", self._stats_betadisper.text()],
+        ]
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f, delimiter="\t")
+            w.writerows(lines)
+        QMessageBox.information(self, "Saved", f"Stats saved to:\n{path}")

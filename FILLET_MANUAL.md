@@ -1439,6 +1439,74 @@ The **Activity Log** window (formerly "Terminal Log") displays events from the c
 
 **Loading indicator:** All loading operations — opening a `.fillet` database, switching panels, running a merge — display a spinning **BusyCursor** (the system's "busy" pointer) while in progress. This appears in addition to the status-bar progress indicator and provides immediate visual feedback on slower machines or NFS-mounted databases.
 
+### 11.X Community Analysis Tab
+
+The **Community Analysis** tab provides a complete community ecology workspace for comparing the taxonomic composition of multiple samples. It is accessible by clicking "Community Analysis" in the top tab bar of the Analysis panel (the "Exploratory" tab retains all original charts).
+
+#### Scope Wizard
+
+The scope wizard (top bar) controls which taxa enter the community matrix:
+
+- **Kingdom filter**: Restrict to a specific clade — All organisms, Bacteria, Archaea, Prokaryotes, Eukaryotes, Animals, Vertebrates, Plants, Fungi, Protists, or Viruses.
+- **Rank filter**: Include taxa at or below a rank threshold — All ranks, Class and below, Order and below, Family and below, Genus and below (default), or Species only.
+- **Auth filter**: Include only taxa that pass an authentication threshold — All assigned, Supported (Tier 1–3, default), High confidence (Tier 1–2), Strictest (Tier 1 only), Composite ≥ 0.4/0.6, Damage confirmed (≥ 0.05), or Plausible (eco_support).
+- **Min reads**: Minimum direct reads a taxon must have in at least one sample (default 1).
+- **sedaDNA mode**: When enabled, changes the default distance metric to Horn-Morisita (recommended for degraded DNA per the 2025 ISME Communications benchmark).
+- **Leaf-priority** (always on): Suppresses parent taxa when their child taxa are also present, avoiding double-counting of genera when species are reported.
+- **Presets**: 6 named scope configurations for common scenarios (Default, Soil bacteria, Megafauna, Vascular plants, Eukaryotes, Strictest).
+
+#### Sample Grouping
+
+Select a metadata field to colour/shape ordination points and to define groups for statistical tests (PERMANOVA, ANOSIM, SIMPER). Available grouping fields:
+
+| Field | Description |
+|---|---|
+| `site_name` | Geographic collection site |
+| `batch_id` | Sequencing batch |
+| `library_type` | shotgun / enriched / amplicon |
+| `control_type` | sample / blank types |
+| `age_BP_bin` | Age quartile (derived from age_BP) |
+| Manual groups | User-defined, via "Edit groups…" |
+
+To import metadata: click **"Import metadata…"** and select a CSV/TSV with a `library_id` column matching your sample names. Click **"Generate Template…"** to get a pre-filled TSV with your current sample names.
+
+#### Chart Types
+
+| Chart | Description |
+|---|---|
+| PCoA | Principal Coordinates Analysis. Axis % = variance explained. Best with Horn-Morisita (sedaDNA) or Bray-Curtis. |
+| NMDS | Non-metric MDS; preserves rank-order of distances. Stress < 0.20 required. Recommended for non-linear community structure. |
+| PCA | PCA on Hellinger-transformed counts (√proportion). |
+| Alpha Diversity | Violin + jitter plots per group. Shannon H′, Simpson 1-D, Pielou J′, Chao1 ⚠, ACE, Fisher α, Good's coverage, Observed richness. Kruskal-Wallis + compact letter display. |
+| Rarefaction | Species accumulation curves. Dashed = not at plateau (slope > 0.5 sp/100 reads). |
+| SIMPER | Taxon contributions to Bray-Curtis dissimilarity between two groups. Cumulative % line at 50%. |
+| Stacked Bar | Proportional composition stacked by taxon (top 20). |
+| Heatmap | log1p read counts, taxa × samples, top 40 taxa. |
+| Bubble Plot | Grid with bubble area ∝ reads, top 30 taxa. |
+
+The multi-plot canvas supports up to four simultaneous plots in a 1×1, 1×2, 2×1, or 2×2 grid.
+
+#### Statistics Bar
+
+PERMANOVA, ANOSIM, and betadisper are computed in a background thread and displayed above the plots:
+
+- **PERMANOVA** (Anderson 2001): F statistic, R² (effect size, 0–1), p-value from 999 permutations (adjustable). R² = proportion of total variance explained by group membership. p < 0.05 indicates significant community separation.
+- **ANOSIM** (Clarke 1993): R statistic (−1 to 1, >0.25 meaningful). More robust to unequal group dispersion than PERMANOVA.
+- **betadisper** (Anderson 2006): Tests whether groups have equal within-group spread. **p < 0.05 ⚠** = unequal spread → PERMANOVA result may reflect spread differences rather than centroid differences. Always check betadisper before interpreting PERMANOVA.
+
+#### Ordination Overlays
+
+- **Group confidence ellipses**: 95% bivariate normal confidence ellipses per group (or convex hulls). Overlapping ellipses do not mean groups are not significantly different — check PERMANOVA.
+- **Biplot arrows**: Top-N taxa correlated with ordination axes (Pearson r). Arrow direction = axis the taxon drives. Length ∝ correlation strength. Colored by kingdom.
+- **envfit vectors**: Continuous metadata variables (age_BP, depth_cm, latitude) fitted as vectors onto the ordination. Arrow direction = increasing variable; length ∝ r². Dashed = p ≥ 0.05.
+
+#### aDNA-Specific Caveats
+
+- **Horn-Morisita vs Bray-Curtis**: In a 2025 ISME Communications benchmark of 464 metric/ordination combinations on sedaDNA, Bray-Curtis was never among the best performers. Horn-Morisita is more robust to unequal sequencing depth and preservation heterogeneity. Always use sedaDNA mode (default) for ancient samples.
+- **Chao1 ⚠**: Singletons in aDNA are often false positives (random alignments, contaminants) rather than genuinely rare taxa. Chao1 systematically over-estimates richness. Prefer Shannon H′, ACE, or Observed richness.
+- **PERMANOVA + betadisper**: Both should always be reported together. A significant PERMANOVA with a significant betadisper means you cannot distinguish centroid from spread differences.
+- **Scope matters**: Use "Supported (Tier 1–3)" authentication filter (default) for community analysis — it excludes low-confidence assignments that inflate apparent diversity.
+
 ---
 
 ## 12. Multi-Sample and Batch Analysis

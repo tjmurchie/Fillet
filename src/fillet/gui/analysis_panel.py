@@ -816,6 +816,9 @@ class AnalysisPanel(QWidget):
                 self._taxa_colors.update(color_map)
             self._taxa_sel.update_taxon_colors(color_map)
         self._refresh_chart()
+        # Forward to Community Analysis tab
+        if getattr(self, "_community_panel", None) is not None:
+            self._community_panel.set_data(tree_data, samples, sample_colors, active_samples)
 
     def set_selection(self, taxids: List[str]) -> None:
         self._taxa_sel.set_auto_taxids(taxids)
@@ -862,7 +865,16 @@ class AnalysisPanel(QWidget):
     # ── UI construction ───────────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
-        root = QHBoxLayout(self)
+        # Root: tab widget — Exploratory (original charts) + Community Analysis
+        outer_lay = QVBoxLayout(self)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        outer_lay.setSpacing(0)
+        self._main_tabs = QTabWidget()
+        outer_lay.addWidget(self._main_tabs)
+
+        # ── Exploratory tab ───────────────────────────────────────────────────
+        _explore_w = QWidget()
+        root = QHBoxLayout(_explore_w)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
@@ -1115,6 +1127,19 @@ class AnalysisPanel(QWidget):
         outer_splitter.setStretchFactor(0, 0)
         outer_splitter.setStretchFactor(1, 1)
         outer_splitter.setSizes([240, 800])
+        self._main_tabs.addTab(_explore_w, "Exploratory")
+
+        # ── Community Analysis tab ────────────────────────────────────────────
+        try:
+            from .community_panel import CommunityAnalysisPanel
+            self._community_panel = CommunityAnalysisPanel()
+            self._main_tabs.addTab(self._community_panel, "Community Analysis")
+        except Exception as _ce:
+            from qtpy.QtWidgets import QLabel as _QL
+            _ph = _QL(f"Community Analysis unavailable:\n{_ce}")
+            _ph.setAlignment(Qt.AlignCenter)
+            self._community_panel = None
+            self._main_tabs.addTab(_ph, "Community Analysis")
 
         # Select first chart
         for i in range(self._chart_list.count()):

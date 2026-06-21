@@ -32,7 +32,7 @@ dependencies = []
 
 [project.optional-dependencies]
 xlsx = ["openpyxl>=3.1"]
-gui = ["qtpy>=2.4", "PyQt6>=6.4"]
+gui = ["qtpy>=2.4", "PyQt6>=6.4", "scikit-learn>=1.3", "scipy>=1.11", "numpy>=1.24", "matplotlib>=3.7"]
 test = ["pytest>=7"]
 dev = ["pytest>=7", "openpyxl>=3.1"]
 

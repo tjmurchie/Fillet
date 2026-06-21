@@ -2,9 +2,32 @@
 
 All notable changes to Fillet are documented here.
 
-## [Unreleased] — 2026-06-20
+## [Unreleased] — 2026-06-21
 
 ### Added
+
+**GUI: Community Analysis tab**
+- New "Community Analysis" tab in the Analysis panel providing a complete community ecology workspace for multi-sample comparisons.
+- **Multi-plot canvas** (1×1 / 1×2 / 2×1 / 2×2 layouts): each slot is independently configurable with its own chart type and options.
+- **9 chart types**: PCoA, NMDS, PCA (Hellinger), Alpha Diversity, Rarefaction Curves, SIMPER, Stacked Bar, Heatmap, Bubble Plot.
+- **sedaDNA-optimised defaults**: Horn-Morisita distance selected by default in sedaDNA mode, based on 2025 ISME Communications benchmark showing Horn-Morisita outperforms Bray-Curtis for degraded DNA.
+- **Scope wizard**: filter by kingdom/clade (11 options), taxonomic rank (All → Species), authentication tier (All assigned → Tier 1 only), minimum reads, and sedaDNA mode. Leaf-priority suppresses parent taxa when child taxa are present (avoids double-counting).
+- **6 scope presets**: Default, Soil bacteria, Megafauna, Vascular plants, Eukaryotes, Strictest.
+- **Sample grouping**: group samples by metadata field (site_name, batch_id, library_type, age_BP_bin, etc.), by manual groups, or no grouping. Per-group colors and markers.
+- **Metadata import wizard**: load a CSV/TSV with sample metadata, or generate a pre-filled template from current sample names.
+- **PERMANOVA / ANOSIM / betadisper stats bar**: computed in a background thread (999 permutations by default). betadisper ⚠ warning displayed when homogeneity assumption may be violated.
+- **Group confidence ellipses** (95% bivariate normal) or convex hulls per group on ordination plots.
+- **Biplot arrows**: top-N taxa correlated with ordination axes, colored by kingdom (Bacteria=blue, Animals=red, Plants=teal, Fungi=yellow).
+- **envfit**: continuous metadata variables (age_BP, depth_cm, latitude) fitted as vectors onto ordination.
+- **Alpha diversity significance**: Kruskal-Wallis + Dunn's post-hoc with Benjamini-Hochberg correction; compact letter display (a, b, ab) on boxplots.
+- **Rarefaction plateau detection**: slope-based; samples not at plateau flagged with ⚠.
+- **SIMPER cumulative %** overlay on contribution bar chart.
+- **Rich tooltips**: every metric, method, and statistical test has an in-UI explanation via (?) help buttons. Explanations cover aDNA-specific caveats (Chao1 ⚠, betadisper interpretation, Bray-Curtis vs Horn-Morisita).
+- **Export**: PNG/SVG/PDF per slot or all slots; filtered count matrix TSV; statistics TSV.
+- `scikit-learn`, `scipy`, `numpy`, `matplotlib` added to `gui` optional dependency group.
+- 83 new unit tests for `community_engine.py` covering all statistics, distance metrics, alpha diversity, ordination, and group filtering.
+
+### Added (continued)
 
 **GUI: Activity Log (formerly Terminal Log)**
 - Renamed from "Terminal Log" to "Activity Log" (window title: "Fillet – Activity Log"). Accessible via `View → Terminal Log` (Ctrl+Shift+L).
