@@ -381,29 +381,8 @@ class AuthenticationPanel(QWidget):
         sids, reads, damages, posteriors, breadths = zip(*pts)
 
         # ── Left: Classification Evidence — posterior vs reads ──────────────────
-        # Color = CT damage (0=blue → high=red); Size = breadth
-        dmg_arr = list(damages)
-        max_dmg = max(dmg_arr) if max(dmg_arr) > 0 else 0.10
-        dmg_norm = [min(1.0, d / max(max_dmg, 0.01)) for d in dmg_arr]
-        # Map damage to color: low=blue (#2980B9), mid=yellow (#c8a010), high=red (#C0392B)
-        def _dmg_color(frac: float) -> str:
-            if frac < 0.33:
-                r = int(41 + (200 - 41) * frac / 0.33)
-                g = int(128 + (160 - 128) * frac / 0.33)
-                b = int(185 + (16 - 185) * frac / 0.33)
-            elif frac < 0.66:
-                f2 = (frac - 0.33) / 0.33
-                r = int(200 + (192 - 200) * f2)
-                g = int(160 + (57 - 160) * f2)
-                b = int(16 + (43 - 16) * f2)
-            else:
-                f2 = (frac - 0.66) / 0.34
-                r = int(192)
-                g = int(57 * (1 - f2))
-                b = int(43 * (1 - f2))
-            return f"#{max(0,min(255,r)):02x}{max(0,min(255,g)):02x}{max(0,min(255,b)):02x}"
-
-        colors1 = [_dmg_color(f) for f in dmg_norm]
+        # Color = posterior (matching right scatter, zone lines, and bottom legend); Size = breadth
+        colors1 = [_posterior_color(p) for p in posteriors]
         sizes1 = [max(25, min(220, 30 + float(b) * 250)) for b in breadths]
         xs1 = list(reads)
         ys1 = list(posteriors)
@@ -440,7 +419,7 @@ class AuthenticationPanel(QWidget):
                            labelcolor=_TEXT, facecolor="#1c2a3a", edgecolor="#3a4a5e")
         if _leg1:
             _leg1.get_frame().set_linewidth(0.5)
-        ax1.text(0.98, 0.02, "size ∝ breadth\ncolor = damage", transform=ax1.transAxes,
+        ax1.text(0.98, 0.02, "size ∝ breadth\ncolor = posterior", transform=ax1.transAxes,
                  fontsize=int(5 * fs), color="#a0b8d0", ha="right", va="bottom")
 
         # ── Right: Authentication — damage vs breadth ───────────────────────────
