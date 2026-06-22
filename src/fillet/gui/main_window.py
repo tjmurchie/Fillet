@@ -5079,27 +5079,41 @@ def _open_file_with_path_bar(parent, title: str, start_dir: str, filter_str: str
     dlg.setOption(QFileDialog.DontUseNativeDialog, True)
     dlg.setFileMode(QFileDialog.ExistingFile)
 
-    # Make the built-in "Look in:" combo box directly typeable.
+    # Make the built-in "Look in:" combo box directly typeable with tab/auto-complete.
     try:
-        from qtpy.QtWidgets import QComboBox
+        from qtpy.QtWidgets import QComboBox, QCompleter
+        from qtpy.QtWidgets import QFileSystemModel
+        from qtpy.QtCore import QDir, Qt
+
         combos = dlg.findChildren(QComboBox)
         if combos:
             look_in = combos[0]  # first QComboBox = address/look-in bar
             look_in.setEditable(True)
             look_in.setInsertPolicy(QComboBox.NoInsert)
-            look_in.lineEdit().setPlaceholderText("Type or paste a path and press Enter")
-            look_in.lineEdit().setClearButtonEnabled(True)
+            le = look_in.lineEdit()
+            le.setPlaceholderText("Type or paste a path and press Enter")
+            le.setClearButtonEnabled(True)
+
+            # Filesystem completer — suggests dirs as you type, Tab completes.
+            fs_model = QFileSystemModel(dlg)
+            fs_model.setRootPath(QDir.rootPath())
+            fs_model.setFilter(QDir.AllDirs | QDir.NoDotAndDotDot)
+            completer = QCompleter(fs_model, dlg)
+            completer.setCompletionMode(QCompleter.PopupCompletion)
+            completer.setCaseSensitivity(Qt.CaseInsensitive)
+            completer.setMaxVisibleItems(12)
+            le.setCompleter(completer)
 
             def _navigate():
-                p = look_in.lineEdit().text().strip()
+                p = le.text().strip()
                 if os.path.isdir(p):
                     dlg.setDirectory(p)
                 elif os.path.isfile(p):
                     dlg.setDirectory(str(_P(p).parent))
                     dlg.selectFile(p)
 
-            look_in.lineEdit().returnPressed.connect(_navigate)
-            dlg.directoryEntered.connect(lambda d: look_in.lineEdit().setText(d))
+            le.returnPressed.connect(_navigate)
+            dlg.directoryEntered.connect(le.setText)
     except Exception:
         pass  # degrade silently — dialog still works
 
