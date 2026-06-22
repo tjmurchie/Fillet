@@ -2144,7 +2144,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         nodes_path=args.nodes,
         blast_db_dir=getattr(args, "blast_db_dir", None),
         last_db_prefix_base=getattr(args, "last_db_prefix_base", None),
-        skip_build_if_exists=bool(getattr(args, "skip_build_db", False)),
+        skip_build_if_exists=bool(getattr(args, "skip_build_db", False)) or bool(getattr(args, "resume", False)),
         custom_ref_fastas=getattr(args, "custom_ref_fasta", None) or [],
         max_seed_rank=getattr(args, "max_seed_rank", "family"),
         max_seqs_per_taxon=getattr(args, "max_seqs_per_taxon", None) or None,
