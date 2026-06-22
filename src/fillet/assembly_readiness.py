@@ -9,12 +9,25 @@ called at species level). Assembly viability thresholds are therefore applied to
 the Fillet metrics with genome-type-specific correction factors.
 
 Correction factors (diagnostic read → total mappable read estimate):
-  Mitogenome:   ×2.5  (~40% of mt positions are non-diagnostic conserved sites)
-  Chloroplast:  ×3.0  (large inverted repeats + rRNA are highly conserved)
-  Bacteria:     ×4.0  (variable by clade; conservative estimate)
-  Nuclear:      ×7.0  (most positions are conserved at species rank; very rough)
+  Mitogenome:   ×2.0  empirically calibrated: median 2.0x for animals (Lagopus, Canis)
+                       in Gargammel V0.9 benchmark (garg_up_bac_euk_damage scenario,
+                       well-classified taxa: stk<0.5, direct≥100)
+  Chloroplast:  ×3.0  limited data (1 data point: Ranunculus reptans 7.5x);
+                       3.0x is conservative given complex cpDNA repeat structure
+  Bacteria:     ×2.5  empirically calibrated: median 1.3x for well-classified bacteria,
+                       upper-quartile ~2.2x; 2.5x adds buffer for preprocessing losses
+                       (Gargammel benchmark, 10 taxa: Arthrobacter, Devosia, Pseudomonas,
+                       Muribaculum, Streptomyces, CandPseudothioglobus; Lactiplantibacillus
+                       excluded as outlier — high conservation in Lactobacillaceae genus)
+  Nuclear:      ×7.0  rough estimate only; highly variable (20-1000x range in Gargammel
+                       benchmark — most nuclear reads are LCA-elevated and assembly
+                       viability is driven by db coverage, not correction factor alone)
 
-These are calibration estimates — empirical validation pending (see ASSEMBLY_README).
+Calibration methodology (2026-06-22, Gargammel V0.9 benchmark):
+  Empirical correction = sim_reads / fillet_direct_reads for TP-exact taxa.
+  "Well-classified" subset: direct_reads ≥ 100, stack_concentration < 0.5.
+  Source: V0.9-BetaTesting/garg_up_bac_euk_damage scenario (52 GT taxa, 15 bacteria,
+  8 animals, 1 endogenous squirrel, 2 plants).
 
 Tiers
 -----
@@ -88,10 +101,10 @@ GENOME_TYPE_SIZES: Dict[str, int] = {
 # A correction of 2.5 means: (direct Fillet reads) × 2.5 ≈ reads that would
 # map if you aligned all preprocessed reads directly against the reference.
 CORRECTION_FACTORS: Dict[str, float] = {
-    "mito":        2.5,
-    "chloroplast": 3.0,
-    "bacteria":    4.0,
-    "nuclear":     7.0,
+    "mito":        2.0,   # empirical median 2.0x (Gargammel V0.9 benchmark, 2 animal taxa)
+    "chloroplast": 3.0,   # limited data; kept conservative
+    "bacteria":    2.5,   # empirical median 1.3x; 2.5x includes preprocessing buffer
+    "nuclear":     7.0,   # rough estimate; highly variable (20-1000x range in benchmark)
 }
 
 DEFAULT_THRESHOLDS: Dict[str, Dict[str, object]] = {
