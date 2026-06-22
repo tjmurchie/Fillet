@@ -302,4 +302,4 @@ Key flags:
 | `--depth-file` | CSV mapping sample IDs to sequencing depth for RPM normalization |
 
 For batch processing of multiple samples, see `fillet batch --help` and the
-[QUICKSTART.md](QUICKSTART.md) guide.
+[GETTING_STARTED.md](GETTING_STARTED.md) guide.
