@@ -5081,9 +5081,9 @@ def _open_file_with_path_bar(parent, title: str, start_dir: str, filter_str: str
 
     # Make the built-in "Look in:" combo box directly typeable with tab/auto-complete.
     try:
-        from qtpy.QtWidgets import QComboBox, QCompleter
+        from qtpy.QtWidgets import QComboBox, QCompleter, QApplication
         from qtpy.QtWidgets import QFileSystemModel
-        from qtpy.QtCore import QDir, Qt
+        from qtpy.QtCore import QDir, Qt, QObject, QEvent
 
         combos = dlg.findChildren(QComboBox)
         if combos:
@@ -5103,6 +5103,23 @@ def _open_file_with_path_bar(parent, title: str, start_dir: str, filter_str: str
             completer.setCaseSensitivity(Qt.CaseInsensitive)
             completer.setMaxVisibleItems(12)
             le.setCompleter(completer)
+
+            # The QComboBox intercepts Ctrl+V before it reaches the line edit,
+            # which causes it to paste/overwrite with the combo's own selection
+            # instead of the system clipboard. Override at the combo level.
+            class _PasteFixFilter(QObject):
+                def eventFilter(self, obj, event):
+                    if event.type() == QEvent.KeyPress:
+                        if (event.modifiers() == Qt.ControlModifier
+                                and event.key() == Qt.Key_V):
+                            text = QApplication.clipboard().text()
+                            if text:
+                                le.insert(text)
+                            return True  # consume — don't let combo handle it
+                    return False
+
+            _paste_filter = _PasteFixFilter(dlg)
+            look_in.installEventFilter(_paste_filter)
 
             def _navigate():
                 p = le.text().strip()
