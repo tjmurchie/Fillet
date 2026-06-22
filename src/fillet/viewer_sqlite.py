@@ -23,14 +23,17 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import sqlite3
+import tempfile
 import threading
 import time
 import urllib.parse
+import zipfile
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from .relic_lca import ReadAssignment, TaxonSummary, compute_damage_pattern
 from .taxonomy import Taxonomy
@@ -61,6 +64,83 @@ def _nodes_dmp_mtime_iso(nodes_dmp_path: Optional[str | Path]) -> Optional[str]:
         return None
 
 
+# ── zip-container helpers ─────────────────────────────────────────────────────
+# A .fillet file may be either:
+#   1. A raw SQLite file (legacy / default for v0.x)
+#   2. A zip archive containing `database.db` + `metadata.json` (Phase B, v1.0+)
+# Magic-byte detection lets us handle both transparently.
+
+_ZIP_MAGIC = b"PK\x03\x04"
+_FILLET_DB_ENTRY = "database.db"
+
+
+def _detect_fillet_fmt(path: str | Path) -> str:
+    """Return 'zip' or 'sqlite' based on file magic bytes."""
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(4)
+    except OSError:
+        return "sqlite"
+    return "zip" if magic[:4] == _ZIP_MAGIC else "sqlite"
+
+
+def _extract_db_from_zip(zip_path: str | Path) -> tuple[str, Callable[[], None]]:
+    """Extract the SQLite database from a zip .fillet to a named temp file.
+
+    Returns (temp_path, cleanup_fn).  The caller is responsible for calling
+    cleanup_fn() when the database is no longer needed.
+    """
+    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".fillet_tmp.db")
+    os.close(tmp_fd)
+    try:
+        with zipfile.ZipFile(str(zip_path), "r") as zf:
+            names = zf.namelist()
+            db_entries = [n for n in names if n != "metadata.json" and not n.endswith("/")]
+            if not db_entries:
+                raise ValueError(f"No database entry found inside {zip_path}")
+            # Prefer the canonical entry name; fall back to whatever is present
+            db_entry = _FILLET_DB_ENTRY if _FILLET_DB_ENTRY in db_entries else db_entries[0]
+            with zf.open(db_entry) as src, open(tmp_path, "wb") as dst:
+                import shutil
+                shutil.copyfileobj(src, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    def _cleanup() -> None:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+    return tmp_path, _cleanup
+
+
+def _wrap_sqlite_in_zip(sqlite_path: str | Path, zip_path: str | Path, level: int = 9) -> None:
+    """Pack a SQLite file into a zip .fillet container (database.db + metadata.json)."""
+    from .compress import build_metadata as _build_meta
+    meta = _build_meta(str(sqlite_path))
+    _CHUNK = 1 << 20  # 1 MB
+    src_size = os.path.getsize(str(sqlite_path))
+    with zipfile.ZipFile(str(zip_path), "w", compression=zipfile.ZIP_DEFLATED,
+                         compresslevel=level) as zf:
+        zf.writestr("metadata.json", json.dumps(meta, indent=2, ensure_ascii=False))
+        with open(str(sqlite_path), "rb") as f_in:
+            with zf.open(_FILLET_DB_ENTRY, "w", force_zip64=True) as f_out:
+                written = 0
+                while written < src_size:
+                    chunk = f_in.read(_CHUNK)
+                    if not chunk:
+                        break
+                    f_out.write(chunk)
+                    written += len(chunk)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+
 def write_viewer_sqlite(
     db_path: str | Path,
     taxonomy: Taxonomy,
@@ -73,6 +153,7 @@ def write_viewer_sqlite(
     dark_taxids_tsv: Optional[Path] = None,
     run_config: Optional[Dict] = None,
     sample_metadata: Optional[Dict[str, Dict]] = None,
+    zip_container: bool = False,
 ) -> None:
     """Write an SQLite-backed Fillet viewer database.
 
@@ -80,6 +161,12 @@ def write_viewer_sqlite(
     taxon metrics, and all read/alignment evidence. The HTML viewer served by
     `fillet serve-viewer` loads the tree first and fetches supporting reads only
     when a node is selected.
+
+    Args:
+        zip_container: If True, write as a zip archive (.fillet Phase B format)
+            containing ``database.db`` + ``metadata.json``.  The resulting file
+            is readable by ViewerDB and ``fillet decompress``.  Defaults to False
+            (raw SQLite) for backward compatibility; will default to True in v1.0.
     """
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -421,6 +508,18 @@ def write_viewer_sqlite(
     con.commit()
     con.close()
 
+    if zip_container:
+        # Post-write: rename SQLite to temp, wrap in zip at the original path.
+        tmp_sqlite = str(db_path) + ".pre_zip"
+        os.rename(str(db_path), tmp_sqlite)
+        try:
+            _wrap_sqlite_in_zip(tmp_sqlite, db_path)
+        finally:
+            try:
+                os.unlink(tmp_sqlite)
+            except OSError:
+                pass
+
 
 def _dict_rows(cur: sqlite3.Cursor) -> List[Dict[str, object]]:
     cols = [d[0] for d in cur.description]
@@ -622,14 +721,25 @@ def _build_virtual_nodes(
 
 class ViewerDB:
     def __init__(self, path: str | Path):
-        self.path = str(path)
+        self._zip_cleanup: Optional[Callable[[], None]] = None
+
+        fmt = _detect_fillet_fmt(path)
+        if fmt == "zip":
+            # Extract the SQLite database to a temp file; clean up on close().
+            tmp_path, self._zip_cleanup = _extract_db_from_zip(path)
+            sqlite_path = tmp_path
+        else:
+            sqlite_path = str(path)
+
+        self.path = str(path)  # always the original path the caller provided
+
         import urllib.parse as _up
-        _uri = "file:" + _up.quote(str(path), safe="/:@") + "?mode=ro"
+        _uri = "file:" + _up.quote(sqlite_path, safe="/:@") + "?mode=ro"
         try:
             self.con = sqlite3.connect(_uri, uri=True, check_same_thread=False)
         except Exception:
             # Fallback: some SQLite builds / NFS mounts reject URI mode
-            self.con = sqlite3.connect(str(path), check_same_thread=False)
+            self.con = sqlite3.connect(sqlite_path, check_same_thread=False)
         self.con.row_factory = sqlite3.Row
         # Read-path tuning: large page cache + temp tables in memory
         try:
@@ -640,6 +750,19 @@ class ViewerDB:
             pass
         self._children_cache: Dict[str, List[str]] | None = None
         self._lock = threading.Lock()  # serialise con.execute() across threads
+
+    def close(self) -> None:
+        """Close the database connection and remove any zip-extracted temp files."""
+        try:
+            self.con.close()
+        except Exception:
+            pass
+        if self._zip_cleanup is not None:
+            self._zip_cleanup()
+            self._zip_cleanup = None
+
+    def __del__(self) -> None:
+        self.close()
 
     def meta(self) -> Dict[str, str]:
         rows = self.con.execute("SELECT key,value FROM meta").fetchall()
@@ -961,6 +1084,7 @@ def merge_viewer_dbs(
     output_path: str | Path,
     select_samples: List[str] = None,
     exclude_samples: List[str] = None,
+    zip_container: bool = False,
 ) -> Dict[str, object]:
     """Merge two or more Fillet viewer SQLite databases into a single output database.
 
@@ -968,12 +1092,27 @@ def merge_viewer_dbs(
     in more than one source the first occurrence wins (later ones are skipped and
     reported in the returned ``conflicts`` list).
 
+    Args:
+        zip_container: If True, write the merged output as a zip .fillet container.
+
     Returns a dict: ``{"samples": [...], "conflicts": [...], "n_sources": N}``
     """
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
         output_path.unlink()
+
+    # Resolve any zip-format input paths to their underlying SQLite databases.
+    _zip_cleanups: List[Callable[[], None]] = []
+    resolved_input_paths: List[Path] = []
+    for p in input_paths:
+        if _detect_fillet_fmt(p) == "zip":
+            tmp_path, cleanup = _extract_db_from_zip(p)
+            resolved_input_paths.append(Path(tmp_path))
+            _zip_cleanups.append(cleanup)
+        else:
+            resolved_input_paths.append(Path(p))
+    input_paths = resolved_input_paths  # shadow with resolved list
 
     out_con = sqlite3.connect(str(output_path))
     out_cur = out_con.cursor()
@@ -1194,6 +1333,21 @@ def merge_viewer_dbs(
     )
     out_con.commit()
     out_con.close()
+
+    # Clean up any zip-extracted temp databases
+    for _cleanup in _zip_cleanups:
+        _cleanup()
+
+    if zip_container:
+        tmp_sqlite = str(output_path) + ".pre_zip"
+        os.rename(str(output_path), tmp_sqlite)
+        try:
+            _wrap_sqlite_in_zip(tmp_sqlite, output_path)
+        finally:
+            try:
+                os.unlink(tmp_sqlite)
+            except OSError:
+                pass
 
     return {"samples": all_samples, "conflicts": conflicts, "n_sources": len(input_paths)}
 
