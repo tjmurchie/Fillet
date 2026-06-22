@@ -1,5 +1,11 @@
 # Fillet Tutorial: Ancient DNA Metagenomics from FASTQ to Interactive Browser
 
+> **Note (v0.9.0)**: This tutorial was written for v0.7.0-alpha and references the old
+> `.viewer.sqlite` output format and directory layout. For v0.9 users, please use
+> [GETTING_STARTED.md](GETTING_STARTED.md) instead — it covers the full v0.9 feature set
+> with current flag names, the `.fillet` file format, and all new post-classification tools.
+> This file is retained for historical reference.
+
 This tutorial walks through a complete Fillet run on paired-end aDNA FASTQ files.
 You will classify an environmental sample, inspect the results in the GUI, and understand
 the key output files.

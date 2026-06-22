@@ -120,13 +120,21 @@
     - 12.6 Shared Database Mode
     - 12.7 Parallel Sample Processing (`--threads-per-sample`)
 
-13. [Complete CLI Parameter Reference](#13-parameters)
+13. [Post-Classification Tools](#13-post-classification)
+    - 13.1 `fillet deconvolve` — Species disambiguation
+    - 13.2 `fillet plausibility` — Ecological prior generation
+    - 13.3 `fillet assembly-candidates` — Assembly readiness assessment
+    - 13.4 `fillet read-fate` — Read fate funnel
+    - 13.5 `fillet compress` / `fillet decompress` — Portable archives
+    - 13.6 Community Analysis GUI workspace
 
-14. [Known Limitations and Edge Cases](#14-limitations)
+14. [Complete CLI Parameter Reference](#14-parameters)
 
-15. [Glossary](#15-glossary)
+15. [Known Limitations and Edge Cases](#15-limitations)
 
-16. [References](#16-references)
+16. [Glossary](#16-glossary)
+
+17. [References](#17-references)
 
 ---
 
@@ -1637,7 +1645,175 @@ When multiple samples run in parallel, Fillet shows a live per-slot progress dis
 
 ---
 
-## 13. Complete CLI Parameter Reference
+## 13. Post-Classification Tools
+
+These tools operate on a completed `.fillet` database — they do not require re-alignment or re-classification. All can be run independently after the main pipeline completes, or re-run as many times as needed.
+
+### 13.1 `fillet deconvolve` — Species disambiguation
+
+When RELIC-LCA resolves a read set to genus level (because alignments to two or more congeners are equally good), `fillet deconvolve` attempts species-level disambiguation using a targeted mini-DB. It extracts reads assigned to the ambiguous genus, builds a clade-specific reference database, re-aligns, and runs a Bayes Factor comparison between competing species hypotheses.
+
+**When to use**: Bone/tooth samples where species identity matters (e.g. *Bison priscus* vs *B. bison*), or any genus with `direct_conflicted_fraction` ≥ 0.50.
+
+**When not to use**: Genera with fewer than 10 direct reads (underdetermined model), or highly conserved genera (e.g. *Bacillus*) where even genus-specific mini-DB will produce ambiguous alignments.
+
+```bash
+fillet deconvolve \
+    --sample-dir results/MySample \
+    --clades "Bison" "Ursus" \
+    --sensitivity balanced \        # fast | balanced | thorough | exhaustive
+    --nodes /data/taxonomy/nodes.dmp \
+    --names /data/taxonomy/names.dmp \
+    --db /data/NCBI_NT \
+    --threads 32
+```
+
+Results update the `.fillet` database in place. The GUI shows per-species Bayes Factors in the authentication panel.
+
+---
+
+### 13.2 `fillet plausibility` — Ecological prior generation
+
+Queries GBIF (global occurrence records) and Neotoma/PBDB palaeontological databases (via FlyGuide) to build a weighted list of taxa plausible for a site's geographic region and time period. The TSV output is then passed to `fillet metagenome --regional-taxa` to apply a Bayesian regional prior during RELIC-LCA classification.
+
+**How the prior works**: Confirmed taxa receive a per-taxon weight (default 1.25× above neutral). This slightly favours them over implausible alternatives when alignment evidence is ambiguous. It is a soft nudge — not a hard filter — and does not remove any taxa from output. Taxa with `eco_support = TRUE` receive a green leaf badge in the GUI.
+
+```bash
+fillet plausibility \
+    --bbox      -130,48,-120,55 \     # WGS84: minLon,minLat,maxLon,maxLat
+    --age-years 14000 \               # sample age in years BP
+    --taxa      animals plants fungi \
+    --out       plausibility/site_taxa.tsv
+
+# Apply in classification:
+fillet metagenome ... \
+    --regional-taxa plausibility/site_taxa.tsv \
+    --regional-prior-weight 1.0
+```
+
+**Geographic search scaling**: The bbox is automatically expanded proportionally to sample age, accounting for past biogeographic range shifts (a 15 ka sample searches a broader area than a 500 BP sample).
+
+**Manual TSV creation**: If FlyGuide is not available, the TSV can be created manually. Required columns are `name` (NCBI scientific name) and `weight` (1.25 for confirmed, 0.75 for unlikely, 1.0 for neutral). See `examples/plausibility_taxa.tsv` for a template.
+
+---
+
+### 13.3 `fillet assembly-candidates` — Assembly readiness assessment
+
+Analyses the current classification results and tiers each organism by estimated suitability for reference-mapped or de novo genome assembly. Fillet classifies a conservative subset of mappable reads (conserved regions get LCA-elevated away from species level), so raw read counts are corrected by genome-type factors before estimating coverage:
+
+| Genome type | Correction factor | Rationale |
+|-------------|------------------|-----------|
+| Mitochondrial | 2.5× | High copy number + conserved regions classified higher |
+| Chloroplast | 3.0× | Highly conserved IR and SSC regions |
+| Bacterial genome | 4.0× | Conserved housekeeping genes classified to genus |
+| Nuclear (eukaryote) | 7.0× | Only organelles used for classification; nuclear reads discarded |
+
+**Tiers**:
+
+| Tier | Criteria | Interpretation |
+|------|----------|----------------|
+| A | ≥50 direct reads (mito) or ≥200 (bacteria); ≥8 distinct reference windows; stk ≤ 0.50 | High-confidence assembly candidate |
+| B | ≥15 (mito) or ≥50 (bacteria); ≥3 windows | Partial coverage — worth attempting |
+| C | Below B thresholds | Low coverage; de novo unlikely to succeed |
+| D | Very few reads | Detection only — not suitable for assembly |
+| COMPETITIVE | Two or more species in the same genus are both Tier A/B and have `direct_conflicted_fraction` > 0.30 | Do not assemble independently; reads are ambiguous between species |
+
+```bash
+fillet assembly-candidates results/MySample/Libraries/MySample.fillet
+
+# Filter to Tier A/B bacteria only:
+fillet assembly-candidates MySample.fillet \
+    --kingdom bacteria --min-tier B --format tsv --output candidates.tsv
+```
+
+> **Important caveat**: Correction factors are preliminary estimates based on theoretical considerations. They have not yet been empirically calibrated against systematic mapping experiments. Treat tier assignments as a screening tool, not an absolute guarantee. Always validate with a direct mapping step (BWA, Bowtie2) using the classified read names.
+
+The assembly candidates view is also available in the GUI under **Analysis → Assembly Candidates**.
+
+---
+
+### 13.4 `fillet read-fate` — Read fate funnel
+
+Produces a per-stage funnel table showing where every read went from raw input to final classification outcome. Useful for understanding pipeline efficiency, diagnosing low classification rates, and providing methods-section read-count statistics.
+
+```bash
+fillet read-fate results/MySample/Libraries/MySample.fillet
+```
+
+**Output stages**:
+
+| Stage | Fate categories |
+|-------|----------------|
+| input | Total reads entering preprocessing |
+| preprocessing | dedup_removed, adapter_removed, length_filtered, qc_failed |
+| alignment | no_hit (no alignment above threshold), novel (aligned but unclassifiable) |
+| classification | assigned (classified to a taxon), em_demoted (demoted by EM), lca_broad (LCA too high to be informative), rank_capped (exceeded max rank) |
+
+> **Note**: preprocessing drop counts (dedup/adapter/length) are available only for samples run with Fillet v0.9.0 or later, which writes a `pipeline_summary.json` file. Older samples show classification-stage counts only.
+
+The `novel` fate category — reads that aligned to the database but could not be classified — are candidates for unknown organisms. Export them for BLAST or de novo analysis:
+
+```bash
+fillet export-unassigned MySample.fillet --status novel --output novel_reads.tsv
+```
+
+The read fate view is also available in the GUI under **Analysis → Read Fate**.
+
+---
+
+### 13.5 `fillet compress` / `fillet decompress` — Portable archives
+
+Fillet databases typically compress 8–12× due to the largely textual and tabular content of the SQLite format. Two archive formats are supported:
+
+| Format | Extension | Requires | Typical ratio | Use when |
+|--------|-----------|----------|--------------|---------|
+| ZIP | `.fillet.zip` | stdlib only | 8–10× | Sharing with non-technical users; maximum compatibility |
+| Zstandard | `.fillet.zst` | `zstandard` Python package | 10–12× | Fast compression on the same machine; internal archiving |
+
+```bash
+# Compress:
+fillet compress MySample.fillet                       # → MySample.fillet.zip
+fillet compress MySample.fillet --format zst          # → MySample.fillet.zst
+fillet compress Libraries/*.fillet --outdir compressed/
+
+# Decompress:
+fillet decompress MySample.fillet.zip
+fillet decompress MySample.fillet.zst --outdir /tmp/
+
+# GUI: File → Open compressed database… (Ctrl+Shift+O)
+# GUI: File → Export compressed archive… (Ctrl+Shift+E)
+```
+
+The GUI's "Open compressed database" menu item decompresses to a temporary directory and loads the result transparently — no manual step required. The temporary file is cleaned up when the GUI session ends.
+
+---
+
+### 13.6 Community Analysis GUI workspace
+
+The **Analysis → Community Analysis** tab provides a full community ecology workspace for multi-sample `.fltcomp` databases. It is designed for sedaDNA time-series and spatial transects where samples span a temporal or environmental gradient.
+
+**Available analyses**:
+
+| Feature | Description |
+|---------|-------------|
+| Horn-Morisita dissimilarity | Default distance metric; robust to unequal sequencing depth and zero-inflation |
+| PCoA / NMDS / PCA | Ordination with group ellipses and convex hulls |
+| Alpha diversity | Shannon H′, Simpson 1-D, Chao1, Pielou J′, Fisher α, Good's coverage |
+| PERMANOVA / ANOSIM / betadisper | Significance tests for group separation and homogeneity |
+| SIMPER | Taxa driving between-group compositional differences |
+| Envfit | Environmental vector overlays on ordination (age, depth, isotope values, etc.) |
+| Biplot | Taxa as vectors in ordination space |
+
+**Scope controls**: Set the taxonomic rank (e.g. genus, family), kingdom filter, and minimum composite authenticity threshold before running — this is important for aDNA data where low-confidence assignments should be excluded from community analysis to avoid inflating apparent diversity.
+
+The Horn-Morisita coefficient is the recommended default for ancient sedaDNA because it:
+1. Is unaffected by differences in total read count between samples (automatically accounts for sequencing depth variation)
+2. Down-weights shared rare taxa, which are disproportionately affected by stochastic classification noise in low-read-count samples
+3. Is mathematically equivalent to the Morisita-Horn index used in paleoecology literature
+
+---
+
+## 14. Complete CLI Parameter Reference
 
 ### `fillet metagenome` (single sample)
 
@@ -1720,7 +1896,7 @@ Requires a species-level call to be supported by at least N distinct reference a
 
 ---
 
-## 14. Known Limitations and Edge Cases
+## 15. Known Limitations and Edge Cases
 
 ### 14.1 Conserved-Locus False Positives in Plant-Rich Environments
 
@@ -1748,7 +1924,7 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 ---
 
-## 15. Glossary
+## 16. Glossary
 
 **aDNA** — Ancient DNA; DNA recovered from specimens that died more than approximately 100 years ago. Characterised by deamination damage and short fragment lengths.
 
@@ -1808,7 +1984,7 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 ---
 
-## 16. References
+## 17. References
 
 **Tools used in Fillet's pipeline:**
 

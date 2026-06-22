@@ -41,11 +41,16 @@ _TAS = Lineage Recall − Lineage Divergence ∈ [−1, +1]. † HoLi over-class
 
 - **RELIC-LCA**: probabilistic, EM-refined Lowest Common Ancestor classifier — see [How RELIC-LCA works](#how-relic-lca-works) for the full multi-stage pipeline
 - **RefKing reference database**: kingdom-partitioned NCBI NT subset (complete bacterial genomes; organelles for eukaryotes; chloroplasts for plants), built once per batch (or per sample in single-sample mode) — the DB build is the slowest step so batching multiple samples together saves hours
-- **Complete 5-stage pipeline**: paired FASTQ → preprocessing → KrakenUniq screening → RefKing LAST DB → alignment → RELIC-LCA classification
+- **Complete pipeline**: paired FASTQ → preprocessing (fastp) → KrakenUniq screening → RefKing LAST DB → LAST alignment → RELIC-LCA classification
 - **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + blank fraction (negative controls) + stacking metrics + UniWeight + ecological prior → composite score per taxon
-- **Interactive Qt GUI**: MEGAN-like taxonomy tree, per-read alignment inspection, damage plots, 7-spoke spider charts, virtual unclassified branch, plausibility badges
-- **Batch mode**: metadata spreadsheet → all samples processed → `.filtcomp` multi-sample SQLite viewer, replicate merging
-- **Resumable**: every stage writes `.done` markers; interrupted runs resume from the last complete chunk
+- **Interactive Qt GUI**: MEGAN-like taxonomy tree, per-read alignment inspection, damage plots, 7-spoke spider charts, virtual unclassified branch, plausibility badges, community ecology workspace (ordination, diversity, PERMANOVA), assembly candidates, read fate funnel
+- **Batch mode**: metadata spreadsheet → all samples processed → `.fltcomp` multi-sample SQLite viewer, replicate merging, blank-fraction contamination estimation
+- **Ecological plausibility**: `fillet plausibility` queries GBIF + Neotoma/PBDB to build a regional taxa prior; plausible taxa flagged with `eco_support` in GUI
+- **Deconvolution**: `fillet deconvolve` disambiguates genus-level hits to species using a targeted mini-DB (e.g. *Bison priscus* vs *B. bison*)
+- **Assembly readiness**: `fillet assembly-candidates` tiers organisms by estimated assembly feasibility (Tier A–D + COMPETITIVE flag) with genome-type correction factors
+- **Read fate accounting**: `fillet read-fate` produces a per-stage funnel from raw input → assigned/novel/unclassified
+- **Compression + portability**: `fillet compress/decompress` produces 8–12× smaller `.fillet.zip` / `.fillet.zst` archives for sharing; GUI opens compressed files transparently
+- **Resumable**: every stage writes checkpoint markers; interrupted runs resume from the last complete chunk
 - **Full provenance tracking**: `pipeline_params` table in every `.fillet` file; `fillet versions` generates methods-section text
 
 ---
@@ -77,7 +82,7 @@ fillet metagenome \
 fillet gui results/MySample/Libraries/MySample.fillet
 ```
 
-See [FILLET_MANUAL.md](FILLET_MANUAL.md) for the full technical reference, [docs/QUICKSTART.md](docs/QUICKSTART.md) for a worked example, and [docs/INSTALLATION.md](docs/INSTALLATION.md) for dependency setup.
+See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for a practical how-to guide (installation → single sample → batch → GUI → all post-classification tools), [FILLET_MANUAL.md](FILLET_MANUAL.md) for the full technical reference, and [docs/INSTALLATION.md](docs/INSTALLATION.md) for dependency setup.
 
 ---
 

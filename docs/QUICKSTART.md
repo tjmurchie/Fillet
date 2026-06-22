@@ -1,5 +1,11 @@
 # Fillet Quickstart
 
+> **Note (v0.9.0)**: This quickstart was written for v0.7.0-alpha and references the old
+> `.viewer.sqlite` output format and version strings. For v0.9 users, please use
+> [GETTING_STARTED.md](GETTING_STARTED.md) instead — it covers installation, batch runs,
+> all new CLI subcommands, and the full GUI feature set for the current release.
+> This file is retained for historical reference.
+
 ## Installation
 
 ### Option A — conda environment (recommended)
