@@ -5068,7 +5068,7 @@ class _BottomInspectorBar(QWidget):
 # ─── File dialog with editable path bar ──────────────────────────────────────
 
 def _open_file_with_path_bar(parent, title: str, start_dir: str, filter_str: str) -> str:
-    """QFileDialog (non-native) that includes an editable 'Go to path' bar at top.
+    """QFileDialog (non-native) with the 'Look in:' bar made directly editable.
 
     Returns the selected file path, or '' if cancelled.
     """
@@ -5079,37 +5079,29 @@ def _open_file_with_path_bar(parent, title: str, start_dir: str, filter_str: str
     dlg.setOption(QFileDialog.DontUseNativeDialog, True)
     dlg.setFileMode(QFileDialog.ExistingFile)
 
-    path_edit = QLineEdit(str(start_dir))
-    path_edit.setPlaceholderText("Type or paste a full path and press Enter to navigate")
-    path_edit.setToolTip("Type a directory or file path and press Enter (or click Go) to navigate")
-    go_btn = QPushButton("Go")
-    go_btn.setFixedWidth(40)
-
-    def _navigate():
-        p = path_edit.text().strip()
-        if os.path.isdir(p):
-            dlg.setDirectory(p)
-        elif os.path.isfile(p):
-            dlg.setDirectory(str(_P(p).parent))
-            dlg.selectFile(p)
-
-    path_edit.returnPressed.connect(_navigate)
-    go_btn.clicked.connect(_navigate)
-    dlg.directoryEntered.connect(path_edit.setText)
-
-    # Inject path row at the top of the non-native dialog's layout (QVBoxLayout).
+    # Make the built-in "Look in:" combo box directly typeable.
     try:
-        lay = dlg.layout()
-        from qtpy.QtWidgets import QBoxLayout
-        if isinstance(lay, QBoxLayout):
-            path_row = QHBoxLayout()
-            path_row.setSpacing(4)
-            path_row.addWidget(QLabel("Go to:"))
-            path_row.addWidget(path_edit, 1)
-            path_row.addWidget(go_btn)
-            lay.insertLayout(0, path_row)
+        from qtpy.QtWidgets import QComboBox
+        combos = dlg.findChildren(QComboBox)
+        if combos:
+            look_in = combos[0]  # first QComboBox = address/look-in bar
+            look_in.setEditable(True)
+            look_in.setInsertPolicy(QComboBox.NoInsert)
+            look_in.lineEdit().setPlaceholderText("Type or paste a path and press Enter")
+            look_in.lineEdit().setClearButtonEnabled(True)
+
+            def _navigate():
+                p = look_in.lineEdit().text().strip()
+                if os.path.isdir(p):
+                    dlg.setDirectory(p)
+                elif os.path.isfile(p):
+                    dlg.setDirectory(str(_P(p).parent))
+                    dlg.selectFile(p)
+
+            look_in.lineEdit().returnPressed.connect(_navigate)
+            dlg.directoryEntered.connect(lambda d: look_in.lineEdit().setText(d))
     except Exception:
-        pass  # Degrade silently — dialog still works without the path bar
+        pass  # degrade silently — dialog still works
 
     if dlg.exec() == QFileDialog.Accepted:
         files = dlg.selectedFiles()
