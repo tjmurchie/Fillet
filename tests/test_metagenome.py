@@ -78,6 +78,7 @@ def _make_mocks(tmp_path: Path) -> dict:
             {"9606", "9031"},
             tmp_path / "screen.report",
             "kraken2",
+            None,
         )),
         "find_screener": MagicMock(return_value=("/usr/bin/kraken2", "kraken2")),
         "filter_seeds": MagicMock(return_value=({"9606", "9031"}, 2)),
@@ -197,7 +198,7 @@ class TestMaxSeedRank:
         screener_taxids = {"111", "222", "333"}
         mocks = _make_mocks(tmp_path)
         mocks["screen_reads"].return_value = (
-            screener_taxids, tmp_path / "report", "kraken2"
+            screener_taxids, tmp_path / "report", "kraken2", None
         )
         mocks["filter_seeds"].return_value = (screener_taxids, 0)
         _apply_mocks(monkeypatch, mocks)
@@ -366,7 +367,7 @@ class TestErrorConditions:
         self, tmp_path, pipeline_kwargs, monkeypatch
     ):
         mocks = _make_mocks(tmp_path)
-        mocks["screen_reads"].return_value = (set(), tmp_path / "report", "kraken2")
+        mocks["screen_reads"].return_value = (set(), tmp_path / "report", "kraken2", None)
         _apply_mocks(monkeypatch, mocks)
 
         from fillet.metagenome import run_metagenome_pipeline
@@ -506,7 +507,7 @@ class TestReturnDict:
     ):
         mocks = _make_mocks(tmp_path)
         mocks["screen_reads"].return_value = (
-            {"a", "b", "c", "d", "e"}, tmp_path / "r", "kraken2"
+            {"a", "b", "c", "d", "e"}, tmp_path / "r", "kraken2", None
         )
         mocks["filter_seeds"].return_value = ({"a", "b", "c", "d", "e"}, 0)
         _apply_mocks(monkeypatch, mocks)
@@ -1500,7 +1501,7 @@ class TestRunScreeningPhase:
         q.write_text(">r1\nACGT\n")
         monkeypatch.setattr(
             "fillet.krakenutils.screen_reads",
-            MagicMock(return_value=(set(), tmp_path / "report.txt", "krakenuniq")),
+            MagicMock(return_value=(set(), tmp_path / "report.txt", "krakenuniq", None)),
         )
         with pytest.raises(RuntimeError, match="No taxa found"):
             run_screening_phase(
@@ -1515,7 +1516,7 @@ class TestRunScreeningPhase:
         q.write_text(">r1\nACGT\n")
         monkeypatch.setattr(
             "fillet.krakenutils.screen_reads",
-            MagicMock(return_value=({"9606"}, tmp_path / "screen.txt", "krakenuniq")),
+            MagicMock(return_value=({"9606"}, tmp_path / "screen.txt", "krakenuniq", None)),
         )
         result = run_screening_phase(
             query=q, sample_id="s1", outdir=tmp_path / "out",
@@ -1531,7 +1532,7 @@ class TestRunScreeningPhase:
         q.write_text(">r1\nACGT\n")
         monkeypatch.setattr(
             "fillet.krakenutils.screen_reads",
-            MagicMock(return_value=({"9606"}, tmp_path / "screen.txt", "krakenuniq")),
+            MagicMock(return_value=({"9606"}, tmp_path / "screen.txt", "krakenuniq", None)),
         )
         run_screening_phase(
             query=q, sample_id="s1", outdir=tmp_path / "out",

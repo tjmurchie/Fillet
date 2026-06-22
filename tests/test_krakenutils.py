@@ -445,7 +445,7 @@ def test_screen_reads_krakenuniq(tmp_path):
 
     with patch("fillet.krakenutils.find_screener", return_value=(str(tmp_path / "krakenuniq"), "krakenuniq")):
         with patch("fillet.krakenutils.run_krakenuniq", side_effect=_write_ku_report) as mock_ku:
-            taxids, rpath, tool = screen_reads(
+            taxids, rpath, tool, _ = screen_reads(
                 query=tmp_path / "reads.fa",
                 db=tmp_path / "db",
                 outdir=outdir,
@@ -466,7 +466,7 @@ def test_screen_reads_kraken2(tmp_path):
 
     with patch("fillet.krakenutils.find_screener", return_value=(str(tmp_path / "kraken2"), "kraken2")):
         with patch("fillet.krakenutils.run_kraken2", side_effect=_write_k2_report) as mock_k2:
-            taxids, rpath, tool = screen_reads(
+            taxids, rpath, tool, _ = screen_reads(
                 query=tmp_path / "reads.fa",
                 db=tmp_path / "db",
                 outdir=outdir,
@@ -475,3 +475,93 @@ def test_screen_reads_kraken2(tmp_path):
     mock_k2.assert_called_once()
     assert tool == "kraken2"
     assert "9180" in taxids
+
+
+# ── _write_screened_out_reads ─────────────────────────────────────────────────
+
+from fillet.krakenutils import _write_screened_out_reads
+
+
+class TestWriteScreenedOutReads:
+    """Tests for the per-read screened-out TSV writer."""
+
+    def _make_ku_output(self, path: Path, rows: list[tuple]) -> None:
+        """Write a KrakenUniq per-read output file."""
+        with path.open("w") as fh:
+            for row in rows:
+                fh.write("\t".join(str(x) for x in row) + "\n")
+
+    def test_unclassified_reads_written(self, tmp_path):
+        ku_out = tmp_path / "ku.out"
+        dropped = tmp_path / "dropped.tsv"
+        self._make_ku_output(ku_out, [
+            ("U", "read1", "0", "100", "0:0"),
+            ("C", "read2", "9606", "100", "9606:3"),
+        ])
+        n = _write_screened_out_reads(ku_out, {"9606"}, dropped)
+        assert n == 1
+        lines = dropped.read_text().splitlines()
+        assert lines[0] == "read_id\treason\ttaxid"
+        assert lines[1] == "read1\tunclassified\t0"
+
+    def test_taxid_filtered_reads_written(self, tmp_path):
+        ku_out = tmp_path / "ku.out"
+        dropped = tmp_path / "dropped.tsv"
+        self._make_ku_output(ku_out, [
+            ("C", "read1", "9606", "100", "9606:3"),   # human — not in passing
+            ("C", "read2", "9180", "100", "9180:5"),   # bison — in passing
+        ])
+        n = _write_screened_out_reads(ku_out, {"9180"}, dropped)
+        assert n == 1
+        lines = dropped.read_text().splitlines()
+        assert any("read1" in l and "taxid_filtered" in l for l in lines)
+        assert not any("read2" in l for l in lines)
+
+    def test_all_passing_writes_header_only(self, tmp_path):
+        ku_out = tmp_path / "ku.out"
+        dropped = tmp_path / "dropped.tsv"
+        self._make_ku_output(ku_out, [
+            ("C", "r1", "9180", "100", "9180:5"),
+        ])
+        n = _write_screened_out_reads(ku_out, {"9180"}, dropped)
+        assert n == 0
+        lines = dropped.read_text().splitlines()
+        assert lines == ["read_id\treason\ttaxid"]
+
+    def test_empty_ku_output(self, tmp_path):
+        ku_out = tmp_path / "ku.out"
+        dropped = tmp_path / "dropped.tsv"
+        ku_out.write_text("")
+        n = _write_screened_out_reads(ku_out, {"9606"}, dropped)
+        assert n == 0
+
+    def test_screen_reads_track_dropped_creates_file(self, tmp_path):
+        """screen_reads with track_dropped_reads=True returns a dropped_path."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        # Write a minimal KU per-read output file
+        ku_out_content = "U\tread1\t0\t100\t0:0\nC\tread2\t9180\t100\t9180:5\n"
+
+        def _write_ku_report(**kwargs):
+            kwargs["report_path"].write_text(REPORT_HEADER + SCIURIDAE_ROW, encoding="utf-8")
+            # Write per-read output to the path screen_reads created via tempfile
+            if "output_path" in kwargs and kwargs["output_path"] is not None:
+                Path(kwargs["output_path"]).write_text(ku_out_content)
+
+        with patch("fillet.krakenutils.find_screener",
+                   return_value=(str(tmp_path / "krakenuniq"), "krakenuniq")):
+            with patch("fillet.krakenutils.run_krakenuniq",
+                       side_effect=_write_ku_report):
+                taxids, rpath, tool, dropped_path = screen_reads(
+                    query=tmp_path / "reads.fa",
+                    db=tmp_path / "db",
+                    outdir=outdir,
+                    sample_id="s1",
+                    track_dropped_reads=True,
+                )
+        assert dropped_path is not None
+        assert dropped_path.exists()
+        # read1 is unclassified so should be in dropped
+        content = dropped_path.read_text()
+        assert "read1" in content

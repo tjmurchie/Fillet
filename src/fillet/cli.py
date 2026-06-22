@@ -539,6 +539,12 @@ Example:
                           help="Skip exact-sequence deduplication.")
     met_prep.add_argument("--no-adapter-check", dest="adapter_check", action="store_false", default=True,
                           help="Skip extra Hamming-1 adapter remnant filter.")
+    met_prep.add_argument("--track-dropped-reads", dest="track_dropped_reads",
+                          action="store_true", default=False,
+                          help="Write per-read name files for dropped reads: "
+                               "{sample}.dedup_dropped.txt (duplicate reads) and "
+                               "{sample}.ku_screened_out.tsv (KrakenUniq-filtered reads). "
+                               "Disabled by default to avoid large output files.")
 
     met_screen = met.add_argument_group("Stage 1: Taxonomic screening")
     met_screen.add_argument("--kraken-db", metavar="DIR",
@@ -1457,6 +1463,9 @@ Example run:
     bt_prep.add_argument("--min-length", type=int, default=24, metavar="N")
     bt_prep.add_argument("--no-dedup", dest="dedup", action="store_false", default=True)
     bt_prep.add_argument("--no-adapter-check", dest="adapter_check", action="store_false", default=True)
+    bt_prep.add_argument("--track-dropped-reads", dest="track_dropped_reads",
+                         action="store_true", default=False,
+                         help="Write per-read name files for dedup and KU screening drops.")
     bt_prep.add_argument("--preprocess-tool", choices=["auto", "fastp", "AdapterRemoval"], default="auto")
 
     return p
@@ -2170,6 +2179,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         min_length=getattr(args, "min_length", 24),
         dedup=getattr(args, "dedup", True),
         adapter_check=getattr(args, "adapter_check", True),
+        track_dropped_reads=getattr(args, "track_dropped_reads", False),
         preprocess_tool=getattr(args, "preprocess_tool", "auto"),
         resume=getattr(args, "resume", True),
         merge_at_end=getattr(args, "merge_at_end", True),
@@ -2252,6 +2262,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         min_length=getattr(args, "min_length", 24),
         dedup=getattr(args, "dedup", True),
         adapter_check=getattr(args, "adapter_check", True),
+        track_dropped_reads=getattr(args, "track_dropped_reads", False),
         poly_g_trim=poly_g,
         query=getattr(args, "query", None),
         sample_id=args.sample_id,
@@ -2645,6 +2656,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         regional_taxa=getattr(args, "regional_taxa", None),
         uniqueness_index=getattr(args, "uniqueness_index", None),
         no_uniweight=getattr(args, "no_uniweight", False),
+        track_dropped_reads=getattr(args, "track_dropped_reads", False),
         yes=getattr(args, "yes", True),
         verbose=getattr(args, "verbose", True),
         threads_per_sample=getattr(args, "threads_per_sample", 16),

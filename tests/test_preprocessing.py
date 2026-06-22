@@ -584,7 +584,7 @@ class TestPreprocessReads:
             with patch("fillet.preprocessing.filter_adapters_fasta",
                        return_value=(1, 0)) as mock_check:
                 with patch("fillet.preprocessing.dedup_fasta",
-                           side_effect=lambda inp, out: (1, 1) or shutil.copy(str(inp), str(out))):
+                           side_effect=lambda inp, out, dropped_path=None: (1, 1) or shutil.copy(str(inp), str(out))):
                     # Create expected intermediate files
                     (tmp_path / "s.from_bam.fasta").write_text(">r1\n" + "A" * 30 + "\n")
                     (tmp_path / "s.adapter-checked.fasta").write_text(">r1\n" + "A" * 30 + "\n")
@@ -719,3 +719,59 @@ class TestPreprocessReads:
         assert stats["after_adapter_check"] == 0
         # work_fasta became adapter-checked file
         assert fasta.name == "s.adapter-checked.fasta"
+
+
+# ── dedup_fasta dropped_path tracking ────────────────────────────────────────
+
+class TestDedupFastaDroppedPath:
+    """Tests for dedup_fasta dropped_path parameter."""
+
+    def test_dropped_names_written(self, tmp_path):
+        """Dropped duplicate reads are written to dropped_path."""
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        dropped = tmp_path / "dropped.txt"
+        inp.write_text(">r1\nACGT\n>r2\nACGT\n>r3\nTTTT\n")  # r2 is dup of r1
+        n_in, n_unique = dedup_fasta(inp, out, dropped_path=dropped)
+        assert n_in == 3
+        assert n_unique == 2
+        names = dropped.read_text().splitlines()
+        assert names == ["r2"]
+
+    def test_no_dropped_file_when_no_duplicates(self, tmp_path):
+        """When no dups, dropped_path is created but empty."""
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        dropped = tmp_path / "dropped.txt"
+        inp.write_text(">r1\nACGT\n>r2\nTTTT\n")
+        dedup_fasta(inp, out, dropped_path=dropped)
+        assert dropped.read_text() == ""
+
+    def test_no_dropped_file_when_none(self, tmp_path):
+        """When dropped_path=None, no file is created."""
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        inp.write_text(">r1\nACGT\n>r2\nACGT\n")
+        dedup_fasta(inp, out, dropped_path=None)
+        # No dropped file should exist in tmp_path beyond in/out
+        extras = [p.name for p in tmp_path.iterdir()
+                  if p.name not in ("in.fasta", "out.fasta")]
+        assert extras == []
+
+    def test_track_dropped_reads_stat(self, tmp_path):
+        """preprocess_reads with track_dropped_reads=True populates dedup_dropped stats."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        inp_fasta = outdir / "s.from_bam.fasta"
+        # Write 3 reads, 2 unique
+        inp_fasta.write_text(">r1\n" + "A" * 30 + "\n>r2\n" + "A" * 30 + "\n>r3\n" + "G" * 30 + "\n")
+        with patch("fillet.preprocessing.bam_to_fasta", return_value=3) as _:
+            fasta, stats = preprocess_reads(
+                outdir, "s", bam=tmp_path / "test.bam",
+                adapter_check=False, track_dropped_reads=True,
+            )
+        assert stats["dedup_dropped"] == 1
+        assert "dedup_dropped_path" in stats
+        dropped_path = Path(stats["dedup_dropped_path"])
+        assert dropped_path.exists()
+        assert "r2" in dropped_path.read_text()

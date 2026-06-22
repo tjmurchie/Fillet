@@ -217,17 +217,26 @@ def filter_adapters_fasta(
 
 # ── Deduplication ─────────────────────────────────────────────────────────────
 
-def dedup_fasta(input_path: str | Path, output_path: str | Path) -> Tuple[int, int]:
+def dedup_fasta(
+    input_path: str | Path,
+    output_path: str | Path,
+    dropped_path: Optional[str | Path] = None,
+) -> Tuple[int, int]:
     """Exact-sequence deduplication of a FASTA file.
 
     Keeps the first occurrence of each unique sequence (case-insensitive).
     Returns (n_in, n_unique).
+
+    Parameters
+    ----------
+    dropped_path : if given, write one dropped read name per line to this file.
     """
     input_path = Path(input_path)
     output_path = Path(output_path)
     seen: set = set()
     n_in = n_unique = 0
     current_name = current_seq = ""
+    dropped_fh = open(dropped_path, "w", encoding="utf-8") if dropped_path else None
 
     def _flush(name: str, seq: str, out) -> None:
         nonlocal n_in, n_unique
@@ -239,18 +248,24 @@ def dedup_fasta(input_path: str | Path, output_path: str | Path) -> Tuple[int, i
             seen.add(key)
             out.write(f">{name}\n{seq}\n")
             n_unique += 1
+        elif dropped_fh is not None:
+            dropped_fh.write(name + "\n")
 
-    with input_path.open("r", encoding="utf-8") as inp, \
-         output_path.open("w", encoding="utf-8") as out:
-        for line in inp:
-            line = line.rstrip("\n")
-            if line.startswith(">"):
-                _flush(current_name, current_seq, out)
-                current_name = line[1:]
-                current_seq = ""
-            else:
-                current_seq += line
-        _flush(current_name, current_seq, out)
+    try:
+        with input_path.open("r", encoding="utf-8") as inp, \
+             output_path.open("w", encoding="utf-8") as out:
+            for line in inp:
+                line = line.rstrip("\n")
+                if line.startswith(">"):
+                    _flush(current_name, current_seq, out)
+                    current_name = line[1:]
+                    current_seq = ""
+                else:
+                    current_seq += line
+            _flush(current_name, current_seq, out)
+    finally:
+        if dropped_fh is not None:
+            dropped_fh.close()
 
     return n_in, n_unique
 
@@ -407,6 +422,7 @@ def preprocess_reads(
     adapter_check: bool = True,
     poly_g_trim: bool = False,
     log_path: Optional[str | Path] = None,
+    track_dropped_reads: bool = False,
 ) -> Tuple[Path, dict]:
     """Full preprocessing pipeline: raw input → clean FASTA for Fillet.
 
@@ -486,11 +502,16 @@ def preprocess_reads(
     # Exact-sequence deduplication
     if dedup:
         dedup_fasta_path = outdir / f"{prefix}.dedup.fasta"
-        n_in, n_unique = dedup_fasta(work_fasta, dedup_fasta_path)
+        dropped_path = outdir / f"{prefix}.dedup_dropped.txt" if track_dropped_reads else None
+        n_in, n_unique = dedup_fasta(work_fasta, dedup_fasta_path, dropped_path=dropped_path)
         stats["after_dedup"] = n_unique
+        stats["dedup_dropped"] = n_in - n_unique
+        if dropped_path:
+            stats["dedup_dropped_path"] = str(dropped_path)
         final_fasta = dedup_fasta_path
     else:
         stats["after_dedup"] = stats.get("after_adapter_check")
+        stats["dedup_dropped"] = 0
         final_fasta = work_fasta
 
     return final_fasta, stats

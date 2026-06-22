@@ -1,10 +1,12 @@
 """KrakenUniq / Kraken2 screening utilities for the Fillet metagenomics pipeline."""
 from __future__ import annotations
 
+import csv
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
-from typing import Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 
 def find_screener(preference: str = "auto") -> Tuple[str, str]:
@@ -128,19 +130,22 @@ def run_krakenuniq(
     report_path: str | Path,
     log_path: Optional[str | Path] = None,
     classified_out: Optional[str | Path] = None,
+    output_path: Optional[str | Path] = None,
     threads: int = 16,
     binary: str = "krakenuniq",
 ) -> None:
     """Run KrakenUniq, writing a report to report_path.
 
-    Per-read output goes to /dev/null; stderr is captured to log_path if given.
+    Parameters
+    ----------
+    output_path : per-read assignment file path; /dev/null if None (default).
     """
     cmd = [
         binary,
         "--db", str(db),
         "--report-file", str(report_path),
         "--threads", str(threads),
-        "--output", "/dev/null",
+        "--output", str(output_path) if output_path else "/dev/null",
     ]
     if classified_out:
         cmd.extend(["--classified-out", str(classified_out)])
@@ -224,6 +229,44 @@ def get_unclassified_fraction(report_path: str | Path) -> float:
     return 0.0
 
 
+def _write_screened_out_reads(
+    ku_output_path: Path,
+    passing_taxids: Set[str],
+    dropped_path: Path,
+) -> int:
+    """Parse a KrakenUniq per-read output file and write screened-out reads.
+
+    KU output columns: status (C/U), read_id, taxid, length, hit_groups
+    A read is screened out if:
+      - status == 'U' (unclassified by KU)
+      - status == 'C' but taxid is not in passing_taxids
+
+    Writes a TSV (read_id, reason, taxid) to dropped_path.
+    Returns the count of screened-out reads.
+    """
+    n_dropped = 0
+    with open(ku_output_path, "r", encoding="utf-8") as inp, \
+         open(dropped_path, "w", encoding="utf-8") as out:
+        out.write("read_id\treason\ttaxid\n")
+        for line in inp:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            status = parts[0].strip()
+            read_id = parts[1].strip()
+            taxid = parts[2].strip()
+            if status == "U":
+                out.write(f"{read_id}\tunclassified\t0\n")
+                n_dropped += 1
+            elif taxid not in passing_taxids:
+                out.write(f"{read_id}\ttaxid_filtered\t{taxid}\n")
+                n_dropped += 1
+    return n_dropped
+
+
 def screen_reads(
     query: str | Path,
     db: str | Path,
@@ -235,29 +278,43 @@ def screen_reads(
     min_unique_kmers: int = 50,
     max_dup_rate: Optional[float] = None,
     log_path: Optional[str | Path] = None,
-) -> Tuple[Set[str], Path, str]:
-    """Run Kraken screening and return (taxids, report_path, tool_name).
+    track_dropped_reads: bool = False,
+) -> Tuple[Set[str], Path, str, Optional[Path]]:
+    """Run Kraken screening and return (taxids, report_path, tool_name, dropped_path).
 
     Parameters
     ----------
     min_unique_kmers : KrakenUniq only; ignored for Kraken2.
     max_dup_rate : KrakenUniq only; rejects taxa with k-mer dup rate above this.
     log_path : captures all tool stdout/stderr; useful when running under a spinner.
+    track_dropped_reads : if True, write per-read screened-out TSV (KU only).
     """
     binary, tool = find_screener(screener)
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     report_path = outdir / f"{sample_id}.{tool}.report.txt"
+    dropped_path: Optional[Path] = None
 
     if tool == "krakenuniq":
+        if track_dropped_reads:
+            ku_output_tmp = Path(tempfile.mktemp(
+                suffix=".ku_output.tsv", dir=outdir
+            ))
+        else:
+            ku_output_tmp = None
         run_krakenuniq(
             query=query, db=db, report_path=report_path,
             log_path=log_path, threads=threads, binary=binary,
+            output_path=ku_output_tmp,
         )
         taxids = parse_krakenuniq_report(
             report_path, min_reads=min_reads, min_unique_kmers=min_unique_kmers,
             max_dup_rate=max_dup_rate,
         )
+        if ku_output_tmp and ku_output_tmp.exists():
+            dropped_path = outdir / f"{sample_id}.ku_screened_out.tsv"
+            _write_screened_out_reads(ku_output_tmp, taxids, dropped_path)
+            ku_output_tmp.unlink(missing_ok=True)
     else:
         run_kraken2(
             query=query, db=db, report_path=report_path,
@@ -265,4 +322,4 @@ def screen_reads(
         )
         taxids = parse_kraken2_report(report_path, min_reads=min_reads)
 
-    return taxids, report_path, tool
+    return taxids, report_path, tool, dropped_path

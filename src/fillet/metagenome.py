@@ -198,6 +198,7 @@ def run_screening_phase(
     nodes_path: Optional[str | Path] = None,
     threads: int = 16,
     verbose: bool = True,
+    track_dropped_reads: bool = False,
 ) -> Dict[str, Any]:
     """Run Stage 0 (preprocessing) and Stage 1 (Kraken2/KrakenUniq screening) only.
 
@@ -237,13 +238,17 @@ def run_screening_phase(
             adapter_check=adapter_check,
             poly_g_trim=poly_g_trim,
             log_path=prep_log,
+            track_dropped_reads=track_dropped_reads,
         )
         query = preprocessed_fasta
         result["preprocess_stats"] = prep_stats
         if verbose:
             after = prep_stats.get("after_dedup", "?")
+            dropped = prep_stats.get("dedup_dropped", 0)
             print(f"  [{sample_id}]   After dedup: {after:,}" if isinstance(after, int)
                   else f"  [{sample_id}]   After dedup: {after}", flush=True)
+            if dropped and verbose:
+                print(f"  [{sample_id}]   Dedup dropped: {dropped:,}", flush=True)
     else:
         if query is None:
             raise ValueError(f"[{sample_id}] Provide --query, --fastq-r1, or --bam as input")
@@ -264,7 +269,7 @@ def run_screening_phase(
         if verbose:
             print(f"  [{sample_id}] Stage 1: Kraken2 screening ...", flush=True)
         from .krakenutils import screen_reads
-        raw_taxids, report_path, tool_used = screen_reads(
+        raw_taxids, report_path, tool_used, ku_dropped_path = screen_reads(
             query=query,
             db=kraken_db,
             outdir=screen_outdir,
@@ -275,6 +280,7 @@ def run_screening_phase(
             min_unique_kmers=min_kraken_unique_kmers,
             max_dup_rate=max_kraken_dup_rate,
             log_path=screen_log,
+            track_dropped_reads=track_dropped_reads,
         )
         if not raw_taxids:
             raise RuntimeError(
@@ -282,6 +288,8 @@ def run_screening_phase(
                 f"Check {report_path} and consider lowering --min-kraken-reads."
             )
         result["taxids_from_screener"] = len(raw_taxids)
+        if ku_dropped_path:
+            result["ku_screened_out_path"] = str(ku_dropped_path)
         if verbose:
             print(f"  [{sample_id}]   Taxa found: {len(raw_taxids):,}", flush=True)
 
@@ -299,6 +307,7 @@ def run_metagenome_pipeline(
     min_length: int = 24,
     dedup: bool = True,
     adapter_check: bool = True,
+    track_dropped_reads: bool = False,
     # ── Step-into controls ───────────────────────────────────────────────────
     from_stage: Optional[str] = None,   # "screen"|"build-db"|"align"|"classify"
     maf_path: Optional[str | Path] = None,  # explicit MAF when from_stage="classify"
@@ -616,6 +625,7 @@ def run_metagenome_pipeline(
                 adapter_check=adapter_check,
                 poly_g_trim=poly_g_trim,
                 log_path=prep_log,
+                track_dropped_reads=track_dropped_reads,
             )
 
         query = preprocessed_fasta
@@ -623,13 +633,19 @@ def run_metagenome_pipeline(
         if verbose:
             after_trim = prep_stats.get("after_trim", "?")
             after_dedup = prep_stats.get("after_dedup", "?")
-            disp.stage_done(stage, prep_label, [
+            dedup_dropped = prep_stats.get("dedup_dropped", 0)
+            dedup_lines = [
                 f"After trim/merge:    {after_trim:,}" if isinstance(after_trim, int) else f"After trim:  {after_trim}",
                 f"After adapter check: {prep_stats.get('after_adapter_check', '?')}",
                 f"After dedup:         {after_dedup:,}" if isinstance(after_dedup, int) else f"After dedup: {after_dedup}",
-                f"Output FASTA:        {query}",
-                f"Log:                 {prep_log}",
-            ])
+            ]
+            if dedup_dropped:
+                dedup_lines.append(f"Dedup dropped:       {dedup_dropped:,}")
+            if prep_stats.get("dedup_dropped_path"):
+                dedup_lines.append(f"Dedup dropped names: {prep_stats['dedup_dropped_path']}")
+            dedup_lines.append(f"Output FASTA:        {query}")
+            dedup_lines.append(f"Log:                 {prep_log}")
+            disp.stage_done(stage, prep_label, dedup_lines)
     else:
         if query is None:
             raise ValueError("Provide --query (FASTA), --fastq-r1, or --bam as input")
@@ -695,7 +711,7 @@ def run_metagenome_pipeline(
 
             ctx = disp.spinner(f"Running {tool_name} ...") if verbose else nullcontext()
             with ctx:
-                raw_taxids, report_path, tool_used = screen_reads(
+                raw_taxids, report_path, tool_used, ku_dropped_path = screen_reads(
                     query=query,
                     db=kraken_db,
                     outdir=screen_outdir,
@@ -706,6 +722,7 @@ def run_metagenome_pipeline(
                     min_unique_kmers=min_kraken_unique_kmers,
                     max_dup_rate=max_kraken_dup_rate,
                     log_path=screen_log,
+                    track_dropped_reads=track_dropped_reads,
                 )
 
             if not raw_taxids:
@@ -715,17 +732,22 @@ def run_metagenome_pipeline(
                 )
 
             result["taxids_from_screener"] = len(raw_taxids)
+            if ku_dropped_path:
+                result["ku_screened_out_path"] = str(ku_dropped_path)
             from .krakenutils import get_unclassified_fraction
             unclass_frac = get_unclassified_fraction(report_path)
             result["screener_unclassified_fraction"] = unclass_frac
             if verbose:
-                disp.stage_done(stage, "Taxonomic screening", [
+                screen_lines = [
                     f"Tool:        {tool_used}",
                     f"Report:      {report_path}",
                     f"Taxa found:  {len(raw_taxids):,}  (≥{min_kraken_reads} reads)",
                     f"Unclassified: {unclass_frac:.1%}",
                     f"Log:         {screen_log}",
-                ])
+                ]
+                if ku_dropped_path:
+                    screen_lines.append(f"Screened-out reads: {ku_dropped_path}")
+                disp.stage_done(stage, "Taxonomic screening", screen_lines)
             if unclass_frac > 0.50:
                 import warnings
                 warnings.warn(
@@ -1477,6 +1499,7 @@ def run_batch_metagenome_pipeline(
     lca_overrides: Optional[Dict[str, Any]] = None,
     uniqueness_index: Optional[str | Path] = None,
     no_uniweight: bool = False,
+    track_dropped_reads: bool = False,
     yes: bool = True,
     verbose: bool = True,
     threads_per_sample: int = 16,
@@ -1563,6 +1586,7 @@ def run_batch_metagenome_pipeline(
                 nodes_path=nodes_path,
                 threads=threads,
                 verbose=verbose,
+                track_dropped_reads=track_dropped_reads,
             )
             screened[sid] = result
 
@@ -1668,6 +1692,7 @@ def run_batch_metagenome_pipeline(
             lca_overrides=_sample_lca(first),
             uniqueness_index=uniqueness_index,
             no_uniweight=no_uniweight,
+            track_dropped_reads=track_dropped_reads,
             yes=yes,
             verbose=verbose,
         )
@@ -1767,6 +1792,7 @@ def run_batch_metagenome_pipeline(
                 lca_overrides=_sample_lca(s),
                 uniqueness_index=uniqueness_index,
                 no_uniweight=no_uniweight,
+                track_dropped_reads=track_dropped_reads,
                 yes=yes,
                 verbose=(verbose and _n_parallel == 1),
             )
