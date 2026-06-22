@@ -35,6 +35,8 @@ reduction would cause.
 
 _TAS = Lineage Recall − Lineage Divergence ∈ [−1, +1]. † HoLi over-classifies by 2.5×._
 
+_Benchmark note: Results from Fillet v0.9 beta testing on gargammel-simulated aDNA datasets. Simulation design and ground-truth taxa are derived from scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted independently of that study._
+
 ---
 
 ## Features
@@ -155,17 +157,17 @@ fillet update-taxonomy    Rebuild NT accession index from a new NCBI NT release
 
 | Option | Default | Description |
 |---|---|---|
-| `--ref-mode` | `organelles-nuclear` | Reference selection strategy. `organelles-nuclear`: bacteria=complete genomes, eukaryotes=organelles+nuclear. `organelles-only`: eukaryotes=organelles only. `full`: all NT sequences. |
+| `--ref-mode` | `full` | Reference selection strategy. `full` (default): all NT sequences for screened taxids. `organelles-nuclear`: organelle + capped nuclear sequences (recommended for sedaDNA). `organelles-only`: organelle sequences only. `organelles-markers`: organelles + marker genes. |
 | `--mode` | `mixed` | Classification parameter set. `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`, `mixed`. |
 | `--damage-mode` | `auto` | `ancient`: apply aDNA-trained substitution matrix. `modern`: standard matrix. `auto`: detect from damage statistics. |
 | `--threads` | 80% of CPUs (min 4) | Total CPU thread budget. Default reserves ≥20% of CPUs for other users on shared servers. In batch mode, automatically split across parallel samples (see [Parallelisation](#parallelisation)). |
 | `--kraken-db` | (required) | Path to KrakenUniq/Kraken2 database directory. |
 | `--blast-db-dir` | (required) | Directory containing NCBI NT BLAST+ database files. |
-| `--last-m` | 100 | Max seed matches per query position. Use 1000 for organelle-only DBs. |
-| `--last-min-score` | 50 | Minimum LAST alignment score. Use 150 for ancient samples. |
+| `--last-m` | LAST automatic (10) | Max seed matches per query position. Use 1000 for full NT databases; 10000 for small organelle-only databases. |
+| `--last-min-score` | LAST automatic | Minimum LAST alignment score. Recommended for ancient DNA: 150–180. |
 | `--min-composite-authenticity` | None | Post-classification filter: remove taxa with composite authenticity < X. Safe default: 0.25. |
 | `--from-stage` | (stage 0) | Resume from `screen`, `build-db`, `align`, or `classify`. |
-| `--em-iterations` | 3 | EM refinement iterations. Use 0 for streaming mode (files > 1 GB). |
+| `--em-iterations` | 1 | EM refinement iterations. Use 0 for streaming mode (files > 1 GB). |
 | `--threads-per-sample` | 16 | (batch only) Minimum threads per sample; controls how many samples run in parallel. See [Parallelisation](#parallelisation). |
 
 Full option reference: `fillet metagenome --help`

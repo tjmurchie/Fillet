@@ -178,7 +178,7 @@ Several tools exist for DNA-based taxonomic classification, each with serious li
 
 **KRAKEN2 / KrakenUniq** — Fast k-mer–based classifiers. Excellent for microbiome research but were designed for modern, undamaged reads of known length. They cannot accommodate deamination damage, do not provide posterior probabilities, and are prone to false positives from conserved sequences in aDNA contexts.
 
-**MEGAN (MEtaGenome ANalyzer)** — A widely used tool that runs BLAST (Basic Local Alignment Search Tool) then applies an Lowest Common Ancestor (LCA) algorithm to assign reads. MEGAN was a conceptual inspiration for Fillet. Its limitations include: BLAST's standard substitution matrix penalises deamination damage as mismatches, reducing scores for correctly assigned ancient reads; MEGAN's LCA implementation does not use probabilistic posteriors; and it has limited authenticity filtering. In Fillet's benchmarks on simulated gargammel data, MEGAN achieves a Taxonomic Accuracy Score (TAS) recall-rightness of 0.134, while Fillet-nuclear achieves 0.935 — roughly 7× better correct recovery.
+**MEGAN (MEtaGenome ANalyzer)** — A widely used tool that imports BLAST (or DIAMOND) output and applies a Lowest Common Ancestor (LCA) algorithm to assign reads. MEGAN was a conceptual inspiration for Fillet. Its limitations include: BLAST's standard substitution matrix penalises deamination damage as mismatches, reducing scores for correctly assigned ancient reads; MEGAN's LCA implementation does not use probabilistic posteriors; and it has limited authenticity filtering. In Fillet beta-test benchmarks on gargammel-simulated ancient DNA datasets (scenarios derived from Murchie et al., 2026), MEGAN achieves a Taxonomic Accuracy Score (TAS) recall-rightness of 0.134, while Fillet-nuclear achieves 0.935 on the same scenario — Fillet recovers approximately 6.8× more correctly classified reads.
 
 **Heuristic damage-filtering approaches** — Some labs apply simple post-hoc filters (e.g., discard all taxa without a certain damage score). These approaches are coarse and lose genuine signal along with noise.
 
@@ -382,7 +382,7 @@ The tradeoff: k-mers carry far less information than full sequence alignments. A
 
 ### 5.2 How KrakenUniq Works
 
-KrakenUniq (Breitwieser et al., 2018) extends the original Kraken2 classifier (Wood et al., 2019) with an important additional metric: **unique k-mer counts per taxon.**
+KrakenUniq (Breitwieser et al., 2018) extends the original Kraken classifier (Wood & Salzberg, 2014) with an important additional metric: **unique k-mer counts per taxon.**
 
 The classification process:
 
@@ -790,8 +790,8 @@ The per-chunk MAF files are merged after all chunks complete (`merge_chunked_maf
 | Parameter | Default | Explanation |
 |---|---|---|
 | `--last-train-file` | `nt_adna_deamination_aware.train` (bundled) | The LAST training file. Override if you have a custom matrix trained on your specific library type or target organism. The bundled file was trained on real aDNA data and handles typical C→T/G→A deamination. |
-| `--last-min-score` | 150 | Minimum LAST alignment score (the `-e` parameter). Alignments scoring below this are discarded. Default of 150 corresponds to approximately 50 bits, suitable for 30–50 bp reads. Increase for longer modern reads (try 200); decrease only if recovering very short (<30 bp) reads is critical. |
-| `--last-m` | 1000 | Maximum initial seed matches per query position (`-m` in `lastal`). For a full NT-scale DB, this should be 1000 or less. **For small organelle-only databases: set to 10000.** Never use a large `-m` value for full NT databases; it massively increases alignment time without benefit. |
+| `--last-min-score` | LAST automatic | Minimum LAST alignment score (the `-e` parameter). If not set, LAST uses its own automatic threshold. **Recommended for ancient DNA: 150–180** — this corresponds to approximately 50–60 bits, suitable for 30–50 bp reads. Increase for longer modern reads (try 200); omit to let LAST decide automatically. |
+| `--last-m` | LAST automatic (10) | Maximum initial seed matches per query position (`-m` in `lastal`). LAST's default of 10 works well for full NT-scale databases. **For full NT databases: use 1000** to increase sensitivity. **For small organelle-only databases: set to 10000.** Never use a large `-m` value for full NT databases; it massively increases alignment time without benefit. |
 | `--threads` | 80% of CPUs (min 4) | Threads for `lastal`. With a subset DB that fits in RAM, linear speedup up to ~32 threads is typical. |
 
 ---
@@ -802,7 +802,7 @@ The per-chunk MAF files are merged after all chunks complete (`merge_chunked_maf
 **Key class:** `RelicLCAClassifier`  
 **Key functions:** `classify_read()`, `classify_groups_with_em()`, `summarize_assignments()`
 
-RELIC stands for **Reference-weighted Evidence-weighted Likelihood-based Iterative Classification**. It is the core algorithmic contribution of Fillet. This section walks through every layer of the algorithm with mathematical intuition and worked examples.
+RELIC stands for **Read Evidence Likelihoods for Informed Classifications**. It is the core algorithmic contribution of Fillet. This section walks through every layer of the algorithm with mathematical intuition and worked examples.
 
 ### 8.1 The Problem RELIC Solves
 
@@ -1964,7 +1964,7 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 **Posterior probability** — In Bayesian statistics, the probability of a hypothesis given observed data. In Fillet: P(taxon X | this read's alignments).
 
-**RELIC** — Reference-weighted Evidence-weighted Likelihood-based Iterative Classification; Fillet's core classification algorithm.
+**RELIC** — Read Evidence Likelihoods for Informed Classifications; Fillet's core classification algorithm.
 
 **SES (Stack Excess Score)** — Ratio of observed peak coverage depth to expected depth under uniform coverage. High SES indicates reads are concentrated on a small genomic region (stacking).
 
@@ -1994,6 +1994,8 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 - Chen, S., Zhou, Y., Chen, Y. & Gu, J. (2018). fastp: an ultra-fast all-in-one FASTQ preprocessor. *Bioinformatics*, 34(17), i884–i890.
 
+- Wood, D.E. & Salzberg, S.L. (2014). Kraken: ultrafast metagenomic sequence classification using exact alignments. *Genome Biology*, 15, R46.
+
 - Frith, M.C. & Kawaguchi, R. (2015). Split-alignment of genomes finds orthologies more accurately. *Genome Biology*, 16, 106.
 
 - Kiełbasa, S.M., Wan, R., Sato, K., Horton, P. & Frith, M.C. (2011). Adaptive seeds tame genomic sequence comparison. *Genome Research*, 21(3), 487–493.
@@ -2018,7 +2020,9 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 **Benchmarking and simulation tools:**
 
-- Renaud, G., Hanghøj, K., Willerslev, E. & Orlando, L. (2019). gargammel: a sequence simulator for ancient DNA. *Bioinformatics*, 33(4), 577–579.
+- Murchie, T.J., Seeber, S., Heintzman, P.D., et al. (2026). Ground squirrel coprolites preserve complex archives of ancient environmental DNA over 700,000 years. *Nature Communications*, 17, 4868. *(Source of gargammel simulation design and ground-truth taxa used in Fillet beta-test benchmarks.)*
+
+- Renaud, G., Hanghøj, K., Willerslev, E. & Orlando, L. (2017). gargammel: a sequence simulator for ancient DNA. *Bioinformatics*, 33(4), 577–579.
 
 **Statistical background:**
 

@@ -239,13 +239,13 @@ Fillet auto-enables `--poly-g-trim` for these platforms.
 
 | Mode | What goes in the DB | Use when |
 |------|---------------------|----------|
-| `organelles-nuclear` | Complete genomes for bacteria/archaea; organelle sequences (mitochondria, chloroplasts) for eukaryotes | Mixed community with bacteria + eukaryotes (**recommended for most sedaDNA/aDNA work**) |
-| `organelles` | Organelle sequences only (all kingdoms) | Samples dominated by eukaryotes; faster DB build |
-| `bacteria-genome` | Complete bacterial genomes only | Samples known to be bacteria-only |
-| `nuclear` | Nuclear chromosome sequences | When you specifically need nuclear resolution |
+| `organelles-nuclear` | Organelle genomes + capped nuclear chromosomes (max 15 Mb per taxid); admits complete bacterial/archaeal genomes | Mixed community with bacteria + eukaryotes (**recommended for most sedaDNA/aDNA work**) |
+| `organelles-only` | Organelle sequences only (all kingdoms) | Samples dominated by eukaryotes; faster DB build |
+| `organelles-markers` | Organelle sequences + marker genes (16S, ITS, COI, rbcL) | Shallow community profiling or marker-enriched libraries |
+| `full` | All NT sequences for screened taxids (**default**) | Maximum sensitivity; slower DB build |
 
 ```bash
---ref-mode organelles-nuclear    # default recommendation
+--ref-mode organelles-nuclear    # recommended for most aDNA work (not the default — full is)
 ```
 
 ### Classification mode
@@ -268,7 +268,7 @@ Fillet auto-enables `--poly-g-trim` for these platforms.
 --damage-mode modern     # Use for recent environmental samples (< 100 years)
 ```
 
-The ancient matrix explicitly rewards C→T and G→A terminal mismatches instead of penalising them.
+The ancient matrix reduces the penalty for C→T and G→A terminal mismatches — trained on real ancient DNA data — rather than penalising them as fully unexpected substitutions.
 
 ### Key optional flags
 
@@ -292,9 +292,9 @@ The ancient matrix explicitly rewards C→T and G→A terminal mismatches instea
 --min-kraken-unique-kmers 50   # minimum unique k-mers (default: 50; raise for stricter pre-filter)
 
 # LAST alignment:
---last-min-score 150           # minimum alignment score (default: 150 for aDNA)
---last-m 1000                  # max seed matches per position (default: 1000; fine for organelles)
-                               # NEVER use --last-m > 1000 for large (full NT) databases
+--last-min-score 150           # recommended for ancient DNA (default: LAST automatic — no Fillet default set)
+--last-m 1000                  # recommended for full NT databases (default: LAST automatic = 10)
+                               # Use 10000 for small organelle-only databases; do not set > 1000 for large NT DBs
 
 # Skip specific stages if already done:
 --from-stage classify          # skip preprocessing + alignment; re-classify only
@@ -1253,8 +1253,8 @@ fillet metagenome \
 |-------------|-------------------|
 | Sediment (Holocene–Pleistocene, mixed community) | `--ref-mode organelles-nuclear --mode mixed` |
 | Bone or tooth (high endogenous, species ID needed) | `--ref-mode organelles-nuclear --mode mixed` + `fillet deconvolve` |
-| Environmental water or modern soil | `--ref-mode bacteria-genome --mode bacteria-genome` |
-| Organelle-only enriched library | `--ref-mode organelles --mode mixed` |
+| Environmental water or modern soil | `--ref-mode full --mode bacteria-genome` |
+| Organelle-only enriched library | `--ref-mode organelles-only --mode mixed` |
 
 ### Composite authenticity threshold
 
@@ -1368,7 +1368,7 @@ database (can happen if BLAST DB and taxonomy are from different dates).
 **Cause**: LAST produced no alignments above `--last-min-score`.
 
 **Fixes**:
-- Lower score threshold: `--last-min-score 50` (default is 150)
+- Lower score threshold: `--last-min-score 50` (if you set 150 explicitly, try lowering it; if unset, LAST uses its automatic threshold)
 - Check read length: very short reads (< 25 bp) may not align
 - Check that the subset DB was built successfully (look for `.prj` file in `subset_last_db/`)
 
