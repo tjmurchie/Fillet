@@ -14,6 +14,7 @@ from qtpy.QtWidgets import (
     QTableWidget, QTableWidgetItem, QHeaderView,
     QSizePolicy, QFileDialog, QApplication,
 )
+from qtpy.QtCore import Qt, QThread, Signal, QSize  # noqa: F401 (QSize used in sizeHint)
 from qtpy.QtCore import Qt, QThread, Signal
 from qtpy.QtGui import QColor, QFont
 
@@ -93,6 +94,14 @@ class AssemblyPanel(QWidget):
         self._candidates = []
         self._worker: Optional[_LoadWorker] = None
         self._build_ui()
+        # Prevent the wide table from forcing the right dock to expand on first load.
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+
+    def sizeHint(self):
+        return QSize(340, 400)
+
+    def minimumSizeHint(self):
+        return QSize(200, 160)
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -195,7 +204,8 @@ class AssemblyPanel(QWidget):
         self._table.setAlternatingRowColors(True)
         self._table.setSortingEnabled(True)
         self._table.verticalHeader().setVisible(False)
-        self._table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._table.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self._table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         for col, (_, _, width, _) in enumerate(_COLUMNS):
             self._table.setColumnWidth(col, width)
         lay.addWidget(self._table)

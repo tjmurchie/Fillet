@@ -1479,8 +1479,11 @@ class _SampleTreeWidget(QTreeWidget):
         self.setFrameShape(QFrame.NoFrame)
         hdr = self.header()
         hdr.setStretchLastSection(False)
-        hdr.setSectionResizeMode(_COL_SAMPLE, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(QHeaderView.Interactive)
+        hdr.setMinimumSectionSize(14)
+        self.setColumnWidth(_COL_SAMPLE, 150)
         self.setColumnWidth(_COL_COLOR, 18)
+        hdr.setSectionResizeMode(_COL_COLOR, QHeaderView.Fixed)
         self.setColumnWidth(_COL_TYPE,  34)
         self.setColumnWidth(_COL_SITE,  60)
         self.setColumnWidth(_COL_STRAT, 60)
@@ -5142,6 +5145,52 @@ def _open_file_with_path_bar(parent, title: str, start_dir: str, filter_str: str
 
 # ─── Main window ──────────────────────────────────────────────────────────────
 
+class _DockTitleBar(QWidget):
+    """Compact QDockWidget title bar with a hide-panel arrow button.
+
+    Replaces the default Qt title bar so the colour and height match the
+    rest of the dark theme.  The arrow button calls dock.hide(); the panel
+    can be restored from View → <name> or the matching keyboard shortcut.
+    """
+
+    def __init__(self, title: str, dock: "QDockWidget", side: str = "right",
+                 shortcut_hint: str = "", parent=None):
+        super().__init__(parent)
+        self._dock = dock
+        # Arrow pointing away from dock edge = "push this panel away"
+        arrow = "▶" if side == "right" else "◀"
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 0, 4, 0)
+        lay.setSpacing(4)
+
+        lbl = QLabel(title)
+        lbl.setStyleSheet(
+            "color: #9ea8b4; font-size: 8pt; font-weight: bold; background: transparent;"
+        )
+        lay.addWidget(lbl)
+        lay.addStretch()
+
+        hide_btn = QPushButton(arrow)
+        hide_btn.setFixedSize(20, 20)
+        tip = f"Hide panel"
+        if shortcut_hint:
+            tip += f"  ({shortcut_hint} to restore)"
+        hide_btn.setToolTip(tip)
+        hide_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #7890a0; "
+            "border: none; font-size: 9pt; }"
+            "QPushButton:hover { color: #e6edf3; }"
+        )
+        hide_btn.clicked.connect(dock.hide)
+        lay.addWidget(hide_btn)
+
+        self.setFixedHeight(26)
+        self.setStyleSheet(
+            "background: #192030; border-bottom: 1px solid #2c3a4a;"
+        )
+
+
 class FilletMainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -5378,9 +5427,19 @@ class FilletMainWindow(QMainWindow):
         )
         vm.addAction(self._act_dark_taxid_dock)
 
+        self._act_sample_dock = QAction("&Samples panel", self)
+        self._act_sample_dock.setCheckable(True)
+        self._act_sample_dock.setChecked(True)
+        self._act_sample_dock.setShortcut(QKeySequence("Ctrl+Shift+P"))
+        self._act_sample_dock.triggered.connect(
+            lambda checked: self._sample_dock.setVisible(checked)
+        )
+        vm.addAction(self._act_sample_dock)
+
         self._act_detail_dock = QAction("&Taxon Details", self)
         self._act_detail_dock.setCheckable(True)
         self._act_detail_dock.setChecked(True)   # visible by default
+        self._act_detail_dock.setShortcut(QKeySequence("Ctrl+Shift+D"))
         self._act_detail_dock.triggered.connect(
             lambda checked: self._detail_dock.setVisible(checked)
         )
@@ -6041,6 +6100,15 @@ class FilletMainWindow(QMainWindow):
         self._filter_refresh_timer.timeout.connect(self._refresh_views)
         self._sample_filter.types_changed.connect(self._on_sample_types_changed)
         self._sample_dock.setWidget(self._sample_filter)
+        _sample_title = _DockTitleBar(
+            "Samples", self._sample_dock, side="left",
+            shortcut_hint="Ctrl+Shift+P"
+        )
+        self._sample_dock.setTitleBarWidget(_sample_title)
+        self._sample_dock.visibilityChanged.connect(
+            lambda v: getattr(self, "_act_sample_dock", None)
+            and self._act_sample_dock.setChecked(v)
+        )
         self.addDockWidget(Qt.LeftDockWidgetArea, self._sample_dock)
 
         self._detail_dock = QDockWidget("Taxon details", self)
@@ -6074,6 +6142,15 @@ class FilletMainWindow(QMainWindow):
         self._detail_tabs.addTab(self._params_panel, "Parameters")
         self._detail_tabs.currentChanged.connect(self._on_detail_tab_changed)
 
+        _detail_title = _DockTitleBar(
+            "Taxon details", self._detail_dock, side="right",
+            shortcut_hint="Ctrl+Shift+D"
+        )
+        self._detail_dock.setTitleBarWidget(_detail_title)
+        self._detail_dock.visibilityChanged.connect(
+            lambda v: getattr(self, "_act_detail_dock", None)
+            and self._act_detail_dock.setChecked(v)
+        )
         self._detail_dock.setWidget(self._detail_tabs)
         self.addDockWidget(Qt.RightDockWidgetArea, self._detail_dock)
         self._detail_dock.setVisible(True)

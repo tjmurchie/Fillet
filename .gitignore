@@ -85,3 +85,7 @@ Thumbs.db
 # Environment
 .env
 *.env
+
+# Paper draft and supplementary materials — not for public repo
+docs/PAPER_DRAFT.md
+docs/PAPER_SUPPLEMENT.md
