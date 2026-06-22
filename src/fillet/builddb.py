@@ -3711,16 +3711,31 @@ def build_uniqueness_index(
 def load_uniqueness_index(index_path: Path) -> Optional["sqlite3.Connection"]:
     """Open a uniqueness index SQLite file in read-only mode.
 
-    Returns None if *index_path* does not exist (uniqueness weighting disabled).
+    Returns None if *index_path* does not exist or is not a valid SQLite
+    uniqueness database (e.g. a legacy .tsv.gz file). Uniqueness weighting
+    is silently disabled in those cases.
     The caller is responsible for closing the connection.
     """
     import sqlite3
+    import logging
 
     index_path = Path(index_path)
     if not index_path.exists():
         return None
-    uri = f"file:{index_path}?mode=ro"
-    return sqlite3.connect(uri, uri=True)
+    try:
+        uri = f"file:{index_path}?mode=ro"
+        con = sqlite3.connect(uri, uri=True)
+        # Probe the schema to confirm this is a valid uniqueness index.
+        con.execute("SELECT 1 FROM uniqueness LIMIT 1")
+        return con
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "UniWeight index at %s is not a valid SQLite uniqueness database "
+            "(%s) — uniqueness weighting disabled. "
+            "Re-build the index with: fillet build-db --build-uniqueness-index ...",
+            index_path, exc,
+        )
+        return None
 
 
 def lookup_uniqueness(

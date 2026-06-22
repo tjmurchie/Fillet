@@ -4873,6 +4873,14 @@ class TestUniquenessIndex:
         con.close()
         assert score == 1.0, f"Unique window should return 1.0 (default), got {score}"
 
+    def test_load_uniqueness_index_non_sqlite_returns_none(self, tmp_path):
+        """A gzipped TSV (legacy format) must not crash — returns None with a warning."""
+        from fillet.builddb import load_uniqueness_index
+        bad_file = tmp_path / "nt_accession_index.tsv.gz"
+        bad_file.write_bytes(b"col1\tcol2\ncell1\tcell2\n")  # plaintext, not gzip
+        result = load_uniqueness_index(bad_file)
+        assert result is None
+
     def test_lookup_uniqueness_none_con_returns_default(self):
         from fillet.builddb import lookup_uniqueness
         assert lookup_uniqueness(None, "ACC1", 0, 49) == 1.0
