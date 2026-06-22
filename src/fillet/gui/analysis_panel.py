@@ -831,6 +831,8 @@ class AnalysisPanel(QWidget):
             self._assembly_panel.set_db_path(db_path)
         if getattr(self, "_read_fate_panel", None) is not None:
             self._read_fate_panel.set_db_path(db_path)
+        if getattr(self, "_community_panel", None) is not None:
+            self._community_panel.set_db_path(db_path)
 
     def set_selection(self, taxids: List[str]) -> None:
         self._taxa_sel.set_auto_taxids(taxids)

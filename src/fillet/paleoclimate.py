@@ -250,6 +250,50 @@ def load_gisp2_d() -> ClimateSeries:
     )
 
 
+def load_gisp2_d18o() -> ClimateSeries:
+    """GISP2 δ¹⁸O oxygen isotope record, Grootes & Stuiver (1997).
+
+    Source columns: depth_top_m, d18O_smow, age_top_calBP.
+    Annual-resolution data covering -37 to 1132 cal yr BP.
+    Units: per mil SMOW. Covers Medieval Warm Period through Little Ice Age.
+    Reference: Grootes & Stuiver (1997) J. Geophys. Res. 102, 26455–26470.
+    """
+    path = _DATA_DIR / "gisp2_d18o.txt"
+    ages: list[float] = []
+    vals: list[float] = []
+    with path.open(encoding="utf-8") as fh:
+        header_seen = False
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if not header_seen:
+                header_seen = True
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            try:
+                age_bp = float(parts[2])   # age_top_calBP
+                d18o = float(parts[1])     # d18O_smow
+                ages.append(age_bp)
+                vals.append(d18o)
+            except (ValueError, IndexError):
+                continue
+
+    ages_arr = np.array(ages)
+    vals_arr = np.array(vals)
+    order = np.argsort(ages_arr)
+    return ClimateSeries(
+        key="gisp2_d18o",
+        label="GISP2 δ¹⁸O (Grootes & Stuiver 1997)",
+        ages_BP=ages_arr[order],
+        values=vals_arr[order],
+        units="δ¹⁸O (‰ SMOW)",
+        color="#1565C0",
+    )
+
+
 # ── Convenience bundler ───────────────────────────────────────────────────────
 
 #: All bundled series, keyed by their short identifier.
@@ -257,6 +301,7 @@ BUNDLED_SERIES = {
     "lr04": load_lr04,
     "gisp2_b": load_gisp2_b,
     "gisp2_d": load_gisp2_d,
+    "gisp2_d18o": load_gisp2_d18o,
 }
 
 #: Human-readable descriptions for CLI help / GUI checkboxes.
@@ -264,6 +309,7 @@ SERIES_DESCRIPTIONS = {
     "lr04": "LR04 benthic δ¹⁸O stack (Lisiecki & Raymo 2005) — global ice volume proxy, 0–5.3 Ma",
     "gisp2_b": "GISP2 B-core annual accumulation (Meese et al. 1997) — precipitation proxy, ~700 cal BP",
     "gisp2_d": "GISP2 D-core depth–age model (Meese et al. 1997) — ice stratigraphy reference, 0–163 ka",
+    "gisp2_d18o": "GISP2 δ¹⁸O (Grootes & Stuiver 1997) — Greenland temperature proxy, -37 to 1132 cal yr BP",
     "mis": "MIS stage boundaries (LR04 ages) — shaded bands on all panels",
 }
 

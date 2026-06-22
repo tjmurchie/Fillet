@@ -36,11 +36,18 @@ from .relic_lca import ReadAssignment, TaxonSummary, compute_damage_pattern
 from .taxonomy import Taxonomy
 from .viewer import _blank_metrics, build_viewer_payload
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def _j(x: object) -> str:
     return json.dumps(x, ensure_ascii=False, separators=(",", ":"))
+
+
+def _float_or_none(v: object) -> Optional[float]:
+    try:
+        return float(v)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 def _nodes_dmp_mtime_iso(nodes_dmp_path: Optional[str | Path]) -> Optional[str]:
@@ -65,6 +72,7 @@ def write_viewer_sqlite(
     deconvolution_rows: Optional[List[Dict]] = None,
     dark_taxids_tsv: Optional[Path] = None,
     run_config: Optional[Dict] = None,
+    sample_metadata: Optional[Dict[str, Dict]] = None,
 ) -> None:
     """Write an SQLite-backed Fillet viewer database.
 
@@ -164,6 +172,15 @@ def write_viewer_sqlite(
             PRIMARY KEY(sample_id, stage, fate)
         );
         CREATE INDEX IF NOT EXISTS idx_fate_sample ON read_fate_summary(sample_id);
+        CREATE TABLE IF NOT EXISTS sample_meta(
+            sample_id TEXT PRIMARY KEY,
+            age_BP REAL,
+            depth_cm REAL,
+            site_name TEXT,
+            latitude REAL,
+            longitude REAL,
+            extra_json TEXT
+        );
         """
     )
     samples = sorted({a.sample_id for a in assignments} | {s.sample_id for s in summaries})
@@ -361,6 +378,27 @@ def write_viewer_sqlite(
                     "INSERT OR REPLACE INTO dark_taxon(taxid, reason, chunk_id) VALUES(?,?,?)",
                     _dark_rows,
                 )
+
+    if sample_metadata:
+        _meta_rows = []
+        for sid, meta in sample_metadata.items():
+            _extra = {k: v for k, v in meta.items()
+                      if k not in ("age_BP", "depth_cm", "site_name", "latitude", "longitude")}
+            _meta_rows.append((
+                sid,
+                _float_or_none(meta.get("age_BP")),
+                _float_or_none(meta.get("depth_cm")),
+                meta.get("site_name"),
+                _float_or_none(meta.get("latitude")),
+                _float_or_none(meta.get("longitude")),
+                _j(_extra) if _extra else None,
+            ))
+        cur.executemany(
+            """INSERT OR REPLACE INTO sample_meta
+            (sample_id, age_BP, depth_cm, site_name, latitude, longitude, extra_json)
+            VALUES(?,?,?,?,?,?,?)""",
+            _meta_rows,
+        )
 
     # Cache virtual branch counts from Python (no SQL scan needed at load time).
     # Count from the assignments list we already have in memory.

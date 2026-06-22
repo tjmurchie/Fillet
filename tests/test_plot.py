@@ -842,3 +842,103 @@ class TestPaleoClimateCoverageGaps:
         )
         result = pc.load_gisp2_d()
         assert len(result.ages_BP) == 1
+
+    def test_gisp2_d18o_loads_bundled_data(self):
+        """load_gisp2_d18o() returns a ClimateSeries from the bundled file."""
+        import fillet.paleoclimate as pc
+        result = pc.load_gisp2_d18o()
+        assert result.key == "gisp2_d18o"
+        assert len(result.ages_BP) > 100
+        assert result.ages_BP[0] <= result.ages_BP[-1]  # ascending
+        assert "SMOW" in result.units
+
+    def test_gisp2_d18o_in_bundled_series(self):
+        """gisp2_d18o key appears in BUNDLED_SERIES and SERIES_DESCRIPTIONS."""
+        from fillet.paleoclimate import BUNDLED_SERIES, SERIES_DESCRIPTIONS
+        assert "gisp2_d18o" in BUNDLED_SERIES
+        assert "gisp2_d18o" in SERIES_DESCRIPTIONS
+
+    def test_gisp2_d18o_invalid_values_skipped(self, tmp_path, monkeypatch):
+        """ValueError for bad float in gisp2_d18o is swallowed."""
+        import fillet.paleoclimate as pc
+        monkeypatch.setattr(pc, "_DATA_DIR", tmp_path)
+        f = tmp_path / "gisp2_d18o.txt"
+        f.write_text(
+            "depth_top_m\td18O_smow\tage_top_calBP\n"
+            "BAD\tBAD\tBAD\n"
+            "1.0\t-36.0\t500\n",
+            encoding="utf-8",
+        )
+        result = pc.load_gisp2_d18o()
+        assert len(result.ages_BP) == 1
+        assert result.ages_BP[0] == 500.0
+
+
+class TestWriteViewerSqliteSampleMeta:
+    """Tests for write_viewer_sqlite() sample_metadata parameter and schema_version bump."""
+
+    def _make_taxonomy(self):
+        from fillet.taxonomy import Taxonomy
+        tax = Taxonomy.__new__(Taxonomy)
+        tax.taxa = {}
+        tax.root_taxid = "1"
+        tax._parents = {}
+        tax._children = {}
+        tax._names = {}
+        tax._ranks = {}
+        return tax
+
+    def test_schema_version_is_4(self):
+        from fillet.viewer_sqlite import SCHEMA_VERSION
+        assert SCHEMA_VERSION == 4
+
+    def test_sample_meta_table_created(self, tmp_path):
+        import sqlite3
+        from fillet.viewer_sqlite import write_viewer_sqlite
+        path = tmp_path / "test.fillet"
+        write_viewer_sqlite(path, self._make_taxonomy(), [], [])
+        con = sqlite3.connect(str(path))
+        tables = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()}
+        assert "sample_meta" in tables
+        con.close()
+
+    def test_sample_meta_written(self, tmp_path):
+        import sqlite3
+        from fillet.viewer_sqlite import write_viewer_sqlite
+        path = tmp_path / "test.fillet"
+        write_viewer_sqlite(path, self._make_taxonomy(), [], [], sample_metadata={
+            "sA": {"age_BP": 5000.0, "depth_cm": 25.0, "site_name": "Cave A"},
+            "sB": {"age_BP": 10000.0, "latitude": 50.1, "longitude": -125.3},
+        })
+        con = sqlite3.connect(str(path))
+        rows = {r[0]: r for r in con.execute(
+            "SELECT sample_id, age_BP, depth_cm, site_name, latitude, longitude FROM sample_meta"
+        ).fetchall()}
+        con.close()
+        assert rows["sA"][1] == 5000.0
+        assert rows["sA"][2] == 25.0
+        assert rows["sA"][3] == "Cave A"
+        assert rows["sB"][1] == 10000.0
+        assert rows["sB"][4] == pytest.approx(50.1)
+
+    def test_sample_meta_none_skips(self, tmp_path):
+        import sqlite3
+        from fillet.viewer_sqlite import write_viewer_sqlite
+        path = tmp_path / "test.fillet"
+        write_viewer_sqlite(path, self._make_taxonomy(), [], [], sample_metadata=None)
+        con = sqlite3.connect(str(path))
+        count = con.execute("SELECT COUNT(*) FROM sample_meta").fetchone()[0]
+        con.close()
+        assert count == 0
+
+    def test_sample_meta_schema_version_in_db(self, tmp_path):
+        import sqlite3
+        from fillet.viewer_sqlite import write_viewer_sqlite, SCHEMA_VERSION
+        path = tmp_path / "test.fillet"
+        write_viewer_sqlite(path, self._make_taxonomy(), [], [])
+        con = sqlite3.connect(str(path))
+        ver = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
+        con.close()
+        assert int(ver) == SCHEMA_VERSION

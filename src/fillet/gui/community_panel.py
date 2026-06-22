@@ -72,6 +72,7 @@ _COMMUNITY_CHARTS: List[Tuple[str, str]] = [
     ("Stacked Bar",       "Proportional community composition stacked by taxon"),
     ("Heatmap",           "Taxa × samples read-count heatmap"),
     ("Bubble Plot",       "Grid: taxon vs sample; bubble area ∝ reads"),
+    ("Stratigraphic",     "Stacked composition by age/depth with optional LR04, MIS, GISP2 climate overlays"),
 ]
 _CHART_NAMES = [c[0] for c in _COMMUNITY_CHARTS]
 
@@ -823,6 +824,66 @@ class _PlotSlot(QWidget):
         elif chart == "SIMPER":
             self._opts_lay.addWidget(_HelpButton(_TT["simper"]))
 
+        elif chart == "Stratigraphic":
+            self._opts_lay.addWidget(_lbl("Top N:"))
+            self._strat_top_n_spin = QSpinBox()
+            self._strat_top_n_spin.setRange(3, 30)
+            self._strat_top_n_spin.setValue(getattr(self, "_strat_top_n", 12))
+            self._strat_top_n_spin.setFixedSize(46, 22)
+            self._strat_top_n_spin.valueChanged.connect(
+                lambda v: setattr(self, "_strat_top_n", v) or self.render()
+            )
+            self._opts_lay.addWidget(self._strat_top_n_spin)
+
+            self._opts_lay.addWidget(_vsep())
+
+            self._strat_lr04_cb = QCheckBox("LR04")
+            self._strat_lr04_cb.setChecked(getattr(self, "_strat_show_lr04", False))
+            self._strat_lr04_cb.setToolTip("Overlay LR04 global benthic δ¹⁸O stack (0–5.3 Ma)")
+            self._strat_lr04_cb.setFixedHeight(20)
+            self._strat_lr04_cb.stateChanged.connect(
+                lambda v: setattr(self, "_strat_show_lr04", bool(v)) or self.render()
+            )
+            self._opts_lay.addWidget(self._strat_lr04_cb)
+
+            self._strat_mis_cb = QCheckBox("MIS")
+            self._strat_mis_cb.setChecked(getattr(self, "_strat_show_mis", True))
+            self._strat_mis_cb.setToolTip("Shade Marine Isotope Stage boundaries")
+            self._strat_mis_cb.setFixedHeight(20)
+            self._strat_mis_cb.stateChanged.connect(
+                lambda v: setattr(self, "_strat_show_mis", bool(v)) or self.render()
+            )
+            self._opts_lay.addWidget(self._strat_mis_cb)
+
+            self._strat_gisp2b_cb = QCheckBox("GISP2-B")
+            self._strat_gisp2b_cb.setChecked(getattr(self, "_strat_show_gisp2_b", False))
+            self._strat_gisp2b_cb.setToolTip("Overlay GISP2-B accumulation proxy (~700 cal BP range)")
+            self._strat_gisp2b_cb.setFixedHeight(20)
+            self._strat_gisp2b_cb.stateChanged.connect(
+                lambda v: setattr(self, "_strat_show_gisp2_b", bool(v)) or self.render()
+            )
+            self._opts_lay.addWidget(self._strat_gisp2b_cb)
+
+            self._strat_gisp2d_cb = QCheckBox("GISP2-D")
+            self._strat_gisp2d_cb.setChecked(getattr(self, "_strat_show_gisp2_d", False))
+            self._strat_gisp2d_cb.setToolTip("Overlay GISP2-D depth-age model (0–163 ka)")
+            self._strat_gisp2d_cb.setFixedHeight(20)
+            self._strat_gisp2d_cb.stateChanged.connect(
+                lambda v: setattr(self, "_strat_show_gisp2_d", bool(v)) or self.render()
+            )
+            self._opts_lay.addWidget(self._strat_gisp2d_cb)
+
+            self._strat_gisp2_d18o_cb = QCheckBox("GISP2-δ¹⁸O")
+            self._strat_gisp2_d18o_cb.setChecked(getattr(self, "_strat_show_gisp2_d18o", False))
+            self._strat_gisp2_d18o_cb.setToolTip(
+                "Overlay GISP2 δ¹⁸O (Grootes & Stuiver 1997) — Greenland temp. proxy, last ~1133 yr"
+            )
+            self._strat_gisp2_d18o_cb.setFixedHeight(20)
+            self._strat_gisp2_d18o_cb.stateChanged.connect(
+                lambda v: setattr(self, "_strat_show_gisp2_d18o", bool(v)) or self.render()
+            )
+            self._opts_lay.addWidget(self._strat_gisp2_d18o_cb)
+
         self._opts_lay.addStretch()
 
     def _on_chart_changed(self, name: str) -> None:
@@ -893,6 +954,7 @@ class _PlotSlot(QWidget):
                 "Stacked Bar":    self._render_stacked_bar,
                 "Heatmap":        self._render_heatmap,
                 "Bubble Plot":    self._render_bubble,
+                "Stratigraphic":  self._render_stratigraphic,
             }.get(self._chart)
             if fn:
                 fn()
@@ -1329,6 +1391,182 @@ class _PlotSlot(QWidget):
         ax.set_xlim(-0.5, len(self._samples) - 0.5)
         ax.set_ylim(-0.5, len(labels) - 0.5)
 
+    def _render_stratigraphic(self) -> None:
+        age_field = self._envfit_field if self._envfit_field in ("age_BP", "depth_cm") else None
+        if age_field is None or self._envfit_values is None:
+            ax = self._fig.add_subplot(111)
+            self._ax_style(ax)
+            ax.text(
+                0.5, 0.5,
+                "Stratigraphic plot requires age/depth metadata.\n\n"
+                "1. Import sample metadata via the Metadata button.\n"
+                "2. Set the 'Envfit' dropdown above to age_BP or depth_cm.",
+                ha="center", va="center", transform=ax.transAxes,
+                color="#7890a0", fontsize=8, multialignment="center",
+            )
+            ax.set_axis_off()
+            return
+
+        # Build sorted order (younger at top → ascending Y from top)
+        n = len(self._samples)
+        ages = list(self._envfit_values)
+        try:
+            order = sorted(range(n), key=lambda i: float(ages[i]) if ages[i] is not None else 0.0)
+        except (TypeError, ValueError):
+            order = list(range(n))
+        sorted_ages = [float(ages[i]) for i in order]
+        sorted_samples = [self._samples[i] for i in order]
+
+        mat = self._mat[:, order].astype(float)
+        totals = mat.sum(axis=0, keepdims=True)
+        totals[totals == 0] = 1
+        props = mat / totals
+
+        top_n = getattr(self, "_strat_top_n", 12)
+        top_idx = np.argsort(props.sum(axis=1))[::-1][:top_n]
+
+        show_lr04 = getattr(self, "_strat_show_lr04", False)
+        show_mis = getattr(self, "_strat_show_mis", True)
+        show_gisp2_b = getattr(self, "_strat_show_gisp2_b", False)
+        show_gisp2_d = getattr(self, "_strat_show_gisp2_d", False)
+        show_gisp2_d18o = getattr(self, "_strat_show_gisp2_d18o", False)
+
+        # Determine column layout
+        climate_flags = [show_lr04, show_gisp2_b, show_gisp2_d, show_gisp2_d18o]
+        climate_labels_all = ["LR04 δ¹⁸O", "GISP2-B accum.", "GISP2-D depth", "GISP2 δ¹⁸O"]
+        active_climates = [(lbl, flag) for lbl, flag in zip(climate_labels_all, climate_flags) if flag]
+        n_climate = len(active_climates)
+        n_cols = 1 + n_climate
+
+        bg = "#0d1117" if not self._pub_mode else "white"
+        tc = "#c0cfe0" if not self._pub_mode else "#222"
+
+        if n_cols > 1:
+            import matplotlib.gridspec as gridspec
+            gs = gridspec.GridSpec(1, n_cols, figure=self._fig,
+                                   width_ratios=[3] + [1] * n_climate,
+                                   wspace=0.05)
+            ax_main = self._fig.add_subplot(gs[0])
+            climate_axes = [self._fig.add_subplot(gs[i + 1], sharey=ax_main)
+                            for i in range(n_climate)]
+        else:
+            ax_main = self._fig.add_subplot(111)
+            climate_axes = []
+
+        all_axes = [ax_main] + climate_axes
+        for ax in all_axes:
+            self._ax_style(ax)
+
+        palette = [
+            "#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f",
+            "#edc948", "#b07aa1", "#ff9da7", "#9c755f", "#bab0ac",
+            "#17becf", "#bcbd22", "#d62728", "#9467bd", "#8c564b",
+        ]
+
+        # Bar height: fill ~60% of the space between adjacent samples
+        if len(sorted_ages) > 1:
+            age_range = max(sorted_ages) - min(sorted_ages)
+            bar_h = age_range / max(len(sorted_ages) * 1.5, 1.0)
+        else:
+            bar_h = max(sorted_ages[0] * 0.05, 50) if sorted_ages else 50
+
+        legend_patches = []
+        for si in range(len(sorted_samples)):
+            left = 0.0
+            for ti, top_i in enumerate(top_idx):
+                w = props[top_i, si]
+                if w <= 0:
+                    continue
+                c = palette[ti % len(palette)]
+                ax_main.barh(sorted_ages[si], w, height=bar_h, left=left,
+                             color=c, edgecolor="none", alpha=0.88)
+                left += w
+            # Sample label on right
+            ax_main.text(1.02, sorted_ages[si], sorted_samples[si],
+                         va="center", ha="left", fontsize=6, color=tc,
+                         transform=ax_main.get_yaxis_transform())
+
+        for ti, top_i in enumerate(top_idx):
+            if top_i < len(self._taxa_labels):
+                import matplotlib.patches as mpatches
+                legend_patches.append(
+                    mpatches.Patch(color=palette[ti % len(palette)],
+                                   label=self._taxa_labels[top_i])
+                )
+
+        y_min = min(sorted_ages) - bar_h
+        y_max = max(sorted_ages) + bar_h
+        ax_main.set_ylim(y_max, y_min)  # invert: older (larger) at bottom
+        ax_main.set_xlim(0, 1)
+        ax_main.set_xlabel("Proportion", fontsize=8, color=tc)
+        y_label = "Age (BP)" if age_field == "age_BP" else "Depth (cm)"
+        ax_main.set_ylabel(y_label, fontsize=8, color=tc)
+        ax_main.set_title(f"Stratigraphic composition (top {len(top_idx)} taxa)", fontsize=9, color=tc)
+
+        if legend_patches and len(top_idx) <= 15:
+            ax_main.legend(handles=legend_patches, fontsize=6,
+                           bbox_to_anchor=(0.0, -0.12), loc="upper left", ncol=3,
+                           framealpha=0.4 if not self._pub_mode else 0.8,
+                           facecolor=bg)
+
+        # MIS shading across all panels
+        if show_mis:
+            try:
+                from ..paleoclimate import load_mis_boundaries
+                mis = load_mis_boundaries()
+                MIS_COLORS = ["#E3F2FD", "#FFF8E1"]
+                for i in range(len(mis) - 1):
+                    b0 = mis[i]
+                    b1 = mis[i + 1]
+                    a0, a1 = b0.age_BP, b1.age_BP
+                    if a1 < y_min or a0 > y_max:
+                        continue
+                    lo = max(a0, y_min)
+                    hi = min(a1, y_max)
+                    color = MIS_COLORS[i % 2]
+                    for ax in all_axes:
+                        ax.axhspan(lo, hi, alpha=0.15, color=color, zorder=0)
+                    mid = (lo + hi) / 2
+                    lbl = f"MIS {b0.label.split('/')[0]}"
+                    ax_main.text(-0.02, mid, lbl, va="center", ha="right",
+                                 fontsize=5, color="#8090a0", alpha=0.7,
+                                 transform=ax_main.get_yaxis_transform())
+            except Exception:
+                pass
+
+        # Climate side panels
+        for ci, (clim_label, _) in enumerate(active_climates):
+            cax = climate_axes[ci]
+            cax.set_xlabel(clim_label, fontsize=7, color=tc)
+            cax.tick_params(labelleft=False, left=False, labelsize=6, colors=tc)
+            try:
+                from ..paleoclimate import load_lr04, load_gisp2_b, load_gisp2_d, load_gisp2_d18o
+                if "LR04" in clim_label:
+                    series = load_lr04()
+                    clim_color = "#4e9af1"
+                elif "GISP2-B" in clim_label:
+                    series = load_gisp2_b()
+                    clim_color = "#59c479"
+                elif "GISP2-D" in clim_label and "δ" not in clim_label:
+                    series = load_gisp2_d()
+                    clim_color = "#e8a040"
+                else:
+                    series = load_gisp2_d18o()
+                    clim_color = "#1565C0"
+                mask = (series.ages_BP >= y_min) & (series.ages_BP <= y_max)
+                ages_c = series.ages_BP[mask]
+                vals_c = series.values[mask]
+                if len(ages_c) > 0:
+                    order_c = np.argsort(ages_c)
+                    cax.plot(vals_c[order_c], ages_c[order_c], color=clim_color, lw=1.0)
+                    cax.set_ylim(y_max, y_min)
+                else:
+                    cax.text(0.5, 0.5, "No data\nin range",
+                             ha="center", va="center", transform=cax.transAxes,
+                             fontsize=6, color="#7890a0")
+            except Exception:
+                pass
+
     # ── Export ────────────────────────────────────────────────────────────────
 
     def _export_single(self) -> None:
@@ -1390,6 +1628,43 @@ class CommunityAnalysisPanel(QWidget):
         self._build_ui()
 
     # ── Public API ────────────────────────────────────────────────────────────
+
+    def set_db_path(self, db_path: str) -> None:
+        """Load sample_meta from the .fillet SQLite and register it for grouping/envfit."""
+        import sqlite3
+        try:
+            con = sqlite3.connect(db_path)
+            cur = con.execute(
+                "SELECT sample_id, age_BP, depth_cm, site_name, latitude, longitude, extra_json "
+                "FROM sample_meta"
+            )
+            meta: Dict[str, Dict[str, Any]] = {}
+            for row in cur.fetchall():
+                sid, age, depth, site, lat, lon, extra = row
+                d: Dict[str, Any] = {}
+                if age is not None:
+                    d["age_BP"] = float(age)
+                if depth is not None:
+                    d["depth_cm"] = float(depth)
+                if site:
+                    d["site_name"] = str(site)
+                if lat is not None:
+                    d["latitude"] = float(lat)
+                if lon is not None:
+                    d["longitude"] = float(lon)
+                if extra:
+                    try:
+                        d.update(json.loads(extra))
+                    except Exception:
+                        pass
+                if d:
+                    meta[sid] = d
+            con.close()
+            if meta:
+                self._registry.load_metadata(meta)
+                self._refresh_grouping_fields()
+        except Exception:
+            pass  # older .fillet files or no sample_meta table — silently skip
 
     def set_data(
         self,
