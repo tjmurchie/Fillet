@@ -192,6 +192,7 @@ class _OverlayLoader(QObject):
         self._thread = None
         self._worker = None
         self._cancelled = False
+        self._thread_graveyard: list = []
 
     def start(self) -> None:
         self._results = []
@@ -206,6 +207,20 @@ class _OverlayLoader(QObject):
                 self._thread.requestInterruption()
                 self._thread.quit()
                 self._thread.wait(300)
+                if self._thread.isRunning():
+                    # Thread didn't stop in time; park it so Python won't GC the wrapper
+                    # before the OS thread completes its teardown.
+                    t = self._thread
+                    self._thread_graveyard.append(t)
+                    def _release(_t=t):
+                        try:
+                            self._thread_graveyard.remove(_t)
+                        except (ValueError, RuntimeError):
+                            pass
+                    try:
+                        t.finished.connect(_release)
+                    except RuntimeError:
+                        self._thread_graveyard.pop()
         except RuntimeError:
             pass
         self._thread = None
@@ -952,6 +967,11 @@ class DamagePanel(QWidget):
         self._sample_colors: Dict[str, QColor] = {}
         self._load_finished_emitted: bool = True  # True = idle (no pending load)
         self._primary_taxid: str = ""             # taxid passed to load_damage()
+        # Graveyard: hold references to threads being shut down until they emit finished.
+        # Without this, Python GC can destroy the QThread wrapper before the OS thread
+        # completes its final teardown, causing "QThread: Destroyed while thread is still
+        # running" when rapidly switching selections.
+        self._thread_graveyard: list = []
         # State for quick/full reload
         self._last_taxids: Optional[List[str]] = None
         self._last_db_path: Optional[str] = None
@@ -1101,6 +1121,7 @@ class DamagePanel(QWidget):
                 self._thread.wait(500)   # short wait — don't block UI
         except RuntimeError:
             pass
+        self._keep_until_done(self._thread)
         self._thread = None
         self._worker = None
 
@@ -1141,6 +1162,7 @@ class DamagePanel(QWidget):
                 self._thread.wait(500)
         except RuntimeError:
             pass
+        self._keep_until_done(self._thread)
         self._thread = None
         self._worker = None
         self._title_label.setText(
@@ -1153,6 +1175,26 @@ class DamagePanel(QWidget):
     def _clear_thread(self) -> None:
         self._thread = None
         self._worker = None
+
+    def _keep_until_done(self, thread: Optional[QThread]) -> None:
+        """Park a thread in the graveyard so Python won't GC it before finished fires."""
+        if thread is None:
+            return
+        try:
+            if not thread.isRunning():
+                return
+        except RuntimeError:
+            return
+        self._thread_graveyard.append(thread)
+        def _release(_t=thread):
+            try:
+                self._thread_graveyard.remove(_t)
+            except (ValueError, RuntimeError):
+                pass
+        try:
+            thread.finished.connect(_release)
+        except RuntimeError:
+            self._thread_graveyard.pop()
 
     def _reload_full(self) -> None:
         """Reload damage plot using all reads (no cap). May be slow on NFS."""
@@ -1188,6 +1230,7 @@ class DamagePanel(QWidget):
                 self._thread.wait(300)
         except RuntimeError:
             pass
+        self._keep_until_done(self._thread)
         self._thread = None
         self._worker = None
 
@@ -1254,6 +1297,7 @@ class DamagePanel(QWidget):
                 self._thread.wait(1000)
         except RuntimeError:
             pass
+        self._keep_until_done(self._thread)
         self._thread = None
         self._worker = None
         self._plot.clear()

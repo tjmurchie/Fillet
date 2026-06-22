@@ -41,17 +41,45 @@ def _posterior_color(p: float) -> str:
     return "#e03838"
 
 
+def _zone_color_right(breadth: float, damage: float, thr_low: float, thr_high: float) -> str:
+    """Color for the right (authentication) scatter dot based on which named zone it falls in."""
+    if breadth >= 0.20 and damage >= thr_high:
+        return "#50b840"   # green: Authentic
+    if damage >= thr_high and breadth < 0.20:
+        return "#e0c040"   # yellow: Damaged, poor coverage
+    if breadth >= 0.20 and damage < thr_low:
+        return "#e08028"   # orange: Modern / contaminant?
+    if breadth < 0.05 and damage < thr_low:
+        return "#f05050"   # red: Insufficient evidence
+    return "#c8a010"       # amber: borderline
+
+
+class _InstantTipLabel(QLabel):
+    """QLabel that shows its tooltip immediately on mouse-enter (no Qt delay)."""
+    def enterEvent(self, event):
+        if self.toolTip():
+            from qtpy.QtWidgets import QToolTip
+            from qtpy.QtGui import QCursor
+            QToolTip.showText(QCursor.pos(), self.toolTip(), self)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        from qtpy.QtWidgets import QToolTip
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+
 def _kv(label: str, value: str, tip: str = "") -> QWidget:
     row = QWidget()
     lay = QHBoxLayout(row)
     lay.setContentsMargins(0, 0, 0, 0)
     lay.setSpacing(6)
-    lbl = QLabel(label + ":")
+    lbl = _InstantTipLabel(label + ":")
     lbl.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
     lbl.setFixedWidth(120)
     if tip:
         lbl.setToolTip(tip)
-    val = QLabel(value)
+    val = _InstantTipLabel(value)
     val.setStyleSheet("color: #e6edf3; font-size: 8pt;")
     val.setTextInteractionFlags(Qt.TextSelectableByMouse)
     if tip:
@@ -248,17 +276,29 @@ class AuthenticationPanel(QWidget):
             lo.addWidget(_kv(label, str(val), tip))
 
         _hdr("Classification")
-        _row("Taxon", name)
-        _row("Taxid", str(node.get("taxid", "?")))
+        _row("Taxon", name,
+             "Scientific name of the classified taxon as determined by RELIC-LCA.")
+        _row("Taxid", str(node.get("taxid", "?")),
+             "NCBI Taxonomy identifier (taxid) for this taxon.\n"
+             "Stable integer ID used to look up lineage in nodes.dmp / names.dmp.")
         rank = (node.get("lineage") or [{}])[-1].get("rank", "") if node.get("lineage") else ""
         if rank:
-            _row("Rank", rank)
+            _row("Rank", rank,
+                 "Taxonomic rank assigned by RELIC-LCA: species, genus, family, order, etc.\n"
+                 "Higher ranks indicate the classifier could not resolve to a lower level.")
 
         _hdr("Authenticity")
         post = m.get("mean_posterior")
         if post is None:
             post = m.get("posterior_probability")
-        _row("Tier", _TIER_LABELS.get(tier, "—") if tier else "—")
+        _row("Tier", _TIER_LABELS.get(tier, "—") if tier else "—",
+             "Authentication tier summary:\n"
+             "  T1 Excellent — posterior ≥ 0.90 + strong aDNA damage\n"
+             "  T2 Strong    — posterior ≥ 0.80 + detectable damage\n"
+             "  T3 Moderate  — posterior ≥ 0.65, low or borderline damage\n"
+             "  T4 Weak      — posterior 0.50–0.65, minimal evidence\n"
+             "  T5 Uncertain — posterior < 0.50, likely noise\n"
+             "  T0 Rejected  — below minimum thresholds")
         _row("Posterior", f"{float(post):.3f}" if post is not None else "—",
              "Posterior probability that this assignment is correct (RELIC-LCA)")
         dmg = m.get("mean_damage_score")
@@ -412,14 +452,12 @@ class AuthenticationPanel(QWidget):
                  fontsize=int(6 * fs), color="#e0c040", va="top", fontweight="bold")
         ax1.text(0.02, 0.35, "Weak", transform=ax1.transAxes,
                  fontsize=int(6 * fs), color="#f05050", va="top", fontweight="bold")
-        # Sample legend (instead of per-point annotation)
+        # Label each dot directly (no separate legend)
         for i, (sid, x, y) in enumerate(zip(sids, xs1, ys1)):
-            ax1.plot([], [], 'o', color=colors1[i], markersize=4, label=sid[:15])
-        _leg1 = ax1.legend(fontsize=int(5 * fs), loc='lower right', framealpha=0.4,
-                           labelcolor=_TEXT, facecolor="#1c2a3a", edgecolor="#3a4a5e")
-        if _leg1:
-            _leg1.get_frame().set_linewidth(0.5)
-        ax1.text(0.98, 0.02, "size ∝ breadth\ncolor = posterior", transform=ax1.transAxes,
+            ax1.annotate(sid[:16], xy=(x, y), xytext=(5, 4), textcoords="offset points",
+                         fontsize=int(5.5 * fs), color="#c0d4e8", alpha=0.9,
+                         arrowprops=None)
+        ax1.text(0.98, 0.02, "size ∝ breadth", transform=ax1.transAxes,
                  fontsize=int(5 * fs), color="#a0b8d0", ha="right", va="bottom")
 
         # ── Right: Authentication — damage vs breadth ───────────────────────────
@@ -447,11 +485,17 @@ class AuthenticationPanel(QWidget):
             thr_mid  = (0.02,  "#e08028", "--")
             thr_high = (0.04,  "#50b840", "--")
 
-        colors2 = [_posterior_color(p) for p in posteriors]
+        # Right scatter: color by zone (breadth × damage position), not by posterior
+        colors2 = [_zone_color_right(b, d, thr_low[0], thr_high[0])
+                   for b, d in zip(breadths, ys2)]
         sizes2 = [max(20, min(200, math.sqrt(r + 1) * 5)) for r in reads]
         xs2 = list(breadths)
         ax2.scatter(xs2, ys2, c=colors2, s=sizes2, alpha=0.80,
                     edgecolors="#0d1220", linewidths=0.5, zorder=3)
+        # Label each dot directly
+        for i, (sid, x, y) in enumerate(zip(sids, xs2, ys2)):
+            ax2.annotate(sid[:16], xy=(x, y), xytext=(5, 4), textcoords="offset points",
+                         fontsize=int(5.5 * fs), color="#c0d4e8", alpha=0.9)
         ax2.set_xlabel("Breadth of coverage", fontsize=int(7 * fs))
         ax2.set_ylabel(dmg_ylabel, fontsize=int(7 * fs))
         if use_terminus and self._terminus_ct_is_pos1:
@@ -478,10 +522,10 @@ class AuthenticationPanel(QWidget):
                  fontsize=int(6 * fs), color="#f05050", va="bottom", fontweight="bold")
         ax2.text(0.98, 0.02, "Modern /\ncontaminant?", transform=ax2.transAxes,
                  fontsize=int(6 * fs), color="#e0c040", va="bottom", ha="right", fontweight="bold")
-        ax2.text(0.50, 0.02, "size ∝ reads  ·  color = posterior", transform=ax2.transAxes,
+        ax2.text(0.50, 0.02, "size ∝ reads  ·  color = zone", transform=ax2.transAxes,
                  fontsize=int(5 * fs), color="#a0b8d0", ha="center", va="bottom")
 
-        # Bottom legend for authentication scatter — explicit white text for visibility
+        # Posterior probability legend — under the LEFT plot only
         import matplotlib.patches as mpatches
         patches = [
             mpatches.Patch(color="#60d850", label="Post ≥ 0.90"),
@@ -489,17 +533,18 @@ class AuthenticationPanel(QWidget):
             mpatches.Patch(color="#e09040", label="Post ≥ 0.50"),
             mpatches.Patch(color="#f05050", label="Post < 0.50"),
         ]
-        _fig_leg = self._fig.legend(handles=patches, title="Posterior probability",
-                                    fontsize=int(6 * fs), title_fontsize=int(6 * fs),
-                                    loc="lower center", ncol=4,
-                                    framealpha=0.5, facecolor="#1c2a3a", edgecolor="#3a4a5e",
-                                    labelcolor=_TEXT, bbox_to_anchor=(0.5, 0.0))
-        if _fig_leg:
-            _fig_leg.get_title().set_color(_TEXT)
-            _fig_leg.get_frame().set_linewidth(0.5)
+        _leg1 = ax1.legend(handles=patches, title="Posterior probability",
+                           fontsize=int(5.5 * fs), title_fontsize=int(5.5 * fs),
+                           loc="upper center", ncol=4,
+                           framealpha=0.5, facecolor="#1c2a3a", edgecolor="#3a4a5e",
+                           labelcolor=_TEXT,
+                           bbox_to_anchor=(0.5, -0.14), bbox_transform=ax1.transAxes)
+        if _leg1:
+            _leg1.get_title().set_color(_TEXT)
+            _leg1.get_frame().set_linewidth(0.5)
 
         try:
-            self._fig.tight_layout(pad=1.0, rect=[0, 0.08, 1, 1])
+            self._fig.tight_layout(pad=1.0, rect=[0, 0.10, 1, 1])
         except Exception:
             pass
         self._canvas.draw()
