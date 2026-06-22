@@ -199,6 +199,14 @@ def _subtree_taxids(data: dict) -> Set[str]:
     return result
 
 
+def _layout_subtree_taxids(node: "_LayoutNode") -> List[str]:
+    """Collect all taxids in a _LayoutNode subtree (for collapsed-node panel queries)."""
+    result = [node.taxid]
+    for child in node.children:
+        result.extend(_layout_subtree_taxids(child))
+    return result
+
+
 def _build_layout_tree(
     data: dict,
     depth: int = 0,
@@ -1742,7 +1750,7 @@ class TaxonGraphicsTree(QGraphicsView):
             color = _comparison_color(node, self._compare_a, self._compare_b)
         else:
             color = _metric_color(node, self._color_by, self._sample_colors)
-        if self._count_display == "direct":
+        if self._count_display == "direct" and not (node.collapsed and node.children):
             radius = _node_radius(node.direct_reads, self._max_direct_reads, self._scale_mode)
         else:
             radius = _node_radius(node.reads, self._max_reads, self._scale_mode)
@@ -1817,11 +1825,26 @@ class TaxonGraphicsTree(QGraphicsView):
         self._scene.addItem(node_item)
         self._node_items[node.taxid] = node_item
 
-        # Collapse triangle
+        # Collapse triangle + descendant count badge
         if node.collapsed and node.children:
             tri = _CollapseTriangle(radius, color, pointing_right=self._ltr_layout)
             tri.setPos(px, py)
             self._scene.addItem(tri)
+            n_desc = len(_layout_subtree_taxids(node)) - 1
+            if n_desc > 0:
+                cnt_item = QGraphicsTextItem(f"+{n_desc}")
+                cnt_font = QFont(self._label_font)
+                cnt_font.setPointSizeF(max(5.0, cnt_font.pointSizeF() - 1.0))
+                cnt_item.setFont(cnt_font)
+                cnt_item.setDefaultTextColor(color.lighter(140))
+                if self._ltr_layout:
+                    cnt_item.setPos(px + radius + 12, py - cnt_font.pointSizeF() - 2)
+                else:
+                    cnt_item.setPos(px - cnt_font.pointSizeF(), py + radius + 11)
+                cnt_item.setFlag(QGraphicsItem.ItemIsSelectable, False)
+                cnt_item.setAcceptedMouseButtons(Qt.NoButton)
+                cnt_item.setToolTip(f"{n_desc} collapsed taxa — click to expand")
+                self._scene.addItem(cnt_item)
 
         if self._should_show_label(node):
             label_text = self._make_label(node)
@@ -2533,6 +2556,14 @@ class TaxonGraphicsTree(QGraphicsView):
         cumul = node.reads
         direct = node.direct_reads
         mode = self._count_display
+        # Collapsed nodes always show cumulative reads regardless of display mode
+        is_collapsed_parent = node.collapsed and bool(node.children)
+        if is_collapsed_parent:
+            if cumul > 0:
+                if mode == "both" and direct > 0 and direct != cumul:
+                    return f"{node.name}  ({direct:,} / {cumul:,}*)"
+                return f"{node.name}  ({cumul:,}*)"
+            return node.name
         if mode == "both":
             if cumul > 0:
                 if direct > 0 and direct != cumul:
@@ -2565,7 +2596,11 @@ class TaxonGraphicsTree(QGraphicsView):
         if item:
             item._selected_override = True
             item.update()
-        self.node_selected.emit(node.data)
+        emit_data = node.data
+        if node.collapsed and node.children:
+            emit_data = {**node.data,
+                         "collapsed_subtree_taxids": _layout_subtree_taxids(node)}
+        self.node_selected.emit(emit_data)
 
     def _toggle_multi_select(self, node: _LayoutNode) -> None:
         """Ctrl+Click: add or remove a node from the multi-selection set."""

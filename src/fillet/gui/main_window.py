@@ -6527,10 +6527,19 @@ class FilletMainWindow(QMainWindow):
                 self._bottom_bar._toggle()
 
     def _get_inspector_taxids(self) -> tuple:
-        """Return (taxid_list, display_name) respecting multi-selection."""
+        """Return (taxid_list, display_name) respecting multi-selection.
+
+        For a collapsed node, returns all subtree taxids so damage/coverage/auth
+        panels aggregate reads from the entire collapsed clade.
+        """
         multi = self._tree_widget._multi_selected_taxids
         if len(multi) > 1:
             return list(multi), f"{len(multi)} taxa"
+        node = getattr(self, "_last_selected_node", None)
+        subtree = (node or {}).get("collapsed_subtree_taxids")
+        if subtree:
+            name = self._last_selected_name or str(self._last_selected_taxid or "")
+            return list(subtree), f"{name} (collapsed, {len(subtree)} taxa)"
         taxid = self._last_selected_taxid
         name  = self._last_selected_name
         return ([taxid], name) if taxid else ([], name or "")
