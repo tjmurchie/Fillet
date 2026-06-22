@@ -210,7 +210,8 @@ class TestConfidenceTier:
     def test_low_confidence_with_few_reads(self):
         """1 read → LOW tier (below min-reads threshold for MEDIUM)."""
         assignments = _make_n_assignments("9", 1, slen=5000)
-        summaries = summarize_assignments(self.tax, assignments)
+        summaries = summarize_assignments(self.tax, assignments,
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         bison = [s for s in summaries if s.taxid == "9"][0]
         assert bison.confidence_tier == "LOW"
 

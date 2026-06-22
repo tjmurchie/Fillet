@@ -43,6 +43,7 @@ class TestBlankFraction:
     def setup_method(self):
         self.tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
         self.cfg = load_config(None)
+        self.cfg["summary"]["min_direct_reads_for_output"] = 1
 
     def test_blank_fraction_zero_without_blanks(self):
         """Without blank samples, blank_fraction should be 0 for all taxa."""
@@ -194,6 +195,7 @@ class TestQualityFlags:
         }
         self.tax = Taxonomy(taxa)
         self.cfg = load_config(None)
+        self.cfg["summary"]["min_direct_reads_for_output"] = 1
 
     def test_conflicted_reads_present_flag(self):
         """When any assignment has 'conflicted' in status, flag should be set."""
@@ -223,6 +225,7 @@ class TestNegativeRoleAliases:
     def setup_method(self):
         self.tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
         self.cfg = load_config(None)
+        self.cfg["summary"]["min_direct_reads_for_output"] = 1
 
     def test_negative_role_marks_sample_as_control(self):
         taxid = "9"

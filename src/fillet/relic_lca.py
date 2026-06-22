@@ -2142,6 +2142,18 @@ def summarize_assignments(
         noise_keys = [k for k, row in rows.items() if _is_noise_node(row.name)]
         for k in noise_keys:
             del rows[k]
+    # Minimum direct-reads output filter: suppress taxa called with too few direct reads.
+    # Passthrough ancestor nodes (direct_hard_reads == 0) are always kept — they provide
+    # tree structure. Default 5 prevents 1-4-read noise/stacking artefacts from cluttering
+    # the output. Set to 1 to disable. CLI: --min-direct-reads N
+    min_direct_reads_out = int(summary_cfg.get("min_direct_reads_for_output", 5))
+    if min_direct_reads_out > 1:
+        low_direct_keys = [
+            k for k, row in rows.items()
+            if 0 < row.direct_hard_reads < min_direct_reads_out
+        ]
+        for k in low_direct_keys:
+            del rows[k]
     # Cascade cleanup: after all hard filters, remove ancestor passthrough nodes that no
     # longer have any live descendants.  These arise when a species is removed by a hard
     # filter (e.g. euk stacking filter removes Tresanthera condamineoides) but the parent
@@ -2156,6 +2168,7 @@ def summarize_assignments(
         or stack_excl_enabled
         or max_ses_hard > 0.0
         or min_comp_hard > 0.0
+        or min_direct_reads_out > 1
     )
     if _hard_filter_active:
         # Mark every ancestor of a still-live (dir > 0) node as needed.

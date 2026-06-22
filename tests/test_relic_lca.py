@@ -286,7 +286,8 @@ def test_summary_flags_negative_controls():
     for path, sid in [(BASE / "sample_A.outfmt6", "sample_A"), (BASE / "blank_01.outfmt6", "blank_01")]:
         hits = iter_blast_hits(path, query_lengths=qlens, sample_id=sid)
         assignments.extend(clf.classify_groups(group_hits_by_read(hits), sample_id=sid))
-    summaries = summarize_assignments(tax, assignments, sample_roles={"sample_A": "sample", "blank_01": "negative"})
+    summaries = summarize_assignments(tax, assignments, sample_roles={"sample_A": "sample", "blank_01": "negative"},
+                                      config={"summary": {"min_direct_reads_for_output": 1}})
     bovid_sample_rows = [s for s in summaries if s.sample_id == "sample_A" and s.taxid == "7"]
     assert bovid_sample_rows
     assert "negative_control_overlap" in bovid_sample_rows[0].flags
@@ -313,6 +314,7 @@ def test_summary_coverage_breadth_and_stacking_metrics_with_slen():
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
     assignments = [
         ReadAssignment("r1", "sample_A", "9", "Bison bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison bison", 100, 99, 1.0, best_subject_id="BISON_ACC", best_sstart=1, best_send=50, best_slen=1000),
         ReadAssignment("r2", "sample_A", "9", "Bison bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison bison", 100, 99, 1.0, best_subject_id="BISON_ACC", best_sstart=41, best_send=90, best_slen=1000),
@@ -375,6 +377,7 @@ def test_stack_concentration_hard_filter_disabled_by_default():
         ReadAssignment("r3", "s1", "9", "Bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0, best_subject_id="ACC1", best_sstart=1, best_send=50, best_slen=5000),
     ]
     cfg = load_config(None)  # max_stack_concentration_filter not set → 1.01 = disabled
+    cfg["summary"]["min_direct_reads_for_output"] = 1
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
     assert "9" in taxids, "Default config must not filter any taxa"
@@ -489,6 +492,7 @@ def test_incongruent_with_dominant_flag_on_singleton_remote_taxon():
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
     # Synthetic taxonomy: Bovidae=7 (family), Delphinidae=12 (family), Canidae=15 (family)
     # Make 50 reads assigned to Bison bison (9) → family Bovidae (7) = dominant
     bovid_reads = [
@@ -2186,7 +2190,8 @@ def test_min_composite_authenticity_respects_min_reads_flag():
                        best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
         for i in range(2)
     ]
-    cfg = {"summary": {"min_composite_authenticity": 0.99, "min_cumulative_reads_for_confident_call": 3}}
+    cfg = {"summary": {"min_composite_authenticity": 0.99, "min_cumulative_reads_for_confident_call": 3,
+                       "min_direct_reads_for_output": 1}}
     rows = summarize_assignments(tax, low_reads, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
     # Bison has cumulative_hard_reads=2 < min_reads_flag=3 → exempt from composite filter
@@ -2198,6 +2203,7 @@ def test_effective_ref_length_sums_accession_lengths():
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
     assignments = [
         ReadAssignment("r1", "s1", "9", "Bison", "species", 1.0, 0.0,
                        "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
@@ -2643,7 +2649,8 @@ def test_fungi_min_reads_filter_removes_low_count_fungi():
         + [_make_read(f"bac_{i}", "100", "FakeBacterium sp.", "2", "BAC_ACC") for i in range(3)]
     )
 
-    cfg = {"summary": {"min_reads_fungi": 5, "min_cumulative_reads_for_confident_call": 3}}
+    cfg = {"summary": {"min_reads_fungi": 5, "min_cumulative_reads_for_confident_call": 3,
+                       "min_direct_reads_for_output": 1}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
 
@@ -2678,7 +2685,8 @@ def test_fungi_min_reads_filter_disabled_by_default():
 
     # No min_reads_fungi key → filter does not apply beyond global min_reads
     cfg = {"summary": {"min_cumulative_reads_for_confident_call": 1,
-                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+                       "max_stack_concentration_filter_eukaryotes": "0.0",
+                       "min_direct_reads_for_output": 1}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
 
@@ -2694,7 +2702,8 @@ def test_fungi_min_reads_filter_disabled_when_zero():
     assignments = [_make_read(f"fun_{i}", "400", "FakeFungus sp.", "4751", "ITS_ACC") for i in range(2)]
 
     cfg = {"summary": {"min_reads_fungi": 0, "min_cumulative_reads_for_confident_call": 1,
-                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+                       "max_stack_concentration_filter_eukaryotes": "0.0",
+                       "min_direct_reads_for_output": 1}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
 
@@ -3539,7 +3548,8 @@ def test_summarize_low_reference_breadth_flag():
         _ra(f"r{i}", "9", "Bison bison", sstart=1, send=50, slen=1000)
         for i in range(3)
     ]
-    cfg = {"summary": {"min_best_reference_breadth_for_confident_call": 0.10}}
+    cfg = {"summary": {"min_best_reference_breadth_for_confident_call": 0.10,
+                       "min_direct_reads_for_output": 1}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     row = next(r for r in rows if r.taxid == "9")
     assert "low_reference_breadth" in row.flags
@@ -3555,7 +3565,8 @@ def test_summarize_authenticity_tier2():
             sstart=1, send=50, slen=1000)
         for i in range(3)
     ]
-    rows = summarize_assignments(tax, assignments)
+    rows = summarize_assignments(tax, assignments,
+                                 config={"summary": {"min_direct_reads_for_output": 1}})
     row = next(r for r in rows if r.taxid == "9")
     assert row.authenticity_tier == 2
 
@@ -4251,7 +4262,8 @@ def test_summarize_assignments_mean_hit_uniqueness_propagated():
         _ra_uq("r1", "9", "Bison bison", 0.1),
         _ra_uq("r2", "9", "Bison bison", 0.5),
     ]
-    result = summarize_assignments(tax, reads)
+    result = summarize_assignments(tax, reads,
+                                   config={"summary": {"min_direct_reads_for_output": 1}})
     bison = next(r for r in result if r.taxid == "9" and r.sample_id == "s1")
     expected = (1.0 * 0.1 + 1.0 * 0.5) / (1.0 + 1.0)  # = 0.3
     assert abs(bison.mean_hit_uniqueness - expected) < 1e-9, (
@@ -4274,3 +4286,67 @@ def test_lca_scorer_without_index_attribute():
     tax = _make_small_taxonomy()
     clf = SmartLCAClassifier(tax, {})
     assert clf._uniqueness_index is None
+
+
+# ---------------------------------------------------------------------------
+# min_direct_reads_for_output filter tests
+# ---------------------------------------------------------------------------
+
+def _ra_direct(read_id: str, taxid: str, name: str, sstart: int = 0) -> "ReadAssignment":
+    from fillet.relic_lca import ReadAssignment
+    return ReadAssignment(
+        read_id=read_id, sample_id="s1",
+        assigned_taxid=taxid, assigned_name=name, assigned_rank="species",
+        posterior=0.9, entropy=0.0, status="assigned", reason="",
+        n_hits_raw=1, n_hits_used=1,
+        best_hit_taxid=taxid, best_hit_name=name,
+        best_bitscore=200.0, best_pident=99.0, best_qcov=None,
+        best_subject_id="ACC1", best_sstart=sstart, best_send=sstart + 49, best_slen=5000,
+    )
+
+
+def test_min_direct_reads_removes_low_direct_taxon():
+    """Taxa with direct_hard_reads < threshold are suppressed from output."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Bison gets 3 reads, Dolphin gets 7 reads; threshold=5 should remove Bison only
+    bison_reads = [_ra_direct(f"b{i}", "9", "Bison bison", sstart=i * 500) for i in range(3)]
+    dolphin_reads = [_ra_direct(f"d{i}", "13", "Dolphin", sstart=i * 500) for i in range(7)]
+    cfg = {"summary": {"min_direct_reads_for_output": 5, "min_cumulative_reads_for_confident_call": 1}}
+    rows = summarize_assignments(tax, bison_reads + dolphin_reads, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" not in taxids, "Bison (3 direct reads < 5) should be removed"
+    assert "13" in taxids, "Dolphin (7 direct reads >= 5) should survive"
+
+
+def test_min_direct_reads_keeps_passthrough_ancestors():
+    """Ancestor nodes with direct_hard_reads==0 are never removed by the direct-reads filter."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Dolphin only — ensures Cetacea ancestors (dir=0) are kept as tree structure
+    dolphin_reads = [_ra_direct(f"d{i}", "13", "Dolphin", sstart=i * 500) for i in range(7)]
+    cfg = {"summary": {"min_direct_reads_for_output": 5, "min_cumulative_reads_for_confident_call": 1}}
+    rows = summarize_assignments(tax, dolphin_reads, config=cfg)
+    # Taxid "11" (Cetacea, direct=0) should still be present in the output tree
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "11" in taxids, "Cetacea (direct=0) should be kept as passthrough ancestor"
+
+
+def test_min_direct_reads_default_is_five():
+    """Default min_direct_reads_for_output=5 filters taxa with 1-4 direct reads."""
+    from fillet.config import load_config
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Bison gets 4 reads — below the default of 5
+    bison_reads = [_ra_direct(f"b{i}", "9", "Bison bison", sstart=i * 500) for i in range(4)]
+    cfg = load_config(None)
+    rows = summarize_assignments(tax, bison_reads, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" not in taxids, "4-read Bison should be filtered by default min_direct_reads=5"
+
+
+def test_min_direct_reads_one_disables_filter():
+    """Setting min_direct_reads_for_output=1 lets through any taxon with ≥1 direct read."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    bison_reads = [_ra_direct("b1", "9", "Bison bison")]
+    cfg = {"summary": {"min_direct_reads_for_output": 1, "min_cumulative_reads_for_confident_call": 1}}
+    rows = summarize_assignments(tax, bison_reads, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" in taxids, "Single-read Bison should survive when threshold=1"

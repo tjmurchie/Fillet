@@ -73,6 +73,7 @@ QUICK_LCA_FLAGS = [
     ("--composite-damage-weight-fungi", "summary", "composite_damage_weight_fungi", float),
     ("--incongruent-dominant-fraction", "summary", "incongruent_dominant_fraction", float),
     ("--min-confident-read-fraction", "summary", "min_confident_read_fraction", float),
+    ("--min-direct-reads", "summary", "min_direct_reads_for_output", int),
     ("--damage-mode", "damage", "damage_mode", str),
     ("--regional-prior-weight", "weights", "regional_prior", float),
 ]

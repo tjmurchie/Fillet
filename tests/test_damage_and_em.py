@@ -277,6 +277,7 @@ def test_taxon_summary_damage_fields_populated():
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
     assignments = [
         ReadAssignment(
             "r1", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,
@@ -305,6 +306,7 @@ def test_terminus_ct_not_populated_when_not_computable():
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
     assignments = [
         ReadAssignment(
             "r1", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,
@@ -356,6 +358,7 @@ def test_damage_no_computable_reads_gives_zero():
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
     assignments = [
         ReadAssignment(
             "r1", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,

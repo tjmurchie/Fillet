@@ -109,13 +109,15 @@ class TestContaminants:
 
     def test_contaminant_flag_in_summary(self):
         a = _assignment("9904", damage=0.05)
-        summaries = summarize_assignments(TAX, [a], contaminants={"9904"})
+        summaries = summarize_assignments(TAX, [a], contaminants={"9904"},
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         row = next(s for s in summaries if s.taxid == "9904")
         assert "user_contaminant" in row.flags
 
     def test_non_contaminant_no_flag(self):
         a = _assignment("9904", damage=0.05)
-        summaries = summarize_assignments(TAX, [a], contaminants={"10090"})
+        summaries = summarize_assignments(TAX, [a], contaminants={"10090"},
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         row = next(s for s in summaries if s.taxid == "9904")
         assert "user_contaminant" not in row.flags
 
@@ -145,7 +147,8 @@ class TestRerouting:
     def test_rerouted_reads_appear_at_new_taxon(self):
         a = _assignment("9904")
         a.assigned_taxid = "9903"  # post-reroute
-        summaries = summarize_assignments(TAX, [a])
+        summaries = summarize_assignments(TAX, [a],
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         taxids = {s.taxid for s in summaries}
         assert "9903" in taxids
         assert "9904" not in taxids or all(
@@ -171,7 +174,8 @@ class TestNormalization:
             best_bitscore=0.0, best_pident=0.0, best_qcov=None, best_aln_len=0,
             best_subject_id="",
         )
-        summaries = summarize_assignments(TAX, [a1, a2])
+        summaries = summarize_assignments(TAX, [a1, a2],
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         row = next((s for s in summaries if s.taxid == "9904"), None)
         assert row is not None
         # 1 hard read / 2 total × 1e6 = 500000 RPM
@@ -179,7 +183,8 @@ class TestNormalization:
 
     def test_rpm_with_user_supplied_depth(self):
         a = _assignment("9904")
-        summaries = summarize_assignments(TAX, [a], sample_depths={"S1": 1_000_000})
+        summaries = summarize_assignments(TAX, [a], sample_depths={"S1": 1_000_000},
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         row = next(s for s in summaries if s.taxid == "9904")
         # 1 read / 1,000,000 × 1e6 = 1.0 RPM
         assert abs(row.reads_per_million - 1.0) < 0.001
@@ -236,7 +241,8 @@ class TestAuthenticityTier:
     def test_tier4_lca_only(self):
         # posterior=0.9 → LCA quality passes; no damage/breadth/eco/pal/fos → 1 evidence → tier 4
         a = _assignment("9904", damage=0.0, posterior=0.9)
-        summaries = summarize_assignments(TAX, [a])
+        summaries = summarize_assignments(TAX, [a],
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         row = next(s for s in summaries if s.taxid == "9904")
         assert row.authenticity_tier == 4
         assert row.authenticity_badge == "▲"
@@ -246,7 +252,8 @@ class TestAuthenticityTier:
     def test_tier5_no_support(self):
         # posterior=0.5 below threshold; no damage/breadth/eco/pal/fos → 0 evidence → tier 5
         a = _assignment("9904", damage=0.0, posterior=0.5)
-        summaries = summarize_assignments(TAX, [a])
+        summaries = summarize_assignments(TAX, [a],
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         row = next(s for s in summaries if s.taxid == "9904")
         assert row.authenticity_tier == 5
         assert row.authenticity_badge == "○"
@@ -255,7 +262,8 @@ class TestAuthenticityTier:
 
     def test_contaminant_gets_flagged_badge(self):
         a = _assignment("9904", damage=0.07)
-        summaries = summarize_assignments(TAX, [a], contaminants={"9904"})
+        summaries = summarize_assignments(TAX, [a], contaminants={"9904"},
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         row = next(s for s in summaries if s.taxid == "9904")
         assert row.authenticity_tier == 0
         assert row.authenticity_badge == "✕"
@@ -271,7 +279,8 @@ class TestAuthenticityTier:
     def test_ancestor_eco_match(self):
         # regional_taxa has Bovidae (9895), Bison bison (9904) is a descendant — should match
         a = _assignment("9904", damage=0.0)
-        summaries = summarize_assignments(TAX, [a], regional_taxa={"9895": {}})
+        summaries = summarize_assignments(TAX, [a], regional_taxa={"9895": {}},
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         row = next(s for s in summaries if s.taxid == "9904")
         assert row.eco_support is True
 
@@ -661,6 +670,7 @@ class TestFosEvidenceTextInSummarize:
             tax, [a],
             fossil_taxa_by_sample=fossil_taxa_by_sample,
             fos_evidence_by_sample=fos_evidence_by_sample,
+            config={"summary": {"min_direct_reads_for_output": 1}},
         )
         row = next((s for s in summaries if s.taxid == "40674" and s.sample_id == "S1"), None)
         assert row is not None, "Mammalia summary row not found"
@@ -677,6 +687,7 @@ class TestFosEvidenceTextInSummarize:
             tax, [a],
             fossil_taxa_by_sample=fossil_taxa_by_sample,
             fos_evidence_by_sample=fos_evidence_by_sample,
+            config={"summary": {"min_direct_reads_for_output": 1}},
         )
         row = next((s for s in summaries if s.taxid == "40674" and s.sample_id == "S1"), None)
         assert row is not None
@@ -727,7 +738,8 @@ class TestDirectConflictedFraction:
             _conflict_assignment("9904", conflict=True, read_id=f"r{i}")
             for i in range(4)
         ]
-        summaries = summarize_assignments(TAX, assignments)
+        summaries = summarize_assignments(TAX, assignments,
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         row = next((s for s in summaries if s.taxid == "9904" and s.sample_id == "S1"), None)
         assert row is not None
         assert row.direct_conflicted_fraction == pytest.approx(1.0)
@@ -759,7 +771,8 @@ class TestDirectConflictedFraction:
         """direct_conflicted_fraction appears in the TSV written by summaries_to_rows."""
         from fillet.relic_lca import summaries_to_rows
         assignments = [_conflict_assignment("9904", conflict=True, read_id="r1")]
-        summaries = summarize_assignments(TAX, assignments)
+        summaries = summarize_assignments(TAX, assignments,
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
         rows = summaries_to_rows(summaries)
         assert any("direct_conflicted_fraction" in str(k) for k in rows[0].keys())
 
@@ -1019,7 +1032,8 @@ class TestEukStakingFilter:
     def test_below_min_reads_not_removed(self):
         """2 stacked reads (below default min_reads=3) are NOT removed."""
         asgns = [_stacked_assignment("4073", read_id=f"r{i}") for i in range(2)]
-        cfg = {"summary": {"max_stack_concentration_filter_eukaryotes": "0.95"}}
+        cfg = {"summary": {"max_stack_concentration_filter_eukaryotes": "0.95",
+                            "min_direct_reads_for_output": 1}}
         summaries = summarize_assignments(self.plant_tax, asgns, config=cfg)
         taxids = {s.taxid for s in summaries if s.sample_id == "S1"}
         assert "4073" in taxids
@@ -1171,7 +1185,8 @@ class TestSingleReferenceSpeciesFlag:
         # _assignment produces reads with no sstart/send → unique_references stays 0
         a = _assignment("9904", damage=0.05)
         cfg = {"summary": {"min_unique_references_for_species": "2",
-                           "min_cumulative_reads_for_confident_call": "1"}}
+                           "min_cumulative_reads_for_confident_call": "1",
+                           "min_direct_reads_for_output": 1}}
         summaries = summarize_assignments(TAX, [a], config=cfg)
         taxids = {s.taxid for s in summaries if s.sample_id == "S1"}
         assert "9904" in taxids, "unique_references=0 (no position data) must not be filtered"
