@@ -1,0 +1,19 @@
+name	weight	plausibility_source	plausibility_category	kingdom	phylum	region	period
+Bison priscus	1.25	palaeo	confirmed_fossil	Animalia	Chordata	Pacific Northwest Coast	Pleistocene
+Mammuthus primigenius	1.25	palaeo	confirmed_fossil	Animalia	Chordata	Pacific Northwest Coast	Pleistocene
+Rangifer tarandus	1.25	gbif,palaeo	extant_and_fossil	Animalia	Chordata	Pacific Northwest Coast	Holocene
+Ursus arctos	1.25	gbif,palaeo	extant_and_fossil	Animalia	Chordata	Pacific Northwest Coast	Holocene
+Ursus americanus	1.25	gbif	extant_occurrence	Animalia	Chordata	Pacific Northwest Coast	Holocene
+Castor canadensis	1.25	gbif	extant_occurrence	Animalia	Chordata	Pacific Northwest Coast	Holocene
+Ondatra zibethicus	1.25	gbif	extant_occurrence	Animalia	Chordata	Pacific Northwest Coast	Holocene
+Martes americana	1.25	gbif	extant_occurrence	Animalia	Chordata	Pacific Northwest Coast	Holocene
+Cervus canadensis	1.25	palaeo	confirmed_fossil	Animalia	Chordata	Pacific Northwest Coast	Holocene
+Vulpes vulpes	1.25	gbif	extant_occurrence	Animalia	Chordata	Pacific Northwest Coast	Holocene
+Poaceae	1.25	gbif,palaeo	extant_and_fossil	Plantae	Tracheophyta	Pacific Northwest Coast	Holocene
+Betula	1.25	gbif,palaeo	extant_and_fossil	Plantae	Tracheophyta	Pacific Northwest Coast	Holocene
+Alnus	1.25	gbif	extant_occurrence	Plantae	Tracheophyta	Pacific Northwest Coast	Holocene
+Picea	1.25	gbif,palaeo	extant_and_fossil	Plantae	Tracheophyta	Pacific Northwest Coast	Holocene
+Abies	1.25	gbif	extant_occurrence	Plantae	Tracheophyta	Pacific Northwest Coast	Holocene
+Pinus	1.25	gbif	extant_occurrence	Plantae	Tracheophyta	Pacific Northwest Coast	Holocene
+Salix	1.25	gbif	extant_occurrence	Plantae	Tracheophyta	Pacific Northwest Coast	Holocene
+Tursiops truncatus	0.75	manual	unlikely_inland	Animalia	Chordata	Pacific Northwest Coast	Holocene

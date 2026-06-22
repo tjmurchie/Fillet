@@ -337,27 +337,85 @@ Classification is fast (10–60 min depending on read count) — iterate freely.
 ### Generate the metadata template
 
 ```bash
-fillet batch --generate-template batch_metadata.xlsx
+fillet batch --generate-template batch_metadata.xlsx    # Excel with colour-coded headers
+fillet batch --generate-template batch_metadata.tsv     # plain TSV alternative
 ```
 
-Open `batch_metadata.xlsx`. Required columns are marked in the header row.
-Delete the example row and fill in your libraries.
+Open `batch_metadata.xlsx`. Required columns are highlighted in dark blue, recommended columns
+in teal. Row 2 shows column descriptions; row 3 is an example data row — delete it before use.
 
-**Key columns:**
+A ready-to-use example is in `examples/batch_metadata.tsv` in the Fillet directory.
 
-| Column | Required | Notes |
-|--------|----------|-------|
-| `library_id` | Yes | Unique ID per sequencing library |
-| `platform` | Yes | `NextSeq1000`, `HiSeq2500`, `MiSeq`, etc. |
-| `r1_path` | Yes | Absolute path to R1 FASTQ.gz |
-| `r2_path` | No | R2 path (omit for single-end) |
-| `is_control` | No | `TRUE` if extraction/library blank |
-| `control_type` | No | `lab_negative_extraction`, `field_negative`, `lab_positive`, etc. |
-| `sample_id` | No | Biological replicate grouping (multiple libraries → one sample) |
-| `group` | No | Analysis group label for merged outputs |
-| `include` | No | `FALSE` to skip a library without deleting the row |
-| `age_BP` | No | Age in years BP — used by `fillet plausibility` |
-| `latitude` / `longitude` | No | Decimal degrees — used by `fillet plausibility` |
+**All columns (in order):**
+
+| Column | Required | Accepted values | Notes |
+|--------|----------|----------------|-------|
+| `library_id` | **Yes** | any unique string | One row per sequencing library |
+| `sample_id` | Rec. | any string | Biological sample/individual — multiple libraries with the same `sample_id` are treated as technical replicates of one sample |
+| `batch_id` | Rec. | any string | Sequencing batch — used for grouping only |
+| `platform` | **Yes** | `NextSeq1000`, `NovaSeqX`, `HiSeq2500`, `MiSeq`, `iSeq100`, etc. | Two-colour platforms (NextSeq, NovaSeq) get auto poly-G trimming |
+| `sequencing_type` | Rec. | `PE` / `SE` | Default: `PE` |
+| `library_type` | Rec. | `shotgun` / `enriched` / `amplicon` | Default: `shotgun` |
+| `r1_path` | **Yes** | absolute path | R1 FASTQ.gz (or single-end FASTQ) |
+| `r2_path` | No | absolute path | R2 FASTQ.gz (omit for single-end) |
+| `sample_age_type` | Rec. | `ancient` / `modern` | Selects LAST substitution matrix (ancient = aDNA-aware) |
+| `material_type` | Rec. | `bone`, `tooth`, `sediment`, `water`, `ice`, `coprolite`, `hair`, `shell`, `other` | Used in QC reports |
+| `material_category` | No | `discrete` / `mixed` / `environmental` | Auto-derived from `material_type` if blank |
+| `is_control` | Rec. | `TRUE` / `FALSE` | Mark all negative/positive controls `TRUE` |
+| `control_type` | Rec. if is_control | `field_negative`, `lab_negative_extraction`, `lab_negative_library`, `lab_positive` | Required when `is_control=TRUE`; Fillet calculates `blank_fraction` from these |
+| `sample_type` | No | `sample`, `extraction_blank`, `library_blank`, `field_blank`, `positive_ctrl` | Auto-derived from `is_control`+`control_type` if blank |
+| `merged_sample` | No | any string | If two libraries should be merged before classification, give both the same non-empty `merged_sample` value |
+| `age_BP` | No | integer | Estimated age in years before present — used by `fillet plausibility` |
+| `age_uncertainty` | No | integer | ± years uncertainty on `age_BP` |
+| `site_name` | No | any string | Site or locality |
+| `context` | No | any string | Stratigraphic / sampling context (e.g. `Layer 3A`) |
+| `latitude` | No | decimal degrees | WGS84 — used by `fillet plausibility` |
+| `longitude` | No | decimal degrees | WGS84 |
+| `country` | No | any string | |
+| `region` | No | any string | Province / state |
+| `group` | No | any string | Analysis group label — affects how samples cluster in community analysis and merged outputs |
+| `notes` | No | any string | Free-text |
+| `include` | No | `TRUE` / `FALSE` | `FALSE` rows are skipped entirely (default `TRUE` if blank) |
+
+### Common scenarios
+
+**Multiple libraries from the same biological sample (technical replicates):**
+Same `sample_id`; different `library_id`. If you want Fillet to merge the FASTQ reads
+before classification, give both the same `merged_sample` name. Otherwise they are classified
+independently and you can merge the `.fillet` databases afterwards.
+
+```
+library_id          sample_id   r1_path                           merged_sample
+NHB-7-Lib1          NHB-7       /data/NHB-7-Lib1_R1.fastq.gz     NHB-7-merged
+NHB-7-Lib2          NHB-7       /data/NHB-7-Lib2_R1.fastq.gz     NHB-7-merged
+```
+
+**Multiple biological samples from the same site (spatial replicates):**
+Different `sample_id` and `library_id`; same `site_name`, `group`, `latitude`, `longitude`.
+
+```
+library_id          sample_id   age_BP  context      group
+NHB-7-Shg-Lib1      NHB-7-Shg   14500   Stratum 4A   Pleistocene
+NHB-7-Dig-Lib1      NHB-7-Dig   11200   Stratum 2B   Holocene
+```
+
+**Negative controls:**
+```
+library_id          is_control  control_type
+NHB-ExBlank-01      TRUE        lab_negative_extraction
+NHB-LibBlank-01     TRUE        lab_negative_library
+NHB-FieldBlank-01   TRUE        field_negative
+```
+
+Every sample must be accompanied by at least one negative control in the same batch for
+`blank_fraction` to be calculated. Controls are never classified — they are used only for
+contamination signal estimation.
+
+**Skipping a library without deleting the row:**
+```
+library_id          include
+NHB-7-LowDepth      FALSE
+```
 
 Negative controls are automatically detected from `is_control = TRUE` and `control_type`.
 Fillet computes per-taxon `blank_fraction` (contamination fraction) across the batch.
@@ -417,6 +475,11 @@ fillet batch \
     --regional-prior-weight 1.0 \
     ... (other flags)
 ```
+
+> `--regional-prior-weight` scales the overall influence of the prior. `1.0` means the
+> per-taxon weights in the TSV are used as-is. `0.5` halves all weights (weaker prior);
+> `2.0` doubles them (stronger prior). Use `0.0` to completely disable the ecological prior
+> without removing the `--regional-taxa` file (eco_support flags are still set).
 
 ---
 
@@ -701,44 +764,143 @@ programmatically (useful for publication-ready figure refinement).
 ## 8. Ecological Plausibility
 
 `fillet plausibility` queries GBIF (occurrence records) and palaeontological databases
-(Neotoma, PBDB) to build a list of taxa known from your site's region and time period.
-Taxa confirmed by this database get an `eco_support = TRUE` flag and a green leaf badge
-in the GUI.
+(Neotoma/PBDB via **FlyGuide**) to build a weighted list of taxa that are known from your
+site's geographic region and time period. Taxa confirmed by this database get an
+`eco_support = TRUE` flag and a green leaf badge in the GUI.
 
-### Generate the plausibility TSV
+The prior works by assigning a slightly higher posterior weight (default 1.25×) to reads
+that align to ecologically plausible taxa, making RELIC-LCA mildly prefer them over
+implausible alternatives when evidence is ambiguous. It does **not** remove taxa from the
+output — it is a soft nudge, not a hard filter.
+
+> **FlyGuide dependency**: The palaeo queries (`--no-gbif` path) require FlyGuide, which is
+> part of the TackleBox suite. If FlyGuide is not installed, `fillet plausibility` will
+> silently fall back to GBIF-only. Check with:
+> ```bash
+> python -c "import flyguide; print(flyguide.__version__)"
+> ```
+> If FlyGuide is unavailable or you prefer to skip the automated query entirely, create
+> the TSV manually (see "Manual TSV creation" below).
+
+### Generate the plausibility TSV automatically
 
 ```bash
 fillet plausibility \
-    --bbox    -130,48,-120,55 \          # WGS84: minLon,minLat,maxLon,maxLat
-    --age-years 14000 \                  # sample age in years BP
-    --taxa    animals plants mammals birds fungi \
-    --out     plausibility/site_taxa.tsv
+    --bbox      -130,48,-120,55 \     # WGS84: minLon,minLat,maxLon,maxLat
+    --age-years 14000 \               # sample age in years BP
+    --taxa      animals plants fungi \
+    --out       plausibility/site_taxa.tsv
 ```
 
-`--bbox` is in WGS84 decimal degrees. The search radius is automatically expanded based on
-sample age (older samples use a larger geographic search area to account for past range shifts).
+`--bbox` is a WGS84 bounding box. The search radius is automatically scaled with age
+(a 15,000 BP sample uses a larger radius than a 500 BP sample to account for past range shifts).
+
+**All plausibility flags:**
 
 ```bash
-# Exclude GBIF (palaeo sources only):
---no-gbif
+# Organism groups to query (space-separated):
+--taxa animals plants mammals birds fungi bacteria
+# Bacteria and archaea are skipped for palaeo queries but included in GBIF.
 
-# Exclude palaeo (GBIF only — use for modern samples):
---no-palaeo
+# Exclude sources:
+--no-gbif      # palaeo only (requires FlyGuide)
+--no-palaeo    # GBIF only (no FlyGuide required; good for modern samples)
 
-# Custom weight for confirmed taxa in the Bayesian prior:
---plausible-weight 2.0    # default: 1.0; raise to give more weight to confirmed taxa
+# Weight assigned to confirmed taxa (default: 1.25):
+--plausible-weight 1.50    # raise to strengthen the prior for confirmed taxa
+
+# FlyGuide location (default: FLYGUIDE_DIR env var, then ~/software/TackleBox/FlyGuide):
+--flyguide-dir /path/to/FlyGuide
+
+# Cache directory (default: ~/.cache/fillet/plausibility):
+--cache-dir /scratch/plausibility_cache    # use a fast disk for NFS setups
+
+# Verbose output:
+--verbose
 ```
+
+**Geographic bbox examples:**
+```bash
+# Vancouver Island, BC:
+--bbox -130,48,-120,55
+
+# Scotland:
+--bbox -8,54,0,61
+
+# Scandinavia:
+--bbox 3,55,32,72
+
+# Tip: use https://boundingbox.klokantech.com/ to draw a box on a map and copy the CSV
+```
+
+### Plausibility TSV format
+
+The TSV has 8 columns. An example is at `examples/plausibility_taxa.tsv`:
+
+```
+name                    weight  plausibility_source  plausibility_category  kingdom   phylum      region                   period
+Bison priscus           1.25    palaeo               confirmed_fossil        Animalia  Chordata    Pacific Northwest Coast  Pleistocene
+Rangifer tarandus       1.25    gbif,palaeo          extant_and_fossil       Animalia  Chordata    Pacific Northwest Coast  Holocene
+Ursus arctos            1.25    gbif                 extant_occurrence       Animalia  Chordata    Pacific Northwest Coast  Holocene
+Tursiops truncatus      0.75    manual               unlikely_inland         Animalia  Chordata    Pacific Northwest Coast  Holocene
+```
+
+| Column | Description |
+|--------|-------------|
+| `name` | Scientific name (must match NCBI taxonomy — genus or species) |
+| `weight` | Prior weight for this taxon. `1.25` = mildly favoured; `0.75` = mildly discouraged; `1.0` = neutral |
+| `plausibility_source` | Where the confirmation came from (`gbif`, `palaeo`, `manual`, `gbif,palaeo`) |
+| `plausibility_category` | `confirmed_fossil`, `extant_occurrence`, `extant_and_fossil`, `unlikely_inland`, etc. |
+| `kingdom` | Animalia / Plantae / Fungi / Bacteria (optional — informational only) |
+| `phylum` | (optional — informational only) |
+| `region` | Named region (optional — for record keeping) |
+| `period` | Time period (optional — for record keeping) |
+
+Only `name` and `weight` are required. The other columns are metadata for record-keeping.
+
+### Manual TSV creation
+
+You can create the TSV by hand if automated queries are unavailable or impractical.
+Start from the example at `examples/plausibility_taxa.tsv`:
+
+```bash
+cp /path/to/fillet/examples/plausibility_taxa.tsv plausibility/mysite_taxa.tsv
+# Edit with any text editor or spreadsheet
+```
+
+Add one row per taxon you expect at your site based on literature, regional databases
+(e.g. Neotoma Explorer, Paleobiodb.org), or your own local knowledge. Assign:
+- `weight = 1.25` for taxa with confirmed regional or fossil records
+- `weight = 0.75` for taxa that are implausible (e.g. marine mammals at an inland site)
+- `weight = 1.0` (or omit the row) for taxa with no prior expectation
+
+Genus-level entries match all species within that genus.
 
 ### Use the TSV in classification
 
 ```bash
+# Single-sample:
 fillet metagenome ... \
-    --regional-taxa      plausibility/site_taxa.tsv \
+    --regional-taxa     plausibility/site_taxa.tsv \
+    --regional-prior-weight 1.0    # scale factor on top of per-taxon weights
+
+# Batch:
+fillet batch ... \
+    --regional-taxa     plausibility/site_taxa.tsv \
     --regional-prior-weight 1.0
 ```
 
-In the GUI, confirmed plausible taxa show a green leaf badge in the tree.
-Unconfirmed taxa are still shown but flagged as ecologically uncertain in the authentication panel.
+In the GUI: confirmed taxa show a green leaf badge in the tree. The Authentication panel
+shows `eco_support = TRUE/FALSE` for the selected taxon. Unconfirmed taxa are still fully
+shown — the prior never hides them.
+
+### When to skip plausibility
+
+- Very degraded samples where taxonomic signal is inherently noisy (plausibility adds little)
+- Modern environmental samples where all taxa are equally plausible
+- When you do not have a GBIF/FlyGuide connection and cannot build the TSV
+
+In all these cases, simply omit `--regional-taxa`. All functionality works without it.
 
 ---
 
