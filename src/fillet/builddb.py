@@ -3722,11 +3722,31 @@ def load_uniqueness_index(index_path: Path) -> Optional["sqlite3.Connection"]:
     index_path = Path(index_path)
     if not index_path.exists():
         return None
+    # Fast magic-byte check: SQLite files begin with "SQLite format 3\x00".
+    # Gzip files begin with \x1f\x8b.  This prevents sqlite3.connect() from
+    # returning a connection that later fails with "file is not a database"
+    # when a parameterised query forces the first B-tree page read.
+    try:
+        with open(index_path, "rb") as _fh:
+            if _fh.read(6) != b"SQLite":
+                logging.getLogger(__name__).warning(
+                    "UniWeight index at %s is not a SQLite file — "
+                    "uniqueness weighting disabled.  "
+                    "Build a SQLite index with: fillet build-db --build-uniqueness-index ...",
+                    index_path,
+                )
+                return None
+    except OSError:
+        return None
     try:
         uri = f"file:{index_path}?mode=ro"
         con = sqlite3.connect(uri, uri=True)
-        # Probe the schema to confirm this is a valid uniqueness index.
-        con.execute("SELECT 1 FROM uniqueness LIMIT 1")
+        # Probe with a parameterised query to force an actual B-tree read and
+        # confirm the schema has the expected uniqueness table + columns.
+        con.execute(
+            "SELECT score FROM uniqueness WHERE accession=? AND window50=?",
+            ("__probe__", -1),
+        )
         return con
     except Exception as exc:
         logging.getLogger(__name__).warning(
