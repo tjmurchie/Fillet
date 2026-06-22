@@ -588,7 +588,7 @@ In this case the NUMT and the reindeer mitogenome share a conserved block. The r
 
 **Fillet's mitigation:**
 
-1. **Organelle-only reference mode** (`--ref-mode organelles`): Only include cp/mt sequences in the reference database. Nuclear NUMTs are typically not in the organellar reference set unless someone deposited them as organellar by mistake.
+1. **Organelle-only reference mode** (`--ref-mode organelles-only`): Only include cp/mt sequences in the reference database. Nuclear NUMTs are typically not in the organellar reference set unless someone deposited them as organellar by mistake.
 
 2. **In `organelles-nuclear` mode**: Plant nuclear chromosomes are excluded; animal nuclear chromosomes are included but NUMT-derived cross-species hits produce a characteristic signature (Gini coefficient near 0, Stack Excess Score near 0, typically mapping to a single short region). The `mean_windows_per_ref` metric is particularly diagnostic: a genuine mitochondrial alignment covers many distinct 50 bp windows across the reference; a NUMT alignment stacks in one location.
 
@@ -1854,9 +1854,9 @@ fillet metagenome
 
 ### Key Parameter Decisions Explained
 
-**`--ref-mode organelles` vs `organelles-nuclear`**
+**`--ref-mode organelles-only` vs `organelles-nuclear`**
 
-Use `organelles` for macroorganism detection (animals, plants, fungi) when you only care about detecting the organism, not characterising its nuclear genome. This is the fastest option and avoids most NUMT-related false positives.
+Use `organelles-only` for macroorganism detection (animals, plants, fungi) when you only care about detecting the organism, not characterising its nuclear genome. This is the fastest option and avoids most NUMT-related false positives.
 
 Use `organelles-nuclear` when you need nuclear-level detection (e.g., detecting plant nuclear diversity, characterising bacterial pangenomes) or when the target organisms have poorly represented organellar genomes in NT. This mode produces more false positives from NUMTs and conserved nuclear loci; the stack concentration filter and authenticity tier system help manage these.
 
@@ -1902,7 +1902,7 @@ Requires a species-level call to be supported by at least N distinct reference a
 
 The most persistent source of false positives in the Fillet Nuclear pipeline is plant chloroplast genes with extensive cross-species conservation: *rbcL*, *matK*, and intergenic tRNA regions. These sequences are so conserved that a read from *Carex* grass (genuine TP) and from *Triticum* wheat (FP) may be essentially identical for a 50 bp read. No amount of per-alignment weighting (UniWeight), stacking filters, or posterior thresholds can separate them because there is no statistical difference between the alignments.
 
-**Mitigation:** Use `--ref-mode organelles` in plant-rich settings; this limits the reference set to organellar sequences, which have more taxon-specific variation than nuclear conserved loci. In `organelles-nuclear` mode, plant nuclear chromosomes are already excluded (`nuclear_chrom_cap=0` for plants), which was one Phase 2 database change. The remaining FPs come from conserved cp/mt positions; these require deeper upstream filtering at the database curation stage.
+**Mitigation:** Use `--ref-mode organelles-only` in plant-rich settings; this limits the reference set to organellar sequences, which have more taxon-specific variation than nuclear conserved loci. In `organelles-nuclear` mode, plant nuclear chromosomes are already excluded (`nuclear_chrom_cap=0` for plants), which was one Phase 2 database change. The remaining FPs come from conserved cp/mt positions; these require deeper upstream filtering at the database curation stage.
 
 ### 14.2 NUMTs and Cross-Species Mitochondrial Hits
 
