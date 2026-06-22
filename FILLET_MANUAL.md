@@ -1223,21 +1223,37 @@ The primary result file. Each row is one detected taxon. Key columns:
 | `mean_posterior` | Average posterior probability across assigned reads |
 | `best_reference_breadth` | Fraction of the best-covered reference sequence covered by alignments |
 | `mean_damage_score` | Mean C→T rate at position 1 across all assigned reads |
+| `max_damage_score` | Maximum C→T rate observed at any single position |
+| `terminus_ct_5p` | C→T substitution rate at read position 1 (5′ terminus); most sensitive single-position damage indicator |
+| `terminus_ga_3p` | G→A substitution rate at position 1 from the 3′ terminus; confirms double-stranded damage signature |
+| `estimated_damage_rate` | EM-estimated deamination rate (proportion of cytosines deaminated); derived from the damage model fit |
 | `stack_concentration` | Fraction of reads in the single most-covered 50 bp window |
 | `coverage_gini` | Gini coefficient of coverage distribution |
-| `composite_authenticity` | Weighted composite score (0–1) |
-| `authenticity_tier` | Tier 0–5 |
+| `n_covered_windows` | Number of distinct 50 bp windows covered by at least one read across all references |
+| `mean_windows_per_ref` | Mean windows covered per reference accession; low values (1–2) indicate stacking FP |
+| `stack_excess_score` | SES: excess alignments per window vs. the expectation under uniform coverage; >40,000 is extreme stacking |
+| `composite_authenticity` | Weighted composite score (0–1) combining damage, coverage breadth, Gini, and SES |
+| `authenticity_tier` | Tier 0–5 (0=lowest, 5=highest) |
 | `authenticity_badge` | ★ ● ◆ ▲ ○ ✕ |
 | `confidence_tier` | HIGH / MEDIUM / LOW |
-| `fos_support` | Boolean: fossil occurrence match |
-| `fos_evidence_text` | Description of fossil evidence |
-| `blank_fraction` | Fraction of reads in blank controls |
-| `direct_conflicted_fraction` | Fraction of direct reads with `conflicted_cross_clade` assignment flag; near 1.0 at species/genus level indicates cross-species artifact risk |
+| `mean_hit_uniqueness` | Mean per-alignment uniqueness score (0–1); low values indicate alignments to conserved/repeated regions; requires `--uniqueness-index` |
+| `proportion_posterior_mean` | EM-estimated fractional abundance of this taxon in the sample |
+| `proportion_ci_low` / `proportion_ci_high` | 95% credible interval on the EM abundance estimate |
+| `fos_support` | Boolean: fossil occurrence match from palaeontological databases |
+| `pal_support` | Boolean: palynological evidence match |
 | `eco_support` | Boolean: taxon confirmed ecologically plausible for the region/age via `fillet plausibility` |
+| `fos_evidence_text` | Description of fossil evidence |
+| `blank_fraction` | Fraction of reads in blank controls relative to sample reads |
+| `direct_conflicted_fraction` | Fraction of direct reads with `conflicted_cross_clade` assignment flag; near 1.0 at species/genus level indicates cross-species artifact risk |
+| `top_child_taxid` / `top_child_name` | Taxid and name of the most-abundant child taxon |
+| `top_child_fraction` | Fraction of cumulative reads from the top child |
+| `child_distribution` | JSON dict of child taxid → fraction (top 5 children) |
 | `flags` | Pipe-separated warning flags (see below) |
 
 **`flags` values:**
 - `single_reference_species` — the taxon is at species rank and all direct reads align to a single reference accession; corroboration from multiple accessions is absent. Informational only unless `--min-unique-references-for-species` is set.
+- `conflicted_reads_present` — some reads have cross-clade conflict; check `direct_conflicted_fraction`.
+- `high_ses_warning` — stack excess score is very high; manual review recommended.
 
 ### 10.2 `read_assignments.tsv`
 
@@ -1850,6 +1866,11 @@ fillet metagenome
   --from-stage STR          Resume from stage: preprocess | screen | build-db | align | classify
   --yes                     Non-interactive: accept all auto-configuration prompts
   --custom-refs FILE        Additional reference FASTA to append to NT extraction
+  --track-dropped-reads     Write the names of reads dropped at each preprocessing step to disk.
+                             Produces {outdir}/{sample}.dedup_dropped.txt (duplicate read names)
+                             and {outdir}/{sample}.ku_screened_out.tsv (reads removed by KrakenUniq,
+                             with a reason column). Disabled by default; add this flag when you
+                             need to audit what was removed before classification.
 ```
 
 ### Key Parameter Decisions Explained
