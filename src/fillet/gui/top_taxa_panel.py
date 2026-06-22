@@ -30,14 +30,17 @@ _FAMILY_AND_BELOW = {
     "strain", "biotype", "serotype", "serogroup", "morph",
 }
 
-# Superkingdom taxids
+# Superkingdom / sub-kingdom taxids (order = display order)
 _KINGDOMS: List[Tuple[str, str, str]] = [
     # (display_name, taxid, colour_hex)
-    ("Bacteria",   "2",     "#2ecc71"),
-    ("Eukaryota",  "2759",  "#3498e0"),
-    ("Archaea",    "2157",  "#c8a010"),
-    ("Viruses",    "10239", "#e03838"),
-    ("Other",      "",      "#7890a0"),  # catch-all
+    ("Bacteria",         "2",     "#2ecc71"),
+    ("Animals",          "33208", "#e87030"),  # Metazoa
+    ("Plants",           "33090", "#44bb88"),  # Viridiplantae
+    ("Fungi",            "4751",  "#cc8833"),  # Fungi
+    ("Eukaryota",        "2759",  "#3498e0"),  # other eukaryotes (protists etc.)
+    ("Archaea",          "2157",  "#c8a010"),
+    ("Viruses",          "10239", "#e03838"),
+    ("Other",            "",      "#7890a0"),  # catch-all
 ]
 
 _TIER_COLORS: Dict[int, str] = {
@@ -135,7 +138,7 @@ class TopTaxaPanel(QWidget):
         if not self._tree_data:
             return
 
-        # Map superkingdom taxid → display name (+ catch-all "Other")
+        # Map taxid → display name for all named kingdoms + sub-kingdoms
         sk_map: Dict[str, str] = {k[1]: k[0] for k in _KINGDOMS if k[1]}
         flat: List[dict] = []
         _flatten(self._tree_data, flat, sk_map, current_sk="Other")
@@ -305,14 +308,19 @@ class TopTaxaPanel(QWidget):
 
 def _flatten(node: dict, out: List[dict], sk_map: Dict[str, str],
              current_sk: str) -> None:
-    """DFS over tree; collect nodes at family-and-below rank."""
+    """DFS over tree; collect nodes at family-and-below rank.
+
+    Kingdom tracking is taxid-driven (not rank-driven) so that sub-kingdom
+    groups like Metazoa/Viridiplantae/Fungi override the parent Eukaryota
+    assignment as we descend.
+    """
     if not node:
         return
     rank  = (node.get("rank") or "").lower()
     taxid = str(node.get("taxid") or "")
 
-    # Update kingdom when we pass through a superkingdom node
-    if rank == "superkingdom" and taxid in sk_map:
+    # Update kingdom/sub-kingdom whenever we pass through a named taxid
+    if taxid in sk_map:
         current_sk = sk_map[taxid]
 
     if rank in _FAMILY_AND_BELOW:

@@ -6056,6 +6056,9 @@ class FilletMainWindow(QMainWindow):
         self._top_taxa_panel = TopTaxaPanel()
         self._top_taxa_panel.navigate_requested.connect(self._show_taxid_in_tree)
 
+        from .assembly_panel import AssemblyPanel
+        self._assembly_panel = AssemblyPanel()
+
         self._detail_tabs = QTabWidget()
         self._detail_tabs.setTabPosition(QTabWidget.North)
         self._detail_tabs.setStyleSheet(
@@ -6064,6 +6067,7 @@ class FilletMainWindow(QMainWindow):
         )
         self._detail_tabs.addTab(self._detail_panel, "Details")
         self._detail_tabs.addTab(self._top_taxa_panel, "Top Taxa")
+        self._detail_tabs.addTab(self._assembly_panel, "Assembly")
         self._software_panel = SoftwareVersionsPanel()
         self._detail_tabs.addTab(self._software_panel, "Software")
         self._params_panel = PipelineParamsPanel()
@@ -6825,10 +6829,14 @@ class FilletMainWindow(QMainWindow):
             self._dark_taxid_panel.load_from_db(self._db.con)
 
     def _on_detail_tab_changed(self, index: int) -> None:
-        """Lazy-load Top Taxa panel on first visit to avoid blocking at file-open time."""
+        """Lazy-load Top Taxa and Assembly panels on first visit."""
         if index == 1 and getattr(self, "_top_taxa_needs_load", False) and self._tree_data is not None:
             self._top_taxa_needs_load = False
             self._top_taxa_panel.load_tree(self._tree_data, self._samples)
+        elif index == 2 and getattr(self, "_assembly_needs_load", False) and getattr(self, "_db_path", ""):
+            self._assembly_needs_load = False
+            self._assembly_panel.set_data(self._tree_data, self._samples, self._sample_colors)
+            self._assembly_panel.set_db_path(self._db_path)
 
     def open_db_dialog(self) -> None:
         start_dir = self._settings.value("mainWindow/lastOpenDir", "")
@@ -7050,7 +7058,9 @@ class FilletMainWindow(QMainWindow):
             self._cov_panel.clear()
             self._dmg_panel.clear()
             self._dmg_panel.set_sample_colors(self._sample_colors)
-            self._top_taxa_needs_load = True  # loaded lazily on first "Top Taxa" tab visit
+            self._db_path = path
+            self._top_taxa_needs_load = True    # loaded lazily on first "Top Taxa" tab visit
+            self._assembly_needs_load = True    # loaded lazily on first "Assembly" tab visit
             db_hash = _hash_path(path)
             self._db_hash = db_hash
             self._bookmarks_panel.set_db_hash(db_hash)
@@ -7368,6 +7378,7 @@ class FilletMainWindow(QMainWindow):
             self._detail_panel.set_sample_colors(effective)
             self._metadata_panel.populate(self._samples, self._db_hash)
             self._top_taxa_panel.load_tree(self._tree_data, self._samples)
+            self._assembly_needs_load = True    # merged DB — reload assembly on next tab visit
             self._populate_comparison_combos()
             os.unlink(tmp_path)
             return True
