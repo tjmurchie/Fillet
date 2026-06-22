@@ -24,7 +24,7 @@ from qtpy.QtGui import (
     QIcon, QPixmap, QPainter, QColor, QBrush, QPen,
     QFont, QKeySequence, QDesktopServices,
 )
-from qtpy.QtCore import Qt, QSize, QRect, QPoint, QSettings, Signal, QTimer, QUrl, QObject, QThread
+from qtpy.QtCore import Qt, QSize, QRect, QPoint, QSettings, Signal, QTimer, QUrl, QObject, QThread, QEvent
 
 
 # ─── Colour scheme ────────────────────────────────────────────────────────────
