@@ -5259,6 +5259,22 @@ class TestCurateExtractedFasta:
         assert "NC_000001.1" in accessions
         assert not any(a.startswith("XR_") for a in accessions)
 
+    def test_xm_prefix_filter_removes_predicted_mrna(self, tmp_path):
+        """XM_-prefixed sequences are removed when filter_xr=True."""
+        from fillet.builddb import curate_extracted_fasta
+        fasta = tmp_path / "refs.fa"
+        xm_seq = "ACGT" * 100   # 400 bp — passes length filter but is XM_
+        nc_seq  = "TTAA" * 100  # NC_ — kept
+        self._write_fasta(fasta, [
+            ("XM_024145650.2|taxid:2691554", xm_seq),
+            ("NC_000001.1|taxid:9606",       nc_seq),
+        ])
+        stats = curate_extracted_fasta(fasta, min_length=50, filter_xr=True, verbose=False)
+        assert stats["n_removed_xr"] == 1
+        assert stats["n_out"] == 1
+        kept = self._read_fasta(fasta)
+        assert not any(r[0].split("|")[0].startswith("XM_") for r in kept)
+
     def test_nr_not_filtered_by_xr_flag(self, tmp_path):
         """NR_ (e.g. 16S rRNA) is NOT removed by filter_xr=True."""
         from fillet.builddb import curate_extracted_fasta

@@ -2455,10 +2455,12 @@ def curate_extracted_fasta(
       sequence are both present, whichever appears first (custom refs are
       appended last so NT wins on first-pass order; callers may reorder if needed)
     - When *filter_xr* is True: sequences whose accession starts with ``XR_``
-      (NCBI predicted ncRNA, e.g. U6 spliceosomal RNA).  These ultra-conserved
-      short sequences cause spurious cross-eukaryote classification hits.
-      NR_ sequences are kept because they include valid bacterial 16S rRNA
-      references, but XR_ (predicted) sequences are not useful aDNA references.
+      (NCBI predicted ncRNA, e.g. U6 spliceosomal RNA) **or** ``XM_`` (NCBI
+      predicted mRNA transcript).  Both are automated-pipeline predictions rather
+      than curated sequences; XR_/XM_ entries cause spurious cross-species hits
+      via conserved exons and ultra-conserved ncRNA, and are not useful aDNA
+      genomic references.  NR_ sequences are kept because they include valid
+      bacterial 16S rRNA references.
 
     Works in two passes: first reads all records into memory (headers + sequence
     hashes only — sequences themselves are discarded after hashing for large
@@ -2468,6 +2470,7 @@ def curate_extracted_fasta(
 
     Returns stats dict with keys: n_in, n_removed_length, n_removed_n,
     n_removed_dup, n_removed_xr, n_out.
+    (n_removed_xr counts both XR_ and XM_ removals when filter_xr=True.)
     """
     import hashlib
 
@@ -2500,13 +2503,15 @@ def curate_extracted_fasta(
             n_removed_length += 1
             continue
 
-        # XR_ = NCBI predicted ncRNA (snRNA, lncRNA, etc.) — not useful as
-        # aDNA genomic references and cause spurious cross-species hits via
-        # ultra-conserved sequences like U6 spliceosomal RNA (107 bp).
+        # XR_ = NCBI predicted ncRNA (snRNA, lncRNA, etc.) and XM_ = NCBI
+        # predicted mRNA transcripts — both automated-pipeline predictions, not
+        # curated.  Neither is useful as an aDNA genomic reference; both cause
+        # spurious hits via conserved exons / ultra-conserved sequences (e.g.
+        # U6 spliceosomal RNA, housekeeping gene exons).
         if filter_xr:
             # Header format: >ACCESSION|taxid:NNN ...
             acc = hdr[1:].split("|")[0].split()[0]
-            if acc.startswith("XR_"):
+            if acc.startswith(("XR_", "XM_")):
                 n_removed_xr += 1
                 continue
 
@@ -2540,7 +2545,7 @@ def curate_extracted_fasta(
     if verbose:
         log.info(
             "curate_extracted_fasta: %d → %d sequences "
-            "(removed %d short, %d N-heavy, %d predicted-ncRNA, %d duplicates)",
+            "(removed %d short, %d N-heavy, %d predicted (XR_/XM_), %d duplicates)",
             n_in, len(kept), n_removed_length, n_removed_n, n_removed_xr, n_removed_dup,
         )
     return stats

@@ -255,7 +255,7 @@ def _build_shared_db(
                 print(
                     f"     Curation: {_curate_stats['n_in']:,} → {_curate_stats['n_out']:,} sequences "
                     f"({_curate_stats['n_removed_length']:,} short, "
-                    f"{_curate_stats.get('n_removed_xr', 0):,} predicted ncRNA, "
+                    f"{_curate_stats.get('n_removed_xr', 0):,} predicted (XR_/XM_), "
                     f"{_curate_stats['n_removed_dup']:,} dupes removed)",
                     flush=True,
                 )
