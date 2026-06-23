@@ -2230,18 +2230,19 @@ def build_last_db(
     if verbose:
         log.info("Running: %s", " ".join(cmd))
 
+    from ._proc import child_preexec
+    import signal as _signal
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE if not verbose else None,
         stderr=subprocess.PIPE if not verbose else None,
         text=True,
-        start_new_session=True,
+        preexec_fn=child_preexec,
     )
     try:
         _stdout, _stderr = proc.communicate(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         try:
-            import signal as _signal
             os.killpg(os.getpgid(proc.pid), _signal.SIGTERM)
         except OSError:
             proc.kill()

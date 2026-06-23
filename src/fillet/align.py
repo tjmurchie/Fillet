@@ -232,12 +232,13 @@ def run_chunked_alignment(
                 last_cmd.extend(['-m', str(last_m)])
             last_cmd.extend([str(last_db_prefix), str(chunk_fa)])
 
+            from ._proc import child_preexec as _child_preexec
             if last_output_format == 'maf':
                 # Keep raw MAF (preserves aligned sequences for damage detection)
                 if verbose:
                     print('[Fillet align] Running:', ' '.join(last_cmd), '(MAF output)')
                 with maf_tmp.open('w', encoding='utf-8') as maf:
-                    subprocess.check_call(last_cmd, stdout=maf)
+                    subprocess.check_call(last_cmd, stdout=maf, preexec_fn=_child_preexec)
                 maf_tmp.replace(chunk_out)
             else:
                 # Convert MAF → blasttab and cap at max_target_seqs
@@ -245,7 +246,7 @@ def run_chunked_alignment(
                 if verbose:
                     print('[Fillet align] Running:', ' '.join(last_cmd), '| maf-convert blasttab')
                 with maf_tmp.open('w', encoding='utf-8') as maf:
-                    subprocess.check_call(last_cmd, stdout=maf)
+                    subprocess.check_call(last_cmd, stdout=maf, preexec_fn=_child_preexec)
                 with tab_tmp.open('w', encoding='utf-8') as tab:
                     p1 = subprocess.Popen(['maf-convert', 'blasttab', str(maf_tmp)], stdout=subprocess.PIPE)
                     assert p1.stdout is not None

@@ -151,13 +151,15 @@ def run_krakenuniq(
         cmd.extend(["--classified-out", str(classified_out)])
     cmd.append(str(query))
 
+    from ._proc import child_preexec
     if log_path:
         with open(log_path, "a", encoding="utf-8") as log:
             log.write("[krakenuniq] " + " ".join(cmd) + "\n")
             log.flush()
-            subprocess.check_call(cmd, stdout=log, stderr=subprocess.STDOUT)
+            subprocess.check_call(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                  preexec_fn=child_preexec)
     else:
-        subprocess.check_call(cmd)
+        subprocess.check_call(cmd, preexec_fn=child_preexec)
 
 
 def run_kraken2(
@@ -186,13 +188,15 @@ def run_kraken2(
         cmd.extend(["--classified-out", str(classified_out)])
     cmd.append(str(query))
 
+    from ._proc import child_preexec
     if log_path:
         with open(log_path, "a", encoding="utf-8") as log:
             log.write("[kraken2] " + " ".join(cmd) + "\n")
             log.flush()
-            subprocess.check_call(cmd, stdout=log, stderr=subprocess.STDOUT)
+            subprocess.check_call(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                  preexec_fn=child_preexec)
     else:
-        subprocess.check_call(cmd)
+        subprocess.check_call(cmd, preexec_fn=child_preexec)
 
 
 def get_unclassified_fraction(report_path: str | Path) -> float:
