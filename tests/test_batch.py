@@ -547,3 +547,81 @@ class TestBuildSharedDbCuration:
         assert len(curate_called) == 1, "_build_shared_db must call curate_extracted_fasta once"
         assert curate_called[0]["min_length"] == 300, "must pass min_ref_length=300 to curate"
         assert curate_called[0]["filter_xr"] is True, "must enable XR_ filtering"
+
+    def test_build_shared_db_builds_uniweight_index(self, tmp_path):
+        """_build_shared_db builds batch_shared.uniqueness.db after lastdb."""
+        from fillet.batch import _build_shared_db
+        from unittest.mock import patch
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
+            Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1
+
+        uniweight_built = []
+
+        def fake_build_uq(fasta_path, output_path, **kwargs):
+            # Simulate writing the index
+            output_path.write_text("fake_uq_db")
+            uniweight_built.append(str(output_path))
+            return 100
+
+        def fake_build_last_db(*args, **kwargs):
+            pass
+
+        with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
+             patch("fillet.builddb.build_last_db", side_effect=fake_build_last_db), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
+             patch("fillet.builddb._available_ram_gb", return_value=1000.0), \
+             patch("fillet.builddb.build_uniqueness_index", side_effect=fake_build_uq):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=nodes,
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+                no_uniweight=False,
+            )
+
+        assert len(uniweight_built) == 1, "_build_shared_db must call build_uniqueness_index once"
+        assert "batch_shared.uniqueness.db" in uniweight_built[0]
+
+    def test_build_shared_db_skips_uniweight_when_no_uniweight(self, tmp_path):
+        """_build_shared_db skips UniWeight index when no_uniweight=True."""
+        from fillet.batch import _build_shared_db
+        from unittest.mock import patch
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
+            Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1
+
+        uniweight_calls = []
+
+        with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
+             patch("fillet.builddb.build_last_db", return_value=None), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
+             patch("fillet.builddb._available_ram_gb", return_value=1000.0), \
+             patch("fillet.builddb.build_uniqueness_index", side_effect=lambda *a, **k: uniweight_calls.append(1)):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=nodes,
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+                no_uniweight=True,
+            )
+
+        assert len(uniweight_calls) == 0, "_build_shared_db must NOT call build_uniqueness_index when no_uniweight=True"

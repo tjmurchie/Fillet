@@ -148,6 +148,7 @@ def _build_shared_db(
     max_seed_rank: str = "family",
     max_seqs_per_taxon: Optional[int] = None,
     min_ref_length: int = 300,
+    no_uniweight: bool = False,
 ) -> Dict[str, Any]:
     """Expand taxids from all samples, run blastdbcmd once, build shared lastdb."""
     from .builddb import (
@@ -269,6 +270,19 @@ def _build_shared_db(
             threads=threads,
             verbose=False,
         )
+
+        # Build UniWeight index from the curated combined.fa so that
+        # per-sample run_metagenome_pipeline() calls find it automatically
+        # at {shared_db_prefix}.uniqueness.db without a pre-built global index.
+        if not no_uniweight and fasta_path.exists() and fasta_path.stat().st_size > 0:
+            from .builddb import build_uniqueness_index as _build_uq_index
+            _uq_path = shared_db_prefix.parent / (shared_db_prefix.name + ".uniqueness.db")
+            if not _uq_path.exists():
+                if verbose:
+                    print("     Building UniWeight index from curated FASTA ...", flush=True)
+                _build_uq_index(fasta_path, _uq_path, verbose=verbose)
+                if verbose and _uq_path.exists():
+                    print(f"     UniWeight index: {_uq_path.name} ({_uq_path.stat().st_size / 1e6:.0f} MB)", flush=True)
     finally:
         logger.removeHandler(handler)
 
@@ -565,6 +579,7 @@ def run_batch_pipeline(
                 verbose=verbose,
                 max_seed_rank=max_seed_rank,
                 max_seqs_per_taxon=max_seqs_per_taxon,
+                no_uniweight=no_uniweight,
             )
 
         # Write union taxid list for reference
