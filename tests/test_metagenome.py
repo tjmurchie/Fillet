@@ -2377,3 +2377,115 @@ class TestUniquenessIndexPipelineWiring:
         )
 
         assert captured.get("uniqueness_index") is None
+
+
+class TestAutoUniWeightIndex:
+    """UniWeight index auto-build from subset FASTA during build-db stage."""
+
+    def test_auto_build_non_chunked(self, tmp_path, fasta_query, nodes_file, monkeypatch):
+        """When combined.fa exists after non-chunked DB build, uniqueness.db is created
+        and passed as uniqueness_index to classify."""
+        from unittest.mock import MagicMock
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        # Make extract_blast actually write a tiny FASTA so auto-build triggers
+        outdir = tmp_path / "out_uq_auto"
+
+        def _write_fasta(*args, output_fasta, **kwargs):
+            output_fasta = Path(output_fasta)
+            output_fasta.parent.mkdir(parents=True, exist_ok=True)
+            # Sequence must be ≥ default min_ref_length=300 bp to survive curation
+            output_fasta.write_text(">NC_000001|taxid:9606 Homo\n" + "ACGT" * 100 + "\n")
+            return 1
+
+        monkeypatch.setattr("fillet.metagenome.extract_sequences_blastdbcmd", _write_fasta)
+
+        captured = {}
+
+        def _cap_classify(args):
+            captured["uq"] = getattr(args, "uniqueness_index", None)
+
+        monkeypatch.setattr("fillet.cli.cmd_classify", _cap_classify)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(fasta_query),
+            sample_id="uq_auto",
+            outdir=str(outdir),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast",
+            kraken_db="/fake/kraken",
+            last_train_file="/fake/train.model",
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+        )
+
+        # uniqueness_index should point to the auto-built .uniqueness.db
+        assert captured.get("uq") is not None
+        uq_path = Path(captured["uq"])
+        assert uq_path.exists()
+        assert uq_path.suffix == ".db"
+        assert "uniqueness" in uq_path.name
+
+    def test_auto_build_skipped_when_no_fasta(self, tmp_path, fasta_query, nodes_file, monkeypatch):
+        """When combined.fa was not created (mocked extract returns nothing), no auto-build occurs."""
+        from unittest.mock import MagicMock
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        captured = {}
+
+        def _cap_classify(args):
+            captured["uq"] = getattr(args, "uniqueness_index", None)
+
+        monkeypatch.setattr("fillet.cli.cmd_classify", _cap_classify)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(fasta_query),
+            sample_id="uq_no_fa",
+            outdir=str(tmp_path / "out_no_fa"),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast",
+            kraken_db="/fake/kraken",
+            last_train_file="/fake/train.model",
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+        )
+
+        # Mock did not create the FASTA → no auto-build → None
+        assert captured.get("uq") is None
+
+    def test_explicit_index_not_overwritten(self, tmp_path, fasta_query, nodes_file, monkeypatch):
+        """A caller-supplied uniqueness_index is never replaced by auto-build."""
+        from unittest.mock import MagicMock
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        supplied_path = "/explicit/my_index.db"
+        captured = {}
+
+        def _cap_classify(args):
+            captured["uq"] = getattr(args, "uniqueness_index", None)
+
+        monkeypatch.setattr("fillet.cli.cmd_classify", _cap_classify)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(fasta_query),
+            sample_id="uq_explicit",
+            outdir=str(tmp_path / "out_explicit"),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast",
+            kraken_db="/fake/kraken",
+            last_train_file="/fake/train.model",
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+            uniqueness_index=supplied_path,
+        )
+
+        assert captured.get("uq") == supplied_path

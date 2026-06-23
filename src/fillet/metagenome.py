@@ -805,6 +805,8 @@ def run_metagenome_pipeline(
 
     # ── STAGE: Build subset LAST database ────────────────────────────────────
     # last_db_prefix already resolved above (before stage guards)
+    _uq_chunk_plan = None   # populated during build-db; reused by UniWeight block
+    _uq_fasta_path: Optional[Path] = None  # combined.fa for non-chunked builds
     if _from <= 2:
         stage += 1
 
@@ -1054,6 +1056,7 @@ def run_metagenome_pipeline(
                             )
                     result["chunk_plan"] = str(chunk_plan_path)
                     result["n_chunks"] = len(_chunk_plan)
+                    _uq_chunk_plan = _chunk_plan  # pass to UniWeight block
                 else:
                     # Single monolithic DB path
                     _chunk_plan = None
@@ -1090,6 +1093,7 @@ def run_metagenome_pipeline(
                         threads=threads,
                         verbose=False,
                     )
+                    _uq_fasta_path = fasta_path  # pass to UniWeight block
             finally:
                 builddb_log.removeHandler(handler)
 
@@ -1118,6 +1122,44 @@ def run_metagenome_pipeline(
             disp.stage_done(stage, "Building subset LAST database", lines)
 
     result["last_db_prefix"] = str(last_db_prefix)
+
+    # ── Auto-build UniWeight index from subset FASTA ──────────────────────────
+    # Builds once per DB (or on --from-stage build-db) from the curated reference
+    # FASTA so that mean_hit_uniqueness is populated without needing a pre-built index.
+    # Uses _uq_chunk_plan / _uq_fasta_path set by the build-db stage to avoid
+    # re-reading chunk_plan.json a second time.
+    if not uniqueness_index and _from <= 3:
+        _uq_path = last_db_prefix.parent / (last_db_prefix.name + ".uniqueness.db")
+        _should_build_uq = (not _uq_path.exists()) or (_from == 2)
+        if _should_build_uq:
+            from .builddb import build_uniqueness_index as _build_uq_index
+            if _uq_chunk_plan is not None:
+                # Chunked DB: merge chunk extracted FAStas into one combined index
+                _chunks_dir = last_db_prefix.parent / "chunks"
+                _chunk_fas = [
+                    _chunks_dir / cs.chunk_id / f"{cs.chunk_id}.extracted.fa"
+                    for cs in _uq_chunk_plan
+                    if (_chunks_dir / cs.chunk_id / f"{cs.chunk_id}.extracted.fa").exists()
+                ]
+                if _chunk_fas:
+                    _merged_fa = _uq_path.with_suffix(".merge_tmp.fa")
+                    try:
+                        with open(_merged_fa, "wb") as _mout:
+                            for _cfa in _chunk_fas:
+                                with open(_cfa, "rb") as _cin:
+                                    shutil.copyfileobj(_cin, _mout)
+                        _build_uq_index(_merged_fa, _uq_path, verbose=verbose)
+                    finally:
+                        _merged_fa.unlink(missing_ok=True)
+            elif _uq_fasta_path is not None and _uq_fasta_path.exists() and _uq_fasta_path.stat().st_size > 0:
+                # Non-chunked DB: single combined.fa created this run
+                _build_uq_index(_uq_fasta_path, _uq_path, verbose=verbose)
+        if _uq_path.exists():
+            uniqueness_index = _uq_path
+            if verbose:
+                _uq_mb = _uq_path.stat().st_size / 1e6
+                _action = "built" if _should_build_uq else "reused"
+                disp.info(f"[UniWeight] Index {_action}: {_uq_path.name} ({_uq_mb:.0f} MB)")
 
     # ── STAGE: LAST alignment ────────────────────────────────────────────────
     # Pre-resolve MAF path (used by both alignment stage and classification)
