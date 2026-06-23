@@ -2441,6 +2441,7 @@ def curate_extracted_fasta(
     min_length: int = 50,
     max_n_fraction: float = 0.5,
     deduplicate: bool = True,
+    filter_xr: bool = False,
     verbose: bool = True,
 ) -> Dict[str, int]:
     """Filter and deduplicate an extracted reference FASTA in-place.
@@ -2452,6 +2453,11 @@ def curate_extracted_fasta(
       the first occurrence; if a custom-ref copy and an NT copy of the same
       sequence are both present, whichever appears first (custom refs are
       appended last so NT wins on first-pass order; callers may reorder if needed)
+    - When *filter_xr* is True: sequences whose accession starts with ``XR_``
+      (NCBI predicted ncRNA, e.g. U6 spliceosomal RNA).  These ultra-conserved
+      short sequences cause spurious cross-eukaryote classification hits.
+      NR_ sequences are kept because they include valid bacterial 16S rRNA
+      references, but XR_ (predicted) sequences are not useful aDNA references.
 
     Works in two passes: first reads all records into memory (headers + sequence
     hashes only — sequences themselves are discarded after hashing for large
@@ -2460,7 +2466,7 @@ def curate_extracted_fasta(
     extraction are rarely > a few GB and we need them in RAM for lastdb anyway.
 
     Returns stats dict with keys: n_in, n_removed_length, n_removed_n,
-    n_removed_dup, n_out.
+    n_removed_dup, n_removed_xr, n_out.
     """
     import hashlib
 
@@ -2482,7 +2488,7 @@ def curate_extracted_fasta(
         records.append((current_header, "".join(current_parts)))
 
     n_in = len(records)
-    n_removed_length = n_removed_n = n_removed_dup = 0
+    n_removed_length = n_removed_n = n_removed_dup = n_removed_xr = 0
     seen_hashes: Set[str] = set()
     kept: List[Tuple[str, str]] = []
 
@@ -2492,6 +2498,16 @@ def curate_extracted_fasta(
         if len(seq) < min_length:
             n_removed_length += 1
             continue
+
+        # XR_ = NCBI predicted ncRNA (snRNA, lncRNA, etc.) — not useful as
+        # aDNA genomic references and cause spurious cross-species hits via
+        # ultra-conserved sequences like U6 spliceosomal RNA (107 bp).
+        if filter_xr:
+            # Header format: >ACCESSION|taxid:NNN ...
+            acc = hdr[1:].split("|")[0].split()[0]
+            if acc.startswith("XR_"):
+                n_removed_xr += 1
+                continue
 
         n_count = sum(1 for c in seq_upper if c not in "ACGT")
         if len(seq) > 0 and n_count / len(seq) > max_n_fraction:
@@ -2517,13 +2533,14 @@ def curate_extracted_fasta(
         "n_removed_length": n_removed_length,
         "n_removed_n": n_removed_n,
         "n_removed_dup": n_removed_dup,
+        "n_removed_xr": n_removed_xr,
         "n_out": len(kept),
     }
     if verbose:
         log.info(
             "curate_extracted_fasta: %d → %d sequences "
-            "(removed %d short, %d N-heavy, %d duplicates)",
-            n_in, len(kept), n_removed_length, n_removed_n, n_removed_dup,
+            "(removed %d short, %d N-heavy, %d predicted-ncRNA, %d duplicates)",
+            n_in, len(kept), n_removed_length, n_removed_n, n_removed_xr, n_removed_dup,
         )
     return stats
 

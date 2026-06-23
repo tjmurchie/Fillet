@@ -5175,3 +5175,149 @@ class TestPreloadedNtIndex:
             )
         # 9913's accession must never be fetched (it was filtered out by the taxid filter)
         assert "NC_002.1" not in fetched_accessions
+
+
+class TestCurateExtractedFasta:
+    """Tests for curate_extracted_fasta: length filter, N-filter, XR_ filter, dedup."""
+
+    def _write_fasta(self, path, records):
+        """Write list of (header, seq) to a FASTA file."""
+        with open(path, "w") as fh:
+            for hdr, seq in records:
+                fh.write(f">{hdr}\n{seq}\n")
+
+    def _read_fasta(self, path):
+        """Return list of (header, seq) from a FASTA file."""
+        records = []
+        hdr = seq = None
+        with open(path) as fh:
+            for line in fh:
+                line = line.rstrip()
+                if line.startswith(">"):
+                    if hdr is not None:
+                        records.append((hdr, seq))
+                    hdr = line[1:]
+                    seq = ""
+                else:
+                    seq += line
+        if hdr is not None:
+            records.append((hdr, seq))
+        return records
+
+    def test_removes_short_sequences(self, tmp_path):
+        """Sequences below min_length are removed."""
+        from fillet.builddb import curate_extracted_fasta
+        fasta = tmp_path / "refs.fa"
+        short_seq = "ACGT" * 25          # 100 bp — below 300
+        long_seq  = "ACGT" * 100         # 400 bp — kept
+        self._write_fasta(fasta, [
+            ("NC_001.1|taxid:9606", short_seq),
+            ("NC_002.1|taxid:9606", long_seq),
+        ])
+        stats = curate_extracted_fasta(fasta, min_length=300, verbose=False)
+        assert stats["n_in"] == 2
+        assert stats["n_removed_length"] == 1
+        assert stats["n_out"] == 1
+        kept = self._read_fasta(fasta)
+        assert len(kept) == 1
+        assert "NC_002.1" in kept[0][0]
+
+    def test_u6_length_filtered_at_300(self, tmp_path):
+        """U6 spliceosomal RNA (107 bp) is removed by min_length=300."""
+        from fillet.builddb import curate_extracted_fasta
+        fasta = tmp_path / "refs.fa"
+        u6_seq = "GTGCTCGCTTCGGCAGCACATATACTAAAATTGGAACGATACAGAGAAGATTAGCATGGCCCCTGCGCAAGGATGACACGCAAATTCGTGAAGCGTTCCATATT"  # 107 bp
+        good_seq = "AGCTAGCTAGCT" * 30  # 360 bp
+        self._write_fasta(fasta, [
+            ("XR_007654321.1|taxid:9613", u6_seq),   # whale U6 snRNA, 107 bp
+            ("NC_001234.1|taxid:9613", good_seq),
+        ])
+        stats = curate_extracted_fasta(fasta, min_length=300, verbose=False)
+        assert stats["n_removed_length"] == 1
+        assert stats["n_out"] == 1
+        kept = self._read_fasta(fasta)
+        assert kept[0][0].startswith("NC_001234.1")
+
+    def test_xr_prefix_filter_removes_predicted_ncrna(self, tmp_path):
+        """XR_-prefixed sequences are removed when filter_xr=True."""
+        from fillet.builddb import curate_extracted_fasta
+        fasta = tmp_path / "refs.fa"
+        xr_seq = "ACGT" * 100   # 400 bp — passes length filter but is XR_
+        nr_seq  = "GCTA" * 100  # NR_ — should be KEPT (e.g. 16S rRNA)
+        nc_seq  = "TTAA" * 100  # NC_ — kept
+        self._write_fasta(fasta, [
+            ("XR_001234567.1|taxid:9606", xr_seq),
+            ("NR_023944.1|taxid:1423",    nr_seq),
+            ("NC_000001.1|taxid:9606",    nc_seq),
+        ])
+        stats = curate_extracted_fasta(fasta, min_length=50, filter_xr=True, verbose=False)
+        assert stats["n_removed_xr"] == 1
+        assert stats["n_out"] == 2
+        kept = self._read_fasta(fasta)
+        accessions = [r[0].split("|")[0] for r in kept]
+        assert "NR_023944.1" in accessions
+        assert "NC_000001.1" in accessions
+        assert not any(a.startswith("XR_") for a in accessions)
+
+    def test_nr_not_filtered_by_xr_flag(self, tmp_path):
+        """NR_ (e.g. 16S rRNA) is NOT removed by filter_xr=True."""
+        from fillet.builddb import curate_extracted_fasta
+        fasta = tmp_path / "refs.fa"
+        nr_16s = "AGCTAGCTAGCT" * 125   # 1500 bp — simulates 16S rRNA
+        self._write_fasta(fasta, [("NR_041987.1|taxid:1423", nr_16s)])
+        stats = curate_extracted_fasta(fasta, min_length=300, filter_xr=True, verbose=False)
+        assert stats["n_removed_xr"] == 0
+        assert stats["n_out"] == 1
+
+    def test_xr_filter_off_by_default(self, tmp_path):
+        """XR_ sequences pass through when filter_xr=False (default)."""
+        from fillet.builddb import curate_extracted_fasta
+        fasta = tmp_path / "refs.fa"
+        xr_seq = "ACGT" * 100
+        self._write_fasta(fasta, [("XR_001234567.1|taxid:9606", xr_seq)])
+        stats = curate_extracted_fasta(fasta, min_length=50, filter_xr=False, verbose=False)
+        assert stats["n_removed_xr"] == 0
+        assert stats["n_out"] == 1
+
+    def test_duplicate_sequences_removed(self, tmp_path):
+        """Exact-duplicate sequences (same bases) are deduplicated."""
+        from fillet.builddb import curate_extracted_fasta
+        fasta = tmp_path / "refs.fa"
+        seq = "ACGT" * 100
+        self._write_fasta(fasta, [
+            ("NC_001.1|taxid:9606", seq),
+            ("NC_002.1|taxid:9606", seq),  # same seq — dup
+        ])
+        stats = curate_extracted_fasta(fasta, min_length=50, verbose=False)
+        assert stats["n_removed_dup"] == 1
+        assert stats["n_out"] == 1
+
+    def test_stats_dict_has_n_removed_xr_key(self, tmp_path):
+        """Stats dict always has n_removed_xr key regardless of filter_xr."""
+        from fillet.builddb import curate_extracted_fasta
+        fasta = tmp_path / "refs.fa"
+        self._write_fasta(fasta, [("NC_001.1|taxid:9606", "ACGT" * 100)])
+        stats = curate_extracted_fasta(fasta, filter_xr=False, verbose=False)
+        assert "n_removed_xr" in stats
+        assert stats["n_removed_xr"] == 0
+
+    def test_combined_length_and_xr_filter(self, tmp_path):
+        """Short XR_ and long XR_ are both removed; NR_ 16S and NC_ kept."""
+        from fillet.builddb import curate_extracted_fasta
+        fasta = tmp_path / "refs.fa"
+        records = [
+            ("XR_short|taxid:1", "ACGT" * 25),       # 100 bp + XR_ → removed (length)
+            ("XR_long|taxid:1",  "ACGT" * 100),       # 400 bp + XR_ → removed (xr filter)
+            ("NR_16S|taxid:1337", "AGCT" * 375),      # 1500 bp NR_ → kept
+            ("NC_good|taxid:1",  "TTAA" * 100),       # 400 bp NC_ → kept
+        ]
+        self._write_fasta(fasta, records)
+        stats = curate_extracted_fasta(fasta, min_length=300, filter_xr=True, verbose=False)
+        assert stats["n_in"] == 4
+        assert stats["n_removed_length"] == 1   # short XR_
+        assert stats["n_removed_xr"] == 1       # long XR_
+        assert stats["n_out"] == 2
+        kept = self._read_fasta(fasta)
+        accessions = [r[0].split("|")[0] for r in kept]
+        assert "NR_16S" in accessions
+        assert "NC_good" in accessions

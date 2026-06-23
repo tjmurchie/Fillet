@@ -450,3 +450,100 @@ class TestCLISkipBuildIfExists:
             assert captured["skip_build_if_exists"] is True, (
                 "cmd_batch must pass skip_build_if_exists=True when --resume is set"
             )
+
+
+class TestBuildSharedDbCuration:
+    """Verify _build_shared_db applies min_ref_length and XR_ filtering."""
+
+    def test_build_shared_db_applies_min_ref_length(self, tmp_path):
+        """_build_shared_db passes min_seq_length=300 to extract_sequences_blastdbcmd."""
+        from fillet.batch import _build_shared_db
+        from unittest.mock import patch, MagicMock
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+
+        blast_dir = tmp_path / "blast"
+        blast_dir.mkdir()
+
+        captured_min_len = {}
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None,
+                         min_seq_length=0, verbose=True):
+            captured_min_len["min_seq_length"] = min_seq_length
+            # Write a minimal FASTA so subsequent steps don't crash
+            Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1
+
+        def fake_build_last_db(input_fasta, output_prefix, threads=1, verbose=True):
+            pass
+
+        with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
+             patch("fillet.builddb.build_last_db", side_effect=fake_build_last_db), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
+             patch("fillet.builddb._available_ram_gb", return_value=1000.0):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=nodes,
+                blast_db_dir=blast_dir,
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+                min_ref_length=300,
+            )
+
+        assert captured_min_len.get("min_seq_length") == 300, (
+            "_build_shared_db must pass min_seq_length=min_ref_length to extract_sequences_blastdbcmd"
+        )
+
+    def test_build_shared_db_runs_curation(self, tmp_path):
+        """_build_shared_db calls curate_extracted_fasta before build_last_db."""
+        from fillet.batch import _build_shared_db
+        from unittest.mock import patch, call
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
+            # Write FASTA including an XR_ sequence
+            Path(output_fasta).write_text(
+                ">XR_007654321.1|taxid:9613\n" + "ACGT" * 25 + "\n"   # 100 bp XR_
+                ">NC_001234.1|taxid:9613\n" + "ACGT" * 100 + "\n"     # 400 bp NC_
+            )
+            return 2
+
+        curate_called = []
+
+        def fake_curate(fasta_path, min_length=50, filter_xr=False, **kwargs):
+            curate_called.append({"min_length": min_length, "filter_xr": filter_xr})
+            # Simulate curation: rewrite FASTA with only good sequences
+            fasta_path.write_text(">NC_001234.1|taxid:9613\n" + "ACGT" * 100 + "\n")
+            return {"n_in": 2, "n_out": 1, "n_removed_length": 1, "n_removed_xr": 0,
+                    "n_removed_dup": 0, "n_removed_n": 0}
+
+        def fake_build_last_db(*args, **kwargs):
+            pass
+
+        with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
+             patch("fillet.builddb.build_last_db", side_effect=fake_build_last_db), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
+             patch("fillet.builddb._available_ram_gb", return_value=1000.0), \
+             patch("fillet.builddb.curate_extracted_fasta", side_effect=fake_curate):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=nodes,
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+            )
+
+        assert len(curate_called) == 1, "_build_shared_db must call curate_extracted_fasta once"
+        assert curate_called[0]["min_length"] == 300, "must pass min_ref_length=300 to curate"
+        assert curate_called[0]["filter_xr"] is True, "must enable XR_ filtering"

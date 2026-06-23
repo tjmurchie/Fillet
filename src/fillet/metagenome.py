@@ -944,6 +944,7 @@ def run_metagenome_pipeline(
                         fasta_path=fasta_path,
                         min_length=min_ref_length,
                         max_n_fraction=max_ref_n_fraction,
+                        filter_xr=True,
                         verbose=verbose,
                     )
                     if verbose:
@@ -952,6 +953,7 @@ def run_metagenome_pipeline(
                             f"{_curate_stats['n_out']:,} sequences "
                             f"({_curate_stats['n_removed_dup']:,} dupes, "
                             f"{_curate_stats['n_removed_length']:,} short, "
+                            f"{_curate_stats.get('n_removed_xr', 0):,} predicted ncRNA, "
                             f"{_curate_stats['n_removed_n']:,} N-heavy removed)"
                         )
 

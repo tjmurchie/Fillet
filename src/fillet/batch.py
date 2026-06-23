@@ -147,6 +147,7 @@ def _build_shared_db(
     verbose: bool,
     max_seed_rank: str = "family",
     max_seqs_per_taxon: Optional[int] = None,
+    min_ref_length: int = 300,
 ) -> Dict[str, Any]:
     """Expand taxids from all samples, run blastdbcmd once, build shared lastdb."""
     from .builddb import (
@@ -191,6 +192,7 @@ def _build_shared_db(
                 blast_db_dir=str(blast_db_dir),
                 output_fasta=fasta_path,
                 max_seqs_per_taxon=max_seqs_per_taxon,
+                min_seq_length=min_ref_length,
                 verbose=False,
             )
 
@@ -223,6 +225,7 @@ def _build_shared_db(
                         blast_db_dir=str(blast_db_dir),
                         output_fasta=fasta_path,
                         max_seqs_per_taxon=auto_cap,
+                        min_seq_length=min_ref_length,
                         verbose=False,
                     )
         else:
@@ -235,6 +238,29 @@ def _build_shared_db(
 
         if verbose:
             print(f"     NT sequences:        {n_nt_seqs:,}", flush=True)
+
+        # Curate: remove short sequences and XR_/NR_ predicted ncRNA (e.g. U6 snRNA
+        # at 107 bp) that cause spurious cross-eukaryote hits.  This mirrors the
+        # curation applied in run_metagenome_pipeline for non-chunked builds.
+        if fasta_path.exists() and fasta_path.stat().st_size > 0:
+            from .builddb import curate_extracted_fasta
+            _curate_stats = curate_extracted_fasta(
+                fasta_path=fasta_path,
+                min_length=min_ref_length,
+                filter_xr=True,
+                verbose=verbose,
+            )
+            if verbose:
+                print(
+                    f"     Curation: {_curate_stats['n_in']:,} → {_curate_stats['n_out']:,} sequences "
+                    f"({_curate_stats['n_removed_length']:,} short, "
+                    f"{_curate_stats.get('n_removed_xr', 0):,} predicted ncRNA, "
+                    f"{_curate_stats['n_removed_dup']:,} dupes removed)",
+                    flush=True,
+                )
+            n_nt_seqs = _curate_stats["n_out"]
+
+        if verbose:
             print("     Building lastdb index ...", flush=True)
 
         build_last_db(
