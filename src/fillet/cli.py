@@ -879,6 +879,12 @@ Example:
                       help="Regional/ecological prior TSV (from 'fillet plausibility'). "
                            "Applied to all samples in the batch.")
     bmet.add_argument(
+        "--fossil-table", dest="fossil_table", default=None, metavar="FILE",
+        help="Fossil occurrence TSV with columns taxid/taxname/evidence_type/notes "
+             "(from 'fillet plausibility --fossil-table'). Applied to all samples in the batch. "
+             "Matched records gain fos_support=True in TaxonSummary.",
+    )
+    bmet.add_argument(
         "--mode", default="auto", dest="mode",
         choices=["auto", "bacteria-genome", "animal-mito", "plant-chloroplast", "fungi-its", "mixed"],
         help="Classification mode profile. See 'fillet classify --help' for details.",
@@ -1444,6 +1450,11 @@ Example run:
     bt_clf.add_argument("--sample-sheet", metavar="FILE",
                         help="Fillet sample sheet (roles/groups). Defaults to batch metadata roles.")
     bt_clf.add_argument("--regional-taxa", metavar="FILE")
+    bt_clf.add_argument(
+        "--fossil-table", dest="fossil_table", default=None, metavar="FILE",
+        help="Fossil occurrence TSV with columns taxid/taxname/evidence_type/notes. "
+             "Applied to all samples in the batch. Matched records gain fos_support=True.",
+    )
     bt_clf.add_argument("--config", metavar="TOML")
     bt_clf.add_argument("--em-iterations", type=int, default=1)
     bt_clf.add_argument("--max-viewer-reads", type=int, default=5000)
