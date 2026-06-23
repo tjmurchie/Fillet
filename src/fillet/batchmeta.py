@@ -179,6 +179,8 @@ _CONTROL_TYPE_TO_SAMPLE_TYPE: Dict[str, str] = {
 
 _VALID_SAMPLE_TYPES = frozenset({
     "sample", "extraction_blank", "library_blank", "field_blank", "positive_ctrl",
+    # Specific sample material types (treated as 'sample' for pipeline purposes)
+    "coprolite", "sediment", "peat", "dental_calculus", "bone", "permafrost",
 })
 
 
@@ -370,7 +372,7 @@ _TEMPLATE_DESCRIPTIONS: Dict[str, str] = {
     "material_category": "discrete | mixed | environmental (auto-derived if blank)",
     "is_control":        "TRUE if this is a control library",
     "control_type":      "field_negative | lab_negative_extraction | lab_positive …",
-    "sample_type":       "sample | extraction_blank | library_blank | field_blank | positive_ctrl (auto-derived if blank)",
+    "sample_type":       "sample | coprolite | sediment | peat | dental_calculus | bone | permafrost | extraction_blank | library_blank | field_blank | positive_ctrl (auto-derived if blank)",
     "merged_sample":     "Name of the merged group this library belongs to (blank = not merged)",
     "age_BP":            "Estimated age in years before present",
     "age_uncertainty":   "± years uncertainty on age_BP",
