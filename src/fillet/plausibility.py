@@ -194,11 +194,9 @@ def _find_flyguide_dir(cfg: PlausibilityConfig) -> Optional[Path]:
         p = Path(env_dir)
         if (p / "gbif_query.py").exists():
             return p
-    # Try both the current TackleBox name and the versioned archive name
-    for _tb in ("TackleBox", "TackleBox_Fillet_v1.0alpha"):
-        default = Path.home() / "software" / _tb / "FlyGuide"
-        if (default / "gbif_query.py").exists():
-            return default
+    default = Path.home() / "software" / "TackleBox" / "FlyGuide"
+    if (default / "gbif_query.py").exists():
+        return default
     return None
 
 
