@@ -307,6 +307,7 @@ def run_batch_pipeline(
     min_length: int = 24,
     dedup: bool = True,
     adapter_check: bool = True,
+    track_dropped_reads: bool = False,
     preprocess_tool: str = "auto",
     # Batch control
     resume: bool = True,
@@ -633,6 +634,7 @@ def run_batch_pipeline(
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
                     uniqueness_index=uniqueness_index,
                     no_uniweight=no_uniweight,
+                    track_dropped_reads=track_dropped_reads,
                     verbose=verbose,
                 )
 
@@ -768,6 +770,7 @@ def run_batch_pipeline(
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
                     uniqueness_index=uniqueness_index,
                     no_uniweight=no_uniweight,
+                    track_dropped_reads=track_dropped_reads,
                     verbose=verbose,
                 )
 
