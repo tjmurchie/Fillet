@@ -278,11 +278,27 @@ def _build_shared_db(
             from .builddb import build_uniqueness_index as _build_uq_index
             _uq_path = shared_db_prefix.parent / (shared_db_prefix.name + ".uniqueness.db")
             if not _uq_path.exists():
-                if verbose:
-                    print("     Building UniWeight index from curated FASTA ...", flush=True)
-                _build_uq_index(fasta_path, _uq_path, verbose=verbose)
-                if verbose and _uq_path.exists():
-                    print(f"     UniWeight index: {_uq_path.name} ({_uq_path.stat().st_size / 1e6:.0f} MB)", flush=True)
+                fasta_gb = fasta_path.stat().st_size / (1024 ** 3)
+                avail_gb = _available_ram_gb()
+                # k-mer→taxid-set dict uses ~15× FASTA size in RAM for diverse DBs
+                # (empirical: 135 GB combined.fa consumed 2.19 TB before OOM).
+                # Skip rather than OOM; user can supply --uniqueness-index separately.
+                _uq_ram_est_gb = fasta_gb * 15
+                if _uq_ram_est_gb > avail_gb * 0.80:
+                    if verbose:
+                        print(
+                            f"     WARNING: Skipping UniWeight index — estimated "
+                            f"{_uq_ram_est_gb:.0f} GB RAM needed ({fasta_gb:.0f} GB FASTA × 15) "
+                            f"but only {avail_gb:.0f} GB available. "
+                            f"Supply --uniqueness-index to use a pre-built index.",
+                            flush=True,
+                        )
+                else:
+                    if verbose:
+                        print("     Building UniWeight index from curated FASTA ...", flush=True)
+                    _build_uq_index(fasta_path, _uq_path, verbose=verbose)
+                    if verbose and _uq_path.exists():
+                        print(f"     UniWeight index: {_uq_path.name} ({_uq_path.stat().st_size / 1e6:.0f} MB)", flush=True)
     finally:
         logger.removeHandler(handler)
 

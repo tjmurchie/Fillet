@@ -625,3 +625,44 @@ class TestBuildSharedDbCuration:
             )
 
         assert len(uniweight_calls) == 0, "_build_shared_db must NOT call build_uniqueness_index when no_uniweight=True"
+
+    def test_build_shared_db_skips_uniweight_when_insufficient_ram(self, tmp_path):
+        """UniWeight build is skipped gracefully when estimated RAM exceeds available RAM.
+
+        The guard uses fasta_gb * 15 as the estimate.  To trigger it with a tiny
+        test FASTA (< 1 KB), we mock _available_ram_gb to return a microscopic value
+        so the threshold is below even a 400-byte FASTA's estimate.
+        """
+        from fillet.batch import _build_shared_db
+        from unittest.mock import patch
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
+            Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1
+
+        uniweight_calls = []
+
+        with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
+             patch("fillet.builddb.build_last_db", return_value=None), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
+             patch("fillet.builddb._available_ram_gb", return_value=0.000001), \
+             patch("fillet.builddb.build_uniqueness_index", side_effect=lambda *a, **k: uniweight_calls.append(1)):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=nodes,
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+                no_uniweight=False,
+            )
+
+        assert len(uniweight_calls) == 0, (
+            "_build_shared_db must NOT call build_uniqueness_index when RAM estimate exceeds available"
+        )
