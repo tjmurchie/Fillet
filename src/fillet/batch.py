@@ -185,6 +185,8 @@ def _build_shared_db(
         if verbose:
             print(f"     After expansion:     {n_expanded:,}", flush=True)
 
+        _effective_cap: Optional[int] = max_seqs_per_taxon  # tracks the cap actually used
+
         if blast_db_dir and expanded:
             if verbose:
                 print("     Running blastdbcmd (this is the slow step) ...", flush=True)
@@ -229,6 +231,7 @@ def _build_shared_db(
                         min_seq_length=min_ref_length,
                         verbose=False,
                     )
+                    _effective_cap = auto_cap
         else:
             fasta_path.write_text("", encoding="utf-8")
 
@@ -260,6 +263,49 @@ def _build_shared_db(
                     flush=True,
                 )
             n_nt_seqs = _curate_stats["n_out"]
+
+        # Post-curation UniWeight guard: blastdbcmd returns longer sequences when
+        # capped at few seqs/taxon, so the actual FASTA often overshoots the lastdb
+        # target.  If the curated FASTA still can't fit UniWeight (~15× FASTA in RAM),
+        # re-extract with a tighter cap *before* building lastdb — so both lastdb and
+        # UniWeight get the correctly-sized FASTA.  Self-correcting: no fixed multiplier.
+        if (not no_uniweight and blast_db_dir and expanded and n_nt_seqs > 0
+                and fasta_path.exists() and fasta_path.stat().st_size > 0):
+            _cured_gb = fasta_path.stat().st_size / (1024 ** 3)
+            _avail_gb2 = _available_ram_gb()
+            _uniweight_est_gb = _cured_gb * 15
+            if _uniweight_est_gb > _avail_gb2 * 0.75:
+                _current_cap = _effective_cap if _effective_cap is not None else n_nt_seqs
+                _tighter_cap = max(1, int(
+                    _current_cap * (_avail_gb2 * 0.75 / 15) / _cured_gb
+                ))
+                if _tighter_cap < _current_cap:
+                    if verbose:
+                        print(
+                            f"     WARNING: Capped sequences are longer than pre-cap average — "
+                            f"UniWeight would need ~{_uniweight_est_gb:.0f} GB "
+                            f"({_cured_gb:.0f} GB FASTA × 15) but only {_avail_gb2:.0f} GB available. "
+                            f"Re-capping to {_tighter_cap} seqs/taxon for UniWeight ...",
+                            flush=True,
+                        )
+                    fasta_path.unlink()
+                    n_nt_seqs = extract_sequences_blastdbcmd(
+                        taxids=expanded,
+                        blast_db_dir=str(blast_db_dir),
+                        output_fasta=fasta_path,
+                        max_seqs_per_taxon=_tighter_cap,
+                        min_seq_length=min_ref_length,
+                        verbose=False,
+                    )
+                    _effective_cap = _tighter_cap
+                    from .builddb import curate_extracted_fasta as _curate2
+                    _curate_stats = _curate2(
+                        fasta_path=fasta_path,
+                        min_length=min_ref_length,
+                        filter_xr=True,
+                        verbose=verbose,
+                    )
+                    n_nt_seqs = _curate_stats["n_out"]
 
         if verbose:
             print("     Building lastdb index ...", flush=True)
