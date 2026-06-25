@@ -64,6 +64,7 @@ QUICK_LCA_FLAGS = [
     ("--max-eukaryote-stacking-windows", "summary", "max_stack_concentration_filter_eukaryotes_max_windows", float),
     ("--min-unique-references-for-species", "summary", "min_unique_references_for_species", int),
     ("--min-mean-windows-per-ref", "summary", "min_mean_windows_per_ref", float),
+    ("--windows-rank-promote-threshold", "summary", "windows_rank_promote_threshold", float),
     ("--max-per-ref-ses-filter", "summary", "max_per_ref_ses_filter", float),
     ("--ses-filter", "summary", "max_stack_excess_score_filter", float),
     ("--ses-combined-filter", "summary", "ses_combined_filter", float),

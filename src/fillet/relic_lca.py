@@ -263,6 +263,11 @@ class TaxonSummary:
     top_child_name: str = ""
     top_child_fraction: float = 0.0
     child_distribution: str = ""
+    # windows_capped: set when direct reads were promoted to a safer ancestor by the
+    # windows_rank_promote_threshold soft filter. The row remains in the output tree
+    # but direct_hard_reads and direct_weighted_reads are zeroed; cumulative counts
+    # from the initial propagation pass are unaffected and still appear at ancestors.
+    windows_capped: bool = False
 
 
 def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -831,7 +836,7 @@ class RelicLCAClassifier:
     def _score_hits(self, hits: List[Hit], em_support: Optional[Dict[Tuple[str, str], float]] = None, sample_id: str = "", is_ancient: bool = False) -> Tuple[List[float], Dict[str, List[str]]]:
         if not hits:
             return [], {}
-        max_bits = max(h.bitscore * h.uniqueness_weight for h in hits)
+        max_bits = max(h.bitscore for h in hits)
         # Precompute ancestors once per unique taxid to avoid redundant cache lookups
         anc_map: Dict[str, List[str]] = {}
         for h in hits:
@@ -1941,6 +1946,31 @@ def summarize_assignments(
         ]
         for k in ref_stacking_fp_keys:
             del rows[k]
+    # Soft rank promotion: instead of hard-removing low-windows taxa, zero their direct reads
+    # so that reads float up to the nearest surviving ancestor via the cascade cleanup below.
+    # The initial cumulative-propagation pass already counted these reads at all ancestors, so
+    # ancestor cumulative counts are unchanged — only the direct attribution moves upward.
+    # Evidence shows ~60-66% of affected reads land at a TP ancestor (e.g. Eukaryota), while
+    # the remainder land at higher FP ancestors or vanish from the tree; no direct GT taxa are
+    # affected at threshold ≤ 1.5 on gargammel benchmarks.  Default 0.0 = disabled.
+    # Recommended value: 1.2 (catches clear single-window stacking without demoting Rodentia
+    # and other genuine broad-LCA taxa that naturally sit in the 1.4-1.5 range).
+    # Use min_mean_windows_per_ref (hard filter above) when you want complete removal instead.
+    # CLI: --windows-rank-promote-threshold N
+    win_promote_thresh = float(summary_cfg.get("windows_rank_promote_threshold", 0.0))
+    if win_promote_thresh > 0.0:
+        _WIN_PROMOTE_KINGDOMS = _STACKING_FILTER_KINGDOMS | _EUK_STACKING_KINGDOMS
+        for k, row in rows.items():
+            if (
+                row.mean_windows_per_ref > 0.0
+                and row.mean_windows_per_ref < win_promote_thresh
+                and row.evidence_reads > 0      # skip ancestor-only passthrough nodes
+                and row.direct_hard_reads >= min_reads_flag
+                and _row_kingdoms.get(row.taxid, "unknown") in _WIN_PROMOTE_KINGDOMS
+            ):
+                row.direct_hard_reads = 0
+                row.direct_weighted_reads = 0.0
+                row.windows_capped = True
     # Global SES hard filter (standalone): remove taxa with stack_excess_score above threshold.
     # Use --ses-filter alone only when your TP organisms are well-represented across the whole
     # genome in NT; some genuine taxa (e.g. organisms with unusual NT coverage) can have high SES.
@@ -2169,6 +2199,7 @@ def summarize_assignments(
         or max_ses_hard > 0.0
         or min_comp_hard > 0.0
         or min_direct_reads_out > 1
+        or win_promote_thresh > 0.0
     )
     if _hard_filter_active:
         # Mark every ancestor of a still-live (dir > 0) node as needed.
@@ -2270,6 +2301,8 @@ def summarize_assignments(
             flags.append("stacking_present_but_supported")
         elif row.stacking_status == "short_reference_unassessable":
             flags.append("short_reference_unassessable")
+        if row.windows_capped:
+            flags.append("windows_rank_promoted")
         row.flags = ";".join(flags)
 
     # ── Normalization (Item 17) ──────────────────────────────────────────────

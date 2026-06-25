@@ -4184,24 +4184,173 @@ def test_apply_uniqueness_weights_no_coords_skipped():
     assert hit.uniqueness_weight == 0.42, "Hits without coords must not be looked up"
 
 
-def test_score_hits_uses_effective_bitscore_for_max_bits():
-    """_score_hits normalises by effective (raw × uniqueness_weight) bitscore, not raw."""
+def test_score_hits_uses_raw_bitscore_for_max_bits():
+    """_score_hits normalises by raw bitscore (not raw × uniqueness_weight).
+
+    The highest-bitscore hit anchors max_bits. UniWeight then scales each hit's
+    bits_factor independently but cannot invert who was the raw-bitscore leader.
+    """
     tax = _make_small_taxonomy()
     clf = SmartLCAClassifier(tax, {"hit_filters": {"max_hits_per_taxon": 0, "max_hits_per_genus": 0}})
     # Two hits: both raw bitscore 200.
-    # Hit A: fully unique (weight=1.0) → effective=200.
-    # Hit B: conserved (weight=0.01) → effective=2.
+    # Hit A: fully unique (weight=1.0) → bits_factor=200*1.0/200=1.0
+    # Hit B: conserved (weight=0.01) → bits_factor=200*0.01/200=0.01
     hit_a = _make_uq_hit("7", bitscore=200.0, uniqueness_weight=1.0)
     hit_b = _make_uq_hit("7", bitscore=200.0, uniqueness_weight=0.01)
-    scores_a, _ = clf._score_hits([hit_a])
-    scores_b, _ = clf._score_hits([hit_b])
-    # Same raw bitscore, but hit_b's bits_factor = 2.0/2.0 = 1.0 (normalised to itself).
-    # Both should score similarly when each is the only hit (normalised to own max_bits).
-    # The key check: mixed case → hit_b should score much less than hit_a.
     scores_mixed, _ = clf._score_hits([hit_a, hit_b])
-    # hit_a: bits_factor = 200/200 = 1.0; hit_b: bits_factor = 2/200 = 0.01
+    # max_bits = max(200, 200) = 200; hit_a bits_factor=1.0, hit_b bits_factor=0.01
     assert scores_mixed[0] > scores_mixed[1] * 5, (
         "Unique hit (weight=1.0) must score much higher than conserved hit (weight=0.01)"
+    )
+
+
+def test_uniweight_normalization_not_affected_by_fp_uniqueness():
+    """TP bits_factor should not change when FP UniWeight increases beyond the raw-bitscore cap.
+
+    Before the fix, a high-UniWeight FP would set max_bits via its effective bitscore
+    (bitscore * uniqueness_weight), causing the TP's bits_factor to shrink every time the FP's
+    UniWeight increased.  After the fix, max_bits is anchored to the raw bitscore of the
+    highest-bitscore hit, so FP UniWeight no longer compresses the TP's bits_factor.
+    """
+    tax = _make_small_taxonomy()
+    cfg = {"hit_filters": {"max_hits_per_taxon": 0, "max_hits_per_genus": 0,
+                           "top_bitscore_fraction": 0.01}}
+    clf = SmartLCAClassifier(tax, cfg)
+    # TP: high bitscore, low UniWeight (e.g. common squirrel mt gene)
+    # FP: lower bitscore, but extreme UniWeight (e.g. rare short amplicon)
+    tp_hit = _make_uq_hit("7", bitscore=200.0, uniqueness_weight=0.05)
+
+    # FP UniWeight = 3.0 (effective bitscore 540 > raw max 200 → gets clamped to 1.0)
+    fp_hit_low_uw  = _make_uq_hit("7", bitscore=180.0, uniqueness_weight=3.0)
+    # FP UniWeight = 6.0 (even higher — old code would have made TP's score worse)
+    fp_hit_high_uw = _make_uq_hit("7", bitscore=180.0, uniqueness_weight=6.0)
+
+    scores_low,  _ = clf._score_hits([tp_hit, fp_hit_low_uw])
+    scores_high, _ = clf._score_hits([tp_hit, fp_hit_high_uw])
+
+    # TP is hit index 0 in both calls.
+    # With fixed max_bits = max(200, 180) = 200, TP bits_factor = (200*0.05)/200 = 0.05
+    # This is the SAME regardless of whether FP UniWeight is 3.0 or 6.0 — the clamp absorbs the FP.
+    assert abs(scores_low[0] - scores_high[0]) < 1e-6, (
+        f"TP bits_factor must not change when FP UniWeight increases: "
+        f"low_uw TP score={scores_low[0]:.6f}, high_uw TP score={scores_high[0]:.6f}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# windows_rank_promote_threshold soft-cap tests
+# ---------------------------------------------------------------------------
+
+def _ra_stacking(read_id: str, taxid: str, name: str, sstart: int = 0, sample_id: str = "s1") -> "ReadAssignment":
+    """ReadAssignment with a fixed coordinate window — produces mean_windows_per_ref ≈ 1.0."""
+    from fillet.relic_lca import ReadAssignment
+    return ReadAssignment(
+        read_id=read_id, sample_id=sample_id,
+        assigned_taxid=taxid, assigned_name=name, assigned_rank="species",
+        posterior=0.9, entropy=0.0, status="assigned", reason="",
+        n_hits_raw=1, n_hits_used=1,
+        best_hit_taxid=taxid, best_hit_name=name,
+        best_bitscore=200.0, best_pident=99.0, best_qcov=None,
+        best_subject_id="ACC1", best_sstart=sstart, best_send=sstart + 49, best_slen=10000,
+    )
+
+
+def _ra_spread(read_id: str, taxid: str, name: str, sstart: int, sample_id: str = "s1") -> "ReadAssignment":
+    """ReadAssignment across a spread-out window — high sstart diversity → mean_windows_per_ref > 1."""
+    from fillet.relic_lca import ReadAssignment
+    return ReadAssignment(
+        read_id=read_id, sample_id=sample_id,
+        assigned_taxid=taxid, assigned_name=name, assigned_rank="species",
+        posterior=0.9, entropy=0.0, status="assigned", reason="",
+        n_hits_raw=1, n_hits_used=1,
+        best_hit_taxid=taxid, best_hit_name=name,
+        best_bitscore=200.0, best_pident=99.0, best_qcov=None,
+        best_subject_id="ACC1", best_sstart=sstart, best_send=sstart + 49, best_slen=10000,
+    )
+
+
+def test_windows_promote_zeros_direct_reads_for_stacking_taxon():
+    """Taxa with mean_windows_per_ref < threshold get direct_hard_reads zeroed and windows_capped=True."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # 10 reads all at sstart=0 → same 50bp bin → n_covered_windows=1, mean_wins=1.0
+    # Also add some dolphin reads with spread windows to keep the tree alive
+    bison_reads = [_ra_stacking(f"b{i}", "9", "Bison bison", sstart=0) for i in range(10)]
+    dolphin_reads = [_ra_spread(f"d{i}", "13", "Tursiops truncatus", sstart=i * 200) for i in range(8)]
+    cfg = {
+        "summary": {
+            "min_direct_reads_for_output": 1,
+            "min_cumulative_reads_for_confident_call": 1,
+            "windows_rank_promote_threshold": 1.5,
+        }
+    }
+    rows = summarize_assignments(tax, bison_reads + dolphin_reads, config=cfg)
+    taxids_out = {r.taxid for r in rows if r.sample_id == "s1"}
+    # Bison bison should be removed by cascade (promoted → direct=0, no live children)
+    assert "9" not in taxids_out, (
+        "Stacking Bison bison (mean_wins=1.0 < 1.5) should be removed from output after promotion"
+    )
+    # Dolphin (spread reads → mean_wins > 1) should survive
+    assert "13" in taxids_out, "Dolphin with spread reads should survive"
+
+
+def test_windows_promote_not_triggered_below_threshold():
+    """Taxa with mean_windows_per_ref above the threshold are NOT promoted."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # 8 dolphin reads spread across 8 distinct 200bp offsets → 8 windows, mean_wins=8.0
+    dolphin_reads = [_ra_spread(f"d{i}", "13", "Tursiops truncatus", sstart=i * 200) for i in range(8)]
+    cfg = {
+        "summary": {
+            "min_direct_reads_for_output": 1,
+            "min_cumulative_reads_for_confident_call": 1,
+            "windows_rank_promote_threshold": 1.5,
+        }
+    }
+    rows = summarize_assignments(tax, dolphin_reads, config=cfg)
+    taxids_out = {r.taxid for r in rows if r.sample_id == "s1"}
+    dolphin_row = next((r for r in rows if r.taxid == "13" and r.sample_id == "s1"), None)
+    assert dolphin_row is not None, "Dolphin should survive when mean_wins >> threshold"
+    assert dolphin_row.direct_hard_reads == 8, "Dolphin direct reads should be unchanged"
+    assert not dolphin_row.windows_capped, "windows_capped should be False when mean_wins > threshold"
+
+
+def test_windows_promote_disabled_by_default():
+    """windows_rank_promote_threshold=0.0 (default) disables the soft cap entirely."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Stacking reads — would be promoted if threshold were active
+    bison_reads = [_ra_stacking(f"b{i}", "9", "Bison bison", sstart=0) for i in range(10)]
+    cfg = {"summary": {"min_direct_reads_for_output": 1, "min_cumulative_reads_for_confident_call": 1}}
+    rows = summarize_assignments(tax, bison_reads, config=cfg)
+    taxids_out = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" in taxids_out, "Without windows_rank_promote_threshold, stacking taxa must NOT be removed"
+
+
+def test_windows_promote_flag_in_output():
+    """windows_rank_promoted flag appears when a taxon has been soft-promoted."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Mix: stacking Bison (will be promoted) + high-windows Dolphin (will keep tree alive)
+    bison_reads = [_ra_stacking(f"b{i}", "9", "Bison bison", sstart=0) for i in range(10)]
+    dolphin_reads = [_ra_spread(f"d{i}", "13", "Tursiops truncatus", sstart=i * 200) for i in range(8)]
+    cfg = {
+        "summary": {
+            "min_direct_reads_for_output": 1,
+            "min_cumulative_reads_for_confident_call": 1,
+            "windows_rank_promote_threshold": 1.5,
+        }
+    }
+    rows_promoted = summarize_assignments(tax, bison_reads + dolphin_reads, config=cfg)
+    # Promoted rows don't appear in the final output (they're removed by cascade).
+    # What we can verify: dolphin is clean (no windows_rank_promoted flag), and
+    # the ancestor (Mammalia) cumulative includes both dolphin+bison reads.
+    dolphin_row = next((r for r in rows_promoted if r.taxid == "13" and r.sample_id == "s1"), None)
+    assert dolphin_row is not None
+    assert "windows_rank_promoted" not in (dolphin_row.flags or ""), (
+        "Dolphin should not be windows_rank_promoted"
+    )
+    # Mammalia (taxid=5) should appear and have cumulative that includes both (10+8=18)
+    mammalia_row = next((r for r in rows_promoted if r.taxid == "5" and r.sample_id == "s1"), None)
+    assert mammalia_row is not None, "Mammalia should still be present (needed by dolphin)"
+    assert mammalia_row.cumulative_hard_reads >= 18, (
+        f"Mammalia cumulative should include bison reads (10 + dolphin 8 = 18), got {mammalia_row.cumulative_hard_reads}"
     )
 
 

@@ -352,6 +352,7 @@ def write_viewer_sqlite(
             "proportion_ci_low": getattr(s, "proportion_ci_low", 0.0),
             "proportion_ci_high": getattr(s, "proportion_ci_high", 0.0),
             "estimated_damage_rate": getattr(s, "estimated_damage_rate", 0.0),
+            "windows_capped": bool(getattr(s, "windows_capped", False)),
         }
         cur.execute(
             "INSERT OR REPLACE INTO summary(taxid,sample_id,metrics_json,flags) VALUES(?,?,?,?)",
