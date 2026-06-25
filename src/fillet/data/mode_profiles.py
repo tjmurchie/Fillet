@@ -57,6 +57,11 @@ BACTERIA_GENOME: _Profile = {
         # values > 5 start removing genuine low-coverage bacterial TP-ancestors.
         "ses_combined_filter": 40000,
         "ses_combined_max_windows_per_ref": 5,
+        # Soft rank-promotion: taxa with mean_windows_per_ref < threshold have their
+        # direct reads zeroed so reads float to the nearest ancestor with broader
+        # genomic coverage.  Threshold=1.2 catches clear single-window stacking FPs
+        # (Eupercaria, Otophysi, etc.) without touching genuine TP ancestors at 1.4+.
+        "windows_rank_promote_threshold": 1.2,
         # Remove NCBI bucket nodes ("X (in: Y)", "uncultured X", "env. samples").
         "suppress_unclassified_nodes": True,
     },
@@ -70,6 +75,7 @@ ANIMAL_MITO: _Profile = {
         "max_stack_concentration_filter": 0.25,
         # Do NOT enable SES/min-windows for organelle data — reads naturally
         # concentrate on a single short reference genome.
+        "windows_rank_promote_threshold": 1.2,
         "suppress_unclassified_nodes": True,
     },
 }
@@ -77,6 +83,7 @@ ANIMAL_MITO: _Profile = {
 PLANT_CHLOROPLAST: _Profile = {
     "summary": {
         "max_stack_concentration_filter": 0.25,
+        "windows_rank_promote_threshold": 1.2,
         "suppress_unclassified_nodes": True,
     },
 }
@@ -99,6 +106,9 @@ MIXED: _Profile = {
         # No automatic hard filters for mixed-kingdom data: eukaryote TP-ancestors
         # can have high stk (organellar stacking) and high SES (LCA nodes).
         # Name suppression is always safe.
+        # Soft rank-promotion removes clear single-window stacking FPs (mean_wins<1.2)
+        # without touching genuine broad-LCA ancestors (Rodentia ~1.44, Carnivora ~2.0+).
+        "windows_rank_promote_threshold": 1.2,
         "suppress_unclassified_nodes": True,
     },
 }

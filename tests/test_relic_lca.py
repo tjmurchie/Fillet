@@ -4314,9 +4314,9 @@ def test_windows_promote_not_triggered_below_threshold():
 
 
 def test_windows_promote_disabled_by_default():
-    """windows_rank_promote_threshold=0.0 (default) disables the soft cap entirely."""
+    """windows_rank_promote_threshold defaults to 0.0 (off); stacking taxa are kept."""
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
-    # Stacking reads — would be promoted if threshold were active
+    # Stacking reads — NOT promoted when threshold is at default 0.0
     bison_reads = [_ra_stacking(f"b{i}", "9", "Bison bison", sstart=0) for i in range(10)]
     cfg = {"summary": {"min_direct_reads_for_output": 1, "min_cumulative_reads_for_confident_call": 1}}
     rows = summarize_assignments(tax, bison_reads, config=cfg)
