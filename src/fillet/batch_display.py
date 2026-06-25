@@ -521,12 +521,18 @@ class LiveBatchDisplay:
 
         lines = self._build_footer_lines(w, final=final)
 
-        # Save cursor, jump to footer area, draw, restore cursor
-        sys.stdout.write("\033[s")
-        sys.stdout.write(f"\033[{scroll_bottom + 1};1H")
-        for line in lines:
-            sys.stdout.write(f"\033[2K{line}\n")
-        sys.stdout.write("\033[u")
+        # Write each footer line at its absolute row position.
+        # No \n — \n after the last row (outside scroll region) would scroll
+        # the whole screen.  No save/restore cursor — \033[s/u interacts badly
+        # with scroll regions in screen/tmux.
+        for i, line in enumerate(lines):
+            row = scroll_bottom + 1 + i
+            sys.stdout.write(f"\033[{row};1H\033[2K{line}")
+
+        # Return cursor to the bottom of the scroll region so that subsequent
+        # output (Python prints + subprocess) scrolls correctly within rows
+        # 1-scroll_bottom and never touches the footer area.
+        sys.stdout.write(f"\033[{scroll_bottom};1H")
         sys.stdout.flush()
 
     def _build_footer_lines(self, w: int, final: bool = False) -> List[str]:
