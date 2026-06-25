@@ -482,7 +482,7 @@ class LiveBatchDisplay:
 
     def _setup_scroll_region(self) -> None:
         try:
-            rows, _ = os.get_terminal_size()
+            _, rows = os.get_terminal_size()
         except OSError:
             rows = 24
         self._scroll_bottom = max(10, rows - FOOTER_HEIGHT)
@@ -497,7 +497,7 @@ class LiveBatchDisplay:
     def _update_scroll_region(self) -> None:
         """Re-establish scroll region (handles terminal resize)."""
         try:
-            rows, _ = os.get_terminal_size()
+            _, rows = os.get_terminal_size()
         except OSError:
             rows = 24
         self._scroll_bottom = max(10, rows - FOOTER_HEIGHT)
@@ -509,15 +509,12 @@ class LiveBatchDisplay:
         if not self._is_tty:
             return
         try:
-            rows, w = os.get_terminal_size()
+            w, rows = os.get_terminal_size()
         except OSError:
             w, rows = 100, 24
 
         scroll_bottom = max(10, rows - FOOTER_HEIGHT)
         self._scroll_bottom = scroll_bottom
-
-        # Re-establish scroll region (handles resize)
-        sys.stdout.write(f"\033[1;{scroll_bottom}r")
 
         lines = self._build_footer_lines(w, final=final)
 
