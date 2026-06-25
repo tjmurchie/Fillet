@@ -68,215 +68,32 @@ from typing import Any, Dict, List, Optional, Set
 from .batchmeta import (load_batch_metadata, validate_batch_metadata,
                         is_two_color_platform, get_merged_groups)
 from .batchstats import BatchStats
+from .batch_display import (
+    LiveBatchDisplay, print_batch_header, print_phase_header, print_lca_settings,
+    _tui_width, _fmt_elapsed, _mini_bar, _ram_str, _cpu_str, _eta_str,
+)
 from .io import read_fossil_table_structured, filter_fossil_taxa_for_sample
 from .metagenome import run_metagenome_pipeline, run_screening_phase
 from .progress import PipelineDisplay, hms
 
 
-# ---------------------------------------------------------------------------
-# Batch TUI helpers — terminal-width-adaptive, FlyGuide style
-# ---------------------------------------------------------------------------
-
-def _tui_width() -> int:
-    try:
-        return max(os.get_terminal_size().columns, 72)
-    except OSError:
-        return 100
-
-
-def _fmt_elapsed(seconds: float) -> str:
-    s = int(seconds)
-    h, rem = divmod(s, 3600)
-    m, sec = divmod(rem, 60)
-    if h > 0:
-        return f"{h}h {m:02d}m {sec:02d}s"
-    if m > 0:
-        return f"{m}m {sec:02d}s"
-    return f"{sec}s"
-
-
-def _mini_bar(done: int, total: int, width: int = 24) -> str:
-    if total <= 0:
-        return "░" * width + "   ---"
-    frac = min(1.0, done / total)
-    filled = int(frac * width)
-    pct = f"{frac * 100:4.0f}%"
-    return "█" * filled + "░" * (width - filled) + "  " + pct
-
-
-def _ram_str() -> str:
-    try:
-        import psutil
-        vm = psutil.virtual_memory()
-        used_gb = vm.used / 1e9
-        total_gb = vm.total / 1e9
-        pct = vm.percent
-        return f"RAM {used_gb:.1f}/{total_gb:.0f} GB ({pct:.0f}%)"
-    except Exception:
-        return ""
-
-
-def _cpu_str() -> str:
-    try:
-        import psutil
-        pct = psutil.cpu_percent(interval=None)
-        return f"CPU {pct:.0f}%"
-    except Exception:
-        return ""
-
-
-def _eta_str(elapsed: float, done: int, total: int, times: List[float]) -> str:
-    if done <= 0 or total <= done:
-        return ""
-    if len(times) < 2:
-        return "ETA: warming up..."
-    avg = sum(times) / len(times)
-    remaining = avg * (total - done)
-    return f"ETA: ~{_fmt_elapsed(remaining)}"
-
-
-def _print_batch_header(
-    samples: List[Dict[str, Any]],
-    metadata_path: Any,
-    outdir: Any,
-    nodes_path: Any,
-    blast_db_dir: Any,
-    kraken_db: Any,
-    regional_taxa: Any,
-    fossil_table: Any,
-    config: Any,
-    uniqueness_index: Any,
-    no_uniweight: bool,
-    threads: int,
-    resume: bool,
-    use_shared_db: bool,
-    n_complete: int,
-    n_screened: int,
-) -> None:
-    from . import __version__
-    w = _tui_width()
-    sep_d = "═" * w
-    sep_l = "─" * w
-
-    def _kv(k: str, v: Any, indent: int = 2) -> None:
-        key_w = 16
-        pad = " " * indent
-        k_str = f"{k:<{key_w}}"
-        v_str = str(v) if v else "—"
-        print(f"{pad}{k_str}  {v_str}")
-
-    print()
-    print(sep_d)
-    print(f"  Fillet Batch Metagenomics Pipeline  v{__version__}")
-    print(sep_d)
-
-    # ── File paths ──────────────────────────────────────────────────────────
-    print()
-    print("  Inputs & outputs")
-    print("  " + sep_l[2:])
-    _kv("Metadata", metadata_path)
-    _kv("Output dir", outdir)
-    _kv("Nodes (tax)", nodes_path)
-    _kv("BLAST DB dir", blast_db_dir)
-    _kv("Kraken DB", kraken_db)
-    if regional_taxa:
-        _kv("Plausibility", regional_taxa)
-    if fossil_table:
-        _kv("Fossil table", fossil_table)
-    if config:
-        _kv("Config TOML", config)
-    if no_uniweight:
-        _kv("UniWeight", "disabled (--no-uniweight)")
-    elif uniqueness_index:
-        _kv("UniWeight", uniqueness_index)
-    else:
-        _kv("UniWeight", "auto-discover from BLAST DB dir")
-
-    # ── Pipeline settings ────────────────────────────────────────────────────
-    print()
-    print("  Pipeline settings")
-    print("  " + sep_l[2:])
-    n_samples = len(samples)
-    n_pending = n_samples - n_complete - n_screened
-    db_mode = "shared — one LAST DB built from all samples" if use_shared_db else "per-library"
-    _kv("Libraries", f"{n_samples}  ({n_complete} complete, {n_screened} screened, {n_pending} pending)")
-    _kv("DB mode", db_mode)
-    _kv("Threads", threads)
-    _kv("Resume", "yes" if resume else "no — full fresh run")
-
-    # ── System info ──────────────────────────────────────────────────────────
-    try:
-        import psutil
-        vm = psutil.virtual_memory()
-        cpu_count = psutil.cpu_count(logical=True)
-        sys_line = f"{cpu_count} logical CPUs  ·  {vm.total / 1e9:.0f} GB RAM total  ·  {vm.available / 1e9:.1f} GB available"
-    except Exception:
-        sys_line = ""
-    if sys_line:
-        print()
-        print("  System")
-        print("  " + sep_l[2:])
-        _kv("Resources", sys_line)
-
-    # ── Sample list ──────────────────────────────────────────────────────────
-    print()
-    print("  Samples")
-    print("  " + sep_l[2:])
-    id_w = max((len(s["library_id"]) for s in samples), default=10)
-    for i, s in enumerate(samples, 1):
-        lib_id = s["library_id"]
-        meta_parts = []
-        if s.get("site_name"):
-            meta_parts.append(s["site_name"])
-        if s.get("site_country"):
-            meta_parts.append(s["site_country"])
-        if s.get("age_years_bp"):
-            meta_parts.append(f"{s['age_years_bp']:,} BP")
-        if s.get("sample_type"):
-            meta_parts.append(s["sample_type"])
-        meta_str = "  [" + ", ".join(meta_parts) + "]" if meta_parts else ""
-        print(f"  {i:>{len(str(n_samples))}}.  {lib_id:<{id_w}}{meta_str}")
-
-    print()
-    print(sep_d)
-    print(flush=True)
-
-
-def _phase_header(n: int, total: int, label: str, n_samples: int) -> None:
-    w = _tui_width()
-    sep = "─" * w
-    phase_str = f"Phase {n} of {total}  ──  {label}  ({n_samples} sample{'s' if n_samples != 1 else ''})"
-    print()
-    print(sep)
-    print(f"  {phase_str}")
-    print(sep, flush=True)
-
-
-def _sample_progress_line(
-    done: int,
-    total: int,
-    elapsed: float,
-    times: List[float],
-    label: str = "",
-) -> None:
-    w = _tui_width()
-    bar = _mini_bar(done, total, width=20)
-    elapsed_str = f"elapsed: {_fmt_elapsed(elapsed)}"
-    eta = _eta_str(elapsed, done, total, times)
-    ram = _ram_str()
-    cpu = _cpu_str()
-
-    parts = [f"  [{done}/{total}]  {bar}  {elapsed_str}"]
-    if eta:
-        parts.append(eta)
-    if ram:
-        parts.append(ram)
-    if cpu:
-        parts.append(cpu)
-    line = "  ".join(parts)
-    if label:
-        line = f"  {label}\n{line}"
-    print(line, flush=True)
+# Phase descriptions shown below each phase header
+_PHASE1_DESC = (
+    "Removing adapters and low-quality bases, deduplicating reads, then running "
+    "KrakenUniq to identify which organisms are present in each sample. "
+    "Taxid hits from all samples are pooled before the shared DB build."
+)
+_PHASE_DB_DESC = (
+    "Fetching reference sequences from NCBI NT for all taxa identified by screening, "
+    "curating and filtering sequences (removing predicted transcripts, duplicates, and "
+    "short sequences), then building the shared LAST database for alignment."
+)
+_PHASE2_DESC = (
+    "Aligning preprocessed reads against the shared LAST DB using score-optimal local "
+    "alignment (LAST), then classifying with RELIC-LCA: reads are scored by bitscore, "
+    "query coverage, identity, deamination pattern, and UniWeight uniqueness, then "
+    "assigned to taxa via EM-refined lowest common ancestor."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -688,7 +505,7 @@ def run_batch_pipeline(
     if verbose:
         n_complete = sum(1 for s in samples if progress.status(s["library_id"]) == "complete")
         n_screened = sum(1 for s in samples if progress.status(s["library_id"]) == "screened")
-        _print_batch_header(
+        print_batch_header(
             samples=samples,
             metadata_path=metadata_path,
             outdir=outdir,
@@ -705,6 +522,7 @@ def run_batch_pipeline(
             use_shared_db=use_shared_db,
             n_complete=n_complete,
             n_screened=n_screened,
+            last_train_file=last_train_file,
         )
         if _fossil_records:
             print(f"  Fossil records loaded: {len(_fossil_records)} occurrence(s) from {fossil_table}")
@@ -715,7 +533,9 @@ def run_batch_pipeline(
     n_complete = 0
     n_failed = 0
     shared_db_prefix: Optional[Path] = None  # set in shared-DB mode
-    _sample_times: List[float] = []  # per-sample elapsed times for ETA
+
+    display = LiveBatchDisplay(n_samples, verbose=verbose)
+    display.start()
 
     # ═══════════════════════════════════════════════════════════════════════════
     # TWO-PHASE SHARED-DB MODE
@@ -726,7 +546,9 @@ def run_batch_pipeline(
 
         # ── Phase 1: Preprocess + Screen all samples ───────────────────────────
         if verbose:
-            _phase_header(1, 2, "Preprocess + screen all samples", n_samples)
+            print_phase_header(1, 2, "Preprocess + screen all samples", n_samples,
+                               description=_PHASE1_DESC)
+        display.set_phase(1, 2, "Preprocess + screen", n_samples=n_samples)
 
         all_raw_taxids: Set[str] = set()
         screening_cache: Dict[str, Dict[str, Any]] = {}  # lib_id → {query, raw_taxids, ...}
@@ -763,6 +585,8 @@ def run_batch_pipeline(
                     print(f"  ✓  [{idx}/{n_samples}]  {lib_id}  — already complete")
                 continue
 
+            _screen_t0 = time.time()
+            display.sample_starting(idx, lib_id)
             if verbose:
                 print(f"\n  [{idx}/{n_samples}]  {lib_id}  — screening ...", flush=True)
 
@@ -819,6 +643,8 @@ def run_batch_pipeline(
                     "taxids_raw": screen_result.get("taxids_from_screener"),
                 })
                 _write_batch_stats(stats, outdir, stats_json)
+                display.sample_done(lib_id, time.time() - _screen_t0,
+                                    taxa=len(raw_taxids))
 
             except Exception as exc:
                 n_failed += 1
@@ -831,6 +657,7 @@ def run_batch_pipeline(
                 err_log.write_text(tb, encoding="utf-8")
                 if verbose:
                     print(f"  ✗  {lib_id}  screening FAILED: {exc}", file=sys.stderr)
+                display.sample_failed(lib_id)
                 if stop_on_error:
                     raise
 
@@ -867,7 +694,11 @@ def run_batch_pipeline(
 
         # ── Phase 2: Align + Classify each sample ──────────────────────────────
         if verbose:
-            _phase_header(2, 2, "Align + classify each sample", n_samples)
+            print_phase_header(2, 2, "Align + classify each sample", n_samples,
+                               description=_PHASE2_DESC)
+            print_lca_settings(config, last_train_file, uniqueness_index, no_uniweight,
+                               blast_db_dir=blast_db_dir)
+        display.set_phase(2, 2, "Align + classify", n_samples=n_samples)
 
         for idx, sample in enumerate(samples, start=1):
             lib_id = sample["library_id"]
@@ -893,10 +724,21 @@ def run_batch_pipeline(
                 continue
 
             preprocessed_query = screen_data["query"]
+            display.sample_starting(idx, lib_id)
 
             if verbose:
                 print(f"\n  ┌─ [{idx}/{n_samples}]  {lib_id}")
                 print(f"  │   Output: {sample_outdir}")
+                # Show site/age/type from metadata if available
+                meta_parts = []
+                if sample.get("site_name"):
+                    meta_parts.append(sample["site_name"])
+                if sample.get("site_country"):
+                    meta_parts.append(sample["site_country"])
+                if sample.get("age_years_bp"):
+                    meta_parts.append(f"{sample['age_years_bp']:,} BP")
+                if meta_parts:
+                    print(f"  │   Site:   {', '.join(meta_parts)}")
                 print("  │", flush=True)
 
             progress.set_status(lib_id, "running", started_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
@@ -984,24 +826,18 @@ def run_batch_pipeline(
                                     completed_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
                                     sqlite=sample_result.get("sqlite_path"))
                 _sample_elapsed = time.time() - _sample_t0
-                _sample_times.append(_sample_elapsed)
                 n_complete += 1
+                reads_done = sample_result.get("reads_assigned", 0) or 0
+                taxa_done = sample_result.get("taxa_with_reads", 0) or 0
                 if verbose:
-                    reads_done = sample_result.get("reads_assigned", 0) or 0
-                    taxa_done = sample_result.get("taxa_with_reads", 0) or 0
                     print(f"  └─ ✓  {lib_id}  "
                           f"[{_fmt_elapsed(_sample_elapsed)}]  "
                           f"{reads_done:,} reads assigned  ·  {taxa_done:,} taxa")
-                    _sample_progress_line(
-                        done=n_complete,
-                        total=n_samples,
-                        elapsed=time.time() - batch_start,
-                        times=_sample_times,
-                    )
+                display.sample_done(lib_id, _sample_elapsed,
+                                    reads=reads_done, taxa=taxa_done)
                 results.append({"library_id": lib_id, "status": "complete", **sample_result})
 
             except Exception as exc:
-                _sample_times.append(time.time() - _sample_t0)
                 n_failed += 1
                 tb = traceback.format_exc()
                 stats.complete(lib_id, failed=True)
@@ -1013,12 +849,7 @@ def run_batch_pipeline(
                 err_log.write_text(tb, encoding="utf-8")
                 if verbose:
                     print(f"  └─ ✗  {lib_id}  FAILED: {exc}", file=sys.stderr)
-                    _sample_progress_line(
-                        done=n_complete,
-                        total=n_samples,
-                        elapsed=time.time() - batch_start,
-                        times=_sample_times,
-                    )
+                display.sample_failed(lib_id)
                 if stop_on_error:
                     raise
 
@@ -1028,6 +859,16 @@ def run_batch_pipeline(
     # PER-LIBRARY DB MODE (legacy / --no-shared-db)
     # ═══════════════════════════════════════════════════════════════════════════
     else:
+        if verbose:
+            print_phase_header(1, 1, "Preprocess + screen + align + classify", n_samples,
+                               description=(
+                                   "Each sample runs the full pipeline independently: preprocess → "
+                                   "KrakenUniq screen → build per-sample LAST DB → align → RELIC-LCA classify."
+                               ))
+            print_lca_settings(config, last_train_file, uniqueness_index, no_uniweight,
+                               blast_db_dir=blast_db_dir)
+        display.set_phase(1, 1, "Full pipeline (per-library DB)", n_samples=n_samples)
+
         for idx, sample in enumerate(samples, start=1):
             lib_id = sample["library_id"]
             dir_name = _numbered_dir(idx, n_samples, lib_id)
@@ -1044,15 +885,26 @@ def run_batch_pipeline(
             else:
                 db_prefix = outdir / "shared_last_db" / lib_id / lib_id
 
+            display.sample_starting(idx, lib_id)
             if verbose:
                 print()
                 print(f"  ┌─ [{idx}/{n_samples}]  {lib_id}")
                 print(f"  │   Output: {sample_outdir}")
+                meta_parts = []
+                if sample.get("site_name"):
+                    meta_parts.append(sample["site_name"])
+                if sample.get("site_country"):
+                    meta_parts.append(sample["site_country"])
+                if sample.get("age_years_bp"):
+                    meta_parts.append(f"{sample['age_years_bp']:,} BP")
+                if meta_parts:
+                    print(f"  │   Site:   {', '.join(meta_parts)}")
                 print("  │", flush=True)
 
             progress.set_status(lib_id, "running", outdir=str(sample_outdir),
                                 started_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
             stats.start(lib_id)
+            _sample_t0 = time.time()
 
             try:
                 sample_poly_g = sample.get("two_color_chemistry", False)
@@ -1140,9 +992,16 @@ def run_batch_pipeline(
                 progress.set_status(lib_id, "complete",
                                     completed_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
                                     sqlite=sample_result.get("sqlite_path"))
+                _sample_elapsed = time.time() - _sample_t0
                 n_complete += 1
+                reads_done = sample_result.get("reads_assigned", 0) or 0
+                taxa_done = sample_result.get("taxa_with_reads", 0) or 0
                 if verbose:
-                    print(f"  └─ ✓  {lib_id}  complete")
+                    print(f"  └─ ✓  {lib_id}  "
+                          f"[{_fmt_elapsed(_sample_elapsed)}]  "
+                          f"{reads_done:,} reads assigned  ·  {taxa_done:,} taxa")
+                display.sample_done(lib_id, _sample_elapsed,
+                                    reads=reads_done, taxa=taxa_done)
                 results.append({"library_id": lib_id, "status": "complete", **sample_result})
 
             except Exception as exc:
@@ -1157,6 +1016,7 @@ def run_batch_pipeline(
                 err_log.write_text(tb, encoding="utf-8")
                 if verbose:
                     print(f"  └─ ✗  {lib_id}  FAILED: {exc}", file=sys.stderr)
+                display.sample_failed(lib_id)
                 if stop_on_error:
                     raise
 
@@ -1303,6 +1163,7 @@ def run_batch_pipeline(
                 print(f"  ✓  Merged-replicates comparison → {merges_comp.name}")
 
     # ── Final summary ─────────────────────────────────────────────────────────
+    display.stop()
     elapsed = time.time() - batch_start
     if verbose:
         w = _tui_width()
@@ -1315,7 +1176,6 @@ def run_batch_pipeline(
         if merged_sqlite:
             print(f"  Compare:  {merged_sqlite}")
             print(f"  Open GUI: fillet gui {merged_sqlite}")
-        # Final global bar
         bar = _mini_bar(n_complete, n_samples, width=28)
         ram = _ram_str()
         cpu = _cpu_str()
