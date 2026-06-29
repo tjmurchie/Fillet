@@ -1229,16 +1229,17 @@ class LiveBatchDisplay:
         # Row 6 — bottom separator
         lines.append(sep)
 
-        # Row 7 — recent completions
+        # Row 7 — completion count + recent completions
+        count_str = f"  Completed: {self._global_done}/{self._global_n}"
         if self._recent:
             entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-5:]]
-            recent_line = "  " + "   │   ".join(entries)
+            recent_line = count_str + "   ─   " + "   │   ".join(entries)
             if len(recent_line) > w:
                 entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-3:]]
-                recent_line = "  " + "   │   ".join(entries)
+                recent_line = count_str + "   ─   " + "   │   ".join(entries)
             lines.append(recent_line[:w])
         else:
-            lines.append("  (none yet)")
+            lines.append(count_str)
 
         # Row 8 — blank padding
         lines.append("")
