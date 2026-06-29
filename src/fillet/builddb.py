@@ -250,7 +250,13 @@ def available_memory_gb() -> float:
 
 
 def _available_ram_gb() -> float:
-    """Return available RAM in GB from /proc/meminfo (Linux) or psutil fallback."""
+    """Return available RAM in GB from /proc/meminfo (Linux) or psutil fallback.
+
+    Falls back to 8.0 GB if neither method works — a conservative value that
+    prevents UniWeight from being attempted on unknown-RAM systems rather than
+    letting it run unchecked (the old ``float("inf")`` fallback caused OOM when
+    RAM detection failed on non-standard Linux or systems without psutil).
+    """
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -263,7 +269,14 @@ def _available_ram_gb() -> float:
         return psutil.virtual_memory().available / (1024 ** 3)
     except ImportError:
         pass
-    return float("inf")
+    import sys
+    print(
+        "WARNING: Cannot detect available RAM (no /proc/meminfo and psutil not installed). "
+        "Assuming 8 GB available — UniWeight will be skipped for databases larger than ~470 MB. "
+        "Install psutil (`pip install psutil`) for accurate RAM detection.",
+        file=sys.stderr,
+    )
+    return 8.0
 
 
 def _running_lastdb_input_sizes() -> List[int]:
@@ -3602,9 +3615,11 @@ def build_uniqueness_index(
 
     Returns the number of (accession, window) rows written.
 
-    Memory usage is O(distinct k-mers × mean taxid-set size).  For 13K plant cp
-    genomes (~2 GB) this is ~400 MB; for a 50 GB bacteria chunk it may reach 8–12 GB
-    — caller should ensure sufficient RAM or restrict to the cp/mt sub-FASTA.
+    Memory usage is O(distinct k-mers × mean taxid-set size). K-mers are stored as
+    bytes (not str) and taxids as int (not str), saving ~20% RAM vs naive string
+    storage.  For 13K plant cp genomes (~2 GB) this is ~400 MB; for a 50 GB bacteria
+    chunk it may reach 8–12 GB — caller should ensure sufficient RAM or restrict to
+    the cp/mt sub-FASTA.
     """
     import sqlite3
 
@@ -3616,8 +3631,8 @@ def build_uniqueness_index(
         log.info("UniWeight index: scanning %s (k=%d, window=%d)", fasta_path.name, k, window_size)
 
     # ── Pass 1: build kmer → set-of-taxids mapping ────────────────────────────
-    kmer_taxids: Dict[str, Set[str]] = defaultdict(set)
-    seq_meta: List[Tuple[str, str, int]] = []  # (accession, taxid, seq_len) in file order
+    kmer_taxids: Dict[bytes, Set[int]] = defaultdict(set)
+    seq_meta: List[Tuple[str, int, int]] = []  # (accession, taxid_int, seq_len) in file order
 
     def _extract_taxid(header: str) -> str:
         # Headers are like ">ACC|taxid:12345 ..."
@@ -3626,32 +3641,41 @@ def build_uniqueness_index(
                 return part[6:].split()[0]
         return "0"
 
-    cur_acc = cur_taxid = None
+    def _extract_taxid_int(header: str) -> int:
+        for part in header.split("|"):
+            if part.startswith("taxid:"):
+                try:
+                    return int(part[6:].split()[0])
+                except ValueError:
+                    pass
+        return 0
+
+    cur_acc = cur_taxid_int = None
     cur_chunks: List[str] = []
 
-    def _flush(acc, taxid, chunks):
-        seq = "".join(chunks).upper()
+    def _flush(acc, taxid_int, chunks):
+        seq = "".join(chunks).upper().encode("ascii")
         seq_len = len(seq)
-        seq_meta.append((acc, taxid, seq_len))
-        for i in range(len(seq) - k + 1):
+        seq_meta.append((acc, taxid_int, seq_len))
+        for i in range(seq_len - k + 1):
             km = seq[i: i + k]
-            if "N" not in km:
-                kmer_taxids[km].add(taxid)
+            if 78 not in km:  # 78 = ord('N')
+                kmer_taxids[km].add(taxid_int)
 
     with open(fasta_path) as fh:
         for line in fh:
             line = line.rstrip()
             if line.startswith(">"):
                 if cur_acc is not None:
-                    _flush(cur_acc, cur_taxid, cur_chunks)
+                    _flush(cur_acc, cur_taxid_int, cur_chunks)
                     cur_chunks = []
                 parts = line[1:].split("|")
                 cur_acc = parts[0]
-                cur_taxid = _extract_taxid(line[1:])
+                cur_taxid_int = _extract_taxid_int(line[1:])
             else:
                 cur_chunks.append(line)
         if cur_acc is not None:
-            _flush(cur_acc, cur_taxid, cur_chunks)
+            _flush(cur_acc, cur_taxid_int, cur_chunks)
 
     if verbose:
         log.info("UniWeight: %d sequences, %d distinct k-mers", len(seq_meta), len(kmer_taxids))
@@ -3661,11 +3685,11 @@ def build_uniqueness_index(
     # Use a dict keyed by (acc, wi) to deduplicate duplicate accessions: keep the
     # minimum (most conserved) score so a conserved duplicate is never hidden.
     row_dict: Dict[Tuple[str, int], float] = {}
-    cur_acc = cur_taxid = None
+    cur_acc = cur_taxid_int = None
     cur_chunks = []
 
-    def _score_windows(acc, taxid, chunks):
-        seq = "".join(chunks).upper()
+    def _score_windows(acc, taxid_int, chunks):
+        seq = "".join(chunks).upper().encode("ascii")
         slen = len(seq)
         n_wins = (slen + window_size - 1) // window_size
         for wi in range(n_wins):
@@ -3677,9 +3701,9 @@ def build_uniqueness_index(
             scores = []
             for i in range(km_start, km_end):
                 km = seq[i: i + k]
-                if "N" in km:
+                if 78 in km:  # ord('N')
                     continue
-                n_tax = len(kmer_taxids.get(km, set()))
+                n_tax = len(kmer_taxids.get(km, ()))
                 scores.append(1.0 / n_tax if n_tax else 1.0)
             if not scores:
                 continue
@@ -3694,15 +3718,15 @@ def build_uniqueness_index(
             line = line.rstrip()
             if line.startswith(">"):
                 if cur_acc is not None:
-                    _score_windows(cur_acc, cur_taxid, cur_chunks)
+                    _score_windows(cur_acc, cur_taxid_int, cur_chunks)
                     cur_chunks = []
                 parts = line[1:].split("|")
                 cur_acc = parts[0]
-                cur_taxid = _extract_taxid(line[1:])
+                cur_taxid_int = _extract_taxid_int(line[1:])
             else:
                 cur_chunks.append(line)
         if cur_acc is not None:
-            _score_windows(cur_acc, cur_taxid, cur_chunks)
+            _score_windows(cur_acc, cur_taxid_int, cur_chunks)
 
     rows = [(acc, wi, score) for (acc, wi), score in row_dict.items()]
 

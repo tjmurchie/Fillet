@@ -1155,9 +1155,8 @@ def run_metagenome_pipeline(
         _uq_path = last_db_prefix.parent / (last_db_prefix.name + ".uniqueness.db")
         _should_build_uq = (not _uq_path.exists()) or (_from == 2)
         if _should_build_uq:
-            from .builddb import build_uniqueness_index as _build_uq_index
+            from .builddb import build_uniqueness_index as _build_uq_index, _available_ram_gb
             if _uq_chunk_plan is not None:
-                # Chunked DB: merge chunk extracted FAStas into one combined index
                 _chunks_dir = last_db_prefix.parent / "chunks"
                 _chunk_fas = [
                     _chunks_dir / cs.chunk_id / f"{cs.chunk_id}.extracted.fa"
@@ -1166,17 +1165,38 @@ def run_metagenome_pipeline(
                 ]
                 if _chunk_fas:
                     _merged_fa = _uq_path.with_suffix(".merge_tmp.fa")
-                    try:
-                        with open(_merged_fa, "wb") as _mout:
-                            for _cfa in _chunk_fas:
-                                with open(_cfa, "rb") as _cin:
-                                    shutil.copyfileobj(_cin, _mout)
-                        _build_uq_index(_merged_fa, _uq_path, verbose=verbose)
-                    finally:
-                        _merged_fa.unlink(missing_ok=True)
+                    _fasta_gb = sum(f.stat().st_size for f in _chunk_fas) / (1024 ** 3)
+                    _avail_gb = _available_ram_gb()
+                    _est_gb = _fasta_gb * 17
+                    if _est_gb > _avail_gb * 0.70:
+                        if verbose:
+                            disp.info(
+                                f"[UniWeight] Skipping index build — estimated {_est_gb:.0f} GB RAM needed "
+                                f"({_fasta_gb:.1f} GB FASTA × 17) but only {_avail_gb:.0f} GB available. "
+                                f"Supply --uniqueness-index or use --no-uniweight."
+                            )
+                    else:
+                        try:
+                            with open(_merged_fa, "wb") as _mout:
+                                for _cfa in _chunk_fas:
+                                    with open(_cfa, "rb") as _cin:
+                                        shutil.copyfileobj(_cin, _mout)
+                            _build_uq_index(_merged_fa, _uq_path, verbose=verbose)
+                        finally:
+                            _merged_fa.unlink(missing_ok=True)
             elif _uq_fasta_path is not None and _uq_fasta_path.exists() and _uq_fasta_path.stat().st_size > 0:
-                # Non-chunked DB: single combined.fa created this run
-                _build_uq_index(_uq_fasta_path, _uq_path, verbose=verbose)
+                _fasta_gb = _uq_fasta_path.stat().st_size / (1024 ** 3)
+                _avail_gb = _available_ram_gb()
+                _est_gb = _fasta_gb * 17
+                if _est_gb > _avail_gb * 0.70:
+                    if verbose:
+                        disp.info(
+                            f"[UniWeight] Skipping index build — estimated {_est_gb:.0f} GB RAM needed "
+                            f"({_fasta_gb:.1f} GB FASTA × 17) but only {_avail_gb:.0f} GB available. "
+                            f"Supply --uniqueness-index or use --no-uniweight."
+                        )
+                else:
+                    _build_uq_index(_uq_fasta_path, _uq_path, verbose=verbose)
         if _uq_path.exists():
             uniqueness_index = _uq_path
             if verbose:

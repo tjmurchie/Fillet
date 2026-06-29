@@ -4167,14 +4167,15 @@ class TestAvailableRamGbFallbacks:
                 result = _available_ram_gb()
         assert result == pytest.approx(4.0, rel=1e-3)
 
-    def test_both_fail_returns_inf(self):
-        """Lines 259-266: both /proc/meminfo and psutil fail → float('inf')."""
+    def test_both_fail_returns_8gb_fallback(self):
+        """Both /proc/meminfo and psutil fail → conservative 8.0 GB fallback (not inf)."""
         import sys
         from fillet.builddb import _available_ram_gb
         with patch("builtins.open", side_effect=OSError("no meminfo")):
             with patch.dict(sys.modules, {"psutil": None}):
                 result = _available_ram_gb()
-        assert result == float("inf")
+        assert result == 8.0
+        assert result != float("inf"), "Fallback must not be inf — would bypass OOM guard"
 
 
 class TestFindDefaultTrainFileCandidateMissing:
@@ -5337,3 +5338,57 @@ class TestCurateExtractedFasta:
         accessions = [r[0].split("|")[0] for r in kept]
         assert "NR_16S" in accessions
         assert "NC_good" in accessions
+
+
+class TestAvailableRamFallback:
+    def test_returns_finite_value_when_detection_fails(self, tmp_path, monkeypatch):
+        """_available_ram_gb() must return a finite float, never inf, when both detection methods fail."""
+        from fillet.builddb import _available_ram_gb
+        from unittest.mock import patch, MagicMock
+        import builtins
+
+        real_open = builtins.open
+
+        def fake_open(path, *args, **kwargs):
+            if str(path) == "/proc/meminfo":
+                raise OSError("no meminfo")
+            return real_open(path, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=fake_open), \
+             patch.dict("sys.modules", {"psutil": None}):
+            val = _available_ram_gb()
+
+        assert val == 8.0, f"Expected 8.0 GB fallback, got {val}"
+        assert val != float("inf"), "Fallback must not be inf — would bypass OOM guard"
+
+
+class TestBuildUniquenessIndexMemoryLayout:
+    def test_bytes_int_layout_produces_correct_scores(self, tmp_path):
+        """build_uniqueness_index with bytes k-mer keys + int taxid sets gives correct scores."""
+        from fillet.builddb import build_uniqueness_index
+
+        # Two sequences: same k-mer region shared → that window should score < 1.0
+        # The shared 21-mer is the first 21 chars of "ACGT"*50
+        fasta = tmp_path / "test.fa"
+        shared_region = "ACGTACGTACGTACGTACGTA"  # 21-mer shared by both taxa
+        seq1 = shared_region + "TTTTTTTTTTTTTTTTTTTTTTTTTTTT"  # rest unique to taxon 1
+        seq2 = shared_region + "GGGGGGGGGGGGGGGGGGGGGGGGGGGG"  # rest unique to taxon 2
+        fasta.write_text(
+            f">SEQ1|taxid:1001\n{seq1}\n"
+            f">SEQ2|taxid:1002\n{seq2}\n"
+        )
+        out = tmp_path / "uq.db"
+        n_rows = build_uniqueness_index(fasta, out, k=21, window_size=50, verbose=False)
+
+        assert out.exists()
+        import sqlite3
+        con = sqlite3.connect(str(out))
+        rows = con.execute("SELECT accession, window50, score FROM uniqueness").fetchall()
+        con.close()
+
+        # Window 0 overlaps the shared region — should be stored (score < 0.99)
+        stored_accs = {r[0] for r in rows}
+        assert "SEQ1" in stored_accs or "SEQ2" in stored_accs, \
+            "Shared-region windows should be stored with score < 1.0"
+        for acc, wi, score in rows:
+            assert 0.0 < score < 1.0, f"Stored score must be in (0, 1), got {score}"
