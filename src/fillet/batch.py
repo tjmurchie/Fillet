@@ -70,12 +70,47 @@ from .batchmeta import (load_batch_metadata, validate_batch_metadata,
 from .batchstats import BatchStats
 from .batch_display import (
     LiveBatchDisplay, print_batch_header, print_phase_header, print_lca_settings,
-    print_tools_section,
+    print_tools_section, print_batch_summary,
     _tui_width, _fmt_elapsed, _mini_bar, _ram_str, _cpu_str, _eta_str,
 )
 from .io import read_fossil_table_structured, filter_fossil_taxa_for_sample
 from .metagenome import run_metagenome_pipeline, run_screening_phase
 from .progress import PipelineDisplay, hms
+
+
+# ---------------------------------------------------------------------------
+# Log file tee-stream — writes stdout to a file (ANSI codes stripped for file)
+# ---------------------------------------------------------------------------
+
+import re as _re
+_ANSI_RE = _re.compile(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+
+
+class _TeeStream:
+    """Wraps sys.stdout to also write (ANSI-stripped) to a log file."""
+
+    def __init__(self, real_stdout, log_file):
+        self._real = real_stdout
+        self._log = log_file
+
+    def write(self, data: str) -> int:
+        self._real.write(data)
+        clean = _ANSI_RE.sub("", data)
+        self._log.write(clean)
+        return len(data)
+
+    def flush(self) -> None:
+        self._real.flush()
+        self._log.flush()
+
+    def isatty(self) -> bool:
+        return self._real.isatty()
+
+    def fileno(self) -> int:
+        return self._real.fileno()
+
+    def __getattr__(self, name: str):
+        return getattr(self._real, name)
 
 
 # Phase descriptions shown below each phase header
@@ -449,6 +484,8 @@ def run_batch_pipeline(
     # UniWeight
     uniqueness_index: Optional[str | Path] = None,
     no_uniweight: bool = False,
+    # Log file
+    log_file: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """Run the full metagenomics pipeline on every library in the metadata file.
 
@@ -469,6 +506,15 @@ def run_batch_pipeline(
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     _setup_batch_dirs(outdir)
+
+    # ── Log file setup ───────────────────────────────────────────────────────
+    _log_fh = None
+    _orig_stdout = sys.stdout
+    if log_file and verbose:
+        _log_path = Path(log_file)
+        _log_path.parent.mkdir(parents=True, exist_ok=True)
+        _log_fh = open(_log_path, "w", encoding="utf-8", buffering=1)
+        sys.stdout = _TeeStream(_orig_stdout, _log_fh)  # type: ignore[assignment]
 
     # ── Load and validate metadata ───────────────────────────────────────────
     if verbose:
@@ -527,6 +573,15 @@ def run_batch_pipeline(
             n_complete=n_complete,
             n_screened=n_screened,
             last_train_file=last_train_file,
+            min_length=min_length,
+            dedup=dedup,
+            adapter_check=adapter_check,
+            min_kraken_unique_kmers=min_kraken_unique_kmers,
+            max_kraken_dup_rate=max_kraken_dup_rate,
+            min_kraken_reads=min_kraken_reads,
+            max_seqs_per_taxon=max_seqs_per_taxon,
+            chunked_db=chunked_db,
+            em_iterations=em_iterations,
         )
         if _fossil_records:
             print(f"  Fossil records loaded: {len(_fossil_records)} occurrence(s) from {fossil_table}")
@@ -1225,6 +1280,25 @@ def run_batch_pipeline(
         run_log_path = outdir / "batch_run_log.txt"
         stats.write_run_log(run_log_path)
         print(f"\n  Run log: {run_log_path}")
+
+        # ── End-of-run summary with output files and top taxa ─────────────────
+        print_batch_summary(
+            outdir=outdir,
+            samples=samples,
+            elapsed_sec=time.time() - batch_start,
+            n_ok=n_complete,
+            n_failed=n_failed,
+            run_log_path=run_log_path,
+            batch_stats_path=outdir / "batch_stats.tsv",
+        )
+
+    # ── Restore stdout / close log file ──────────────────────────────────────
+    if _log_fh is not None:
+        try:
+            sys.stdout = _orig_stdout
+            _log_fh.close()
+        except Exception:
+            pass
 
     return {
         "n_samples": n_samples,

@@ -605,7 +605,8 @@ def run_metagenome_pipeline(
         pass
 
     disp = PipelineDisplay(n_stages=n_stages, title="Fillet Metagenomics Pipeline",
-                           subtitle=subtitle, runtime_path=runtime_log)
+                           subtitle=subtitle, runtime_path=runtime_log,
+                           animate=(stage_callback is None))
 
     if verbose:
         disp.banner()

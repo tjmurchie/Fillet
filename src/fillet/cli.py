@@ -1480,6 +1480,12 @@ Example run:
                          help="Write per-read name files for dedup and KU screening drops.")
     bt_prep.add_argument("--preprocess-tool", choices=["auto", "fastp", "AdapterRemoval"], default="auto")
 
+    bt_out = bt.add_argument_group("Output & logging")
+    bt_out.add_argument(
+        "--log-file", dest="log_file", default=None, metavar="PATH",
+        help="Write a clean (no ANSI codes) copy of all batch output to this file.",
+    )
+
     return p
 
 
@@ -2200,6 +2206,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         fossil_table=getattr(args, "fossil_table", None),
         uniqueness_index=getattr(args, "uniqueness_index", None),
         no_uniweight=getattr(args, "no_uniweight", False),
+        log_file=getattr(args, "log_file", None),
         verbose=True,
     )
     return 0

@@ -203,67 +203,155 @@ def print_batch_header(
     n_complete: int,
     n_screened: int,
     last_train_file: Any = None,
+    # Phase 1 settings
+    min_length: int = 24,
+    dedup: bool = True,
+    adapter_check: bool = True,
+    min_kraken_unique_kmers: int = 50,
+    max_kraken_dup_rate: Optional[float] = None,
+    min_kraken_reads: int = 5,
+    # Phase 2 settings
+    max_seqs_per_taxon: Optional[int] = None,
+    chunked_db: bool = True,
+    # Phase 3 settings
+    em_iterations: int = 1,
 ) -> None:
     from . import __version__
+    import time as _time
     w = _tui_width()
     sep_d = "═" * w
     sep_l = "─" * w
+    K = 24  # key column width
 
-    def _kv(k: str, v: Any) -> None:
-        v_str = str(v) if v else "—"
-        print(f"  {k:<18}  {v_str}")
+    def _kv(k: str, v_display: str, raw: Any = None, default: Any = None, note: str = "") -> None:
+        """Print a key-value row.  Pass raw= and default= for the ◀ non-default marker."""
+        marker = "  ◀" if (default is not None and raw is not None and raw != default) else ""
+        note_str = f"  ({note})" if note else ""
+        print(f"  {k:<{K}}  {v_display}{marker}{note_str}")
+
+    def _kv_bool(k: str, v: bool, default: bool = True, yes: str = "yes", no: str = "no",
+                 note_yes: str = "", note_no: str = "") -> None:
+        val_str = yes if v else no
+        marker = "  ◀" if v != default else ""
+        note = note_yes if v else note_no
+        note_str = f"  ({note})" if note else ""
+        print(f"  {k:<{K}}  {val_str}{marker}{note_str}")
 
     print()
     print(sep_d)
     print(f"  Fillet Batch Metagenomics Pipeline  v{__version__}")
+    print(f"  {_time.strftime('%Y-%m-%d  %H:%M:%S')}")
     print(sep_d)
 
+    # ── Inputs & outputs ──────────────────────────────────────────────────────
     print()
     print("  Inputs & outputs")
     print("  " + sep_l[2:])
-    _kv("Metadata", metadata_path)
-    _kv("Output dir", outdir)
-    _kv("Taxonomy", nodes_path)
-    _kv("BLAST DB dir", blast_db_dir)
-    _kv("Kraken DB", kraken_db)
+    _kv("Metadata", str(metadata_path))
+    _kv("Output dir", str(outdir))
+    _kv("Taxonomy nodes", str(nodes_path))
+    _kv("BLAST DB dir", str(blast_db_dir) if blast_db_dir else "— (not set)")
+    _kv("Kraken DB", str(kraken_db) if kraken_db else "— (not set)")
     if last_train_file:
-        _kv("LAST train file", last_train_file)
-    if regional_taxa:
-        _kv("Plausibility", regional_taxa)
-    if fossil_table:
-        _kv("Fossil table", fossil_table)
-    if config:
-        _kv("Config TOML", config)
-    if no_uniweight:
-        _kv("UniWeight", "disabled (--no-uniweight)")
-    elif uniqueness_index:
-        _kv("UniWeight", uniqueness_index)
+        _kv("LAST train file", str(last_train_file))
     else:
-        _kv("UniWeight", "auto-discover from BLAST DB dir")
+        _kv("LAST train file", "built-in aDNA model")
+    _kv("Plausibility TSV", str(regional_taxa) if regional_taxa else "— not used")
+    _kv("Fossil table TSV", str(fossil_table) if fossil_table else "— not used")
+    _kv("Config TOML", str(config) if config else "— using defaults")
+    if no_uniweight:
+        _kv("UniWeight index", "disabled  (--no-uniweight)")
+    elif uniqueness_index:
+        _kv("UniWeight index", str(uniqueness_index))
+    else:
+        _kv("UniWeight index", "auto-discover from BLAST DB dir")
 
+    # ── Phase 1 — Preprocessing & Screening ───────────────────────────────────
     print()
-    print("  Pipeline settings")
+    print("  Phase 1  —  Preprocessing & Screening")
+    print("  " + sep_l[2:])
+    _kv("Preprocessor", "fastp  (auto-detected)")
+    _kv("Min read length", f"{min_length} bp", raw=min_length, default=24)
+    _kv_bool("Adapter trimming", adapter_check, default=True,
+             yes="yes  (auto-detect)", no="no  (disabled)")
+    _kv_bool("PE read merging", True, default=True,
+             yes="yes  (unmerged reads kept)", no="n/a  (single-end only)")
+    _kv_bool("PCR deduplication", dedup, default=True,
+             yes="yes", no="no  (disabled)")
+    print()
+    _kv("Screener", "KrakenUniq  (auto-detected)")
+    _kv("Min unique k-mers", f"{min_kraken_unique_kmers}",
+        raw=min_kraken_unique_kmers, default=50,
+        note="reads below threshold excluded")
+    _kv("Min screened reads", f"{min_kraken_reads}",
+        raw=min_kraken_reads, default=5,
+        note="taxon min to pass to DB build")
+    if max_kraken_dup_rate is not None:
+        _kv("Max duplicate rate", f"{max_kraken_dup_rate:.2f}",
+            note="stacking artifact filter")
+    else:
+        _kv("Max duplicate rate", "— not set  (all dup rates pass)")
+
+    # ── Phase 2 — Reference DB Build ──────────────────────────────────────────
+    print()
+    print("  Phase 2  —  Reference DB Build")
+    print("  " + sep_l[2:])
+    _kv("DB mode", "shared — one LAST DB for all samples" if use_shared_db
+        else "per-library — separate DB per sample",
+        raw=use_shared_db, default=True)
+    _kv("Max seqs per taxon", str(max_seqs_per_taxon) if max_seqs_per_taxon
+        else "auto-scaled  (based on screened taxon count)")
+    _kv("Min ref length", "300 bp  (conserved sequences removed below this)")
+    _kv("XR/XM filter", "enabled  (cross-reference / multi-mapped refs excluded)")
+    _kv_bool("Chunked alignment DB", chunked_db, default=True,
+             yes="yes  (large DBs split by taxonomy rank)",
+             no="no  (single-volume DB)")
+
+    # ── Phase 3 — Alignment & Classification ──────────────────────────────────
+    print()
+    print("  Phase 3  —  Alignment & Classification  (RELIC-LCA)")
+    print("  " + sep_l[2:])
+    _kv("LAST E-value cutoff", "1e-5  (high-sensitivity aDNA alignment)")
+    _kv("Max target seqs", "2000  (per query read)")
+    _kv("EM iterations", f"{em_iterations}", raw=em_iterations, default=1,
+        note="0 = streaming mode for very large files")
+    _kv("Cross-clade penalty", "graduated  (≤family=1.0, ≤order=0.60, ≤class=0.25, ≤phylum=0.08, >phylum=0.02)")
+    _kv("Genus soft-cap", "enabled  (TP + sister-FP species within 90% of genus-best bitscore)")
+    _kv("Max hits per genus", "1  (collapses multi-species genera to best hit)")
+    if no_uniweight:
+        _kv("UniWeight scoring", "disabled  (all alignments weighted equally)")
+    else:
+        _kv("UniWeight scoring", "enabled  (alignments down-weighted by k-mer uniqueness)")
+    if config:
+        _kv("Config overrides", f"see {config}  (◀ marks non-default values below)")
+    else:
+        _kv("Config overrides", "none  (all classification settings at defaults)")
+
+    # ── Batch control ─────────────────────────────────────────────────────────
+    print()
+    print("  Batch control")
     print("  " + sep_l[2:])
     n_samples = len(samples)
     n_pending = n_samples - n_complete - n_screened
     _kv("Libraries", f"{n_samples}  ({n_complete} complete, {n_screened} screened, {n_pending} pending)")
-    _kv("DB mode", "shared — one LAST DB for all samples" if use_shared_db else "per-library")
-    _kv("Threads", f"{threads}  (this run)")
-    _kv("Resume", "yes" if resume else "no — full fresh run")
+    _kv("Threads", f"{threads}")
+    _kv_bool("Resume mode", resume, default=True,
+             yes="yes  (skip completed stages)", no="no  (full fresh run)  ◀")
 
     try:
         import psutil
         vm = psutil.virtual_memory()
         cpu_count = psutil.cpu_count(logical=True)
         sys_line = (f"{cpu_count} logical CPUs  ·  {vm.total / 1e9:.0f} GB RAM total"
-                    f"  ·  {vm.available / 1e9:.1f} GB available  ·  {threads} threads allocated")
+                    f"  ·  {vm.available / 1e9:.1f} GB available")
     except Exception:
-        sys_line = f"{threads} threads allocated"
+        sys_line = f"{threads} threads"
     print()
     print("  System")
     print("  " + sep_l[2:])
     _kv("Resources", sys_line)
 
+    # ── Sample list ───────────────────────────────────────────────────────────
     print()
     print("  Samples")
     print("  " + sep_l[2:])
@@ -354,14 +442,11 @@ def print_lca_settings(config_path: Optional[str],
 
     # UniWeight
     if no_uniweight:
-        print(f"  {'UniWeight':<48}  disabled")
+        print(f"  {'UniWeight':<48}  disabled  (--no-uniweight)")
+    elif uniqueness_index:
+        print(f"  {'UniWeight':<48}  {uniqueness_index}")
     else:
-        uq_path = uniqueness_index
-        if not uq_path and blast_db_dir:
-            candidate = Path(str(blast_db_dir)) / "nt_accession_index.tsv.gz"
-            if candidate.exists():
-                uq_path = str(candidate)
-        print(f"  {'UniWeight':<48}  {'auto-discover from BLAST DB dir' if not uq_path else str(uq_path)}")
+        print(f"  {'UniWeight':<48}  auto-discover from BLAST DB dir  (*.uniqueness.db)")
 
     if last_train_file:
         print(f"  {'LAST train file':<48}  {last_train_file}")
@@ -411,6 +496,152 @@ def print_lca_settings(config_path: Optional[str],
         print("  All settings are at their defaults.  Use --config or a TOML file to override.")
 
     print(sep, flush=True)
+
+
+def print_batch_summary(
+    outdir: Any,
+    samples: List[Dict[str, Any]],
+    elapsed_sec: float,
+    n_ok: int,
+    n_failed: int,
+    run_log_path: Any = None,
+    batch_stats_path: Any = None,
+    batch_fltcomp_path: Any = None,
+) -> None:
+    """Print end-of-run summary with output file locations and per-sample top taxa."""
+    import sqlite3 as _sqlite3
+    import os as _os
+
+    w = _tui_width()
+    sep_d = "═" * w
+    sep_l = "─" * w
+
+    print()
+    print(sep_d)
+    print(f"  Batch complete  ──  {_fmt_elapsed(elapsed_sec)}"
+          f"  ──  {n_ok} ok"
+          + (f"  ·  {n_failed} FAILED" if n_failed else ""))
+    print(sep_d)
+
+    # ── Output files ─────────────────────────────────────────────────────────
+    print()
+    print("  Output files")
+    print("  " + sep_l[2:])
+
+    outdir_p = Path(str(outdir))
+    libs_dir = outdir_p / "Libraries"
+
+    fillet_files: List[Path] = []
+    if libs_dir.exists():
+        fillet_files = sorted(libs_dir.glob("*.fillet")) + sorted(libs_dir.glob("*.fltmerge"))
+
+    if fillet_files:
+        print(f"  {'Viewer databases':<22}  {libs_dir}")
+        for fp in fillet_files:
+            try:
+                sz = fp.stat().st_size
+                sz_str = f"{sz / 1e6:.1f} MB" if sz < 1e9 else f"{sz / 1e9:.2f} GB"
+            except OSError:
+                sz_str = "?"
+            print(f"    {fp.name:<40}  {sz_str}")
+    else:
+        print(f"  Viewer databases  {libs_dir}  (none found)")
+
+    # batch comparison file
+    fltcomp = batch_fltcomp_path or (outdir_p / "Libraries" / "batch.fltcomp")
+    if Path(str(fltcomp)).exists():
+        try:
+            sz = Path(str(fltcomp)).stat().st_size
+            sz_str = f"{sz / 1e6:.1f} MB" if sz < 1e9 else f"{sz / 1e9:.2f} GB"
+        except OSError:
+            sz_str = "?"
+        print(f"  {'Comparison DB':<22}  {fltcomp}  ({sz_str})")
+    else:
+        print(f"  {'Comparison DB':<22}  (not yet generated)")
+
+    # batch_stats
+    stats_p = batch_stats_path or (outdir_p / "batch_stats.tsv")
+    if Path(str(stats_p)).exists():
+        print(f"  {'Batch stats TSV':<22}  {stats_p}")
+
+    # run log
+    log_p = run_log_path or (outdir_p / "batch_run_log.txt")
+    if Path(str(log_p)).exists():
+        print(f"  {'Run log':<22}  {log_p}")
+
+    # ── Per-sample top taxa ───────────────────────────────────────────────────
+    print()
+    print("  Top taxa per sample  (by direct weighted reads)")
+    print("  " + sep_l[2:])
+
+    RANKS = ("species", "genus", "family")
+    TOP_N = 3
+
+    def _query_top_taxa(fillet_path: Path) -> Optional[List[tuple]]:
+        try:
+            con = _sqlite3.connect(str(fillet_path), timeout=5.0)
+            cur = con.execute(
+                """
+                SELECT taxon_name, rank, COALESCE(direct_weighted_reads, 0)
+                FROM   taxon_summary
+                WHERE  rank IN ('species','genus','family')
+                  AND  COALESCE(direct_weighted_reads, 0) > 0
+                ORDER BY direct_weighted_reads DESC
+                LIMIT ?
+                """,
+                (TOP_N * len(RANKS),)
+            )
+            rows = cur.fetchall()
+            con.close()
+            return rows
+        except Exception:
+            return None
+
+    for s in samples:
+        lib_id = s["library_id"]
+        fillet_p = libs_dir / f"{lib_id}.fillet"
+        # Also check .fltmerge
+        if not fillet_p.exists():
+            fillet_p = libs_dir / f"{lib_id}.fltmerge"
+
+        print(f"  {lib_id}")
+        if not fillet_p.exists():
+            print(f"    (output not found — may have failed)")
+            continue
+
+        rows = _query_top_taxa(fillet_p)
+        if rows is None:
+            print(f"    (could not read database)")
+            continue
+        if not rows:
+            print(f"    (no taxa with direct reads)")
+            continue
+
+        # Group by rank
+        by_rank: Dict[str, List[tuple]] = {}
+        for name, rank, reads in rows:
+            by_rank.setdefault(rank, []).append((name, reads))
+
+        for rank in RANKS:
+            entries = by_rank.get(rank, [])[:TOP_N]
+            if entries:
+                top_str = "  |  ".join(
+                    f"{name}  ({reads:,.0f})" for name, reads in entries
+                )
+                print(f"    {rank:<10}  {top_str}")
+
+    # ── GUI launch hint ───────────────────────────────────────────────────────
+    print()
+    print(sep_l)
+    print("  To explore results:")
+    if fillet_files:
+        print(f"    fillet gui {fillet_files[0]}")
+    fltcomp_p = Path(str(fltcomp))
+    if fltcomp_p.exists():
+        print(f"    fillet gui {fltcomp_p}  (comparison view — all samples)")
+    print()
+    print(sep_d)
+    print(flush=True)
 
 
 # ---------------------------------------------------------------------------

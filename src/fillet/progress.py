@@ -40,7 +40,7 @@ class PipelineDisplay:
     """Multi-stage pipeline display: banners, spinners, per-chunk progress bars."""
 
     def __init__(self, n_stages: int, title: str = "Fillet Pipeline", subtitle: str = "",
-                 runtime_path: Optional[str | Path] = None):
+                 runtime_path: Optional[str | Path] = None, animate: bool = True):
         self.n_stages = n_stages
         self.title = title
         self.subtitle = subtitle
@@ -60,7 +60,7 @@ class PipelineDisplay:
         else:
             self._prior_elapsed = 0.0
         try:
-            self._animator = _ANIMATOR_CLASS() if _ANIMATOR_CLASS is not None else None
+            self._animator = _ANIMATOR_CLASS() if (animate and _ANIMATOR_CLASS is not None) else None
         except Exception:
             self._animator = None
 
