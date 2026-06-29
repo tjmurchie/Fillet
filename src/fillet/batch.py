@@ -534,7 +534,11 @@ def run_batch_pipeline(
     n_failed = 0
     shared_db_prefix: Optional[Path] = None  # set in shared-DB mode
 
-    display = LiveBatchDisplay(n_samples, verbose=verbose)
+    display = LiveBatchDisplay(
+        n_samples,
+        global_total=n_samples * 2 if use_shared_db else n_samples,
+        verbose=verbose,
+    )
     display.start()
 
     # ═══════════════════════════════════════════════════════════════════════════
@@ -546,9 +550,9 @@ def run_batch_pipeline(
 
         # ── Phase 1: Preprocess + Screen all samples ───────────────────────────
         if verbose:
-            print_phase_header(1, 2, "Preprocess + screen all samples", n_samples,
+            print_phase_header(1, 3, "Preprocess + screen all samples", n_samples,
                                description=_PHASE1_DESC)
-        display.set_phase(1, 2, "Preprocess + screen", n_samples=n_samples)
+        display.set_phase(1, 3, "Screen", n_samples=n_samples)
 
         all_raw_taxids: Set[str] = set()
         screening_cache: Dict[str, Dict[str, Any]] = {}  # lib_id → {query, raw_taxids, ...}
@@ -587,6 +591,7 @@ def run_batch_pipeline(
 
             _screen_t0 = time.time()
             display.sample_starting(idx, lib_id)
+            display.sample_stage(lib_id, "preprocess + screen")
             if verbose:
                 print(f"\n  [{idx}/{n_samples}]  {lib_id}  — screening ...", flush=True)
 
@@ -644,6 +649,7 @@ def run_batch_pipeline(
                 })
                 _write_batch_stats(stats, outdir, stats_json)
                 display.sample_done(lib_id, time.time() - _screen_t0,
+                                    reads=prep.get("after_dedup", 0) or 0,
                                     taxa=len(raw_taxids))
 
             except Exception as exc:
@@ -666,6 +672,8 @@ def run_batch_pipeline(
 
         # ── Build shared LAST DB (once for the whole batch) ────────────────────
         from .metagenome import _db_exists
+
+        display.set_phase(2, 3, "Build DB", n_samples=0)
 
         if skip_build_if_exists and _db_exists(shared_db_prefix):
             if verbose:
@@ -692,13 +700,13 @@ def run_batch_pipeline(
         if not union_taxid_file.exists():
             union_taxid_file.write_text("\n".join(sorted(all_raw_taxids)) + "\n", encoding="utf-8")
 
-        # ── Phase 2: Align + Classify each sample ──────────────────────────────
+        # ── Phase 3: Align + Classify each sample ──────────────────────────────
         if verbose:
-            print_phase_header(2, 2, "Align + classify each sample", n_samples,
+            print_phase_header(3, 3, "Align + classify each sample", n_samples,
                                description=_PHASE2_DESC)
             print_lca_settings(config, last_train_file, uniqueness_index, no_uniweight,
                                blast_db_dir=blast_db_dir)
-        display.set_phase(2, 2, "Align + classify", n_samples=n_samples)
+        display.set_phase(3, 3, "Classify", n_samples=n_samples)
 
         for idx, sample in enumerate(samples, start=1):
             lib_id = sample["library_id"]
@@ -725,6 +733,7 @@ def run_batch_pipeline(
 
             preprocessed_query = screen_data["query"]
             display.sample_starting(idx, lib_id)
+            display.sample_stage(lib_id, "align + classify")
 
             if verbose:
                 print(f"\n  ┌─ [{idx}/{n_samples}]  {lib_id}")
@@ -886,6 +895,7 @@ def run_batch_pipeline(
                 db_prefix = outdir / "shared_last_db" / lib_id / lib_id
 
             display.sample_starting(idx, lib_id)
+            display.sample_stage(lib_id, "preprocess + screen + align + classify")
             if verbose:
                 print()
                 print(f"  ┌─ [{idx}/{n_samples}]  {lib_id}")
@@ -1184,6 +1194,9 @@ def run_batch_pipeline(
         print(sep)
         print()
         stats.print_summary()
+        run_log_path = outdir / "batch_run_log.txt"
+        stats.write_run_log(run_log_path)
+        print(f"\n  Run log: {run_log_path}")
 
     return {
         "n_samples": n_samples,

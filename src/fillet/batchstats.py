@@ -269,27 +269,99 @@ class BatchStats:
         return obj
 
     def print_summary(self) -> None:
-        """Print a compact summary table to stdout."""
-        key_cols = [
-            ("library_id", "Library"), ("pipeline_status", "Status"),
-            ("raw_reads", "Raw"), ("after_dedup", "Dedup"),
-            ("reads_classified", "Classified"), ("reads_assigned", "Assigned"),
-        ]
-        col_keys = [k for k, _ in key_cols]
-        col_names = [n for _, n in key_cols]
-        widths = [max(len(n), 8) for n in col_names]
-        for row in self._rows.values():
-            for i, k in enumerate(col_keys):
-                v = row.get(k)
-                s = str(v) if v is not None else "—"
-                widths[i] = max(widths[i], len(s))
+        """Print a compact per-sample summary table to stdout."""
+        self._print_run_table(file=None)
 
-        print("  " + "  ".join(n.ljust(w) for n, w in zip(col_names, widths)))
-        print("  " + "  ".join("─" * w for w in widths))
+    def write_run_log(self, path: "str | Path") -> None:
+        """Write a human-readable run log to *path* (also creates parent dirs)."""
+        import datetime
+        from pathlib import Path as _Path
+
+        path = _Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        lines: list[str] = []
+        lines.append(f"Fillet Batch — Run Log")
+        lines.append(f"Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        lines.append("")
+
+        import io
+        buf = io.StringIO()
+        self._print_run_table(file=buf)
+        lines.append(buf.getvalue())
+
+        path.write_text("\n".join(lines), encoding="utf-8")
+
+    def _fmt_wall(self, seconds: "Any") -> str:
+        """Format wall_seconds to h m s string."""
+        try:
+            s = int(float(seconds))
+        except (TypeError, ValueError):
+            return "—"
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        if h > 0:
+            return f"{h}h {m:02d}m {sec:02d}s"
+        if m > 0:
+            return f"{m}m {sec:02d}s"
+        return f"{sec}s"
+
+    def _print_run_table(self, file: "Any" = None) -> None:
+        """Print the per-sample run table to *file* (None → stdout)."""
+        import sys
+
+        # Column spec: (key, header, right-align)
+        key_cols = [
+            ("library_id",       "Library",   False),
+            ("pipeline_status",  "Status",    False),
+            ("wall_seconds",     "Elapsed",   True),
+            ("raw_reads",        "Raw",       True),
+            ("after_dedup",      "Dedup",     True),
+            ("reads_assigned",   "Assigned",  True),
+            ("taxa_with_reads",  "Taxa",      True),
+            ("dmg_pct",          "Dmg%",      True),
+        ]
+
+        # Build display rows (add computed dmg_pct)
+        display_rows = []
         for row in self._rows.values():
+            dr = dict(row)
+            try:
+                dr["dmg_pct"] = (
+                    f"{100 * int(row['reads_with_damage']) / int(row['reads_assigned']):.1f}"
+                    if row.get("reads_with_damage") and row.get("reads_assigned")
+                    else "—"
+                )
+            except (TypeError, ValueError, ZeroDivisionError):
+                dr["dmg_pct"] = "—"
+            dr["wall_seconds"] = self._fmt_wall(row.get("wall_seconds"))
+            for num_key in ("raw_reads", "after_dedup", "reads_assigned", "taxa_with_reads"):
+                v = row.get(num_key)
+                try:
+                    dr[num_key] = f"{int(v):,}" if v is not None else "—"
+                except (TypeError, ValueError):
+                    dr[num_key] = "—"
+            display_rows.append(dr)
+
+        col_keys  = [k for k, _, _ in key_cols]
+        col_heads = [h for _, h, _ in key_cols]
+        col_right = [r for _, _, r in key_cols]
+        widths    = [max(len(h), 4) for h in col_heads]
+        for dr in display_rows:
+            for i, k in enumerate(col_keys):
+                widths[i] = max(widths[i], len(str(dr.get(k) or "—")))
+
+        out = file if file is not None else sys.stdout
+        header = "  " + "  ".join(
+            h.rjust(w) if r else h.ljust(w)
+            for h, w, r in zip(col_heads, widths, col_right)
+        )
+        sep = "  " + "  ".join("─" * w for w in widths)
+        print(header, file=out)
+        print(sep, file=out)
+        for dr in display_rows:
             cells = []
-            for k, w in zip(col_keys, widths):
-                v = row.get(k)
-                s = str(v) if v is not None else "—"
-                cells.append(s.ljust(w))
-            print("  " + "  ".join(cells))
+            for k, w, r in zip(col_keys, widths, col_right):
+                s = str(dr.get(k) or "—")
+                cells.append(s.rjust(w) if r else s.ljust(w))
+            print("  " + "  ".join(cells), file=out)

@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 _RECENT_MAX = 5
 _BURNIN = 2
 _REFRESH_SEC = 2.0
-_FALLBACK_SEC = 120.0
+_FALLBACK_SEC = 30.0
 FOOTER_HEIGHT = 8  # lines reserved at bottom of terminal
 
 
@@ -342,7 +342,7 @@ class LiveBatchDisplay:
     On non-TTY (piped/tee): periodic one-line status prints to stdout.
     """
 
-    def __init__(self, n_samples: int, verbose: bool = True):
+    def __init__(self, n_samples: int, global_total: int = 0, verbose: bool = True):
         self._n_samples = n_samples
         self._verbose = verbose
         self._is_tty = verbose and sys.stdout.isatty()
@@ -375,6 +375,16 @@ class LiveBatchDisplay:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_fallback: float = 0.0
+
+        # Global / cross-phase tracking
+        self._global_done: int = 0
+        self._global_n: int = global_total if global_total > 0 else n_samples
+        self._total_reads: int = 0   # accumulates within current phase
+        self._total_taxa: int = 0
+
+        # Differential redraw cache
+        self._last_lines: List[str] = []
+        self._last_w: int = 0
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -415,6 +425,9 @@ class LiveBatchDisplay:
             self._phase_start = time.time()
             self._phase_times = []
             self._recent = []
+            self._total_reads = 0
+            self._total_taxa = 0
+            self._last_lines = []   # force full redraw on phase change
             if self._is_tty:
                 self._draw_footer()
 
@@ -430,6 +443,11 @@ class LiveBatchDisplay:
         with self._lock:
             if lib_id == self._active_lib_id:
                 self._active_stage = stage_label
+                if not self._is_tty and self._verbose:
+                    now = time.time()
+                    elapsed = _fmt_elapsed(now - self._active_t0) if self._active_t0 else ""
+                    print(f"  ▶ {lib_id}  {stage_label}"
+                          + (f"  [{elapsed}]" if elapsed else ""), flush=True)
 
     def sample_done(self, lib_id: str, elapsed: float,
                     reads: int = 0, taxa: int = 0) -> None:
@@ -444,6 +462,9 @@ class LiveBatchDisplay:
                 self._recent.pop(0)
             self._phase_times.append(elapsed)
             self._phase_done += 1
+            self._global_done += 1
+            self._total_reads += reads
+            self._total_taxa += taxa
             self._active_lib_id = None
             self._active_stage = ""
             if self._is_tty:
@@ -514,100 +535,126 @@ class LiveBatchDisplay:
             w, rows = 100, 24
 
         scroll_bottom = max(10, rows - FOOTER_HEIGHT)
-        self._scroll_bottom = scroll_bottom
+
+        # On first call or terminal resize: re-establish scroll region and force full redraw
+        if scroll_bottom != self._scroll_bottom or w != self._last_w:
+            self._scroll_bottom = scroll_bottom
+            self._last_w = w
+            self._last_lines = []
+            sys.stdout.write(f"\033[1;{scroll_bottom}r")
+            sys.stdout.write(f"\033[{scroll_bottom + 1};1H\033[J")
+            sys.stdout.write(f"\033[{scroll_bottom};1H")
 
         lines = self._build_footer_lines(w, final=final)
 
-        # Write each footer line at its absolute row position.
-        # No \n — \n after the last row (outside scroll region) would scroll
-        # the whole screen.  No save/restore cursor — \033[s/u interacts badly
-        # with scroll regions in screen/tmux.
+        # Differential update — only write lines that changed.
+        # Use padded overwrite instead of \033[2K to avoid the erase flash.
         for i, line in enumerate(lines):
-            row = scroll_bottom + 1 + i
-            sys.stdout.write(f"\033[{row};1H\033[2K{line}")
+            if i >= len(self._last_lines) or self._last_lines[i] != line:
+                row = scroll_bottom + 1 + i
+                # Pad to exact terminal width so any previous longer content is overwritten
+                padded = line[:w].ljust(w)
+                sys.stdout.write(f"\033[{row};1H{padded}")
 
-        # Return cursor to the bottom of the scroll region so that subsequent
-        # output (Python prints + subprocess) scrolls correctly within rows
-        # 1-scroll_bottom and never touches the footer area.
+        self._last_lines = list(lines)
         sys.stdout.write(f"\033[{scroll_bottom};1H")
         sys.stdout.flush()
 
     def _build_footer_lines(self, w: int, final: bool = False) -> List[str]:
         sep = "─" * w
         now = time.time()
+        BAR_W = 22   # both bars same width → columns align
 
-        # Row 1 — separator
+        # Row 1 — top separator
         lines: List[str] = [sep]
 
-        # Row 2 — phase label
+        # Row 2 — stage label + active sample combined on one line
         if self._phase_n:
-            ph_label = f"● Phase {self._phase_n}/{self._phase_total}: {self._phase_label}"
+            stage_label = f"  Stage {self._phase_n}/{self._phase_total}: {self._phase_label}"
         else:
-            ph_label = "● Initializing ..."
-        lines.append(f"  {ph_label}")
+            stage_label = "  Initializing ..."
+        if self._active_lib_id and not final:
+            active_elapsed = _fmt_elapsed(now - self._active_t0)
+            stage_str = f"  {self._active_stage}" if self._active_stage else ""
+            active_part = f"   ▶ {self._active_lib_id}{stage_str}  [{active_elapsed}]"
+            combined = stage_label + active_part
+            lines.append(combined[:w])
+        else:
+            lines.append(stage_label)
 
-        # Row 3 — global progress bar + elapsed + ETA
+        # Row 3 — current stage progress bar (or running timer for DB-build with 0 samples)
+        if self._phase_n_samples > 0:
+            ph_bar = _mini_bar(self._phase_done, self._phase_n_samples, width=BAR_W)
+            reads_str = f"  {self._total_reads:,} reads" if self._total_reads else ""
+            taxa_str = f"  {self._total_taxa:,} taxa" if self._total_taxa else ""
+            lines.append(
+                f"  {'Stage':<7}[{ph_bar}]  {self._phase_done}/{self._phase_n_samples}"
+                f"{reads_str}{taxa_str}"
+            )
+        else:
+            # Non-sample phase (e.g. DB build): show running timer
+            ph_elapsed = now - self._phase_start
+            lines.append(f"  {'Stage':<7}  running ...  [{_fmt_elapsed(ph_elapsed)}]")
+
+        # Row 4 — global / total progress bar + elapsed + ETA
         g_elapsed = now - self._global_start
-        # global done = phase 2 done (classification = final output); for phase 1 show 0/N
-        g_done = self._phase_done if self._phase_n == self._phase_total else 0
-        g_eta = _eta_str(g_elapsed, g_done, self._n_samples, self._phase_times)
-        g_bar = _mini_bar(g_done, self._n_samples, width=22)
-        g_line = f"  Global  [{g_bar}]  {g_done}/{self._n_samples}  elapsed: {_fmt_elapsed(g_elapsed)}"
+        g_bar = _mini_bar(self._global_done, self._global_n, width=BAR_W)
+        g_eta = _eta_str(g_elapsed, self._global_done, self._global_n, self._phase_times)
+        g_line = (
+            f"  {'Total':<7}[{g_bar}]  {self._global_done}/{self._global_n}"
+            f"  elapsed: {_fmt_elapsed(g_elapsed)}"
+        )
         if g_eta:
             g_line += f"  {g_eta}"
         lines.append(g_line)
 
-        # Row 4 — phase progress + RAM + CPU
-        ph_elapsed = now - self._phase_start
-        ph_eta = _eta_str(ph_elapsed, self._phase_done, self._phase_n_samples, self._phase_times)
-        ph_bar = _mini_bar(self._phase_done, self._phase_n_samples, width=18)
-        ph_line = f"  Phase {self._phase_n}  [{ph_bar}]  {self._phase_done}/{self._phase_n_samples}"
-        if ph_eta:
-            ph_line += f"  {ph_eta}"
+        # Row 5 — system resources
         ram = _ram_str()
         cpu = _cpu_str()
+        res_parts: List[str] = []
         if ram:
-            ph_line += f"  {ram}"
+            res_parts.append(ram)
         if cpu:
-            ph_line += f"  {cpu}"
-        lines.append(ph_line)
+            res_parts.append(cpu)
+        lines.append("  " + "  ·  ".join(res_parts) if res_parts else "")
 
-        # Row 5 — active sample
-        if self._active_lib_id and not final:
-            active_elapsed = _fmt_elapsed(now - self._active_t0)
-            stage_str = f"  {self._active_stage}" if self._active_stage else ""
-            lines.append(f"  Active: ▶ {self._active_lib_id}{stage_str}  [{active_elapsed}]")
-        else:
-            lines.append("")
+        # Row 6 — bottom separator
+        lines.append(sep)
 
-        # Row 6 — recent completions
+        # Row 7 — recent completions
         if self._recent:
             entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-5:]]
-            recent_line = "  Recent: " + "   │   ".join(entries)
+            recent_line = "  " + "   │   ".join(entries)
             if len(recent_line) > w:
                 entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-3:]]
-                recent_line = "  Recent: " + "   │   ".join(entries)
+                recent_line = "  " + "   │   ".join(entries)
             lines.append(recent_line[:w])
         else:
-            lines.append("  Recent: (none yet)")
+            lines.append("  (none yet)")
 
-        # Row 7 — blank buffer
+        # Row 8 — blank padding
         lines.append("")
-
-        # Row 8 — separator
-        lines.append(sep)
 
         return lines
 
     def _print_fallback(self) -> None:
-        elapsed = time.time() - self._global_start
-        ph_elapsed = time.time() - self._phase_start
+        now = time.time()
+        elapsed = now - self._global_start
+        ph_elapsed = now - self._phase_start
         eta = _eta_str(ph_elapsed, self._phase_done, self._phase_n_samples, self._phase_times)
         bar = _mini_bar(self._phase_done, self._phase_n_samples, width=18)
         ram = _ram_str()
+        active_part = ""
+        if self._active_lib_id:
+            sample_elapsed = _fmt_elapsed(now - self._active_t0) if self._active_t0 else ""
+            stage = f"  {self._active_stage}" if self._active_stage else ""
+            active_part = f"  ·  ▶ {self._active_lib_id}{stage}"
+            if sample_elapsed:
+                active_part += f"  [{sample_elapsed}]"
         parts = [
-            f"  Phase {self._phase_n}/{self._phase_total}  [{bar}]"
-            f"  {self._phase_done}/{self._phase_n_samples}  elapsed: {_fmt_elapsed(elapsed)}"
+            f"  [{self._phase_done}/{self._phase_n_samples}  {self._phase_label}]"
+            f"  [{bar}]  elapsed: {_fmt_elapsed(elapsed)}"
+            + active_part
         ]
         if eta:
             parts.append(eta)
