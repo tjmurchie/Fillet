@@ -566,7 +566,7 @@ def run_metagenome_pipeline(
             1,                        # classification always
         ])
     else:
-        n_stages = (1 if do_preprocess else 0) + (4 if do_screening else 3)
+        n_stages = (1 if do_preprocess else 0) + 4
 
     # For banner: count reads if FASTA given, else show "?" until after preprocessing
     n_reads: Optional[int] = None

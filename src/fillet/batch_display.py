@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 _RECENT_MAX = 5
-_BURNIN = 2
+_BURNIN = 1
 _REFRESH_SEC = 2.0
 _FALLBACK_SEC = 30.0
 FOOTER_HEIGHT = 8  # lines reserved at bottom of terminal
@@ -213,6 +213,7 @@ def print_batch_header(
     # Phase 2 settings
     max_seqs_per_taxon: Optional[int] = None,
     chunked_db: bool = True,
+    min_ref_length: int = 300,
     # Phase 3 settings
     em_iterations: int = 1,
 ) -> None:
@@ -294,18 +295,34 @@ def print_batch_header(
 
     # ── Phase 2 — Reference DB Build ──────────────────────────────────────────
     print()
-    print("  Phase 2  —  Reference DB Build")
+    print("  Phase 2  —  Reference DB Build  (RefKing tier selection)")
     print("  " + sep_l[2:])
     _kv("DB mode", "shared — one LAST DB for all samples" if use_shared_db
         else "per-library — separate DB per sample",
         raw=use_shared_db, default=True)
     _kv("Max seqs per taxon", str(max_seqs_per_taxon) if max_seqs_per_taxon
-        else "auto-scaled  (based on screened taxon count)")
-    _kv("Min ref length", "300 bp  (conserved sequences removed below this)")
-    _kv("XR/XM filter", "enabled  (cross-reference / multi-mapped refs excluded)")
+        else "auto-scaled  (based on screened taxon count + available RAM)")
+    _kv("Min ref sequence length", f"{min_ref_length} bp",
+        raw=min_ref_length, default=300,
+        note="short highly-conserved refs removed below this threshold")
+    _kv("XR_/XM_ filter", "enabled  (predicted/alternative-splice refs excluded)")
     _kv_bool("Chunked alignment DB", chunked_db, default=True,
-             yes="yes  (large DBs split by taxonomy rank)",
+             yes="yes  (large DBs split at family rank for parallel alignment)",
              no="no  (single-volume DB)")
+    print()
+    print(f"  Reference tier caps  (per-kingdom; Tier 1 = organelles/barcodes, Tier 2 = chromosomes)")
+    print(f"  {'─' * 24}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}")
+    print(f"  {'Kingdom':<24}  {'Organelle':>8}  {'Chr/Geno':>8}  {'Barcode':>8}  {'GenBank':>8}  {'Predict':>8}")
+    print(f"  {'─' * 24}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}")
+    for kname, org, chr_, bar, gen, pred in [
+        ("Bacteria/Archaea",  "—",  "3", "10", "5",  "—"),
+        ("Eukaryota (anim.)", "3",  "5", "10", "10", "5"),
+        ("Eukaryota (plant)", "3",  "0", "10", "5",  "—"),
+        ("Fungi",             "3",  "2", "10", "5",  "—"),
+        ("Virus",             "—",  "3", "10", "5",  "—"),
+    ]:
+        print(f"  {kname:<24}  {org:>8}  {chr_:>8}  {bar:>8}  {gen:>8}  {pred:>8}")
+    print(f"  (organelle diversity selection: up to 15 haplotypes per taxon for mammals/fish)")
 
     # ── Phase 3 — Alignment & Classification ──────────────────────────────────
     print()
@@ -435,6 +452,9 @@ def print_lca_settings(config_path: Optional[str],
         note_str = f"  ({note})" if note else ""
         print(f"  {label:<48}  {val_str}{marker}{note_str}")
 
+    hit_cfg = cfg.get("hit_filters", {})
+    weights_cfg = cfg.get("weights", {})
+
     print()
     print(sep)
     print("  RELIC-LCA classification settings")
@@ -451,49 +471,112 @@ def print_lca_settings(config_path: Optional[str],
     if last_train_file:
         print(f"  {'LAST train file':<48}  {last_train_file}")
 
+    # ── Hit filters ───────────────────────────────────────────────────────────
     print()
-    print(f"  {'Setting':<48}  {'Value':<10}  Notes")
+    print(f"  Hit filters  (applied to each LAST alignment before scoring)")
+    print(f"  {'─' * 48}  {'─' * 10}  ─────")
+
+    top_frac = float(hit_cfg.get("top_bitscore_fraction", 0.80))
+    _row("top_bitscore_fraction", top_frac, 0.80,
+         "only hits within this fraction of the read's best bitscore are kept")
+    min_bs = float(hit_cfg.get("min_bitscore", 0))
+    _row("min_bitscore", min_bs, 0,
+         "hard bitscore floor — 0 = disabled (relative window does the filtering)")
+    min_pid = float(hit_cfg.get("min_pident", 0))
+    _row("min_pident (%)", min_pid, 0,
+         "hard percent-identity floor — 0 = disabled")
+    min_qcov = float(hit_cfg.get("min_qcov", 0.0))
+    _row("min_query_coverage", min_qcov, 0.0,
+         "fraction of read covered by alignment — 0 = disabled")
+
+    # ── Per-read RELIC scoring weights ────────────────────────────────────────
+    print()
+    print(f"  Per-read RELIC score  =  bitscore^w₁ × qcov^w₂ × identity^w₃ × ...")
+    print(f"  {'─' * 48}  {'─' * 10}  ─────")
+
+    _row("w₁  bitscore exponent",
+         float(weights_cfg.get("bitscore", 1.0)), 1.0,
+         "primary alignment quality signal")
+    _row("w₂  query coverage exponent",
+         float(weights_cfg.get("query_coverage", 0.85)), 0.85,
+         "fraction of read covered by alignment")
+    _row("w₃  identity exponent",
+         float(weights_cfg.get("identity", 0.65)), 0.65,
+         "% match between read and reference")
+    _row("w₄  alignment length exponent",
+         float(weights_cfg.get("alignment_length", 0.30)), 0.30,
+         "longer alignments are more informative")
+    _row("w₅  EM support boost",
+         float(weights_cfg.get("em_support", 0.30)), 0.30,
+         "reads consistent with prior EM round are up-weighted")
+    _row("w₆  taxonomic coherence",
+         float(weights_cfg.get("taxonomic_coherence", 0.60)), 0.60,
+         "sibling hits from the same taxon reinforce each other")
+    _row("w₇  isolated hit penalty",
+         float(weights_cfg.get("isolated_hit_penalty", 0.45)), 0.45,
+         "single hit with no sibling support is penalised")
+    w_reg = float(weights_cfg.get("regional_prior", 0.0))
+    _row("w₈  regional prior",
+         w_reg, 0.0,
+         "ecological plausibility boost — 0 = disabled unless --regional-taxa supplied")
+
+    # ── Post-classification output filters (summary section) ──────────────────
+    print()
+    print(f"  Post-classification output filters")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
 
     _row("windows_rank_promote_threshold",
          float(summary_cfg.get("windows_rank_promote_threshold", 0.0)),
          DEFAULTS["windows_rank_promote_threshold"],
          "promotes single-window stacking to ancestor")
-
     _row("max_stack_concentration_filter",
          float(summary_cfg.get("max_stack_concentration_filter", 1.01)),
          DEFAULTS["max_stack_concentration_filter"],
          "hard stacking filter (all taxa)")
-
     _row("max_stack_concentration_filter_eukaryotes",
          float(summary_cfg.get("max_stack_concentration_filter_eukaryotes", 0.93)),
          DEFAULTS["max_stack_concentration_filter_eukaryotes"],
          "eukaryote stacking filter")
-
     _row("min_direct_reads_for_output",
          int(summary_cfg.get("min_direct_reads_for_output", 5)),
          DEFAULTS["min_direct_reads_for_output"],
          "min direct reads to report a taxon")
-
     ses = float(summary_cfg.get("ses_combined_filter", 0.0))
     ses_win = float(summary_cfg.get("ses_combined_max_windows_per_ref", 5.0))
     _row("ses_combined_filter",
          ses, DEFAULTS["ses_combined_filter"],
          f"paired with ses_combined_max_windows={ses_win}" if ses > 0 else "disabled")
-
     _row("min_composite_authenticity",
          float(summary_cfg.get("min_composite_authenticity", 0.0)),
          DEFAULTS["min_composite_authenticity"],
          "0.0 = disabled")
-
     _row("suppress_unclassified_nodes",
          bool(summary_cfg.get("suppress_unclassified_nodes", False)),
          DEFAULTS["suppress_unclassified_nodes"])
 
-    using_defaults = not any(k in summary_cfg for k in DEFAULTS)
+    # ── Composite authenticity formula ────────────────────────────────────────
+    print()
+    print(f"  Composite authenticity score  (0–1; used for filtering and spider chart)")
+    print(f"  {'─' * 48}  {'─' * 10}  ─────")
+    print(f"  {'Component':<48}  {'Weight':>6}  Description")
+    print(f"  {'─' * 48}  {'─' * 6}  ─────────")
+    for label, weight, note in [
+        ("Posterior probability (LCA fit)",    "25%", "Bayesian posterior mean across assigned reads"),
+        ("Genomic windows (breadth proxy)",    "20%", "log-scaled distinct reference windows covered"),
+        ("Gini uniformity (anti-stacking)",    "15%", "1 − Gini: 0=stacked, 1=uniform coverage"),
+        ("SES uniformity (anti-stacking)",     "15%", "1 / stack_excess_score"),
+        ("Reference breadth",                 "10%", "fraction of reference length covered"),
+        ("aDNA damage score",                  " 7%", "terminal C→T / G→A rate (scaled by kingdom)"),
+        ("Per-reference SES",                  " 5%", "catches stacking diluted by clean accessions"),
+        ("Read count (log-scaled)",            " 3%", "saturates at ~10,000 reads"),
+    ]:
+        print(f"  {label:<48}  {weight:>6}  {note}")
+    print(f"  (damage weight reduced for short-reference kingdoms: fungi, protists)")
+
+    using_defaults = not any(k in summary_cfg for k in DEFAULTS) and not hit_cfg and not weights_cfg
     if using_defaults:
         print()
-        print("  All settings are at their defaults.  Use --config or a TOML file to override.")
+        print("  All settings at defaults.  Override via --config TOML.")
 
     print(sep, flush=True)
 
@@ -507,10 +590,12 @@ def print_batch_summary(
     run_log_path: Any = None,
     batch_stats_path: Any = None,
     batch_fltcomp_path: Any = None,
+    merged_sqlite: Any = None,
 ) -> None:
     """Print end-of-run summary with output file locations and per-sample top taxa."""
     import sqlite3 as _sqlite3
-    import os as _os
+    import json as _json
+    import csv as _csv
 
     w = _tui_width()
     sep_d = "═" * w
@@ -523,51 +608,120 @@ def print_batch_summary(
           + (f"  ·  {n_failed} FAILED" if n_failed else ""))
     print(sep_d)
 
-    # ── Output files ─────────────────────────────────────────────────────────
-    print()
-    print("  Output files")
-    print("  " + sep_l[2:])
-
     outdir_p = Path(str(outdir))
     libs_dir = outdir_p / "Libraries"
 
     fillet_files: List[Path] = []
     if libs_dir.exists():
-        fillet_files = sorted(libs_dir.glob("*.fillet")) + sorted(libs_dir.glob("*.fltmerge"))
+        fillet_files = sorted(libs_dir.glob("*.fillet"))
 
-    if fillet_files:
-        print(f"  {'Viewer databases':<22}  {libs_dir}")
-        for fp in fillet_files:
-            try:
-                sz = fp.stat().st_size
-                sz_str = f"{sz / 1e6:.1f} MB" if sz < 1e9 else f"{sz / 1e9:.2f} GB"
-            except OSError:
-                sz_str = "?"
-            print(f"    {fp.name:<40}  {sz_str}")
-    else:
-        print(f"  Viewer databases  {libs_dir}  (none found)")
-
-    # batch comparison file
-    fltcomp = batch_fltcomp_path or (outdir_p / "Libraries" / "batch.fltcomp")
-    if Path(str(fltcomp)).exists():
+    # ── Parse batch_stats.tsv ────────────────────────────────────────────────
+    stats_p = Path(str(batch_stats_path or (outdir_p / "batch_stats.tsv")))
+    stats_rows: Dict[str, Dict[str, str]] = {}
+    if stats_p.exists():
         try:
-            sz = Path(str(fltcomp)).stat().st_size
-            sz_str = f"{sz / 1e6:.1f} MB" if sz < 1e9 else f"{sz / 1e9:.2f} GB"
-        except OSError:
-            sz_str = "?"
-        print(f"  {'Comparison DB':<22}  {fltcomp}  ({sz_str})")
+            with open(stats_p, newline="", encoding="utf-8") as _f:
+                reader = _csv.DictReader(_f, delimiter="\t")
+                for row in reader:
+                    lib_id = row.get("Library_ID", "")
+                    if lib_id:
+                        stats_rows[lib_id] = row
+        except Exception:
+            pass
+
+    def _si(key: str, row: Dict[str, str], default: str = "?") -> str:
+        v = row.get(key, "")
+        return v if v else default
+
+    def _fi(key: str, row: Dict[str, str]) -> Optional[float]:
+        v = row.get(key, "")
+        try:
+            return float(v)
+        except (ValueError, TypeError):
+            return None
+
+    # ── Read funnel (aggregate across all samples) ────────────────────────────
+    print()
+    print("  Read processing funnel")
+    print("  " + sep_l[2:])
+
+    if stats_rows:
+        # Column widths
+        id_w = max((len(s["library_id"]) for s in samples), default=10)
+        id_w = max(id_w, 8)
+        cols_h = f"  {'Library':<{id_w}}  {'Raw':>10}  {'Dedup':>10}  {'Screened':>10}  {'LAST hits':>10}  {'Assigned':>10}  {'Taxa':>6}  {'Dmg%':>5}  Status"
+        print(cols_h)
+        print("  " + "─" * (len(cols_h) - 2))
+
+        total_raw = total_dedup = total_hits = total_assigned = total_taxa = 0
+        failed_libs: List[str] = []
+
+        for s in samples:
+            lib_id = s["library_id"]
+            row = stats_rows.get(lib_id, {})
+            # Raw: prefer Raw_Reads; fall back to After_Adapter_Trim as best proxy
+            raw = _fi("Raw_Reads", row) or _fi("After_Adapter_Trim", row)
+            dedup = _fi("After_Dedup", row)
+            # Into LAST aligner
+            into_last = _fi("Into_Screening", row) or dedup
+            # LAST hits: prefer explicit column; fall back to assigned + unassigned
+            hits = _fi("Reads_With_Hits", row)
+            if hits is None:
+                _assigned = _fi("Reads_Assigned", row) or 0
+                _unass = _fi("Reads_Unassigned", row) or 0
+                if _assigned or _unass:
+                    hits = _assigned + _unass
+            assigned = _fi("Reads_Assigned", row)
+            taxa = _fi("Taxa_With_Reads", row)
+            dmg = _fi("Mean_Damage_Score", row)
+            status = _si("Status", row, "?")
+
+            def _fmt_n(v: Optional[float]) -> str:
+                return f"{int(v):,}" if v is not None else "?"
+
+            dmg_str = f"{dmg * 100:.1f}" if dmg is not None else "?"
+            print(
+                f"  {lib_id:<{id_w}}"
+                f"  {_fmt_n(raw):>10}"
+                f"  {_fmt_n(dedup):>10}"
+                f"  {_fmt_n(into_last):>10}"
+                f"  {_fmt_n(hits):>10}"
+                f"  {_fmt_n(assigned):>10}"
+                f"  {_fmt_n(taxa):>6}"
+                f"  {dmg_str:>5}"
+                f"  {status}"
+            )
+            if raw:
+                total_raw += int(raw)
+            if dedup:
+                total_dedup += int(dedup)
+            if hits:
+                total_hits += int(hits)
+            if assigned:
+                total_assigned += int(assigned)
+            if taxa:
+                total_taxa += int(taxa)
+            if status not in ("complete", "ok"):
+                failed_libs.append(lib_id)
+
+        print("  " + "─" * (len(cols_h) - 2))
+        pct_ass = f"{total_assigned / total_raw * 100:.1f}%" if total_raw > 0 else "?"
+        print(
+            f"  {'TOTAL':<{id_w}}"
+            f"  {total_raw:>10,}"
+            f"  {total_dedup:>10,}"
+            f"  {'—':>10}"
+            f"  {total_hits:>10,}"
+            f"  {total_assigned:>10,}"
+            f"  {total_taxa:>6,}"
+            f"  {'':>5}"
+            f"  {pct_ass} assigned"
+        )
+        if failed_libs:
+            print()
+            print(f"  WARNINGS: {len(failed_libs)} librar{'ies' if len(failed_libs) != 1 else 'y'} did not complete: {', '.join(failed_libs)}")
     else:
-        print(f"  {'Comparison DB':<22}  (not yet generated)")
-
-    # batch_stats
-    stats_p = batch_stats_path or (outdir_p / "batch_stats.tsv")
-    if Path(str(stats_p)).exists():
-        print(f"  {'Batch stats TSV':<22}  {stats_p}")
-
-    # run log
-    log_p = run_log_path or (outdir_p / "batch_run_log.txt")
-    if Path(str(log_p)).exists():
-        print(f"  {'Run log':<22}  {log_p}")
+        print("  (batch_stats.tsv not found)")
 
     # ── Per-sample top taxa ───────────────────────────────────────────────────
     print()
@@ -577,68 +731,202 @@ def print_batch_summary(
     RANKS = ("species", "genus", "family")
     TOP_N = 3
 
-    def _query_top_taxa(fillet_path: Path) -> Optional[List[tuple]]:
+    def _query_fillet(fillet_path: Path) -> Optional[Dict[str, Any]]:
+        """Return dict with top_taxa, versions_json, damage_summary from a .fillet SQLite DB."""
         try:
-            con = _sqlite3.connect(str(fillet_path), timeout=5.0)
-            cur = con.execute(
+            con = _sqlite3.connect(str(fillet_path), timeout=5.0,
+                                   check_same_thread=False)
+            con.row_factory = _sqlite3.Row
+
+            # Top taxa by direct_weighted_reads (stored inside metrics_json)
+            rows = con.execute(
                 """
-                SELECT taxon_name, rank, COALESCE(direct_weighted_reads, 0)
-                FROM   taxon_summary
-                WHERE  rank IN ('species','genus','family')
-                  AND  COALESCE(direct_weighted_reads, 0) > 0
-                ORDER BY direct_weighted_reads DESC
-                LIMIT ?
-                """,
-                (TOP_N * len(RANKS),)
-            )
-            rows = cur.fetchall()
+                SELECT t.name, t.rank, s.metrics_json
+                FROM   taxon t
+                JOIN   summary s ON t.taxid = s.taxid
+                WHERE  t.rank IN ('species','genus','family')
+                """
+            ).fetchall()
+            by_rank: Dict[str, List[tuple]] = {}
+            dmg_scores: List[float] = []
+            for row in rows:
+                try:
+                    m = _json.loads(row["metrics_json"])
+                    dwr = float(m.get("direct_weighted_reads", 0) or 0)
+                    if dwr > 0:
+                        by_rank.setdefault(row["rank"], []).append((row["name"], dwr))
+                    dmg = m.get("mean_damage_score")
+                    if dmg:
+                        dmg_scores.append(float(dmg))
+                except Exception:
+                    pass
+
+            for rank in by_rank:
+                by_rank[rank].sort(key=lambda x: x[1], reverse=True)
+
+            # Software versions
+            versions_json: str = ""
+            try:
+                v_row = con.execute(
+                    "SELECT value FROM meta WHERE key='versions_json'"
+                ).fetchone()
+                if v_row:
+                    versions_json = v_row[0]
+            except Exception:
+                pass
+
             con.close()
-            return rows
+            return {
+                "by_rank": by_rank,
+                "mean_dmg": sum(dmg_scores) / len(dmg_scores) if dmg_scores else None,
+                "versions_json": versions_json,
+            }
         except Exception:
             return None
 
+    versions_json_str: str = ""
     for s in samples:
         lib_id = s["library_id"]
         fillet_p = libs_dir / f"{lib_id}.fillet"
-        # Also check .fltmerge
         if not fillet_p.exists():
             fillet_p = libs_dir / f"{lib_id}.fltmerge"
 
         print(f"  {lib_id}")
         if not fillet_p.exists():
-            print(f"    (output not found — may have failed)")
+            print(f"    (output not found — may have failed or still running)")
             continue
 
-        rows = _query_top_taxa(fillet_p)
-        if rows is None:
+        result = _query_fillet(fillet_p)
+        if result is None:
             print(f"    (could not read database)")
             continue
-        if not rows:
+
+        by_rank = result["by_rank"]
+        if not by_rank:
             print(f"    (no taxa with direct reads)")
-            continue
+        else:
+            for rank in RANKS:
+                entries = by_rank.get(rank, [])[:TOP_N]
+                if entries:
+                    top_str = "  |  ".join(
+                        f"{name}  ({reads:,.0f})" for name, reads in entries
+                    )
+                    print(f"    {rank:<10}  {top_str}")
 
-        # Group by rank
-        by_rank: Dict[str, List[tuple]] = {}
-        for name, rank, reads in rows:
-            by_rank.setdefault(rank, []).append((name, reads))
+        dmg = result.get("mean_dmg")
+        if dmg is not None:
+            print(f"    {'mean damage':<10}  {dmg * 100:.2f}%  (across taxa with direct reads)")
 
-        for rank in RANKS:
-            entries = by_rank.get(rank, [])[:TOP_N]
-            if entries:
-                top_str = "  |  ".join(
-                    f"{name}  ({reads:,.0f})" for name, reads in entries
-                )
-                print(f"    {rank:<10}  {top_str}")
+        if result.get("versions_json") and not versions_json_str:
+            versions_json_str = result["versions_json"]
 
-    # ── GUI launch hint ───────────────────────────────────────────────────────
+    # ── Software versions ─────────────────────────────────────────────────────
+    if versions_json_str:
+        try:
+            vd = _json.loads(versions_json_str)
+            print()
+            print("  Software versions  (recorded in output databases)")
+            print("  " + sep_l[2:])
+            KEY_TOOLS = ["fillet", "fastp", "krakenuniq", "kraken2", "lastdb", "lastal",
+                         "blastdbcmd", "PyQt6"]
+            for tool in KEY_TOOLS:
+                info = vd.get(tool)
+                if info:
+                    ver = info.get("version", "?")
+                    if ver and ver not in ("not found", "unknown flag: --version", "USAGE"):
+                        # strip "lastdb 1650" → "1650" (tool name repeated in version string)
+                        if ver.lower().startswith(tool.lower() + " "):
+                            ver = ver[len(tool) + 1:].strip()
+                        print(f"  {tool:<18}  {ver}")
+        except Exception:
+            pass
+
+    # ── Output files ─────────────────────────────────────────────────────────
     print()
-    print(sep_l)
-    print("  To explore results:")
+    print("  Output files")
+    print("  " + sep_l[2:])
+
     if fillet_files:
-        print(f"    fillet gui {fillet_files[0]}")
-    fltcomp_p = Path(str(fltcomp))
-    if fltcomp_p.exists():
-        print(f"    fillet gui {fltcomp_p}  (comparison view — all samples)")
+        print(f"  {'Individual DBs':<22}  {libs_dir}/")
+        for fp in fillet_files:
+            try:
+                sz = fp.stat().st_size
+                sz_str = f"{sz / 1e6:.1f} MB" if sz < 1e9 else f"{sz / 1e9:.2f} GB"
+            except OSError:
+                sz_str = "?"
+            print(f"    {fp.name:<40}  {sz_str}")
+    else:
+        print(f"  {'Individual DBs':<22}  (none found in {libs_dir})")
+
+    # comparison .fltcomp
+    fltcomp_p: Optional[Path] = None
+    if merged_sqlite:
+        fltcomp_p = Path(str(merged_sqlite))
+    else:
+        candidate = outdir_p / "Libraries" / "batch.fltcomp"
+        if candidate.exists():
+            fltcomp_p = candidate
+
+    if fltcomp_p and fltcomp_p.exists():
+        try:
+            sz = fltcomp_p.stat().st_size
+            sz_str = f"{sz / 1e6:.1f} MB" if sz < 1e9 else f"{sz / 1e9:.2f} GB"
+        except OSError:
+            sz_str = "?"
+        print(f"  {'Comparison DB':<22}  {fltcomp_p}  ({sz_str})")
+    else:
+        print(f"  {'Comparison DB':<22}  (not generated — use 'fillet merge' to create)")
+
+    if stats_p.exists():
+        print(f"  {'Batch stats TSV':<22}  {stats_p}")
+        print(f"  {'Batch stats XLSX':<22}  {stats_p.with_suffix('.xlsx')}")
+
+    log_p = Path(str(run_log_path or (outdir_p / "batch_run_log.txt")))
+    if log_p.exists():
+        print(f"  {'Run log':<22}  {log_p}")
+
+    screening_dir = outdir_p / "screening"
+    if screening_dir.exists():
+        print(f"  {'Screening reports':<22}  {screening_dir}/")
+
+    shared_db = outdir_p / "shared_last_db"
+    if shared_db.exists():
+        try:
+            total_sz = sum(f.stat().st_size for f in shared_db.iterdir() if f.is_file())
+            sz_str = f"{total_sz / 1e9:.1f} GB"
+        except OSError:
+            sz_str = "?"
+        print(f"  {'Shared LAST DB':<22}  {shared_db}/  ({sz_str})")
+
+    # ── Next steps ────────────────────────────────────────────────────────────
+    print()
+    print("  Next steps")
+    print("  " + sep_l[2:])
+    print("  1.  Open the GUI to explore results interactively:")
+    if fltcomp_p and fltcomp_p.exists():
+        print(f"        fillet gui {fltcomp_p}")
+        print(f"        (comparison view — all {n_ok} samples side-by-side)")
+    elif fillet_files:
+        for fp in fillet_files[:3]:
+            print(f"        fillet gui {fp}")
+    else:
+        print(f"        fillet gui <path/to/library.fillet>")
+    print()
+    print("  2.  Compare samples (if not already done):")
+    print(f"        fillet merge {libs_dir}/*.fillet --output comparison.fltcomp")
+    print()
+    print("  3.  Review per-sample stats:")
+    print(f"        {stats_p}")
+    if log_p.exists():
+        print(f"        {log_p}")
+    print()
+    print("  4.  Check plausibility / ecological context (if --regional-taxa was used):")
+    print(f"        Look for eco_support / pal_support badges in the auth panel")
+    print()
+    print("  5.  For publication figures:")
+    print(f"        File → Export publication figure  (in the GUI)")
+    print(f"        Or: fillet plot <library.fillet> --format pdf")
+
     print()
     print(sep_d)
     print(flush=True)
@@ -664,6 +952,8 @@ class LiveBatchDisplay:
         self._n_samples = n_samples
         self._verbose = verbose
         self._is_tty = verbose and sys.stdout.isatty()
+        # Capture the underlying TTY so footer ANSI writes bypass _TeeStream (no log pollution)
+        self._tty_out = getattr(sys.stdout, '_real', sys.stdout)
 
         # Phase state
         self._phase_n = 0
@@ -724,9 +1014,9 @@ class LiveBatchDisplay:
             # Final footer draw then restore full scroll region
             with self._lock:
                 self._draw_footer(final=True)
-            sys.stdout.write("\033[r")           # reset scroll region
-            sys.stdout.write(f"\033[{self._scroll_bottom + FOOTER_HEIGHT};1H\n")
-            sys.stdout.flush()
+            self._tty_out.write("\033[r")           # reset scroll region
+            self._tty_out.write(f"\033[{self._scroll_bottom + FOOTER_HEIGHT};1H\n")
+            self._tty_out.flush()
         elif self._verbose:
             self._print_fallback()
 
@@ -826,12 +1116,12 @@ class LiveBatchDisplay:
             rows = 24
         self._scroll_bottom = max(10, rows - FOOTER_HEIGHT)
         # Set scroll region: rows 1 to scroll_bottom
-        sys.stdout.write(f"\033[1;{self._scroll_bottom}r")
+        self._tty_out.write(f"\033[1;{self._scroll_bottom}r")
         # Clear footer area
-        sys.stdout.write(f"\033[{self._scroll_bottom + 1};1H\033[J")
+        self._tty_out.write(f"\033[{self._scroll_bottom + 1};1H\033[J")
         # Return cursor to top of scroll region
-        sys.stdout.write("\033[1;1H")
-        sys.stdout.flush()
+        self._tty_out.write("\033[1;1H")
+        self._tty_out.flush()
 
     def _update_scroll_region(self) -> None:
         """Re-establish scroll region (handles terminal resize)."""
@@ -840,7 +1130,7 @@ class LiveBatchDisplay:
         except OSError:
             rows = 24
         self._scroll_bottom = max(10, rows - FOOTER_HEIGHT)
-        sys.stdout.write(f"\033[1;{self._scroll_bottom}r")
+        self._tty_out.write(f"\033[1;{self._scroll_bottom}r")
 
     # ── Footer rendering ──────────────────────────────────────────────────────
 
@@ -859,9 +1149,9 @@ class LiveBatchDisplay:
             self._scroll_bottom = scroll_bottom
             self._last_w = w
             self._last_lines = []
-            sys.stdout.write(f"\033[1;{scroll_bottom}r")
-            sys.stdout.write(f"\033[{scroll_bottom + 1};1H\033[J")
-            sys.stdout.write(f"\033[{scroll_bottom};1H")
+            self._tty_out.write(f"\033[1;{scroll_bottom}r")
+            self._tty_out.write(f"\033[{scroll_bottom + 1};1H\033[J")
+            self._tty_out.write(f"\033[{scroll_bottom};1H")
 
         lines = self._build_footer_lines(w, final=final)
 
@@ -872,11 +1162,11 @@ class LiveBatchDisplay:
                 row = scroll_bottom + 1 + i
                 # Pad to exact terminal width so any previous longer content is overwritten
                 padded = line[:w].ljust(w)
-                sys.stdout.write(f"\033[{row};1H{padded}")
+                self._tty_out.write(f"\033[{row};1H{padded}")
 
         self._last_lines = list(lines)
-        sys.stdout.write(f"\033[{scroll_bottom};1H")
-        sys.stdout.flush()
+        self._tty_out.write(f"\033[{scroll_bottom};1H")
+        self._tty_out.flush()
 
     def _build_footer_lines(self, w: int, final: bool = False) -> List[str]:
         sep = "─" * w
