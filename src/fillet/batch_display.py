@@ -85,6 +85,24 @@ def _cpu_str() -> str:
         return ""
 
 
+def _get_tool_version(binary: str) -> str:
+    """Run `binary --version` and return the first non-empty line, or empty string."""
+    import subprocess
+    try:
+        result = subprocess.run(
+            [binary, "--version"],
+            capture_output=True, text=True, timeout=5
+        )
+        out = (result.stdout or result.stderr or "").strip()
+        for line in out.splitlines():
+            line = line.strip()
+            if line:
+                return line[:80]
+    except Exception:
+        pass
+    return ""
+
+
 def _eta_str(elapsed: float, done: int, total: int, times: List[float]) -> str:
     if done <= 0 or total <= done:
         return ""
@@ -97,6 +115,75 @@ def _eta_str(elapsed: float, done: int, total: int, times: List[float]) -> str:
 # ---------------------------------------------------------------------------
 # Static display helpers (printed once, not part of the live footer)
 # ---------------------------------------------------------------------------
+
+def print_tools_section(
+    preprocess_tool: str = "auto",
+    screener: str = "auto",
+    kraken_db: Any = None,
+    blast_db_dir: Any = None,
+    no_uniweight: bool = False,
+    uniqueness_index: Any = None,
+) -> None:
+    """Print a Tools section showing which programs will be used and their versions."""
+    try:
+        from .preprocessing import find_preprocessor
+        prep_bin, prep_name = find_preprocessor(preprocess_tool)
+        prep_ver = _get_tool_version(prep_bin)
+        prep_str = prep_name
+        if prep_ver:
+            # Extract just version number portion if present
+            import re
+            m = re.search(r'[\d]+\.[\d]+[\.\d]*', prep_ver)
+            if m:
+                prep_str = f"{prep_name} v{m.group()}"
+            else:
+                prep_str = f"{prep_name}  ({prep_ver[:40]})"
+    except Exception:
+        prep_str = f"{preprocess_tool} (not found)"
+
+    try:
+        from .krakenutils import find_screener
+        screen_bin, screen_name = find_screener(screener)
+        screen_ver = _get_tool_version(screen_bin)
+        screen_str = screen_name
+        if screen_ver:
+            import re
+            m = re.search(r'[\d]+\.[\d]+[\.\d]*', screen_ver)
+            if m:
+                screen_str = f"{screen_name} v{m.group()}"
+            else:
+                screen_str = f"{screen_name}  ({screen_ver[:40]})"
+    except Exception:
+        screen_str = f"{screener} (not found)"
+
+    import shutil
+    lastal_bin = shutil.which("lastal") or ""
+    aligner_str = "lastal (not found)"
+    if lastal_bin:
+        last_ver = _get_tool_version(lastal_bin)
+        if last_ver:
+            import re
+            m = re.search(r'[\d]+', last_ver)
+            aligner_str = f"lastal v{m.group()}" if m else f"lastal  ({last_ver[:40]})"
+        else:
+            aligner_str = "lastal"
+
+    w = _tui_width()
+    sep_l = "─" * w
+
+    print()
+    print("  Tools")
+    print("  " + sep_l[2:])
+    print(f"  {'Preprocessor':<20}  {prep_str}")
+    print(f"  {'Screener':<20}  {screen_str}"
+          + (f"  (DB: {kraken_db})" if kraken_db else ""))
+    print(f"  {'Aligner':<20}  {aligner_str}")
+    print(f"  {'Classifier':<20}  RELIC-LCA (Fillet internal)")
+
+    from . import __version__
+    print(f"  {'Fillet':<20}  v{__version__}")
+    print(flush=True)
+
 
 def print_batch_header(
     samples: List[Dict[str, Any]],
@@ -570,7 +657,7 @@ class LiveBatchDisplay:
 
         # Row 2 — stage label + active sample combined on one line
         if self._phase_n:
-            stage_label = f"  Stage {self._phase_n}/{self._phase_total}: {self._phase_label}"
+            stage_label = f"  Phase {self._phase_n}/{self._phase_total}  {self._phase_label}"
         else:
             stage_label = "  Initializing ..."
         if self._active_lib_id and not final:

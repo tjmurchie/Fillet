@@ -70,6 +70,7 @@ from .batchmeta import (load_batch_metadata, validate_batch_metadata,
 from .batchstats import BatchStats
 from .batch_display import (
     LiveBatchDisplay, print_batch_header, print_phase_header, print_lca_settings,
+    print_tools_section,
     _tui_width, _fmt_elapsed, _mini_bar, _ram_str, _cpu_str, _eta_str,
 )
 from .io import read_fossil_table_structured, filter_fossil_taxa_for_sample
@@ -531,6 +532,30 @@ def run_batch_pipeline(
             print(f"  Fossil records loaded: {len(_fossil_records)} occurrence(s) from {fossil_table}")
             print(flush=True)
 
+    # Resolve actual tool names for display labels and print_tools_section
+    _prep_label = preprocess_tool if preprocess_tool != "auto" else "fastp"
+    _screen_label = screener if screener != "auto" else "krakenuniq"
+    try:
+        from .preprocessing import find_preprocessor
+        _, _prep_label = find_preprocessor(preprocess_tool)
+    except Exception:
+        pass
+    try:
+        from .krakenutils import find_screener
+        _, _screen_label = find_screener(screener)
+    except Exception:
+        pass
+
+    if verbose:
+        print_tools_section(
+            preprocess_tool=preprocess_tool,
+            screener=screener,
+            kraken_db=kraken_db,
+            blast_db_dir=blast_db_dir,
+            no_uniweight=no_uniweight,
+            uniqueness_index=uniqueness_index,
+        )
+
     batch_start = time.time()
     results: List[Dict[str, Any]] = []
     n_complete = 0
@@ -555,7 +580,7 @@ def run_batch_pipeline(
         if verbose:
             print_phase_header(1, 3, "Preprocess + screen all samples", n_samples,
                                description=_PHASE1_DESC)
-        display.set_phase(1, 3, "Screen", n_samples=n_samples)
+        display.set_phase(1, 3, f"Preprocess + Screen  ({_prep_label} → {_screen_label})", n_samples=n_samples)
 
         all_raw_taxids: Set[str] = set()
         screening_cache: Dict[str, Dict[str, Any]] = {}  # lib_id → {query, raw_taxids, ...}
@@ -594,7 +619,6 @@ def run_batch_pipeline(
 
             _screen_t0 = time.time()
             display.sample_starting(idx, lib_id)
-            display.sample_stage(lib_id, "preprocess + screen")
             if verbose:
                 print(f"\n  [{idx}/{n_samples}]  {lib_id}  — screening ...", flush=True)
 
@@ -618,6 +642,7 @@ def run_batch_pipeline(
                     max_kraken_dup_rate=max_kraken_dup_rate,
                     threads=threads,
                     verbose=verbose,
+                    stage_callback=lambda lbl, _lid=lib_id: display.sample_stage(_lid, lbl),
                 )
 
                 raw_taxids = screen_result["raw_taxids"]
@@ -676,7 +701,7 @@ def run_batch_pipeline(
         # ── Build shared LAST DB (once for the whole batch) ────────────────────
         from .metagenome import _db_exists
 
-        display.set_phase(2, 3, "Build DB", n_samples=0)
+        display.set_phase(2, 3, "Build shared LAST DB  (blastdbcmd → lastdb)", n_samples=0)
 
         if skip_build_if_exists and _db_exists(shared_db_prefix):
             if verbose:
@@ -709,7 +734,7 @@ def run_batch_pipeline(
                                description=_PHASE2_DESC)
             print_lca_settings(config, last_train_file, uniqueness_index, no_uniweight,
                                blast_db_dir=blast_db_dir)
-        display.set_phase(3, 3, "Classify", n_samples=n_samples)
+        display.set_phase(3, 3, "Align + Classify  (lastal → RELIC-LCA)", n_samples=n_samples)
 
         for idx, sample in enumerate(samples, start=1):
             lib_id = sample["library_id"]
@@ -736,7 +761,6 @@ def run_batch_pipeline(
 
             preprocessed_query = screen_data["query"]
             display.sample_starting(idx, lib_id)
-            display.sample_stage(lib_id, "align + classify")
 
             if verbose:
                 print(f"\n  ┌─ [{idx}/{n_samples}]  {lib_id}")
@@ -808,6 +832,7 @@ def run_batch_pipeline(
                     no_uniweight=no_uniweight,
                     track_dropped_reads=track_dropped_reads,
                     verbose=verbose,
+                    stage_callback=lambda lbl, _lid=lib_id: display.sample_stage(_lid, lbl),
                 )
 
                 prep = screen_data.get("preprocess_stats", {})
@@ -879,7 +904,7 @@ def run_batch_pipeline(
                                ))
             print_lca_settings(config, last_train_file, uniqueness_index, no_uniweight,
                                blast_db_dir=blast_db_dir)
-        display.set_phase(1, 1, "Full pipeline (per-library DB)", n_samples=n_samples)
+        display.set_phase(1, 1, f"Full pipeline  ({_prep_label} → {_screen_label} → lastal → RELIC-LCA)", n_samples=n_samples)
 
         for idx, sample in enumerate(samples, start=1):
             lib_id = sample["library_id"]
@@ -898,7 +923,6 @@ def run_batch_pipeline(
                 db_prefix = outdir / "shared_last_db" / lib_id / lib_id
 
             display.sample_starting(idx, lib_id)
-            display.sample_stage(lib_id, "preprocess + screen + align + classify")
             if verbose:
                 print()
                 print(f"  ┌─ [{idx}/{n_samples}]  {lib_id}")
@@ -974,6 +998,7 @@ def run_batch_pipeline(
                     no_uniweight=no_uniweight,
                     track_dropped_reads=track_dropped_reads,
                     verbose=verbose,
+                    stage_callback=lambda lbl, _lid=lib_id: display.sample_stage(_lid, lbl),
                 )
 
                 prep = sample_result.get("preprocess_stats", {})

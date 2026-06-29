@@ -199,6 +199,7 @@ def run_screening_phase(
     threads: int = 16,
     verbose: bool = True,
     track_dropped_reads: bool = False,
+    stage_callback: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run Stage 0 (preprocessing) and Stage 1 (Kraken2/KrakenUniq screening) only.
 
@@ -215,12 +216,29 @@ def run_screening_phase(
 
     do_preprocess = fastq_r1 is not None or bam is not None
 
+    # Resolve actual tool names for stage callbacks
+    _prep_name = "preprocessor"
+    _screen_name = "screener"
+    if stage_callback:
+        try:
+            from .preprocessing import find_preprocessor
+            _, _prep_name = find_preprocessor(preprocess_tool)
+        except Exception:
+            pass
+        try:
+            from .krakenutils import find_screener
+            _, _screen_name = find_screener(screener)
+        except Exception:
+            pass
+
     # ── Stage 0: Preprocessing ────────────────────────────────────────────────
     if do_preprocess:
         prep_outdir = _sdirs.prep_dir
         prep_log = _sdirs.prep_log
         if verbose:
             print(f"  [{sample_id}] Stage 0: preprocessing ...", flush=True)
+        if stage_callback:
+            stage_callback(f"preprocessing ({_prep_name})")
         from .preprocessing import preprocess_reads, find_preprocessor
         if not bam:
             find_preprocessor(preprocess_tool)
@@ -268,6 +286,8 @@ def run_screening_phase(
         screen_log = _sdirs.screen_log
         if verbose:
             print(f"  [{sample_id}] Stage 1: Kraken2 screening ...", flush=True)
+        if stage_callback:
+            stage_callback(f"screening ({_screen_name})")
         from .krakenutils import screen_reads
         raw_taxids, report_path, tool_used, ku_dropped_path = screen_reads(
             query=query,
@@ -390,6 +410,7 @@ def run_metagenome_pipeline(
     fos_evidence_texts_override: Optional[List[str]] = None,
     # ── Display ───────────────────────────────────────────────────────────────
     verbose: bool = True,
+    stage_callback: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Full metagenomics pipeline.
 
@@ -1184,6 +1205,8 @@ def run_metagenome_pipeline(
         from .builddb import load_chunk_plan, align_chunked, merge_chunked_mafs
         _loaded_chunk_plan = load_chunk_plan(_chunk_plan_path)
 
+        if stage_callback:
+            stage_callback("aligning (lastal)")
         if verbose:
             disp.stage_start(stage, f"LAST alignment — chunked ({len(_loaded_chunk_plan)} DB(s))")
             disp.info(f"Query:         {query}")
@@ -1228,6 +1251,8 @@ def run_metagenome_pipeline(
             ])
 
     else:
+        if stage_callback:
+            stage_callback("aligning (lastal)")
         if verbose:
             disp.stage_start(stage, "LAST alignment (MAF, multi-threaded)")
             disp.info(f"LAST DB:       {last_db_prefix}  (single-volume — true -P{last_threads or threads} threading)")
@@ -1267,6 +1292,8 @@ def run_metagenome_pipeline(
 
     # ── STAGE: RELIC-LCA classification ──────────────────────────────────────
     stage += 1
+    if stage_callback:
+        stage_callback("classifying (RELIC-LCA)")
     if verbose:
         disp.stage_start(stage, "RELIC-LCA classification")
         print(flush=True)
