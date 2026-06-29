@@ -1562,8 +1562,8 @@ def cmd_classify(args: argparse.Namespace) -> int:
     sample_depths = _read_depth_file(getattr(args, "depth_file", None))
     uq_con = None
     if not getattr(args, "no_uniweight", False):
-        from .metagenome import _auto_discover_nt_index
-        uq_path = getattr(args, "uniqueness_index", None) or _auto_discover_nt_index(
+        from .metagenome import _auto_discover_uniweight_index
+        uq_path = getattr(args, "uniqueness_index", None) or _auto_discover_uniweight_index(
             getattr(args, "blast_db_dir", None)
         )
         if uq_path:

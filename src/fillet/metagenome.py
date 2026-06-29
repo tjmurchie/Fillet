@@ -48,23 +48,44 @@ FLTCOMP_EXT = ".fltcomp"    # cross-sample comparison database
 FLTMERGE_EXT = ".fltmerge"  # merged-replicate database
 
 
-def _auto_discover_nt_index(blast_db_dir: Optional[str | Path] = None) -> Optional[Path]:
-    """Return the NT accession index path if discoverable, else None.
+def _auto_discover_uniweight_index(blast_db_dir: Optional[str | Path] = None) -> Optional[Path]:
+    """Return a pre-built UniWeight SQLite index if one is discoverable, else None.
+
+    Only returns a path when the file is a valid SQLite UniWeight database
+    (magic bytes b"SQLite").  The NT accession TSV index
+    (nt_accession_index.tsv.gz) is intentionally excluded — that file is used
+    for sequence extraction and is NOT a UniWeight index.
 
     Search order:
-    1. FILLET_NT_INDEX environment variable
-    2. nt_accession_index.tsv.gz alongside blast_db_dir
-    3. nt_accession_index.tsv.gz one level up from blast_db_dir
+    1. FILLET_UNIWEIGHT_INDEX environment variable
+    2. <blast_db_dir>/*.uniqueness.db
+    3. <blast_db_dir parent>/*.uniqueness.db
     """
-    env = os.environ.get("FILLET_NT_INDEX")
-    if env and Path(env).exists():
-        return Path(env)
+    def _is_sqlite_uniweight(path: Path) -> bool:
+        try:
+            with open(path, "rb") as fh:
+                return fh.read(6) == b"SQLite"
+        except OSError:
+            return False
+
+    env = os.environ.get("FILLET_UNIWEIGHT_INDEX")
+    if env:
+        p = Path(env)
+        if p.exists() and _is_sqlite_uniweight(p):
+            return p
+
     if blast_db_dir:
-        p = Path(blast_db_dir)
-        for candidate in (p / "nt_accession_index.tsv.gz", p.parent / "nt_accession_index.tsv.gz"):
-            if candidate.exists():
-                return candidate
+        import glob
+        for search_dir in (Path(blast_db_dir), Path(blast_db_dir).parent):
+            for candidate in sorted(search_dir.glob("*.uniqueness.db")):
+                if _is_sqlite_uniweight(candidate):
+                    return candidate
     return None
+
+
+# Keep the old name as an alias so existing call-sites in metagenome.py work.
+# The NT accession tsv.gz is NOT a UniWeight index — do not return it here.
+_auto_discover_nt_index = _auto_discover_uniweight_index
 
 # Standard sub-directory names under a batch/sample outdir
 _DIR_LIBRARIES = "Libraries"
@@ -450,11 +471,13 @@ def run_metagenome_pipeline(
     _dirs = _SampleDirs(outdir, sample_id)
     _dirs.makedirs()
 
-    # Auto-discover NT accession index for UniWeight if not explicitly provided
+    # Auto-discover a pre-built UniWeight SQLite index if not explicitly provided.
+    # Only SQLite *.uniqueness.db files are accepted — the NT accession tsv.gz
+    # is intentionally ignored (it is for sequence extraction, not UniWeight scoring).
     if not no_uniweight and uniqueness_index is None:
-        uniqueness_index = _auto_discover_nt_index(blast_db_dir)
+        uniqueness_index = _auto_discover_uniweight_index(blast_db_dir)
         if uniqueness_index and verbose:
-            print(f"  [UniWeight] index auto-discovered: {uniqueness_index}", flush=True)
+            print(f"  [UniWeight] pre-built index found: {uniqueness_index}", flush=True)
     elif no_uniweight:
         uniqueness_index = None
 
