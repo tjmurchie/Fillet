@@ -297,18 +297,19 @@ def _build_shared_db(
                 and fasta_path.exists() and fasta_path.stat().st_size > 0):
             _cured_gb = fasta_path.stat().st_size / (1024 ** 3)
             _avail_gb2 = _available_ram_gb()
-            _uniweight_est_gb = _cured_gb * 15
-            if _uniweight_est_gb > _avail_gb2 * 0.75:
+            _UQ_MULT = 17   # conservative: empirically 135 GB FASTA → 2.19 TB (16.2×); use 17 for safety
+            _uniweight_est_gb = _cured_gb * _UQ_MULT
+            if _uniweight_est_gb > _avail_gb2 * 0.70:
                 _current_cap = _effective_cap if _effective_cap is not None else n_nt_seqs
                 _tighter_cap = max(1, int(
-                    _current_cap * (_avail_gb2 * 0.75 / 15) / _cured_gb
+                    _current_cap * (_avail_gb2 * 0.70 / _UQ_MULT) / _cured_gb
                 ))
                 if _tighter_cap < _current_cap:
                     if verbose:
                         print(
                             f"     WARNING: Capped sequences are longer than pre-cap average — "
                             f"UniWeight would need ~{_uniweight_est_gb:.0f} GB "
-                            f"({_cured_gb:.0f} GB FASTA × 15) but only {_avail_gb2:.0f} GB available. "
+                            f"({_cured_gb:.0f} GB FASTA × {_UQ_MULT}) but only {_avail_gb2:.0f} GB available. "
                             f"Re-capping to {_tighter_cap} seqs/taxon for UniWeight ...",
                             flush=True,
                         )
@@ -350,16 +351,18 @@ def _build_shared_db(
             if not _uq_path.exists():
                 fasta_gb = fasta_path.stat().st_size / (1024 ** 3)
                 avail_gb = _available_ram_gb()
-                # k-mer→taxid-set dict uses ~15× FASTA size in RAM for diverse DBs
-                # (empirical: 135 GB combined.fa consumed 2.19 TB before OOM).
+                # k-mer→taxid-set dict uses ~17× FASTA size in RAM for diverse DBs.
+                # Empirical: 135 GB combined.fa consumed 2.19 TB before OOM (16.2×);
+                # use 17 with a 0.70 ceiling so we never get within 30% of OOM.
                 # Skip rather than OOM; user can supply --uniqueness-index separately.
-                _uq_ram_est_gb = fasta_gb * 15
-                if _uq_ram_est_gb > avail_gb * 0.80:
+                _UQ_MULT = 17
+                _uq_ram_est_gb = fasta_gb * _UQ_MULT
+                if _uq_ram_est_gb > avail_gb * 0.70:
                     if verbose:
                         print(
                             f"     WARNING: Skipping UniWeight index — estimated "
-                            f"{_uq_ram_est_gb:.0f} GB RAM needed ({fasta_gb:.0f} GB FASTA × 15) "
-                            f"but only {avail_gb:.0f} GB available. "
+                            f"{_uq_ram_est_gb:.0f} GB RAM needed ({fasta_gb:.0f} GB FASTA × {_UQ_MULT}) "
+                            f"but only {avail_gb:.0f} GB available (need {_uq_ram_est_gb / 0.70:.0f} GB free). "
                             f"Supply --uniqueness-index to use a pre-built index.",
                             flush=True,
                         )
