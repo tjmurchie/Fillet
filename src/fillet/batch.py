@@ -324,50 +324,6 @@ def _build_shared_db(
                 )
             n_nt_seqs = _curate_stats["n_out"]
 
-        # Post-curation UniWeight guard: blastdbcmd returns longer sequences when
-        # capped at few seqs/taxon, so the actual FASTA often overshoots the lastdb
-        # target.  If the curated FASTA still can't fit UniWeight (~15× FASTA in RAM),
-        # re-extract with a tighter cap *before* building lastdb — so both lastdb and
-        # UniWeight get the correctly-sized FASTA.  Self-correcting: no fixed multiplier.
-        if (not no_uniweight and blast_db_dir and expanded and n_nt_seqs > 0
-                and fasta_path.exists() and fasta_path.stat().st_size > 0):
-            _cured_gb = fasta_path.stat().st_size / (1024 ** 3)
-            _avail_gb2 = _available_ram_gb()
-            _UQ_MULT = 17   # conservative: empirically 135 GB FASTA → 2.19 TB (16.2×); use 17 for safety
-            _uniweight_est_gb = _cured_gb * _UQ_MULT
-            if _uniweight_est_gb > _avail_gb2 * 0.70:
-                _current_cap = _effective_cap if _effective_cap is not None else n_nt_seqs
-                _tighter_cap = max(1, int(
-                    _current_cap * (_avail_gb2 * 0.70 / _UQ_MULT) / _cured_gb
-                ))
-                if _tighter_cap < _current_cap:
-                    if verbose:
-                        print(
-                            f"     WARNING: Capped sequences are longer than pre-cap average — "
-                            f"UniWeight would need ~{_uniweight_est_gb:.0f} GB "
-                            f"({_cured_gb:.0f} GB FASTA × {_UQ_MULT}) but only {_avail_gb2:.0f} GB available. "
-                            f"Re-capping to {_tighter_cap} seqs/taxon for UniWeight ...",
-                            flush=True,
-                        )
-                    fasta_path.unlink()
-                    n_nt_seqs = extract_sequences_blastdbcmd(
-                        taxids=expanded,
-                        blast_db_dir=str(blast_db_dir),
-                        output_fasta=fasta_path,
-                        max_seqs_per_taxon=_tighter_cap,
-                        min_seq_length=min_ref_length,
-                        verbose=False,
-                    )
-                    _effective_cap = _tighter_cap
-                    from .builddb import curate_extracted_fasta as _curate2
-                    _curate_stats = _curate2(
-                        fasta_path=fasta_path,
-                        min_length=min_ref_length,
-                        filter_xr=True,
-                        verbose=verbose,
-                    )
-                    n_nt_seqs = _curate_stats["n_out"]
-
         if verbose:
             print("     Building lastdb index ...", flush=True)
 
@@ -381,33 +337,56 @@ def _build_shared_db(
         # Build UniWeight index from the curated combined.fa so that
         # per-sample run_metagenome_pipeline() calls find it automatically
         # at {shared_db_prefix}.uniqueness.db without a pre-built global index.
+        #
+        # RAM-adaptive: if the full FASTA would exceed the safe RAM ceiling we
+        # subsample it to fewer seqs/taxon rather than skipping entirely, so
+        # UniWeight always runs regardless of available memory.  The LAST DB itself
+        # keeps the full curated FASTA — only the index build uses the smaller copy.
         if not no_uniweight and fasta_path.exists() and fasta_path.stat().st_size > 0:
             from .builddb import build_uniqueness_index as _build_uq_index
             _uq_path = shared_db_prefix.parent / (shared_db_prefix.name + ".uniqueness.db")
             if not _uq_path.exists():
                 fasta_gb = fasta_path.stat().st_size / (1024 ** 3)
                 avail_gb = _available_ram_gb()
-                # k-mer→taxid-set dict uses ~17× FASTA size in RAM for diverse DBs.
-                # Empirical: 135 GB combined.fa consumed 2.19 TB before OOM (16.2×);
-                # use 17 with a 0.70 ceiling so we never get within 30% of OOM.
-                # Skip rather than OOM; user can supply --uniqueness-index separately.
-                _UQ_MULT = 17
+                _UQ_MULT = 17   # empirical: ~17× FASTA size in RAM for k-mer→taxid dict
                 _uq_ram_est_gb = fasta_gb * _UQ_MULT
-                if _uq_ram_est_gb > avail_gb * 0.70:
+                _uq_safe_gb = avail_gb * 0.70
+
+                if _uq_ram_est_gb <= _uq_safe_gb:
+                    # Fits in RAM — build directly from the full curated FASTA.
+                    if verbose:
+                        print("     Building UniWeight index ...", flush=True)
+                    _build_uq_index(fasta_path, _uq_path, verbose=verbose)
+                else:
+                    # RAM-adaptive path: subsample to fewer seqs/taxon so the index
+                    # build fits within available memory.  lastdb already used the
+                    # full FASTA so alignment quality is unchanged.
+                    _scale = _uq_safe_gb / _uq_ram_est_gb
+                    _cur_cap = _effective_cap if _effective_cap is not None else n_nt_seqs
+                    _uq_cap = max(1, int(_cur_cap * _scale))
                     if verbose:
                         print(
-                            f"     WARNING: Skipping UniWeight index — estimated "
-                            f"{_uq_ram_est_gb:.0f} GB RAM needed ({fasta_gb:.0f} GB FASTA × {_UQ_MULT}) "
-                            f"but only {avail_gb:.0f} GB available (need {_uq_ram_est_gb / 0.70:.0f} GB free). "
-                            f"Supply --uniqueness-index to use a pre-built index.",
+                            f"     RAM-adaptive UniWeight: {fasta_gb:.0f} GB FASTA × {_UQ_MULT} "
+                            f"= {_uq_ram_est_gb:.0f} GB estimated > {_uq_safe_gb:.0f} GB safe limit. "
+                            f"Downsampling to {_uq_cap} seqs/taxon for index build "
+                            f"(LAST DB keeps full FASTA).",
                             flush=True,
                         )
-                else:
+                    from .builddb import subsample_fasta_by_taxon as _subsample_fasta
+                    _uq_tmp = shared_db_prefix.parent / (shared_db_prefix.name + ".uq_tmp.fa")
+                    _n_in, _n_out = _subsample_fasta(fasta_path, _uq_tmp, _uq_cap)
+                    _uq_gb_actual = _uq_tmp.stat().st_size / (1024 ** 3)
                     if verbose:
-                        print("     Building UniWeight index from curated FASTA ...", flush=True)
-                    _build_uq_index(fasta_path, _uq_path, verbose=verbose)
-                    if verbose and _uq_path.exists():
-                        print(f"     UniWeight index: {_uq_path.name} ({_uq_path.stat().st_size / 1e6:.0f} MB)", flush=True)
+                        print(
+                            f"     UniWeight subset: {_n_out:,}/{_n_in:,} seqs "
+                            f"({_uq_gb_actual:.2f} GB, est. {_uq_gb_actual * _UQ_MULT:.0f} GB RAM)",
+                            flush=True,
+                        )
+                    _build_uq_index(_uq_tmp, _uq_path, verbose=verbose)
+                    _uq_tmp.unlink(missing_ok=True)
+
+                if verbose and _uq_path.exists():
+                    print(f"     UniWeight index: {_uq_path.name} ({_uq_path.stat().st_size / 1e6:.0f} MB)", flush=True)
     finally:
         logger.removeHandler(handler)
 
@@ -447,6 +426,7 @@ def run_batch_pipeline(
     use_shared_db: bool = True,
     max_seed_rank: str = "family",
     max_seqs_per_taxon: Optional[int] = None,
+    min_ref_length: int = 300,
     chunked_db: bool = True,
     chunked_db_rank: Optional[str] = None,
     parallel_chunks: int = 1,
@@ -581,6 +561,7 @@ def run_batch_pipeline(
             min_kraken_reads=min_kraken_reads,
             max_seqs_per_taxon=max_seqs_per_taxon,
             chunked_db=chunked_db,
+            min_ref_length=min_ref_length,
             em_iterations=em_iterations,
         )
         if _fossil_records:
@@ -775,6 +756,7 @@ def run_batch_pipeline(
                 verbose=verbose,
                 max_seed_rank=max_seed_rank,
                 max_seqs_per_taxon=max_seqs_per_taxon,
+                min_ref_length=min_ref_length,
                 no_uniweight=no_uniweight,
             )
 
@@ -1290,6 +1272,7 @@ def run_batch_pipeline(
             n_failed=n_failed,
             run_log_path=run_log_path,
             batch_stats_path=outdir / "batch_stats.tsv",
+            merged_sqlite=merged_sqlite,
         )
 
     # ── Restore stdout / close log file ──────────────────────────────────────

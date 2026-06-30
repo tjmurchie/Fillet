@@ -3588,6 +3588,60 @@ def _write_dark_taxids_tsv(results: List[Dict], output_path: Path) -> int:
     return len(rows)
 
 
+def subsample_fasta_by_taxon(
+    input_path: Path,
+    output_path: Path,
+    max_seqs_per_taxon: int,
+) -> Tuple[int, int]:
+    """Write a copy of *input_path* keeping ≤ max_seqs_per_taxon seqs per taxid.
+
+    Taxids are parsed from headers like '>ACC|taxid:12345 ...'.
+    Returns (n_in, n_out) sequence counts.
+    """
+    from collections import defaultdict as _dd
+
+    def _taxid_from_header(h: str) -> int:
+        for part in h.split("|"):
+            if part.startswith("taxid:"):
+                try:
+                    return int(part[6:].split()[0])
+                except ValueError:
+                    pass
+        return 0
+
+    counts: Dict[int, int] = _dd(int)
+    n_in = n_out = 0
+    cur_header: Optional[str] = None
+    cur_taxid: int = 0
+    cur_lines: List[str] = []
+
+    def _emit(fh, header, taxid, lines):
+        nonlocal n_out
+        if header is None:
+            return
+        if taxid == 0 or counts[taxid] < max_seqs_per_taxon:
+            counts[taxid] += 1
+            fh.write(header + "\n")
+            fh.writelines(ln + "\n" for ln in lines)
+            n_out += 1
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(input_path) as fh_in, open(output_path, "w") as fh_out:
+        for line in fh_in:
+            line = line.rstrip()
+            if line.startswith(">"):
+                _emit(fh_out, cur_header, cur_taxid, cur_lines)
+                n_in += 1
+                cur_lines = []
+                cur_header = line
+                cur_taxid = _taxid_from_header(line[1:])
+            else:
+                cur_lines.append(line)
+        _emit(fh_out, cur_header, cur_taxid, cur_lines)
+
+    return n_in, n_out
+
+
 def build_uniqueness_index(
     fasta_path: Path,
     output_path: Path,

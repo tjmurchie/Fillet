@@ -626,12 +626,12 @@ class TestBuildSharedDbCuration:
 
         assert len(uniweight_calls) == 0, "_build_shared_db must NOT call build_uniqueness_index when no_uniweight=True"
 
-    def test_build_shared_db_skips_uniweight_when_insufficient_ram(self, tmp_path):
-        """UniWeight build is skipped gracefully when estimated RAM exceeds available RAM.
+    def test_build_shared_db_adaptive_uniweight_when_insufficient_ram(self, tmp_path):
+        """When estimated RAM for UniWeight exceeds available, subsample and build rather than skip.
 
-        The guard uses fasta_gb * 15 as the estimate.  To trigger it with a tiny
-        test FASTA (< 1 KB), we mock _available_ram_gb to return a microscopic value
-        so the threshold is below even a 400-byte FASTA's estimate.
+        The guard uses fasta_gb * 17 as the estimate.  Mock _available_ram_gb to a tiny
+        value so the threshold fires, then verify subsample_fasta_by_taxon is called and
+        build_uniqueness_index is still invoked (not skipped).
         """
         from fillet.batch import _build_shared_db
         from unittest.mock import patch
@@ -643,7 +643,14 @@ class TestBuildSharedDbCuration:
             Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
             return 1
 
+        subsample_calls = []
         uniweight_calls = []
+
+        def fake_subsample(input_path, output_path, max_seqs_per_taxon):
+            # Write a tiny FASTA to output so the index build has something to work with
+            Path(output_path).write_text(">NC_001.1|taxid:1\nACGT\n")
+            subsample_calls.append(max_seqs_per_taxon)
+            return (1, 1)
 
         with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
              patch("fillet.builddb.build_last_db", return_value=None), \
@@ -651,7 +658,9 @@ class TestBuildSharedDbCuration:
              patch("fillet.builddb.expand_taxids", return_value={"1"}), \
              patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
              patch("fillet.builddb._available_ram_gb", return_value=0.000001), \
-             patch("fillet.builddb.build_uniqueness_index", side_effect=lambda *a, **k: uniweight_calls.append(1)):
+             patch("fillet.builddb.subsample_fasta_by_taxon", side_effect=fake_subsample), \
+             patch("fillet.builddb.build_uniqueness_index",
+                   side_effect=lambda *a, **k: uniweight_calls.append(1) or 0):
             _build_shared_db(
                 all_raw_taxids={"1"},
                 nodes_path=nodes,
@@ -663,27 +672,31 @@ class TestBuildSharedDbCuration:
                 no_uniweight=False,
             )
 
-        assert len(uniweight_calls) == 0, (
-            "_build_shared_db must NOT call build_uniqueness_index when RAM estimate exceeds available"
+        assert len(subsample_calls) == 1, (
+            "subsample_fasta_by_taxon must be called once when RAM is insufficient"
+        )
+        assert subsample_calls[0] >= 1, "Subsample cap must be at least 1 seq/taxon"
+        assert len(uniweight_calls) == 1, (
+            "build_uniqueness_index must still be called (adaptive path, not skipped)"
         )
 
-    def test_build_shared_db_recaps_for_uniweight_when_capped_fasta_too_large(self, tmp_path):
+    def test_build_shared_db_adaptive_uniweight_after_lastdb_cap(self, tmp_path):
         """After the lastdb auto-cap, if the curated FASTA is still too large for UniWeight,
-        _build_shared_db re-extracts with a tighter cap before building lastdb.
+        _build_shared_db now subsamples the FASTA in-place rather than re-extracting from
+        blastdbcmd — so lastdb keeps the full reference set.
 
         Simulation:
-          - Initial extraction: 1000 short sequences (~100 KB total, avg ~100 bytes).
-            estimate_lastdb_memory_gb returns huge → triggers lastdb auto-cap.
-          - Second extraction (lastdb cap): 10 long sequences (~100 KB total, avg ~10 KB).
-            Sequences are longer than pre-cap average → post-curation UniWeight check fires.
-          - Third extraction (UniWeight cap): 1 short sequence — FASTA small enough for UniWeight.
-          - build_uniqueness_index is called once (UniWeight succeeds).
+          - Initial extraction: 1000 short sequences. estimate_lastdb_memory_gb returns huge
+            → triggers lastdb auto-cap.
+          - Second extraction (lastdb cap): 10 long sequences — FASTA is still too big for
+            UniWeight at mock RAM=0.001 GB.
+          - subsample_fasta_by_taxon is called (adaptive path, no 3rd blastdbcmd call).
+          - build_uniqueness_index is called once from the subsampled FASTA.
         """
         from fillet.batch import _build_shared_db
         from unittest.mock import patch
 
         nodes = tmp_path / "nodes.dmp"
-        # 5 taxids in nodes so n_expanded = 5 → auto_cap will be non-trivial
         nodes.write_text(
             "1\t|\t1\t|\tno rank\t|\n"
             "2\t|\t1\t|\tno rank\t|\n"
@@ -701,30 +714,21 @@ class TestBuildSharedDbCuration:
             extract_caps.append(max_seqs_per_taxon)
             out = Path(output_fasta)
             if call_count[0] == 1:
-                # Initial: many short sequences → small avg → large auto_cap
-                lines = []
-                for i in range(1000):
-                    lines.append(f">ACC_{i:04d}|taxid:1\n{'ACGT' * 25}\n")  # 100 bp each
+                lines = [f">ACC_{i:04d}|taxid:1\n{'ACGT' * 25}\n" for i in range(1000)]
                 out.write_text("".join(lines))
                 return 1000
-            elif call_count[0] == 2:
-                # After lastdb cap: fewer but much longer sequences
-                # avg jumps → UniWeight check fires.
-                # Sequences must be unique so curate_extracted_fasta doesn't deduplicate
-                # them all to one record (which would make the FASTA too small for the guard).
-                lines = []
-                for i in range(10):
-                    # unique 4-char prefix + shared body = unique MD5, ~10 000 bp each
-                    seq = f"TTTT{i:04d}" + "ACGT" * 2498
-                    lines.append(f">LONG_{i:04d}|taxid:1\n{seq}\n")
+            else:
+                lines = [f">LONG_{i:04d}|taxid:1\n{f'TTTT{i:04d}' + 'ACGT' * 2496}\n" for i in range(10)]
                 out.write_text("".join(lines))
                 return 10
-            else:
-                # After UniWeight cap: small FASTA that fits
-                out.write_text(">SMALL_0001|taxid:1\n" + "ACGT" * 100 + "\n")
-                return 1
 
+        subsample_calls = []
         uniweight_calls = []
+
+        def fake_subsample(input_path, output_path, max_seqs_per_taxon):
+            Path(output_path).write_text(">SMALL|taxid:1\nACGT\n")
+            subsample_calls.append(max_seqs_per_taxon)
+            return (10, 1)
 
         def fake_build_uq(fasta_path, output_path, **kwargs):
             Path(output_path).write_text("fake_uq")
@@ -739,6 +743,7 @@ class TestBuildSharedDbCuration:
                    return_value={"1", "2", "3", "4", "5"}), \
              patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=9000.0), \
              patch("fillet.builddb._available_ram_gb", return_value=0.001), \
+             patch("fillet.builddb.subsample_fasta_by_taxon", side_effect=fake_subsample), \
              patch("fillet.builddb.build_uniqueness_index", side_effect=fake_build_uq):
             _build_shared_db(
                 all_raw_taxids={"1", "2", "3", "4", "5"},
@@ -751,17 +756,16 @@ class TestBuildSharedDbCuration:
                 no_uniweight=False,
             )
 
-        # Three extraction calls: initial + lastdb-cap + uniweight-cap
-        assert len(extract_caps) == 3, (
-            f"Expected 3 extraction calls (initial + lastdb-cap + uniweight-cap), got {extract_caps}"
+        # Only 2 blastdbcmd calls: initial + lastdb-cap. No 3rd for UniWeight.
+        assert len(extract_caps) == 2, (
+            f"Expected 2 extraction calls (initial + lastdb-cap only), got {extract_caps}"
         )
         assert extract_caps[0] is None, "First extraction must be uncapped"
         assert extract_caps[1] is not None, "Second extraction must have a lastdb cap"
-        assert extract_caps[2] is not None, "Third extraction must have a UniWeight cap"
-        assert extract_caps[2] < extract_caps[1], (
-            f"UniWeight cap ({extract_caps[2]}) must be tighter than lastdb cap ({extract_caps[1]})"
+        # Adaptive subsample used instead of 3rd blastdbcmd call
+        assert len(subsample_calls) == 1, (
+            "subsample_fasta_by_taxon must be called once for adaptive UniWeight"
         )
-        # UniWeight must have been built (not skipped)
         assert len(uniweight_calls) == 1, (
-            "build_uniqueness_index must be called once after successful re-cap"
+            "build_uniqueness_index must be called once (adaptive, not skipped)"
         )
