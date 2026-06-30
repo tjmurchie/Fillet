@@ -87,6 +87,16 @@ def _auto_discover_uniweight_index(blast_db_dir: Optional[str | Path] = None) ->
 # The NT accession tsv.gz is NOT a UniWeight index — do not return it here.
 _auto_discover_nt_index = _auto_discover_uniweight_index
 
+
+def _auto_discover_barcode_index(blast_db_dir: Optional[str | Path] = None) -> Optional[Path]:
+    """Return a pre-built barcode index TSV if one is discoverable alongside the LAST DB, else None."""
+    if blast_db_dir:
+        for search_dir in (Path(blast_db_dir), Path(blast_db_dir).parent):
+            for candidate in sorted(search_dir.glob("*.barcode_index.tsv")):
+                if candidate.exists():
+                    return candidate
+    return None
+
 # Standard sub-directory names under a batch/sample outdir
 _DIR_LIBRARIES = "Libraries"
 _DIR_RUNDATA   = "RunData"
@@ -480,6 +490,11 @@ def run_metagenome_pipeline(
             print(f"  [UniWeight] pre-built index found: {uniqueness_index}", flush=True)
     elif no_uniweight:
         uniqueness_index = None
+
+    # Auto-discover barcode locus index (built alongside the shared LAST DB).
+    _barcode_index_path: Optional[Path] = _auto_discover_barcode_index(blast_db_dir)
+    if _barcode_index_path and verbose:
+        print(f"  [BarcodeIndex] found: {_barcode_index_path}", flush=True)
 
     # Auto-select bundled training file if not provided
     if last_train_file is None:
@@ -1381,6 +1396,7 @@ def run_metagenome_pipeline(
         nt_index=str(nt_index_path) if nt_index_path else None,
         mode=mode,
         uniqueness_index=str(uniqueness_index) if uniqueness_index else None,
+        barcode_index_path=str(_barcode_index_path) if _barcode_index_path else None,
     )
     # Inject per-sample fossil support so cmd_classify can skip file-based loading.
     if fossil_taxa_override is not None:

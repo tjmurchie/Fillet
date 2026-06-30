@@ -143,6 +143,8 @@ class ReadAssignment:
     # Near 0 → reads align only to conserved loci shared by many taxa (FP risk).
     # Only populated when a uniqueness index is loaded (else stays 1.0).
     mean_hit_uniqueness: float = 1.0
+    # True when the best-scoring hit for this read is a known barcode locus (rbcL, matK, etc.).
+    is_barcode_dominant: bool = False
 
 
 @dataclass
@@ -244,6 +246,10 @@ class TaxonSummary:
     # Note: high-level LCA nodes (family/order) will have elevated fractions by definition;
     # interpret cautiously at ranks above genus.
     direct_conflicted_fraction: float = 0.0
+    # Fraction of direct reads whose dominant hit is a known barcode locus (rbcL, matK, 16S rRNA, etc.).
+    # Near 0 → reads align to diverse genomic regions (genuine TP signature).
+    # Near 1 → reads almost exclusively hit conserved barcode markers (cross-family FP risk).
+    barcode_fraction: float = 0.0
     # Weighted mean uniqueness of hits classified to this taxon (posterior-weighted across reads).
     # Near 0 → assignments dominated by conserved-locus hits (FP risk, likely plant cp gene FP).
     # Near 1 → reads aligning to unique genomic regions (genuine TP signature).
@@ -437,12 +443,14 @@ class RelicLCAClassifier:
         regional_taxa: Optional[Dict[str, Dict[str, str]]] = None,
         reference_metadata: Optional[Dict[str, Dict[str, str]]] = None,
         uniqueness_index=None,
+        barcode_index=None,
     ):
         self.taxonomy = taxonomy
         self.cfg = config
         self.regional_taxa = regional_taxa or {}
         self.reference_metadata = reference_metadata or {}
         self._uniqueness_index = uniqueness_index
+        self._barcode_index = barcode_index
         self._cache_config()
 
     def _cache_config(self) -> None:
@@ -555,6 +563,12 @@ class RelicLCAClassifier:
         # Per-sample antiquity state (populated at runtime by classify_groups_with_em).
         if not hasattr(self, "_ancient_samples"):
             self._ancient_samples: Set[str] = set()
+        # Barcode-locus weight: bitscore multiplier applied to hits matching known barcode
+        # markers (rbcL, matK, 16S rRNA, COI, etc.) in the BarcodeIndex.  Reduces the
+        # contribution of conserved-locus alignments to LCA scoring without excluding them
+        # entirely — a read with only barcode hits still gets classified but at a higher rank.
+        # Default 0.05 = barcode hits contribute 5% of their raw bitscore to scoring.
+        self._barcode_locus_weight = float(w.get("barcode_locus_weight", 0.05))
 
     # ── Graduated cross-clade factor table ────────────────────────────────────
     # Keys are the *inclusive upper bound* of lca_level for that band.
@@ -691,6 +705,22 @@ class RelicLCAClassifier:
                     self._uniqueness_index, h.subject_id, h.sstart, h.send
                 )
 
+    def _apply_barcode_weights(self, hits: List[Hit]) -> None:
+        """Set h.barcode_weight for hits that match a known barcode locus.
+
+        No-op when no BarcodeIndex is loaded (weights remain 1.0).  Extracts
+        the bare accession from ``h.subject_id`` (strips ``|taxid:...`` suffix)
+        and checks against the index.
+        """
+        if self._barcode_index is None:
+            return
+        w = self._barcode_locus_weight
+        for h in hits:
+            sid = h.subject_id
+            acc = sid.split("|taxid:", 1)[0] if "|taxid:" in sid else sid
+            if self._barcode_index.is_barcode(acc):
+                h.barcode_weight = w
+
     def _damage_adjusted_bitscore(self, h: Hit) -> float:
         """Return bitscore boosted by estimated terminal-damage mismatch correction.
 
@@ -740,7 +770,7 @@ class RelicLCAClassifier:
         return self._hit_diversity_alpha * max(0, n - self._hit_diversity_min_classes)
 
     def _base_score(self, h: Hit, max_bits: float, em_support: Optional[Dict[Tuple[str, str], float]] = None, sample_id: str = "", anc_cache: Optional[Dict[str, List[str]]] = None, is_ancient: bool = False) -> float:
-        bits_factor = clamp((h.bitscore * h.uniqueness_weight) / max(max_bits, 1.0))
+        bits_factor = clamp((h.bitscore * h.uniqueness_weight * h.barcode_weight) / max(max_bits, 1.0))
         qcov = h.query_coverage
         qcov_factor = 1.0 if qcov is None else clamp(qcov)
         pident = self._damage_corrected_pident(h) if is_ancient else h.pident
@@ -1098,9 +1128,10 @@ class RelicLCAClassifier:
         em_refined: bool = False,
     ) -> ReadAssignment:
         n_raw = len(hits)
-        # Apply uniqueness weights before candidate filtering (weights don't affect
-        # candidate selection — that still uses raw bitscore — only scoring).
+        # Apply uniqueness and barcode weights before candidate filtering (weights don't
+        # affect candidate selection — that still uses raw bitscore — only scoring).
         self._apply_uniqueness_weights(hits)
+        self._apply_barcode_weights(hits)
         # Determine antiquity before candidate filtering so that damage-adjusted
         # bitscores can be used to widen the candidate set for ancient reads.
         is_ancient = (
@@ -1171,6 +1202,8 @@ class RelicLCAClassifier:
         # Reflects the average uniqueness of the alignments that drove this assignment.
         _uq_num = sum(scores[i] * candidates[i].uniqueness_weight for i in range(len(candidates)))
         mean_uq = _uq_num / total if total > 0 else 1.0
+        # True when the best-scoring hit is a known barcode locus (rbcL, matK, 16S, COI, etc.).
+        _is_bc = (best.barcode_weight < 1.0) if self._barcode_index is not None else False
         return ReadAssignment(
             read_id=read_id,
             sample_id=sample_id,
@@ -1210,6 +1243,7 @@ class RelicLCAClassifier:
             damage_computable=dmg_computable,
             em_refined=int(em_refined),
             mean_hit_uniqueness=mean_uq,
+            is_barcode_dominant=_is_bc,
         )
 
     def classify_groups(
@@ -1792,6 +1826,8 @@ def summarize_assignments(
     cum_ga_sum: Dict[Tuple[str, str], float] = {}
     # Posterior-weighted sum of per-read mean_hit_uniqueness, for computing taxon-level mean.
     cum_uq_sum: Dict[Tuple[str, str], float] = {}
+    # Count of direct reads where the best hit was a barcode locus (for barcode_fraction).
+    direct_barcode: Dict[Tuple[str, str], int] = {}
     coverage: Dict[Tuple[str, str], Dict[str, List[Tuple[int, int, Optional[int]]]]] = {}
 
     for a in assignments:
@@ -1802,6 +1838,8 @@ def summarize_assignments(
         direct_wt[dkey] = direct_wt.get(dkey, 0.0) + a.posterior
         if "conflicted_cross_clade" in a.status:
             direct_conf[dkey] = direct_conf.get(dkey, 0) + 1
+        if a.is_barcode_dominant:
+            direct_barcode[dkey] = direct_barcode.get(dkey, 0) + 1
         has_coords = a.best_subject_id and a.best_sstart is not None and a.best_send is not None
         if has_coords:
             interval: Tuple[int, int, Optional[int]] = (
@@ -1888,6 +1926,10 @@ def summarize_assignments(
             terminus_ct_5p=term_ct,
             terminus_ga_3p=term_ga,
             mean_hit_uniqueness=cum_uq_sum.get(key, post_sum) / post_sum if post_sum > 0 else 1.0,
+            barcode_fraction=(
+                direct_barcode.get(key, 0) / direct_hard[key]
+                if direct_hard.get(key, 0) > 0 else 0.0
+            ),
         )
 
     summary_cfg = config.get("summary", {}) if config else {}

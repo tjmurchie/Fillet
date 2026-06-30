@@ -393,6 +393,14 @@ def _build_shared_db(
     # Write the union taxid file so later runs can inspect it
     union_taxid_file.write_text("\n".join(sorted(all_raw_taxids)) + "\n", encoding="utf-8")
 
+    # Build barcode locus index alongside the LAST DB so per-sample classification
+    # can automatically down-weight conserved marker sequences (rbcL, matK, 16S, COI, etc.)
+    if blast_db_dir and fasta_path.exists() and fasta_path.stat().st_size > 0:
+        from .builddb import build_barcode_index as _build_barcode_index
+        _bc_tsv = shared_db_prefix.parent / (shared_db_prefix.name + ".barcode_index.tsv")
+        if not _bc_tsv.exists():
+            _build_barcode_index(fasta_path, blast_db_dir, _bc_tsv, verbose=verbose)
+
     if verbose:
         print(f"     ✓  Shared LAST DB ready: {shared_db_prefix}", flush=True)
 

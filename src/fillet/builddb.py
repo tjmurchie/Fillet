@@ -4297,3 +4297,142 @@ def show_chunk_options_menu(
             sys.stderr.write(f"\n[Fillet] Timeout — auto-selecting option [{auto_idx+1}] "
                              f"({options[auto_idx]['rank']}).\n")
             return auto_idx
+
+
+# ---------------------------------------------------------------------------
+# Barcode locus index
+# ---------------------------------------------------------------------------
+
+import re as _re
+
+_BARCODE_PATTERNS: List[Tuple[_re.Pattern, str]] = [
+    (_re.compile(r'\brbcL\b', _re.I), 'rbcL'),
+    (_re.compile(r'\bmatK\b', _re.I), 'matK'),
+    (_re.compile(r'\btrnL\b', _re.I), 'trnL'),
+    (_re.compile(r'\btrnH\b', _re.I), 'trnH'),
+    (_re.compile(r'\btrnS\b', _re.I), 'trnS'),
+    (_re.compile(r'\bpsbA\b', _re.I), 'psbA'),
+    (_re.compile(r'\bpsbB\b', _re.I), 'psbB'),
+    (_re.compile(r'\brpoB\b', _re.I), 'rpoB'),
+    (_re.compile(r'\brpoC\b', _re.I), 'rpoC'),
+    (_re.compile(r'\batpB\b', _re.I), 'atpB'),
+    (_re.compile(r'\b16S\b.{0,20}rRNA|\brRNA\b.{0,20}16S', _re.I), '16S_rRNA'),
+    (_re.compile(r'\b18S\b.{0,20}rRNA|\brRNA\b.{0,20}18S', _re.I), '18S_rRNA'),
+    (_re.compile(r'\b28S\b.{0,20}rRNA|\brRNA\b.{0,20}28S', _re.I), '28S_rRNA'),
+    (_re.compile(r'\b23S\b.{0,20}rRNA|\brRNA\b.{0,20}23S', _re.I), '23S_rRNA'),
+    (_re.compile(r'\bITS[12]?\b', _re.I), 'ITS'),
+    (_re.compile(r'\bCOI\b|\bCO1\b|cytochrome.oxidase.subunit.I', _re.I), 'COI'),
+    (_re.compile(r'cytochrome.b\b', _re.I), 'cytb'),
+]
+
+
+def _classify_barcode_locus(title: str) -> str:
+    """Return locus type string if *title* matches a known barcode marker, else ''."""
+    for pat, locus in _BARCODE_PATTERNS:
+        if pat.search(title):
+            return locus
+    return ""
+
+
+def build_barcode_index(
+    fasta_path: Path,
+    blast_db_dir: str | Path,
+    output_tsv: Path,
+    verbose: bool = False,
+) -> int:
+    """Build a barcode-locus annotation TSV for all sequences in *fasta_path*.
+
+    For each sequence in the FASTA, queries blastdbcmd for its title and
+    checks whether the title matches a known barcode marker pattern (rbcL,
+    matK, 16S rRNA, COI, etc.).  Writes a TSV::
+
+        accession  is_barcode  locus_type
+
+    where ``is_barcode`` is ``1`` if the sequence is a barcode locus, ``0``
+    otherwise, and ``locus_type`` is the matched locus name or empty string.
+
+    Parameters
+    ----------
+    fasta_path:
+        Path to the combined FASTA used to build the LAST database.
+    blast_db_dir:
+        Directory containing the NCBI NT BLAST database.
+    output_tsv:
+        Destination path for the TSV.
+    verbose:
+        Print progress.
+
+    Returns
+    -------
+    int
+        Number of barcode sequences found.
+    """
+    import shutil
+    import tempfile
+
+    fasta_path = Path(fasta_path)
+    output_tsv = Path(output_tsv)
+    blast_db_dir = str(blast_db_dir)
+
+    # Collect accessions from FASTA headers
+    accessions: List[str] = []
+    with open(fasta_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                header = line[1:].strip()
+                # Strip |taxid:... suffix to get bare accession
+                acc = header.split("|taxid:", 1)[0] if "|taxid:" in header else header
+                accessions.append(acc)
+
+    if not accessions:
+        output_tsv.write_text("accession\tis_barcode\tlocus_type\n", encoding="utf-8")
+        return 0
+
+    blastdbcmd = shutil.which("blastdbcmd")
+    if blastdbcmd is None:
+        log.warning("blastdbcmd not found — barcode index not built.")
+        output_tsv.write_text("accession\tis_barcode\tlocus_type\n", encoding="utf-8")
+        return 0
+
+    if verbose:
+        print(f"     Building barcode index for {len(accessions):,} sequences ...", flush=True)
+
+    # Query blastdbcmd for titles
+    titles: Dict[str, str] = {}
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as fh:
+        entry_file = fh.name
+        for acc in accessions:
+            fh.write(acc + "\n")
+
+    env = os.environ.copy()
+    env["BLASTDB"] = blast_db_dir
+    try:
+        result = subprocess.run(
+            [blastdbcmd, "-db", "nt", "-entry_batch", entry_file, "-outfmt", "%a\t%t"],
+            env=env, capture_output=True, text=True,
+        )
+        for line in result.stdout.splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) == 2:
+                titles[parts[0].strip()] = parts[1].strip()
+    finally:
+        try:
+            os.unlink(entry_file)
+        except OSError:
+            pass
+
+    # Write TSV
+    n_barcode = 0
+    with open(output_tsv, "w", encoding="utf-8") as out:
+        out.write("accession\tis_barcode\tlocus_type\n")
+        for acc in accessions:
+            title = titles.get(acc, "")
+            locus = _classify_barcode_locus(title)
+            is_bc = 1 if locus else 0
+            n_barcode += is_bc
+            out.write(f"{acc}\t{is_bc}\t{locus}\n")
+
+    if verbose:
+        print(f"     Barcode index: {n_barcode:,}/{len(accessions):,} barcode sequences → {output_tsv.name}", flush=True)
+
+    return n_barcode

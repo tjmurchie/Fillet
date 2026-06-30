@@ -40,6 +40,9 @@ class Hit:
     # Per-alignment uniqueness weight (set by LcaScorer when a uniqueness index is loaded).
     # 1.0 = fully unique k-mers (no downweighting); ~0.001 = conserved locus shared by many taxa.
     uniqueness_weight: float = 1.0
+    # Per-alignment barcode-locus weight (set by RelicLCAClassifier when a BarcodeIndex is loaded).
+    # 1.0 = not a barcode locus; barcode_locus_weight (e.g. 0.05) = known barcode marker.
+    barcode_weight: float = 1.0
 
     @property
     def query_coverage(self) -> Optional[float]:
@@ -846,3 +849,42 @@ def write_tsv(path: str | Path, rows: Iterable[Dict[str, object]], fieldnames: S
         writer.writeheader()
         for row in rows:
             writer.writerow(row)
+
+
+class BarcodeIndex:
+    """Maps reference accessions to barcode-locus type.
+
+    Built at DB build time by ``build_barcode_index()`` in ``builddb.py``.
+    Accessions matching known barcode markers (rbcL, matK, 16S rRNA, COI, etc.)
+    are flagged so the classifier can down-weight them.
+    """
+
+    def __init__(self, locus_map: Dict[str, str]):
+        # accession → locus_type string; only barcode sequences are in the dict.
+        self._locus: Dict[str, str] = locus_map
+
+    def is_barcode(self, accession: str) -> bool:
+        return accession in self._locus
+
+    def locus_type(self, accession: str) -> str:
+        return self._locus.get(accession, "")
+
+    @classmethod
+    def load(cls, tsv_path: Path) -> "BarcodeIndex":
+        locus: Dict[str, str] = {}
+        with open(tsv_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("#") or not line.strip():
+                    continue
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) >= 3 and parts[1] == "1":
+                    locus[parts[0]] = parts[2]
+        return cls(locus)
+
+    @classmethod
+    def discover(cls, shared_db_prefix: Path) -> Optional["BarcodeIndex"]:
+        """Auto-discover the barcode index alongside a LAST DB prefix."""
+        tsv = shared_db_prefix.parent / (shared_db_prefix.name + ".barcode_index.tsv")
+        if tsv.exists():
+            return cls.load(tsv)
+        return None

@@ -88,11 +88,19 @@ def add_taxonomy_args(p: argparse.ArgumentParser, required: bool = True) -> None
     p.add_argument("--root-taxid", default="1")
 
 
+_QUICK_LCA_CLI_DEFAULTS: Dict[str, Any] = {
+    # min_composite_authenticity: applied by default in all CLI runs (Phase 2 calibrated).
+    # Removes ~35 FPs with 0 TP losses at the garg_up_bac_euk_damage benchmark threshold.
+    # Override with --min-composite-authenticity 0 to disable.
+    "min_composite_authenticity": 0.20,
+}
+
+
 def add_lca_override_args(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("quick RELIC-LCA overrides", "Override common config values from the command line. These are base/floor settings; RELIC-LCA still scores evidence continuously and can stop at a stable ancestor rather than forcing a brittle species call.")
     for flag, _section, key, caster in QUICK_LCA_FLAGS:
         arg_name = flag
-        kwargs = {"dest": key, "default": None}
+        kwargs = {"dest": key, "default": _QUICK_LCA_CLI_DEFAULTS.get(key, None)}
         if caster is int:
             kwargs["type"] = int
         elif caster is float:
@@ -256,9 +264,13 @@ def build_parser() -> argparse.ArgumentParser:
              "conserved loci shared across many taxa (e.g. plant cp genes, rRNA).",
     )
     c.add_argument(
-        "--no-uniweight", dest="no_uniweight", action="store_true", default=False,
-        help="Disable UniWeight (per-alignment uniqueness weighting). "
-             "UniWeight is applied by default when the NT accession index is available.",
+        "--uniweight", dest="no_uniweight", action="store_false",
+        help="Enable UniWeight per-alignment uniqueness weighting "
+             "(off by default; reduces conserved-locus FPs when the NT accession index is available).",
+    )
+    c.add_argument(
+        "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
+        help="Disable UniWeight (default). Use --uniweight to enable.",
     )
     add_lca_override_args(c)
 
@@ -737,8 +749,12 @@ Example:
              "Enables UniWeight: downweights conserved-locus alignments to reduce FPs.",
     )
     met_clf.add_argument(
-        "--no-uniweight", dest="no_uniweight", action="store_true", default=False,
-        help="Disable UniWeight. On by default when the NT accession index is discoverable.",
+        "--uniweight", dest="no_uniweight", action="store_false",
+        help="Enable UniWeight (off by default). Downweights conserved-locus alignments when index is available.",
+    )
+    met_clf.add_argument(
+        "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
+        help="Disable UniWeight (default). Use --uniweight to enable.",
     )
     met_clf.add_argument("--verbose", "-v", action="store_true", default=True)
     met_clf.add_argument("--yes", "-y", action="store_true",
@@ -871,8 +887,12 @@ Example:
              "Enables UniWeight for all samples in the batch.",
     )
     bmet.add_argument(
-        "--no-uniweight", dest="no_uniweight", action="store_true", default=False,
-        help="Disable UniWeight for all samples. On by default when index is discoverable.",
+        "--uniweight", dest="no_uniweight", action="store_false",
+        help="Enable UniWeight for all samples (off by default).",
+    )
+    bmet.add_argument(
+        "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
+        help="Disable UniWeight for all samples (default). Use --uniweight to enable.",
     )
     bmet.add_argument("--yes", "-y", action="store_true")
     bmet.add_argument("--verbose", "-v", action="store_true", default=True)
@@ -1467,8 +1487,12 @@ Example run:
              "Auto-discovered from --blast-db-dir if not provided. Enables UniWeight.",
     )
     bt_clf.add_argument(
-        "--no-uniweight", dest="no_uniweight", action="store_true", default=False,
-        help="Disable UniWeight. On by default when the NT accession index is discoverable.",
+        "--uniweight", dest="no_uniweight", action="store_false",
+        help="Enable UniWeight (off by default). Downweights conserved-locus alignments.",
+    )
+    bt_clf.add_argument(
+        "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
+        help="Disable UniWeight (default). Use --uniweight to enable.",
     )
 
     bt_prep = bt.add_argument_group("Stage 0: Preprocessing")
@@ -1567,7 +1591,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         fossil_taxa = read_support_table(getattr(args, "fossil_table", None))
     sample_depths = _read_depth_file(getattr(args, "depth_file", None))
     uq_con = None
-    if not getattr(args, "no_uniweight", False):
+    if not getattr(args, "no_uniweight", True):
         from .metagenome import _auto_discover_uniweight_index
         uq_path = getattr(args, "uniqueness_index", None) or _auto_discover_uniweight_index(
             getattr(args, "blast_db_dir", None)
@@ -1595,7 +1619,24 @@ def cmd_classify(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
     else:
-        clf = RelicLCAClassifier(tax, cfg, regional_taxa=regional, uniqueness_index=uq_con)
+        # Auto-discover barcode index from blast_db_dir or from args.barcode_index_path
+        _bc_index = None
+        _bc_path = getattr(args, "barcode_index_path", None)
+        if not _bc_path:
+            from .metagenome import _auto_discover_barcode_index
+            _bc_tsv = _auto_discover_barcode_index(getattr(args, "blast_db_dir", None))
+            if _bc_tsv:
+                _bc_path = str(_bc_tsv)
+        if _bc_path:
+            from .io import BarcodeIndex
+            _bc_index = BarcodeIndex.load(Path(_bc_path))
+            if getattr(args, "verbose", False):
+                print(f"[Fillet] Barcode index: {_bc_path}", file=sys.stderr)
+        clf = RelicLCAClassifier(
+            tax, cfg, regional_taxa=regional,
+            uniqueness_index=uq_con,
+            barcode_index=_bc_index,
+        )
 
     inputs = list(args.input)
     sample_ids = args.sample_id or [infer_sample_id(x) for x in inputs]
@@ -2205,7 +2246,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         use_shared_db=getattr(args, "use_shared_db", True),
         fossil_table=getattr(args, "fossil_table", None),
         uniqueness_index=getattr(args, "uniqueness_index", None),
-        no_uniweight=getattr(args, "no_uniweight", False),
+        no_uniweight=getattr(args, "no_uniweight", True),
         log_file=getattr(args, "log_file", None),
         verbose=True,
     )
@@ -2351,7 +2392,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         },
         mode=getattr(args, "mode", "auto"),
         uniqueness_index=getattr(args, "uniqueness_index", None),
-        no_uniweight=getattr(args, "no_uniweight", False),
+        no_uniweight=getattr(args, "no_uniweight", True),
     )
     return 0
 
@@ -2674,7 +2715,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         lca_overrides=global_lca_overrides,
         regional_taxa=getattr(args, "regional_taxa", None),
         uniqueness_index=getattr(args, "uniqueness_index", None),
-        no_uniweight=getattr(args, "no_uniweight", False),
+        no_uniweight=getattr(args, "no_uniweight", True),
         track_dropped_reads=getattr(args, "track_dropped_reads", False),
         yes=getattr(args, "yes", True),
         verbose=getattr(args, "verbose", True),
