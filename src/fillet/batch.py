@@ -209,6 +209,7 @@ def _build_shared_db(
     max_seqs_per_taxon: Optional[int] = None,
     min_ref_length: int = 300,
     no_uniweight: bool = False,
+    substage_cb=None,  # optional callable(label: str) to update TUI footer substage
 ) -> Dict[str, Any]:
     """Expand taxids from all samples, run blastdbcmd once, build shared lastdb."""
     from .builddb import (
@@ -326,6 +327,8 @@ def _build_shared_db(
 
         if verbose:
             print("     Building lastdb index ...", flush=True)
+        if substage_cb:
+            substage_cb("Building lastdb index ...")
 
         build_last_db(
             input_fasta=fasta_path,
@@ -399,7 +402,11 @@ def _build_shared_db(
         from .builddb import build_barcode_index as _build_barcode_index
         _bc_tsv = shared_db_prefix.parent / (shared_db_prefix.name + ".barcode_index.tsv")
         if not _bc_tsv.exists():
+            if substage_cb:
+                substage_cb("Building barcode index ...")
             _build_barcode_index(fasta_path, blast_db_dir, _bc_tsv, verbose=verbose)
+            if substage_cb:
+                substage_cb("Barcode index ready")
 
     if verbose:
         print(f"     ✓  Shared LAST DB ready: {shared_db_prefix}", flush=True)
@@ -766,6 +773,7 @@ def run_batch_pipeline(
                 max_seqs_per_taxon=max_seqs_per_taxon,
                 min_ref_length=min_ref_length,
                 no_uniweight=no_uniweight,
+                substage_cb=display.set_db_substage,
             )
 
         # Write union taxid list for reference

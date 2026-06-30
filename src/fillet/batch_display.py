@@ -23,6 +23,7 @@ Footer layout (8 lines):
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 import threading
@@ -35,6 +36,41 @@ _BURNIN = 1
 _REFRESH_SEC = 2.0
 _FALLBACK_SEC = 30.0
 FOOTER_HEIGHT = 8  # lines reserved at bottom of terminal
+
+# ---------------------------------------------------------------------------
+# Plasma wave animation — psychedelic ANSI 256-colour bar for long idle phases
+# ---------------------------------------------------------------------------
+# Rainbow palette cycling through warm→yellow→green→cyan→blue→violet (256-colour)
+_PLASMA_PALETTE = [
+    196, 202, 208, 214, 220, 226, 190, 154, 118, 82,
+    46,  47,  48,  49,  50,  51,  45,  39,  33,  27,
+    21,  57,  93,  129, 165, 201, 200, 199, 198, 197,
+]
+_PLASMA_CHARS = "▁▂▃▄▅▆▇█▇▆▅▄▃▂▁"
+
+
+def _plasma_line(n_chars: int, frame: int) -> str:
+    """Return an ANSI-coloured plasma-wave string of exactly *n_chars* visible chars.
+
+    The wave is a sum of three sine waves that shift each frame, giving a
+    slow-scrolling psychedelic effect.  Ends with \\033[0m to reset colour.
+    """
+    pal = _PLASMA_PALETTE
+    chars = _PLASMA_CHARS
+    n_pal = len(pal)
+    n_ch = len(chars)
+    parts: List[str] = []
+    for x in range(n_chars):
+        v = (
+            math.sin((x + frame * 1.6) * 0.27) +
+            math.sin((x * 0.65 - frame * 2.4) * 0.38) +
+            math.sin((x * 0.18 + frame * 3.9) * 0.43)
+        ) / 3.0
+        t = (v + 1.0) / 2.0          # 0.0 → 1.0
+        vi = int(t * (n_pal - 1)) % n_pal
+        ci = int(t * (n_ch - 1)) % n_ch
+        parts.append(f"\033[38;5;{pal[vi]}m{chars[ci]}")
+    return "".join(parts) + "\033[0m"
 
 
 # ---------------------------------------------------------------------------
@@ -951,9 +987,26 @@ class LiveBatchDisplay:
     def __init__(self, n_samples: int, global_total: int = 0, verbose: bool = True):
         self._n_samples = n_samples
         self._verbose = verbose
-        self._is_tty = verbose and sys.stdout.isatty()
-        # Capture the underlying TTY so footer ANSI writes bypass _TeeStream (no log pollution)
-        self._tty_out = getattr(sys.stdout, '_real', sys.stdout)
+
+        # Open /dev/tty directly so the footer renders even when stdout is piped
+        # to an external `tee` command (which makes isatty() return False on the
+        # pipe end, breaking scroll-region mode).  Falls back to the real stdout
+        # if /dev/tty cannot be opened (CI, batch job, true non-TTY run).
+        _dev_tty = None
+        try:
+            _dev_tty = open("/dev/tty", "w")  # noqa: WPS515
+        except OSError:
+            pass
+
+        if _dev_tty is not None:
+            self._is_tty = bool(verbose)
+            self._tty_out = _dev_tty
+            self._owns_tty = True
+        else:
+            _real = getattr(sys.stdout, "_real", sys.stdout)
+            self._is_tty = verbose and _real.isatty()
+            self._tty_out = _real
+            self._owns_tty = False
 
         # Phase state
         self._phase_n = 0
@@ -994,6 +1047,12 @@ class LiveBatchDisplay:
         self._last_lines: List[str] = []
         self._last_w: int = 0
 
+        # Animation state (plasma wave during idle DB-build phases)
+        self._anim_frame: int = 0
+
+        # DB build sub-stage label (shown in footer during Phase 2)
+        self._db_substage: str = ""
+
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
     def start(self) -> None:
@@ -1019,6 +1078,12 @@ class LiveBatchDisplay:
             self._tty_out.flush()
         elif self._verbose:
             self._print_fallback()
+        # Close /dev/tty if we opened it
+        if self._owns_tty:
+            try:
+                self._tty_out.close()
+            except OSError:
+                pass
 
     # ── Phase / sample events ─────────────────────────────────────────────────
 
@@ -1036,6 +1101,15 @@ class LiveBatchDisplay:
             self._total_reads = 0
             self._total_taxa = 0
             self._last_lines = []   # force full redraw on phase change
+            self._db_substage = ""  # clear sub-stage label from previous phase
+            self._anim_frame = 0
+            if self._is_tty:
+                self._draw_footer()
+
+    def set_db_substage(self, label: str) -> None:
+        """Update the sub-stage label shown in the footer during DB build phases."""
+        with self._lock:
+            self._db_substage = label
             if self._is_tty:
                 self._draw_footer()
 
@@ -1156,13 +1230,20 @@ class LiveBatchDisplay:
         lines = self._build_footer_lines(w, final=final)
 
         # Differential update — only write lines that changed.
-        # Use padded overwrite instead of \033[2K to avoid the erase flash.
+        # Lines with ANSI escape codes (e.g. plasma animation) use \033[2K to clear
+        # before writing, since their raw string length includes escape sequences and
+        # can't be padded to terminal width with ljust().  Plain lines use padded
+        # overwrite to avoid the erase flash.
         for i, line in enumerate(lines):
-            if i >= len(self._last_lines) or self._last_lines[i] != line:
+            has_ansi = "\033[" in line
+            changed = (i >= len(self._last_lines) or self._last_lines[i] != line)
+            if changed or has_ansi:
                 row = scroll_bottom + 1 + i
-                # Pad to exact terminal width so any previous longer content is overwritten
-                padded = line[:w].ljust(w)
-                self._tty_out.write(f"\033[{row};1H{padded}")
+                if has_ansi:
+                    self._tty_out.write(f"\033[{row};1H\033[2K{line}\033[0m")
+                else:
+                    padded = line[:w].ljust(w)
+                    self._tty_out.write(f"\033[{row};1H{padded}")
 
         self._last_lines = list(lines)
         self._tty_out.write(f"\033[{scroll_bottom};1H")
@@ -1200,9 +1281,15 @@ class LiveBatchDisplay:
                 f"{reads_str}{taxa_str}"
             )
         else:
-            # Non-sample phase (e.g. DB build): show running timer
+            # Non-sample phase (e.g. DB build): plasma wave + running timer
             ph_elapsed = now - self._phase_start
-            lines.append(f"  {'Stage':<7}  running ...  [{_fmt_elapsed(ph_elapsed)}]")
+            self._anim_frame += 1
+            substage_str = f"  {self._db_substage}" if self._db_substage else ""
+            timer_str = f"  [{_fmt_elapsed(ph_elapsed)}]{substage_str}"
+            # n_plasma = visible chars available after the 2-space indent and timer
+            n_plasma = max(4, w - len(timer_str) - 2)
+            plasma = _plasma_line(n_plasma, self._anim_frame)
+            lines.append(f"  {plasma}{timer_str}")
 
         # Row 4 — global / total progress bar + elapsed + ETA
         g_elapsed = now - self._global_start
