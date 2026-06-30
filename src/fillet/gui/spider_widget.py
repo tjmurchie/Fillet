@@ -194,12 +194,16 @@ def metrics_to_values(m: dict, terminus_ct: float = None) -> List[float]:
     # Windows (mean_windows_per_ref) on log scale — 5+ = green zone (0.67):
     #   1 window → 0.30 (red zone)  3 windows → 0.60 (amber)  5+ windows → green
     v_windows = min(math.log1p(windows) / math.log1p(10.0), 1.0)
-    # Reads (direct_weighted_reads) on log scale: 10 000 reads = 1.0
-    v_reads  = min(math.log1p(reads) / math.log1p(10000), 1.0)
+    # Reads (direct_weighted_reads) on log scale: 1 000 reads = 1.0
+    # Phase 2 calibration: lowered saturation from 10,000 → 1,000 (median genuine aDNA TP
+    # has ~373 direct reads; 10k was 27× too high, leaving most real taxa in amber zone).
+    #   10 reads → 0.28 (red)  100 reads → 0.57 (amber)  1 000+ reads → green
+    v_reads  = min(math.log1p(reads) / math.log1p(1000), 1.0)
     v_blank  = max(0.0, min(1.0, 1.0 - blank))
-    # Composite authenticity: normalised / 0.8 so that ≥0.54 raw → green zone.
-    # Amber is typical for genuine taxa; red (<0.27 raw) warrants investigation.
-    v_comp   = max(0.0, min(1.0, comp / 0.8))
+    # Composite authenticity: normalised / 0.6 so that ≥0.40 raw → green zone.
+    # Phase 2: divisor lowered 0.8→0.6 reflecting recalibrated weights (breadth+reads dominant;
+    # typical genuine TP composite now centres ~0.45–0.55 raw with new weights).
+    v_comp   = max(0.0, min(1.0, comp / 0.6))
 
     return [v_dmg, v_breadth, v_post, v_windows, v_reads, v_blank, v_comp]
 

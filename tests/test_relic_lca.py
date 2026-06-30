@@ -2133,14 +2133,14 @@ def test_min_composite_authenticity_hard_filter_removes_low_scoring_taxon():
     """min_composite_authenticity removes stacked (low-composite) taxon, keeps spread (high-composite)."""
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
-    # Bison: stacked — all reads at one 50bp window → low composite (≈ 0.23)
+    # Bison: stacked — all reads at one 50bp window → low composite (≈ 0.075)
     stacked = [
         ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 0.6, 0.0,
                        "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
                        best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
         for i in range(10)
     ]
-    # Dolphin: spread — reads across distinct 500bp intervals → high composite (≈ 0.60)
+    # Dolphin: spread — reads across distinct 500bp intervals → high composite (≈ 0.156)
     spread = [
         ReadAssignment(f"d{i}", "s1", "13", "Dolphin", "species", 0.9, 0.0,
                        "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0,
@@ -2154,8 +2154,9 @@ def test_min_composite_authenticity_hard_filter_removes_low_scoring_taxon():
     assert "9" in taxids_off, "Bison should be present when filter is disabled"
     assert "13" in taxids_off, "Dolphin should be present when filter is disabled"
 
-    # Bison composite ≈ 0.162; Dolphin composite ≈ 0.378; threshold 0.25 separates them cleanly
-    cfg_on = {"summary": {"min_composite_authenticity": 0.25}}
+    # Bison composite ≈ 0.075; Dolphin composite ≈ 0.156; threshold 0.10 separates them cleanly
+    # (Phase 2 calibrated weights: breadth+reads dominant; damage=0 here lowers both vs old weights)
+    cfg_on = {"summary": {"min_composite_authenticity": 0.10}}
     rows_on = summarize_assignments(tax, stacked + spread, config=cfg_on)
     taxids_on = {r.taxid for r in rows_on if r.sample_id == "s1"}
     assert "9" not in taxids_on, "Stacked (low-composite) Bison should be removed by filter"
