@@ -38,50 +38,73 @@ _FALLBACK_SEC = 30.0
 FOOTER_HEIGHT = 8  # lines reserved at bottom of terminal
 
 # ---------------------------------------------------------------------------
-# Plasma wave animation — psychedelic ANSI 256-colour bar for long idle phases
+# Ocean wave animation — water scrolling left with a bobbing boat
 # ---------------------------------------------------------------------------
-# Rainbow palette cycling through warm→yellow→green→cyan→blue→violet (256-colour)
-_PLASMA_PALETTE = [
-    196, 202, 208, 214, 220, 226, 190, 154, 118, 82,
-    46,  47,  48,  49,  50,  51,  45,  39,  33,  27,
-    21,  57,  93,  129, 165, 201, 200, 199, 198, 197,
-]
-_PLASMA_CHARS = "▁▂▃▄▅▆▇█▇▆▅▄▃▂▁"
+# Deep-blue → cyan → white-foam palette (256-colour)
+_WATER_PALETTE = [17, 18, 19, 20, 21, 27, 33, 39, 45, 51, 87, 123, 195, 231]
+# Three wave-height chars: trough → mid → crest.  Fewer levels = smoother
+# transitions than the original 15-level set that caused height jitter.
+_WATER_CHARS = "▒▓█"
+
+_WATER_WIDGET_N = 20   # visible water chars inside the ◀…▶ border (excl. boat)
+_WAVE_SCROLL_SPEED = 2.5   # colour-wave speed, chars/sec (main motion cue)
+_WAVE_HEIGHT_SPEED = 1.0   # height-wave speed, chars/sec (slower → different phase)
+_BOAT_CHAR = "⛵"           # 2-column wide emoji
 
 
-_PLASMA_WIDGET_N = 18  # visible plasma chars inside the ◀…▶ border
-_PLASMA_SCROLL_SPEED = 2.5  # chars per second — wave scrolls leftward at this rate
+def _water_line(n_total: int, elapsed: float) -> str:
+    """Water wave with a bobbing boat at 1/3 from the left.
 
+    Two independent sine waves:
+      • Colour wave   — scrolls fast (main "flowing" sensation)
+      • Height wave   — scrolls slower (controls ▒▓█ char; different phase
+                        avoids the correlated-jitter of the previous design)
 
-def _plasma_line(n_chars: int, elapsed: float) -> str:
-    """Smooth scrolling colour wave — full-block chars only, colour varies.
+    The boat (⛵, 2 cols wide) sits at a fixed column.  Its colour tints
+    with the wave beneath it so it appears to ride the crest/trough.
 
-    Using a single block character (█) avoids height-quantization jitter:
-    the wave is purely a smooth colour gradient scrolling left at a fixed
-    speed derived from real elapsed time, so it looks the same regardless
-    of the refresh rate.  Ends with \\033[0m to reset colour.
+    All output goes to /dev/tty — never reaches _TeeStream or log files.
+    Ends with \\033[0m to reset all attributes.
     """
-    pal = _PLASMA_PALETTE
+    pal = _WATER_PALETTE
+    wch = _WATER_CHARS
     n_pal = len(pal)
+    n_wch = len(wch)
+    boat_col = n_total // 3          # visual column where boat sits
     parts: List[str] = []
-    for x in range(n_chars):
-        # Sine wave position determined by real time — no frame-count drift
-        v = math.sin((x - elapsed * _PLASMA_SCROLL_SPEED) * 0.45)  # −1..1
-        t = (v + 1.0) / 2.0                                          # 0..1
-        vi = int(t * (n_pal - 1)) % n_pal
-        parts.append(f"\033[38;5;{pal[vi]}m█")
+    col = 0
+    while col < n_total:
+        if col == boat_col:
+            # Boat colour follows the colour wave at this column
+            v_b = math.sin((col - elapsed * _WAVE_SCROLL_SPEED) * 0.45)
+            vi_b = int((v_b + 1.0) / 2.0 * (n_pal - 1)) % n_pal
+            parts.append(f"\033[38;5;{pal[vi_b]}m{_BOAT_CHAR}\033[0m")
+            col += 2   # wide char occupies 2 columns
+        else:
+            v_color  = math.sin((col - elapsed * _WAVE_SCROLL_SPEED)  * 0.45)
+            v_height = math.sin((col - elapsed * _WAVE_HEIGHT_SPEED)  * 0.60)
+            t_c = (v_color  + 1.0) / 2.0
+            t_h = (v_height + 1.0) / 2.0
+            vi = int(t_c * (n_pal - 1)) % n_pal
+            ci = int(t_h * (n_wch - 1)) % n_wch
+            parts.append(f"\033[38;5;{pal[vi]}m{wch[ci]}")
+            col += 1
     return "".join(parts) + "\033[0m"
 
 
 def _plasma_widget(elapsed: float) -> str:
-    """Bordered plasma widget: grey ◀ + 18 colour blocks + grey ▶.
+    """Bordered ocean-wave widget: grey ◀ + water + ▶.
 
     Written only to the /dev/tty fd — never reaches _TeeStream or log files.
     """
     grey = "\033[38;5;240m"
     rst = "\033[0m"
-    inner = _plasma_line(_PLASMA_WIDGET_N, elapsed)
+    inner = _water_line(_WATER_WIDGET_N, elapsed)
     return f"{grey}◀{rst}{inner}{grey}▶{rst}"
+
+
+# _PLASMA_WIDGET_N kept for the width calculation used in _build_footer_lines
+_PLASMA_WIDGET_N = _WATER_WIDGET_N
 
 
 # ---------------------------------------------------------------------------
