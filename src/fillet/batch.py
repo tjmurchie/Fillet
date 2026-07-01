@@ -330,10 +330,14 @@ def _build_shared_db(
         if substage_cb:
             substage_cb("Building lastdb index ...")
 
+        # Cap lastdb threads at 16 — lastdb's suffix array sort does not scale
+        # beyond ~16 threads and can stall indefinitely with 100 threads due to
+        # memory bandwidth contention on large (>100 GB) databases.
+        _lastdb_threads = min(threads, 16)
         build_last_db(
             input_fasta=fasta_path,
             output_prefix=shared_db_prefix,
-            threads=threads,
+            threads=_lastdb_threads,
             verbose=False,
         )
 
