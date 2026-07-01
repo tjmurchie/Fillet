@@ -49,11 +49,15 @@ _PLASMA_PALETTE = [
 _PLASMA_CHARS = "▁▂▃▄▅▆▇█▇▆▅▄▃▂▁"
 
 
+_PLASMA_WIDGET_N = 18  # visible plasma chars inside the ◀…▶ border
+
+
 def _plasma_line(n_chars: int, frame: int) -> str:
     """Return an ANSI-coloured plasma-wave string of exactly *n_chars* visible chars.
 
-    The wave is a sum of three sine waves that shift each frame, giving a
-    slow-scrolling psychedelic effect.  Ends with \\033[0m to reset colour.
+    Single scrolling sine wave: shifts 1.5 chars per 2-second frame so the
+    colour band moves smoothly left rather than skittering.  Ends with
+    \\033[0m to reset colour.
     """
     pal = _PLASMA_PALETTE
     chars = _PLASMA_CHARS
@@ -61,16 +65,21 @@ def _plasma_line(n_chars: int, frame: int) -> str:
     n_ch = len(chars)
     parts: List[str] = []
     for x in range(n_chars):
-        v = (
-            math.sin((x + frame * 1.6) * 0.27) +
-            math.sin((x * 0.65 - frame * 2.4) * 0.38) +
-            math.sin((x * 0.18 + frame * 3.9) * 0.43)
-        ) / 3.0
-        t = (v + 1.0) / 2.0          # 0.0 → 1.0
+        # Single wave scrolling left — period ~14 chars, 1.5 chars/frame motion
+        v = math.sin((x - frame * 1.5) * 0.45)   # −1..1
+        t = (v + 1.0) / 2.0                        # 0..1
         vi = int(t * (n_pal - 1)) % n_pal
         ci = int(t * (n_ch - 1)) % n_ch
         parts.append(f"\033[38;5;{pal[vi]}m{chars[ci]}")
     return "".join(parts) + "\033[0m"
+
+
+def _plasma_widget(frame: int) -> str:
+    """Bordered plasma widget: ◀ + 18 plasma chars + ▶, grey border."""
+    grey = "\033[38;5;240m"
+    rst = "\033[0m"
+    inner = _plasma_line(_PLASMA_WIDGET_N, frame)
+    return f"{grey}◀{rst}{inner}{grey}▶{rst}"
 
 
 # ---------------------------------------------------------------------------
@@ -1294,12 +1303,13 @@ class LiveBatchDisplay:
             ph_elapsed = now - self._phase_start
             self._anim_frame += 1
             substage_str = f"  {self._db_substage}" if self._db_substage else ""
-            # Compact plasma accent (16 chars) on the right; timer + substage on the left
-            plasma = _plasma_line(16, self._anim_frame)
             prefix = f"  {'Stage':<7}  running  [{_fmt_elapsed(ph_elapsed)}]{substage_str}"
-            # Pad prefix to fill the line then append the small plasma accent
-            pad = max(0, w - len(prefix) - 16)
-            lines.append(f"{prefix}{' ' * pad}{plasma}")
+            widget = _plasma_widget(self._anim_frame)
+            # Widget visible width = ◀ + 18 chars + ▶ = 20; keep 3-char right margin
+            widget_vis = _PLASMA_WIDGET_N + 2
+            right_margin = 3
+            pad = max(1, w - len(prefix) - widget_vis - right_margin)
+            lines.append(f"{prefix}{' ' * pad}{widget}")
 
         # Row 4 — global / total progress bar + elapsed + ETA
         g_elapsed = now - self._global_start
