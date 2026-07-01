@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 _RECENT_MAX = 5
 _BURNIN = 1
-_REFRESH_SEC = 2.0
+_REFRESH_SEC = 0.5
 _FALLBACK_SEC = 30.0
 FOOTER_HEIGHT = 8  # lines reserved at bottom of terminal
 
@@ -50,35 +50,37 @@ _PLASMA_CHARS = "▁▂▃▄▅▆▇█▇▆▅▄▃▂▁"
 
 
 _PLASMA_WIDGET_N = 18  # visible plasma chars inside the ◀…▶ border
+_PLASMA_SCROLL_SPEED = 2.5  # chars per second — wave scrolls leftward at this rate
 
 
-def _plasma_line(n_chars: int, frame: int) -> str:
-    """Return an ANSI-coloured plasma-wave string of exactly *n_chars* visible chars.
+def _plasma_line(n_chars: int, elapsed: float) -> str:
+    """Smooth scrolling colour wave — full-block chars only, colour varies.
 
-    Single scrolling sine wave: shifts 1.5 chars per 2-second frame so the
-    colour band moves smoothly left rather than skittering.  Ends with
-    \\033[0m to reset colour.
+    Using a single block character (█) avoids height-quantization jitter:
+    the wave is purely a smooth colour gradient scrolling left at a fixed
+    speed derived from real elapsed time, so it looks the same regardless
+    of the refresh rate.  Ends with \\033[0m to reset colour.
     """
     pal = _PLASMA_PALETTE
-    chars = _PLASMA_CHARS
     n_pal = len(pal)
-    n_ch = len(chars)
     parts: List[str] = []
     for x in range(n_chars):
-        # Single wave scrolling left — period ~14 chars, 1.5 chars/frame motion
-        v = math.sin((x - frame * 1.5) * 0.45)   # −1..1
-        t = (v + 1.0) / 2.0                        # 0..1
+        # Sine wave position determined by real time — no frame-count drift
+        v = math.sin((x - elapsed * _PLASMA_SCROLL_SPEED) * 0.45)  # −1..1
+        t = (v + 1.0) / 2.0                                          # 0..1
         vi = int(t * (n_pal - 1)) % n_pal
-        ci = int(t * (n_ch - 1)) % n_ch
-        parts.append(f"\033[38;5;{pal[vi]}m{chars[ci]}")
+        parts.append(f"\033[38;5;{pal[vi]}m█")
     return "".join(parts) + "\033[0m"
 
 
-def _plasma_widget(frame: int) -> str:
-    """Bordered plasma widget: ◀ + 18 plasma chars + ▶, grey border."""
+def _plasma_widget(elapsed: float) -> str:
+    """Bordered plasma widget: grey ◀ + 18 colour blocks + grey ▶.
+
+    Written only to the /dev/tty fd — never reaches _TeeStream or log files.
+    """
     grey = "\033[38;5;240m"
     rst = "\033[0m"
-    inner = _plasma_line(_PLASMA_WIDGET_N, frame)
+    inner = _plasma_line(_PLASMA_WIDGET_N, elapsed)
     return f"{grey}◀{rst}{inner}{grey}▶{rst}"
 
 
@@ -1301,10 +1303,12 @@ class LiveBatchDisplay:
         else:
             # Non-sample phase (e.g. DB build): plasma wave + running timer
             ph_elapsed = now - self._phase_start
-            self._anim_frame += 1
             substage_str = f"  {self._db_substage}" if self._db_substage else ""
             prefix = f"  {'Stage':<7}  running  [{_fmt_elapsed(ph_elapsed)}]{substage_str}"
-            widget = _plasma_widget(self._anim_frame)
+            # Time-based widget: position derived from real elapsed seconds,
+            # not frame count — speed is consistent at any refresh rate.
+            # Written to /dev/tty only; never reaches _TeeStream or log files.
+            widget = _plasma_widget(ph_elapsed)
             # Widget visible width = ◀ + 18 chars + ▶ = 20; keep 3-char right margin
             widget_vis = _PLASMA_WIDGET_N + 2
             right_margin = 3
