@@ -1294,11 +1294,12 @@ class LiveBatchDisplay:
             ph_elapsed = now - self._phase_start
             self._anim_frame += 1
             substage_str = f"  {self._db_substage}" if self._db_substage else ""
-            timer_str = f"  [{_fmt_elapsed(ph_elapsed)}]{substage_str}"
-            # n_plasma = visible chars available after the 2-space indent and timer
-            n_plasma = max(4, w - len(timer_str) - 2)
-            plasma = _plasma_line(n_plasma, self._anim_frame)
-            lines.append(f"  {plasma}{timer_str}")
+            # Compact plasma accent (16 chars) on the right; timer + substage on the left
+            plasma = _plasma_line(16, self._anim_frame)
+            prefix = f"  {'Stage':<7}  running  [{_fmt_elapsed(ph_elapsed)}]{substage_str}"
+            # Pad prefix to fill the line then append the small plasma accent
+            pad = max(0, w - len(prefix) - 16)
+            lines.append(f"{prefix}{' ' * pad}{plasma}")
 
         # Row 4 — global / total progress bar + elapsed + ETA
         g_elapsed = now - self._global_start
