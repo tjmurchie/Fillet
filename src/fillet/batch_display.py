@@ -1183,12 +1183,27 @@ class LiveBatchDisplay:
 
     # ── Scroll region management ──────────────────────────────────────────────
 
-    def _setup_scroll_region(self) -> None:
+    def _terminal_size(self) -> Tuple[int, int]:
+        """Return (columns, rows) for the real terminal.
+
+        When we own /dev/tty (stdout was piped to an external tee), query the
+        tty fd directly — os.get_terminal_size() with no args queries stdout
+        (fd 1), which is a pipe and raises OSError, causing a wrong 24-row
+        fallback that places the footer in the middle of the screen.
+        """
         try:
-            _, rows = os.get_terminal_size()
+            return os.get_terminal_size(self._tty_out.fileno())
         except OSError:
-            rows = 24
+            pass
+        try:
+            return os.get_terminal_size()
+        except OSError:
+            return (100, 24)
+
+    def _setup_scroll_region(self) -> None:
+        w, rows = self._terminal_size()
         self._scroll_bottom = max(10, rows - FOOTER_HEIGHT)
+        self._last_w = w
         # Set scroll region: rows 1 to scroll_bottom
         self._tty_out.write(f"\033[1;{self._scroll_bottom}r")
         # Clear footer area
@@ -1199,10 +1214,7 @@ class LiveBatchDisplay:
 
     def _update_scroll_region(self) -> None:
         """Re-establish scroll region (handles terminal resize)."""
-        try:
-            _, rows = os.get_terminal_size()
-        except OSError:
-            rows = 24
+        w, rows = self._terminal_size()
         self._scroll_bottom = max(10, rows - FOOTER_HEIGHT)
         self._tty_out.write(f"\033[1;{self._scroll_bottom}r")
 
@@ -1211,10 +1223,7 @@ class LiveBatchDisplay:
     def _draw_footer(self, final: bool = False) -> None:
         if not self._is_tty:
             return
-        try:
-            w, rows = os.get_terminal_size()
-        except OSError:
-            w, rows = 100, 24
+        w, rows = self._terminal_size()
 
         scroll_bottom = max(10, rows - FOOTER_HEIGHT)
 
