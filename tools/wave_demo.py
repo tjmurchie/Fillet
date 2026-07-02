@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Quick visual demo of the DB-build wave animation.  Ctrl-C to exit."""
-import math, os, sys, time
+import os, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-from fillet.batch_display import _wave_grid, _wave_anim   # reuse real implementation
+from fillet.batch_display import _wave_grid, FOOTER_HEIGHT  # reuse real implementation
 
-_WAVE_W  = 32    # panel width — must match batch_display.py
-REFRESH  = 0.05  # 20 fps
+_WAVE_W = 32   # must match batch_display.py
+REFRESH = 0.05  # 20 fps
 
 
 def _term_width() -> int:
@@ -26,39 +26,34 @@ def _mini_bar(done: int, total: int, width: int = 22) -> str:
 
 
 def _with_wave(left: str, wave: list, idx: int, w: int) -> str:
-    if idx >= len(wave):
+    if not wave or idx >= len(wave):
         return left
     left_w = w - _WAVE_W
     return left[:left_w].ljust(left_w) + wave[idx]
 
 
 def main() -> None:
-    sys.stdout.write("\033[?25l")   # hide cursor
+    sys.stdout.write("\033[?25l")
     sys.stdout.flush()
     start = time.monotonic()
     first = True
-
-    # Simulate the DB build stepping through 3 substages
-    substage_times = [8.0, 12.0, 16.0]   # seconds at which each step "completes"
+    substage_times  = [8.0, 12.0, 16.0]
     substage_labels = [
         "Building lastdb index ...",
         "Building barcode index ...",
         "Barcode index ready",
     ]
-
     try:
         while True:
             elapsed = time.monotonic() - start
             w       = _term_width()
             sep     = "─" * w
             BAR_W   = 22
+            db_steps   = sum(1 for t in substage_times if elapsed > t)
+            substage   = substage_labels[db_steps - 1] if db_steps > 0 else ""
+            wave       = _wave_grid(_WAVE_W, elapsed)
 
-            # Determine which DB step we're on
-            db_steps = sum(1 for t in substage_times if elapsed > t)
-            substage = substage_labels[db_steps - 1] if db_steps > 0 else ""
-
-            wave = _wave_grid(_WAVE_W, elapsed)
-
+            # 9-row footer matching FOOTER_HEIGHT
             lines = [
                 sep,
                 "  Phase 1/3  ──  Building shared LAST database",
@@ -72,14 +67,13 @@ def main() -> None:
                     f"  step {db_steps}/3  elapsed: {_fmt(elapsed)}",
                     wave, 1, w,
                 ),
-                _with_wave(
-                    "  RAM: 781 GB  ·  CPU: 1207%",
-                    wave, 2, w,
-                ),
+                _with_wave("  RAM: 781 GB  ·  CPU: 1207%", wave, 2, w),
+                _with_wave("", wave, 3, w),   # row 6: deep-water row
                 sep,
                 "  Completed: 0/6",
-                _with_wave("", wave, 3, w),
+                "",                            # row 9: blank
             ]
+            assert len(lines) == FOOTER_HEIGHT, f"Expected {FOOTER_HEIGHT} rows, got {len(lines)}"
 
             if not first:
                 sys.stdout.write(f"\033[{len(lines)}A")
