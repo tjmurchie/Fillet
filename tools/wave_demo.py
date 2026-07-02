@@ -53,7 +53,7 @@ def main() -> None:
             substage   = substage_labels[db_steps - 1] if db_steps > 0 else ""
             wave       = _wave_grid(_WAVE_W, elapsed)
 
-            # 9-row footer matching FOOTER_HEIGHT
+            # 8-row footer matching FOOTER_HEIGHT
             lines = [
                 sep,
                 "  Phase 1/3  ──  Building shared LAST database",
@@ -68,10 +68,9 @@ def main() -> None:
                     wave, 1, w,
                 ),
                 _with_wave("  RAM: 781 GB  ·  CPU: 1207%", wave, 2, w),
-                _with_wave("", wave, 3, w),   # row 6: deep-water row
+                _with_wave("  Completed: 0/6", wave, 3, w),  # row 6: count + deep water
                 sep,
-                "  Completed: 0/6",
-                "",                            # row 9: blank
+                "",                            # row 8: blank padding
             ]
             assert len(lines) == FOOTER_HEIGHT, f"Expected {FOOTER_HEIGHT} rows, got {len(lines)}"
 

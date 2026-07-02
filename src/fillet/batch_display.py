@@ -36,7 +36,7 @@ _RECENT_MAX = 5
 _BURNIN = 1
 _REFRESH_SEC = 0.5
 _FALLBACK_SEC = 30.0
-FOOTER_HEIGHT = 9  # lines reserved at bottom of terminal (9 = 4 wave rows fit)
+FOOTER_HEIGHT = 8  # lines reserved at bottom of terminal (8 = 4 wave rows + border + blank)
 
 # ---------------------------------------------------------------------------
 # Ocean wave animation — multi-row sinusoidal wave with bobbing boat + creatures
@@ -80,6 +80,7 @@ class _WaveCreature:
         "x", "y", "base_y",
         "vx", "vy",
         "y_phase", "y_amp", "y_freq",
+        "jumping", "jump_vy",
         "diving", "dive_speed",
     )
 
@@ -98,10 +99,12 @@ class _WaveCreature:
         self.vx    = float(vx)    # cols/sec; positive = rightward
         self.vy    = float(vy)    # rows/sec; positive = downward; 0 = oscillating
         self.y_phase = _random.uniform(0.0, 6.28)
-        self.y_amp   = float(y_amp)   # rows of vertical oscillation
-        self.y_freq  = float(y_freq)  # rad/sec
-        self.diving      = False
-        self.dive_speed  = 0.0
+        self.y_amp   = float(y_amp)
+        self.y_freq  = float(y_freq)
+        self.jumping   = False
+        self.jump_vy   = 0.0     # rows/sec during jump arc (negative = upward)
+        self.diving    = False
+        self.dive_speed = 0.0
 
 
 class _WaveAnimState:
@@ -161,8 +164,20 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
         c.x       += c.vx * dt
         c.y_phase += c.y_freq * dt
 
+        safe_col = max(0, min(width - 1, int(c.x)))
+        surf_y   = surf[safe_col]
+
         if c.diving:
             c.y += c.dive_speed * dt
+        elif c.jumping:
+            # Parabolic arc: gravity pulls back down
+            c.jump_vy += 5.0 * dt
+            c.y       += c.jump_vy * dt
+            if c.y >= surf_y:                        # landed back at surface
+                c.y       = surf_y
+                c.jumping = False
+                c.diving  = True
+                c.dive_speed = _random.uniform(1.5, 2.5)
         elif c.vy != 0.0:
             # Rising from deep or sinking: move vertically until base_y reached
             c.y += c.vy * dt
@@ -170,8 +185,18 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
                 c.y  = c.base_y
                 c.vy = 0.0
         else:
-            # Normal swimming: sinusoidal vertical bob around base_y
-            c.y = c.base_y + c.y_amp * math.sin(c.y_phase)
+            # Normal swimming: sinusoidal vertical bob, clamped at wave surface
+            y_new = c.base_y + c.y_amp * math.sin(c.y_phase)
+            if y_new < surf_y:
+                # Would breach surface: rarely jump, otherwise ride the surface
+                if _random.random() < 0.005:         # ~0.5% per frame → rare
+                    c.jumping = True
+                    c.jump_vy = -2.0                 # initial upward pop
+                    c.y       = surf_y
+                else:
+                    c.y = surf_y                     # clamp — fish "kisses" crest
+            else:
+                c.y = y_new
 
         # Discard when sunk below screen or far off either edge
         if c.y > n_rows + 0.5 or c.x < -(c.cols + 6) or c.x > width + 6:
@@ -274,8 +299,8 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
         col = max(0, min(width - c.cols, int(c.x)))
         if not (0 <= row < n_rows):
             continue
-        # Only render when at or below the wave surface (hidden under crests)
-        if c.y < surf[col]:
+        # Hidden beneath wave surface unless jumping above it
+        if c.y < surf[col] and not c.jumping:
             continue
         fg[row].append((col, f"\033[38;5;{c.color}m{c.char}\033[0m", c.cols))
 
@@ -1579,26 +1604,22 @@ class LiveBatchDisplay:
         res_line = "  " + "  ·  ".join(res_parts) if res_parts else ""
         lines.append(_with_wave(res_line, 2))
 
-        # Row 6 — deep-water wave row (wave[3]) beside blank left side.
-        # Creatures that dive reach this row; gives the wave full 4-row height.
-        lines.append(_with_wave("", 3))
+        # Row 6 — completion count on left; deep-water wave[3] on right.
+        count_str = f"  Completed: {self._global_done}/{self._global_n}"
+        if self._recent:
+            entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-5:]]
+            count_line = count_str + "   ─   " + "   │   ".join(entries)
+            if len(count_line) > w - _WAVE_W:
+                entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-3:]]
+                count_line = count_str + "   ─   " + "   │   ".join(entries)
+        else:
+            count_line = count_str
+        lines.append(_with_wave(count_line, 3))
 
         # Row 7 — bottom separator
         lines.append(sep)
 
-        # Row 8 — completion count + recent completions
-        count_str = f"  Completed: {self._global_done}/{self._global_n}"
-        if self._recent:
-            entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-5:]]
-            recent_line = count_str + "   ─   " + "   │   ".join(entries)
-            if len(recent_line) > w:
-                entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-3:]]
-                recent_line = count_str + "   ─   " + "   │   ".join(entries)
-            lines.append(recent_line[:w])
-        else:
-            lines.append(count_str)
-
-        # Row 9 — blank padding
+        # Row 8 — blank padding
         lines.append("")
 
         return lines
