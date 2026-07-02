@@ -1348,7 +1348,23 @@ class LiveBatchDisplay:
         else:
             lines.append(stage_label)
 
-        # Row 3 — current stage progress bar, or start of DB-build wave block
+        # During the DB-build phase pre-compute a 3-row wave panel that will be
+        # appended to the right of rows 3-5.  Wave width is fixed so the left-side
+        # text (timer, global bar, resources) remains fully readable.
+        _WAVE_W = 32   # visual columns for the right-side wave panel
+        wave_panel: List[str] = []
+        ph_elapsed = now - self._phase_start
+        if self._phase_n_samples == 0 and w > _WAVE_W + 20:
+            wave_panel = _wave_grid(_WAVE_W, ph_elapsed)
+
+        def _with_wave(left: str, wave_idx: int) -> str:
+            """Return left text padded to (w - _WAVE_W) then wave row appended."""
+            if not wave_panel:
+                return left
+            left_w = w - _WAVE_W
+            return left[:left_w].ljust(left_w) + wave_panel[wave_idx]
+
+        # Row 3 — current stage progress bar (or running timer during DB build)
         if self._phase_n_samples > 0:
             ph_bar = _mini_bar(self._phase_done, self._phase_n_samples, width=BAR_W)
             reads_str = f"  {self._total_reads:,} reads" if self._total_reads else ""
@@ -1358,37 +1374,11 @@ class LiveBatchDisplay:
                 f"{reads_str}{taxa_str}"
             )
         else:
-            # DB-build phase: rows 3-8 = timer / wave (3 rows) / resources / count.
-            # The global progress bar is omitted — it is always 0/N here and uninformative.
-            ph_elapsed = now - self._phase_start
             substage_str = f"  {self._db_substage}" if self._db_substage else ""
-            # Row 3: running timer + substage label
-            lines.append(
+            timer_line = (
                 f"  {'Stage':<7}  running  [{_fmt_elapsed(ph_elapsed)}]{substage_str}"
             )
-            # Rows 4-6: three-row wave animation spanning the full terminal width.
-            # Time-based position so speed is consistent at any refresh rate.
-            # Written to /dev/tty only; never reaches _TeeStream or log files.
-            for wl in _wave_grid(w, ph_elapsed):
-                lines.append(wl)
-            # Row 7: system resources
-            ram = _ram_str()
-            cpu = _cpu_str()
-            res_parts: List[str] = []
-            if ram:
-                res_parts.append(ram)
-            if cpu:
-                res_parts.append(cpu)
-            lines.append("  " + "  ·  ".join(res_parts) if res_parts else "")
-            # Row 8: completion count
-            count_str = f"  Completed: {self._global_done}/{self._global_n}"
-            if self._recent:
-                entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-3:]]
-                recent_line = count_str + "   ─   " + "   │   ".join(entries)
-                lines.append(recent_line[:w] if len(recent_line) > w else recent_line)
-            else:
-                lines.append(count_str)
-            return lines
+            lines.append(_with_wave(timer_line, 0))
 
         # Row 4 — global / total progress bar + elapsed + ETA
         g_elapsed = now - self._global_start
@@ -1400,7 +1390,7 @@ class LiveBatchDisplay:
         )
         if g_eta:
             g_line += f"  {g_eta}"
-        lines.append(g_line)
+        lines.append(_with_wave(g_line, 1))
 
         # Row 5 — system resources
         ram = _ram_str()
@@ -1410,7 +1400,8 @@ class LiveBatchDisplay:
             res_parts.append(ram)
         if cpu:
             res_parts.append(cpu)
-        lines.append("  " + "  ·  ".join(res_parts) if res_parts else "")
+        res_line = "  " + "  ·  ".join(res_parts) if res_parts else ""
+        lines.append(_with_wave(res_line, 2))
 
         # Row 6 — bottom separator
         lines.append(sep)
