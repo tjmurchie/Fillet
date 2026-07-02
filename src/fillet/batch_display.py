@@ -38,73 +38,107 @@ _FALLBACK_SEC = 30.0
 FOOTER_HEIGHT = 8  # lines reserved at bottom of terminal
 
 # ---------------------------------------------------------------------------
-# Ocean wave animation — water scrolling left with a bobbing boat
+# Ocean wave animation — multi-row sinusoidal wave with bobbing boat
 # ---------------------------------------------------------------------------
-# Deep-blue → cyan → white-foam palette (256-colour)
-_WATER_PALETTE = [17, 18, 19, 20, 21, 27, 33, 39, 45, 51, 87, 123, 195, 231]
-# Three wave-height chars: trough → mid → crest.  Fewer levels = smoother
-# transitions than the original 15-level set that caused height jitter.
-_WATER_CHARS = "▒▓█"
+_WAVE_ROWS = 3         # rows used for the wave block inside the footer
 
-_WATER_WIDGET_N = 20   # visible water chars inside the ◀…▶ border (excl. boat)
-_WAVE_SCROLL_SPEED = 2.5   # colour-wave speed, chars/sec (main motion cue)
-_WAVE_HEIGHT_SPEED = 1.0   # height-wave speed, chars/sec (slower → different phase)
-_BOAT_CHAR = "⛵"           # 2-column wide emoji
+_WAVE_OMEGA_A = 0.30   # main wave spatial frequency (rad/char)
+_WAVE_OMEGA_B = 0.18   # second-harmonic spatial frequency
+_WAVE_SPEED_A = 1.2    # main wave scroll speed (rad/sec)
+_WAVE_SPEED_B = 0.75   # second-harmonic scroll speed
+
+_WATER_DEEP  = 18      # ANSI-256 dark navy
+_WATER_MID   = 27      # ANSI-256 mid blue
+_WATER_SURF  = 39      # ANSI-256 lighter blue
+_WATER_FOAM  = 87      # ANSI-256 cyan-ish
+_WATER_CREST = 123     # ANSI-256 light cyan
+_BOAT_CHAR   = "⛵"    # 2-column wide emoji
+
+_REFRESH_SEC = 0.5     # animation refresh rate (seconds)
 
 
-def _water_line(n_total: int, elapsed: float) -> str:
-    """Water wave with a bobbing boat at 1/3 from the left.
+def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str]:
+    """Return n_rows ANSI-coloured strings forming a scrolling 2-D ocean wave.
 
-    Two independent sine waves:
-      • Colour wave   — scrolls fast (main "flowing" sensation)
-      • Height wave   — scrolls slower (controls ▒▓█ char; different phase
-                        avoids the correlated-jitter of the previous design)
+    Row 0 = top (sky / wave crests).  Row n_rows-1 = bottom (deep water).
+    A two-harmonic sine drives the surface height at every column; the boat
+    (⛵, 2-cols wide) is fixed at width//3 and bobs with that surface.
 
-    The boat (⛵, 2 cols wide) sits at a fixed column.  Its colour tints
-    with the wave beneath it so it appears to ride the crest/trough.
-
-    All output goes to /dev/tty — never reaches _TeeStream or log files.
-    Ends with \\033[0m to reset all attributes.
+    Characters used:
+      Above surface : space
+      At surface    : ≋ / ~   (crest; brighter at high crests)
+      Below surface : ▒ ▓ █   (shallow → deep; colour darkens with depth)
     """
-    pal = _WATER_PALETTE
-    wch = _WATER_CHARS
-    n_pal = len(pal)
-    n_wch = len(wch)
-    boat_col = n_total // 3          # visual column where boat sits
-    parts: List[str] = []
-    col = 0
-    while col < n_total:
-        if col == boat_col:
-            # Boat colour follows the colour wave at this column
-            v_b = math.sin((col - elapsed * _WAVE_SCROLL_SPEED) * 0.45)
-            vi_b = int((v_b + 1.0) / 2.0 * (n_pal - 1)) % n_pal
-            parts.append(f"\033[38;5;{pal[vi_b]}m{_BOAT_CHAR}\033[0m")
-            col += 2   # wide char occupies 2 columns
-        else:
-            v_color  = math.sin((col - elapsed * _WAVE_SCROLL_SPEED)  * 0.45)
-            v_height = math.sin((col - elapsed * _WAVE_HEIGHT_SPEED)  * 0.60)
-            t_c = (v_color  + 1.0) / 2.0
-            t_h = (v_height + 1.0) / 2.0
-            vi = int(t_c * (n_pal - 1)) % n_pal
-            ci = int(t_h * (n_wch - 1)) % n_wch
-            parts.append(f"\033[38;5;{pal[vi]}m{wch[ci]}")
-            col += 1
-    return "".join(parts) + "\033[0m"
+    if n_rows < 2:
+        n_rows = 2
+    boat_col = max(2, width // 3)
 
+    # Surface row for each column: float in [0, n_rows-1].
+    # Mean at 35 % from top; amplitude covers ±40 % of height.
+    mid_row = (n_rows - 1) * 0.35
+    amp     = (n_rows - 1) * 0.40
 
-def _plasma_widget(elapsed: float) -> str:
-    """Bordered ocean-wave widget: grey ◀ + water + ▶.
+    surf: List[float] = []
+    for x in range(width):
+        v = (math.sin(_WAVE_OMEGA_A * x - _WAVE_SPEED_A * elapsed)
+             + 0.45 * math.sin(_WAVE_OMEGA_B * x - _WAVE_SPEED_B * elapsed + 1.2))
+        v /= 1.45                              # normalise to ≈ [-1, 1]
+        surf.append(max(0.0, min(float(n_rows - 1), mid_row + amp * v)))
 
-    Written only to the /dev/tty fd — never reaches _TeeStream or log files.
-    """
-    grey = "\033[38;5;240m"
-    rst = "\033[0m"
-    inner = _water_line(_WATER_WIDGET_N, elapsed)
-    return f"{grey}◀{rst}{inner}{grey}▶{rst}"
+    # Boat sits on surface; cap so at least one water row remains below.
+    boat_row = min(int(surf[boat_col]), n_rows - 2)
 
+    crest_chars = "≋~"
+    fill_chars  = "▒▓█"    # shallow → deep
 
-# _PLASMA_WIDGET_N kept for the width calculation used in _build_footer_lines
-_PLASMA_WIDGET_N = _WATER_WIDGET_N
+    lines: List[str] = []
+    for row in range(n_rows):
+        parts: List[str] = []
+        col = 0
+        while col < width:
+            s = surf[col]
+            is_boat = (col == boat_col)
+
+            if is_boat:
+                # ⛵ occupies 2 terminal columns
+                if row == boat_row:
+                    parts.append(f"\033[38;5;231m{_BOAT_CHAR}\033[0m")
+                elif row < boat_row:
+                    parts.append("  ")   # sky above boat
+                else:
+                    depth_frac = (row - s) / max(0.1, (n_rows - 1) - s)
+                    fi    = min(len(fill_chars) - 1, int(depth_frac * len(fill_chars)))
+                    color = (_WATER_SURF if depth_frac < 0.4
+                             else _WATER_MID if depth_frac < 0.7 else _WATER_DEEP)
+                    fc = fill_chars[fi]
+                    parts.append(f"\033[38;5;{color}m{fc}{fc}\033[0m")
+                col += 2
+            else:
+                s_int = int(s)
+                if row < s_int:
+                    # Sky — above surface
+                    parts.append(" ")
+                elif row == s_int:
+                    # Wave surface — crest character
+                    frac = s - s_int
+                    ci = int(frac * len(crest_chars)) % len(crest_chars)
+                    height_frac = 1.0 - s / max(1, n_rows - 1)
+                    color = (_WATER_CREST if height_frac > 0.60
+                             else _WATER_FOAM if height_frac > 0.30
+                             else _WATER_SURF)
+                    parts.append(f"\033[38;5;{color}m{crest_chars[ci]}\033[0m")
+                else:
+                    # Below surface — water fill, darker deeper
+                    depth_frac = (row - s) / max(0.1, (n_rows - 1) - s)
+                    fi    = min(len(fill_chars) - 1, int(depth_frac * len(fill_chars)))
+                    color = (_WATER_SURF if depth_frac < 0.4
+                             else _WATER_MID if depth_frac < 0.7 else _WATER_DEEP)
+                    parts.append(f"\033[38;5;{color}m{fill_chars[fi]}\033[0m")
+                col += 1
+
+        lines.append("".join(parts))
+
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -1314,7 +1348,7 @@ class LiveBatchDisplay:
         else:
             lines.append(stage_label)
 
-        # Row 3 — current stage progress bar (or running timer for DB-build with 0 samples)
+        # Row 3 — current stage progress bar, or start of DB-build wave block
         if self._phase_n_samples > 0:
             ph_bar = _mini_bar(self._phase_done, self._phase_n_samples, width=BAR_W)
             reads_str = f"  {self._total_reads:,} reads" if self._total_reads else ""
@@ -1324,19 +1358,37 @@ class LiveBatchDisplay:
                 f"{reads_str}{taxa_str}"
             )
         else:
-            # Non-sample phase (e.g. DB build): plasma wave + running timer
+            # DB-build phase: rows 3-8 = timer / wave (3 rows) / resources / count.
+            # The global progress bar is omitted — it is always 0/N here and uninformative.
             ph_elapsed = now - self._phase_start
             substage_str = f"  {self._db_substage}" if self._db_substage else ""
-            prefix = f"  {'Stage':<7}  running  [{_fmt_elapsed(ph_elapsed)}]{substage_str}"
-            # Time-based widget: position derived from real elapsed seconds,
-            # not frame count — speed is consistent at any refresh rate.
+            # Row 3: running timer + substage label
+            lines.append(
+                f"  {'Stage':<7}  running  [{_fmt_elapsed(ph_elapsed)}]{substage_str}"
+            )
+            # Rows 4-6: three-row wave animation spanning the full terminal width.
+            # Time-based position so speed is consistent at any refresh rate.
             # Written to /dev/tty only; never reaches _TeeStream or log files.
-            widget = _plasma_widget(ph_elapsed)
-            # Widget visible width = ◀ + 18 chars + ▶ = 20; keep 3-char right margin
-            widget_vis = _PLASMA_WIDGET_N + 2
-            right_margin = 3
-            pad = max(1, w - len(prefix) - widget_vis - right_margin)
-            lines.append(f"{prefix}{' ' * pad}{widget}")
+            for wl in _wave_grid(w, ph_elapsed):
+                lines.append(wl)
+            # Row 7: system resources
+            ram = _ram_str()
+            cpu = _cpu_str()
+            res_parts: List[str] = []
+            if ram:
+                res_parts.append(ram)
+            if cpu:
+                res_parts.append(cpu)
+            lines.append("  " + "  ·  ".join(res_parts) if res_parts else "")
+            # Row 8: completion count
+            count_str = f"  Completed: {self._global_done}/{self._global_n}"
+            if self._recent:
+                entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-3:]]
+                recent_line = count_str + "   ─   " + "   │   ".join(entries)
+                lines.append(recent_line[:w] if len(recent_line) > w else recent_line)
+            else:
+                lines.append(count_str)
+            return lines
 
         # Row 4 — global / total progress bar + elapsed + ETA
         g_elapsed = now - self._global_start
