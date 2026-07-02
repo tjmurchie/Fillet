@@ -59,15 +59,17 @@ _BOAT_DRIFT_AMP   = 3.0   # columns — max horizontal drift of boat
 _BOAT_DRIFT_OMEGA = 0.38  # rad/sec — period ≈ 16 s
 
 # Sea creatures: (emoji, visual_cols, spawn_weight, min_speed, max_speed, ansi_color)
+# Shark and octopus are extremely rare; common fish dominate.
 _CREATURE_TYPES: List[Tuple[str, int, float, float, float, int]] = [
     ("🐟", 2, 5.0, 1.5, 3.5,  39),   # common fish — blue
-    ("🐠", 2, 2.5, 2.0, 4.0, 214),   # tropical fish — orange
-    ("🐬", 2, 1.2, 3.0, 5.5, 111),   # dolphin — steel blue
-    ("🦈", 2, 0.4, 4.5, 7.0, 250),   # shark — light gray (rare, fast)
-    ("🐙", 2, 0.3, 0.4, 1.2, 135),   # octopus — purple (rare, slow)
+    ("🐠", 2, 2.0, 2.0, 4.0, 214),   # tropical fish — orange
+    ("🐬", 2, 0.6, 3.0, 5.5, 111),   # dolphin — steel blue
+    ("🦈", 2, 0.06, 4.5, 7.0, 250),  # shark — very rare, fast
+    ("🐙", 2, 0.04, 0.4, 1.2, 135),  # octopus — extremely rare, slow
 ]
-_MAX_CREATURES   = 3     # max simultaneous on-screen
-_SPAWN_INTERVAL  = 5.0   # avg seconds between creature spawns
+_PREDATORS = frozenset({"🦈"})        # chars that eat overlapping prey
+_MAX_CREATURES   = 2     # max simultaneous on-screen
+_SPAWN_INTERVAL  = 10.0  # avg seconds between creature spawns
 
 _REFRESH_SEC = 0.5       # animation refresh rate (seconds)
 
@@ -135,6 +137,12 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
     boat_col   = max(2, min(width - 4, boat_base + boat_drift))
     boat_row   = min(int(surf[boat_col]), n_rows - 2)
 
+    # Creature swim depth: slightly below the average wave surface so they
+    # stay in the water the majority of the time.  Visibility is gated below
+    # by comparing c.y against the actual surface at the creature's column —
+    # when a wave crest passes overhead the creature simply isn't drawn.
+    creature_depth = mid_row + 0.75
+
     # ── Update creature positions ─────────────────────────────────────────────
     live: List[_WaveCreature] = []
     for c in state.creatures:
@@ -144,19 +152,38 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
         # Discard if sunk below screen or far off either edge
         if c.y > n_rows + 0.5 or c.x < -(c.cols + 6) or c.x > width + 6:
             continue
-        # Trigger random dive (or automatic when creature swims off-screen)
+        # Dive only at edge exit or very rarely (not random pop-ups mid-screen)
         if not c.diving:
-            gone = (c.vx > 0 and c.x > width) or (c.vx < 0 and c.x < 0)
-            if gone or _random.random() < dt * 0.06:
+            gone = (c.vx > 0 and c.x >= width - 1) or (c.vx < 0 and c.x <= 0)
+            if gone or _random.random() < dt * 0.008:
                 c.diving     = True
-                c.dive_speed = _random.uniform(1.2, 2.8)
+                c.dive_speed = _random.uniform(1.5, 3.0)
         live.append(c)
     state.creatures = live
+
+    # ── Predator / boat eats prey ─────────────────────────────────────────────
+    # A predator (🦈) or the boat eats any prey within 2 columns of its position.
+    predator_x: List[Tuple[float, float]] = []   # (x_left, x_right) of each predator/boat
+    for c in state.creatures:
+        if c.char in _PREDATORS:
+            predator_x.append((c.x, c.x + c.cols))
+    # Boat counts as a catcher too
+    predator_x.append((float(boat_col), float(boat_col + 2)))
+
+    if predator_x:
+        survivors: List[_WaveCreature] = []
+        for c in state.creatures:
+            if c.char not in _PREDATORS:
+                cx0, cx1 = c.x, c.x + c.cols
+                if any(px0 < cx1 and px1 > cx0 for px0, px1 in predator_x):
+                    continue   # eaten — remove from list
+            survivors.append(c)
+        state.creatures = survivors
 
     # Spawn a new creature
     since_spawn = elapsed - state.last_spawn
     if (len(state.creatures) < _MAX_CREATURES
-            and since_spawn > _SPAWN_INTERVAL * _random.uniform(0.5, 1.5)):
+            and since_spawn > _SPAWN_INTERVAL * _random.uniform(0.6, 1.4)):
         state.last_spawn = elapsed
         total_w = sum(t[2] for t in _CREATURE_TYPES)
         pick    = _random.random() * total_w
@@ -170,8 +197,7 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
         goes_right = _random.random() < 0.5
         vx = _random.uniform(mn_spd, mx_spd) * (1 if goes_right else -1)
         x  = float(-cols) if goes_right else float(width)
-        y  = mid_row + _random.uniform(-0.05, 0.15)
-        state.creatures.append(_WaveCreature(char, cols, color, x, y, vx))
+        state.creatures.append(_WaveCreature(char, cols, color, x, creature_depth, vx))
 
     # ── Background character at (row, col) ────────────────────────────────────
     crest_chars = "≋~"
@@ -202,9 +228,14 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
     )
     for c in state.creatures:
         row = int(c.y)
-        col = int(c.x)
-        if 0 <= row < n_rows and 0 <= col <= width - c.cols:
-            fg[row].append((col, f"\033[38;5;{c.color}m{c.char}\033[0m", c.cols))
+        col = max(0, min(width - c.cols, int(c.x)))
+        if not (0 <= row < n_rows):
+            continue
+        # Only render if creature is at or below the wave surface at its column
+        # (prevents fish appearing in sky when a wave trough passes)
+        if c.y < surf[col]:
+            continue
+        fg[row].append((col, f"\033[38;5;{c.color}m{c.char}\033[0m", c.cols))
 
     # ── Render rows (background + foreground overlay) ─────────────────────────
     lines: List[str] = []
@@ -1447,14 +1478,12 @@ class LiveBatchDisplay:
         # appended to the right of rows 3-5.  Wave width is fixed so the left-side
         # text (timer, global bar, resources) remains fully readable.
         _WAVE_W = 32   # visual columns for the right-side wave panel
-        wave_panel: List[str] = []
         ph_elapsed = now - self._phase_start
-        if self._phase_n_samples == 0 and w > _WAVE_W + 20:
-            wave_panel = _wave_grid(_WAVE_W, ph_elapsed)
+        wave_panel: List[str] = _wave_grid(_WAVE_W, ph_elapsed) if w > _WAVE_W + 20 else []
 
         def _with_wave(left: str, wave_idx: int) -> str:
             """Return left text padded to (w - _WAVE_W) then wave row appended."""
-            if not wave_panel:
+            if not wave_panel or wave_idx >= len(wave_panel):
                 return left
             left_w = w - _WAVE_W
             return left[:left_w].ljust(left_w) + wave_panel[wave_idx]
