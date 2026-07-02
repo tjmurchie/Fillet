@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import math
 import os
+import random as _random
 import sys
 import threading
 import time
@@ -38,104 +39,191 @@ _FALLBACK_SEC = 30.0
 FOOTER_HEIGHT = 8  # lines reserved at bottom of terminal
 
 # ---------------------------------------------------------------------------
-# Ocean wave animation — multi-row sinusoidal wave with bobbing boat
+# Ocean wave animation — multi-row sinusoidal wave with bobbing boat + creatures
 # ---------------------------------------------------------------------------
-_WAVE_ROWS = 3         # rows used for the wave block inside the footer
+_WAVE_ROWS = 4          # rows used for the wave panel (row 8 gets the 4th)
 
-_WAVE_OMEGA_A = 0.30   # main wave spatial frequency (rad/char)
-_WAVE_OMEGA_B = 0.18   # second-harmonic spatial frequency
-_WAVE_SPEED_A = 1.2    # main wave scroll speed (rad/sec)
-_WAVE_SPEED_B = 0.75   # second-harmonic scroll speed
+_WAVE_OMEGA_A = 0.30    # main wave spatial frequency (rad/char)
+_WAVE_OMEGA_B = 0.18    # second-harmonic spatial frequency
+_WAVE_SPEED_A = 1.2     # main wave scroll speed (rad/sec)
+_WAVE_SPEED_B = 0.75    # second-harmonic scroll speed
 
-_WATER_DEEP  = 18      # ANSI-256 dark navy
-_WATER_MID   = 27      # ANSI-256 mid blue
-_WATER_SURF  = 39      # ANSI-256 lighter blue
-_WATER_FOAM  = 87      # ANSI-256 cyan-ish
-_WATER_CREST = 123     # ANSI-256 light cyan
-_BOAT_CHAR   = "⛵"    # 2-column wide emoji
+_WATER_DEEP  = 18       # ANSI-256 dark navy
+_WATER_MID   = 27       # ANSI-256 mid blue
+_WATER_SURF  = 39       # ANSI-256 lighter blue
+_WATER_FOAM  = 87       # ANSI-256 cyan-ish
+_WATER_CREST = 123      # ANSI-256 light cyan
+_BOAT_CHAR   = "⛵"     # 2-column wide emoji
 
-_REFRESH_SEC = 0.5     # animation refresh rate (seconds)
+_BOAT_DRIFT_AMP   = 3.0   # columns — max horizontal drift of boat
+_BOAT_DRIFT_OMEGA = 0.38  # rad/sec — period ≈ 16 s
+
+# Sea creatures: (emoji, visual_cols, spawn_weight, min_speed, max_speed, ansi_color)
+_CREATURE_TYPES: List[Tuple[str, int, float, float, float, int]] = [
+    ("🐟", 2, 5.0, 1.5, 3.5,  39),   # common fish — blue
+    ("🐠", 2, 2.5, 2.0, 4.0, 214),   # tropical fish — orange
+    ("🐬", 2, 1.2, 3.0, 5.5, 111),   # dolphin — steel blue
+    ("🦈", 2, 0.4, 4.5, 7.0, 250),   # shark — light gray (rare, fast)
+    ("🐙", 2, 0.3, 0.4, 1.2, 135),   # octopus — purple (rare, slow)
+]
+_MAX_CREATURES   = 3     # max simultaneous on-screen
+_SPAWN_INTERVAL  = 5.0   # avg seconds between creature spawns
+
+_REFRESH_SEC = 0.5       # animation refresh rate (seconds)
+
+
+class _WaveCreature:
+    __slots__ = ("char", "cols", "color", "x", "y", "vx", "diving", "dive_speed")
+
+    def __init__(self, char: str, cols: int, color: int,
+                 x: float, y: float, vx: float) -> None:
+        self.char  = char
+        self.cols  = cols
+        self.color = color
+        self.x     = float(x)
+        self.y     = float(y)
+        self.vx    = float(vx)   # cols/sec; positive = rightward
+        self.diving     = False
+        self.dive_speed = 0.0    # rows/sec when diving
+
+
+class _WaveAnimState:
+    def __init__(self) -> None:
+        self.creatures: List[_WaveCreature] = []
+        self.last_spawn    = 0.0
+        self.last_tick     = 0.0
+        self.initialized   = False
+
+
+_wave_anim = _WaveAnimState()
 
 
 def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str]:
     """Return n_rows ANSI-coloured strings forming a scrolling 2-D ocean wave.
 
-    Row 0 = top (sky / wave crests).  Row n_rows-1 = bottom (deep water).
-    A two-harmonic sine drives the surface height at every column; the boat
-    (⛵, 2-cols wide) is fixed at width//3 and bobs with that surface.
-
-    Characters used:
-      Above surface : space
-      At surface    : ≋ / ~   (crest; brighter at high crests)
-      Below surface : ▒ ▓ █   (shallow → deep; colour darkens with depth)
+    Row 0 = top (sky / crests).  Row n_rows-1 = bottom (deep water).
+    Two-harmonic sine drives the surface.  Boat drifts horizontally and bobs
+    vertically with the surface.  Sea creatures spawn from either edge, swim
+    at the surface, then randomly dive and disappear below.
     """
+    global _wave_anim
+    state = _wave_anim
+
+    if not state.initialized:
+        state.last_tick  = elapsed
+        state.last_spawn = elapsed
+        state.initialized = True
+    dt = min(elapsed - state.last_tick, 0.25)
+    state.last_tick = elapsed
+
     if n_rows < 2:
         n_rows = 2
-    boat_col = max(2, width // 3)
 
-    # Surface row for each column: float in [0, n_rows-1].
-    # Mean at 35 % from top; amplitude covers ±40 % of height.
-    mid_row = (n_rows - 1) * 0.35
-    amp     = (n_rows - 1) * 0.40
-
+    # ── Wave surface ──────────────────────────────────────────────────────────
+    mid_row = (n_rows - 1) * 0.38
+    amp     = (n_rows - 1) * 0.44
     surf: List[float] = []
     for x in range(width):
         v = (math.sin(_WAVE_OMEGA_A * x - _WAVE_SPEED_A * elapsed)
              + 0.45 * math.sin(_WAVE_OMEGA_B * x - _WAVE_SPEED_B * elapsed + 1.2))
-        v /= 1.45                              # normalise to ≈ [-1, 1]
+        v /= 1.45
         surf.append(max(0.0, min(float(n_rows - 1), mid_row + amp * v)))
 
-    # Boat sits on surface; cap so at least one water row remains below.
-    boat_row = min(int(surf[boat_col]), n_rows - 2)
+    # ── Boat position — horizontal drift + vertical surface-tracking ──────────
+    boat_base = max(4, width // 3)
+    boat_drift = int(_BOAT_DRIFT_AMP * math.sin(_BOAT_DRIFT_OMEGA * elapsed))
+    boat_col   = max(2, min(width - 4, boat_base + boat_drift))
+    boat_row   = min(int(surf[boat_col]), n_rows - 2)
 
+    # ── Update creature positions ─────────────────────────────────────────────
+    live: List[_WaveCreature] = []
+    for c in state.creatures:
+        c.x += c.vx * dt
+        if c.diving:
+            c.y += c.dive_speed * dt
+        # Discard if sunk below screen or far off either edge
+        if c.y > n_rows + 0.5 or c.x < -(c.cols + 6) or c.x > width + 6:
+            continue
+        # Trigger random dive (or automatic when creature swims off-screen)
+        if not c.diving:
+            gone = (c.vx > 0 and c.x > width) or (c.vx < 0 and c.x < 0)
+            if gone or _random.random() < dt * 0.06:
+                c.diving     = True
+                c.dive_speed = _random.uniform(1.2, 2.8)
+        live.append(c)
+    state.creatures = live
+
+    # Spawn a new creature
+    since_spawn = elapsed - state.last_spawn
+    if (len(state.creatures) < _MAX_CREATURES
+            and since_spawn > _SPAWN_INTERVAL * _random.uniform(0.5, 1.5)):
+        state.last_spawn = elapsed
+        total_w = sum(t[2] for t in _CREATURE_TYPES)
+        pick    = _random.random() * total_w
+        ctype   = _CREATURE_TYPES[0]
+        for t in _CREATURE_TYPES:
+            pick -= t[2]
+            if pick <= 0:
+                ctype = t
+                break
+        char, cols, _, mn_spd, mx_spd, color = ctype
+        goes_right = _random.random() < 0.5
+        vx = _random.uniform(mn_spd, mx_spd) * (1 if goes_right else -1)
+        x  = float(-cols) if goes_right else float(width)
+        y  = mid_row + _random.uniform(-0.05, 0.15)
+        state.creatures.append(_WaveCreature(char, cols, color, x, y, vx))
+
+    # ── Background character at (row, col) ────────────────────────────────────
     crest_chars = "≋~"
-    fill_chars  = "▒▓█"    # shallow → deep
+    fill_chars  = "▒▓█"
 
+    def _bg(row: int, col: int) -> str:
+        s     = surf[col]
+        s_int = int(s)
+        if row < s_int:
+            return " "
+        if row == s_int:
+            frac  = s - s_int
+            ci    = int(frac * 2) % 2
+            hf    = 1.0 - s / max(1, n_rows - 1)
+            color = (_WATER_CREST if hf > 0.60 else _WATER_FOAM if hf > 0.30
+                     else _WATER_SURF)
+            return f"\033[38;5;{color}m{crest_chars[ci]}\033[0m"
+        df    = (row - s) / max(0.1, (n_rows - 1) - s)
+        fi    = min(2, int(df * 3))
+        color = _WATER_SURF if df < 0.4 else _WATER_MID if df < 0.7 else _WATER_DEEP
+        return f"\033[38;5;{color}m{fill_chars[fi]}\033[0m"
+
+    # ── Foreground object map: fg[row] = [(col, ansi_str, visual_width), …] ──
+    fg: Dict[int, List[Tuple[int, str, int]]] = {r: [] for r in range(n_rows)}
+
+    fg[boat_row].append(
+        (boat_col, f"\033[38;5;231m{_BOAT_CHAR}\033[0m", 2)
+    )
+    for c in state.creatures:
+        row = int(c.y)
+        col = int(c.x)
+        if 0 <= row < n_rows and 0 <= col <= width - c.cols:
+            fg[row].append((col, f"\033[38;5;{c.color}m{c.char}\033[0m", c.cols))
+
+    # ── Render rows (background + foreground overlay) ─────────────────────────
     lines: List[str] = []
     for row in range(n_rows):
+        objs  = sorted(fg[row], key=lambda o: o[0])
         parts: List[str] = []
-        col = 0
-        while col < width:
-            s = surf[col]
-            is_boat = (col == boat_col)
-
-            if is_boat:
-                # ⛵ occupies 2 terminal columns
-                if row == boat_row:
-                    parts.append(f"\033[38;5;231m{_BOAT_CHAR}\033[0m")
-                elif row < boat_row:
-                    parts.append("  ")   # sky above boat
-                else:
-                    depth_frac = (row - s) / max(0.1, (n_rows - 1) - s)
-                    fi    = min(len(fill_chars) - 1, int(depth_frac * len(fill_chars)))
-                    color = (_WATER_SURF if depth_frac < 0.4
-                             else _WATER_MID if depth_frac < 0.7 else _WATER_DEEP)
-                    fc = fill_chars[fi]
-                    parts.append(f"\033[38;5;{color}m{fc}{fc}\033[0m")
-                col += 2
-            else:
-                s_int = int(s)
-                if row < s_int:
-                    # Sky — above surface
-                    parts.append(" ")
-                elif row == s_int:
-                    # Wave surface — crest character
-                    frac = s - s_int
-                    ci = int(frac * len(crest_chars)) % len(crest_chars)
-                    height_frac = 1.0 - s / max(1, n_rows - 1)
-                    color = (_WATER_CREST if height_frac > 0.60
-                             else _WATER_FOAM if height_frac > 0.30
-                             else _WATER_SURF)
-                    parts.append(f"\033[38;5;{color}m{crest_chars[ci]}\033[0m")
-                else:
-                    # Below surface — water fill, darker deeper
-                    depth_frac = (row - s) / max(0.1, (n_rows - 1) - s)
-                    fi    = min(len(fill_chars) - 1, int(depth_frac * len(fill_chars)))
-                    color = (_WATER_SURF if depth_frac < 0.4
-                             else _WATER_MID if depth_frac < 0.7 else _WATER_DEEP)
-                    parts.append(f"\033[38;5;{color}m{fill_chars[fi]}\033[0m")
+        col   = 0
+        for obj_col, obj_str, obj_w in objs:
+            if obj_col < col:
+                continue
+            while col < obj_col and col < width:
+                parts.append(_bg(row, col))
                 col += 1
-
+            if col < width:
+                parts.append(obj_str)
+                col += obj_w
+        while col < width:
+            parts.append(_bg(row, col))
+            col += 1
         lines.append("".join(parts))
 
     return lines
@@ -1118,8 +1206,14 @@ class LiveBatchDisplay:
         # Animation state (plasma wave during idle DB-build phases)
         self._anim_frame: int = 0
 
-        # DB build sub-stage label (shown in footer during Phase 2)
-        self._db_substage: str = ""
+        # DB build sub-stage label and step counter (shown in footer during DB-build phases).
+        # Each substage_cb call = one DB step completed.  Total = 3 steps:
+        #   0 → extracting sequences (blastdbcmd)
+        #   1 → building lastdb index
+        #   2 → building barcode index
+        #   3 → done
+        self._db_substage: str  = ""
+        self._db_steps_done: int = 0
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -1178,6 +1272,7 @@ class LiveBatchDisplay:
         """Update the sub-stage label shown in the footer during DB build phases."""
         with self._lock:
             self._db_substage = label
+            self._db_steps_done += 1   # each call = one step completed
             if self._is_tty:
                 self._draw_footer()
 
@@ -1380,16 +1475,25 @@ class LiveBatchDisplay:
             )
             lines.append(_with_wave(timer_line, 0))
 
-        # Row 4 — global / total progress bar + elapsed + ETA
+        # Row 4 — DB-build step progress (during DB build) or global sample bar
         g_elapsed = now - self._global_start
-        g_bar = _mini_bar(self._global_done, self._global_n, width=BAR_W)
-        g_eta = _eta_str(g_elapsed, self._global_done, self._global_n, self._phase_times)
-        g_line = (
-            f"  {'Total':<7}[{g_bar}]  {self._global_done}/{self._global_n}"
-            f"  elapsed: {_fmt_elapsed(g_elapsed)}"
-        )
-        if g_eta:
-            g_line += f"  {g_eta}"
+        if self._phase_n_samples == 0:
+            # Show how far along the DB build is (3 substage steps total).
+            db_steps = min(self._db_steps_done, 3)
+            db_bar   = _mini_bar(db_steps, 3, width=BAR_W)
+            g_line   = (
+                f"  {'DB Build':<7}[{db_bar}]  step {db_steps}/3"
+                f"  elapsed: {_fmt_elapsed(g_elapsed)}"
+            )
+        else:
+            g_bar = _mini_bar(self._global_done, self._global_n, width=BAR_W)
+            g_eta = _eta_str(g_elapsed, self._global_done, self._global_n, self._phase_times)
+            g_line = (
+                f"  {'Total':<7}[{g_bar}]  {self._global_done}/{self._global_n}"
+                f"  elapsed: {_fmt_elapsed(g_elapsed)}"
+            )
+            if g_eta:
+                g_line += f"  {g_eta}"
         lines.append(_with_wave(g_line, 1))
 
         # Row 5 — system resources
@@ -1418,8 +1522,8 @@ class LiveBatchDisplay:
         else:
             lines.append(count_str)
 
-        # Row 8 — blank padding
-        lines.append("")
+        # Row 8 — 4th wave row on right during DB build, otherwise blank
+        lines.append(_with_wave("", 3))
 
         return lines
 
