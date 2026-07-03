@@ -1,0 +1,190 @@
+"""Tests for the size-weighted, elapsed-aware batch ETA (fixes the 'frozen ETA'
+between sample completions)."""
+
+from fillet.batch_display import _eta_seconds, _eta_str, LiveBatchDisplay
+
+
+class TestEtaSeconds:
+    def test_none_before_any_completion(self):
+        # No finished work yet → not estimable ("warming up").
+        assert _eta_seconds(phase_elapsed=30.0, weight_done=0.0, weight_total=4.0) is None
+
+    def test_none_when_done(self):
+        assert _eta_seconds(phase_elapsed=100.0, weight_done=4.0, weight_total=4.0) is None
+
+    def test_none_when_no_total(self):
+        assert _eta_seconds(phase_elapsed=10.0, weight_done=0.0, weight_total=0.0) is None
+
+    def test_counts_down_as_current_item_runs(self):
+        # 2 of 4 equal items done in 100s (rate 0.02 work/s). As the 3rd item runs,
+        # the ETA must DECREASE, not sit frozen.
+        eta0 = _eta_seconds(phase_elapsed=100.0, weight_done=2.0, weight_total=4.0, cur_item_elapsed=0.0)
+        eta20 = _eta_seconds(phase_elapsed=120.0, weight_done=2.0, weight_total=4.0, cur_item_elapsed=20.0)
+        eta40 = _eta_seconds(phase_elapsed=140.0, weight_done=2.0, weight_total=4.0, cur_item_elapsed=40.0)
+        assert eta0 == 100.0
+        assert eta20 == 80.0
+        assert eta40 == 60.0
+        assert eta0 > eta20 > eta40  # monotonic countdown
+
+    def test_bigger_remaining_weight_gives_bigger_eta(self):
+        # Same throughput, more remaining work → longer ETA (handles uneven samples).
+        small = _eta_seconds(phase_elapsed=100.0, weight_done=100.0, weight_total=200.0)
+        big = _eta_seconds(phase_elapsed=100.0, weight_done=100.0, weight_total=1000.0)
+        assert big > small
+
+    def test_weighting_reflects_size_not_count(self):
+        # One small item done (weight 100) in 100s; a huge item (weight 900) remains.
+        # A count-based estimate would say "1 item ≈ 100s"; the weighted one must be ~900s.
+        eta = _eta_seconds(phase_elapsed=100.0, weight_done=100.0, weight_total=1000.0)
+        assert eta == 900.0
+
+    def test_never_negative(self):
+        # Current item overran the average badly → clamp at 0, not negative.
+        eta = _eta_seconds(phase_elapsed=1000.0, weight_done=2.0, weight_total=4.0, cur_item_elapsed=990.0)
+        assert eta == 0.0
+
+
+class TestEtaStr:
+    def test_warming_up_before_completion(self):
+        assert _eta_str(30.0, 0.0, 4.0) == "ETA: warming up..."
+
+    def test_empty_when_done(self):
+        assert _eta_str(100.0, 4.0, 4.0) == ""
+
+    def test_shows_estimate(self):
+        s = _eta_str(100.0, 2.0, 4.0, cur_item_elapsed=0.0)
+        assert s.startswith("ETA: ~") and "warming" not in s
+
+
+class TestDisplayWeightAccounting:
+    def test_weighted_phase_tracks_completed_size(self):
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp.set_sample_weights({"a": 100.0, "b": 300.0})
+        disp.set_phase(1, 3, "Screen", n_samples=2)
+        assert disp._weight_total == 400.0
+        assert disp._weight_done == 0.0
+
+        disp.sample_starting(1, "a")
+        assert disp._active_weight == 100.0
+        disp.sample_done("a", elapsed=10.0)
+        assert disp._weight_done == 100.0
+        assert disp._active_weight == 0.0
+
+        disp.sample_starting(2, "b")
+        assert disp._active_weight == 300.0
+        disp.sample_done("b", elapsed=30.0)
+        assert disp._weight_done == 400.0
+
+    def test_unweighted_fallback_counts_items(self):
+        disp = LiveBatchDisplay(n_samples=3, global_total=3, verbose=False)
+        disp.set_phase(1, 1, "Full", n_samples=3)
+        assert disp._weight_total == 3.0  # count-based fallback
+        disp.sample_starting(1, "x")
+        assert disp._active_weight == 1.0
+        disp.sample_done("x", elapsed=5.0)
+        assert disp._weight_done == 1.0
+
+    def test_failed_sample_still_advances_weight(self):
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp.set_sample_weights({"a": 100.0, "b": 300.0})
+        disp.set_phase(1, 3, "Screen", n_samples=2)
+        disp.sample_starting(1, "a")
+        disp.sample_failed("a")
+        assert disp._weight_done == 100.0  # failed work still counts as "processed"
+        assert disp._active_weight == 0.0
+
+    def test_unlisted_sample_uses_mean_weight(self):
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp.set_sample_weights({"a": 100.0, "b": 300.0})  # mean 200
+        disp.set_phase(1, 3, "Screen", n_samples=2)
+        disp.sample_starting(1, "unlisted")
+        assert disp._active_weight == 200.0  # mean, not zero
+
+
+class TestStageIndexMatchesLog:
+    """The footer 'Stage' row must show the 1-indexed sample being worked on
+    (matching the scrolling log's '[idx/n]'), not the completed count — otherwise
+    it reads one behind (footer '3/6' while the log says '[4/6] screening')."""
+
+    def _stage_line(self, disp):
+        for ln in disp._build_footer_lines(120):
+            if "Stage" in ln:
+                return ln
+        return ""
+
+    def test_stage_shows_current_sample_while_active(self):
+        disp = LiveBatchDisplay(n_samples=6, global_total=12, verbose=False)
+        disp.set_phase(1, 3, "Screen", n_samples=6)
+        # 3 samples completed, now working on the 4th.
+        for i in range(1, 4):
+            disp.sample_starting(i, f"s{i}")
+            disp.sample_done(f"s{i}", elapsed=10.0)
+        disp.sample_starting(4, "s4")
+        assert disp._phase_done == 3           # 3 actually completed
+        assert disp._active_idx == 4
+        assert "4/6" in self._stage_line(disp)  # footer matches the log's "[4/6]"
+
+    def test_stage_shows_completed_between_samples(self):
+        disp = LiveBatchDisplay(n_samples=6, global_total=12, verbose=False)
+        disp.set_phase(1, 3, "Screen", n_samples=6)
+        for i in range(1, 4):
+            disp.sample_starting(i, f"s{i}")
+            disp.sample_done(f"s{i}", elapsed=10.0)
+        # No sample active (between completions) → show the completed count.
+        assert "3/6" in self._stage_line(disp)
+
+    def test_stage_zero_before_first_sample(self):
+        disp = LiveBatchDisplay(n_samples=6, global_total=12, verbose=False)
+        disp.set_phase(1, 3, "Screen", n_samples=6)
+        assert "0/6" in self._stage_line(disp)
+
+
+class TestCompletedLineFits:
+    """The 'Completed: …' checklist must pack only COMPLETE entries that fit before
+    the right-side wave panel — never cut an entry mid-text (the reported overwrite)."""
+
+    def test_empty_recent_shows_count_only(self):
+        from fillet.batch_display import _completed_line
+        assert _completed_line("  Completed: 0/6", [], avail=200) == "  Completed: 0/6"
+
+    def test_wide_fits_all_entries_complete(self):
+        from fillet.batch_display import _completed_line
+        recent = [("s1", "10s"), ("s2", "20s"), ("s3", "30s")]
+        line = _completed_line("  Completed: 3/12", recent, avail=200)
+        for lid, right in recent:
+            assert f"✓ {lid}  {right}" in line   # every entry present in full
+        assert len(line) <= 200                   # never exceeds available width
+
+    def test_tight_width_prefers_newest_and_never_cuts(self):
+        count_str = "  Completed: 1/6"
+        recent = [("old", "1s"), ("mid", "2s"), ("new", "3s")]
+        from fillet.batch_display import _completed_line
+        prefix = count_str + "   ─   "
+        avail = len(prefix) + len("✓ new  3s")    # room for exactly one (the newest)
+        line = _completed_line(count_str, recent, avail)
+        assert "✓ new  3s" in line
+        assert "mid" not in line and "old" not in line
+        assert len(line) <= avail
+
+    def test_no_entry_fits_falls_back_to_count(self):
+        from fillet.batch_display import _completed_line
+        recent = [("some_long_library_name", "12m34s")]
+        line = _completed_line("  Completed: 5/6", recent, avail=20)  # too small for any entry
+        assert line == "  Completed: 5/6"
+
+    def test_footer_row6_stays_left_of_wave(self):
+        # End-to-end: with a wave panel present, the visible checklist text must not
+        # run past (terminal_width - wave_width).
+        from fillet.batch_display import LiveBatchDisplay, _WAVE_W
+        disp = LiveBatchDisplay(n_samples=6, global_total=12, verbose=False)
+        disp.set_phase(1, 3, "Screen", n_samples=6)
+        for i in range(1, 5):
+            disp.sample_starting(i, f"garg_sample_{i}")
+            disp.sample_done(f"garg_sample_{i}", elapsed=90.0 + i, reads=200000, taxa=150)
+        w = 160
+        row = next(ln for ln in disp._build_footer_lines(w) if "Completed:" in ln)
+        # Strip ANSI (the wave panel) then check the plain-text checklist ends before
+        # the wave column (w - _WAVE_W).
+        import re
+        left = re.split(r"\033\[", row, maxsplit=1)[0].rstrip()
+        assert len(left) <= (w - _WAVE_W)

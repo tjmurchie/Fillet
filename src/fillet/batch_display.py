@@ -36,12 +36,15 @@ _RECENT_MAX = 5
 _BURNIN = 1
 _REFRESH_SEC = 0.5
 _FALLBACK_SEC = 30.0
-FOOTER_HEIGHT = 8  # lines reserved at bottom of terminal (8 = 4 wave rows + border + blank)
+FOOTER_HEIGHT = 8  # lines: top sep + 5 wave-augmented rows (label/bars/res/checklist) + bottom sep + blank
+_WAVE_W = 32       # visual columns the right-side wave panel occupies on rows 3-6
 
 # ---------------------------------------------------------------------------
 # Ocean wave animation — multi-row sinusoidal wave with bobbing boat + creatures
 # ---------------------------------------------------------------------------
-_WAVE_ROWS = 4          # rows in the wave panel; all four appear in the footer
+_WAVE_ROWS = 5          # rows in the wave panel (footer lines 1-5)
+_SKY_ROWS  = 1          # of those, this many top rows are pure sky (birds/clouds);
+                        # the water keeps its original height, just shifted down
 
 _WAVE_OMEGA_A = 0.30    # main wave spatial frequency (rad/char)
 _WAVE_OMEGA_B = 0.18    # second-harmonic spatial frequency
@@ -68,7 +71,35 @@ _CREATURE_TYPES: List[Tuple[str, int, float, float, float, int]] = [
 ]
 _PREDATORS = frozenset({"🦈"})
 _MAX_CREATURES   = 2
-_SPAWN_INTERVAL  = 10.0   # avg seconds between spawns
+_SPAWN_INTERVAL  = 14.0   # avg seconds between fish spawns — lively (capped at _MAX_CREATURES)
+
+# Birds: (emoji, visual_cols, ansi_color).  Very rare fly-throughs across the sky
+# (rendered in the top row only) — they glide edge-to-edge and never touch water.
+_BIRD_TYPES: List[Tuple[str, int, int]] = [
+    ("🐦", 2, 250),   # small bird — the usual sighting
+    ("🦅", 2, 180),   # eagle — rarer
+]
+_BIRD_WEIGHTS        = (5.0, 1.0)   # relative pick weights, aligned with _BIRD_TYPES
+_MAX_BIRDS           = 1            # at most one bird aloft at a time
+_BIRD_SPAWN_INTERVAL = 30.0         # avg seconds between birds — lively default
+
+# Bird food-web interactions (all by horizontal overlap near the surface/sky line):
+#   • a bird snatches small fish riding at / leaping above the surface
+#   • a breaching shark or dolphin can catch a low-flying bird
+_BIRD_PREY       = frozenset({"🐟", "🐠"})   # fish a bird will snatch
+_BIRD_PREDATORS  = frozenset({"🦈", "🐬"})   # leap out of the water to catch a bird
+
+# Clouds: slow, ambient sky drift across the top row(s).  Purely decorative — they
+# don't collide with anything.  More frequent than birds but still occasional.
+# NOTE: use only variation-selector-FREE, unambiguous 2-column glyphs here — a glyph
+# like "☁️" (U+2601 U+FE0F) renders the VS16 as a stray white "tofu" box on some
+# terminals, which looked like a flickering artifact next to the clouds.
+_CLOUD_TYPES: List[Tuple[str, int, int]] = [
+    ("⛅", 2, 250),   # sun behind cloud (no variation selector → renders cleanly)
+]
+_CLOUD_WEIGHTS        = (1.0,)
+_MAX_CLOUDS           = 2
+_CLOUD_SPAWN_INTERVAL = 12.0        # avg seconds between clouds — lively default (see below)
 
 _REFRESH_SEC = 0.5
 
@@ -110,7 +141,11 @@ class _WaveCreature:
 class _WaveAnimState:
     def __init__(self) -> None:
         self.creatures: List[_WaveCreature] = []
+        self.birds: List[_WaveCreature] = []
+        self.clouds: List[_WaveCreature] = []
         self.last_spawn  = 0.0
+        self.last_bird_spawn = 0.0
+        self.last_cloud_spawn = 0.0
         self.last_tick   = 0.0
         self.initialized = False
 
@@ -132,6 +167,8 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
     if not state.initialized:
         state.last_tick  = elapsed
         state.last_spawn = elapsed
+        state.last_bird_spawn = elapsed
+        state.last_cloud_spawn = elapsed
         state.initialized = True
     dt = min(elapsed - state.last_tick, 0.25)
     state.last_tick = elapsed
@@ -140,14 +177,19 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
         n_rows = 2
 
     # ── Wave surface ──────────────────────────────────────────────────────────
-    mid_row = (n_rows - 1) * 0.38
-    amp     = (n_rows - 1) * 0.44
+    # The water keeps its original amplitude but is positioned so the crests peak
+    # right AT the sky boundary and never rise into the top _SKY_ROWS row(s) — that
+    # space stays clear for birds/clouds.  (v ∈ [-1, 1], so crest = mid_row - amp.)
+    water_rows = max(2, n_rows - _SKY_ROWS)
+    amp     = (water_rows - 1) * 0.44
+    mid_row = float(_SKY_ROWS) + amp
     surf: List[float] = []
     for x in range(width):
         v = (math.sin(_WAVE_OMEGA_A * x - _WAVE_SPEED_A * elapsed)
              + 0.45 * math.sin(_WAVE_OMEGA_B * x - _WAVE_SPEED_B * elapsed + 1.2))
         v /= 1.45
-        surf.append(max(0.0, min(float(n_rows - 1), mid_row + amp * v)))
+        # Floor the surface at the sky boundary so a wave never reaches row 0.
+        surf.append(max(float(_SKY_ROWS), min(float(n_rows - 1), mid_row + amp * v)))
 
     # Typical creature swim depth (used for spawn targeting)
     creature_depth = mid_row + 0.8
@@ -157,6 +199,10 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
     boat_drift = int(_BOAT_DRIFT_AMP * math.sin(_BOAT_DRIFT_OMEGA * elapsed))
     boat_col   = max(2, min(width - 4, boat_base + boat_drift))
     boat_row   = min(int(surf[boat_col]), n_rows - 2)
+
+    # Snapshot bird spans (from the previous frame) so a shark/dolphin can decide to
+    # breach and lunge at a low-flying bird overhead this frame.
+    prev_bird_spans: List[Tuple[float, float]] = [(b.x, b.x + b.cols) for b in state.birds]
 
     # ── Update creatures ──────────────────────────────────────────────────────
     live: List[_WaveCreature] = []
@@ -188,8 +234,14 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
             # Normal swimming: sinusoidal vertical bob, clamped at wave surface
             y_new = c.base_y + c.y_amp * math.sin(c.y_phase)
             if y_new < surf_y:
-                # Would breach surface: rarely jump, otherwise ride the surface
-                if _random.random() < 0.005:         # ~0.5% per frame → rare
+                # Would breach surface: rarely jump, otherwise ride the surface.
+                # A shark/dolphin with a bird overhead leaps far more eagerly.
+                jump_chance = 0.005                  # ~0.5% per frame → rare
+                if c.char in _BIRD_PREDATORS and prev_bird_spans:
+                    lunge0, lunge1 = c.x - 2, c.x + c.cols + 2
+                    if any(bx0 < lunge1 and bx1 > lunge0 for bx0, bx1 in prev_bird_spans):
+                        jump_chance = 0.35           # lunge at the low-flying bird
+                if _random.random() < jump_chance:
                     c.jumping = True
                     c.jump_vy = -2.0                 # initial upward pop
                     c.y       = surf_y
@@ -227,6 +279,38 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
                     continue  # eaten
             survivors.append(c)
         state.creatures = survivors
+
+    # ── Update birds (glide straight across the top sky row) ───────────────────
+    live_birds: List[_WaveCreature] = []
+    for b in state.birds:
+        b.x += b.vx * dt
+        if -(b.cols + 6) < b.x < width + 6:          # cull once fully off either edge
+            live_birds.append(b)
+    state.birds = live_birds
+
+    # ── Bird ⇄ creature collisions ─────────────────────────────────────────────
+    if state.birds:
+        # A breaching shark/dolphin snatches a low bird out of the air.
+        leapers = [(c.x, c.x + c.cols) for c in state.creatures
+                   if c.char in _BIRD_PREDATORS and c.jumping]
+        if leapers:
+            state.birds = [
+                b for b in state.birds
+                if not any(lx0 < b.x + b.cols and lx1 > b.x for lx0, lx1 in leapers)
+            ]
+        # A surviving bird snatches small fish riding at / leaping above the surface.
+        if state.birds:
+            bird_spans = [(b.x, b.x + b.cols) for b in state.birds]
+            kept: List[_WaveCreature] = []
+            for c in state.creatures:
+                if c.char in _BIRD_PREY:
+                    sc = max(0, min(width - 1, int(c.x)))
+                    at_surface = c.jumping or c.y <= surf[sc] + 0.3
+                    if at_surface and any(bx0 < c.x + c.cols and bx1 > c.x
+                                          for bx0, bx1 in bird_spans):
+                        continue  # snatched by the bird from above
+                kept.append(c)
+            state.creatures = kept
 
     # ── Spawn ─────────────────────────────────────────────────────────────────
     since_spawn = elapsed - state.last_spawn
@@ -268,6 +352,59 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
             vx, vy, y_amp, y_freq,
         ))
 
+    # ── Spawn birds: rare sky fly-throughs (updated + collided above) ──────────
+    since_bird = elapsed - state.last_bird_spawn
+    if (len(state.birds) < _MAX_BIRDS
+            and since_bird > _BIRD_SPAWN_INTERVAL * _random.uniform(0.7, 1.6)):
+        state.last_bird_spawn = elapsed
+        total_bw = sum(_BIRD_WEIGHTS)
+        pick_b   = _random.random() * total_bw
+        b_idx    = 0
+        for i, wgt in enumerate(_BIRD_WEIGHTS):
+            pick_b -= wgt
+            if pick_b <= 0:
+                b_idx = i
+                break
+        b_char, b_cols, b_color = _BIRD_TYPES[b_idx]
+        goes_right = _random.random() < 0.5
+        b_x  = float(-b_cols) if goes_right else float(width)
+        b_vx = _random.uniform(4.0, 7.0) * (1 if goes_right else -1)   # birds glide fast
+        state.birds.append(_WaveCreature(
+            b_char, b_cols, b_color,
+            b_x, 0.0, 0.0,        # y = 0 → top (sky) row
+            b_vx, 0.0, 0.0, 0.0,  # no vertical motion / bob / dive
+        ))
+
+    # ── Clouds: slow ambient drift across the top sky row (purely decorative) ──
+    live_clouds: List[_WaveCreature] = []
+    for cl in state.clouds:
+        cl.x += cl.vx * dt
+        if -(cl.cols + 8) < cl.x < width + 8:
+            live_clouds.append(cl)
+    state.clouds = live_clouds
+
+    since_cloud = elapsed - state.last_cloud_spawn
+    if (len(state.clouds) < _MAX_CLOUDS
+            and since_cloud > _CLOUD_SPAWN_INTERVAL * _random.uniform(0.6, 1.5)):
+        state.last_cloud_spawn = elapsed
+        total_cw = sum(_CLOUD_WEIGHTS)
+        pick_c   = _random.random() * total_cw
+        c_idx    = 0
+        for i, wgt in enumerate(_CLOUD_WEIGHTS):
+            pick_c -= wgt
+            if pick_c <= 0:
+                c_idx = i
+                break
+        cl_char, cl_cols, cl_color = _CLOUD_TYPES[c_idx]
+        goes_right = _random.random() < 0.5
+        cl_x  = float(-cl_cols) if goes_right else float(width)
+        cl_vx = _random.uniform(0.8, 2.0) * (1 if goes_right else -1)   # slow drift
+        state.clouds.append(_WaveCreature(
+            cl_char, cl_cols, cl_color,
+            cl_x, 0.0, 0.0,
+            cl_vx, 0.0, 0.0, 0.0,
+        ))
+
     # ── Background character at (row, col) ────────────────────────────────────
     crest_chars = "≋~"
     fill_chars  = "▒▓█"
@@ -294,15 +431,32 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
 
     fg[boat_row].append((boat_col, f"\033[38;5;231m{_BOAT_CHAR}\033[0m", 2))
 
+    # Render at the object's TRUE column and skip it while any part is off-screen —
+    # do NOT clamp to the edge, or a slow mover (a drifting cloud) sits pinned at the
+    # left/right edge for many frames before appearing to move.
+    def _onscreen_col(x: float, cols: int) -> Optional[int]:
+        c = int(x)
+        return c if 0 <= c <= width - cols else None
+
     for c in state.creatures:
         row = int(c.y)
-        col = max(0, min(width - c.cols, int(c.x)))
-        if not (0 <= row < n_rows):
+        col = _onscreen_col(c.x, c.cols)
+        if col is None or not (0 <= row < n_rows):
             continue
         # Hidden beneath wave surface unless jumping above it
         if c.y < surf[col] and not c.jumping:
             continue
         fg[row].append((col, f"\033[38;5;{c.color}m{c.char}\033[0m", c.cols))
+
+    # Clouds and birds live in the top sky row(s), above the wave — never in water.
+    for cl in state.clouds:
+        col = _onscreen_col(cl.x, cl.cols)
+        if col is not None:
+            fg[0].append((col, f"\033[38;5;{cl.color}m{cl.char}\033[0m", cl.cols))
+    for b in state.birds:
+        col = _onscreen_col(b.x, b.cols)
+        if col is not None:
+            fg[0].append((col, f"\033[38;5;{b.color}m{b.char}\033[0m", b.cols))
 
     # ── Render ────────────────────────────────────────────────────────────────
     lines: List[str] = []
@@ -393,13 +547,65 @@ def _get_tool_version(binary: str) -> str:
     return ""
 
 
-def _eta_str(elapsed: float, done: int, total: int, times: List[float]) -> str:
-    if done <= 0 or total <= done:
+def _eta_seconds(phase_elapsed: float, weight_done: float, weight_total: float,
+                 cur_item_elapsed: float = 0.0) -> Optional[float]:
+    """Return the estimated seconds remaining for the current sample phase, or None
+    if not yet estimable (no item finished) or already done.
+
+    Throughput is measured over *finished* items only (``phase_elapsed`` minus the
+    in-progress item's elapsed), projected over the remaining work, then the
+    in-progress item's already-spent time is subtracted so the estimate counts
+    DOWN as that item runs instead of freezing at ``avg * remaining``.
+    """
+    if weight_total <= 0 or weight_done <= 0 or weight_done >= weight_total:
+        return None
+    completed_elapsed = max(1e-6, phase_elapsed - cur_item_elapsed)
+    rate = weight_done / completed_elapsed          # work per second over finished items
+    if rate <= 0:
+        return None
+    return max(0.0, (weight_total - weight_done) / rate - cur_item_elapsed)
+
+
+def _eta_str(phase_elapsed: float, weight_done: float, weight_total: float,
+             cur_item_elapsed: float = 0.0) -> str:
+    """Elapsed-aware, work-weighted ETA string that counts DOWN between completions.
+
+    ``weight_done`` / ``weight_total`` measure completed vs. total work — input
+    FASTQ bytes when known (so uneven sample sizes are handled), else 1 per item.
+    """
+    if weight_total <= 0 or weight_done >= weight_total:
         return ""
-    if len(times) < _BURNIN:
+    secs = _eta_seconds(phase_elapsed, weight_done, weight_total, cur_item_elapsed)
+    if secs is None:
         return "ETA: warming up..."
-    avg = sum(times) / len(times)
-    return f"ETA: ~{_fmt_elapsed(avg * (total - done))}"
+    return f"ETA: ~{_fmt_elapsed(secs)}"
+
+
+def _completed_line(count_str: str, recent: List[Tuple[str, str]], avail: int) -> str:
+    """Build the 'Completed: …' footer row, packing as many *complete* checkmark
+    entries (newest first) as fit within *avail* columns.
+
+    This keeps the running checklist from extending into the right-side wave-panel
+    space, so the animation never overwrites/cuts an entry mid-text.  Falls back to
+    just the count when even one entry won't fit.
+    """
+    if not recent:
+        return count_str
+    prefix = count_str + "   ─   "
+    sep = "   │   "
+    chosen: List[str] = []
+    used = len(prefix)
+    for lid, right in reversed(recent):          # newest completions first
+        entry = f"✓ {lid}  {right}"
+        extra = len(entry) + (len(sep) if chosen else 0)
+        if used + extra > avail:
+            break
+        chosen.append(entry)
+        used += extra
+    if not chosen:
+        return count_str
+    chosen.reverse()                              # restore chronological order
+    return prefix + sep.join(chosen)
 
 
 # ---------------------------------------------------------------------------
@@ -1278,6 +1484,7 @@ class LiveBatchDisplay:
         self._active_lib_id: Optional[str] = None
         self._active_stage: str = ""
         self._active_t0: float = 0.0
+        self._active_idx: int = 0   # 1-indexed position of the in-progress sample
 
         # Recent completions: (lib_id, right_label)
         self._recent: List[Tuple[str, str]] = []
@@ -1296,6 +1503,13 @@ class LiveBatchDisplay:
         self._global_n: int = global_total if global_total > 0 else n_samples
         self._total_reads: int = 0   # accumulates within current phase
         self._total_taxa: int = 0
+
+        # Work-weighted ETA: per-sample weights (input FASTQ bytes, optional), plus
+        # the completed/total/in-progress weight tracked within the current phase.
+        self._sample_weights: Dict[str, float] = {}
+        self._weight_total: float = 0.0
+        self._weight_done: float = 0.0
+        self._active_weight: float = 0.0
 
         # Differential redraw cache
         self._last_lines: List[str] = []
@@ -1319,6 +1533,8 @@ class LiveBatchDisplay:
         if not self._verbose:
             return
         if self._is_tty:
+            self._tty_out.write("\033[?25l")        # hide cursor: otherwise it blinks as a
+            self._tty_out.flush()                   # white block darting through the footer
             self._setup_scroll_region()
             with self._lock:
                 self._draw_footer()
@@ -1330,11 +1546,12 @@ class LiveBatchDisplay:
         if self._thread:
             self._thread.join(timeout=3)
         if self._is_tty:
-            # Final footer draw then restore full scroll region
+            # Final footer draw then restore full scroll region + cursor
             with self._lock:
                 self._draw_footer(final=True)
             self._tty_out.write("\033[r")           # reset scroll region
             self._tty_out.write(f"\033[{self._scroll_bottom + FOOTER_HEIGHT};1H\n")
+            self._tty_out.write("\033[?25h")        # restore cursor
             self._tty_out.flush()
         elif self._verbose:
             self._print_fallback()
@@ -1357,14 +1574,32 @@ class LiveBatchDisplay:
             self._phase_done = 0
             self._phase_start = time.time()
             self._phase_times = []
+            # Reset per-phase work-weight accounting for the ETA.
+            self._weight_done = 0.0
+            self._active_weight = 0.0
+            if self._phase_n_samples > 0 and self._sample_weights:
+                self._weight_total = float(sum(self._sample_weights.values()))
+            else:
+                self._weight_total = float(self._phase_n_samples)
             self._recent = []
             self._total_reads = 0
             self._total_taxa = 0
             self._last_lines = []   # force full redraw on phase change
             self._db_substage = ""  # clear sub-stage label from previous phase
             self._anim_frame = 0
+            self._active_idx = 0
             if self._is_tty:
                 self._draw_footer()
+
+    def set_sample_weights(self, weights: Dict[str, float]) -> None:
+        """Provide per-sample work weights (e.g. input FASTQ byte sizes) for a
+        size-aware ETA that handles uneven sample sizes.  Optional: without it the
+        ETA weights every sample equally (1 each).  Must be called before the first
+        sample phase so ``set_phase`` can pick up the total."""
+        with self._lock:
+            self._sample_weights = {k: float(v) for k, v in weights.items() if v and v > 0}
+            if self._phase_n_samples > 0 and self._sample_weights:
+                self._weight_total = float(sum(self._sample_weights.values()))
 
     def set_db_substage(self, label: str) -> None:
         """Update the sub-stage label shown in the footer during DB build phases."""
@@ -1379,6 +1614,14 @@ class LiveBatchDisplay:
             self._active_lib_id = lib_id
             self._active_stage = "starting"
             self._active_t0 = time.time()
+            self._active_idx = idx   # match the "[idx/n]" shown in the scrolling log
+            if self._sample_weights:
+                # Fall back to the mean known weight for an unlisted sample so it
+                # never contributes zero work (which would distort the throughput).
+                _mean_w = sum(self._sample_weights.values()) / len(self._sample_weights)
+                self._active_weight = self._sample_weights.get(lib_id, _mean_w)
+            else:
+                self._active_weight = 1.0
             if self._is_tty:
                 self._draw_footer()
 
@@ -1406,6 +1649,8 @@ class LiveBatchDisplay:
             self._phase_times.append(elapsed)
             self._phase_done += 1
             self._global_done += 1
+            self._weight_done += self._active_weight
+            self._active_weight = 0.0
             self._total_reads += reads
             self._total_taxa += taxa
             self._active_lib_id = None
@@ -1421,6 +1666,8 @@ class LiveBatchDisplay:
             if len(self._recent) > _RECENT_MAX:
                 self._recent.pop(0)
             self._phase_done += 1
+            self._weight_done += self._active_weight
+            self._active_weight = 0.0
             self._active_lib_id = None
             self._active_stage = ""
             if self._is_tty:
@@ -1527,24 +1774,10 @@ class LiveBatchDisplay:
         # Row 1 — top separator
         lines: List[str] = [sep]
 
-        # Row 2 — stage label + active sample combined on one line
-        if self._phase_n:
-            stage_label = f"  Phase {self._phase_n}/{self._phase_total}  {self._phase_label}"
-        else:
-            stage_label = "  Initializing ..."
-        if self._active_lib_id and not final:
-            active_elapsed = _fmt_elapsed(now - self._active_t0)
-            stage_str = f"  {self._active_stage}" if self._active_stage else ""
-            active_part = f"   ▶ {self._active_lib_id}{stage_str}  [{active_elapsed}]"
-            combined = stage_label + active_part
-            lines.append(combined[:w])
-        else:
-            lines.append(stage_label)
-
-        # During the DB-build phase pre-compute a 3-row wave panel that will be
-        # appended to the right of rows 3-5.  Wave width is fixed so the left-side
-        # text (timer, global bar, resources) remains fully readable.
-        _WAVE_W = 32   # visual columns for the right-side wave panel
+        # Pre-compute the 5-row wave panel appended to the right of rows 2-6.  Row 0
+        # of the panel is the sky lane (where birds fly), sitting beside the stage
+        # label; rows 1-4 sit beside the bars/resources/checklist.  Wave width
+        # (_WAVE_W) is fixed so the left-side text has a known column budget.
         ph_elapsed = now - self._phase_start
         wave_panel: List[str] = _wave_grid(_WAVE_W, ph_elapsed) if w > _WAVE_W + 20 else []
 
@@ -1555,22 +1788,39 @@ class LiveBatchDisplay:
             left_w = w - _WAVE_W
             return left[:left_w].ljust(left_w) + wave_panel[wave_idx]
 
-        # Row 3 — current stage progress bar (or running timer during DB build)
+        # Row 2 — stage label + active sample; sky lane (wave row 0) on the right.
+        if self._phase_n:
+            stage_label = f"  Phase {self._phase_n}/{self._phase_total}  {self._phase_label}"
+        else:
+            stage_label = "  Initializing ..."
+        if self._active_lib_id and not final:
+            active_elapsed = _fmt_elapsed(now - self._active_t0)
+            stage_str = f"  {self._active_stage}" if self._active_stage else ""
+            active_part = f"   ▶ {self._active_lib_id}{stage_str}  [{active_elapsed}]"
+            stage_label = stage_label + active_part
+        lines.append(_with_wave(stage_label, 0))
+
+        # Row 3 — current stage progress bar (or running timer during DB build).
+        # Show the 1-indexed position of the sample being worked on (matching the
+        # scrolling log's "[idx/n]"), not the completed count — otherwise the footer
+        # reads one behind the log (e.g. "3/6" while the log says "[4/6] screening").
         if self._phase_n_samples > 0:
-            ph_bar = _mini_bar(self._phase_done, self._phase_n_samples, width=BAR_W)
+            cur = self._active_idx if (self._active_lib_id and self._active_idx) else self._phase_done
+            cur = min(max(cur, 0), self._phase_n_samples)
+            ph_bar = _mini_bar(cur, self._phase_n_samples, width=BAR_W)
             reads_str = f"  {self._total_reads:,} reads" if self._total_reads else ""
             taxa_str = f"  {self._total_taxa:,} taxa" if self._total_taxa else ""
             stage_line = (
-                f"  {'Stage':<7}[{ph_bar}]  {self._phase_done}/{self._phase_n_samples}"
+                f"  {'Stage':<7}[{ph_bar}]  {cur}/{self._phase_n_samples}"
                 f"{reads_str}{taxa_str}"
             )
-            lines.append(_with_wave(stage_line, 0))
+            lines.append(_with_wave(stage_line, 1))
         else:
             substage_str = f"  {self._db_substage}" if self._db_substage else ""
             timer_line = (
                 f"  {'Stage':<7}  running  [{_fmt_elapsed(ph_elapsed)}]{substage_str}"
             )
-            lines.append(_with_wave(timer_line, 0))
+            lines.append(_with_wave(timer_line, 1))
 
         # Row 4 — DB-build step progress (during DB build) or global sample bar
         g_elapsed = now - self._global_start
@@ -1584,14 +1834,17 @@ class LiveBatchDisplay:
             )
         else:
             g_bar = _mini_bar(self._global_done, self._global_n, width=BAR_W)
-            g_eta = _eta_str(g_elapsed, self._global_done, self._global_n, self._phase_times)
+            # ETA is scoped to the current sample phase (when it will finish) and is
+            # elapsed-aware, so it counts down between completions rather than freezing.
+            cur_item_elapsed = (now - self._active_t0) if (self._active_lib_id and self._active_t0) else 0.0
+            g_eta = _eta_str(ph_elapsed, self._weight_done, self._weight_total, cur_item_elapsed)
             g_line = (
                 f"  {'Total':<7}[{g_bar}]  {self._global_done}/{self._global_n}"
                 f"  elapsed: {_fmt_elapsed(g_elapsed)}"
             )
             if g_eta:
                 g_line += f"  {g_eta}"
-        lines.append(_with_wave(g_line, 1))
+        lines.append(_with_wave(g_line, 2))
 
         # Row 5 — system resources
         ram = _ram_str()
@@ -1602,19 +1855,15 @@ class LiveBatchDisplay:
         if cpu:
             res_parts.append(cpu)
         res_line = "  " + "  ·  ".join(res_parts) if res_parts else ""
-        lines.append(_with_wave(res_line, 2))
+        lines.append(_with_wave(res_line, 3))
 
-        # Row 6 — completion count on left; deep-water wave[3] on right.
+        # Row 6 — completion count on left; deep-water wave[4] on right.  Pack only
+        # as many *complete* checkmark entries as fit before the wave panel begins,
+        # so the animation never cuts an entry mid-text.
         count_str = f"  Completed: {self._global_done}/{self._global_n}"
-        if self._recent:
-            entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-5:]]
-            count_line = count_str + "   ─   " + "   │   ".join(entries)
-            if len(count_line) > w - _WAVE_W:
-                entries = [f"✓ {lid}  {right}" for lid, right in self._recent[-3:]]
-                count_line = count_str + "   ─   " + "   │   ".join(entries)
-        else:
-            count_line = count_str
-        lines.append(_with_wave(count_line, 3))
+        avail = ((w - _WAVE_W) if wave_panel else w) - 2   # gap so text never touches the wave
+        count_line = _completed_line(count_str, self._recent, avail)
+        lines.append(_with_wave(count_line, 4))
 
         # Row 7 — bottom separator
         lines.append(sep)
@@ -1628,8 +1877,11 @@ class LiveBatchDisplay:
         now = time.time()
         elapsed = now - self._global_start
         ph_elapsed = now - self._phase_start
-        eta = _eta_str(ph_elapsed, self._phase_done, self._phase_n_samples, self._phase_times)
-        bar = _mini_bar(self._phase_done, self._phase_n_samples, width=18)
+        cur_item_elapsed = (now - self._active_t0) if (self._active_lib_id and self._active_t0) else 0.0
+        eta = _eta_str(ph_elapsed, self._weight_done, self._weight_total, cur_item_elapsed)
+        cur = self._active_idx if (self._active_lib_id and self._active_idx) else self._phase_done
+        cur = min(max(cur, 0), self._phase_n_samples)
+        bar = _mini_bar(cur, self._phase_n_samples, width=18)
         ram = _ram_str()
         active_part = ""
         if self._active_lib_id:
@@ -1639,7 +1891,7 @@ class LiveBatchDisplay:
             if sample_elapsed:
                 active_part += f"  [{sample_elapsed}]"
         parts = [
-            f"  [{self._phase_done}/{self._phase_n_samples}  {self._phase_label}]"
+            f"  [{cur}/{self._phase_n_samples}  {self._phase_label}]"
             f"  [{bar}]  elapsed: {_fmt_elapsed(elapsed)}"
             + active_part
         ]
