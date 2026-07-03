@@ -1167,6 +1167,8 @@ Examples:
   fillet read-fate myrun/Libraries/sample.fillet
   fillet read-fate myrun/ --sample LBL-1c --format tsv
   fillet read-fate myrun/ --all-samples --format table > fate_report.txt
+  fillet read-fate myrun/Libraries/sample.fillet --read-id NC_035568:+:5610:5661:51b20-2/1
+  fillet read-fate myrun/Libraries/sample.fillet --export-tsv all_reads_fate.tsv
 """,
     )
     rf.add_argument("input", metavar="PATH",
@@ -1180,6 +1182,15 @@ Examples:
                     help="Output format: table (default), tsv, json.")
     rf.add_argument("--output", "-o", metavar="FILE", default=None,
                     help="Write to FILE instead of stdout.")
+    rf.add_argument("--read-id", metavar="READ_ID", default=None,
+                    help="Look up the fate of one specific read by its read_id "
+                         "(requires a .fillet database, not a batch directory). "
+                         "Reports whether the read's assigned taxon was later "
+                         "removed by a hard taxon-level filter.")
+    rf.add_argument("--export-tsv", metavar="FILE", default=None,
+                    help="Export the resolved fate of EVERY read in the database "
+                         "to FILE (TSV), including filter-removal attribution. "
+                         "Requires a .fillet database, not a batch directory.")
 
     # ── compress ──────────────────────────────────────────────────────────────
     cmp = sub.add_parser(
@@ -1593,14 +1604,36 @@ def cmd_classify(args: argparse.Namespace) -> int:
     uq_con = None
     if not getattr(args, "no_uniweight", True):
         from .metagenome import _auto_discover_uniweight_index
+        from .builddb import load_uniqueness_index, read_uniqueness_meta
         uq_path = getattr(args, "uniqueness_index", None) or _auto_discover_uniweight_index(
-            getattr(args, "blast_db_dir", None)
+            getattr(args, "blast_db_dir", None),
+            getattr(args, "last_db_prefix", None),
         )
         if uq_path:
-            from .builddb import load_uniqueness_index
             uq_con = load_uniqueness_index(Path(uq_path))
-            if getattr(args, "verbose", False):
-                print(f"[Fillet] UniWeight index: {uq_path}", file=sys.stderr)
+        # Fail loudly rather than silently continuing with weighting disabled — the
+        # exact silent-inertness that made UniWeight never actually run in Phases 6/7/8.
+        if uq_con is None:
+            raise SystemExit(
+                "UniWeight was requested (--uniweight) but no valid uniqueness index "
+                f"could be loaded (resolved path: {uq_path!r}).\n"
+                "  • For a batch/metagenome run it is auto-built at "
+                "<last_db_prefix>.uniqueness.db — check the build stage succeeded.\n"
+                "  • Or pass --uniqueness-index PATH to a SQLite index built by "
+                "tools/build_uniweight_index.py.\n"
+                "  • Do NOT pass nt_accession_index.tsv.gz (that is the accession lookup, "
+                "not a uniqueness index).\n"
+                "Refusing to run with UniWeight silently disabled."
+            )
+        _uq_meta = read_uniqueness_meta(uq_con)
+        if getattr(args, "verbose", False):
+            print(
+                f"[Fillet] UniWeight index: {uq_path} "
+                f"(variant={_uq_meta.get('variant', 'unknown')}, "
+                f"rank={_uq_meta.get('diversity_rank', '?') or 'n/a'}, "
+                f"rows={_uq_meta.get('n_rows', '?')})",
+                file=sys.stderr,
+            )
     else:
         uq_path = None
     dirichlet_alpha = float(getattr(args, "dirichlet_alpha", 0.0))
@@ -1624,7 +1657,10 @@ def cmd_classify(args: argparse.Namespace) -> int:
         _bc_path = getattr(args, "barcode_index_path", None)
         if not _bc_path:
             from .metagenome import _auto_discover_barcode_index
-            _bc_tsv = _auto_discover_barcode_index(getattr(args, "blast_db_dir", None))
+            _bc_tsv = _auto_discover_barcode_index(
+                getattr(args, "blast_db_dir", None),
+                getattr(args, "last_db_prefix", None),
+            )
             if _bc_tsv:
                 _bc_path = str(_bc_tsv)
         if _bc_path:
@@ -1698,6 +1734,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         _fossil_taxa_by_sample = None
         _fos_evidence_by_sample = None
 
+    _filter_removal_log: dict = {}
     summaries = summarize_assignments(
         tax, assignments,
         sample_roles=sample_roles,
@@ -1709,6 +1746,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         sample_depths=sample_depths,
         fossil_taxa_by_sample=_fossil_taxa_by_sample,
         fos_evidence_by_sample=_fos_evidence_by_sample,
+        filter_removal_log=_filter_removal_log,
     )
     if dirichlet_alpha > 0.0 or damage_weight > 0.0:
         from .relic_lca_bayes import annotate_dirichlet_ci, estimate_taxon_damage_rates
@@ -1748,6 +1786,14 @@ def cmd_classify(args: argparse.Namespace) -> int:
     summary_path = outdir / f"{args.prefix}.taxon_summary.tsv"
     write_tsv(assign_path, assignments_to_rows(assignments), assignment_fields)
     write_tsv(summary_path, summaries_to_rows(summaries), summary_fields)
+    if _filter_removal_log:
+        filter_removals_path = outdir / f"{args.prefix}.filter_removals.tsv"
+        write_tsv(
+            filter_removals_path,
+            [{"sample_id": sid, "taxid": tid, "filter_name": fname}
+             for (sid, tid), fname in _filter_removal_log.items()],
+            ["sample_id", "taxid", "filter_name"],
+        )
     write_metamerge_tables(outdir, summaries)
     write_megan_wide(outdir, summaries)
     write_holi_compat(outdir, summaries, taxonomy=tax)
@@ -3221,11 +3267,55 @@ def cmd_assembly_candidates(args: argparse.Namespace) -> int:
 
 def cmd_read_fate(args: argparse.Namespace) -> int:
     """Report read fate funnel for one or more samples."""
-    from .read_fate import read_fate_from_sqlite, read_fate_from_outdir, format_fate_table
+    from .read_fate import (
+        read_fate_from_sqlite, read_fate_from_outdir, format_fate_table,
+        lookup_read_fate, export_all_read_fates,
+    )
     import io
 
     path = Path(args.input)
     sample_id = getattr(args, "sample", None)
+
+    read_id = getattr(args, "read_id", None)
+    if read_id is not None:
+        if not (path.is_file() and path.suffix in (".fillet", ".fltcomp", ".fltmerge", ".sqlite")):
+            print(f"Error: --read-id requires a .fillet database, not {path}", file=sys.stderr)
+            return 1
+        results = lookup_read_fate(path, read_id)
+        if not results:
+            print(
+                f"No record found for read_id={read_id!r}. Either it was never "
+                f"classified (dropped during preprocessing -- only aggregate "
+                f"counts are tracked for that stage, see `fillet read-fate {path}`), "
+                f"or the read_id/sample doesn't exist in this database.",
+                file=sys.stderr,
+            )
+            return 1
+        for r in results:
+            print(f"read_id:            {r['read_id']}")
+            print(f"sample_id:          {r['sample_id']}")
+            print(f"fate:               {r['fate']} ({r['fate_label']})")
+            print(f"status:             {r['status']}")
+            print(f"assigned_taxid:     {r['assigned_taxid']}")
+            print(f"assigned_name:      {r['assigned_name']}")
+            print(f"assigned_rank:      {r['assigned_rank']}")
+            print(f"posterior:          {r['posterior']}")
+            print(f"entropy:            {r['entropy']}")
+            if r["excluded_by_filter"]:
+                print(f"excluded_by_filter: {r['excluded_by_filter']}  "
+                      f"(assigned taxon no longer appears in taxon_summary)")
+            print(f"reason:             {r['reason']}")
+            print()
+        return 0
+
+    export_tsv = getattr(args, "export_tsv", None)
+    if export_tsv is not None:
+        if not (path.is_file() and path.suffix in (".fillet", ".fltcomp", ".fltmerge", ".sqlite")):
+            print(f"Error: --export-tsv requires a .fillet database, not {path}", file=sys.stderr)
+            return 1
+        n = export_all_read_fates(path, Path(export_tsv), sample_id=sample_id)
+        print(f"Wrote fate for {n:,} reads to {export_tsv}", file=sys.stderr)
+        return 0
 
     if path.is_file() and path.suffix in (".fillet", ".fltcomp", ".fltmerge", ".sqlite"):
         reports = read_fate_from_sqlite(path, sample_id=sample_id)

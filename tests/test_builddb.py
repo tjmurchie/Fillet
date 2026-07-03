@@ -5392,3 +5392,271 @@ class TestBuildUniquenessIndexMemoryLayout:
             "Shared-region windows should be stored with score < 1.0"
         for acc, wi, score in rows:
             assert 0.0 < score < 1.0, f"Stored score must be in (0, 1), got {score}"
+
+
+class TestBuildBarcodeIndexLength:
+    """build_barcode_index() must record each reference's actual sequence length
+    (read from the FASTA itself, not blastdbcmd) so the classifier can later
+    distinguish a full-length gene from a short PCR-amplicon-sized fragment."""
+
+    def _run(self, tmp_path, entries, titles):
+        """entries = [(acc, seq)]; titles = {acc: blastdbcmd title string}."""
+        from fillet.builddb import build_barcode_index
+
+        fasta = tmp_path / "combined.fa"
+        with open(fasta, "w") as fh:
+            for acc, seq in entries:
+                fh.write(f">{acc}|taxid:999\n{seq}\n")
+
+        mock_proc = MagicMock()
+        mock_proc.stdout = "\n".join(f"{acc}\t{titles.get(acc, '')}" for acc, _ in entries)
+        out_tsv = tmp_path / "index.barcode_index.tsv"
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", return_value=mock_proc):
+            n = build_barcode_index(fasta, str(tmp_path), out_tsv, verbose=False)
+        rows = {}
+        with open(out_tsv) as fh:
+            header = fh.readline().strip().split("\t")
+            for line in fh:
+                parts = line.rstrip("\n").split("\t")
+                rows[parts[0]] = dict(zip(header, parts))
+        return n, rows
+
+    def test_length_column_matches_fasta_sequence_length(self, tmp_path):
+        n, rows = self._run(
+            tmp_path,
+            entries=[("SHORT", "ACGT" * 33), ("LONG", "ACGT" * 375)],  # 132 bp, 1500 bp
+            titles={"SHORT": "Some sp. rbcL gene, partial cds", "LONG": "Some sp. rbcL gene, complete cds"},
+        )
+        assert n == 2
+        assert rows["SHORT"]["is_barcode"] == "1"
+        assert rows["SHORT"]["locus_type"] == "rbcL"
+        assert int(rows["SHORT"]["length"]) == 132
+        assert int(rows["LONG"]["length"]) == 1500
+
+    def test_non_barcode_sequence_gets_empty_locus_but_recorded_length(self, tmp_path):
+        n, rows = self._run(
+            tmp_path,
+            entries=[("GENOME", "ACGT" * 100)],
+            titles={"GENOME": "Some sp. complete genome"},
+        )
+        assert n == 0
+        assert rows["GENOME"]["is_barcode"] == "0"
+        assert rows["GENOME"]["locus_type"] == ""
+        assert int(rows["GENOME"]["length"]) == 400
+
+    def test_multiline_fasta_sequence_length_summed_correctly(self, tmp_path):
+        """A sequence wrapped across multiple FASTA lines must sum to the full length."""
+        from fillet.builddb import build_barcode_index
+
+        fasta = tmp_path / "combined.fa"
+        fasta.write_text(">ACC1|taxid:1\n" + "ACGT" * 20 + "\n" + "ACGT" * 15 + "\n")
+        mock_proc = MagicMock()
+        mock_proc.stdout = "ACC1\tSome sp. matK gene"
+        out_tsv = tmp_path / "index.barcode_index.tsv"
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", return_value=mock_proc):
+            build_barcode_index(fasta, str(tmp_path), out_tsv, verbose=False)
+        with open(out_tsv) as fh:
+            fh.readline()
+            parts = fh.readline().rstrip("\n").split("\t")
+        assert int(parts[3]) == 140  # (20 + 15) * 4
+
+
+class TestBarcodeLocusRegexSynonyms:
+    """_classify_barcode_locus must recognize common real-world GenBank title
+    phrasings that the original narrow keyword patterns missed entirely."""
+
+    def _classify(self, title, length=0):
+        from fillet.builddb import _classify_barcode_locus
+        return _classify_barcode_locus(title, length)
+
+    def test_spelled_out_16S_ribosomal_rna(self):
+        assert self._classify("Some sp. 16S ribosomal RNA gene, partial sequence") == "16S_rRNA"
+
+    def test_spelled_out_18S_ribosomal_rna(self):
+        assert self._classify("Some sp. 18S ribosomal RNA gene, complete sequence") == "18S_rRNA"
+
+    def test_cytochrome_c_oxidase_subunit_I_spelled_out(self):
+        assert self._classify("Some sp. cytochrome c oxidase subunit I (COX1) gene, partial cds") == "COI"
+
+    def test_cytochrome_oxidase_subunit_1_digit_form(self):
+        assert self._classify("Some sp. cytochrome oxidase subunit 1 gene, partial cds") == "COI"
+
+    def test_cox1_short_form(self):
+        assert self._classify("Some sp. cox1 gene, partial cds") == "COI"
+
+    def test_cyt_b_abbreviated_with_space(self):
+        assert self._classify("Some sp. cyt b gene, partial cds") == "cytb"
+
+    def test_cytb_single_token(self):
+        assert self._classify("Some sp. cytb gene, partial sequence") == "cytb"
+
+    def test_still_matches_original_narrow_forms(self):
+        """Regression guard: the original narrower patterns must still match."""
+        assert self._classify("Some sp. rbcL gene, partial cds") == "rbcL"
+        assert self._classify("Some sp. 16S rRNA gene, partial sequence") == "16S_rRNA"
+        assert self._classify("Some sp. COI gene, partial cds") == "COI"
+        assert self._classify("Some sp. cytochrome b gene, partial cds") == "cytb"
+
+
+class TestShortUnclassifiedBarcodeFallback:
+    """A short reference with no keyword match is treated as a probable
+    single-gene fragment ("short_unclassified") rather than left fully
+    trusted -- unless its title indicates a genuine (possibly small) genome."""
+
+    def _classify(self, title, length):
+        from fillet.builddb import _classify_barcode_locus
+        return _classify_barcode_locus(title, length)
+
+    def test_short_reference_no_keyword_match_falls_back(self):
+        assert self._classify("Some sp. voucher XYZ gene, partial sequence", 550) == "short_unclassified"
+
+    def test_long_reference_no_keyword_match_stays_unclassified(self):
+        assert self._classify("Some sp. voucher XYZ gene, partial sequence", 5000) == ""
+
+    def test_short_but_explicit_complete_genome_title_excluded(self):
+        """A genuinely short complete genome (e.g. a viroid) must not be
+        misclassified as a barcode fragment just because it's short."""
+        assert self._classify("Some viroid, complete genome", 400) == ""
+
+    def test_short_chromosome_title_excluded(self):
+        assert self._classify("Some sp. chromosome 1, partial sequence", 1000) == ""
+
+    def test_short_plasmid_title_excluded(self):
+        assert self._classify("Some sp. plasmid pXYZ, complete sequence", 800) == ""
+
+    def test_zero_length_does_not_trigger_fallback(self):
+        assert self._classify("Some sp. voucher XYZ gene, partial sequence", 0) == ""
+
+    def test_known_keyword_wins_over_fallback(self):
+        """If a real keyword matches, it should be returned even if the
+        reference also happens to be short."""
+        assert self._classify("Some sp. rbcL gene, partial cds", 130) == "rbcL"
+
+    def test_build_barcode_index_end_to_end_short_fallback(self, tmp_path):
+        """Full build_barcode_index() integration: a short reference with no
+        keyword match ends up flagged is_barcode=1 with the fallback locus."""
+        from fillet.builddb import build_barcode_index
+        from unittest.mock import MagicMock, patch
+
+        fasta = tmp_path / "combined.fa"
+        fasta.write_text(">SHORTFRAG|taxid:42\n" + "ACGT" * 150 + "\n")  # 600 bp
+        mock_proc = MagicMock()
+        mock_proc.stdout = "SHORTFRAG\tSome sp. voucher ABC123 gene, partial sequence"
+        out_tsv = tmp_path / "index.barcode_index.tsv"
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", return_value=mock_proc):
+            n = build_barcode_index(fasta, str(tmp_path), out_tsv, verbose=False)
+        assert n == 1
+        with open(out_tsv) as fh:
+            fh.readline()
+            parts = fh.readline().rstrip("\n").split("\t")
+        assert parts[1] == "1"  # is_barcode
+        assert parts[2] == "short_unclassified"
+        assert int(parts[3]) == 600
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# TestUniquenessOrderDiversity — Phase 9: order-diversity variant, OOM-safe
+# sharded build, provenance meta table, and scope extraction.
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestUniquenessOrderDiversity:
+    """order-diversity uniqueness + memory-bounded sharded build + meta + scope."""
+
+    def _nodes(self, tmp_path):
+        # root(1) < superkingdom(2) < orders 10/20/30 < genus 100 < species.
+        # NOTE: real nodes.dmp has columns AFTER rank, so lines end '...rank\t|\t<more>'.
+        rows = [
+            ("1", "1", "no rank"), ("2", "1", "superkingdom"),
+            ("10", "2", "order"), ("20", "2", "order"), ("30", "2", "order"),
+            ("100", "10", "genus"), ("101", "100", "species"), ("102", "100", "species"),
+            ("201", "20", "species"), ("301", "30", "species"),
+        ]
+        p = tmp_path / "nodes.dmp"
+        p.write_text("".join(f"{t}\t|\t{par}\t|\t{r}\t|\t-\t|\n" for t, par, r in rows))
+        return p
+
+    def _fasta(self, tmp_path):
+        import random
+        rnd = random.Random(7)
+        seq = lambda n: "".join(rnd.choice("ACGT") for _ in range(n))
+        m1 = seq(120)   # motif shared ACROSS 3 orders (10, 20, 30)
+        m2 = seq(120)   # motif shared WITHIN order 10 (species 101 + 102)
+        fa = tmp_path / "refs.fa"
+        fa.write_text(
+            f">ACC101|taxid:101\n{m1}{m2}{seq(60)}\n"
+            f">ACC102|taxid:102\n{seq(60)}{m2}{seq(60)}\n"
+            f">ACC201|taxid:201\n{m1}{seq(120)}\n"
+            f">ACC301|taxid:301\n{m1}{seq(120)}\n"
+        )
+        return fa
+
+    def test_meta_variant_stamped(self, tmp_path):
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index, read_uniqueness_meta
+        fa, nodes = self._fasta(tmp_path), self._nodes(tmp_path)
+        out = tmp_path / "od.db"
+        build_uniqueness_index(fa, out, nodes_path=nodes, diversity_rank="order", verbose=False)
+        con = load_uniqueness_index(out)
+        meta = read_uniqueness_meta(con)
+        con.close()
+        assert meta["variant"] == "order_diversity"
+        assert meta["diversity_rank"] == "order"
+        assert int(meta["n_sequences"]) == 4
+
+    def test_within_order_sharing_not_penalized(self, tmp_path):
+        """order-diversity stores fewer windows than taxid-count: a motif shared by
+        two species of the SAME order (10) is unique at order rank (score 1.0) and
+        must NOT be stored, while taxid-count downweights it (2 taxids -> 0.5)."""
+        from fillet.builddb import build_uniqueness_index
+        fa, nodes = self._fasta(tmp_path), self._nodes(tmp_path)
+        n_taxid = build_uniqueness_index(fa, tmp_path / "tx.db", verbose=False)
+        n_order = build_uniqueness_index(
+            fa, tmp_path / "od.db", nodes_path=nodes, diversity_rank="order", verbose=False)
+        assert n_order < n_taxid
+
+    def test_cross_order_motif_scored_by_order_count(self, tmp_path):
+        """Motif shared by 3 distinct orders -> min stored score ~1/3."""
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index
+        fa, nodes = self._fasta(tmp_path), self._nodes(tmp_path)
+        out = tmp_path / "od.db"
+        build_uniqueness_index(fa, out, nodes_path=nodes, diversity_rank="order", verbose=False)
+        con = load_uniqueness_index(out)
+        min_score = con.execute("SELECT MIN(score) FROM uniqueness").fetchone()[0]
+        con.close()
+        assert 0.30 <= min_score <= 0.40
+
+    def test_sharded_build_identical_to_unsharded(self, tmp_path):
+        """OOM-safe path: a hash-sharded build (tiny RAM budget -> many passes)
+        must produce a byte-identical index to the single-pass build."""
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index
+        fa, nodes = self._fasta(tmp_path), self._nodes(tmp_path)
+        one = tmp_path / "one.db"
+        many = tmp_path / "many.db"
+        build_uniqueness_index(fa, one, nodes_path=nodes, diversity_rank="order", verbose=False)
+        build_uniqueness_index(fa, many, nodes_path=nodes, diversity_rank="order",
+                               max_ram_gb=1e-7, verbose=False)  # forces many shards
+        con1, con2 = load_uniqueness_index(one), load_uniqueness_index(many)
+        r1 = con1.execute("SELECT accession,window50,score FROM uniqueness ORDER BY 1,2").fetchall()
+        r2 = con2.execute("SELECT accession,window50,score FROM uniqueness ORDER BY 1,2").fetchall()
+        con1.close(); con2.close()
+        assert r1 == r2 and len(r1) > 0
+
+    def test_read_uniqueness_meta_legacy_returns_empty(self, tmp_path):
+        """A None connection (or a legacy index without a meta table) yields {}."""
+        from fillet.builddb import read_uniqueness_meta
+        assert read_uniqueness_meta(None) == {}
+
+    def test_extract_uniweight_scope_length_filter(self, tmp_path):
+        from fillet.builddb import extract_uniweight_scope
+        fa = tmp_path / "in.fa"
+        fa.write_text(
+            ">short|taxid:1\n" + "A" * 100 + "\n"
+            ">long|taxid:2\n" + "C" * 5000 + "\n"
+        )
+        out = tmp_path / "scope.fa"
+        n_in, n_out, nbytes = extract_uniweight_scope(fa, out, max_len=1000)
+        assert n_in == 2 and n_out == 1
+        text = out.read_text()
+        assert ">short|taxid:1" in text and ">long|taxid:2" not in text

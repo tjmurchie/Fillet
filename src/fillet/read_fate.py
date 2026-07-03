@@ -47,6 +47,8 @@ __all__ = [
     "format_fate_table",
     "FATE_LABELS",
     "STATUS_TO_FATE",
+    "lookup_read_fate",
+    "export_all_read_fates",
 ]
 
 # ── Fate constants ─────────────────────────────────────────────────────────────
@@ -73,6 +75,10 @@ FATE_LABELS: Dict[str, str] = {
     "unclassified_rank_capped": "Unclassified: above rank cap",
     "unclassified_other":       "Unclassified: other / chimera",
     "contamination_flagged":    "Marked as contaminant",
+    # Post-classification: read was assigned, but its taxon was later removed by
+    # a hard taxon-level filter in summarize_assignments() (see filter_removals
+    # table / relic_lca.summarize_assignments(filter_removal_log=...)).
+    "excluded_by_filter":       "Assigned, but taxon later excluded by a filter",
     # Totals
     "novel_reads":              "Novel / unknown sequences (aligned but unclassified)",
 }
@@ -332,6 +338,143 @@ def format_fate_table(
 
     lines.append("╚" + "═" * W + "╝")
     return "\n".join(lines)
+
+
+# ── Per-read lookup / bulk export ───────────────────────────────────────────────
+#
+# The stage-level counts above answer "how many reads had fate X"; these answer
+# "what happened to THIS specific read" (or "what happened to every read"),
+# closing the gap where a read's fate could only be reconstructed by manually
+# diffing taxon_summary.tsv states (see feature_read_fate memory).
+
+def lookup_read_fate(db_path: str | Path, read_id: str) -> List[Dict]:
+    """Return the full fate record(s) for a specific read_id.
+
+    Looks up `read_id` in the read_assignment table and, if its assigned taxon
+    was later removed by a hard taxon-level filter (relic_lca.summarize_assignments's
+    filter_removal_log, persisted in the filter_removals table), reports which
+    filter did it -- instead of the read just silently pointing at a taxid that
+    no longer appears anywhere in the final output.
+
+    Returns a list (usually 0 or 1 entries; >1 only if the same read_id string
+    appears in more than one sample within a merged database) of dicts with
+    keys: read_id, sample_id, status, assigned_taxid, assigned_name,
+    assigned_rank, posterior, entropy, reason, fate, excluded_by_filter
+    (None if not filtered out).
+
+    A read dropped during PREPROCESSING (before ever reaching classification)
+    will not be found here -- those reads are never given individual
+    identities (see COUNTS_NOTE in this module); only aggregate counts exist
+    for that stage. An empty list distinguishes "not found" from "found but
+    unclassified" so callers can report that limitation accurately.
+    """
+    db_path = Path(db_path)
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database not found: {db_path}")
+
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            "SELECT read_id, sample_id, assigned_taxid, assigned_name, assigned_rank, "
+            "posterior, entropy, status, reason FROM read_assignment WHERE read_id=?",
+            (read_id,),
+        ).fetchall()
+        if not rows:
+            return []
+
+        has_removals = _has_table(con, "filter_removals")
+        results = []
+        for r in rows:
+            fate = _status_to_fate(r["status"] or "")
+            excluded_by = None
+            if has_removals and r["assigned_taxid"]:
+                hit = con.execute(
+                    "SELECT filter_name FROM filter_removals WHERE sample_id=? AND taxid=?",
+                    (r["sample_id"], r["assigned_taxid"]),
+                ).fetchone()
+                if hit:
+                    excluded_by = hit["filter_name"]
+                    fate = "excluded_by_filter"
+            results.append({
+                "read_id": r["read_id"],
+                "sample_id": r["sample_id"],
+                "status": r["status"],
+                "assigned_taxid": r["assigned_taxid"],
+                "assigned_name": r["assigned_name"],
+                "assigned_rank": r["assigned_rank"],
+                "posterior": r["posterior"],
+                "entropy": r["entropy"],
+                "reason": r["reason"],
+                "fate": fate,
+                "fate_label": FATE_LABELS.get(fate, fate),
+                "excluded_by_filter": excluded_by,
+            })
+        return results
+    finally:
+        con.close()
+
+
+def export_all_read_fates(
+    db_path: str | Path,
+    output_path: str | Path,
+    sample_id: Optional[str] = None,
+) -> int:
+    """Export the final fate of every read in a database to a TSV file.
+
+    Same per-read fate resolution as lookup_read_fate() (including
+    excluded_by_filter attribution), applied to the whole read_assignment
+    table (optionally restricted to one sample). Returns the row count written.
+    """
+    db_path = Path(db_path)
+    output_path = Path(output_path)
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database not found: {db_path}")
+
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        query = (
+            "SELECT read_id, sample_id, assigned_taxid, assigned_name, assigned_rank, "
+            "posterior, entropy, status FROM read_assignment"
+        )
+        params: tuple = ()
+        if sample_id:
+            query += " WHERE sample_id=?"
+            params = (sample_id,)
+
+        removed: Dict[tuple, str] = {}
+        if _has_table(con, "filter_removals"):
+            rquery = "SELECT sample_id, taxid, filter_name FROM filter_removals"
+            rparams: tuple = ()
+            if sample_id:
+                rquery += " WHERE sample_id=?"
+                rparams = (sample_id,)
+            for r in con.execute(rquery, rparams):
+                removed[(r["sample_id"], r["taxid"])] = r["filter_name"]
+
+        import csv as _csv
+
+        n = 0
+        with output_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = _csv.writer(fh, delimiter="\t")
+            writer.writerow([
+                "read_id", "sample_id", "assigned_taxid", "assigned_name",
+                "assigned_rank", "posterior", "entropy", "status", "fate", "excluded_by_filter",
+            ])
+            for r in con.execute(query, params):
+                fate = _status_to_fate(r["status"] or "")
+                excluded_by = removed.get((r["sample_id"], r["assigned_taxid"]), "")
+                if excluded_by:
+                    fate = "excluded_by_filter"
+                writer.writerow([
+                    r["read_id"], r["sample_id"], r["assigned_taxid"], r["assigned_name"],
+                    r["assigned_rank"], r["posterior"], r["entropy"], r["status"], fate, excluded_by,
+                ])
+                n += 1
+        return n
+    finally:
+        con.close()
 
 
 # ── Internal helpers ───────────────────────────────────────────────────────────

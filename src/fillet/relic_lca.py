@@ -58,6 +58,19 @@ _SK_VIRIDIPLANTAE = "33090"  # Plants
 _SK_FUNGI        = "4751"
 _SK_VIRUSES      = "10239"
 
+# Expected full-length (bp) for each barcode locus type, used to scale the barcode
+# downweight: a reference that spans the whole gene/region carries more taxonomic
+# signal than a short PCR-amplicon-sized fragment of the same locus, so it should be
+# penalized less. Values are approximate typical full-length sizes; a reference at or
+# above this length gets the least penalty, shorter fragments are penalized more.
+_LOCUS_FULL_LENGTH: Dict[str, int] = {
+    "rbcL": 1400, "matK": 1500, "trnL": 700, "trnH": 500, "trnS": 400,
+    "psbA": 1050, "psbB": 1500, "rpoB": 1200, "rpoC": 1500, "atpB": 1500,
+    "16S_rRNA": 1500, "18S_rRNA": 1800, "28S_rRNA": 3000, "23S_rRNA": 2900,
+    "ITS": 700, "COI": 650, "cytb": 1140,
+}
+_LOCUS_FULL_LENGTH_DEFAULT = 1000
+
 # Kingdoms for which stk/SES stacking filters are safe.  Eukaryotes using
 # organelle/barcode references have high stk by construction — not a filter signal.
 _STACKING_FILTER_KINGDOMS = frozenset({"bacteria", "archaea", "viruses", "unknown"})
@@ -145,6 +158,8 @@ class ReadAssignment:
     mean_hit_uniqueness: float = 1.0
     # True when the best-scoring hit for this read is a known barcode locus (rbcL, matK, etc.).
     is_barcode_dominant: bool = False
+    # Barcode locus type of the best-scoring hit (e.g. "rbcL"), or "" if not a barcode locus.
+    locus_type: str = ""
 
 
 @dataclass
@@ -523,10 +538,42 @@ class RelicLCAClassifier:
                 rank_key = k[len("min_posterior_"):]
                 self._rank_thresholds[rank_key] = float(v)
         self._em_reclass_threshold      = float(a.get("em_reclass_posterior_threshold", 0.80))
+        # Pool candidate hits by their species-rank ancestor before computing entropy
+        # (default True). Without pooling, entropy conflates two very different signals:
+        # (a) genuine cross-species/cross-genus ambiguity (the FP signature this metric is
+        # meant to catch, e.g. reads spread across Spermophilus/Cynomys/Marmota/Otospermophilus)
+        # and (b) ordinary within-species subspecies diversity for well-sequenced TP species
+        # (e.g. Canis lupus reads scoring similarly against C. l. signatus/orion/lupus/
+        # campestris/etc -- a dozen*named* wolf subspecies in NT, all still correctly "wolf").
+        # (b) inflates entropy for TPs just as much as (a) inflates it for genuine FPs, making
+        # a single raw-entropy threshold unable to separate them (live-tested 2026-07-02: wolf
+        # reads had HIGHER raw entropy than the target FP genera). Pooling by species collapses
+        # (b) to near zero while leaving (a) intact, since it only merges taxa that share a
+        # species-rank ancestor -- verified empirically: pooled median entropy dropped from
+        # 2.75->0.71 for Canis lupus and 1.67->0.00 for Rangifer tarandus (TPs), while
+        # Spermophilus/Marmota (FPs) barely moved (2.48->1.97, 2.39->2.21).
+        self._entropy_pool_by_species   = bool(a.get("entropy_pool_by_species", True))
         self._max_entropy_species       = float(a.get("max_entropy_for_species", 1.80))
         self._max_entropy_genus         = float(a.get("max_entropy_for_genus", 2.20))
         self._max_entropy_family        = float(a.get("max_entropy_for_family", 3.00))
         self._max_entropy_order         = float(a.get("max_entropy_for_order", 3.50))
+        # When True, a read whose accepted rank has entropy above that rank's threshold
+        # is pulled up to the parent rank instead of just tagging it (high_entropy_<rank>
+        # status) with no effect on the call.
+        # DEFAULT: False. Live-tested on the Phase8 gargammel benchmark (2026-07-02) at
+        # the pre-existing default thresholds (max_entropy_for_species/genus/family/order):
+        # it DOES reduce FP read-volume for the intended target (e.g. Spermophilus -24%,
+        # Marmota -26% cumulative reads), but entropy at a given rank does not cleanly
+        # separate "genuinely ambiguous background noise" from "real organism with many
+        # well-sequenced close relatives in NT" -- e.g. Canis lupus (a true positive with
+        # abundant congeneric Canis references in NT) had HIGHER median entropy (2.82) than
+        # the target FP genera Spermophilus/Marmota (2.35-2.43), so it also gets pulled up
+        # and loses species-level precision. Net effect at these defaults was a small mean_TAS
+        # regression (0.9269 -> 0.9199) on the key scenario. The mechanism itself is sound;
+        # the default thresholds need a proper AUROC-style calibration pass (like the Phase 2
+        # composite-authenticity weights) before defaulting this on. See
+        # project_lca_entropy_deadcode_and_fish_locus memory for the full writeup.
+        self._entropy_pullup_enabled    = bool(a.get("entropy_pullup_enabled", False))
         # Sample-coherence lift: after EM, reads assigned to taxa with very low sample
         # support relative to the dominant clade are lifted to their common ancestor with
         # the dominant taxon (or to unclassified if the LCA is at/above order level).
@@ -567,8 +614,21 @@ class RelicLCAClassifier:
         # markers (rbcL, matK, 16S rRNA, COI, etc.) in the BarcodeIndex.  Reduces the
         # contribution of conserved-locus alignments to LCA scoring without excluding them
         # entirely — a read with only barcode hits still gets classified but at a higher rank.
-        # Default 0.05 = barcode hits contribute 5% of their raw bitscore to scoring.
+        # This is a floor/ceiling pair, not a single flat weight:
+        #   barcode_locus_weight      = floor, applied to a minimal/fragment-length reference
+        #   barcode_locus_weight_full = ceiling, applied when the reference spans the full
+        #                               locus (see _LOCUS_FULL_LENGTH) — still only one locus
+        #                               worth of independent evidence, so this stays < 1.0.
+        # Actual weight interpolates between the two by reference length (see
+        # _size_scaled_barcode_weight). Defaults: 0.05 minimal fragment, 0.5 full-length gene.
         self._barcode_locus_weight = float(w.get("barcode_locus_weight", 0.05))
+        self._barcode_locus_weight_full = float(w.get("barcode_locus_weight_full", 0.5))
+        # When a candidate taxon already has independent read support from this many distinct
+        # locus types (barcode loci + "genomic" for non-barcode hits), the barcode downweight
+        # is fully relaxed for that taxon's hits (weight -> 1.0): multiple independent
+        # conserved markers agreeing is no longer a single-locus-stacking FP risk. Only takes
+        # effect during EM refinement passes (needs a prior pass's provisional assignments).
+        self._barcode_multi_locus_min_types = int(w.get("barcode_multi_locus_min_types", 2))
 
     # ── Graduated cross-clade factor table ────────────────────────────────────
     # Keys are the *inclusive upper bound* of lca_level for that band.
@@ -705,21 +765,54 @@ class RelicLCAClassifier:
                     self._uniqueness_index, h.subject_id, h.sstart, h.send
                 )
 
-    def _apply_barcode_weights(self, hits: List[Hit]) -> None:
-        """Set h.barcode_weight for hits that match a known barcode locus.
+    def _size_scaled_barcode_weight(self, locus: str, ref_length: int) -> float:
+        """Interpolate barcode weight between the fragment floor and full-length ceiling.
 
-        No-op when no BarcodeIndex is loaded (weights remain 1.0).  Extracts
-        the bare accession from ``h.subject_id`` (strips ``|taxid:...`` suffix)
-        and checks against the index.
+        A reference at or above the locus's expected full length gets
+        ``barcode_locus_weight_full``; a reference of length 0 (unknown, e.g. an
+        old-format index without length data) gets the conservative floor.
+        """
+        floor = self._barcode_locus_weight
+        ceiling = self._barcode_locus_weight_full
+        if ref_length <= 0:
+            return floor
+        full_len = _LOCUS_FULL_LENGTH.get(locus, _LOCUS_FULL_LENGTH_DEFAULT)
+        frac = clamp(ref_length / full_len)
+        return floor + (ceiling - floor) * frac
+
+    def _apply_barcode_weights(
+        self,
+        hits: List[Hit],
+        locus_diversity: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+        sample_id: str = "",
+    ) -> None:
+        """Set h.barcode_weight / h.locus_type for hits that match a known barcode locus.
+
+        No-op when no BarcodeIndex is loaded (weights remain 1.0). Extracts the bare
+        accession from ``h.subject_id`` (strips ``|taxid:...`` suffix) and checks
+        against the index. Weight is scaled by how much of the full locus the
+        reference spans (see _size_scaled_barcode_weight); if ``locus_diversity``
+        shows this hit's taxon already has independent support from multiple
+        distinct locus types (from a prior EM pass), the downweight is fully
+        relaxed — corroborating evidence from independent conserved markers is no
+        longer single-locus-stacking FP risk.
         """
         if self._barcode_index is None:
             return
-        w = self._barcode_locus_weight
+        min_types = self._barcode_multi_locus_min_types
         for h in hits:
             sid = h.subject_id
             acc = sid.split("|taxid:", 1)[0] if "|taxid:" in sid else sid
-            if self._barcode_index.is_barcode(acc):
-                h.barcode_weight = w
+            locus = self._barcode_index.locus_type(acc)
+            if not locus:
+                continue
+            h.locus_type = locus
+            weight = self._size_scaled_barcode_weight(locus, self._barcode_index.locus_length(acc))
+            if locus_diversity is not None and sample_id:
+                types = locus_diversity.get((sample_id, h.taxid))
+                if types and len(types) >= min_types:
+                    weight = 1.0
+            h.barcode_weight = weight
 
     def _damage_adjusted_bitscore(self, h: Hit) -> float:
         """Return bitscore boosted by estimated terminal-damage mismatch correction.
@@ -995,14 +1088,65 @@ class RelicLCAClassifier:
                 )
                 break
         post = node_support.get(cur, 0.0) / total if total else 0.0
-        parent = self.taxonomy.parent(cur)
-        siblings = [c for c in self.taxonomy.taxa.get(parent, self.taxonomy.taxa.get(cur)).children if c != cur and node_support.get(c, 0.0) > 0] if parent in self.taxonomy.taxa else []
-        if siblings:
-            sec = max(siblings, key=lambda c: node_support.get(c, 0.0))
-            sec_post = node_support.get(sec, 0.0) / total if total else 0.0
-        else:
-            sec, sec_post = "", 0.0
+        sec, sec_post = self._second_path_info(cur, node_support, total)
         return cur, post, sec, sec_post, "; ".join(reason_bits)
+
+    def _second_path_info(self, taxid: str, node_support: Dict[str, float], total: float) -> Tuple[str, float]:
+        """Return (runner-up sibling taxid, its posterior) for *taxid*'s parent node."""
+        parent = self.taxonomy.parent(taxid)
+        siblings = [c for c in self.taxonomy.taxa.get(parent, self.taxonomy.taxa.get(taxid)).children
+                    if c != taxid and node_support.get(c, 0.0) > 0] if parent in self.taxonomy.taxa else []
+        if not siblings:
+            return "", 0.0
+        sec = max(siblings, key=lambda c: node_support.get(c, 0.0))
+        return sec, (node_support.get(sec, 0.0) / total if total else 0.0)
+
+    def _entropy_threshold_for_rank(self, rank: str) -> Optional[float]:
+        return {
+            "species": self._max_entropy_species,
+            "genus": self._max_entropy_genus,
+            "family": self._max_entropy_family,
+            "order": self._max_entropy_order,
+        }.get(rank)
+
+    def _entropy_pool_key(self, taxid: str) -> str:
+        """Return the species-rank ancestor of *taxid* for entropy pooling, or
+        *taxid* itself if no species rank exists in its lineage (e.g. a hit
+        landing directly on a genus/family-rank taxon)."""
+        sp = self.taxonomy.ranked_ancestor(taxid, ["species"])
+        return sp if sp else taxid
+
+    def _apply_entropy_pullup(
+        self, assigned: str, rank: str, ent: float,
+    ) -> Tuple[str, str, bool]:
+        """Pull the call up to the parent rank when the accepted rank's own hit-
+        distribution entropy exceeds its threshold (repeating until the new
+        rank's threshold clears, or the rank has no configured threshold, e.g.
+        tribe/superorder -- those are left as-is, matching the pre-existing
+        per-rank threshold set used by the (formerly cosmetic) high_entropy_*
+        status tags).
+
+        Rationale: high entropy at a rank means the read's evidence is spread
+        thinly across multiple sibling taxa at that rank (e.g. several
+        congeneric species/genera scoring similarly) -- confidently naming one
+        specific sibling is less defensible than reporting the shared ancestor
+        both/all of them agree on.
+        """
+        original = assigned
+        seen: Set[str] = set()
+        while True:
+            thresh = self._entropy_threshold_for_rank(rank)
+            if thresh is None or ent <= thresh:
+                break
+            if assigned in seen:
+                break  # defensive: never loop on a taxonomy cycle
+            seen.add(assigned)
+            parent = self.taxonomy.parent(assigned)
+            if not parent or parent == assigned:
+                break
+            assigned = parent
+            rank = self.taxonomy.rank(assigned)
+        return assigned, rank, assigned != original
 
     # Ranks at or above family are considered "discordant" for chimera detection.
     _DISCORDANT_RANKS: Set[str] = {
@@ -1126,12 +1270,13 @@ class RelicLCAClassifier:
         sequence: str = "",
         em_support: Optional[Dict[Tuple[str, str], float]] = None,
         em_refined: bool = False,
+        locus_diversity: Optional[Dict[Tuple[str, str], Set[str]]] = None,
     ) -> ReadAssignment:
         n_raw = len(hits)
         # Apply uniqueness and barcode weights before candidate filtering (weights don't
         # affect candidate selection — that still uses raw bitscore — only scoring).
         self._apply_uniqueness_weights(hits)
-        self._apply_barcode_weights(hits)
+        self._apply_barcode_weights(hits, locus_diversity=locus_diversity, sample_id=sample_id)
         # Determine antiquity before candidate filtering so that damage-adjusted
         # bitscores can be used to widen the candidate set for ancient reads.
         is_ancient = (
@@ -1171,7 +1316,8 @@ class RelicLCAClassifier:
         assigned, post, sec, sec_post, reason = self._walk_tree(node_support, total, diversity_boost=diversity_boost)
         leaf_probs: Dict[str, float] = {}
         for i, h in enumerate(candidates):
-            leaf_probs[h.taxid] = leaf_probs.get(h.taxid, 0.0) + scores[i]
+            key = self._entropy_pool_key(h.taxid) if self._entropy_pool_by_species else h.taxid
+            leaf_probs[key] = leaf_probs.get(key, 0.0) + scores[i]
         probs = [v / total for v in leaf_probs.values()] if total else []
         ent = entropy(probs)
         unique_taxids = list(anc_map)  # anc_map keys are already unique taxids
@@ -1180,6 +1326,7 @@ class RelicLCAClassifier:
         if len({self.taxonomy.ranked_ancestor(t, ["class", "order", "family"]) or t for t in unique_taxids}) > 1:
             status += ";conflicted_cross_clade"
         rank = self.taxonomy.rank(assigned)
+        original_rank = rank
         if rank == "species" and ent > self._max_entropy_species:
             status += ";high_entropy_species"
         if rank == "genus" and ent > self._max_entropy_genus:
@@ -1188,6 +1335,16 @@ class RelicLCAClassifier:
             status += ";high_entropy_family"
         if rank == "order" and ent > self._max_entropy_order:
             status += ";high_entropy_order"
+        # Act on the high-entropy signal instead of only tagging it: when the read's
+        # evidence is too spread across sibling taxa to trust the accepted rank,
+        # pull the call up to the (safer) parent rank rather than confidently
+        # naming one specific sister taxon out of several similarly-scoring ones.
+        if self._entropy_pullup_enabled:
+            assigned, rank, pulled_up = self._apply_entropy_pullup(assigned, rank, ent)
+            if pulled_up:
+                post = node_support.get(assigned, 0.0) / total if total else 0.0
+                sec, sec_post = self._second_path_info(assigned, node_support, total)
+                status += f";entropy_pullup:{original_rank}->{rank}"
         chimera_tag = self._detect_chimeric_segments(candidates)
         if chimera_tag:
             status += f";{chimera_tag}"
@@ -1203,7 +1360,9 @@ class RelicLCAClassifier:
         _uq_num = sum(scores[i] * candidates[i].uniqueness_weight for i in range(len(candidates)))
         mean_uq = _uq_num / total if total > 0 else 1.0
         # True when the best-scoring hit is a known barcode locus (rbcL, matK, 16S, COI, etc.).
-        _is_bc = (best.barcode_weight < 1.0) if self._barcode_index is not None else False
+        # Based on the raw locus classification, not the (possibly relaxed) barcode_weight,
+        # so multi-locus corroboration doesn't mask that this was a barcode-locus hit.
+        _is_bc = bool(best.locus_type)
         return ReadAssignment(
             read_id=read_id,
             sample_id=sample_id,
@@ -1244,6 +1403,7 @@ class RelicLCAClassifier:
             em_refined=int(em_refined),
             mean_hit_uniqueness=mean_uq,
             is_barcode_dominant=_is_bc,
+            locus_type=best.locus_type,
         )
 
     def classify_groups(
@@ -1326,6 +1486,23 @@ class RelicLCAClassifier:
                     akey: Tuple[str, str] = (sample_id, anc)
                     em_support[akey] = em_support.get(akey, 0.0) + a.posterior * 0.5
 
+            # Build per-taxon locus-type diversity from all first-pass assignments (only
+            # when a barcode index is loaded) — mirrors em_support above, but tracks which
+            # locus types ("rbcL", "genomic", ...) have contributed reads to each taxon, so
+            # _apply_barcode_weights can fully relax the downweight for taxa with genuine
+            # multi-locus corroboration.
+            locus_diversity: Optional[Dict[Tuple[str, str], Set[str]]] = None
+            if self._barcode_index is not None:
+                locus_diversity = {}
+                for a in assignments:
+                    if a.assigned_taxid == "0":
+                        continue
+                    loc = a.locus_type or "genomic"
+                    dkey: Tuple[str, str] = (sample_id, a.assigned_taxid)
+                    locus_diversity.setdefault(dkey, set()).add(loc)
+                    for anc in self.taxonomy.ancestors(a.assigned_taxid, include_self=False):
+                        locus_diversity.setdefault((sample_id, anc), set()).add(loc)
+
             # Re-classify only the buffered ambiguous reads.
             new_assignments: List[ReadAssignment] = []
             for a in assignments:
@@ -1338,6 +1515,7 @@ class RelicLCAClassifier:
                         sequence=sequences.get(a.read_id, a.read_sequence or ""),
                         em_support=em_support,
                         em_refined=False,
+                        locus_diversity=locus_diversity,
                     )
                     actually_changed = (
                         refined.assigned_taxid != a.assigned_taxid
@@ -1790,7 +1968,16 @@ def summarize_assignments(
     sample_depths: Optional[Dict[str, int]] = None,
     fossil_taxa_by_sample: Optional[Dict[str, "set[str]"]] = None,
     fos_evidence_by_sample: Optional[Dict[str, "list[str]"]] = None,
+    filter_removal_log: Optional[Dict[Tuple[str, str], str]] = None,
 ) -> List[TaxonSummary]:
+    """Aggregate per-read assignments into per-taxon summary rows.
+
+    filter_removal_log: optional output dict, populated in place. Maps
+    (sample_id, taxid) -> filter_name for every taxon row removed by one of
+    the hard taxon-level filters below, so callers (read_fate.py) can attribute
+    reads that fed a since-deleted taxon back to the filter responsible,
+    instead of those reads silently vanishing from any fate accounting.
+    """
     sample_roles = sample_roles or {}
     config = config or {}
     contaminants = contaminants or set()
@@ -1971,6 +2158,8 @@ def summarize_assignments(
             and _row_kingdoms.get(row.taxid, "unknown") in _STACKING_FILTER_KINGDOMS
         ]
         for k in stacked_fp_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "max_stack_concentration_filter"
             del rows[k]
     # Hard filter: reference-relative stacking (default 0.0 = disabled for both).
     # min_mean_windows_per_ref: remove taxa whose reads don't cover multiple distinct
@@ -1992,6 +2181,8 @@ def summarize_assignments(
             )
         ]
         for k in ref_stacking_fp_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "min_mean_windows_per_ref_or_max_per_ref_ses_filter"
             del rows[k]
     # Soft rank promotion: instead of hard-removing low-windows taxa, zero their direct reads
     # so that reads float up to the nearest surviving ancestor via the cascade cleanup below.
@@ -2031,6 +2222,8 @@ def summarize_assignments(
             and _row_kingdoms.get(row.taxid, "unknown") in _STACKING_FILTER_KINGDOMS
         ]
         for k in ses_fp_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "max_stack_excess_score_filter"
             del rows[k]
     # Hard filter: extreme stacking for eukaryotes (plants, animals, fungi, other eukaryota).
     # Plants/animals are excluded from the main _STACKING_FILTER_KINGDOMS because TP organelle
@@ -2059,6 +2252,8 @@ def summarize_assignments(
             and _row_kingdoms.get(row.taxid, "unknown") in _EUK_STACKING_KINGDOMS
         ]
         for k in euk_stk_fp_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "max_stack_concentration_filter_eukaryotes"
             del rows[k]
     # Hard filter: minimum unique references required for species-level calls.
     # A species assignment backed by a single reference accession has no cross-accession
@@ -2077,6 +2272,8 @@ def summarize_assignments(
             and row.cumulative_hard_reads >= min_reads_flag
         ]
         for k in single_ref_fp_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "min_unique_references_for_species"
             del rows[k]
     # Combined SES + low-windows filter (safer): remove taxa where reads are extremely stacked
     # (high SES) AND cover very few distinct genomic windows (low mean_windows_per_ref).
@@ -2102,6 +2299,8 @@ def summarize_assignments(
             and _row_kingdoms.get(row.taxid, "unknown") in _STACKING_FILTER_KINGDOMS
         ]
         for k in combined_ses_fp_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "ses_combined_filter"
             del rows[k]
     # Conflicted-read fraction filter: remove taxa where an overwhelming fraction of their
     # direct reads are flagged conflicted_cross_clade (hits span multiple orders/classes).
@@ -2121,6 +2320,8 @@ def summarize_assignments(
             and row.direct_conflicted_fraction > (1.0 - min_conf_frac)
         ]
         for k in conf_fp_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "min_confident_read_fraction"
             del rows[k]
     # Stack-exclusion robustness check: for each taxon showing meaningful stacking
     # (stack_concentration > 0.05), remove reads from stacked 50bp bins and test
@@ -2163,6 +2364,8 @@ def summarize_assignments(
                 row.stacking_status = "stacking_fp"
                 stack_fp_keys.append(k)
         for k in stack_fp_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "stack_exclusion_robustness"
             del rows[k]
     # Per-kingdom minimum-reads filter for short-reference kingdoms (fungi ITS, protists).
     # Stacking/SES filters are disabled for these kingdoms, so a low-read hit has no
@@ -2176,6 +2379,8 @@ def summarize_assignments(
             and row.cumulative_hard_reads < min_reads_fungi
         ]
         for k in fungi_low_reads_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "min_reads_fungi"
             del rows[k]
     # Composite-authenticity hard filter: remove taxa below the minimum composite score.
     # composite_authenticity is a weighted combination of breadth, posterior, damage, and SES
@@ -2191,6 +2396,8 @@ def summarize_assignments(
             and row.cumulative_hard_reads >= min_reads_flag
         ]
         for k in comp_low_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "min_composite_authenticity"
             del rows[k]
     # Name-based node suppression: remove NCBI taxonomy "bucket" nodes that are always noise.
     # Three categories:
@@ -2218,6 +2425,8 @@ def summarize_assignments(
             )
         noise_keys = [k for k, row in rows.items() if _is_noise_node(row.name)]
         for k in noise_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "suppress_unclassified_nodes"
             del rows[k]
     # Minimum direct-reads output filter: suppress taxa called with too few direct reads.
     # Passthrough ancestor nodes (direct_hard_reads == 0) are always kept — they provide
@@ -2230,6 +2439,8 @@ def summarize_assignments(
             if 0 < row.direct_hard_reads < min_direct_reads_out
         ]
         for k in low_direct_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "min_direct_reads_for_output"
             del rows[k]
     # Cascade cleanup: after all hard filters, remove ancestor passthrough nodes that no
     # longer have any live descendants.  These arise when a species is removed by a hard
@@ -2263,6 +2474,8 @@ def summarize_assignments(
             and row.taxid not in _needed_ancestors
         ]
         for k in _ghost_keys:
+            if filter_removal_log is not None:
+                filter_removal_log[k] = "cascade_cleanup_orphaned_ancestor"
             del rows[k]
     phylo_factor = int(summary_cfg.get("incongruent_with_dominant_dominant_factor", 10))
     phylo_min = phylo_factor * min_reads_flag

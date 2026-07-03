@@ -2489,3 +2489,113 @@ class TestAutoUniWeightIndex:
         )
 
         assert captured.get("uq") == supplied_path
+
+
+class TestAutoDiscoverBarcodeIndex:
+    """Regression tests for the barcode index discovery bug (2026-07-02): the
+    index is written by build_barcode_index() alongside the LAST DB prefix
+    (e.g. shared_last_db/batch_shared.barcode_index.tsv), not in blast_db_dir —
+    so discovery must search near last_db_prefix, not just blast_db_dir."""
+
+    def test_found_next_to_last_db_prefix(self, tmp_path):
+        from fillet.metagenome import _auto_discover_barcode_index
+
+        db_dir = tmp_path / "shared_last_db"
+        db_dir.mkdir()
+        last_db_prefix = db_dir / "batch_shared"
+        bc_tsv = db_dir / "batch_shared.barcode_index.tsv"
+        bc_tsv.write_text("accession\tis_barcode\tlocus_type\tlength\n")
+
+        found = _auto_discover_barcode_index(blast_db_dir="/some/unrelated/nt/dir", last_db_prefix=last_db_prefix)
+        assert found == bc_tsv
+
+    def test_not_found_when_only_in_unrelated_blast_db_dir(self, tmp_path):
+        """Before the fix, this is the scenario that silently failed: the index
+        exists next to the LAST DB but discovery only checked blast_db_dir."""
+        from fillet.metagenome import _auto_discover_barcode_index
+
+        blast_db_dir = tmp_path / "nt"
+        blast_db_dir.mkdir()
+        last_db_prefix = tmp_path / "shared_last_db" / "batch_shared"  # parent dir doesn't even exist
+
+        found = _auto_discover_barcode_index(blast_db_dir=str(blast_db_dir), last_db_prefix=last_db_prefix)
+        assert found is None
+
+    def test_backward_compat_blast_db_dir_still_searched(self, tmp_path):
+        """Standalone (non-batch) mode has no last_db_prefix-adjacent index; the
+        original blast_db_dir search must keep working."""
+        from fillet.metagenome import _auto_discover_barcode_index
+
+        blast_db_dir = tmp_path / "nt"
+        blast_db_dir.mkdir()
+        bc_tsv = blast_db_dir / "legacy.barcode_index.tsv"
+        bc_tsv.write_text("accession\tis_barcode\tlocus_type\tlength\n")
+
+        found = _auto_discover_barcode_index(blast_db_dir=str(blast_db_dir), last_db_prefix=None)
+        assert found == bc_tsv
+
+    def test_last_db_prefix_takes_priority_over_blast_db_dir(self, tmp_path):
+        from fillet.metagenome import _auto_discover_barcode_index
+
+        blast_db_dir = tmp_path / "nt"
+        blast_db_dir.mkdir()
+        (blast_db_dir / "stale.barcode_index.tsv").write_text("accession\tis_barcode\tlocus_type\tlength\n")
+
+        db_dir = tmp_path / "shared_last_db"
+        db_dir.mkdir()
+        last_db_prefix = db_dir / "batch_shared"
+        fresh_tsv = db_dir / "batch_shared.barcode_index.tsv"
+        fresh_tsv.write_text("accession\tis_barcode\tlocus_type\tlength\n")
+
+        found = _auto_discover_barcode_index(blast_db_dir=str(blast_db_dir), last_db_prefix=last_db_prefix)
+        assert found == fresh_tsv
+
+    def test_returns_none_when_neither_given(self):
+        from fillet.metagenome import _auto_discover_barcode_index
+
+        assert _auto_discover_barcode_index() is None
+
+
+class TestAutoDiscoverUniweightIndex:
+    """Phase 9: the UniWeight index is written at <last_db_prefix>.uniqueness.db by
+    the batch/pipeline build. blast_db_dir is often None in batch runs, so discovery
+    must find it near last_db_prefix — otherwise UniWeight silently never engages."""
+
+    @staticmethod
+    def _fake_sqlite(path):
+        # discovery only magic-byte-checks the first 6 bytes (b"SQLite").
+        path.write_bytes(b"SQLite format 3\x00" + b"\x00" * 32)
+
+    def test_found_next_to_last_db_prefix(self, tmp_path):
+        from fillet.metagenome import _auto_discover_uniweight_index
+        db_dir = tmp_path / "shared_last_db"
+        db_dir.mkdir()
+        last_db_prefix = db_dir / "batch_shared"
+        uq = db_dir / "batch_shared.uniqueness.db"
+        self._fake_sqlite(uq)
+        found = _auto_discover_uniweight_index(blast_db_dir=None, last_db_prefix=last_db_prefix)
+        assert found == uq
+
+    def test_rejects_non_sqlite_at_last_db_prefix(self, tmp_path):
+        """A gzip/TSV masquerading as the index (the Phase 6/7 wrong-file bug) must
+        be rejected by the magic-byte check, not returned."""
+        from fillet.metagenome import _auto_discover_uniweight_index
+        db_dir = tmp_path / "shared_last_db"
+        db_dir.mkdir()
+        last_db_prefix = db_dir / "batch_shared"
+        (db_dir / "batch_shared.uniqueness.db").write_bytes(b"\x1f\x8b" + b"\x00" * 32)  # gzip magic
+        found = _auto_discover_uniweight_index(blast_db_dir=None, last_db_prefix=last_db_prefix)
+        assert found is None
+
+    def test_backward_compat_blast_db_dir_still_searched(self, tmp_path):
+        from fillet.metagenome import _auto_discover_uniweight_index
+        blast_db_dir = tmp_path / "nt"
+        blast_db_dir.mkdir()
+        uq = blast_db_dir / "legacy.uniqueness.db"
+        self._fake_sqlite(uq)
+        found = _auto_discover_uniweight_index(blast_db_dir=str(blast_db_dir), last_db_prefix=None)
+        assert found == uq
+
+    def test_returns_none_when_neither_given(self):
+        from fillet.metagenome import _auto_discover_uniweight_index
+        assert _auto_discover_uniweight_index() is None

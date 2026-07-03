@@ -2163,6 +2163,41 @@ def test_min_composite_authenticity_hard_filter_removes_low_scoring_taxon():
     assert "13" in taxids_on, "Spread (high-composite) Dolphin should survive filter"
 
 
+def test_filter_removal_log_records_which_filter_removed_a_taxon():
+    """summarize_assignments(filter_removal_log=...) records (sample_id, taxid)
+    -> filter_name for every taxon a hard filter removes, closing the read-fate
+    gap where filtered-out reads used to vanish with no attribution."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    stacked = [
+        ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 0.6, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    spread = [
+        ReadAssignment(f"d{i}", "s1", "13", "Dolphin", "species", 0.9, 0.0,
+                       "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0,
+                       best_subject_id="ACC2", best_sstart=i*500, best_send=i*500+49, best_slen=5000)
+        for i in range(10)
+    ]
+    log: dict = {}
+    cfg = {"summary": {"min_composite_authenticity": 0.10}}
+    summarize_assignments(tax, stacked + spread, config=cfg, filter_removal_log=log)
+    assert log.get(("s1", "9")) == "min_composite_authenticity"
+    assert ("s1", "13") not in log  # Dolphin survived -- not logged as removed
+
+
+def test_filter_removal_log_none_by_default_does_not_error():
+    """filter_removal_log is optional -- omitting it must not change behavior."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    reads = [ReadAssignment("s1", "s1", "9", "Bison", "species", 0.9, 0.0,
+                             "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0)]
+    rows = summarize_assignments(tax, reads, config={"summary": {"min_composite_authenticity": 0.99}})
+    assert isinstance(rows, list)  # no crash without filter_removal_log
+
+
 def test_min_composite_authenticity_disabled_by_default():
     """Default config (min_composite_authenticity=0.0) leaves all taxa untouched."""
     from fillet.relic_lca import ReadAssignment, summarize_assignments
@@ -3597,8 +3632,13 @@ def _h(read_id, taxid, bitscore=100.0, qstart=None, qend=None, qlen=100):
 # High-entropy status flags (lines 1049, 1051, 1055)
 # ---------------------------------------------------------------------------
 
-def test_classify_read_high_entropy_species():
-    """Line 1049: ;high_entropy_species when species-level assignment has high entropy."""
+def test_classify_read_high_entropy_species_requires_pooling_disabled():
+    """Line 1049: ;high_entropy_species when species-level assignment has high entropy
+    -- only reachable with entropy_pool_by_species=False (the pre-2026-07-02 behavior).
+    With pooling on (the current default), two subspecies of the same species always
+    collapse to one entropy bucket, so this flag can no longer fire from subspecies
+    alone -- see test_species_level_entropy_always_zero_when_pooled below for why
+    that's now correct rather than a regression."""
     # Two subspecies under one species → walk stops at species (equal child support, margin=0 < 0.10)
     tax = _tax(
         (1, 1, "root",       "root"),
@@ -3608,9 +3648,56 @@ def test_classify_read_high_entropy_species():
         (5, 3, "subspecies", "SubB"),
     )
     clf = SmartLCAClassifier(tax, {})
+    clf._entropy_pool_by_species = False
     clf._max_entropy_species = 0.5  # ent=1.0 bit > 0.5 → flag fires
     result = clf.classify_read("r1", [_h("r1", 4), _h("r1", 5)], sample_id="s1")
     assert "high_entropy_species" in result.status
+
+
+def test_species_level_entropy_always_zero_when_pooled():
+    """With entropy_pool_by_species=True (default), species-level entropy is
+    structurally always ~0: the walk only enters a specific species node when
+    sibling species didn't have comparable support (otherwise it would have
+    stopped at genus), so any remaining ambiguity at that node is necessarily
+    among subspecies of the SAME species -- which pooling collapses into one
+    bucket. This is the core fix for the Canis-lupus-shaped false positive
+    (see project_lca_entropy_deadcode_and_fish_locus memory): wolf subspecies
+    diversity in NT no longer looks like taxonomic ambiguity."""
+    tax = _tax(
+        (1, 1, "root",       "root"),
+        (2, 1, "genus",      "TestGenus"),
+        (3, 2, "species",    "TestSpecies"),
+        (4, 3, "subspecies", "SubA"),
+        (5, 3, "subspecies", "SubB"),
+        (6, 3, "subspecies", "SubC"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._max_entropy_species = 0.01  # even a razor-thin threshold shouldn't fire
+    result = clf.classify_read("r1", [_h("r1", 4), _h("r1", 5), _h("r1", 6)], sample_id="s1")
+    assert result.assigned_taxid == "3"
+    assert result.assigned_rank == "species"
+    assert result.entropy == pytest.approx(0.0, abs=1e-9)
+    assert "high_entropy_species" not in result.status
+
+
+def test_genus_level_entropy_survives_pooling_for_cross_species_ambiguity():
+    """Unlike within-species subspecies noise, genuine cross-species ambiguity
+    at genus rank is NOT collapsed by species-pooling (each species is its own
+    pooling bucket) -- this is what preserves the fix's ability to still catch
+    the sciurid-style FPs."""
+    tax = _tax(
+        (1, 1, "root",    "root"),
+        (2, 1, "genus",   "TestGenus"),
+        (3, 2, "species", "SpeciesA"),
+        (4, 2, "species", "SpeciesB"),
+        (5, 2, "species", "SpeciesC"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._max_entropy_genus = 0.5  # 3-way tie -> ent=log2(3)≈1.585 > 0.5
+    result = clf.classify_read("r1", [_h("r1", 3), _h("r1", 4), _h("r1", 5)], sample_id="s1")
+    assert result.assigned_rank == "genus"
+    assert result.entropy > 1.0  # unaffected by pooling -- these are 3 distinct species
+    assert "high_entropy_genus" in result.status
 
 
 def test_classify_read_high_entropy_genus():
@@ -3646,6 +3733,126 @@ def test_classify_read_high_entropy_order():
     clf._max_entropy_order = 0.5  # ent=log2(2)=1.0 > 0.5 → flag fires
     result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6)], sample_id="s1")
     assert "high_entropy_order" in result.status
+
+
+# ---------------------------------------------------------------------------
+# Entropy-driven pull-up: acting on high_entropy_<rank> instead of only tagging it
+# ---------------------------------------------------------------------------
+
+def test_entropy_pullup_promotes_genus_call_to_family():
+    """When genus-level entropy exceeds threshold, the call is pulled up to the
+    parent (family) rank instead of confidently naming one sister species'
+    genus out of several similarly-scoring ones."""
+    # Same fixture/tie as test_classify_read_high_entropy_genus (3 species under
+    # one genus, walk naturally stops at genus with margin=0 among the 3 ties).
+    tax = _tax(
+        (1, 1, "root",    "root"),
+        (2, 1, "order",   "TestOrder"),
+        (3, 2, "family",  "TestFamily"),
+        (4, 3, "genus",   "TestGenus"),
+        (5, 4, "species", "SpeciesA"),
+        (6, 4, "species", "SpeciesB"),
+        (7, 4, "species", "SpeciesC"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._entropy_pullup_enabled = True  # opt-in: default is False pending threshold calibration
+    clf._max_entropy_genus = 0.5  # ent=log2(3)≈1.585 > 0.5 → pullup fires
+    result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6), _h("r1", 7)], sample_id="s1")
+    assert result.assigned_taxid == "3"
+    assert result.assigned_rank == "family"
+    assert "high_entropy_genus" in result.status
+    assert "entropy_pullup:genus->family" in result.status
+
+
+def test_entropy_pullup_climbs_multiple_ranks_when_all_thresholds_exceeded():
+    """If entropy still exceeds the next rank's threshold, pullup keeps climbing
+    (genus -> family -> order) until a rank clears or has no threshold."""
+    tax = _tax(
+        (1, 1, "root",    "root"),
+        (2, 1, "order",   "TestOrder"),
+        (3, 2, "family",  "TestFamily"),
+        (4, 3, "genus",   "TestGenus"),
+        (5, 4, "species", "SpeciesA"),
+        (6, 4, "species", "SpeciesB"),
+        (7, 4, "species", "SpeciesC"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._entropy_pullup_enabled = True  # opt-in: default is False pending threshold calibration
+    # Original walk stops at genus (3-way species tie). Setting genus AND family
+    # thresholds below the observed entropy (log2(3)≈1.585) forces two
+    # successive pull-ups (genus->family->order); order's threshold stays at
+    # its default (3.50), which the entropy clears, so the climb stops there.
+    clf._max_entropy_genus = 0.5
+    clf._max_entropy_family = 0.5
+    result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6), _h("r1", 7)], sample_id="s1")
+    assert result.assigned_taxid == "2"  # TestOrder
+    assert result.assigned_rank == "order"
+    assert "entropy_pullup:genus->order" in result.status
+
+
+def test_entropy_pullup_disabled_by_default():
+    """entropy_pullup_enabled defaults to False -- pending threshold calibration
+    (live-tested 2026-07-02: reduces target FP read-volume but also demotes some
+    genuine TPs whose real close relatives are well-represented in NT, e.g. Canis
+    lupus had higher entropy than the target FP genera it was meant to catch --
+    net small mean_TAS regression at default thresholds. See
+    project_lca_entropy_deadcode_and_fish_locus memory). Explicitly setting
+    entropy_pullup_enabled=True opts into the mechanism (tested above)."""
+    tax = _tax(
+        (1, 1, "root",    "root"),
+        (2, 1, "order",   "TestOrder"),
+        (3, 2, "family",  "TestFamily"),
+        (4, 3, "genus",   "TestGenus"),
+        (5, 4, "species", "SpeciesA"),
+        (6, 4, "species", "SpeciesB"),
+        (7, 4, "species", "SpeciesC"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._max_entropy_genus = 0.5
+    result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6), _h("r1", 7)], sample_id="s1")
+    assert "high_entropy_genus" in result.status
+    assert "entropy_pullup" not in result.status
+    assert result.assigned_rank == "genus"  # unchanged -- still the (possibly wrong) sister species' genus
+
+
+def test_entropy_pullup_not_triggered_when_entropy_within_threshold():
+    """A confident, unambiguous single-path call (zero entropy) is never
+    pulled up, and lands exactly where a plain LCA walk would."""
+    tax = _tax(
+        (1, 1, "root",    "root"),
+        (2, 1, "tribe",   "TestTribe"),
+        (3, 2, "genus",   "TestGenus"),
+        (4, 3, "species", "SpeciesA"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    result = clf.classify_read("r1", [_h("r1", 4)], sample_id="s1")
+    assert result.assigned_taxid == "4"
+    assert result.assigned_rank == "species"
+    assert "entropy_pullup" not in result.status
+    assert "high_entropy" not in result.status
+
+
+def test_entropy_pullup_recomputes_posterior_and_second_path():
+    """After pulling up, posterior/second-path metadata describe the NEW
+    (pulled-up) node, not the original (rejected) genus-level node."""
+    tax = _tax(
+        (1, 1, "root",    "root"),
+        (2, 1, "order",   "TestOrder"),
+        (3, 2, "family",  "TestFamily"),
+        (4, 3, "genus",   "TestGenus"),
+        (5, 4, "species", "SpeciesA"),
+        (6, 4, "species", "SpeciesB"),
+        (7, 4, "species", "SpeciesC"),
+    )
+    clf = SmartLCAClassifier(tax, {})
+    clf._entropy_pullup_enabled = True  # opt-in: default is False pending threshold calibration
+    clf._max_entropy_genus = 0.5
+    result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6), _h("r1", 7)], sample_id="s1")
+    # Pulled up to TestFamily, which has all the evidence (posterior == 1.0)
+    # since all 3 species roll up into it via TestGenus, and no sibling of
+    # TestFamily carries any support, so second_path is empty.
+    assert result.posterior == pytest.approx(1.0)
+    assert result.second_path_taxid == ""
 
 
 # ---------------------------------------------------------------------------
@@ -4500,3 +4707,167 @@ def test_min_direct_reads_one_disables_filter():
     rows = summarize_assignments(tax, bison_reads, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
     assert "9" in taxids, "Single-read Bison should survive when threshold=1"
+
+
+# ── Barcode-locus size-scaled weighting + multi-locus corroboration ─────────
+
+def _make_bc_hit(taxid, subject_id, bitscore=200.0):
+    from fillet.io import Hit
+    return Hit(
+        read_id="r1", subject_id=subject_id, taxid=taxid,
+        bitscore=bitscore, evalue=1e-10, pident=95.0, aln_len=80,
+    )
+
+
+class TestSizeScaledBarcodeWeight:
+    def test_short_fragment_near_floor(self):
+        """A ~130bp trnH-psbA-style fragment should sit close to the floor weight."""
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(tax, {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5}})
+        w = clf._size_scaled_barcode_weight("rbcL", 130)
+        assert 0.05 <= w < 0.15
+
+    def test_full_length_gene_reaches_ceiling(self):
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(tax, {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5}})
+        w = clf._size_scaled_barcode_weight("rbcL", 1400)  # == _LOCUS_FULL_LENGTH["rbcL"]
+        assert w == pytest.approx(0.5)
+
+    def test_oversized_reference_clamped_to_ceiling(self):
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(tax, {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5}})
+        w = clf._size_scaled_barcode_weight("rbcL", 5000)
+        assert w == pytest.approx(0.5)
+
+    def test_interpolates_between_floor_and_ceiling(self):
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(tax, {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5}})
+        w_short = clf._size_scaled_barcode_weight("rbcL", 200)
+        w_mid = clf._size_scaled_barcode_weight("rbcL", 700)
+        w_long = clf._size_scaled_barcode_weight("rbcL", 1400)
+        assert w_short < w_mid < w_long
+
+    def test_zero_length_falls_back_to_floor(self):
+        """Old-format index (no length column) records length=0 — must not be treated as 'full'."""
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(tax, {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5}})
+        assert clf._size_scaled_barcode_weight("rbcL", 0) == pytest.approx(0.05)
+
+    def test_unknown_locus_uses_default_full_length(self):
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(tax, {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5}})
+        from fillet.relic_lca import _LOCUS_FULL_LENGTH_DEFAULT
+        w = clf._size_scaled_barcode_weight("some_unlisted_marker", _LOCUS_FULL_LENGTH_DEFAULT)
+        assert w == pytest.approx(0.5)
+
+
+class TestApplyBarcodeWeights:
+    def _index(self, entries):
+        from fillet.io import BarcodeIndex
+        return BarcodeIndex(entries)
+
+    def test_noop_when_no_index_loaded(self):
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+        hit = _make_bc_hit("7", "acc_rbcl_short")
+        clf._apply_barcode_weights([hit])
+        assert hit.barcode_weight == 1.0
+        assert hit.locus_type == ""
+
+    def test_non_barcode_accession_untouched(self):
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(tax, {}, barcode_index=self._index({"acc_rbcl": ("rbcL", 1400)}))
+        hit = _make_bc_hit("7", "acc_genome")
+        clf._apply_barcode_weights([hit])
+        assert hit.barcode_weight == 1.0
+        assert hit.locus_type == ""
+
+    def test_barcode_hit_gets_size_scaled_weight_and_locus_type(self):
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5}},
+            barcode_index=self._index({"acc_short": ("rbcL", 130), "acc_full": ("rbcL", 1400)}),
+        )
+        short_hit = _make_bc_hit("7", "acc_short")
+        full_hit = _make_bc_hit("7", "acc_full")
+        clf._apply_barcode_weights([short_hit, full_hit])
+        assert short_hit.locus_type == "rbcL"
+        assert full_hit.locus_type == "rbcL"
+        assert short_hit.barcode_weight < full_hit.barcode_weight
+        assert full_hit.barcode_weight == pytest.approx(0.5)
+
+    def test_taxid_suffix_stripped_from_subject_id(self):
+        """subject_id may carry a |taxid:N suffix (as written into the combined FASTA header)."""
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {}, barcode_index=self._index({"acc_short": ("matK", 1500)}),
+        )
+        hit = _make_bc_hit("7", "acc_short|taxid:7")
+        clf._apply_barcode_weights([hit])
+        assert hit.locus_type == "matK"
+
+    def test_multi_locus_corroboration_fully_relaxes_weight(self):
+        """A taxon already supported by >=2 distinct locus types gets no barcode penalty."""
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5,
+                               "barcode_multi_locus_min_types": 2}},
+            barcode_index=self._index({"acc_short": ("rbcL", 130)}),
+        )
+        hit = _make_bc_hit("7", "acc_short")
+        locus_diversity = {("s1", "7"): {"genomic", "matK"}}  # 2 independent types already support taxid 7
+        clf._apply_barcode_weights([hit], locus_diversity=locus_diversity, sample_id="s1")
+        assert hit.barcode_weight == 1.0
+        assert hit.locus_type == "rbcL"  # raw locus fact preserved even though penalty is relaxed
+
+    def test_single_locus_support_does_not_relax_weight(self):
+        """Only 1 distinct locus type of prior support is not enough to overcome the threshold."""
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5,
+                               "barcode_multi_locus_min_types": 2}},
+            barcode_index=self._index({"acc_short": ("rbcL", 130)}),
+        )
+        hit = _make_bc_hit("7", "acc_short")
+        locus_diversity = {("s1", "7"): {"genomic"}}  # only 1 type
+        clf._apply_barcode_weights([hit], locus_diversity=locus_diversity, sample_id="s1")
+        assert hit.barcode_weight < 1.0
+
+    def test_locus_diversity_keyed_by_sample_and_taxid(self):
+        """A different taxid's diversity must not leak onto this hit's taxon."""
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"weights": {"barcode_multi_locus_min_types": 2}},
+            barcode_index=self._index({"acc_short": ("rbcL", 130)}),
+        )
+        hit = _make_bc_hit("7", "acc_short")
+        locus_diversity = {("s1", "999"): {"genomic", "matK"}}  # unrelated taxid
+        clf._apply_barcode_weights([hit], locus_diversity=locus_diversity, sample_id="s1")
+        assert hit.barcode_weight < 1.0
+
+
+class TestBarcodeIndexLengthLoad:
+    def test_load_parses_length_column(self, tmp_path):
+        from fillet.io import BarcodeIndex
+        tsv = tmp_path / "idx.tsv"
+        tsv.write_text("accession\tis_barcode\tlocus_type\tlength\nACC1\t1\trbcL\t1400\nACC2\t0\t\t500\n")
+        idx = BarcodeIndex.load(tsv)
+        assert idx.is_barcode("ACC1")
+        assert idx.locus_type("ACC1") == "rbcL"
+        assert idx.locus_length("ACC1") == 1400
+        assert not idx.is_barcode("ACC2")
+
+    def test_load_backward_compatible_with_3_column_tsv(self, tmp_path):
+        """Old-format index (no length column, from before this feature) must still load."""
+        from fillet.io import BarcodeIndex
+        tsv = tmp_path / "idx.tsv"
+        tsv.write_text("accession\tis_barcode\tlocus_type\nACC1\t1\trbcL\n")
+        idx = BarcodeIndex.load(tsv)
+        assert idx.is_barcode("ACC1")
+        assert idx.locus_type("ACC1") == "rbcL"
+        assert idx.locus_length("ACC1") == 0
+
+    def test_locus_length_unknown_accession_is_zero(self, tmp_path):
+        from fillet.io import BarcodeIndex
+        idx = BarcodeIndex({})
+        assert idx.locus_length("nope") == 0

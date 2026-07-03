@@ -43,6 +43,9 @@ class Hit:
     # Per-alignment barcode-locus weight (set by RelicLCAClassifier when a BarcodeIndex is loaded).
     # 1.0 = not a barcode locus; barcode_locus_weight (e.g. 0.05) = known barcode marker.
     barcode_weight: float = 1.0
+    # Barcode locus type matched for this hit's reference (e.g. "rbcL", "matK"), or ""
+    # if the reference is not a known barcode marker. Set alongside barcode_weight.
+    locus_type: str = ""
 
     @property
     def query_coverage(self) -> Optional[float]:
@@ -852,33 +855,44 @@ def write_tsv(path: str | Path, rows: Iterable[Dict[str, object]], fieldnames: S
 
 
 class BarcodeIndex:
-    """Maps reference accessions to barcode-locus type.
+    """Maps reference accessions to barcode-locus type and reference length.
 
     Built at DB build time by ``build_barcode_index()`` in ``builddb.py``.
     Accessions matching known barcode markers (rbcL, matK, 16S rRNA, COI, etc.)
-    are flagged so the classifier can down-weight them.
+    are flagged so the classifier can down-weight them. Reference length is
+    tracked so a near-full-length barcode gene can be weighted less harshly
+    than a short PCR-amplicon-sized fragment of the same locus.
     """
 
-    def __init__(self, locus_map: Dict[str, str]):
-        # accession → locus_type string; only barcode sequences are in the dict.
-        self._locus: Dict[str, str] = locus_map
+    def __init__(self, locus_map: Dict[str, Tuple[str, int]]):
+        # accession → (locus_type, reference_length); only barcode sequences are in the dict.
+        self._locus: Dict[str, Tuple[str, int]] = locus_map
 
     def is_barcode(self, accession: str) -> bool:
         return accession in self._locus
 
     def locus_type(self, accession: str) -> str:
-        return self._locus.get(accession, "")
+        return self._locus.get(accession, ("", 0))[0]
+
+    def locus_length(self, accession: str) -> int:
+        return self._locus.get(accession, ("", 0))[1]
 
     @classmethod
     def load(cls, tsv_path: Path) -> "BarcodeIndex":
-        locus: Dict[str, str] = {}
+        locus: Dict[str, Tuple[str, int]] = {}
         with open(tsv_path, "r", encoding="utf-8") as fh:
             for line in fh:
                 if line.startswith("#") or not line.strip():
                     continue
                 parts = line.rstrip("\n").split("\t")
                 if len(parts) >= 3 and parts[1] == "1":
-                    locus[parts[0]] = parts[2]
+                    length = 0
+                    if len(parts) >= 4:
+                        try:
+                            length = int(parts[3])
+                        except ValueError:
+                            length = 0
+                    locus[parts[0]] = (parts[2], length)
         return cls(locus)
 
     @classmethod

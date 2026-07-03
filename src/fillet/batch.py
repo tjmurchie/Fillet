@@ -341,59 +341,79 @@ def _build_shared_db(
             verbose=False,
         )
 
-        # Build UniWeight index from the curated combined.fa so that
-        # per-sample run_metagenome_pipeline() calls find it automatically
-        # at {shared_db_prefix}.uniqueness.db without a pre-built global index.
+        # Build the order-diversity UniWeight index so per-sample
+        # run_metagenome_pipeline() calls find it automatically at
+        # {shared_db_prefix}.uniqueness.db without a pre-built global index.
         #
-        # RAM-adaptive: if the full FASTA would exceed the safe RAM ceiling we
-        # subsample it to fewer seqs/taxon rather than skipping entirely, so
-        # UniWeight always runs regardless of available memory.  The LAST DB itself
-        # keeps the full curated FASTA — only the index build uses the smaller copy.
+        # Scope: only references <= 300 kb (organellar genomes, rRNA operons,
+        # single-gene/barcode fragments) — the class that produces cross-order
+        # conserved-motif FPs (fish clade). Multi-Mb nuclear/bacterial chromosomes
+        # are excluded (not the FP source, and the k-mer-key RAM hog).
+        #
+        # OOM-safe: build_uniqueness_index() shards Pass 1 by k-mer hash to fit
+        # max_ram_gb, trading time (more passes) for memory — it never skips and
+        # never subsamples. The LAST DB keeps the full curated FASTA regardless.
         if not no_uniweight and fasta_path.exists() and fasta_path.stat().st_size > 0:
-            from .builddb import build_uniqueness_index as _build_uq_index
+            from .builddb import (
+                build_uniqueness_index as _build_uq_index,
+                extract_uniweight_scope as _extract_scope,
+            )
             _uq_path = shared_db_prefix.parent / (shared_db_prefix.name + ".uniqueness.db")
             if not _uq_path.exists():
-                fasta_gb = fasta_path.stat().st_size / (1024 ** 3)
-                avail_gb = _available_ram_gb()
-                _UQ_MULT = 17   # empirical: ~17× FASTA size in RAM for k-mer→taxid dict
-                _uq_ram_est_gb = fasta_gb * _UQ_MULT
-                _uq_safe_gb = avail_gb * 0.70
-
-                if _uq_ram_est_gb <= _uq_safe_gb:
-                    # Fits in RAM — build directly from the full curated FASTA.
-                    if verbose:
-                        print("     Building UniWeight index ...", flush=True)
-                    _build_uq_index(fasta_path, _uq_path, verbose=verbose)
+                _scope_fa = shared_db_prefix.parent / (shared_db_prefix.name + ".uq_scope.fa")
+                _n_in, _n_out, _scope_bytes = _extract_scope(fasta_path, _scope_fa)
+                _scope_gb = _scope_bytes / (1024 ** 3)
+                if verbose:
+                    print(
+                        f"     UniWeight scope: {_n_out:,}/{_n_in:,} refs <=300 kb "
+                        f"({_scope_gb:.2f} GB) -> order-diversity index",
+                        flush=True,
+                    )
+                if _n_out == 0:
+                    print(
+                        "     [UniWeight] WARNING: scope is empty (no refs <=300 kb) — "
+                        "no uniqueness index built. UniWeight will be unavailable.",
+                        flush=True,
+                    )
+                    _scope_fa.unlink(missing_ok=True)
                 else:
-                    # RAM-adaptive path: subsample to fewer seqs/taxon so the index
-                    # build fits within available memory.  lastdb already used the
-                    # full FASTA so alignment quality is unchanged.
-                    _scale = _uq_safe_gb / _uq_ram_est_gb
-                    _cur_cap = _effective_cap if _effective_cap is not None else n_nt_seqs
-                    _uq_cap = max(1, int(_cur_cap * _scale))
+                    # Give the build ~60% of available RAM; it shards to fit.
+                    _uq_budget_gb = max(1.0, _available_ram_gb() * 0.60)
+                    _build_uq_index(
+                        _scope_fa, _uq_path,
+                        nodes_path=nodes_path,
+                        diversity_rank="order",
+                        max_ram_gb=_uq_budget_gb,
+                        verbose=verbose,
+                    )
+                    _scope_fa.unlink(missing_ok=True)
+                    # Verify NOW, in the main build thread (before the parallel
+                    # classify stage), that a valid order-diversity index was
+                    # produced — fail loud and early rather than silently classifying
+                    # all samples with UniWeight inert (the Phase 6/7/8 failure mode).
+                    from .builddb import load_uniqueness_index, read_uniqueness_meta
+                    _uq_con = load_uniqueness_index(_uq_path)
+                    if _uq_con is None:
+                        raise RuntimeError(
+                            f"UniWeight requested but the built index {_uq_path} did not "
+                            "load as a valid SQLite uniqueness database. Aborting before "
+                            "classification rather than running with UniWeight silently off."
+                        )
+                    _uq_meta = read_uniqueness_meta(_uq_con)
+                    _uq_con.close()
+                    if _uq_meta.get("variant") != "order_diversity":
+                        raise RuntimeError(
+                            f"UniWeight index {_uq_path} has variant "
+                            f"{_uq_meta.get('variant')!r}, expected 'order_diversity'. Aborting."
+                        )
                     if verbose:
                         print(
-                            f"     RAM-adaptive UniWeight: {fasta_gb:.0f} GB FASTA × {_UQ_MULT} "
-                            f"= {_uq_ram_est_gb:.0f} GB estimated > {_uq_safe_gb:.0f} GB safe limit. "
-                            f"Downsampling to {_uq_cap} seqs/taxon for index build "
-                            f"(LAST DB keeps full FASTA).",
+                            f"     UniWeight index: {_uq_path.name} "
+                            f"({_uq_path.stat().st_size / 1e6:.0f} MB, variant="
+                            f"{_uq_meta.get('variant')}, rank={_uq_meta.get('diversity_rank')}, "
+                            f"rows={_uq_meta.get('n_rows')})",
                             flush=True,
                         )
-                    from .builddb import subsample_fasta_by_taxon as _subsample_fasta
-                    _uq_tmp = shared_db_prefix.parent / (shared_db_prefix.name + ".uq_tmp.fa")
-                    _n_in, _n_out = _subsample_fasta(fasta_path, _uq_tmp, _uq_cap)
-                    _uq_gb_actual = _uq_tmp.stat().st_size / (1024 ** 3)
-                    if verbose:
-                        print(
-                            f"     UniWeight subset: {_n_out:,}/{_n_in:,} seqs "
-                            f"({_uq_gb_actual:.2f} GB, est. {_uq_gb_actual * _UQ_MULT:.0f} GB RAM)",
-                            flush=True,
-                        )
-                    _build_uq_index(_uq_tmp, _uq_path, verbose=verbose)
-                    _uq_tmp.unlink(missing_ok=True)
-
-                if verbose and _uq_path.exists():
-                    print(f"     UniWeight index: {_uq_path.name} ({_uq_path.stat().st_size / 1e6:.0f} MB)", flush=True)
     finally:
         logger.removeHandler(handler)
 
@@ -622,6 +642,23 @@ def run_batch_pipeline(
         global_total=n_samples * 2 if use_shared_db else n_samples,
         verbose=verbose,
     )
+    # Feed per-sample input sizes (R1+R2 bytes) to the display so its ETA is
+    # weighted by sample size — otherwise uneven samples (e.g. 86k vs 944k reads)
+    # make a per-item-average ETA lurch when the big sample finishes.
+    _sample_weights: Dict[str, float] = {}
+    for _s in samples:
+        _bytes = 0.0
+        for _k in ("r1_path", "r2_path", "bam_path"):
+            _p = _s.get(_k)
+            if _p:
+                try:
+                    _bytes += Path(_p).stat().st_size
+                except OSError:
+                    pass
+        if _bytes > 0:
+            _sample_weights[_s["library_id"]] = _bytes
+    if _sample_weights:
+        display.set_sample_weights(_sample_weights)
     display.start()
 
     # ═══════════════════════════════════════════════════════════════════════════

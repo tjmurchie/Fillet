@@ -775,3 +775,41 @@ class TestDedupFastaDroppedPath:
         dropped_path = Path(stats["dedup_dropped_path"])
         assert dropped_path.exists()
         assert "r2" in dropped_path.read_text()
+
+
+class TestParseFastpStats:
+    """The read-funnel counts pulled from fastp's JSON report drive the per-sample
+    'Input → adapter-trimmed → merged → dedup' log breakdown."""
+
+    def _write(self, tmp_path, obj):
+        import json
+        p = tmp_path / "x.fastp.json"
+        p.write_text(json.dumps(obj), encoding="utf-8")
+        return p
+
+    def test_extracts_funnel_counts(self, tmp_path):
+        from fillet.preprocessing import _parse_fastp_stats
+        j = self._write(tmp_path, {
+            "summary": {"before_filtering": {"total_reads": 2300000}},
+            "adapter_cutting": {"adapter_trimmed_reads": 2100000},
+            "merged_and_filtered": {"total_reads": 1149856},
+        })
+        s = _parse_fastp_stats(j)
+        assert s["raw_reads"] == 2300000
+        assert s["adapter_trimmed_reads"] == 2100000
+        assert s["fastp_merged_reads"] == 1149856
+
+    def test_missing_file_returns_empty(self, tmp_path):
+        from fillet.preprocessing import _parse_fastp_stats
+        assert _parse_fastp_stats(tmp_path / "nope.json") == {}
+
+    def test_partial_json_is_tolerated(self, tmp_path):
+        from fillet.preprocessing import _parse_fastp_stats
+        s = _parse_fastp_stats(self._write(tmp_path, {"summary": {}}))
+        assert s == {}   # no counts present → empty, no crash
+
+    def test_malformed_json_is_tolerated(self, tmp_path):
+        from fillet.preprocessing import _parse_fastp_stats
+        p = tmp_path / "bad.fastp.json"
+        p.write_text("{not json", encoding="utf-8")
+        assert _parse_fastp_stats(p) == {}

@@ -211,6 +211,7 @@ def write_viewer_sqlite(
         );
         CREATE INDEX idx_read_taxid ON read_assignment(assigned_taxid);
         CREATE INDEX idx_read_sample ON read_assignment(sample_id);
+        CREATE INDEX idx_read_id ON read_assignment(read_id);
         CREATE INDEX idx_read_taxid_post ON read_assignment(assigned_taxid, posterior DESC);
         CREATE TABLE deconvolution(
             clade_taxid TEXT,
@@ -1154,6 +1155,7 @@ def merge_viewer_dbs(
         );
         CREATE INDEX idx_read_taxid ON read_assignment(assigned_taxid);
         CREATE INDEX idx_read_sample ON read_assignment(sample_id);
+        CREATE INDEX idx_read_id ON read_assignment(read_id);
         CREATE INDEX idx_read_taxid_post ON read_assignment(assigned_taxid, posterior DESC);
         CREATE TABLE deconvolution(
             clade_taxid TEXT,
@@ -1547,6 +1549,38 @@ def write_read_fate_summary(
         con.executemany(
             "INSERT OR REPLACE INTO read_fate_summary(sample_id, stage, fate, count) VALUES(?,?,?,?)",
             rows,
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def write_filter_removals(
+    db_path: str | Path,
+    rows: "List[Dict[str, str]]",
+) -> None:
+    """Store which hard taxon-level filter removed each (sample_id, taxid) row.
+
+    rows: list of {"sample_id": ..., "taxid": ..., "filter_name": ...}, as
+    produced by relic_lca.summarize_assignments()'s filter_removal_log.
+
+    Enables read_fate.lookup_read_fate() to explain why a read's assigned
+    taxon no longer appears in taxon_summary/the viewer, instead of that
+    read silently vanishing from any fate accounting (see feature_read_fate
+    memory for the gap this closes).
+    """
+    if not rows:
+        return
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS filter_removals("
+            "sample_id TEXT NOT NULL, taxid TEXT NOT NULL, filter_name TEXT NOT NULL, "
+            "PRIMARY KEY(sample_id, taxid))"
+        )
+        con.executemany(
+            "INSERT OR REPLACE INTO filter_removals(sample_id, taxid, filter_name) VALUES(?,?,?)",
+            [(r["sample_id"], r["taxid"], r["filter_name"]) for r in rows],
         )
         con.commit()
     finally:

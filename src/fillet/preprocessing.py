@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -342,6 +343,30 @@ def run_fastp(
     return merged_fq, unmerged_r1, unmerged_r2
 
 
+def _parse_fastp_stats(json_path: str | Path) -> dict:
+    """Pull the read-funnel counts out of fastp's JSON report.
+
+    Returns a dict with any of: raw_reads (total input reads, both mates for PE),
+    adapter_trimmed_reads, fastp_merged_reads.  Empty on any read/parse failure.
+    """
+    out: dict = {}
+    try:
+        with open(json_path, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        return out
+    bf = d.get("summary", {}).get("before_filtering", {})
+    if isinstance(bf.get("total_reads"), int):
+        out["raw_reads"] = bf["total_reads"]
+    ac = d.get("adapter_cutting", {})
+    if isinstance(ac.get("adapter_trimmed_reads"), int):
+        out["adapter_trimmed_reads"] = ac["adapter_trimmed_reads"]
+    mf = d.get("merged_and_filtered", {})
+    if isinstance(mf.get("total_reads"), int):
+        out["fastp_merged_reads"] = mf["total_reads"]
+    return out
+
+
 # ── AdapterRemoval2 ───────────────────────────────────────────────────────────
 
 def run_adapterremoval(
@@ -455,6 +480,7 @@ def preprocess_reads(
         # Path 2: FASTQ → trim/merge → FASTQ → FASTA
         binary, tool_name = find_preprocessor(tool)
 
+        fastp_stats: dict = {}
         if tool_name == "fastp":
             merged_fq, unmerged_r1, unmerged_r2 = run_fastp(
                 r1=r1, r2=r2, outdir=outdir, prefix=prefix,
@@ -463,6 +489,8 @@ def preprocess_reads(
                 poly_g_trim=poly_g_trim,
                 log_path=log_path, binary=binary,
             )
+            # fastp's JSON carries the pre-trim counts the file-based counting can't see.
+            fastp_stats = _parse_fastp_stats(outdir / f"{prefix}.fastp.json")
         else:
             merged_fq, unmerged_r1, unmerged_r2 = run_adapterremoval(
                 r1=r1, r2=r2, outdir=outdir, prefix=prefix,
@@ -480,7 +508,10 @@ def preprocess_reads(
                 n_unmerged += fastq_to_fasta(unm, trimmed_fasta, min_length=min_length, append=True)
                 unm.unlink(missing_ok=True)
 
-        stats["raw_reads"] = None   # not easily known before trim
+        stats["raw_reads"] = fastp_stats.get("raw_reads")   # total input reads (both mates for PE)
+        if "adapter_trimmed_reads" in fastp_stats:
+            stats["adapter_trimmed_reads"] = fastp_stats["adapter_trimmed_reads"]
+        stats["merged_reads"] = n_trimmed          # overlapping PE pairs collapsed to one read
         stats["after_trim"] = n_trimmed + n_unmerged
         if n_unmerged:
             stats["unmerged_reads"] = n_unmerged

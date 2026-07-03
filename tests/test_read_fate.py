@@ -18,6 +18,8 @@ from fillet.read_fate import (
     fate_counts_from_assignments,
     format_fate_table,
     read_fate_from_sqlite,
+    lookup_read_fate,
+    export_all_read_fates,
     FATE_LABELS,
     STATUS_TO_FATE,
 )
@@ -292,6 +294,146 @@ def test_read_fate_from_sqlite_fallback_to_assignments(tmp_path):
     assert len(reports) == 1
     r = reports[0]
     assert r.count("assigned") == 3  # from assignments fixture (3 assigned rows)
+
+
+# ──────────────────────────────────────────────────────────────
+# read_fate: lookup_read_fate (per-read search)
+# ──────────────────────────────────────────────────────────────
+
+def test_lookup_read_fate_found_assigned(db_path):
+    results = lookup_read_fate(db_path, "r001")
+    assert len(results) == 1
+    r = results[0]
+    assert r["read_id"] == "r001"
+    assert r["sample_id"] == "S1"
+    assert r["assigned_taxid"] == "562"
+    assert r["assigned_name"] == "Escherichia coli"
+    assert r["fate"] == "assigned"
+    assert r["excluded_by_filter"] is None
+
+def test_lookup_read_fate_found_unclassified(db_path):
+    results = lookup_read_fate(db_path, "r003")
+    assert len(results) == 1
+    assert results[0]["fate"] == "unclassified_no_hits"
+    assert results[0]["excluded_by_filter"] is None
+
+def test_lookup_read_fate_not_found(db_path):
+    """A read_id absent from read_assignment (e.g. dropped in preprocessing,
+    or simply nonexistent) returns an empty list, not an error."""
+    assert lookup_read_fate(db_path, "no_such_read") == []
+
+def test_lookup_read_fate_missing_db(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        lookup_read_fate(str(tmp_path / "ghost.fillet"), "r001")
+
+def test_lookup_read_fate_excluded_by_filter(db_path):
+    """When the read's assigned taxon appears in filter_removals, fate flips
+    to excluded_by_filter and the filter name is surfaced."""
+    from fillet.viewer_sqlite import write_filter_removals
+    write_filter_removals(db_path, [
+        {"sample_id": "S1", "taxid": "562", "filter_name": "min_composite_authenticity"},
+    ])
+    results = lookup_read_fate(db_path, "r001")
+    assert len(results) == 1
+    assert results[0]["fate"] == "excluded_by_filter"
+    assert results[0]["excluded_by_filter"] == "min_composite_authenticity"
+
+def test_lookup_read_fate_unaffected_taxon_not_flagged(db_path):
+    """Only reads whose OWN assigned taxon was removed are reclassified --
+    reads assigned to a different (surviving) taxon are untouched."""
+    from fillet.viewer_sqlite import write_filter_removals
+    write_filter_removals(db_path, [
+        {"sample_id": "S1", "taxid": "562", "filter_name": "min_composite_authenticity"},
+    ])
+    results = lookup_read_fate(db_path, "r005")  # assigned to 9901, not 562
+    assert results[0]["fate"] == "assigned"
+    assert results[0]["excluded_by_filter"] is None
+
+
+# ──────────────────────────────────────────────────────────────
+# read_fate: export_all_read_fates (bulk per-read export)
+# ──────────────────────────────────────────────────────────────
+
+def test_export_all_read_fates_row_count(db_path, tmp_path):
+    out = tmp_path / "fates.tsv"
+    n = export_all_read_fates(db_path, out)
+    assert n == 5  # r001..r005 in the fixture
+    assert out.exists()
+
+def test_export_all_read_fates_content(db_path, tmp_path):
+    out = tmp_path / "fates.tsv"
+    export_all_read_fates(db_path, out)
+    text = out.read_text()
+    header = text.splitlines()[0].split("\t")
+    assert header == [
+        "read_id", "sample_id", "assigned_taxid", "assigned_name",
+        "assigned_rank", "posterior", "entropy", "status", "fate", "excluded_by_filter",
+    ]
+    assert "r001" in text
+    assert "r003" in text
+
+def test_export_all_read_fates_filter_attribution(db_path, tmp_path):
+    from fillet.viewer_sqlite import write_filter_removals
+    write_filter_removals(db_path, [
+        {"sample_id": "S1", "taxid": "562", "filter_name": "min_composite_authenticity"},
+    ])
+    out = tmp_path / "fates.tsv"
+    export_all_read_fates(db_path, out)
+    rows = {line.split("\t")[0]: line.split("\t") for line in out.read_text().splitlines()[1:]}
+    # r001, r002 -> taxid 562, excluded
+    assert rows["r001"][8] == "excluded_by_filter"
+    assert rows["r001"][9] == "min_composite_authenticity"
+    assert rows["r002"][8] == "excluded_by_filter"
+    # r005 -> taxid 9901, untouched
+    assert rows["r005"][8] == "assigned"
+    assert rows["r005"][9] == ""
+
+def test_export_all_read_fates_sample_filter(db_path, tmp_path):
+    out = tmp_path / "fates.tsv"
+    n = export_all_read_fates(db_path, out, sample_id="S1")
+    assert n == 5
+    n2 = export_all_read_fates(db_path, out, sample_id="NOPE")
+    assert n2 == 0
+
+def test_export_all_read_fates_missing_db(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        export_all_read_fates(str(tmp_path / "ghost.fillet"), tmp_path / "out.tsv")
+
+
+# ──────────────────────────────────────────────────────────────
+# viewer_sqlite: write_filter_removals
+# ──────────────────────────────────────────────────────────────
+
+def test_write_filter_removals_creates_table_and_rows(db_path):
+    from fillet.viewer_sqlite import write_filter_removals
+    write_filter_removals(db_path, [
+        {"sample_id": "S1", "taxid": "562", "filter_name": "min_composite_authenticity"},
+        {"sample_id": "S1", "taxid": "9901", "filter_name": "max_stack_concentration_filter"},
+    ])
+    con = sqlite3.connect(db_path)
+    rows = con.execute("SELECT sample_id, taxid, filter_name FROM filter_removals ORDER BY taxid").fetchall()
+    con.close()
+    assert rows == [("S1", "562", "min_composite_authenticity"),
+                     ("S1", "9901", "max_stack_concentration_filter")]
+
+def test_write_filter_removals_empty_list_is_noop(db_path):
+    from fillet.viewer_sqlite import write_filter_removals
+    write_filter_removals(db_path, [])  # must not raise or create the table
+    con = sqlite3.connect(db_path)
+    exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='filter_removals'"
+    ).fetchone()
+    con.close()
+    assert exists is None
+
+def test_write_filter_removals_upsert_replaces(db_path):
+    from fillet.viewer_sqlite import write_filter_removals
+    write_filter_removals(db_path, [{"sample_id": "S1", "taxid": "562", "filter_name": "filter_a"}])
+    write_filter_removals(db_path, [{"sample_id": "S1", "taxid": "562", "filter_name": "filter_b"}])
+    con = sqlite3.connect(db_path)
+    rows = con.execute("SELECT filter_name FROM filter_removals WHERE taxid='562'").fetchall()
+    con.close()
+    assert rows == [("filter_b",)]
 
 
 # ──────────────────────────────────────────────────────────────

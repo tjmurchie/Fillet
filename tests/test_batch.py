@@ -571,13 +571,18 @@ class TestBuildSharedDbCuration:
         def fake_build_last_db(*args, **kwargs):
             pass
 
+        from unittest.mock import MagicMock
+
         with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
              patch("fillet.builddb.build_last_db", side_effect=fake_build_last_db), \
              patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
              patch("fillet.builddb.expand_taxids", return_value={"1"}), \
              patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
              patch("fillet.builddb._available_ram_gb", return_value=1000.0), \
-             patch("fillet.builddb.build_uniqueness_index", side_effect=fake_build_uq):
+             patch("fillet.builddb.build_uniqueness_index", side_effect=fake_build_uq), \
+             patch("fillet.builddb.load_uniqueness_index", return_value=MagicMock()), \
+             patch("fillet.builddb.read_uniqueness_meta",
+                   return_value={"variant": "order_diversity", "diversity_rank": "order", "n_rows": "100"}):
             _build_shared_db(
                 all_raw_taxids={"1"},
                 nodes_path=nodes,
@@ -626,31 +631,37 @@ class TestBuildSharedDbCuration:
 
         assert len(uniweight_calls) == 0, "_build_shared_db must NOT call build_uniqueness_index when no_uniweight=True"
 
-    def test_build_shared_db_adaptive_uniweight_when_insufficient_ram(self, tmp_path):
-        """When estimated RAM for UniWeight exceeds available, subsample and build rather than skip.
-
-        The guard uses fasta_gb * 17 as the estimate.  Mock _available_ram_gb to a tiny
-        value so the threshold fires, then verify subsample_fasta_by_taxon is called and
-        build_uniqueness_index is still invoked (not skipped).
+    def test_build_shared_db_uniweight_scoped_order_diversity_oom_safe(self, tmp_path):
+        """Phase 9: UniWeight builds an ORDER-DIVERSITY index over a length-scoped FASTA
+        using the OOM-safe (sharded) build.  Even when available RAM is tiny it must
+        NEITHER skip NOR subsample — it passes a max_ram_gb budget so the build shards
+        to fit.  Verify extract_uniweight_scope + build_uniqueness_index are called with
+        the right kwargs and subsample_fasta_by_taxon is NOT used.
         """
         from fillet.batch import _build_shared_db
         from unittest.mock import patch
 
         nodes = tmp_path / "nodes.dmp"
-        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\t-\t|\n")
 
         def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
             Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
             return 1
 
-        subsample_calls = []
-        uniweight_calls = []
+        scope_calls = []
+        uq_kwargs = []
 
-        def fake_subsample(input_path, output_path, max_seqs_per_taxon):
-            # Write a tiny FASTA to output so the index build has something to work with
-            Path(output_path).write_text(">NC_001.1|taxid:1\nACGT\n")
-            subsample_calls.append(max_seqs_per_taxon)
-            return (1, 1)
+        def fake_scope(fasta_in, fasta_out, max_len=300_000):
+            Path(fasta_out).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            scope_calls.append(max_len)
+            return (1, 1, 404)
+
+        def fake_build_uq(fasta_path, output_path, **kwargs):
+            Path(output_path).write_text("fake_uq")
+            uq_kwargs.append(kwargs)
+            return 1
+
+        from unittest.mock import MagicMock
 
         with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
              patch("fillet.builddb.build_last_db", return_value=None), \
@@ -658,9 +669,12 @@ class TestBuildSharedDbCuration:
              patch("fillet.builddb.expand_taxids", return_value={"1"}), \
              patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
              patch("fillet.builddb._available_ram_gb", return_value=0.000001), \
-             patch("fillet.builddb.subsample_fasta_by_taxon", side_effect=fake_subsample), \
-             patch("fillet.builddb.build_uniqueness_index",
-                   side_effect=lambda *a, **k: uniweight_calls.append(1) or 0):
+             patch("fillet.builddb.subsample_fasta_by_taxon") as mock_subsample, \
+             patch("fillet.builddb.extract_uniweight_scope", side_effect=fake_scope), \
+             patch("fillet.builddb.build_uniqueness_index", side_effect=fake_build_uq), \
+             patch("fillet.builddb.load_uniqueness_index", return_value=MagicMock()), \
+             patch("fillet.builddb.read_uniqueness_meta",
+                   return_value={"variant": "order_diversity", "diversity_rank": "order", "n_rows": "5"}):
             _build_shared_db(
                 all_raw_taxids={"1"},
                 nodes_path=nodes,
@@ -672,37 +686,28 @@ class TestBuildSharedDbCuration:
                 no_uniweight=False,
             )
 
-        assert len(subsample_calls) == 1, (
-            "subsample_fasta_by_taxon must be called once when RAM is insufficient"
-        )
-        assert subsample_calls[0] >= 1, "Subsample cap must be at least 1 seq/taxon"
-        assert len(uniweight_calls) == 1, (
-            "build_uniqueness_index must still be called (adaptive path, not skipped)"
-        )
+        assert len(scope_calls) == 1, "extract_uniweight_scope must be called once"
+        assert len(uq_kwargs) == 1, "build_uniqueness_index must be called once (not skipped)"
+        assert uq_kwargs[0].get("diversity_rank") == "order", "must build the order-diversity variant"
+        assert uq_kwargs[0].get("nodes_path") is not None, "nodes_path required for rank mapping"
+        assert uq_kwargs[0].get("max_ram_gb") is not None, "must pass a RAM budget (OOM-safe sharded build)"
+        mock_subsample.assert_not_called()
 
-    def test_build_shared_db_adaptive_uniweight_after_lastdb_cap(self, tmp_path):
-        """After the lastdb auto-cap, if the curated FASTA is still too large for UniWeight,
-        _build_shared_db now subsamples the FASTA in-place rather than re-extracting from
-        blastdbcmd — so lastdb keeps the full reference set.
-
-        Simulation:
-          - Initial extraction: 1000 short sequences. estimate_lastdb_memory_gb returns huge
-            → triggers lastdb auto-cap.
-          - Second extraction (lastdb cap): 10 long sequences — FASTA is still too big for
-            UniWeight at mock RAM=0.001 GB.
-          - subsample_fasta_by_taxon is called (adaptive path, no 3rd blastdbcmd call).
-          - build_uniqueness_index is called once from the subsampled FASTA.
+    def test_build_shared_db_uniweight_after_lastdb_cap_no_extra_extraction(self, tmp_path):
+        """After the lastdb auto-cap, UniWeight is built from the curated FASTA via scope
+        extraction — NOT a 3rd blastdbcmd call and NOT taxon subsampling.  lastdb keeps
+        the full reference set; only the index build uses the length-scoped copy.
         """
         from fillet.batch import _build_shared_db
         from unittest.mock import patch
 
         nodes = tmp_path / "nodes.dmp"
         nodes.write_text(
-            "1\t|\t1\t|\tno rank\t|\n"
-            "2\t|\t1\t|\tno rank\t|\n"
-            "3\t|\t1\t|\tno rank\t|\n"
-            "4\t|\t1\t|\tno rank\t|\n"
-            "5\t|\t1\t|\tno rank\t|\n"
+            "1\t|\t1\t|\tno rank\t|\t-\t|\n"
+            "2\t|\t1\t|\tno rank\t|\t-\t|\n"
+            "3\t|\t1\t|\tno rank\t|\t-\t|\n"
+            "4\t|\t1\t|\tno rank\t|\t-\t|\n"
+            "5\t|\t1\t|\tno rank\t|\t-\t|\n"
         )
 
         call_count = [0]
@@ -722,18 +727,20 @@ class TestBuildSharedDbCuration:
                 out.write_text("".join(lines))
                 return 10
 
-        subsample_calls = []
+        scope_calls = []
         uniweight_calls = []
 
-        def fake_subsample(input_path, output_path, max_seqs_per_taxon):
-            Path(output_path).write_text(">SMALL|taxid:1\nACGT\n")
-            subsample_calls.append(max_seqs_per_taxon)
-            return (10, 1)
+        def fake_scope(fasta_in, fasta_out, max_len=300_000):
+            Path(fasta_out).write_text(">SMALL|taxid:1\nACGT\n")
+            scope_calls.append(max_len)
+            return (10, 10, 100)
 
         def fake_build_uq(fasta_path, output_path, **kwargs):
             Path(output_path).write_text("fake_uq")
-            uniweight_calls.append(1)
+            uniweight_calls.append(kwargs)
             return 1
+
+        from unittest.mock import MagicMock
 
         with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
              patch("fillet.builddb.build_last_db", return_value=None), \
@@ -743,8 +750,12 @@ class TestBuildSharedDbCuration:
                    return_value={"1", "2", "3", "4", "5"}), \
              patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=9000.0), \
              patch("fillet.builddb._available_ram_gb", return_value=0.001), \
-             patch("fillet.builddb.subsample_fasta_by_taxon", side_effect=fake_subsample), \
-             patch("fillet.builddb.build_uniqueness_index", side_effect=fake_build_uq):
+             patch("fillet.builddb.subsample_fasta_by_taxon") as mock_subsample, \
+             patch("fillet.builddb.extract_uniweight_scope", side_effect=fake_scope), \
+             patch("fillet.builddb.build_uniqueness_index", side_effect=fake_build_uq), \
+             patch("fillet.builddb.load_uniqueness_index", return_value=MagicMock()), \
+             patch("fillet.builddb.read_uniqueness_meta",
+                   return_value={"variant": "order_diversity", "diversity_rank": "order", "n_rows": "5"}):
             _build_shared_db(
                 all_raw_taxids={"1", "2", "3", "4", "5"},
                 nodes_path=nodes,
@@ -762,10 +773,8 @@ class TestBuildSharedDbCuration:
         )
         assert extract_caps[0] is None, "First extraction must be uncapped"
         assert extract_caps[1] is not None, "Second extraction must have a lastdb cap"
-        # Adaptive subsample used instead of 3rd blastdbcmd call
-        assert len(subsample_calls) == 1, (
-            "subsample_fasta_by_taxon must be called once for adaptive UniWeight"
-        )
-        assert len(uniweight_calls) == 1, (
-            "build_uniqueness_index must be called once (adaptive, not skipped)"
-        )
+        # Scope extraction used instead of a 3rd blastdbcmd call; no taxon subsampling.
+        assert len(scope_calls) == 1, "extract_uniweight_scope must be called once"
+        mock_subsample.assert_not_called()
+        assert len(uniweight_calls) == 1, "build_uniqueness_index must be called once"
+        assert uniweight_calls[0].get("diversity_rank") == "order"

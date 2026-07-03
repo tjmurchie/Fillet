@@ -3677,21 +3677,77 @@ def subsample_fasta_by_taxon(
     return n_in, n_out
 
 
+def _rank_ancestor_resolver(nodes_path: str | Path, diversity_rank: str):
+    """Return a memoized ``int_taxid -> int_rank_ancestor`` function.
+
+    Maps a leaf taxid to its ancestor at *diversity_rank* (e.g. "order"). If the
+    lineage has no node at that exact rank, falls back to the nearest ancestor at
+    a rank at-or-above order (class/phylum/kingdom/superkingdom); if none exists,
+    falls back to the taxid itself (conservative: treats it as its own group, so
+    it is never wrongly merged with unrelated taxa).
+    """
+    ranks, parents = load_taxonomy_ranks_and_parents(str(nodes_path))
+    _order_or_higher = {
+        "order", "superorder", "infraclass", "subclass", "class", "superclass",
+        "subphylum", "phylum", "superphylum", "subkingdom", "kingdom",
+        "superkingdom", "domain", "realm",
+    }
+    cache: Dict[int, int] = {}
+
+    def resolve(taxid_int: int) -> int:
+        if taxid_int in cache:
+            return cache[taxid_int]
+        node = str(taxid_int)
+        result = taxid_int
+        hops = 0
+        while node and hops < 200:
+            r = ranks.get(node)
+            if r == diversity_rank or r in _order_or_higher:
+                result = int(node)
+                break
+            nxt = parents.get(node)
+            if not nxt or nxt == node:
+                break
+            node = nxt
+            hops += 1
+        cache[taxid_int] = result
+        return result
+
+    return resolve
+
+
 def build_uniqueness_index(
     fasta_path: Path,
     output_path: Path,
+    nodes_path: Optional[str | Path] = None,
+    diversity_rank: Optional[str] = None,
     k: int = 21,
     window_size: int = 50,
     min_store_score: float = 0.99,
+    max_ram_gb: Optional[float] = None,
     verbose: bool = True,
 ) -> int:
     """Build a per-position uniqueness index from a reference FASTA.
 
     For each sequence in *fasta_path*, slides a *window_size*-bp window across
     the sequence and computes the mean uniqueness score of all k-mers overlapping
-    that window.  Uniqueness of a k-mer = 1 / (number of distinct taxids in the
-    FASTA that contain that exact k-mer).  Windows with score >= *min_store_score*
-    (essentially 1.0) are not stored — they are assumed to be 1.0 at query time.
+    that window.
+
+    Two uniqueness definitions are supported:
+
+    * **taxid-count** (default, when *nodes_path*/*diversity_rank* are not given):
+      uniqueness of a k-mer = 1 / (number of distinct taxids sharing it).
+    * **taxonomic-diversity** (when both *nodes_path* and *diversity_rank* are
+      given, e.g. ``diversity_rank="order"``): uniqueness = 1 / (number of
+      distinct rank-ancestors sharing it).  A conserved motif shared by 63
+      different orders (the fish-clade cross-order signature) scores ~1/63, while
+      one shared only by several congeneric species within a single order (the
+      sciurid within-order signature, and genuine close-relative TP support)
+      scores ~1.0 and is left untouched.  This is what surgically targets the
+      severe/distant cross-order FPs without penalising within-order sister taxa.
+
+    Windows with score >= *min_store_score* (essentially 1.0) are not stored —
+    they are assumed to be 1.0 at query time.
 
     The resulting SQLite database at *output_path* has one table::
 
@@ -3704,31 +3760,57 @@ def build_uniqueness_index(
 
     Returns the number of (accession, window) rows written.
 
-    Memory usage is O(distinct k-mers × mean taxid-set size). K-mers are stored as
-    bytes (not str) and taxids as int (not str), saving ~20% RAM vs naive string
-    storage.  For 13K plant cp genomes (~2 GB) this is ~400 MB; for a 50 GB bacteria
-    chunk it may reach 8–12 GB — caller should ensure sufficient RAM or restrict to
-    the cp/mt sub-FASTA.
+    **OOM protection (memory-bounded build).**  The peak-memory culprit is the
+    Pass-1 ``kmer -> set-of-groups`` map.  When *max_ram_gb* is given, Pass 1 is
+    split into ``N`` hash-sharded sub-passes over the FASTA: sub-pass *s* only
+    accumulates k-mers whose hash falls in shard *s*, so the transient set-map
+    holds ~1/N of the k-mers at once.  Each sub-pass then reduces its k-mers to a
+    single integer group-count (``kmer -> n_distinct_groups``), discarding the
+    sets.  ``N`` is chosen from the estimated peak vs. the budget, so the build
+    **fits available memory by trading time (more passes) for RAM — it never
+    skips and never silently subsamples.**  The order-diversity variant is far
+    lighter than taxid-count (group sets are bounded by the ~1400 NCBI orders,
+    not by millions of taxids).  Callers should still scope the input FASTA
+    (see ``extract_uniweight_scope``) to keep the distinct-k-mer key count — the
+    one term sharding cannot shrink — within reach.
     """
     import sqlite3
+    import zlib
+    import math
 
     fasta_path = Path(fasta_path)
     output_path = Path(output_path)
 
+    # Diversity mode: map each taxid to its rank-ancestor (e.g. order) so the
+    # uniqueness denominator counts distinct high-rank taxa, not raw taxids.
+    _diversity_mode = bool(nodes_path and diversity_rank)
+    if _diversity_mode:
+        _group_of = _rank_ancestor_resolver(nodes_path, diversity_rank)
+    else:
+        _group_of = lambda t: t  # taxid-count mode: group == raw taxid
+
+    log = logging.getLogger(__name__)
+
+    # Choose shard count from the memory budget so we never OOM.  Estimate the
+    # transient Pass-1 set-map peak as MULT × FASTA bytes (diversity sets are
+    # tiny → small MULT; taxid sets are large → big MULT), then split into enough
+    # hash-shards that one shard's share fits the budget.
+    fasta_bytes = fasta_path.stat().st_size if fasta_path.exists() else 0
+    _MULT = 4 if _diversity_mode else 17
+    n_shards = 1
+    if max_ram_gb and max_ram_gb > 0 and fasta_bytes > 0:
+        budget_bytes = max_ram_gb * (1024 ** 3)
+        est_peak = _MULT * fasta_bytes
+        n_shards = max(1, int(math.ceil(est_peak / budget_bytes)))
+
     if verbose:
-        log = logging.getLogger(__name__)
-        log.info("UniWeight index: scanning %s (k=%d, window=%d)", fasta_path.name, k, window_size)
-
-    # ── Pass 1: build kmer → set-of-taxids mapping ────────────────────────────
-    kmer_taxids: Dict[bytes, Set[int]] = defaultdict(set)
-    seq_meta: List[Tuple[str, int, int]] = []  # (accession, taxid_int, seq_len) in file order
-
-    def _extract_taxid(header: str) -> str:
-        # Headers are like ">ACC|taxid:12345 ..."
-        for part in header.split("|"):
-            if part.startswith("taxid:"):
-                return part[6:].split()[0]
-        return "0"
+        _mode = f"diversity:{diversity_rank}" if _diversity_mode else "taxid-count"
+        log.info("UniWeight index: scanning %s (k=%d, window=%d, mode=%s, shards=%d)",
+                 fasta_path.name, k, window_size, _mode, n_shards)
+        if n_shards > 1:
+            log.info("UniWeight: memory-bounded build — %d shard-passes to fit ~%.0f GB budget "
+                     "(est peak %.0f GB unsharded)", n_shards,
+                     max_ram_gb, (_MULT * fasta_bytes) / 1024 ** 3)
 
     def _extract_taxid_int(header: str) -> int:
         for part in header.split("|"):
@@ -3739,35 +3821,53 @@ def build_uniqueness_index(
                     pass
         return 0
 
-    cur_acc = cur_taxid_int = None
-    cur_chunks: List[str] = []
+    # ── Pass 1 (sharded): build kmer -> n_distinct_groups count map ────────────
+    # Groups = taxids (taxid-count mode) or their rank-ancestors (diversity mode).
+    kmer_count: Dict[bytes, int] = {}
+    n_seqs = 0
 
-    def _flush(acc, taxid_int, chunks):
-        seq = "".join(chunks).upper().encode("ascii")
-        seq_len = len(seq)
-        seq_meta.append((acc, taxid_int, seq_len))
-        for i in range(seq_len - k + 1):
-            km = seq[i: i + k]
-            if 78 not in km:  # 78 = ord('N')
-                kmer_taxids[km].add(taxid_int)
+    for shard in range(n_shards):
+        kmer_groups: Dict[bytes, Set[int]] = defaultdict(set)
+        cur_taxid_int = 0
+        cur_chunks: List[str] = []
 
-    with open(fasta_path) as fh:
-        for line in fh:
-            line = line.rstrip()
-            if line.startswith(">"):
-                if cur_acc is not None:
-                    _flush(cur_acc, cur_taxid_int, cur_chunks)
-                    cur_chunks = []
-                parts = line[1:].split("|")
-                cur_acc = parts[0]
-                cur_taxid_int = _extract_taxid_int(line[1:])
-            else:
-                cur_chunks.append(line)
-        if cur_acc is not None:
-            _flush(cur_acc, cur_taxid_int, cur_chunks)
+        def _flush(taxid_int, chunks):
+            nonlocal n_seqs
+            seq = "".join(chunks).upper().encode("ascii")
+            seq_len = len(seq)
+            if shard == 0:
+                n_seqs += 1
+            group = _group_of(taxid_int)
+            for i in range(seq_len - k + 1):
+                km = seq[i: i + k]
+                if 78 in km:  # 78 = ord('N')
+                    continue
+                if n_shards > 1 and (zlib.crc32(km) % n_shards) != shard:
+                    continue
+                kmer_groups[km].add(group)
+
+        with open(fasta_path) as fh:
+            _have = False
+            for line in fh:
+                line = line.rstrip()
+                if line.startswith(">"):
+                    if _have:
+                        _flush(cur_taxid_int, cur_chunks)
+                        cur_chunks = []
+                    cur_taxid_int = _extract_taxid_int(line[1:])
+                    _have = True
+                else:
+                    cur_chunks.append(line)
+            if _have:
+                _flush(cur_taxid_int, cur_chunks)
+
+        # Reduce this shard's sets to integer counts, then free the sets.
+        for km, groups in kmer_groups.items():
+            kmer_count[km] = len(groups)
+        del kmer_groups
 
     if verbose:
-        log.info("UniWeight: %d sequences, %d distinct k-mers", len(seq_meta), len(kmer_taxids))
+        log.info("UniWeight: %d sequences, %d distinct k-mers", n_seqs, len(kmer_count))
 
     # ── Pass 2: per-window uniqueness scores ──────────────────────────────────
     # Re-read sequences from file to avoid holding all in memory.
@@ -3792,7 +3892,7 @@ def build_uniqueness_index(
                 km = seq[i: i + k]
                 if 78 in km:  # ord('N')
                     continue
-                n_tax = len(kmer_taxids.get(km, ()))
+                n_tax = kmer_count.get(km, 0)
                 scores.append(1.0 / n_tax if n_tax else 1.0)
             if not scores:
                 continue
@@ -3834,6 +3934,18 @@ def build_uniqueness_index(
     )
     con.execute("CREATE INDEX idx_acc ON uniqueness(accession)")
     con.executemany("INSERT INTO uniqueness VALUES (?,?,?)", rows)
+    # Provenance table so the classifier can verify which variant/params built this
+    # index and never again confuse a legacy taxid-count index with a redesigned one.
+    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    _meta = {
+        "variant": "order_diversity" if _diversity_mode else "taxid_count",
+        "diversity_rank": diversity_rank or "",
+        "k": str(k),
+        "window": str(window_size),
+        "n_sequences": str(n_seqs),
+        "n_rows": str(len(rows)),
+    }
+    con.executemany("INSERT INTO meta VALUES (?,?)", list(_meta.items()))
     con.commit()
     con.close()
 
@@ -3868,7 +3980,9 @@ def load_uniqueness_index(index_path: Path) -> Optional["sqlite3.Connection"]:
                 logging.getLogger(__name__).warning(
                     "UniWeight index at %s is not a SQLite file — "
                     "uniqueness weighting disabled.  "
-                    "Build a SQLite index with: fillet build-db --build-uniqueness-index ...",
+                    "Pass --uniweight to 'fillet batch'/'fillet metagenome' (auto-builds the "
+                    "index), or build one with tools/build_uniweight_index.py and pass "
+                    "--uniqueness-index PATH.  Do NOT pass nt_accession_index.tsv.gz.",
                     index_path,
                 )
                 return None
@@ -3888,10 +4002,77 @@ def load_uniqueness_index(index_path: Path) -> Optional["sqlite3.Connection"]:
         logging.getLogger(__name__).warning(
             "UniWeight index at %s is not a valid SQLite uniqueness database "
             "(%s) — uniqueness weighting disabled. "
-            "Re-build the index with: fillet build-db --build-uniqueness-index ...",
+            "Re-build it with tools/build_uniweight_index.py or by re-running with "
+            "--uniweight (auto-build).",
             index_path, exc,
         )
         return None
+
+
+def read_uniqueness_meta(con: "sqlite3.Connection") -> Dict[str, str]:
+    """Return the index's provenance ``meta`` table as a dict (variant, diversity_rank,
+    k, window, n_sequences, n_rows).  Returns ``{}`` for a legacy index with no meta
+    table or a None connection — callers must tolerate missing keys."""
+    if con is None:
+        return {}
+    try:
+        return {str(k): str(v) for k, v in con.execute("SELECT key, value FROM meta").fetchall()}
+    except Exception:
+        return {}
+
+
+def extract_uniweight_scope(
+    fasta_in: str | Path,
+    fasta_out: str | Path,
+    max_len: int = 300_000,
+) -> Tuple[int, int, int]:
+    """Write to *fasta_out* only sequences of length <= *max_len* bp.
+
+    This scopes the (expensive, RAM-bounded) UniWeight index build to the
+    reference class that actually produces the cross-order conserved-motif FPs:
+    organellar genomes (animal mitogenomes ~16 kb, chloroplast ~120-160 kb),
+    rRNA operons, and single-gene/barcode fragments — all well under 300 kb.
+    Multi-Mb nuclear and bacterial chromosomes are excluded: they are not the
+    conserved-motif FP source and would blow the k-mer-dictionary RAM ceiling.
+
+    Streams the FASTA (never holds >1 sequence in memory) so it is safe on the
+    full 144 GB combined FASTA.  Returns ``(n_in, n_out, bytes_out)``.
+    """
+    fasta_in = Path(fasta_in)
+    fasta_out = Path(fasta_out)
+    fasta_out.parent.mkdir(parents=True, exist_ok=True)
+
+    n_in = n_out = bytes_out = 0
+    header: Optional[str] = None
+    seq_lines: List[str] = []
+    seq_len = 0
+
+    def _emit(out) -> int:
+        nonlocal n_out, bytes_out
+        if header is None:
+            return 0
+        if 0 < seq_len <= max_len:
+            block = header + "".join(seq_lines)
+            out.write(block)
+            n_out += 1
+            bytes_out += len(block)
+        return 0
+
+    with open(fasta_in, "r", encoding="utf-8", errors="replace") as fin, \
+         open(fasta_out, "w", encoding="utf-8") as fout:
+        for line in fin:
+            if line.startswith(">"):
+                _emit(fout)
+                n_in += 1
+                header = line
+                seq_lines = []
+                seq_len = 0
+            else:
+                seq_lines.append(line)
+                seq_len += len(line.strip())
+        _emit(fout)
+
+    return n_in, n_out, bytes_out
 
 
 def lookup_uniqueness(
@@ -4340,6 +4521,13 @@ def show_chunk_options_menu(
 
 import re as _re
 
+def _rrna_pattern(n: str) -> _re.Pattern:
+    """Match e.g. '16S rRNA' AND the (very common, GenBank-standard) spelled-out
+    '16S ribosomal RNA' form, in either word order, with loose separators."""
+    rrna = r'(?:rRNA|ribosomal(?:\s+RNA)?)'
+    return _re.compile(rf'\b{n}S\b.{{0,25}}{rrna}|{rrna}.{{0,25}}\b{n}S\b', _re.I)
+
+
 _BARCODE_PATTERNS: List[Tuple[_re.Pattern, str]] = [
     (_re.compile(r'\brbcL\b', _re.I), 'rbcL'),
     (_re.compile(r'\bmatK\b', _re.I), 'matK'),
@@ -4351,21 +4539,48 @@ _BARCODE_PATTERNS: List[Tuple[_re.Pattern, str]] = [
     (_re.compile(r'\brpoB\b', _re.I), 'rpoB'),
     (_re.compile(r'\brpoC\b', _re.I), 'rpoC'),
     (_re.compile(r'\batpB\b', _re.I), 'atpB'),
-    (_re.compile(r'\b16S\b.{0,20}rRNA|\brRNA\b.{0,20}16S', _re.I), '16S_rRNA'),
-    (_re.compile(r'\b18S\b.{0,20}rRNA|\brRNA\b.{0,20}18S', _re.I), '18S_rRNA'),
-    (_re.compile(r'\b28S\b.{0,20}rRNA|\brRNA\b.{0,20}28S', _re.I), '28S_rRNA'),
-    (_re.compile(r'\b23S\b.{0,20}rRNA|\brRNA\b.{0,20}23S', _re.I), '23S_rRNA'),
+    (_rrna_pattern('16'), '16S_rRNA'),
+    (_rrna_pattern('18'), '18S_rRNA'),
+    (_rrna_pattern('28'), '28S_rRNA'),
+    (_rrna_pattern('23'), '23S_rRNA'),
     (_re.compile(r'\bITS[12]?\b', _re.I), 'ITS'),
-    (_re.compile(r'\bCOI\b|\bCO1\b|cytochrome.oxidase.subunit.I', _re.I), 'COI'),
-    (_re.compile(r'cytochrome.b\b', _re.I), 'cytb'),
+    # COI: abbreviations (COI/CO1/cox1/coxI) + spelled-out "cytochrome (c) oxidase
+    # subunit I/1" -- GenBank titles commonly insert "c" and use flexible spacing,
+    # which the original single-`.`-per-gap pattern missed entirely.
+    (_re.compile(r'\bCOI\b|\bCO1\b|\bcox\s*[I1]\b|cytochrome\s+c?\s*oxidase\s+subunit\s+[I1]\b', _re.I), 'COI'),
+    # cytb: spelled-out "cytochrome b" (loose spacing) + abbreviations "cytb"/"cyt b".
+    (_re.compile(r'\bcytb\b|\bcyt\.?\s*b\b|cytochrome\s+b\b', _re.I), 'cytb'),
 ]
 
+# Titles containing these terms describe a genuine (possibly small) complete genome,
+# chromosome, or plasmid rather than a single-gene barcode fragment -- excluded from
+# the short-reference fallback below even when short (e.g. viroids, small ssDNA viruses).
+_GENOME_TITLE_EXCLUSION_RE = _re.compile(
+    r'\b(?:complete genome|genome assembly|chromosome|plasmid|'
+    r'whole genome shotgun|scaffold|contig)\b', _re.I,
+)
 
-def _classify_barcode_locus(title: str) -> str:
-    """Return locus type string if *title* matches a known barcode marker, else ''."""
+# References shorter than this with no keyword match and no genome-like title are
+# treated as an unrecognized single-gene/barcode fragment (e.g. non-English gene
+# naming, unusual header phrasing) rather than left at full (unweighted) trust.
+_SHORT_UNCLASSIFIED_MAX_LEN = 2000
+
+
+def _classify_barcode_locus(title: str, length: int = 0) -> str:
+    """Return locus type string if *title* matches a known barcode marker, else ''.
+
+    *length* (bases, from the FASTA itself) enables a fallback: a short reference
+    with no keyword match is still probably a single-gene fragment whose header
+    just doesn't use a recognized gene-name keyword, so it's classified as
+    "short_unclassified" (weighted via `_LOCUS_FULL_LENGTH_DEFAULT` downstream)
+    rather than left fully trusted. Genome/chromosome/plasmid titles are excluded
+    from this fallback regardless of length.
+    """
     for pat, locus in _BARCODE_PATTERNS:
         if pat.search(title):
             return locus
+    if 0 < length < _SHORT_UNCLASSIFIED_MAX_LEN and not _GENOME_TITLE_EXCLUSION_RE.search(title):
+        return "short_unclassified"
     return ""
 
 
@@ -4379,12 +4594,16 @@ def build_barcode_index(
 
     For each sequence in the FASTA, queries blastdbcmd for its title and
     checks whether the title matches a known barcode marker pattern (rbcL,
-    matK, 16S rRNA, COI, etc.).  Writes a TSV::
+    matK, 16S rRNA, COI, etc.).  Sequence length is read directly from the
+    FASTA itself (not blastdbcmd) so a near-full-length barcode gene can
+    later be weighted less harshly than a short PCR-amplicon-sized fragment
+    of the same locus.  Writes a TSV::
 
-        accession  is_barcode  locus_type
+        accession  is_barcode  locus_type  length
 
     where ``is_barcode`` is ``1`` if the sequence is a barcode locus, ``0``
-    otherwise, and ``locus_type`` is the matched locus name or empty string.
+    otherwise, ``locus_type`` is the matched locus name or empty string, and
+    ``length`` is the sequence length in bases.
 
     Parameters
     ----------
@@ -4409,24 +4628,34 @@ def build_barcode_index(
     output_tsv = Path(output_tsv)
     blast_db_dir = str(blast_db_dir)
 
-    # Collect accessions from FASTA headers
+    # Collect accessions + sequence lengths from the FASTA itself.
     accessions: List[str] = []
+    lengths: Dict[str, int] = {}
+    _cur_acc: Optional[str] = None
+    _cur_len = 0
     with open(fasta_path, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             if line.startswith(">"):
+                if _cur_acc is not None:
+                    lengths[_cur_acc] = _cur_len
                 header = line[1:].strip()
                 # Strip |taxid:... suffix to get bare accession
-                acc = header.split("|taxid:", 1)[0] if "|taxid:" in header else header
-                accessions.append(acc)
+                _cur_acc = header.split("|taxid:", 1)[0] if "|taxid:" in header else header
+                accessions.append(_cur_acc)
+                _cur_len = 0
+            else:
+                _cur_len += len(line.strip())
+        if _cur_acc is not None:
+            lengths[_cur_acc] = _cur_len
 
     if not accessions:
-        output_tsv.write_text("accession\tis_barcode\tlocus_type\n", encoding="utf-8")
+        output_tsv.write_text("accession\tis_barcode\tlocus_type\tlength\n", encoding="utf-8")
         return 0
 
     blastdbcmd = shutil.which("blastdbcmd")
     if blastdbcmd is None:
         log.warning("blastdbcmd not found — barcode index not built.")
-        output_tsv.write_text("accession\tis_barcode\tlocus_type\n", encoding="utf-8")
+        output_tsv.write_text("accession\tis_barcode\tlocus_type\tlength\n", encoding="utf-8")
         return 0
 
     if verbose:
@@ -4459,13 +4688,13 @@ def build_barcode_index(
     # Write TSV
     n_barcode = 0
     with open(output_tsv, "w", encoding="utf-8") as out:
-        out.write("accession\tis_barcode\tlocus_type\n")
+        out.write("accession\tis_barcode\tlocus_type\tlength\n")
         for acc in accessions:
             title = titles.get(acc, "")
-            locus = _classify_barcode_locus(title)
+            locus = _classify_barcode_locus(title, lengths.get(acc, 0))
             is_bc = 1 if locus else 0
             n_barcode += is_bc
-            out.write(f"{acc}\t{is_bc}\t{locus}\n")
+            out.write(f"{acc}\t{is_bc}\t{locus}\t{lengths.get(acc, 0)}\n")
 
     if verbose:
         print(f"     Barcode index: {n_barcode:,}/{len(accessions):,} barcode sequences → {output_tsv.name}", flush=True)

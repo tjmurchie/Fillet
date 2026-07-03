@@ -48,7 +48,10 @@ FLTCOMP_EXT = ".fltcomp"    # cross-sample comparison database
 FLTMERGE_EXT = ".fltmerge"  # merged-replicate database
 
 
-def _auto_discover_uniweight_index(blast_db_dir: Optional[str | Path] = None) -> Optional[Path]:
+def _auto_discover_uniweight_index(
+    blast_db_dir: Optional[str | Path] = None,
+    last_db_prefix: Optional[str | Path] = None,
+) -> Optional[Path]:
     """Return a pre-built UniWeight SQLite index if one is discoverable, else None.
 
     Only returns a path when the file is a valid SQLite UniWeight database
@@ -58,8 +61,9 @@ def _auto_discover_uniweight_index(blast_db_dir: Optional[str | Path] = None) ->
 
     Search order:
     1. FILLET_UNIWEIGHT_INDEX environment variable
-    2. <blast_db_dir>/*.uniqueness.db
-    3. <blast_db_dir parent>/*.uniqueness.db
+    2. <last_db_prefix>.uniqueness.db  (where the batch/pipeline build writes it)
+    3. <blast_db_dir>/*.uniqueness.db
+    4. <blast_db_dir parent>/*.uniqueness.db
     """
     def _is_sqlite_uniweight(path: Path) -> bool:
         try:
@@ -74,8 +78,15 @@ def _auto_discover_uniweight_index(blast_db_dir: Optional[str | Path] = None) ->
         if p.exists() and _is_sqlite_uniweight(p):
             return p
 
+    # The batch shared-DB build and the per-sample pipeline both write the index
+    # to <last_db_prefix>.uniqueness.db — check that first (blast_db_dir is often
+    # None in batch runs, so this is the only reliable location there).
+    if last_db_prefix:
+        cand = Path(str(last_db_prefix) + ".uniqueness.db")
+        if cand.exists() and _is_sqlite_uniweight(cand):
+            return cand
+
     if blast_db_dir:
-        import glob
         for search_dir in (Path(blast_db_dir), Path(blast_db_dir).parent):
             for candidate in sorted(search_dir.glob("*.uniqueness.db")):
                 if _is_sqlite_uniweight(candidate):
@@ -88,8 +99,20 @@ def _auto_discover_uniweight_index(blast_db_dir: Optional[str | Path] = None) ->
 _auto_discover_nt_index = _auto_discover_uniweight_index
 
 
-def _auto_discover_barcode_index(blast_db_dir: Optional[str | Path] = None) -> Optional[Path]:
-    """Return a pre-built barcode index TSV if one is discoverable alongside the LAST DB, else None."""
+def _auto_discover_barcode_index(
+    blast_db_dir: Optional[str | Path] = None,
+    last_db_prefix: Optional[str | Path] = None,
+) -> Optional[Path]:
+    """Return a pre-built barcode index TSV if one is discoverable, else None.
+
+    ``build_barcode_index()`` (builddb.py) writes the TSV alongside the LAST DB
+    prefix (e.g. ``<last_db_prefix>.barcode_index.tsv``), not in the NT BLAST
+    DB directory — so ``last_db_prefix``'s directory must be searched too.
+    """
+    if last_db_prefix:
+        candidate = Path(str(last_db_prefix) + ".barcode_index.tsv")
+        if candidate.exists():
+            return candidate
     if blast_db_dir:
         for search_dir in (Path(blast_db_dir), Path(blast_db_dir).parent):
             for candidate in sorted(search_dir.glob("*.barcode_index.tsv")):
@@ -292,12 +315,28 @@ def run_screening_phase(
         query = preprocessed_fasta
         result["preprocess_stats"] = prep_stats
         if verbose:
-            after = prep_stats.get("after_dedup", "?")
-            dropped = prep_stats.get("dedup_dropped", 0)
-            print(f"  [{sample_id}]   After dedup: {after:,}" if isinstance(after, int)
-                  else f"  [{sample_id}]   After dedup: {after}", flush=True)
-            if dropped and verbose:
-                print(f"  [{sample_id}]   Dedup dropped: {dropped:,}", flush=True)
+            # Full read-funnel: show the count kept at each stage (and what dropped)
+            # so the whole preprocessing evolution is visible in the log.
+            s = prep_stats
+            _p = f"  [{sample_id}]   "
+            _n = lambda v: f"{v:,}" if isinstance(v, int) else str(v)
+            raw = s.get("raw_reads")
+            if isinstance(raw, int):
+                print(f"{_p}Input reads:         {_n(raw)}  (R1+R2 for paired-end)", flush=True)
+            if isinstance(s.get("adapter_trimmed_reads"), int):
+                print(f"{_p}Adapter-trimmed:     {_n(s['adapter_trimmed_reads'])}", flush=True)
+            if isinstance(s.get("merged_reads"), int):
+                um = s.get("unmerged_reads", 0)
+                _um = f"  (+ {_n(um)} unmerged pairs kept)" if um else ""
+                print(f"{_p}Merged (PE overlap): {_n(s['merged_reads'])}{_um}", flush=True)
+            after_trim = s.get("after_trim")
+            after_ac = s.get("after_adapter_check")
+            if isinstance(after_trim, int) and isinstance(after_ac, int) and after_ac != after_trim:
+                print(f"{_p}Adapter-remnant chk: {_n(after_ac)}  (dropped {_n(after_trim - after_ac)})", flush=True)
+            after = s.get("after_dedup", "?")
+            dropped = s.get("dedup_dropped", 0)
+            _dd = f"  (dropped {_n(dropped)} duplicates)" if dropped else ""
+            print(f"{_p}After dedup:         {_n(after)}{_dd}", flush=True)
     else:
         if query is None:
             raise ValueError(f"[{sample_id}] Provide --query, --fastq-r1, or --bam as input")
@@ -342,7 +381,10 @@ def run_screening_phase(
         if ku_dropped_path:
             result["ku_screened_out_path"] = str(ku_dropped_path)
         if verbose:
-            print(f"  [{sample_id}]   Taxa found: {len(raw_taxids):,}", flush=True)
+            _screened = result.get("preprocess_stats", {}).get("after_dedup")
+            _in = f"{_screened:,} reads screened → " if isinstance(_screened, int) else ""
+            print(f"  [{sample_id}]   Screened: {_in}{len(raw_taxids):,} taxa passed (≥{min_kraken_reads} reads)",
+                  flush=True)
 
     result["raw_taxids"] = raw_taxids
     return result
@@ -491,10 +533,6 @@ def run_metagenome_pipeline(
     elif no_uniweight:
         uniqueness_index = None
 
-    # Auto-discover barcode locus index (built alongside the shared LAST DB).
-    _barcode_index_path: Optional[Path] = _auto_discover_barcode_index(blast_db_dir)
-    if _barcode_index_path and verbose:
-        print(f"  [BarcodeIndex] found: {_barcode_index_path}", flush=True)
 
     # Auto-select bundled training file if not provided
     if last_train_file is None:
@@ -551,6 +589,12 @@ def run_metagenome_pipeline(
         else:
             last_db_prefix = _dirs.last_db_prefix
     last_db_prefix = Path(last_db_prefix)
+
+    # Auto-discover barcode locus index (written alongside the LAST DB prefix by
+    # build_barcode_index() — must resolve after last_db_prefix, not before).
+    _barcode_index_path: Optional[Path] = _auto_discover_barcode_index(blast_db_dir, last_db_prefix)
+    if _barcode_index_path and verbose:
+        print(f"  [BarcodeIndex] found: {_barcode_index_path}", flush=True)
 
     _override_maf: Optional[Path] = None
     if _from == 4:
@@ -1190,11 +1234,20 @@ def run_metagenome_pipeline(
     # FASTA so that mean_hit_uniqueness is populated without needing a pre-built index.
     # Uses _uq_chunk_plan / _uq_fasta_path set by the build-db stage to avoid
     # re-reading chunk_plan.json a second time.
-    if not uniqueness_index and _from <= 3:
+    if not no_uniweight and not uniqueness_index and _from <= 3:
         _uq_path = last_db_prefix.parent / (last_db_prefix.name + ".uniqueness.db")
         _should_build_uq = (not _uq_path.exists()) or (_from == 2)
         if _should_build_uq:
-            from .builddb import build_uniqueness_index as _build_uq_index, _available_ram_gb
+            from .builddb import (
+                build_uniqueness_index as _build_uq_index,
+                extract_uniweight_scope as _extract_scope,
+                _available_ram_gb,
+            )
+            # Assemble the source FASTA (merged chunks or the curated subset), then
+            # scope it to <=300 kb refs and build the order-diversity index with an
+            # OOM-safe (sharded) build — never skip, never subsample.
+            _src_fa: Optional[Path] = None
+            _cleanup_src = False
             if _uq_chunk_plan is not None:
                 _chunks_dir = last_db_prefix.parent / "chunks"
                 _chunk_fas = [
@@ -1203,39 +1256,38 @@ def run_metagenome_pipeline(
                     if (_chunks_dir / cs.chunk_id / f"{cs.chunk_id}.extracted.fa").exists()
                 ]
                 if _chunk_fas:
-                    _merged_fa = _uq_path.with_suffix(".merge_tmp.fa")
-                    _fasta_gb = sum(f.stat().st_size for f in _chunk_fas) / (1024 ** 3)
-                    _avail_gb = _available_ram_gb()
-                    _est_gb = _fasta_gb * 17
-                    if _est_gb > _avail_gb * 0.70:
-                        if verbose:
-                            disp.info(
-                                f"[UniWeight] Skipping index build — estimated {_est_gb:.0f} GB RAM needed "
-                                f"({_fasta_gb:.1f} GB FASTA × 17) but only {_avail_gb:.0f} GB available. "
-                                f"Supply --uniqueness-index or use --no-uniweight."
-                            )
-                    else:
-                        try:
-                            with open(_merged_fa, "wb") as _mout:
-                                for _cfa in _chunk_fas:
-                                    with open(_cfa, "rb") as _cin:
-                                        shutil.copyfileobj(_cin, _mout)
-                            _build_uq_index(_merged_fa, _uq_path, verbose=verbose)
-                        finally:
-                            _merged_fa.unlink(missing_ok=True)
+                    _src_fa = _uq_path.with_suffix(".merge_tmp.fa")
+                    _cleanup_src = True
+                    with open(_src_fa, "wb") as _mout:
+                        for _cfa in _chunk_fas:
+                            with open(_cfa, "rb") as _cin:
+                                shutil.copyfileobj(_cin, _mout)
             elif _uq_fasta_path is not None and _uq_fasta_path.exists() and _uq_fasta_path.stat().st_size > 0:
-                _fasta_gb = _uq_fasta_path.stat().st_size / (1024 ** 3)
-                _avail_gb = _available_ram_gb()
-                _est_gb = _fasta_gb * 17
-                if _est_gb > _avail_gb * 0.70:
+                _src_fa = _uq_fasta_path
+            if _src_fa is not None:
+                _scope_fa = _uq_path.with_suffix(".uq_scope.fa")
+                try:
+                    _n_in, _n_out, _scope_bytes = _extract_scope(_src_fa, _scope_fa)
                     if verbose:
                         disp.info(
-                            f"[UniWeight] Skipping index build — estimated {_est_gb:.0f} GB RAM needed "
-                            f"({_fasta_gb:.1f} GB FASTA × 17) but only {_avail_gb:.0f} GB available. "
-                            f"Supply --uniqueness-index or use --no-uniweight."
+                            f"[UniWeight] scope: {_n_out:,}/{_n_in:,} refs <=300 kb "
+                            f"({_scope_bytes / (1024 ** 3):.2f} GB) -> order-diversity"
                         )
-                else:
-                    _build_uq_index(_uq_fasta_path, _uq_path, verbose=verbose)
+                    if _n_out > 0:
+                        _budget_gb = max(1.0, _available_ram_gb() * 0.60)
+                        _build_uq_index(
+                            _scope_fa, _uq_path,
+                            nodes_path=nodes_path,
+                            diversity_rank="order",
+                            max_ram_gb=_budget_gb,
+                            verbose=verbose,
+                        )
+                    elif verbose:
+                        disp.info("[UniWeight] scope empty (no refs <=300 kb) — no index built.")
+                finally:
+                    _scope_fa.unlink(missing_ok=True)
+                    if _cleanup_src:
+                        _src_fa.unlink(missing_ok=True)
         if _uq_path.exists():
             uniqueness_index = _uq_path
             if verbose:
@@ -1396,6 +1448,8 @@ def run_metagenome_pipeline(
         nt_index=str(nt_index_path) if nt_index_path else None,
         mode=mode,
         uniqueness_index=str(uniqueness_index) if uniqueness_index else None,
+        no_uniweight=no_uniweight,
+        last_db_prefix=str(last_db_prefix) if last_db_prefix else None,
         barcode_index_path=str(_barcode_index_path) if _barcode_index_path else None,
     )
     # Inject per-sample fossil support so cmd_classify can skip file-based loading.
@@ -1544,6 +1598,18 @@ def run_metagenome_pipeline(
                     },
                 )
                 _wrf(sqlite_path, _fate_counts)
+        except Exception:
+            pass  # non-fatal
+
+        # ── Write filter_removals sidecar (if any hard taxon-level filter fired) ──
+        try:
+            import csv as _csv4
+            from .viewer_sqlite import write_filter_removals as _wfr
+            _removals_path = outdir / f"{sample_id}.filter_removals.tsv"
+            if _removals_path.exists():
+                with _removals_path.open("r", encoding="utf-8") as _fh4:
+                    _removal_rows = list(_csv4.DictReader(_fh4, delimiter="\t"))
+                _wfr(sqlite_path, _removal_rows)
         except Exception:
             pass  # non-fatal
 
