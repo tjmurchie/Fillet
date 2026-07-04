@@ -8,7 +8,10 @@ scripted run (DB build → align+classify) so you see it in context.
 Watch for: birds 🐦🦅 and clouds ☁️⛅ drifting the top SKY row (waves never reach
 them), fish 🐟🐠 / dolphins 🐬 / sharks 🦈 in the sea, the boat ⛵ on the surface,
 and the interactions (a bird snatches surface fish; a breaching shark/dolphin
-snatches a low bird).
+snatches a low bird).  Very rarely a Lovecraftian lurker 🦑/🐙 rises along the very
+bottom row and drifts slowly across the abyss.  The water is TEAL and its shade
+shifts per phase (bright in Phase 1 → mid in Phase 2 → deep in Phase 3), and a "fish
+caught" tally in the resources row counts the fish the boat lands over the run.
 
 Shows the real production animation (lively — the default in the TUI): waves + boat
 always, fish/clouds regularly, and the occasional bird, all capped so it never swarms.
@@ -20,6 +23,7 @@ Examples:
     python tools/wave_demo.py --capture 8      # static frames (non-TTY / to paste)
 """
 import argparse
+import math
 import os
 import re
 import sys
@@ -31,11 +35,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import fillet.batch_display as bd  # noqa: E402
 
 _STRIP = re.compile(r"\033\[[0-9;]*m")
-_LEGEND = "  sky: 🐦 bird  ⛅ cloud    sea: 🐟🐠 fish  🐬 dolphin  🦈 shark  ⛵ boat"
+_LEGEND = ("  sky: 🐦 bird  ⛅ cloud    sea: 🐟🐠 fish  🐬 dolphin  🦈 shark  ⛵ boat"
+           "    abyss: 🦑🐙 rare lurker")
 
 _SAMPLES = [f"gargammel_{i + 1}" for i in range(6)]
-_DB_SECONDS = 10.0        # scripted DB-build duration before switching to Phase 3
-_SAMPLE_EVERY = 3.0       # scripted seconds per sample in Phase 3
+_SCREEN_SECONDS = 6.0     # scripted Phase-1 screening window (shows the bright teal)
+_DB_SECONDS = 10.0        # scripted Phase-2 DB-build duration (mid teal)
+_SAMPLE_EVERY = 3.0       # scripted seconds per sample in Phase 3 (deep teal)
 _DB_SUBSTAGES = ["Extracting sequences ...", "Building lastdb index ...",
                  "Building barcode index ..."]
 
@@ -51,6 +57,27 @@ def _make_calm() -> None:
     bd._CLOUD_SPAWN_INTERVAL = 120.0
 
 
+def _showcase_rare_events() -> None:
+    """Shorten the deep-lurker interval so the very-rare 🦑/🐙 actually appears in a
+    short demo (its real interval is ~15 min).  Demo-only; production is untouched."""
+    bd._MONSTER_SPAWN_INTERVAL = 14.0
+
+
+def _boat_col(width: float, elapsed: float) -> int:
+    """Reproduce _wave_grid's boat column so a fish can be dropped onto the boat."""
+    base  = max(4, int(width) // 3)
+    drift = int(bd._BOAT_DRIFT_AMP * math.sin(bd._BOAT_DRIFT_OMEGA * elapsed))
+    return max(2, min(int(width) - 4, base + drift))
+
+
+def _feed_boat(width: float, elapsed: float) -> None:
+    """Drop a fish right where the boat is so the 'fish caught' counter visibly climbs
+    (in a real run the boat lands them on its own — this just makes it demo-visible)."""
+    bc = _boat_col(width, elapsed)
+    bd._wave_anim.creatures.append(
+        bd._WaveCreature("🐟", 2, 39, float(bc), 1.2, 1.2, 0.0, 0.0, 0.0, 0.0))
+
+
 def _term_width(default: int = 100) -> int:
     try:
         return max(60, os.get_terminal_size().columns)
@@ -58,23 +85,53 @@ def _term_width(default: int = 100) -> int:
         return default
 
 
-def _status() -> str:
+_PHASE_NAME = {1: "P1 bright teal", 2: "P2 mid teal", 3: "P3 deep teal"}
+
+
+def _status(phase: int = 0) -> str:
     st = bd._wave_anim
     fish = sum(1 for c in st.creatures if c.char in bd._BIRD_PREY)
     pred = sum(1 for c in st.creatures if c.char in bd._BIRD_PREDATORS)
+    ph = f"   water: {_PHASE_NAME[phase]}" if phase in _PHASE_NAME else ""
+    lurk = f"   lurker: {len(st.monsters)}" if st.monsters else ""
     return (f"  aloft: {len(st.birds)} bird(s), {len(st.clouds)} cloud(s)   "
-            f"sea: {fish} fish, {pred} shark/dolphin")
+            f"sea: {fish} fish, {pred} shark/dolphin   "
+            f"boat caught: {st.boat_catch}{lurk}{ph}")
 
 
 # ── Footer mode: render the REAL footer via LiveBatchDisplay._build_footer_lines ──
 
 def _footer_scenario(disp, elapsed: float, state: dict) -> None:
-    """Apply scripted phase/sample events so the footer looks like a real run."""
-    if elapsed < _DB_SECONDS:
+    """Apply scripted phase/sample events so the footer looks like a real run.
+
+    Runs Phase 1 (screening) → Phase 2 (DB build) → Phase 3 (classify) so all three
+    per-phase teal palettes appear in turn.
+    """
+    # Feed the boat every few seconds so the "fish caught" tally (resources row)
+    # visibly climbs during the demo.
+    if elapsed >= state.get("feed_next", 3.0):
+        state["feed_next"] = elapsed + 5.0
+        _feed_boat(bd._WAVE_W, 0.0)          # drop at the boat's rest column (drift 0)
+
+    if elapsed < _SCREEN_SECONDS:
+        if state.get("phase") != 1:
+            disp.set_phase(1, 3, "Screen reads  (KrakenUniq → seed taxa)", n_samples=6)
+            state["phase"], state["scr"] = 1, 0
+            disp.sample_starting(1, _SAMPLES[0])
+            state["next"] = elapsed + 1.0
+        elif state["scr"] < 6 and elapsed >= state.get("next", 1e9):
+            disp.sample_done(_SAMPLES[state["scr"]], elapsed=1.0,
+                             reads=(state["scr"] + 1) * 30000, taxa=0)
+            state["scr"] += 1
+            if state["scr"] < 6:
+                disp.sample_starting(state["scr"] + 1, _SAMPLES[state["scr"]])
+            state["next"] = elapsed + 1.0
+    elif elapsed < _SCREEN_SECONDS + _DB_SECONDS:
+        db_elapsed = elapsed - _SCREEN_SECONDS
         if state.get("phase") != 2:
             disp.set_phase(2, 3, "Build shared LAST DB  (blastdbcmd → lastdb)", n_samples=0)
             state["phase"], state["sub"] = 2, 0
-        want = min(3, int(elapsed / (_DB_SECONDS / 3.0)))
+        want = min(3, int(db_elapsed / (_DB_SECONDS / 3.0)))
         while state["sub"] < want:
             disp.set_db_substage(_DB_SUBSTAGES[state["sub"]])
             state["sub"] += 1
@@ -141,16 +198,21 @@ def run_panel_live(width: int, seconds: float, fps: float) -> None:
     start = time.monotonic()
     sys.stdout.write("\033[?25l" + _LEGEND + "\n" + "\n" * (n + 1))
     sys.stdout.flush()
+    next_feed = 3.0
     try:
         while True:
             elapsed = time.monotonic() - start
             if elapsed >= seconds:
                 break
-            rows = bd._wave_grid(width, elapsed, n)
+            phase = 1 + int(elapsed / 7.0) % 3       # rotate palettes so all 3 teals show
+            if elapsed >= next_feed:                 # make the catch counter climb
+                next_feed += 3.0
+                _feed_boat(width, elapsed)
+            rows = bd._wave_grid(width, elapsed, n, phase=phase)
             sys.stdout.write(f"\033[{n + 1}F")
             for r in rows:
                 sys.stdout.write("\033[2K" + r + "\033[0m\n")
-            sys.stdout.write("\033[2K" + _status() + "\n")
+            sys.stdout.write("\033[2K" + _status(phase) + "\n")
             sys.stdout.flush()
             time.sleep(interval)
     except KeyboardInterrupt:
@@ -164,14 +226,18 @@ def run_panel_capture(width: int, frames: int, step: float) -> None:
     bd._wave_anim = bd._WaveAnimState()
     n = bd._WAVE_ROWS
     print(_LEGEND)
-    dt, t, printed, next_print = 0.2, 0.0, 0, step
+    dt, t, printed, next_print, next_feed = 0.2, 0.0, 0, step, 3.0
     while printed < frames:
         t += dt
-        rows = bd._wave_grid(width, t, n)
+        phase = 1 + int(t / 7.0) % 3                 # rotate palettes so all 3 teals show
+        if t >= next_feed:                           # make the catch counter climb
+            next_feed += 3.0
+            _feed_boat(width, t)
+        rows = bd._wave_grid(width, t, n, phase=phase)
         if t + 1e-6 >= next_print:
             printed += 1
             next_print += step
-            print(f"\n--- frame {printed}/{frames}  (t={t:.1f}s) --- {_status().strip()}")
+            print(f"\n--- frame {printed}/{frames}  (t={t:.1f}s) --- {_status(phase).strip()}")
             for i, r in enumerate(rows):
                 print(("  sky | " if i < bd._SKY_ROWS else "  sea | ") + _STRIP.sub("", r))
 
@@ -192,6 +258,7 @@ def main() -> int:
                     help="seconds between captured frames (default: 6 panel / 1.8 footer)")
     args = ap.parse_args()
 
+    _showcase_rare_events()     # let the very-rare deep lurker appear within a short demo
     if args.calm:
         _make_calm()
 

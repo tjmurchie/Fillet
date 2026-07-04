@@ -51,11 +51,16 @@ _WAVE_OMEGA_B = 0.18    # second-harmonic spatial frequency
 _WAVE_SPEED_A = 1.2     # main wave scroll speed (rad/sec)
 _WAVE_SPEED_B = 0.75    # second-harmonic scroll speed
 
-_WATER_DEEP  = 18       # ANSI-256 dark navy
-_WATER_MID   = 27       # ANSI-256 mid blue
-_WATER_SURF  = 39       # ANSI-256 lighter blue
-_WATER_FOAM  = 87       # ANSI-256 cyan-ish
-_WATER_CREST = 123      # ANSI-256 light cyan
+# Water palettes (ANSI-256), one per pipeline phase.  Each tuple is a deep→crest
+# TEAL gradient (deep water, mid, surface, foam, crest).  The shade shifts by phase
+# — airy/light in phase 1, balanced in phase 2, deep/saturated in phase 3 — so the
+# water colour itself signals which stage the run is in.  Pass phase to _wave_grid().
+_WATER_PALETTES: Dict[int, Tuple[int, int, int, int, int]] = {
+    1: (30, 37, 44, 87, 159),   # Phase 1 — bright shallow teal
+    2: (23, 30, 37, 51, 123),   # Phase 2 — balanced mid teal (default)
+    3: (23, 30, 44, 51,  87),   # Phase 3 — deep saturated teal
+}
+_WATER_DEFAULT = _WATER_PALETTES[2]
 _BOAT_CHAR   = "⛵"     # 2-column wide emoji
 
 _BOAT_DRIFT_AMP   = 3.0   # columns — max horizontal drift of boat
@@ -88,6 +93,23 @@ _BIRD_SPAWN_INTERVAL = 30.0         # avg seconds between birds — lively defau
 #   • a breaching shark or dolphin can catch a low-flying bird
 _BIRD_PREY       = frozenset({"🐟", "🐠"})   # fish a bird will snatch
 _BIRD_PREDATORS  = frozenset({"🦈", "🐬"})   # leap out of the water to catch a bird
+
+# Per-frame chance a creature LEAPS clear of the water when its bob would bring it up
+# to the surface (otherwise it just holds one row below).  Dolphins breach eagerly and
+# playfully; fish only occasionally flip above the crest; the octopus never jumps.
+_JUMP_CHANCE = {"🐬": 0.05, "🐟": 0.006, "🐠": 0.006, "🦈": 0.012, "🐙": 0.0}
+_JUMP_CHANCE_DEFAULT = 0.004
+
+# Deep-water horrors: an eldritch lurker that VERY rarely rises from the abyss along
+# the bottom row, drifts slowly across, and sinks away.  Kept on its own track so it
+# never interacts with the boat, fish, or birds — it just looms in the deep.
+_MONSTER_TYPES: List[Tuple[str, int, int]] = [
+    ("🦑", 2, 54),    # kraken / giant squid — eldritch violet
+    ("🐙", 2, 90),    # abyssal octopus — dark magenta (rarer, bigger cousin of the surface one)
+]
+_MONSTER_WEIGHTS        = (4.0, 1.0)   # relative pick weights, aligned with _MONSTER_TYPES
+_MAX_MONSTERS           = 1            # at most one lurking at a time
+_MONSTER_SPAWN_INTERVAL = 900.0        # avg seconds between sightings — a rare, ominous cameo
 
 # Clouds: slow, ambient sky drift across the top row(s).  Purely decorative — they
 # don't collide with anything.  More frequent than birds but still occasional.
@@ -143,17 +165,21 @@ class _WaveAnimState:
         self.creatures: List[_WaveCreature] = []
         self.birds: List[_WaveCreature] = []
         self.clouds: List[_WaveCreature] = []
+        self.monsters: List[_WaveCreature] = []
         self.last_spawn  = 0.0
         self.last_bird_spawn = 0.0
         self.last_cloud_spawn = 0.0
+        self.last_monster_spawn = 0.0
         self.last_tick   = 0.0
         self.initialized = False
+        self.boat_catch  = 0     # running tally of fish the boat has hauled in
 
 
 _wave_anim = _WaveAnimState()
 
 
-def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str]:
+def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
+               phase: Optional[int] = None) -> List[str]:
     """Return n_rows ANSI-coloured strings forming a scrolling 2-D ocean wave.
 
     Row 0 = top (sky / crests).  Row n_rows-1 = bottom (deep water).
@@ -164,11 +190,15 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
     global _wave_anim
     state = _wave_anim
 
+    # Per-phase teal palette (deep→crest); falls back to the balanced default.
+    w_deep, w_mid, w_surf, w_foam, w_crest = _WATER_PALETTES.get(phase, _WATER_DEFAULT)
+
     if not state.initialized:
         state.last_tick  = elapsed
         state.last_spawn = elapsed
         state.last_bird_spawn = elapsed
         state.last_cloud_spawn = elapsed
+        state.last_monster_spawn = elapsed
         state.initialized = True
     dt = min(elapsed - state.last_tick, 0.25)
     state.last_tick = elapsed
@@ -231,22 +261,28 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
                 c.y  = c.base_y
                 c.vy = 0.0
         else:
-            # Normal swimming: sinusoidal vertical bob, clamped at wave surface
+            # Normal swimming: sinusoidal vertical bob.  Creatures hold at least one
+            # row BELOW the local surface so they rarely share the boat's surface line;
+            # surfacing or jumping is the exception (dolphins breach eagerly).
+            one_below = min(surf_y + 1.0, float(n_rows - 1))
             y_new = c.base_y + c.y_amp * math.sin(c.y_phase)
-            if y_new < surf_y:
-                # Would breach surface: rarely jump, otherwise ride the surface.
-                # A shark/dolphin with a bird overhead leaps far more eagerly.
-                jump_chance = 0.005                  # ~0.5% per frame → rare
+            if y_new < one_below:
+                # Bob would lift it toward the surface.  Mostly hold one row down;
+                # occasionally leap, and rarely rise all the way to break the surface.
+                jump_chance = _JUMP_CHANCE.get(c.char, _JUMP_CHANCE_DEFAULT)
                 if c.char in _BIRD_PREDATORS and prev_bird_spans:
                     lunge0, lunge1 = c.x - 2, c.x + c.cols + 2
                     if any(bx0 < lunge1 and bx1 > lunge0 for bx0, bx1 in prev_bird_spans):
-                        jump_chance = 0.35           # lunge at the low-flying bird
-                if _random.random() < jump_chance:
+                        jump_chance = 0.35           # lunge hard at the low-flying bird
+                r = _random.random()
+                if r < jump_chance:
                     c.jumping = True
-                    c.jump_vy = -2.0                 # initial upward pop
+                    c.jump_vy = -2.6 if c.char == "🐬" else -2.0   # dolphins pop higher
                     c.y       = surf_y
+                elif r < jump_chance + 0.015:
+                    c.y = surf_y                     # rare: briefly break the surface
                 else:
-                    c.y = surf_y                     # clamp — fish "kisses" crest
+                    c.y = one_below                  # usual: hold one row below the boat
             else:
                 c.y = y_new
 
@@ -265,20 +301,24 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
     state.creatures = live
 
     # ── Predator / boat eats prey ─────────────────────────────────────────────
-    predator_x: List[Tuple[float, float]] = [
-        (c.x, c.x + c.cols) for c in state.creatures if c.char in _PREDATORS
-    ]
-    predator_x.append((float(boat_col), float(boat_col + 2)))  # boat catches fish too
+    # The boat only lands FISH (🐟/🐠) it passes over — dolphins, octopuses and even
+    # sharks slip beneath the hull untouched.  Sharks still hunt any prey they overlap.
+    boat0, boat1 = float(boat_col), float(boat_col + 2)
+    shark_spans = [(c.x, c.x + c.cols) for c in state.creatures if c.char in _PREDATORS]
 
-    if predator_x:
-        survivors: List[_WaveCreature] = []
-        for c in state.creatures:
-            if c.char not in _PREDATORS:
-                cx0, cx1 = c.x, c.x + c.cols
-                if any(px0 < cx1 and px1 > cx0 for px0, px1 in predator_x):
-                    continue  # eaten
+    survivors: List[_WaveCreature] = []
+    for c in state.creatures:
+        if c.char in _PREDATORS:
             survivors.append(c)
-        state.creatures = survivors
+            continue
+        cx0, cx1 = c.x, c.x + c.cols
+        if c.char in _BIRD_PREY and boat0 < cx1 and boat1 > cx0:
+            state.boat_catch += 1
+            continue                          # a fish the boat lands (only fish)
+        if any(px0 < cx1 and px1 > cx0 for px0, px1 in shark_spans):
+            continue                          # eaten by a shark (fish or dolphin)
+        survivors.append(c)                   # everything else swims on past the boat
+    state.creatures = survivors
 
     # ── Update birds (glide straight across the top sky row) ───────────────────
     live_birds: List[_WaveCreature] = []
@@ -287,6 +327,16 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
         if -(b.cols + 6) < b.x < width + 6:          # cull once fully off either edge
             live_birds.append(b)
     state.birds = live_birds
+
+    # ── Update the deep lurker (slow drift along the abyss; gentle bob) ─────────
+    live_monsters: List[_WaveCreature] = []
+    for m in state.monsters:
+        m.x += m.vx * dt
+        m.y_phase += m.y_freq * dt
+        m.y = m.base_y + m.y_amp * math.sin(m.y_phase)   # bob just above the sea floor
+        if -(m.cols + 4) < m.x < width + 4:              # cull once fully off either edge
+            live_monsters.append(m)
+    state.monsters = live_monsters
 
     # ── Bird ⇄ creature collisions ─────────────────────────────────────────────
     if state.birds:
@@ -405,6 +455,30 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
             cl_vx, 0.0, 0.0, 0.0,
         ))
 
+    # ── Spawn the deep lurker: a very rare cameo along the bottom row ──────────
+    since_monster = elapsed - state.last_monster_spawn
+    if (n_rows >= 3 and len(state.monsters) < _MAX_MONSTERS
+            and since_monster > _MONSTER_SPAWN_INTERVAL * _random.uniform(0.6, 1.5)):
+        state.last_monster_spawn = elapsed
+        total_mw = sum(_MONSTER_WEIGHTS)
+        pick_m   = _random.random() * total_mw
+        m_idx    = 0
+        for i, wgt in enumerate(_MONSTER_WEIGHTS):
+            pick_m -= wgt
+            if pick_m <= 0:
+                m_idx = i
+                break
+        m_char, m_cols, m_color = _MONSTER_TYPES[m_idx]
+        goes_right = _random.random() < 0.5
+        m_x    = float(-m_cols) if goes_right else float(width)
+        m_vx   = _random.uniform(0.25, 0.5) * (1 if goes_right else -1)  # ominously slow
+        m_base = float(n_rows - 1)                                       # the very bottom
+        state.monsters.append(_WaveCreature(
+            m_char, m_cols, m_color,
+            m_x, m_base, m_base,
+            m_vx, 0.0, 0.28, _random.uniform(0.3, 0.6),  # small, slow bob near the floor
+        ))
+
     # ── Background character at (row, col) ────────────────────────────────────
     crest_chars = "≋~"
     fill_chars  = "▒▓█"
@@ -418,12 +492,12 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
             frac  = s - s_int
             ci    = int(frac * 2) % 2
             hf    = 1.0 - s / max(1, n_rows - 1)
-            color = (_WATER_CREST if hf > 0.60 else _WATER_FOAM if hf > 0.30
-                     else _WATER_SURF)
+            color = (w_crest if hf > 0.60 else w_foam if hf > 0.30
+                     else w_surf)
             return f"\033[38;5;{color}m{crest_chars[ci]}\033[0m"
         df    = (row - s) / max(0.1, (n_rows - 1) - s)
         fi    = min(2, int(df * 3))
-        color = _WATER_SURF if df < 0.4 else _WATER_MID if df < 0.7 else _WATER_DEEP
+        color = w_surf if df < 0.4 else w_mid if df < 0.7 else w_deep
         return f"\033[38;5;{color}m{fill_chars[fi]}\033[0m"
 
     # ── Foreground object map ─────────────────────────────────────────────────
@@ -457,6 +531,13 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS) -> List[str
         col = _onscreen_col(b.x, b.cols)
         if col is not None:
             fg[0].append((col, f"\033[38;5;{b.color}m{b.char}\033[0m", b.cols))
+
+    # The deep lurker looms in the bottom water rows only — never the sky/surface.
+    for m in state.monsters:
+        row = int(m.y)
+        col = _onscreen_col(m.x, m.cols)
+        if col is not None and _SKY_ROWS <= row < n_rows:
+            fg[row].append((col, f"\033[38;5;{m.color}m{m.char}\033[0m", m.cols))
 
     # ── Render ────────────────────────────────────────────────────────────────
     lines: List[str] = []
@@ -1821,7 +1902,9 @@ class LiveBatchDisplay:
         # label; rows 1-4 sit beside the bars/resources/checklist.  Wave width
         # (_WAVE_W) is fixed so the left-side text has a known column budget.
         ph_elapsed = now - self._phase_start
-        wave_panel: List[str] = _wave_grid(_WAVE_W, ph_elapsed) if w > _WAVE_W + 20 else []
+        wave_panel: List[str] = (
+            _wave_grid(_WAVE_W, ph_elapsed, phase=self._phase_n) if w > _WAVE_W + 20 else []
+        )
 
         def _with_wave(left: str, wave_idx: int) -> str:
             """Return left text padded to (w - _WAVE_W) then wave row appended."""
@@ -1903,6 +1986,10 @@ class LiveBatchDisplay:
             res_parts.append(ram)
         if cpu:
             res_parts.append(cpu)
+        # Fun stat: how many fish the boat has hauled in over the run.  Kept text-only
+        # (no emoji) so it never throws off the wave-panel column alignment on this row.
+        if _wave_anim.boat_catch:
+            res_parts.append(f"fish caught: {_wave_anim.boat_catch}")
         res_line = "  " + "  ·  ".join(res_parts) if res_parts else ""
         lines.append(_with_wave(res_line, 3))
 

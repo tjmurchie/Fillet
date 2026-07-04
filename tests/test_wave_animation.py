@@ -195,3 +195,180 @@ class TestWaveHeight:
             for r in range(bd._SKY_ROWS):
                 plain = strip.sub("", lines[r])
                 assert not (water & set(plain)), f"water reached sky row {r}: {plain!r}"
+
+
+def _boat_col(width, elapsed):
+    """Reproduce _wave_grid's boat column so a creature can be placed on the boat."""
+    import math
+    base  = max(4, width // 3)
+    drift = int(bd._BOAT_DRIFT_AMP * math.sin(bd._BOAT_DRIFT_OMEGA * elapsed))
+    return max(2, min(width - 4, base + drift))
+
+
+class TestBoatCatchCounter:
+    def test_boat_catch_increments_on_fish(self):
+        st = _frozen_state()
+        bc = _boat_col(80, 10.0)
+        st.creatures.append(_creature("🐟", x=float(bc), y=1.5))
+        assert st.boat_catch == 0
+        bd._wave_grid(80, 10.0, n_rows=5)
+        assert st.boat_catch == 1              # the boat landed the fish
+        assert len(st.creatures) == 0          # removed from the sea
+
+    def test_boat_lets_dolphin_pass_under(self):
+        st = _frozen_state()
+        bc = _boat_col(80, 10.0)
+        st.creatures.append(_creature("🐬", x=float(bc), y=1.5, color=111))
+        bd._wave_grid(80, 10.0, n_rows=5)
+        assert st.boat_catch == 0              # not tallied as a fish
+        assert any(c.char == "🐬" for c in st.creatures)   # dolphin swims on, unharmed
+
+    def test_boat_lets_octopus_pass_under(self):
+        st = _frozen_state()
+        bc = _boat_col(80, 10.0)
+        st.creatures.append(_creature("🐙", x=float(bc), y=1.5, color=135))
+        bd._wave_grid(80, 10.0, n_rows=5)
+        assert st.boat_catch == 0
+        assert any(c.char == "🐙" for c in st.creatures)   # octopus swims on, unharmed
+
+    def test_fish_clear_of_boat_is_not_caught(self):
+        st = _frozen_state()
+        bc = _boat_col(80, 10.0)
+        far = 6.0 if bc > 40 else 74.0         # well away from the boat's 2-col span
+        st.creatures.append(_creature("🐟", x=far, y=1.5))
+        bd._wave_grid(80, 10.0, n_rows=5)
+        assert st.boat_catch == 0
+
+
+def _surf_at(col, elapsed, width=80, n_rows=5):
+    """Reproduce _wave_grid's wave-surface row at a column (for depth assertions)."""
+    import math
+    water_rows = max(2, n_rows - bd._SKY_ROWS)
+    amp = (water_rows - 1) * 0.44
+    mid = float(bd._SKY_ROWS) + amp
+    v = (math.sin(bd._WAVE_OMEGA_A * col - bd._WAVE_SPEED_A * elapsed)
+         + 0.45 * math.sin(bd._WAVE_OMEGA_B * col - bd._WAVE_SPEED_B * elapsed + 1.2)) / 1.45
+    return max(float(bd._SKY_ROWS), min(float(n_rows - 1), mid + amp * v))
+
+
+class TestCreatureDepth:
+    def _lone_state(self, char="🐟", y=3.0, color=39, seed=5):
+        bd._random.seed(seed)
+        st = _reset_anim()
+        st.initialized = True
+        for a in ("last_spawn", "last_bird_spawn", "last_cloud_spawn", "last_monster_spawn"):
+            setattr(st, a, 1e9)                    # keep everything else out of the sea
+        st.last_tick = 0.0
+        st.creatures.append(_creature(char, x=40.0, y=y, color=color))
+        return st
+
+    def test_swimming_creatures_mostly_stay_below_the_surface(self):
+        st = self._lone_state()
+        at_surface = below = 0
+        t = 0.0
+        for _ in range(1200):
+            t += 0.2
+            bd._wave_grid(80, t, n_rows=5)
+            if not st.creatures:                   # dived off-screen — respawn to keep sampling
+                st.creatures.append(_creature("🐟", x=40.0, y=3.0))
+                continue
+            c = st.creatures[0]
+            if c.jumping or c.diving:
+                continue
+            s = _surf_at(max(0, min(79, int(c.x))), t)
+            if c.y <= s + 0.5:
+                at_surface += 1
+            else:
+                below += 1
+        assert below > 50                          # a solid sample of swimming frames
+        assert at_surface <= below * 0.2           # riding the surface line is the exception
+
+    def test_dolphins_have_higher_jump_chance_than_fish(self):
+        assert bd._JUMP_CHANCE["🐬"] > bd._JUMP_CHANCE.get("🐟", bd._JUMP_CHANCE_DEFAULT)
+
+    def test_a_surface_dolphin_eventually_jumps(self):
+        st = self._lone_state(char="🐬", y=1.6, color=111, seed=1)
+        jumped = False
+        t = 0.0
+        for _ in range(500):
+            t += 0.2
+            if not st.creatures:
+                st.creatures.append(_creature("🐬", x=40.0, y=1.6, color=111))
+            bd._wave_grid(80, t, n_rows=5)
+            if any(c.jumping for c in st.creatures):
+                jumped = True
+                break
+        assert jumped
+
+
+def _water_colors(phase, width=80, elapsed=3.0):
+    """Water (background) ANSI-256 colours painted for a given phase, boat excluded."""
+    import re
+    _frozen_state(elapsed)                     # no spawns → only boat + water paint
+    rows = bd._wave_grid(width, elapsed, bd._WAVE_ROWS, phase=phase)
+    cols = {int(m) for r in rows for m in re.findall(r"38;5;(\d+)m", r)}
+    cols.discard(231)                          # 231 = white boat hull, not water
+    return cols
+
+
+class TestDeepLurker:
+    def _spawn_monster(self, x, width=80, n_rows=5):
+        st = _frozen_state()
+        char, cols, color = bd._MONSTER_TYPES[0]
+        m = bd._WaveCreature(char, cols, color, float(x), float(n_rows - 1),
+                             float(n_rows - 1), 0.0, 0.0, 0.28, 0.4)
+        st.monsters.append(m)
+        return st, char
+
+    def test_lurker_renders_in_deep_rows_only_never_sky(self):
+        st, char = self._spawn_monster(30.0)
+        lines = bd._wave_grid(80, 10.0, n_rows=5)
+        assert all(char not in lines[r] for r in range(bd._SKY_ROWS)), "lurker must stay out of the sky"
+        assert any(char in lines[r] for r in range(bd._SKY_ROWS, 5)), "lurker should be in a deep row"
+
+    def test_lurker_is_not_caught_by_boat_or_counted(self):
+        # Place the lurker exactly on the boat's column; it lives on its own track,
+        # so it must NOT be eaten and must NOT touch the fish-caught counter.
+        st, char = self._spawn_monster(_boat_col(80, 10.0))
+        bd._wave_grid(80, 10.0, n_rows=5)
+        assert len(st.monsters) == 1        # unharmed by the boat
+        assert st.boat_catch == 0           # never tallied as a fish
+
+    def test_lurker_drifts_off_and_is_culled(self):
+        st = _frozen_state(0.0)
+        char, cols, color = bd._MONSTER_TYPES[0]
+        st.monsters.append(bd._WaveCreature(char, cols, color, 78.0, 4.0, 4.0,
+                                            0.5, 0.0, 0.28, 0.4))
+        t = 0.0
+        for _ in range(300):                # slow drift; give it ample time to exit
+            t += 0.5
+            bd._wave_grid(80, t, n_rows=5)
+        assert len(bd._wave_anim.monsters) == 0
+
+    def test_lurker_is_super_rare_and_capped(self):
+        rng_state = bd._random.getstate()
+        try:
+            bd._random.seed(3)
+            _reset_anim()
+            t = 0.0
+            for _ in range(4000):           # 2000 s simulated at the real interval
+                t += 0.5
+                bd._wave_grid(90, t)
+                assert len(bd._wave_anim.monsters) <= bd._MAX_MONSTERS
+        finally:
+            bd._random.setstate(rng_state)
+
+
+class TestWaterPalette:
+    def test_each_phase_uses_only_its_own_teal_palette(self):
+        for ph in (1, 2, 3):
+            cols = _water_colors(ph)
+            assert cols and cols.issubset(set(bd._WATER_PALETTES[ph]))
+
+    def test_phases_are_visually_distinct(self):
+        s1, s2, s3 = (_water_colors(p) for p in (1, 2, 3))
+        assert s1 != s2 and s2 != s3 and s1 != s3
+
+    def test_unknown_phase_falls_back_to_default(self):
+        cols = _water_colors(None)
+        assert cols and cols.issubset(set(bd._WATER_DEFAULT))
