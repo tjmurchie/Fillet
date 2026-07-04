@@ -104,7 +104,9 @@ _JUMP_CHANCE_DEFAULT = 0.004
 # When the boat lands a fish, a skull flashes briefly where it was — so a catch reads
 # as "caught!" rather than the fish mysteriously vanishing.
 _CATCH_FLASH_S   = 0.4    # seconds the marker lingers (a quick flash, not a lingering mark)
-_CATCH_MARK_CHAR = "💀"   # emoji-presentation skull (no variation selector → no tofu)
+_CATCH_MARK_CHAR = "☠"    # text-presentation skull & crossbones: no variation selector (no
+                          # tofu), 1 column, and it TAKES the fg colour so it can be tinted
+                          # to the water and blend in (a colour emoji would ignore the code)
 
 # Deep-water horrors: an eldritch lurker that VERY rarely rises from the abyss along
 # the bottom row, drifts slowly across, and sinks away.  Kept on its own track so it
@@ -326,7 +328,9 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
         cx0, cx1 = c.x, c.x + c.cols
         if not boat_landed and c.char in _BIRD_PREY and boat0 < cx1 and boat1 > cx0:
             state.boat_catch += 1
-            mark_row = max(0, min(n_rows - 1, int(c.y)))
+            # Flash the skull in the water just BELOW the boat's row, never on it — else
+            # a same-row catch would overwrite the hull and the ship would flash to a skull.
+            mark_row = min(n_rows - 1, max(int(c.y), boat_row + 1))
             state.catch_marks.append((c.x, mark_row, elapsed + _CATCH_FLASH_S))
             boat_landed = True
             continue                          # a fish the boat lands (one per frame)
@@ -561,12 +565,14 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
         if col is not None and _SKY_ROWS <= row < n_rows:
             fg[row].append((col, f"\033[38;5;{m.color}m{m.char}\033[0m", m.cols))
 
-    # Brief 💀 flash where a fish was just landed, so a catch reads as "caught!"
-    # rather than the fish silently vanishing.
+    # Brief skull flash where a fish was just landed, so a catch reads as "caught!"
+    # rather than the fish silently vanishing.  Tinted to the water (foam teal) so it
+    # blends in and doesn't stand out as much as a bright marker would.
+    _catch_color = new_pal[3]                        # foam teal of the current palette
     for mx, mrow, _expire in state.catch_marks:
-        col = _onscreen_col(mx, 2)
+        col = _onscreen_col(mx, 1)
         if col is not None and 0 <= mrow < n_rows:
-            fg[mrow].append((col, f"\033[38;5;231m{_CATCH_MARK_CHAR}\033[0m", 2))
+            fg[mrow].append((col, f"\033[38;5;{_catch_color}m{_CATCH_MARK_CHAR}\033[0m", 1))
 
     # ── Render ────────────────────────────────────────────────────────────────
     lines: List[str] = []

@@ -394,6 +394,21 @@ class TestCatchFlash:
         assert len(st.catch_marks) == 1                 # a marker was recorded
         assert any(bd._CATCH_MARK_CHAR in ln for ln in lines)   # 💀 flashes this frame
 
+    def test_boat_not_overwritten_by_skull(self):
+        # A fish caught right at the boat must not replace the hull — the skull flashes
+        # in the water a row below, and the ship still renders.
+        st = _frozen_state()
+        bc = _boat_col(80, 10.0)
+        fish = _creature("🐟", x=float(bc), y=0.5)
+        fish.jumping = True                              # up at the surface, on the boat's line
+        st.creatures.append(fish)
+        lines = bd._wave_grid(80, 10.0, n_rows=5)
+        assert st.boat_catch == 1
+        assert any(bd._BOAT_CHAR in ln for ln in lines)         # ship still shown
+        assert any(bd._CATCH_MARK_CHAR in ln for ln in lines)   # skull shown too
+        boat_line = next(ln for ln in lines if bd._BOAT_CHAR in ln)
+        assert bd._CATCH_MARK_CHAR not in boat_line             # never on the boat's own row
+
     def test_skull_flash_expires(self):
         st = _frozen_state()
         bc = _boat_col(80, 10.0)
