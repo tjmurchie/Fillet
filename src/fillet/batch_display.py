@@ -77,7 +77,8 @@ _CREATURE_TYPES: List[Tuple[str, int, float, float, float, int]] = [
 ]
 _PREDATORS = frozenset({"🦈"})
 _MAX_CREATURES   = 2
-_SPAWN_INTERVAL  = 14.0   # avg seconds between fish spawns — lively (capped at _MAX_CREATURES)
+_SPAWN_INTERVAL  = 140.0  # avg seconds between sea-creature spawns — calm (~1/10th of the
+                          # old lively rate); capped at _MAX_CREATURES on screen at once
 
 # Birds: (emoji, visual_cols, ansi_color).  Very rare fly-throughs across the sky
 # (rendered in the top row only) — they glide edge-to-edge and never touch water.
@@ -87,7 +88,7 @@ _BIRD_TYPES: List[Tuple[str, int, int]] = [
 ]
 _BIRD_WEIGHTS        = (5.0, 1.0)   # relative pick weights, aligned with _BIRD_TYPES
 _MAX_BIRDS           = 1            # at most one bird aloft at a time
-_BIRD_SPAWN_INTERVAL = 30.0         # avg seconds between birds — lively default
+_BIRD_SPAWN_INTERVAL = 120.0        # avg seconds between birds — a rare fly-through
 
 # Bird food-web interactions (all by horizontal overlap near the surface/sky line):
 #   • a bird snatches small fish riding at / leaping above the surface

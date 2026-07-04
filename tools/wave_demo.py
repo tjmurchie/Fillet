@@ -13,11 +13,12 @@ bottom row and drifts slowly across the abyss.  The water is TEAL and its shade
 shifts per phase (bright in Phase 1 → mid in Phase 2 → deep in Phase 3), and a "fish
 caught" tally in the resources row counts the fish the boat lands over the run.
 
-Shows the real production animation (lively — the default in the TUI): waves + boat
-always, fish/clouds regularly, and the occasional bird, all capped so it never swarms.
+Shows the real production animation (the default in the TUI): waves + boat always,
+clouds regularly, and sea creatures / birds only sparingly (calm rates).  Use a longer
+--seconds to see the sea-creature cadence, which is deliberately infrequent.
 
 Examples:
-    python tools/wave_demo.py                 # real footer, production (lively) rates
+    python tools/wave_demo.py                 # real footer, production (calm) rates
     python tools/wave_demo.py --panel          # zoomed wave-only view (+legend/counts)
     python tools/wave_demo.py --calm           # preview a much sparser variant
     python tools/wave_demo.py --capture 8      # static frames (non-TTY / to paste)
@@ -47,12 +48,12 @@ _DB_SUBSTAGES = ["Extracting sequences ...", "Building lastdb index ...",
 
 
 def _make_calm() -> None:
-    """Restore the sparse 'mostly just waves + boat' rates (for comparison via --calm).
+    """Preview an even sparser 'mostly just waves + boat' variant (via --calm).
 
-    The production defaults are now lively, so the demo shows the real thing by
-    default; --calm previews a much rarer variant.
+    The demo shows the real production rates by default; --calm previews a rarer variant
+    still (almost no sea creatures or birds).
     """
-    bd._SPAWN_INTERVAL = 240.0
+    bd._SPAWN_INTERVAL = 400.0
     bd._BIRD_SPAWN_INTERVAL = 1500.0
     bd._CLOUD_SPAWN_INTERVAL = 120.0
 
@@ -250,8 +251,8 @@ def main() -> int:
     ap.add_argument("--panel", action="store_true",
                     help="zoomed wave-only view with a legend + live counts (not the real footer)")
     ap.add_argument("--calm", action="store_true",
-                    help="preview a much sparser variant (mostly just waves + boat); "
-                         "default is the real production rates, which are lively")
+                    help="preview an even sparser variant (mostly just waves + boat); "
+                         "default is the real production rates (calm)")
     ap.add_argument("--capture", type=int, metavar="N", default=0,
                     help="print N static frames instead of a live redraw (non-TTY / logs)")
     ap.add_argument("--capture-step", type=float, default=0.0,
