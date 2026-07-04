@@ -118,11 +118,14 @@ class TestBirdInteractions:
     def test_non_breaching_shark_does_not_catch_bird(self):
         st = _frozen_state()
         st.birds.append(_bird(30.0))
-        shark = _creature("🦈", x=30.0, y=2.5, color=250)   # swimming below, NOT jumping
+        # Deep enough (well below the one-row-under-surface line) that it never enters
+        # the breach branch — so it cannot leap, and the bird is safe.
+        shark = _creature("🦈", x=30.0, y=3.9, color=250)
         shark.jumping = False
         st.creatures.append(shark)
         bd._wave_grid(80, 10.0)
-        assert len(st.birds) == 1               # safe unless the predator breaches
+        assert len(st.birds) == 1               # safe unless the predator actually breaches
+        assert not st.creatures[0].jumping      # and it did not breach this frame
 
     def test_bird_ignores_deep_fish(self):
         st = _frozen_state()
@@ -231,6 +234,19 @@ class TestBoatCatchCounter:
         assert st.boat_catch == 0
         assert any(c.char == "🐙" for c in st.creatures)   # octopus swims on, unharmed
 
+    def test_boat_catch_increments_one_per_frame(self):
+        # Two fish overlapping the boat at once → tally rises by ONE this frame, and the
+        # second is landed next frame (so the counter never jumps 1→3).
+        st = _frozen_state()
+        bc = _boat_col(80, 10.0)
+        st.creatures.append(_creature("🐟", x=float(bc), y=1.5))
+        st.creatures.append(_creature("🐟", x=float(bc), y=1.5))
+        bd._wave_grid(80, 10.0, n_rows=5)
+        assert st.boat_catch == 1              # only one landed this frame
+        assert len(st.creatures) == 1          # the other still waiting
+        bd._wave_grid(80, 10.0, n_rows=5)
+        assert st.boat_catch == 2              # landed one at a time → sequential
+
     def test_fish_clear_of_boat_is_not_caught(self):
         st = _frozen_state()
         bc = _boat_col(80, 10.0)
@@ -299,6 +315,94 @@ class TestCreatureDepth:
                 jumped = True
                 break
         assert jumped
+
+
+class TestCreatureLifecycle:
+    def _force_spawn(self, seed, width=80, n_rows=5):
+        bd._random.seed(seed)
+        st = _reset_anim()
+        st.initialized = True
+        st.last_tick = 0.0
+        st.last_spawn = -1e9                           # force the spawn gate open
+        for a in ("last_bird_spawn", "last_cloud_spawn", "last_monster_spawn"):
+            setattr(st, a, 1e9)
+        bd._wave_grid(width, 5.0, n_rows=n_rows)
+        return st
+
+    def test_spawned_creatures_enter_from_off_screen(self):
+        for seed in range(8):
+            st = self._force_spawn(seed)
+            assert st.creatures, f"seed {seed}: expected a spawn"
+            c = st.creatures[0]
+            # off-screen entry only: a left/right edge (x) OR rising through the bottom (y≥n_rows)
+            off_screen = c.x <= 0 or c.x >= 80 - c.cols or c.y >= 5
+            assert off_screen, f"seed {seed}: spawned mid-scene at x={c.x}, y={c.y}"
+
+    def test_creatures_can_rise_from_the_deep(self):
+        # Some spawns rise from below the bottom row (off-screen) heading upward, then
+        # settle to swim depth — they never pop in at a mid-water position.
+        rose = False
+        for seed in range(30):
+            st = self._force_spawn(seed)
+            c = st.creatures[0] if st.creatures else None
+            if c and c.y >= 5 and c.vy < 0:            # started below screen, moving up
+                rose = True
+                t = 5.0
+                for _ in range(80):
+                    t += 0.2
+                    bd._wave_grid(80, t, n_rows=5)
+                    if not st.creatures:
+                        break
+                # it climbed from below the bottom row into the visible water
+                assert not st.creatures or st.creatures[0].y < 5
+                break
+        assert rose, "expected at least one rise-from-the-deep spawn across seeds"
+
+    def test_creatures_do_not_vanish_mid_screen(self):
+        bd._random.seed(4)
+        st = _reset_anim()
+        st.initialized = True
+        st.last_tick = 0.0
+        for a in ("last_spawn", "last_bird_spawn", "last_cloud_spawn", "last_monster_spawn"):
+            setattr(st, a, 1e9)
+        # a fish right of the boat moving further right → never overlaps the boat, so it can
+        # only leave by swimming off the right edge (no random dive-to-vanish anymore).
+        st.creatures.append(bd._WaveCreature("🐟", 2, 39, 55.0, 3.0, 3.0, 3.0, 0.0, 0.3, 0.6))
+        on_screen = 0
+        exited = False
+        t = 0.0
+        for _ in range(400):
+            t += 0.2
+            bd._wave_grid(120, t, n_rows=5)
+            if not st.creatures:
+                exited = True
+                break
+            assert st.creatures[0].x <= 120 + 6         # never culled while still on-screen
+            if 0 <= st.creatures[0].x <= 118:
+                on_screen += 1
+        assert on_screen > 5                            # it did travel across the scene
+        assert exited                                   # and left via the edge, not mid-screen
+
+
+class TestCatchFlash:
+    def test_skull_flashes_where_a_fish_was_caught(self):
+        st = _frozen_state()
+        bc = _boat_col(80, 10.0)
+        st.creatures.append(_creature("🐟", x=float(bc), y=1.5))
+        lines = bd._wave_grid(80, 10.0, n_rows=5)
+        assert st.boat_catch == 1
+        assert len(st.catch_marks) == 1                 # a marker was recorded
+        assert any(bd._CATCH_MARK_CHAR in ln for ln in lines)   # 💀 flashes this frame
+
+    def test_skull_flash_expires(self):
+        st = _frozen_state()
+        bc = _boat_col(80, 10.0)
+        st.creatures.append(_creature("🐟", x=float(bc), y=1.5))
+        bd._wave_grid(80, 10.0, n_rows=5)
+        assert st.catch_marks
+        lines = bd._wave_grid(80, 10.0 + bd._CATCH_FLASH_S + 0.2, n_rows=5)   # past the window
+        assert not st.catch_marks
+        assert all(bd._CATCH_MARK_CHAR not in ln for ln in lines)
 
 
 def _water_colors(phase, width=80, elapsed=3.0):

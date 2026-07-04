@@ -61,6 +61,7 @@ _WATER_PALETTES: Dict[int, Tuple[int, int, int, int, int]] = {
     3: (23, 30, 44, 51,  87),   # Phase 3 — deep saturated teal
 }
 _WATER_DEFAULT = _WATER_PALETTES[2]
+_PHASE_FADE_S  = 4.5    # seconds for a new phase's water colour to wash in from the left
 _BOAT_CHAR   = "⛵"     # 2-column wide emoji
 
 _BOAT_DRIFT_AMP   = 3.0   # columns — max horizontal drift of boat
@@ -99,6 +100,11 @@ _BIRD_PREDATORS  = frozenset({"🦈", "🐬"})   # leap out of the water to catc
 # playfully; fish only occasionally flip above the crest; the octopus never jumps.
 _JUMP_CHANCE = {"🐬": 0.05, "🐟": 0.006, "🐠": 0.006, "🦈": 0.012, "🐙": 0.0}
 _JUMP_CHANCE_DEFAULT = 0.004
+
+# When the boat lands a fish, a skull flashes briefly where it was — so a catch reads
+# as "caught!" rather than the fish mysteriously vanishing.
+_CATCH_FLASH_S   = 0.4    # seconds the marker lingers (a quick flash, not a lingering mark)
+_CATCH_MARK_CHAR = "💀"   # emoji-presentation skull (no variation selector → no tofu)
 
 # Deep-water horrors: an eldritch lurker that VERY rarely rises from the abyss along
 # the bottom row, drifts slowly across, and sinks away.  Kept on its own track so it
@@ -173,6 +179,10 @@ class _WaveAnimState:
         self.last_tick   = 0.0
         self.initialized = False
         self.boat_catch  = 0     # running tally of fish the boat has hauled in
+        self.cur_phase   = None            # phase whose water palette is currently showing
+        self.trans_from  = _WATER_DEFAULT  # palette being swept out during a phase change
+        self.trans_t0    = 0.0             # elapsed at which the current colour sweep began
+        self.catch_marks: List[Tuple[float, int, float]] = []  # (x, row, expire) skull flashes
 
 
 _wave_anim = _WaveAnimState()
@@ -190,8 +200,19 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     global _wave_anim
     state = _wave_anim
 
-    # Per-phase teal palette (deep→crest); falls back to the balanced default.
-    w_deep, w_mid, w_surf, w_foam, w_crest = _WATER_PALETTES.get(phase, _WATER_DEFAULT)
+    # Per-phase teal palette (deep→crest).  On a phase change the new palette washes in
+    # from the LEFT over _PHASE_FADE_S behind a gently wavy front, rather than the whole
+    # ocean flipping colour at once.  (First render / no phase change → no visible sweep.)
+    new_pal = _WATER_PALETTES.get(phase, _WATER_DEFAULT)
+    if phase != state.cur_phase:
+        state.trans_from = (_WATER_PALETTES.get(state.cur_phase, _WATER_DEFAULT)
+                            if state.cur_phase is not None else new_pal)
+        state.trans_t0 = elapsed
+        state.cur_phase = phase
+    sweep_frac = (1.0 if _PHASE_FADE_S <= 0
+                  else min(1.0, max(0.0, (elapsed - state.trans_t0) / _PHASE_FADE_S)))
+    old_pal = new_pal if sweep_frac >= 1.0 else state.trans_from
+    colour_front = sweep_frac * width
 
     if not state.initialized:
         state.last_tick  = elapsed
@@ -243,19 +264,16 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
         safe_col = max(0, min(width - 1, int(c.x)))
         surf_y   = surf[safe_col]
 
-        if c.diving:
-            c.y += c.dive_speed * dt
-        elif c.jumping:
-            # Parabolic arc: gravity pulls back down
+        if c.jumping:
+            # Parabolic arc: gravity pulls it back down; on landing it resumes swimming
+            # (it never dives off-screen — creatures only leave by swimming to an edge).
             c.jump_vy += 5.0 * dt
             c.y       += c.jump_vy * dt
-            if c.y >= surf_y:                        # landed back at surface
+            if c.y >= surf_y:                        # landed back at the surface
                 c.y       = surf_y
                 c.jumping = False
-                c.diving  = True
-                c.dive_speed = _random.uniform(1.5, 2.5)
         elif c.vy != 0.0:
-            # Rising from deep or sinking: move vertically until base_y reached
+            # Settling from the spawn edge toward swim depth
             c.y += c.vy * dt
             if (c.vy < 0 and c.y <= c.base_y) or (c.vy > 0 and c.y >= c.base_y):
                 c.y  = c.base_y
@@ -286,16 +304,9 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
             else:
                 c.y = y_new
 
-        # Discard when sunk below screen or far off either edge
-        if c.y > n_rows + 0.5 or c.x < -(c.cols + 6) or c.x > width + 6:
+        # Creatures leave only by swimming fully off an edge (or by being caught below).
+        if c.x < -(c.cols + 6) or c.x > width + 6:
             continue
-
-        # Trigger dive: at edge exit, or occasionally
-        if not c.diving:
-            gone = (c.vx > 0 and c.x >= width - 1) or (c.vx < 0 and c.x <= 0)
-            if gone or _random.random() < dt * 0.008:
-                c.diving     = True
-                c.dive_speed = _random.uniform(1.5, 3.0)
 
         live.append(c)
     state.creatures = live
@@ -306,19 +317,27 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     boat0, boat1 = float(boat_col), float(boat_col + 2)
     shark_spans = [(c.x, c.x + c.cols) for c in state.creatures if c.char in _PREDATORS]
 
+    boat_landed = False        # land at most one fish per frame → the tally ticks up 1-by-1
     survivors: List[_WaveCreature] = []
     for c in state.creatures:
         if c.char in _PREDATORS:
             survivors.append(c)
             continue
         cx0, cx1 = c.x, c.x + c.cols
-        if c.char in _BIRD_PREY and boat0 < cx1 and boat1 > cx0:
+        if not boat_landed and c.char in _BIRD_PREY and boat0 < cx1 and boat1 > cx0:
             state.boat_catch += 1
-            continue                          # a fish the boat lands (only fish)
+            mark_row = max(0, min(n_rows - 1, int(c.y)))
+            state.catch_marks.append((c.x, mark_row, elapsed + _CATCH_FLASH_S))
+            boat_landed = True
+            continue                          # a fish the boat lands (one per frame)
         if any(px0 < cx1 and px1 > cx0 for px0, px1 in shark_spans):
             continue                          # eaten by a shark (fish or dolphin)
         survivors.append(c)                   # everything else swims on past the boat
     state.creatures = survivors
+
+    # Expire the transient "caught!" skull flashes.
+    if state.catch_marks:
+        state.catch_marks = [m for m in state.catch_marks if m[2] > elapsed]
 
     # ── Update birds (glide straight across the top sky row) ───────────────────
     live_birds: List[_WaveCreature] = []
@@ -377,19 +396,18 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
                 break
         char, cols, _, mn_spd, mx_spd, color = ctype
 
-        from_bottom = _random.random() < 0.30  # 30% chance to rise from the deep
-
         y_amp  = _random.uniform(0.20, 0.55)   # vertical bob amplitude
         y_freq = _random.uniform(0.40, 1.20)   # bob frequency
 
-        if from_bottom:
-            # Rise vertically from below; slight horizontal drift
-            x    = _random.uniform(4, max(5, width - 4))
-            y    = float(n_rows) + 0.3           # start off-screen below
-            vy   = -_random.uniform(1.0, 2.0)    # rising (negative = upward)
-            vx   = _random.uniform(0.3, 0.8) * _random.choice([-1, 1])
+        # Enter from OFF-SCREEN only — either rise up through the bottom edge from the
+        # deep, or swim in from the left/right edge.  Never materialise mid-scene.
+        if _random.random() < 0.30:
+            # Rise from below the deepest row, then settle to swim depth and drift on.
+            x  = _random.uniform(4.0, max(5.0, width - 4.0))
+            y  = float(n_rows) + 0.3               # start off-screen below the bottom row
+            vy = -_random.uniform(1.0, 2.0)        # rising (negative = upward)
+            vx = _random.uniform(0.3, 0.8) * _random.choice([-1, 1])
         else:
-            # Enter from the left or right edge
             goes_right = _random.random() < 0.5
             x  = float(-cols) if goes_right else float(width)
             y  = creature_depth + _random.uniform(-0.1, 0.2)
@@ -484,13 +502,17 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     fill_chars  = "▒▓█"
 
     def _bg(row: int, col: int) -> str:
+        # Colour front: cells left of the wavy boundary show the new palette, cells to
+        # the right still show the old one.  When not transitioning, new_pal == old_pal.
+        edge = colour_front + 2.0 * math.sin(0.9 * row - 2.0 * elapsed)
+        w_deep, w_mid, w_surf, w_foam, w_crest = new_pal if col < edge else old_pal
         s     = surf[col]
         s_int = int(s)
         if row < s_int:
             return " "
         if row == s_int:
-            frac  = s - s_int
-            ci    = int(frac * 2) % 2
+            fr    = s - s_int
+            ci    = int(fr * 2) % 2
             hf    = 1.0 - s / max(1, n_rows - 1)
             color = (w_crest if hf > 0.60 else w_foam if hf > 0.30
                      else w_surf)
@@ -538,6 +560,13 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
         col = _onscreen_col(m.x, m.cols)
         if col is not None and _SKY_ROWS <= row < n_rows:
             fg[row].append((col, f"\033[38;5;{m.color}m{m.char}\033[0m", m.cols))
+
+    # Brief 💀 flash where a fish was just landed, so a catch reads as "caught!"
+    # rather than the fish silently vanishing.
+    for mx, mrow, _expire in state.catch_marks:
+        col = _onscreen_col(mx, 2)
+        if col is not None and 0 <= mrow < n_rows:
+            fg[mrow].append((col, f"\033[38;5;231m{_CATCH_MARK_CHAR}\033[0m", 2))
 
     # ── Render ────────────────────────────────────────────────────────────────
     lines: List[str] = []
