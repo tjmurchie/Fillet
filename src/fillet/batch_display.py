@@ -1526,6 +1526,12 @@ class LiveBatchDisplay:
         #   3 → done
         self._db_substage: str  = ""
         self._db_steps_done: int = 0
+        # Byte/rate watcher for the active DB-build substage, so the footer shows real
+        # movement (GB written + throughput) instead of a bar frozen between the 3 steps.
+        self._db_watch: List[str] = []       # files whose combined size tracks this substage
+        self._db_rate_t: float = 0.0         # wall-clock at last rate sample
+        self._db_rate_bytes: int = 0         # watched bytes at last rate sample
+        self._db_rate_bps: float = 0.0       # smoothed bytes/sec
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -1586,6 +1592,9 @@ class LiveBatchDisplay:
             self._total_taxa = 0
             self._last_lines = []   # force full redraw on phase change
             self._db_substage = ""  # clear sub-stage label from previous phase
+            self._db_steps_done = 0
+            self._db_watch = []
+            self._db_rate_bps = 0.0
             self._anim_frame = 0
             self._active_idx = 0
             if self._is_tty:
@@ -1601,13 +1610,45 @@ class LiveBatchDisplay:
             if self._phase_n_samples > 0 and self._sample_weights:
                 self._weight_total = float(sum(self._sample_weights.values()))
 
-    def set_db_substage(self, label: str) -> None:
-        """Update the sub-stage label shown in the footer during DB build phases."""
+    def set_db_substage(self, label: str, watch: Optional[List[str]] = None) -> None:
+        """Update the DB-build sub-stage label (and optionally the file(s) to watch).
+
+        *watch* is a list of paths whose combined on-disk size tracks this substage's
+        progress (e.g. the growing combined.fa during extraction, or the lastdb index
+        files) — the footer shows the live GB + throughput so the bar actually moves.
+        """
         with self._lock:
             self._db_substage = label
             self._db_steps_done += 1   # each call = one step completed
+            self._db_watch = [str(p) for p in (watch or [])]
+            self._db_rate_t = time.time()
+            self._db_rate_bytes = self._db_watched_bytes()
+            self._db_rate_bps = 0.0
             if self._is_tty:
                 self._draw_footer()
+
+    def _db_watched_bytes(self) -> int:
+        """Combined size of the currently-watched DB-build output files (0 if none)."""
+        total = 0
+        for p in self._db_watch:
+            try:
+                total += os.path.getsize(p)
+            except OSError:
+                pass
+        return total
+
+    def _sample_db_rate(self) -> None:
+        """Refresh the smoothed write-throughput for the active DB substage."""
+        if not self._db_watch:
+            return
+        now = time.time()
+        cur = self._db_watched_bytes()
+        dt = now - self._db_rate_t
+        if dt > 0:
+            inst = max(0.0, (cur - self._db_rate_bytes) / dt)
+            self._db_rate_bps = inst if self._db_rate_bps == 0 else 0.5 * self._db_rate_bps + 0.5 * inst
+        self._db_rate_t = now
+        self._db_rate_bytes = cur
 
     def sample_starting(self, idx: int, lib_id: str) -> None:
         with self._lock:
@@ -1681,6 +1722,7 @@ class LiveBatchDisplay:
         while not self._stop_event.is_set():
             time.sleep(_REFRESH_SEC)
             with self._lock:
+                self._sample_db_rate()   # keep DB-build throughput fresh
                 if self._is_tty:
                     self._draw_footer()
                 else:
@@ -1825,12 +1867,19 @@ class LiveBatchDisplay:
         # Row 4 — DB-build step progress (during DB build) or global sample bar
         g_elapsed = now - self._global_start
         if self._phase_n_samples == 0:
-            # Show how far along the DB build is (3 substage steps total).
+            # Coarse 3-step position, plus a LIVE byte/throughput readout of the active
+            # substage so the row actually moves (extraction / lastdb are long and the
+            # 3-step bar alone would sit frozen for tens of minutes each).
             db_steps = min(self._db_steps_done, 3)
             db_bar   = _mini_bar(db_steps, 3, width=BAR_W)
-            g_line   = (
-                f"  {'DB Build':<7}[{db_bar}]  step {db_steps}/3"
-                f"  elapsed: {_fmt_elapsed(g_elapsed)}"
+            prog = ""
+            if self._db_watch:
+                gb = self._db_watched_bytes() / (1024 ** 3)
+                rate = self._db_rate_bps / 1e6
+                prog = f"  ·  {gb:.1f} GB" + (f" @ {rate:.0f} MB/s" if rate >= 1.0 else "")
+            g_line = (
+                f"  {'DB Build':<7}[{db_bar}]  step {db_steps}/3{prog}"
+                f"  ·  {_fmt_elapsed(g_elapsed)}"
             )
         else:
             g_bar = _mini_bar(self._global_done, self._global_n, width=BAR_W)

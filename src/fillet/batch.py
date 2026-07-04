@@ -251,6 +251,11 @@ def _build_shared_db(
         if blast_db_dir and expanded:
             if verbose:
                 print("     Running blastdbcmd (this is the slow step) ...", flush=True)
+            if substage_cb:
+                # Watch the combined FASTA (blastdbcmd streams to <...>.combined.tmp,
+                # then it's renamed to .combined.fa) so the footer shows live GB written.
+                substage_cb("Extracting NT sequences",
+                            [str(fasta_path), str(fasta_path.with_suffix(".tmp"))])
             n_nt_seqs = extract_sequences_blastdbcmd(
                 taxids=expanded,
                 blast_db_dir=str(blast_db_dir),
@@ -328,7 +333,11 @@ def _build_shared_db(
         if verbose:
             print("     Building lastdb index ...", flush=True)
         if substage_cb:
-            substage_cb("Building lastdb index ...")
+            # lastdb writes these index files (not the combined.fa) — watch their
+            # combined size so the footer moves during indexing.
+            _lastdb_exts = (".suf", ".bck", ".tis", ".sds", ".ssp", ".des", ".prj")
+            substage_cb("Building lastdb index ...",
+                        [str(shared_db_prefix) + e for e in _lastdb_exts])
 
         # Cap lastdb threads at 16 — lastdb's suffix array sort does not scale
         # beyond ~16 threads and can stall indefinitely with 100 threads due to
@@ -427,7 +436,7 @@ def _build_shared_db(
         _bc_tsv = shared_db_prefix.parent / (shared_db_prefix.name + ".barcode_index.tsv")
         if not _bc_tsv.exists():
             if substage_cb:
-                substage_cb("Building barcode index ...")
+                substage_cb("Building barcode index ...", [str(_bc_tsv)])
             _build_barcode_index(fasta_path, blast_db_dir, _bc_tsv, verbose=verbose)
             if substage_cb:
                 substage_cb("Barcode index ready")

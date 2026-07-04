@@ -188,3 +188,56 @@ class TestCompletedLineFits:
         import re
         left = re.split(r"\033\[", row, maxsplit=1)[0].rstrip()
         assert len(left) <= (w - _WAVE_W)
+
+
+class TestDbBuildProgress:
+    """The DB-build footer shows a LIVE byte/throughput readout of the active
+    substage (extraction / lastdb / barcode) so the row moves instead of sitting
+    frozen at 0%/33% for tens of minutes."""
+
+    def _db_disp(self):
+        from fillet.batch_display import LiveBatchDisplay
+        d = LiveBatchDisplay(2, global_total=2, verbose=False)
+        d.set_phase(2, 3, "Build shared LAST DB", n_samples=0)
+        return d
+
+    def test_watched_bytes_sums_existing_files(self, tmp_path):
+        a = tmp_path / "a"; a.write_bytes(b"x" * 1000)
+        b = tmp_path / "b"; b.write_bytes(b"y" * 2000)
+        d = self._db_disp()
+        d.set_db_substage("Extracting", [str(a), str(b), str(tmp_path / "missing")])
+        assert d._db_watched_bytes() == 3000     # missing file contributes 0, no crash
+
+    def test_substage_sets_label_and_watch(self, tmp_path):
+        a = tmp_path / "a"; a.write_bytes(b"x" * 10)
+        d = self._db_disp()
+        d.set_db_substage("Building lastdb index", [str(a)])
+        assert d._db_substage == "Building lastdb index"
+        assert d._db_watch == [str(a)]
+
+    def test_footer_shows_live_bytes(self, tmp_path):
+        import re
+        f = tmp_path / "batch_shared.combined.tmp"; f.write_bytes(b"x" * (5 * 1024 * 1024))
+        d = self._db_disp()
+        d.set_db_substage("Extracting NT sequences", [str(f)])
+        line = next(l for l in d._build_footer_lines(120) if "DB Build" in l)
+        assert "GB" in re.sub(r"\033\[[0-9;]*m", "", line)
+
+    def test_rate_computed_from_growth(self, tmp_path):
+        import time
+        f = tmp_path / "grow"; f.write_bytes(b"x" * (1024 * 1024))
+        d = self._db_disp()
+        d.set_db_substage("Extracting", [str(f)])
+        f.write_bytes(b"x" * (21 * 1024 * 1024))          # grew ~20 MB
+        d._db_rate_t = time.time() - 2.0                   # pretend 2 s elapsed
+        d._db_rate_bytes = 1024 * 1024
+        d._sample_db_rate()
+        assert d._db_rate_bps > 0                          # throughput registered
+
+    def test_phase_change_clears_watch(self, tmp_path):
+        a = tmp_path / "a"; a.write_bytes(b"x" * 10)
+        d = self._db_disp()
+        d.set_db_substage("Extracting", [str(a)])
+        assert d._db_watch
+        d.set_phase(3, 3, "Align + Classify", n_samples=6)
+        assert d._db_watch == [] and d._db_rate_bps == 0.0
