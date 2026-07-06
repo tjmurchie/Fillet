@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build an order-diversity UniWeight uniqueness index from a reference FASTA.
+"""Build an order-diversity UniqWeight uniqueness index from a reference FASTA.
 
 Standalone builder for the SQLite uniqueness index that ``fillet classify
---uniweight`` / ``--uniqueness-index PATH`` consume. Normally the batch and
+--uniqweight`` / ``--uniqueness-index PATH`` consume. Normally the batch and
 metagenome pipelines auto-build this at ``<last_db_prefix>.uniqueness.db`` when
-``--uniweight`` is passed; this script lets you build/rebuild/inspect one by hand.
+``--uniqweight`` is passed; this script lets you build/rebuild/inspect one by hand.
 
 The build is OOM-safe: Pass 1 is hash-sharded to fit ``--max-ram-gb`` (more
 passes = slower, never OOM, never subsampled). Input is scoped to references

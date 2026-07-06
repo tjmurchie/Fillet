@@ -44,7 +44,7 @@ _Benchmark note: Results from Fillet v0.9 beta testing on gargammel-simulated aD
 - **RELIC-LCA**: probabilistic, EM-refined Lowest Common Ancestor classifier — see [How RELIC-LCA works](#how-relic-lca-works) for the full multi-stage pipeline
 - **RefKing reference database**: kingdom-partitioned NCBI NT subset (complete bacterial genomes; organelles for eukaryotes; chloroplasts for plants), built once per batch (or per sample in single-sample mode) — the DB build is the slowest step so batching multiple samples together saves hours
 - **Complete pipeline**: paired FASTQ → preprocessing (fastp) → KrakenUniq screening → RefKing LAST DB → LAST alignment → RELIC-LCA classification
-- **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + blank fraction (negative controls) + stacking metrics + UniWeight + ecological prior → composite score per taxon
+- **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + blank fraction (negative controls) + stacking metrics + UniqWeight + ecological prior → composite score per taxon
 - **Interactive Qt GUI**: MEGAN-like taxonomy tree, per-read alignment inspection, damage plots, 7-spoke spider charts, virtual unclassified branch, plausibility badges, community ecology workspace (ordination, diversity, PERMANOVA), assembly candidates, read fate funnel
 - **Batch mode**: metadata spreadsheet → all samples processed → `.fltcomp` multi-sample SQLite viewer, replicate merging, blank-fraction contamination estimation
 - **Ecological plausibility**: `fillet plausibility` queries GBIF + Neotoma/PBDB to build a regional taxa prior; plausible taxa flagged with `eco_support` in GUI
@@ -293,15 +293,15 @@ After classification, Fillet computes per-taxon damage statistics independently:
 
 These are displayed as the characteristic "smile plot" in the GUI's Damage panel.
 
-### Stage 8 — UniWeight: per-alignment uniqueness weighting
+### Stage 8 — UniqWeight: per-alignment uniqueness weighting
 
-UniWeight addresses a fundamental problem in metagenomic classification: many organisms
+UniqWeight addresses a fundamental problem in metagenomic classification: many organisms
 share highly conserved genomic regions (the rbcL gene in plants, the 16S rRNA in bacteria,
 conserved mitochondrial loci across mammals). A read from *Carex* (sedge) aligning to a
 conserved chloroplast region will produce equally good alignments to every grass, wheat,
 and bamboo in the database — the bitscore carries no discriminatory information.
 
-UniWeight multiplies each alignment's bitscore by a **uniqueness weight** for the specific
+UniqWeight multiplies each alignment's bitscore by a **uniqueness weight** for the specific
 reference window the read maps to:
 
 ```
@@ -313,7 +313,7 @@ toward zero. Alignments to unique windows (hit by only one sequence) retain thei
 bitscore. The effect: LCA classification is driven by the discriminatory alignments, not
 by the noise of conserved-locus cross-hits.
 
-UniWeight operates at the per-position level — a 150 bp read may overlap both a conserved
+UniqWeight operates at the per-position level — a 150 bp read may overlap both a conserved
 stem loop and a unique flanking region, and the uniqueness weight reflects the average
 across all overlapping windows.
 

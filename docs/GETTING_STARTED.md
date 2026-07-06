@@ -176,7 +176,7 @@ kraken2-build --standard --db /data/kraken2-standard --threads 32
 
 ### Optional: NT accession uniqueness index
 
-The uniqueness index enables UniWeight scoring, which down-weights alignment hits against
+The uniqueness index enables UniqWeight scoring, which down-weights alignment hits against
 highly conserved references (e.g. ribosomal RNA in thousands of organisms). It is optional
 but recommended for mixed-kingdom samples.
 
@@ -459,7 +459,7 @@ It is the default; to disable:
 # Skip merging all SQLite outputs at the end:
 --no-merge                      # skip if you want to merge manually later
 
-# UniWeight (requires --uniqueness-index):
+# UniqWeight (requires --uniqueness-index):
 --uniqueness-index /data/NCBI_NT/nt_accession_index.tsv.gz
 ```
 

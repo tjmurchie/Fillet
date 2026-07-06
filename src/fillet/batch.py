@@ -127,7 +127,7 @@ _PHASE_DB_DESC = (
 _PHASE2_DESC = (
     "Aligning preprocessed reads against the shared LAST DB using score-optimal local "
     "alignment (LAST), then classifying with RELIC-LCA: reads are scored by bitscore, "
-    "query coverage, identity, deamination pattern, and UniWeight uniqueness, then "
+    "query coverage, identity, deamination pattern, and UniqWeight uniqueness, then "
     "assigned to taxa via EM-refined lowest common ancestor."
 )
 
@@ -350,7 +350,7 @@ def _build_shared_db(
             verbose=False,
         )
 
-        # Build the order-diversity UniWeight index so per-sample
+        # Build the order-diversity UniqWeight index so per-sample
         # run_metagenome_pipeline() calls find it automatically at
         # {shared_db_prefix}.uniqueness.db without a pre-built global index.
         #
@@ -374,14 +374,14 @@ def _build_shared_db(
                 _scope_gb = _scope_bytes / (1024 ** 3)
                 if verbose:
                     print(
-                        f"     UniWeight scope: {_n_out:,}/{_n_in:,} refs <=300 kb "
+                        f"     UniqWeight scope: {_n_out:,}/{_n_in:,} refs <=300 kb "
                         f"({_scope_gb:.2f} GB) -> order-diversity index",
                         flush=True,
                     )
                 if _n_out == 0:
                     print(
-                        "     [UniWeight] WARNING: scope is empty (no refs <=300 kb) — "
-                        "no uniqueness index built. UniWeight will be unavailable.",
+                        "     [UniqWeight] WARNING: scope is empty (no refs <=300 kb) — "
+                        "no uniqueness index built. UniqWeight will be unavailable.",
                         flush=True,
                     )
                     _scope_fa.unlink(missing_ok=True)
@@ -399,25 +399,25 @@ def _build_shared_db(
                     # Verify NOW, in the main build thread (before the parallel
                     # classify stage), that a valid order-diversity index was
                     # produced — fail loud and early rather than silently classifying
-                    # all samples with UniWeight inert (the Phase 6/7/8 failure mode).
+                    # all samples with UniqWeight inert (the Phase 6/7/8 failure mode).
                     from .builddb import load_uniqueness_index, read_uniqueness_meta
                     _uq_con = load_uniqueness_index(_uq_path)
                     if _uq_con is None:
                         raise RuntimeError(
-                            f"UniWeight requested but the built index {_uq_path} did not "
+                            f"UniqWeight requested but the built index {_uq_path} did not "
                             "load as a valid SQLite uniqueness database. Aborting before "
-                            "classification rather than running with UniWeight silently off."
+                            "classification rather than running with UniqWeight silently off."
                         )
                     _uq_meta = read_uniqueness_meta(_uq_con)
                     _uq_con.close()
                     if _uq_meta.get("variant") != "order_diversity":
                         raise RuntimeError(
-                            f"UniWeight index {_uq_path} has variant "
+                            f"UniqWeight index {_uq_path} has variant "
                             f"{_uq_meta.get('variant')!r}, expected 'order_diversity'. Aborting."
                         )
                     if verbose:
                         print(
-                            f"     UniWeight index: {_uq_path.name} "
+                            f"     UniqWeight index: {_uq_path.name} "
                             f"({_uq_path.stat().st_size / 1e6:.0f} MB, variant="
                             f"{_uq_meta.get('variant')}, rank={_uq_meta.get('diversity_rank')}, "
                             f"rows={_uq_meta.get('n_rows')})",
@@ -509,7 +509,7 @@ def run_batch_pipeline(
     stop_on_error: bool = False,
     # Age/site-resolved fossil support
     fossil_table: Optional[str] = None,
-    # UniWeight
+    # UniqWeight
     uniqueness_index: Optional[str | Path] = None,
     no_uniweight: bool = False,
     # Log file

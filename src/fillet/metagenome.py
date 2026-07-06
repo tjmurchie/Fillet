@@ -52,15 +52,15 @@ def _auto_discover_uniweight_index(
     blast_db_dir: Optional[str | Path] = None,
     last_db_prefix: Optional[str | Path] = None,
 ) -> Optional[Path]:
-    """Return a pre-built UniWeight SQLite index if one is discoverable, else None.
+    """Return a pre-built UniqWeight SQLite index if one is discoverable, else None.
 
-    Only returns a path when the file is a valid SQLite UniWeight database
+    Only returns a path when the file is a valid SQLite UniqWeight database
     (magic bytes b"SQLite").  The NT accession TSV index
     (nt_accession_index.tsv.gz) is intentionally excluded — that file is used
-    for sequence extraction and is NOT a UniWeight index.
+    for sequence extraction and is NOT a UniqWeight index.
 
     Search order:
-    1. FILLET_UNIWEIGHT_INDEX environment variable
+    1. FILLET_UNIQWEIGHT_INDEX environment variable
     2. <last_db_prefix>.uniqueness.db  (where the batch/pipeline build writes it)
     3. <blast_db_dir>/*.uniqueness.db
     4. <blast_db_dir parent>/*.uniqueness.db
@@ -72,7 +72,7 @@ def _auto_discover_uniweight_index(
         except OSError:
             return False
 
-    env = os.environ.get("FILLET_UNIWEIGHT_INDEX")
+    env = os.environ.get("FILLET_UNIQWEIGHT_INDEX")
     if env:
         p = Path(env)
         if p.exists() and _is_sqlite_uniweight(p):
@@ -95,7 +95,7 @@ def _auto_discover_uniweight_index(
 
 
 # Keep the old name as an alias so existing call-sites in metagenome.py work.
-# The NT accession tsv.gz is NOT a UniWeight index — do not return it here.
+# The NT accession tsv.gz is NOT a UniqWeight index — do not return it here.
 _auto_discover_nt_index = _auto_discover_uniweight_index
 
 
@@ -475,7 +475,7 @@ def run_metagenome_pipeline(
     lca_overrides: Optional[Dict[str, Any]] = None,
     # ── Classification mode profile ───────────────────────────────────────────
     mode: str = "auto",
-    # ── UniWeight uniqueness index ────────────────────────────────────────────
+    # ── UniqWeight uniqueness index ────────────────────────────────────────────
     uniqueness_index: Optional[str | Path] = None,
     no_uniweight: bool = False,
     # ── Per-sample fossil support (site/age-resolved, injected by batch) ──────
@@ -523,13 +523,13 @@ def run_metagenome_pipeline(
     _dirs = _SampleDirs(outdir, sample_id)
     _dirs.makedirs()
 
-    # Auto-discover a pre-built UniWeight SQLite index if not explicitly provided.
+    # Auto-discover a pre-built UniqWeight SQLite index if not explicitly provided.
     # Only SQLite *.uniqueness.db files are accepted — the NT accession tsv.gz
-    # is intentionally ignored (it is for sequence extraction, not UniWeight scoring).
+    # is intentionally ignored (it is for sequence extraction, not UniqWeight scoring).
     if not no_uniweight and uniqueness_index is None:
         uniqueness_index = _auto_discover_uniweight_index(blast_db_dir)
         if uniqueness_index and verbose:
-            print(f"  [UniWeight] pre-built index found: {uniqueness_index}", flush=True)
+            print(f"  [UniqWeight] pre-built index found: {uniqueness_index}", flush=True)
     elif no_uniweight:
         uniqueness_index = None
 
@@ -909,7 +909,7 @@ def run_metagenome_pipeline(
 
     # ── STAGE: Build subset LAST database ────────────────────────────────────
     # last_db_prefix already resolved above (before stage guards)
-    _uq_chunk_plan = None   # populated during build-db; reused by UniWeight block
+    _uq_chunk_plan = None   # populated during build-db; reused by UniqWeight block
     _uq_fasta_path: Optional[Path] = None  # combined.fa for non-chunked builds
     if _from <= 2:
         stage += 1
@@ -1162,7 +1162,7 @@ def run_metagenome_pipeline(
                             )
                     result["chunk_plan"] = str(chunk_plan_path)
                     result["n_chunks"] = len(_chunk_plan)
-                    _uq_chunk_plan = _chunk_plan  # pass to UniWeight block
+                    _uq_chunk_plan = _chunk_plan  # pass to UniqWeight block
                 else:
                     # Single monolithic DB path
                     _chunk_plan = None
@@ -1199,7 +1199,7 @@ def run_metagenome_pipeline(
                         threads=threads,
                         verbose=False,
                     )
-                    _uq_fasta_path = fasta_path  # pass to UniWeight block
+                    _uq_fasta_path = fasta_path  # pass to UniqWeight block
             finally:
                 builddb_log.removeHandler(handler)
 
@@ -1229,7 +1229,7 @@ def run_metagenome_pipeline(
 
     result["last_db_prefix"] = str(last_db_prefix)
 
-    # ── Auto-build UniWeight index from subset FASTA ──────────────────────────
+    # ── Auto-build UniqWeight index from subset FASTA ──────────────────────────
     # Builds once per DB (or on --from-stage build-db) from the curated reference
     # FASTA so that mean_hit_uniqueness is populated without needing a pre-built index.
     # Uses _uq_chunk_plan / _uq_fasta_path set by the build-db stage to avoid
@@ -1270,7 +1270,7 @@ def run_metagenome_pipeline(
                     _n_in, _n_out, _scope_bytes = _extract_scope(_src_fa, _scope_fa)
                     if verbose:
                         disp.info(
-                            f"[UniWeight] scope: {_n_out:,}/{_n_in:,} refs <=300 kb "
+                            f"[UniqWeight] scope: {_n_out:,}/{_n_in:,} refs <=300 kb "
                             f"({_scope_bytes / (1024 ** 3):.2f} GB) -> order-diversity"
                         )
                     if _n_out > 0:
@@ -1283,7 +1283,7 @@ def run_metagenome_pipeline(
                             verbose=verbose,
                         )
                     elif verbose:
-                        disp.info("[UniWeight] scope empty (no refs <=300 kb) — no index built.")
+                        disp.info("[UniqWeight] scope empty (no refs <=300 kb) — no index built.")
                 finally:
                     _scope_fa.unlink(missing_ok=True)
                     if _cleanup_src:
@@ -1293,7 +1293,7 @@ def run_metagenome_pipeline(
             if verbose:
                 _uq_mb = _uq_path.stat().st_size / 1e6
                 _action = "built" if _should_build_uq else "reused"
-                disp.info(f"[UniWeight] Index {_action}: {_uq_path.name} ({_uq_mb:.0f} MB)")
+                disp.info(f"[UniqWeight] Index {_action}: {_uq_path.name} ({_uq_mb:.0f} MB)")
 
     # ── STAGE: LAST alignment ────────────────────────────────────────────────
     # Pre-resolve MAF path (used by both alignment stage and classification)

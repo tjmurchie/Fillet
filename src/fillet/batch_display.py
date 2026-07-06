@@ -1120,11 +1120,11 @@ def print_batch_header(
     _kv("Fossil table TSV", str(fossil_table) if fossil_table else "— not used")
     _kv("Config TOML", str(config) if config else "— using defaults")
     if no_uniweight:
-        _kv("UniWeight index", "disabled  (--no-uniweight)")
+        _kv("UniqWeight index", "disabled  (--no-uniqweight)")
     elif uniqueness_index:
-        _kv("UniWeight index", str(uniqueness_index))
+        _kv("UniqWeight index", str(uniqueness_index))
     else:
-        _kv("UniWeight index", "auto-discover from BLAST DB dir")
+        _kv("UniqWeight index", "auto-discover from BLAST DB dir")
 
     # ── Phase 1 — Preprocessing & Screening ───────────────────────────────────
     print()
@@ -1195,9 +1195,9 @@ def print_batch_header(
     _kv("Genus soft-cap", "enabled  (TP + sister-FP species within 90% of genus-best bitscore)")
     _kv("Max hits per genus", "1  (collapses multi-species genera to best hit)")
     if no_uniweight:
-        _kv("UniWeight scoring", "disabled  (all alignments weighted equally)")
+        _kv("UniqWeight scoring", "disabled  (all alignments weighted equally)")
     else:
-        _kv("UniWeight scoring", "enabled  (alignments down-weighted by k-mer uniqueness)")
+        _kv("UniqWeight scoring", "enabled  (alignments down-weighted by k-mer uniqueness)")
     if config:
         _kv("Config overrides", f"see {config}  (◀ marks non-default values below)")
     else:
@@ -1319,13 +1319,13 @@ def print_lca_settings(config_path: Optional[str],
     print("  RELIC-LCA classification settings")
     print(sep)
 
-    # UniWeight
+    # UniqWeight
     if no_uniweight:
-        print(f"  {'UniWeight':<48}  disabled  (--no-uniweight)")
+        print(f"  {'UniqWeight':<48}  disabled  (--no-uniqweight)")
     elif uniqueness_index:
-        print(f"  {'UniWeight':<48}  {uniqueness_index}")
+        print(f"  {'UniqWeight':<48}  {uniqueness_index}")
     else:
-        print(f"  {'UniWeight':<48}  auto-discover from BLAST DB dir  (*.uniqueness.db)")
+        print(f"  {'UniqWeight':<48}  auto-discover from BLAST DB dir  (*.uniqueness.db)")
 
     if last_train_file:
         print(f"  {'LAST train file':<48}  {last_train_file}")

@@ -598,7 +598,7 @@ class TestBuildSharedDbCuration:
         assert "batch_shared.uniqueness.db" in uniweight_built[0]
 
     def test_build_shared_db_skips_uniweight_when_no_uniweight(self, tmp_path):
-        """_build_shared_db skips UniWeight index when no_uniweight=True."""
+        """_build_shared_db skips UniqWeight index when no_uniweight=True."""
         from fillet.batch import _build_shared_db
         from unittest.mock import patch
 
@@ -632,7 +632,7 @@ class TestBuildSharedDbCuration:
         assert len(uniweight_calls) == 0, "_build_shared_db must NOT call build_uniqueness_index when no_uniweight=True"
 
     def test_build_shared_db_uniweight_scoped_order_diversity_oom_safe(self, tmp_path):
-        """Phase 9: UniWeight builds an ORDER-DIVERSITY index over a length-scoped FASTA
+        """Phase 9: UniqWeight builds an ORDER-DIVERSITY index over a length-scoped FASTA
         using the OOM-safe (sharded) build.  Even when available RAM is tiny it must
         NEITHER skip NOR subsample — it passes a max_ram_gb budget so the build shards
         to fit.  Verify extract_uniweight_scope + build_uniqueness_index are called with
@@ -694,7 +694,7 @@ class TestBuildSharedDbCuration:
         mock_subsample.assert_not_called()
 
     def test_build_shared_db_uniweight_after_lastdb_cap_no_extra_extraction(self, tmp_path):
-        """After the lastdb auto-cap, UniWeight is built from the curated FASTA via scope
+        """After the lastdb auto-cap, UniqWeight is built from the curated FASTA via scope
         extraction — NOT a 3rd blastdbcmd call and NOT taxon subsampling.  lastdb keeps
         the full reference set; only the index build uses the length-scoped copy.
         """
@@ -767,7 +767,7 @@ class TestBuildSharedDbCuration:
                 no_uniweight=False,
             )
 
-        # Only 2 blastdbcmd calls: initial + lastdb-cap. No 3rd for UniWeight.
+        # Only 2 blastdbcmd calls: initial + lastdb-cap. No 3rd for UniqWeight.
         assert len(extract_caps) == 2, (
             f"Expected 2 extraction calls (initial + lastdb-cap only), got {extract_caps}"
         )

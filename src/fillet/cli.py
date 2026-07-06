@@ -260,17 +260,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
         help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
              "Auto-discovered from --blast-db-dir if not provided. "
-             "Applies UniWeight: per-alignment uniqueness weights reduce false positives from "
+             "Applies UniqWeight: per-alignment uniqueness weights reduce false positives from "
              "conserved loci shared across many taxa (e.g. plant cp genes, rRNA).",
     )
     c.add_argument(
-        "--uniweight", dest="no_uniweight", action="store_false",
-        help="Enable UniWeight per-alignment uniqueness weighting "
+        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false",
+        help="Enable UniqWeight per-alignment uniqueness weighting "
              "(off by default; reduces conserved-locus FPs when the NT accession index is available).",
     )
     c.add_argument(
-        "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
-        help="Disable UniWeight (default). Use --uniweight to enable.",
+        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
+        help="Disable UniqWeight (default). Use --uniqweight to enable.",
     )
     add_lca_override_args(c)
 
@@ -746,15 +746,15 @@ Example:
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
         help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
              "Auto-discovered from --blast-db-dir if not provided. "
-             "Enables UniWeight: downweights conserved-locus alignments to reduce FPs.",
+             "Enables UniqWeight: downweights conserved-locus alignments to reduce FPs.",
     )
     met_clf.add_argument(
-        "--uniweight", dest="no_uniweight", action="store_false",
-        help="Enable UniWeight (off by default). Downweights conserved-locus alignments when index is available.",
+        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false",
+        help="Enable UniqWeight (off by default). Downweights conserved-locus alignments when index is available.",
     )
     met_clf.add_argument(
-        "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
-        help="Disable UniWeight (default). Use --uniweight to enable.",
+        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
+        help="Disable UniqWeight (default). Use --uniqweight to enable.",
     )
     met_clf.add_argument("--verbose", "-v", action="store_true", default=True)
     met_clf.add_argument("--yes", "-y", action="store_true",
@@ -884,15 +884,15 @@ Example:
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
         help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
              "Auto-discovered from --blast-db-dir if not provided. "
-             "Enables UniWeight for all samples in the batch.",
+             "Enables UniqWeight for all samples in the batch.",
     )
     bmet.add_argument(
-        "--uniweight", dest="no_uniweight", action="store_false",
-        help="Enable UniWeight for all samples (off by default).",
+        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false",
+        help="Enable UniqWeight for all samples (off by default).",
     )
     bmet.add_argument(
-        "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
-        help="Disable UniWeight for all samples (default). Use --uniweight to enable.",
+        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
+        help="Disable UniqWeight for all samples (default). Use --uniqweight to enable.",
     )
     bmet.add_argument("--yes", "-y", action="store_true")
     bmet.add_argument("--verbose", "-v", action="store_true", default=True)
@@ -1495,15 +1495,15 @@ Example run:
     bt_clf.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
         help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
-             "Auto-discovered from --blast-db-dir if not provided. Enables UniWeight.",
+             "Auto-discovered from --blast-db-dir if not provided. Enables UniqWeight.",
     )
     bt_clf.add_argument(
-        "--uniweight", dest="no_uniweight", action="store_false",
-        help="Enable UniWeight (off by default). Downweights conserved-locus alignments.",
+        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false",
+        help="Enable UniqWeight (off by default). Downweights conserved-locus alignments.",
     )
     bt_clf.add_argument(
-        "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
-        help="Disable UniWeight (default). Use --uniweight to enable.",
+        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
+        help="Disable UniqWeight (default). Use --uniqweight to enable.",
     )
 
     bt_prep = bt.add_argument_group("Stage 0: Preprocessing")
@@ -1612,10 +1612,10 @@ def cmd_classify(args: argparse.Namespace) -> int:
         if uq_path:
             uq_con = load_uniqueness_index(Path(uq_path))
         # Fail loudly rather than silently continuing with weighting disabled — the
-        # exact silent-inertness that made UniWeight never actually run in Phases 6/7/8.
+        # exact silent-inertness that made UniqWeight never actually run in Phases 6/7/8.
         if uq_con is None:
             raise SystemExit(
-                "UniWeight was requested (--uniweight) but no valid uniqueness index "
+                "UniqWeight was requested (--uniqweight) but no valid uniqueness index "
                 f"could be loaded (resolved path: {uq_path!r}).\n"
                 "  • For a batch/metagenome run it is auto-built at "
                 "<last_db_prefix>.uniqueness.db — check the build stage succeeded.\n"
@@ -1623,12 +1623,12 @@ def cmd_classify(args: argparse.Namespace) -> int:
                 "tools/build_uniweight_index.py.\n"
                 "  • Do NOT pass nt_accession_index.tsv.gz (that is the accession lookup, "
                 "not a uniqueness index).\n"
-                "Refusing to run with UniWeight silently disabled."
+                "Refusing to run with UniqWeight silently disabled."
             )
         _uq_meta = read_uniqueness_meta(uq_con)
         if getattr(args, "verbose", False):
             print(
-                f"[Fillet] UniWeight index: {uq_path} "
+                f"[Fillet] UniqWeight index: {uq_path} "
                 f"(variant={_uq_meta.get('variant', 'unknown')}, "
                 f"rank={_uq_meta.get('diversity_rank', '?') or 'n/a'}, "
                 f"rows={_uq_meta.get('n_rows', '?')})",

@@ -2379,8 +2379,8 @@ class TestUniquenessIndexPipelineWiring:
         assert captured.get("uniqueness_index") is None
 
 
-class TestAutoUniWeightIndex:
-    """UniWeight index auto-build from subset FASTA during build-db stage."""
+class TestAutoUniqWeightIndex:
+    """UniqWeight index auto-build from subset FASTA during build-db stage."""
 
     def test_auto_build_non_chunked(self, tmp_path, fasta_query, nodes_file, monkeypatch):
         """When combined.fa exists after non-chunked DB build, uniqueness.db is created
@@ -2556,10 +2556,10 @@ class TestAutoDiscoverBarcodeIndex:
         assert _auto_discover_barcode_index() is None
 
 
-class TestAutoDiscoverUniweightIndex:
-    """Phase 9: the UniWeight index is written at <last_db_prefix>.uniqueness.db by
+class TestAutoDiscoverUniqWeightIndex:
+    """Phase 9: the UniqWeight index is written at <last_db_prefix>.uniqueness.db by
     the batch/pipeline build. blast_db_dir is often None in batch runs, so discovery
-    must find it near last_db_prefix — otherwise UniWeight silently never engages."""
+    must find it near last_db_prefix — otherwise UniqWeight silently never engages."""
 
     @staticmethod
     def _fake_sqlite(path):

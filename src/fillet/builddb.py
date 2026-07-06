@@ -253,7 +253,7 @@ def _available_ram_gb() -> float:
     """Return available RAM in GB from /proc/meminfo (Linux) or psutil fallback.
 
     Falls back to 8.0 GB if neither method works — a conservative value that
-    prevents UniWeight from being attempted on unknown-RAM systems rather than
+    prevents UniqWeight from being attempted on unknown-RAM systems rather than
     letting it run unchecked (the old ``float("inf")`` fallback caused OOM when
     RAM detection failed on non-standard Linux or systems without psutil).
     """
@@ -272,7 +272,7 @@ def _available_ram_gb() -> float:
     import sys
     print(
         "WARNING: Cannot detect available RAM (no /proc/meminfo and psutil not installed). "
-        "Assuming 8 GB available — UniWeight will be skipped for databases larger than ~470 MB. "
+        "Assuming 8 GB available — UniqWeight will be skipped for databases larger than ~470 MB. "
         "Install psutil (`pip install psutil`) for accurate RAM detection.",
         file=sys.stderr,
     )
@@ -3805,10 +3805,10 @@ def build_uniqueness_index(
 
     if verbose:
         _mode = f"diversity:{diversity_rank}" if _diversity_mode else "taxid-count"
-        log.info("UniWeight index: scanning %s (k=%d, window=%d, mode=%s, shards=%d)",
+        log.info("UniqWeight index: scanning %s (k=%d, window=%d, mode=%s, shards=%d)",
                  fasta_path.name, k, window_size, _mode, n_shards)
         if n_shards > 1:
-            log.info("UniWeight: memory-bounded build — %d shard-passes to fit ~%.0f GB budget "
+            log.info("UniqWeight: memory-bounded build — %d shard-passes to fit ~%.0f GB budget "
                      "(est peak %.0f GB unsharded)", n_shards,
                      max_ram_gb, (_MULT * fasta_bytes) / 1024 ** 3)
 
@@ -3867,7 +3867,7 @@ def build_uniqueness_index(
         del kmer_groups
 
     if verbose:
-        log.info("UniWeight: %d sequences, %d distinct k-mers", n_seqs, len(kmer_count))
+        log.info("UniqWeight: %d sequences, %d distinct k-mers", n_seqs, len(kmer_count))
 
     # ── Pass 2: per-window uniqueness scores ──────────────────────────────────
     # Re-read sequences from file to avoid holding all in memory.
@@ -3920,7 +3920,7 @@ def build_uniqueness_index(
     rows = [(acc, wi, score) for (acc, wi), score in row_dict.items()]
 
     if verbose:
-        log.info("UniWeight: %d non-unique windows to store", len(rows))
+        log.info("UniqWeight: %d non-unique windows to store", len(rows))
 
     # ── Write SQLite ──────────────────────────────────────────────────────────
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3951,7 +3951,7 @@ def build_uniqueness_index(
 
     if verbose:
         size_mb = output_path.stat().st_size / 1e6
-        log.info("UniWeight index written: %s (%.1f MB)", output_path.name, size_mb)
+        log.info("UniqWeight index written: %s (%.1f MB)", output_path.name, size_mb)
 
     return len(rows)
 
@@ -3978,9 +3978,9 @@ def load_uniqueness_index(index_path: Path) -> Optional["sqlite3.Connection"]:
         with open(index_path, "rb") as _fh:
             if _fh.read(6) != b"SQLite":
                 logging.getLogger(__name__).warning(
-                    "UniWeight index at %s is not a SQLite file — "
+                    "UniqWeight index at %s is not a SQLite file — "
                     "uniqueness weighting disabled.  "
-                    "Pass --uniweight to 'fillet batch'/'fillet metagenome' (auto-builds the "
+                    "Pass --uniqweight to 'fillet batch'/'fillet metagenome' (auto-builds the "
                     "index), or build one with tools/build_uniweight_index.py and pass "
                     "--uniqueness-index PATH.  Do NOT pass nt_accession_index.tsv.gz.",
                     index_path,
@@ -4000,10 +4000,10 @@ def load_uniqueness_index(index_path: Path) -> Optional["sqlite3.Connection"]:
         return con
     except Exception as exc:
         logging.getLogger(__name__).warning(
-            "UniWeight index at %s is not a valid SQLite uniqueness database "
+            "UniqWeight index at %s is not a valid SQLite uniqueness database "
             "(%s) — uniqueness weighting disabled. "
             "Re-build it with tools/build_uniweight_index.py or by re-running with "
-            "--uniweight (auto-build).",
+            "--uniqweight (auto-build).",
             index_path, exc,
         )
         return None
@@ -4028,7 +4028,7 @@ def extract_uniweight_scope(
 ) -> Tuple[int, int, int]:
     """Write to *fasta_out* only sequences of length <= *max_len* bp.
 
-    This scopes the (expensive, RAM-bounded) UniWeight index build to the
+    This scopes the (expensive, RAM-bounded) UniqWeight index build to the
     reference class that actually produces the cross-order conserved-motif FPs:
     organellar genomes (animal mitogenomes ~16 kb, chloroplast ~120-160 kb),
     rRNA operons, and single-gene/barcode fragments — all well under 300 kb.

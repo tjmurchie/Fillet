@@ -4395,7 +4395,7 @@ def test_apply_uniqueness_weights_no_coords_skipped():
 def test_score_hits_uses_raw_bitscore_for_max_bits():
     """_score_hits normalises by raw bitscore (not raw × uniqueness_weight).
 
-    The highest-bitscore hit anchors max_bits. UniWeight then scales each hit's
+    The highest-bitscore hit anchors max_bits. UniqWeight then scales each hit's
     bits_factor independently but cannot invert who was the raw-bitscore leader.
     """
     tax = _make_small_taxonomy()
@@ -4413,24 +4413,24 @@ def test_score_hits_uses_raw_bitscore_for_max_bits():
 
 
 def test_uniweight_normalization_not_affected_by_fp_uniqueness():
-    """TP bits_factor should not change when FP UniWeight increases beyond the raw-bitscore cap.
+    """TP bits_factor should not change when FP UniqWeight increases beyond the raw-bitscore cap.
 
-    Before the fix, a high-UniWeight FP would set max_bits via its effective bitscore
+    Before the fix, a high-UniqWeight FP would set max_bits via its effective bitscore
     (bitscore * uniqueness_weight), causing the TP's bits_factor to shrink every time the FP's
-    UniWeight increased.  After the fix, max_bits is anchored to the raw bitscore of the
-    highest-bitscore hit, so FP UniWeight no longer compresses the TP's bits_factor.
+    UniqWeight increased.  After the fix, max_bits is anchored to the raw bitscore of the
+    highest-bitscore hit, so FP UniqWeight no longer compresses the TP's bits_factor.
     """
     tax = _make_small_taxonomy()
     cfg = {"hit_filters": {"max_hits_per_taxon": 0, "max_hits_per_genus": 0,
                            "top_bitscore_fraction": 0.01}}
     clf = SmartLCAClassifier(tax, cfg)
-    # TP: high bitscore, low UniWeight (e.g. common squirrel mt gene)
-    # FP: lower bitscore, but extreme UniWeight (e.g. rare short amplicon)
+    # TP: high bitscore, low UniqWeight (e.g. common squirrel mt gene)
+    # FP: lower bitscore, but extreme UniqWeight (e.g. rare short amplicon)
     tp_hit = _make_uq_hit("7", bitscore=200.0, uniqueness_weight=0.05)
 
-    # FP UniWeight = 3.0 (effective bitscore 540 > raw max 200 → gets clamped to 1.0)
+    # FP UniqWeight = 3.0 (effective bitscore 540 > raw max 200 → gets clamped to 1.0)
     fp_hit_low_uw  = _make_uq_hit("7", bitscore=180.0, uniqueness_weight=3.0)
-    # FP UniWeight = 6.0 (even higher — old code would have made TP's score worse)
+    # FP UniqWeight = 6.0 (even higher — old code would have made TP's score worse)
     fp_hit_high_uw = _make_uq_hit("7", bitscore=180.0, uniqueness_weight=6.0)
 
     scores_low,  _ = clf._score_hits([tp_hit, fp_hit_low_uw])
@@ -4438,9 +4438,9 @@ def test_uniweight_normalization_not_affected_by_fp_uniqueness():
 
     # TP is hit index 0 in both calls.
     # With fixed max_bits = max(200, 180) = 200, TP bits_factor = (200*0.05)/200 = 0.05
-    # This is the SAME regardless of whether FP UniWeight is 3.0 or 6.0 — the clamp absorbs the FP.
+    # This is the SAME regardless of whether FP UniqWeight is 3.0 or 6.0 — the clamp absorbs the FP.
     assert abs(scores_low[0] - scores_high[0]) < 1e-6, (
-        f"TP bits_factor must not change when FP UniWeight increases: "
+        f"TP bits_factor must not change when FP UniqWeight increases: "
         f"low_uw TP score={scores_low[0]:.6f}, high_uw TP score={scores_high[0]:.6f}"
     )
 
@@ -4874,12 +4874,12 @@ class TestBarcodeIndexLengthLoad:
 
 
 class TestUniquenessWeightAccessionKey:
-    """Regression for the Phase-9 inert-UniWeight bug.
+    """Regression for the Phase-9 inert-UniqWeight bug.
 
     LAST/BLAST subject ids carry the ``>accession|taxid:NNN`` header suffix, but the
     uniqueness index is keyed by the bare accession.  ``_apply_uniqueness_weights`` used
     to pass the raw subject_id to the exact-match lookup, so every hit missed and the
-    weight silently fell back to 1.0 (UniWeight had no effect at all).  The fix strips
+    weight silently fell back to 1.0 (UniqWeight had no effect at all).  The fix strips
     the suffix via ``_bare_accession`` before the lookup, mirroring the barcode path.
     """
 
