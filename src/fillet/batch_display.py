@@ -109,6 +109,26 @@ _CATCH_MARK_CHAR = "☠"    # text-presentation skull & crossbones: no variation
                           # tofu), 1 column, and it TAKES the fg colour so it can be tinted
                           # to the water and blend in (a colour emoji would ignore the code)
 
+# ── Hidden minigame ────────────────────────────────────────────────────────────
+# Press ← / → during a run to take the wheel: steer the boat to catch fish and dodge
+# sharks 🦈 and the deep lurkers 🦑/🐙.  Hit one and the boat becomes a white wreck for
+# a few seconds, then the animation returns to normal.  Press q to quit back to ambient.
+_GAME_BOAT_STEP        = 3.0    # columns the boat moves per arrow press
+_GAME_SPAWN_INTERVAL   = 2.5    # much faster sea-creature spawns while playing
+_GAME_MAX_CREATURES    = 6      # more creatures on screen while playing
+_GAME_SHARK_WEIGHT     = 1.0    # sharks are a threat but not a swarm (fish still dominate)
+_GAME_MONSTER_INTERVAL = 18.0   # horrors surface as a periodic hazard while playing
+_GAME_CRASH_S          = 5.0    # a wrecked boat sits this long (with a countdown), then respawns
+_GAME_THROW_COOLDOWN_S = 2.0    # min seconds between fish throws
+_GAME_THROW_UP         = 2.6    # initial lob velocity (rows/s) applied UPWARD, so bait arcs
+_GAME_THROW_HSPEED     = 7.0    # horizontal throw speed (cols/s), toward the nearest threat
+_GAME_GRAVITY          = 11.0   # rows/s² pulling the thrown fish back down until it sinks
+_GAME_FIRST_FISH       = 10     # first N spawns of a game are always fish (guaranteed ammo)
+_BAIT_BG               = 88     # dark-red cell behind the thrown fish → reads as dead/bloody
+_DEATH_MARK_CHAR       = "💀"   # big colour skull on the boat when you die (vs the ☠ catch flash)
+_GAME_DEATH_MSG        = {"shark":  "SHARK ATTACK!",
+                          "horror": "CONSUMED BY AN ELDRITCH HORROR!"}
+
 # Deep-water horrors: an eldritch lurker that VERY rarely rises from the abyss along
 # the bottom row, drifts slowly across, and sinks away.  Kept on its own track so it
 # never interacts with the boat, fish, or birds — it just looms in the deep.
@@ -187,8 +207,169 @@ class _WaveAnimState:
         self.trans_t0    = 0.0             # elapsed at which the current colour sweep began
         self.catch_marks: List[Tuple[float, int, float]] = []  # (x, row, expire) skull flashes
 
+        # Hidden minigame state (dormant until an arrow key is pressed).
+        self.game_on = False               # steering the boat interactively
+        self.boat_manual: Optional[float] = None   # player boat column (None = auto drift)
+        self.game_t0 = 0.0                  # elapsed when the current life started
+        self.game_fish = 0                  # fish landed this game
+        self.game_shark_hits = 0
+        self.game_horror_hits = 0
+        self.crashed_until = 0.0            # elapsed until the wreck respawns (0 = alive)
+        self.death_cause = ""              # "shark" / "horror" — drives the wreck banner
+        self.last_elapsed = 0.0            # most recent frame time (for the HUD's "alive" clock)
+        self.bait: List[_WaveCreature] = []  # thrown fish (dead-bait projectiles)
+        self.throw_ready_at = 0.0          # elapsed when a throw is available again
+        self.game_lured = 0                # predators lured away with thrown fish
+        self.last_dir = 1                  # last steer direction (+1 right / -1 left) → throw arc
+        self.game_spawn_n = 0              # creature spawns since the game began (early = fish)
+        self._game_dx = 0                  # queued horizontal moves from the input layer
+        self._game_throw = False           # queued request to throw a fish
+        self._game_quit = False            # queued request to leave game mode
+
+    # ── Minigame control (called from the input layer; applied in _wave_grid) ──
+    def game_key(self, key: str) -> None:
+        """Feed a key event: 'left' / 'right' / 'throw' / 'quit'."""
+        if key == "left":
+            self._game_dx -= 1
+        elif key == "right":
+            self._game_dx += 1
+        elif key == "throw":
+            self._game_throw = True
+        elif key == "quit":
+            self._game_quit = True
+
+    def game_hud(self) -> str:
+        """One-line HUD (emoji-free so it never disturbs the wave-panel alignment)."""
+        if not (self.game_on or self.crashed_until):
+            return ""
+        if self.crashed_until:                 # death banner + respawn countdown
+            secs = max(1, int(self.crashed_until - self.last_elapsed + 0.999))
+            msg = _GAME_DEATH_MSG.get(self.death_cause, "WRECKED!")
+            return (f"  >>> {msg}   respawning in {secs}s ...   "
+                    f"fish:{self.game_fish}  sharks:{self.game_shark_hits}  "
+                    f"horrors:{self.game_horror_hits}")
+        alive = max(0.0, self.last_elapsed - self.game_t0)
+        cd = "" if (self.last_elapsed >= self.throw_ready_at and self.game_fish > 0) else "  (reloading)"
+        # Counters first so they are never clipped by the wave panel; controls hint last.
+        return (f"  MINIGAME  fish:{self.game_fish}  alive:{alive:.0f}s  "
+                f"sharks:{self.game_shark_hits}  horrors:{self.game_horror_hits}{cd}"
+                f"   space=throw  q=quit")
+
 
 _wave_anim = _WaveAnimState()
+
+
+def _game_begin(state: "_WaveAnimState", elapsed: float, auto_col: int) -> None:
+    state.game_on = True
+    state.boat_manual = float(auto_col)
+    state.game_t0 = elapsed
+    state.game_fish = 0
+    state.game_shark_hits = 0
+    state.game_horror_hits = 0
+    state.game_lured = 0
+    state.crashed_until = 0.0
+    state.death_cause = ""
+    state.bait = []
+    state.throw_ready_at = 0.0
+    state.game_spawn_n = 0
+
+
+def _game_end(state: "_WaveAnimState") -> None:
+    state.game_on = False
+    state.boat_manual = None
+    state.crashed_until = 0.0
+    state.death_cause = ""
+    state.bait = []
+
+
+def _game_throw_fish(state: "_WaveAnimState", elapsed: float, boat_col: int, boat_row: int) -> None:
+    """Throw a fish (costs 1 caught fish; on cooldown) toward the nearest threat as bait."""
+    if (not state.game_on or state.crashed_until
+            or state.game_fish < 1 or elapsed < state.throw_ready_at):
+        return
+    state.game_fish -= 1                                   # can't go below 0 (guarded above)
+    state.throw_ready_at = elapsed + _GAME_THROW_COOLDOWN_S
+    threats = [c.x for c in state.creatures if c.char in _PREDATORS]
+    threats += [m.x for m in state.monsters]
+    direction = 1
+    if threats:
+        nearest = min(threats, key=lambda x: abs(x - boat_col))
+        direction = 1 if nearest >= boat_col else -1
+    # Lob the fish: horizontal speed toward the threat, plus an upward kick (negative vy)
+    # that gravity pulls back down over the next few frames — a visible arc, not a skim.
+    state.bait.append(_WaveCreature(
+        "🐟", 2, 220, float(boat_col), float(boat_row), float(boat_row),
+        _GAME_THROW_HSPEED * direction, -_GAME_THROW_UP, 0.0, 0.0))
+
+
+def _game_step(state: "_WaveAnimState", elapsed: float, width: int, auto_col: int) -> int:
+    """Process queued input and return the boat's column for this frame.
+
+    Ambient (no game): returns the drifting auto column.  In game mode: enters on the
+    first arrow, steers with queued moves, freezes as a wreck after a crash, and returns
+    to ambient once the wreck's respawn timer elapses.
+    """
+    dx = state._game_dx
+    state._game_dx = 0
+    if state._game_quit:
+        state._game_quit = False
+        _game_end(state)
+    # Respawn: a wreck returns the animation to normal after its timer.
+    if state.crashed_until and elapsed >= state.crashed_until:
+        _game_end(state)
+    # First arrow arms the game.
+    if dx and not state.game_on and not state.crashed_until:
+        _game_begin(state, elapsed, auto_col)
+    if not state.game_on:
+        return auto_col
+    if state.crashed_until:                       # wrecked: boat frozen in place
+        return int(max(2, min(width - 4, state.boat_manual)))
+    if dx and state.boat_manual is not None:
+        state.boat_manual += dx * _GAME_BOAT_STEP
+    state.boat_manual = max(2.0, min(float(width - 4), state.boat_manual))
+    return int(state.boat_manual)
+
+
+def _decode_keys(data: bytes) -> List[str]:
+    """Decode a raw terminal byte string into game key names.
+
+    Recognises the ← / → arrow escape sequences (ESC [ D / ESC [ C) and q/Q (quit);
+    everything else is ignored.  Returns keys in order so rapid presses all register."""
+    keys: List[str] = []
+    i, n = 0, len(data)
+    while i < n:
+        if data[i:i + 2] == b"\x1b[" and i + 2 < n:
+            arrow = data[i + 2:i + 3]
+            if arrow == b"C":
+                keys.append("right")
+            elif arrow == b"D":
+                keys.append("left")
+            i += 3
+            continue
+        if data[i:i + 1] in (b" ", b"f", b"F"):
+            keys.append("throw")
+        elif data[i:i + 1] in (b"q", b"Q"):
+            keys.append("quit")
+        i += 1
+    return keys
+
+
+def _game_collisions(state: "_WaveAnimState", elapsed: float, boat_col: int) -> None:
+    """In game mode, a shark or deep lurker overlapping the boat wrecks it."""
+    if not state.game_on or state.crashed_until:
+        return
+    b0, b1 = float(boat_col), float(boat_col + 2)
+    shark = any(c.x < b1 and c.x + c.cols > b0
+                for c in state.creatures if c.char in _PREDATORS)
+    horror = any(m.x < b1 and m.x + m.cols > b0 for m in state.monsters)
+    if shark or horror:
+        state.crashed_until = elapsed + _GAME_CRASH_S
+        if horror:                                     # horror takes precedence for the banner
+            state.game_horror_hits += 1
+            state.death_cause = "horror"
+        elif shark:
+            state.game_shark_hits += 1
+            state.death_cause = "shark"
 
 
 def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
@@ -202,6 +383,7 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     """
     global _wave_anim
     state = _wave_anim
+    state.last_elapsed = elapsed
 
     # Per-phase teal palette (deep→crest).  On a phase change the new palette washes in
     # from the LEFT over _PHASE_FADE_S behind a gently wavy front, rather than the whole
@@ -251,8 +433,12 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     # ── Boat position ─────────────────────────────────────────────────────────
     boat_base  = max(4, width // 3)
     boat_drift = int(_BOAT_DRIFT_AMP * math.sin(_BOAT_DRIFT_OMEGA * elapsed))
-    boat_col   = max(2, min(width - 4, boat_base + boat_drift))
+    auto_col   = max(2, min(width - 4, boat_base + boat_drift))
+    boat_col   = _game_step(state, elapsed, width, auto_col)   # player-steered in game mode
     boat_row   = min(int(surf[boat_col]), n_rows - 2)
+    if state._game_throw:
+        state._game_throw = False
+        _game_throw_fish(state, elapsed, boat_col, boat_row)
 
     # Snapshot bird spans (from the previous frame) so a shark/dolphin can decide to
     # breach and lunge at a low-flying bird overhead this frame.
@@ -327,8 +513,11 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
             survivors.append(c)
             continue
         cx0, cx1 = c.x, c.x + c.cols
-        if not boat_landed and c.char in _BIRD_PREY and boat0 < cx1 and boat1 > cx0:
+        if (not boat_landed and not state.crashed_until and c.char in _BIRD_PREY
+                and boat0 < cx1 and boat1 > cx0):
             state.boat_catch += 1
+            if state.game_on:
+                state.game_fish += 1
             # Flash the skull in the water just BELOW the boat's row, never on it — else
             # a same-row catch would overwrite the hull and the ship would flash to a skull.
             mark_row = min(n_rows - 1, max(int(c.y), boat_row + 1))
@@ -362,6 +551,40 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
             live_monsters.append(m)
     state.monsters = live_monsters
 
+    # Minigame: thrown-fish bait flies out and lures a shark/horror away (resolved BEFORE
+    # the crash check, so a last-second throw can save you), then the crash check runs.
+    if state.bait:
+        live_bait: List[_WaveCreature] = []
+        for bf in state.bait:
+            bf.vy += _GAME_GRAVITY * dt               # gravity arcs the lob back down
+            bf.x  += bf.vx * dt
+            bf.y  += bf.vy * dt
+            bx0, bx1 = bf.x, bf.x + bf.cols
+            lured = False
+            kept: List[_WaveCreature] = []
+            for c in state.creatures:
+                if not lured and c.char in _PREDATORS and c.x < bx1 and c.x + c.cols > bx0:
+                    lured = True                      # shark diverts to the bait and leaves
+                    continue
+                kept.append(c)
+            state.creatures = kept
+            if not lured and state.monsters:
+                kept_m: List[_WaveCreature] = []
+                for m in state.monsters:
+                    if not lured and m.x < bx1 and m.x + m.cols > bx0:
+                        lured = True                  # horror lured back to the deep
+                        continue
+                    kept_m.append(m)
+                state.monsters = kept_m
+            if lured:
+                state.game_lured += 1
+            elif -(bf.cols + 4) < bf.x < width + 4 and bf.y < n_rows + 1:
+                live_bait.append(bf)                  # still arcing; culled once it sinks away
+        state.bait = live_bait
+
+    # Minigame: a shark or lurker overlapping the player's boat wrecks it.
+    _game_collisions(state, elapsed, boat_col)
+
     # ── Bird ⇄ creature collisions ─────────────────────────────────────────────
     if state.birds:
         # A breaching shark/dolphin snatches a low bird out of the air.
@@ -388,17 +611,28 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
 
     # ── Spawn ─────────────────────────────────────────────────────────────────
     since_spawn = elapsed - state.last_spawn
-    if (len(state.creatures) < _MAX_CREATURES
-            and since_spawn > _SPAWN_INTERVAL * _random.uniform(0.6, 1.4)):
+    # In game mode: spawn faster, allow more on screen, and make sharks a real threat.
+    _max_cr   = _GAME_MAX_CREATURES if state.game_on else _MAX_CREATURES
+    _spawn_iv = _GAME_SPAWN_INTERVAL if state.game_on else _SPAWN_INTERVAL
+    if (len(state.creatures) < _max_cr
+            and since_spawn > _spawn_iv * _random.uniform(0.6, 1.4)):
         state.last_spawn = elapsed
-        total_w = sum(t[2] for t in _CREATURE_TYPES)
-        pick    = _random.random() * total_w
-        ctype   = _CREATURE_TYPES[0]
-        for t in _CREATURE_TYPES:
-            pick -= t[2]
-            if pick <= 0:
-                ctype = t
-                break
+        if state.game_on and state.game_spawn_n < _GAME_FIRST_FISH:
+            # Early game: guarantee catchable fish (ammo) before any threat can spawn.
+            state.game_spawn_n += 1
+            ctype = _CREATURE_TYPES[0]                 # the common fish 🐟
+        else:
+            if state.game_on:
+                state.game_spawn_n += 1
+            weights = [(_GAME_SHARK_WEIGHT if t[0] in _PREDATORS else t[2]) for t in _CREATURE_TYPES] \
+                if state.game_on else [t[2] for t in _CREATURE_TYPES]
+            pick    = _random.random() * sum(weights)
+            ctype   = _CREATURE_TYPES[0]
+            for t, wgt in zip(_CREATURE_TYPES, weights):
+                pick -= wgt
+                if pick <= 0:
+                    ctype = t
+                    break
         char, cols, _, mn_spd, mx_spd, color = ctype
 
         y_amp  = _random.uniform(0.20, 0.55)   # vertical bob amplitude
@@ -478,10 +712,11 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
             cl_vx, 0.0, 0.0, 0.0,
         ))
 
-    # ── Spawn the deep lurker: a very rare cameo along the bottom row ──────────
+    # ── Spawn the deep lurker: a very rare cameo (a periodic hazard while playing) ──
     since_monster = elapsed - state.last_monster_spawn
+    _mon_iv = _GAME_MONSTER_INTERVAL if state.game_on else _MONSTER_SPAWN_INTERVAL
     if (n_rows >= 3 and len(state.monsters) < _MAX_MONSTERS
-            and since_monster > _MONSTER_SPAWN_INTERVAL * _random.uniform(0.6, 1.5)):
+            and since_monster > _mon_iv * _random.uniform(0.6, 1.5)):
         state.last_monster_spawn = elapsed
         total_mw = sum(_MONSTER_WEIGHTS)
         pick_m   = _random.random() * total_mw
@@ -530,7 +765,10 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     # ── Foreground object map ─────────────────────────────────────────────────
     fg: Dict[int, List[Tuple[int, str, int]]] = {r: [] for r in range(n_rows)}
 
-    fg[boat_row].append((boat_col, f"\033[38;5;231m{_BOAT_CHAR}\033[0m", 2))
+    if state.crashed_until:      # wrecked in the minigame → the big skull, not the hull
+        fg[boat_row].append((boat_col, f"\033[38;5;231m{_DEATH_MARK_CHAR}\033[0m", 2))
+    else:
+        fg[boat_row].append((boat_col, f"\033[38;5;231m{_BOAT_CHAR}\033[0m", 2))
 
     # Render at the object's TRUE column and skip it while any part is off-screen —
     # do NOT clamp to the edge, or a slow mover (a drifting cloud) sits pinned at the
@@ -548,6 +786,14 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
         if c.y < surf[col] and not c.jumping:
             continue
         fg[row].append((col, f"\033[38;5;{c.color}m{c.char}\033[0m", c.cols))
+
+    # Thrown-fish bait arcs across the surface toward the threat.
+    for bf in state.bait:
+        row = int(bf.y)
+        col = _onscreen_col(bf.x, bf.cols)
+        if col is not None and 0 <= row < n_rows:
+            fg[row].append(
+                (col, f"\033[38;5;{bf.color};48;5;{_BAIT_BG}m{bf.char}\033[0m", bf.cols))
 
     # Clouds and birds live in the top sky row(s), above the wave — never in water.
     for cl in state.clouds:
@@ -1615,6 +1861,11 @@ class LiveBatchDisplay:
         self._thread: Optional[threading.Thread] = None
         self._last_fallback: float = 0.0
 
+        # Hidden minigame: optional keyboard capture on /dev/tty (arrow keys steer the
+        # boat).  Best-effort — any failure just leaves the ambient animation running.
+        self._tty_in = None
+        self._termios_old = None
+
         # Global / cross-phase tracking
         self._global_done: int = 0
         self._global_n: int = global_total if global_total > 0 else n_samples
@@ -1659,6 +1910,7 @@ class LiveBatchDisplay:
             self._tty_out.write("\033[?25l")        # hide cursor: otherwise it blinks as a
             self._tty_out.flush()                   # white block darting through the footer
             self._setup_scroll_region()
+            self._setup_input()                     # enable the hidden minigame keys (best-effort)
             with self._lock:
                 self._draw_footer()
             self._thread = threading.Thread(target=self._bg_thread, daemon=True)
@@ -1668,6 +1920,7 @@ class LiveBatchDisplay:
         self._stop_event.set()
         if self._thread:
             self._thread.join(timeout=3)
+        self._restore_input()
         if self._is_tty:
             # Final footer draw then restore full scroll region + cursor
             with self._lock:
@@ -1835,18 +2088,82 @@ class LiveBatchDisplay:
 
     # ── Background thread ─────────────────────────────────────────────────────
 
+    # ── Hidden minigame input (arrow keys on /dev/tty) ─────────────────────────
+
+    def _setup_input(self) -> None:
+        """Put /dev/tty in cbreak so arrow keys can steer the boat.  Best-effort:
+        disabled by FILLET_NO_TUI_GAME, or if there's no interactive tty."""
+        if os.environ.get("FILLET_NO_TUI_GAME"):
+            return
+        try:
+            import termios
+            import tty as _tty
+            fin = open("/dev/tty", "rb", buffering=0)      # controlling terminal for input
+            fd = fin.fileno()
+            self._termios_old = termios.tcgetattr(fd)
+            _tty.setcbreak(fd)                             # chars without Enter; keeps Ctrl-C
+            self._tty_in = fin
+        except Exception:
+            self._tty_in = None                            # no keyboard → ambient only
+
+    def _restore_input(self) -> None:
+        if self._tty_in is None:
+            return
+        try:
+            import termios
+            if self._termios_old is not None:
+                termios.tcsetattr(self._tty_in.fileno(), termios.TCSADRAIN, self._termios_old)
+        except Exception:
+            pass
+        try:
+            self._tty_in.close()
+        except Exception:
+            pass
+        self._tty_in = None
+
+    def _poll_input(self, timeout: float) -> None:
+        """Wait up to `timeout` for a keypress; parse arrow keys / q into the game.
+        Doubles as the loop's sleep so a keypress redraws promptly."""
+        if self._tty_in is None:
+            self._stop_event.wait(timeout)
+            return
+        import select
+        try:
+            r, _, _ = select.select([self._tty_in], [], [], timeout)
+        except Exception:
+            self._stop_event.wait(timeout)
+            return
+        if not r:
+            return
+        try:
+            data = self._tty_in.read(32)
+        except Exception:
+            return
+        if not data:
+            return
+        for key in _decode_keys(data):
+            _wave_anim.game_key(key)
+
     def _bg_thread(self) -> None:
+        last_draw = 0.0
         while not self._stop_event.is_set():
-            time.sleep(_REFRESH_SEC)
+            # Poll keys (this is also the loop's sleep); redraw faster while playing.
+            playing = bool(_wave_anim.game_on or _wave_anim.crashed_until)
+            self._poll_input(0.05 if playing else 0.2)
+            now = time.monotonic()
+            playing = bool(_wave_anim.game_on or _wave_anim.crashed_until)
+            if now - last_draw < (0.1 if playing else _REFRESH_SEC):
+                continue
+            last_draw = now
             with self._lock:
                 self._sample_db_rate()   # keep DB-build throughput fresh
                 if self._is_tty:
                     self._draw_footer()
                 else:
-                    now = time.time()
-                    if now - self._last_fallback > _FALLBACK_SEC:
+                    wall = time.time()
+                    if wall - self._last_fallback > _FALLBACK_SEC:
                         self._print_fallback()
-                        self._last_fallback = now
+                        self._last_fallback = wall
 
     # ── Scroll region management ──────────────────────────────────────────────
 
@@ -2014,19 +2331,23 @@ class LiveBatchDisplay:
                 g_line += f"  {g_eta}"
         lines.append(_with_wave(g_line, 2))
 
-        # Row 5 — system resources
-        ram = _ram_str()
-        cpu = _cpu_str()
-        res_parts: List[str] = []
-        if ram:
-            res_parts.append(ram)
-        if cpu:
-            res_parts.append(cpu)
-        # Fun stat: how many fish the boat has hauled in over the run.  Kept text-only
-        # (no emoji) so it never throws off the wave-panel column alignment on this row.
-        if _wave_anim.boat_catch:
-            res_parts.append(f"fish caught: {_wave_anim.boat_catch}")
-        res_line = "  " + "  ·  ".join(res_parts) if res_parts else ""
+        # Row 5 — system resources, or the minigame HUD while playing (text-only so it
+        # never throws off the wave-panel column alignment on this row).
+        hud = _wave_anim.game_hud()
+        if hud:
+            res_line = hud
+        else:
+            ram = _ram_str()
+            cpu = _cpu_str()
+            res_parts: List[str] = []
+            if ram:
+                res_parts.append(ram)
+            if cpu:
+                res_parts.append(cpu)
+            # Fun stat: how many fish the boat has hauled in over the run.
+            if _wave_anim.boat_catch:
+                res_parts.append(f"fish caught: {_wave_anim.boat_catch}")
+            res_line = "  " + "  ·  ".join(res_parts) if res_parts else ""
         lines.append(_with_wave(res_line, 3))
 
         # Row 6 — completion count on left; deep-water wave[4] on right.  Pack only

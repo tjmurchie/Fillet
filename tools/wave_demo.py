@@ -17,6 +17,11 @@ Shows the real production animation (the default in the TUI): waves + boat alway
 clouds regularly, and sea creatures / birds only sparingly (calm rates).  Use a longer
 --seconds to see the sea-creature cadence, which is deliberately infrequent.
 
+Hidden minigame: in the footer view (the default, not --panel), press ← / → to take the
+wheel — steer the boat to catch fish and dodge sharks 🦈 and lurkers 🦑.  Press SPACE to
+throw a caught fish as bait to lure a threat away (costs 1 fish, short cooldown).  Get
+hit and the boat becomes a 💀 wreck with a countdown, then respawns to normal.  q quits.
+
 Examples:
     python tools/wave_demo.py                 # real footer, production (calm) rates
     python tools/wave_demo.py --panel          # zoomed wave-only view (+legend/counts)
@@ -109,8 +114,8 @@ def _footer_scenario(disp, elapsed: float, state: dict) -> None:
     per-phase teal palettes appear in turn.
     """
     # Feed the boat every few seconds so the "fish caught" tally (resources row)
-    # visibly climbs during the demo.
-    if elapsed >= state.get("feed_next", 3.0):
+    # visibly climbs during the demo — but not while you're steering it (minigame).
+    if not bd._wave_anim.game_on and elapsed >= state.get("feed_next", 3.0):
         state["feed_next"] = elapsed + 5.0
         _feed_boat(bd._WAVE_W, 0.0)          # drop at the boat's rest column (drift 0)
 

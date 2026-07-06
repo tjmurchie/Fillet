@@ -420,6 +420,191 @@ class TestCatchFlash:
         assert all(bd._CATCH_MARK_CHAR not in ln for ln in lines)
 
 
+class TestMinigame:
+    def _quiet(self):
+        st = _reset_anim()
+        st.initialized = True
+        st.last_tick = 0.0
+        for a in ("last_spawn", "last_bird_spawn", "last_cloud_spawn", "last_monster_spawn"):
+            setattr(st, a, 1e9)                    # suppress ambient spawns; we place creatures
+        return st
+
+    def _enter_game(self, st):
+        st.game_key("right")
+        bd._wave_grid(80, 0.0, n_rows=5)
+        return int(st.boat_manual)
+
+    def test_arrow_enters_game_and_steers_boat(self):
+        st = self._quiet()
+        bd._wave_grid(80, 0.0, n_rows=5)
+        assert not st.game_on
+        bc = self._enter_game(st)
+        assert st.game_on and st.boat_manual is not None
+        st.game_key("left"); st.game_key("left")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.boat_manual < bc                 # steered left
+
+    def test_quit_returns_to_ambient(self):
+        st = self._quiet()
+        self._enter_game(st)
+        st.game_key("quit")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert not st.game_on and st.boat_manual is None
+
+    def test_shark_wrecks_boat_and_counts(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.crashed_until > 0 and st.game_shark_hits == 1
+
+    def test_horror_wrecks_boat_and_counts(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        char, cols, color = bd._MONSTER_TYPES[0]
+        st.monsters.append(bd._WaveCreature(char, cols, color, float(bc), 4.0, 4.0,
+                                            0.0, 0.0, 0.0, 0.0))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.crashed_until > 0 and st.game_horror_hits == 1
+
+    def test_wreck_shows_big_skull_banner_then_respawns(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+        lines = bd._wave_grid(80, 0.1, n_rows=5)
+        assert all(bd._BOAT_CHAR not in ln for ln in lines)      # hull replaced by a wreck
+        assert any(bd._DEATH_MARK_CHAR in ln for ln in lines)    # big 💀 skull shown
+        assert st.death_cause == "shark"
+        hud = st.game_hud()
+        assert "SHARK ATTACK!" in hud and "respawning in" in hud  # banner + countdown
+        bd._wave_grid(80, 0.1 + bd._GAME_CRASH_S + 0.5, n_rows=5)
+        assert not st.game_on and st.boat_manual is None         # respawned to ambient
+
+    def test_horror_death_banner(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        char, cols, color = bd._MONSTER_TYPES[0]
+        st.monsters.append(bd._WaveCreature(char, cols, color, float(bc), 4.0, 4.0,
+                                            0.0, 0.0, 0.0, 0.0))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.death_cause == "horror"
+        assert "ELDRITCH HORROR" in st.game_hud()
+
+    def test_throw_costs_a_fish_and_launches_bait(self):
+        st = self._quiet()
+        self._enter_game(st)
+        st.game_fish = 3
+        st.game_key("throw")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.game_fish == 2 and len(st.bait) >= 1        # spent one fish, bait in flight
+
+    def test_throw_needs_a_fish_and_respects_cooldown(self):
+        st = self._quiet()
+        self._enter_game(st)
+        st.game_fish = 0
+        st.game_key("throw")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.game_fish == 0 and not st.bait              # can't throw with 0 fish
+        st.game_fish = 2
+        st.game_key("throw"); bd._wave_grid(80, 0.2, n_rows=5)
+        st.game_key("throw"); bd._wave_grid(80, 0.25, n_rows=5)   # within cooldown
+        assert st.game_fish == 1                              # only the first throw spent a fish
+
+    def test_thrown_fish_lures_a_shark_away(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.game_fish = 1
+        # a shark to the right; throw lures it away before it reaches the boat
+        st.creatures.append(_creature("🦈", x=float(bc + 5), y=2.5, color=250))
+        st.game_key("throw")
+        for t in range(6):
+            bd._wave_grid(80, 0.1 + t * 0.1, n_rows=5)
+        assert not any(c.char == "🦈" for c in st.creatures)  # shark lured off
+        assert st.game_lured == 1 and not st.crashed_until    # and the boat survived
+
+    def test_thrown_fish_lures_a_horror_away(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.game_fish = 1
+        char, cols, color = bd._MONSTER_TYPES[0]
+        st.monsters.append(bd._WaveCreature(char, cols, color, float(bc + 5), 4.0, 4.0,
+                                            0.0, 0.0, 0.0, 0.0))
+        st.game_key("throw")
+        for t in range(6):
+            bd._wave_grid(80, 0.1 + t * 0.1, n_rows=5)
+        assert not st.monsters and st.game_lured == 1
+
+    def test_wrecked_boat_does_not_catch(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.crashed_until
+        before = st.boat_catch
+        st.creatures.append(_creature("🐟", x=float(bc), y=1.5))
+        bd._wave_grid(80, 0.2, n_rows=5)
+        assert st.boat_catch == before             # no fishing while wrecked
+
+    def test_game_fish_counter_increments(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.creatures.append(_creature("🐟", x=float(bc), y=1.5))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.game_fish == 1
+
+    def test_hud_reports_counters_and_clears_in_ambient(self):
+        st = self._quiet()
+        self._enter_game(st)
+        bd._wave_grid(80, 5.0, n_rows=5)
+        st.game_fish, st.game_shark_hits, st.game_horror_hits = 4, 2, 1
+        hud = st.game_hud()
+        assert "fish:4" in hud and "sharks:2" in hud and "horrors:1" in hud
+        st.game_key("quit")
+        bd._wave_grid(80, 5.1, n_rows=5)
+        assert st.game_hud() == ""                 # ambient → no HUD
+
+    def test_decode_keys_parses_arrows_throw_and_quit(self):
+        assert bd._decode_keys(b"\x1b[C") == ["right"]
+        assert bd._decode_keys(b"\x1b[D") == ["left"]
+        assert bd._decode_keys(b" ") == ["throw"] and bd._decode_keys(b"f") == ["throw"]
+        assert bd._decode_keys(b"q") == ["quit"]
+        # a burst of presses, in order; unrelated bytes ignored
+        assert bd._decode_keys(b"\x1b[C\x1b[C x\x1b[Dq") == ["right", "right", "throw", "left", "quit"]
+        assert bd._decode_keys(b"\x1b[A\x1b[B") == []      # up/down ignored
+
+    def test_game_mode_boosts_spawns(self):
+        bd._random.seed(0)
+        st = self._quiet()
+        self._enter_game(st)
+        mx = 0
+        for i in range(40):
+            st.last_spawn = -1e9                   # force the spawn gate each frame
+            bd._wave_grid(80, i * 0.3, n_rows=5)
+            mx = max(mx, len(st.creatures))
+        assert mx > bd._MAX_CREATURES              # exceeded the ambient cap while playing
+
+    def test_thrown_fish_lobs_up_then_sinks_away(self):
+        st = self._quiet()
+        self._enter_game(st)
+        st.game_fish = 1
+        st.game_key("throw")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert len(st.bait) == 1 and st.bait[0].vy < 0    # lobbed upward (negative = up)
+        for i in range(80):                                # ~4 s of flight — no threats to lure
+            bd._wave_grid(80, 0.2 + i * 0.05, n_rows=5)
+        assert not st.bait                                 # arced down, sank below the water, culled
+
+    def test_early_game_spawn_is_guaranteed_fish(self):
+        st = self._quiet()                                 # ambient spawns suppressed
+        self._enter_game(st)
+        st.game_spawn_n = 0
+        st.creatures = []
+        st.last_spawn = -1e9                               # force exactly one spawn this frame
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.game_spawn_n == 1                        # counted toward the guaranteed window
+        assert st.creatures and all(c.char == "🐟" for c in st.creatures)  # ammo, not a threat
+
+
 def _water_colors(phase, width=80, elapsed=3.0):
     """Water (background) ANSI-256 colours painted for a given phase, boat excluded."""
     import re
