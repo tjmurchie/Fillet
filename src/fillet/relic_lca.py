@@ -318,6 +318,19 @@ def _safe_int(x: object, default: int = 0) -> int:
         return default
 
 
+def _bare_accession(subject_id: str) -> str:
+    """Return the bare accession from a hit's subject id.
+
+    LAST/BLAST subject names carry the ``>accession|taxid:NNN`` header suffix
+    written when the reference DB is built.  The barcode and uniqueness indexes
+    are both keyed by the bare accession, so the suffix MUST be stripped before
+    any exact-match lookup — otherwise every lookup misses and the weight falls
+    back to its 1.0 default.  Used by both ``_apply_barcode_weights`` and
+    ``_apply_uniqueness_weights`` so the two paths can never drift apart again.
+    """
+    return subject_id.split("|taxid:", 1)[0] if "|taxid:" in subject_id else subject_id
+
+
 def compute_damage_pattern(
     alignments: List[Tuple[str, str]],
     n_pos: int = 15,
@@ -761,8 +774,12 @@ class RelicLCAClassifier:
         from fillet.builddb import lookup_uniqueness
         for h in hits:
             if h.sstart is not None and h.send is not None:
+                # The index is keyed by the bare accession; subject_id carries the
+                # "|taxid:NNN" header suffix, which must be stripped or the lookup
+                # misses and every hit defaults to 1.0 (the pre-fix silent failure).
                 h.uniqueness_weight = lookup_uniqueness(
-                    self._uniqueness_index, h.subject_id, h.sstart, h.send
+                    self._uniqueness_index, _bare_accession(h.subject_id),
+                    h.sstart, h.send,
                 )
 
     def _size_scaled_barcode_weight(self, locus: str, ref_length: int) -> float:
@@ -801,8 +818,7 @@ class RelicLCAClassifier:
             return
         min_types = self._barcode_multi_locus_min_types
         for h in hits:
-            sid = h.subject_id
-            acc = sid.split("|taxid:", 1)[0] if "|taxid:" in sid else sid
+            acc = _bare_accession(h.subject_id)
             locus = self._barcode_index.locus_type(acc)
             if not locus:
                 continue

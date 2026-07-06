@@ -4871,3 +4871,53 @@ class TestBarcodeIndexLengthLoad:
         from fillet.io import BarcodeIndex
         idx = BarcodeIndex({})
         assert idx.locus_length("nope") == 0
+
+
+class TestUniquenessWeightAccessionKey:
+    """Regression for the Phase-9 inert-UniWeight bug.
+
+    LAST/BLAST subject ids carry the ``>accession|taxid:NNN`` header suffix, but the
+    uniqueness index is keyed by the bare accession.  ``_apply_uniqueness_weights`` used
+    to pass the raw subject_id to the exact-match lookup, so every hit missed and the
+    weight silently fell back to 1.0 (UniWeight had no effect at all).  The fix strips
+    the suffix via ``_bare_accession`` before the lookup, mirroring the barcode path.
+    """
+
+    def test_bare_accession_strips_taxid_suffix(self):
+        from fillet.relic_lca import _bare_accession
+        assert _bare_accession("X51700.1|taxid:9913") == "X51700.1"
+        assert _bare_accession("ACC1") == "ACC1"               # no suffix → unchanged
+        assert _bare_accession("1FJG_A") == "1FJG_A"           # version-free PDB id
+        assert _bare_accession("A.1|taxid:1|taxid:2") == "A.1"  # only the first split
+
+    def test_apply_uniqueness_weights_matches_despite_taxid_suffix(self, tmp_path):
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index
+        from fillet.relic_lca import RelicLCAClassifier
+        from fillet.io import Hit
+        # Two refs share a 32 bp prefix → window 0 is stored with a < 1.0 score under
+        # the BARE accession key ("ACC1"), exactly as in production.
+        fa = tmp_path / "u.fa"
+        fa.write_text(
+            ">ACC1|taxid:100\n" + "ACGTACGTACGTACGTACGTACGTACGTACGT" + "A" * 68 + "\n"
+            ">ACC2|taxid:200\n" + "ACGTACGTACGTACGTACGTACGTACGTACGT" + "T" * 68 + "\n"
+        )
+        idx = tmp_path / "u.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = load_uniqueness_index(idx)
+        assert con is not None
+
+        clf = RelicLCAClassifier.__new__(RelicLCAClassifier)   # only _uniqueness_index is used
+        clf._uniqueness_index = con
+
+        def mk(sid):
+            return Hit("r", sid, "100", 100.0, 1e-9, 99.0, 50, sstart=0, send=49)
+
+        suffixed = mk("ACC1|taxid:100")     # the real subject_id format from the LAST DB
+        bare     = mk("ACC1")               # same accession, no header suffix
+        missing  = mk("NOPE.9|taxid:100")   # accession absent from the index
+        clf._apply_uniqueness_weights([suffixed, bare, missing])
+        con.close()
+
+        assert suffixed.uniqueness_weight < 1.0, "taxid suffix must be stripped before lookup"
+        assert suffixed.uniqueness_weight == bare.uniqueness_weight  # suffix is irrelevant
+        assert missing.uniqueness_weight == 1.0                      # unknown acc → default
