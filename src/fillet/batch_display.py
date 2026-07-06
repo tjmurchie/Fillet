@@ -118,6 +118,9 @@ _GAME_SPAWN_INTERVAL   = 2.5    # much faster sea-creature spawns while playing
 _GAME_MAX_CREATURES    = 6      # more creatures on screen while playing
 _GAME_SHARK_WEIGHT     = 1.0    # sharks are a threat but not a swarm (fish still dominate)
 _GAME_MONSTER_INTERVAL = 18.0   # horrors surface as a periodic hazard while playing
+_GAME_HORROR_SENSE     = 16.0   # cols: a horror only notices the boat once it drifts this close
+_GAME_HORROR_SPEED     = 2.4    # cols/s: top speed a roused horror creeps toward the boat (slow, evadable)
+_GAME_HORROR_ACCEL     = 1.2    # per-sec easing toward pursuit speed — it looms/hovers, then closes in
 _GAME_CRASH_S          = 5.0    # a wrecked boat sits this long (with a countdown), then respawns
 _GAME_THROW_COOLDOWN_S = 2.0    # min seconds between fish throws
 _GAME_THROW_UP         = 2.6    # initial lob velocity (rows/s) applied UPWARD, so bait arcs
@@ -354,14 +357,43 @@ def _decode_keys(data: bytes) -> List[str]:
     return keys
 
 
+_CREST_CHARS = "≋~"   # surface-crest glyphs, alternated by a smooth phase (see _crest_glyph_index)
+
+
+def _crest_glyph_index(col: int, elapsed: float) -> int:
+    """Index into _CREST_CHARS for the wave-surface glyph at (col, elapsed).
+
+    Driven by a smooth traveling-wave phase (fine spatial alternation + a slow time drift)
+    so the crest texture flows with the wave.  Deliberately NOT based on the fractional
+    surface height: that fraction barely moves at wave peaks and dithers across its 0.5
+    threshold, which made the top-crest ≋/~ cells shimmer frame-to-frame.
+    """
+    return int(0.7 * col - 0.6 * elapsed) % len(_CREST_CHARS)
+
+
 def _game_collisions(state: "_WaveAnimState", elapsed: float, boat_col: int) -> None:
-    """In game mode, a shark or deep lurker overlapping the boat wrecks it."""
+    """In game mode, wreck the boat only when a shark/lurker actually reaches it.
+
+    A strike lands when the creature's rendered cells overlap the hull, OR it sits one
+    empty column away AND is moving into the boat (about to step onto it next frame) —
+    never from two or more columns off.  Integer rendered cells are used so the strike
+    matches exactly what's drawn on screen (float spans triggered it a column too early).
+    """
     if not state.game_on or state.crashed_until:
         return
-    b0, b1 = float(boat_col), float(boat_col + 2)
-    shark = any(c.x < b1 and c.x + c.cols > b0
+    b0, b1 = boat_col, boat_col + 2               # boat occupies rendered cells [b0, b1)
+
+    def _strikes(x: float, cols: int, vx: float) -> bool:
+        e0 = int(x); e1 = e0 + cols               # entity's rendered cells [e0, e1)
+        if e0 < b1 and e1 > b0:                   # cells overlap the hull → direct hit
+            return True
+        if e0 >= b1:                              # entity to the RIGHT of the boat
+            return (e0 - b1) <= 1 and vx < 0      # ≤1 empty col away AND moving left, into the boat
+        return (b0 - e1) <= 1 and vx > 0          # to the LEFT, ≤1 away AND moving right, into the boat
+
+    shark = any(_strikes(c.x, c.cols, c.vx)
                 for c in state.creatures if c.char in _PREDATORS)
-    horror = any(m.x < b1 and m.x + m.cols > b0 for m in state.monsters)
+    horror = any(_strikes(m.x, m.cols, m.vx) for m in state.monsters)
     if shark or horror:
         state.crashed_until = elapsed + _GAME_CRASH_S
         if horror:                                     # horror takes precedence for the banner
@@ -541,9 +573,17 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
             live_birds.append(b)
     state.birds = live_birds
 
-    # ── Update the deep lurker (slow drift along the abyss; gentle bob) ─────────
+    # ── Update the deep lurker (drifts its patch; stalks the boat once it strays near) ──
     live_monsters: List[_WaveCreature] = []
     for m in state.monsters:
+        if state.game_on and not state.crashed_until:
+            dxb = boat_col - m.x
+            if abs(dxb) <= _GAME_HORROR_SENSE and dxb:
+                # Player strayed into its waters: the horror stirs and creeps toward the
+                # boat.  Ease toward the pursuit velocity so it looms/hovers, not darts;
+                # out of range it just keeps drifting its patch.
+                target_vx = math.copysign(_GAME_HORROR_SPEED, dxb)
+                m.vx += (target_vx - m.vx) * min(1.0, _GAME_HORROR_ACCEL * dt)
         m.x += m.vx * dt
         m.y_phase += m.y_freq * dt
         m.y = m.base_y + m.y_amp * math.sin(m.y_phase)   # bob just above the sea floor
@@ -738,7 +778,7 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
         ))
 
     # ── Background character at (row, col) ────────────────────────────────────
-    crest_chars = "≋~"
+    crest_chars = _CREST_CHARS
     fill_chars  = "▒▓█"
 
     def _bg(row: int, col: int) -> str:
@@ -751,11 +791,10 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
         if row < s_int:
             return " "
         if row == s_int:
-            fr    = s - s_int
-            ci    = int(fr * 2) % 2
             hf    = 1.0 - s / max(1, n_rows - 1)
             color = (w_crest if hf > 0.60 else w_foam if hf > 0.30
                      else w_surf)
+            ci    = _crest_glyph_index(col, elapsed)   # smooth traveling phase → no ≋/~ shimmer
             return f"\033[38;5;{color}m{crest_chars[ci]}\033[0m"
         df    = (row - s) / max(0.1, (n_rows - 1) - s)
         fi    = min(2, int(df * 3))

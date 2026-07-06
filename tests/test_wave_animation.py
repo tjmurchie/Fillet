@@ -604,6 +604,65 @@ class TestMinigame:
         assert st.game_spawn_n == 1                        # counted toward the guaranteed window
         assert st.creatures and all(c.char == "🐟" for c in st.creatures)  # ammo, not a threat
 
+    # ── Collision: a shark/lurker must actually reach the boat, not strike from afar ──
+    def test_overlapping_shark_wrecks(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        st.creatures = [_creature("🦈", x=float(bc), y=2.5, color=250)]   # on the hull
+        bd._game_collisions(st, 1.0, bc)
+        assert st.crashed_until and st.death_cause == "shark"
+
+    def test_shark_two_cols_away_does_not_wreck(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        sh = _creature("🦈", x=float(bc + 4), y=2.5, color=250); sh.vx = -6.0  # ≥2 cols off, closing
+        st.creatures = [sh]
+        bd._game_collisions(st, 1.0, bc)
+        assert not st.crashed_until                        # too far — no strike even while closing
+
+    def test_shark_one_col_away_and_closing_wrecks(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        sh = _creature("🦈", x=float(bc + 3), y=2.5, color=250); sh.vx = -6.0  # 1 empty col, closing in
+        st.creatures = [sh]
+        bd._game_collisions(st, 1.0, bc)
+        assert st.crashed_until and st.death_cause == "shark"
+
+    def test_shark_one_col_away_but_moving_off_does_not_wreck(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        sh = _creature("🦈", x=float(bc + 3), y=2.5, color=250); sh.vx = +6.0  # adjacent but fleeing
+        st.creatures = [sh]
+        bd._game_collisions(st, 1.0, bc)
+        assert not st.crashed_until                        # not about to move in → safe
+
+    # ── Horror: stalks the boat once it strays near, otherwise drifts its patch ──
+    def test_horror_pursues_boat_when_close(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        char, cols, color = bd._MONSTER_TYPES[0]
+        # to the LEFT of the boat, within sense range, initially still
+        m = bd._WaveCreature(char, cols, color, float(bc - 8), 4.0, 4.0, 0.0, 0.0, 0.0, 0.0)
+        st.monsters = [m]
+        for i in range(5):
+            bd._wave_grid(80, 0.1 * (i + 1), n_rows=5)
+        assert m.vx > 0.0 and abs(bc - m.x) < 8            # roused: moving toward the boat, closing in
+
+    def test_horror_ignores_distant_boat(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        char, cols, color = bd._MONSTER_TYPES[0]
+        far = float(bc + bd._GAME_HORROR_SENSE + 6)        # beyond sense range
+        m = bd._WaveCreature(char, cols, color, far, 4.0, 4.0, 0.5, 0.0, 0.0, 0.0)
+        st.monsters = [m]
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert m.vx == 0.5                                 # out of range → drift unchanged, no pursuit
+
+    # ── Crest glyph is smooth (no per-frame ≋/~ shimmer at the top wave level) ──
+    def test_crest_glyph_index_is_temporally_stable(self):
+        col = 12
+        vals = [bd._crest_glyph_index(col, 0.1 * i) for i in range(20)]   # 2 s at playing refresh
+        flips = sum(1 for a, b in zip(vals, vals[1:]) if a != b)
+        assert flips <= 2, f"crest glyph flips {flips}x over 2s — that reads as shimmer"
+
+    def test_crest_glyph_index_varies_across_row(self):
+        row_vals = {bd._crest_glyph_index(c, 0.0) for c in range(20)}
+        assert row_vals == {0, 1}                          # both glyphs used → texture preserved
+
 
 def _water_colors(phase, width=80, elapsed=3.0):
     """Water (background) ANSI-256 colours painted for a given phase, boat excluded."""
