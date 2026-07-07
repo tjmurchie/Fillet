@@ -1846,9 +1846,9 @@ def _coerce_assignment_row(r: Dict[str, str]) -> ReadAssignment:
 def _coerce_summary_row(r: Dict[str, str]) -> TaxonSummary:
     fields = TaxonSummary.__dataclass_fields__
     out = {k: r.get(k, "") for k in fields}
-    for k in ["direct_hard_reads", "cumulative_hard_reads", "conflicted_reads", "evidence_reads", "unique_references", "max_stack_depth"]:
+    for k in ["direct_hard_reads", "cumulative_hard_reads", "conflicted_reads", "evidence_reads", "unique_references", "max_stack_depth", "min_frag_len", "max_frag_len"]:
         out[k] = int(float(out.get(k) or 0))
-    for k in ["direct_weighted_reads", "cumulative_weighted_reads", "mean_posterior", "negative_weighted_reads", "blank_fraction", "best_reference_breadth", "mean_reference_breadth", "top_locus_fraction", "mean_damage_score", "max_damage_score", "top_child_fraction"]:
+    for k in ["direct_weighted_reads", "cumulative_weighted_reads", "mean_posterior", "negative_weighted_reads", "blank_fraction", "best_reference_breadth", "mean_reference_breadth", "top_locus_fraction", "mean_damage_score", "max_damage_score", "top_child_fraction", "median_frag_len", "frac_reads_24_30bp"]:
         out[k] = float(out.get(k) or 0)
     return TaxonSummary(**out)
 

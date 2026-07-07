@@ -289,6 +289,24 @@ class TaxonSummary:
     # but direct_hard_reads and direct_weighted_reads are zeroed; cumulative counts
     # from the initial propagation pass are unaffected and still appear at ancestors.
     windows_capped: bool = False
+    # Fragment-length summary (reviewer pushback on very short reads, e.g. 24 bp).
+    # Computed purely from per-read read_len values already stored on directly-assigned
+    # reads (same "direct" scope as barcode_fraction/direct_conflicted_fraction above) —
+    # reporting only, never fed back into scoring.
+    median_frag_len: float = 0.0
+    min_frag_len: int = 0
+    max_frag_len: int = 0
+    frac_reads_24_30bp: float = 0.0
+    # short_fragment_only: taxon's direct reads are (almost) entirely in the shortest,
+    # least-resolvable length band. Threshold is >=90% rather than literally 100% so one
+    # stray longer read doesn't flip the flag off — same all-but-unanimous convention as
+    # this file's other quality thresholds (e.g. confidence_tier's HIGH/MEDIUM cuts).
+    short_fragment_only: bool = False
+    # length_cutoff_survival: JSON dict {"<cutoff_bp>": reads_surviving} for a fixed set of
+    # post-hoc minimum-length cutoffs, precomputed from the same read_len values so the GUI
+    # can plot a cutoff-survival curve without re-touching alignment data. Same
+    # JSON-in-a-flat-column convention as child_distribution above.
+    length_cutoff_survival: str = "{}"
 
 
 def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -1819,6 +1837,36 @@ def _composite_authenticity(row: "TaxonSummary", damage_weight: float = 1.0) -> 
     )
 
 
+_LENGTH_CUTOFFS: Tuple[int, ...] = (24, 30, 35, 40, 45, 50)
+
+
+def _fragment_length_stats(lens: List[int]) -> Dict[str, object]:
+    """Per-taxon fragment-length summary from a list of direct-read read_len values.
+
+    Pure reporting: derived entirely from read_len already stored per read, never
+    re-touches alignment/scoring inputs and never changes which taxa are output.
+    """
+    if not lens:
+        return {
+            "median_frag_len": 0.0, "min_frag_len": 0, "max_frag_len": 0,
+            "frac_reads_24_30bp": 0.0, "short_fragment_only": False,
+            "length_cutoff_survival": "{}",
+        }
+    srt = sorted(lens)
+    n = len(srt)
+    median = float(srt[n // 2]) if n % 2 else (srt[n // 2 - 1] + srt[n // 2]) / 2.0
+    frac_short_band = sum(1 for L in lens if 24 <= L <= 30) / n
+    survival = {str(c): sum(1 for L in lens if L >= c) for c in _LENGTH_CUTOFFS}
+    return {
+        "median_frag_len": median,
+        "min_frag_len": int(srt[0]),
+        "max_frag_len": int(srt[-1]),
+        "frac_reads_24_30bp": frac_short_band,
+        "short_fragment_only": frac_short_band >= 0.90,
+        "length_cutoff_survival": json.dumps(survival, separators=(",", ":")),
+    }
+
+
 def _interval_stats(intervals_by_ref: Dict[str, List[Tuple[int, int, Optional[int]]]]) -> Tuple[int, float, float, int, int, float, int, float, int, int, int, float]:
     """Return n_refs, best_breadth, mean_breadth, max_stack, best_span, top_locus_fraction,
     evidence_reads, coverage_gini, max_50bp_bin, total_ref_length,
@@ -2031,6 +2079,8 @@ def summarize_assignments(
     cum_uq_sum: Dict[Tuple[str, str], float] = {}
     # Count of direct reads where the best hit was a barcode locus (for barcode_fraction).
     direct_barcode: Dict[Tuple[str, str], int] = {}
+    # Per-read read_len for directly-assigned reads (for fragment-length summary stats).
+    direct_read_lens: Dict[Tuple[str, str], List[int]] = {}
     coverage: Dict[Tuple[str, str], Dict[str, List[Tuple[int, int, Optional[int]]]]] = {}
 
     for a in assignments:
@@ -2043,6 +2093,8 @@ def summarize_assignments(
             direct_conf[dkey] = direct_conf.get(dkey, 0) + 1
         if a.is_barcode_dominant:
             direct_barcode[dkey] = direct_barcode.get(dkey, 0) + 1
+        if a.read_len is not None:
+            direct_read_lens.setdefault(dkey, []).append(int(a.read_len))
         has_coords = a.best_subject_id and a.best_sstart is not None and a.best_send is not None
         if has_coords:
             interval: Tuple[int, int, Optional[int]] = (
@@ -2133,6 +2185,7 @@ def summarize_assignments(
                 direct_barcode.get(key, 0) / direct_hard[key]
                 if direct_hard.get(key, 0) > 0 else 0.0
             ),
+            **_fragment_length_stats(direct_read_lens.get(key, [])),
         )
 
     summary_cfg = config.get("summary", {}) if config else {}
@@ -2579,6 +2632,11 @@ def summarize_assignments(
             flags.append("short_reference_unassessable")
         if row.windows_capped:
             flags.append("windows_rank_promoted")
+        # short_fragment_only: informational resolution caveat only — does not affect
+        # confidence_tier (deliberately excluded from that section's warn_flags set below)
+        # or which taxa/read counts appear in the output.
+        if row.short_fragment_only:
+            flags.append("short_fragment_only")
         row.flags = ";".join(flags)
 
     # ── Normalization (Item 17) ──────────────────────────────────────────────

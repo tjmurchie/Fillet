@@ -4921,3 +4921,112 @@ class TestUniquenessWeightAccessionKey:
         assert suffixed.uniqueness_weight < 1.0, "taxid suffix must be stripped before lookup"
         assert suffixed.uniqueness_weight == bare.uniqueness_weight  # suffix is irrelevant
         assert missing.uniqueness_weight == 1.0                      # unknown acc → default
+
+
+# ---------------------------------------------------------------------------
+# Fragment-length summary stats (per-taxon length reporting, no scoring impact)
+# ---------------------------------------------------------------------------
+
+def test_fragment_length_stats_helper_empty():
+    from fillet.relic_lca import _fragment_length_stats
+    import json
+
+    stats = _fragment_length_stats([])
+    assert stats["median_frag_len"] == 0.0
+    assert stats["min_frag_len"] == 0
+    assert stats["max_frag_len"] == 0
+    assert stats["frac_reads_24_30bp"] == 0.0
+    assert stats["short_fragment_only"] is False
+    assert json.loads(stats["length_cutoff_survival"]) == {}
+
+
+def test_fragment_length_stats_helper_basic():
+    from fillet.relic_lca import _fragment_length_stats
+    import json
+
+    stats = _fragment_length_stats([24, 26, 30, 100])
+    assert stats["min_frag_len"] == 24
+    assert stats["max_frag_len"] == 100
+    assert stats["median_frag_len"] == 28.0  # mean of the two middle values (26, 30)
+    assert stats["frac_reads_24_30bp"] == 0.75  # 3 of 4 reads in [24, 30]
+    assert stats["short_fragment_only"] is False  # below the 0.90 threshold
+
+    survival = json.loads(stats["length_cutoff_survival"])
+    assert survival["24"] == 4  # all reads >= 24bp
+    assert survival["30"] == 2  # 30 and 100
+    assert survival["50"] == 1  # only 100
+
+
+def _make_length_assignments(taxid, lens, sample_id="sample_A", subject_id="ACC1", sstart_step=100, slen=50_000):
+    from fillet.relic_lca import ReadAssignment
+    result = []
+    for i, L in enumerate(lens):
+        result.append(ReadAssignment(
+            read_id=f"len_r{i}", sample_id=sample_id, assigned_taxid=taxid,
+            assigned_name="", assigned_rank="", posterior=1.0, entropy=0.0,
+            status="assigned", reason="", n_hits_raw=1, n_hits_used=1,
+            best_hit_taxid=taxid, best_hit_name="", best_bitscore=100.0, best_pident=99.0,
+            best_qcov=1.0, read_len=L,
+            best_subject_id=subject_id, best_sstart=i * sstart_step,
+            best_send=i * sstart_step + 49, best_slen=slen,
+        ))
+    return result
+
+
+def test_taxon_summary_length_fields_populated_from_assignments():
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    assignments = _make_length_assignments("9", [24, 26, 30, 100])
+    cfg = {"summary": {"min_direct_reads_for_output": 1}}
+    rows = summarize_assignments(tax, assignments, config=cfg)
+    bison = [r for r in rows if r.sample_id == "sample_A" and r.taxid == "9"][0]
+    assert bison.min_frag_len == 24
+    assert bison.max_frag_len == 100
+    assert bison.median_frag_len == 28.0
+    assert round(bison.frac_reads_24_30bp, 4) == 0.75
+    assert bison.short_fragment_only is False
+
+
+def test_short_fragment_only_flag_set_and_surfaced_in_flags():
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # 10 reads, all in the 24-30bp band → short_fragment_only should fire (>=0.90 threshold).
+    assignments = _make_length_assignments("9", [24, 25, 26, 27, 28, 24, 25, 26, 30, 24])
+    rows = summarize_assignments(tax, assignments)
+    bison = [r for r in rows if r.sample_id == "sample_A" and r.taxid == "9"][0]
+    assert bison.short_fragment_only is True
+    assert "short_fragment_only" in bison.flags.split(";")
+
+
+def test_short_fragment_only_flag_absent_for_normal_length_reads():
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    assignments = _make_length_assignments("9", [80, 90, 100, 110, 120, 80, 90, 100, 110, 120])
+    rows = summarize_assignments(tax, assignments)
+    bison = [r for r in rows if r.sample_id == "sample_A" and r.taxid == "9"][0]
+    assert bison.short_fragment_only is False
+    assert "short_fragment_only" not in bison.flags.split(";")
+
+
+def test_short_fragment_only_does_not_downgrade_confidence_tier():
+    """short_fragment_only is a reporting-only caveat; it must not affect confidence_tier,
+    read counts, or which taxa appear in the output (item 3 requirement)."""
+    import json
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # 25 reads well-spread across the reference (mirrors test_high_confidence_with_many_spread_reads)
+    # but all short (24-30bp), so short_fragment_only should be True alongside HIGH confidence.
+    lens = [24 + (i % 7) for i in range(25)]
+    assignments = _make_length_assignments("9", lens, sstart_step=400, slen=50_000)
+    rows_short = summarize_assignments(tax, assignments)
+    bison_short = [r for r in rows_short if r.taxid == "9"][0]
+
+    long_assignments = _make_length_assignments("9", [100] * 25, sstart_step=400, slen=50_000)
+    rows_long = summarize_assignments(tax, long_assignments)
+    bison_long = [r for r in rows_long if r.taxid == "9"][0]
+
+    assert bison_short.short_fragment_only is True
+    assert bison_long.short_fragment_only is False
+    # Same confidence tier and same read counts regardless of fragment length.
+    assert bison_short.confidence_tier == bison_long.confidence_tier == "HIGH"
+    assert bison_short.cumulative_hard_reads == bison_long.cumulative_hard_reads == 25
+
+    survival = json.loads(bison_short.length_cutoff_survival)
+    assert survival["24"] == 25
+    assert survival["50"] == 0

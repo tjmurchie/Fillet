@@ -354,6 +354,12 @@ def write_viewer_sqlite(
             "proportion_ci_high": getattr(s, "proportion_ci_high", 0.0),
             "estimated_damage_rate": getattr(s, "estimated_damage_rate", 0.0),
             "windows_capped": bool(getattr(s, "windows_capped", False)),
+            "median_frag_len": getattr(s, "median_frag_len", 0.0),
+            "min_frag_len": getattr(s, "min_frag_len", 0),
+            "max_frag_len": getattr(s, "max_frag_len", 0),
+            "frac_reads_24_30bp": getattr(s, "frac_reads_24_30bp", 0.0),
+            "short_fragment_only": bool(getattr(s, "short_fragment_only", False)),
+            "length_cutoff_survival": getattr(s, "length_cutoff_survival", "{}"),
         }
         cur.execute(
             "INSERT OR REPLACE INTO summary(taxid,sample_id,metrics_json,flags) VALUES(?,?,?,?)",
