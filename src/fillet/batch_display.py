@@ -969,18 +969,60 @@ def _eta_seconds(phase_elapsed: float, weight_done: float, weight_total: float,
 
 
 def _eta_str(phase_elapsed: float, weight_done: float, weight_total: float,
-             cur_item_elapsed: float = 0.0) -> str:
+             cur_item_elapsed: float = 0.0,
+             heuristic_hours: Optional[Tuple[float, float]] = None) -> str:
     """Elapsed-aware, work-weighted ETA string that counts DOWN between completions.
 
     ``weight_done`` / ``weight_total`` measure completed vs. total work — input
     FASTQ bytes when known (so uneven sample sizes are handled), else 1 per item.
+
+    Before any item has finished there is no real throughput to measure yet;
+    ``heuristic_hours`` (from ``_heuristic_eta_hours``, size/thread-based) fills
+    that gap with a labelled rough range instead of a bare "warming up...".
     """
     if weight_total <= 0 or weight_done >= weight_total:
         return ""
     secs = _eta_seconds(phase_elapsed, weight_done, weight_total, cur_item_elapsed)
     if secs is None:
+        if heuristic_hours is not None:
+            lo, hi = heuristic_hours
+            return f"ETA: ~{lo:.0f}-{hi:.0f}h (rough estimate, refining...)"
         return "ETA: warming up..."
     return f"ETA: ~{_fmt_elapsed(secs)}"
+
+
+# Calibration for the pre-throughput heuristic ETA (rough order-of-magnitude only —
+# real per-item throughput from _eta_seconds always takes over once available).
+# Anchored to observed Fillet Phase 8 batch wall-clock times against the full NT
+# reference (~100 threads): garg_up_bac/_damage/_bac_euk/_bac_euk_damage samples
+# (~110-120 MB gzipped input each) took 29-32 min of align+classify once the shared
+# LAST DB already existed (~0.22-0.7 GB/hr observed; we use a conservative 0.12-0.6
+# GB/hr band), while garg_up (same size, but the sample that triggers the one-time
+# shared-DB build) took 49 min — the extra time is the DB-build overhead, which
+# scales with taxonomic breadth hit, not input size, so it's modelled as a mostly
+# flat 0.5-6 hr per-batch addend instead of a per-GB term.
+_HEURISTIC_BASELINE_THREADS = 100.0
+_HEURISTIC_GB_PER_HOUR_FAST = 0.6
+_HEURISTIC_GB_PER_HOUR_SLOW = 0.12
+_HEURISTIC_DB_BUILD_HOURS_LOW = 0.5
+_HEURISTIC_DB_BUILD_HOURS_HIGH = 6.0
+
+
+def _heuristic_eta_hours(total_bytes: float, threads: int) -> Tuple[float, float]:
+    """Rough (low, high) hour estimate for a whole `fillet batch` run, from total
+    input size and thread count alone — shown only until real throughput exists.
+
+    `fillet batch` processes samples strictly sequentially (no intra-batch
+    parallel slots), so this scales the whole run by one thread-count factor
+    rather than modelling per-sample concurrency.
+    """
+    total_gb = max(0.0, total_bytes) / 1e9
+    thread_scale = min(2.0, max(0.15, threads / _HEURISTIC_BASELINE_THREADS))
+    hours_low = (_HEURISTIC_DB_BUILD_HOURS_LOW
+                 + total_gb / _HEURISTIC_GB_PER_HOUR_FAST) / thread_scale
+    hours_high = (_HEURISTIC_DB_BUILD_HOURS_HIGH
+                  + total_gb / _HEURISTIC_GB_PER_HOUR_SLOW) / thread_scale
+    return hours_low, hours_high
 
 
 def _completed_line(count_str: str, recent: List[Tuple[str, str]], avail: int) -> str:
@@ -1918,6 +1960,11 @@ class LiveBatchDisplay:
         self._weight_done: float = 0.0
         self._active_weight: float = 0.0
 
+        # Pre-throughput heuristic ETA (size + thread count only; see
+        # _heuristic_eta_hours) shown in place of "warming up..." until the
+        # first sample finishes and a real weighted ETA becomes available.
+        self._heuristic_hours: Optional[Tuple[float, float]] = None
+
         # Differential redraw cache
         self._last_lines: List[str] = []
         self._last_w: int = 0
@@ -2018,6 +2065,13 @@ class LiveBatchDisplay:
             self._sample_weights = {k: float(v) for k, v in weights.items() if v and v > 0}
             if self._phase_n_samples > 0 and self._sample_weights:
                 self._weight_total = float(sum(self._sample_weights.values()))
+
+    def set_heuristic_eta_inputs(self, total_bytes: float, threads: int) -> None:
+        """Precompute the rough pre-throughput ETA range (see _heuristic_eta_hours)
+        from total input size and thread count, for display before any sample has
+        finished and a real weighted-throughput ETA exists."""
+        with self._lock:
+            self._heuristic_hours = _heuristic_eta_hours(total_bytes, threads)
 
     def set_db_substage(self, label: str, watch: Optional[List[str]] = None) -> None:
         """Update the DB-build sub-stage label (and optionally the file(s) to watch).
@@ -2361,7 +2415,8 @@ class LiveBatchDisplay:
             # ETA is scoped to the current sample phase (when it will finish) and is
             # elapsed-aware, so it counts down between completions rather than freezing.
             cur_item_elapsed = (now - self._active_t0) if (self._active_lib_id and self._active_t0) else 0.0
-            g_eta = _eta_str(ph_elapsed, self._weight_done, self._weight_total, cur_item_elapsed)
+            g_eta = _eta_str(ph_elapsed, self._weight_done, self._weight_total, cur_item_elapsed,
+                              heuristic_hours=self._heuristic_hours)
             g_line = (
                 f"  {'Total':<7}[{g_bar}]  {self._global_done}/{self._global_n}"
                 f"  elapsed: {_fmt_elapsed(g_elapsed)}"
@@ -2410,7 +2465,8 @@ class LiveBatchDisplay:
         elapsed = now - self._global_start
         ph_elapsed = now - self._phase_start
         cur_item_elapsed = (now - self._active_t0) if (self._active_lib_id and self._active_t0) else 0.0
-        eta = _eta_str(ph_elapsed, self._weight_done, self._weight_total, cur_item_elapsed)
+        eta = _eta_str(ph_elapsed, self._weight_done, self._weight_total, cur_item_elapsed,
+                        heuristic_hours=self._heuristic_hours)
         cur = self._active_idx if (self._active_lib_id and self._active_idx) else self._phase_done
         cur = min(max(cur, 0), self._phase_n_samples)
         bar = _mini_bar(cur, self._phase_n_samples, width=18)

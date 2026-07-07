@@ -668,6 +668,15 @@ def run_batch_pipeline(
             _sample_weights[_s["library_id"]] = _bytes
     if _sample_weights:
         display.set_sample_weights(_sample_weights)
+    _total_input_bytes = sum(_sample_weights.values())
+    display.set_heuristic_eta_inputs(_total_input_bytes, threads)
+    if _total_input_bytes > 0:
+        from .batch_display import _heuristic_eta_hours
+        _h_lo, _h_hi = _heuristic_eta_hours(_total_input_bytes, threads)
+        print(f"  Rough total-batch estimate: ~{_h_lo:.0f}-{_h_hi:.0f} hours  "
+              f"({_total_input_bytes / 1e9:.2f} GB input, {n_samples} sample(s), {threads} threads — "
+              f"heuristic only, refines automatically once processing begins)")
+        print()
     display.start()
 
     # ═══════════════════════════════════════════════════════════════════════════

@@ -1,7 +1,7 @@
 """Tests for the size-weighted, elapsed-aware batch ETA (fixes the 'frozen ETA'
 between sample completions)."""
 
-from fillet.batch_display import _eta_seconds, _eta_str, LiveBatchDisplay
+from fillet.batch_display import _eta_seconds, _eta_str, _heuristic_eta_hours, LiveBatchDisplay
 
 
 class TestEtaSeconds:
@@ -55,6 +55,51 @@ class TestEtaStr:
         s = _eta_str(100.0, 2.0, 4.0, cur_item_elapsed=0.0)
         assert s.startswith("ETA: ~") and "warming" not in s
 
+    def test_heuristic_range_replaces_warming_up_before_completion(self):
+        s = _eta_str(30.0, 0.0, 4.0, heuristic_hours=(2.0, 10.0))
+        assert "warming" not in s
+        assert "2-10h" in s
+
+    def test_real_throughput_overrides_heuristic_once_available(self):
+        # Once an item has finished, the real weighted ETA wins even if a
+        # heuristic range was also supplied.
+        s = _eta_str(100.0, 2.0, 4.0, cur_item_elapsed=0.0, heuristic_hours=(2.0, 10.0))
+        assert s.startswith("ETA: ~") and "rough estimate" not in s
+
+
+class TestHeuristicEtaHours:
+    def test_more_input_gives_longer_estimate(self):
+        small_lo, small_hi = _heuristic_eta_hours(total_bytes=1e8, threads=100)
+        big_lo, big_hi = _heuristic_eta_hours(total_bytes=1e11, threads=100)
+        assert big_lo > small_lo
+        assert big_hi > small_hi
+
+    def test_low_bound_never_exceeds_high_bound(self):
+        for total_bytes in (0.0, 1e6, 1e9, 1e12):
+            for threads in (1, 16, 100, 400):
+                lo, hi = _heuristic_eta_hours(total_bytes, threads)
+                assert lo <= hi
+
+    def test_more_threads_shrinks_estimate(self):
+        lo_slow, hi_slow = _heuristic_eta_hours(total_bytes=1e10, threads=20)
+        lo_fast, hi_fast = _heuristic_eta_hours(total_bytes=1e10, threads=200)
+        assert lo_fast < lo_slow
+        assert hi_fast < hi_slow
+
+    def test_zero_bytes_still_returns_finite_positive_hours(self):
+        # A batch with no readable input files (stat() failures) shouldn't blow up
+        # or return a nonsensical estimate — just the flat DB-build-only floor.
+        lo, hi = _heuristic_eta_hours(total_bytes=0.0, threads=100)
+        assert 0.0 < lo <= hi < float("inf")
+
+    def test_extreme_thread_counts_dont_blow_up(self):
+        # Thread scaling is clamped, so absurd thread counts can't collapse the
+        # estimate to ~0 or make a tiny thread count blow it up to infinity.
+        lo_hi_threads, hi_hi_threads = _heuristic_eta_hours(total_bytes=1e10, threads=100_000)
+        lo_lo_threads, hi_lo_threads = _heuristic_eta_hours(total_bytes=1e10, threads=1)
+        assert lo_hi_threads > 0.0
+        assert hi_lo_threads < float("inf")
+
 
 class TestDisplayWeightAccounting:
     def test_weighted_phase_tracks_completed_size(self):
@@ -99,6 +144,17 @@ class TestDisplayWeightAccounting:
         disp.set_phase(1, 3, "Screen", n_samples=2)
         disp.sample_starting(1, "unlisted")
         assert disp._active_weight == 200.0  # mean, not zero
+
+    def test_heuristic_eta_inputs_populate_and_feed_the_footer(self):
+        disp = LiveBatchDisplay(n_samples=1, global_total=1, verbose=False)
+        assert disp._heuristic_hours is None
+        disp.set_heuristic_eta_inputs(total_bytes=1e9, threads=100)
+        assert disp._heuristic_hours is not None
+        lo, hi = disp._heuristic_hours
+        assert 0.0 < lo <= hi
+        disp.set_phase(1, 3, "Screen", n_samples=1)
+        line = next(ln for ln in disp._build_footer_lines(160) if "Total" in ln)
+        assert "rough estimate" in line
 
 
 class TestStageIndexMatchesLog:
