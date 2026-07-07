@@ -1,6 +1,7 @@
 """AlignmentViewerPanel — pairwise BLAST alignment viewer for Fillet GUI."""
 from __future__ import annotations
 
+import json
 from typing import Dict, List, Optional
 
 try:
@@ -8,7 +9,7 @@ try:
         QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
         QTableWidget, QTableWidgetItem, QLabel, QLineEdit,
         QTextEdit, QPushButton, QHeaderView, QAbstractItemView,
-        QApplication, QDoubleSpinBox,
+        QApplication, QDoubleSpinBox, QSlider,
     )
     from qtpy.QtGui import QFont, QBrush, QColor
     from qtpy.QtCore import Qt, Signal, QThread, QObject
@@ -16,6 +17,9 @@ except ImportError:
     raise
 
 from .main_window import C_BG, C_TEXT, C_DIM, C_RED, C_GREEN, C_BLUE, C_YELLOW, C_ORANGE, SAMPLE_PALETTE
+from .coverage_panel import _coverage_score
+
+_LENGTH_SLIDER_MAX_DEFAULT = 150
 
 
 # ─── Damage pattern computation ───────────────────────────────────────────────
@@ -162,6 +166,54 @@ def _render_length_histogram_html(reads: List[dict]) -> str:
         f"<span style='font-size:8pt; color:{DIM};'>Lengths (n={n}, mean={mean_len}bp):</span>"
         f"<table cellpadding='0' cellspacing='0'>"
         f"<tr>{''.join(cells)}</tr>"
+        f"<tr>{label_cells}</tr>"
+        f"</table>"
+    )
+
+
+def _render_cutoff_survival_html(survival: Dict[str, int]) -> str:
+    """Render TaxonSummary.length_cutoff_survival as an HTML bar chart.
+
+    survival: {"<cutoff_bp>": reads_surviving_at_that_min_length}, as produced by
+    relic_lca._fragment_length_stats(). Shows how fragile/robust the taxon's read
+    support is to a stricter post-hoc minimum-length cutoff.
+    """
+    if not survival:
+        return "<span style='color:#8b949e; font-size:8pt;'>No cutoff-survival data</span>"
+
+    items = sorted(survival.items(), key=lambda kv: int(kv[0]))
+    counts = [int(c) for _, c in items]
+    labels = [str(k) for k, _ in items]
+    max_count = max(counts) if counts else 1
+    bar_max_h = 30
+    bar_w = 20
+    col = "#bc8cff"
+    DIM = "#8b949e"
+
+    cells = []
+    for count in counts:
+        bar_h = max(1, int(bar_max_h * count / max_count)) if max_count and count > 0 else 0
+        space_h = bar_max_h - bar_h
+        cells.append(
+            f"<td style='width:{bar_w}px; padding:0 1px; vertical-align:bottom;'>"
+            f"<table width='{bar_w}' cellpadding='0' cellspacing='0'>"
+            f"<tr><td style='height:{space_h}px;'></td></tr>"
+            f"<tr><td style='height:{bar_h}px; background:{col};'></td></tr>"
+            f"</table></td>"
+        )
+    label_cells = "".join(
+        f"<td style='text-align:center; font-size:6pt; color:{DIM}; padding:0 1px;'>{lbl}</td>"
+        for lbl in labels
+    )
+    count_cells = "".join(
+        f"<td style='text-align:center; font-size:6pt; color:{DIM}; padding:0 1px;'>{c}</td>"
+        for c in counts
+    )
+    return (
+        f"<span style='font-size:8pt; color:{DIM};'>Reads surviving at min-length cutoff (bp):</span>"
+        f"<table cellpadding='0' cellspacing='0'>"
+        f"<tr>{''.join(cells)}</tr>"
+        f"<tr>{count_cells}</tr>"
         f"<tr>{label_cells}</tr>"
         f"</table>"
     )
@@ -421,6 +473,10 @@ class AlignmentViewerPanel(QWidget):
         self._min_damage_filter: float = 0.0
         self._db = None   # set by load_reads; used by find_by_id
         self._total_fetched: int = 0
+        # Fragment-length preview state: taxon-level metrics arrive independently of
+        # (and faster than) the per-read table load, so they're tracked separately.
+        self._taxon_metrics: dict = {}
+        self._min_len_cutoff: int = 0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -534,7 +590,64 @@ class AlignmentViewerPanel(QWidget):
         )
         splitter.addWidget(self._aln_view)
 
-        splitter.setSizes([300, 220])
+        # Bottom-most: fragment-length preview (histogram, live min-length slider,
+        # cutoff-survival curve). Independent of the read-id/damage filters above —
+        # it always summarises this taxon's full loaded read set.
+        length_section = QWidget()
+        len_lay = QVBoxLayout(length_section)
+        len_lay.setContentsMargins(2, 2, 2, 2)
+        len_lay.setSpacing(2)
+
+        len_hdr = QHBoxLayout()
+        self._len_title = QLabel("Fragment length")
+        self._len_title.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic; font-size: 8pt;")
+        len_hdr.addWidget(self._len_title)
+        self._short_frag_lbl = QLabel("")
+        self._short_frag_lbl.setStyleSheet("color: #c8a010; font-size: 8pt; font-weight: bold;")
+        self._short_frag_lbl.setToolTip(
+            "short_fragment_only: >=90% of this taxon's direct reads fall in the "
+            "24-30bp band — the least-resolvable length range. Informational only; "
+            "does not affect confidence_tier or composite_authenticity."
+        )
+        self._short_frag_lbl.hide()
+        len_hdr.addWidget(self._short_frag_lbl)
+        len_hdr.addStretch()
+        len_lay.addLayout(len_hdr)
+
+        slider_row = QHBoxLayout()
+        slider_lbl = QLabel("Min length cutoff:")
+        slider_lbl.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
+        slider_row.addWidget(slider_lbl)
+        self._len_slider = QSlider(Qt.Horizontal)
+        self._len_slider.setRange(0, _LENGTH_SLIDER_MAX_DEFAULT)
+        self._len_slider.setValue(0)
+        self._len_slider.setEnabled(False)
+        self._len_slider.setFixedWidth(220)
+        self._len_slider.setToolTip(
+            "Client-side preview only: re-filters the reads already loaded for this "
+            "taxon by read_len and recomputes survivor count and mean breadth.\n"
+            "Does not re-run alignment, LCA, or touch the underlying database."
+        )
+        self._len_slider.valueChanged.connect(self._on_length_slider_changed)
+        slider_row.addWidget(self._len_slider)
+        self._len_stats_lbl = QLabel("")
+        self._len_stats_lbl.setStyleSheet(f"color: {C_TEXT.name()}; font-size: 8pt;")
+        slider_row.addWidget(self._len_stats_lbl)
+        slider_row.addStretch()
+        len_lay.addLayout(slider_row)
+
+        charts_row = QHBoxLayout()
+        self._len_hist_lbl = QLabel("")
+        self._len_hist_lbl.setTextFormat(Qt.RichText)
+        charts_row.addWidget(self._len_hist_lbl)
+        self._len_survival_lbl = QLabel("")
+        self._len_survival_lbl.setTextFormat(Qt.RichText)
+        charts_row.addWidget(self._len_survival_lbl)
+        charts_row.addStretch()
+        len_lay.addLayout(charts_row)
+
+        splitter.addWidget(length_section)
+        splitter.setSizes([300, 200, 110])
 
     # ─── Public API ───────────────────────────────────────────────────────────
 
@@ -586,6 +699,35 @@ class AlignmentViewerPanel(QWidget):
         self._thread = None
         self._worker = None
 
+    def set_taxon_metrics(self, metrics: dict) -> None:
+        """Update the taxon-level fragment-length summary (median/min/max, cutoff-survival
+        curve, short_fragment_only) from the node's precomputed metrics.
+
+        Called on every tree selection change — cheap, no DB access — independent of
+        (and typically arrives before) the per-read table load triggered by load_reads().
+        """
+        self._taxon_metrics = dict(metrics or {})
+        self._short_frag_lbl.setVisible(bool(self._taxon_metrics.get("short_fragment_only")))
+        self._short_frag_lbl.setText(
+            "⚑ short_fragment_only (≥90% of reads 24–30bp)"
+            if self._taxon_metrics.get("short_fragment_only") else ""
+        )
+        median = self._taxon_metrics.get("median_frag_len")
+        lo = self._taxon_metrics.get("min_frag_len")
+        hi = self._taxon_metrics.get("max_frag_len")
+        if median:
+            self._len_title.setText(
+                f"Fragment length  (median {float(median):.0f}bp, range {int(lo or 0)}-{int(hi or 0)}bp)"
+            )
+        else:
+            self._len_title.setText("Fragment length")
+        survival_raw = self._taxon_metrics.get("length_cutoff_survival") or "{}"
+        try:
+            survival = json.loads(survival_raw) if isinstance(survival_raw, str) else dict(survival_raw)
+        except (ValueError, TypeError):
+            survival = {}
+        self._len_survival_lbl.setText(_render_cutoff_survival_html(survival))
+
     def clear(self) -> None:
         """Clear all data and show placeholder state."""
         try:
@@ -601,11 +743,23 @@ class AlignmentViewerPanel(QWidget):
         self._taxon_name = ""
         self._min_damage_filter = 0.0
         self._total_fetched = 0
+        self._taxon_metrics = {}
+        self._min_len_cutoff = 0
         self._table.setRowCount(0)
         self._aln_view.clear()
         self._count_label.setText("No reads loaded")
         self._filter_edit.clear()
         self._dmg_spin.setValue(0.0)
+        self._len_slider.blockSignals(True)
+        self._len_slider.setValue(0)
+        self._len_slider.setRange(0, _LENGTH_SLIDER_MAX_DEFAULT)
+        self._len_slider.setEnabled(False)
+        self._len_slider.blockSignals(False)
+        self._len_stats_lbl.setText("")
+        self._len_hist_lbl.setText("")
+        self._len_survival_lbl.setText("")
+        self._len_title.setText("Fragment length")
+        self._short_frag_lbl.hide()
 
     # ─── Slots ────────────────────────────────────────────────────────────────
 
@@ -614,7 +768,54 @@ class AlignmentViewerPanel(QWidget):
         self._reads = reads
         self._total_fetched = total_fetched
         self._apply_filter(self._filter_edit.text())
+        lens = [int(r.get("read_len") or 0) for r in reads if r.get("read_len")]
+        slider_max = max(_LENGTH_SLIDER_MAX_DEFAULT, max(lens)) if lens else _LENGTH_SLIDER_MAX_DEFAULT
+        self._len_slider.blockSignals(True)
+        self._len_slider.setRange(0, slider_max)
+        self._len_slider.setValue(0)
+        self._len_slider.blockSignals(False)
+        self._len_slider.setEnabled(bool(reads))
+        self._min_len_cutoff = 0
+        self._update_length_preview()
         self.load_finished.emit()
+
+    def _on_length_slider_changed(self, value: int) -> None:
+        self._min_len_cutoff = value
+        self._update_length_preview()
+
+    def _update_length_preview(self) -> None:
+        """Client-side-only recompute of survivor count/pct and mean breadth from the
+        reads already loaded for this taxon, filtered by the slider's min-length cutoff.
+
+        Never re-queries the database, re-runs alignment, or touches LCA/scoring —
+        pure re-filtering of read_len (and, for breadth, best_subject_id/sstart/send/slen)
+        values already sitting in self._reads.
+        """
+        total = len(self._reads)
+        threshold = self._min_len_cutoff
+        kept = [r for r in self._reads if int(r.get("read_len") or 0) >= threshold]
+        self._len_hist_lbl.setText(_render_length_histogram_html(kept))
+
+        if total == 0:
+            self._len_stats_lbl.setText("")
+            return
+
+        subjects: Dict[str, dict] = {}
+        for r in kept:
+            sid = r.get("best_subject_id") or ""
+            a, b = r.get("best_sstart"), r.get("best_send")
+            if not sid or not a or not b:
+                continue
+            subj = subjects.setdefault(sid, {"slen": r.get("best_slen") or 0, "intervals": []})
+            subj["intervals"].append({"a": min(a, b), "b": max(a, b)})
+        _, mean_breadth, _ = _coverage_score(list(subjects.values())) if subjects else (0.0, 0.0, 0.0)
+
+        n_kept = len(kept)
+        pct = 100.0 * n_kept / total
+        breadth_note = f"  ·  mean breadth {mean_breadth:.3f}" if subjects else ""
+        self._len_stats_lbl.setText(
+            f"{n_kept:,} / {total:,} reads survive ({pct:.0f}%){breadth_note}"
+        )
 
     def _on_load_error(self, msg: str) -> None:
         self._count_label.setText(f"Error: {msg}")

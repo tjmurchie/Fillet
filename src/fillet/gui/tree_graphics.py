@@ -1952,6 +1952,7 @@ class TaxonGraphicsTree(QGraphicsView):
         "stack_concentration": "reads pile on one locus — possible contamination or mis-assembly",
         "conflicted": "significant fraction of reads assigned ambiguously",
         "missing_damage": "no deamination signal despite being classified as ancient",
+        "short_fragment_only": "≥90% of reads are 24-30bp — least-resolvable length band",
     }
 
     @staticmethod

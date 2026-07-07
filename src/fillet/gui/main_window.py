@@ -7354,6 +7354,8 @@ class FilletMainWindow(QMainWindow):
             self._analysis_panel.set_selection([taxid] if taxid else [])
             if self._db is not None and hasattr(self, "_auth_panel"):
                 self._auth_panel.load_node(node)
+            if hasattr(self, "_aln_panel"):
+                self._aln_panel.set_taxon_metrics(m)
 
         QTimer.singleShot(0, _slow_updates)
 
