@@ -994,9 +994,25 @@ def run_batch_pipeline(
                 reads_done = sample_result.get("reads_assigned", 0) or 0
                 taxa_done = sample_result.get("taxa_with_reads", 0) or 0
                 if verbose:
+                    # Phase 1's per-sample block prints raw/trimmed/merged/dedup
+                    # counts; the Phase 3 completion line previously showed only
+                    # "reads assigned / taxa" even though the pipeline already
+                    # computes reads_unassigned/pct_assigned/mean_damage_score for
+                    # batch_stats.tsv -- surface them here too instead of only in
+                    # the post-hoc TSV.
+                    _extra = [f"{reads_done:,} reads assigned", f"{taxa_done:,} taxa"]
+                    _unassigned = sample_result.get("reads_unassigned")
+                    if _unassigned is not None:
+                        _extra.append(f"{int(_unassigned):,} unassigned")
+                    _pct = sample_result.get("pct_assigned")
+                    if _pct is not None:
+                        _extra.append(f"{_pct:.1f}% assigned")
+                    _dmg = sample_result.get("mean_damage_score")
+                    if _dmg is not None:
+                        _extra.append(f"damage={_dmg:.3f}")
                     print(f"  └─ ✓  {lib_id}  "
                           f"[{_fmt_elapsed(_sample_elapsed)}]  "
-                          f"{reads_done:,} reads assigned  ·  {taxa_done:,} taxa")
+                          + "  ·  ".join(_extra))
                 display.sample_done(lib_id, _sample_elapsed,
                                     reads=reads_done, taxa=taxa_done)
                 results.append({"library_id": lib_id, "status": "complete", **sample_result})
@@ -1162,9 +1178,25 @@ def run_batch_pipeline(
                 reads_done = sample_result.get("reads_assigned", 0) or 0
                 taxa_done = sample_result.get("taxa_with_reads", 0) or 0
                 if verbose:
+                    # Phase 1's per-sample block prints raw/trimmed/merged/dedup
+                    # counts; the Phase 3 completion line previously showed only
+                    # "reads assigned / taxa" even though the pipeline already
+                    # computes reads_unassigned/pct_assigned/mean_damage_score for
+                    # batch_stats.tsv -- surface them here too instead of only in
+                    # the post-hoc TSV.
+                    _extra = [f"{reads_done:,} reads assigned", f"{taxa_done:,} taxa"]
+                    _unassigned = sample_result.get("reads_unassigned")
+                    if _unassigned is not None:
+                        _extra.append(f"{int(_unassigned):,} unassigned")
+                    _pct = sample_result.get("pct_assigned")
+                    if _pct is not None:
+                        _extra.append(f"{_pct:.1f}% assigned")
+                    _dmg = sample_result.get("mean_damage_score")
+                    if _dmg is not None:
+                        _extra.append(f"damage={_dmg:.3f}")
                     print(f"  └─ ✓  {lib_id}  "
                           f"[{_fmt_elapsed(_sample_elapsed)}]  "
-                          f"{reads_done:,} reads assigned  ·  {taxa_done:,} taxa")
+                          + "  ·  ".join(_extra))
                 display.sample_done(lib_id, _sample_elapsed,
                                     reads=reads_done, taxa=taxa_done)
                 results.append({"library_id": lib_id, "status": "complete", **sample_result})
@@ -1342,10 +1374,13 @@ def run_batch_pipeline(
             print(f"  Compare:  {merged_sqlite}")
             print(f"  Open GUI: fillet gui {merged_sqlite}")
         bar = _mini_bar(n_complete, n_samples, width=28)
+        # RAM only, not CPU: _cpu_str() needs a warm process-cache across repeated
+        # calls to report a meaningful delta (see its docstring) -- a fresh
+        # one-shot call here would always read "0%", which is as misleading as
+        # the system-wide-average bug that _cpu_str was built to fix in the
+        # live footer. Not worth threading a cache through for a single print.
         ram = _ram_str()
-        cpu = _cpu_str()
-        extra = "  ".join(filter(None, [ram, cpu]))
-        print(f"  {bar}  {extra}" if extra else f"  {bar}")
+        print(f"  {bar}  {ram}" if ram else f"  {bar}")
         print(sep)
         print()
         stats.print_summary()
