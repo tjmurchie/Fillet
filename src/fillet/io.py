@@ -84,16 +84,20 @@ def parse_columns(columns: str | Sequence[str] | None) -> List[str]:
     return list(columns)
 
 
+_TAXID_PLACEHOLDERS = {"N/A", "NA", "0", "-"}
+
+
 def first_taxid(raw: str | None) -> Optional[str]:
     if raw is None:
         return None
     raw = str(raw).strip()
-    if not raw or raw in {"N/A", "NA", "0", "-"}:
+    if not raw:
         return None
-    for sep in [";", ","]:
-        if sep in raw:
-            raw = raw.split(sep, 1)[0].strip()
-    return raw or None
+    for part in raw.replace(";", ",").split(","):
+        part = part.strip()
+        if part and part not in _TAXID_PLACEHOLDERS:
+            return part
+    return None
 
 
 def all_taxids(raw: str | None) -> List[str]:
@@ -105,10 +109,10 @@ def all_taxids(raw: str | None) -> List[str]:
     if raw is None:
         return []
     raw = str(raw).strip()
-    if not raw or raw in {"N/A", "NA", "0", "-", ""}:
+    if not raw:
         return []
     parts = raw.replace(";", ",").split(",")
-    return [p.strip() for p in parts if p.strip() and p.strip() not in {"0", "N/A", "NA", "-"}]
+    return [p.strip() for p in parts if p.strip() and p.strip() not in _TAXID_PLACEHOLDERS]
 
 
 def read_fasta_lengths(path: str | Path | None) -> Dict[str, int]:

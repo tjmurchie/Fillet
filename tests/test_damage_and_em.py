@@ -611,6 +611,11 @@ def test_first_taxid_na_returns_none():
 def test_first_taxid_empty_string_returns_none():
     assert first_taxid("") is None
 
+def test_first_taxid_skips_leading_placeholder():
+    """A placeholder ('0') before a real taxid must be skipped, not returned as-is."""
+    assert first_taxid("0;9606") == "9606"
+    assert first_taxid("N/A,9606") == "9606"
+
 
 # ---------------------------------------------------------------------------
 # parse_columns
