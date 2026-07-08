@@ -1063,7 +1063,8 @@ def _heuristic_eta_hours(total_bytes: float, threads: int) -> Tuple[float, float
 
 
 def _overall_remaining_str(heuristic_hours: Optional[Tuple[float, float]],
-                            global_elapsed_seconds: float) -> str:
+                            global_elapsed_seconds: float,
+                            global_done: int = 0, global_n: int = 0) -> str:
     """Whole-batch remaining-time range for the Total row: the size/thread
     heuristic's (low, high) hours minus elapsed time so far, floored at 0.
 
@@ -1073,8 +1074,14 @@ def _overall_remaining_str(heuristic_hours: Optional[Tuple[float, float]],
     Once elapsed time exceeds the low bound, the range collapses toward the
     high bound alone (still running, past the optimistic case) rather than
     showing a nonsensical negative or frozen number.
+
+    global_done/global_n let the caller report actual completion: a batch that
+    finished FASTER than even the heuristic's optimistic low bound must not
+    still claim "N hours remaining" once every sample is done.
     """
     if heuristic_hours is None:
+        return ""
+    if global_n > 0 and global_done >= global_n:
         return ""
     lo, hi = heuristic_hours
     elapsed_h = global_elapsed_seconds / 3600.0
@@ -2373,12 +2380,6 @@ class LiveBatchDisplay:
         self._tty_out.write("\033[1;1H")
         self._tty_out.flush()
 
-    def _update_scroll_region(self) -> None:
-        """Re-establish scroll region (handles terminal resize)."""
-        w, rows = self._terminal_size()
-        self._scroll_bottom = max(10, rows - FOOTER_HEIGHT)
-        self._tty_out.write(f"\033[1;{self._scroll_bottom}r")
-
     # ── Footer rendering ──────────────────────────────────────────────────────
 
     def _draw_footer(self, final: bool = False) -> None:
@@ -2515,7 +2516,8 @@ class LiveBatchDisplay:
             # size/threads), NOT the current-phase ETA above — the "Total" row tracks
             # cross-phase progress (screen+build+align+classify), and a phase-scoped
             # throughput figure has no bearing on phases that haven't started yet.
-            g_eta = _overall_remaining_str(self._heuristic_hours, g_elapsed)
+            g_eta = _overall_remaining_str(self._heuristic_hours, g_elapsed,
+                                            self._global_done, self._global_n)
             g_line = (
                 f"  {'Total':<7}[{g_bar}]  {self._global_done}/{self._global_n}"
                 f"  elapsed: {_fmt_elapsed(g_elapsed)}"
@@ -2566,7 +2568,8 @@ class LiveBatchDisplay:
         cur_item_elapsed = (now - self._active_t0) if (self._active_lib_id and self._active_t0) else 0.0
         eta = _eta_str(ph_elapsed, self._weight_done, self._weight_total, cur_item_elapsed,
                         heuristic_hours=None)
-        overall = _overall_remaining_str(self._heuristic_hours, elapsed)
+        overall = _overall_remaining_str(self._heuristic_hours, elapsed,
+                                          self._global_done, self._global_n)
         cur = self._active_idx if (self._active_lib_id and self._active_idx) else self._phase_done
         cur = min(max(cur, 0), self._phase_n_samples)
         bar = _mini_bar(cur, self._phase_n_samples, width=18)

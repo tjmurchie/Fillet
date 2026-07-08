@@ -384,6 +384,21 @@ class TestOverallRemainingStr:
         assert "-" not in s or "past" in s.lower()
         assert "past" in s.lower()
 
+    def test_empty_when_batch_actually_complete(self):
+        # Regression (found in a second-pass review): a batch that finished
+        # FASTER than even the heuristic's optimistic low bound must not keep
+        # claiming "N hours remaining" once every sample is actually done --
+        # global_done/global_n say the batch is finished, so this must defer
+        # to that over the heuristic's own math.
+        s = _overall_remaining_str((0.5, 6.0), global_elapsed_seconds=1.0,
+                                    global_done=2, global_n=2)
+        assert s == ""
+
+    def test_shows_estimate_when_not_yet_complete(self):
+        s = _overall_remaining_str((0.5, 6.0), global_elapsed_seconds=1.0,
+                                    global_done=1, global_n=2)
+        assert s != ""
+
 
 class TestStageVsTotalRowEtaScope:
     """Regression test for the reported bug: the Total row (cross-phase 6/14
