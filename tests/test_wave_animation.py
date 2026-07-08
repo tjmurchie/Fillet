@@ -854,7 +854,13 @@ class TestFooterResizeClearsStaleRows:
     rows get cleared, that stale content survives and scrolls up into the visible
     log as real output prints — looking like leftover animation fragments stuck in
     the log, even though the footer itself (redrawn fresh every refresh) looks
-    correct again moments later. Live-reported bug, 2026-07-08."""
+    correct again moments later. Live-reported bug, 2026-07-08.
+
+    Must clear via per-row \\033[2K, never \\033[J (erase-to-end-of-screen): \\033[J
+    is interpreted by the real terminal using ITS actual size, not the `rows` this
+    function read: a bad or stale read here (e.g. from attach/detach through
+    `screen`) makes \\033[J wipe far more than the footer -- live-reported recurrence,
+    2026-07-08, wiped most of the visible log after a spurious resize detection."""
 
     def _make_disp(self, tmp_path):
         from fillet.batch_display import LiveBatchDisplay
@@ -883,10 +889,18 @@ class TestFooterResizeClearsStaleRows:
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
         disp._draw_footer()
         assert disp._scroll_bottom == 52
-        clear_cmd = next(w for w in writes if "\033[J" in w)
-        assert clear_cmd.startswith("\033[33;1H"), (
-            f"resize-clear must start at the OLD footer's first row (33), not the new "
-            f"footer's (53), or stale content between them survives: {clear_cmd!r}"
+        assert not any("\033[J" in w for w in writes), (
+            "resize-clear must never use \\033[J (erase-to-end-of-screen) -- a bad "
+            "terminal-size read would make it wipe real log content, not just the "
+            f"footer: {writes!r}"
+        )
+        cleared_rows = {
+            int(w.split(";")[0][2:]) for w in writes if w.endswith("\033[2K")
+        }
+        assert cleared_rows == set(range(33, 61)), (
+            f"must clear every row from the OLD footer's first row (33) through the "
+            f"NEW footer's last row (60), or stale content between them survives: "
+            f"{sorted(cleared_rows)}"
         )
 
     def test_clear_uses_smaller_of_old_and_new_scroll_bottom_on_shrink(self, tmp_path, monkeypatch):
@@ -901,10 +915,13 @@ class TestFooterResizeClearsStaleRows:
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
         disp._draw_footer()
         assert disp._scroll_bottom == 32
-        clear_cmd = next(w for w in writes if "\033[J" in w)
+        assert not any("\033[J" in w for w in writes)
+        cleared_rows = {
+            int(w.split(";")[0][2:]) for w in writes if w.endswith("\033[2K")
+        }
         # Shrinking: new scroll_bottom (32) is already the smaller one, so this case
         # was never broken -- kept as a companion sanity check.
-        assert clear_cmd.startswith("\033[33;1H")
+        assert cleared_rows == set(range(33, 61))
 
 
 class TestSetupScrollRegionParksCursorAtBottom:

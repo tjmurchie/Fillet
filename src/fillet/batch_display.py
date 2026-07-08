@@ -2565,21 +2565,32 @@ class LiveBatchDisplay:
         scroll_bottom = max(10, rows - FOOTER_HEIGHT)
 
         # On first call or terminal resize: re-establish scroll region and force full redraw.
-        # Must clear from the SMALLER of the old and new scroll_bottom, not just the new
-        # one: if the terminal got taller, rows between the old and new scroll_bottom were
-        # the OLD footer's territory (already holding rendered content, e.g. wave-animation
-        # glyphs) and are about to become part of the scrolling region. Clearing only the
-        # new footer's rows leaves that stale content sitting there, where it then scrolls
-        # up into the visible log as real output is printed — looking exactly like leftover
-        # animation fragments stuck in the log, even though the footer itself (which redraws
-        # fresh every refresh) looks correct again moments later.
+        # Must clear both the OLD and NEW footer's rows, not just the new one: if the
+        # terminal got taller, rows between the old and new scroll_bottom were the OLD
+        # footer's territory (already holding rendered content, e.g. wave-animation
+        # glyphs) and are about to become part of the scrolling region; leaving that
+        # stale content sitting there makes it scroll up into the visible log as real
+        # output is printed.
+        #
+        # Deliberately never use \033[J (erase-to-end-of-screen) here: it erases based
+        # on the REAL terminal's current size, not the `rows` this function just read.
+        # If that read was stale or wrong even briefly (attach/detach through `screen`,
+        # a transient tty query failure — see _terminal_size()'s fallback path), the
+        # computed clear-from row can land far short of the real screen, and \033[J
+        # then wipes everything below it: the live log, not just the footer. Clearing
+        # each footer row individually with \033[2K bounds the damage to exactly the
+        # rows this function knows are footer territory, even if its size read was bad.
         if scroll_bottom != self._scroll_bottom or w != self._last_w:
-            clear_from = min(self._scroll_bottom, scroll_bottom) + 1
+            old_bottom = self._scroll_bottom
             self._scroll_bottom = scroll_bottom
             self._last_w = w
             self._last_lines = []
+            self._tty_out.write("\033[r")  # unrestrict before touching row ranges outside the old region
+            lo = min(old_bottom, scroll_bottom) + 1
+            hi = max(old_bottom, scroll_bottom) + FOOTER_HEIGHT
+            for row in range(lo, hi + 1):
+                self._tty_out.write(f"\033[{row};1H\033[2K")
             self._tty_out.write(f"\033[1;{scroll_bottom}r")
-            self._tty_out.write(f"\033[{clear_from};1H\033[J")
             self._tty_out.write(f"\033[{scroll_bottom};1H")
 
         lines = self._build_footer_lines(w, final=final)
