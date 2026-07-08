@@ -905,3 +905,37 @@ class TestFooterResizeClearsStaleRows:
         # Shrinking: new scroll_bottom (32) is already the smaller one, so this case
         # was never broken -- kept as a companion sanity check.
         assert clear_cmd.startswith("\033[33;1H")
+
+
+class TestSetupScrollRegionParksCursorAtBottom:
+    """_setup_scroll_region() runs once, AFTER the (unrestricted, full-screen-height)
+    startup banner has already scrolled the terminal -- the visible rows at that point
+    hold the banner's TAIL, not its start. Positioning the cursor at row 1 and letting
+    subsequent print()s begin there overwrites that visible tail via direct cursor
+    addressing instead of a real scroll, so the overwritten lines never reach
+    scrollback -- they're just gone, mixed with whatever new content follows. Verified
+    by direct reproduction in a live screen session, 2026-07-08: banner content from
+    partway through the Samples list onward was replaced by blank rows once regular
+    per-sample logging started. Cursor must park at the BOTTOM of the scroll region so
+    the next newline triggers a genuine scroll instead."""
+
+    def test_cursor_parked_at_scroll_bottom_not_row_one(self, monkeypatch):
+        from fillet.batch_display import LiveBatchDisplay
+
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        writes: list = []
+        disp._tty_out = type("FakeTTY", (), {
+            "write": lambda self, s: writes.append(s),
+            "flush": lambda self: None,
+        })()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+
+        disp._setup_scroll_region()
+
+        assert disp._scroll_bottom == 32
+        last_cursor_move = writes[-1]
+        assert last_cursor_move == "\033[32;1H", (
+            f"must park the cursor at the scroll region's LAST row (32;1H) so the next "
+            f"newline scrolls naturally; got {last_cursor_move!r} instead"
+        )

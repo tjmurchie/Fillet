@@ -2542,8 +2542,22 @@ class LiveBatchDisplay:
         self._tty_out.write(f"\033[1;{self._scroll_bottom}r")
         # Clear footer area
         self._tty_out.write(f"\033[{self._scroll_bottom + 1};1H\033[J")
-        # Return cursor to top of scroll region
-        self._tty_out.write("\033[1;1H")
+        # Position the cursor at the BOTTOM of the new scroll region, not the top.
+        # By this point the startup banner (print_batch_header/print_tools_section,
+        # printed with no scroll region in effect) has already scrolled the terminal
+        # using the FULL screen height — the visible rows above this call hold the
+        # banner's tail, not its start. Moving to row 1 and letting subsequent
+        # print()s begin there OVERWRITES that visible tail via direct cursor
+        # addressing instead of a real scroll, so the overwritten lines never get
+        # pushed into scrollback — they're just gone, leaving whatever fragment of
+        # the banner happened to be lower in the region stuck on screen, mixed with
+        # new output. Live-reported bug: banner content past a certain point (e.g.
+        # the tail of the Samples list onward) replaced by blank rows once regular
+        # per-sample logging started. Parking the cursor at the last row instead
+        # means the next newline triggers a genuine DECSTBM scroll — the oldest
+        # visible line in the region is correctly pushed into scrollback, and new
+        # content appears at the bottom the same way normal terminal output does.
+        self._tty_out.write(f"\033[{self._scroll_bottom};1H")
         self._tty_out.flush()
 
     # ── Footer rendering ──────────────────────────────────────────────────────
