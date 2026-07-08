@@ -145,8 +145,8 @@ _GAME_DEATH_MSG        = {"shark":  "SHARK ATTACK!",
 # the bottom row, drifts slowly across, and sinks away.  Kept on its own track so it
 # never interacts with the boat, fish, or birds — it just looms in the deep.
 _MONSTER_TYPES: List[Tuple[str, int, int]] = [
-    ("🦑", 2, 54),    # kraken / giant squid — eldritch violet
-    ("🐙", 2, 90),    # abyssal octopus — dark magenta (rarer, bigger cousin of the surface one)
+    ("🦑", 2, 141),   # kraken / giant squid — light purple (was dark violet 54, blended with the blue fish)
+    ("🐙", 2, 177),   # abyssal octopus — light orchid (was dark magenta 90, same visibility issue)
 ]
 _MONSTER_WEIGHTS        = (4.0, 1.0)   # relative pick weights, aligned with _MONSTER_TYPES
 _MAX_MONSTERS           = 1            # at most one lurking at a time
