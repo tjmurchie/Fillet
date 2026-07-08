@@ -2534,14 +2534,25 @@ def summarize_assignments(
     # genus node was already written into rows with cumulative reads from that species.
     # Without cleanup, the genus persists with dir=0 and an orphaned cumulative count that
     # points to reads that were just deemed FPs.  Only runs when any hard filter is active.
+    # Must list EVERY filter above that can del rows[k] -- min_direct_reads_out defaulting
+    # to 5 (>1) means this was almost always True in practice regardless, which is why four
+    # filters (max_stack_concentration_filter, the reference-relative stacking pair, and
+    # min_reads_fungi/suppress_unclassified_nodes) were missing from this list undetected:
+    # a run that explicitly disables min_direct_reads_for_output (--min-direct-reads 1) while
+    # relying on one of those four alone would silently skip cascade cleanup, leaving ghost
+    # ancestor nodes with cumulative counts pointing at reads from taxa just deleted as FPs.
     _hard_filter_active = (
-        max_stk_euk > 0.0
+        max_stk_hard <= 1.0
+        or (min_win_per_ref > 0.0 or max_pref_ses_hard > 0.0)
+        or max_stk_euk > 0.0
         or min_unique_refs_species > 0
         or ses_combined_threshold > 0.0
         or min_conf_frac < 1.0
         or stack_excl_enabled
         or max_ses_hard > 0.0
         or min_comp_hard > 0.0
+        or min_reads_fungi > min_reads_flag
+        or bool(summary_cfg.get("suppress_unclassified_nodes", False))
         or min_direct_reads_out > 1
         or win_promote_thresh > 0.0
     )

@@ -4562,6 +4562,66 @@ def test_windows_promote_flag_in_output():
     )
 
 
+def test_cascade_cleanup_fires_for_max_stack_concentration_filter_alone():
+    """Regression (found during a full-codebase audit, 2026-07-07): _hard_filter_active
+    (the flag gating cascade cleanup of orphaned ancestor rows) was missing 4 of the
+    ~13 hard filters that can delete rows -- max_stack_concentration_filter, the
+    reference-relative stacking pair (min_mean_windows_per_ref/max_per_ref_ses_filter),
+    min_reads_fungi, and suppress_unclassified_nodes. In real-world default usage this
+    was masked because min_direct_reads_for_output defaults to 5 (>1), which alone
+    already made _hard_filter_active True -- but a run that explicitly disables it
+    (--min-direct-reads 1, the code's own documented way to disable that ONE filter)
+    while relying on max_stack_concentration_filter alone would silently skip cascade
+    cleanup, leaving orphaned ancestor rows (genus/family with direct_hard_reads=0 and
+    no live descendants) in the output with stale cumulative counts pointing at reads
+    from a taxon just deleted as an FP.
+
+    This test uses the taxonomy fixture where every taxid resolves to kingdom
+    "unknown" (no real NCBI kingdom-anchor taxids appear in the synthetic tree),
+    which is in _STACKING_FILTER_KINGDOMS, so max_stack_concentration_filter applies.
+    """
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # 10 Bison bison reads all at the same 50bp bin -> stack_concentration = 10/10 = 1.0.
+    bison_reads = [_ra_stacking(f"b{i}", "9", "Bison bison", sstart=0) for i in range(10)]
+    # Dolphin reads spread across distinct windows -> survives, keeps Mammalia (shared
+    # ancestor) alive so we can distinguish "cascade removed the orphan" from "cascade
+    # removed everything".
+    dolphin_reads = [_ra_spread(f"d{i}", "13", "Tursiops truncatus", sstart=i * 200) for i in range(8)]
+    cfg = {
+        "summary": {
+            # Disables the filter that was masking the bug in real-world default usage.
+            "min_direct_reads_for_output": 1,
+            "min_cumulative_reads_for_confident_call": 1,
+            # max_stack_concentration_filter_eukaryotes defaults to 0.93 (on by
+            # default per its own docstring) -- since 0.93 > 0.0, it was ALREADY
+            # in the pre-fix _hard_filter_active check and would mask this test
+            # (cascade cleanup would fire for the wrong reason). Must explicitly
+            # disable it to isolate the test to the newly-added condition.
+            "max_stack_concentration_filter_eukaryotes": 0.0,
+            # Enables ONLY max_stack_concentration_filter -- one of the 4 filters that
+            # were missing from _hard_filter_active. windows_rank_promote_threshold
+            # (already correctly included pre-fix) stays at its default 0.0/disabled.
+            "max_stack_concentration_filter": 0.5,
+        }
+    }
+    rows = summarize_assignments(tax, bison_reads + dolphin_reads, config=cfg)
+    taxids_out = {r.taxid for r in rows if r.sample_id == "s1"}
+
+    assert "9" not in taxids_out, "Bison bison (stk=1.0 >= 0.5) should be hard-removed"
+    # The regression: genus Bison(8) and family Bovidae(7) are bison-specific ancestors
+    # with no other live descendant -- cascade cleanup must remove them as orphans.
+    assert "8" not in taxids_out, (
+        "Genus Bison should be removed by cascade cleanup as an orphaned ancestor "
+        "(its only descendant, species 9, was just hard-filtered)"
+    )
+    assert "7" not in taxids_out, (
+        "Family Bovidae should be removed by cascade cleanup as an orphaned ancestor"
+    )
+    # Dolphin and the shared ancestor (Mammalia) must survive untouched.
+    assert "13" in taxids_out, "Dolphin should survive (not stacked)"
+    assert "5" in taxids_out, "Mammalia should survive -- needed by the live dolphin"
+
+
 def test_classify_read_mean_hit_uniqueness_all_unique():
     """mean_hit_uniqueness=1.0 when all hits have default uniqueness_weight."""
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
