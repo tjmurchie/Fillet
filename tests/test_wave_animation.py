@@ -815,3 +815,32 @@ class TestWaveDisableSwitch:
         assert any("\033[38;5;" in ln for ln in lines), (
             "wave panel should render normally when _WAVE_DISABLED is not set (sanity check)"
         )
+
+
+class TestSeparatorLinesNeverExactlyTerminalWidth:
+    """A plain-scrolling `print()`ed line that is EXACTLY as wide as the terminal is
+    ambiguous to many terminal emulators' line-wrap tracking (did this line legitimately
+    end there, or wrap?) — some drop the newline on copy/paste across that boundary,
+    which is exactly what produced a live bug report: a full-width separator line got
+    visually merged with the next line's text. Every scrolling banner separator must be
+    at least 1 column narrower than the terminal width. (The footer's separator, drawn
+    via absolute cursor positioning per row rather than sequential printing, is exempt —
+    it has no such ambiguity and is deliberately not covered here.)"""
+
+    def test_print_phase_header_separator_is_narrower_than_terminal(self, monkeypatch, capsys):
+        import fillet.batch_display as bd
+
+        monkeypatch.setattr(bd, "_tui_width", lambda: 100)
+        bd.print_phase_header(1, 3, "Preprocess + Screen", 7)
+        out = capsys.readouterr().out
+        for line in out.splitlines():
+            assert len(line) < 100, f"line is >= terminal width ({len(line)} chars): {line!r}"
+
+    def test_print_tools_section_separator_is_narrower_than_terminal(self, monkeypatch, capsys):
+        import fillet.batch_display as bd
+
+        monkeypatch.setattr(bd, "_tui_width", lambda: 100)
+        bd.print_tools_section(preprocess_tool="auto", screener="auto")
+        out = capsys.readouterr().out
+        for line in out.splitlines():
+            assert len(line) < 100, f"line is >= terminal width ({len(line)} chars): {line!r}"

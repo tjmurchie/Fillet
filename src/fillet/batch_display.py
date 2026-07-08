@@ -1197,7 +1197,7 @@ def print_tools_section(
             aligner_str = "lastal"
 
     w = _tui_width()
-    sep_l = "─" * w
+    sep_l = "─" * (w - 1)  # 1 col short of full width: avoids terminal wrap-boundary ambiguity
 
     print()
     print("  Tools")
@@ -1248,8 +1248,8 @@ def print_batch_header(
     from . import __version__
     import time as _time
     w = _tui_width()
-    sep_d = "═" * w
-    sep_l = "─" * w
+    sep_d = "═" * (w - 1)  # 1 col short of full width: avoids terminal wrap-boundary ambiguity
+    sep_l = "─" * (w - 1)  # 1 col short of full width: avoids terminal wrap-boundary ambiguity
     K = 24  # key column width
 
     def _kv(k: str, v_display: str, raw: Any = None, default: Any = None, note: str = "") -> None:
@@ -1423,7 +1423,7 @@ def print_batch_header(
 def print_phase_header(n: int, total: int, label: str, n_samples: int,
                        description: str = "") -> None:
     w = _tui_width()
-    sep = "─" * w
+    sep = "─" * (w - 1)  # 1 col short of full width: avoids terminal wrap-boundary ambiguity
     phase_str = f"Phase {n} of {total}  ──  {label}  ({n_samples} sample{'s' if n_samples != 1 else ''})"
     print()
     print(sep)
@@ -1454,7 +1454,7 @@ def print_lca_settings(config_path: Optional[str],
     summary_cfg = cfg.get("summary", {})
 
     w = _tui_width()
-    sep = "─" * w
+    sep = "─" * (w - 1)  # 1 col short of full width: avoids terminal wrap-boundary ambiguity
 
     # Default values for every key we show
     DEFAULTS = {
@@ -1627,8 +1627,8 @@ def print_batch_summary(
     import csv as _csv
 
     w = _tui_width()
-    sep_d = "═" * w
-    sep_l = "─" * w
+    sep_d = "═" * (w - 1)  # 1 col short of full width: avoids terminal wrap-boundary ambiguity
+    sep_l = "─" * (w - 1)  # 1 col short of full width: avoids terminal wrap-boundary ambiguity
 
     print()
     print(sep_d)
