@@ -923,10 +923,47 @@ def _ram_str() -> str:
         return ""
 
 
-def _cpu_str() -> str:
+def _cpu_str(proc_cache: Dict[int, Any]) -> str:
+    """Sum %CPU across Fillet's own current subprocess tree (fastp/krakenuniq/
+    lastal/...), NOT psutil.cpu_percent()'s system-wide-across-all-cores average.
+
+    On a big shared multi-tenant box, a child pegged at 100% of a single core
+    rounds to "0%" against e.g. 128 cores in the system-wide figure — reading as
+    hung when it's actually working, just starved of the other 127.
+
+    `proc_cache` must be the SAME dict passed in across calls (keyed by pid):
+    psutil's cpu_percent(interval=None) needs the SAME Process object across
+    calls to report a meaningful delta — a fresh object every call always
+    reads 0 (or a meaningless lifetime-average on the very first call).
+    """
     try:
         import psutil
-        return f"CPU {psutil.cpu_percent(interval=None):.0f}%"
+        import os
+        root_pid = os.getpid()
+        live_pids = {root_pid}
+        try:
+            live_pids |= {p.pid for p in psutil.Process(root_pid).children(recursive=True)}
+        except psutil.NoSuchProcess:
+            pass
+        for pid in list(proc_cache):
+            if pid not in live_pids:
+                del proc_cache[pid]
+        total = 0.0
+        for pid in live_pids:
+            proc = proc_cache.get(pid)
+            if proc is None:
+                try:
+                    proc = psutil.Process(pid)
+                    proc.cpu_percent(interval=None)   # prime baseline; this read is meaningless
+                except psutil.NoSuchProcess:
+                    continue
+                proc_cache[pid] = proc
+                continue   # skip this round -- would report the meaningless first-call value
+            try:
+                total += proc.cpu_percent(interval=None)
+            except psutil.NoSuchProcess:
+                del proc_cache[pid]
+        return f"CPU {total:.0f}%"
     except Exception:
         return ""
 
@@ -1023,6 +1060,31 @@ def _heuristic_eta_hours(total_bytes: float, threads: int) -> Tuple[float, float
     hours_high = (_HEURISTIC_DB_BUILD_HOURS_HIGH
                   + total_gb / _HEURISTIC_GB_PER_HOUR_SLOW) / thread_scale
     return hours_low, hours_high
+
+
+def _overall_remaining_str(heuristic_hours: Optional[Tuple[float, float]],
+                            global_elapsed_seconds: float) -> str:
+    """Whole-batch remaining-time range for the Total row: the size/thread
+    heuristic's (low, high) hours minus elapsed time so far, floored at 0.
+
+    Deliberately separate from _eta_str's phase-scoped estimate — that one only
+    knows about the CURRENT phase's throughput (e.g. screening), which says
+    nothing about the DB-build / align+classify phases still ahead of it.
+    Once elapsed time exceeds the low bound, the range collapses toward the
+    high bound alone (still running, past the optimistic case) rather than
+    showing a nonsensical negative or frozen number.
+    """
+    if heuristic_hours is None:
+        return ""
+    lo, hi = heuristic_hours
+    elapsed_h = global_elapsed_seconds / 3600.0
+    rem_lo = max(0.0, lo - elapsed_h)
+    rem_hi = max(0.0, hi - elapsed_h)
+    if rem_hi <= 0.0:
+        return "Overall: past rough estimate, still running"
+    if rem_lo <= 0.0:
+        return f"Overall: ~<{rem_hi:.1f}h remaining (rough, past optimistic case)"
+    return f"Overall: ~{rem_lo:.1f}-{rem_hi:.1f}h remaining (rough)"
 
 
 def _completed_line(count_str: str, recent: List[Tuple[str, str]], avail: int) -> str:
@@ -1942,6 +2004,12 @@ class LiveBatchDisplay:
         self._thread: Optional[threading.Thread] = None
         self._last_fallback: float = 0.0
 
+        # Cached psutil.Process handles for this process's own subprocess tree
+        # (fastp/krakenuniq/lastal/...), keyed by pid — see _cpu_str(). psutil's
+        # cpu_percent(interval=None) needs the SAME Process object across calls to
+        # report a meaningful delta; a fresh object every redraw always reads 0.
+        self._proc_cache: Dict[int, Any] = {}
+
         # Hidden minigame: optional keyboard capture on /dev/tty (arrow keys steer the
         # boat).  Best-effort — any failure just leaves the ambient animation running.
         self._tty_in = None
@@ -2375,15 +2443,26 @@ class LiveBatchDisplay:
         # Show the 1-indexed position of the sample being worked on (matching the
         # scrolling log's "[idx/n]"), not the completed count — otherwise the footer
         # reads one behind the log (e.g. "3/6" while the log says "[4/6] screening").
+        # cur_item_elapsed is needed by both the phase ETA (row 3) and the overall
+        # remaining estimate (row 4), so compute it once up front.
+        cur_item_elapsed = (now - self._active_t0) if (self._active_lib_id and self._active_t0) else 0.0
+
         if self._phase_n_samples > 0:
             cur = self._active_idx if (self._active_lib_id and self._active_idx) else self._phase_done
             cur = min(max(cur, 0), self._phase_n_samples)
             ph_bar = _mini_bar(cur, self._phase_n_samples, width=BAR_W)
             reads_str = f"  {self._total_reads:,} reads" if self._total_reads else ""
             taxa_str = f"  {self._total_taxa:,} taxa" if self._total_taxa else ""
+            # This ETA is scoped to the CURRENT PHASE only (e.g. "screening" for all
+            # samples) — it belongs on the Stage row, not the cross-phase Total row
+            # below, since it says nothing about the phases (DB build, align+classify)
+            # that haven't started yet and are usually far slower.
+            ph_eta = _eta_str(ph_elapsed, self._weight_done, self._weight_total, cur_item_elapsed,
+                               heuristic_hours=None)
+            ph_eta_str = f"  {ph_eta}" if ph_eta else ""
             stage_line = (
                 f"  {'Stage':<7}[{ph_bar}]  {cur}/{self._phase_n_samples}"
-                f"{reads_str}{taxa_str}"
+                f"{reads_str}{taxa_str}{ph_eta_str}"
             )
             lines.append(_with_wave(stage_line, 1))
         else:
@@ -2412,11 +2491,11 @@ class LiveBatchDisplay:
             )
         else:
             g_bar = _mini_bar(self._global_done, self._global_n, width=BAR_W)
-            # ETA is scoped to the current sample phase (when it will finish) and is
-            # elapsed-aware, so it counts down between completions rather than freezing.
-            cur_item_elapsed = (now - self._active_t0) if (self._active_lib_id and self._active_t0) else 0.0
-            g_eta = _eta_str(ph_elapsed, self._weight_done, self._weight_total, cur_item_elapsed,
-                              heuristic_hours=self._heuristic_hours)
+            # Whole-batch remaining estimate (heuristic hours-so-far vs. total input
+            # size/threads), NOT the current-phase ETA above — the "Total" row tracks
+            # cross-phase progress (screen+build+align+classify), and a phase-scoped
+            # throughput figure has no bearing on phases that haven't started yet.
+            g_eta = _overall_remaining_str(self._heuristic_hours, g_elapsed)
             g_line = (
                 f"  {'Total':<7}[{g_bar}]  {self._global_done}/{self._global_n}"
                 f"  elapsed: {_fmt_elapsed(g_elapsed)}"
@@ -2432,7 +2511,7 @@ class LiveBatchDisplay:
             res_line = hud
         else:
             ram = _ram_str()
-            cpu = _cpu_str()
+            cpu = _cpu_str(self._proc_cache)
             res_parts: List[str] = []
             if ram:
                 res_parts.append(ram)
@@ -2466,7 +2545,8 @@ class LiveBatchDisplay:
         ph_elapsed = now - self._phase_start
         cur_item_elapsed = (now - self._active_t0) if (self._active_lib_id and self._active_t0) else 0.0
         eta = _eta_str(ph_elapsed, self._weight_done, self._weight_total, cur_item_elapsed,
-                        heuristic_hours=self._heuristic_hours)
+                        heuristic_hours=None)
+        overall = _overall_remaining_str(self._heuristic_hours, elapsed)
         cur = self._active_idx if (self._active_lib_id and self._active_idx) else self._phase_done
         cur = min(max(cur, 0), self._phase_n_samples)
         bar = _mini_bar(cur, self._phase_n_samples, width=18)
@@ -2485,6 +2565,8 @@ class LiveBatchDisplay:
         ]
         if eta:
             parts.append(eta)
+        if overall:
+            parts.append(overall)
         if ram:
             parts.append(ram)
         print("  ".join(parts), flush=True)

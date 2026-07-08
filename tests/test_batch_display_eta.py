@@ -1,7 +1,10 @@
 """Tests for the size-weighted, elapsed-aware batch ETA (fixes the 'frozen ETA'
 between sample completions)."""
 
-from fillet.batch_display import _eta_seconds, _eta_str, _heuristic_eta_hours, LiveBatchDisplay
+from fillet.batch_display import (
+    _eta_seconds, _eta_str, _heuristic_eta_hours, _overall_remaining_str,
+    _cpu_str, LiveBatchDisplay,
+)
 
 
 class TestEtaSeconds:
@@ -154,7 +157,10 @@ class TestDisplayWeightAccounting:
         assert 0.0 < lo <= hi
         disp.set_phase(1, 3, "Screen", n_samples=1)
         line = next(ln for ln in disp._build_footer_lines(160) if "Total" in ln)
-        assert "rough estimate" in line
+        # The Total row shows the whole-batch "Overall" estimate, not the
+        # current-phase-only wording ("rough estimate, refining...") -- that
+        # phase-scoped text belongs on the Stage row (see TestStageVsTotalRowEtaScope).
+        assert "Overall" in line and "(rough)" in line
 
 
 class TestStageIndexMatchesLog:
@@ -297,3 +303,109 @@ class TestDbBuildProgress:
         assert d._db_watch
         d.set_phase(3, 3, "Align + Classify", n_samples=6)
         assert d._db_watch == [] and d._db_rate_bps == 0.0
+
+
+class TestOverallRemainingStr:
+    """The 'Total' row must show a WHOLE-BATCH remaining estimate, not the
+    current-phase-only throughput ETA — a phase-scoped figure says nothing about
+    the (usually much slower) phases that haven't started yet."""
+
+    def test_none_heuristic_gives_empty_string(self):
+        assert _overall_remaining_str(None, global_elapsed_seconds=100.0) == ""
+
+    def test_before_low_bound_shows_full_range(self):
+        s = _overall_remaining_str((2.0, 10.0), global_elapsed_seconds=0.0)
+        assert "1.9-10.0h" in s or "2.0-10.0h" in s  # allow for float formatting
+
+    def test_between_low_and_high_collapses_to_upper_bound_only(self):
+        # 4.5h elapsed, heuristic was 1.8-12.7h: past the optimistic case but
+        # still comfortably inside the pessimistic one -- must NOT show a
+        # negative or nonsensical low bound (this was the reported bug: a run
+        # 4.5h in showing "ETA: ~30min" against an 8-more-phases-to-go count).
+        s = _overall_remaining_str((1.8, 12.7), global_elapsed_seconds=4.5 * 3600)
+        assert "-" not in s.split("~")[-1].split("h")[0]  # no "lo-hi" range left
+        assert "8.2h" in s  # 12.7 - 4.5 = 8.2 remaining on the high bound
+
+    def test_past_high_bound_says_so_without_negative_numbers(self):
+        s = _overall_remaining_str((1.0, 2.0), global_elapsed_seconds=10 * 3600)
+        assert "-" not in s or "past" in s.lower()
+        assert "past" in s.lower()
+
+
+class TestStageVsTotalRowEtaScope:
+    """Regression test for the reported bug: the Total row (cross-phase 6/14
+    progress) showed a phase-scoped ETA ('ETA: ~30min') that had no bearing on
+    the un-started, much slower phases still ahead -- confusing next to a
+    global count implying the whole batch was nearly done."""
+
+    def test_stage_row_carries_the_phase_eta_not_total_row(self):
+        d = LiveBatchDisplay(n_samples=2, global_total=4, verbose=False)
+        d.set_sample_weights({"a": 100.0, "b": 100.0})
+        d.set_phase(1, 3, "Screen", n_samples=2)
+        d.sample_starting(1, "a")
+        d.sample_done("a", elapsed=10.0)
+        d.sample_starting(2, "b")
+        lines = d._build_footer_lines(160)
+        stage_line = next(l for l in lines if "Stage" in l)
+        total_line = next(l for l in lines if "Total" in l)
+        assert "ETA:" in stage_line
+        assert "ETA:" not in total_line
+
+    def test_total_row_shows_overall_not_phase_scoped_when_heuristic_set(self):
+        d = LiveBatchDisplay(n_samples=2, global_total=4, verbose=False)
+        d.set_sample_weights({"a": 100.0, "b": 100.0})
+        d.set_heuristic_eta_inputs(total_bytes=1e9, threads=100)
+        d.set_phase(1, 3, "Screen", n_samples=2)
+        d.sample_starting(1, "a")
+        d.sample_done("a", elapsed=10.0)
+        lines = d._build_footer_lines(160)
+        total_line = next(l for l in lines if "Total" in l)
+        assert "Overall" in total_line
+
+    def test_total_row_has_no_eta_claim_before_heuristic_set(self):
+        # No heuristic inputs given (e.g. no readable sample files) -> the Total
+        # row should simply omit the overall estimate, never show a bare
+        # phase-scoped number mislabeled as if it covered the whole batch.
+        d = LiveBatchDisplay(n_samples=2, global_total=4, verbose=False)
+        d.set_sample_weights({"a": 100.0, "b": 100.0})
+        d.set_phase(1, 3, "Screen", n_samples=2)
+        d.sample_starting(1, "a")
+        d.sample_done("a", elapsed=10.0)
+        lines = d._build_footer_lines(160)
+        total_line = next(l for l in lines if "Total" in l)
+        assert "ETA:" not in total_line
+        assert "Overall" not in total_line
+
+
+class TestCpuStrOwnProcessTree:
+    """CPU% must reflect Fillet's own subprocess tree, not
+    psutil.cpu_percent()'s system-wide-across-all-cores average -- on a big
+    shared box a fully-busy single-threaded child rounds to '0%' against e.g.
+    128 cores, which reads as hung when it's actually working."""
+
+    def test_first_call_primes_cache_without_crashing(self):
+        cache = {}
+        s = _cpu_str(cache)
+        assert s.startswith("CPU ")
+        # Our own pid (at minimum) should now be cached.
+        import os
+        assert os.getpid() in cache
+
+    def test_second_call_returns_a_numeric_percentage(self):
+        cache = {}
+        _cpu_str(cache)               # primes
+        s = _cpu_str(cache)            # real reading
+        assert s.startswith("CPU ")
+        pct_str = s[len("CPU "):-1]
+        float(pct_str)                 # must parse as a number, no crash
+
+    def test_dead_pid_is_evicted_from_cache(self):
+        cache = {999_999_999: object()}   # a pid that can't be alive
+        _cpu_str(cache)
+        assert 999_999_999 not in cache
+
+    def test_empty_cache_is_mutated_in_place_not_replaced(self):
+        cache = {}
+        _cpu_str(cache)
+        assert len(cache) > 0   # the same dict object gained entries
+
