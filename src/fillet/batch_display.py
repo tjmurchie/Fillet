@@ -1655,7 +1655,7 @@ def print_batch_summary(
         print(cols_h)
         print("  " + "─" * (len(cols_h) - 2))
 
-        total_raw = total_dedup = total_hits = total_assigned = total_taxa = 0
+        total_raw = total_dedup = total_hits = total_assigned = 0
         failed_libs: List[str] = []
 
         for s in samples:
@@ -1701,8 +1701,6 @@ def print_batch_summary(
                 total_hits += int(hits)
             if assigned:
                 total_assigned += int(assigned)
-            if taxa:
-                total_taxa += int(taxa)
             if status not in ("complete", "ok"):
                 failed_libs.append(lib_id)
 
@@ -1715,7 +1713,11 @@ def print_batch_summary(
             f"  {'—':>10}"
             f"  {total_hits:>10,}"
             f"  {total_assigned:>10,}"
-            f"  {total_taxa:>6,}"
+            # Taxa counts are per-sample distinct-taxon tallies, NOT additive across
+            # samples (a bacterium detected in 5 of 6 scenarios would be counted 5x)
+            # -- omit the sum rather than print a misleading number, same as the
+            # "into_last" column above which isn't meaningfully summable either.
+            f"  {'—':>6}"
             f"  {'':>5}"
             f"  {pct_ass} assigned"
         )
