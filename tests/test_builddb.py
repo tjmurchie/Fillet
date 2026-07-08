@@ -5007,6 +5007,29 @@ class TestUniquenessIndex:
         n = build_uniqueness_index(fa, tmp_path / "idx.sqlite3", k=10, window_size=50, verbose=False)
         assert isinstance(n, int)
 
+    def test_multi_taxid_header_uses_first_taxid_not_zero_fallback(self, tmp_path):
+        """A BLAST-style multi-taxid header ('taxid:10;20') must not collapse to a
+        fake 'group 0'. Two *different* multi-taxid sequences sharing a k-mer must
+        count as 2 distinct groups, not 1 (which happens if both fall back to the
+        same taxid=0 sentinel on a parse failure)."""
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index, lookup_uniqueness
+        shared = "ACGTACGTAC" * 5  # 50 bp, all shared
+        fa = tmp_path / "multi.fa"
+        fa.write_text(
+            f">A|taxid:10;20\n{shared}\n"
+            f">B|taxid:30;40\n{shared}\n"
+        )
+        idx = tmp_path / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = load_uniqueness_index(idx)
+        score = lookup_uniqueness(con, "A", 0, 49, window_size=50)
+        con.close()
+        # 2 distinct real groups (10 and 30) -> score ~0.5, not 1.0 (both collapsed to group 0)
+        assert abs(score - 0.5) < 0.01, (
+            f"Expected ~0.5 for 2 distinct multi-taxid groups, got {score:.4f} "
+            "(1.0 would mean both sequences silently collapsed to the same taxid=0 fallback group)"
+        )
+
     def test_duplicate_accession_keeps_minimum_score(self, tmp_path):
         """When an accession appears twice with different conservation, the minimum score is stored."""
         from fillet.builddb import build_uniqueness_index, load_uniqueness_index, lookup_uniqueness

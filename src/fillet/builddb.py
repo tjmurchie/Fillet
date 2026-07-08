@@ -3657,10 +3657,9 @@ def subsample_fasta_by_taxon(
     def _taxid_from_header(h: str) -> int:
         for part in h.split("|"):
             if part.startswith("taxid:"):
-                try:
-                    return int(part[6:].split()[0])
-                except ValueError:
-                    pass
+                m = re.match(r"\d+", part[6:])
+                if m:
+                    return int(m.group())
         return 0
 
     counts: Dict[int, int] = _dd(int)
@@ -3834,10 +3833,9 @@ def build_uniqueness_index(
     def _extract_taxid_int(header: str) -> int:
         for part in header.split("|"):
             if part.startswith("taxid:"):
-                try:
-                    return int(part[6:].split()[0])
-                except ValueError:
-                    pass
+                m = re.match(r"\d+", part[6:])
+                if m:
+                    return int(m.group())
         return 0
 
     # ── Pass 1 (sharded): build kmer -> n_distinct_groups count map ────────────
