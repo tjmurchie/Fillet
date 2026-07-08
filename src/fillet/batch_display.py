@@ -426,18 +426,28 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
                             if state.cur_phase is not None else new_pal)
         state.trans_t0 = elapsed
         state.cur_phase = phase
-    sweep_frac = (1.0 if _PHASE_FADE_S <= 0
-                  else min(1.0, max(0.0, (elapsed - state.trans_t0) / _PHASE_FADE_S)))
-    old_pal = new_pal if sweep_frac >= 1.0 else state.trans_from
-    colour_front = sweep_frac * width
-
-    if not state.initialized:
+        # `elapsed` is PHASE-relative (resets to ~0 on every phase change, see the
+        # ph_elapsed call site), but these timers persist on this module-global
+        # state object across phase transitions. Without rebasing them here, a
+        # phase change leaves e.g. last_spawn sitting at the OLD phase's large
+        # final elapsed value while the new phase's elapsed count restarts near
+        # zero -- since_spawn = elapsed - last_spawn goes deeply negative and
+        # doesn't recover until the new phase has run for as long as the
+        # previous phase did, silently stalling all spawning for potentially
+        # hours on a long DB-build phase. Rebase on every phase change, not just
+        # the very first call (state.cur_phase starts None, so this same branch
+        # already covers first-call initialization too).
         state.last_tick  = elapsed
         state.last_spawn = elapsed
         state.last_bird_spawn = elapsed
         state.last_cloud_spawn = elapsed
         state.last_monster_spawn = elapsed
         state.initialized = True
+    sweep_frac = (1.0 if _PHASE_FADE_S <= 0
+                  else min(1.0, max(0.0, (elapsed - state.trans_t0) / _PHASE_FADE_S)))
+    old_pal = new_pal if sweep_frac >= 1.0 else state.trans_from
+    colour_front = sweep_frac * width
+
     dt = min(elapsed - state.last_tick, 0.25)
     state.last_tick = elapsed
 

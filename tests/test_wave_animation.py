@@ -735,3 +735,56 @@ class TestWaterPalette:
     def test_unknown_phase_falls_back_to_default(self):
         cols = _water_colors(None)
         assert cols and cols.issubset(set(bd._WATER_DEFAULT))
+
+
+class TestPhaseTransitionRebasesSpawnTimers:
+    """Regression (user-reported live during Phase 10, 2026-07-07): elapsed passed
+    into _wave_grid is PHASE-relative (resets to ~0 on every phase change), but the
+    spawn timers (last_spawn/last_bird_spawn/last_cloud_spawn/last_monster_spawn)
+    live on the module-global _wave_anim state, which persists across phase
+    transitions. Without rebasing them on a phase change, a timer left over from
+    the OLD phase's large final elapsed value makes `since_spawn = elapsed -
+    last_spawn` deeply negative in the new phase -- spawning silently stalls until
+    the new phase has run as long as the previous phase did (observed: stuck for
+    2+ hours into a DB-build phase after an hour-long screening phase)."""
+
+    def test_spawn_timers_rebase_on_phase_change(self):
+        st = _reset_anim()
+        # Simulate being deep into phase 1: several spawns have happened, the last
+        # one near the end of a long phase (elapsed=1000).
+        bd._wave_grid(90, 1000.0, phase=1)
+        st.last_spawn = 1000.0
+        st.last_bird_spawn = 1000.0
+        st.last_cloud_spawn = 1000.0
+        st.last_monster_spawn = 1000.0
+
+        # Phase transitions to phase 2; its own elapsed clock restarts near zero.
+        bd._wave_grid(90, 5.0, phase=2)
+
+        # The bug: without rebasing, these would still read 1000.0, making
+        # since_spawn = 5.0 - 1000.0 = -995.0 (deeply negative -- no spawn for a
+        # very long time). The fix: rebased to the new phase's elapsed (5.0).
+        assert st.last_spawn == 5.0
+        assert st.last_bird_spawn == 5.0
+        assert st.last_cloud_spawn == 5.0
+        assert st.last_monster_spawn == 5.0
+
+    def test_spawn_timers_not_disturbed_within_the_same_phase(self):
+        st = _reset_anim()
+        bd._wave_grid(90, 10.0, phase=2)
+        st.last_spawn = 50.0   # a spawn happened partway through phase 2
+        bd._wave_grid(90, 60.0, phase=2)   # same phase, later frame
+        # No phase change -> must NOT be rebased to 60.0; the real spawn history
+        # is preserved so since_spawn is computed correctly.
+        assert st.last_spawn == 50.0
+
+    def test_since_spawn_is_never_negative_immediately_after_a_phase_change(self):
+        st = _reset_anim()
+        bd._wave_grid(90, 2760.0, phase=1)   # phase 1 ran a long time
+        st.last_spawn = 2750.0                # last real spawn near its end
+        bd._wave_grid(90, 1.0, phase=2)       # phase 2 barely started
+        since_spawn = 1.0 - st.last_spawn
+        assert since_spawn >= 0.0, (
+            f"since_spawn={since_spawn} is negative right after a phase change -- "
+            "spawning would stall until the new phase outlasts the old one"
+        )
