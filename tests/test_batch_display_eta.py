@@ -141,6 +141,21 @@ class TestDisplayWeightAccounting:
         assert disp._weight_done == 100.0  # failed work still counts as "processed"
         assert disp._active_weight == 0.0
 
+    def test_failed_sample_still_advances_global_done(self):
+        # Regression: sample_failed() didn't increment _global_done (unlike
+        # sample_done()), so "Total"/"Completed" got permanently stuck below
+        # 100% for the rest of a batch after any single sample failure, even
+        # once every sample had actually finished (successfully or not).
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp.set_phase(1, 1, "Screen", n_samples=2)
+        assert disp._global_done == 0
+        disp.sample_starting(1, "a")
+        disp.sample_failed("a")
+        assert disp._global_done == 1
+        disp.sample_starting(2, "b")
+        disp.sample_done("b", elapsed=5.0)
+        assert disp._global_done == 2   # batch fully resolved -> reaches global_n
+
     def test_unlisted_sample_uses_mean_weight(self):
         disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
         disp.set_sample_weights({"a": 100.0, "b": 300.0})  # mean 200
@@ -303,6 +318,44 @@ class TestDbBuildProgress:
         assert d._db_watch
         d.set_phase(3, 3, "Align + Classify", n_samples=6)
         assert d._db_watch == [] and d._db_rate_bps == 0.0
+
+    def test_default_total_is_three(self):
+        # Backward-compatible default when no caller passes total= (matches the
+        # 3 always-present substages: extract, lastdb, barcode).
+        d = self._db_disp()
+        assert d._db_steps_total == 3
+
+    def test_dynamic_total_reflected_in_footer(self):
+        # Regression: total was hardcoded to 3, so a build with a 4th real
+        # substage (UniqWeight enabled) hit "100%" a full step early (right as
+        # barcode building STARTED) and sat there through the rest of the work.
+        d = self._db_disp()
+        d.set_db_substage("Extracting NT sequences", total=4)
+        assert d._db_steps_total == 4
+        d.set_db_substage("Building lastdb index ...")
+        d.set_db_substage("Building UniqWeight index ...")
+        line = next(l for l in d._build_footer_lines(120) if "DB Build" in l)
+        assert "step 3/4" in line   # NOT "3/3" (100%) -- one real step still ahead
+        d.set_db_substage("Building barcode index ...")
+        line = next(l for l in d._build_footer_lines(120) if "DB Build" in l)
+        assert "step 4/4" in line
+
+    def test_total_reset_on_phase_change(self):
+        d = self._db_disp()
+        d.set_db_substage("Extracting", total=4)
+        assert d._db_steps_total == 4
+        d.set_phase(2, 3, "Build shared LAST DB (next sample batch)", n_samples=0)
+        assert d._db_steps_total == 3   # back to the default, not stuck at 4
+
+    def test_steps_done_never_exceeds_total_in_bar(self):
+        # A trailing/extra substage_cb call beyond the declared total (e.g. a
+        # stray announcement) must clamp, not show "5/4" or wrap the bar past 100%.
+        d = self._db_disp()
+        d.set_db_substage("a", total=2)
+        d.set_db_substage("b")
+        d.set_db_substage("c")   # 3rd call, but total was declared as 2
+        line = next(l for l in d._build_footer_lines(120) if "DB Build" in l)
+        assert "step 2/2" in line
 
 
 class TestOverallRemainingStr:

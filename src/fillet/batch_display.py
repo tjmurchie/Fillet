@@ -2041,13 +2041,15 @@ class LiveBatchDisplay:
         self._anim_frame: int = 0
 
         # DB build sub-stage label and step counter (shown in footer during DB-build phases).
-        # Each substage_cb call = one DB step completed.  Total = 3 steps:
-        #   0 → extracting sequences (blastdbcmd)
-        #   1 → building lastdb index
-        #   2 → building barcode index
-        #   3 → done
+        # Each substage_cb call = one DB step completed. Default total is 3 steps
+        # (extract, lastdb, barcode) but the caller passes the real total via
+        # set_db_substage(..., total=N) since it varies with which optional
+        # sub-builds are enabled (e.g. +1 when UniqWeight is on) — a hardcoded
+        # total previously undercounted, making the bar hit "100%" a full step
+        # early and then sit there through the remaining (invisible) work.
         self._db_substage: str  = ""
         self._db_steps_done: int = 0
+        self._db_steps_total: int = 3
         # Byte/rate watcher for the active DB-build substage, so the footer shows real
         # movement (GB written + throughput) instead of a bar frozen between the 3 steps.
         self._db_watch: List[str] = []       # files whose combined size tracks this substage
@@ -2117,6 +2119,7 @@ class LiveBatchDisplay:
             self._last_lines = []   # force full redraw on phase change
             self._db_substage = ""  # clear sub-stage label from previous phase
             self._db_steps_done = 0
+            self._db_steps_total = 3
             self._db_watch = []
             self._db_rate_bps = 0.0
             self._anim_frame = 0
@@ -2141,16 +2144,23 @@ class LiveBatchDisplay:
         with self._lock:
             self._heuristic_hours = _heuristic_eta_hours(total_bytes, threads)
 
-    def set_db_substage(self, label: str, watch: Optional[List[str]] = None) -> None:
+    def set_db_substage(self, label: str, watch: Optional[List[str]] = None,
+                         total: Optional[int] = None) -> None:
         """Update the DB-build sub-stage label (and optionally the file(s) to watch).
 
         *watch* is a list of paths whose combined on-disk size tracks this substage's
         progress (e.g. the growing combined.fa during extraction, or the lastdb index
         files) — the footer shows the live GB + throughput so the bar actually moves.
+
+        *total*, if given, sets the real number of substeps this DB build will call
+        (varies with which optional sub-builds — e.g. UniqWeight — are enabled).
+        Pass it once, on the first call, before _db_steps_done starts climbing.
         """
         with self._lock:
             self._db_substage = label
             self._db_steps_done += 1   # each call = one step completed
+            if total is not None:
+                self._db_steps_total = total
             self._db_watch = [str(p) for p in (watch or [])]
             self._db_rate_t = time.time()
             self._db_rate_bytes = self._db_watched_bytes()
@@ -2238,6 +2248,10 @@ class LiveBatchDisplay:
             if len(self._recent) > _RECENT_MAX:
                 self._recent.pop(0)
             self._phase_done += 1
+            self._global_done += 1   # a failed sample still RESOLVES its unit of
+                                      # global work -- omitting this left "Total"/
+                                      # "Completed" permanently stuck below 100% for
+                                      # the rest of the batch after any failure.
             self._weight_done += self._active_weight
             self._active_weight = 0.0
             self._active_lib_id = None
@@ -2475,18 +2489,22 @@ class LiveBatchDisplay:
         # Row 4 — DB-build step progress (during DB build) or global sample bar
         g_elapsed = now - self._global_start
         if self._phase_n_samples == 0:
-            # Coarse 3-step position, plus a LIVE byte/throughput readout of the active
-            # substage so the row actually moves (extraction / lastdb are long and the
-            # 3-step bar alone would sit frozen for tens of minutes each).
-            db_steps = min(self._db_steps_done, 3)
-            db_bar   = _mini_bar(db_steps, 3, width=BAR_W)
+            # Step position out of the REAL total for this build (varies with which
+            # optional sub-builds — e.g. UniqWeight — are enabled; see
+            # set_db_substage's total= param), plus a LIVE byte/throughput readout
+            # of the active substage so the row actually moves (extraction / lastdb
+            # / UniqWeight-index are long and the step bar alone would sit frozen
+            # for tens of minutes each).
+            db_total = max(1, self._db_steps_total)
+            db_steps = min(self._db_steps_done, db_total)
+            db_bar   = _mini_bar(db_steps, db_total, width=BAR_W)
             prog = ""
             if self._db_watch:
                 gb = self._db_watched_bytes() / (1024 ** 3)
                 rate = self._db_rate_bps / 1e6
                 prog = f"  ·  {gb:.1f} GB" + (f" @ {rate:.0f} MB/s" if rate >= 1.0 else "")
             g_line = (
-                f"  {'DB Build':<7}[{db_bar}]  step {db_steps}/3{prog}"
+                f"  {'DB Build':<7}[{db_bar}]  step {db_steps}/{db_total}{prog}"
                 f"  ·  {_fmt_elapsed(g_elapsed)}"
             )
         else:
