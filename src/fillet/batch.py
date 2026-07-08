@@ -542,6 +542,8 @@ def run_batch_pipeline(
     no_uniweight: bool = False,
     # Log file
     log_file: Optional[str | Path] = None,
+    # Quick RELIC-LCA overrides (min_composite_authenticity, stacking/SES filters, etc.)
+    lca_overrides: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run the full metagenomics pipeline on every library in the metadata file.
 
@@ -962,6 +964,7 @@ def run_batch_pipeline(
                     sample_sheet=sample_sheet,
                     regional_taxa=regional_taxa,
                     config=config,
+                    lca_overrides=lca_overrides,
                     em_iterations=em_iterations,
                     max_viewer_reads=max_viewer_reads,
                     no_viewer=False,
@@ -1144,6 +1147,7 @@ def run_batch_pipeline(
                     sample_sheet=sample_sheet,
                     regional_taxa=regional_taxa,
                     config=config,
+                    lca_overrides=lca_overrides,
                     em_iterations=em_iterations,
                     max_viewer_reads=max_viewer_reads,
                     no_viewer=False,
@@ -1283,6 +1287,7 @@ def run_batch_pipeline(
                     taxonomy_tsv=taxonomy_tsv,
                     root_taxid=root_taxid,
                     config=config,
+                    lca_overrides=lca_overrides,
                     em_iterations=em_iterations,
                     max_viewer_reads=max_viewer_reads,
                     sqlite_viewer=sqlite_viewer,

@@ -1505,6 +1505,7 @@ Example run:
         "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
         help="Disable UniqWeight (default). Use --uniqweight to enable.",
     )
+    add_lca_override_args(bt)
 
     bt_prep = bt.add_argument_group("Stage 0: Preprocessing")
     bt_prep.add_argument("--min-length", type=int, default=24, metavar="N")
@@ -2252,6 +2253,11 @@ def cmd_batch(args: argparse.Namespace) -> int:
     run_batch_pipeline(
         metadata_path=args.metadata,
         outdir=args.outdir,
+        lca_overrides={
+            **{key: getattr(args, key, None) for _f, _s, key, _c in QUICK_LCA_FLAGS},
+            "suppress_unclassified_nodes": getattr(args, "suppress_unclassified_nodes", False),
+            "cross_clade_graduated_off": getattr(args, "cross_clade_graduated_off", False),
+        },
         kraken_db=getattr(args, "kraken_db", None),
         screener=args.screener,
         min_kraken_reads=args.min_kraken_reads,

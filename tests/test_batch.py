@@ -451,6 +451,90 @@ class TestCLISkipBuildIfExists:
                 "cmd_batch must pass skip_build_if_exists=True when --resume is set"
             )
 
+    def test_batch_parser_defaults_min_composite_authenticity_to_020(self):
+        """`fillet batch` must apply the same 0.20 composite-authenticity default
+        as classify/metagenome/bmet — batch previously had no LCA-override flags
+        at all, so every batch run silently classified with zero composite-
+        authenticity/stacking filtering regardless of the documented default."""
+        from fillet.cli import build_parser
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "batch", "--metadata", "x.tsv", "--outdir", "o", "--nodes", "n.dmp",
+        ])
+        assert args.min_composite_authenticity == 0.20
+        # Stacking/SES filters have no baked-in default (opt-in, scenario-dependent)
+        # but must now be settable from the CLI, unlike before this fix.
+        assert hasattr(args, "max_stack_concentration_filter")
+        assert hasattr(args, "ses_combined_filter")
+
+    def test_cmd_batch_forwards_lca_overrides_to_run_batch_pipeline(self, tmp_path):
+        """cmd_batch must build an lca_overrides dict (mirroring cmd_metagenome/
+        cmd_batch_metagenome) and pass it to run_batch_pipeline, so that
+        min_composite_authenticity=0.20 and any explicit stacking/SES filter
+        actually reach the classifier for a `fillet batch` run."""
+        import fillet.cli as cli_mod
+        from fillet.cli import build_parser
+
+        captured: dict = {}
+
+        def fake_pipeline(**kwargs):
+            captured.update(kwargs)
+
+        meta = tmp_path / "meta.tsv"
+        meta.write_text("library_id\tr1_path\n")
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "batch", "--metadata", str(meta), "--outdir", str(tmp_path),
+            "--nodes", str(tmp_path / "nodes.dmp"), "--yes",
+            "--max-stack-concentration-filter", "0.4",
+        ])
+
+        with patch("fillet.batch.run_batch_pipeline", fake_pipeline):
+            try:
+                cli_mod.cmd_batch(args)
+            except Exception:
+                pass  # may fail on missing files; we only care about the kwarg
+
+        assert "lca_overrides" in captured, (
+            "cmd_batch must pass lca_overrides to run_batch_pipeline"
+        )
+        assert captured["lca_overrides"]["min_composite_authenticity"] == 0.20
+        assert captured["lca_overrides"]["max_stack_concentration_filter"] == 0.4
+
+    def test_run_batch_pipeline_forwards_lca_overrides_to_metagenome_pipeline(self):
+        """Every run_metagenome_pipeline(...) call site inside run_batch_pipeline
+        (shared-DB path, per-library-DB path, merged-replicate reclassify path)
+        must pass lca_overrides=lca_overrides — otherwise the CLI-level fix
+        (min_composite_authenticity=0.20 default reaching a `fillet batch` run)
+        is inert, exactly like the pre-fix bug. Static source check: mocking the
+        full run_batch_pipeline call chain (screening/DB-build/progress state) to
+        drive this end-to-end is disproportionate to what's a mechanical 3-site
+        kwarg addition; this catches the same regression (a call site losing the
+        kwarg) far more robustly than a fragile heavy-mock integration test."""
+        import ast
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod)
+        tree = ast.parse(source)
+        call_sites = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "run_metagenome_pipeline"
+        ]
+        assert len(call_sites) >= 3, (
+            f"expected >=3 run_metagenome_pipeline call sites in batch.py, found {len(call_sites)}"
+        )
+        for call in call_sites:
+            kwarg_names = {kw.arg for kw in call.keywords}
+            assert "lca_overrides" in kwarg_names, (
+                f"run_metagenome_pipeline call at batch.py:{call.lineno} is missing "
+                "lca_overrides=lca_overrides"
+            )
+
 
 class TestBuildSharedDbCuration:
     """Verify _build_shared_db applies min_ref_length and XR_ filtering."""
