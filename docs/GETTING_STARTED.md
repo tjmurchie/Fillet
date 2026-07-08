@@ -446,7 +446,26 @@ It is the default; to disable:
 
 ### Important batch flags
 
+`fillet batch` accepts the same reference-mode, alignment, and quick RELIC-LCA override
+flags as `fillet metagenome` — they apply to the shared DB build and to every sample's
+classification pass. Run `fillet batch --help` for the full current list.
+
 ```bash
+# Reference mode for the shared DB (recommended for mixed bacteria+eukaryote aDNA samples):
+--ref-mode organelles-nuclear   # kingdom-aware tiered extraction: organelles + barcode markers
+                                 # for animals/plants/fungi (no nuclear chromosomes), complete
+                                 # genomes for bacteria/archaea. Also: full | organelles-markers
+                                 # | organelles-only
+
+# Classification mode profile:
+--mode mixed                    # default; also: bacteria-genome | animal-mito |
+                                 # plant-chloroplast | fungi-its | auto
+
+# LAST alignment tuning:
+--last-m 1000                   # max seed matches per query position (use 10000 for small
+                                 # organelle-only DBs; never for full NT DBs)
+--last-min-score 150            # recommended for ancient DNA
+
 # Cap sequences per taxon in the shared DB (prevents RAM overflow on large batches):
 --max-seqs-per-taxon 6          # default; auto-applied if FASTA would exceed available RAM
 
@@ -461,6 +480,12 @@ It is the default; to disable:
 
 # UniqWeight (requires --uniqueness-index):
 --uniqueness-index /data/NCBI_NT/nt_accession_index.tsv.gz
+
+# Quick RELIC-LCA overrides (same flags as `fillet metagenome`/`fillet classify`):
+--min-composite-authenticity 0.20   # applied by default on every `fillet batch` run as of
+                                     # this release (previously silently inert for batch);
+                                     # override with 0 to disable
+--max-stack-concentration-filter 0.10   # bacteria-only batches only
 ```
 
 ### Batch with regional priors
@@ -1268,10 +1293,13 @@ Rough guidance:
 | 0.1–0.3 | Marginal — requires additional contextual support |
 | < 0.1 | Low — likely stacking artefact or lab contaminant |
 
-Apply a threshold at classification time:
+A default of `--min-composite-authenticity 0.20` is applied automatically on every CLI command
+that classifies reads (`classify`, `metagenome`, `batch`, `batch-metagenome`) — you don't need
+to pass it unless you want a different threshold. Override at classification time:
 
 ```bash
 --min-composite-authenticity 0.25    # removes ~50% of FPs in benchmark at zero TP cost
+--min-composite-authenticity 0       # disable the filter entirely
 ```
 
 For environmental samples with little damage (modern DNA, very fresh sediment), set

@@ -2,6 +2,29 @@
 
 All notable changes to Fillet are documented here.
 
+## [Unreleased] — 2026-07-08
+
+### Fixed
+
+**`fillet batch`: quick RELIC-LCA overrides (including the 0.20 composite-authenticity default) were silently inert**
+- `fillet batch` now correctly applies `_QUICK_LCA_CLI_DEFAULTS` (`min_composite_authenticity = 0.20`) and the rest of the "quick RELIC-LCA overrides" group. Previously these CLI defaults were only wired up for `classify`/`metagenome`/`batch-metagenome`; every `fillet batch` run classified with `min_composite_authenticity=0.0` (and other override defaults inert) regardless of what the CLI help implied.
+- `fillet batch` also gained the full set of flags this fix now makes meaningful: `--ref-mode {full,organelles-markers,organelles-only,organelles-nuclear}`, `--last-m`, `--last-min-score`, `--mode {auto,bacteria-genome,animal-mito,plant-chloroplast,fungi-its,mixed}`, and the complete "quick RELIC-LCA overrides" argument group (previously only available on `fillet metagenome`/`fillet batch-metagenome`).
+
+**`fillet batch`: shared-DB build never used kingdom-aware tiered reference extraction**
+- `_build_shared_db()` (`batch.py`) now calls `extract_sequences_tier_sorted()` with a per-kingdom override (`get_kingdom_ref_config()`) — animals/plants/fungi/other-eukaryotes get organelle genomes + barcode markers only (zero nuclear chromosomes), bacteria/archaea still get complete genomes — instead of pulling flat, untiered, kingdom-agnostic full-genome references for every candidate taxon. `--ref-mode` now controls the shared-DB build the same way it controls single-sample `fillet metagenome` builds.
+- The shared-DB build also now runs adapter-contamination and low-complexity reference filtering (`filter_reference_sequences()`) before indexing, matching the curation `fillet metagenome` already applied per-sample. Previously only dedup/length/predicted-ncRNA curation ran for the batch shared DB.
+
+### Added
+
+**RELIC-LCA: graduated absolute identity/coverage/bitscore quality factor**
+- `RelicLCAClassifier._absolute_quality_factor(pident, qcov, bitscore)` is now multiplied into every hit's `_base_score()`, in addition to the existing bitscore/identity/coverage terms that are computed *relative* to the best hit on the same read. The new factor bands each hit's *absolute* identity, query coverage, and bitscore (e.g. identity ≥98% full weight, ≥95% ×0.85, ≥90% ×0.55, below ×0.20; analogous coverage bands; a bitscore floor discount) so that a hit which looks perfect relative to a read's other (also poor) hits is still discounted if it's a poor alignment in absolute terms. Bands are graduated, not hard cutoffs, so single damaged/short-alignment true-positive reads are never zeroed out.
+- Default on. Configurable via the new TOML config key `weights.absolute_quality_enabled` (boolean, default `true`).
+
+**CLI: `FILLET_NO_WAVE` environment variable**
+- Setting `FILLET_NO_WAVE=1` disables the decorative animated ocean-wave footer in the TUI batch-display and falls back to a plain footer. Added because some terminal multiplexers (GNU screen, especially older versions) have buggy handling of the astral-plane emoji glyphs the animation uses, which can garble the footer.
+
+---
+
 ## [Unreleased] — 2026-06-21
 
 ### Added

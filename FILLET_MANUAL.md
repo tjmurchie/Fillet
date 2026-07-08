@@ -48,7 +48,7 @@
    - 6.4 The Adapter Contamination Problem (The Carp Example)
    - 6.5 The NUMTs Problem: Nuclear Mitochondrial Pseudogenes
    - 6.6 Chunked Database Architecture
-   - 6.7 UniWeight: The Uniqueness Index
+   - 6.7 UniqWeight: The Uniqueness Index
    - 6.8 Key Parameters
 
 7. [Stage 3 — Alignment with LAST](#7-stage-3-alignment)
@@ -74,7 +74,7 @@
    - 8.9 Step 7: Expectation-Maximization (EM) Refinement
    - 8.10 Step 8: Lowest Common Ancestor (LCA) Resolution
    - 8.11 Step 9: Coverage and Stacking Metrics
-   - 8.12 Step 10: UniWeight in the Classification Step
+   - 8.12 Step 10: UniqWeight in the Classification Step
    - 8.13 Step 11: Blank/Negative Control Integration
    - 8.14 The Giraffe Example: LCA Pulling at Different Levels
 
@@ -611,20 +611,20 @@ Benefits:
 
 The chunk plan is saved to `chunk_plan.json` in the output directory, which allows resumption of interrupted runs without rebuilding the database.
 
-### 6.7 UniWeight: The Uniqueness Index
+### 6.7 UniqWeight: The Uniqueness Index
 
-**What is UniWeight?** UniWeight is an **opt-in** feature. It is disabled by default — you must explicitly build the uniqueness index and pass it to the classifier. When active, for every 50 bp window across every reference sequence in the database, it computes how unique that window is compared to all other sequences. A window with a uniqueness score of 1.0 is found only in one sequence in the entire database. A score near 0 means that window is shared by many sequences.
+**What is UniqWeight?** UniqWeight (renamed from "UniWeight") is an **opt-in** feature. It is disabled by default — you must explicitly build the uniqueness index and pass it to the classifier (or pass `--uniqweight`, which auto-discovers the index from `--blast-db-dir`). When active, for every 50 bp window across every reference sequence in the database, it computes how unique that window is compared to all other sequences. A window with a uniqueness score of 1.0 is found only in one sequence in the entire database. A score near 0 means that window is shared by many sequences.
 
 **How to enable it:** Build the index after the database is constructed, then pass it at classification time:
 ```bash
 fillet build-uniqueness-index --db-dir /path/to/subset_db/ --out uniqueness.db
-fillet metagenome ... --uniqueness-index uniqueness.db
+fillet metagenome ... --uniqueness-index uniqueness.db --uniqweight
 ```
 When no `--uniqueness-index` is provided, every hit defaults to `uniqueness_weight = 1.0` (no effect on scores).
 
 **How it is built** (`build_uniqueness_index()` in `builddb.py`): The function iterates across all reference sequences, hashes every 50 bp window, and assigns lower uniqueness scores to windows that appear in many accessions. The index is stored as a compressed lookup table keyed by accession and start position.
 
-**How UniWeight is used in classification** (`_apply_uniqueness_weights()` in `relic_lca.py`): Before scoring, each alignment hit is assigned a `uniqueness_weight` by looking up the reference window covered by the alignment in the uniqueness index. The hit's effective score in the posterior calculation is then multiplied by this weight:
+**How UniqWeight is used in classification** (`_apply_uniqueness_weights()` in `relic_lca.py`): Before scoring, each alignment hit is assigned a `uniqueness_weight` by looking up the reference window covered by the alignment in the uniqueness index. The hit's effective score in the posterior calculation is then multiplied by this weight:
 
 ```python
 bits_factor = clamp((h.bitscore * h.uniqueness_weight) / max(max_bits, 1.0))
@@ -632,7 +632,9 @@ bits_factor = clamp((h.bitscore * h.uniqueness_weight) / max(max_bits, 1.0))
 
 Alignments to highly unique reference regions carry more weight; alignments to conserved regions shared across many taxa carry less. This prevents conserved loci (e.g., ribosomal RNA genes, housekeeping genes) from driving false positive assignments.
 
-**An important finding from Fillet's benchmarks:** In mixed-kingdom (bacteria + eukaryote + damage) scenarios, UniWeight produced **zero improvement** over the Phase 1 baseline (FP = 4,627 with or without UniWeight). Investigation revealed the root cause: the plant false positives that drive most of the excess FPs come from shared conserved positions in chloroplast genes (specifically *rbcL*, *matK*, and intergenic tRNA regions). The true-positive taxa (e.g., *Carex* sedge grass) and the false-positive taxa (e.g., *Triticum* wheat) both align to identical positions on the same conserved reference sequences. Because both TP and FP alignments hit the same low-uniqueness positions, UniWeight depresses both scores equally — no differential effect, no change in the LCA outcome. This is a **biological limitation**, not a software flaw. The ultimate fix requires building separate per-kingdom databases that exclude problematic conserved loci (Phase 3 database work).
+**History — the original null result was a config bug, not a real test:** Early benchmarks reported that UniqWeight (then called "UniWeight") produced zero improvement in mixed-kingdom (bacteria + eukaryote + damage) scenarios, and that result was originally attributed to biology (conserved chloroplast loci shared equally by TP and FP plant taxa). That attribution was later found to be wrong: the benchmark runs had silently passed a plain gzip TSV file (`nt_accession_index.tsv.gz`) to `--uniqueness-index` instead of a proper SQLite uniqueness index. Fillet's non-SQLite-file handling degrades gracefully (every hit falls back to `uniqueness_weight = 1.0`, i.e. no-op) rather than erroring, so the feature was never actually engaged in those runs — it was not tested and found ineffective, it was simply never turned on.
+
+**Current status — redesigned around order-diversity weighting.** UniqWeight has since been redesigned so that per-window uniqueness is weighted by how many distinct taxonomic orders share that window, rather than treating all sharing sequences as equally uninformative (a window shared by 60 species within one genus is far less ambiguous than a window shared by species spread across 60 different orders). This order-diversity-weighted version is numerically validated to work and is engaged in the default recommended pipeline for mixed-kingdom benchmarks, built alongside the shared/per-sample LAST DB via `--uniqweight` on `fillet batch` and `fillet metagenome`. Specific FP-reduction figures for the redesigned version are tracked in the project benchmark notes rather than in this manual.
 
 ### 6.8 Key Parameters for Stage 2
 
@@ -911,12 +913,15 @@ score = bits_factor^w_bitscore × id_factor^w_identity × len_factor^w_aln_len �
 
 Each dimension is raised to a configurable exponent weight (defaulting to 1.0). The result is a score between 0 and 1 for each hit, combining:
 - **Normalised bitscore** (relative to the best bitscore for this read)
-- **UniWeight** (multiplied into the bitscore — see Section 6.7)
+- **UniqWeight** (multiplied into the bitscore — see Section 6.7)
 - **Percent identity** (damage-corrected)
 - **Alignment length** (saturates at ~80 bp)
 - **Query read length** (longer reads carry more information)
+- **Absolute quality factor** (see below)
 - **Regional prior** (optional: increases score for taxa matching expected geographic range)
 - **Database prior** (optional: penalises taxa with very many sequences in NT, correcting for database over-representation)
+
+**Absolute quality factor** (`_absolute_quality_factor()`, default on; disable via the TOML config key `weights.absolute_quality_enabled = false`): all of the factors above are *relative* — bitscore relative to the best hit on the same read, identity/coverage as raw fractions but with no absolute quality floor. A hit can score 1.0 on every relative term while still being a poor-quality alignment in absolute terms, e.g. a single 92%-identity cross-species hit that happens to be the only hit a short read produced. `_absolute_quality_factor()` multiplies in an additional graduated band on the hit's *absolute* identity, query coverage, and bitscore: identity ≥98% keeps full weight, ≥95% is discounted to 0.85×, ≥90% to 0.55×, and below 90% to 0.20×; query coverage has an analogous three-band discount, and bitscore below a fixed floor is discounted to 0.35×. The three band factors are multiplied together. Bands are graduated rather than a hard cutoff, so a single damaged or short-alignment true-positive read is never zeroed out — it is only mildly discounted.
 
 ### 8.7 Step 6: Bayesian Posterior Probability Calculation
 
@@ -1026,7 +1031,7 @@ These metrics are used in:
 2. Optional hard filters (`--ses-combined-filter`, `--ses-combined-max-windows`)
 3. The GUI spider chart for visual interpretation
 
-### 8.12 Step 10: UniWeight in the Classification Step
+### 8.12 Step 10: UniqWeight in the Classification Step
 
 As described in Section 6.7, each alignment hit is pre-weighted by the uniqueness of the reference region it aligns to. In the `_base_score()` function, the bitscore is multiplied by `h.uniqueness_weight` before normalisation:
 
@@ -1034,9 +1039,9 @@ As described in Section 6.7, each alignment hit is pre-weighted by the uniquenes
 bits_factor = clamp((h.bitscore * h.uniqueness_weight) / max(max_bits, 1.0))
 ```
 
-A hit to a region that appears in 100 other reference sequences receives a uniqueness weight near 0; a hit to a region found only in one sequence receives a weight near 1. This downweights alignments to conserved loci and upweights alignments to taxon-specific regions.
+A hit to a region that appears in many other reference sequences receives a uniqueness weight near 0; a hit to a region found only in one sequence receives a weight near 1. This downweights alignments to conserved loci and upweights alignments to taxon-specific regions.
 
-**The null result and what it teaches:** Fillet's own benchmarks showed that UniWeight had zero effect on the Phase 1 benchmark FP count. The reason is instructive: the false positives driving the error were plant taxa (*Triticum*, *Beckmannia*) whose false-positive alignments hit the same chloroplast gene positions as true-positive plant taxa (*Carex*, *Poales*). Because both genuine and spurious alignments land on the same conserved positions, UniWeight depresses both equally — no differential effect, no improvement. UniWeight is most powerful when false positives and true positives have different alignability profiles (i.e., when the FP arises from a highly represented conserved region not shared by the TP). It is opt-in and adds moderate overhead (index lookup per hit), so it is worth enabling when the dataset contains taxa with unequal database representation — but it should not be expected to resolve false positives that arise from genuinely conserved positions shared equally by both TP and FP taxa.
+**History and current status:** Early benchmarks reported UniqWeight (then called "UniWeight") had zero effect on FP counts in mixed-kingdom scenarios. That result was a silent configuration bug, not a genuine test — the benchmark passed a plain gzip TSV file rather than a proper SQLite uniqueness index to `--uniqueness-index`, and Fillet's graceful-degradation handling for an unrecognised index file (`uniqueness_weight = 1.0` for every hit) meant the feature never actually engaged. UniqWeight has since been redesigned around order-diversity weighting (per-window uniqueness weighted by how many distinct taxonomic orders share the window, rather than raw sequence-sharing count) and is numerically validated to work; it is part of the default recommended pipeline for mixed-kingdom benchmarks via `--uniqweight`. It remains opt-in and adds moderate overhead (index lookup per hit).
 
 ### 8.13 Step 11: Blank/Negative Control Integration
 
@@ -1618,7 +1623,7 @@ When multiple samples share a `group_id` and `--shared-db-dir` is specified, Fil
 
 1. Runs KrakenUniq screening for all samples in the group.
 2. Takes the **union** of all screening hits across all samples as the candidate taxid set.
-3. Builds a **single shared reference database** from this union.
+3. Builds a **single shared reference database** from this union, using the same kingdom-aware tiered extraction as single-sample mode (Section 6.3): per-kingdom reference selection via `get_kingdom_ref_config()` — animals/plants/fungi/other-eukaryotes get organelle genomes + barcode markers only (zero nuclear chromosomes), bacteria/archaea get complete genomes — followed by adapter-contamination and low-complexity reference filtering (`filter_reference_sequences()`) before the LAST index is built. `--ref-mode` controls which tier-sorted selection strategy is used, same as for `fillet metagenome`.
 4. Aligns each sample independently against the shared database.
 5. Classifies each sample independently.
 
@@ -1875,6 +1880,8 @@ fillet metagenome
                              need to audit what was removed before classification.
 ```
 
+**`fillet batch` accepts the same reference/alignment/classification flags.** `--ref-mode`, `--last-m`, `--last-min-score`, `--mode`, and the full "quick RELIC-LCA overrides" group (`--min-composite-authenticity`, `--max-stack-concentration-filter`, `--min-bitscore`, `--min-pident`, `--min-qcov`, and the rest of the flags listed above from `--min-pident` through `--ses-combined-max-windows`) are all available on `fillet batch` as well — they apply to the shared DB build and to every sample's classification pass. Run `fillet batch --help` for the exact current flag list. For mixed bacteria+eukaryote aDNA samples, `--ref-mode organelles-nuclear` is the recommended setting for batch runs, same as for single-sample `fillet metagenome`.
+
 ### Key Parameter Decisions Explained
 
 **`--ref-mode organelles-only` vs `organelles-nuclear`**
@@ -1923,7 +1930,7 @@ Requires a species-level call to be supported by at least N distinct reference a
 
 ### 14.1 Conserved-Locus False Positives in Plant-Rich Environments
 
-The most persistent source of false positives in the Fillet Nuclear pipeline is plant chloroplast genes with extensive cross-species conservation: *rbcL*, *matK*, and intergenic tRNA regions. These sequences are so conserved that a read from *Carex* grass (genuine TP) and from *Triticum* wheat (FP) may be essentially identical for a 50 bp read. No amount of per-alignment weighting (UniWeight), stacking filters, or posterior thresholds can separate them because there is no statistical difference between the alignments.
+The most persistent source of false positives in the Fillet Nuclear pipeline is plant chloroplast genes with extensive cross-species conservation: *rbcL*, *matK*, and intergenic tRNA regions. These sequences are so conserved that a read from *Carex* grass (genuine TP) and from *Triticum* wheat (FP) may be essentially identical for a 50 bp read. No amount of per-alignment weighting (UniqWeight), stacking filters, or posterior thresholds can separate them because there is no statistical difference between the alignments.
 
 **Mitigation:** Use `--ref-mode organelles-only` in plant-rich settings; this limits the reference set to organellar sequences, which have more taxon-specific variation than nuclear conserved loci. In `organelles-nuclear` mode, plant nuclear chromosomes are already excluded (`nuclear_chrom_cap=0` for plants), which was one Phase 2 database change. The remaining FPs come from conserved cp/mt positions; these require deeper upstream filtering at the database curation stage.
 
@@ -1995,7 +2002,7 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 **TAS (Taxonomic Accuracy Score)** — Fillet's benchmark metric combining recall-rightness (fraction of genuinely present taxa correctly detected) and penalising false positives. Fillet-nuclear TAS = 0.918 vs. MEGAN TAS = 0.696 on the primary benchmark scenario.
 
-**UniWeight** — Fillet's per-alignment uniqueness weighting system; multiplies each hit's bitscore by how unique the aligned reference window is, downweighting alignments to conserved positions.
+**UniqWeight** — Fillet's per-alignment uniqueness weighting system (renamed from "UniWeight"); multiplies each hit's bitscore by how unique the aligned reference window is, downweighting alignments to conserved positions. Redesigned around order-diversity weighting; enable with `--uniqweight`.
 
 **viewer.sqlite** — Legacy name for the Fillet SQLite database (pre-v0.9). Now called `.fillet`. The GUI and CLI accept both extensions.
 

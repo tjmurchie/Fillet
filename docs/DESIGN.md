@@ -116,7 +116,9 @@ For mixed-kingdom datasets: stacking metrics are unreliable (large eukaryote gen
 
 Each alignment hit is down-weighted by the uniqueness of its reference window (50 bp sliding windows, k-mer sharing fraction across all DB sequences). Hits to highly conserved windows (e.g., rbcL, matK, 16S rRNA) get low scores; hits to unique windows get weight 1.0.
 
-A SQLite uniqueness index is built once with `fillet build-db --build-uniqueness-index`. If a non-SQLite file is passed (e.g., a legacy `.tsv.gz` index), UniqWeight gracefully disables with a warning rather than crashing — classification proceeds with all weights at 1.0. Benchmark result: UniqWeight has no FP impact on the garg_up_bac_euk_damage scenario because conserved cp gene positions are shared equally by TP and FP taxa (biology, not a code issue).
+A SQLite uniqueness index is built once with `fillet build-db --build-uniqueness-index`. If a non-SQLite file is passed (e.g., a legacy `.tsv.gz` index), UniqWeight gracefully disables with a warning rather than crashing — classification proceeds with all weights at 1.0.
+
+**Note on the original "no FP impact" benchmark result:** an earlier benchmark reported UniqWeight had no effect on garg_up_bac_euk_damage FPs and attributed this to biology (conserved cp gene positions shared equally by TP and FP taxa). That attribution was later found to be wrong — the benchmark had silently passed a plain `.tsv.gz` file rather than a proper SQLite index to `--uniqueness-index`, so the graceful-degradation path above was silently engaged and UniqWeight never actually ran. UniqWeight has since been redesigned around order-diversity weighting (per-window uniqueness weighted by how many distinct taxonomic orders share the window) and is numerically validated to work; it is part of the default recommended pipeline for mixed-kingdom benchmarks via `--uniqweight`.
 
 ---
 
@@ -231,8 +233,8 @@ Phase 7 benchmark (2026-06-30): Fillet mean_TAS=0.851 (weighted_rightness=0.909,
 
 ## Known limitations
 
-**Conserved locus FPs.** Plant chloroplast genes (rbcL, matK, intergenic tRNA) are shared by both TP taxa (e.g., Carex/Poales) and FP taxa (e.g., Triticum/Beckmannia). Metric-based post-filters (SES, Gini, UniqWeight) cannot remove these FPs without also removing the TP-ancestor nodes — they are metric twins. The planned fix is a per-kingdom reference DB that excludes plant nuclear chromosomes (cp/mt only).
+**Conserved locus FPs.** Plant chloroplast genes (rbcL, matK, intergenic tRNA) are shared by both TP taxa (e.g., Carex/Poales) and FP taxa (e.g., Triticum/Beckmannia). Metric-based post-filters (SES, Gini) struggle to remove these FPs without also removing the TP-ancestor nodes — they are metric twins under raw sequence-sharing counts. The order-diversity-weighted UniqWeight redesign targets exactly this case (see above). A per-kingdom reference DB that excludes plant nuclear chromosomes (cp/mt only) is also part of the mitigation (see RefKing / `--ref-mode`).
 
 **SES+windows filter safety.** The `ses_combined_filter` is only safe for bacteria-only datasets. For mixed-kingdom datasets, TP-ancestors (Eukaryota, Metazoa, Boreoeutheria) also have SES>40K and few windows — the filter removes them. Use `--stack-concentration` > 0.10 for mixed-mode runs.
 
-**UniqWeight null result.** UniqWeight is working correctly; the null result on garg_up_bac_euk_damage is biology (conserved cp positions shared equally by TP and FP species).
+**UniqWeight — historical null result was a config bug.** The original "no effect on garg_up_bac_euk_damage" result was caused by a silent config bug (wrong file passed to `--uniqueness-index`, so the feature never engaged), not by biology. See "UniqWeight (uniqueness weighting)" above for the redesigned, validated version.

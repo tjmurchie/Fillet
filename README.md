@@ -153,11 +153,16 @@ fillet migrate-output     Migrate pre-v0.9 output directory layout to v0.9 struc
 fillet update-taxonomy    Rebuild NT accession index from a new NCBI NT release
 ```
 
-### Key `fillet metagenome` options
+### Key `fillet metagenome` / `fillet batch` options
+
+`fillet batch` accepts the same reference-mode, alignment, and classification flags as
+`fillet metagenome` (`--ref-mode`, `--last-m`, `--last-min-score`, `--mode`, and the full
+"quick RELIC-LCA overrides" group) — they apply to the shared DB build and to every
+sample's classification pass.
 
 | Option | Default | Description |
 |---|---|---|
-| `--ref-mode` | `full` | Reference selection strategy. `full` (default): all NT sequences for screened taxids. `organelles-nuclear`: organelle + capped nuclear sequences (recommended for sedaDNA). `organelles-only`: organelle sequences only. `organelles-markers`: organelles + marker genes. |
+| `--ref-mode` | `full` | Reference selection strategy. `full` (default): all NT sequences for screened taxids. `organelles-nuclear`: organelle + capped nuclear sequences (recommended for sedaDNA, and for mixed bacteria+eukaryote aDNA batches). `organelles-only`: organelle sequences only. `organelles-markers`: organelles + marker genes. |
 | `--mode` | `mixed` | Classification parameter set. `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`, `mixed`. |
 | `--damage-mode` | `auto` | `ancient`: apply aDNA-trained substitution matrix. `modern`: standard matrix. `auto`: detect from damage statistics. |
 | `--threads` | 80% of CPUs (min 4) | Total CPU thread budget. Default reserves ≥20% of CPUs for other users on shared servers. In batch mode, automatically split across parallel samples (see [Parallelisation](#parallelisation)). |
@@ -165,12 +170,12 @@ fillet update-taxonomy    Rebuild NT accession index from a new NCBI NT release
 | `--blast-db-dir` | (required) | Directory containing NCBI NT BLAST+ database files. |
 | `--last-m` | LAST automatic (10) | Max seed matches per query position. Use 1000 for full NT databases; 10000 for small organelle-only databases. |
 | `--last-min-score` | LAST automatic | Minimum LAST alignment score. Recommended for ancient DNA: 150–180. |
-| `--min-composite-authenticity` | None | Post-classification filter: remove taxa with composite authenticity < X. Safe default: 0.25. |
+| `--min-composite-authenticity` | **0.20** | Post-classification filter: remove taxa with composite authenticity < X. Applied by default on every CLI command (`classify`, `metagenome`, `batch`, `batch-metagenome`). Override with `--min-composite-authenticity 0` to disable. |
 | `--from-stage` | (stage 0) | Resume from `screen`, `build-db`, `align`, or `classify`. |
 | `--em-iterations` | 1 | EM refinement iterations. Use 0 for streaming mode (files > 1 GB). |
 | `--threads-per-sample` | 16 | (batch only) Minimum threads per sample; controls how many samples run in parallel. See [Parallelisation](#parallelisation). |
 
-Full option reference: `fillet metagenome --help`
+Full option reference: `fillet metagenome --help` / `fillet batch --help`
 
 ---
 
@@ -628,6 +633,10 @@ When multiple samples run in parallel, Fillet displays a live slot progress disp
   slot 2  garg_up_bac_damage       classify  done ✓ 3m12s
   ...
 ```
+
+The live display includes a decorative animated ocean-wave footer during long-running phases. Set
+`FILLET_NO_WAVE=1` to disable it and fall back to a plain footer — useful in terminal multiplexers
+(e.g. older GNU screen versions) with buggy handling of the astral-plane emoji glyphs it uses.
 
 From another terminal, `fillet batch-status` gives a summary of completed vs. pending samples.
 
