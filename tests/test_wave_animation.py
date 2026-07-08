@@ -844,3 +844,64 @@ class TestSeparatorLinesNeverExactlyTerminalWidth:
         out = capsys.readouterr().out
         for line in out.splitlines():
             assert len(line) < 100, f"line is >= terminal width ({len(line)} chars): {line!r}"
+
+
+class TestFooterResizeClearsStaleRows:
+    """A terminal resize that makes the screen TALLER moves scroll_bottom further
+    down. Rows between the OLD scroll_bottom and the NEW one were the OLD footer's
+    territory (already holding rendered content — e.g. the wave-animation glyphs)
+    and are about to become part of the scrolling region. If only the NEW footer's
+    rows get cleared, that stale content survives and scrolls up into the visible
+    log as real output prints — looking like leftover animation fragments stuck in
+    the log, even though the footer itself (redrawn fresh every refresh) looks
+    correct again moments later. Live-reported bug, 2026-07-08."""
+
+    def _make_disp(self, tmp_path):
+        from fillet.batch_display import LiveBatchDisplay
+
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        writes: list = []
+        disp._tty_out = type("FakeTTY", (), {
+            "write": lambda self, s: writes.append(s),
+            "flush": lambda self: None,
+        })()
+        return disp, writes
+
+    def test_clear_uses_smaller_of_old_and_new_scroll_bottom(self, tmp_path, monkeypatch):
+        import fillet.batch_display as bd
+
+        disp, writes = self._make_disp(tmp_path)
+        # Simulate an existing session at 40 rows -> old scroll_bottom = 40 - 8 = 32.
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+
+        writes.clear()
+        # Resize taller: 60 rows -> new scroll_bottom = 60 - 8 = 52. Rows 33-52 were
+        # the OLD footer's territory and must be cleared, not just rows 53+.
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 52
+        clear_cmd = next(w for w in writes if "\033[J" in w)
+        assert clear_cmd.startswith("\033[33;1H"), (
+            f"resize-clear must start at the OLD footer's first row (33), not the new "
+            f"footer's (53), or stale content between them survives: {clear_cmd!r}"
+        )
+
+    def test_clear_uses_smaller_of_old_and_new_scroll_bottom_on_shrink(self, tmp_path, monkeypatch):
+        import fillet.batch_display as bd
+
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 52
+
+        writes.clear()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+        clear_cmd = next(w for w in writes if "\033[J" in w)
+        # Shrinking: new scroll_bottom (32) is already the smaller one, so this case
+        # was never broken -- kept as a companion sanity check.
+        assert clear_cmd.startswith("\033[33;1H")
