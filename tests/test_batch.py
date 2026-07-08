@@ -536,11 +536,88 @@ class TestCLISkipBuildIfExists:
             )
 
 
+class TestBuildSharedDbKingdomAwareTiering:
+    """_build_shared_db must use the kingdom-aware tiered extraction pipeline
+    (extract_sequences_tier_sorted + get_kingdom_ref_config + filter_reference_sequences),
+    not the flat extract_sequences_blastdbcmd — otherwise eukaryote nuclear chromosomes
+    and adapter-contaminated/low-complexity references never get excluded from batch's
+    shared LAST DB, regardless of --ref-mode."""
+
+    def test_build_shared_db_passes_ref_mode_and_kingdom_map_to_tier_sorted_extraction(self, tmp_path):
+        from fillet.batch import _build_shared_db
+        from unittest.mock import patch
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+
+        captured = {}
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, ref_mode="full",
+                         taxon_kingdoms=None, **kwargs):
+            captured["ref_mode"] = ref_mode
+            captured["taxon_kingdoms"] = taxon_kingdoms
+            Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                 "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes",
+                   return_value={"1": "animals"}) as mock_kmap, \
+             patch("fillet.builddb.build_last_db", return_value=None), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
+             patch("fillet.builddb._available_ram_gb", return_value=1000.0):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=nodes,
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+                ref_mode="organelles-nuclear",
+            )
+
+        mock_kmap.assert_called_once()
+        assert captured["ref_mode"] == "organelles-nuclear", (
+            "_build_shared_db must forward its ref_mode argument to extract_sequences_tier_sorted"
+        )
+        assert captured["taxon_kingdoms"] == {"1": "animals"}, (
+            "_build_shared_db must compute and pass a per-taxon kingdom map so animals/plants/"
+            "fungi get organelle-only reference selection instead of the global ref_mode alone"
+        )
+
+    def test_kingdom_ref_config_excludes_nuclear_chromosomes_for_eukaryotes(self):
+        """Direct, non-mocked check of the actual per-kingdom config: animals, plants,
+        fungi, and other eukaryotes must all get nuclear_chrom_cap=0 (organelle genomes +
+        barcode markers only) — confirming Fillet never selects eukaryote nuclear DNA
+        for the reference database, regardless of --ref-mode."""
+        from fillet.builddb import get_kingdom_ref_config, _REF_MODES
+
+        base = _REF_MODES["organelles-nuclear"]
+        for kingdom in ("animals", "plants", "fungi", "eukaryota"):
+            cfg = get_kingdom_ref_config(kingdom, base)
+            assert cfg.nuclear_chrom_cap == 0, (
+                f"kingdom={kingdom} must have nuclear_chrom_cap=0 (organelle-only); got {cfg.nuclear_chrom_cap}"
+            )
+        # Bacteria/archaea must still get complete genomes via the same slot.
+        for kingdom in ("bacteria", "archaea"):
+            cfg = get_kingdom_ref_config(kingdom, base)
+            assert cfg.nuclear_chrom_cap > 0, (
+                f"kingdom={kingdom} must retain nuclear_chrom_cap>0 (complete genome access)"
+            )
+
+
 class TestBuildSharedDbCuration:
     """Verify _build_shared_db applies min_ref_length and XR_ filtering."""
 
     def test_build_shared_db_applies_min_ref_length(self, tmp_path):
-        """_build_shared_db passes min_seq_length=300 to extract_sequences_blastdbcmd."""
+        """_build_shared_db passes min_length=min_ref_length to curate_extracted_fasta
+        (the tier-sorted extractor itself has no single min-length param — length floors
+        live per-tier in RefModeConfig — so min_ref_length is enforced in curation)."""
         from fillet.batch import _build_shared_db
         from unittest.mock import patch, MagicMock
 
@@ -553,16 +630,25 @@ class TestBuildSharedDbCuration:
         captured_min_len = {}
 
         def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None,
-                         min_seq_length=0, verbose=True, **kwargs):
-            captured_min_len["min_seq_length"] = min_seq_length
+                         verbose=True, **kwargs):
             # Write a minimal FASTA so subsequent steps don't crash
             Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
-            return 1
+            return 1, {}
+
+        def fake_curate(fasta_path, min_length=50, filter_xr=False, **kwargs):
+            captured_min_len["min_length"] = min_length
+            return {"n_in": 1, "n_out": 1, "n_removed_length": 0, "n_removed_xr": 0,
+                    "n_removed_dup": 0, "n_removed_n": 0}
 
         def fake_build_last_db(input_fasta, output_prefix, threads=1, verbose=True):
             pass
 
-        with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                 "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
+             patch("fillet.builddb.curate_extracted_fasta", side_effect=fake_curate), \
              patch("fillet.builddb.build_last_db", side_effect=fake_build_last_db), \
              patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
              patch("fillet.builddb.expand_taxids", return_value={"1"}), \
@@ -579,8 +665,8 @@ class TestBuildSharedDbCuration:
                 min_ref_length=300,
             )
 
-        assert captured_min_len.get("min_seq_length") == 300, (
-            "_build_shared_db must pass min_seq_length=min_ref_length to extract_sequences_blastdbcmd"
+        assert captured_min_len.get("min_length") == 300, (
+            "_build_shared_db must pass min_length=min_ref_length to curate_extracted_fasta"
         )
 
     def test_build_shared_db_runs_curation(self, tmp_path):
@@ -597,7 +683,7 @@ class TestBuildSharedDbCuration:
                 ">XR_007654321.1|taxid:9613\n" + "ACGT" * 25 + "\n"   # 100 bp XR_
                 ">NC_001234.1|taxid:9613\n" + "ACGT" * 100 + "\n"     # 400 bp NC_
             )
-            return 2
+            return 2, {}
 
         curate_called = []
 
@@ -611,7 +697,11 @@ class TestBuildSharedDbCuration:
         def fake_build_last_db(*args, **kwargs):
             pass
 
-        with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 2, "n_out": 2, "n_removed_adapter": 0,
+                                 "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
              patch("fillet.builddb.build_last_db", side_effect=fake_build_last_db), \
              patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
              patch("fillet.builddb.expand_taxids", return_value={"1"}), \
@@ -642,7 +732,7 @@ class TestBuildSharedDbCuration:
 
         def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
             Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
-            return 1
+            return 1, {}
 
         uniweight_built = []
 
@@ -657,7 +747,11 @@ class TestBuildSharedDbCuration:
 
         from unittest.mock import MagicMock
 
-        with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                 "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
              patch("fillet.builddb.build_last_db", side_effect=fake_build_last_db), \
              patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
              patch("fillet.builddb.expand_taxids", return_value={"1"}), \
@@ -691,11 +785,15 @@ class TestBuildSharedDbCuration:
 
         def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
             Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
-            return 1
+            return 1, {}
 
         uniweight_calls = []
 
-        with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                 "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
              patch("fillet.builddb.build_last_db", return_value=None), \
              patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
              patch("fillet.builddb.expand_taxids", return_value={"1"}), \
@@ -730,7 +828,7 @@ class TestBuildSharedDbCuration:
 
         def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
             Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
-            return 1
+            return 1, {}
 
         scope_calls = []
         uq_kwargs = []
@@ -747,7 +845,11 @@ class TestBuildSharedDbCuration:
 
         from unittest.mock import MagicMock
 
-        with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                 "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
              patch("fillet.builddb.build_last_db", return_value=None), \
              patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
              patch("fillet.builddb.expand_taxids", return_value={"1"}), \
@@ -798,18 +900,18 @@ class TestBuildSharedDbCuration:
         extract_caps = []
 
         def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None,
-                         min_seq_length=0, **kwargs):
+                         **kwargs):
             call_count[0] += 1
             extract_caps.append(max_seqs_per_taxon)
             out = Path(output_fasta)
             if call_count[0] == 1:
                 lines = [f">ACC_{i:04d}|taxid:1\n{'ACGT' * 25}\n" for i in range(1000)]
                 out.write_text("".join(lines))
-                return 1000
+                return 1000, {}
             else:
                 lines = [f">LONG_{i:04d}|taxid:1\n{f'TTTT{i:04d}' + 'ACGT' * 2496}\n" for i in range(10)]
                 out.write_text("".join(lines))
-                return 10
+                return 10, {}
 
         scope_calls = []
         uniweight_calls = []
@@ -826,7 +928,16 @@ class TestBuildSharedDbCuration:
 
         from unittest.mock import MagicMock
 
-        with patch("fillet.builddb.extract_sequences_blastdbcmd", side_effect=fake_extract), \
+        def fake_filter_ref_seqs(fasta_path, **kwargs):
+            n = Path(fasta_path).read_text().count(">")
+            return {"n_in": n, "n_out": n, "n_removed_adapter": 0,
+                    "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences", side_effect=fake_filter_ref_seqs), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes",
+                   return_value={"1": "animals", "2": "animals", "3": "animals",
+                                 "4": "animals", "5": "animals"}), \
              patch("fillet.builddb.build_last_db", return_value=None), \
              patch("fillet.builddb.filter_seeds_by_rank",
                    return_value=({"1", "2", "3", "4", "5"}, 0)), \

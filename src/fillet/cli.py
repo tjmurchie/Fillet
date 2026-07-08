@@ -1468,14 +1468,31 @@ Example run:
     bt_db.add_argument("--no-keep-chunk-mafs", dest="keep_chunk_mafs", action="store_false", default=True,
                        help="Delete per-chunk MAF files after merging.")
 
+    bt_db.add_argument(
+        "--ref-mode", default="full", dest="ref_mode",
+        choices=["full", "organelles-markers", "organelles-only", "organelles-nuclear"],
+        help="Two-pass tier-sorted reference selection mode [default: full]. See 'fillet metagenome --help'.",
+    )
+
     bt_align = bt.add_argument_group("Stage 3: LAST alignment")
     bt_align.add_argument("--last-train-file", metavar="FILE",
                           help="LAST training file. Default: bundled nt_adna.train.")
+    bt_align.add_argument("--last-m", type=int, default=None, metavar="N", dest="last_m",
+                          help="Max initial matches per query position in LAST (-m). "
+                               "Default: LAST default (10). Use 1000 for large DBs, 10000 for small organelle DBs.")
+    bt_align.add_argument("--last-min-score", type=int, default=None, metavar="N", dest="last_min_score",
+                          help="Minimum gapped alignment score for LAST (-e). "
+                               "Use 150 with --damage-mode ancient to tighten specificity.")
     bt_align.add_argument("--evalue", default="1e-5")
     bt_align.add_argument("--max-target-seqs", type=int, default=2000)
     bt_align.add_argument("--chunk-size", type=int, default=50000, metavar="N")
 
     bt_clf = bt.add_argument_group("Stage 4: Classification")
+    bt_clf.add_argument(
+        "--mode", default="auto", dest="mode",
+        choices=["auto", "bacteria-genome", "animal-mito", "plant-chloroplast", "fungi-its", "mixed"],
+        help="Classification mode profile (default: auto). See 'fillet classify --help'.",
+    )
     bt_clf.add_argument("--names", metavar="NAMES_DMP")
     bt_clf.add_argument("--taxonomy-tsv", metavar="FILE")
     bt_clf.add_argument("--root-taxid", default="1")
@@ -2275,6 +2292,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
         chunk_timeout_sec=getattr(args, "chunk_timeout_sec", 1800),
         keep_chunk_mafs=getattr(args, "keep_chunk_mafs", True),
         last_train_file=getattr(args, "last_train_file", None),
+        last_min_score=getattr(args, "last_min_score", None),
+        last_m=getattr(args, "last_m", None),
         evalue=args.evalue,
         max_target_seqs=args.max_target_seqs,
         chunk_size=args.chunk_size,
@@ -2285,6 +2304,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
         sample_sheet=getattr(args, "sample_sheet", None),
         regional_taxa=getattr(args, "regional_taxa", None),
         config=getattr(args, "config", None),
+        ref_mode=getattr(args, "ref_mode", "full"),
+        mode=getattr(args, "mode", "auto"),
         em_iterations=getattr(args, "em_iterations", 1),
         max_viewer_reads=getattr(args, "max_viewer_reads", 5000),
         min_length=getattr(args, "min_length", 24),

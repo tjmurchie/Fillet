@@ -209,11 +209,23 @@ def _build_shared_db(
     max_seqs_per_taxon: Optional[int] = None,
     min_ref_length: int = 300,
     no_uniweight: bool = False,
+    ref_mode: str = "full",
     substage_cb=None,  # optional callable(label: str) to update TUI footer substage
 ) -> Dict[str, Any]:
-    """Expand taxids from all samples, run blastdbcmd once, build shared lastdb."""
+    """Expand taxids from all samples, run kingdom-aware tiered extraction once, build shared lastdb.
+
+    ``ref_mode`` drives :func:`extract_sequences_tier_sorted`'s per-taxon reference
+    selection (organelle genomes, complete prokaryote genomes, barcode markers, etc.)
+    with a per-kingdom override (:func:`get_kingdom_ref_config`) so animals/plants/fungi
+    get mitochondrial/chloroplast + barcode references only (no nuclear chromosomes —
+    those cause cross-order FPs at short aDNA read lengths) while bacteria/archaea still
+    get their complete genome. Extracted sequences are then quality-filtered for adapter
+    contamination and low-complexity regions (:func:`filter_reference_sequences`) before
+    the LAST DB is built.
+    """
     from .builddb import (
-        expand_taxids, filter_seeds_by_rank, extract_sequences_blastdbcmd, build_last_db,
+        expand_taxids, filter_seeds_by_rank, extract_sequences_tier_sorted,
+        filter_reference_sequences, build_taxon_kingdom_map_from_nodes, build_last_db,
         estimate_lastdb_memory_gb, _available_ram_gb,
     )
     import io as _io, logging
@@ -249,8 +261,19 @@ def _build_shared_db(
         _effective_cap: Optional[int] = max_seqs_per_taxon  # tracks the cap actually used
 
         if blast_db_dir and expanded:
+            taxon_kingdoms = build_taxon_kingdom_map_from_nodes(expanded, str(nodes_path))
             if verbose:
-                print("     Running blastdbcmd (this is the slow step) ...", flush=True)
+                from collections import Counter as _Counter
+                _kc = _Counter(taxon_kingdoms.values())
+                print(f"     Kingdom map ({ref_mode}): "
+                      + ", ".join(f"{k}={v:,}" for k, v in sorted(_kc.items())), flush=True)
+
+            _nt_index_path = Path(str(blast_db_dir)) / "nt_accession_index.tsv.gz"
+            if not _nt_index_path.exists():
+                _nt_index_path = None
+
+            if verbose:
+                print("     Extracting tier-sorted references (this is the slow step) ...", flush=True)
             if substage_cb:
                 # Real step count varies with which optional sub-builds run: extract
                 # + lastdb + barcode always happen here, +1 more when UniqWeight is
@@ -258,38 +281,26 @@ def _build_shared_db(
                 # bar hit "100%" a full step early (right as barcode building
                 # started) and sit there through the rest of the build.
                 _expected_db_steps = 3 + (0 if no_uniweight else 1)
-                # Watch the combined FASTA (blastdbcmd streams to <...>.combined.tmp,
-                # then it's renamed to .combined.fa) so the footer shows live GB written.
-                substage_cb("Extracting NT sequences",
+                substage_cb("Extracting tier-sorted references",
                             [str(fasta_path), str(fasta_path.with_suffix(".tmp"))],
                             total=_expected_db_steps)
 
-            def _extract_phase_cb(phase: str) -> None:
-                # blastdbcmd's writer has exited by the time this fires — the
-                # watched file's size stops changing during the sequence-count
-                # scan that follows, which otherwise looks identical to a hang.
-                if phase == "counting" and substage_cb:
-                    substage_cb(
-                        "Extracting NT sequences (counting written sequences) ...",
-                        [str(fasta_path), str(fasta_path.with_suffix(".tmp"))],
-                        total=_expected_db_steps,
-                    )
-
-            n_nt_seqs = extract_sequences_blastdbcmd(
+            n_nt_seqs, _dark_taxids = extract_sequences_tier_sorted(
                 taxids=expanded,
                 blast_db_dir=str(blast_db_dir),
                 output_fasta=fasta_path,
+                ref_mode=ref_mode,
                 max_seqs_per_taxon=max_seqs_per_taxon,
-                min_seq_length=min_ref_length,
                 verbose=False,
-                phase_cb=_extract_phase_cb if substage_cb else None,
+                index_path=_nt_index_path,
+                taxon_kingdoms=taxon_kingdoms,
             )
 
-            # Guard: if the extracted FASTA is too large for lastdb on this machine and
-            # the user did not explicitly set a cap, auto-compute one from the actual
-            # average sequence size and re-extract.  Without this, _wait_for_lastdb_headroom
-            # will poll indefinitely on servers where the DB is much larger than expected
-            # (e.g. the ncbi-nt-aDNA build has ~25 KB avg sequences vs ~1.5 KB for old NT).
+            # Kingdom-aware tiering already excludes eukaryote nuclear chromosomes
+            # (organelle genomes + barcode markers only) and caps bacteria/archaea to
+            # complete genomes, so the FASTA is far smaller than the old flat extraction
+            # ever produced. Kept as a safety net in case a huge bacteria-heavy taxid set
+            # still exceeds lastdb's RAM budget.
             if n_nt_seqs > 0 and max_seqs_per_taxon is None:
                 fasta_bytes = fasta_path.stat().st_size
                 need_gb = estimate_lastdb_memory_gb(fasta_bytes)
@@ -309,15 +320,34 @@ def _build_shared_db(
                             flush=True,
                         )
                     fasta_path.unlink()
-                    n_nt_seqs = extract_sequences_blastdbcmd(
+                    n_nt_seqs, _dark_taxids = extract_sequences_tier_sorted(
                         taxids=expanded,
                         blast_db_dir=str(blast_db_dir),
                         output_fasta=fasta_path,
+                        ref_mode=ref_mode,
                         max_seqs_per_taxon=auto_cap,
-                        min_seq_length=min_ref_length,
                         verbose=False,
+                        index_path=_nt_index_path,
+                        taxon_kingdoms=taxon_kingdoms,
                     )
                     _effective_cap = auto_cap
+
+            # Phase C quality filters: N-content, adapter contamination, low-complexity.
+            # Applied after extraction (streaming, low-memory safe for large FASTAs).
+            if n_nt_seqs > 0 and fasta_path.exists() and fasta_path.stat().st_size > 0:
+                if substage_cb:
+                    substage_cb("Filtering references (adapter/low-complexity contamination)",
+                                [str(fasta_path)], total=_expected_db_steps)
+                _qf_stats = filter_reference_sequences(fasta_path, verbose=False)
+                n_nt_seqs = _qf_stats["n_out"]
+                if verbose:
+                    print(
+                        f"     Reference QC: {_qf_stats['n_in']:,} → {_qf_stats['n_out']:,} sequences "
+                        f"({_qf_stats['n_removed_adapter']:,} adapter-contaminated, "
+                        f"{_qf_stats['n_removed_complexity']:,} low-complexity, "
+                        f"{_qf_stats['n_removed_n']:,} N-heavy removed)",
+                        flush=True,
+                    )
         else:
             fasta_path.write_text("", encoding="utf-8")
 
@@ -329,9 +359,9 @@ def _build_shared_db(
         if verbose:
             print(f"     NT sequences:        {n_nt_seqs:,}", flush=True)
 
-        # Curate: remove short sequences and XR_/NR_ predicted ncRNA (e.g. U6 snRNA
-        # at 107 bp) that cause spurious cross-eukaryote hits.  This mirrors the
-        # curation applied in run_metagenome_pipeline for non-chunked builds.
+        # Curate: dedup + remove short sequences and XR_/NR_ predicted ncRNA (e.g. U6
+        # snRNA at 107 bp) that cause spurious cross-eukaryote hits. Runs after the
+        # tier-sorted extraction + adapter/low-complexity filtering above.
         if fasta_path.exists() and fasta_path.stat().st_size > 0:
             from .builddb import curate_extracted_fasta
             _curate_stats = curate_extracted_fasta(
@@ -510,6 +540,8 @@ def run_batch_pipeline(
     keep_chunk_mafs: bool = True,
     # Alignment
     last_train_file: Optional[str | Path] = None,
+    last_min_score: Optional[int] = None,
+    last_m: Optional[int] = None,
     evalue: str = "1e-5",
     max_target_seqs: int = 2000,
     chunk_size: int = 50000,
@@ -521,6 +553,8 @@ def run_batch_pipeline(
     sample_sheet: Optional[str] = None,
     regional_taxa: Optional[str] = None,
     config: Optional[str] = None,
+    ref_mode: str = "full",
+    mode: str = "auto",
     em_iterations: int = 1,
     max_viewer_reads: int = 5000,
     sqlite_viewer: bool = True,
@@ -862,6 +896,7 @@ def run_batch_pipeline(
                 max_seqs_per_taxon=max_seqs_per_taxon,
                 min_ref_length=min_ref_length,
                 no_uniweight=no_uniweight,
+                ref_mode=ref_mode,
                 substage_cb=display.set_db_substage,
             )
 
@@ -953,6 +988,10 @@ def run_batch_pipeline(
                     keep_chunk_mafs=keep_chunk_mafs,
                     # Alignment + classification
                     last_train_file=last_train_file,
+                    last_min_score=last_min_score,
+                    last_m=last_m,
+                    ref_mode=ref_mode,
+                    mode=mode,
                     evalue=evalue,
                     max_target_seqs=max_target_seqs,
                     chunk_size=chunk_size,
@@ -1136,6 +1175,10 @@ def run_batch_pipeline(
                     chunk_timeout_sec=chunk_timeout_sec,
                     keep_chunk_mafs=keep_chunk_mafs,
                     last_train_file=last_train_file,
+                    last_min_score=last_min_score,
+                    last_m=last_m,
+                    ref_mode=ref_mode,
+                    mode=mode,
                     evalue=evalue,
                     max_target_seqs=max_target_seqs,
                     chunk_size=chunk_size,
@@ -1288,6 +1331,7 @@ def run_batch_pipeline(
                     root_taxid=root_taxid,
                     config=config,
                     lca_overrides=lca_overrides,
+                    mode=mode,
                     em_iterations=em_iterations,
                     max_viewer_reads=max_viewer_reads,
                     sqlite_viewer=sqlite_viewer,
