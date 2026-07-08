@@ -9,7 +9,7 @@ Mock strategy
     fillet.metagenome.run_chunked_alignment
     fillet.metagenome.filter_seeds_by_rank
     fillet.metagenome.expand_taxids
-    fillet.metagenome.extract_sequences_blastdbcmd
+    fillet.metagenome.extract_sequences_tier_sorted
     fillet.metagenome.build_last_db
     fillet.metagenome.count_fasta_records
 - Lazy imports (resolved inside the function body each call):
@@ -83,7 +83,12 @@ def _make_mocks(tmp_path: Path) -> dict:
         "find_screener": MagicMock(return_value=("/usr/bin/kraken2", "kraken2")),
         "filter_seeds": MagicMock(return_value=({"9606", "9031"}, 2)),
         "expand_taxids": MagicMock(return_value={"9606", "9031", "9603"}),
-        "extract_blast": MagicMock(return_value=150),
+        "extract_blast": MagicMock(return_value=(150, {})),
+        "kingdom_map": MagicMock(return_value={}),
+        "filter_ref_seqs": MagicMock(return_value={
+            "n_in": 150, "n_out": 150, "n_removed_adapter": 0,
+            "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0,
+        }),
         "build_last": MagicMock(return_value=None),
         "align": MagicMock(return_value=AlignResult(output=Path("/fake/out.maf"), chunks_total=3, chunks_done=3, resumed_chunks=1)),
         "classify": MagicMock(return_value=None),
@@ -102,7 +107,9 @@ def _apply_mocks(monkeypatch, mocks: dict) -> None:
     monkeypatch.setattr("fillet.krakenutils.find_screener",   mocks["find_screener"])
     monkeypatch.setattr("fillet.metagenome.filter_seeds_by_rank",        mocks["filter_seeds"])
     monkeypatch.setattr("fillet.metagenome.expand_taxids",               mocks["expand_taxids"])
-    monkeypatch.setattr("fillet.metagenome.extract_sequences_blastdbcmd", mocks["extract_blast"])
+    monkeypatch.setattr("fillet.metagenome.extract_sequences_tier_sorted", mocks["extract_blast"])
+    monkeypatch.setattr("fillet.builddb.build_taxon_kingdom_map_from_nodes", mocks["kingdom_map"])
+    monkeypatch.setattr("fillet.builddb.filter_reference_sequences",      mocks["filter_ref_seqs"])
     monkeypatch.setattr("fillet.metagenome.build_last_db",               mocks["build_last"])
     monkeypatch.setattr("fillet.metagenome.run_chunked_alignment",        mocks["align"])
     monkeypatch.setattr("fillet.cli.cmd_classify",                        mocks["classify"])
@@ -1350,6 +1357,67 @@ class TestKingdomAwareChunkedDB:
         assert kw["taxon_kingdoms"] is None
 
 
+class TestKingdomAwareNonChunkedDB:
+    """Parity check: the legacy non-chunked ("single mode") DB-build path
+    (chunked_db=False) must use the SAME kingdom-aware tiered extraction +
+    adapter/low-complexity filtering as the chunked path, not the old flat
+    extract_sequences_blastdbcmd with no reference curation. Fixed 2026-07-08
+    alongside the equivalent bug in batch.py's _build_shared_db."""
+
+    def test_tier_sorted_extraction_used_with_ref_mode_and_kingdoms(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        mocks["kingdom_map"].return_value = {"9606": "animals", "9031": "animals", "9603": "animals"}
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(fasta_query),
+            sample_id="nonchunked_parity",
+            outdir=str(tmp_path / "out_nc_parity"),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=False,
+            ref_mode="organelles-nuclear",
+            verbose=False,
+            yes=True,
+        )
+
+        mocks["extract_blast"].assert_called_once()
+        kw = mocks["extract_blast"].call_args[1]
+        assert kw["ref_mode"] == "organelles-nuclear"
+        assert kw["taxon_kingdoms"] == {"9606": "animals", "9031": "animals", "9603": "animals"}
+        mocks["filter_ref_seqs"].assert_called_once()
+
+    def test_kingdom_map_not_called_when_nodes_path_none(
+        self, tmp_path, fasta_query, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(fasta_query),
+            sample_id="nonchunked_nonodes",
+            outdir=str(tmp_path / "out_nc_nonodes"),
+            nodes_path=None,
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+        )
+        mocks["kingdom_map"].assert_not_called()
+        kw = mocks["extract_blast"].call_args[1]
+        assert kw["taxon_kingdoms"] is None
+
+
 # ---------------------------------------------------------------------------
 # Boolean LCA override forwarding to classify stage
 # ---------------------------------------------------------------------------
@@ -1790,7 +1858,7 @@ class TestVerboseOutputCoverage:
         """Lines 444-446: verbose=True with custom_ref_fastas shows refs."""
         mocks = _make_mocks(tmp_path)
         _apply_mocks(monkeypatch, mocks)
-        mocks["extract_blast"].return_value = 0  # no NT sequences
+        mocks["extract_blast"].return_value = (0, {})  # no NT sequences
         from fillet.metagenome import run_metagenome_pipeline
 
         taxid_file = tmp_path / "taxids.txt"
@@ -2129,10 +2197,10 @@ class TestMemoryPreflightInPipeline:
     def _make_extract_side_effect(self, sample_id, outdir):
         """Return a side_effect that creates the expected combined.fa."""
         def _create(*, taxids, blast_db_dir, output_fasta, verbose=False,
-                    max_seqs_per_taxon=None):
+                    max_seqs_per_taxon=None, **kwargs):
             Path(output_fasta).parent.mkdir(parents=True, exist_ok=True)
             Path(output_fasta).write_text(">seq1\nACGT\n", encoding="utf-8")
-            return 1
+            return 1, {}
         return _create
 
     def test_preflight_returns_fine(self, tmp_path, fasta_query, nodes_file, monkeypatch):
@@ -2397,9 +2465,14 @@ class TestAutoUniqWeightIndex:
             output_fasta.parent.mkdir(parents=True, exist_ok=True)
             # Sequence must be ≥ default min_ref_length=300 bp to survive curation
             output_fasta.write_text(">NC_000001|taxid:9606 Homo\n" + "ACGT" * 100 + "\n")
-            return 1
+            return 1, {}
 
-        monkeypatch.setattr("fillet.metagenome.extract_sequences_blastdbcmd", _write_fasta)
+        monkeypatch.setattr("fillet.metagenome.extract_sequences_tier_sorted", _write_fasta)
+        monkeypatch.setattr("fillet.builddb.build_taxon_kingdom_map_from_nodes", lambda *a, **k: {})
+        monkeypatch.setattr("fillet.builddb.filter_reference_sequences", lambda *a, **k: {
+            "n_in": 1, "n_out": 1, "n_removed_adapter": 0, "n_removed_complexity": 0,
+            "n_removed_n": 0, "n_removed_length": 0,
+        })
 
         captured = {}
 

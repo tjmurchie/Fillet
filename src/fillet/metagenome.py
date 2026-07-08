@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from .align import count_fasta_records, run_chunked_alignment
-from .builddb import expand_taxids, filter_seeds_by_rank, extract_sequences_blastdbcmd, build_last_db
+from .builddb import expand_taxids, filter_seeds_by_rank, extract_sequences_tier_sorted, build_last_db
 from .progress import PipelineDisplay, BatchSamplesDisplay, hms
 
 
@@ -1009,15 +1009,36 @@ def run_metagenome_pipeline(
                 # Step 2: Extract matching NT sequences → combined.fa (non-chunked path only).
                 # The chunked path (step 4a) extracts per-chunk directly; extracting to
                 # combined.fa first and then ignoring it is ~2× wasted blastdbcmd time.
+                # Uses the same kingdom-aware tiered extraction + adapter/low-complexity
+                # filtering as the chunked path (build_chunked_db/_build_one_chunk) — this
+                # branch only differs in NOT splitting into multiple chunk DBs.
                 _will_chunk = chunked_db and blast_db_dir and n_expanded > 0
                 if blast_db_dir and expanded_taxids and not _will_chunk:
-                    n_nt_sequences = extract_sequences_blastdbcmd(
+                    from .builddb import build_taxon_kingdom_map_from_nodes, filter_reference_sequences
+                    _taxon_kingdoms_flat = (
+                        build_taxon_kingdom_map_from_nodes(expanded_taxids, str(nodes_path))
+                        if nodes_path else None
+                    )
+                    n_nt_sequences, _dark_taxids_flat = extract_sequences_tier_sorted(
                         taxids=expanded_taxids,
                         blast_db_dir=str(blast_db_dir),
                         output_fasta=fasta_path,
-                        verbose=False,
+                        ref_mode=ref_mode,
                         max_seqs_per_taxon=_eff_max_seqs,
+                        verbose=False,
+                        index_path=nt_index_path,
+                        taxon_kingdoms=_taxon_kingdoms_flat,
                     )
+                    if n_nt_sequences > 0:
+                        _qf_flat = filter_reference_sequences(fasta_path, verbose=False)
+                        n_nt_sequences = _qf_flat["n_out"]
+                        if verbose:
+                            disp.info(
+                                f"Reference QC: {_qf_flat['n_in']:,} → {_qf_flat['n_out']:,} sequences "
+                                f"({_qf_flat['n_removed_adapter']:,} adapter-contaminated, "
+                                f"{_qf_flat['n_removed_complexity']:,} low-complexity, "
+                                f"{_qf_flat['n_removed_n']:,} N-heavy removed)"
+                            )
                 elif not _will_chunk:
                     # No NT extraction — seed the file for custom-ref-only mode
                     fasta_path.write_text("", encoding="utf-8")
