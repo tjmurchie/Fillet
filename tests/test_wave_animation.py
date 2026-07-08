@@ -788,3 +788,30 @@ class TestPhaseTransitionRebasesSpawnTimers:
             f"since_spawn={since_spawn} is negative right after a phase change -- "
             "spawning would stall until the new phase outlasts the old one"
         )
+
+
+class TestWaveDisableSwitch:
+    """FILLET_NO_WAVE (via the module-level _WAVE_DISABLED flag) must fully suppress
+    the wave panel — some terminal multiplexers (GNU screen in particular) have buggy
+    4-byte-UTF-8 handling for the astral-plane emoji glyphs used here, which can
+    desync the footer's fixed-width column bookkeeping and garble the whole display."""
+
+    def test_wave_panel_suppressed_when_disabled(self, monkeypatch):
+        from fillet.batch_display import LiveBatchDisplay
+
+        monkeypatch.setattr(bd, "_WAVE_DISABLED", True)
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        lines = disp._build_footer_lines(160)
+        assert not any("\033[38;5;" in ln for ln in lines), (
+            "wave panel's ANSI-coloured glyphs must not appear when _WAVE_DISABLED is set"
+        )
+
+    def test_wave_panel_present_when_enabled(self, monkeypatch):
+        from fillet.batch_display import LiveBatchDisplay
+
+        monkeypatch.setattr(bd, "_WAVE_DISABLED", False)
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        lines = disp._build_footer_lines(160)
+        assert any("\033[38;5;" in ln for ln in lines), (
+            "wave panel should render normally when _WAVE_DISABLED is not set (sanity check)"
+        )

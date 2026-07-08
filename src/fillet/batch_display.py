@@ -38,6 +38,15 @@ _REFRESH_SEC = 0.5
 _FALLBACK_SEC = 30.0
 FOOTER_HEIGHT = 8  # lines: top sep + 5 wave-augmented rows (label/bars/res/checklist) + bottom sep + blank
 _WAVE_W = 32       # visual columns the right-side wave panel occupies on rows 3-6
+# The wave panel's creature/bird/monster/cloud glyphs are all non-BMP (astral-plane,
+# >U+FFFF) emoji. Some terminal multiplexers — GNU screen in particular, across many
+# still-common versions — have incomplete/buggy 4-byte-UTF-8 handling for this range:
+# either misjudging the glyph as 1 column wide (vs. the 2 columns Fillet's own layout
+# math assumes, per the `cols` field below) or corrupting the byte sequence outright.
+# Either failure desyncs the fixed-width footer's column bookkeeping and can cascade
+# into the "everything overlapping" garbling this flag exists to route around.
+# Set FILLET_NO_WAVE=1 to disable the animation and fall back to a plain footer.
+_WAVE_DISABLED = bool(os.environ.get("FILLET_NO_WAVE"))
 
 # ---------------------------------------------------------------------------
 # Ocean wave animation — multi-row sinusoidal wave with bobbing boat + creatures
@@ -2580,7 +2589,8 @@ class LiveBatchDisplay:
         # (_WAVE_W) is fixed so the left-side text has a known column budget.
         ph_elapsed = now - self._phase_start
         wave_panel: List[str] = (
-            _wave_grid(_WAVE_W, ph_elapsed, phase=self._phase_n) if w > _WAVE_W + 20 else []
+            _wave_grid(_WAVE_W, ph_elapsed, phase=self._phase_n)
+            if (w > _WAVE_W + 20 and not _WAVE_DISABLED) else []
         )
 
         def _with_wave(left: str, wave_idx: int) -> str:
