@@ -1292,9 +1292,25 @@ class TestClassifySequenceTier:
         assert sub == "mrna"
 
     def test_nr_ncrna_tier3(self):
-        tier, sub = classify_sequence_tier("NR_003085", 1900, "Homo sapiens 28S ribosomal RNA (LOC112694791)")
+        # A genuine non-barcode ncRNA: no 16S/18S/28S/12S/ITS/etc keyword in the
+        # title, so it correctly falls through to the NR_ prefix match.
+        tier, sub = classify_sequence_tier("NR_015380", 3100, "Homo sapiens long intergenic non-protein coding RNA 1 (LINC00001)")
         assert tier == 3
         assert sub == "mrna"
+
+    def test_nr_prefixed_ribosomal_barcode_is_tier4_not_tier3(self):
+        # Regression (found during a full-codebase audit, 2026-07-07): NCBI's RefSeq
+        # Targeted Loci Project deposits its curated 16S rRNA (bacteria/archaea) and
+        # ITS (fungi) references as NR_* accessions -- exactly what _BARCODE_KW is
+        # meant to catch. Before the fix, the NM_/NR_ prefix check ran BEFORE the
+        # barcode keyword check, so every such entry was misclassified tier 3 "mrna"
+        # and then silently EXCLUDED entirely for bacteria/archaea/fungi/animals/
+        # plants kingdom configs (all set refseq_transcript_cap=0, since prokaryotes/
+        # plants/fungi have no real RefSeq mRNA to include, while relying on
+        # barcode_cap=5-10 to admit exactly these 16S/ITS references).
+        tier, sub = classify_sequence_tier("NR_003085", 1900, "Homo sapiens 28S ribosomal RNA (LOC112694791)")
+        assert tier == 4
+        assert sub == "barcode"
 
     def test_coi_barcode_tier4(self):
         tier, sub = classify_sequence_tier("AY345678", 658, "Ursus arctos cytochrome c oxidase subunit 1 gene")

@@ -1187,13 +1187,23 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     ):
         return (2, "nuclear")
 
+    # Tier 4: Barcoding marker genes (any accession, identified by title keywords).
+    # Checked BEFORE Tier 3's NM_/NR_ prefix match: NCBI's RefSeq Targeted Loci
+    # Project deposits its curated one-per-organism 16S rRNA (bacteria/archaea)
+    # and ITS (fungi) references as NR_* accessions -- exactly what this barcode
+    # check exists to catch. With the prefix check first, every RefSeq 16S/ITS
+    # entry was silently mis-tiered "mrna" and then fully excluded for any
+    # kingdom with refseq_transcript_cap=0 (bacteria/archaea/animals/plants/
+    # fungi all set this, since prokaryotes/plants/fungi have no real RefSeq
+    # mRNA to include) -- no warning, no dark-taxid flag, just a quietly
+    # degraded reference set for the exact marker (16S/ITS) those kingdom
+    # configs are built around.
+    if any(kw in tl for kw in _BARCODE_KW):
+        return (4, "barcode")
+
     # Tier 3: RefSeq curated transcripts / ncRNA (NM_*, NR_*)
     if _NMR_PREFIX.match(acc):
         return (3, "mrna")
-
-    # Tier 4: Barcoding marker genes (any accession, identified by title keywords)
-    if any(kw in tl for kw in _BARCODE_KW):
-        return (4, "barcode")
 
     # Tier 5: Long GenBank sequences (not predicted, not scaffold)
     if not _XMR_PREFIX.match(acc) and length >= 1000:
