@@ -5030,3 +5030,63 @@ def test_short_fragment_only_does_not_downgrade_confidence_tier():
     survival = json.loads(bison_short.length_cutoff_survival)
     assert survival["24"] == 25
     assert survival["50"] == 0
+
+
+class TestNoCandidateHitsSurfacesBestRawHit:
+    """Regression (found during a full-codebase audit, 2026-07-07): classify_read's
+    no-candidate-hits early return hardcoded best_bitscore/best_pident/best_qcov/
+    best_aln_len to 0.0/0.0/None/0 instead of reporting the actual best RAW hit that
+    _hit_passes() rejected -- indistinguishable from "never aligned at all", and it
+    silently broke read_fate.hit_filter_reason_breakdown_from_tsv (which reads these
+    exact fields to diagnose WHY a read was excluded): every no-candidate-hits read
+    with any raw hits would always report "low_bitscore" regardless of the real reason,
+    since best_bitscore was always 0.0 < any real threshold."""
+
+    def _clf(self):
+        from fillet.config import load_config
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        cfg = load_config(None)
+        return SmartLCAClassifier(tax, cfg)
+
+    def test_best_hit_fields_populated_when_all_hits_fail_filtering(self):
+        from fillet.io import Hit
+        clf = self._clf()
+        # aln_len=10 fails the default min_aln_len=24 filter -> _hit_passes() rejects
+        # every hit, so classify_read must hit the no-candidate-hits branch.
+        hits = [
+            Hit(read_id="r1", subject_id="acc_9_0", taxid="9",
+                bitscore=999.0, evalue=1e-30, pident=99.0, aln_len=10,
+                qstart=1, qend=10, qlen=10, qcov=1.0),
+        ]
+        a = clf.classify_read("r1", hits, sample_id="s1")
+        assert a.status == "unclassified:no_candidate_hits"
+        assert a.n_hits_raw == 1
+        assert a.n_hits_used == 0
+        # The bug: these silently stayed at 0.0/0.0/None/0/"" regardless of the real hit.
+        assert a.best_bitscore == 999.0
+        assert a.best_pident == 99.0
+        assert a.best_aln_len == 10
+        assert a.best_hit_taxid == "9"
+        assert a.best_hit_name  # non-empty -- taxonomy name lookup succeeded
+
+    def test_best_hit_is_the_highest_bitscore_among_all_raw_hits(self):
+        from fillet.io import Hit
+        clf = self._clf()
+        hits = [
+            Hit(read_id="r1", subject_id="acc_9_0", taxid="9",
+                bitscore=50.0, evalue=1e-30, pident=99.0, aln_len=10, qlen=10),
+            Hit(read_id="r1", subject_id="acc_10_0", taxid="10",
+                bitscore=75.0, evalue=1e-30, pident=99.0, aln_len=10, qlen=10),
+        ]
+        a = clf.classify_read("r1", hits, sample_id="s1")
+        assert a.status == "unclassified:no_candidate_hits"
+        assert a.best_bitscore == 75.0
+        assert a.best_hit_taxid == "10"
+
+    def test_empty_hits_list_still_returns_zero_defaults_not_a_crash(self):
+        clf = self._clf()
+        a = clf.classify_read("r1", [], sample_id="s1")
+        assert a.status == "unclassified:no_candidate_hits"
+        assert a.n_hits_raw == 0
+        assert a.best_bitscore == 0.0
+        assert a.best_hit_taxid == ""

@@ -1321,6 +1321,15 @@ class RelicLCAClassifier:
         max_detail_hits = self._max_detail_hits
         if not candidates:
             read_len = len(sequence) if sequence else (hits[0].qlen if hits else None)
+            # Surface the best RAW hit's fields (the one _hit_passes() rejected, or the
+            # top of an empty-after-threshold set) even though no candidate survived --
+            # without this, best_bitscore/best_pident/best_qcov/best_aln_len silently
+            # stayed at their dataclass zero/None defaults for EVERY no-candidate-hits
+            # read, indistinguishable from "this read never aligned at all" and making
+            # any downstream "which threshold caused this rejection" analysis (e.g.
+            # read_fate.hit_filter_reason_breakdown_from_tsv) always see 0.0/None and
+            # misreport every such read as failing the same (lowest) threshold.
+            best_raw = max(hits, key=lambda h: h.bitscore) if hits else None
             return ReadAssignment(
                 read_id=read_id,
                 sample_id=sample_id,
@@ -1333,11 +1342,19 @@ class RelicLCAClassifier:
                 reason="No hits passed minimal junk filters or mapped to known taxonomy.",
                 n_hits_raw=n_raw,
                 n_hits_used=0,
-                best_hit_taxid="",
-                best_hit_name="",
-                best_bitscore=0.0,
-                best_pident=0.0,
-                best_qcov=None,
+                best_hit_taxid=best_raw.taxid if best_raw else "",
+                best_hit_name=self.taxonomy.name(best_raw.taxid) if best_raw else "",
+                best_bitscore=best_raw.bitscore if best_raw else 0.0,
+                best_pident=best_raw.pident if best_raw else 0.0,
+                best_qcov=best_raw.query_coverage if best_raw else None,
+                best_subject_id=best_raw.subject_id if best_raw else "",
+                best_subject_name=(best_raw.subject_name or "") if best_raw else "",
+                best_aln_len=best_raw.aln_len if best_raw else 0,
+                best_qstart=best_raw.qstart if best_raw else None,
+                best_qend=best_raw.qend if best_raw else None,
+                best_sstart=best_raw.sstart if best_raw else None,
+                best_send=best_raw.send if best_raw else None,
+                best_slen=best_raw.slen if best_raw else None,
                 read_len=read_len,
                 read_sequence=sequence,
                 lca_taxid="",
