@@ -263,6 +263,18 @@ def _build_shared_db(
                 substage_cb("Extracting NT sequences",
                             [str(fasta_path), str(fasta_path.with_suffix(".tmp"))],
                             total=_expected_db_steps)
+
+            def _extract_phase_cb(phase: str) -> None:
+                # blastdbcmd's writer has exited by the time this fires — the
+                # watched file's size stops changing during the sequence-count
+                # scan that follows, which otherwise looks identical to a hang.
+                if phase == "counting" and substage_cb:
+                    substage_cb(
+                        "Extracting NT sequences (counting written sequences) ...",
+                        [str(fasta_path), str(fasta_path.with_suffix(".tmp"))],
+                        total=_expected_db_steps,
+                    )
+
             n_nt_seqs = extract_sequences_blastdbcmd(
                 taxids=expanded,
                 blast_db_dir=str(blast_db_dir),
@@ -270,6 +282,7 @@ def _build_shared_db(
                 max_seqs_per_taxon=max_seqs_per_taxon,
                 min_seq_length=min_ref_length,
                 verbose=False,
+                phase_cb=_extract_phase_cb if substage_cb else None,
             )
 
             # Guard: if the extracted FASTA is too large for lastdb on this machine and

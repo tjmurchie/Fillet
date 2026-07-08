@@ -469,7 +469,7 @@ class TestBuildSharedDbCuration:
         captured_min_len = {}
 
         def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None,
-                         min_seq_length=0, verbose=True):
+                         min_seq_length=0, verbose=True, **kwargs):
             captured_min_len["min_seq_length"] = min_seq_length
             # Write a minimal FASTA so subsequent steps don't crash
             Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")

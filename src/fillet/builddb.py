@@ -35,7 +35,7 @@ from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, asdict, replace as _dc_replace
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -2020,6 +2020,7 @@ def extract_sequences_blastdbcmd(
     verbose: bool = True,
     max_seqs_per_taxon: Optional[int] = None,
     min_seq_length: int = 0,
+    phase_cb: Optional[Callable[[str], None]] = None,
 ) -> int:
     """Extract NCBI NT sequences for a set of taxids using blastdbcmd.
 
@@ -2051,6 +2052,14 @@ def extract_sequences_blastdbcmd(
         Destination FASTA path.
     verbose:
         Log progress messages.
+    phase_cb:
+        Optional ``callable(phase: str)`` invoked when the function moves between
+        sub-phases that a caller may want to reflect in a TUI/progress display.
+        Currently fires once, with ``"counting"``, right after blastdbcmd's
+        writer process exits and before the (I/O-heavy, potentially long)
+        post-write sequence-count scan begins — the on-disk file size stops
+        changing at that point, so without this signal the counting phase is
+        indistinguishable from a hang to anything watching file size alone.
 
     Returns
     -------
@@ -2152,6 +2161,8 @@ def extract_sequences_blastdbcmd(
                     raise RuntimeError(
                         f"blastdbcmd failed (exit {result.returncode}):\n{stderr}"
                     )
+            if phase_cb:
+                phase_cb("counting")
             # Binary-mode chunked scan — ~30× faster than Python text-mode
             # line iteration for large files (avoids UTF-8 decode overhead).
             n_seqs = 0

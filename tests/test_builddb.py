@@ -1167,6 +1167,48 @@ class TestExtractSequencesBlastdbcmd:
             with pytest.raises(RuntimeError, match="blastdbcmd failed"):
                 extract_sequences_blastdbcmd({"9606"}, str(tmp_path), tmp_path / "out.fa", max_seqs_per_taxon=10)
 
+    def test_phase_cb_fires_counting_on_nonstreaming_path(self, tmp_path):
+        """Non-streaming path (max_seqs_per_taxon=None) must signal 'counting' after
+        blastdbcmd's writer exits and before the post-write sequence-count scan —
+        the scan can take a long time on a huge file with no other visible progress."""
+        fasta_content = self._make_fasta([("NC_001", "9606", "ACGT"), ("NC_002", "9606", "TTTT")])
+        out = tmp_path / "out.fa"
+
+        def _fake_run(cmd, **kwargs):
+            # Mimic blastdbcmd writing its -out target before returning.
+            out_idx = cmd.index("-out") + 1
+            Path(cmd[out_idx]).write_text(fasta_content)
+            mock_result = MagicMock()
+            mock_result.returncode = 0
+            return mock_result
+
+        phases = []
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=_fake_run):
+            n = extract_sequences_blastdbcmd(
+                {"9606"}, str(tmp_path), out, phase_cb=phases.append,
+            )
+        assert n == 2
+        assert phases == ["counting"]
+
+    def test_phase_cb_not_called_on_streaming_path(self, tmp_path):
+        """Streaming path (max_seqs_per_taxon set) writes continuously — no separate
+        'counting' phase exists, so phase_cb must not fire."""
+        import io
+        fasta_content = self._make_fasta([("NC_001", "9606", "ACGT")])
+        mock_proc = MagicMock()
+        mock_proc.stdout = io.StringIO(fasta_content)
+        mock_proc.returncode = 0
+
+        phases = []
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.Popen", return_value=mock_proc):
+            extract_sequences_blastdbcmd(
+                {"9606"}, str(tmp_path), tmp_path / "out.fa",
+                max_seqs_per_taxon=10, phase_cb=phases.append,
+            )
+        assert phases == []
+
 
 # ---------------------------------------------------------------------------
 # TestBuildOneChunkCustomRefs
