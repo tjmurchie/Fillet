@@ -674,6 +674,7 @@ def run_batch_pipeline(
             max_seqs_per_taxon=max_seqs_per_taxon,
             chunked_db=chunked_db,
             min_ref_length=min_ref_length,
+            ref_mode=ref_mode,
             em_iterations=em_iterations,
         )
         if _fossil_records:

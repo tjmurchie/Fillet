@@ -145,8 +145,12 @@ _GAME_DEATH_MSG        = {"shark":  "SHARK ATTACK!",
 # the bottom row, drifts slowly across, and sinks away.  Kept on its own track so it
 # never interacts with the boat, fish, or birds — it just looms in the deep.
 _MONSTER_TYPES: List[Tuple[str, int, int]] = [
-    ("🦑", 2, 141),   # kraken / giant squid — light purple (was dark violet 54, blended with the blue fish)
-    ("🐙", 2, 177),   # abyssal octopus — light orchid (was dark magenta 90, same visibility issue)
+    ("🦑", 2, 183),   # kraken / giant squid — light lavender-pink. 141's RGB(175,135,255) nearly
+                      # matched the water palette's own brightest "crest" tone (max RGB(175,255,255)
+                      # across all 3 phase palettes) -- visually merged whenever the kraken passed
+                      # near bright water. 183 = RGB(215,175,255): red channel (215) exceeds the
+                      # water palette's red ceiling (175) in every phase, so it can't blend in.
+    ("🐙", 2, 177),   # abyssal octopus — light orchid, RGB(215,95,255): same red>175 margin, distinct hue from kraken
 ]
 _MONSTER_WEIGHTS        = (4.0, 1.0)   # relative pick weights, aligned with _MONSTER_TYPES
 _MAX_MONSTERS           = 1            # at most one lurking at a time
@@ -1242,6 +1246,7 @@ def print_batch_header(
     max_seqs_per_taxon: Optional[int] = None,
     chunked_db: bool = True,
     min_ref_length: int = 300,
+    ref_mode: str = "full",
     # Phase 3 settings
     em_iterations: int = 1,
 ) -> None:
@@ -1338,18 +1343,24 @@ def print_batch_header(
              yes="yes  (large DBs split at family rank for parallel alignment)",
              no="no  (single-volume DB)")
     print()
-    print(f"  Reference tier caps  (per-kingdom; Tier 1 = organelles/barcodes, Tier 2 = chromosomes)")
+    print(f"  Reference tier caps  (per-kingdom, --ref-mode {ref_mode}; Tier 1 = organelles/barcodes, Tier 2 = chromosomes)")
     print(f"  {'─' * 24}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}")
     print(f"  {'Kingdom':<24}  {'Organelle':>8}  {'Chr/Geno':>8}  {'Barcode':>8}  {'GenBank':>8}  {'Predict':>8}")
     print(f"  {'─' * 24}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}")
-    for kname, org, chr_, bar, gen, pred in [
-        ("Bacteria/Archaea",  "—",  "3", "10", "5",  "—"),
-        ("Eukaryota (anim.)", "3",  "5", "10", "10", "5"),
-        ("Eukaryota (plant)", "3",  "0", "10", "5",  "—"),
-        ("Fungi",             "3",  "2", "10", "5",  "—"),
-        ("Virus",             "—",  "3", "10", "5",  "—"),
+    from .builddb import get_kingdom_ref_config, _REF_MODES
+    _base_cfg = _REF_MODES.get(ref_mode, _REF_MODES["full"])
+    _cap = lambda n: "—" if n == 0 else str(n)
+    for kname, kingdom_key in [
+        ("Bacteria/Archaea",  "bacteria"),
+        ("Eukaryota (anim.)", "animals"),
+        ("Eukaryota (plant)", "plants"),
+        ("Eukaryota (other)", "eukaryota"),
+        ("Fungi",             "fungi"),
+        ("Virus",             "viruses"),
     ]:
-        print(f"  {kname:<24}  {org:>8}  {chr_:>8}  {bar:>8}  {gen:>8}  {pred:>8}")
+        _kc = get_kingdom_ref_config(kingdom_key, _base_cfg)
+        print(f"  {kname:<24}  {_cap(_kc.organelle_cap):>8}  {_cap(_kc.nuclear_chrom_cap):>8}  "
+              f"{_cap(_kc.barcode_cap):>8}  {_cap(_kc.genbank_long_cap):>8}  {_cap(_kc.predicted_cap):>8}")
     print(f"  (organelle diversity selection: up to 15 haplotypes per taxon for mammals/fish)")
 
     # ── Phase 3 — Alignment & Classification ──────────────────────────────────
