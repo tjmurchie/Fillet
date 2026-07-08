@@ -535,6 +535,33 @@ class TestWriteScreenedOutReads:
         n = _write_screened_out_reads(ku_out, {"9606"}, dropped)
         assert n == 0
 
+    def test_track_dropped_reads_tmp_path_exists_before_screener_runs(self, tmp_path):
+        """The KU per-read tmp path must already exist on disk (created, not just
+        named) by the time run_krakenuniq is invoked — tempfile.mktemp() only
+        reserves a name without creating the file, leaving a TOCTOU race."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        seen_exists = {}
+
+        def _check_and_write(**kwargs):
+            out_path = kwargs.get("output_path")
+            seen_exists["value"] = out_path is not None and Path(out_path).exists()
+            kwargs["report_path"].write_text(REPORT_HEADER + SCIURIDAE_ROW, encoding="utf-8")
+            if out_path is not None:
+                Path(out_path).write_text("U\tread1\t0\t100\t0:0\n")
+
+        with patch("fillet.krakenutils.find_screener",
+                   return_value=(str(tmp_path / "krakenuniq"), "krakenuniq")):
+            with patch("fillet.krakenutils.run_krakenuniq", side_effect=_check_and_write):
+                screen_reads(
+                    query=tmp_path / "reads.fa",
+                    db=tmp_path / "db",
+                    outdir=outdir,
+                    sample_id="s1",
+                    track_dropped_reads=True,
+                )
+        assert seen_exists["value"] is True
+
     def test_screen_reads_track_dropped_creates_file(self, tmp_path):
         """screen_reads with track_dropped_reads=True returns a dropped_path."""
         outdir = tmp_path / "out"

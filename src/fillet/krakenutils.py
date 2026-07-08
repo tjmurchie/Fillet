@@ -301,9 +301,10 @@ def screen_reads(
 
     if tool == "krakenuniq":
         if track_dropped_reads:
-            ku_output_tmp = Path(tempfile.mktemp(
-                suffix=".ku_output.tsv", dir=outdir
-            ))
+            with tempfile.NamedTemporaryFile(
+                suffix=".ku_output.tsv", dir=outdir, delete=False
+            ) as _tmp_fh:
+                ku_output_tmp = Path(_tmp_fh.name)
         else:
             ku_output_tmp = None
         run_krakenuniq(
