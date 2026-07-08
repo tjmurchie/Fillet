@@ -29,9 +29,17 @@ Public API
   read_fate_from_sqlite(db_path, ...)   → ReadFateReport
   read_fate_from_outdir(outdir, ...)    → ReadFateReport
   format_fate_table(report, fmt)        → str
+  rank_distribution_from_tsv(tsv_path)              → Dict[str, int]   (per sample)
+  hit_filter_reason_breakdown_from_tsv(tsv_path, ...) → Dict[str, int]   (per sample)
+
+The last two read read_assignments.tsv rather than the .fillet SQLite: the
+SQLite read_assignment table's payload_json is a curated field subset that
+excludes n_hits_raw and best_aln_len entirely (see write_viewer_sqlite() in
+viewer_sqlite.py), which both functions need.
 """
 from __future__ import annotations
 
+import csv
 import json
 import sqlite3
 from dataclasses import dataclass, field
@@ -49,6 +57,10 @@ __all__ = [
     "STATUS_TO_FATE",
     "lookup_read_fate",
     "export_all_read_fates",
+    "RANK_BUCKETS",
+    "rank_distribution_from_tsv",
+    "DEFAULT_HIT_FILTER_THRESHOLDS",
+    "hit_filter_reason_breakdown_from_tsv",
 ]
 
 # ── Fate constants ─────────────────────────────────────────────────────────────
@@ -757,3 +769,183 @@ def build_pipeline_summary(
         },
     }
     return summary
+
+
+# ── Rank distribution ───────────────────────────────────────────────────────────
+# "How many reads resolved at each taxonomic depth" -- distinct from the
+# per-TAXON rank grouping in batch_display._query_fillet() (species/genus/family
+# only, for the "top taxa" printout), this counts every READ, across the full
+# rank vocabulary, including reads that never got a valid rank at all.
+
+RANK_BUCKETS = (
+    "subspecies_or_below",  # forma/varietas/subspecies/strain/biotype/... (level 0-2)
+    "species",               # species (level 3) -- includes species subgroup/group (4-5)
+    "genus",                 # subgenus/section/genus (level 6-7)
+    "family",                # subtribe/tribe/subfamily/family (level 8-11)
+    "order_or_above",        # superfamily .. cellular root (level 12+)
+    "not_assigned",          # aligned (n_hits_raw > 0) but no valid taxon resolved
+    "not_aligned",           # zero raw hits -- never even had a candidate
+)
+
+
+def _rank_bucket(assigned_rank: Optional[str]) -> str:
+    """Map an assigned_rank string to one of RANK_BUCKETS[:5] (taxonomic buckets
+    only -- callers handle not_assigned/not_aligned separately since those
+    aren't derived from assigned_rank at all, e.g. "no rank" reads are unresolved,
+    not a rank called "no rank")."""
+    from .builddb import _RANK_LEVEL
+    level = _RANK_LEVEL.get((assigned_rank or "").strip().lower())
+    if level is None:
+        return "order_or_above"   # unrecognised/"no rank"-but-resolved -- treat as coarse
+    if level <= 2:
+        return "subspecies_or_below"
+    if level <= 5:
+        return "species"
+    if level <= 7:
+        return "genus"
+    if level <= 11:
+        return "family"
+    return "order_or_above"
+
+
+def _read_int(row: Dict[str, str], key: str) -> Optional[int]:
+    v = row.get(key)
+    if v is None or v == "":
+        return None
+    try:
+        return int(float(v))
+    except (ValueError, TypeError):
+        return None
+
+
+def _read_float(row: Dict[str, str], key: str) -> Optional[float]:
+    v = row.get(key)
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (ValueError, TypeError):
+        return None
+
+
+def rank_distribution_from_tsv(tsv_path: str | Path) -> Dict[str, int]:
+    """Count reads per RANK_BUCKETS bucket for one sample's read_assignments.tsv.
+
+    Unlike the taxon-level rank grouping used for "top taxa" printouts, this
+    tallies every READ (not every taxon) across the full rank vocabulary,
+    including reads that never resolved to any taxon at all -- split into
+    "not_assigned" (aligned, had candidate hits, but RELIC-LCA couldn't call a
+    taxon) vs "not_aligned" (zero raw hits, never had a candidate in the first
+    place).
+
+    Reads read_assignments.tsv rather than the .fillet SQLite: the SQLite
+    read_assignment table only carries a curated field subset in its
+    payload_json (see write_viewer_sqlite() in viewer_sqlite.py) that excludes
+    n_hits_raw and best_aln_len entirely -- the TSV has every ReadAssignment
+    dataclass field as its own column (assignments_to_rows() uses asdict()).
+    """
+    tsv_path = Path(tsv_path)
+    if not tsv_path.exists():
+        raise FileNotFoundError(f"read_assignments.tsv not found: {tsv_path}")
+
+    bucket_counts = {b: 0 for b in RANK_BUCKETS}
+    with open(tsv_path, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            status = (row.get("status") or "").lower()
+            if status.startswith("assigned"):
+                bucket = _rank_bucket(row.get("assigned_rank"))
+            elif (_read_int(row, "n_hits_raw") or 0) <= 0:
+                bucket = "not_aligned"
+            else:
+                bucket = "not_assigned"
+            bucket_counts[bucket] += 1
+    return bucket_counts
+
+
+# ── Hit-filter reason breakdown (approximate) ───────────────────────────────────
+# For reads that never got a valid candidate hit (n_hits_raw > 0 but every hit
+# failed _hit_passes() in relic_lca.py), approximate WHY using the single best
+# raw hit's fields that DO survive onto the ReadAssignment row (best_bitscore,
+# best_pident, best_qcov, best_aln_len, read_len) -- the full raw per-hit table
+# isn't persisted, so this checks only the best hit, in the same order
+# _hit_passes() checks them, and reports the FIRST threshold it would have
+# failed. It cannot see evalue (never stored per read) or the taxonomy-exists
+# check, so those fall into "other" -- this is a diagnostic approximation, not
+# an exact replay of the filter.
+
+DEFAULT_HIT_FILTER_THRESHOLDS: Dict[str, float] = {
+    # Matches src/fillet/data/default_config.toml [hit_filters] -- the values
+    # actually in effect for any run that didn't override them via --config.
+    "min_bitscore": 40.0,
+    "min_aln_len": 24,
+    "min_pident": 80.0,
+    "min_qcov": 0.0,
+    "min_read_len": 24,
+    "max_read_len": 0,
+}
+
+HIT_FILTER_REASON_BUCKETS = (
+    "not_aligned",       # zero raw hits at all
+    "low_bitscore",
+    "short_alignment",
+    "low_identity",
+    "low_query_coverage",
+    "read_length",       # too short (or too long, if max_read_len is set)
+    "other",             # evalue / unknown taxid / no distinguishing threshold found
+)
+
+
+def _hit_filter_reason(row: Dict[str, str], thresholds: Dict[str, float]) -> str:
+    if (_read_int(row, "n_hits_raw") or 0) <= 0:
+        return "not_aligned"
+    bitscore = _read_float(row, "best_bitscore")
+    aln_len = _read_int(row, "best_aln_len")
+    pident = _read_float(row, "best_pident")
+    qcov = _read_float(row, "best_qcov")
+    read_len = _read_int(row, "read_len")
+    if bitscore is not None and bitscore < thresholds["min_bitscore"]:
+        return "low_bitscore"
+    if aln_len is not None and aln_len < thresholds["min_aln_len"]:
+        return "short_alignment"
+    if pident is not None and pident < thresholds["min_pident"]:
+        return "low_identity"
+    if thresholds["min_qcov"] > 0 and qcov is not None and qcov < thresholds["min_qcov"]:
+        return "low_query_coverage"
+    if read_len is not None:
+        if thresholds["min_read_len"] and read_len < thresholds["min_read_len"]:
+            return "read_length"
+        if thresholds["max_read_len"] and read_len > thresholds["max_read_len"]:
+            return "read_length"
+    return "other"
+
+
+def hit_filter_reason_breakdown_from_tsv(
+    tsv_path: str | Path,
+    thresholds: Optional[Dict[str, float]] = None,
+) -> Dict[str, int]:
+    """Approximate WHY reads with no valid candidate hit failed, for one
+    sample's read_assignments.tsv.
+
+    Only covers reads whose status indicates no candidate hits survived hit
+    filtering (see read_fate._status_to_fate's "no_candidate"/"no_hit" match) --
+    assigned reads and reads unclassified for other reasons (EM-demoted,
+    rank-capped, LCA-too-broad) are not included, since they DID have a valid
+    candidate hit. Pass the run's actual [hit_filters] config values as
+    `thresholds` for an accurate breakdown; defaults to the bundled
+    default_config.toml values otherwise (see DEFAULT_HIT_FILTER_THRESHOLDS).
+    """
+    thresholds = {**DEFAULT_HIT_FILTER_THRESHOLDS, **(thresholds or {})}
+    tsv_path = Path(tsv_path)
+    if not tsv_path.exists():
+        raise FileNotFoundError(f"read_assignments.tsv not found: {tsv_path}")
+
+    bucket_counts = {b: 0 for b in HIT_FILTER_REASON_BUCKETS}
+    with open(tsv_path, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            fate = _status_to_fate(row.get("status") or "")
+            if fate != "unclassified_no_hits":
+                continue
+            bucket_counts[_hit_filter_reason(row, thresholds)] += 1
+    return bucket_counts

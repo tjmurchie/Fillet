@@ -1600,6 +1600,7 @@ def print_batch_summary(
     batch_stats_path: Any = None,
     batch_fltcomp_path: Any = None,
     merged_sqlite: Any = None,
+    config_path: Any = None,
 ) -> None:
     """Print end-of-run summary with output file locations and per-sample top taxa."""
     import sqlite3 as _sqlite3
@@ -1733,6 +1734,141 @@ def print_batch_summary(
             print(f"  WARNINGS: {len(failed_libs)} librar{'ies' if len(failed_libs) != 1 else 'y'} did not complete: {', '.join(failed_libs)}")
     else:
         print("  (batch_stats.tsv not found)")
+
+    # ── Read fate & rank distribution ──────────────────────────────────────────
+    # "How many reads were kicked out at each step, by which measure, and how far
+    # did the rest resolve (subspecies/species/genus/... vs never aligned/assigned)"
+    # -- condensed cross-sample tables here; full per-sample detail written to a
+    # file since read_fate.format_fate_table()'s box tables run ~20-30 lines each.
+    print()
+    print("  Read fate & rank distribution  (per sample)")
+    print("  " + sep_l[2:])
+    try:
+        from .read_fate import (
+            read_fate_from_outdir, format_fate_table,
+            rank_distribution_from_tsv, hit_filter_reason_breakdown_from_tsv,
+            DEFAULT_HIT_FILTER_THRESHOLDS,
+        )
+
+        _thresholds = None
+        if config_path:
+            try:
+                from .config import load_config
+                _hf = load_config(str(config_path)).get("hit_filters", {})
+                _thresholds = {
+                    k: float(_hf.get(k, v)) for k, v in DEFAULT_HIT_FILTER_THRESHOLDS.items()
+                }
+            except Exception:
+                pass
+
+        fate_by_sample = {r.sample_id: r for r in read_fate_from_outdir(outdir_p)}
+        rank_by_sample: Dict[str, Dict[str, int]] = {}
+        reason_by_sample: Dict[str, Dict[str, int]] = {}
+        for s in samples:
+            lib_id = s["library_id"]
+            tsv_path = outdir_p / f"{lib_id}.read_assignments.tsv"
+            if not tsv_path.exists():
+                continue
+            try:
+                rank_by_sample[lib_id] = rank_distribution_from_tsv(tsv_path)
+            except Exception:
+                pass
+            try:
+                reason_by_sample[lib_id] = hit_filter_reason_breakdown_from_tsv(
+                    tsv_path, thresholds=_thresholds)
+            except Exception:
+                pass
+
+        if not fate_by_sample and not rank_by_sample:
+            print("  (no read_assignments.tsv / .fillet read-fate data found)")
+        else:
+            id_w2 = max((len(s["library_id"]) for s in samples), default=10)
+            id_w2 = max(id_w2, 8)
+
+            if fate_by_sample:
+                fate_h = (f"  {'Library':<{id_w2}}  {'Assigned':>10}  {'EM-demot':>9}  "
+                          f"{'LCAbroad':>9}  {'RankCap':>8}  {'OtherUnc':>9}  "
+                          f"{'NoHit':>10}  {'Filtered':>9}")
+                print(fate_h)
+                print("  " + "─" * (len(fate_h) - 2))
+                for s in samples:
+                    lib_id = s["library_id"]
+                    r = fate_by_sample.get(lib_id)
+                    if r is None:
+                        continue
+                    def _c(fate, _r=r):
+                        return _r.count(fate) or 0
+                    print(
+                        f"  {lib_id:<{id_w2}}"
+                        f"  {_c('assigned'):>10,}"
+                        f"  {_c('unclassified_em_demoted'):>9,}"
+                        f"  {_c('unclassified_lca_broad'):>9,}"
+                        f"  {_c('unclassified_rank_capped'):>8,}"
+                        f"  {_c('unclassified_other'):>9,}"
+                        f"  {_c('unclassified_no_hits'):>10,}"
+                        f"  {_c('excluded_by_filter'):>9,}"
+                    )
+                print()
+
+            if rank_by_sample:
+                print("  Rank depth of assigned reads  (+ never aligned / never assigned)")
+                rank_h = (f"  {'Library':<{id_w2}}  {'Subsp/Strn':>10}  {'Species':>9}  "
+                          f"{'Genus':>9}  {'Family':>9}  {'Order+':>9}  "
+                          f"{'NotAssgn':>9}  {'NotAlign':>9}")
+                print(rank_h)
+                print("  " + "─" * (len(rank_h) - 2))
+                for s in samples:
+                    d = rank_by_sample.get(s["library_id"])
+                    if d is None:
+                        continue
+                    print(
+                        f"  {s['library_id']:<{id_w2}}"
+                        f"  {d['subspecies_or_below']:>10,}"
+                        f"  {d['species']:>9,}"
+                        f"  {d['genus']:>9,}"
+                        f"  {d['family']:>9,}"
+                        f"  {d['order_or_above']:>9,}"
+                        f"  {d['not_assigned']:>9,}"
+                        f"  {d['not_aligned']:>9,}"
+                    )
+                print()
+
+            if reason_by_sample and any(sum(d.values()) for d in reason_by_sample.values()):
+                print("  Why no-valid-hit reads were excluded  (approximate — best raw hit only)")
+                reason_h = (f"  {'Library':<{id_w2}}  {'NotAlign':>9}  {'LowBitscr':>9}  "
+                            f"{'ShortAln':>9}  {'LowIdent':>9}  {'LowQcov':>8}  "
+                            f"{'ReadLen':>8}  {'Other':>7}")
+                print(reason_h)
+                print("  " + "─" * (len(reason_h) - 2))
+                for s in samples:
+                    d = reason_by_sample.get(s["library_id"])
+                    if d is None:
+                        continue
+                    print(
+                        f"  {s['library_id']:<{id_w2}}"
+                        f"  {d['not_aligned']:>9,}"
+                        f"  {d['low_bitscore']:>9,}"
+                        f"  {d['short_alignment']:>9,}"
+                        f"  {d['low_identity']:>9,}"
+                        f"  {d['low_query_coverage']:>8,}"
+                        f"  {d['read_length']:>8,}"
+                        f"  {d['other']:>7,}"
+                    )
+                print()
+
+            if fate_by_sample:
+                fate_report_path = outdir_p / "read_fate_report.txt"
+                try:
+                    with open(fate_report_path, "w", encoding="utf-8") as fh:
+                        for s in samples:
+                            r = fate_by_sample.get(s["library_id"])
+                            if r is not None:
+                                fh.write(format_fate_table(r) + "\n\n")
+                    print(f"  Full per-sample read-fate detail: {fate_report_path}")
+                except OSError:
+                    pass
+    except Exception as _exc:
+        print(f"  (read fate summary unavailable: {_exc})")
 
     # ── Per-sample top taxa ───────────────────────────────────────────────────
     print()

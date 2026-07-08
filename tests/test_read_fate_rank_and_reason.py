@@ -1,0 +1,143 @@
+"""Tests for read_fate.rank_distribution_from_tsv / hit_filter_reason_breakdown_from_tsv.
+
+These read read_assignments.tsv rather than the .fillet SQLite because the
+SQLite read_assignment table's payload_json is a curated field subset that
+excludes n_hits_raw and best_aln_len entirely (see write_viewer_sqlite() in
+viewer_sqlite.py) -- both fields these functions need.
+"""
+from __future__ import annotations
+
+import csv
+
+import pytest
+
+from fillet.read_fate import (
+    RANK_BUCKETS,
+    HIT_FILTER_REASON_BUCKETS,
+    DEFAULT_HIT_FILTER_THRESHOLDS,
+    rank_distribution_from_tsv,
+    hit_filter_reason_breakdown_from_tsv,
+)
+
+COLUMNS = ["status", "assigned_rank", "n_hits_raw", "best_bitscore",
+           "best_aln_len", "best_pident", "best_qcov", "read_len"]
+
+
+def _write_tsv(path, rows):
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=COLUMNS, delimiter="\t")
+        w.writeheader()
+        for r in rows:
+            w.writerow({c: r.get(c, "") for c in COLUMNS})
+
+
+class TestRankDistributionFromTsv:
+    def test_missing_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            rank_distribution_from_tsv(tmp_path / "does_not_exist.tsv")
+
+    def test_buckets_sum_to_total_row_count(self, tmp_path):
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_tsv(p, [
+            {"status": "assigned", "assigned_rank": "species", "n_hits_raw": 5},
+            {"status": "assigned", "assigned_rank": "subspecies", "n_hits_raw": 5},
+            {"status": "assigned", "assigned_rank": "genus", "n_hits_raw": 5},
+            {"status": "assigned", "assigned_rank": "family", "n_hits_raw": 5},
+            {"status": "assigned", "assigned_rank": "order", "n_hits_raw": 5},
+            {"status": "unclassified:no_candidate_hits", "n_hits_raw": 3},   # not_assigned (aligned)
+            {"status": "unclassified:no_candidate_hits", "n_hits_raw": 0},   # not_aligned
+        ])
+        result = rank_distribution_from_tsv(p)
+        assert set(result) == set(RANK_BUCKETS)
+        assert sum(result.values()) == 7
+        assert result["subspecies_or_below"] == 1
+        assert result["species"] == 1
+        assert result["genus"] == 1
+        assert result["family"] == 1
+        assert result["order_or_above"] == 1
+        assert result["not_assigned"] == 1
+        assert result["not_aligned"] == 1
+
+    def test_missing_n_hits_raw_defaults_to_not_aligned(self, tmp_path):
+        # Blank/malformed n_hits_raw must not crash -- treat as 0 (not_aligned)
+        # rather than raising, since real TSVs can have blank cells.
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_tsv(p, [{"status": "unclassified:no_candidate_hits", "n_hits_raw": ""}])
+        result = rank_distribution_from_tsv(p)
+        assert result["not_aligned"] == 1
+
+    def test_unrecognised_rank_falls_back_to_order_or_above(self, tmp_path):
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_tsv(p, [{"status": "assigned", "assigned_rank": "no rank", "n_hits_raw": 5}])
+        result = rank_distribution_from_tsv(p)
+        assert result["order_or_above"] == 1
+
+
+class TestHitFilterReasonBreakdownFromTsv:
+    def test_missing_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            hit_filter_reason_breakdown_from_tsv(tmp_path / "does_not_exist.tsv")
+
+    def test_only_no_candidate_hits_reads_counted(self, tmp_path):
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_tsv(p, [
+            {"status": "assigned", "n_hits_raw": 5, "best_bitscore": 100},
+            {"status": "unclassified:em_coherence_lift", "n_hits_raw": 5, "best_bitscore": 100},
+            {"status": "unclassified:no_candidate_hits", "n_hits_raw": 0},
+        ])
+        result = hit_filter_reason_breakdown_from_tsv(p)
+        assert sum(result.values()) == 1   # only the third row counts
+        assert result["not_aligned"] == 1
+
+    def test_reason_buckets_match_which_threshold_failed(self, tmp_path):
+        thr = DEFAULT_HIT_FILTER_THRESHOLDS
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_tsv(p, [
+            # Fails bitscore only
+            {"status": "unclassified:no_candidate_hits", "n_hits_raw": 3,
+             "best_bitscore": thr["min_bitscore"] - 1, "best_aln_len": 100,
+             "best_pident": 99, "read_len": 100},
+            # Fails aln_len only
+            {"status": "unclassified:no_candidate_hits", "n_hits_raw": 3,
+             "best_bitscore": 999, "best_aln_len": thr["min_aln_len"] - 1,
+             "best_pident": 99, "read_len": 100},
+            # Fails pident only
+            {"status": "unclassified:no_candidate_hits", "n_hits_raw": 3,
+             "best_bitscore": 999, "best_aln_len": 100,
+             "best_pident": thr["min_pident"] - 1, "read_len": 100},
+            # Fails read length (too short)
+            {"status": "unclassified:no_candidate_hits", "n_hits_raw": 3,
+             "best_bitscore": 999, "best_aln_len": 100,
+             "best_pident": 99, "read_len": thr["min_read_len"] - 1},
+            # Passes every checkable threshold -> "other" (e.g. evalue/unknown taxid)
+            {"status": "unclassified:no_candidate_hits", "n_hits_raw": 3,
+             "best_bitscore": 999, "best_aln_len": 100,
+             "best_pident": 99, "read_len": 100},
+        ])
+        result = hit_filter_reason_breakdown_from_tsv(p)
+        assert result["low_bitscore"] == 1
+        assert result["short_alignment"] == 1
+        assert result["low_identity"] == 1
+        assert result["read_length"] == 1
+        assert result["other"] == 1
+        assert sum(result.values()) == 5
+
+    def test_custom_thresholds_change_the_verdict(self, tmp_path):
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_tsv(p, [
+            {"status": "unclassified:no_candidate_hits", "n_hits_raw": 3,
+             "best_bitscore": 35, "best_aln_len": 100, "best_pident": 99, "read_len": 100},
+        ])
+        # Default threshold (40.0) flags this as low_bitscore.
+        assert hit_filter_reason_breakdown_from_tsv(p)["low_bitscore"] == 1
+        # A looser custom threshold (30.0) should NOT flag it -> falls to "other".
+        result = hit_filter_reason_breakdown_from_tsv(p, thresholds={"min_bitscore": 30.0})
+        assert result["low_bitscore"] == 0
+        assert result["other"] == 1
+
+    def test_all_buckets_present_even_when_empty(self, tmp_path):
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_tsv(p, [{"status": "assigned", "n_hits_raw": 5, "best_bitscore": 999}])
+        result = hit_filter_reason_breakdown_from_tsv(p)
+        assert set(result) == set(HIT_FILTER_REASON_BUCKETS)
+        assert sum(result.values()) == 0

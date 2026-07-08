@@ -1398,6 +1398,7 @@ def run_batch_pipeline(
             run_log_path=run_log_path,
             batch_stats_path=outdir / "batch_stats.tsv",
             merged_sqlite=merged_sqlite,
+            config_path=config,
         )
 
     # ── Restore stdout / close log file ──────────────────────────────────────
