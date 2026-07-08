@@ -4500,6 +4500,33 @@ class TestDedupFastaBySimilarity:
                 sys.modules["sourmash"] = saved
         assert result == (0, 0)
 
+    def test_import_error_warns_even_with_verbose_false(self, tmp_path, caplog):
+        # Regression (found during a full-codebase audit, 2026-07-07): this
+        # warning was gated on `verbose`, but build_chunked_db() hardcodes
+        # verbose=False on every call into this function (both its sequential
+        # and ThreadPoolExecutor-parallel paths), so the warning could NEVER
+        # fire through the normal chunked-DB build path -- dedup silently
+        # no-ops with zero indication, indistinguishable from "ran and found
+        # nothing to dedup". sourmash also isn't a declared pyproject.toml
+        # dependency, making a fresh install missing it a realistic scenario.
+        import sys
+        import logging
+        from fillet.builddb import _dedup_fasta_by_similarity
+        fa = tmp_path / "test.fa"
+        fa.write_text(">seq1 |taxid:1|\nATGC\n")
+        saved = sys.modules.get("sourmash")
+        sys.modules["sourmash"] = None  # type: ignore
+        try:
+            with caplog.at_level(logging.WARNING):
+                result = _dedup_fasta_by_similarity(fa, verbose=False)
+        finally:
+            if saved is None:
+                del sys.modules["sourmash"]
+            else:
+                sys.modules["sourmash"] = saved
+        assert result == (0, 0)
+        assert any("sourmash not available" in r.message for r in caplog.records)
+
     def test_empty_fasta_returns_zero_zero(self, tmp_path):
         """Line 1466: by_taxid empty (no parseable seqs) → return (0, 0)."""
         from fillet.builddb import _dedup_fasta_by_similarity

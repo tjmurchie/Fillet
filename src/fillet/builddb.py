@@ -1610,8 +1610,17 @@ def _dedup_fasta_by_similarity(
         import sourmash
         from sourmash import MinHash
     except ImportError:
-        if verbose:
-            log.warning("sourmash not available — skipping similarity dedup.")
+        # Not gated by `verbose`: every other log.warning() in this file fires
+        # unconditionally (verbose only controls the progress print()s), and
+        # build_chunked_db()'s callers hardcode verbose=False on every call to
+        # _build_one_chunk() (to avoid double progress-printing over its own
+        # per-chunk loop) -- gating this warning on verbose meant it could
+        # never fire through the normal chunked-DB build path regardless of
+        # whether sourmash was actually installed, silently skipping
+        # near-duplicate removal with no way to know. sourmash is also not a
+        # declared dependency in pyproject.toml, so this is a realistic
+        # scenario for a fresh install, not just a hypothetical.
+        log.warning("sourmash not available — skipping similarity dedup.")
         return (0, 0)
 
     _tid_re = re.compile(r"\|taxid:(\d+)")
