@@ -939,3 +939,45 @@ class TestSetupScrollRegionParksCursorAtBottom:
             f"must park the cursor at the scroll region's LAST row (32;1H) so the next "
             f"newline scrolls naturally; got {last_cursor_move!r} instead"
         )
+
+
+class TestSetupScrollRegionScrollsBannerTailBeforeClearing:
+    """Parking the cursor at the scroll region's bottom (previous fix) wasn't enough:
+    the "clear footer area" step runs BEFORE that parking and uses \\033[J, which
+    erases whatever is currently sitting in those rows in place -- not via a scroll,
+    so nothing erased this way reaches scrollback. Since the startup banner just
+    printed at full (unrestricted) terminal height, its tail is exactly what's sitting
+    in the soon-to-be-footer rows when this runs. Live-reported recurrence, 2026-07-08:
+    Samples list cut off after a few entries, ~30 blank rows, then the footer -- with
+    the log FILE (unaffected by any of this) showing everything correctly. Fix: emit
+    FOOTER_HEIGHT plain newlines FIRST, while still unrestricted, so normal scroll
+    semantics push the banner tail into scrollback before anything gets cleared."""
+
+    def test_blank_lines_written_before_region_and_clear_escapes(self, monkeypatch):
+        from fillet.batch_display import LiveBatchDisplay, FOOTER_HEIGHT
+
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        writes: list = []
+        disp._tty_out = type("FakeTTY", (), {
+            "write": lambda self, s: writes.append(s),
+            "flush": lambda self: None,
+        })()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+
+        disp._setup_scroll_region()
+
+        region_idx = writes.index("\033[1;32r")
+        clear_idx = writes.index("\033[33;1H\033[J")
+        assert region_idx < clear_idx
+
+        newlines_before_region = writes[:region_idx]
+        assert newlines_before_region.count("\n") == FOOTER_HEIGHT, (
+            f"expected {FOOTER_HEIGHT} plain newlines written before the scroll "
+            f"region is established (to scroll the banner tail into scrollback while "
+            f"still unrestricted), got {newlines_before_region.count(chr(10))}"
+        )
+        assert all(w == "\n" for w in newlines_before_region), (
+            "only plain newlines should precede the region/clear escapes -- no other "
+            f"writes expected there, got {newlines_before_region!r}"
+        )

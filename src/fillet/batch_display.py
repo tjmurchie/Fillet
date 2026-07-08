@@ -2538,25 +2538,20 @@ class LiveBatchDisplay:
         w, rows = self._terminal_size()
         self._scroll_bottom = max(10, rows - FOOTER_HEIGHT)
         self._last_w = w
+        # The startup banner just printed using the full, unrestricted terminal
+        # height, so its tail is sitting exactly in the rows about to become the
+        # footer. Scroll it into scrollback with plain newlines (full-height scroll
+        # semantics) *before* clearing the footer area below — otherwise \033[J
+        # erases that banner tail in place with no trace, since no region is set
+        # up yet to scroll it out of the way first.
+        for _ in range(FOOTER_HEIGHT):
+            self._tty_out.write("\n")
         # Set scroll region: rows 1 to scroll_bottom
         self._tty_out.write(f"\033[1;{self._scroll_bottom}r")
-        # Clear footer area
+        # Clear footer area (safe now — banner tail already scrolled clear of it)
         self._tty_out.write(f"\033[{self._scroll_bottom + 1};1H\033[J")
-        # Position the cursor at the BOTTOM of the new scroll region, not the top.
-        # By this point the startup banner (print_batch_header/print_tools_section,
-        # printed with no scroll region in effect) has already scrolled the terminal
-        # using the FULL screen height — the visible rows above this call hold the
-        # banner's tail, not its start. Moving to row 1 and letting subsequent
-        # print()s begin there OVERWRITES that visible tail via direct cursor
-        # addressing instead of a real scroll, so the overwritten lines never get
-        # pushed into scrollback — they're just gone, leaving whatever fragment of
-        # the banner happened to be lower in the region stuck on screen, mixed with
-        # new output. Live-reported bug: banner content past a certain point (e.g.
-        # the tail of the Samples list onward) replaced by blank rows once regular
-        # per-sample logging started. Parking the cursor at the last row instead
-        # means the next newline triggers a genuine DECSTBM scroll — the oldest
-        # visible line in the region is correctly pushed into scrollback, and new
-        # content appears at the bottom the same way normal terminal output does.
+        # Park the cursor at the bottom of the scroll region so the next newline
+        # triggers a real DECSTBM scroll rather than overwriting via direct addressing.
         self._tty_out.write(f"\033[{self._scroll_bottom};1H")
         self._tty_out.flush()
 
