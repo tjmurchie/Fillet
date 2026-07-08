@@ -1915,6 +1915,53 @@ def test_graduated_factor_very_high_lca_level_returns_min():
     assert clf._graduated_cross_clade_factor(100) == pytest.approx(0.02)
 
 
+def test_absolute_quality_factor_high_quality_hit_no_penalty():
+    """A hit at/above every top band (pident>=98, qcov>=0.98, bitscore>=50) gets 1.0."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_with_fixes())
+    assert clf._absolute_quality_factor(99.0, 1.0, 250) == pytest.approx(1.0)
+
+
+def test_absolute_quality_factor_suppresses_moderate_identity_and_coverage():
+    """Confirmed-spurious-profile hit (pident~93.5%, qcov~90%) — real data from a
+    single/few-locus conserved-region cross-mapping case — gets meaningfully
+    suppressed (well below 1.0) without being zeroed out."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_with_fixes())
+    f = clf._absolute_quality_factor(93.5, 0.902, 204)
+    assert 0.0 < f < 0.6
+
+def test_absolute_quality_factor_tolerates_damaged_true_positive_tail():
+    """The lowest observed identity/coverage for a CONFIRMED damaged true-positive
+    read (Phase 9 gargammel benchmark: pident=94.1%, qcov=88.2%) must not be zeroed
+    out — it's graduated suppression, not a hard cutoff, so a single low-quality
+    read among hundreds never removes real evidence outright."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_with_fixes())
+    f = clf._absolute_quality_factor(94.1, 0.882, 250)
+    assert f > 0.05
+
+
+def test_absolute_quality_factor_bitscore_floor():
+    """bitscore below the floor (50) applies its own independent penalty factor,
+    on top of whatever the identity/coverage bands already contribute."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_with_fixes())
+    high_bits = clf._absolute_quality_factor(99.0, 1.0, 100)
+    low_bits = clf._absolute_quality_factor(99.0, 1.0, 10)
+    assert high_bits == pytest.approx(1.0)
+    assert low_bits == pytest.approx(0.35)
+
+
+def test_absolute_quality_factor_disabled_returns_one():
+    """weights.absolute_quality_enabled=false must fully disable the mechanism."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    cfg = _cfg_with_fixes()
+    cfg.setdefault("weights", {})["absolute_quality_enabled"] = False
+    clf = SmartLCAClassifier(tax, cfg)
+    assert clf._absolute_quality_factor(50.0, 0.10, 5) == pytest.approx(1.0)
+
+
 def test_mammal_vs_multisalmo_old_code_fails():
     """OLD behaviour (no genus cap, no graduated penalty): 5 Salmo species outweigh
     1 Urocitellus hit → wrong assignment outside Mammalia lineage."""

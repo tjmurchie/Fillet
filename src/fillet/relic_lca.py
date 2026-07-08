@@ -535,6 +535,10 @@ class RelicLCAClassifier:
         # True (default): use the factor table below instead of a single flat factor.
         # False: fall back to the original binary threshold + flat factor.
         self._cross_clade_graduated = bool(w.get("cross_clade_graduated", True))
+        # Graduated absolute identity/coverage/bitscore quality factor (see
+        # _absolute_quality_factor). Default True — calibrated 2026-07-08 against
+        # Phase 9 gargammel benchmark; disable via weights.absolute_quality_enabled=false.
+        self._absolute_quality_enabled = bool(w.get("absolute_quality_enabled", True))
         # Cap hits at the genus level: at most this many hits from any single genus (i.e.,
         # all species-level hits under the same genus share a single slot).  This prevents
         # NT over-representation of a genus (e.g. 14 Epinephelus species) from swamping
@@ -688,6 +692,50 @@ class RelicLCAClassifier:
             if lca_level <= cap:
                 return factor
         return 0.02
+
+    # ── Graduated absolute hit-quality factor tables ──────────────────────────
+    # Unlike bits_factor/qcov_factor/id_factor in _base_score (relative to this
+    # read's OWN best hit), these bands are ABSOLUTE thresholds. A read whose every
+    # candidate hit is mediocre (e.g. a single-locus conserved-region collision with
+    # no real reference for the true source organism) scores 1.0 on the relative
+    # terms regardless — these absolute bands are what actually suppress it.
+    # Calibrated 2026-07-08 against Phase 9 gargammel benchmark read-level data:
+    # confirmed Urocitellus true positives have pident p10=98%/min=92% (undamaged),
+    # min=94.1% (damaged); qcov min=90.2% (undamaged), min=88.2% (damaged); real
+    # bacteria min pident=96.1%, min qcov=98%. Confirmed spurious single/few-locus
+    # cross-mapping hits (Balaenoptera/Panthera-style) cluster at pident 92-96%,
+    # qcov 72-100%. Bands keep the true-positive tail only mildly discounted while
+    # meaningfully suppressing the spurious cluster — graduated, not a hard cutoff,
+    # so a single damaged/short-alignment TP read never gets zeroed out.
+    _IDENTITY_QUALITY_BANDS: List[Tuple[float, float]] = [
+        (98.0, 1.00), (95.0, 0.85), (90.0, 0.55), (0.0, 0.20),
+    ]
+    _COVERAGE_QUALITY_BANDS: List[Tuple[float, float]] = [
+        (0.98, 1.00), (0.90, 0.75), (0.0, 0.30),
+    ]
+    _BITSCORE_QUALITY_FLOOR = 50.0
+    _BITSCORE_QUALITY_FLOOR_FACTOR = 0.35
+
+    def _absolute_quality_factor(self, pident: float, qcov: Optional[float], bitscore: float) -> float:
+        """Graduated multiplier in (0, 1] combining absolute identity/coverage/bitscore
+        quality bands (see class-level tables above). Independent of and multiplied
+        into the existing relative bits_factor/qcov_factor/id_factor terms."""
+        if not self._absolute_quality_enabled:
+            return 1.0
+        id_f = self._IDENTITY_QUALITY_BANDS[-1][1]
+        for floor, factor in self._IDENTITY_QUALITY_BANDS:
+            if pident >= floor:
+                id_f = factor
+                break
+        cov_f = 1.0
+        if qcov is not None:
+            cov_f = self._COVERAGE_QUALITY_BANDS[-1][1]
+            for floor, factor in self._COVERAGE_QUALITY_BANDS:
+                if qcov >= floor:
+                    cov_f = factor
+                    break
+        bits_f = 1.0 if bitscore >= self._BITSCORE_QUALITY_FLOOR else self._BITSCORE_QUALITY_FLOOR_FACTOR
+        return id_f * cov_f * bits_f
 
     def _genus_ancestor(self, taxid: str) -> str:
         """Return the genus-level ancestor of *taxid*, or *taxid* itself when it
@@ -913,6 +961,7 @@ class RelicLCAClassifier:
         score *= (id_factor + eps) ** self._w_identity
         score *= (len_factor + eps) ** self._w_aln_len
         score *= (read_len_factor + eps) ** self._w_read_len
+        score *= self._absolute_quality_factor(pident, qcov, h.bitscore)
         if self._w_regional:
             score *= self._regional_prior(h) ** self._w_regional
         if self._w_database:
