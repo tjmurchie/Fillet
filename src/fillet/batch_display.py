@@ -2641,10 +2641,23 @@ class LiveBatchDisplay:
         # screen, footer or real log, moves safely into scrollback, and the freed rows
         # are guaranteed blank without ever having to identify what used to be there.
         if scroll_bottom != self._scroll_bottom or w != self._last_w:
+            old_bottom = self._scroll_bottom
             self._scroll_bottom = scroll_bottom
             self._last_w = w
             self._last_lines = []
             self._tty_out.write("\033[r")
+            # The scroll below preserves EVERYTHING currently on screen into real
+            # scrollback -- including the OLD footer's own last-rendered frame
+            # (progress bars, wave glyphs, RAM/CPU line), which would then look like
+            # garbled log output stuck mid-run every time a resize is confirmed.
+            # Erasing those specific rows first is always safe (unlike any other row):
+            # only footer-drawing code ever writes below old_bottom, since the DECSTBM
+            # region caps ordinary log output at old_bottom -- so there is never real
+            # content to lose here. Skip entirely on the very first-ever establishment
+            # (old_bottom == 0), when no footer has been drawn yet.
+            if old_bottom > 0:
+                for row in range(old_bottom + 1, old_bottom + FOOTER_HEIGHT + 1):
+                    self._tty_out.write(f"\033[{row};1H\033[2K")
             self._tty_out.write(f"\033[{rows};1H")
             for _ in range(FOOTER_HEIGHT):
                 self._tty_out.write("\n")

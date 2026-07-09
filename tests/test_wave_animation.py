@@ -847,20 +847,27 @@ class TestSeparatorLinesNeverExactlyTerminalWidth:
 
 
 class TestFooterResizeScrollsRatherThanErases:
-    """A terminal resize (growing or shrinking) must never ERASE a computed row
-    range -- neither \\033[J (erase-to-end-of-screen, unsafe if the size read was
-    stale/wrong) nor a per-row \\033[2K loop over "old/new footer territory" (an
-    earlier fix, 5b87753): both decide which absolute rows are safe to wipe using
-    only scroll_bottom arithmetic, with no way to tell stale footer glyphs apart
-    from genuine, wanted log content that happens to be sitting in that row range
-    at the moment of the resize. Live-reported recurrence, 2026-07-08 (confirmed
-    triggered by a real `screen` attach, not a bad read -- the debounce fix alone
-    doesn't help here since a real attach IS a stable, confirmable resize): the
-    per-row-clear fix still swallowed the Tools section, phase header, and a
-    sample's full read-fate detail. Fix: mirror _setup_scroll_region()'s startup
-    technique -- drop the region, park at the real screen's bottom, and push
-    FOOTER_HEIGHT plain newlines. That's a genuine scroll: whatever was on screen
-    moves into scrollback intact, with no row-identification needed at all."""
+    """A terminal resize (growing or shrinking) must never ERASE a row range that
+    could hold genuine log content -- neither \\033[J (erase-to-end-of-screen,
+    unsafe if the size read was stale/wrong) nor a per-row \\033[2K loop over
+    "old/new footer territory" computed from scroll_bottom arithmetic alone (an
+    earlier fix, 5b87753): both can't tell stale footer glyphs apart from wanted
+    log content sitting in the same rows at the moment of the resize. Live-reported
+    recurrence, 2026-07-08 (confirmed triggered by a real `screen` attach, not a bad
+    read): the per-row-clear fix still swallowed the Tools section, phase header,
+    and a sample's full read-fate detail. Fix: mirror _setup_scroll_region()'s
+    startup technique -- drop the region, park at the real screen's bottom, and
+    push FOOTER_HEIGHT plain newlines. That's a genuine scroll: whatever was on
+    screen moves into scrollback intact, with no row-identification needed.
+
+    The ONE exception, added after a follow-up live report the same day: the OLD
+    footer's own rows (old_bottom+1 .. old_bottom+FOOTER_HEIGHT) are explicitly
+    \\033[2K-cleared BEFORE the scroll. This is always safe, unlike any other row --
+    only footer-drawing code ever writes below old_bottom, so there is never real
+    log content there to lose -- and it stops the footer's last-rendered frame
+    (progress bars, wave glyphs, RAM/CPU line) from being preserved into permanent
+    scrollback by the newline-push, where it looked exactly like garbled log output
+    stuck in the middle of a run."""
 
     def _make_disp(self, tmp_path):
         from fillet.batch_display import LiveBatchDisplay
@@ -892,9 +899,15 @@ class TestFooterResizeScrollsRatherThanErases:
         writes.clear()
         disp._draw_footer()
         assert disp._scroll_bottom == 52
-        assert not any("\033[J" in w or w.endswith("\033[2K") for w in writes), (
-            f"resize handling must never erase a row range -- only scroll via plain "
-            f"newlines: {writes!r}"
+        assert not any("\033[J" in w for w in writes), f"must never use \\033[J: {writes!r}"
+
+        cleared_rows = {
+            int(w.split(";")[0][2:]) for w in writes if w.endswith("\033[2K") and ";1H\033[2K" in w
+        }
+        assert cleared_rows == set(range(33, 41)), (
+            f"must clear exactly the OLD footer's own rows (33-40) before scrolling -- "
+            f"never more (that would risk real content) or fewer (that would leave the "
+            f"old frame to be scrolled into permanent history): {sorted(cleared_rows)}"
         )
         region_idx = writes.index("\033[1;52r")
         newlines_before_region = [w for w in writes[:region_idx] if w == "\n"]
@@ -904,7 +917,9 @@ class TestFooterResizeScrollsRatherThanErases:
             f"{len(newlines_before_region)}: {writes!r}"
         )
         assert writes[0] == "\033[r", "must drop the region before scrolling, or the push only scrolls within the OLD region"
-        assert writes[1] == "\033[60;1H", "must park at the bottom of the REAL current screen (60 rows) before pushing"
+        park_idx = writes.index("\033[60;1H")
+        assert park_idx > 0, "must park at the bottom of the REAL current screen (60 rows) before pushing newlines"
+        assert all(w == "\n" for w in writes[park_idx + 1:park_idx + 1 + FOOTER_HEIGHT])
 
     def test_resize_shrink_scrolls_via_newlines_not_erase(self, tmp_path, monkeypatch):
         from fillet.batch_display import FOOTER_HEIGHT
@@ -921,10 +936,36 @@ class TestFooterResizeScrollsRatherThanErases:
         writes.clear()
         disp._draw_footer()
         assert disp._scroll_bottom == 32
-        assert not any("\033[J" in w or w.endswith("\033[2K") for w in writes)
+        assert not any("\033[J" in w for w in writes)
+
+        cleared_rows = {
+            int(w.split(";")[0][2:]) for w in writes if w.endswith("\033[2K") and ";1H\033[2K" in w
+        }
+        assert cleared_rows == set(range(53, 61)), (
+            f"must clear exactly the OLD footer's own rows (53-60): {sorted(cleared_rows)}"
+        )
         newlines = [w for w in writes if w == "\n"]
         assert len(newlines) == FOOTER_HEIGHT
-        assert writes[1] == "\033[40;1H", "must park at the bottom of the REAL current (shrunk) screen"
+        assert "\033[40;1H" in writes, "must park at the bottom of the REAL current (shrunk) screen"
+
+    def test_first_ever_establishment_clears_nothing(self, tmp_path, monkeypatch):
+        """old_bottom == 0 on the very first call -- there's no prior footer to
+        clear, and old_bottom+1 (row 1) is real screen territory, not footer
+        territory, so the OLD-footer-clear step must not fire at all here. Bare
+        "\\033[{row};1H\\033[2K" writes (no trailing content) are that step's unique
+        signature -- the normal per-line footer content redraw always writes text
+        immediately after its own \\033[2K, so it can't be confused with this."""
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+
+        disp._draw_footer()
+
+        assert disp._scroll_bottom == 32
+        bare_clears = [w for w in writes if w.count("\033") == 2 and w.endswith("\033[2K")]
+        assert bare_clears == [], (
+            f"the OLD-footer-clear step must not fire on the very first-ever "
+            f"establishment (nothing to clear yet): {bare_clears!r}"
+        )
 
 
 class TestFooterResizeDebounce:
