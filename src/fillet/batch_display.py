@@ -2172,6 +2172,13 @@ class LiveBatchDisplay:
 
         # Scroll region tracking
         self._scroll_bottom: int = 0
+        # Debounce for _draw_footer()'s resize detection: a terminal-size read that
+        # differs from the current geometry must repeat on the NEXT tick before it's
+        # treated as a real resize. Guards against a one-off bad/transient read (e.g.
+        # from `screen` attach/detach) triggering the resize-clear against a size that
+        # was never real -- a genuine resize persists across ticks by definition, a
+        # spurious flicker doesn't.
+        self._pending_size: Optional[Tuple[int, int]] = None
 
         # Threading
         self._lock = threading.Lock()
@@ -2563,6 +2570,22 @@ class LiveBatchDisplay:
         w, rows = self._terminal_size()
 
         scroll_bottom = max(10, rows - FOOTER_HEIGHT)
+
+        # Debounce: a change from the current geometry must be seen on two
+        # consecutive ticks before it's acted on (see _pending_size's docstring
+        # in __init__). Not the first-ever call (self._scroll_bottom == 0) --
+        # that one must always establish geometry immediately.
+        is_first_call = self._scroll_bottom == 0
+        size_changed = scroll_bottom != self._scroll_bottom or w != self._last_w
+        if size_changed and not is_first_call:
+            if self._pending_size == (w, rows):
+                self._pending_size = None  # confirmed on a second consecutive tick -- act on it below
+            else:
+                self._pending_size = (w, rows)
+                w = self._last_w
+                scroll_bottom = self._scroll_bottom
+        else:
+            self._pending_size = None
 
         # On first call or terminal resize: re-establish scroll region and force full redraw.
         # Must clear both the OLD and NEW footer's rows, not just the new one: if the

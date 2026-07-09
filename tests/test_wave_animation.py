@@ -885,8 +885,12 @@ class TestFooterResizeClearsStaleRows:
 
         writes.clear()
         # Resize taller: 60 rows -> new scroll_bottom = 60 - 8 = 52. Rows 33-52 were
-        # the OLD footer's territory and must be cleared, not just rows 53+.
+        # the OLD footer's territory and must be cleared, not just rows 53+. Debounced:
+        # the same new size must be read on two consecutive ticks before it's acted on.
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32, "a resize must not take effect on its first sighting (debounce)"
+        writes.clear()
         disp._draw_footer()
         assert disp._scroll_bottom == 52
         assert not any("\033[J" in w for w in writes), (
@@ -914,6 +918,9 @@ class TestFooterResizeClearsStaleRows:
         writes.clear()
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
         disp._draw_footer()
+        assert disp._scroll_bottom == 52, "a resize must not take effect on its first sighting (debounce)"
+        writes.clear()
+        disp._draw_footer()
         assert disp._scroll_bottom == 32
         assert not any("\033[J" in w for w in writes)
         cleared_rows = {
@@ -922,6 +929,70 @@ class TestFooterResizeClearsStaleRows:
         # Shrinking: new scroll_bottom (32) is already the smaller one, so this case
         # was never broken -- kept as a companion sanity check.
         assert cleared_rows == set(range(33, 61))
+
+
+class TestFooterResizeDebounce:
+    """Live-reported recurrence, 2026-07-08: the per-row-clear fix above still wiped
+    real log content, because the clear range itself is computed from whatever
+    `_terminal_size()` just returned -- if that single read is transient/wrong (e.g.
+    a one-off bad read across `screen` attach/detach), the resize-handling code acts
+    on a size that was never real, regardless of how carefully the clear itself is
+    bounded. A genuine resize is stable across successive reads by definition; a
+    transient bad read isn't -- require the SAME new size on two consecutive
+    `_draw_footer()` ticks before treating it as real."""
+
+    def _make_disp(self, tmp_path):
+        from fillet.batch_display import LiveBatchDisplay
+
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        writes: list = []
+        disp._tty_out = type("FakeTTY", (), {
+            "write": lambda self, s: writes.append(s),
+            "flush": lambda self: None,
+        })()
+        return disp, writes
+
+    def test_one_off_bad_read_is_ignored(self, tmp_path, monkeypatch):
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+
+        # One-off bad read (e.g. transient OSError fallback), then back to the real size.
+        # "\033[r" (unrestrict) is the resize-handling block's unique signature -- it
+        # never appears in the ordinary per-tick footer-line redraw, which only ever
+        # clears/writes individual lines already inside the footer, so checking for
+        # its absence (rather than blanket-checking for \033[2K, which legitimately
+        # appears on every normal tick for ANSI footer lines) isolates the resize path.
+        writes.clear()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 24))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32, "a single bad read must never move scroll_bottom"
+        assert not any(w == "\033[r" for w in writes), (
+            f"a single bad read must not trigger the resize-clear path at all: {writes!r}"
+        )
+
+        writes.clear()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+        assert not any(w == "\033[r" for w in writes), (
+            "reverting to the stable size must not itself trigger the resize-clear path"
+        )
+
+    def test_sustained_resize_confirms_on_second_tick(self, tmp_path, monkeypatch):
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32, "first sighting of a new size must not act on it yet"
+
+        disp._draw_footer()
+        assert disp._scroll_bottom == 52, "the same new size seen twice in a row must be treated as real"
 
 
 class TestSetupScrollRegionParksCursorAtBottom:
