@@ -96,7 +96,12 @@ _CREATURE_TYPES: List[Tuple[str, int, float, float, float, int]] = [
     ("🐠", 2, 2.0, 1.5, 3.5, 214),   # tropical fish — orange
     ("🐬", 2, 0.6, 2.5, 5.0, 111),   # dolphin — steel blue
     ("🦈", 2, 0.06, 4.0, 6.5, 250),  # shark — very rare, fast
-    ("🐙", 2, 0.04, 0.3, 1.0, 135),  # octopus — extremely rare, slow
+    ("🐙", 2, 0.04, 0.3, 1.0, 225),  # octopus — extremely rare, slow. Was 135
+                                     # (RGB 175,95,255, blue-dominant) -- live-reported
+                                     # blending with the water same as the kraken/horror
+                                     # octopus did before their own fix. 225 (RGB 255,215,255,
+                                     # near-white pale pink) is red-dominant, not blue, matching
+                                     # the "white like the shark, or lighter purple" preference.
 ]
 _PREDATORS = frozenset({"🦈"})
 _MAX_CREATURES   = 2
