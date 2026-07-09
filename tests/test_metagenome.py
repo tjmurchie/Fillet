@@ -1527,6 +1527,43 @@ class TestMetagenomePrivateUtils:
 # run_screening_phase
 # ---------------------------------------------------------------------------
 
+class TestPrintPreprocessStats:
+    """print_preprocess_stats() was extracted out of run_screening_phase() so
+    batch.py's screening-resume path (an already-screened sample, cached stats
+    reloaded from BatchProgress) can reprint the exact same read-fate detail as a
+    fresh run instead of just an abbreviated one-liner -- Tyler explicitly asked
+    for this, 2026-07-08 ("I'd also like for the 1/7, 2/7 etc to still display the
+    full stage 0 preprocessing"). Both callers must produce identical output for
+    the same stats dict."""
+
+    def test_prints_full_read_funnel(self, capsys):
+        from fillet.metagenome import print_preprocess_stats
+
+        print_preprocess_stats({
+            "raw_reads": 2300000, "adapter_trimmed_reads": 2299997,
+            "merged_reads": 1149834, "unmerged_reads": 332,
+            "after_trim": 1141418, "after_adapter_check": 1141418,
+            "after_dedup": 939334, "dedup_dropped": 202084,
+        }, "garg_up_bac_euk")
+
+        out = capsys.readouterr().out
+        assert "[garg_up_bac_euk]   Input reads:         2,300,000" in out
+        assert "Adapter-trimmed:     2,299,997" in out
+        assert "Merged (PE overlap): 1,149,834  (+ 332 unmerged pairs kept)" in out
+        assert "After dedup:         939,334  (dropped 202,084 duplicates)" in out
+
+    def test_missing_fields_are_skipped_not_crashed(self, capsys):
+        from fillet.metagenome import print_preprocess_stats
+
+        print_preprocess_stats({}, "s1")
+
+        out = capsys.readouterr().out
+        assert "Input reads" not in out
+        assert "Adapter-trimmed" not in out
+        # after_dedup always prints, falling back to "?" when absent
+        assert "After dedup:         ?" in out
+
+
 class TestRunScreeningPhase:
     """Tests for the standalone run_screening_phase function (lines 113-191)."""
 

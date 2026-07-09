@@ -774,15 +774,19 @@ def run_batch_pipeline(
                     cached_taxids = set(Path(cached_taxids_file).read_text().splitlines())
                     cached_taxids.discard("")
                     all_raw_taxids.update(cached_taxids)
+                    cached_prep_stats = progress.get_field(lib_id, "preprocess_stats") or {}
                     screening_cache[lib_id] = {
                         "query": cached_query,
                         "raw_taxids": cached_taxids,
-                        "preprocess_stats": {},
+                        "preprocess_stats": cached_prep_stats,
                     }
                     if verbose:
                         mark = "✓" if cur_status == "complete" else "~"
-                        print(f"  {mark}  [{idx}/{n_samples}]  {lib_id}  — screening already done "
+                        print(f"\n  {mark}  [{idx}/{n_samples}]  {lib_id}  — screening already done "
                               f"({len(cached_taxids):,} taxids)")
+                        if cached_prep_stats:
+                            from .metagenome import print_preprocess_stats
+                            print_preprocess_stats(cached_prep_stats, lib_id)
                     continue
                 # Fall through to re-run screening if cache is stale
 
@@ -834,6 +838,7 @@ def run_batch_pipeline(
                     outdir=str(sample_outdir),
                     preprocessed_query=screen_result["query"],
                     taxids_file=str(sample_taxids_file),
+                    preprocess_stats=screen_result.get("preprocess_stats", {}),
                     screened_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
                 )
 

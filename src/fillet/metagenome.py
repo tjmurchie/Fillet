@@ -230,6 +230,34 @@ def _append_fasta(src: str | Path, dst: str | Path) -> int:
     return n
 
 
+def print_preprocess_stats(prep_stats: Dict[str, Any], sample_id: str) -> None:
+    """Print the per-sample preprocessing read-funnel (Input/Adapter-trimmed/Merged/
+    Dedup counts). Shared by the fresh-run path (run_screening_phase, right after
+    preprocessing finishes) and batch.py's resume path (reprinted for an
+    already-screened sample from its cached stats), so both show identical detail.
+    """
+    s = prep_stats
+    _p = f"  [{sample_id}]   "
+    _n = lambda v: f"{v:,}" if isinstance(v, int) else str(v)
+    raw = s.get("raw_reads")
+    if isinstance(raw, int):
+        print(f"{_p}Input reads:         {_n(raw)}  (R1+R2 for paired-end)", flush=True)
+    if isinstance(s.get("adapter_trimmed_reads"), int):
+        print(f"{_p}Adapter-trimmed:     {_n(s['adapter_trimmed_reads'])}", flush=True)
+    if isinstance(s.get("merged_reads"), int):
+        um = s.get("unmerged_reads", 0)
+        _um = f"  (+ {_n(um)} unmerged pairs kept)" if um else ""
+        print(f"{_p}Merged (PE overlap): {_n(s['merged_reads'])}{_um}", flush=True)
+    after_trim = s.get("after_trim")
+    after_ac = s.get("after_adapter_check")
+    if isinstance(after_trim, int) and isinstance(after_ac, int) and after_ac != after_trim:
+        print(f"{_p}Adapter-remnant chk: {_n(after_ac)}  (dropped {_n(after_trim - after_ac)})", flush=True)
+    after = s.get("after_dedup", "?")
+    dropped = s.get("dedup_dropped", 0)
+    _dd = f"  (dropped {_n(dropped)} duplicates)" if dropped else ""
+    print(f"{_p}After dedup:         {_n(after)}{_dd}", flush=True)
+
+
 def run_screening_phase(
     *,
     fastq_r1: Optional[str | Path] = None,
@@ -315,28 +343,7 @@ def run_screening_phase(
         query = preprocessed_fasta
         result["preprocess_stats"] = prep_stats
         if verbose:
-            # Full read-funnel: show the count kept at each stage (and what dropped)
-            # so the whole preprocessing evolution is visible in the log.
-            s = prep_stats
-            _p = f"  [{sample_id}]   "
-            _n = lambda v: f"{v:,}" if isinstance(v, int) else str(v)
-            raw = s.get("raw_reads")
-            if isinstance(raw, int):
-                print(f"{_p}Input reads:         {_n(raw)}  (R1+R2 for paired-end)", flush=True)
-            if isinstance(s.get("adapter_trimmed_reads"), int):
-                print(f"{_p}Adapter-trimmed:     {_n(s['adapter_trimmed_reads'])}", flush=True)
-            if isinstance(s.get("merged_reads"), int):
-                um = s.get("unmerged_reads", 0)
-                _um = f"  (+ {_n(um)} unmerged pairs kept)" if um else ""
-                print(f"{_p}Merged (PE overlap): {_n(s['merged_reads'])}{_um}", flush=True)
-            after_trim = s.get("after_trim")
-            after_ac = s.get("after_adapter_check")
-            if isinstance(after_trim, int) and isinstance(after_ac, int) and after_ac != after_trim:
-                print(f"{_p}Adapter-remnant chk: {_n(after_ac)}  (dropped {_n(after_trim - after_ac)})", flush=True)
-            after = s.get("after_dedup", "?")
-            dropped = s.get("dedup_dropped", 0)
-            _dd = f"  (dropped {_n(dropped)} duplicates)" if dropped else ""
-            print(f"{_p}After dedup:         {_n(after)}{_dd}", flush=True)
+            print_preprocess_stats(prep_stats, sample_id)
     else:
         if query is None:
             raise ValueError(f"[{sample_id}] Provide --query, --fastq-r1, or --bam as input")

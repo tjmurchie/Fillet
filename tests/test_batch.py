@@ -140,6 +140,23 @@ class TestBatchProgress:
         assert bp.sample_outdir("lib1") == "/new"
         assert bp.status("lib1") == "complete"
 
+    def test_preprocess_stats_dict_round_trips(self, tmp_path):
+        """Resumed samples reprint their full read-fate detail from this cached
+        dict (batch.py's screening-resume path) -- must survive a save/reload
+        cycle intact, not just simple scalar fields."""
+        p = tmp_path / "batch_progress.json"
+        bp = BatchProgress(p)
+        stats = {
+            "raw_reads": 2300000, "adapter_trimmed_reads": 2299997,
+            "merged_reads": 1149834, "unmerged_reads": 332,
+            "after_trim": 1141418, "after_adapter_check": 1141418,
+            "after_dedup": 939334, "dedup_dropped": 202084,
+        }
+        bp.set_status("lib1", "screened", preprocess_stats=stats)
+
+        bp2 = BatchProgress(p)
+        assert bp2.get_field("lib1", "preprocess_stats") == stats
+
     def test_multiple_libs_independent(self, tmp_path):
         p = tmp_path / "batch_progress.json"
         bp = BatchProgress(p)
