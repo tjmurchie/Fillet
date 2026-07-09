@@ -45,6 +45,12 @@ FOOTER_HEIGHT = 8  # lines: top sep + 5 wave-augmented rows (label/bars/res/chec
 # change (e.g. multi-attach flapping), which 2 consecutive ticks wasn't always
 # enough to filter out.
 _RESIZE_CONFIRM_TICKS = 3
+# Below this row count, a terminal-size reading is treated as untrustworthy for
+# establishing footer geometry, even when the OS query itself succeeds -- see
+# _terminal_size()'s docstring. Covers `screen`'s own small pre-attach default
+# (observed live: 80x24, the classic VT100 default) which a naive "did the query
+# succeed" check can't tell apart from a real, human-sized terminal.
+_MIN_SANE_ROWS = 30
 _WAVE_W = 32       # visual columns the right-side wave panel occupies on rows 3-6
 # The wave panel's creature/bird/monster/cloud glyphs are all non-BMP (astral-plane,
 # >U+FFFF) emoji. Some terminal multiplexers — GNU screen in particular, across many
@@ -2547,27 +2553,35 @@ class LiveBatchDisplay:
         (fd 1), which is a pipe and raises OSError, causing a wrong 24-row
         fallback that places the footer in the middle of the screen.
 
-        Also updates self._had_real_size, set False only when BOTH probes below
-        fail and this falls through to the hardcoded (100, 24) last resort -- which
-        happens for the entire lifetime of a `screen` window that no client has
-        ever attached to yet (confirmed live: /dev/tty opens but its ioctl query
-        raises EBADF with zero attached clients). Trusting that sentinel as real
-        geometry anchors the scroll region at a tiny, wrong position -- visible,
-        once a real client finally attaches, as the footer/animation transiently
-        sitting in the middle of their much taller terminal before the next tick's
-        resize-correction catches up. _setup_scroll_region()/_draw_footer() check
-        this flag to defer establishing (or trusting) geometry from it entirely,
-        so the very first real reading -- whenever it arrives -- is what gets used.
+        Also updates self._had_real_size, set False when either (a) BOTH probes
+        below fail and this falls through to the hardcoded (100, 24) last resort,
+        or (b) a probe DID succeed but returned a suspiciously tiny row count
+        (< _MIN_SANE_ROWS). Case (a) happens for the entire lifetime of a `screen`
+        window that no client has ever attached to yet (confirmed live: /dev/tty
+        opens but its ioctl query raises EBADF with zero attached clients). Case
+        (b), also confirmed live: that SAME kind of unattached window can report a
+        real, successfully-read size that's just `screen`'s own small pre-attach
+        default (observed: 80x24, the classic VT100 default) rather than anything
+        a human is actually looking at. Trusting either as real geometry anchors
+        the scroll region at a tiny position -- and going from a ~16-row region to
+        a much taller one in a single resize (once a real client finally attaches)
+        was observed to lose entire lines of real log content outright, not just
+        misplace them -- apparently a `screen`-internal reflow limitation on a
+        large single jump, not anything fixable from this side of the pty.
+        _setup_scroll_region()/_draw_footer() check this flag to defer establishing
+        (or trusting) geometry from it entirely, so the very first real reading --
+        whenever it arrives -- is what gets used, and it only has to grow from a
+        reasonably-sized starting point rather than from a tiny placeholder.
         """
         try:
             size = os.get_terminal_size(self._tty_out.fileno())
-            self._had_real_size = True
+            self._had_real_size = size[1] >= _MIN_SANE_ROWS
             return size
         except OSError:
             pass
         try:
             size = os.get_terminal_size()
-            self._had_real_size = True
+            self._had_real_size = size[1] >= _MIN_SANE_ROWS
             return size
         except OSError:
             self._had_real_size = False

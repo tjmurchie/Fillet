@@ -1255,3 +1255,64 @@ class TestScrollRegionDefersUntilRealTerminalSize:
             "no debounce delay, since nothing was ever established from a bad reading "
             "to begin with"
         )
+
+
+class TestTerminalSizeRejectsTinyReadings:
+    """A `screen` window that no client has attached to yet can report a real,
+    successfully-read size that's just `screen`'s own small pre-attach default
+    (observed live: 80x24, the classic VT100 default) rather than anything a human
+    is actually looking at. The (100, 24)-on-query-failure case is already handled
+    (_had_real_size False) -- but a SUCCESSFUL query returning something equally
+    tiny wasn't being caught, so geometry got established at a ~16-row region for
+    the whole run until a real client attached. Going from that to a much taller
+    real terminal in one resize was live-confirmed to lose entire lines of real
+    log content outright (not just misplace them) -- a `screen`-internal reflow
+    limitation on a large single jump. Fix: treat any successfully-read row count
+    below _MIN_SANE_ROWS as just as untrustworthy as a failed query."""
+
+    def _make_disp(self):
+        from fillet.batch_display import LiveBatchDisplay
+
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        disp._owns_tty = True
+        disp._tty_out = type("FakeTTY", (), {
+            "write": lambda self, s: None,
+            "flush": lambda self: None,
+            "fileno": lambda self: 99,
+        })()
+        return disp
+
+    def test_successful_but_tiny_reading_is_untrusted(self, monkeypatch):
+        import fillet.batch_display as bd
+
+        disp = self._make_disp()
+        monkeypatch.setattr(bd.os, "get_terminal_size", lambda *a, **k: (80, 24))
+
+        size = disp._terminal_size()
+
+        assert size == (80, 24), "must still return the real reading -- only trust is affected, not the value"
+        assert disp._had_real_size is False
+
+    def test_successful_and_reasonably_sized_reading_is_trusted(self, monkeypatch):
+        import fillet.batch_display as bd
+        from fillet.batch_display import _MIN_SANE_ROWS
+
+        disp = self._make_disp()
+        monkeypatch.setattr(bd.os, "get_terminal_size", lambda *a, **k: (196, _MIN_SANE_ROWS))
+
+        size = disp._terminal_size()
+
+        assert size == (196, _MIN_SANE_ROWS)
+        assert disp._had_real_size is True
+
+    def test_just_below_threshold_is_untrusted(self, monkeypatch):
+        import fillet.batch_display as bd
+        from fillet.batch_display import _MIN_SANE_ROWS
+
+        disp = self._make_disp()
+        monkeypatch.setattr(bd.os, "get_terminal_size", lambda *a, **k: (196, _MIN_SANE_ROWS - 1))
+
+        disp._terminal_size()
+
+        assert disp._had_real_size is False
