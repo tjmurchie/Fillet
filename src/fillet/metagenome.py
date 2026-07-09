@@ -258,6 +258,44 @@ def print_preprocess_stats(prep_stats: Dict[str, Any], sample_id: str) -> None:
     print(f"{_p}After dedup:         {_n(after)}{_dd}", flush=True)
 
 
+def reconstruct_preprocess_stats_from_disk(prep_dir: str | Path, lib_id: str) -> Dict[str, Any]:
+    """Best-effort reconstruction of preprocess_stats from files left on disk by a
+    prior run, for samples that finished screening BEFORE BatchProgress started
+    caching this dict (added 2026-07-08) -- so a batch_progress.json populated by
+    an earlier run can still show real detail on resume instead of nothing.
+
+    Recovers raw_reads from the fastp JSON report, and after_trim/
+    after_adapter_check/after_dedup/dedup_dropped by counting FASTA records in the
+    intermediate files preprocess_reads() leaves on disk. Cannot recover the
+    merged/unmerged PE-overlap breakdown -- the intermediate FASTQ files it comes
+    from are deleted once trimmed.fasta is built (see preprocess_reads(),
+    unm.unlink()). print_preprocess_stats() already skips any field that's
+    missing, so this is a partial-but-still-useful recovery, not a wrong answer.
+    """
+    prep_dir = Path(prep_dir)
+    stats: Dict[str, Any] = {}
+    fastp_json = prep_dir / f"{lib_id}.fastp.json"
+    if fastp_json.exists():
+        from .preprocessing import _parse_fastp_stats
+        fastp_stats = _parse_fastp_stats(fastp_json)
+        if "raw_reads" in fastp_stats:
+            stats["raw_reads"] = fastp_stats["raw_reads"]
+    trimmed = prep_dir / f"{lib_id}.trimmed.fasta"
+    if trimmed.exists():
+        stats["after_trim"] = count_fasta_records(trimmed)
+    checked = prep_dir / f"{lib_id}.adapter-checked.fasta"
+    if checked.exists():
+        stats["after_adapter_check"] = count_fasta_records(checked)
+    dedup_fasta_path = prep_dir / f"{lib_id}.dedup.fasta"
+    if dedup_fasta_path.exists():
+        n_dedup = count_fasta_records(dedup_fasta_path)
+        stats["after_dedup"] = n_dedup
+        n_before_dedup = stats.get("after_adapter_check", stats.get("after_trim"))
+        if isinstance(n_before_dedup, int):
+            stats["dedup_dropped"] = n_before_dedup - n_dedup
+    return stats
+
+
 def run_screening_phase(
     *,
     fastq_r1: Optional[str | Path] = None,

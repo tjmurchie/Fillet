@@ -1564,6 +1564,86 @@ class TestPrintPreprocessStats:
         assert "After dedup:         ?" in out
 
 
+class TestReconstructPreprocessStatsFromDisk:
+    """Samples screened by a run from BEFORE preprocess_stats started being cached
+    (2026-07-08) have a batch_progress.json entry with nothing to reprint on
+    resume -- Tyler asked for this to be backfilled rather than just fixed going
+    forward, since it left the CURRENT Yukon run's already-screened samples still
+    showing nothing. This reconstructs what it can from files preprocess_reads()
+    leaves on disk: raw_reads from the fastp JSON, after_trim/after_adapter_check/
+    after_dedup/dedup_dropped by counting FASTA records. Cannot recover the
+    merged/unmerged breakdown -- those intermediate FASTQs are deleted by
+    preprocess_reads() itself once trimmed.fasta is built."""
+
+    def _write_fastp_json(self, path, raw_reads=2300000, adapter_trimmed=2299997):
+        import json
+        path.write_text(json.dumps({
+            "summary": {"before_filtering": {"total_reads": raw_reads}},
+            "adapter_cutting": {"adapter_trimmed_reads": adapter_trimmed},
+            "merged_and_filtered": {"total_reads": 1149834},
+        }))
+
+    def _write_fasta(self, path, n_records):
+        path.write_text("".join(f">r{i}\nACGT\n" for i in range(n_records)))
+
+    def test_recovers_all_recoverable_fields(self, tmp_path):
+        from fillet.metagenome import reconstruct_preprocess_stats_from_disk
+
+        self._write_fastp_json(tmp_path / "garg_up.fastp.json")
+        self._write_fasta(tmp_path / "garg_up.trimmed.fasta", 100)
+        self._write_fasta(tmp_path / "garg_up.adapter-checked.fasta", 95)
+        self._write_fasta(tmp_path / "garg_up.dedup.fasta", 80)
+
+        stats = reconstruct_preprocess_stats_from_disk(tmp_path, "garg_up")
+
+        assert stats["raw_reads"] == 2300000
+        assert stats["after_trim"] == 100
+        assert stats["after_adapter_check"] == 95
+        assert stats["after_dedup"] == 80
+        assert stats["dedup_dropped"] == 15  # 95 - 80, from after_adapter_check not after_trim
+
+    def test_falls_back_to_after_trim_when_no_adapter_check_file(self, tmp_path):
+        """adapter_check=False in the original run means no *.adapter-checked.fasta
+        exists -- dedup_dropped must be computed against after_trim instead."""
+        from fillet.metagenome import reconstruct_preprocess_stats_from_disk
+
+        self._write_fasta(tmp_path / "garg_up.trimmed.fasta", 100)
+        self._write_fasta(tmp_path / "garg_up.dedup.fasta", 90)
+
+        stats = reconstruct_preprocess_stats_from_disk(tmp_path, "garg_up")
+
+        assert "after_adapter_check" not in stats
+        assert stats["after_dedup"] == 90
+        assert stats["dedup_dropped"] == 10
+
+    def test_missing_files_produce_partial_not_crash(self, tmp_path):
+        from fillet.metagenome import reconstruct_preprocess_stats_from_disk
+
+        stats = reconstruct_preprocess_stats_from_disk(tmp_path, "nonexistent")
+
+        assert stats == {}
+
+    def test_output_feeds_print_preprocess_stats_cleanly(self, tmp_path, capsys):
+        """End-to-end: reconstructed stats must render sensibly through the same
+        print function fresh-screened samples use, gracefully omitting the
+        unrecoverable Merged (PE overlap) line rather than printing garbage."""
+        from fillet.metagenome import reconstruct_preprocess_stats_from_disk, print_preprocess_stats
+
+        self._write_fastp_json(tmp_path / "garg_up.fastp.json")
+        self._write_fasta(tmp_path / "garg_up.trimmed.fasta", 100)
+        self._write_fasta(tmp_path / "garg_up.adapter-checked.fasta", 95)
+        self._write_fasta(tmp_path / "garg_up.dedup.fasta", 80)
+
+        stats = reconstruct_preprocess_stats_from_disk(tmp_path, "garg_up")
+        print_preprocess_stats(stats, "garg_up")
+
+        out = capsys.readouterr().out
+        assert "Input reads:         2,300,000" in out
+        assert "Merged (PE overlap)" not in out  # not recoverable -- must not fabricate
+        assert "Adapter-remnant chk: 95  (dropped 5)" in out
+        assert "After dedup:         80  (dropped 15 duplicates)" in out
+
+
 class TestRunScreeningPhase:
     """Tests for the standalone run_screening_phase function (lines 113-191)."""
 

@@ -775,6 +775,15 @@ def run_batch_pipeline(
                     cached_taxids.discard("")
                     all_raw_taxids.update(cached_taxids)
                     cached_prep_stats = progress.get_field(lib_id, "preprocess_stats") or {}
+                    if not cached_prep_stats:
+                        # This sample was screened by an earlier run, before
+                        # preprocess_stats started being cached (2026-07-08) --
+                        # recover what we can from the preprocessing files that
+                        # run still left on disk, rather than showing nothing.
+                        from .metagenome import reconstruct_preprocess_stats_from_disk
+                        cached_prep_stats = reconstruct_preprocess_stats_from_disk(
+                            Path(cached_query).parent, lib_id
+                        )
                     screening_cache[lib_id] = {
                         "query": cached_query,
                         "raw_taxids": cached_taxids,
