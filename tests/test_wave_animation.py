@@ -900,10 +900,13 @@ class TestFooterResizeScrollsRatherThanErases:
 
         writes.clear()
         # Resize taller: 60 rows -> new scroll_bottom = 60 - 8 = 52. Debounced: the
-        # same new size must be read on two consecutive ticks before it's acted on.
+        # same new size must be read on _RESIZE_CONFIRM_TICKS consecutive ticks
+        # before it's acted on.
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
         disp._draw_footer()
         assert disp._scroll_bottom == 32, "a resize must not take effect on its first sighting (debounce)"
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32, "a resize must not take effect on its second sighting either (debounce)"
         writes.clear()
         disp._draw_footer()
         assert disp._scroll_bottom == 52
@@ -942,6 +945,8 @@ class TestFooterResizeScrollsRatherThanErases:
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
         disp._draw_footer()
         assert disp._scroll_bottom == 52, "a resize must not take effect on its first sighting (debounce)"
+        disp._draw_footer()
+        assert disp._scroll_bottom == 52, "a resize must not take effect on its second sighting either (debounce)"
         writes.clear()
         disp._draw_footer()
         assert disp._scroll_bottom == 32
@@ -993,8 +998,11 @@ class TestFooterResizeDebounce:
     a one-off bad read across `screen` attach/detach), the resize-handling code acts
     on a size that was never real, regardless of how carefully the clear itself is
     bounded. A genuine resize is stable across successive reads by definition; a
-    transient bad read isn't -- require the SAME new size on two consecutive
-    `_draw_footer()` ticks before treating it as real."""
+    transient bad read isn't -- require the SAME new size on _RESIZE_CONFIRM_TICKS
+    consecutive `_draw_footer()` ticks before treating it as real (raised from 2 to
+    3 the same day, after footer-litter recurrences even with a 2-tick debounce in
+    place -- suspected repeated/rapid resize events, e.g. multi-attach flapping,
+    that 2 ticks wasn't always enough to filter out)."""
 
     def _make_disp(self, tmp_path):
         from fillet.batch_display import LiveBatchDisplay
@@ -1036,7 +1044,7 @@ class TestFooterResizeDebounce:
             "reverting to the stable size must not itself trigger the resize-clear path"
         )
 
-    def test_sustained_resize_confirms_on_second_tick(self, tmp_path, monkeypatch):
+    def test_sustained_resize_confirms_on_third_tick(self, tmp_path, monkeypatch):
         disp, writes = self._make_disp(tmp_path)
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
         disp._draw_footer()
@@ -1047,7 +1055,29 @@ class TestFooterResizeDebounce:
         assert disp._scroll_bottom == 32, "first sighting of a new size must not act on it yet"
 
         disp._draw_footer()
-        assert disp._scroll_bottom == 52, "the same new size seen twice in a row must be treated as real"
+        assert disp._scroll_bottom == 32, "second sighting of a new size must not act on it yet either"
+
+        disp._draw_footer()
+        assert disp._scroll_bottom == 52, "the same new size seen three times in a row must be treated as real"
+
+    def test_intermittent_size_never_confirms(self, tmp_path, monkeypatch):
+        """A size that keeps changing (never repeating identically) must never be
+        acted on, no matter how many ticks pass -- this is the scenario suspected
+        behind the litter recurrences that motivated raising the debounce from 2
+        to 3 ticks: rapid, non-identical size flapping (e.g. multi-attach) that a
+        short debounce window wasn't reliably filtering out."""
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+
+        sizes = [(100, 60), (95, 58), (100, 60), (98, 55), (100, 60)]
+        for w, h in sizes:
+            monkeypatch.setattr(disp, "_terminal_size", lambda w=w, h=h: (w, h))
+            disp._draw_footer()
+            assert disp._scroll_bottom == 32, (
+                f"non-repeating sizes must never confirm, even after {len(sizes)} ticks"
+            )
 
 
 class TestSetupScrollRegionParksCursorAtBottom:

@@ -37,6 +37,14 @@ _BURNIN = 1
 _REFRESH_SEC = 0.5
 _FALLBACK_SEC = 30.0
 FOOTER_HEIGHT = 8  # lines: top sep + 5 wave-augmented rows (label/bars/res/checklist) + bottom sep + blank
+# Ticks a NEW terminal size must be read identically, in a row, before it's acted
+# on as a real resize (see _draw_footer()'s debounce). Raised from 2 to 3 after a
+# live-reported recurrence of footer content leaking into the scrolling log even
+# with the 2-tick debounce + defensive double-clear in place -- suspected cause:
+# rapid, repeated resize events from something other than a clean one-shot size
+# change (e.g. multi-attach flapping), which 2 consecutive ticks wasn't always
+# enough to filter out.
+_RESIZE_CONFIRM_TICKS = 3
 _WAVE_W = 32       # visual columns the right-side wave panel occupies on rows 3-6
 # The wave panel's creature/bird/monster/cloud glyphs are all non-BMP (astral-plane,
 # >U+FFFF) emoji. Some terminal multiplexers — GNU screen in particular, across many
@@ -2179,6 +2187,7 @@ class LiveBatchDisplay:
         # was never real -- a genuine resize persists across ticks by definition, a
         # spurious flicker doesn't.
         self._pending_size: Optional[Tuple[int, int]] = None
+        self._pending_count: int = 0
         # True once _terminal_size() has obtained an actual tty/stdout reading at
         # least once THIS call; see _terminal_size()'s docstring. Defaults True so
         # tests that monkeypatch _terminal_size() wholesale (bypassing the real
@@ -2608,21 +2617,29 @@ class LiveBatchDisplay:
 
         scroll_bottom = max(10, rows - FOOTER_HEIGHT)
 
-        # Debounce: a change from the current geometry must be seen on two
-        # consecutive ticks before it's acted on (see _pending_size's docstring
-        # in __init__). Not the first-ever call (self._scroll_bottom == 0) --
-        # that one must always establish geometry immediately.
+        # Debounce: a change from the current geometry must be seen on
+        # _RESIZE_CONFIRM_TICKS consecutive ticks before it's acted on (see
+        # _pending_size's docstring in __init__). Not the first-ever call
+        # (self._scroll_bottom == 0) -- that one must always establish geometry
+        # immediately.
         is_first_call = self._scroll_bottom == 0
         size_changed = scroll_bottom != self._scroll_bottom or w != self._last_w
         if size_changed and not is_first_call:
             if self._pending_size == (w, rows):
-                self._pending_size = None  # confirmed on a second consecutive tick -- act on it below
+                self._pending_count += 1
             else:
                 self._pending_size = (w, rows)
+                self._pending_count = 1
+            if self._pending_count >= _RESIZE_CONFIRM_TICKS:
+                self._pending_size = None
+                self._pending_count = 0
+                # confirmed -- act on it below
+            else:
                 w = self._last_w
                 scroll_bottom = self._scroll_bottom
         else:
             self._pending_size = None
+            self._pending_count = 0
 
         # On first call or terminal resize: re-establish scroll region and force full redraw.
         #
@@ -2642,6 +2659,14 @@ class LiveBatchDisplay:
         # are guaranteed blank without ever having to identify what used to be there.
         if scroll_bottom != self._scroll_bottom or w != self._last_w:
             old_bottom = self._scroll_bottom
+            old_w = self._last_w
+            # Confirmed resizes have proven hard to fully diagnose (multiple live
+            # reports of leftover footer content even after fixes verified against
+            # controlled reproductions) -- this note goes through the same stdout/
+            # log-file path as ordinary log lines (not the direct tty write below),
+            # so a future recurrence has an actual record of when/how often this
+            # fired instead of only a mystery snapshot in the scrollback.
+            print(f"  [tui] terminal resized: {old_w}x{old_bottom + FOOTER_HEIGHT} -> {w}x{rows}", flush=True)
             self._scroll_bottom = scroll_bottom
             self._last_w = w
             self._last_lines = []
