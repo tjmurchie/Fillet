@@ -846,21 +846,21 @@ class TestSeparatorLinesNeverExactlyTerminalWidth:
             assert len(line) < 100, f"line is >= terminal width ({len(line)} chars): {line!r}"
 
 
-class TestFooterResizeClearsStaleRows:
-    """A terminal resize that makes the screen TALLER moves scroll_bottom further
-    down. Rows between the OLD scroll_bottom and the NEW one were the OLD footer's
-    territory (already holding rendered content — e.g. the wave-animation glyphs)
-    and are about to become part of the scrolling region. If only the NEW footer's
-    rows get cleared, that stale content survives and scrolls up into the visible
-    log as real output prints — looking like leftover animation fragments stuck in
-    the log, even though the footer itself (redrawn fresh every refresh) looks
-    correct again moments later. Live-reported bug, 2026-07-08.
-
-    Must clear via per-row \\033[2K, never \\033[J (erase-to-end-of-screen): \\033[J
-    is interpreted by the real terminal using ITS actual size, not the `rows` this
-    function read: a bad or stale read here (e.g. from attach/detach through
-    `screen`) makes \\033[J wipe far more than the footer -- live-reported recurrence,
-    2026-07-08, wiped most of the visible log after a spurious resize detection."""
+class TestFooterResizeScrollsRatherThanErases:
+    """A terminal resize (growing or shrinking) must never ERASE a computed row
+    range -- neither \\033[J (erase-to-end-of-screen, unsafe if the size read was
+    stale/wrong) nor a per-row \\033[2K loop over "old/new footer territory" (an
+    earlier fix, 5b87753): both decide which absolute rows are safe to wipe using
+    only scroll_bottom arithmetic, with no way to tell stale footer glyphs apart
+    from genuine, wanted log content that happens to be sitting in that row range
+    at the moment of the resize. Live-reported recurrence, 2026-07-08 (confirmed
+    triggered by a real `screen` attach, not a bad read -- the debounce fix alone
+    doesn't help here since a real attach IS a stable, confirmable resize): the
+    per-row-clear fix still swallowed the Tools section, phase header, and a
+    sample's full read-fate detail. Fix: mirror _setup_scroll_region()'s startup
+    technique -- drop the region, park at the real screen's bottom, and push
+    FOOTER_HEIGHT plain newlines. That's a genuine scroll: whatever was on screen
+    moves into scrollback intact, with no row-identification needed at all."""
 
     def _make_disp(self, tmp_path):
         from fillet.batch_display import LiveBatchDisplay
@@ -874,8 +874,8 @@ class TestFooterResizeClearsStaleRows:
         })()
         return disp, writes
 
-    def test_clear_uses_smaller_of_old_and_new_scroll_bottom(self, tmp_path, monkeypatch):
-        import fillet.batch_display as bd
+    def test_resize_grow_scrolls_via_newlines_not_erase(self, tmp_path, monkeypatch):
+        from fillet.batch_display import FOOTER_HEIGHT
 
         disp, writes = self._make_disp(tmp_path)
         # Simulate an existing session at 40 rows -> old scroll_bottom = 40 - 8 = 32.
@@ -884,31 +884,30 @@ class TestFooterResizeClearsStaleRows:
         assert disp._scroll_bottom == 32
 
         writes.clear()
-        # Resize taller: 60 rows -> new scroll_bottom = 60 - 8 = 52. Rows 33-52 were
-        # the OLD footer's territory and must be cleared, not just rows 53+. Debounced:
-        # the same new size must be read on two consecutive ticks before it's acted on.
+        # Resize taller: 60 rows -> new scroll_bottom = 60 - 8 = 52. Debounced: the
+        # same new size must be read on two consecutive ticks before it's acted on.
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
         disp._draw_footer()
         assert disp._scroll_bottom == 32, "a resize must not take effect on its first sighting (debounce)"
         writes.clear()
         disp._draw_footer()
         assert disp._scroll_bottom == 52
-        assert not any("\033[J" in w for w in writes), (
-            "resize-clear must never use \\033[J (erase-to-end-of-screen) -- a bad "
-            "terminal-size read would make it wipe real log content, not just the "
-            f"footer: {writes!r}"
+        assert not any("\033[J" in w or w.endswith("\033[2K") for w in writes), (
+            f"resize handling must never erase a row range -- only scroll via plain "
+            f"newlines: {writes!r}"
         )
-        cleared_rows = {
-            int(w.split(";")[0][2:]) for w in writes if w.endswith("\033[2K")
-        }
-        assert cleared_rows == set(range(33, 61)), (
-            f"must clear every row from the OLD footer's first row (33) through the "
-            f"NEW footer's last row (60), or stale content between them survives: "
-            f"{sorted(cleared_rows)}"
+        region_idx = writes.index("\033[1;52r")
+        newlines_before_region = [w for w in writes[:region_idx] if w == "\n"]
+        assert len(newlines_before_region) == FOOTER_HEIGHT, (
+            f"expected {FOOTER_HEIGHT} plain newlines pushed before the new region is "
+            f"established (to scroll whatever was on screen into scrollback), got "
+            f"{len(newlines_before_region)}: {writes!r}"
         )
+        assert writes[0] == "\033[r", "must drop the region before scrolling, or the push only scrolls within the OLD region"
+        assert writes[1] == "\033[60;1H", "must park at the bottom of the REAL current screen (60 rows) before pushing"
 
-    def test_clear_uses_smaller_of_old_and_new_scroll_bottom_on_shrink(self, tmp_path, monkeypatch):
-        import fillet.batch_display as bd
+    def test_resize_shrink_scrolls_via_newlines_not_erase(self, tmp_path, monkeypatch):
+        from fillet.batch_display import FOOTER_HEIGHT
 
         disp, writes = self._make_disp(tmp_path)
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
@@ -922,13 +921,10 @@ class TestFooterResizeClearsStaleRows:
         writes.clear()
         disp._draw_footer()
         assert disp._scroll_bottom == 32
-        assert not any("\033[J" in w for w in writes)
-        cleared_rows = {
-            int(w.split(";")[0][2:]) for w in writes if w.endswith("\033[2K")
-        }
-        # Shrinking: new scroll_bottom (32) is already the smaller one, so this case
-        # was never broken -- kept as a companion sanity check.
-        assert cleared_rows == set(range(33, 61))
+        assert not any("\033[J" in w or w.endswith("\033[2K") for w in writes)
+        newlines = [w for w in writes if w == "\n"]
+        assert len(newlines) == FOOTER_HEIGHT
+        assert writes[1] == "\033[40;1H", "must park at the bottom of the REAL current (shrunk) screen"
 
 
 class TestFooterResizeDebounce:
