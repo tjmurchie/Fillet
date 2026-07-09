@@ -947,10 +947,10 @@ def run_batch_pipeline(
                 meta_parts = []
                 if sample.get("site_name"):
                     meta_parts.append(sample["site_name"])
-                if sample.get("site_country"):
-                    meta_parts.append(sample["site_country"])
-                if sample.get("age_years_bp"):
-                    meta_parts.append(f"{sample['age_years_bp']:,} BP")
+                if sample.get("country"):
+                    meta_parts.append(sample["country"])
+                if sample.get("age_BP"):
+                    meta_parts.append(f"{int(float(sample['age_BP'])):,} BP")
                 if meta_parts:
                     print(f"  │   Site:   {', '.join(meta_parts)}")
                 print("  │", flush=True)
@@ -1129,10 +1129,10 @@ def run_batch_pipeline(
                 meta_parts = []
                 if sample.get("site_name"):
                     meta_parts.append(sample["site_name"])
-                if sample.get("site_country"):
-                    meta_parts.append(sample["site_country"])
-                if sample.get("age_years_bp"):
-                    meta_parts.append(f"{sample['age_years_bp']:,} BP")
+                if sample.get("country"):
+                    meta_parts.append(sample["country"])
+                if sample.get("age_BP"):
+                    meta_parts.append(f"{int(float(sample['age_BP'])):,} BP")
                 if meta_parts:
                     print(f"  │   Site:   {', '.join(meta_parts)}")
                 print("  │", flush=True)

@@ -1417,10 +1417,10 @@ def print_batch_header(
         meta_parts = []
         if s.get("site_name"):
             meta_parts.append(s["site_name"])
-        if s.get("site_country"):
-            meta_parts.append(s["site_country"])
-        if s.get("age_years_bp"):
-            meta_parts.append(f"{s['age_years_bp']:,} BP")
+        if s.get("country"):
+            meta_parts.append(s["country"])
+        if s.get("age_BP"):
+            meta_parts.append(f"{int(float(s['age_BP'])):,} BP")
         if s.get("sample_type"):
             meta_parts.append(s["sample_type"])
         meta_str = "  [" + ", ".join(meta_parts) + "]" if meta_parts else ""
@@ -2179,6 +2179,12 @@ class LiveBatchDisplay:
         # was never real -- a genuine resize persists across ticks by definition, a
         # spurious flicker doesn't.
         self._pending_size: Optional[Tuple[int, int]] = None
+        # True once _terminal_size() has obtained an actual tty/stdout reading at
+        # least once THIS call; see _terminal_size()'s docstring. Defaults True so
+        # tests that monkeypatch _terminal_size() wholesale (bypassing the real
+        # implementation that maintains this flag) get the pre-existing "trust the
+        # returned size immediately" behavior unchanged.
+        self._had_real_size: bool = True
 
         # Threading
         self._lock = threading.Lock()
@@ -2531,18 +2537,41 @@ class LiveBatchDisplay:
         tty fd directly — os.get_terminal_size() with no args queries stdout
         (fd 1), which is a pipe and raises OSError, causing a wrong 24-row
         fallback that places the footer in the middle of the screen.
+
+        Also updates self._had_real_size, set False only when BOTH probes below
+        fail and this falls through to the hardcoded (100, 24) last resort -- which
+        happens for the entire lifetime of a `screen` window that no client has
+        ever attached to yet (confirmed live: /dev/tty opens but its ioctl query
+        raises EBADF with zero attached clients). Trusting that sentinel as real
+        geometry anchors the scroll region at a tiny, wrong position -- visible,
+        once a real client finally attaches, as the footer/animation transiently
+        sitting in the middle of their much taller terminal before the next tick's
+        resize-correction catches up. _setup_scroll_region()/_draw_footer() check
+        this flag to defer establishing (or trusting) geometry from it entirely,
+        so the very first real reading -- whenever it arrives -- is what gets used.
         """
         try:
-            return os.get_terminal_size(self._tty_out.fileno())
+            size = os.get_terminal_size(self._tty_out.fileno())
+            self._had_real_size = True
+            return size
         except OSError:
             pass
         try:
-            return os.get_terminal_size()
+            size = os.get_terminal_size()
+            self._had_real_size = True
+            return size
         except OSError:
+            self._had_real_size = False
             return (100, 24)
 
     def _setup_scroll_region(self) -> None:
         w, rows = self._terminal_size()
+        if not self._had_real_size:
+            # No client has attached to this `screen` window yet -- defer. Leaving
+            # self._scroll_bottom at 0 means the next _draw_footer() tick still sees
+            # is_first_call True and retries this same establishment, this time with
+            # whatever reading is available then -- real, the moment anyone attaches.
+            return
         self._scroll_bottom = max(10, rows - FOOTER_HEIGHT)
         self._last_w = w
         # The startup banner just printed using the full, unrestricted terminal
@@ -2568,6 +2597,14 @@ class LiveBatchDisplay:
         if not self._is_tty:
             return
         w, rows = self._terminal_size()
+        if not self._had_real_size:
+            # No real reading available this tick (see _terminal_size()) -- skip
+            # entirely rather than draw/resize against the (100, 24) sentinel.
+            # Harmless whether or not geometry was already established: if not,
+            # is_first_call stays True for the next tick to retry; if so, the
+            # footer just doesn't visually update this tick and resumes normally
+            # once real readings return.
+            return
 
         scroll_bottom = max(10, rows - FOOTER_HEIGHT)
 

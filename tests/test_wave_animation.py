@@ -1065,3 +1065,104 @@ class TestSetupScrollRegionScrollsBannerTailBeforeClearing:
             "only plain newlines should precede the region/clear escapes -- no other "
             f"writes expected there, got {newlines_before_region!r}"
         )
+
+
+class TestSamplesListUsesRealMetadataKeys:
+    """print_batch_header()'s Samples list read `site_country`/`age_years_bp` off
+    each sample dict, but batchmeta.load_batch_metadata() populates those fields as
+    `country`/`age_BP` (confirmed via batchmeta.py:256-260) -- so the country and age
+    were silently ALWAYS blank in the startup banner's Samples list, for every batch
+    run ever, regardless of what the metadata sheet actually contained. Found during
+    the 2026-07-08 audit while investigating why Yukon's 20kya samples never showed
+    an age in the list. `age_BP` is stored as a raw string (batchmeta.py never casts
+    it), so the fix must cast before applying the `:,` format spec or a real value
+    raises ValueError instead of just being silently blank."""
+
+    def test_samples_list_shows_country_and_age_from_real_keys(self, capsys):
+        from fillet.batch_display import print_batch_header
+
+        samples = [{
+            "library_id": "garg_up",
+            "site_name": "Bison Cave",
+            "country": "Canada",
+            "age_BP": "20000",
+            "sample_type": "coprolite",
+        }]
+        print_batch_header(
+            samples=samples, metadata_path="meta.tsv", outdir="/tmp/out",
+            nodes_path="/tmp/nodes.dmp", blast_db_dir=None, kraken_db=None,
+            regional_taxa=None, fossil_table=None, config=None,
+            uniqueness_index=None, no_uniweight=True, threads=4, resume=True,
+            use_shared_db=True, n_complete=0, n_screened=0,
+        )
+        out = capsys.readouterr().out
+        assert "Bison Cave" in out
+        assert "Canada" in out
+        assert "20,000 BP" in out, f"age must render as '20,000 BP', got:\n{out}"
+
+
+class TestScrollRegionDefersUntilRealTerminalSize:
+    """A `screen` window that no client has ever attached to yet has no real size
+    to report: /dev/tty opens but its ioctl query raises EBADF (confirmed live),
+    so _terminal_size() falls through to its hardcoded (100, 24) last resort.
+    Trusting that as real geometry on the very first setup call anchors the scroll
+    region/footer at a tiny position -- once a real client finally attaches (e.g.
+    Tyler or a second viewer on a different monitor), that shows up as the
+    footer/animation transiently sitting in the middle of their much taller
+    terminal before the next resize-detection tick corrects it. Live-reported,
+    2026-07-08 ("when I first pop in, the animation is center screen, and then it
+    reconfigures and goes to the bottom"). Fix: never establish or trust geometry
+    from the (100, 24) fallback -- defer until a genuine reading arrives, so the
+    very first frame anyone ever sees is already correct."""
+
+    def _make_disp(self, tmp_path):
+        from fillet.batch_display import LiveBatchDisplay
+
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        writes: list = []
+        disp._tty_out = type("FakeTTY", (), {
+            "write": lambda self, s: writes.append(s),
+            "flush": lambda self: None,
+        })()
+        return disp, writes
+
+    def test_setup_scroll_region_defers_when_no_client_attached(self, tmp_path, monkeypatch):
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_had_real_size", False)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 24))
+
+        disp._setup_scroll_region()
+
+        assert disp._scroll_bottom == 0, "must not establish geometry from the (100, 24) fallback"
+        assert writes == [], "must write nothing to the terminal while no real size is available"
+
+    def test_draw_footer_defers_when_no_client_attached(self, tmp_path, monkeypatch):
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_had_real_size", False)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 24))
+
+        disp._draw_footer()
+
+        assert disp._scroll_bottom == 0
+        assert writes == []
+
+    def test_first_real_reading_establishes_correct_geometry_immediately(self, tmp_path, monkeypatch):
+        disp, writes = self._make_disp(tmp_path)
+
+        # No client attached yet -- deferred, nothing written.
+        monkeypatch.setattr(disp, "_had_real_size", False)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 24))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 0
+        assert writes == []
+
+        # A real client attaches, reporting a genuine 57-row terminal.
+        monkeypatch.setattr(disp, "_had_real_size", True)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (196, 57))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 49, (
+            "the first genuine reading must establish correct geometry immediately -- "
+            "no debounce delay, since nothing was ever established from a bad reading "
+            "to begin with"
+        )
