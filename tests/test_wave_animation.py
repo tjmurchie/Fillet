@@ -860,14 +860,22 @@ class TestFooterResizeScrollsRatherThanErases:
     push FOOTER_HEIGHT plain newlines. That's a genuine scroll: whatever was on
     screen moves into scrollback intact, with no row-identification needed.
 
-    The ONE exception, added after a follow-up live report the same day: the OLD
-    footer's own rows (old_bottom+1 .. old_bottom+FOOTER_HEIGHT) are explicitly
-    \\033[2K-cleared BEFORE the scroll. This is always safe, unlike any other row --
-    only footer-drawing code ever writes below old_bottom, so there is never real
-    log content there to lose -- and it stops the footer's last-rendered frame
-    (progress bars, wave glyphs, RAM/CPU line) from being preserved into permanent
-    scrollback by the newline-push, where it looked exactly like garbled log output
-    stuck in the middle of a run."""
+    Two exceptions, both added after follow-up live reports the same day, that DO
+    explicitly \\033[2K-clear a row range -- because both ranges are provably always
+    footer-only territory, never real log content:
+    1. Before the scroll: the OLD footer's own rows (old_bottom+1 ..
+       old_bottom+FOOTER_HEIGHT). Only footer-drawing code ever writes below
+       old_bottom (ordinary log output is capped above it by the DECSTBM region),
+       so there's never real content to lose -- and it stops the footer's
+       last-rendered frame (progress bars, wave glyphs, RAM/CPU line) from being
+       preserved into permanent scrollback by the newline-push.
+    2. After the scroll: the NEW footer's own rows (scroll_bottom+1 .. rows), using
+       the just-confirmed FINAL geometry. Added because (1) alone still wasn't
+       enough -- `screen` can reflow/rewrap already-committed rows during certain
+       resizes, before this tick ever runs, so content can land somewhere (1)'s
+       OLD-position math didn't anticipate. Clearing right where the footer is
+       about to be drawn, regardless of how it got there, is unconditional and
+       doesn't depend on modeling what `screen` did internally."""
 
     def _make_disp(self, tmp_path):
         from fillet.batch_display import LiveBatchDisplay
@@ -904,10 +912,11 @@ class TestFooterResizeScrollsRatherThanErases:
         cleared_rows = {
             int(w.split(";")[0][2:]) for w in writes if w.endswith("\033[2K") and ";1H\033[2K" in w
         }
-        assert cleared_rows == set(range(33, 41)), (
-            f"must clear exactly the OLD footer's own rows (33-40) before scrolling -- "
-            f"never more (that would risk real content) or fewer (that would leave the "
-            f"old frame to be scrolled into permanent history): {sorted(cleared_rows)}"
+        assert cleared_rows == set(range(33, 41)) | set(range(53, 61)), (
+            f"must clear exactly the OLD footer's own rows (33-40, before the scroll) "
+            f"and the NEW footer's own rows (53-60, after the scroll) -- never more "
+            f"(that would risk real content) or fewer (that would leave a stale frame "
+            f"behind): {sorted(cleared_rows)}"
         )
         region_idx = writes.index("\033[1;52r")
         newlines_before_region = [w for w in writes[:region_idx] if w == "\n"]
@@ -941,30 +950,39 @@ class TestFooterResizeScrollsRatherThanErases:
         cleared_rows = {
             int(w.split(";")[0][2:]) for w in writes if w.endswith("\033[2K") and ";1H\033[2K" in w
         }
-        assert cleared_rows == set(range(53, 61)), (
-            f"must clear exactly the OLD footer's own rows (53-60): {sorted(cleared_rows)}"
+        assert cleared_rows == set(range(53, 61)) | set(range(33, 41)), (
+            f"must clear the OLD footer's own rows (53-60, before the scroll) and the "
+            f"NEW footer's own rows (33-40, after the scroll): {sorted(cleared_rows)}"
         )
         newlines = [w for w in writes if w == "\n"]
         assert len(newlines) == FOOTER_HEIGHT
         assert "\033[40;1H" in writes, "must park at the bottom of the REAL current (shrunk) screen"
 
-    def test_first_ever_establishment_clears_nothing(self, tmp_path, monkeypatch):
+    def test_first_ever_establishment_only_clears_the_new_footer_area(self, tmp_path, monkeypatch):
         """old_bottom == 0 on the very first call -- there's no prior footer to
         clear, and old_bottom+1 (row 1) is real screen territory, not footer
-        territory, so the OLD-footer-clear step must not fire at all here. Bare
-        "\\033[{row};1H\\033[2K" writes (no trailing content) are that step's unique
-        signature -- the normal per-line footer content redraw always writes text
-        immediately after its own \\033[2K, so it can't be confused with this."""
+        territory, so the OLD-footer-clear step (exception 1) must not fire here.
+        The NEW-footer-clear step (exception 2) legitimately still fires -- clearing
+        the target rows right before the footer draws into them is harmless
+        (nothing has ever been written there) whether or not there was a prior
+        footer at all. Bare "\\033[{row};1H\\033[2K" writes (no trailing content)
+        are the clear steps' unique signature -- the normal per-line footer content
+        redraw always writes text immediately after its own \\033[2K."""
         disp, writes = self._make_disp(tmp_path)
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
 
         disp._draw_footer()
 
         assert disp._scroll_bottom == 32
-        bare_clears = [w for w in writes if w.count("\033") == 2 and w.endswith("\033[2K")]
-        assert bare_clears == [], (
-            f"the OLD-footer-clear step must not fire on the very first-ever "
-            f"establishment (nothing to clear yet): {bare_clears!r}"
+        bare_clears = {
+            int(w.split(";")[0][2:]) for w in writes
+            if w.count("\033") == 2 and w.endswith("\033[2K")
+        }
+        assert bare_clears == set(range(33, 41)), (
+            f"only the NEW footer's rows (33-40) may be cleared on the very first-ever "
+            f"establishment -- nothing in the log region (1-32), since old_bottom==0 "
+            f"means there is no OLD footer to justify touching anything there: "
+            f"{sorted(bare_clears)}"
         )
 
 

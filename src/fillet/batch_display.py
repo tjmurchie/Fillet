@@ -2661,6 +2661,16 @@ class LiveBatchDisplay:
             self._tty_out.write(f"\033[{rows};1H")
             for _ in range(FOOTER_HEIGHT):
                 self._tty_out.write("\n")
+            # Belt-and-suspenders, added after the row-based clear above still let
+            # footer content leak through: `screen` itself can reflow/rewrap already-
+            # committed rows during certain resizes, which happens before this tick
+            # ever runs -- no ordering of clear-then-scroll on our side can fully
+            # anticipate where content already landed as a result. Blanking the NEW
+            # footer's rows -- using the just-confirmed FINAL geometry, right before
+            # anything is drawn into them -- is the one guarantee that doesn't depend
+            # on modeling what `screen` did internally.
+            for row in range(scroll_bottom + 1, rows + 1):
+                self._tty_out.write(f"\033[{row};1H\033[2K")
             self._tty_out.write(f"\033[1;{scroll_bottom}r")
             self._tty_out.write(f"\033[{scroll_bottom};1H")
 
