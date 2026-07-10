@@ -51,6 +51,62 @@ class TestNumberedDir:
         assert _numbered_dir(1, 1, "Solo") == "01_Solo"
 
 
+# ── _derived_batch_stats ─────────────────────────────────────────────────────
+
+class TestDerivedBatchStats:
+    """batch_stats.tsv's pct_merged/reads_classified/pct_classified columns were
+    defined in the output schema (batchstats.py's own docstring even shows them
+    in its usage example) but never actually populated by any `fillet batch`
+    run -- confirmed via grep, zero matches for these keys anywhere outside
+    batchstats.py itself before this fix. _derived_batch_stats() computes them
+    from data the pipeline already produces (preprocess_stats' merged/unmerged
+    counts, and the screener's unclassified fraction) but never threaded through
+    to stats.update()."""
+
+    def test_pct_merged_computed_from_prep_stats(self):
+        from fillet.batch import _derived_batch_stats
+        out = _derived_batch_stats({"merged_reads": 900, "unmerged_reads": 100}, None)
+        assert out["pct_merged"] == pytest.approx(90.0)
+        assert "reads_classified" not in out
+        assert "pct_classified" not in out
+
+    def test_pct_merged_absent_when_merged_reads_missing(self):
+        from fillet.batch import _derived_batch_stats
+        out = _derived_batch_stats({}, None)
+        assert "pct_merged" not in out
+
+    def test_pct_merged_handles_zero_unmerged(self):
+        """unmerged_reads is only set on the source dict when truthy (see
+        preprocessing.py) -- must default to 0, not crash on a missing key."""
+        from fillet.batch import _derived_batch_stats
+        out = _derived_batch_stats({"merged_reads": 500}, None)
+        assert out["pct_merged"] == pytest.approx(100.0)
+
+    def test_reads_classified_and_pct_classified_from_unclass_frac(self):
+        from fillet.batch import _derived_batch_stats
+        out = _derived_batch_stats({"after_dedup": 1000}, 0.2)
+        assert out["pct_classified"] == pytest.approx(80.0)
+        assert out["reads_classified"] == 800
+
+    def test_unclass_frac_none_omits_classified_fields(self):
+        """--taxid-file bypasses real screening entirely -- no unclassified
+        fraction exists, and reads_classified/pct_classified must be omitted
+        rather than fabricated as 0 or 100%."""
+        from fillet.batch import _derived_batch_stats
+        out = _derived_batch_stats({"after_dedup": 1000}, None)
+        assert "pct_classified" not in out
+        assert "reads_classified" not in out
+
+    def test_all_returned_keys_are_recognized_by_batchstats_schema(self):
+        """Guards against a future rename in batchstats.py's _COLUMNS silently
+        making stats.update() drop these values again (it filters unknown keys
+        with no warning) -- see BatchStats.update()."""
+        from fillet.batch import _derived_batch_stats
+        from fillet.batchstats import _ALL_KEYS
+        out = _derived_batch_stats({"merged_reads": 1, "after_dedup": 1}, 0.5)
+        assert set(out.keys()).issubset(set(_ALL_KEYS))
+
+
 # ── BatchProgress ────────────────────────────────────────────────────────────
 
 class TestBatchProgress:

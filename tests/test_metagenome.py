@@ -1735,6 +1735,34 @@ class TestRunScreeningPhase:
         assert "9606" in result["raw_taxids"]
         assert result["taxids_from_screener"] == 1
 
+    def test_screener_unclassified_fraction_computed(self, tmp_path, monkeypatch):
+        """2026-07 audit finding: this function -- the one batch.py's shared-DB
+        Phase 1 loop actually calls -- never computed screener_unclassified_fraction
+        at all, unlike run_metagenome_pipeline()'s own (separate) Stage 1 screening
+        block. Left batch_stats.tsv's Classified_Reads/Pct_Classified columns
+        always empty for every `fillet batch` run, since batch.py had nothing to
+        derive them from."""
+        from fillet.metagenome import run_screening_phase
+        q = tmp_path / "reads.fasta"
+        q.write_text(">r1\nACGT\n")
+        report = tmp_path / "screen.krakenuniq.report.txt"
+        # KrakenUniq >=1.0 format: 9 tab-separated columns, taxid at index 6,
+        # unclassified row has taxid "0". 25% unclassified (25.00, taxid 0).
+        report.write_text(
+            "%\treads\ttaxReads\tkmers\tdup\tcov\ttaxID\trank\tname\n"
+            "25.00\t250\t250\t100\t1.0\t1.0\t0\tno rank\tunclassified\n"
+            "75.00\t750\t750\t100\t1.0\t1.0\t9606\tspecies\tHomo sapiens\n"
+        )
+        monkeypatch.setattr(
+            "fillet.krakenutils.screen_reads",
+            MagicMock(return_value=({"9606"}, report, "krakenuniq", None)),
+        )
+        result = run_screening_phase(
+            query=q, sample_id="s1", outdir=tmp_path / "out",
+            kraken_db="/fake/db", verbose=False,
+        )
+        assert result["screener_unclassified_fraction"] == pytest.approx(0.25)
+
     def test_screener_verbose(self, tmp_path, monkeypatch, capsys):
         """Lines 166-188: verbose=True prints stage info."""
         from fillet.metagenome import run_screening_phase

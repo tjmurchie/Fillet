@@ -192,6 +192,36 @@ def _numbered_dir(n: int, total: int, lib_id: str) -> str:
     return f"{n:0{width}d}_{safe}"
 
 
+def _derived_batch_stats(
+    prep: Dict[str, Any], unclass_frac: Optional[float]
+) -> Dict[str, Any]:
+    """Compute batch_stats.tsv's pct_merged/reads_classified/pct_classified from
+    data the pipeline already produces but never threaded into stats.update() --
+    these three columns (plus 5 others still undone -- see the 2026-07 audit's
+    batchstats.py entry) were defined in the output schema and even shown in that
+    module's own docstring usage example, but silently always empty/"NA" in
+    every batch_stats.tsv/xlsx/json ever written by `fillet batch`.
+
+    prep: a sample's preprocess_stats dict (may be {} if preprocessing was
+        skipped, e.g. a pre-processed FASTA was supplied directly).
+    unclass_frac: the screener's unclassified-read fraction (0.0-1.0), or None
+        if unavailable (e.g. --taxid-file bypassed screening entirely).
+    """
+    out: Dict[str, Any] = {}
+    merged = prep.get("merged_reads")
+    unmerged = prep.get("unmerged_reads", 0) or 0
+    if isinstance(merged, int):
+        denom = merged + unmerged
+        if denom > 0:
+            out["pct_merged"] = 100.0 * merged / denom
+    if unclass_frac is not None:
+        out["pct_classified"] = 100.0 * (1.0 - unclass_frac)
+        into_screening = prep.get("after_dedup")
+        if isinstance(into_screening, int):
+            out["reads_classified"] = round(into_screening * (1.0 - unclass_frac))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Shared DB build helper
 # ---------------------------------------------------------------------------
@@ -784,10 +814,30 @@ def run_batch_pipeline(
                         cached_prep_stats = reconstruct_preprocess_stats_from_disk(
                             Path(cached_query).parent, lib_id
                         )
+                    cached_unclass_frac = progress.get_field(lib_id, "screener_unclassified_fraction")
+                    if cached_unclass_frac is None:
+                        # Same backfill idea as preprocess_stats above, for entries
+                        # that predate caching this field: the KrakenUniq/Kraken2
+                        # report itself is still on disk, so re-derive it directly.
+                        # NOTE: screening/ is a SIBLING of preprocessing/ under
+                        # RunData/<lib_id>/ (via _SampleDirs, keyed by lib_id, not
+                        # the numbered dir sample_outdir uses) -- derive from
+                        # cached_query's parent, matching reconstruct_preprocess_
+                        # stats_from_disk's own path derivation just above.
+                        _screen_dir = Path(cached_query).parent.parent / "screening"
+                        for _cand in (
+                            _screen_dir / f"{lib_id}.krakenuniq.report.txt",
+                            _screen_dir / f"{lib_id}.kraken2.report.txt",
+                        ):
+                            if _cand.exists():
+                                from .krakenutils import get_unclassified_fraction
+                                cached_unclass_frac = get_unclassified_fraction(_cand)
+                                break
                     screening_cache[lib_id] = {
                         "query": cached_query,
                         "raw_taxids": cached_taxids,
                         "preprocess_stats": cached_prep_stats,
+                        "screener_unclassified_fraction": cached_unclass_frac,
                     }
                     if verbose:
                         mark = "✓" if cur_status == "complete" else "~"
@@ -848,6 +898,7 @@ def run_batch_pipeline(
                     preprocessed_query=screen_result["query"],
                     taxids_file=str(sample_taxids_file),
                     preprocess_stats=screen_result.get("preprocess_stats", {}),
+                    screener_unclassified_fraction=screen_result.get("screener_unclassified_fraction"),
                     screened_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
                 )
 
@@ -863,6 +914,7 @@ def run_batch_pipeline(
                     "mean_read_length": prep.get("mean_read_length"),
                     "reads_into_screening": prep.get("after_dedup"),
                     "taxids_raw": screen_result.get("taxids_from_screener"),
+                    **_derived_batch_stats(prep, screen_result.get("screener_unclassified_fraction")),
                 })
                 _write_batch_stats(stats, outdir, stats_json)
                 display.sample_done(lib_id, time.time() - _screen_t0,
@@ -1054,6 +1106,7 @@ def run_batch_pipeline(
                     "taxa_with_reads": sample_result.get("taxa_with_reads"),
                     "reads_with_damage": sample_result.get("reads_with_damage"),
                     "mean_damage_score": sample_result.get("mean_damage_score"),
+                    **_derived_batch_stats(prep, screen_data.get("screener_unclassified_fraction")),
                 })
                 stats.complete(lib_id)
                 progress.set_status(lib_id, "complete",
@@ -1243,6 +1296,7 @@ def run_batch_pipeline(
                     "taxa_with_reads": sample_result.get("taxa_with_reads"),
                     "reads_with_damage": sample_result.get("reads_with_damage"),
                     "mean_damage_score": sample_result.get("mean_damage_score"),
+                    **_derived_batch_stats(prep, sample_result.get("screener_unclassified_fraction")),
                 })
                 stats.complete(lib_id)
                 progress.set_status(lib_id, "complete",

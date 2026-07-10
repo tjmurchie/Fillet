@@ -327,6 +327,9 @@ def run_screening_phase(
       ``query``           — path to the preprocessed FASTA (input to Stage 3)
       ``raw_taxids``      — set of taxid strings from the screener (or taxid_file)
       ``preprocess_stats``— preprocessing statistics dict (empty if query was given)
+      ``screener_unclassified_fraction`` — fraction (0.0-1.0) of screened reads the
+                             screener found no taxid for; absent if taxid_file was
+                             given instead of running a real screener.
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -425,6 +428,13 @@ def run_screening_phase(
         result["taxids_from_screener"] = len(raw_taxids)
         if ku_dropped_path:
             result["ku_screened_out_path"] = str(ku_dropped_path)
+        # Mirror run_metagenome_pipeline()'s own Stage 1 screening block (this same
+        # file, ~line 894) -- this separate, smaller helper (the one batch.py's
+        # shared-DB Phase 1 loop actually calls) never computed this, leaving
+        # batch_stats.tsv's Classified_Reads/Pct_Classified columns permanently
+        # empty for every `fillet batch` run.
+        from .krakenutils import get_unclassified_fraction
+        result["screener_unclassified_fraction"] = get_unclassified_fraction(report_path)
         if verbose:
             _screened = result.get("preprocess_stats", {}).get("after_dedup")
             _in = f"{_screened:,} reads screened → " if isinstance(_screened, int) else ""
