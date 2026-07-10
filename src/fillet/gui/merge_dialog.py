@@ -295,8 +295,8 @@ class _AlignMergeWorker(QThread):
 
     def _run(self) -> None:
         import subprocess
-        from ..taxonomy import load_taxonomy
-        from ..io import iter_maf_hits
+        from ..taxonomy import Taxonomy
+        from ..io import iter_last_maf_hits
         from ..relic_lca import RelicLCAClassifier, summarize_assignments
         from ..viewer_sqlite import write_viewer_sqlite
 
@@ -319,13 +319,22 @@ class _AlignMergeWorker(QThread):
         self.progress.emit(f"Merged MAF: {total_bytes // 1_000_000} MB → {merged_maf.name}")
 
         self.progress.emit("Loading taxonomy…")
-        taxonomy = load_taxonomy(nodes_path=self._nodes_path)
+        # names.dmp is required alongside nodes.dmp (Taxonomy.from_ncbi has no
+        # default/auto-lookup) -- NCBI taxdump always co-locates the two files.
+        names_path = Path(self._nodes_path).parent / "names.dmp"
+        if not names_path.exists():
+            self.error.emit(
+                f"names.dmp not found next to nodes.dmp (expected {names_path}). "
+                "Alignment merge requires both files from the same NCBI taxdump."
+            )
+            return
+        taxonomy = Taxonomy.from_ncbi(self._nodes_path, str(names_path))
 
         self.progress.emit("Parsing MAF hits…")
         groups: Dict[str, list] = {}
         sequences: Dict[str, str] = {}
         n_hits = 0
-        for hit in iter_maf_hits(str(merged_maf)):
+        for hit in iter_last_maf_hits(str(merged_maf)):
             groups.setdefault(hit.read_id, []).append(hit)
             n_hits += 1
         self.progress.emit(f"Parsed {n_hits:,} hits across {len(groups):,} reads.")
