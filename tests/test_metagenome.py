@@ -2563,6 +2563,69 @@ class TestUniquenessIndexPipelineWiring:
 
         assert captured.get("uniqueness_index") is None
 
+    def test_from_classify_discovers_index_via_last_db_prefix(
+        self, tmp_path, nodes_file, monkeypatch
+    ):
+        """2026-07 audit finding: the auto-discovery call at the top of
+        run_metagenome_pipeline (before last_db_prefix is resolved to its
+        legacy/default fallback) omitted last_db_prefix entirely, even though the
+        function's own docstring lists <last_db_prefix>.uniqueness.db as the ONE
+        reliable location in batch/shared-DB mode. Harmless for a full default run
+        -- the later Stage 2 auto-build/reuse block recomputes the same path from
+        last_db_prefix directly and finds it there regardless -- but that later
+        block is gated on `_from <= 3` (build-db/align/screen), so a
+        --from-stage classify resume (matching this project's own documented
+        UniqWeight-classify-REDO workflow against an already-built shared batch
+        DB) skips it and depends on auto-discovery alone. This test isolates that
+        exact path: no explicit uniqueness_index, from_stage="classify" (so the
+        later block never runs), and a real pre-built index sitting at
+        <last_db_prefix>.uniqueness.db must still be found."""
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        captured = {}
+
+        def _capture_classify(args):
+            captured["uniqueness_index"] = getattr(args, "uniqueness_index", "MISSING")
+
+        monkeypatch.setattr("fillet.cli.cmd_classify", _capture_classify)
+
+        outdir = tmp_path / "out_uq_discover"
+        outdir.mkdir(parents=True, exist_ok=True)
+        query = tmp_path / "reads.fasta"
+        query.write_text(">r1\nACGT\n")
+
+        shared_db_prefix = tmp_path / "shared_last_db" / "batch_shared"
+        shared_db_prefix.parent.mkdir(parents=True, exist_ok=True)
+        (shared_db_prefix.parent / f"{shared_db_prefix.name}.suf").write_text("")
+        uq_path = shared_db_prefix.parent / f"{shared_db_prefix.name}.uniqueness.db"
+        uq_path.write_bytes(b"SQLite format 3\x00" + b"\x00" * 16)
+
+        maf = outdir / "shared_sample.last.maf"
+        maf.write_text("# fake maf\n")
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(query),
+            sample_id="shared_sample",
+            outdir=str(outdir),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            last_db_prefix=str(shared_db_prefix),
+            from_stage="classify",
+            maf_path=str(maf),
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+        )
+
+        assert captured.get("uniqueness_index") == str(uq_path), (
+            f"expected the pre-built index at {uq_path} to be auto-discovered via "
+            f"last_db_prefix, got {captured.get('uniqueness_index')!r}"
+        )
+
 
 class TestAutoUniqWeightIndex:
     """UniqWeight index auto-build from subset FASTA during build-db stage."""

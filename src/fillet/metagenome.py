@@ -571,8 +571,16 @@ def run_metagenome_pipeline(
     # Auto-discover a pre-built UniqWeight SQLite index if not explicitly provided.
     # Only SQLite *.uniqueness.db files are accepted — the NT accession tsv.gz
     # is intentionally ignored (it is for sequence extraction, not UniqWeight scoring).
+    # Pass last_db_prefix (the caller-supplied one, if any) so <last_db_prefix>.
+    # uniqueness.db -- the ONE reliable location in batch/shared-DB mode, where
+    # blast_db_dir's own directory never holds the index (see the function's own
+    # docstring) -- is actually checked here. Previously omitted: harmless for a
+    # full default run (Stage 2's own build/reuse block, further down, recomputes
+    # this same path from last_db_prefix directly and finds it there regardless),
+    # but real for --from-stage classify (or similar) against an already-built
+    # batch shared DB, which skips that later block and depends on this call alone.
     if not no_uniweight and uniqueness_index is None:
-        uniqueness_index = _auto_discover_uniweight_index(blast_db_dir)
+        uniqueness_index = _auto_discover_uniweight_index(blast_db_dir, last_db_prefix)
         if uniqueness_index and verbose:
             print(f"  [UniqWeight] pre-built index found: {uniqueness_index}", flush=True)
     elif no_uniweight:
