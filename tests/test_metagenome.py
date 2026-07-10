@@ -2680,6 +2680,114 @@ class TestUniquenessIndexPipelineWiring:
         )
 
 
+class TestMiniDbAndThreadsPipelineWiring:
+    """2026-07 audit finding: classify_args used to set no_mini_db=not use_mini_db,
+    but cmd_classify's deconvolution call reads getattr(args, 'mini_db', False) --
+    a different attribute never set on the namespace -- so --mini-db was silently
+    inert for `fillet metagenome`/`batch-metagenome`/`batch`. classify_args also
+    never set `threads` at all, so deconvolution's mini-DB builds always used the
+    hardcoded default of 8 threads regardless of the pipeline's own --threads."""
+
+    def test_mini_db_true_forwarded_as_mini_db_attr(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        captured = {}
+
+        def _capture_classify(args):
+            captured["mini_db"] = getattr(args, "mini_db", "MISSING")
+
+        monkeypatch.setattr("fillet.cli.cmd_classify", _capture_classify)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(fasta_query),
+            sample_id="minidb_test",
+            outdir=str(tmp_path / "out_minidb"),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+            use_mini_db=True,
+        )
+
+        assert captured.get("mini_db") is True, (
+            f"Expected classify_args.mini_db is True when use_mini_db=True, "
+            f"got {captured.get('mini_db')!r}"
+        )
+
+    def test_mini_db_false_by_default(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        captured = {}
+
+        def _capture_classify(args):
+            captured["mini_db"] = getattr(args, "mini_db", "MISSING")
+
+        monkeypatch.setattr("fillet.cli.cmd_classify", _capture_classify)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(fasta_query),
+            sample_id="minidb_default",
+            outdir=str(tmp_path / "out_minidb_def"),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+        )
+
+        assert captured.get("mini_db") is False
+
+    def test_threads_forwarded_to_classify_args(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        """The pipeline's own --threads must reach deconvolution's mini-DB builds,
+        not silently fall back to cmd_classify's hardcoded default of 8."""
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        captured = {}
+
+        def _capture_classify(args):
+            captured["threads"] = getattr(args, "threads", "MISSING")
+
+        monkeypatch.setattr("fillet.cli.cmd_classify", _capture_classify)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(fasta_query),
+            sample_id="threads_test",
+            outdir=str(tmp_path / "out_threads"),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+            threads=64,
+        )
+
+        assert captured.get("threads") == 64, (
+            f"Expected classify_args.threads==64, got {captured.get('threads')!r}"
+        )
+
+
 class TestAutoUniqWeightIndex:
     """UniqWeight index auto-build from subset FASTA during build-db stage."""
 
