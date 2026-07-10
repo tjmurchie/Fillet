@@ -252,7 +252,11 @@ class AuthenticationPanel(QWidget):
         self._title_lbl.setText(name[:50])
         self._title_lbl.setStyleSheet("color: #e6edf3; font-size: 9pt; font-weight: bold;")
         tier = m.get("authenticity_tier")
-        if tier:
+        # Tier 0 ("Rejected") is a real, meaningful classification
+        # (relic_lca.py) -- `if tier:` treats it as falsy, same as "no tier
+        # data at all" (same bug class already fixed in analysis_panel.py/
+        # main_window.py/community_engine.py this session).
+        if tier is not None:
             t = int(tier)
             self._tier_badge.setText(_TIER_LABELS.get(t, f"T{t}"))
             self._tier_badge.setStyleSheet(
@@ -291,7 +295,7 @@ class AuthenticationPanel(QWidget):
         post = m.get("mean_posterior")
         if post is None:
             post = m.get("posterior_probability")
-        _row("Tier", _TIER_LABELS.get(tier, "—") if tier else "—",
+        _row("Tier", _TIER_LABELS.get(tier, "—") if tier is not None else "—",
              "Authentication tier summary:\n"
              "  T1 Excellent — posterior ≥ 0.90 + strong aDNA damage\n"
              "  T2 Strong    — posterior ≥ 0.80 + detectable damage\n"
