@@ -1373,6 +1373,16 @@ def run_metagenome_pipeline(
     # Pre-resolve MAF path (used by both alignment stage and classification)
     aligned = _override_maf or _dirs.maf_path
     align_workdir = _dirs.align_work
+    # batch.py's merged-replicate (.fltmerge) logic reads this back from the
+    # returned result dict (result["maf_path"]) to find each completed sample's
+    # MAF for merge_mafs() -- confirmed via the 2026-07 audit that this key was
+    # NEVER being set here, only written into the separate pipeline_runtime.json
+    # snapshot (_pipeline_config["maf_path"], below) which batch.py never reads.
+    # Silently meant every merged-replicate group's maf_paths_for_group list was
+    # always empty, so the `< 2` check always fired and no group was EVER
+    # actually merged via `fillet batch`, regardless of how many samples in it
+    # completed successfully.
+    result["maf_path"] = str(aligned)
 
     if _from <= 3:
         stage += 1

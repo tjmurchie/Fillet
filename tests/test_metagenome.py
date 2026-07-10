@@ -507,6 +507,31 @@ class TestReturnDict:
         assert "n_sequences" in result
         assert "align_chunks" in result
         assert "align_resumed" in result
+
+    def test_result_includes_maf_path(
+        self, tmp_path, pipeline_kwargs, monkeypatch
+    ):
+        """2026-07 audit finding: result["maf_path"] was never set anywhere in
+        run_metagenome_pipeline() -- only a SEPARATE local dict written to
+        pipeline_runtime.json had a "maf_path" key. batch.py's merged-replicate
+        (.fltmerge) logic reads exactly this key off the RETURNED result dict for
+        every completed sample (`r.get("maf_path")`) to find each one's MAF for
+        merge_mafs() -- since the key was always missing, maf_paths_for_group was
+        always empty, the `< 2` completed-count check always fired, and no
+        merged-replicate group was ever actually merged via `fillet batch`."""
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        result = run_metagenome_pipeline(**pipeline_kwargs)
+
+        expected_maf = (
+            Path(pipeline_kwargs["outdir"]) / "RunData" / "test_sample"
+            / "alignment" / "test_sample.last.maf"
+        )
+        assert result.get("maf_path") == str(expected_maf), (
+            f"expected result['maf_path'] == {expected_maf}, got {result.get('maf_path')!r}"
+        )
         assert "last_db_prefix" in result
 
     def test_taxids_from_screener_matches_mock(
