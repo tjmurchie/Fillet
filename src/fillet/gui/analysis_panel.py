@@ -2801,8 +2801,13 @@ class AnalysisPanel(QWidget):
         else:
             tier_counts: Dict[int, int] = defaultdict(int)
             for n in nodes:
-                t = _node_tier(n) or 0
-                tier_counts[t] += 1
+                t = _node_tier(n)
+                # Nodes with no tier data at all are excluded, not folded into
+                # tier 0 ("Rejected") -- matches the stacked branch above,
+                # which naturally excludes them via `_node_tier(n) == tier`
+                # (None never equals any real tier 0-5).
+                if t is not None:
+                    tier_counts[t] += 1
             ax = self._fig.add_subplot(111)
             self._ax_style(ax)
             labels = [(f"{_TIER_SHAPES[t]} {_TIER_LABELS[t]}" if show_support else _TIER_LABELS[t])

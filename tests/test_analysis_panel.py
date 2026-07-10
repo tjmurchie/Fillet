@@ -79,3 +79,23 @@ class TestReproducibleScriptTierColors:
         assert "tier_colors_repr = repr(dict(_TIER_COLORS))" in src
         # Confirm the old stale literal is gone.
         assert '"#e03838", 6: "#9e9e9e"' not in src
+
+
+class TestRenderTierSummaryExcludesMissingTierData:
+    """2026-07 audit finding (independent verification pass on the earlier
+    Tier-0 falsy-check fix): _render_tier_summary's non-stacked branch still
+    used `_node_tier(n) or 0`, folding nodes with NO tier data at all into
+    the Tier-0 ("Rejected") bucket -- inconsistent with the stacked branch
+    just above it, which correctly excludes such nodes via
+    `_node_tier(n) == tier` (None never equals a real tier)."""
+
+    def test_no_tier_node_not_counted_as_tier_zero(self):
+        from matplotlib.figure import Figure
+        panel = AnalysisPanel()
+        panel._fig = Figure(figsize=(6, 4))
+        node_tier0 = {"taxid": "1", "name": "Rejected", "metrics": {"authenticity_tier": 0}}
+        node_no_tier = {"taxid": "2", "name": "Unassessed", "metrics": {}}
+        panel._render_tier_summary([node_tier0, node_no_tier], ["S1"], {})
+        ax = panel._fig.axes[0]
+        tier0_bar_height = ax.patches[0].get_height()
+        assert tier0_bar_height == 1

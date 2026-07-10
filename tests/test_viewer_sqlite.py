@@ -274,6 +274,31 @@ class TestSecondRoundMissingMetricsAggregation:
         assert m["pal_support"] is True
         assert m["fos_support"] is True
 
+    def test_n_support_lines_derived_from_aggregated_booleans_not_summed(self, tmp_path):
+        """2026-07 audit finding (independent verification pass): n_support_lines
+        used to be summed independently across samples while its 3 constituent
+        booleans (eco/pal/fos_support) are aggregated as "any sample true" --
+        relic_lca.py defines n_support_lines as sum([eco_support, pal_support,
+        fos_support]) for a SINGLE sample (a bounded 0-3 count), so summing it
+        across samples could exceed that domain and disagree with the
+        aggregated booleans. Here each sample has eco_support=True (the SAME
+        real-world fact, restated in both samples) with n_support_lines=1 --
+        the old sum-based aggregation would wrongly report 2; the correct
+        answer, re-derived from the aggregated eco_support alone, is 1."""
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S1", eco_support=True, pal_support=False,
+                           fos_support=False, n_support_lines=1)
+        s2 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S2", eco_support=True, pal_support=False,
+                           fos_support=False, n_support_lines=1)
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["n_support_lines"] == 1
+
     def test_fos_evidence_text_first_nonempty_wins(self, tmp_path):
         tax = _make_tax()
         asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]

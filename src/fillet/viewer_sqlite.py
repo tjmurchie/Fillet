@@ -850,7 +850,7 @@ class ViewerDB:
             m = by_tax.setdefault(tid, _blank_metrics())
             for k in ["hard_reads", "direct_hard_reads", "weighted_reads", "direct_weighted_reads",
                       "conflicted_reads", "negative_weighted_reads", "evidence_reads",
-                      "non_stack_reads", "n_support_lines"]:
+                      "non_stack_reads"]:
                 m[k] = (m.get(k, 0) or 0) + metrics.get(k, 0)
             for k in ["unique_references", "max_stack_depth", "n_covered_windows", "best_reference_span",
                       "effective_ref_length", "best_ref_length", "max_frag_len"]:
@@ -876,6 +876,15 @@ class ViewerDB:
                       "short_fragment_only"]:
                 if metrics.get(k):
                     m[k] = True
+            # n_support_lines: relic_lca.py defines this as
+            # sum([eco_support, pal_support, fos_support]) (0-3) for a SINGLE
+            # sample -- it must be re-derived from THIS aggregate's own
+            # eco/pal/fos_support values, not summed independently across
+            # samples (which could exceed the field's natural 0-3 domain and
+            # disagree with the aggregated booleans sitting right next to it).
+            m["n_support_lines"] = sum([
+                bool(m.get("eco_support")), bool(m.get("pal_support")), bool(m.get("fos_support")),
+            ])
             # First non-empty fossil-evidence text wins (informational only).
             fos_ev = metrics.get("fos_evidence_text")
             if fos_ev and not m.get("fos_evidence_text"):
