@@ -211,7 +211,10 @@ def _rank_idx(rank: str) -> int:
 def _support_color(flags: list, hard_reads: int) -> QColor:
     if hard_reads <= 0:
         return C_BORDER
-    if any(f in ("phylo_isolated", "low_read_support") for f in flags):
+    # "phylo_isolated" removed: relic_lca.py's summarize_assignments() never
+    # writes that flag (same dead-flag finding fixed in tree_graphics.py) --
+    # low_read_support is the only real flag this check ever caught.
+    if "low_read_support" in flags:
         return C_RED
     if "conflicted_reads_present" in flags or "incongruent_with_dominant" in flags:
         return C_ORANGE
@@ -1018,9 +1021,12 @@ class TaxonDetailPanel(QWidget):
                 if (sm or {}).get("authenticity_tier") is not None
             ]
             _raw_tier = min(_tier_vals) if _tier_vals else None
-        auth_tier = int(_raw_tier) if _raw_tier is not None else 0
+        # Keep auth_tier as Optional[int] -- tier 0 ("Rejected") is a real,
+        # meaningful classification (relic_lca.py), not an absence of data,
+        # so it must stay distinguishable from "no tier assessed at all".
+        auth_tier = int(_raw_tier) if _raw_tier is not None else None
         auth_badge = str(m.get("authenticity_badge") or "")
-        if not auth_badge and auth_tier > 0:
+        if not auth_badge and auth_tier is not None:
             for _sm in by_sample.values():
                 _b = (_sm or {}).get("authenticity_badge") or ""
                 if _b:
@@ -1034,7 +1040,7 @@ class TaxonDetailPanel(QWidget):
         bayes_mean = float(m.get("proportion_posterior_mean") or 0)
         est_dmg = float(m.get("estimated_damage_rate") or 0)
 
-        if top_dmg > 0 or (auth_tier > 0 and auth_badge):
+        if top_dmg > 0 or (auth_tier is not None and auth_badge):
             vbox.addWidget(self._make_section_header(
                 "Authenticity",
                 "Ancient DNA authenticity evidence: damage scores (C→T deamination), "
@@ -1045,7 +1051,7 @@ class TaxonDetailPanel(QWidget):
             if top_dmg > 0:
                 self._add_metric_row(g3, r, "Mean damage", f"{top_dmg:.3f}"); r += 1
                 self._add_metric_row(g3, r, "Max damage",  f"{top_max_dmg:.3f}"); r += 1
-            if auth_tier > 0 and auth_badge:
+            if auth_tier is not None and auth_badge:
                 self._add_metric_row(g3, r, "Authenticity",
                                      f"{auth_badge}  tier {auth_tier}"); r += 1
             if est_dmg > 0:
@@ -3200,7 +3206,7 @@ class TaxaDataTable(QWidget):
         ("Unique Refs",  "unique_references",         "int"),
         ("Mean Dmg",     "mean_damage_score",         "float3"),
         ("Max Dmg",      "max_damage_score",          "float3"),
-        ("Auth Tier",    "authenticity_tier",         "int"),
+        ("Auth Tier",    "authenticity_tier",         "tier"),
         ("RPM",          "reads_per_million",         "float2"),
         ("Rel. Abund.",  "relative_abundance",        "float6"),
         ("Eco",          "eco_support",               "bool"),
@@ -3336,6 +3342,13 @@ class TaxaDataTable(QWidget):
             elif fmt == "int":
                 v = int(m.get(key) or 0)
                 rows.append((f"{v:,}" if v != 0 else "", float(v)))
+            elif fmt == "tier":
+                # Unlike a plain count, tier 0 ("Rejected") is a real,
+                # meaningful classification (relic_lca.py) -- only genuinely
+                # absent tier data (None) should render blank, not tier 0.
+                raw = m.get(key)
+                v = int(raw) if raw is not None else None
+                rows.append((str(v) if v is not None else "", float(v) if v is not None else 0.0))
             elif fmt == "float2":
                 v = float(m.get(key) or 0)
                 rows.append((f"{v:.2f}" if v != 0 else "", v))
