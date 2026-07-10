@@ -124,6 +124,7 @@ def build_viewer_payload(
             "read_len": a.read_len,
             "read_sequence": a.read_sequence,
             "best_subject_id": a.best_subject_id,
+            "best_hit_taxid": a.best_hit_taxid,
             "best_hit_name": a.best_hit_name,
             "best_bitscore": a.best_bitscore,
             "best_pident": a.best_pident,

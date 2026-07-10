@@ -326,6 +326,7 @@ def write_viewer_sqlite(
             "max_stack_depth": s.max_stack_depth,
             "top_locus_fraction": s.top_locus_fraction,
             "stack_concentration": s.stack_concentration,
+            "max_per_ref_ses": getattr(s, "max_per_ref_ses", 0.0),
             "mean_damage_score": s.mean_damage_score,
             "max_damage_score": s.max_damage_score,
             "terminus_ct_5p": getattr(s, "terminus_ct_5p", 0.0),
@@ -384,6 +385,7 @@ def write_viewer_sqlite(
             "read_len": a.read_len,
             "read_sequence": a.read_sequence,
             "best_subject_id": a.best_subject_id,
+            "best_hit_taxid": a.best_hit_taxid,
             "best_hit_name": a.best_hit_name,
             "best_bitscore": a.best_bitscore,
             "best_pident": a.best_pident,
@@ -845,7 +847,8 @@ class ViewerDB:
             for k in ["mean_posterior", "blank_fraction", "best_reference_breadth",
                       "mean_reference_breadth", "top_locus_fraction",
                       "mean_damage_score", "max_damage_score", "stack_concentration",
-                      "estimated_damage_rate", "mean_windows_per_ref", "composite_authenticity"]:
+                      "estimated_damage_rate", "mean_windows_per_ref", "composite_authenticity",
+                      "max_per_ref_ses"]:
                 m[k] = max(float(m.get(k) or 0), float(metrics.get(k) or 0))
             # Best (lowest numbered) authenticity tier across samples
             tier = metrics.get("authenticity_tier")
@@ -963,8 +966,6 @@ class ViewerDB:
             with self._lock:
                 rows = self.con.execute(sql, params).fetchall()
             all_rows.extend(rows)
-            if limit is not None and len(all_rows) >= limit * 2:
-                break
         result = [json.loads(r["payload_json"]) for r in all_rows]
         if ordered:
             result.sort(key=lambda r: (-(r.get("posterior") or 0), -(r.get("read_len") or 0)))
