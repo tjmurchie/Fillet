@@ -277,9 +277,12 @@ def get_assembly_candidates(
         # Detect competitive mapping groups
         _detect_competitive(candidates, taxon_map)
 
-        # Sort: tier order A < B < C < D < COMPETITIVE < ?, then by direct_reads desc
-        _tier_order = {"A": 0, "B": 1, "C": 2, "D": -1, "COMPETITIVE": 3, "?": 4}
-        candidates.sort(key=lambda c: (_tier_order.get(c.tier, 5), -c.direct_reads))
+        # Sort: tier order A < B < C < D < COMPETITIVE < ?, then by direct_reads desc.
+        # "D": -1 was a bug here (sorted D FIRST, before A/B/C -- contradicting
+        # this comment's own stated order) -- confirmed real via the identical
+        # wrong value in _passes_min_tier() below.
+        _tier_order = {"A": 0, "B": 1, "C": 2, "D": 3, "COMPETITIVE": 4, "?": 5}
+        candidates.sort(key=lambda c: (_tier_order.get(c.tier, 6), -c.direct_reads))
 
         return candidates
 
@@ -677,8 +680,13 @@ def _get_genus_taxid(taxid: str, taxon_map: Dict) -> Optional[str]:
 
 
 def _passes_min_tier(tier: str, min_tier: str) -> bool:
-    order = {"D": -1, "A": 0, "B": 1, "C": 2, "COMPETITIVE": 3, "?": 4}
-    return order.get(tier, 5) <= order.get(min_tier, 5)
+    # "D": -1 was a bug (see the identical fix in get_assembly_candidates'
+    # sort key above) -- it made min_tier="D" (assembly_panel.py's "Any tier"
+    # dropdown option) pass ONLY tier-D candidates instead of everything,
+    # since order.get(tier) <= -1 is false for A/B/C/COMPETITIVE/"?".
+    # Confirmed via direct repro: _passes_min_tier("A", "D") returned False.
+    order = {"A": 0, "B": 1, "C": 2, "D": 3, "COMPETITIVE": 4, "?": 5}
+    return order.get(tier, 6) <= order.get(min_tier, 6)
 
 
 def _merge_thresholds(user_thr: Optional[Dict]) -> Dict:

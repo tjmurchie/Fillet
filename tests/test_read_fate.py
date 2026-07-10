@@ -513,12 +513,22 @@ def test_genome_type_sizes_positive():
         assert v > 0
 
 def test_passes_min_tier():
+    # 2026-07 audit finding: this test's last line previously asserted
+    # `_passes_min_tier("D", "A")` (i.e. tier D always passes any filter,
+    # treating D as "better than A") -- this encoded a real bug in
+    # assembly_readiness.py's tier-order dict ("D": -1), which contradicts
+    # the module's own docstring ("A < B < C < D", D = least-strict/last
+    # tier) and made assembly_panel.py's "Any tier" dropdown option (which
+    # maps to min_tier="D") silently show ONLY tier-D candidates instead of
+    # everything. Now fixed: D is the least strict tier, so it fails a
+    # stricter ("A only") filter just like B/C do.
     assert _passes_min_tier("A", "A")
     assert _passes_min_tier("A", "B")
     assert _passes_min_tier("B", "B")
     assert not _passes_min_tier("C", "B")
     assert not _passes_min_tier("C", "A")
-    assert _passes_min_tier("D", "A")   # D = de novo = tier -1 → always passes
+    assert not _passes_min_tier("D", "A")
+    assert _passes_min_tier("D", "D")
 
 def test_merge_thresholds_no_override():
     thr = _merge_thresholds(None)
