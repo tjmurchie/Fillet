@@ -990,8 +990,14 @@ class AlignmentViewerPanel(QWidget):
 # ─── Helper ───────────────────────────────────────────────────────────────────
 
 def _read_color(posterior: float, damage: float, status: str) -> QColor:
-    if "phylo_isolated" in status or "low_read_support" in status:
-        return C_RED
+    # "phylo_isolated"/"low_read_support" removed: both are TAXON-level
+    # concepts (relic_lca.py's summarize_assignments() sets them on
+    # TaxonSummary.flags, computed from cumulative_hard_reads across a whole
+    # taxon) -- neither is ever embedded in a per-READ ReadAssignment.status
+    # string (grepped every status= assignment site in relic_lca.py), so this
+    # branch could never fire; "phylo_isolated" additionally isn't a real
+    # flag name anywhere in the codebase (same dead-flag pattern already
+    # fixed in tree_graphics.py/main_window.py).
     if "conflicted" in status or "incongruent" in status or "chimeric" in status:
         return QColor("#f0883e")  # C_ORANGE
     if posterior >= 0.9 and damage >= 0.1:

@@ -14,6 +14,7 @@ from fillet.gui.alignment_panel import (
     _render_pairwise,
     _html_escape,
     _READ_CAP,
+    _read_color,
 )
 
 
@@ -295,3 +296,33 @@ def test_render_cutoff_survival_sorted_by_cutoff():
 
 def test_read_cap_value():
     assert _READ_CAP == 500
+
+
+# ─── _read_color ───────────────────────────────────────────────────────────────
+# 2026-07 audit finding: this function checked a per-READ status string for
+# "phylo_isolated"/"low_read_support" -- both are TAXON-level concepts
+# (relic_lca.py sets them on TaxonSummary.flags from a whole taxon's
+# cumulative_hard_reads), never embedded into a per-read
+# ReadAssignment.status string, so that branch could never fire. Also
+# "phylo_isolated" isn't a real flag name anywhere in the codebase.
+
+def test_conflicted_status_still_colors_orange():
+    from qtpy.QtGui import QColor
+    color = _read_color(0.8, 0.0, "assigned;conflicted_cross_clade")
+    assert color.name() == QColor("#f0883e").name()
+
+
+def test_chimeric_status_still_colors_orange():
+    from qtpy.QtGui import QColor
+    color = _read_color(0.8, 0.0, "assigned;chimeric_segments:1-30(A)/35-65(B)@family")
+    assert color.name() == QColor("#f0883e").name()
+
+
+def test_status_containing_dead_flag_names_no_longer_forces_red():
+    """Even a status string that happens to contain these dead substrings
+    (never produced by the real pipeline, but tested for robustness) must
+    fall through to the normal posterior/damage-based coloring, not be
+    force-colored red by a branch that can never legitimately fire."""
+    from fillet.gui.main_window import C_GREEN
+    color = _read_color(0.95, 0.15, "phylo_isolated low_read_support")
+    assert color.name() == C_GREEN.name()
