@@ -530,3 +530,37 @@ class TestBuildViewerPayload:
         reads = payload.get("reads", [])
         assert len(reads) == 1
         assert reads[0]["hits"] == []
+
+    def test_build_viewer_payload_includes_stack_and_damage_and_span_metrics(self):
+        """2026-07 audit finding: build_viewer_payload's metrics dict was missing
+        stack_concentration, best_reference_span, mean_damage_score, and
+        max_damage_score -- all four of which the standalone HTML/JSON viewer's
+        JS template (viewer_template.html) explicitly displays (metric selector
+        dropdown, detail panel damage row, sample comparison table, KPI panel).
+        Before this fix every one of those UI elements silently showed 0 for
+        every taxon in every exported .viewer.html/.viewer.json file."""
+        import dataclasses
+        from fillet.viewer import build_viewer_payload
+
+        tax = _make_minimal_taxonomy()
+        a = _make_read_assignment("r1", "9", "Bison bison")
+        s = _make_summary("9", "Bison bison", "species", "s1", damage=0.3)
+        s = dataclasses.replace(s, stack_concentration=0.72, best_reference_span=1234)
+        payload = build_viewer_payload(tax, [a], [s])
+
+        def find(node, tid):
+            if node["taxid"] == tid:
+                return node
+            for c in node["children"]:
+                found = find(c, tid)
+                if found:
+                    return found
+            return None
+
+        node = find(payload["tree"], "9")
+        assert node is not None
+        m = node["metrics"]
+        assert m["stack_concentration"] == pytest.approx(0.72)
+        assert m["best_reference_span"] == 1234
+        assert m["mean_damage_score"] == pytest.approx(0.3)
+        assert m["max_damage_score"] == pytest.approx(0.3)

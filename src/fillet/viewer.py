@@ -23,6 +23,10 @@ def _blank_metrics() -> Dict[str, object]:
         "mean_reference_breadth": 0.0,
         "max_stack_depth": 0,
         "top_locus_fraction": 0.0,
+        "stack_concentration": 0.0,
+        "best_reference_span": 0,
+        "mean_damage_score": 0.0,
+        "max_damage_score": 0.0,
         "by_sample": {},
     }
 
@@ -49,6 +53,7 @@ def build_viewer_payload(
         "hard_reads", "weighted_reads", "mean_posterior", "conflicted_reads",
         "negative_weighted_reads", "blank_fraction", "evidence_reads", "unique_references",
         "best_reference_breadth", "mean_reference_breadth", "max_stack_depth", "top_locus_fraction",
+        "stack_concentration", "best_reference_span", "mean_damage_score", "max_damage_score",
     ]
     sample_metric_getters = {
         "hard_reads": lambda s: s.cumulative_hard_reads,
@@ -63,6 +68,10 @@ def build_viewer_payload(
         "mean_reference_breadth": lambda s: s.mean_reference_breadth,
         "max_stack_depth": lambda s: s.max_stack_depth,
         "top_locus_fraction": lambda s: s.top_locus_fraction,
+        "stack_concentration": lambda s: s.stack_concentration,
+        "best_reference_span": lambda s: s.best_reference_span,
+        "mean_damage_score": lambda s: s.mean_damage_score,
+        "max_damage_score": lambda s: s.max_damage_score,
     }
     for s in summaries:
         if s.taxid not in by_tax:
@@ -75,10 +84,12 @@ def build_viewer_payload(
         m["negative_weighted_reads"] = float(m.get("negative_weighted_reads", 0.0)) + s.negative_weighted_reads
         m["evidence_reads"] = int(m.get("evidence_reads", 0)) + s.evidence_reads
         m["unique_references"] = max(int(m.get("unique_references", 0)), s.unique_references)
-        for k in ["mean_posterior", "blank_fraction", "best_reference_breadth", "mean_reference_breadth", "top_locus_fraction"]:
+        for k in ["mean_posterior", "blank_fraction", "best_reference_breadth", "mean_reference_breadth",
+                  "top_locus_fraction", "stack_concentration", "mean_damage_score", "max_damage_score"]:
             if getattr(s, k) > float(m.get(k, 0.0)):
                 m[k] = getattr(s, k)
         m["max_stack_depth"] = max(int(m.get("max_stack_depth", 0)), s.max_stack_depth)
+        m["best_reference_span"] = max(int(m.get("best_reference_span", 0)), s.best_reference_span)
         by_sample = m.setdefault("by_sample", {})
         by_sample[s.sample_id] = {k: sample_metric_getters[k](s) for k in metric_fields}
         if s.flags:
