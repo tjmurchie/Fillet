@@ -44,6 +44,10 @@ class LastDbTimeoutError(RuntimeError):
     """Raised when lastdb exceeds the configured timeout."""
 
 
+class LastDbHeadroomTimeoutError(RuntimeError):
+    """Raised when _wait_for_lastdb_headroom() exceeds max_wait_sec without RAM clearing."""
+
+
 def find_default_train_file() -> Optional[str]:
     """Return the path to the bundled aDNA LAST training file, or None if not found.
 
@@ -313,6 +317,7 @@ def _wait_for_lastdb_headroom(
     fasta_size_bytes: int,
     poll_sec: int = 60,
     verbose: bool = True,
+    max_wait_sec: Optional[int] = None,
 ) -> None:
     """Block until adding this lastdb won't push total estimated peak RAM past 85% of available.
 
@@ -322,9 +327,22 @@ def _wait_for_lastdb_headroom(
     can safely run alongside a large one when there is enough headroom.
 
     Polls every *poll_sec* seconds and logs a status line each time.
+
+    max_wait_sec:
+        If not None, raise LastDbHeadroomTimeoutError once this many seconds have
+        been spent waiting without RAM clearing, instead of polling forever. This
+        loop runs BEFORE the lastdb subprocess is even started, so there's no
+        subprocess for a caller to inspect (e.g. via /proc CPU-time deltas) to
+        distinguish "still waiting" from "silently stuck forever" -- if this job's
+        own estimated need alone already exceeds 90% of available RAM, `ram_ok`
+        can never become true regardless of what else is running, and the
+        pre-existing (default, still preserved when max_wait_sec is None)
+        behavior is to poll every `poll_sec` seconds indefinitely with no escape.
+        Default None keeps every existing caller's behavior unchanged.
     """
     need_gb = estimate_lastdb_memory_gb(fasta_size_bytes)
     first_wait = True
+    waited_sec = 0
 
     while True:
         avail_gb = _available_ram_gb()
@@ -342,6 +360,15 @@ def _wait_for_lastdb_headroom(
                 )
             return
 
+        if max_wait_sec is not None and waited_sec >= max_wait_sec:
+            raise LastDbHeadroomTimeoutError(
+                f"lastdb RAM guard: waited {waited_sec}s (limit {max_wait_sec}s) for "
+                f"headroom — {avail_gb:.0f} GB available, need {total_gb:.0f} GB total "
+                f"({need_gb:.0f} GB this job + {other_ram_gb:.0f} GB existing). Giving up "
+                "rather than blocking forever. Free RAM, lower max_seqs_per_taxon, or "
+                "raise max_wait_sec if this environment genuinely needs longer."
+            )
+
         if first_wait and verbose:
             log.warning(
                 "lastdb RAM guard: waiting — %.0f GB this job + %.0f GB existing = %.0f GB "
@@ -357,6 +384,7 @@ def _wait_for_lastdb_headroom(
             )
 
         time.sleep(poll_sec)
+        waited_sec += poll_sec
 
 
 def estimate_lastdb_memory_gb(fasta_size_bytes: int) -> float:
@@ -2207,6 +2235,7 @@ def build_last_db(
     threads: int = 16,
     verbose: bool = True,
     timeout_sec: Optional[int] = None,
+    ram_wait_timeout_sec: Optional[int] = None,
 ) -> None:
     """Build a LAST database from a FASTA file.
 
@@ -2232,6 +2261,14 @@ def build_last_db(
         Log progress messages.
     timeout_sec:
         If not None, kill lastdb and raise LastDbTimeoutError after this many seconds.
+    ram_wait_timeout_sec:
+        If not None, give up (raising LastDbHeadroomTimeoutError) after waiting this
+        many seconds for enough free RAM to start lastdb at all -- see
+        _wait_for_lastdb_headroom(). This is a SEPARATE clock from timeout_sec: it
+        only covers the wait BEFORE the subprocess is even spawned (no process to
+        check activity on), not the build itself, which can legitimately take a
+        long time on a large database. Default None preserves the pre-existing
+        unbounded wait.
 
     Raises
     ------
@@ -2239,6 +2276,8 @@ def build_last_db(
         If lastdb is not found in PATH or exits with a non-zero status.
     LastDbTimeoutError
         If timeout_sec is set and lastdb does not complete in time.
+    LastDbHeadroomTimeoutError
+        If ram_wait_timeout_sec is set and RAM never clears in time.
     """
     import shutil
 
@@ -2267,6 +2306,7 @@ def build_last_db(
     _wait_for_lastdb_headroom(
         fasta_size_bytes=Path(input_fasta).stat().st_size,
         verbose=verbose,
+        max_wait_sec=ram_wait_timeout_sec,
     )
 
     cmd = [

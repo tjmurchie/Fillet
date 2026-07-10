@@ -3908,6 +3908,99 @@ class TestWaitForLastdbHeadroom:
             _wait_for_lastdb_headroom(fasta, verbose=True, poll_sec=0)
         assert calls[0] == 4
 
+    def test_default_max_wait_sec_none_waits_forever(self):
+        """Confirmed gap found during the 2026-07 audit: with no timeout, RAM that
+        never clears (this job's own need alone exceeds available RAM, so nothing
+        else running could ever help) polls forever with no escape. Verifies the
+        DEFAULT (max_wait_sec=None) preserves this pre-existing behavior exactly --
+        every existing caller relies on it, so the fix must be purely additive."""
+        from fillet.builddb import _wait_for_lastdb_headroom
+        fasta = self._fasta_for_need_gb(1000.0)  # need >> anything available
+        calls = [0]
+
+        def _avail():
+            calls[0] += 1
+            if calls[0] > 20:
+                raise AssertionError("must not loop this many times in a real test")
+            return 10.0  # never enough, forever
+
+        with patch("fillet.builddb._available_ram_gb", side_effect=_avail), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep"):
+            with pytest.raises(AssertionError):
+                _wait_for_lastdb_headroom(fasta, verbose=False, poll_sec=1)
+
+    def test_max_wait_sec_raises_headroom_timeout_instead_of_looping_forever(self):
+        from fillet.builddb import _wait_for_lastdb_headroom, LastDbHeadroomTimeoutError
+        fasta = self._fasta_for_need_gb(1000.0)
+
+        with patch("fillet.builddb._available_ram_gb", return_value=10.0), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep") as mock_sleep:
+            with pytest.raises(LastDbHeadroomTimeoutError, match="lastdb RAM guard"):
+                _wait_for_lastdb_headroom(fasta, verbose=False, poll_sec=60, max_wait_sec=120)
+        # 120s limit / 60s poll -> exactly 2 sleeps before giving up on the 3rd check
+        assert mock_sleep.call_count == 2
+
+    def test_max_wait_sec_does_not_fire_if_ram_clears_first(self):
+        from fillet.builddb import _wait_for_lastdb_headroom
+        fasta = self._fasta_for_need_gb(10.0)
+        calls = [0]
+
+        def _avail():
+            calls[0] += 1
+            return 10.0 if calls[0] == 1 else 100.0
+
+        with patch("fillet.builddb._available_ram_gb", side_effect=_avail), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep"):
+            _wait_for_lastdb_headroom(fasta, verbose=False, poll_sec=60, max_wait_sec=120)
+        assert calls[0] == 2
+
+
+class TestBuildLastDbRamWaitTimeoutForwarding:
+    """build_last_db()'s own ram_wait_timeout_sec parameter (added alongside the
+    _wait_for_lastdb_headroom fix above) must reach that function -- otherwise the
+    new escape hatch would exist but be unreachable from build_last_db's callers
+    (the only way _wait_for_lastdb_headroom is ever actually invoked in production)."""
+
+    def _mock_popen(self):
+        proc = MagicMock()
+        proc.communicate.return_value = ("", "")
+        proc.returncode = 0
+        return proc
+
+    def test_ram_wait_timeout_sec_forwarded_to_headroom_wait(self, tmp_path):
+        from fillet.builddb import build_last_db
+
+        fasta = tmp_path / "in.fa"
+        fasta.write_text(">s1\nACGT\n")
+
+        with patch("shutil.which", return_value="/usr/bin/lastdb"), \
+             patch("fillet.builddb._wait_for_lastdb_headroom") as mock_wait, \
+             patch("fillet.builddb.subprocess.Popen", return_value=self._mock_popen()):
+            build_last_db(fasta, tmp_path / "out", verbose=False, ram_wait_timeout_sec=3600)
+
+        mock_wait.assert_called_once()
+        assert mock_wait.call_args.kwargs["max_wait_sec"] == 3600
+
+    def test_ram_wait_timeout_sec_defaults_to_none(self, tmp_path):
+        """Default must preserve the pre-existing unbounded-wait behavior for every
+        caller that doesn't explicitly opt in (e.g. batch.py's shared-DB path,
+        which does not currently pass this -- flagged in the audit as a design
+        decision for Tyler, not fixed unilaterally)."""
+        from fillet.builddb import build_last_db
+
+        fasta = tmp_path / "in.fa"
+        fasta.write_text(">s1\nACGT\n")
+
+        with patch("shutil.which", return_value="/usr/bin/lastdb"), \
+             patch("fillet.builddb._wait_for_lastdb_headroom") as mock_wait, \
+             patch("fillet.builddb.subprocess.Popen", return_value=self._mock_popen()):
+            build_last_db(fasta, tmp_path / "out", verbose=False)
+
+        assert mock_wait.call_args.kwargs["max_wait_sec"] is None
+
 
 # ---------------------------------------------------------------------------
 # _low_complexity_fraction N-paths — covers lines 620, 626-627, 630
