@@ -177,9 +177,15 @@ def test_status_to_fate_em_demoted_with_real_assigned_prefix():
     assert _status_to_fate("assigned;em_coherence_lift:unclassified") == "unclassified_em_demoted"
 
 def test_status_to_fate_em_demoted_lca_too_broad_with_real_assigned_prefix():
+    """em_coherence_lift's own "LCA resolved too broad" sub-case must bucket as
+    unclassified_lca_broad, not unclassified_em_demoted -- matching viewer.py's
+    _build_virtual_branch_from_assignments and viewer_sqlite.py's
+    _build_virtual_branch, which both correctly special-case this exact status
+    shape. An earlier version of this test wrongly asserted
+    unclassified_em_demoted here without cross-checking those two files."""
     assert _status_to_fate(
         "assigned;em_coherence_lift:unclassified(lca_too_broad:Mammalia)"
-    ) == "unclassified_em_demoted"
+    ) == "unclassified_lca_broad"
 
 def test_status_to_fate_rank_capped_with_real_assigned_prefix():
     assert _status_to_fate("assigned;rank_cap:unclassified(Bison bison@species)") == "unclassified_rank_capped"

@@ -115,10 +115,18 @@ def _status_to_fate(status: str) -> str:
     s = status.lower()
     if "no_candidate" in s or "no_hit" in s:
         return "unclassified_no_hits"
-    if "em_coherence" in s and "unclassified" in s:
-        return "unclassified_em_demoted"
+    # em_coherence_lift's own "LCA resolved too broad" sub-case embeds BOTH
+    # "em_coherence_lift:unclassified" and "lca_too_broad" in the same status
+    # string (relic_lca.py: status=a.status + f";em_coherence_lift:unclassified
+    # (lca_too_broad:{name})"). lca_too_broad must be checked first so this
+    # sub-case buckets as unclassified_lca_broad, matching the equivalent
+    # (and mutually-consistent) categorization in viewer.py's
+    # _build_virtual_branch_from_assignments (elif order) and
+    # viewer_sqlite.py's _build_virtual_branch (explicit "NOT LIKE" exclusion).
     if "lca_too_broad" in s or "lca_broad" in s:
         return "unclassified_lca_broad"
+    if "em_coherence" in s and "unclassified" in s:
+        return "unclassified_em_demoted"
     if "rank_cap" in s:
         return "unclassified_rank_capped"
     if "contaminant" in s:
