@@ -1,0 +1,94 @@
+"""Tests for fillet.gui.read_fate_panel -- data-binding correctness only.
+
+2026-07 audit finding (Tyler: "make sure all of the info that appears in the
+GUI is directly linked properly to the real data in the files"): the summary
+strip's aggregation used fate-key strings that don't match ANY real
+ReadFateLine.fate value read_fate.py's _build_report() actually produces
+("em_demoted"/"lca_broad"/"rank_capped"/"no_hit"/"novel" instead of the real
+"unclassified_em_demoted"/"unclassified_lca_broad"/"unclassified_rank_capped"/
+"unclassified_no_hits", and "novel" is never a per-line fate at all -- it's
+precomputed straight into report.totals). Since ReadFateReport.count(fate)
+returns None when nothing matches, and _populate_table summed these directly
+(`sum(r.count(...) for r in reports)`), this crashed with a TypeError
+(summing None) the moment _populate_table ran with any real report data --
+i.e. on essentially every real .fillet file, not just an edge case.
+
+Separately, the per-row _FATE_COLORS dict had the same wrong-key problem,
+so every table row except "assigned" ones silently fell back to the same
+default grey color regardless of its real fate.
+"""
+from __future__ import annotations
+
+import pytest
+
+qtpy = pytest.importorskip("qtpy")
+from qtpy.QtWidgets import QApplication  # noqa: E402
+
+from fillet.gui.read_fate_panel import ReadFatePanel, _FATE_COLORS  # noqa: E402
+from fillet.read_fate import ReadFateReport, ReadFateLine  # noqa: E402
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+def _make_report(sample_id="S1"):
+    report = ReadFateReport(sample_id=sample_id, source="full")
+    report.lines = [
+        ReadFateLine(stage="classification", fate="assigned", label="Assigned",
+                     count=100, pct_of_input=0.9, pct_of_stage=0.9),
+        ReadFateLine(stage="classification", fate="unclassified_em_demoted", label="EM demoted",
+                     count=5, pct_of_input=0.05, pct_of_stage=0.05),
+        ReadFateLine(stage="classification", fate="unclassified_no_hits", label="No hits",
+                     count=2, pct_of_input=0.02, pct_of_stage=0.02),
+    ]
+    report.totals = {"input": 110, "assigned": 100, "novel": 3, "unclassified_total": 7}
+    return report
+
+
+class TestSummaryStripDoesNotCrash:
+    def test_populate_table_with_real_report_does_not_raise(self):
+        panel = ReadFatePanel()
+        # Must not raise TypeError (summing None from unmatched fate keys).
+        panel._populate_table([_make_report()])
+
+    def test_summary_labels_show_correct_values(self):
+        panel = ReadFatePanel()
+        panel._populate_table([_make_report()])
+        assert panel._lbl_input.text() == "Input: 110"
+        assert "100" in panel._lbl_assigned.text()
+        assert "3" in panel._lbl_novel.text()
+        assert "7" in panel._lbl_unclassified.text()
+
+    def test_multiple_reports_sum_correctly(self):
+        panel = ReadFatePanel()
+        r1 = _make_report("S1")
+        r2 = _make_report("S2")
+        panel._populate_table([r1, r2])
+        assert panel._lbl_input.text() == "Input: 220"
+        assert "200" in panel._lbl_assigned.text()
+
+
+class TestFateColorsMatchRealFateStrings:
+    """Every real ReadFateLine.fate string read_fate.py can produce must have
+    a color entry, or table rows silently fall back to one indistinguishable
+    default color."""
+
+    REAL_FATES = [
+        "input", "dropped_dedup", "dropped_adapter", "dropped_short", "dropped_quality",
+        "passed_preprocessing", "screen_taxa_found", "screen_no_hit_pct",
+        "assigned", "unclassified_no_hits", "unclassified_em_demoted",
+        "unclassified_lca_broad", "unclassified_rank_capped", "unclassified_other",
+        "contamination_flagged",
+    ]
+
+    def test_every_real_fate_has_a_color(self):
+        missing = [f for f in self.REAL_FATES if f not in _FATE_COLORS]
+        assert not missing, f"Missing fate colors for real fate strings: {missing}"
+
+    def test_stale_fate_keys_removed(self):
+        for stale in ("em_demoted", "lca_broad", "rank_capped", "no_hit",
+                      "screened_out", "preprocessed_out", "unknown"):
+            assert stale not in _FATE_COLORS

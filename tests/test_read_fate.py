@@ -762,9 +762,13 @@ def test_read_fate_panel_module_constants():
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # "no_hit" is not a real ReadFateLine.fate value (the real fate string
+    # is "unclassified_no_hits" -- see read_fate.py's _build_report()); this
+    # test previously asserted the stale/wrong key's presence, encoding a
+    # 2026-07-audit-confirmed bug instead of catching it.
     assert "assigned" in mod._FATE_COLORS
     assert "novel" in mod._FATE_COLORS
-    assert "no_hit" in mod._FATE_COLORS
+    assert "unclassified_no_hits" in mod._FATE_COLORS
     assert len(mod._COLUMNS) >= 6
 
 

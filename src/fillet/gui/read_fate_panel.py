@@ -18,17 +18,37 @@ from qtpy.QtWidgets import (
 from qtpy.QtCore import Qt, QThread, Signal
 from qtpy.QtGui import QColor, QFont
 
-# Fate color coding
+# Fate color coding -- keys must match the REAL ReadFateLine.fate strings
+# read_fate.py's _build_report() actually produces (grepped every _line(...)
+# call there). The previous key set ("em_demoted", "lca_broad", "rank_capped",
+# "novel", "no_hit", "screened_out", "preprocessed_out", "unknown") never
+# matched any real fate string except "assigned" -- every other row in the
+# table silently fell back to the same default grey color regardless of its
+# actual fate.
 _FATE_COLORS: Dict[str, str] = {
-    "assigned":     "#2ecc71",
-    "em_demoted":   "#f39c12",
-    "lca_broad":    "#e67e22",
-    "rank_capped":  "#e67e22",
-    "novel":        "#3498db",
-    "no_hit":       "#95a5a6",
-    "screened_out": "#aaaaaa",
-    "preprocessed_out": "#bbbbbb",
-    "unknown":      "#888888",
+    # Preprocessing
+    "input":                    "#3498db",
+    "dropped_dedup":            "#bbbbbb",
+    "dropped_adapter":          "#bbbbbb",
+    "dropped_short":            "#bbbbbb",
+    "dropped_quality":          "#bbbbbb",
+    "passed_preprocessing":     "#3498db",
+    # Screening (informational only)
+    "screen_taxa_found":        "#aaaaaa",
+    "screen_no_hit_pct":        "#aaaaaa",
+    # Classification
+    "assigned":                 "#2ecc71",
+    "unclassified_no_hits":     "#95a5a6",
+    "unclassified_em_demoted":  "#f39c12",
+    "unclassified_lca_broad":   "#e67e22",
+    "unclassified_rank_capped": "#e67e22",
+    "unclassified_other":       "#888888",
+    "contamination_flagged":    "#e74c3c",
+    # UI-only key: "novel" is never a real per-line ReadFateLine.fate value
+    # (it's precomputed straight into report.totals["novel"], see
+    # read_fate.py's _build_report) -- kept here only for the "Novel:"
+    # summary-strip label's styling, not for per-row fate-to-color lookup.
+    "novel":                    "#3498db",
 }
 
 _COLUMNS = [
@@ -231,16 +251,22 @@ class ReadFatePanel(QWidget):
         self._placeholder.hide()
         self._table.show()
 
-        # Aggregate across reports for summary strip
+        # Aggregate across reports for summary strip.
+        # NOTE: ReadFateReport.count(fate) looks up an EXACT ReadFateLine.fate
+        # string (real values: "assigned", "unclassified_no_hits",
+        # "unclassified_em_demoted", "unclassified_lca_broad",
+        # "unclassified_rank_capped", "unclassified_other",
+        # "contamination_flagged" -- see read_fate.py's _build_report) and
+        # returns None if nothing matches. "novel" is NEVER a per-line fate
+        # (it's precomputed straight into report.totals) and
+        # "em_demoted"/"lca_broad"/"rank_capped"/"no_hit" never match any
+        # real fate string either -- this used to make every sum() below
+        # raise TypeError (summing None) the moment any report had data,
+        # crashing this panel on essentially every real .fillet file.
         total_input = sum(r.totals.get("input", 0) for r in reports)
-        total_assigned = sum(r.count("assigned") for r in reports)
-        total_novel = sum(r.count("novel") for r in reports)
-        total_unclassified = (
-            sum(r.count("em_demoted") for r in reports)
-            + sum(r.count("lca_broad") for r in reports)
-            + sum(r.count("rank_capped") for r in reports)
-            + sum(r.count("no_hit") for r in reports)
-        )
+        total_assigned = sum(r.count("assigned") or 0 for r in reports)
+        total_novel = sum(r.totals.get("novel", 0) for r in reports)
+        total_unclassified = sum(r.totals.get("unclassified_total", 0) for r in reports)
 
         def _pct(n, total):
             return f" ({100*n/total:.1f}%)" if total else ""
