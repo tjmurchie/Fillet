@@ -60,13 +60,18 @@ def pivot_for_plot(
 
     df[metric] = pd.to_numeric(df[metric], errors="coerce").fillna(0)
 
+    # Restrict to the selected samples BEFORE the min_reads/top_n totals below
+    # are computed -- otherwise a taxon could pass min_reads (or rank in
+    # top_n) using reads from a sample the caller explicitly excluded via
+    # `samples=`, then show up with a misleadingly small count for the
+    # samples actually being plotted.
+    all_samples = samples or sorted(df["sample_id"].unique())
+    df = df[df["sample_id"].isin(all_samples)]
+
     if min_reads > 0:
         totals = df.groupby("name")[metric].sum()
         keep = totals[totals >= min_reads].index
         df = df[df["name"].isin(keep)]
-
-    all_samples = samples or sorted(df["sample_id"].unique())
-    df = df[df["sample_id"].isin(all_samples)]
 
     if taxa:
         all_taxa = list(taxa)

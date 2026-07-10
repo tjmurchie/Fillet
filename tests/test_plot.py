@@ -100,6 +100,23 @@ class TestPivotForPlot:
         assert "Bos taurus" not in taxa
         assert "Bison bison" in taxa
 
+    def test_min_reads_computed_only_over_selected_samples(self):
+        """2026-07 audit finding: min_reads used to be computed on the FULL
+        (all-samples) totals before the `samples=` filter was applied, so a
+        taxon could pass the min_reads threshold using reads from a sample
+        the caller explicitly excluded, then appear with a misleadingly
+        tiny count for the samples actually being plotted. Here 'Rare Taxon'
+        has only 3 reads in s1 (the selected sample) but 100 more in s2
+        (excluded) -- with samples=['s1'] and min_reads=10, it must NOT
+        pass, since its selected-samples total (3) is below the threshold."""
+        from fillet.plot import pivot_for_plot
+        rows = [
+            {"sample_id": "s1", "name": "Rare Taxon", "rank": "species", "cumulative_hard_reads": "3"},
+            {"sample_id": "s2", "name": "Rare Taxon", "rank": "species", "cumulative_hard_reads": "100"},
+        ]
+        _, taxa, _ = pivot_for_plot(rows, samples=["s1"], min_reads=10)
+        assert "Rare Taxon" not in taxa
+
     def test_empty_rows_returns_empty(self):
         from fillet.plot import pivot_for_plot
         df, taxa, samples = pivot_for_plot([])
