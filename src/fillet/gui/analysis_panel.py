@@ -538,7 +538,7 @@ class _TaxaSelector(QWidget):
             reads = _node_reads(node)
             posterior = _node_posterior(node)
 
-            color_hex = _TIER_COLORS.get(tier, "#7890a0") if tier else "#7890a0"
+            color_hex = _TIER_COLORS.get(tier, "#7890a0") if tier is not None else "#7890a0"
 
             # Format: "Name  1,234r  d=0.08  p=0.92"
             reads_s = f"{reads:,}" if reads else "0"
@@ -1475,7 +1475,7 @@ class AnalysisPanel(QWidget):
             return palette[index % len(palette)]
         # "Tier (auth.)" sentinel — fall back to tier color
         t = _node_tier(node)
-        if t:
+        if t is not None:
             return _TIER_COLORS.get(t, _COUNT_CMAP_COLORS[index % len(_COUNT_CMAP_COLORS)])
         return _COUNT_CMAP_COLORS[index % len(_COUNT_CMAP_COLORS)]
 
@@ -1985,7 +1985,7 @@ class AnalysisPanel(QWidget):
 
     def _tier_color_for_node(self, node: dict) -> str:
         t = _node_tier(node)
-        return _TIER_COLORS.get(t, "#9e9e9e") if t else "#7890a0"
+        return _TIER_COLORS.get(t, "#9e9e9e") if t is not None else "#7890a0"
 
     # ── Renderers ─────────────────────────────────────────────────────────────
 
@@ -2050,7 +2050,7 @@ class AnalysisPanel(QWidget):
         ytick_labels = ax_main.set_yticklabels(n_names, fontsize=fs - 1)
         for i, (lbl, node) in enumerate(zip(ytick_labels, nodes)):
             t = _node_tier(node)
-            lbl.set_color(_TIER_COLORS.get(t, "#e6edf3") if t else "#e6edf3")
+            lbl.set_color(_TIER_COLORS.get(t, "#e6edf3") if t is not None else "#e6edf3")
 
         ax_main.set_xticks(range(len(samples)))
         ax_main.set_xticklabels(samples, rotation=35, ha="right", fontsize=fs - 1)
@@ -2065,7 +2065,7 @@ class AnalysisPanel(QWidget):
 
         if show_tier and show_support:
             self._ax_style(ax_tier)
-            tier_colors = [[_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) else "#7890a0"]
+            tier_colors = [[_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) is not None else "#7890a0"]
                            for n in nodes]
             import matplotlib.patches as mpatches
             for i, row_c in enumerate(tier_colors):
@@ -2117,7 +2117,7 @@ class AnalysisPanel(QWidget):
             color = self._taxa_color_for(node, i)
             t = _node_tier(node)
             row = [data[i, j] for j in range(len(samples))]
-            if show_support and t:
+            if show_support and t is not None:
                 tier_lbl = f" {_TIER_SHAPES.get(t, '')}T{t}"
             else:
                 tier_lbl = ""
@@ -2163,7 +2163,7 @@ class AnalysisPanel(QWidget):
             t = _node_tier(node)
             if use_palette:
                 node_color = self._taxa_color_for(node, i)
-            elif by_tier and show_support and t:
+            elif by_tier and show_support and t is not None:
                 node_color = _TIER_COLORS.get(t, "#7890a0")
             else:
                 node_color = None
@@ -2179,7 +2179,7 @@ class AnalysisPanel(QWidget):
         ytlbls = ax.set_yticklabels(n_names, fontsize=fs - 1)
         for lbl, node in zip(ytlbls, nodes):
             t = _node_tier(node)
-            lbl.set_color(_TIER_COLORS.get(t, "#e6edf3") if t else "#e6edf3")
+            lbl.set_color(_TIER_COLORS.get(t, "#e6edf3") if t is not None else "#e6edf3")
         ax.set_xticks(range(len(samples)))
         ax.set_xticklabels(samples, rotation=30, ha="right", fontsize=fs - 1)
         ax.set_xlim(-0.5, len(samples) - 0.5)
@@ -2230,7 +2230,7 @@ class AnalysisPanel(QWidget):
         if use_palette:
             colors = [self._taxa_color_for(n, i) for i, n in enumerate(disp_nodes)]
         elif color_mode == "By tier":
-            colors = [_TIER_COLORS.get(_node_tier(n), "#3498e0") if _node_tier(n) else "#3498e0"
+            colors = [_TIER_COLORS.get(_node_tier(n), "#3498e0") if _node_tier(n) is not None else "#3498e0"
                       for n in disp_nodes]
         else:
             max_r = max(reads) if reads else 1
@@ -2244,7 +2244,7 @@ class AnalysisPanel(QWidget):
         labels = []
         for n, nm in zip(disp_nodes, names):
             t = _node_tier(n)
-            badge = (f" {_TIER_SHAPES.get(t,'')}T{t}" if t else "") if show_support else ""
+            badge = (f" {_TIER_SHAPES.get(t,'')}T{t}" if t is not None else "") if show_support else ""
             d = _node_damage(n)
             dmg = f"  d={d:.2f}" if d > 0 else ""
             labels.append(f"{nm[:30]}{badge}{dmg}")
@@ -2258,7 +2258,7 @@ class AnalysisPanel(QWidget):
         ytlbls = ax.set_yticklabels(labels, fontsize=fs - 2)
         for lbl, node in zip(ytlbls, disp_nodes):
             t = _node_tier(node)
-            lbl.set_color(_TIER_COLORS.get(t, "#e6edf3") if t else "#e6edf3")
+            lbl.set_color(_TIER_COLORS.get(t, "#e6edf3") if t is not None else "#e6edf3")
         xlabel = "sqrt(Reads)" if (not log_sc and global_scale == 'Sqrt') else "Reads"
         ax.set_xlabel(xlabel)
         ax.set_title("Read counts per taxon")
@@ -2589,7 +2589,7 @@ class AnalysisPanel(QWidget):
         self._ax_style(ax)
 
         if color_mode == "Colour by tier":
-            colors = [_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) else "#7890a0"
+            colors = [_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) is not None else "#7890a0"
                       for n in nodes]
         else:
             reads_all = [_node_reads(n) for n in nodes]
@@ -2681,7 +2681,7 @@ class AnalysisPanel(QWidget):
         self._ax_style(ax)
 
         if color_mode == "By tier":
-            colors = [_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) else "#7890a0"
+            colors = [_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) is not None else "#7890a0"
                       for n in nodes]
         else:
             # By damage — use damage colormap
@@ -2731,7 +2731,7 @@ class AnalysisPanel(QWidget):
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
         if color_mode == "By tier":
-            colors = [_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) else "#7890a0"
+            colors = [_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) is not None else "#7890a0"
                       for n in nodes]
         else:
             dmg_vals = ys
@@ -2911,7 +2911,7 @@ class AnalysisPanel(QWidget):
                 t = _node_tier(n)
                 w.writerow([
                     n.get("name", ""), n.get("taxid", ""), n.get("rank", ""),
-                    t if t else "", _node_damage(n), _node_breadth(n),
+                    t if t is not None else "", _node_damage(n), _node_breadth(n),
                     _node_posterior(n), _node_reads(n),
                 ] + list(mat[i]))
 
@@ -2943,17 +2943,18 @@ class AnalysisPanel(QWidget):
             t = _node_tier(n)
             w.writerow([
                 n.get("name", ""), n.get("taxid", ""), n.get("rank", ""),
-                t if t else "", _node_damage(n), _node_breadth(n),
+                t if t is not None else "", _node_damage(n), _node_breadth(n),
                 _node_posterior(n), _node_reads(n),
             ] + list(mat[i]))
         csv_bytes = csv_buf.getvalue().encode("utf-8")
 
         # Build Python script
         sample_list_repr = repr(samples)
-        tier_colors_repr = repr({
-            1: "#50b840", 2: "#3498e0", 3: "#c8a010",
-            4: "#e08028", 5: "#e03838", 6: "#9e9e9e",
-        })
+        # Must match the canonical _TIER_COLORS dict above exactly -- this was
+        # previously a stale, hand-copied dict with tier 5 wrongly colored
+        # red (tier 0's real color), tier 0 (Rejected) missing entirely, and
+        # a phantom tier 6 that doesn't exist.
+        tier_colors_repr = repr(dict(_TIER_COLORS))
         chart_note = chart
 
         script = textwrap.dedent(f"""\
