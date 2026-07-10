@@ -165,6 +165,30 @@ def test_status_to_fate_rank_capped():
 def test_status_to_fate_empty():
     assert _status_to_fate("") == "unclassified_other"
 
+# 2026-07 audit finding: relic_lca.py APPENDS demotion suffixes onto a read's
+# pre-existing status (e.g. dc_replace(a, status=a.status + ";rank_cap:...")),
+# which for a previously-classified read always already starts with
+# "assigned". The above tests used synthetic status strings that never had
+# that real "assigned" prefix, masking a check-order bug where the blanket
+# startswith("assigned") check fired before the more-specific demotion
+# checks. These use the REAL shape relic_lca.py actually produces.
+
+def test_status_to_fate_em_demoted_with_real_assigned_prefix():
+    assert _status_to_fate("assigned;em_coherence_lift:unclassified") == "unclassified_em_demoted"
+
+def test_status_to_fate_em_demoted_lca_too_broad_with_real_assigned_prefix():
+    assert _status_to_fate(
+        "assigned;em_coherence_lift:unclassified(lca_too_broad:Mammalia)"
+    ) == "unclassified_em_demoted"
+
+def test_status_to_fate_rank_capped_with_real_assigned_prefix():
+    assert _status_to_fate("assigned;rank_cap:unclassified(Bison bison@species)") == "unclassified_rank_capped"
+
+def test_status_to_fate_em_lift_to_real_taxon_still_counts_as_assigned():
+    """em_coherence_lift that re-assigns to a broader but still-real taxon
+    (not a demotion to unclassified) must still count as assigned."""
+    assert _status_to_fate("assigned;em_coherence_lift:Bison bison->Bovidae") == "assigned"
+
 
 # ──────────────────────────────────────────────────────────────
 # read_fate: _build_report

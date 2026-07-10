@@ -101,12 +101,18 @@ STATUS_TO_FATE: Dict[str, str] = {
 }
 
 def _status_to_fate(status: str) -> str:
-    """Normalise a raw status string from read_assignment to a fate key."""
+    """Normalise a raw status string from read_assignment to a fate key.
+
+    Demotion suffixes (em_coherence_lift/rank_cap/etc.) are APPENDED onto the
+    read's pre-existing status in relic_lca.py, which for a read that was
+    previously classified always already starts with "assigned" -- so the
+    "assigned" check must come LAST, after every more-specific unclassified
+    marker, or every EM-demoted/rank-capped read is silently miscounted as
+    still assigned.
+    """
     if not status:
         return "unclassified_other"
     s = status.lower()
-    if s.startswith("assigned"):
-        return "assigned"
     if "no_candidate" in s or "no_hit" in s:
         return "unclassified_no_hits"
     if "em_coherence" in s and "unclassified" in s:
@@ -117,6 +123,8 @@ def _status_to_fate(status: str) -> str:
         return "unclassified_rank_capped"
     if "contaminant" in s:
         return "contamination_flagged"
+    if s.startswith("assigned"):
+        return "assigned"
     return "unclassified_other"
 
 
