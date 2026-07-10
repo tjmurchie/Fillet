@@ -143,6 +143,95 @@ class TestBestReferenceSpanAggregation:
         assert node["metrics"]["best_reference_span"] == 9999
 
 
+def _find_node(tree, tid):
+    if tree["taxid"] == tid:
+        return tree
+    for c in tree["children"]:
+        found = _find_node(c, tid)
+        if found:
+            return found
+    return None
+
+
+class TestRemainingMissingMetricsAggregation:
+    """2026-07 audit finding (found while proactively fixing the root cause
+    ahead of a GUI data-binding audit): 9 more TaxonSummary fields were
+    written into each sample's metrics_json but never present in payload()'s
+    own separate cross-sample aggregation key lists -- non_stack_reads,
+    effective_ref_length, best_ref_length, barcode_fraction, coverage_gini,
+    stack_excess_score, stack_excluded_breadth, confidence_tier,
+    stacking_status. Any GUI panel reading one of these from a node's
+    aggregated "metrics" dict (rather than metrics["by_sample"][sid]) would
+    always see 0/blank regardless of the real per-sample value -- the same
+    bug class already found and fixed twice this session for other fields."""
+
+    def test_numeric_fields_aggregate_correctly_across_samples(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            non_stack_reads=3, effective_ref_length=500, best_ref_length=1000,
+            barcode_fraction=0.2, coverage_gini=0.4, stack_excess_score=1.5,
+            stack_excluded_breadth=0.3,
+        )
+        s2 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+            non_stack_reads=7, effective_ref_length=800, best_ref_length=600,
+            barcode_fraction=0.6, coverage_gini=0.9, stack_excess_score=2.5,
+            stack_excluded_breadth=0.7,
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+
+        assert m["non_stack_reads"] == 10  # additive: 3 + 7
+        assert m["effective_ref_length"] == 800  # max
+        assert m["best_ref_length"] == 1000  # max
+        assert m["barcode_fraction"] == pytest.approx(0.6)  # max
+        assert m["coverage_gini"] == pytest.approx(0.9)  # max
+        assert m["stack_excess_score"] == pytest.approx(2.5)  # max
+        assert m["stack_excluded_breadth"] == pytest.approx(0.7)  # max
+
+    def test_confidence_tier_worst_wins(self, tmp_path):
+        """LOW must win over HIGH across samples -- a taxon confidently
+        called in one sample shouldn't hide a low-confidence call elsewhere."""
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            confidence_tier="HIGH",
+        )
+        s2 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+            confidence_tier="LOW",
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["confidence_tier"] == "LOW"
+
+    def test_stacking_status_worst_wins(self, tmp_path):
+        """stacking_fp must win over stacking_present_but_supported --
+        the more concerning verdict should surface in the aggregate."""
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            stacking_status="stacking_present_but_supported",
+        )
+        s2 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+            stacking_status="stacking_fp",
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["stacking_status"] == "stacking_fp"
+
+
 class TestReadsChunkingDoesNotDropLaterChunks:
     """ViewerDB.reads() must not silently skip later 990-taxid chunks when
     the requested top-N spans more descendant taxids than fit in 2 chunks."""

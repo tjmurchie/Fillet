@@ -326,7 +326,16 @@ def write_viewer_sqlite(
             "max_stack_depth": s.max_stack_depth,
             "top_locus_fraction": s.top_locus_fraction,
             "stack_concentration": s.stack_concentration,
+            "coverage_gini": getattr(s, "coverage_gini", 0.0),
+            "stack_excess_score": getattr(s, "stack_excess_score", 0.0),
             "max_per_ref_ses": getattr(s, "max_per_ref_ses", 0.0),
+            "effective_ref_length": getattr(s, "effective_ref_length", 0),
+            "non_stack_reads": getattr(s, "non_stack_reads", 0),
+            "stack_excluded_breadth": getattr(s, "stack_excluded_breadth", 0.0),
+            "best_ref_length": getattr(s, "best_ref_length", 0),
+            "stacking_status": getattr(s, "stacking_status", "") or "",
+            "confidence_tier": getattr(s, "confidence_tier", "") or "",
+            "barcode_fraction": getattr(s, "barcode_fraction", 0.0),
             "mean_damage_score": s.mean_damage_score,
             "max_damage_score": s.max_damage_score,
             "terminus_ct_5p": getattr(s, "terminus_ct_5p", 0.0),
@@ -840,15 +849,18 @@ class ViewerDB:
             metrics = json.loads(r["metrics_json"])
             m = by_tax.setdefault(tid, _blank_metrics())
             for k in ["hard_reads", "direct_hard_reads", "weighted_reads", "direct_weighted_reads",
-                      "conflicted_reads", "negative_weighted_reads", "evidence_reads"]:
+                      "conflicted_reads", "negative_weighted_reads", "evidence_reads",
+                      "non_stack_reads"]:
                 m[k] = (m.get(k, 0) or 0) + metrics.get(k, 0)
-            for k in ["unique_references", "max_stack_depth", "n_covered_windows", "best_reference_span"]:
+            for k in ["unique_references", "max_stack_depth", "n_covered_windows", "best_reference_span",
+                      "effective_ref_length", "best_ref_length"]:
                 m[k] = max(m.get(k, 0) or 0, metrics.get(k, 0) or 0)
             for k in ["mean_posterior", "blank_fraction", "best_reference_breadth",
                       "mean_reference_breadth", "top_locus_fraction",
                       "mean_damage_score", "max_damage_score", "stack_concentration",
                       "estimated_damage_rate", "mean_windows_per_ref", "composite_authenticity",
-                      "max_per_ref_ses"]:
+                      "max_per_ref_ses", "barcode_fraction", "coverage_gini",
+                      "stack_excess_score", "stack_excluded_breadth"]:
                 m[k] = max(float(m.get(k) or 0), float(metrics.get(k) or 0))
             # Best (lowest numbered) authenticity tier across samples
             tier = metrics.get("authenticity_tier")
@@ -857,6 +869,25 @@ class ViewerDB:
                 if cur_tier is None or int(tier) < int(cur_tier):
                     m["authenticity_tier"] = int(tier)
                     m["authenticity_badge"] = metrics.get("authenticity_badge") or ""
+            # Worst (most concerning) confidence_tier across samples: LOW beats
+            # MEDIUM beats HIGH, so a taxon that's only confidently called in
+            # SOME samples doesn't silently hide behind a HIGH from another.
+            conf_tier = metrics.get("confidence_tier")
+            if conf_tier:
+                _CONF_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+                cur_conf = m.get("confidence_tier")
+                if cur_conf is None or _CONF_RANK.get(conf_tier, 1) < _CONF_RANK.get(cur_conf, 1):
+                    m["confidence_tier"] = conf_tier
+            # Worst (most concerning) stacking_status across samples:
+            # stacking_fp beats stacking_present_but_supported beats
+            # short_reference_unassessable beats "" (never assessed).
+            stacking = metrics.get("stacking_status")
+            if stacking:
+                _STACK_RANK = {"": 0, "short_reference_unassessable": 1,
+                               "stacking_present_but_supported": 2, "stacking_fp": 3}
+                cur_stacking = m.get("stacking_status") or ""
+                if _STACK_RANK.get(stacking, 0) > _STACK_RANK.get(cur_stacking, 0):
+                    m["stacking_status"] = stacking
             # Normalised read counts — sum across samples
             for k in ("reads_per_million", "weighted_per_million", "relative_abundance"):
                 v = metrics.get(k)
