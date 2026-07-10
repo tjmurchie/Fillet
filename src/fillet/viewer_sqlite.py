@@ -842,7 +842,7 @@ class ViewerDB:
             for k in ["hard_reads", "direct_hard_reads", "weighted_reads", "direct_weighted_reads",
                       "conflicted_reads", "negative_weighted_reads", "evidence_reads"]:
                 m[k] = (m.get(k, 0) or 0) + metrics.get(k, 0)
-            for k in ["unique_references", "max_stack_depth", "n_covered_windows"]:
+            for k in ["unique_references", "max_stack_depth", "n_covered_windows", "best_reference_span"]:
                 m[k] = max(m.get(k, 0) or 0, metrics.get(k, 0) or 0)
             for k in ["mean_posterior", "blank_fraction", "best_reference_breadth",
                       "mean_reference_breadth", "top_locus_fraction",

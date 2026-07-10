@@ -108,6 +108,41 @@ class TestMaxPerRefSesRoundTrip:
         assert node["metrics"]["max_per_ref_ses"] == pytest.approx(17.3)
 
 
+class TestBestReferenceSpanAggregation:
+    """2026-07 audit finding (surfaced by an independent verification pass on
+    the max_per_ref_ses fix above): best_reference_span is written into each
+    sample's metrics_json but was never in payload()'s own separate
+    cross-sample aggregation key list -- unlike stack_concentration/
+    mean_damage_score/max_damage_score, which were already present. The
+    top-level aggregated metric silently stayed 0 regardless of the real
+    per-sample value."""
+
+    def test_best_reference_span_present_in_payload_metrics(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2")]
+        summary = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            best_reference_span=9999,
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [summary])
+        db = ViewerDB(db_path)
+        payload = db.payload()
+
+        def find(node, tid):
+            if node["taxid"] == tid:
+                return node
+            for c in node["children"]:
+                found = find(c, tid)
+                if found:
+                    return found
+            return None
+
+        node = find(payload["tree"], "2")
+        assert node is not None
+        assert node["metrics"]["best_reference_span"] == 9999
+
+
 class TestReadsChunkingDoesNotDropLaterChunks:
     """ViewerDB.reads() must not silently skip later 990-taxid chunks when
     the requested top-N spans more descendant taxids than fit in 2 chunks."""
