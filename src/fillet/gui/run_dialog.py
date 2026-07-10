@@ -63,6 +63,21 @@ def _sep() -> QFrame:
     return line
 
 
+def _infer_sample_id(path: str) -> str:
+    """Derive a sample ID from an input FASTQ/FASTA/BAM filename (strips
+    known double extensions), mirroring cli.py's infer_sample_id() for
+    tabular inputs but covering the raw-read formats this dialog accepts."""
+    name = Path(path).name
+    for suffix in (
+        ".fastq.gz", ".fastq", ".fq.gz", ".fq",
+        ".fasta.gz", ".fasta", ".fa.gz", ".fa", ".fna.gz", ".fna",
+        ".bam", ".gz",
+    ):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return Path(name).stem
+
+
 class RunAnalysisDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -472,28 +487,51 @@ class RunAnalysisDialog(QDialog):
         s.setValue("runDialog/krakenDb", self._kraken_db.text())
         s.setValue("runDialog/outdir", self._outdir.text())
 
+    def _input_paths(self) -> List[str]:
+        return [p.strip() for p in self._input_list.toPlainText().split("\n") if p.strip()]
+
+    def _input_error(self, inputs: List[str]) -> Optional[str]:
+        """Validate the current input-file list against `fillet metagenome`'s
+        actual CLI contract (--query takes exactly one FASTA/FASTQ/BAM path
+        per invocation -- there is no multi-sample batch mode here)."""
+        if not inputs:
+            return "Add at least one input file."
+        if len(inputs) > 1:
+            return (
+                "This dialog runs one sample at a time -- 'fillet metagenome' takes a single "
+                "input file per invocation. Remove all but one file, or use 'fillet batch' "
+                "from the command line to classify multiple samples together."
+            )
+        return None
+
     def _build_cmd(self) -> List[str]:
         """Build the fillet metagenome command from current dialog settings."""
         import shutil
         fillet_bin = shutil.which("fillet") or sys.executable
 
-        aligner = self._aligner_combo.currentData()
-        inputs = [p.strip() for p in self._input_list.toPlainText().split("\n") if p.strip()]
-        if not inputs:
+        inputs = self._input_paths()
+        if self._input_error(inputs):
             return []
 
+        sample_id = self._sample_id.text().strip() or _infer_sample_id(inputs[0])
+
         cmd = [fillet_bin, "metagenome"]
-        cmd += ["--query"] + inputs
+        cmd += ["--query", inputs[0]]
+        cmd += ["--sample-id", sample_id]
         cmd += ["--outdir", self._outdir.text() or "output"]
         if self._nodes.text():
             cmd += ["--nodes", self._nodes.text()]
         if self._names.text():
             cmd += ["--names", self._names.text()]
-        cmd += ["--aligner", aligner]
-        if aligner == "last" and self._last_db.text():
-            cmd += ["--last-db", self._last_db.text()]
-        elif aligner == "blast" and self._blast_db.text():
-            cmd += ["--blast-db", self._blast_db.text()]
+        # metagenome always aligns with LAST; --last-db-prefix points at an
+        # existing/target subset LAST DB, --blast-db-dir is the source NT
+        # BLAST+ database used to build one if it doesn't exist yet -- these
+        # are independent inputs, not mutually-exclusive "aligner" choices
+        # (there is no --aligner flag on this subcommand).
+        if self._last_db.text():
+            cmd += ["--last-db-prefix", self._last_db.text()]
+        if self._blast_db.text():
+            cmd += ["--blast-db-dir", self._blast_db.text()]
         if self._kraken_check.isChecked() and self._kraken_db.text():
             cmd += ["--kraken-db", self._kraken_db.text()]
         if not self._dedup_check.isChecked():
@@ -507,6 +545,10 @@ class RunAnalysisDialog(QDialog):
         return cmd
 
     def _show_command(self) -> None:
+        err = self._input_error(self._input_paths())
+        if err:
+            QMessageBox.warning(self, "Missing input", err)
+            return
         cmd = self._build_cmd()
         if not cmd:
             QMessageBox.warning(self, "Missing input", "Add at least one input file.")
@@ -547,6 +589,10 @@ class RunAnalysisDialog(QDialog):
             if ret != QMessageBox.Yes:
                 return
 
+        err = self._input_error(self._input_paths())
+        if err:
+            QMessageBox.warning(self, "Missing input", err)
+            return
         cmd = self._build_cmd()
         if not cmd:
             QMessageBox.warning(self, "Missing input", "Add at least one input file and configure the output directory.")
