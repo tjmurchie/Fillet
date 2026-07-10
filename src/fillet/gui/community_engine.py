@@ -1209,12 +1209,22 @@ def alpha_significance(
             p = 1.0
         raw_p.append(p)
 
-    # BH correction
+    # Benjamini-Hochberg correction, including the required monotonicity
+    # (cumulative-minimum) step: without it, adjusted p-values are not
+    # guaranteed non-decreasing in rank, which can flip a significance
+    # conclusion (e.g. raw p=[0.01,0.04,0.045] with n=3 previously gave
+    # adj_p=[0.03,0.06,0.045] -- non-monotonic, and the middle pair would
+    # be reported "ns" at alpha=0.05 when the correct BH result, [0.03,
+    # 0.045,0.045], is significant).
     n = len(raw_p)
     order = np.argsort(raw_p)
-    adj_p = np.array(raw_p, dtype=float)
-    for rank_idx, orig_idx in enumerate(order):
-        adj_p[orig_idx] = min(raw_p[orig_idx] * n / (rank_idx + 1), 1.0)
+    sorted_p = np.asarray(raw_p, dtype=float)[order]
+    adj_sorted = np.array([sorted_p[k] * n / (k + 1) for k in range(n)], dtype=float)
+    for k in range(n - 2, -1, -1):
+        adj_sorted[k] = min(adj_sorted[k], adj_sorted[k + 1])
+    adj_sorted = np.minimum(adj_sorted, 1.0)
+    adj_p = np.empty(n, dtype=float)
+    adj_p[order] = adj_sorted
 
     pairwise = {pairs[i]: float(adj_p[i]) for i in range(n)}
 

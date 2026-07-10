@@ -894,6 +894,36 @@ def test_alpha_significance_insufficient_samples():
     assert result["H"] == 0.0
 
 
+def test_alpha_significance_bh_correction_is_monotonic_and_correct():
+    """2026-07 audit finding: the Benjamini-Hochberg correction was missing
+    the required cumulative-minimum monotonicity step. Counter-example: raw
+    p=[0.01, 0.04, 0.045] (n=3) previously gave adjusted p=[0.03, 0.06,
+    0.045] (non-monotonic -- the middle value is LARGER than the one after
+    it, which BH guarantees can never happen). Correct BH gives
+    [0.03, 0.045, 0.045]. A raw p=0.04 pairwise comparison would have been
+    reported "ns" at alpha=0.05 (adj=0.06) when it's actually significant
+    (adj=0.045) -- a flipped significance conclusion shown directly in the
+    Alpha Diversity chart's compact-letter display."""
+    from unittest.mock import patch
+
+    raw_ps = iter([0.01, 0.04, 0.045])
+
+    def fake_mwu(v1, v2, alternative="two-sided"):
+        return (0.0, next(raw_ps))
+
+    with patch("scipy.stats.mannwhitneyu", side_effect=fake_mwu):
+        vals = {"A": [1.0, 2.0], "B": [3.0, 4.0], "C": [5.0, 6.0]}
+        result = alpha_significance(vals)
+
+    pairwise = result["pairwise"]
+    assert pairwise[("A", "B")] == pytest.approx(0.03)
+    assert pairwise[("A", "C")] == pytest.approx(0.045)
+    assert pairwise[("B", "C")] == pytest.approx(0.045)
+    # Monotonicity: sorted-by-raw-rank adjusted p-values must be non-decreasing.
+    adjusted_in_rank_order = [pairwise[("A", "B")], pairwise[("A", "C")], pairwise[("B", "C")]]
+    assert adjusted_in_rank_order == sorted(adjusted_in_rank_order)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Integration: full pipeline
 # ─────────────────────────────────────────────────────────────────────────────
