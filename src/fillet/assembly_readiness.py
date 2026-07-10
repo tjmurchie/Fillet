@@ -509,8 +509,15 @@ def _assess_taxon(
     acc_sizes: Dict[str, int],
 ) -> Optional[AssemblyCandidate]:
     """Build an AssemblyCandidate for a single taxon, or None if excluded."""
+    # NOTE: the fallback must be direct_hard_reads, NOT hard_reads --
+    # hard_reads is cumulative_hard_reads (relic_lca.py rolls this up to
+    # include every descendant's reads too). Falling back to it here would
+    # report a passthrough ancestor node (direct_hard_reads == 0, e.g. a
+    # genus/family-level LCA collapse) as having thousands of "direct"
+    # reads scattered across many descendant species -- nonsensical for
+    # assembly viability, which needs reads actually assigned to this taxon.
     direct_reads = int(metrics.get("direct_weighted_reads", 0) or
-                       metrics.get("hard_reads", 0) or 0)
+                       metrics.get("direct_hard_reads", 0) or 0)
     if direct_reads < 1:
         return None
 
@@ -537,7 +544,12 @@ def _assess_taxon(
     # Correction factor
     corr = CORRECTION_FACTORS.get(genome_type, 3.0)
     est_mappable = direct_reads * corr
-    mean_read_len = float(metrics.get("mean_read_len", 60) or 60)
+    # "mean_read_len" is not a real TaxonSummary field (always missing --
+    # this always silently used the hardcoded 60bp fallback regardless of
+    # the taxon's actual observed fragment lengths). median_frag_len is the
+    # real per-taxon field (relic_lca.py); aDNA fragment lengths vary widely
+    # from 60bp, so this materially changes the depth estimate.
+    mean_read_len = float(metrics.get("median_frag_len", 0) or 60)
     est_depth = (est_mappable * mean_read_len) / max(1, ref_size)
 
     # Breadth estimate: n_covered_windows / expected_total_windows
