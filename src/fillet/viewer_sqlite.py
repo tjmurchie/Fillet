@@ -850,18 +850,51 @@ class ViewerDB:
             m = by_tax.setdefault(tid, _blank_metrics())
             for k in ["hard_reads", "direct_hard_reads", "weighted_reads", "direct_weighted_reads",
                       "conflicted_reads", "negative_weighted_reads", "evidence_reads",
-                      "non_stack_reads"]:
+                      "non_stack_reads", "n_support_lines"]:
                 m[k] = (m.get(k, 0) or 0) + metrics.get(k, 0)
             for k in ["unique_references", "max_stack_depth", "n_covered_windows", "best_reference_span",
-                      "effective_ref_length", "best_ref_length"]:
+                      "effective_ref_length", "best_ref_length", "max_frag_len"]:
                 m[k] = max(m.get(k, 0) or 0, metrics.get(k, 0) or 0)
+            # min_frag_len: smallest fragment length observed in ANY sample --
+            # a min-reduction, not max, unlike the length-ceiling fields above.
+            min_fl = metrics.get("min_frag_len")
+            if min_fl:
+                cur_min_fl = m.get("min_frag_len")
+                m["min_frag_len"] = min_fl if not cur_min_fl else min(cur_min_fl, min_fl)
             for k in ["mean_posterior", "blank_fraction", "best_reference_breadth",
                       "mean_reference_breadth", "top_locus_fraction",
                       "mean_damage_score", "max_damage_score", "stack_concentration",
                       "estimated_damage_rate", "mean_windows_per_ref", "composite_authenticity",
                       "max_per_ref_ses", "barcode_fraction", "coverage_gini",
-                      "stack_excess_score", "stack_excluded_breadth"]:
+                      "stack_excess_score", "stack_excluded_breadth",
+                      "direct_conflicted_fraction", "frac_reads_24_30bp", "median_frag_len",
+                      "proportion_posterior_mean", "proportion_ci_low", "proportion_ci_high",
+                      "terminus_ct_5p", "terminus_ga_3p"]:
                 m[k] = max(float(m.get(k) or 0), float(metrics.get(k) or 0))
+            # Bool "supported/flagged if true in ANY sample" fields.
+            for k in ["eco_support", "pal_support", "fos_support", "windows_capped",
+                      "short_fragment_only"]:
+                if metrics.get(k):
+                    m[k] = True
+            # First non-empty fossil-evidence text wins (informational only).
+            fos_ev = metrics.get("fos_evidence_text")
+            if fos_ev and not m.get("fos_evidence_text"):
+                m["fos_evidence_text"] = fos_ev
+            # length_cutoff_survival: JSON dict {cutoff_bp: reads_surviving} --
+            # each value is a per-sample read count, so sum per matching key
+            # across samples, same convention as the additive read-count
+            # fields above.
+            lcs_raw = metrics.get("length_cutoff_survival")
+            if lcs_raw and lcs_raw != "{}":
+                try:
+                    lcs = json.loads(lcs_raw)
+                except (TypeError, ValueError):
+                    lcs = None
+                if lcs:
+                    cur_lcs = json.loads(m.get("length_cutoff_survival") or "{}")
+                    for ck, cv in lcs.items():
+                        cur_lcs[ck] = cur_lcs.get(ck, 0) + cv
+                    m["length_cutoff_survival"] = json.dumps(cur_lcs, separators=(",", ":"))
             # Best (lowest numbered) authenticity tier across samples
             tier = metrics.get("authenticity_tier")
             if tier is not None:

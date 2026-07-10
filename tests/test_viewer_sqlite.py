@@ -232,6 +232,106 @@ class TestRemainingMissingMetricsAggregation:
         assert m["stacking_status"] == "stacking_fp"
 
 
+class TestSecondRoundMissingMetricsAggregation:
+    """2026-07 audit finding (found while directly auditing spider_widget.py's
+    terminus_ct_5p usage, which surfaced a systematic re-check of every
+    write-side metrics_json key against payload()'s aggregation): 18 more
+    fields were written per-sample but never aggregated, most notably
+    terminus_ct_5p/terminus_ga_3p (read directly, with no by_sample fallback,
+    by auth_panel.py's "Terminal C->T"/"Terminal G->A" rows and
+    tree_graphics.py's damage-based node coloring -- both silently always
+    saw 0 and fell back to the less precise mean_damage_score signal) and
+    eco_support/pal_support/fos_support/fos_evidence_text/
+    direct_conflicted_fraction (read directly by auth_panel.py/main_window.py
+    with no fallback at all -- always False/blank)."""
+
+    def test_terminus_fields_aggregate_as_max(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S1", terminus_ct_5p=0.02, terminus_ga_3p=0.01)
+        s2 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S2", terminus_ct_5p=0.08, terminus_ga_3p=0.05)
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["terminus_ct_5p"] == pytest.approx(0.08)
+        assert m["terminus_ga_3p"] == pytest.approx(0.05)
+
+    def test_bool_support_fields_true_if_any_sample_true(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S1", eco_support=False, pal_support=False, fos_support=False)
+        s2 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S2", eco_support=True, pal_support=True, fos_support=True)
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["eco_support"] is True
+        assert m["pal_support"] is True
+        assert m["fos_support"] is True
+
+    def test_fos_evidence_text_first_nonempty_wins(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S1", fos_evidence_text="")
+        s2 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S2", fos_evidence_text="found at Site X, 12ka")
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["fos_evidence_text"] == "found at Site X, 12ka"
+
+    def test_direct_conflicted_fraction_aggregates_as_max(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S1", direct_conflicted_fraction=0.2)
+        s2 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S2", direct_conflicted_fraction=0.7)
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["direct_conflicted_fraction"] == pytest.approx(0.7)
+
+    def test_min_max_frag_len_aggregate_correctly(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S1", min_frag_len=30, max_frag_len=80)
+        s2 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S2", min_frag_len=24, max_frag_len=120)
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["min_frag_len"] == 24
+        assert m["max_frag_len"] == 120
+
+    def test_length_cutoff_survival_sums_per_cutoff_across_samples(self, tmp_path):
+        import json
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+                           length_cutoff_survival=json.dumps({"24": 100, "30": 80}))
+        s2 = TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+                           length_cutoff_survival=json.dumps({"24": 50, "35": 10}))
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        survival = json.loads(m["length_cutoff_survival"])
+        assert survival["24"] == 150
+        assert survival["30"] == 80
+        assert survival["35"] == 10
+
+
 class TestReadsChunkingDoesNotDropLaterChunks:
     """ViewerDB.reads() must not silently skip later 990-taxid chunks when
     the requested top-N spans more descendant taxids than fit in 2 chunks."""
