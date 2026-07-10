@@ -320,7 +320,11 @@ def _smart_collapse_node(
             node.collapsed = True
         return False
 
-    _CRITICAL = {"low_read_support", "phylo_isolated"}
+    # "phylo_isolated" removed: relic_lca.py's summarize_assignments() never
+    # writes that flag (grepped every flags.append(...) call there) -- it was
+    # dead, always-false code, silently making low_read_support the only real
+    # flag this check ever caught.
+    _CRITICAL = {"low_read_support"}
     node_is_good = (
         node.reads >= min_reads
         and not any(f in _CRITICAL for f in node.flags)
@@ -1945,13 +1949,24 @@ class TaxonGraphicsTree(QGraphicsView):
         4: "◎  Tier 4 — Modern-like or uncertain authenticity",
         5: "○  Tier 5 — Low support / insufficient evidence",
     }
+    # Descriptions for every flag summarize_assignments() (relic_lca.py) can
+    # actually write into TaxonSummary.flags. Keep this in sync with that
+    # function's `flags.append(...)` calls -- a stale/renamed key here just
+    # falls back to showing the raw internal flag string in the tooltip.
     _FLAG_DESCRIPTIONS = {
-        "low_read_support": "fewer than 10 reads — treat as tentative",
-        "low_complexity": "sequence may be repetitive or low-complexity",
-        "high_blank": "elevated blank/negative control signal",
-        "stack_concentration": "reads pile on one locus — possible contamination or mis-assembly",
-        "conflicted": "significant fraction of reads assigned ambiguously",
-        "missing_damage": "no deamination signal despite being classified as ancient",
+        "negative_control_overlap": "reads also detected in a blank/negative control sample",
+        "conflicted_reads_present": "some reads have ambiguous cross-clade support",
+        "low_read_support": "read count below the flagging threshold — treat as tentative",
+        "no_reference_length_for_breadth": "reference length unavailable — breadth could not be computed",
+        "low_reference_breadth": "reference breadth below the flagging threshold",
+        "stacked_locus_warning": "reads pile on one locus — possible contamination or conserved-region artifact",
+        "high_ses_warning": "high stack excess score or few covered windows — consistent with a conserved-locus cross-clade false positive",
+        "single_reference_species": "species/subspecies call backed by only one reference accession — no cross-accession corroboration",
+        "incongruent_with_dominant": "this taxon's family is absent from the sample's dominant clades",
+        "user_contaminant": "flagged as a known contaminant",
+        "stacking_present_but_supported": "reads pile on one locus, but sufficient non-stacked evidence remains",
+        "short_reference_unassessable": "reference too short to reliably assess within-locus stacking",
+        "windows_rank_promoted": "assignment promoted to a higher rank due to limited reference-window coverage",
         "short_fragment_only": "≥90% of reads are 24-30bp — least-resolvable length band",
     }
 
@@ -1969,12 +1984,12 @@ class TaxonGraphicsTree(QGraphicsView):
         post = float(m.get("mean_posterior") or 0)
         blank = float(m.get("blank_fraction") or 0)
         breadth = float(m.get("best_reference_breadth") or 0)
-        mean_breadth = float(m.get("mean_breadth") or 0)
+        mean_breadth = float(m.get("mean_reference_breadth") or 0)
         max_stack = int(m.get("max_stack_depth") or 0)
         conf = int(m.get("conflicted_reads") or 0)
         stk = float(m.get("stack_concentration") or m.get("top_locus_fraction") or 0)
-        unique_refs = int(m.get("unique_refs") or 0)
-        rpm = float(m.get("rpm") or 0)
+        unique_refs = int(m.get("unique_references") or 0)
+        rpm = float(m.get("reads_per_million") or 0)
         cumul = node.all_reads()
 
         DIM = "#7890a0"

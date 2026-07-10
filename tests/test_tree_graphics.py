@@ -1,0 +1,103 @@
+"""Tests for fillet.gui.tree_graphics -- pure-Python (non-Qt-display) logic only:
+_LayoutNode construction, TaxonGraphicsTree._build_tooltip (a @staticmethod
+callable without instantiating the QGraphicsView), and _smart_collapse_node.
+Follows the same headless-import pattern already used by test_alignment_panel.py.
+
+2026-07 audit findings covered here (found during a GUI data-binding audit --
+Tyler: "make sure all of the info that appears in the GUI is directly linked
+properly to the real data in the files"):
+1. _build_tooltip read m.get("mean_breadth")/m.get("unique_refs")/m.get("rpm")
+   -- none of which are real field names ever written into a taxon's metrics
+   dict (the real names are mean_reference_breadth/unique_references/
+   reads_per_million) -- so the "Mean breadth"/"Unique refs"/"RPM" tooltip
+   rows never appeared regardless of the real underlying value.
+2. _FLAG_DESCRIPTIONS was built from a stale flag vocabulary (low_complexity,
+   high_blank, stack_concentration, conflicted, missing_damage) that
+   relic_lca.py's summarize_assignments() never actually writes -- 12 of the
+   14 real flags had no description entry, falling back to showing the raw
+   internal flag string in the tooltip.
+3. _smart_collapse_node's _CRITICAL set included "phylo_isolated", a flag
+   name relic_lca.py never writes -- dead, always-false code that made
+   low_read_support the only flag this check ever actually caught.
+"""
+from __future__ import annotations
+
+from fillet.gui.tree_graphics import TaxonGraphicsTree, _LayoutNode, _smart_collapse_node
+
+
+def _make_node(metrics=None, flags=None, taxid="9", name="Test", rank="species"):
+    data = {
+        "taxid": taxid, "name": name, "rank": rank,
+        "flags": flags or [],
+        "metrics": metrics or {},
+        "children": [],
+    }
+    return _LayoutNode(data, depth=0, parent=None)
+
+
+class TestBuildTooltipFieldNames:
+    def test_mean_breadth_reads_real_field_name(self):
+        node = _make_node(metrics={"mean_reference_breadth": 0.55, "by_sample": {}})
+        html = TaxonGraphicsTree._build_tooltip(node)
+        assert "Mean breadth" in html
+        assert "0.550" in html
+
+    def test_unique_refs_reads_real_field_name(self):
+        node = _make_node(metrics={"unique_references": 7, "by_sample": {}})
+        html = TaxonGraphicsTree._build_tooltip(node)
+        assert "Unique refs" in html
+        assert ">7<" in html
+
+    def test_rpm_reads_real_field_name(self):
+        node = _make_node(metrics={"reads_per_million": 12.3, "by_sample": {}})
+        html = TaxonGraphicsTree._build_tooltip(node)
+        assert "RPM" in html
+        assert "12.30" in html
+
+    def test_absent_fields_omit_rows(self):
+        node = _make_node(metrics={"by_sample": {}})
+        html = TaxonGraphicsTree._build_tooltip(node)
+        assert "Mean breadth" not in html
+        assert "Unique refs" not in html
+        assert "RPM" not in html
+
+
+class TestFlagDescriptions:
+    """_FLAG_DESCRIPTIONS must cover the real flag vocabulary relic_lca.py's
+    summarize_assignments() actually writes (grepped every flags.append(...)
+    call there), not a stale/renamed set."""
+
+    REAL_FLAGS = [
+        "negative_control_overlap", "conflicted_reads_present", "low_read_support",
+        "no_reference_length_for_breadth", "low_reference_breadth",
+        "stacked_locus_warning", "high_ses_warning", "single_reference_species",
+        "incongruent_with_dominant", "user_contaminant",
+        "stacking_present_but_supported", "short_reference_unassessable",
+        "windows_rank_promoted", "short_fragment_only",
+    ]
+
+    def test_every_real_flag_has_a_description(self):
+        descs = TaxonGraphicsTree._FLAG_DESCRIPTIONS
+        missing = [f for f in self.REAL_FLAGS if f not in descs]
+        assert not missing, f"Missing tooltip descriptions for real flags: {missing}"
+
+    def test_stale_flag_names_removed(self):
+        descs = TaxonGraphicsTree._FLAG_DESCRIPTIONS
+        for stale in ("low_complexity", "high_blank", "stack_concentration", "conflicted", "missing_damage"):
+            assert stale not in descs
+
+
+class TestSmartCollapseCriticalFlags:
+    def test_low_read_support_flag_prevents_good_status(self):
+        node = _make_node(flags=["low_read_support"])
+        node.reads = 100  # plenty of reads, but the flag alone should matter
+        assert _smart_collapse_node(node, min_reads=1, large_tree=False, depth_cap=99) is False
+
+    def test_dead_phylo_isolated_flag_no_longer_referenced(self):
+        """phylo_isolated was never a real flag (relic_lca.py never writes
+        it) -- a node carrying that string as its only flag must NOT be
+        treated as critical, since nothing in the real pipeline ever
+        produces it and it shouldn't silently force node expansion."""
+        node = _make_node(flags=["phylo_isolated"])
+        node.reads = 100
+        assert _smart_collapse_node(node, min_reads=1, large_tree=False, depth_cap=99) is True
