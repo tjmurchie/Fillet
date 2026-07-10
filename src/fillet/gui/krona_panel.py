@@ -81,10 +81,23 @@ def _build_snodes(
 
 
 def _subtree_reads(node: _SNode) -> int:
-    total = node.reads
-    for c in node.children:
-        total += _subtree_reads(c)
-    return total
+    """Total reads in node's subtree (self + all descendants).
+
+    node.reads (from TaxonSummary.hard_reads == cumulative_hard_reads) is
+    ALREADY this rolled-up total -- relic_lca.py propagates every read's
+    count to every ancestor of its assigned taxid (including self) via
+    `for anc in taxonomy.ancestors(...): cum_hard[akey] += 1`. Previously
+    this function ADDED each child's own (already-cumulative) subtree total
+    on top of the parent's own already-cumulative value, double- (or, at
+    depth N, N-fold-) counting every descendant's contribution: a genus
+    with 100 cumulative reads, all from one leaf species with 100 reads,
+    computed _subtree_reads(genus) == 200, not 100. Since the amount of
+    over-counting scaled with subtree depth (not read count), this visibly
+    distorted the sunburst's angular proportions -- deeper/more-nested
+    taxa got systematically inflated arc sizes relative to shallower ones
+    with the same real read count.
+    """
+    return node.reads
 
 
 def _assign_angles(node: _SNode, start: float, span: float) -> None:
