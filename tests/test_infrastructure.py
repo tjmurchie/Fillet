@@ -788,6 +788,23 @@ class TestLoad14CDates:
         assert len(dates) == 1
         assert dates[0].name == "GX-good"
 
+    def test_ragged_short_row_skipped_not_crashed(self, tmp_path):
+        """2026-07 audit finding: a short/ragged row (one field short of the
+        7-column header) makes csv.DictReader fill the LAST column (hi95)
+        with None instead of shifting depth_cm specifically -- float(None)
+        raises TypeError, not ValueError/KeyError, so the original
+        `except (KeyError, ValueError)` didn't catch it and the entire file
+        load crashed instead of just skipping the one malformed row."""
+        from fillet.paleoclimate import load_14c_dates
+        p = self._write_tsv(tmp_path, (
+            "name\tdepth_cm\tmedian_BP\tlo68\thi68\tlo95\thi95\n"
+            "GX-good\t10.0\t1000\t980\t1020\t960\t1040\n"
+            "GX-ragged\t3800\t3720\t3890\t3680\t3940\n"
+        ))
+        dates = load_14c_dates(p)
+        assert len(dates) == 1
+        assert dates[0].name == "GX-good"
+
 
 # ---------------------------------------------------------------------------
 # batchmeta utility functions
