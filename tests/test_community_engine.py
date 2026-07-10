@@ -27,6 +27,7 @@ from fillet.gui.community_engine import (
     DISTANCE_METRICS,
     ALPHA_METRICS,
     SCOPE_PRESETS,
+    _passes_auth,
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -921,3 +922,44 @@ def test_full_pipeline_bacteria_pcoa(simple_tree):
     result = run_permanova(D, groups, n_perm=99)
     assert "R2" in result
     assert result["n_samples"] == 3
+
+
+# ─── _passes_auth ───────────────────────────────────────────────────────────
+# 2026-07 audit finding: authenticity_tier == 0 ("Rejected" -- assigned
+# specifically to flagged contaminants / high-blank-fraction taxa per
+# relic_lca.py) is not "better than tier 1" numerically -- but
+# "Supported (Tier 1-3)"/"High confidence (Tier 1-2)" checked `tier <= 3`/
+# `tier <= 2`, both of which evaluate True for tier 0. A contaminant taxon
+# silently passed the panel's own DEFAULT scope preset and was plotted in
+# every ordination/heatmap/diversity calculation.
+
+def _node(tier):
+    return {"metrics": {"authenticity_tier": tier}}
+
+
+def test_tier_zero_excluded_from_supported_filter():
+    assert _passes_auth(_node(0), "Supported (Tier 1–3)") is False
+
+
+def test_tier_zero_excluded_from_high_confidence_filter():
+    assert _passes_auth(_node(0), "High confidence (Tier 1–2)") is False
+
+
+def test_tier_zero_excluded_from_strictest_filter():
+    assert _passes_auth(_node(0), "Strictest (Tier 1 only)") is False
+
+
+def test_tier_zero_included_under_all_assigned():
+    assert _passes_auth(_node(0), "All assigned") is True
+
+
+def test_tier_one_still_passes_supported_filter():
+    assert _passes_auth(_node(1), "Supported (Tier 1–3)") is True
+
+
+def test_tier_three_still_passes_supported_filter():
+    assert _passes_auth(_node(3), "Supported (Tier 1–3)") is True
+
+
+def test_tier_two_still_passes_high_confidence_filter():
+    assert _passes_auth(_node(2), "High confidence (Tier 1–2)") is True
