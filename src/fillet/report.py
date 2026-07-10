@@ -1,18 +1,24 @@
-"""report — Output writers for Fillet classification results.
+"""report — Interop output writers for Fillet classification results.
 
-Writes the human-readable and machine-readable outputs produced at the end of
-each classification run: TSV summaries, read assignments, Krona-compatible
-counts, HOLI-compatible output, and the standalone HTML viewer.
+Writes third-party-compatible outputs consumed by MetaMerge/downstream tools:
+MetaMerge-friendly rectangular tables, a MEGAN-style wide count matrix,
+HOLI/metaDMG-compatible damage output, a per-read assignment TSV, and a
+lineage-count TSV for Krona-style visualization.
 
 Key functions:
-  write_summaries()      — per-taxon TSV + JSON with all TaxonSummary fields
-  write_read2tax()       — per-read assignment TSV (read_id → taxon + posterior)
-  write_viewer_json()    — embedded JSON payload for the standalone HTML viewer
-  write_viewer_html()    — self-contained HTML viewer with embedded data
-  write_krona_like()     — tab-separated counts file for Krona input
-  write_holi_compat()    — HOLI-format compatibility output
+  write_metamerge_tables() — MetaMerge-joinable per-taxon TSV
+  write_megan_wide()       — MEGAN7-style wide count matrix (one column/sample)
+  write_holi_compat()      — HOLI/metaDMG-compatible damage CSV
+  write_read2tax()         — per-read assignment TSV (read_id → taxon + posterior)
+  write_krona_like()       — lineage-count TSV (not real Krona XML)
 
-Called by: metagenome.py (Stage 4 — output), cli.py (cmd_classify)
+Note: the primary *.taxon_summary.tsv/*.read_assignments.tsv outputs are NOT
+written here — cmd_classify (cli.py) writes those directly via
+relic_lca.summaries_to_rows()/assignments_to_rows() + io.write_tsv(). The
+standalone HTML/JSON viewer (write_viewer_html()/write_viewer_json()) also
+lives elsewhere, in viewer.py, not this module.
+
+Called by: cli.py (cmd_classify)
 Calls:     relic_lca.py (ReadAssignment, TaxonSummary types)
 """
 from __future__ import annotations
