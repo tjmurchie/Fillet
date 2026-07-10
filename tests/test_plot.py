@@ -430,8 +430,132 @@ class TestStratigraphicWithPaleoclimate:
 
 
 # ---------------------------------------------------------------------------
-# Coverage gap tests for plot.py
+# 2026-07 audit finding: ax_taxa's y-axis is a discrete index (0..N-1) with
+# real depth/age shown only as a tick LABEL, never as the bar's actual
+# y-DATA-coordinate. Every panel that shares ax_taxa's y-axis (climate
+# overlays, radiocarbon dates, MIS shading, legacy zone_boundaries) used to
+# plot using RAW age/depth values instead -- matplotlib's `sharey` then
+# autoscaled the shared axis to whichever data dominated (often the climate
+# curve, spanning thousands to millions of years), squeezing the taxa bars
+# into an invisible sliver. Confirmed via `ax.get_ylim()` before the fix:
+# a 3-sample plot with ages up to 12000 BP produced ylim ~(12600, -600)
+# instead of the correct ~(2.5, -0.5) index range. Fixed via a new
+# _age_to_yindex() interpolation helper used by every affected panel.
 # ---------------------------------------------------------------------------
+
+class TestAgeToYindex:
+    def test_interpolates_between_anchors(self):
+        from fillet.plot import _age_to_yindex
+        # sorted_depths descending (oldest first), y = matching index 0..2
+        sorted_depths = [10000.0, 5000.0, 0.0]
+        y = [0, 1, 2]
+        result = _age_to_yindex([2500.0], sorted_depths, y)
+        assert result[0] == pytest.approx(1.5)
+
+    def test_exact_anchor_values_map_exactly(self):
+        from fillet.plot import _age_to_yindex
+        sorted_depths = [10000.0, 5000.0, 0.0]
+        y = [0, 1, 2]
+        result = _age_to_yindex([10000.0, 5000.0, 0.0], sorted_depths, y)
+        assert list(result) == pytest.approx([0.0, 1.0, 2.0])
+
+    def test_out_of_range_ages_clip_to_endpoints(self):
+        from fillet.plot import _age_to_yindex
+        sorted_depths = [10000.0, 5000.0, 0.0]
+        y = [0, 1, 2]
+        result = _age_to_yindex([999999.0, -999999.0], sorted_depths, y)
+        assert result[0] == pytest.approx(0.0)
+        assert result[1] == pytest.approx(2.0)
+
+
+class TestStratigraphicYAxisCoordinateFix:
+    def _rows_wide_age_range(self):
+        return [
+            {"sample_id": "s1", "name": "Bison bison", "rank": "species",
+             "cumulative_hard_reads": "10", "age_BP": "1000"},
+            {"sample_id": "s2", "name": "Bison bison", "rank": "species",
+             "cumulative_hard_reads": "8", "age_BP": "5000"},
+            {"sample_id": "s3", "name": "Bison bison", "rank": "species",
+             "cumulative_hard_reads": "6", "age_BP": "12000"},
+        ]
+
+    def test_paleoclimate_with_lr04_ylim_stays_in_index_range(self):
+        """LR04 spans up to 5.3 million years BP -- if the climate curve were
+        plotted in raw age units on ax_taxa's shared (0..N-1 index) y-axis,
+        the shared ylim would blow out to that scale. It must stay bounded
+        to roughly the 3-sample index range instead."""
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from fillet.plot import stratigraphic_with_paleoclimate
+        fig = stratigraphic_with_paleoclimate(self._rows_wide_age_range(), use_age=True, show_lr04=True)
+        for ax in fig.get_axes():
+            lo, hi = sorted(ax.get_ylim())
+            assert -1.0 <= lo and hi <= 3.0, f"ylim {ax.get_ylim()} escaped the 3-sample index range"
+        plt.close("all")
+
+    def test_paleoclimate_with_mis_ylim_stays_in_index_range(self):
+        """Real MIS boundaries start at 14000 BP (MIS 1/2) -- the sample ages
+        must actually straddle a real boundary for this test to exercise the
+        shading code at all (a narrower age range that stays entirely below
+        14000 BP would make every boundary get skipped by the age-overlap
+        check, passing vacuously regardless of whether the bug is fixed)."""
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from fillet.plot import stratigraphic_with_paleoclimate
+        rows = self._rows_wide_age_range() + [
+            {"sample_id": "s4", "name": "Bison bison", "rank": "species",
+             "cumulative_hard_reads": "4", "age_BP": "20000"},
+        ]
+        fig = stratigraphic_with_paleoclimate(rows, use_age=True, show_mis=True)
+        for ax in fig.get_axes():
+            lo, hi = sorted(ax.get_ylim())
+            assert -1.0 <= lo and hi <= 4.0, f"ylim {ax.get_ylim()} escaped the 4-sample index range"
+        plt.close("all")
+
+    def test_paleoclimate_with_radiocarbon_ylim_stays_in_index_range(self):
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from fillet.paleoclimate import RadiocarbonDate
+        from fillet.plot import stratigraphic_with_paleoclimate
+        dates = [RadiocarbonDate(name="d1", depth_cm=None, median_BP=6000, lo68=5800, hi68=6200, lo95=5600, hi95=6400)]
+        fig = stratigraphic_with_paleoclimate(
+            self._rows_wide_age_range(), use_age=True, radiocarbon_dates=dates,
+        )
+        for ax in fig.get_axes():
+            lo, hi = sorted(ax.get_ylim())
+            assert -1.0 <= lo and hi <= 3.0, f"ylim {ax.get_ylim()} escaped the 3-sample index range"
+        plt.close("all")
+
+    def test_legacy_climate_ylim_stays_in_index_range(self):
+        """Same coordinate-system bug in the legacy stratigraphic_with_climate
+        two-panel function (climate proxy CSV panel), fixed the same way."""
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from fillet.plot import stratigraphic_with_climate
+        climate = [{"age_BP": "500", "value": "1.0"}, {"age_BP": "13000", "value": "5.0"}]
+        fig = stratigraphic_with_climate(self._rows_wide_age_range(), climate_series=climate, use_age=True)
+        for ax in fig.get_axes():
+            lo, hi = sorted(ax.get_ylim())
+            assert -1.0 <= lo and hi <= 3.0, f"ylim {ax.get_ylim()} escaped the 3-sample index range"
+        plt.close("all")
+
+    def test_legacy_climate_empty_pivot_does_not_crash(self):
+        """Edge case introduced by the fix: when pivot is empty, sorted_depths
+        is never populated inside the taxa-panel branch -- the climate panel
+        must not raise a NameError/interpolation error, just skip plotting."""
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from fillet.plot import stratigraphic_with_climate
+        climate = [{"age_BP": "500", "value": "1.0"}]
+        fig = stratigraphic_with_climate([], climate_series=climate, use_age=True)
+        assert fig is not None
+        plt.close("all")
+
 
 class TestPlotCoverageGaps:
     def _rows(self):

@@ -396,6 +396,27 @@ def load_climate_series(path: str | Path) -> List[Dict[str, str]]:
         return list(csv.DictReader(fh, delimiter=delim))
 
 
+def _age_to_yindex(ages: "Any", sorted_depths: List[float], y: "Any") -> "Any":
+    """Map real depth/age values onto the taxa panel's discrete y=0..N-1 index
+    positions via linear interpolation against the (sorted_depths, y) sample
+    anchors.
+
+    ax_taxa's bars are drawn at integer index positions (one per sample row),
+    with the real depth/age value shown only as a tick label -- never as the
+    bar's actual y-DATA-coordinate. Any panel sharing ax_taxa's y-axis (climate
+    overlays, radiocarbon dates, MIS shading) must therefore plot in this same
+    index space, not in raw age/depth units, or its data silently renders on
+    a completely different scale (thousands of years vs. a handful of integer
+    rows) and the shared axis autoscales to whichever data dominates -- which
+    can make the taxa bars collapse to an invisible sliver.
+    """
+    import numpy as np
+    sorted_depths = np.asarray(sorted_depths, dtype=float)
+    y = np.asarray(y, dtype=float)
+    order = np.argsort(sorted_depths)
+    return np.interp(ages, sorted_depths[order], y[order])
+
+
 def _build_strat_taxa_panel(
     ax: "Any",
     rows: List[Dict[str, str]],
@@ -435,17 +456,27 @@ def _build_strat_taxa_panel(
     ax.legend(fontsize=7, ncol=2, loc="lower right")
 
     if mis_boundaries and sorted_depths:
-        _shade_mis_on_ax(ax, mis_boundaries, min(sorted_depths), max(sorted_depths), y_is_index=True)
+        _shade_mis_on_ax(ax, mis_boundaries, sorted_depths, y, min(sorted_depths), max(sorted_depths))
 
 
 def _shade_mis_on_ax(
     ax: "Any",
     mis_boundaries: List,
+    sorted_depths: List[float],
+    y: "Any",
     age_min: float,
     age_max: float,
-    y_is_index: bool = False,
 ) -> None:
-    """Draw alternating shaded MIS bands on ax. Works in both age and index y-coordinates."""
+    """Draw alternating shaded MIS bands on ax.
+
+    ax's y-axis is always the taxa panel's discrete index space (0..N-1) --
+    every panel that shares ax_taxa's y-axis (this one included) must plot in
+    that same space, so MIS boundary ages are converted via _age_to_yindex
+    before drawing. (Previously this function had a "y_is_index" toggle whose
+    two branches were byte-identical dead code -- it never actually performed
+    an age->index conversion, which silently misplaced these shaded bands
+    whenever they were drawn on ax_taxa's index-space axis.)
+    """
     MIS_COLORS = ["#E3F2FD", "#FFF8E1"]   # alternating pale blue / pale yellow
     for i in range(len(mis_boundaries) - 1):
         b0 = mis_boundaries[i]
@@ -456,12 +487,10 @@ def _shade_mis_on_ax(
             continue
         clipped_lo = max(a0, age_min)
         clipped_hi = min(a1, age_max)
+        y_lo, y_hi = _age_to_yindex([clipped_lo, clipped_hi], sorted_depths, y)
         color = MIS_COLORS[i % 2]
-        if y_is_index:
-            ax.axhspan(clipped_lo, clipped_hi, alpha=0.12, color=color, zorder=0)
-        else:
-            ax.axhspan(clipped_lo, clipped_hi, alpha=0.12, color=color, zorder=0)
-        mid = (clipped_lo + clipped_hi) / 2
+        ax.axhspan(min(y_lo, y_hi), max(y_lo, y_hi), alpha=0.12, color=color, zorder=0)
+        mid = (y_lo + y_hi) / 2
         label = f"MIS {b0.label.split('/')[0]}"
         ax.text(
             1.01, mid, label, transform=ax.get_yaxis_transform(),
@@ -472,6 +501,8 @@ def _shade_mis_on_ax(
 def _draw_14c_panel(
     ax: "Any",
     dates: List,
+    sorted_depths: List[float],
+    y: "Any",
     age_min: float,
     age_max: float,
 ) -> None:
@@ -485,8 +516,12 @@ def _draw_14c_panel(
 
     Parameters
     ----------
-    ax : axes with age (cal BP) on the y-axis (shared with taxa panel).
+    ax : axes sharing ax_taxa's index-space (0..N-1) y-axis.
     dates : list of :class:`~fillet.paleoclimate.RadiocarbonDate` objects.
+    sorted_depths, y : sample anchor points for converting each date's real
+        age (median_BP/lo95/hi95/lo68/hi68) into that same index space via
+        _age_to_yindex -- ax_taxa's y-axis is index-based, not real-age-based,
+        so these must be converted, not plotted as raw age values.
     age_min, age_max : the visible age range for clipping.
     """
     import numpy as np
@@ -507,22 +542,26 @@ def _draw_14c_panel(
         if med > age_max + 0.3 * (age_max - age_min):
             continue
 
+        y_med, y_lo95, y_hi95, y_lo68, y_hi68 = _age_to_yindex(
+            [med, d.lo95, d.hi95, d.lo68, d.hi68], sorted_depths, y
+        )
+
         # 95% bar (thin)
-        ax.plot([x, x], [d.lo95, d.hi95], color=C_95, linewidth=1.0, zorder=2)
-        ax.plot([x - 0.15, x + 0.15], [d.lo95, d.lo95], color=C_95, linewidth=1.0, zorder=2)
-        ax.plot([x - 0.15, x + 0.15], [d.hi95, d.hi95], color=C_95, linewidth=1.0, zorder=2)
+        ax.plot([x, x], [y_lo95, y_hi95], color=C_95, linewidth=1.0, zorder=2)
+        ax.plot([x - 0.15, x + 0.15], [y_lo95, y_lo95], color=C_95, linewidth=1.0, zorder=2)
+        ax.plot([x - 0.15, x + 0.15], [y_hi95, y_hi95], color=C_95, linewidth=1.0, zorder=2)
 
         # 68% bar (thick)
-        ax.plot([x, x], [d.lo68, d.hi68], color=C_68, linewidth=2.5, zorder=3)
-        ax.plot([x - 0.18, x + 0.18], [d.lo68, d.lo68], color=C_68, linewidth=2.0, zorder=3)
-        ax.plot([x - 0.18, x + 0.18], [d.hi68, d.hi68], color=C_68, linewidth=2.0, zorder=3)
+        ax.plot([x, x], [y_lo68, y_hi68], color=C_68, linewidth=2.5, zorder=3)
+        ax.plot([x - 0.18, x + 0.18], [y_lo68, y_lo68], color=C_68, linewidth=2.0, zorder=3)
+        ax.plot([x - 0.18, x + 0.18], [y_hi68, y_hi68], color=C_68, linewidth=2.0, zorder=3)
 
         # Median diamond
-        ax.scatter([x], [med], marker="D", s=28, color=C_MED, zorder=4)
+        ax.scatter([x], [y_med], marker="D", s=28, color=C_MED, zorder=4)
 
         # Label (rotated, at median)
         ax.text(
-            x, med, f"  {d.name}", ha="left", va="center",
+            x, y_med, f"  {d.name}", ha="left", va="center",
             fontsize=5, color="#cccccc", rotation=0, clip_on=True,
         )
 
@@ -639,6 +678,11 @@ def stratigraphic_with_paleoclimate(
         col_totals = pivot.sum(axis=0)
         pivot = pivot.div(col_totals + 1e-9, axis=1) * 100
 
+    # ax_taxa's y-axis is always this discrete index space (0..N-1), never raw
+    # age/depth units -- every panel below that shares ax_taxa's y-axis must
+    # convert real ages into this space via _age_to_yindex before plotting.
+    y = np.arange(len(sorted_samples))
+
     # ── Taxa panel ────────────────────────────────────────────────────────────
     _build_strat_taxa_panel(
         ax_taxa, rows, pivot, taxa_list, sorted_samples, sorted_depths, sample_depth,
@@ -658,16 +702,17 @@ def stratigraphic_with_paleoclimate(
         sub = series.subset(age_range_min, age_range_max, pad=0.05)
 
         if len(sub.ages_BP) > 1:
-            ax_c.plot(sub.values, sub.ages_BP,
+            y_series = _age_to_yindex(sub.ages_BP, sorted_depths, y)
+            ax_c.plot(sub.values, y_series,
                       color=series.color, linewidth=1.2, linestyle=series.linestyle)
-            ax_c.fill_betweenx(sub.ages_BP, sub.values, alpha=0.08, color=series.color)
+            ax_c.fill_betweenx(y_series, sub.values, alpha=0.08, color=series.color)
 
         ax_c.set_xlabel(f"{series.label}\n({series.units})", fontsize=7)
         ax_c.yaxis.set_visible(False)
 
         # MIS shading on climate panels too
         if show_mis and mis_bounds:
-            _shade_mis_on_ax(ax_c, mis_bounds, age_range_min, age_range_max)
+            _shade_mis_on_ax(ax_c, mis_bounds, sorted_depths, y, age_range_min, age_range_max)
 
         # Flip δ¹⁸O so lighter (warmer) is right (conventional)
         if series.key == "lr04":
@@ -677,18 +722,19 @@ def stratigraphic_with_paleoclimate(
     # ── ¹⁴C date panel ───────────────────────────────────────────────────────
     if has_14c:
         ax_14c = fig.add_subplot(gs[1 + n_climate], sharey=ax_taxa)
-        _draw_14c_panel(ax_14c, radiocarbon_dates, age_range_min, age_range_max)
+        _draw_14c_panel(ax_14c, radiocarbon_dates, sorted_depths, y, age_range_min, age_range_max)
         if show_mis and mis_bounds:
-            _shade_mis_on_ax(ax_14c, mis_bounds, age_range_min, age_range_max)
+            _shade_mis_on_ax(ax_14c, mis_bounds, sorted_depths, y, age_range_min, age_range_max)
 
     # Legacy zone_boundaries support
     if zone_boundaries and not show_mis:
         for zone in zone_boundaries:
             z_start = float(zone.get("start", 0))
             z_end = float(zone.get("end", 0))
-            ax_taxa.axhspan(z_start, z_end, alpha=0.08, color="grey", zorder=0)
+            y_start, y_end = _age_to_yindex([z_start, z_end], sorted_depths, y)
+            ax_taxa.axhspan(min(y_start, y_end), max(y_start, y_end), alpha=0.08, color="grey", zorder=0)
             ax_taxa.text(
-                0.01, (z_start + z_end) / 2, zone.get("label", ""),
+                0.01, (y_start + y_end) / 2, zone.get("label", ""),
                 transform=ax_taxa.get_yaxis_transform(), fontsize=7, va="center", color="grey",
             )
 
@@ -737,6 +783,13 @@ def stratigraphic_with_climate(
         top_n=top_n, taxa=taxa, samples=None,
     )
 
+    # Sample age/depth anchors for converting the climate panel's real ages
+    # into ax_taxa's index-space y-axis below; stay empty if there's no taxa
+    # data to anchor against (pivot.empty), so the climate panel can skip
+    # plotting rather than raise on an empty interpolation table.
+    sorted_depths: List[float] = []
+    y = np.arange(0)
+
     if not pivot.empty:
         depth_key = age_col if use_age else depth_col
         sample_depth: Dict[str, float] = {}
@@ -753,6 +806,7 @@ def stratigraphic_with_climate(
         sort_order = np.argsort(depths)[::-1]
         sorted_samples = [sample_list[i] for i in sort_order]
         sorted_depths = [depths[i] for i in sort_order]
+        y = np.arange(len(sorted_samples))
 
         if normalize:
             col_totals = pivot.sum(axis=0)
@@ -777,8 +831,13 @@ def stratigraphic_with_climate(
                     clim_vals.append(float(v))
                 except (ValueError, TypeError):
                     pass
-        if clim_depths:
-            ax_clim.plot(clim_vals, clim_depths, "-", color="#1565C0", linewidth=1.5)
+        # ax_clim shares ax_taxa's index-space (0..N-1) y-axis, not raw age
+        # units -- convert via _age_to_yindex, same as the paleoclimate-panel
+        # fix above. Skip plotting if there's no taxa data to anchor against
+        # (sorted_depths empty, e.g. pivot was empty).
+        if clim_depths and len(sorted_depths) > 0:
+            y_clim = _age_to_yindex(clim_depths, sorted_depths, y)
+            ax_clim.plot(clim_vals, y_clim, "-", color="#1565C0", linewidth=1.5)
         ax_clim.set_xlabel(climate_label, fontsize=8)
         ax_clim.yaxis.set_visible(False)
         ax_clim.invert_yaxis()
