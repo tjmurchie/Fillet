@@ -137,3 +137,139 @@ class TestAssessTaxonFragmentLength:
             thr=DEFAULT_THRESHOLDS, acc_sizes={},
         )
         assert cand.est_depth == pytest.approx(100 * 2.0 * 60.0 / 16500, rel=1e-6)
+
+
+class TestAssessTaxonBreadthWindowSize:
+    """2026-07-11 audit finding (Tyler: assembly-candidate rankings "didn't make
+    sense"): est_breadth_pct's denominator used a hardcoded window_size_est of
+    1000 bp, but n_covered_windows actually counts distinct 50 bp bins
+    (relic_lca.py: "n_covered_windows: count of distinct (accession, 50bp-bin)
+    pairs"). This ~20x mismatch made total_windows_est ~20x too SMALL, so
+    est_breadth_pct was inflated by ~20x -- a taxon covering only 16 of 330 real
+    50bp windows in a 16,500bp mitogenome (4.8% true breadth) computed
+    est_breadth_pct = 100% pre-fix (16/16, using the wrong 1kb-window total of
+    16), potentially misclassifying a near-empty-coverage taxon as Tier D
+    ('de novo viable, very high breadth')."""
+
+    def test_breadth_uses_50bp_windows_not_1kb(self):
+        taxon_map = {"1": ("Test", "species", "1")}
+        cand = _assess_taxon(
+            taxid="1",
+            metrics={"direct_weighted_reads": 100, "n_covered_windows": 16, "stack_concentration": 0.1},
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            thr=DEFAULT_THRESHOLDS, acc_sizes={},
+        )
+        # 16,500 bp mito genome / 50 bp windows = 330 total windows -> 16/330 ~= 4.8%
+        assert cand.est_breadth_pct == pytest.approx(100.0 * 16 / 330, rel=1e-3)
+        # The pre-fix value (100.0, from 16/16 using a 1kb-window total of 16) must NOT occur.
+        assert cand.est_breadth_pct < 10.0
+
+    def test_full_coverage_of_a_mito_genome_is_near_100_percent(self):
+        taxon_map = {"1": ("Test", "species", "1")}
+        cand = _assess_taxon(
+            taxid="1",
+            # 330 windows = every 50bp bin of a 16,500bp mitogenome covered
+            metrics={"direct_weighted_reads": 500, "n_covered_windows": 330, "stack_concentration": 0.1},
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            thr=DEFAULT_THRESHOLDS, acc_sizes={},
+        )
+        assert cand.est_breadth_pct == pytest.approx(100.0, rel=1e-3)
+
+
+class TestAssessTaxonPrimaryAccession:
+    """2026-07-11 audit finding (Tyler: assembly candidates "nothing useful was
+    populating"): _assess_taxon() used to look up metrics.get("top_accession")/
+    metrics.get("best_subject_id") directly on the TaxonSummary metrics_json
+    blob -- neither field has ever existed on TaxonSummary (only on the per-read
+    ReadAssignment), so primary_accession was always None regardless of real
+    data. It must instead be passed in from a real per-taxon aggregation over
+    read_assignment.payload_json (see _load_primary_accessions() below)."""
+
+    def test_primary_acc_param_is_used_directly(self):
+        taxon_map = {"1": ("Test", "species", "1")}
+        cand = _assess_taxon(
+            taxid="1",
+            metrics={"direct_weighted_reads": 100, "n_covered_windows": 10, "stack_concentration": 0.1},
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            thr=DEFAULT_THRESHOLDS, acc_sizes={},
+            primary_acc="NC_012920.1",
+        )
+        assert cand.primary_accession == "NC_012920.1"
+
+    def test_no_primary_acc_param_leaves_it_none_not_a_crash(self):
+        taxon_map = {"1": ("Test", "species", "1")}
+        cand = _assess_taxon(
+            taxid="1",
+            metrics={"direct_weighted_reads": 100, "n_covered_windows": 10, "stack_concentration": 0.1},
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            thr=DEFAULT_THRESHOLDS, acc_sizes={},
+        )
+        assert cand.primary_accession is None
+
+    def test_metrics_json_top_accession_key_is_no_longer_consulted(self):
+        """Even if a metrics blob happens to carry a stray 'top_accession' or
+        'best_subject_id' key (neither is ever actually written there by
+        viewer_sqlite.py), it must NOT be used -- only the primary_acc param."""
+        taxon_map = {"1": ("Test", "species", "1")}
+        cand = _assess_taxon(
+            taxid="1",
+            metrics={
+                "direct_weighted_reads": 100, "n_covered_windows": 10, "stack_concentration": 0.1,
+                "top_accession": "WRONG_SOURCE", "best_subject_id": "ALSO_WRONG",
+            },
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            thr=DEFAULT_THRESHOLDS, acc_sizes={},
+            primary_acc="REAL_ACCESSION.1",
+        )
+        assert cand.primary_accession == "REAL_ACCESSION.1"
+
+
+class TestLoadPrimaryAccessions:
+    """_load_primary_accessions() aggregates the most-common best_subject_id per
+    taxon directly from read_assignment.payload_json -- the real place this
+    data lives, unlike the old (always-empty) metrics_json lookup."""
+
+    def _db(self, tmp_path, rows):
+        import json
+        import sqlite3
+        path = tmp_path / "test.fillet"
+        con = sqlite3.connect(str(path))
+        con.execute(
+            "CREATE TABLE read_assignment(read_key TEXT PRIMARY KEY, read_id TEXT, "
+            "sample_id TEXT, assigned_taxid TEXT, payload_json TEXT NOT NULL)"
+        )
+        for i, (taxid, sample_id, acc) in enumerate(rows):
+            payload = json.dumps({"best_subject_id": acc}) if acc else "{}"
+            con.execute(
+                "INSERT INTO read_assignment VALUES (?,?,?,?,?)",
+                (f"k{i}", f"r{i}", sample_id, taxid, payload),
+            )
+        con.commit()
+        con.row_factory = sqlite3.Row
+        return con
+
+    def test_picks_most_common_accession(self, tmp_path):
+        from fillet.assembly_readiness import _load_primary_accessions
+        con = self._db(tmp_path, [
+            ("9", "s1", "ACC_A"), ("9", "s1", "ACC_A"), ("9", "s1", "ACC_B"),
+        ])
+        result = _load_primary_accessions(con, "s1")
+        assert result["9"] == "ACC_A"
+
+    def test_unclassified_reads_excluded(self, tmp_path):
+        from fillet.assembly_readiness import _load_primary_accessions
+        con = self._db(tmp_path, [("0", "s1", "SHOULD_NOT_APPEAR"), ("9", "s1", "ACC_A")])
+        result = _load_primary_accessions(con, "s1")
+        assert "0" not in result
+        assert result["9"] == "ACC_A"
+
+    def test_different_sample_excluded(self, tmp_path):
+        from fillet.assembly_readiness import _load_primary_accessions
+        con = self._db(tmp_path, [("9", "s1", "ACC_A"), ("9", "s2", "ACC_B")])
+        result = _load_primary_accessions(con, "s1")
+        assert result["9"] == "ACC_A"
+
+    def test_empty_table_returns_empty_dict(self, tmp_path):
+        from fillet.assembly_readiness import _load_primary_accessions
+        con = self._db(tmp_path, [])
+        assert _load_primary_accessions(con, "s1") == {}

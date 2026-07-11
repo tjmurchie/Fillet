@@ -252,6 +252,10 @@ def get_assembly_candidates(
         # Load accession index if provided
         acc_sizes = _load_accession_sizes(accession_index_path) if accession_index_path else {}
 
+        # Primary reference accession per taxon (most-common best_subject_id among
+        # this taxon's directly-assigned reads) -- see _load_primary_accessions().
+        primary_accs = _load_primary_accessions(con, sample_id)
+
         candidates: List[AssemblyCandidate] = []
         for row in rows:
             metrics = json.loads(row["metrics_json"])
@@ -263,6 +267,7 @@ def get_assembly_candidates(
                 ref_mode=ref_mode,
                 thr=thr,
                 acc_sizes=acc_sizes,
+                primary_acc=primary_accs.get(row["taxid"]),
             )
             if cand is None:
                 continue
@@ -419,6 +424,47 @@ def _load_accession_sizes(path: str | Path) -> Dict[str, int]:
     return sizes
 
 
+def _load_primary_accessions(con: sqlite3.Connection, sample_id: str) -> Dict[str, str]:
+    """Return {taxid: most_common_best_subject_id} for reads directly assigned to
+    each taxon in this sample.
+
+    TaxonSummary (the `summary` table's metrics_json) never tracked a per-taxon
+    reference accession at all -- an earlier version of _assess_taxon() looked up
+    metrics.get("top_accession")/metrics.get("best_subject_id") directly on the
+    metrics_json blob, both of which are read_assignment-level (per-read) fields,
+    not TaxonSummary fields, so primary_accession was always None regardless of
+    real data. The accession has to be aggregated here, from read_assignment's
+    payload_json, the same place supplementary_report.py's read-stat aggregation
+    reads best_bitscore/best_pident/best_evalue from.
+
+    Picks the most frequent accession per taxon (the reference most of its reads
+    actually hit) rather than the first/last read's accession, since that is the
+    more meaningful choice for "which reference should I map against."
+    """
+    import json as _json
+    from collections import Counter
+
+    counts: Dict[str, Counter] = {}
+    try:
+        for r in con.execute(
+            "SELECT assigned_taxid, payload_json FROM read_assignment "
+            "WHERE sample_id=? AND assigned_taxid != '0'",
+            (sample_id,),
+        ):
+            taxid = r["assigned_taxid"]
+            try:
+                payload = _json.loads(r["payload_json"] or "{}")
+            except (_json.JSONDecodeError, TypeError):
+                continue
+            acc = payload.get("best_subject_id")
+            if acc:
+                counts.setdefault(taxid, Counter())[acc] += 1
+    except sqlite3.OperationalError:
+        return {}
+
+    return {taxid: ctr.most_common(1)[0][0] for taxid, ctr in counts.items() if ctr}
+
+
 def _kingdom_from_taxon_map(taxid: str, taxon_map: Dict) -> str:
     """Walk ancestors to determine kingdom."""
     _KINGDOM_TAXIDS = {
@@ -507,6 +553,7 @@ def _assess_taxon(
     ref_mode: str,
     thr: Dict,
     acc_sizes: Dict[str, int],
+    primary_acc: Optional[str] = None,
 ) -> Optional[AssemblyCandidate]:
     """Build an AssemblyCandidate for a single taxon, or None if excluded."""
     # NOTE: the fallback must be direct_hard_reads, NOT hard_reads --
@@ -535,8 +582,11 @@ def _assess_taxon(
     kingdom = _kingdom_from_taxon_map(taxid, taxon_map)
     genome_type = _genome_type_from_context(kingdom, ref_mode)
 
-    # Best accession (placeholder — pulled from top alignment if available)
-    primary_acc = metrics.get("top_accession") or metrics.get("best_subject_id") or None
+    # primary_acc is passed in by get_assembly_candidates() from
+    # _load_primary_accessions() (aggregated from read_assignment.payload_json --
+    # TaxonSummary/metrics_json never tracked a per-taxon reference accession at
+    # all, so an earlier version of this function's own metrics.get() lookup here
+    # was always None regardless of real data).
 
     # Genome size (for depth/breadth estimation)
     ref_size = _ref_genome_size(genome_type, kingdom, acc_sizes, primary_acc)
@@ -552,9 +602,16 @@ def _assess_taxon(
     mean_read_len = float(metrics.get("median_frag_len", 0) or 60)
     est_depth = (est_mappable * mean_read_len) / max(1, ref_size)
 
-    # Breadth estimate: n_covered_windows / expected_total_windows
-    # Window size ≈ ref_size / max_possible_windows; approximate 1 kb windows
-    window_size_est = 1_000  # 1 kb approximate
+    # Breadth estimate: n_covered_windows / expected_total_windows.
+    # n_covered_windows counts distinct 50 bp bins (relic_lca.py's own definition:
+    # "count of distinct (accession, 50bp-bin) pairs with >=1 read") -- the window
+    # size used here MUST match that, or est_breadth_pct is off by whatever ratio
+    # separates the two window sizes. An earlier version of this line used 1000 bp
+    # (~20x too large), which made total_windows_est ~20x too SMALL and therefore
+    # inflated est_breadth_pct by ~20x -- e.g. a taxon covering only 16 of 330 real
+    # 50bp windows in a 16,500bp mitogenome (4.8% true breadth) computed 100%
+    # breadth pre-fix, potentially misclassifying near-empty coverage as Tier D.
+    window_size_est = 50  # bp; must match relic_lca.py's n_covered_windows bin size
     total_windows_est = max(1, ref_size // window_size_est)
     est_breadth_pct = 100.0 * min(1.0, n_windows / total_windows_est)
 

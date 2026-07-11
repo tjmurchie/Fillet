@@ -27,8 +27,25 @@ _TIER_COLORS: Dict[str, str] = {
     "COMPETITIVE": "#9b59b6",
 }
 _TIER_ORDER = ["A", "B", "C", "D", "COMPETITIVE"]
-_KINGDOM_OPTIONS = ["All kingdoms", "Bacteria", "Archaea", "Eukaryota", "Viridiplantae", "Metazoa"]
-_GENOME_TYPE_OPTIONS = ["All types", "bacteria", "mito", "cp", "nuclear"]
+# Display labels shown in the dropdown, mapped to the real kingdom strings
+# assembly_readiness._kingdom_from_taxon_map() actually produces ("bacteria",
+# "archaea", "fungi", "plants", "animals", "eukaryotes", "other"). An earlier
+# version of this list used "Bacteria"/"Archaea" (wrong case) and "Eukaryota"/
+# "Viridiplantae"/"Metazoa" (NCBI clade names that the backend never emits at
+# all -- it maps those exact taxids to "animals"/"plants" strings instead), so
+# selecting almost any kingdom filter here always returned zero candidates.
+_KINGDOM_OPTIONS = ["All kingdoms", "Bacteria", "Archaea", "Fungi", "Plants", "Animals"]
+_KINGDOM_FILTER_MAP: Dict[str, str] = {
+    "Bacteria": "bacteria",
+    "Archaea": "archaea",
+    "Fungi": "fungi",
+    "Plants": "plants",
+    "Animals": "animals",
+}
+# Real genome_type values (assembly_readiness._genome_type_from_context()) are
+# "mito"/"chloroplast"/"bacteria"/"nuclear" -- an earlier version of this list
+# had "cp" instead of "chloroplast", which never matched any real candidate.
+_GENOME_TYPE_OPTIONS = ["All types", "bacteria", "mito", "chloroplast", "nuclear"]
 _MIN_TIER_OPTIONS = ["Any tier", "A only", "A or B", "A, B, or C"]
 _MIN_TIER_MAP = {
     "Any tier": "D",
@@ -231,7 +248,7 @@ class AssemblyPanel(QWidget):
         sample_id = None if sample_text == "All samples" else sample_text
 
         kingdom_text = self._kingdom_combo.currentText()
-        kingdom = None if kingdom_text == "All kingdoms" else kingdom_text
+        kingdom = _KINGDOM_FILTER_MAP.get(kingdom_text) if kingdom_text != "All kingdoms" else None
 
         gtype_text = self._genome_type_combo.currentText()
         genome_type = None if gtype_text == "All types" else gtype_text
@@ -324,12 +341,19 @@ class AssemblyPanel(QWidget):
         self._table.sortByColumn(4, Qt.AscendingOrder)  # sort by tier
 
     def _update_summary(self, candidates: list) -> None:
-        counts: Dict[str, int] = {t: 0 for t in _TIER_ORDER}
+        # AssemblyCandidate.tier is only ever "A"/"B"/"C"/"D"/"?" — a candidate
+        # flagged competitive keeps its A/B tier and sets competitive_flag=True
+        # instead (see _detect_competitive()), so "COMPETITIVE" must be counted
+        # from that flag, not from .tier.
+        counts: Dict[str, int] = {t: 0 for t in _TIER_ORDER if t != "COMPETITIVE"}
+        n_competitive = 0
         for c in candidates:
             if c.tier in counts:
                 counts[c.tier] += 1
+            if getattr(c, "competitive_flag", False):
+                n_competitive += 1
         for tier, lbl in self._tier_labels.items():
-            n = counts.get(tier, 0)
+            n = n_competitive if tier == "COMPETITIVE" else counts.get(tier, 0)
             label = "COMP" if tier == "COMPETITIVE" else f"Tier {tier}"
             lbl.setText(f"{label}: {n}")
 
