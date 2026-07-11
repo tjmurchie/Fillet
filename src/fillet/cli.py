@@ -258,8 +258,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     c.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
-        help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
-             "Auto-discovered from --blast-db-dir if not provided. "
+        help="SQLite order-diversity uniqueness index built by "
+             "`tools/build_uniweight_index.py` (or auto-built alongside the LAST DB as "
+             "<last_db_prefix>.uniqueness.db). Auto-discovered from --last-db-prefix if not "
+             "provided. Do NOT pass nt_accession_index.tsv.gz -- that is a separate, "
+             "plain-gzip accession-to-genome-size lookup, not a uniqueness index; passing it "
+             "here will not enable UniqWeight. "
              "Applies UniqWeight: per-alignment uniqueness weights reduce false positives from "
              "conserved loci shared across many taxa (e.g. plant cp genes, rRNA).",
     )
@@ -744,8 +748,11 @@ Example:
     met_clf.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false", default=True)
     met_clf.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
-        help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
-             "Auto-discovered from --blast-db-dir if not provided. "
+        help="SQLite order-diversity uniqueness index built by "
+             "`tools/build_uniweight_index.py` (or auto-built alongside the LAST DB as "
+             "<last_db_prefix>.uniqueness.db). Auto-discovered from --last-db-prefix / "
+             "--blast-db-dir if not provided. Do NOT pass nt_accession_index.tsv.gz -- that "
+             "is a separate accession-to-genome-size lookup, not a uniqueness index. "
              "Enables UniqWeight: downweights conserved-locus alignments to reduce FPs.",
     )
     met_clf.add_argument(
@@ -882,8 +889,11 @@ Example:
     bmet.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false", default=True)
     bmet.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
-        help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
-             "Auto-discovered from --blast-db-dir if not provided. "
+        help="SQLite order-diversity uniqueness index built by "
+             "`tools/build_uniweight_index.py` (or auto-built alongside the LAST DB as "
+             "<last_db_prefix>.uniqueness.db). Auto-discovered from --last-db-prefix / "
+             "--blast-db-dir if not provided. Do NOT pass nt_accession_index.tsv.gz -- that "
+             "is a separate accession-to-genome-size lookup, not a uniqueness index. "
              "Enables UniqWeight for all samples in the batch.",
     )
     bmet.add_argument(
@@ -1511,8 +1521,12 @@ Example run:
                         help="Skip merging all SQLite outputs at the end.")
     bt_clf.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
-        help="NT accession index (nt_accession_index.tsv.gz from `fillet update-taxonomy`). "
-             "Auto-discovered from --blast-db-dir if not provided. Enables UniqWeight.",
+        help="SQLite order-diversity uniqueness index built by "
+             "`tools/build_uniweight_index.py` (or auto-built alongside the LAST DB as "
+             "<last_db_prefix>.uniqueness.db). Auto-discovered from --last-db-prefix / "
+             "--blast-db-dir if not provided. Do NOT pass nt_accession_index.tsv.gz -- that "
+             "is a separate accession-to-genome-size lookup, not a uniqueness index. "
+             "Enables UniqWeight.",
     )
     bt_clf.add_argument(
         "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false",

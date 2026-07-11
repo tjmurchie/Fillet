@@ -111,7 +111,7 @@ samtools --version
 
 ```bash
 conda activate fillet
-fillet --version          # should print: Fillet 0.9.0-beta
+fillet --version          # should print: Fillet 0.9.0
 fillet gui --help         # should not raise ImportError
 ```
 
@@ -478,8 +478,14 @@ classification pass. Run `fillet batch --help` for the full current list.
 # Skip merging all SQLite outputs at the end:
 --no-merge                      # skip if you want to merge manually later
 
-# UniqWeight (requires --uniqueness-index):
---uniqueness-index /data/NCBI_NT/nt_accession_index.tsv.gz
+# UniqWeight (off by default; recommended way to enable it):
+--uniqweight                    # auto-discovers the SQLite uniqueness index built alongside
+                                 # the shared LAST DB (<last_db_prefix>.uniqueness.db).
+                                 # Only pass --uniqueness-index PATH directly if you built one
+                                 # separately with tools/build_uniweight_index.py -- do NOT
+                                 # point it at nt_accession_index.tsv.gz, that is a different
+                                 # file (accession-to-genome-size lookup) and silently will
+                                 # NOT enable UniqWeight.
 
 # Quick RELIC-LCA overrides (same flags as `fillet metagenome`/`fillet classify`):
 --min-composite-authenticity 0.20   # applied by default on every `fillet batch` run as of
@@ -799,10 +805,12 @@ implausible alternatives when evidence is ambiguous. It does **not** remove taxa
 output — it is a soft nudge, not a hard filter.
 
 > **FlyGuide dependency**: The palaeo queries (`--no-gbif` path) require FlyGuide, which is
-> part of the TackleBox suite. If FlyGuide is not installed, `fillet plausibility` will
+> part of the TackleBox suite. FlyGuide is a directory of standalone scripts invoked via
+> subprocess, not an importable Python package -- `import flyguide` will always fail even
+> when it's correctly installed. If FlyGuide is not found, `fillet plausibility` will
 > silently fall back to GBIF-only. Check with:
 > ```bash
-> python -c "import flyguide; print(flyguide.__version__)"
+> ls "${FLYGUIDE_DIR:-$HOME/software/TackleBox/FlyGuide}/gbif_query.py"
 > ```
 > If FlyGuide is unavailable or you prefer to skip the automated query entirely, create
 > the TSV manually (see "Manual TSV creation" below).
