@@ -3,7 +3,7 @@
 **For**: beta testers and new users  
 **Goal**: get you from raw FASTQ to classified results and a working GUI session  
 **Depth**: practical how-to, not theory — see [FILLET_MANUAL.md](../FILLET_MANUAL.md) for algorithm details  
-**Version**: 0.9.0-beta
+**Version**: 0.9.0
 
 ---
 
@@ -258,17 +258,20 @@ Fillet auto-enables `--poly-g-trim` for these platforms.
 | `bacteria-genome` | Bacteria-dominated samples (activated sludge, pure cultures) |
 
 ```bash
---mode mixed    # default recommendation
+--mode mixed    # recommended for most aDNA work (the literal default is `auto`, which applies
+                # no profile at all — just your explicit CLI flags / TOML config)
 ```
 
 ### Damage mode
 
 ```bash
---damage-mode ancient    # Uses aDNA-trained LAST substitution matrix (default)
---damage-mode modern     # Use for recent environmental samples (< 100 years)
+--damage-mode ancient    # Force damage-corrected scoring on for the whole sample
+--damage-mode modern     # Force it off — use for recent environmental samples (< 100 years)
+--damage-mode auto       # Default: auto-detects per-sample from mean observed damage score
+                         # during the first classification pass, no manual flag needed
 ```
 
-The ancient matrix reduces the penalty for C→T and G→A terminal mismatches — trained on real ancient DNA data — rather than penalising them as fully unexpected substitutions.
+Damage-corrected scoring reduces the penalty for C→T and G→A terminal mismatches — trained on real ancient DNA data — rather than penalising them as fully unexpected substitutions. `auto` is the actual CLI default and works well for most runs; set `ancient`/`modern` explicitly only if you know antiquity in advance or auto-detection misfires on a specific sample.
 
 ### Key optional flags
 
@@ -293,8 +296,10 @@ The ancient matrix reduces the penalty for C→T and G→A terminal mismatches �
 
 # LAST alignment:
 --last-min-score 150           # recommended for ancient DNA (default: LAST automatic — no Fillet default set)
---last-m 1000                  # recommended for full NT databases (default: LAST automatic = 10)
-                               # Use 10000 for small organelle-only databases; do not set > 1000 for large NT DBs
+--last-m 10000                 # raise ONLY for small reference DBs (organelles-only, marker-only)
+                               # to avoid missing self-hits at conserved positions (12S/16S rRNA, CO1)
+                               # do NOT raise this for full NT / large DBs — catastrophically slow
+                               # (default: LAST automatic = 10)
 
 # Skip specific stages if already done:
 --from-stage classify          # skip preprocessing + alignment; re-classify only
@@ -363,7 +368,7 @@ A ready-to-use example is in `examples/batch_metadata.tsv` in the Fillet directo
 | `material_category` | No | `discrete` / `mixed` / `environmental` | Auto-derived from `material_type` if blank |
 | `is_control` | Rec. | `TRUE` / `FALSE` | Mark all negative/positive controls `TRUE` |
 | `control_type` | Rec. if is_control | `field_negative`, `lab_negative_extraction`, `lab_negative_library`, `lab_positive` | Required when `is_control=TRUE`; Fillet calculates `blank_fraction` from these |
-| `sample_type` | No | `sample`, `extraction_blank`, `library_blank`, `field_blank`, `positive_ctrl` | Auto-derived from `is_control`+`control_type` if blank |
+| `sample_type` | No | `sample`, `extraction_blank`, `library_blank`, `field_blank`, `positive_ctrl`, or a specific material type (`coprolite`, `sediment`, `peat`, `dental_calculus`, `bone`, `permafrost` — treated as `sample`) | Auto-derived from `is_control`+`control_type` if blank |
 | `merged_sample` | No | any string | If two libraries should be merged before classification, give both the same non-empty `merged_sample` value |
 | `age_BP` | No | integer | Estimated age in years before present — used by `fillet plausibility` |
 | `age_uncertainty` | No | integer | ± years uncertainty on `age_BP` |
@@ -462,8 +467,8 @@ classification pass. Run `fillet batch --help` for the full current list.
                                  # plant-chloroplast | fungi-its | auto
 
 # LAST alignment tuning:
---last-m 1000                   # max seed matches per query position (use 10000 for small
-                                 # organelle-only DBs; never for full NT DBs)
+--last-m 10000                  # max seed matches per query position; raise ONLY for small
+                                 # organelle-only DBs (never for full NT DBs — catastrophically slow)
 --last-min-score 150            # recommended for ancient DNA
 
 # Cap sequences per taxon in the shared DB (prevents RAM overflow on large batches):
@@ -488,8 +493,7 @@ classification pass. Run `fillet batch --help` for the full current list.
                                  # NOT enable UniqWeight.
 
 # Quick RELIC-LCA overrides (same flags as `fillet metagenome`/`fillet classify`):
---min-composite-authenticity 0.20   # applied by default on every `fillet batch` run as of
-                                     # this release (previously silently inert for batch);
+--min-composite-authenticity 0.20   # applied by default on every `fillet batch` run;
                                      # override with 0 to disable
 --max-stack-concentration-filter 0.10   # bacteria-only batches only
 ```
@@ -586,19 +590,24 @@ Key tables inside (accessible via `sqlite3` if needed):
 | Table | Contents |
 |-------|---------|
 | `taxon` | All taxa in the NCBI lineage |
-| `taxon_summary` | Per-taxon classification statistics (one row per taxon × sample) |
+| `summary` | Per-taxon classification statistics (one row per taxid × sample_id); the numeric fields live in a `metrics_json` blob column, not as individual SQL columns — use `json_extract(metrics_json, '$.direct_reads')` or just read `taxon_summary.tsv` instead |
 | `read_assignment` | Per-read status, assigned taxon, posterior probability |
 | `read_fate_summary` | Funnel counts: how many reads at each pipeline stage |
 | `pipeline_params` | All RELIC-LCA parameters used in this run |
-| `fillet_meta` | Version, run date, sample list |
+| `sample_meta` | Per-sample metadata (age_BP, site_name, lat/long) |
+| `meta` | Key/value store: Fillet version, tool versions used |
+| `deconvolution` / `deconvolution_meta` | Species-level disambiguation results (Section 9) |
 
 ### `taxon_summary.tsv` — key columns
 
+Column headers are the literal `TaxonSummary` dataclass field names (`relic_lca.py`) — no renaming
+happens on write, so these are exactly what you'll see in the file / need to reference in a script:
+
 | Column | Description |
 |--------|-------------|
-| `taxon_name` | NCBI name |
-| `direct_reads` | Reads assigned directly here (not to a child) |
-| `cumulative_reads` | All reads at this node + descendants |
+| `name` | NCBI name |
+| `direct_hard_reads` | Reads assigned directly here (not to a child) |
+| `cumulative_hard_reads` | All reads at this node + descendants |
 | `direct_weighted_reads` | EM-refined count (may be fractional) |
 | `mean_damage_score` | Mean terminal C→T + G→A fraction (aDNA signal) |
 | `best_reference_breadth` | Fraction of best reference covered |
@@ -608,7 +617,7 @@ Key tables inside (accessible via `sqlite3` if needed):
 | `blank_fraction` | Reads also seen in negative controls / total reads |
 | `direct_conflicted_fraction` | Fraction of direct reads with evidence for multiple clades (near 1 at species = cross-species artefact) |
 | `eco_support` | TRUE if confirmed plausible by regional/palaeo database |
-| `quality_flags` | Pipe-separated warning flags |
+| `flags` | Pipe-separated warning flags |
 
 ---
 
@@ -1135,12 +1144,16 @@ and loads the database without any manual steps.
 # Export all reads that were not assigned (for BLAST, de novo assembly, etc.):
 fillet export-unassigned MySample.fillet --output unassigned.tsv
 
-# Filter by specific status:
-fillet export-unassigned MySample.fillet \
-    --status no_hit lca_broad novel \
-    --max-reads 50000 \
-    --output novel_reads.tsv
+# Limit how many rows are written:
+fillet export-unassigned MySample.fillet --max-reads 50000 --output unassigned.tsv
 ```
+
+> `--status` does an exact match against the raw `read_assignment.status` column, which for
+> most unclassified reads is the literal string `unclassified:no_candidate_hits` — other
+> outcomes (EM-demoted, rank-capped, LCA-too-broad) get compound strings with the taxon name
+> baked in (e.g. `assigned;rank_cap:unclassified(Bison priscus@species)`), so they're not
+> practical to filter on directly. Omitting `--status` (as above) is the normal way to use
+> this command; only pass it if you've inspected `read_assignment.status` yourself first.
 
 ### Software versions and methods text
 
@@ -1456,7 +1469,7 @@ below the authenticity threshold).
 
 **Check**:
 ```bash
-sqlite3 MySample.fillet "SELECT COUNT(*) FROM taxon_summary WHERE cumulative_reads > 0;"
+sqlite3 MySample.fillet "SELECT COUNT(*) FROM summary WHERE json_extract(metrics_json, '$.cumulative_hard_reads') > 0;"
 ```
 
 If this returns 0, the pipeline ran but produced no classifications. Common causes:
