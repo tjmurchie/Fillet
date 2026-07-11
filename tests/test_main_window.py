@@ -21,6 +21,7 @@ from fillet.gui.main_window import (  # noqa: E402
     TaxonDetailPanel,
     TaxaDataTable,
     _support_color,
+    _open_file_with_path_bar,
 )
 
 
@@ -97,3 +98,80 @@ class TestSupportColorDeadFlag:
         red = _support_color(["low_read_support"], 5)
         result = _support_color(["phylo_isolated"], 150)
         assert result.name() != red.name()
+
+
+class TestOpenFileDialogPasteFilterNoNameError:
+    """2026-07 finding, from Tyler's real GUI crash logs (~/.fillet/crashes):
+    _open_file_with_path_bar()'s nested _PasteFixFilter.eventFilter() raised
+    "NameError: cannot access free variable 'QEvent' where it is not
+    associated with a value in enclosing scope" on a real keypress, twice in
+    production weeks apart (crash_2026-06-22_11-20-03.txt,
+    crash_2026-07-08_12-46-26.txt). Root cause: Qt/QObject/QEvent were
+    re-imported locally inside this function even though they're already
+    module-level names (main_window.py's own top-of-file import) -- the
+    local re-import turned them into closure-cell free variables captured
+    by the nested class, and by the time Qt's event loop actually invoked
+    eventFilter() as a real callback (the installed filter/combo box
+    outlives this function's own local stack frame), the cell was empty.
+    Fixed by dropping the redundant local import so eventFilter() resolves
+    Qt/QEvent as ordinary module globals instead of a closure.
+
+    Note: a live QApplication.sendEvent() call made SYNCHRONOUSLY within the
+    same _open_file_with_path_bar() call (below) passes both before and
+    after the fix -- the real crash only manifested once Qt actually
+    invoked the callback well after this function's own local stack frame
+    had returned, a timing/frame-lifetime detail a synchronous test can't
+    force. The bytecode-level test below verifies the actual fixed
+    mechanism (QEvent/Qt no longer closure freevars) directly, and DOES
+    discriminate pre- vs post-fix.
+    """
+
+    def test_event_filter_no_longer_captures_qevent_qt_as_closures(self):
+        """The real, deterministic regression check: pre-fix, QEvent/Qt
+        were free variables (LOAD_DEREF closure cells) inside eventFilter();
+        post-fix they resolve as ordinary module globals (LOAD_GLOBAL),
+        which is what actually eliminates the frame-lifetime fragility."""
+        def find_nested(co, name):
+            for const in co.co_consts:
+                if hasattr(const, "co_name"):
+                    if const.co_name == name:
+                        return const
+                    found = find_nested(const, name)
+                    if found:
+                        return found
+            return None
+
+        ef = find_nested(_open_file_with_path_bar.__code__, "eventFilter")
+        assert ef is not None, "could not locate the nested eventFilter method"
+        assert "QEvent" not in ef.co_freevars
+        assert "Qt" not in ef.co_freevars
+        assert "QObject" not in ef.co_freevars
+        # And they must still be reachable, just as globals now
+        assert "QEvent" in ef.co_names
+        assert "Qt" in ef.co_names
+
+    def test_paste_filter_handles_real_ctrl_v_keypress_without_crashing(self):
+        from qtpy.QtWidgets import QComboBox, QFileDialog
+        from qtpy.QtCore import QTimer, QEvent, Qt
+        from qtpy.QtGui import QKeyEvent
+
+        captured = {}
+
+        def grab_and_close():
+            for w in QApplication.topLevelWidgets():
+                if isinstance(w, QFileDialog):
+                    combos = w.findChildren(QComboBox)
+                    if combos:
+                        look_in = combos[0]
+                        ev = QKeyEvent(QEvent.KeyPress, Qt.Key_V, Qt.ControlModifier)
+                        try:
+                            QApplication.sendEvent(look_in, ev)
+                        except Exception as exc:  # pragma: no cover - failure path
+                            captured["error"] = exc
+                    w.reject()
+                    return
+
+        QTimer.singleShot(50, grab_and_close)
+        _open_file_with_path_bar(None, "Test", "/tmp", "All (*)")
+
+        assert "error" not in captured, f"eventFilter raised: {captured.get('error')!r}"

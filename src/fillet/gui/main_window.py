@@ -5099,7 +5099,20 @@ def _open_file_with_path_bar(parent, title: str, start_dir: str, filter_str: str
     try:
         from qtpy.QtWidgets import QComboBox, QCompleter, QApplication
         from qtpy.QtWidgets import QFileSystemModel
-        from qtpy.QtCore import QDir, Qt, QObject, QEvent
+        from qtpy.QtCore import QDir
+        # Qt/QObject/QEvent are already imported at module level (top of this
+        # file) -- do NOT re-import them locally here. A local re-import
+        # shadows the module globals with closure-cell variables captured by
+        # the nested _PasteFixFilter class below; twice in production
+        # (crash_2026-06-22_11-20-03.txt, crash_2026-07-08_12-46-26.txt) this
+        # produced "NameError: cannot access free variable 'QEvent' where it
+        # is not associated with a value in enclosing scope" the moment
+        # eventFilter() fired on a real keypress -- the underlying Qt
+        # QComboBox (and its installed event filter) outlives this
+        # function's own local Python frame, and by the time Qt calls back
+        # into eventFilter() the closure cell is empty. Using the stable
+        # module-level names via a normal global lookup instead of a local
+        # closure removes the fragility entirely.
 
         combos = dlg.findChildren(QComboBox)
         if combos:
