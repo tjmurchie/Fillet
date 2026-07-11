@@ -997,7 +997,7 @@ external software (e.g. BWA, Bowtie2, SPAdes, Unicycler).
 > **Important**: Fillet classifies a conservative subset of reads that would actually
 > map in a direct alignment (conserved regions get LCA-elevated). Fillet estimates
 > true mappable coverage using genome-type-specific correction factors:
-> mito ×2.5, chloroplast ×3.0, bacteria ×4.0, nuclear ×7.0.
+> mito ×2.0, chloroplast ×3.0, bacteria ×2.5, nuclear ×7.0.
 > These are preliminary estimates — calibrate with your own mapping data.
 
 ```bash
@@ -1009,12 +1009,18 @@ what genome types can/cannot be assessed given the database used.
 
 ### Tier meanings
 
-| Tier | Criteria | Interpretation |
+Thresholds are genome-type-specific (mito/chloroplast/bacteria/nuclear each have their
+own values — bacteria in particular needs deeper coverage than mito/chloroplast since
+whole genomes are much larger). Tier order is A < B < C < D for filtering purposes
+(`--min-tier` accepts any of them), but **D is not "worse than C"** — it is a distinct,
+rarer category for exceptionally well-covered taxa (mostly bacteria in aDNA datasets):
+
+| Tier | Criteria (mito / bacteria shown as examples — see `--threshold` below for the rest) | Interpretation |
 |------|----------|----------------|
-| A | ≥50 direct reads (mito) or ≥200 (bacteria); ≥8 windows; stk ≤ 0.50 | Strong candidate for assembly |
-| B | ≥15 reads (mito) or ≥50 (bacteria); ≥3 windows | Partial coverage — try assembly; may need enrichment |
-| C | Below B thresholds | Low coverage — unlikely to assemble well |
-| D | Very few reads | Detect-only; not suitable for assembly |
+| A | ≥50 direct reads, ≥8 windows, stk ≤ 0.50 (mito) — or ≥200 reads, ≥30 windows, stk ≤ 0.30 (bacteria) | Strong candidate for assembly |
+| B | ≥15 reads, ≥3 windows (mito) — or ≥50 reads, ≥8 windows (bacteria) | Partial coverage — try assembly; may need enrichment |
+| C | Below B thresholds but has some direct reads | Low coverage — unlikely to assemble well |
+| D | Very high estimated depth (≥20×) AND breadth (≥80% mito/chloroplast, ≥70% bacteria, ≥50% nuclear) | De novo assembly viable, not just reference-mapped — rare in aDNA, mostly seen in well-preserved bacterial genomes |
 | COMPETITIVE | Two+ species in same genus, both Tier A/B, conflict_frac > 0.30 | Do not assemble independently — reads are ambiguous between species |
 
 ### Filter and export
@@ -1027,10 +1033,11 @@ fillet assembly-candidates MySample.fillet \
     --format tsv \
     --output assembly_candidates.tsv
 
-# Adjust thresholds (use your own reference mapping data to calibrate):
+# Adjust thresholds (use your own reference mapping data to calibrate).
+# Format is genome_type.key=value (dot-separated, NOT underscore):
 fillet assembly-candidates MySample.fillet \
-    --threshold mito_tier_a_reads=100 \
-    --threshold mito_tier_a_windows=15
+    --threshold mito.tier_a_reads=100 \
+    --threshold mito.tier_a_windows=15
 ```
 
 The same table is available in the GUI under **Analysis → Assembly Candidates**.
@@ -1047,33 +1054,49 @@ diagnosing why reads were not classified.
 fillet read-fate results/MySample/Libraries/MySample.fillet
 ```
 
-Output shows a funnel table:
+Output shows a funnel table, grouped by pipeline stage. Stages are **preprocessing**
+(dedup/adapter/length drops — count-only, individual read names are not tracked),
+**screening** (informational only — KrakenUniq/Kraken2 pre-filter stats; reads are
+NOT dropped at this stage, everything still gets aligned against the LAST DB), and
+**classification** (RELIC-LCA's own per-read outcome — fully traceable by read name
+via `fillet export-unassigned`):
 
 ```
-Stage          Fate                   Reads      % input   % stage
-─────────────────────────────────────────────────────────────────
-input          input             10,000,000     100.0%
-preprocessing  dedup_removed      3,200,000      32.0%     32.0%
-preprocessing  adapter_removed       45,000       0.5%      0.7%
-preprocessing  length_filtered       12,000       0.1%      0.2%
-alignment      no_hit             1,200,000      12.0%     17.6%
-alignment      novel                150,000       1.5%      2.2%   ← aligned but unclassifiable
-classification assigned           4,800,000      48.0%     70.4%
-classification em_demoted           350,000       3.5%      5.1%
-classification lca_broad            243,000       2.4%      3.6%
-classification rank_capped           0
+Stage           Fate                                    Reads      % of input
+────────────────────────────────────────────────────────────────────────────
+preprocessing   Input reads                         10,000,000        100.0%
+preprocessing   Dropped: PCR duplicates               3,200,000         32.0%
+preprocessing   Dropped: adapter contamination           45,000          0.5%
+preprocessing   Dropped: too short                       12,000          0.1%
+preprocessing   Passed preprocessing                  6,743,000         67.4%
+classification  Classified (assigned taxon)           4,800,000         48.0%
+classification  Unclassified: no candidate hits       1,200,000         12.0%
+classification  Unclassified: EM demoted                350,000          3.5%
+classification  Unclassified: LCA too broad             243,000          2.4%
+classification  Unclassified: above rank cap                  0          0.0%
+────────────────────────────────────────────────────────────────────────────
+FINAL ASSIGNED:                                       4,800,000         48.0%
+NOVEL / UNKNOWN (aligned but unclassified):             793,000          7.9%
 ```
 
 > **Note**: preprocessing drop counts (dedup/adapter/length) are available only for samples
 > run with Fillet v0.9.0 or later (requires `pipeline_summary.json` in `RunData/<sample>/`).
-> Older samples show classification-stage counts only.
+> Older samples show classification-stage counts only. The real CLI output is a boxed
+> table (`fillet read-fate --format table`, the default); TSV/JSON are also available
+> via `--format tsv`/`--format json`.
 
 The `novel` category — reads that aligned to the database but could not be classified —
-are candidates for unknown organisms. Export them for BLAST or de novo analysis:
+are candidates for unknown organisms. Export all unassigned reads (this includes the
+novel/aligned-but-unclassified set) for BLAST or de novo analysis:
 
 ```bash
-fillet export-unassigned MySample.fillet --status novel --output novel_reads.tsv
+fillet export-unassigned MySample.fillet --output novel_reads.tsv
 ```
+
+> `novel` itself is not a literal `--status` value you can filter on directly — it's a
+> derived count (aligned reads minus assigned minus no-candidate-hits). Omitting
+> `--status` exports every unassigned read; use `--status` only if you already know the
+> exact status string stored for the reads you want (see `fillet export-unassigned --help`).
 
 The same table is available in the GUI under **Analysis → Read Fate**.
 
