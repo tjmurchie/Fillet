@@ -911,6 +911,8 @@ Two related parameters prevent a single over-represented genus from dominating t
 
 The practical effect: if a read aligns to *Bison bison* (bitscore 120) and *Bison bonasus* (bitscore 115), both are retained (115/120 = 95.8% > 90% threshold). Their combined signal pulls the LCA to *Bison* genus — the correct resolution when both are plausible. However, *Bison priscus* at bitscore 60 would be excluded (60/120 = 50% < 90%), preventing low-quality hits from muddying the genus-level signal.
 
+**Damage-adjusted consistency (fixed 2026-07):** For ancient reads, the 90% threshold above must be computed on the *same* bitscore basis as Step 1's top-level candidate filter (Section 8.2), which itself uses the damage-adjusted bitscore for ancient reads (Section 8.3) — not raw bitscore. An earlier version of `_candidate_hits()` mixed the two: the top-level filter used damage-adjusted scores while the genus soft-cap's 90%-of-best comparison used raw bitscore. This meant a true-source species whose *raw* bitscore was suppressed by real terminal damage could clear the top-level filter (via damage adjustment) only to be immediately dropped again by the genus tie-break (which compared it against an undamaged sister species on raw bitscore) — producing a confidently wrong species call to the sister species instead of the correct genus-level LCA pull. Both comparisons now use one `rank_score` computed once per read (damage-adjusted for ancient reads, raw otherwise); downstream per-hit scoring (Section 8.6) still uses raw bitscore regardless.
+
 ### 8.6 Step 5: Per-Hit Scoring (_base_score)
 
 After filtering, each surviving hit is assigned a composite score that combines multiple evidence dimensions:
@@ -1065,7 +1067,7 @@ blank_fraction = (negative_sample_weighted_reads) / (sample_weighted_reads + neg
 
 A taxon with blank_fraction > 0.5 is suspected to be a reagent contaminant: it is more abundant in the blank controls than in the sample itself. Such taxa receive a `user_contaminant` flag and are down-ranked to authenticity tier 0 (✕).
 
-This metric requires that blank/negative control samples be labelled in the sample metadata (with type `negative` in the sample filter panel, or via the `--negative-samples` flag in CLI runs). It is one of the strongest signals of contamination available.
+This metric requires that blank/negative control samples be labelled in the batch metadata sheet's `is_control`/`control_type` columns (`is_control=TRUE`, with `control_type` one of `field_negative`/`lab_negative_extraction`/`lab_negative_library`/`lab_positive`) — there is no separate `--negative-samples` CLI flag. It is one of the strongest signals of contamination available.
 
 ### 8.14 The Giraffe Example: LCA Pulling at Different Levels
 
