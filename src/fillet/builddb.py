@@ -1224,8 +1224,25 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     if any(kw in tl for kw in _SCAFFOLD_EXCLUDE_KW):
         return (8, "skip")
 
-    # Tier 1: Organelle genomes (NC_* with organelle keyword in title)
-    if _NC_PREFIX.match(acc) and any(kw in tl for kw in _ORGANELLE_KW):
+    # Tier 1: Organelle genomes. NC_* accessions with an organelle keyword
+    # qualify unconditionally (RefSeq's own curation is the quality signal).
+    # A non-RefSeq accession ALSO qualifies if the title explicitly says the
+    # sequence is a COMPLETE genome/sequence (reusing _NUCLEAR_COMPLETE_KW,
+    # the same "complete genome"/"complete sequence"/etc. tokens Tier 2 uses
+    # for nuclear/bacterial genomes) -- real DDBJ/GenBank-only mitogenome
+    # accessions with no RefSeq NC_ mirror (common for non-model taxa, e.g.
+    # AP009156.1/AB038556.1 titled "...mitochondrial DNA, complete genome")
+    # were previously demoted to tier 5 "gbl" purely for lacking the NC_
+    # prefix -- both competing for the wrong cap AND bypassing
+    # organelle_max_length/plastid_max_length's NUMT/chimera safety ceiling
+    # entirely (gbl has no length ceiling). Requiring the explicit "complete"
+    # keyword (not just any organelle-keyword substring) for the non-NC_
+    # path keeps partial/fragment organelle titles (e.g. a partial COI gene
+    # mentioning "mitochondrial") out of tier 1 -- those still correctly
+    # fall through to the Tier 4 barcode check below.
+    if any(kw in tl for kw in _ORGANELLE_KW) and (
+        _NC_PREFIX.match(acc) or any(kw in tl for kw in _NUCLEAR_COMPLETE_KW)
+    ):
         subtype = "plastid" if ("chloroplast" in tl or "plastid" in tl or "plastome" in tl) else "mito"
         return (1, subtype)
 

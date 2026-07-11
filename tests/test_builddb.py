@@ -1313,6 +1313,45 @@ class TestClassifySequenceTier:
         assert tier == 1
         assert sub == "plastid"
 
+    def test_non_refseq_complete_mitogenome_is_tier1_not_tier5(self):
+        """2026-07 audit finding (RefKing 3rd-pass deep review): a real
+        DDBJ/GenBank-only mitogenome accession with no RefSeq NC_ mirror
+        (common for non-model taxa) but an explicit "complete genome" title
+        was demoted to tier 5 "gbl" purely for lacking the NC_ prefix --
+        both competing for the wrong cap AND bypassing organelle_max_length's
+        NUMT/chimera safety ceiling entirely (gbl has none)."""
+        tier, sub = classify_sequence_tier("AP009156.1", 16500, "Some species mitochondrial DNA, complete genome")
+        assert tier == 1
+        assert sub == "mito"
+
+    def test_non_refseq_complete_chloroplast_is_tier1_not_tier5(self):
+        tier, sub = classify_sequence_tier("KX123456.1", 150000, "Some plant chloroplast, complete genome")
+        assert tier == 1
+        assert sub == "plastid"
+
+    def test_partial_non_refseq_mito_fragment_not_promoted_to_tier1(self):
+        """Regression guard: a non-NC_ accession that merely MENTIONS
+        "mitochondrial" without an explicit "complete genome"/"complete
+        sequence" title must NOT be promoted to tier 1 just because it has
+        an organelle keyword -- partial/fragment organelle sequences (here,
+        a partial COI barcode gene) should still fall through to the Tier 4
+        barcode check, not jump the whole tiering system."""
+        tier, sub = classify_sequence_tier(
+            "AB999999.1", 658,
+            "Some species mitochondrial cytochrome oxidase subunit I gene, partial cds",
+        )
+        assert tier == 4
+        assert sub == "barcode"
+
+    def test_generic_non_refseq_mito_mention_not_promoted_to_tier1(self):
+        """A bare "mitochondrion" mention with no "complete genome" wording
+        and no barcode keyword is ambiguous (could be partial) and should
+        NOT jump to tier 1 -- falls through to tier 5 "gbl" like any other
+        unclassified long GenBank sequence, same as before this fix."""
+        tier, sub = classify_sequence_tier("AB888888.1", 1200, "Some species mitochondrion")
+        assert tier == 5
+        assert sub == "gbl"
+
     def test_bacterial_complete_genome_tier2(self):
         tier, sub = classify_sequence_tier("NC_000913", 4641652, "Escherichia coli str. K-12 substr. MG1655, complete genome")
         assert tier == 2
