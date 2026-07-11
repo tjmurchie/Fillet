@@ -1621,6 +1621,54 @@ def test_candidate_hits_ancient_includes_damage_suppressed_hit():
     assert "13" in ancient_taxids
 
 
+def test_genus_soft_cap_tiebreak_uses_damage_adjusted_score_for_ancient_reads():
+    """2026-07 audit finding: the top-level top_bitscore_fraction filter used
+    damage-adjusted bitscore for ancient reads (rescuing a damage-suppressed
+    true-source hit), but the genus-level soft-cap tie-break immediately
+    downstream compared RAW bitscore only -- so a hit the top-level filter
+    had just rescued via damage adjustment could still be silently dropped
+    moments later by the genus cap, if a same-genus sister species happened
+    to score higher on raw (undamaged) bitscore. With max_hits_per_genus=1
+    (the default), this meant the read would be confidently (and wrongly)
+    assigned to the undamaged sister species instead of correctly pulling
+    to the shared genus (or at minimum keeping the true source as a
+    candidate) -- exactly the failure mode the damage-adjustment machinery
+    exists to prevent."""
+    from fillet.taxonomy import Taxonomy, Taxon
+    from fillet.io import Hit
+
+    taxa = {
+        "1":   Taxon(taxid="1",   parent="1",  rank="root",    name="root"),
+        "10":  Taxon(taxid="10",  parent="1",  rank="genus",   name="Genus"),
+        "100": Taxon(taxid="100", parent="10", rank="species", name="SpeciesX_true_source"),
+        "200": Taxon(taxid="200", parent="10", rank="species", name="SpeciesY_undamaged_sister"),
+    }
+    taxonomy = Taxonomy(taxa=taxa, root_taxid="1")
+    clf = SmartLCAClassifier(taxonomy, {})
+
+    # True source X: damaged at the 5' end (2 C->T mismatches), raw bitscore
+    # suppressed to 65; damage-adjusted = 65 + 2*8.0 (default correction) = 81.
+    qseq_x = "TTACGTACGTACGTACGTACGTACGTACGT"
+    sseq_x = "CCACGTACGTACGTACGTACGTACGTACGT"
+    hit_x = _make_damaged_hit("100", 65.0, qseq_x, sseq_x)
+
+    # Undamaged sister species Y in the same genus: raw bitscore 100 (higher
+    # than X's raw 65, but lower than X's damage-adjusted 81 is irrelevant --
+    # the point is Y must not silently out-compete X at the genus tie-break
+    # once X has already been rescued into the candidate set).
+    hit_y = _make_hit("200", 100.0)
+
+    candidates = clf._candidate_hits([hit_x, hit_y], is_ancient=True)
+    taxids = {h.taxid for h in candidates}
+
+    assert "100" in taxids, (
+        "true damage-suppressed source (X) was dropped by the genus soft-cap "
+        "tie-break comparing raw bitscore instead of the same damage-adjusted "
+        "score the top-level filter had just used to rescue it"
+    )
+    assert "200" in taxids
+
+
 def test_classify_read_ancient_damage_fixes_wrong_tribe_assignment():
     """With damage_mode='ancient', a read that would be wrongly assigned to a competing
     same-family taxon (Tamias scenario) is instead assigned to the correct clade when the

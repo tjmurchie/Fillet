@@ -984,16 +984,29 @@ class RelicLCAClassifier:
         if not passed:
             return []
         passed.sort(key=lambda x: x.bitscore, reverse=True)
+        # rank_score is the score used for EVERY threshold/tie-break comparison in
+        # this function (top-level top_bitscore_fraction filter AND the genus
+        # soft-cap tie-break below) -- both must use the SAME score, or a hit that
+        # the top-level filter rescues via damage-adjustment can still be dropped
+        # moments later by the genus tie-break comparing against raw bitscore.
+        # Concretely: true species X (raw bitscore suppressed by real terminal
+        # C->T/G->A damage, adjusted score clears the top-level threshold) sharing
+        # a genus with an undamaged sister species Y that scores higher on RAW
+        # bitscore -- X would incorrectly lose to Y at the genus soft-cap even
+        # though the top-level filter had just confirmed X as a genuine candidate,
+        # producing a confidently wrong species call instead of the correct
+        # genus-level LCA pull (2026-07 audit finding).
         if is_ancient:
             # Use damage-adjusted bitscores for threshold computation so that hits
             # whose raw bitscore is suppressed only by terminal C→T/G→A damage
             # mismatches are not excluded from the candidate set.  The adjusted score
             # is used for filtering only; downstream scoring still uses raw bitscore.
-            adj_bits = [self._damage_adjusted_bitscore(h) for h in passed]
-            max_bits = max(adj_bits)
+            rank_score = {id(h): self._damage_adjusted_bitscore(h) for h in passed}
+            max_bits = max(rank_score.values())
             threshold = max_bits * self._top_bitscore_frac
-            candidates = [h for h, ab in zip(passed, adj_bits) if ab >= threshold]
+            candidates = [h for h in passed if rank_score[id(h)] >= threshold]
         else:
+            rank_score = {id(h): h.bitscore for h in passed}
             max_bits = passed[0].bitscore
             threshold = max_bits * self._top_bitscore_frac
             candidates = [h for h in passed if h.bitscore >= threshold]
@@ -1016,12 +1029,15 @@ class RelicLCAClassifier:
         # At species-discriminating loci the sister falls below the tbf threshold and is
         # excluded normally, so genuine species-level assignments are preserved.
         if self._max_hits_per_genus > 0:
-            # First pass: find best bitscore within each genus
+            # First pass: find the best rank_score within each genus (same score
+            # basis as the top-level filter above -- damage-adjusted for ancient
+            # reads, raw otherwise -- see the note at the top of this function).
             genus_best_bits: Dict[str, float] = {}
             for h in candidates:
                 genus = self._genus_ancestor(h.taxid)
-                if genus not in genus_best_bits or h.bitscore > genus_best_bits[genus]:
-                    genus_best_bits[genus] = h.bitscore
+                score = rank_score[id(h)]
+                if genus not in genus_best_bits or score > genus_best_bits[genus]:
+                    genus_best_bits[genus] = score
             per_genus: Dict[str, int] = {}
             genus_deduped = []
             for h in candidates:
@@ -1031,7 +1047,7 @@ class RelicLCAClassifier:
                 # Soft tie-break: admit hits tied with the genus best even past the hard cap
                 within_genus_tbf = (
                     self._genus_soft_cap_tbf
-                    and h.bitscore >= genus_best_bits[genus] * self._top_bitscore_frac
+                    and rank_score[id(h)] >= genus_best_bits[genus] * self._top_bitscore_frac
                 )
                 if within_hard_cap or within_genus_tbf:
                     genus_deduped.append(h)
