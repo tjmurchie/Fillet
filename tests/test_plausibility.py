@@ -35,10 +35,25 @@ class TestLonCenter:
 
 class TestBboxToRegionName:
     def test_beringian_coastal_site_resolves_to_beringia(self):
-        """A site straddling the dateline near Chukotka/western Alaska --
-        exactly where real Beringian archaeology sites sit -- must resolve
-        to "beringia", not some other named region."""
-        region = _bbox_to_region_name((170.0, 63.0, -165.0, 70.0))
+        """A site near the dateline on the Alaska side (both endpoints
+        negative -- does NOT itself straddle the antimeridian, unlike the
+        "beringia" table entry) must resolve to "beringia", not some other
+        named region.
+
+        NOTE: an earlier version of this test used (170, 63, -165, 70) --
+        a query bbox that ALSO straddles the antimeridian, in the same
+        min>max convention as the "beringia" table entry itself. An
+        independent verification pass caught that this doesn't actually
+        discriminate old vs. new behavior: under the pre-fix naive-midpoint
+        code, that query's own distorted center (~2.5 deg) coincidentally
+        lands close to the table entry's own distorted center (~5 deg), so
+        it resolves to "beringia" even WITHOUT the fix -- a false-negative
+        regression guard. This bbox (both endpoints negative, no crossing)
+        genuinely resolves to "north_america" under the old naive-midpoint
+        code and only resolves to "beringia" once _lon_center is applied to
+        the table entries.
+        """
+        region = _bbox_to_region_name((-179.0, 60.0, -170.0, 65.0))
         assert region == "beringia"
 
     def test_mainland_yukon_bbox_still_resolves_to_north_america(self):
