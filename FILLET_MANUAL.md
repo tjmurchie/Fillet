@@ -1579,10 +1579,12 @@ PERMANOVA, ANOSIM, and betadisper are computed in a background thread and displa
 Merges two or more `.fillet` files into a single `.fltcomp` comparison database. After merging, all samples appear in the GUI simultaneously and can be compared in the tree view.
 
 ```bash
-fillet merge sample_a.fillet sample_b.fillet -o comparison.fltcomp
+fillet merge --input sample_a.fillet sample_b.fillet --output comparison.fltcomp
 # Legacy .viewer.sqlite files also accepted
-fillet merge sample_a.viewer.sqlite sample_b.viewer.sqlite -o merged.fltcomp
+fillet merge --input sample_a.viewer.sqlite sample_b.viewer.sqlite --output merged.fltcomp
 ```
+
+`--input`/`-i` and `--output`/`-o` are both required flags — the input files are not accepted as bare positional arguments (an earlier version of this manual showed them that way, which argparse would reject).
 
 `fillet merge` uses `INSERT OR IGNORE` semantics: the first database's taxonomy wins for any conflicting taxid. This means the database loaded first defines the canonical taxonomic tree for the merged file. The order of input files matters for consistency across multiple merge operations.
 
@@ -1625,13 +1627,12 @@ Exports all unclassified reads from a `.fillet` database as a TSV file.
 ```bash
 fillet export-unassigned sample.fillet                        # all unassigned reads → stdout
 fillet export-unassigned sample.fillet -o unassigned.tsv      # write to file
-fillet export-unassigned sample.fillet --status no_hits lca_broad  # filter by status
 fillet export-unassigned sample.fillet --max-reads 10000      # cap output size
 ```
 
 Output columns: `read_id`, `sample_id`, `status`, `reason`, `read_len`, `top_hit_accession`, `top_hit_bitscore`, `top_hit_identity`, `top_hit_taxid`, `top_hit_taxname`, `read_sequence`.
 
-Status codes: `no_hits` (no BLAST/LAST hits), `lca_broad` (LCA above rank cap), `em_demoted` (posterior below threshold after EM), `rank_capped` (kingdom-level LCA above allowed rank), `contaminants` (manually marked).
+**`--status` filtering (corrected — an earlier version of this manual listed fixed enum-style status codes that do not exist)**: `--status` does an exact match against the raw `read_assignment.status` column. The two simple values are `assigned` (excluded by default already, since this command only exports non-`assigned` reads) and `unclassified:no_candidate_hits` (no hit passed filtering). Everything else is a semicolon-appended compound string with dynamic content baked in — e.g. `assigned;conflicted_cross_clade`, `assigned;em_coherence_lift:unclassified(lca_too_broad:TAXON_NAME)`, `assigned;rank_cap:unclassified(TAXON_NAME@rank)` — which makes `--status` impractical to use directly for most outcomes besides the no-candidate-hits case. In practice, omit `--status` (as in the examples above) and inspect the `status` column in the output instead.
 
 ### 12.5 `fillet migrate-output`
 
@@ -1756,19 +1757,21 @@ Analyses the current classification results and tiers each organism by estimated
 
 | Genome type | Correction factor | Rationale |
 |-------------|------------------|-----------|
-| Mitochondrial | 2.5× | High copy number + conserved regions classified higher |
-| Chloroplast | 3.0× | Highly conserved IR and SSC regions |
-| Bacterial genome | 4.0× | Conserved housekeeping genes classified to genus |
-| Nuclear (eukaryote) | 7.0× | Only organelles used for classification; nuclear reads discarded |
+| Mitochondrial | 2.0× | Empirical median from the Gargammel v0.9 benchmark (2 animal taxa) |
+| Chloroplast | 3.0× | Limited data; kept conservative |
+| Bacterial genome | 2.5× | Empirical median ~1.3×; 2.5× includes a preprocessing buffer |
+| Nuclear (eukaryote) | 7.0× | Rough estimate; highly variable (20–1000× range observed in the benchmark) |
 
-**Tiers**:
+(Corrected 2026-07 — an earlier version of this manual had mito and bacterial genome swapped and wrong: 2.5×/4.0× instead of the actual 2.0×/2.5×; chloroplast/nuclear were already correct.)
+
+**Tiers**: Tier order (A–D) is for `--min-tier` filtering purposes only, NOT a quality ranking — D is a distinct "exceptionally well covered" category, not "worse than C" or "detection-only."
 
 | Tier | Criteria | Interpretation |
 |------|----------|----------------|
 | A | ≥50 direct reads (mito) or ≥200 (bacteria); ≥8 distinct reference windows; stk ≤ 0.50 | High-confidence assembly candidate |
 | B | ≥15 (mito) or ≥50 (bacteria); ≥3 windows | Partial coverage — worth attempting |
 | C | Below B thresholds | Low coverage; de novo unlikely to succeed |
-| D | Very few reads | Detection only — not suitable for assembly |
+| D | Very high estimated depth (≥20×) AND breadth (genome-type-specific threshold) | De novo assembly viable, not just reference-mapped — rare in aDNA, mostly seen in well-preserved bacterial genomes. Corrected 2026-07 — an earlier version of this manual described Tier D backwards ("very few reads... detection only"), which is the opposite of what the code actually assigns. |
 | COMPETITIVE | Two or more species in the same genus are both Tier A/B and have `direct_conflicted_fraction` > 0.30 | Do not assemble independently; reads are ambiguous between species |
 
 ```bash
@@ -1793,21 +1796,21 @@ Produces a per-stage funnel table showing where every read went from raw input t
 fillet read-fate results/MySample/Libraries/MySample.fillet
 ```
 
-**Output stages**:
+**Output stages** (corrected 2026-07 — an earlier version of this manual invented a nonexistent "alignment" stage and several fate names that don't match `read_fate.py`'s real vocabulary; there are only two real stages, preprocessing and classification):
 
 | Stage | Fate categories |
 |-------|----------------|
-| input | Total reads entering preprocessing |
-| preprocessing | dedup_removed, adapter_removed, length_filtered, qc_failed |
-| alignment | no_hit (no alignment above threshold), novel (aligned but unclassifiable) |
-| classification | assigned (classified to a taxon), em_demoted (demoted by EM), lca_broad (LCA too high to be informative), rank_capped (exceeded max rank) |
+| preprocessing | `input`, `dropped_dedup`, `dropped_adapter`, `dropped_short`, `dropped_quality`, `passed_preprocessing` |
+| classification | `assigned`, `unclassified_no_hits`, `unclassified_em_demoted`, `unclassified_lca_broad`, `unclassified_rank_capped`, `unclassified_other`, `contamination_flagged` |
+
+`novel` is not a per-read fate at all — it is a derived totals-only value (`classify_total − assigned − unclassified_no_hits`), shown only in the funnel's summary row.
 
 > **Note**: preprocessing drop counts (dedup/adapter/length) are available only for samples run with Fillet v0.9.0 or later, which writes a `pipeline_summary.json` file. Older samples show classification-stage counts only.
 
-The `novel` fate category — reads that aligned to the database but could not be classified — are candidates for unknown organisms. Export them for BLAST or de novo analysis:
+The `novel` figure — reads that aligned to the database but could not be classified — represents candidates for unknown organisms. Export unclassified reads for BLAST or de novo analysis (there is no `--status novel` value to filter on; omit `--status` to export everything unassigned):
 
 ```bash
-fillet export-unassigned MySample.fillet --status novel --output novel_reads.tsv
+fillet export-unassigned MySample.fillet --output novel_reads.tsv
 ```
 
 The read fate view is also available in the GUI under **Analysis → Read Fate**.
