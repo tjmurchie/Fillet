@@ -88,58 +88,61 @@ def build_metadata(db_path: str) -> Dict:
         con.row_factory = sqlite3.Row
         cur = con.cursor()
 
-        # Schema version
+        # Real .fillet schema (viewer_sqlite.py): key/value "meta" table
+        # (not "fillet_meta"), per-(taxid,sample_id) "summary" table with
+        # metrics packed into a metrics_json TEXT column (not "taxon_summary"
+        # with a "hard_reads" SQL column), and "read_assignment" singular
+        # (not "read_assignments"). Every query below used to reference a
+        # table name that has never existed in a real Fillet database.
+        root_taxid = None
         try:
-            row = cur.execute(
-                "SELECT value FROM fillet_meta WHERE key='schema_version'"
-            ).fetchone()
-            if row:
-                meta["schema_version"] = row[0]
+            rows = cur.execute("SELECT key, value FROM meta").fetchall()
+            kv = {r[0]: r[1] for r in rows}
+            meta["schema_version"] = kv.get("schema_version")
+            if "samples" in kv:
+                meta["samples"] = json.loads(kv["samples"])
+            root_taxid = kv.get("root_taxid")
         except sqlite3.OperationalError:
             pass
 
-        # Sample list
-        try:
-            rows = cur.execute(
-                "SELECT DISTINCT sample_id FROM taxon_summary ORDER BY sample_id"
-            ).fetchall()
-            meta["samples"] = [r[0] for r in rows]
-        except sqlite3.OperationalError:
+        if meta["samples"]:
+            first_sample = meta["samples"][0]
+
+            # Taxon count: rows in "summary" for the first sample.
             try:
-                rows = cur.execute(
-                    "SELECT DISTINCT sample_id FROM read_assignments ORDER BY sample_id"
-                ).fetchall()
-                meta["samples"] = [r[0] for r in rows]
+                row = cur.execute(
+                    "SELECT COUNT(*) FROM summary WHERE sample_id = ?",
+                    (first_sample,),
+                ).fetchone()
+                if row:
+                    meta["taxon_count"] = row[0]
             except sqlite3.OperationalError:
                 pass
 
-        # Taxon count
-        try:
-            row = cur.execute(
-                "SELECT COUNT(*) FROM taxon_summary WHERE sample_id = "
-                "(SELECT sample_id FROM taxon_summary LIMIT 1)"
-            ).fetchone()
-            if row:
-                meta["taxon_count"] = row[0]
-        except sqlite3.OperationalError:
-            pass
+            # Total reads: read the ROOT taxon's own metrics_json.hard_reads
+            # (cumulative_hard_reads, already rolled up to include every
+            # descendant) rather than SUM()-ing every taxon's hard_reads,
+            # which would massively double/N-fold count reads that are
+            # rolled up through multiple ancestor levels.
+            if root_taxid:
+                try:
+                    row = cur.execute(
+                        "SELECT metrics_json FROM summary WHERE sample_id = ? AND taxid = ?",
+                        (first_sample, root_taxid),
+                    ).fetchone()
+                    if row:
+                        m = json.loads(row[0])
+                        meta["total_reads"] = int(m.get("hard_reads", 0) or 0)
+                except Exception:
+                    pass
 
-        # Total reads
-        try:
-            row = cur.execute(
-                "SELECT SUM(hard_reads) FROM taxon_summary"
-            ).fetchone()
-            if row and row[0]:
-                meta["total_reads"] = int(row[0])
-        except sqlite3.OperationalError:
-            pass
-
-        # Pipeline params
+        # Pipeline params: real table is "pipeline_params" with columns
+        # (stage, param_key, param_value), not "fillet_meta" (key/value).
         try:
             rows = cur.execute(
-                "SELECT key, value FROM fillet_meta"
+                "SELECT stage, param_key, param_value FROM pipeline_params"
             ).fetchall()
-            meta["pipeline_params"] = {r[0]: r[1] for r in rows}
+            meta["pipeline_params"] = {f"{r[0]}.{r[1]}": r[2] for r in rows}
         except sqlite3.OperationalError:
             pass
 

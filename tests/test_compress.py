@@ -29,24 +29,40 @@ from fillet.compress import (
 # ──────────────────────────────────────────────────────────────
 
 def _make_fillet_db(path: str, samples: list[str] | None = None) -> None:
-    """Create a minimal Fillet-like SQLite database at *path*."""
+    """Create a minimal Fillet-like SQLite database at *path*, using the
+    REAL viewer_sqlite.py schema: "meta" (key/value, not "fillet_meta"),
+    "summary" (taxid/sample_id/metrics_json, not "taxon_summary" with a
+    literal "hard_reads" column), "pipeline_params" (stage/param_key/
+    param_value, not folded into "fillet_meta"). 2026-07 audit finding:
+    this fixture used to encode fillet.compress.build_metadata()'s own bug
+    (fictional table names matching the buggy code, not the real schema)
+    instead of catching it -- every one of these tests passed against the
+    broken code because both sides agreed on a schema no real .fillet file
+    has ever had."""
+    samples = samples or ["S1", "S2"]
     con = sqlite3.connect(path)
+    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("INSERT INTO meta VALUES ('schema_version', '5')")
+    con.execute("INSERT INTO meta VALUES ('root_taxid', '1')")
+    con.execute("INSERT INTO meta VALUES ('samples', ?)", (json.dumps(samples),))
     con.execute(
-        "CREATE TABLE fillet_meta (key TEXT PRIMARY KEY, value TEXT)"
+        "CREATE TABLE summary (taxid TEXT, sample_id TEXT, metrics_json TEXT, flags TEXT DEFAULT '')"
     )
     con.execute(
-        "INSERT INTO fillet_meta VALUES ('schema_version', '5')"
+        "CREATE TABLE pipeline_params (stage TEXT, param_key TEXT, param_value TEXT)"
     )
-    con.execute(
-        "INSERT INTO fillet_meta VALUES ('pipeline_params', '{\"min_identity\": 0.95}')"
-    )
-    con.execute(
-        "CREATE TABLE taxon_summary "
-        "(sample_id TEXT, taxon_name TEXT, hard_reads INTEGER)"
-    )
-    for s in (samples or ["S1", "S2"]):
+    con.execute("INSERT INTO pipeline_params VALUES ('classify', 'min_identity', '0.95')")
+    for s in samples:
+        # Root taxon's hard_reads (cumulative_hard_reads) already represents
+        # the sample's total classified read count -- rolled up through the
+        # whole tree, relic_lca.py's own convention.
         con.execute(
-            "INSERT INTO taxon_summary VALUES (?, 'Homo sapiens', 100)", (s,)
+            "INSERT INTO summary VALUES ('1', ?, ?, '')",
+            (s, json.dumps({"hard_reads": 100})),
+        )
+        con.execute(
+            "INSERT INTO summary VALUES ('9606', ?, ?, '')",
+            (s, json.dumps({"hard_reads": 100, "direct_hard_reads": 100})),
         )
     con.commit()
     con.close()
@@ -64,12 +80,13 @@ def large_db_path(tmp_path):
     """A slightly larger DB with padding to test progress reporting."""
     p = tmp_path / "big.fillet"
     con = sqlite3.connect(str(p))
-    con.execute("CREATE TABLE fillet_meta (key TEXT PRIMARY KEY, value TEXT)")
-    con.execute("INSERT INTO fillet_meta VALUES ('schema_version', '5')")
-    con.execute("CREATE TABLE taxon_summary (sample_id TEXT, taxon_name TEXT, hard_reads INTEGER)")
+    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("INSERT INTO meta VALUES ('schema_version', '5')")
+    con.execute("INSERT INTO meta VALUES ('samples', '[\"S1\"]')")
+    con.execute("CREATE TABLE summary (taxid TEXT, sample_id TEXT, metrics_json TEXT)")
     # Insert many rows to make the file a bit bigger
     for i in range(500):
-        con.execute("INSERT INTO taxon_summary VALUES (?, ?, ?)", ("S1", f"Taxon{i}", i))
+        con.execute("INSERT INTO summary VALUES (?, ?, ?)", (str(i), "S1", "{}"))
     # Padding blob table
     con.execute("CREATE TABLE _pad (data BLOB)")
     con.execute("INSERT INTO _pad VALUES (?)", (b"x" * 100_000,))
@@ -131,7 +148,20 @@ def test_build_metadata_schema_version(db_path):
 
 def test_build_metadata_total_reads(db_path):
     meta = build_metadata(db_path)
-    assert meta["total_reads"] == 200  # 100 per sample × 2 samples
+    # total_reads reflects the FIRST sample's root-taxon cumulative hard_reads
+    # (matching taxon_count's own single-sample scope), not a cross-sample sum.
+    assert meta["total_reads"] == 100
+
+
+def test_build_metadata_taxon_count(db_path):
+    meta = build_metadata(db_path)
+    # 2 summary rows (root + one species) for the first sample
+    assert meta["taxon_count"] == 2
+
+
+def test_build_metadata_pipeline_params(db_path):
+    meta = build_metadata(db_path)
+    assert meta["pipeline_params"] == {"classify.min_identity": "0.95"}
 
 
 def test_build_metadata_keys(db_path):
@@ -255,7 +285,7 @@ def test_decompress_zip_roundtrip(db_path, tmp_path):
     assert Path(result).exists()
     # Must be valid SQLite
     con = sqlite3.connect(result)
-    con.execute("SELECT * FROM fillet_meta LIMIT 1").fetchone()
+    con.execute("SELECT * FROM meta LIMIT 1").fetchone()
     con.close()
 
 
