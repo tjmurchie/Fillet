@@ -1975,7 +1975,7 @@ seeds per read — this is what makes alignment run for weeks, not the reverse.
 
 Disables the EM step and switches to single-pass streaming mode. Use for files > 1 GB of reads where holding all read assignments in memory for the EM step would exceed available RAM. Classification quality is modestly lower for ambiguous reads but read counts are unaffected for high-confidence detections.
 
-**`--max-stack-concentration 0.10`**
+**`--max-stack-concentration-filter 0.10`** (corrected flag name — an earlier version of this manual omitted the `-filter` suffix)
 
 A hard filter that excludes any taxon where more than 10% of its reads map to a single 50 bp window. This directly removes stacking false positives where a shared conserved locus (e.g., an rRNA gene) concentrates reads.
 
@@ -1997,25 +1997,25 @@ Requires a species-level call to be supported by at least N distinct reference a
 
 ## 15. Known Limitations and Edge Cases
 
-### 14.1 Conserved-Locus False Positives in Plant-Rich Environments
+### 15.1 Conserved-Locus False Positives in Plant-Rich Environments
 
 The most persistent source of false positives in the Fillet Nuclear pipeline is plant chloroplast genes with extensive cross-species conservation: *rbcL*, *matK*, and intergenic tRNA regions. These sequences are so conserved that a read from *Carex* grass (genuine TP) and from *Triticum* wheat (FP) may be essentially identical for a 50 bp read. No amount of per-alignment weighting (UniqWeight), stacking filters, or posterior thresholds can separate them because there is no statistical difference between the alignments.
 
 **Mitigation:** Use `--ref-mode organelles-only` in plant-rich settings; this limits the reference set to organellar sequences, which have more taxon-specific variation than nuclear conserved loci. In `organelles-nuclear` mode, plant nuclear chromosomes are already excluded (`nuclear_chrom_cap=0` for plants), which was one Phase 2 database change. The remaining FPs come from conserved cp/mt positions; these require deeper upstream filtering at the database curation stage.
 
-### 14.2 NUMTs and Cross-Species Mitochondrial Hits
+### 15.2 NUMTs and Cross-Species Mitochondrial Hits
 
 As described in Section 6.5, NUMTs can produce cross-species false positives. The signature: a taxon appears with Gini ≈ 0, SES ≈ 0 (all hits to the same small region), windows ≈ 1–2, and typically no damage signal. The tier system will assign tier 4 or 5 to such detections, flagging them appropriately.
 
-### 14.3 Database Gaps
+### 15.3 Database Gaps
 
 Organisms not represented in NCBI NT cannot be detected by Fillet. For ancient samples containing DNA from extinct taxa (e.g., mammoths), the detection depends on how well-represented close living relatives are. A woolly mammoth read will align to Asian elephant (*Elephas maximus*) and African elephant (*Loxodonta africana*) references and be assigned to genus *Mammuthus* if mammoth sequences are present in NT, or to *Elephantidae* family if only living elephant relatives are available.
 
-### 14.4 Very Short Reads (< 30 bp)
+### 15.4 Very Short Reads (< 30 bp)
 
 LAST alignment and RELIC posterior calculation both become unreliable for reads shorter than ~30 bp. These reads are too short to carry sufficient taxonomic information, and the posterior probability space becomes nearly uniform (everything scores similarly). By default, reads below 24 bp are discarded in preprocessing. Users who need to recover sub-30 bp reads should be aware that posterior values for these reads are not meaningful.
 
-### 14.5 The `--mode bacteria-genome` SES Filter Safety
+### 15.5 The `--mode bacteria-genome` SES Filter Safety
 
 The combined SES + windows filter (`--ses-combined-filter 40000 --ses-combined-max-windows 15`) is calibrated for bacterial genome data only. **Do not use it for mixed-kingdom datasets.** In mixed datasets, genuine TP eukaryote ancestor nodes (Eukaryota, Metazoa, Boreoeutheria) have SES > 40,000 and windows < 15 because they are high-level taxonomic nodes that receive many reads spread across many references. The filter would remove these legitimate high-level assignments.
 
@@ -2069,7 +2069,7 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 **sedaDNA** — Sedimentary ancient DNA; DNA extracted from environmental sediment samples (lake cores, soil profiles, cave deposits).
 
-**TAS (Taxonomic Accuracy Score)** — Fillet's benchmark metric combining recall-rightness (fraction of genuinely present taxa correctly detected) and penalising false positives. Fillet-nuclear TAS = 0.918 vs. MEGAN TAS = 0.696 on the primary benchmark scenario.
+**TAS (Taxonomic Accuracy Score)** — a per-read, phylogenetic-distance-aware benchmark metric, `TAS = Lineage Recall − Lineage Divergence` (range −1 to +1), where Lineage Recall is the fraction of the true taxon's lineage depth correctly recovered by a call (1.0 = exact species match; 0.0 = entirely wrong branch) and Lineage Divergence is the fraction of the call's own lineage depth that diverges from the truth (0.0 = the call is an ancestor of the truth; 1.0 = no shared lineage at all beyond the root). This is a different, more precise definition than an earlier version of this glossary entry gave ("recall-rightness combining detection fraction and FP penalty") — that description conflates TAS with a since-deprecated, differently-defined internal metric (`recall_rightness`) from earlier in this project's benchmark development. [NUMBER NOT CONFIRMED — do not cite]: this manual previously stated "Fillet-nuclear TAS = 0.918 vs. MEGAN TAS = 0.696" for "the primary benchmark scenario," but as of 2026-07-11 three different top-line TAS numbers for that same nominal scenario coexist across this project's own working documents (0.851, 0.918, and a current-best 0.9274 after later TAS-scoring-bug fixes) and have not yet been reconciled — see `docs/PAPER_DRAFT.md`'s flagged callout after its Abstract for the full detail. Removed the specific number from this glossary entry rather than repeat a value that may already be superseded; confirm the current canonical figure before quoting one here again.
 
 **UniqWeight** — Fillet's per-alignment uniqueness weighting system (renamed from "UniWeight"); multiplies each hit's bitscore by how unique the aligned reference window is, downweighting alignments to conserved positions. Redesigned around order-diversity weighting; enable with `--uniqweight`.
 
@@ -2113,17 +2113,17 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 - Pochon, Z., Bergfeldt, N., Kırdök, E., Vicente, M., Naidoo, T., van der Valk, T., Altınışık, N.E., Krzewińska, M., Dalén, L., Götherström, A., Mirabello, C., Unneberg, P. & Oskolkov, N. (2023). aMeta: an accurate and memory-efficient ancient metagenomic profiling workflow. *Genome Biology*, 24, 242.
 
-- de Sanctis, B., Zavala, E.I., et al. (2025). bamdam: ancient DNA damage assessment and filtering integrated with LCA-based taxonomic assignment. *Genome Biology*, 26, 112.
+- De Sanctis, B., Mirchandani, C., Dong, H., Macleod, R., Corbett-Detig, R. & Wang, Y. (2025). Bamdam: a post-mapping authentication toolkit for ancient metagenomics. *Genome Biology*, 26, 413. [Corrected 2026-07-11 — an earlier version of this entry had a different, unverified author list ("Zavala, E.I., et al.") and page number (112); this citation was independently re-verified via literature search for `docs/PAPER_DRAFT.md` this session and is used here for consistency.]
 
-- Johnson, E., Jin, C., Alumbaugh, J. & Martin, N. metaJAM: a Nextflow-based ancient metagenomic pipeline [Software]. Centre for Palaeogenetics, Stockholm University. https://github.com/NathanACO/metaJAM
+- Johnson, E., Jin, C., Guinet, B., Alumbaugh, J. & Martin, N.L. (2026). metaJAM: a Nextflow integrated metagenomic workflow for sedimentary ancient DNA. *bioRxiv* preprint. [Lowest-confidence citation in this list — a co-author ("Guinet, B.") was missing from an earlier version of this entry, and even the corrected version here could only be verified via search-snippet, not a directly fetched source PDF; confirm the author list/DOI from the primary source before citing elsewhere.]
 
-- Oskolokov, N., et al. (2025). GENEX: a tool for ancient DNA detection and authentication. *GigaScience*, 14, giaf001.
+- Oskolkov, N., Jin, C., López Clinton, S., Guinet, B., Wijnands, F., Johnson, E., Kutschera, V.E., Kinsella, C.M., Heintzman, P.D. & van der Valk, T. (2025). Improving taxonomic inference from ancient environmental metagenomes by masking microbial-like regions in reference genomes. *GigaScience*, 14, giaf108. [Corrected 2026-07-11 — an earlier version of this entry misspelled the surname ("Oskolokov") and cited a different article number (giaf001); re-verified via literature search for `docs/PAPER_DRAFT.md` this session.]
 
-- Seguin-Orlando, A., Schubert, M., Clemente, J., et al. (2020). Holi: a tool for shotgun sequencing reconstruction of metagenomes from single libraries. *PLOS Computational Biology*, 16(2), e1007584.
+- Pedersen, M.W., Ruter, A., Schweger, C., et al., Willerslev, E. (2016). Postglacial viability and colonization in North America's ice-free corridor. *Nature*, 537(7618), 45–49. [FLAGGED, not confidently resolved: an earlier version of this manual cited a completely different paper here ("Seguin-Orlando, A., Schubert, M., Clemente, J., et al. (2020). Holi... PLOS Computational Biology, 16(2), e1007584") for the "Holi" tool referenced elsewhere in this manual and in `docs/PAPER_DRAFT.md`. Independent literature search this session found evidence that Pedersen et al. 2016 introduced the Bowtie2 + MEGAN-LCA pipeline referred to as "Holi"/"HoLi," but could not fully confirm this is the single, original, or only correct citation for the tool as used in this project's benchmarks — the PLOS Comp Biol citation previously here was not independently verified either. Confirm the correct Holi citation from the actual benchmark methods (Murchie et al. 2026 / a co-author) before finalizing either this manual or `docs/PAPER_DRAFT.md`'s Supplementary Note S1.]
 
-- Wang, Y., et al. (2022). ngsLCA: a method for computing Lowest Common Ancestor with next-generation sequencing data. *Methods in Ecology and Evolution*, 13(6), 1397–1408.
+- Wang, Y., Korneliussen, T.S., Holman, L.E., Manica, A. & Pedersen, M.W. (2022). ngsLCA — A toolkit for fast and flexible lowest common ancestor inference and taxonomic profiling of metagenomic data. *Methods in Ecology and Evolution*, 13(12), 2699–2708. [Corrected 2026-07-11 — an earlier version of this entry had a different volume/issue/page range (13(6), 1397–1408); re-verified via literature search for `docs/PAPER_DRAFT.md` this session.]
 
-- Vogel, S., Tümmler, L.M., Winther, B., Rasmussen, S., Heller, R. & Sikora, M. (2023). EUKA: Robust tetrapodic and arthropodic taxa detection from modern and ancient environmental DNA using pangenome graphs. *Methods in Ecology and Evolution*, 14(11), 2785–2797.
+- Vogel, N.A., Rubin, J.D., Swartz, M., Vlieghe, J., Sackett, P.W., Pedersen, A.G., Pedersen, M.W. & Renaud, G. (2023). euka: Robust tetrapodic and arthropodic taxa detection from modern and ancient environmental DNA using pangenomic reference graphs. *Methods in Ecology and Evolution*, 14(11), 2717–2727. [Corrected 2026-07-11 — an earlier version of this entry had a substantially different, unverified author list ("Vogel, S., Tümmler, L.M., Winther, B., Rasmussen, S., Heller, R. & Sikora, M.") and page range (2785–2797); re-verified via literature search for `docs/PAPER_DRAFT.md` this session.]
 
 **Benchmarking and simulation tools:**
 
@@ -2147,6 +2147,6 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 ---
 
-*This manual documents Fillet v0.9.0-beta. Sections covering benchmark results and specific filter thresholds will be updated to reflect calibrated parameters when the V0.9 beta benchmark suite completes. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
+*This manual documents Fillet v0.9.0 (confirmed via `fillet --version`, which has no "-beta" suffix — corrected 2026-07-11, matching the same fix already applied to `README.md`/`docs/GETTING_STARTED.md` this session). Sections covering benchmark results and specific filter thresholds will be updated to reflect calibrated parameters as the Phase 10 cross-ecosystem benchmark suite completes. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
 
 *For the latest changes, see `CHANGELOG.md` in the repository. For questions and bug reports, open an issue at the TackleBox GitHub repository or use `Help → Report a Bug` in the GUI.*
