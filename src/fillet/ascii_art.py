@@ -176,7 +176,14 @@ class StageAnimator:
             if not frames:
                 return
             self._stop_event = threading.Event()
-            self._n_lines = len(frames[0])
+            # Stage 4's tree-growth frames vary in height within the SAME
+            # cycling frame list (2 to 5 lines) -- anchoring on frames[0]'s
+            # height alone under-reserves the area, so later (taller)
+            # frames move the cursor up into whatever real output was
+            # printed just before the animation started and start
+            # overwriting it, and stop()'s cleanup then only erases the
+            # frames[0]-sized area, leaving the rest as terminal litter.
+            self._n_lines = max(len(f) for f in frames)
             # Reserve blank lines for the animation area so stage output
             # doesn't scroll away before we start painting
             _write("\n" * self._n_lines)
@@ -225,10 +232,16 @@ class StageAnimator:
             pass
 
     def _paint(self, lines: List[str]) -> None:
-        n = len(lines)
-        # Move cursor up to the start of the reserved animation area,
-        # then overwrite each line in place
+        # Always move up by the reserved area's height (self._n_lines), not
+        # this particular frame's own line count -- frames within a stage
+        # can vary in height (stage 4's tree grows from 2 to 5 lines), and
+        # using a shorter frame's own count would move up less than the
+        # reserved area, misaligning the cursor against the terminal rows
+        # actually reserved at start(). Pad shorter frames with cleared
+        # blank lines so every paint touches exactly the reserved height.
+        n = self._n_lines if self._n_lines else len(lines)
+        padded = list(lines) + [""] * max(0, n - len(lines))
         buf = _move_up(n)
-        for ln in lines:
+        for ln in padded:
             buf += _clear_line() + ln + "\n"
         _write(buf)
