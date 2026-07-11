@@ -225,6 +225,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx (written by "
                         "default alongside taxon_summary.tsv). Use 'fillet supplementary-report' "
                         "to generate it later for an existing .fillet file.")
+    c.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
+                   help="Skip auto-generating mapDamage-style smile+fragment-length-distribution "
+                        "plots for the top authenticated taxa (written by default to "
+                        "{prefix}_damage_plots.pdf/.png). See --damage-plots-top-n/--damage-plots-max-tier.")
+    c.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n",
+                   metavar="N", help="Number of top taxa to plot (default: 20).")
+    c.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier",
+                   metavar="TIER", help="Only plot taxa with authenticity_tier <= TIER (default: 3).")
     c.add_argument("--mini-db", action="store_true", dest="mini_db",
                    help="Enable per-clade mini-DB enrichment during deconvolution. "
                         "Builds a targeted LAST DB for each ambiguous clade and re-aligns reads "
@@ -667,6 +675,11 @@ Example:
     met_clf.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report",
                          help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx (written "
                               "by default alongside taxon_summary.tsv).")
+    met_clf.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
+                         help="Skip auto-generating mapDamage-style smile+FLD plots for the top "
+                              "authenticated taxa (written by default to {prefix}_damage_plots.pdf/.png).")
+    met_clf.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n", metavar="N")
+    met_clf.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER")
     met_clf.add_argument("--mini-db", action="store_true", dest="mini_db",
                          help="Enable per-clade mini-DB enrichment during deconvolution. "
                               "Recommended for bone samples with high endogenous content. "
@@ -851,6 +864,9 @@ Example:
     bmet.add_argument("--config", metavar="TOML")
     bmet.add_argument("--no-deconvolve", action="store_true", dest="no_deconvolve")
     bmet.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report")
+    bmet.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots")
+    bmet.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n", metavar="N")
+    bmet.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER")
     bmet.add_argument("--mini-db", action="store_true", dest="mini_db",
                       help="Enable per-clade mini-DB enrichment during deconvolution (default: off).")
     bmet.add_argument("--max-clade-seqs", type=int, default=5000, dest="max_clade_seqs_per_taxon",
@@ -1552,6 +1568,11 @@ Example run:
     bt_clf.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report",
                         help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx per sample "
                              "(written by default alongside taxon_summary.tsv).")
+    bt_clf.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
+                        help="Skip auto-generating mapDamage-style smile+FLD plots per sample "
+                             "(written by default to {prefix}_damage_plots.pdf/.png).")
+    bt_clf.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n", metavar="N")
+    bt_clf.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER")
     bt_clf.add_argument("--no-merge", dest="merge_at_end", action="store_false", default=True,
                         help="Skip merging all SQLite outputs at the end.")
     bt_clf.add_argument(
@@ -1878,6 +1899,21 @@ def cmd_classify(args: argparse.Namespace) -> int:
         if supp_rows:
             supp_written = write_supplementary_report(supp_rows, outdir / args.prefix)
             for _fmt, _path in supp_written.items():
+                print(f"[Fillet] Wrote: {_path} ({_fmt})")
+
+    # Auto-generated mapDamage-style smile+FLD plots for the top authenticated taxa
+    # (default on; see docs/PAPER_DRAFT.md-style A51 mapDamage_DamageFLD_Plots.R for
+    # the visual design this reproduces natively from Fillet's own alignment evidence).
+    if not getattr(args, "no_damage_plots", False):
+        from .damage_plots import generate_damage_plots
+        dmg_written = generate_damage_plots(
+            assignments, summaries, outdir,
+            prefix=args.prefix,
+            top_n=getattr(args, "damage_plots_top_n", 20),
+            max_tier=getattr(args, "damage_plots_max_tier", 3),
+        )
+        for _fmt, _paths in dmg_written.items():
+            for _path in _paths:
                 print(f"[Fillet] Wrote: {_path} ({_fmt})")
 
     if not args.no_viewer:
@@ -2370,6 +2406,9 @@ def cmd_batch(args: argparse.Namespace) -> int:
         mode=getattr(args, "mode", "auto"),
         em_iterations=getattr(args, "em_iterations", 1),
         no_supplementary_report=getattr(args, "no_supplementary_report", False),
+        no_damage_plots=getattr(args, "no_damage_plots", False),
+        damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
+        damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
         max_viewer_reads=getattr(args, "max_viewer_reads", 5000),
         min_length=getattr(args, "min_length", 24),
         dedup=getattr(args, "dedup", True),
@@ -2496,6 +2535,9 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         damage_weight=getattr(args, "damage_weight", 0.0),
         no_deconvolve=getattr(args, "no_deconvolve", False),
         no_supplementary_report=getattr(args, "no_supplementary_report", False),
+        no_damage_plots=getattr(args, "no_damage_plots", False),
+        damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
+        damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
         use_mini_db=getattr(args, "mini_db", False),
         max_clade_seqs_per_taxon=getattr(args, "max_clade_seqs_per_taxon", 5000),
         max_clade_db_mb=getattr(args, "max_clade_db_mb", 50.0),
@@ -2835,6 +2877,9 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         em_iterations=getattr(args, "em_iterations", 1),
         no_deconvolve=getattr(args, "no_deconvolve", False),
         no_supplementary_report=getattr(args, "no_supplementary_report", False),
+        no_damage_plots=getattr(args, "no_damage_plots", False),
+        damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
+        damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
         use_mini_db=getattr(args, "mini_db", False),
         max_clade_seqs_per_taxon=getattr(args, "max_clade_seqs_per_taxon", 5000),
         max_clade_db_mb=getattr(args, "max_clade_db_mb", 50.0),
