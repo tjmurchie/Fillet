@@ -1364,6 +1364,32 @@ class TestClassifySequenceTier:
         assert tier == 4
         assert sub == "barcode"
 
+    def test_coi_no_c_roman_numeral_phrasing_is_barcode_tier4(self):
+        """2026-07 audit finding: standard BOLD/GenBank insect-barcode
+        phrasing ("cytochrome oxidase subunit I" -- no "c", roman numeral)
+        was not covered by _BARCODE_KW's literal entries (which only had
+        "...subunit 1" arabic-no-c and "...c oxidase subunit i" with-c-roman)
+        -- fell all the way to tier 7 "gbs" (or tier 8 if <300bp), NOT tier 4."""
+        tier, sub = classify_sequence_tier(
+            "MK123456", 658,
+            "Drosophila melanogaster cytochrome oxidase subunit I (COI) gene, partial cds",
+        )
+        assert tier == 4
+        assert sub == "barcode"
+
+    def test_hyphenated_its1_its2_short_form_is_barcode_tier4(self):
+        """2026-07 audit finding: common short-form ITS deposit titles like
+        "ITS1-5.8S-ITS2 region" have a hyphen (not a space) on at least one
+        side of "its1"/"its2" -- _BARCODE_KW's " its1 "/" its2 " (both sides
+        space-padded) never matched, and at realistic partial-ITS lengths
+        (<300bp) this fell to tier 8 "skip" (hard excluded)."""
+        tier, sub = classify_sequence_tier(
+            "KJ654321", 250,
+            "Fungal sp. ITS1-5.8S-ITS2 region, partial sequence",
+        )
+        assert tier == 4
+        assert sub == "barcode"
+
     def test_16s_barcode_tier4(self):
         tier, sub = classify_sequence_tier("AE001234", 1500, "Bacillus anthracis 16S rRNA gene, partial sequence")
         assert tier == 4

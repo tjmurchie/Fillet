@@ -1166,6 +1166,28 @@ _BARCODE_KW: frozenset = frozenset([
     "d-loop", "control region",
 ])
 
+# Supplementary word-boundary regexes for the two barcode markers whose common
+# real-world title phrasing this literal, manually-space-padded frozenset
+# above misses entirely:
+#   - COI: "cytochrome oxidase subunit I" (no "c", roman numeral) -- standard
+#     BOLD/GenBank insect-barcode phrasing -- isn't covered by _BARCODE_KW's
+#     "...subunit 1" (arabic, no c) or "...c oxidase subunit i" (with c,
+#     roman) entries.
+#   - ITS: hyphenated/compact deposit-style titles like
+#     "ITS1-5.8S-ITS2 region" have no space on one or both sides of "its1"/
+#     "its2", so _BARCODE_KW's " its1 "/" its2 " (both sides space-padded)
+#     never match.
+# These exact patterns already exist and are proven correct elsewhere in this
+# file (_BARCODE_PATTERNS, used by _classify_barcode_locus() for barcode-
+# weight downweighting) -- reused here rather than hand-rolled, matching the
+# established fix pattern for this bug class (see the multi-taxid header
+# parsing fix, commit 34f807d).
+_TIER_BARCODE_COI_RE = re.compile(
+    r'\bCOI\b|\bCO1\b|\bcox\s*[I1]\b|cytochrome\s+c?\s*oxidase\s+subunit\s+[I1]\b',
+    re.IGNORECASE,
+)
+_TIER_BARCODE_ITS_RE = re.compile(r'\bITS[12]?\b', re.IGNORECASE)
+
 _NC_PREFIX = re.compile(r'^NC_\d', re.IGNORECASE)
 _XMR_PREFIX = re.compile(r'^X[MR]_', re.IGNORECASE)
 _NMR_PREFIX = re.compile(r'^N[MR]_', re.IGNORECASE)
@@ -1226,7 +1248,11 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     # mRNA to include) -- no warning, no dark-taxid flag, just a quietly
     # degraded reference set for the exact marker (16S/ITS) those kingdom
     # configs are built around.
-    if any(kw in tl for kw in _BARCODE_KW):
+    if (
+        any(kw in tl for kw in _BARCODE_KW)
+        or _TIER_BARCODE_COI_RE.search(title)
+        or _TIER_BARCODE_ITS_RE.search(title)
+    ):
         return (4, "barcode")
 
     # Tier 3: RefSeq curated transcripts / ncRNA (NM_*, NR_*)
