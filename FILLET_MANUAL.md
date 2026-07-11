@@ -233,9 +233,9 @@ The result is that Fillet's defaults are empirically grounded rather than theore
 ## 2. Installation
 
 ```bash
-# Clone the TackleBox repository
+# Clone the repository
 git clone https://github.com/tjmurchie/Fillet.git
-cd TackleBox/Fillet
+cd Fillet
 
 # Install in editable mode (recommended for development)
 pip install -e ".[gui]"
@@ -359,13 +359,13 @@ Fillet's deduplication (`dedup_fasta()` in `preprocessing.py`) is sequence-exact
 
 | Parameter | Default | Explanation |
 |---|---|---|
-| `--min-read-length` | 24 | Minimum read length after trimming. Short reads provide little taxonomic information and inflate false positive rates. 24 bp is the practical minimum for LAST alignment. |
-| `--adapter-r1` | Illumina TruSeq R1 | Override the forward read adapter. Only needed if your library was prepared with non-standard adapters. |
-| `--adapter-r2` | Illumina TruSeq R2 | Override the reverse read adapter. |
+| `--min-length` | 24 | Minimum read length after trimming. Short reads provide little taxonomic information and inflate false positive rates. 24 bp is the practical minimum for LAST alignment. |
+| `--platform` | none | Sequencing platform (e.g. NextSeq1000, HiSeq2500). 2-colour Illumina platforms (NextSeq/NovaSeq) automatically enable poly-G tail trimming — there is no separate manual adapter-sequence override flag; fastp/AdapterRemoval auto-detect adapters from read overlap. |
+| `--preprocess-tool` | `auto` (prefers fastp) | Trimming/merging tool: `auto`, `fastp`, or `AdapterRemoval`. |
 | `--threads` | 80% of CPUs (min 4) | Number of CPU threads for fastp. |
-| `--skip-preprocessing` | off | Skip Stage 0 if preprocessing outputs already exist. |
+| `--query` | none | Provide an already-preprocessed FASTA to skip Stage 0 entirely, rather than a dedicated skip flag. |
 
-**When would you change the default adapter?** If you use in-solution capture or a non-standard enrichment kit, the adapters may differ. Providing the wrong adapters results in residual adapter sequence in your reads, which will reduce alignment scores and introduce reference-independent false positives.
+**Non-standard adapters:** Fillet does not expose a manual adapter-sequence flag — fastp/AdapterRemoval detect adapters from paired-read overlap rather than a fixed sequence. If a non-standard enrichment kit leaves residual adapter contamination that the auto-detection misses, this will reduce alignment scores and introduce reference-independent false positives; the practical workaround is to pre-trim with your own fastp/AdapterRemoval invocation and pass the result via `--query`.
 
 ---
 
@@ -406,13 +406,13 @@ The precision cost: K-mers are short enough that many are shared between distant
 
 The key question Fillet asks of the KrakenUniq output is: *which organisms should be in our reference database for LAST alignment?* Not: *which organisms are present in the sample?*
 
-This distinction is critical. We intentionally err on the side of inclusion at this stage. Fillet's default `--min-unique-kmers` threshold (50 unique k-mers) is low enough to capture genuine low-abundance taxa while filtering pure noise. The RELIC-LCA classification step will then scrutinise every alignment and use far more stringent criteria to make final calls.
+This distinction is critical. We intentionally err on the side of inclusion at this stage. Fillet's default `--min-kraken-unique-kmers` threshold (50 unique k-mers) is low enough to capture genuine low-abundance taxa while filtering pure noise. The RELIC-LCA classification step will then scrutinise every alignment and use far more stringent criteria to make final calls.
 
 Missing a genuine taxon at the screening step means it will never enter the database and can never be reported — a **false negative (FN)** that cannot be recovered. Fillet's benchmarks on gargammel-simulated data show **zero false negatives** at the default KrakenUniq screening threshold for bacteria, eukaryotes, and their damage-simulated counterparts.
 
 ### 5.5 Unique K-mer Counts as a Quality Gate
 
-The default `--min-unique-kmers 50` means a taxon must have at least 50 unique k-mers assigned to it across all reads to be included in the subset database. This is a soft filter: a genuine organism with genuine signal will almost always exceed 50 unique k-mers. A false positive from background noise — e.g., a few reads that happen to share a common repetitive element with an unrelated organism — will typically have fewer.
+The default `--min-kraken-unique-kmers 50` means a taxon must have at least 50 unique k-mers assigned to it across all reads to be included in the subset database. This is a soft filter: a genuine organism with genuine signal will almost always exceed 50 unique k-mers. A false positive from background noise — e.g., a few reads that happen to share a common repetitive element with an unrelated organism — will typically have fewer.
 
 For reference: in Fillet's real-data tests, genuine ancient human reads produced >10,000 unique k-mers for *Homo sapiens*; genuine bacterial taxa averaged 200–2,000 unique k-mers; and KrakenUniq noise entries typically appeared with <10 unique k-mers.
 
@@ -422,11 +422,12 @@ For reference: in Fillet's real-data tests, genuine ancient human reads produced
 
 | Parameter | Default | Explanation |
 |---|---|---|
-| `--min-unique-kmers` | 50 | Minimum unique k-mers per taxon to include in screening. Lower values capture more borderline taxa but increase DB build time. Increase to 100–200 for clean modern samples; keep at 50 for heavily damaged aDNA where damage reduces k-mer matching. |
-| `--max-dup-rate` | 0.95 | Maximum k-mer duplication rate. Taxa where >95% of classifying k-mers are duplicates (same k-mer hit many times) are excluded. |
-| `--kraken-db` | (required) | Path to the KrakenUniq or Kraken2 database. |
-| `--kraken-threads` | = `--threads` | Threads for KrakenUniq. Note that KrakenUniq loads the entire DB index into RAM (~600 GB for NT). |
-| `--skip-screening` | off | Reuse existing KrakenUniq report. |
+| `--min-kraken-unique-kmers` | 50 | Minimum unique k-mers per taxon to include in screening. Lower values capture more borderline taxa but increase DB build time. Increase to 100–200 for clean modern samples; keep at 50 for heavily damaged aDNA where damage reduces k-mer matching. |
+| `--min-kraken-reads` | 5 | Minimum total reads for a taxon to be included in screening. |
+| `--max-kraken-dup-rate` | no limit (unset) | Maximum k-mer duplication rate (KrakenUniq only). Rejects taxa whose k-mers are highly repetitive — e.g. a value of 20 means each unique k-mer was seen 20+ times on average. |
+| `--kraken-db` | (required unless `--taxid-file` given) | Path to the KrakenUniq or Kraken2 database directory. Threads for the screening step come from the shared `--threads` budget; there is no separate kraken-specific thread flag. |
+| `--screener` | `auto` (prefers KrakenUniq) | Screening tool: `auto`, `krakenuniq`, or `kraken2`. |
+| `--taxid-file` | none | Pre-computed taxid list (one per line); skips Kraken screening entirely rather than a dedicated "skip" flag. |
 
 ---
 
@@ -469,13 +470,13 @@ Every extracted NT accession is assigned to one of eight tiers based on its acce
 
 | Tier | Name | Criteria | Min length |
 |---|---|---|---|
-| 1 | `mito` / `plastid` | RefSeq accession (NC\_*) with organelle keyword in title, OR title contains "mitochondrion", "chloroplast", "plastid", "plastome" | none |
-| 2 | `nuclear` | RefSeq complete chromosome or complete bacterial genome (NC\_*, NZ\_* with "chromosome", "complete genome", "complete sequence", "genomic dna" in title) | none |
+| 1 | `mito` / `plastid` | Title contains an organelle keyword ("mitochondrion", "chloroplast", "plastid", "plastome") **AND** either the accession is RefSeq (NC\_\*), **or** the title also contains a completeness keyword ("complete genome"/"complete sequence"). An organelle keyword alone on a non-NC\_ accession is NOT enough — this was a confirmed regression (fixed 2026-07-11): a narrower "complete" keyword set is required here than Tier 2's, since "chromosome"/"genomic dna" alone on a non-RefSeq organelle mention are too generic and were promoting NUMTs/partial fragments to this cap-scarce top tier. | none |
+| 2 | `nuclear` | Complete chromosome or complete bacterial/archaeal genome: accession is RefSeq (NC\_\*), RefSeq NZ_CP\_\*, RefSeq-adjacent AC\_\*, or plain GenBank CP\_\*/AE\_\* (added 2026-07-11 — plain-GenBank complete bacterial genomes were previously falling through to a lower tier), **AND** title contains "chromosome", "complete genome", "complete sequence", or "genomic dna" | none |
 | 3 | `mrna` | RefSeq mRNA or non-coding RNA transcript (NM\_*, NR\_*) | none |
-| 4 | `barcode` | Any accession with a barcode marker in the title: COI/CO1, 16S rRNA, 18S rRNA, 28S rRNA, rbcL, matK, ITS, cytb, 12S rRNA, ND2, trnL, D-loop, control region | none |
+| 4 | `barcode` | Any accession with a barcode marker in the title: COI/CO1 (including "cytochrome c oxidase subunit I/1" phrasing and hyphenated "CO-I"/"COX1" forms), 16S rRNA, 18S rRNA, 28S rRNA, rbcL, matK, ITS/ITS1/ITS2 (including hyphenated short forms), cytb, 12S rRNA, ND2, trnL, D-loop, control region | none |
 | 5 | `gbl` | Long GenBank accession (AY\*, KF\*, MH\*, etc.) without specific keywords | ≥ 1,000 bp |
 | 6 | `pred` | Predicted/model RefSeq sequences (XM\_*, XR\_*) | none |
-| 7 | `gbs` | Short GenBank accession | ≥ 300 bp |
+| 7 | `gbs` | Short GenBank accession | ≥ 300 bp (barcode-tier accessions use a separate, configurable floor — 200 bp by default — applied during post-extraction curation, not at this classification step) |
 | 8 | `skip` | **Always excluded**: WGS scaffolds, unlocalized/unplaced scaffolds, "whole genome shotgun sequence", "WGS contig", "unverified" in title | — |
 
 **Scaffold exclusion (tier 8)** is unconditional: these sequences almost always represent assembly artefacts or short contigs that generate spurious alignments, and they are never included regardless of kingdom or mode. This filtering catches keywords including `"unplaced genomic scaffold"`, `"unlocalized scaffold"`, `"whole genome shotgun sequence"`, `"wgs contig"`, and `"unverified"`.
@@ -615,12 +616,23 @@ The chunk plan is saved to `chunk_plan.json` in the output directory, which allo
 
 **What is UniqWeight?** UniqWeight (renamed from "UniWeight") is an **opt-in** feature. It is disabled by default — you must explicitly build the uniqueness index and pass it to the classifier (or pass `--uniqweight`, which auto-discovers the index from `--blast-db-dir`). When active, for every 50 bp window across every reference sequence in the database, it computes how unique that window is compared to all other sequences. A window with a uniqueness score of 1.0 is found only in one sequence in the entire database. A score near 0 means that window is shared by many sequences.
 
-**How to enable it:** Build the index after the database is constructed, then pass it at classification time:
+**How to enable it:** The simplest path is `--uniqweight` alone — Fillet auto-builds the index
+alongside the LAST DB at `<last_db_prefix>.uniqueness.db` and auto-discovers it at classification
+time:
 ```bash
-fillet build-uniqueness-index --db-dir /path/to/subset_db/ --out uniqueness.db
+fillet metagenome ... --uniqweight
+```
+To build or rebuild the index by hand (there is no `fillet` subcommand for this — it is a
+standalone script, not part of the CLI), use `tools/build_uniweight_index.py`:
+```bash
+python tools/build_uniweight_index.py --fasta subset_db.fasta --output uniqueness.db
 fillet metagenome ... --uniqueness-index uniqueness.db --uniqweight
 ```
-When no `--uniqueness-index` is provided, every hit defaults to `uniqueness_weight = 1.0` (no effect on scores).
+**Do not** pass `nt_accession_index.tsv.gz` (built by `fillet build-nt-index`) to
+`--uniqueness-index` — that is a different file (an accession-to-genome-size lookup), and this
+exact mistake is the historical cause of UniqWeight's early "null result" (see below). When no
+`--uniqueness-index` is available, every hit defaults to `uniqueness_weight = 1.0` (no effect on
+scores).
 
 **How it is built** (`build_uniqueness_index()` in `builddb.py`): The function iterates across all reference sequences, hashes every 50 bp window, and assigns lower uniqueness scores to windows that appear in many accessions. The index is stored as a compressed lookup table keyed by accession and start position.
 
@@ -640,13 +652,13 @@ Alignments to highly unique reference regions carry more weight; alignments to c
 
 | Parameter | Default | Explanation |
 |---|---|---|
-| `--ref-mode` | `organelles` | Reference set to build. Options: `organelles` (cp/mt only, fastest, for macroorganism detection), `organelles-nuclear` (cp/mt + nuclear, more comprehensive, larger DB), `bacteria-genome` (full bacterial genomes only). |
-| `--mode` | `mixed` | Classification mode. `mixed` = expect both bacteria and eukaryotes; `bacteria-genome` = bacteria-only metagenome. Affects per-kingdom filter thresholds. |
-| `--max-seqs-per-taxon` | auto | Maximum sequences per taxon in the database. Auto-calculated from available RAM. Override if your server has unusual memory. |
-| `--nuclear-chrom-cap` | 0 for plants, auto for animals | Maximum nuclear chromosome sequences per plant taxon. 0 = exclude plant nuclear chromosomes (recommended to avoid conserved-locus FPs). |
-| `--custom-refs` | none | Path to a FASTA file of custom reference sequences to append to the extracted NT sequences. Useful for taxa not in NT (e.g., your own assemblies, unpublished genomes). |
-| `--blast-db-dir` | (required) | Path to local NCBI NT BLAST database directory. |
-| `--nt-index` | (required) | Path to the NT accession index TSV (maps accessions to taxids). |
+| `--ref-mode` | `full` | Reference set to build. Choices: `full` (all tiers with per-type sub-caps, the actual default), `organelles-nuclear` (organelle + capped nuclear, recommended for mixed bacteria+eukaryote aDNA), `organelles-only` (cp/mt only, fastest), `organelles-markers` (organelles + barcode markers only). There is no separate `bacteria-genome` choice for `--ref-mode` — bacteria-vs-eukaryote behavior is controlled per-kingdom inside each of the four modes above, not by a dedicated ref-mode value. |
+| `--mode` | `auto` (no profile applied) | Classification parameter profile. Choices: `auto`, `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`, `mixed`. `mixed` is recommended for most aDNA work but is not the literal default. |
+| `--max-seqs-per-taxon` | auto | Maximum sequences per taxon in the database. Auto-calculated from available RAM. Override if your server has unusual memory; 0 disables the cap. |
+| `--dedup-similarity` | 0.90 | Sourmash Jaccard similarity threshold for removing near-duplicate reference sequences within each taxid (only active with `--ref-mode`). There is no separate `--nuclear-chrom-cap` CLI flag — per-kingdom nuclear-chromosome caps are baked into each `--ref-mode` preset, not independently overridable from the command line. |
+| `--custom-ref-fasta` | none | One or more FASTA files to merge into the LAST DB alongside NT sequences. Useful for taxa not in NT (e.g., your own assemblies, unpublished genomes). |
+| `--blast-db-dir` | required unless `--skip-build-db` and a pre-built DB exists | Path to local NCBI NT BLAST database directory. |
+| `--nt-index` | none (optional) | Path to a pre-built NT accession metadata index (`nt_accession_index.tsv.gz`, from `fillet build-nt-index`) — speeds up repeated DB builds against the same NT version, but is not required. |
 
 ---
 
