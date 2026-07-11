@@ -117,18 +117,36 @@ def _bbox_to_region_name(bbox: Tuple[float, float, float, float]) -> str:
         "holarctic":        (-180, 23.5, 180, 90),
         "global":           (-180, -90, 180, 90),
     }
-    cx = (bbox[0] + bbox[2]) / 2.0
+    cx = _lon_center(bbox[0], bbox[2])
     cy = (bbox[1] + bbox[3]) / 2.0
     best_name = "global"
     best_dist = float("inf")
     for name, (mn_lon, mn_lat, mx_lon, mx_lat) in _NAMED_REGIONS.items():
-        rcx = (mn_lon + mx_lon) / 2.0
+        rcx = _lon_center(mn_lon, mx_lon)
         rcy = (mn_lat + mx_lat) / 2.0
         dist = math.hypot(cx - rcx, cy - rcy)
         if dist < best_dist:
             best_dist = dist
             best_name = name
     return best_name
+
+
+def _lon_center(min_lon: float, max_lon: float) -> float:
+    """Midpoint longitude, correctly handling antimeridian-crossing spans.
+
+    A plain (min_lon + max_lon) / 2 is wrong whenever min_lon > max_lon --
+    e.g. "beringia": (150, 55, -140, 75) naively averages to +5 degrees
+    (near Nigeria) instead of the real center near +-175 (the dateline,
+    where Beringia actually sits) -- making that entry unreachable for any
+    real query, including the project's own flagship Yukon/Beringian
+    palaeo-fauna dataset.
+    """
+    if min_lon > max_lon:
+        center = (min_lon + max_lon + 360.0) / 2.0
+        if center > 180.0:
+            center -= 360.0
+        return center
+    return (min_lon + max_lon) / 2.0
 
 
 # ---------------------------------------------------------------------------
