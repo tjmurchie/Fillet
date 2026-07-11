@@ -1193,6 +1193,13 @@ _XMR_PREFIX = re.compile(r'^X[MR]_', re.IGNORECASE)
 _NMR_PREFIX = re.compile(r'^N[MR]_', re.IGNORECASE)
 _NZCP_PREFIX = re.compile(r'^NZ_CP', re.IGNORECASE)
 _AC_PREFIX = re.compile(r'^AC_\d', re.IGNORECASE)
+# Plain (non-RefSeq) GenBank complete-genome accession prefixes: "CP" (current
+# convention for complete, non-eukaryotic genomes/chromosomes/plasmids) and
+# "AE" (older, pre-"CP" complete-genome convention). Not every complete
+# bacterial/archaeal genome submission ever gets a RefSeq NZ_ mirror --
+# nuclear_chrom_cap (Tier 2) is documented as covering "complete bac/arch
+# genomes" generally, not RefSeq-mirrored ones specifically.
+_CP_AE_PREFIX = re.compile(r'^(?:CP|AE)\d', re.IGNORECASE)
 
 
 def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int, str]:
@@ -1246,10 +1253,17 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
         subtype = "plastid" if ("chloroplast" in tl or "plastid" in tl or "plastome" in tl) else "mito"
         return (1, subtype)
 
-    # Tier 2: RefSeq complete chromosomes / complete bacterial+archaeal genomes
-    # NC_* and AC_* chromosomes; NZ_CP* plasmids/chromosomes
+    # Tier 2: RefSeq complete chromosomes / complete bacterial+archaeal genomes.
+    # NC_*/AC_* chromosomes and NZ_CP* plasmids/chromosomes (RefSeq); plain
+    # CP*/AE* accessions also qualify -- a real, common case where a complete
+    # bacterial/archaeal genome was submitted to GenBank but never picked up
+    # a RefSeq NZ_ mirror. Without this, such genomes fell to tier 5 "gbl"
+    # instead of competing for nuclear_chrom_cap's intended per-species
+    # redundancy control (documented as covering "complete bac/arch genomes"
+    # generally, not RefSeq-mirrored ones specifically).
     if (
-        (_NC_PREFIX.match(acc) or _AC_PREFIX.match(acc) or _NZCP_PREFIX.match(acc))
+        (_NC_PREFIX.match(acc) or _AC_PREFIX.match(acc) or _NZCP_PREFIX.match(acc)
+         or _CP_AE_PREFIX.match(acc))
         and any(kw in tl for kw in _NUCLEAR_COMPLETE_KW)
     ):
         return (2, "nuclear")

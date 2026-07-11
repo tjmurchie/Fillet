@@ -1367,6 +1367,32 @@ class TestClassifySequenceTier:
         assert tier == 2
         assert sub == "nuclear"
 
+    def test_plain_cp_complete_bacterial_genome_is_tier2_not_tier5(self):
+        """2026-07 audit finding (RefKing 3rd-pass deep review, item 3): a
+        real complete bacterial genome submitted only to plain GenBank (no
+        RefSeq NZ_ mirror -- a common, real scenario) using the standard
+        "CP" complete-genome accession prefix fell to tier 5 "gbl" instead
+        of tier 2 "nuclear" -- bypassing nuclear_chrom_cap's intended
+        per-species redundancy control entirely."""
+        tier, sub = classify_sequence_tier("CP012345.1", 4500000, "Escherichia coli strain XYZ, complete genome")
+        assert tier == 2
+        assert sub == "nuclear"
+
+    def test_plain_ae_complete_bacterial_genome_is_tier2_not_tier5(self):
+        tier, sub = classify_sequence_tier(
+            "AE123456.1", 3800000, "Bacillus subtilis strain ABC chromosome, complete genome",
+        )
+        assert tier == 2
+        assert sub == "nuclear"
+
+    def test_cp_prefix_without_complete_keyword_not_promoted_to_tier2(self):
+        """Regression guard: the CP/AE prefix alone must not be sufficient --
+        a CP-prefixed accession without an explicit complete-genome-style
+        title (e.g. a plasmid fragment) must still fall through normally."""
+        tier, sub = classify_sequence_tier("CP012345.1", 5000, "Escherichia coli plasmid pXYZ partial sequence")
+        assert tier == 5
+        assert sub == "gbl"
+
     def test_nm_transcript_tier3(self):
         tier, sub = classify_sequence_tier("NM_001234", 2800, "Homo sapiens BRCA1 mRNA, complete cds")
         assert tier == 3
