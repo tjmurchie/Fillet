@@ -125,11 +125,15 @@ _SPOKES: List[Tuple[str, str, str]] = [
     (
         "Composite", "Comp",
         "RELIC-LCA composite authenticity score (composite_authenticity, 0–1).\n"
-        "Combines posterior (25%), reference coverage windows (20%), coverage uniformity\n"
-        "(Gini, 15%), stacking excess score (15%), breadth (10%), per-reference SES (5%),\n"
-        "damage (7%), and read support (3%).\n"
-        "Captures the conserved-locus false-positive signature (low Gini + high SES)\n"
-        "that individual spokes cannot detect alone.\n"
+        "Combines breadth (29-44%, dominant -- rises when damage weight is low),\n"
+        "read support (18%), coverage uniformity (Gini, 20%), damage (0-15%, scaled\n"
+        "by kingdom-specific damage_weight), global stacking excess score (6%),\n"
+        "per-reference SES (5%), posterior (4%), and reference coverage windows (3%).\n"
+        "Breadth/reads/damage are the strongest discriminants (Phase 2 calibration,\n"
+        "AUROC 0.71); posterior and windows are the weakest -- posterior in particular\n"
+        "is often INVERSELY correlated with genuineness for single-locus stacking FPs\n"
+        "(high posterior + low Gini/SES is the classic conserved-locus false-positive\n"
+        "signature this composite exists to catch).\n"
         "Normalised: raw score / 0.8 → amber zone is typical for genuine taxa;\n"
         "green (>0.54) = strong evidence; red (<0.27) = investigate further.\n"
         "Higher = more likely a genuine ancient detection."
@@ -169,8 +173,15 @@ def metrics_to_values(m: dict, terminus_ct: float = None) -> List[float]:
     breadth = _best("best_reference_breadth")
     post    = _best("mean_posterior")
     windows = _best("mean_windows_per_ref")
-    # Prefer direct_weighted_reads (new files); fall back to hard_reads for old schemas
-    reads   = _best("direct_weighted_reads") or _best("direct_hard_reads") or _best("hard_reads")
+    # Prefer direct_weighted_reads; fall back to direct_hard_reads for older files.
+    # Do NOT fall further back to "hard_reads" -- that field is
+    # cumulative_hard_reads (relic_lca.py rolls this up to include every
+    # descendant's reads too), not a schema-compatible direct-reads count.
+    # An LCA-collapsed ancestor node with zero reads assigned directly to it
+    # would otherwise show a maxed-out Reads spoke driven entirely by
+    # descendant reads it has no direct evidence for (2026-07 audit finding,
+    # same bug class already fixed in assembly_readiness.py/krona_panel.py).
+    reads   = _best("direct_weighted_reads") or _best("direct_hard_reads")
     blank   = _best("blank_fraction")
     comp    = _best("composite_authenticity")
 
