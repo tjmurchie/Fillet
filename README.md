@@ -8,7 +8,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Python ≥3.10](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/tests-1667%20passing-brightgreen)](#tests)
+[![Tests](https://img.shields.io/badge/tests-2370%20passing-brightgreen)](#tests)
 [![Version](https://img.shields.io/badge/version-0.9.0-orange)](CHANGELOG.md)
 
 Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite of targeted
@@ -44,7 +44,7 @@ _Benchmark note: Results from Fillet v0.9 beta testing on gargammel-simulated aD
 - **RELIC-LCA**: probabilistic, EM-refined Lowest Common Ancestor classifier — see [How RELIC-LCA works](#how-relic-lca-works) for the full multi-stage pipeline
 - **RefKing reference database**: kingdom-partitioned NCBI NT subset (complete bacterial genomes; organelles for eukaryotes; chloroplasts for plants), built once per batch (or per sample in single-sample mode) — the DB build is the slowest step so batching multiple samples together saves hours
 - **Complete pipeline**: paired FASTQ → preprocessing (fastp) → KrakenUniq screening → RefKing LAST DB → LAST alignment → RELIC-LCA classification
-- **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + blank fraction (negative controls) + stacking metrics + UniqWeight + ecological prior → composite score per taxon
+- **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + read count + stacking/Gini metrics → composite score per taxon, plus a separate blank-fraction (negative control) check and evidence-line-count authentication tier; UniqWeight and the ecological prior act upstream, at alignment scoring and EM time respectively
 - **Interactive Qt GUI**: MEGAN-like taxonomy tree, per-read alignment inspection, damage plots, 7-spoke spider charts, virtual unclassified branch, plausibility badges, community ecology workspace (ordination, diversity, PERMANOVA), assembly candidates, read fate funnel
 - **Batch mode**: metadata spreadsheet → all samples processed → `.fltcomp` multi-sample SQLite viewer, replicate merging, blank-fraction contamination estimation
 - **Ecological plausibility**: `fillet plausibility` queries GBIF + Neotoma/PBDB to build a regional taxa prior; plausible taxa flagged with `eco_support` in GUI
@@ -163,12 +163,12 @@ sample's classification pass.
 | Option | Default | Description |
 |---|---|---|
 | `--ref-mode` | `full` | Reference selection strategy. `full` (default): all NT sequences for screened taxids. `organelles-nuclear`: organelle + capped nuclear sequences (recommended for sedaDNA, and for mixed bacteria+eukaryote aDNA batches). `organelles-only`: organelle sequences only. `organelles-markers`: organelles + marker genes. |
-| `--mode` | `mixed` | Classification parameter set. `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`, `mixed`. |
+| `--mode` | `auto` | Classification parameter set. `auto` (default): no profile, uses TOML config/explicit CLI flags only. `mixed` (recommended for most aDNA work): multi-kingdom noise-node suppression. Also: `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`. |
 | `--damage-mode` | `auto` | `ancient`: apply aDNA-trained substitution matrix. `modern`: standard matrix. `auto`: detect from damage statistics. |
 | `--threads` | 80% of CPUs (min 4) | Total CPU thread budget. Default reserves ≥20% of CPUs for other users on shared servers. In batch mode, automatically split across parallel samples (see [Parallelisation](#parallelisation)). |
 | `--kraken-db` | (required) | Path to KrakenUniq/Kraken2 database directory. |
 | `--blast-db-dir` | (required) | Directory containing NCBI NT BLAST+ database files. |
-| `--last-m` | LAST automatic (10) | Max seed matches per query position. Use 1000 for full NT databases; 10000 for small organelle-only databases. |
+| `--last-m` | LAST automatic (10) | Max seed matches per query position. Raise to 1000–10000 ONLY for small organelle-only/marker databases (avoids missing conserved-region self-hits); do NOT raise it for full NT / large databases — catastrophically slow. |
 | `--last-min-score` | LAST automatic | Minimum LAST alignment score. Recommended for ancient DNA: 150–180. |
 | `--min-composite-authenticity` | **0.20** | Post-classification filter: remove taxa with composite authenticity < X. Applied by default on every CLI command (`classify`, `metagenome`, `batch`, `batch-metagenome`). Override with `--min-composite-authenticity 0` to disable. |
 | `--from-stage` | (stage 0) | Resume from `screen`, `build-db`, `align`, or `classify`. |
@@ -386,33 +386,44 @@ fillet plausibility \
 
 Plausible taxa receive `eco_support = True` and a prior weight boost in classification.
 The output TSV can be passed to `fillet classify --regional-taxa` to incorporate the prior
-into the EM abundance estimates. In the GUI, plausible taxa show a green leaf badge; taxa
-that are geographically or temporally implausible are flagged with an amber globe badge.
+into the EM abundance estimates. In the GUI, plausible taxa show a green leaf badge.
+Unconfirmed taxa are shown identically to confirmed-implausible ones — the prior is a soft
+nudge, not a hard filter, and there is currently no separate "implausible" badge.
 
 ### Stage 12 — Composite authenticity score and authentication tiers
 
-All per-taxon metrics are combined into a single **composite authenticity score** ∈ [0, 1]:
+All per-taxon metrics are combined into a single **composite authenticity score** ∈ [0, 1]
+(Phase 2 weights, calibrated 2026-06-30 against the `garg_up_bac_euk_damage` benchmark;
+AUROC 0.54 → 0.71 for TP/FP separation):
 
 ```
-composite = weighted combination of:
-  - mean_damage_score        (C→T + G→A deamination rates)
-  - reference_breadth        (fraction of reference covered by reads)
-  - mean_posterior           (average EM posterior across assigned reads)
-  - 1 − gini_coefficient     (read distribution evenness)
-  - 1 − stack_concentration  (absence of stacking)
-  - 1 − blank_fraction       (absence in negative controls)
-  - eco_support_weight       (ecological plausibility prior, if available)
+composite = 0.04 × posterior_ok        (mean_posterior, clamped 0-1)
+          + 0.03 × windows_ok          (mean_windows_per_ref, log-scaled, saturates ~100/ref)
+          + 0.20 × gini_ok             (1 − coverage_gini)
+          + 0.06 × ses_ok              (1 / stack_excess_score, clamped)
+          + breadth_w × breadth_ok     (best_reference_breadth; breadth_w = 0.29 + 0.15×(1−damage_w))
+          + 0.15 × damage_w × damage_ok  (mean_damage_score; damage_w down-weighted for
+                                           short-reference kingdoms, e.g. fungal ITS)
+          + 0.05 × per_ref_ses_ok      (1 / max_per_ref_ses, catches stacking diluted by clean refs)
+          + 0.18 × reads_ok            (evidence_reads, log-scaled, saturates ~10,000)
 ```
 
-Taxa are assigned to one of five **authentication tiers**:
+This composite score is distinct from the **authentication tier** (`authenticity_tier`, 0–5),
+which is not a score threshold but a count of independent positive evidence lines — damage,
+breadth, posterior, blank-control absence (when negative controls exist in the batch), and
+ecological/palynological/fossil-record support:
 
 | Tier | Badge | Criteria |
 |------|-------|---------|
-| 1 — High confidence | ★ | composite ≥ 0.75, damage evidence, breadth > 20%, reads ≥ 50 |
-| 2 — Supported | ● | composite ≥ 0.50, some damage or breadth evidence |
-| 3 — Tentative | ■ | composite ≥ 0.30, limited supporting evidence |
-| 4 — Low confidence | ◆ | composite ≥ 0.15, one or more metrics borderline |
-| 5 — Reject | ✕ | composite < 0.15, or high blank fraction, or stacking artifact |
+| 1 — Highest authenticity | ★ (green) | ≥4 evidence lines, and damage ≥ 0.05 |
+| 2 — High authenticity | ● (blue) | ≥3 evidence lines, and damage ≥ 0.02 |
+| 3 — Moderate authenticity | ◆ (gold) | ≥2 evidence lines |
+| 4 — Marginal authenticity | ▲ (orange) | 1 evidence line |
+| 5 — Minimal evidence | ○ (blue-grey) | 0 evidence lines |
+| 0 — Not authenticated / flagged | ✕ (red) | Manually marked contaminant, or blank_fraction > 0.5 |
+
+A separate 3-level `confidence_tier` (HIGH/MEDIUM/LOW) summarises raw evidence *quality*
+(read count, stacking, window breadth) independently of the tier/badge system above.
 
 ---
 
@@ -422,13 +433,13 @@ Every taxon in the GUI has a radar chart summarising all RELIC evidence dimensio
 
 | Spoke | Metric | What it shows |
 |---|---|---|
-| **Damage** | `mean_damage_score` | Terminal C→T and G→A deamination — the hallmark of ancient DNA |
-| **Breadth** | `reference_breadth` | Fraction of the reference genome covered by reads — distinguishes real organisms from hotspot stacking |
+| **Damage** | `mean_damage_score` / `terminus_ct_5p` | Terminal C→T and G→A deamination — the hallmark of ancient DNA |
+| **Breadth** | `best_reference_breadth` | Fraction of the reference genome covered by reads — distinguishes real organisms from hotspot stacking |
 | **Posterior** | `mean_posterior` | Average Bayesian posterior from RELIC-LCA — confidence of the LCA assignment |
-| **Windows** | `mean_windows_per_ref` | Number of non-overlapping reference windows covered — additional breadth metric robust to repeat regions |
-| **Reads** | `direct_weighted_reads` | EM-weighted reads assigned directly to this taxon (not via LCA pullup) |
+| **Windows** | `mean_windows_per_ref` (log-scaled, saturates at 10) | Distinct reference windows covered, averaged per reference accession — additional breadth metric robust to repeat regions |
+| **Reads** | `direct_weighted_reads` (log-scaled, saturates at 1,000) | EM-weighted reads assigned directly to this taxon (not via LCA pullup) |
 | **Blank ctrl** | `1 − blank_fraction` | Absence from negative controls — high spoke = not contamination |
-| **Composite** | `composite_authenticity / 0.8` | Scaled composite score combining Gini, SES, damage, breadth, posterior, and blank in one number |
+| **Composite** | `composite_authenticity / 0.6` | Scaled composite score (see [Stage 12](#stage-12--composite-authenticity-score-and-authentication-tiers)) — not a simple average of the other 6 spokes, since composite includes Gini/SES stacking terms this chart doesn't otherwise show, and does not include blank fraction |
 
 A taxon with all seven spokes extended to the outer ring has strong damage evidence, broad
 reference coverage across many windows, high EM confidence, abundant direct reads, is absent
@@ -530,7 +541,7 @@ fillet gui path/to/Comparisons/batch.fltcomp   # multi-sample view
 ```
 
 **Panels:**
-- **Taxonomy tree**: Reingold-Tilford layout, pie-chart nodes, per-sample proportions, authentication tier badges (★●■◆✕), sqrt/linear/log radius scaling, smart collapse for large trees
+- **Taxonomy tree**: Reingold-Tilford layout, pie-chart nodes, per-sample proportions, 6-level authentication tier badges (★●◆▲○✕), sqrt/linear/log radius scaling, smart collapse for large trees
 - **Spider chart**: 7-spoke radar (Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite) — at-a-glance RELIC evidence summary per taxon
 - **Top taxa table**: switchable normalisation (reads / RPM / relative abundance), quality flags, damage scores, review marks
 - **Coverage panel**: per-reference read depth tracks for any selected taxon — visualise breadth vs stacking
@@ -645,11 +656,11 @@ From another terminal, `fillet batch-status` gives a summary of completed vs. pe
 ## Tests
 
 ```bash
-cd tests
-python -m pytest -x -q
+python -m pytest -x -q --ignore=tests/test_mini_db_scalability.py
 ```
 
-1,667 tests pass. Coverage: `relic_lca.py` 97%, `metagenome.py` 91%, `builddb.py` 85%.
+Run from the repo root. `test_mini_db_scalability.py` is excluded because it hangs on a real
+`lastdb` subprocess call rather than failing cleanly. 2,370 tests pass.
 
 ---
 

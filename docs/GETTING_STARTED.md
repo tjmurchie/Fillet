@@ -657,7 +657,8 @@ The GUI can also open old `.viewer.sqlite` files for backward compatibility.
 ### Taxonomy tree
 
 - **Node size**: proportional to read count. Toggle scale in toolbar: Linear / Sqrt / Log.
-- **Node colour**: default = authenticity tier (gold = high, silver = medium, bronze = low).
+- **Node colour**: default = authenticity tier, a 6-level scale (green=highest → blue → gold →
+  orange → blue-grey=minimal evidence → red=flagged/unauthenticated). See Tree badges below.
   Change via toolbar **Color by** → Damage / Breadth / Reads / Kingdom / Tier.
 - **Click**: selects a node; detail panels on the right update.
 - **Right-click** a node for context menu:
@@ -671,13 +672,20 @@ The GUI can also open old `.viewer.sqlite` files for backward compatibility.
 
 #### Tree badges
 
+The authenticity tier (`authenticity_tier`, 0–5) counts independent lines of positive evidence
+per taxon (damage, breadth, posterior, blank-control absence, ecological/palynological/fossil
+support) — it is a separate, coarser signal than the continuous `composite_authenticity` score:
+
 | Badge | Meaning |
 |-------|---------|
-| Gold star ★ | Tier 1 (HIGH) authentication |
-| Silver star ✦ | Tier 2 (MEDIUM) authentication |
-| Bronze circle ◎ | Tier 3 (LOW) authentication |
+| ★ green | Tier 1 — Highest authenticity (4+ evidence lines incl. strong damage) |
+| ● blue | Tier 2 — High authenticity |
+| ◆ gold | Tier 3 — Moderate authenticity |
+| ▲ orange | Tier 4 — Marginal authenticity |
+| ○ blue-grey | Tier 5 — Minimal evidence |
+| ✕ red | Tier 0 — Not authenticated / flagged (blank_fraction > 0.5, or manually marked contaminant) |
 | Amber `~` | High direct_conflicted_fraction (≥50%) — cross-species artifact risk |
-| Purple C | Manually marked as contaminant |
+| Purple C | Manually marked as contaminant (separate overlay badge, also forces Tier 0) |
 | Green leaf | Ecological plausibility confirmed (eco_support = TRUE) |
 
 #### The virtual unclassified branch
