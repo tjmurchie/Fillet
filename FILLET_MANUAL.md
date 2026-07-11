@@ -795,7 +795,7 @@ The per-chunk MAF files are merged after all chunks complete (`merge_chunked_maf
 |---|---|---|
 | `--last-train-file` | `nt_adna_deamination_aware.train` (bundled) | The LAST training file. Override if you have a custom matrix trained on your specific library type or target organism. The bundled file was trained on real aDNA data and handles typical C→T/G→A deamination. |
 | `--last-min-score` | LAST automatic | Minimum LAST alignment score (the `-e` parameter). If not set, LAST uses its own automatic threshold. **Recommended for ancient DNA: 150–180** — this corresponds to approximately 50–60 bits, suitable for 30–50 bp reads. Increase for longer modern reads (try 200); omit to let LAST decide automatically. |
-| `--last-m` | LAST automatic (10) | Maximum initial seed matches per query position (`-m` in `lastal`). LAST's default of 10 works well for full NT-scale databases. **For full NT databases: use 1000** to increase sensitivity. **For small organelle-only databases: set to 10000.** Never use a large `-m` value for full NT databases; it massively increases alignment time without benefit. |
+| `--last-m` | LAST automatic (10) | Maximum initial seed matches per query position (`-m` in `lastal`). LAST's default of 10 works well for full NT-scale databases — leave it unset. **Only raise it (1000–10000) for small organelle-only/marker-only databases**, to avoid missing self-hits at conserved positions (12S/16S rRNA, CO1). **Never raise `--last-m` for full NT / large databases** — it massively increases alignment time (potentially weeks) without benefit. |
 | `--threads` | 80% of CPUs (min 4) | Threads for `lastal`. With a subset DB that fits in RAM, linear speedup up to ~32 threads is typical. |
 
 ---
@@ -1101,24 +1101,24 @@ This approach is analogous to how a archaeozoologist would evaluate a bone ident
 
 ### 9.2 The Composite Authenticity Score
 
-The `composite_authenticity` score (0–1, higher = more likely genuine) is a weighted combination of eight independent signals (`_composite_authenticity()` in `relic_lca.py`):
+The `composite_authenticity` score (0–1, higher = more likely genuine) is a weighted combination of eight independent signals (`_composite_authenticity()` in `relic_lca.py`). These are the **Phase 2 calibrated weights** (2026-06-30, grid search over 5,000 combinations against the `garg_up_bac_euk_damage` benchmark, AUROC improved 0.54 → 0.71 for TP/FP separation — supersedes an earlier, less-discriminating Phase 1 weight set):
 
 ```python
 composite = (
-    0.25 × posterior           # How well does the LCA fit?
-    + 0.20 × windows           # Distinct genomic windows covered (log scale)
-    + 0.15 × gini_uniformity   # 1 - Gini coefficient (uniform coverage)
-    + 0.15 × ses_uniformity    # 1 / SES (low stacking)
-    + 0.10 × breadth           # Fraction of reference covered
-    + 0.07 × damage            # Mean C→T damage rate
-    + 0.05 × per_ref_ses       # Per-accession stacking
-    + 0.03 × reads_log         # Statistical support (log10 read count)
+    0.04 × posterior           # How well does the LCA fit?
+    + 0.03 × windows           # mean_windows_per_ref (log scale)
+    + 0.20 × gini_uniformity   # 1 - Gini coefficient (uniform coverage)
+    + 0.06 × ses_uniformity    # 1 / stack_excess_score (low stacking)
+    + breadth_w × breadth      # best_reference_breadth; breadth_w = 0.29 + 0.15×(1 - damage_w)
+    + 0.15 × damage_w × damage # mean_damage_score, scaled by damage_w
+    + 0.05 × per_ref_ses       # 1 / max_per_ref_ses (per-accession stacking)
+    + 0.18 × reads_log         # log10(evidence_reads)-based statistical support
 )
 ```
 
-Each component is clamped to [0, 1] before weighting. The weights reflect empirically observed importance: posterior quality and coverage uniformity are the strongest discriminators between true and false positives, while read count is least important (a genuine TP can have very few reads; a FP can have many).
+Each component is clamped to [0, 1] before weighting. The weights reflect empirically observed importance from the Phase 2 grid search: **breadth, read count, and damage are the strongest discriminators** between true and false positives (breadth_w alone is 0.29–0.44 depending on damage_w, making it the single largest term); posterior and stacking-based SES are *inversely* correlated with TP status in this benchmark (false positives from single-locus stacking often have high posterior and low SES), which is why both carry small weights (0.04 and 0.06) despite being the more "intuitive" quality signals.
 
-**Damage weight scaling:** For short-reference kingdoms (fungi ITS, protist 18S), reference sequences are only ~500–1500 bp. It is difficult to accumulate meaningful damage signal on such short references. The damage weight is scaled down for these kingdoms (`composite_damage_weight_fungi` config parameter), with the freed weight redistributing to breadth.
+**Damage weight scaling:** For short-reference kingdoms (fungi ITS, protist 18S), reference sequences are only ~500–1500 bp. It is difficult to accumulate meaningful damage signal on such short references. The damage weight (`damage_w` above) is scaled down for these kingdoms (`composite_damage_weight_fungi` config parameter), and the freed weight (`0.15 × (1 - damage_w)`) shifts to the breadth term rather than being dropped.
 
 ### 9.3 The Multi-Proxy Authenticity Tier System
 
@@ -1840,6 +1840,9 @@ The Horn-Morisita coefficient is the recommended default for ancient sedaDNA bec
 
 ### `fillet metagenome` (single sample)
 
+The following reflects the actual `fillet metagenome --help` output (re-verified 2026-07-11) rather
+than a hand-maintained summary, since several flag names/defaults below had drifted from the code:
+
 ```
 fillet metagenome
   --sample-id NAME          Sample identifier (used in output filenames)
@@ -1850,29 +1853,51 @@ fillet metagenome
   --nodes FILE              NCBI nodes.dmp
   --names FILE              NCBI names.dmp
   --blast-db-dir DIR        Local NCBI NT BLAST database directory
-  --nt-index FILE           NT accession index TSV.gz
-  --kraken-db DIR           KrakenUniq database directory
+  --nt-index FILE           Pre-built NT accession index (nt_accession_index.tsv.gz); speeds up
+                             repeated DB builds against the same NT version. Optional.
+  --kraken-db DIR           KrakenUniq or Kraken2 database directory
   --last-train-file FILE    LAST training file (default: bundled aDNA file)
-  --last-min-score INT      LAST minimum alignment score (default: 150)
-  --last-m INT              LAST max seed matches per position (default: 1000; use 10000 for organelle-only DBs)
-  --ref-mode STR            Reference set: organelles | organelles-nuclear | bacteria-genome (default: organelles)
-  --mode STR                Classification: mixed | bacteria-genome (default: mixed)
-  --min-unique-kmers INT    KrakenUniq: min unique k-mers per taxon (default: 50)
-  --min-pident FLOAT        Min % identity for LAST hits (default: 70)
-  --min-aln-len INT         Min alignment length in bp (default: 20)
-  --top-bitscore-fraction FLOAT  Fraction of top bitscore to retain in candidate set (default: 0.90)
+  --last-min-score INT      LAST minimum alignment score (-e). Default: LAST automatic (not a
+                             fixed number). Recommended for ancient DNA: 150-180.
+  --last-m INT              LAST max seed matches per query position (-m). Default: LAST
+                             automatic (10). Raise to 1000-10000 ONLY for small organelle-only/
+                             marker-only DBs; never raise it for full NT / large DBs --
+                             catastrophically slow.
+  --ref-mode {full,organelles-markers,organelles-only,organelles-nuclear}
+                             Reference selection strategy (default: full). organelles-nuclear
+                             is recommended for mixed bacteria+eukaryote aDNA/sedaDNA.
+  --mode {auto,bacteria-genome,animal-mito,plant-chloroplast,fungi-its,mixed}
+                             Classification parameter profile (default: auto = no profile, use
+                             TOML config/explicit CLI flags only). `mixed` is recommended for
+                             most aDNA work but is NOT the literal default.
+  --min-kraken-unique-kmers N  KrakenUniq min unique k-mers per taxon (default: 50)
+  --min-pident FLOAT        Quick RELIC-LCA override: min % identity for LAST hits. CLI default
+                             is unset (None = no override); the underlying RELIC-LCA base config
+                             default is 0 (no identity filter) unless a --mode profile sets one.
+  --min-aln-len INT         Quick RELIC-LCA override: min alignment length in bp. CLI default is
+                             unset; underlying base config default is 0.
+  --top-bitscore-fraction FLOAT  Quick RELIC-LCA override: fraction of top bitscore retained in
+                             the candidate set. CLI default is unset; underlying base config
+                             default is 0.80.
   --em-iterations INT       EM iterations (default: 1; 0 to disable/stream-mode)
-  --max-stack-concentration FLOAT  Hard filter: exclude taxa with stack_concentration > X
-  --max-stack-concentration-filter-eukaryotes FLOAT  Hard filter for extreme eukaryote stacking (default: 0.93; disable with 0.0)
-  --max-eukaryote-stacking-windows FLOAT  Max mean_windows_per_ref for euk stacking filter (default: 3.0)
-  --min-unique-references-for-species INT  Min distinct reference accessions for species calls (default: off)
+  --max-stack-concentration-filter FLOAT  Hard filter: exclude taxa with stack_concentration > X
+                             (bacteria-only datasets only -- unsafe for mixed-kingdom samples,
+                             see --max-stack-concentration-filter-eukaryotes below)
+  --max-stack-concentration-filter-eukaryotes FLOAT  Hard filter for extreme eukaryote stacking
+                             (default: 0.93; disable with 0.0)
+  --max-eukaryote-stacking-windows FLOAT  Max mean_windows_per_ref for euk stacking filter
+  --min-unique-references-for-species INT  Min distinct reference accessions for species calls
+                             (default: off)
   --ses-combined-filter INT  SES-based filter for bacteria-only datasets (default: off)
   --ses-combined-max-windows INT  Windows threshold for SES filter (default: off)
   --no-deconvolve           Disable read deconvolution (faster; use for simple samples)
   --threads INT             CPU threads (default: max(4, int(cpu_count() × 0.8)) — 80% of available CPUs, keeping ≥20% free for other users)
-  --from-stage STR          Resume from stage: preprocess | screen | build-db | align | classify
+  --from-stage {screen,build-db,align,classify}
+                             Resume from this stage (there is no separate "preprocess" choice --
+                             "screen" already implies preprocessing is complete)
   --yes                     Non-interactive: accept all auto-configuration prompts
-  --custom-refs FILE        Additional reference FASTA to append to NT extraction
+  --custom-ref-fasta FASTA [FASTA ...]  Additional reference FASTA file(s) to merge into the
+                             LAST DB alongside NT sequences
   --track-dropped-reads     Write the names of reads dropped at each preprocessing step to disk.
                              Produces {outdir}/{sample}.dedup_dropped.txt (duplicate read names)
                              and {outdir}/{sample}.ku_screened_out.tsv (reads removed by KrakenUniq,
@@ -1896,11 +1921,22 @@ Use `bacteria-genome` for soil microbiome, sedaDNA bacterial community profiling
 
 Use `mixed` for typical ancient sedaDNA studies that expect both bacteria and macroorganisms.
 
-**`--last-m 1000` vs `10000`**
+**`--last-m`: only raise it for small databases**
 
-The `-m` parameter in `lastal` controls how many initial seeds per query position are extended into full alignments. For a large database (bacterial genomes, full NT), a small read might match thousands of sequences initially; extending all of them is prohibitively slow. `--last-m 1000` caps this at 1000, focusing on the strongest seeds.
+The `-m` parameter in `lastal` controls how many initial seed matches per query position are
+extended into full alignments. LAST's own default is 10, and it works well for large databases
+(bacterial genomes, full NT) precisely *because* it is small: a low cap keeps lastal from
+extending every one of the thousands of near-identical seed hits a conserved read can produce
+against a big database.
 
-For **organelle-only databases** — which are much smaller and where every reference sequence is a legitimate potential match — raising `--last-m 10000` ensures no genuine match is missed due to the seed cap. **Never use `--last-m 10000` for full NT databases**; it will make alignment run for weeks.
+For **small, organelle-only or marker-only databases** — where nearly every reference sequence
+is a legitimate potential match and the total number of seeds is naturally small — raising
+`--last-m` to 1000–10000 ensures no genuine self-hit is missed at conserved positions (12S/16S
+rRNA, CO1) purely because of the low default cap.
+
+**Never raise `--last-m` for full NT / large databases.** Doing so is a 100–1000× increase over
+LAST's own default, and against a large database that means extending vastly more low-quality
+seeds per read — this is what makes alignment run for weeks, not the reverse.
 
 **`--em-iterations 0`**
 
