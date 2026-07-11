@@ -69,6 +69,109 @@ class TestVersionsAsTsv:
         assert "fillet" in tsv
 
 
+class TestParseVersionLine:
+    """2026-07-10 audit finding: the version-extraction regex required a
+    decimal point (\\d+\\.\\d+), so LAST's own version scheme -- a bare
+    integer build number, e.g. "lastal 1650" -- never matched and fell back
+    to returning the ENTIRE raw string. Confirmed via direct repro against
+    the real installed `lastal --version`/`blastdbcmd --version` before
+    fixing: the generated methods-section paragraph read "Sequence
+    alignment used LAST vlastal 1650." instead of "...LAST v1650."."""
+
+    def test_dotted_version_still_matches(self):
+        from fillet.versions import _parse_version_line
+        assert _parse_version_line("KrakenUniq version 1.0.4") == "1.0.4"
+
+    def test_dotless_build_number_matches(self):
+        from fillet.versions import _parse_version_line
+        assert _parse_version_line("lastal 1650") == "1650"
+
+    def test_plus_suffixed_version_matches(self):
+        # The trailing \b word-boundary means a "+"-only suffix (no word
+        # char after it) doesn't get captured -- matches real, unchanged
+        # behavior for blastdbcmd's real "2.16.0+" version string.
+        from fillet.versions import _parse_version_line
+        assert _parse_version_line("blastdbcmd: 2.16.0+") == "2.16.0"
+
+    def test_no_digits_falls_back_to_raw_text(self):
+        from fillet.versions import _parse_version_line
+        assert _parse_version_line("USAGE") == "USAGE"
+
+    def test_none_input_returns_none(self):
+        from fillet.versions import _parse_version_line
+        assert _parse_version_line(None) is None
+
+
+class TestLooksLikeVersion:
+    def test_digit_leading_string_is_a_version(self):
+        from fillet.versions import _looks_like_version
+        assert _looks_like_version("2.16.0") is True
+        assert _looks_like_version("1650") is True
+
+    def test_usage_banner_is_not_a_version(self):
+        from fillet.versions import _looks_like_version
+        assert _looks_like_version("USAGE") is False
+
+    def test_none_or_empty_is_not_a_version(self):
+        from fillet.versions import _looks_like_version
+        assert _looks_like_version(None) is False
+        assert _looks_like_version("") is False
+
+
+class TestToolVersionFlagFallback:
+    """2026-07-10 audit finding: _tool_version tried --version then -v, but
+    BLAST+ tools (blastdbcmd/blastn) only understand the single-dash
+    -version flag -- --version prints a USAGE banner (non-empty output, so
+    the old "if not raw" fallback check never triggered) that got
+    misparsed as the literal string "USAGE". Confirmed via direct repro:
+    real `blastdbcmd --version` returns a USAGE dump; real `blastdbcmd
+    -version` returns "2.16.0+"."""
+
+    def test_prefers_first_flag_that_looks_like_a_version(self, monkeypatch):
+        import shutil as _shutil
+        from fillet import versions as versions_mod
+        monkeypatch.setattr(_shutil, "which", lambda name: "/usr/bin/" + name)
+
+        def fake_run(cmd):
+            if cmd[1] == "--version":
+                return "fastp 1.3.3"
+            return None
+        monkeypatch.setattr(versions_mod, "_run_version", fake_run)
+        ver, path = versions_mod._tool_version("fastp")
+        assert ver == "1.3.3"
+
+    def test_falls_through_to_single_dash_version_flag(self, monkeypatch):
+        import shutil as _shutil
+        from fillet import versions as versions_mod
+        monkeypatch.setattr(_shutil, "which", lambda name: "/usr/bin/blastdbcmd")
+
+        def fake_run(cmd):
+            if cmd[1] == "--version":
+                return "USAGE"  # BLAST+'s real behavior for the wrong flag
+            if cmd[1] == "-version":
+                return "blastdbcmd: 2.16.0+"
+            return None
+        monkeypatch.setattr(versions_mod, "_run_version", fake_run)
+        ver, path = versions_mod._tool_version("blastdbcmd")
+        assert ver == "2.16.0"
+
+    def test_returns_not_found_when_binary_missing(self, monkeypatch):
+        import shutil as _shutil
+        monkeypatch.setattr(_shutil, "which", lambda name: None)
+        from fillet.versions import _tool_version
+        ver, path = _tool_version("nonexistent_tool_xyz")
+        assert ver == "not found"
+        assert path == ""
+
+    def test_no_flag_looks_like_version_falls_back_to_first_attempt(self, monkeypatch):
+        import shutil as _shutil
+        from fillet import versions as versions_mod
+        monkeypatch.setattr(_shutil, "which", lambda name: "/usr/bin/mystery_tool")
+        monkeypatch.setattr(versions_mod, "_run_version", lambda cmd: "USAGE")
+        ver, path = versions_mod._tool_version("mystery_tool")
+        assert ver == "USAGE"
+
+
 class TestVersionsMethodsParagraph:
     def test_paragraph_mentions_fillet(self):
         from fillet.versions import collect_versions, versions_methods_paragraph

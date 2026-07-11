@@ -20,25 +20,45 @@ def _run_version(cmd: List[str]) -> Optional[str]:
 
 
 def _parse_version_line(raw: Optional[str]) -> Optional[str]:
-    """Extract a version number like 2.1.0 from a free-form version string."""
+    """Extract a version number like 2.1.0 (or a bare build number like
+    LAST's "1650" -- no decimal point) from a free-form version string."""
     if not raw:
         return None
     import re
-    m = re.search(r"\b(\d+\.\d+[\.\d]*(?:[+~\-][\w\.]*)?)\b", raw)
+    m = re.search(r"\b(\d+(?:\.\d+)*(?:[+~\-][\w\.]*)?)\b", raw)
     return m.group(1) if m else raw[:60]
 
 
+def _looks_like_version(ver: Optional[str]) -> bool:
+    """True if *ver* looks like an actual version string (starts with a
+    digit), not a fallback truncation of unrelated output (e.g. a USAGE
+    banner from a tool that doesn't understand the flag we tried)."""
+    return bool(ver) and ver[0].isdigit()
+
+
 def _tool_version(name: str, *extra_args: str) -> Tuple[str, str]:
-    """Return (version_string, full_path) for an external tool."""
+    """Return (version_string, full_path) for an external tool.
+
+    Tries --version, then -version (the flag BLAST+ tools require --
+    blastdbcmd/blastn only understand the single-dash form; --version
+    prints a USAGE banner instead of erroring, so a plain "did we get any
+    output" check can't tell the difference), then -v. Accepts the first
+    attempt whose output actually parses as a version number rather than
+    the first non-empty output, so a USAGE dump doesn't get misreported.
+    """
     import shutil
     path = shutil.which(name)
     if path is None:
         return "not found", ""
-    raw = _run_version([name, "--version"] + list(extra_args))
-    if not raw:
-        raw = _run_version([name, "-v"])
-    ver = _parse_version_line(raw) or "unknown"
-    return ver, path
+    fallback_raw = None
+    for flag in ("--version", "-version", "-v"):
+        raw = _run_version([name, flag] + list(extra_args))
+        if fallback_raw is None:
+            fallback_raw = raw
+        ver = _parse_version_line(raw)
+        if _looks_like_version(ver):
+            return ver, path
+    return (_parse_version_line(fallback_raw) or "unknown"), path
 
 
 def _python_pkg_version(pkg: str) -> str:
