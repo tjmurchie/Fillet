@@ -1,6 +1,8 @@
 # Fillet Installation Guide
 
-**Package**: `tacklebox-fillet` v0.7.0-alpha  
+**Package**: `fillet` v0.9.0 (corrected 2026-07-11 — an earlier version of this doc said
+`tacklebox-fillet v0.7.0-alpha`, which matches neither the real package name nor the
+current version reported by `fillet --version`; see `pyproject.toml`)  
 **Python**: 3.10+ (3.11 recommended)  
 **Platforms**: 64-bit Linux, macOS (Linux strongly recommended for full tool support)
 
@@ -18,10 +20,9 @@
 External tools required at runtime (installable via conda — see below):
 
 - **fastp** — adapter trimming and quality filtering
-- **LAST** (`lastdb`, `lastal`, `last-pair-probs`) — aDNA-aware alignment
+- **LAST** (`lastdb`, `lastal`) — aDNA-aware alignment
 - **BLAST+** (`blastn`, `makeblastdb`, `update_blastdb.pl`) — nucleotide search
-- **kraken2** — k-mer classification (screening step)
-- **krakenuniq** — k-mer classification with unique k-mer counting
+- **KrakenUniq** *or* **Kraken2** — k-mer pre-screening (only one is required; `--screener auto`, the default, prefers KrakenUniq when both are installed since its unique-k-mer counts give a more reliable presence signal — see [GETTING_STARTED.md](GETTING_STARTED.md))
 - **samtools** — BAM/SAM handling
 
 ---
@@ -30,8 +31,8 @@ External tools required at runtime (installable via conda — see below):
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/hakai-institute/fillet.git
-cd fillet
+git clone https://github.com/tjmurchie/Fillet.git
+cd Fillet
 
 # 2. Create the conda environment from the bundled spec
 conda env create -f environment.yml
@@ -273,31 +274,35 @@ pip install -e .
 
 ```bash
 fillet metagenome \
-    --query reads.fastq.gz \
+    --fastq-r1 reads_R1.fastq.gz \
+    --fastq-r2 reads_R2.fastq.gz \
     --outdir results/sample01/ \
     --sample-id sample01 \
     --screener kraken2 \
-    --screener-db /data/kraken2-standard \
+    --kraken-db /data/kraken2-standard \
     --blast-db-dir /data/blast/nt \
-    --taxonomy /data/taxonomy/2026-03-31/ \
+    --nodes /data/taxonomy/2026-03-31/nodes.dmp \
+    --names /data/taxonomy/2026-03-31/names.dmp \
     --threads 16 \
     --min-length 35 \
     --em-iterations 10
 
-# View results interactively
-fillet gui results/sample01/viewer.sqlite
+# View results interactively (v0.9+ writes Libraries/{sample_id}.fillet, not a bare viewer.sqlite)
+fillet gui results/sample01/Libraries/sample01.fillet
 ```
+
+(Corrected 2026-07-11 — an earlier version of this example used `--query reads.fastq.gz` for raw FASTQ input, but `--query` actually expects an already-preprocessed FASTA and skips Stage 0 entirely; raw paired FASTQ needs `--fastq-r1`/`--fastq-r2`, shown above. It also used three flags that don't exist — `--screener-db`, and a single `--taxonomy` directory flag — and pointed the GUI at a bare `viewer.sqlite` path, the pre-v0.9 legacy layout, rather than the current `Libraries/{sample_id}.fillet` path.)
 
 Key flags:
 
 | Flag | Description |
 |---|---|
-| `--screener` | `kraken2` (recommended), `krakenuniq`, or `none` |
-| `--screener-db` | Path to the Kraken2/KrakenUniq database directory |
+| `--screener` | `auto` (default, prefers KrakenUniq if available), `krakenuniq`, or `kraken2` — there is no `none` choice |
+| `--kraken-db` | Path to the KrakenUniq/Kraken2 database directory |
 | `--blast-db-dir` | NT BLAST database directory (overrides `BLASTDB`) |
-| `--taxonomy` | Path to NCBI taxonomy directory (contains `nodes.dmp`, `names.dmp`) |
-| `--em-iterations` | EM refinement iterations (0 = no EM; use 0 for files >1 GB) |
-| `--min-length` | Minimum read length after trimming (35 bp typical for aDNA) |
+| `--nodes` / `--names` | NCBI `nodes.dmp` / `names.dmp` paths (alternative: `--taxonomy-tsv` for a single curated TSV) |
+| `--em-iterations` | EM refinement iterations (default: 1; 0 = disable/streaming mode, use for files >1 GB) |
+| `--min-length` | Minimum read length after trimming (default: 24 bp; 35 bp is a stricter example value, not the default) |
 | `--contaminants-file` | TSV of known contaminant taxids to flag |
 | `--depth-file` | CSV mapping sample IDs to sequencing depth for RPM normalization |
 
