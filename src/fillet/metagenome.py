@@ -1076,6 +1076,12 @@ def run_metagenome_pipeline(
                 # filtering as the chunked path (build_chunked_db/_build_one_chunk) — this
                 # branch only differs in NOT splitting into multiple chunk DBs.
                 _will_chunk = chunked_db and blast_db_dir and n_expanded > 0
+                # Accumulates {accession: subtype} across extraction so curation
+                # (below) can apply the correct per-subtype length floor (e.g.
+                # barcode markers) instead of one blanket cutoff. Declared before
+                # both branches below so it's always defined by the time
+                # curate_extracted_fasta is called further down.
+                _subtype_map_flat: Dict[str, str] = {}
                 if blast_db_dir and expanded_taxids and not _will_chunk:
                     from .builddb import build_taxon_kingdom_map_from_nodes, filter_reference_sequences
                     _taxon_kingdoms_flat = (
@@ -1091,6 +1097,7 @@ def run_metagenome_pipeline(
                         verbose=False,
                         index_path=nt_index_path,
                         taxon_kingdoms=_taxon_kingdoms_flat,
+                        subtype_out=_subtype_map_flat,
                     )
                     if n_nt_sequences > 0:
                         _qf_flat = filter_reference_sequences(fasta_path, verbose=False)
@@ -1134,6 +1141,13 @@ def run_metagenome_pipeline(
                         max_n_fraction=max_ref_n_fraction,
                         filter_xr=True,
                         verbose=verbose,
+                        subtype_by_accession=_subtype_map_flat,
+                        # 200bp matches RefModeConfig.min_length_barcode's default
+                        # (confirmed universal across every shipped ref_mode preset
+                        # -- none override it), i.e. the same floor
+                        # select_accessions_by_tier already used when it originally
+                        # admitted these barcode sequences.
+                        min_length_barcode=200,
                     )
                     if verbose:
                         disp.info(

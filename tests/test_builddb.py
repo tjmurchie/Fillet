@@ -1533,6 +1533,34 @@ class TestSelectAccessionsByTier:
         selected = select_accessions_by_tier(records, config, total_cap=1)
         assert selected == ["NC_059785"]
 
+    def test_subtype_out_populated_for_selected_accessions_only(self):
+        """2026-07 audit finding (RefKing 3rd-pass deep review, item 4): the
+        subtype_out out-parameter must accumulate {accession: subtype} for
+        every SELECTED accession (so a downstream caller -- curation -- can
+        apply the correct per-subtype length floor without re-deriving tier
+        from the extracted FASTA's header, which never carries the title text
+        needed for that). Accessions that fail selection (here, the
+        predicted-ncRNA loser) must NOT appear in the map."""
+        config = _REF_MODES["full"]
+        records = [
+            self._make_rec("XR_001234", 107, "PREDICTED: Urocitellus parryii uncharacterized LOC"),
+            self._make_rec("NC_059785", 16460, "Urocitellus parryii mitochondrion, complete genome"),
+        ]
+        subtype_out: dict = {}
+        selected = select_accessions_by_tier(records, config, total_cap=1, subtype_out=subtype_out)
+        assert selected == ["NC_059785"]
+        assert subtype_out == {"NC_059785": "mito"}
+
+    def test_subtype_out_none_is_backward_compatible(self):
+        """Omitting subtype_out (every existing caller) must behave identically
+        to before this parameter existed."""
+        config = _REF_MODES["full"]
+        records = [
+            self._make_rec("NC_059785", 16460, "Urocitellus parryii mitochondrion, complete genome"),
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert selected == ["NC_059785"]
+
     def test_organelle_subcap_respected(self):
         """organelle_cap=3: at most 3 organelle genomes even if more exist."""
         config = _REF_MODES["full"]  # organelle_cap=3
@@ -2699,6 +2727,44 @@ class TestExtractSequencesTierSorted:
         assert "CP123456.1" not in selected, "Nuclear chromosome must be excluded for plants"
         assert "NC_000932.1" in selected, "Plastid must be included for plants"
         assert n == 1
+
+    def test_subtype_out_accumulates_across_multiple_taxids(self, tmp_path):
+        """2026-07 audit finding (RefKing 3rd-pass deep review, item 4):
+        subtype_out must accumulate {accession: subtype} across EVERY taxid
+        processed (extract_sequences_tier_sorted loops over taxids, calling
+        select_accessions_by_tier once per taxid) -- not just the last one --
+        so a downstream caller (reference curation) can look up any selected
+        accession's subtype regardless of which taxid it came from."""
+        from fillet.builddb import extract_sequences_tier_sorted, SequenceMetadata
+
+        taxid_a, taxid_b = "111", "222"
+        rec_a = SequenceMetadata(
+            accession="NC_100001.1", taxid=taxid_a, length=16000,
+            title="Species A mitochondrion, complete genome", tier=1, subtype="mito",
+        )
+        rec_b = SequenceMetadata(
+            accession="KJ200002.1", taxid=taxid_b, length=650,
+            title="Species B cytochrome oxidase subunit 1 gene", tier=4, subtype="barcode",
+        )
+
+        def fake_fetch(accessions, *a, **kw):
+            return len(accessions)
+
+        with patch("fillet.builddb._metadata_pass",
+                   return_value={taxid_a: [rec_a], taxid_b: [rec_b]}), \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            subtype_out: dict = {}
+            n, dark = extract_sequences_tier_sorted(
+                taxids={taxid_a, taxid_b},
+                blast_db_dir=str(tmp_path),
+                output_fasta=tmp_path / "out_subtype.fa",
+                ref_mode="full",
+                verbose=False,
+                subtype_out=subtype_out,
+            )
+
+        assert subtype_out == {"NC_100001.1": "mito", "KJ200002.1": "barcode"}
+        assert n == 2
 
     def test_bacteria_taxid_gets_nuclear_config_from_taxon_kingdoms(self, tmp_path):
         """Bacteria taxid in taxon_kingdoms uses bacteria config (nuclear_chrom_cap=3)."""
@@ -5514,6 +5580,47 @@ class TestCurateExtractedFasta:
         kept = self._read_fasta(fasta)
         assert len(kept) == 1
         assert "NC_002.1" in kept[0][0]
+
+    def test_barcode_subtype_uses_min_length_barcode_floor(self, tmp_path):
+        """2026-07 audit finding (RefKing 3rd-pass deep review, item 4): a
+        blanket min_length applied regardless of tier silently deleted valid
+        200-299bp barcode sequences that had ALREADY survived tier selection
+        specifically because select_accessions_by_tier's own min_length_barcode
+        (200bp) allowed them through. With subtype_by_accession +
+        min_length_barcode, a sequence identified as "barcode" uses the lower
+        floor instead of the blanket min_length."""
+        from fillet.builddb import curate_extracted_fasta
+        fasta = tmp_path / "refs.fa"
+        barcode_seq = "ACGT" * 62      # 248 bp -- below blanket 300, above barcode floor 200
+        gbl_seq = "ACGT" * 62          # 248 bp -- same length, but NOT a barcode subtype
+        self._write_fasta(fasta, [
+            ("KJ654321.1|taxid:1234", barcode_seq),
+            ("AY111111.1|taxid:1234", gbl_seq),
+        ])
+        subtype_map = {"KJ654321.1": "barcode", "AY111111.1": "gbl"}
+        stats = curate_extracted_fasta(
+            fasta, min_length=300, verbose=False,
+            subtype_by_accession=subtype_map, min_length_barcode=200,
+        )
+        assert stats["n_in"] == 2
+        assert stats["n_removed_length"] == 1  # only the non-barcode one
+        assert stats["n_out"] == 1
+        kept = self._read_fasta(fasta)
+        assert len(kept) == 1
+        assert "KJ654321.1" in kept[0][0]
+
+    def test_without_subtype_map_barcode_sequence_still_uses_blanket_floor(self, tmp_path):
+        """Regression guard: omitting subtype_by_accession/min_length_barcode
+        (the default for every existing caller) must preserve the OLD blanket
+        behavior exactly -- no silent behavior change for callers that don't
+        opt in."""
+        from fillet.builddb import curate_extracted_fasta
+        fasta = tmp_path / "refs.fa"
+        barcode_seq = "ACGT" * 62  # 248 bp -- would be a barcode-tier sequence, but no map passed
+        self._write_fasta(fasta, [("KJ654321.1|taxid:1234", barcode_seq)])
+        stats = curate_extracted_fasta(fasta, min_length=300, verbose=False)
+        assert stats["n_removed_length"] == 1
+        assert stats["n_out"] == 0
 
     def test_u6_length_filtered_at_300(self, tmp_path):
         """U6 spliceosomal RNA (107 bp) is removed by min_length=300."""

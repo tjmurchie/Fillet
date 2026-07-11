@@ -289,6 +289,12 @@ def _build_shared_db(
             print(f"     After expansion:     {n_expanded:,}", flush=True)
 
         _effective_cap: Optional[int] = max_seqs_per_taxon  # tracks the cap actually used
+        # Accumulates {accession: subtype} across extraction so curation can apply
+        # the correct per-subtype length floor (e.g. barcode markers) instead of
+        # one blanket cutoff. Declared here (not inside the branch below) so it's
+        # always defined by the time curate_extracted_fasta is called further down,
+        # even when the branch below is skipped (empty taxid set).
+        _subtype_map: Dict[str, str] = {}
 
         if blast_db_dir and expanded:
             taxon_kingdoms = build_taxon_kingdom_map_from_nodes(expanded, str(nodes_path))
@@ -324,6 +330,7 @@ def _build_shared_db(
                 verbose=False,
                 index_path=_nt_index_path,
                 taxon_kingdoms=taxon_kingdoms,
+                subtype_out=_subtype_map,
             )
 
             # Kingdom-aware tiering already excludes eukaryote nuclear chromosomes
@@ -350,6 +357,10 @@ def _build_shared_db(
                             flush=True,
                         )
                     fasta_path.unlink()
+                    # This re-extraction selects an entirely different (smaller)
+                    # accession subset than the discarded first attempt -- reset
+                    # the subtype map rather than accumulating stale entries.
+                    _subtype_map.clear()
                     n_nt_seqs, _dark_taxids = extract_sequences_tier_sorted(
                         taxids=expanded,
                         blast_db_dir=str(blast_db_dir),
@@ -359,6 +370,7 @@ def _build_shared_db(
                         verbose=False,
                         index_path=_nt_index_path,
                         taxon_kingdoms=taxon_kingdoms,
+                        subtype_out=_subtype_map,
                     )
                     _effective_cap = auto_cap
 
@@ -399,6 +411,12 @@ def _build_shared_db(
                 min_length=min_ref_length,
                 filter_xr=True,
                 verbose=verbose,
+                subtype_by_accession=_subtype_map,
+                # 200bp matches RefModeConfig.min_length_barcode's default
+                # (confirmed universal across every shipped ref_mode preset --
+                # none override it), i.e. the same floor select_accessions_by_tier
+                # already used when it originally admitted these barcode sequences.
+                min_length_barcode=200,
             )
             if verbose:
                 print(

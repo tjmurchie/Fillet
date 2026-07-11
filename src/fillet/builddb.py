@@ -1309,6 +1309,7 @@ def select_accessions_by_tier(
     records: "List[SequenceMetadata]",
     config: RefModeConfig,
     total_cap: Optional[int] = None,
+    subtype_out: Optional[Dict[str, str]] = None,
 ) -> List[str]:
     """Select accessions from per-taxon metadata using tier priority and sub-caps.
 
@@ -1324,6 +1325,15 @@ def select_accessions_by_tier(
         Optional overall cap applied after sub-cap selection.  Use this to
         honour the auto-calculated ``max_seqs_per_taxon`` while still
         preferring high-tier sequences within the budget.
+    subtype_out:
+        Optional dict, mutated in place: ``{accession: subtype}`` for every
+        SELECTED accession is added to it. Purely additive/optional --
+        existing callers that don't pass this see no behavior change. Lets
+        a caller downstream of extraction (e.g. reference curation) look up
+        each sequence's already-known subtype by accession without needing
+        to re-derive it from the extracted FASTA's header, which carries no
+        title text (see :func:`curate_extracted_fasta`'s
+        *subtype_by_accession* parameter).
 
     Returns
     -------
@@ -1389,6 +1399,8 @@ def select_accessions_by_tier(
             continue
         counts[rec.subtype] += 1
         selected.append(rec.accession)
+        if subtype_out is not None:
+            subtype_out[rec.accession] = rec.subtype
         if total_cap is not None and len(selected) >= total_cap:
             break
 
@@ -1815,6 +1827,7 @@ def extract_sequences_tier_sorted(
     taxon_kingdoms: Optional[Dict[str, str]] = None,
     ref_mode_override: Optional[RefModeConfig] = None,
     preloaded_per_taxid: Optional[Dict[str, List["SequenceMetadata"]]] = None,
+    subtype_out: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, int]]:
     """Two-pass tier-sorted sequence extraction.
 
@@ -1853,6 +1866,14 @@ def extract_sequences_tier_sorted(
         :func:`get_kingdom_ref_config` instead of the global *ref_mode*
         config.  This implements per-kingdom reference type selection
         (plants → cp/mt only, animals → mt only, etc.).
+    subtype_out:
+        Optional dict, mutated in place: accumulates ``{accession: subtype}``
+        across every taxid processed (see :func:`select_accessions_by_tier`).
+        Purely additive/optional -- existing callers see no behavior change.
+        Pass this through to :func:`curate_extracted_fasta`'s
+        *subtype_by_accession* parameter so curation can apply the correct
+        per-subtype length floor (e.g. barcode sequences) instead of one
+        blanket cutoff for the whole extracted FASTA.
 
     Returns
     -------
@@ -1905,7 +1926,9 @@ def extract_sequences_tier_sorted(
             taxon_config = get_kingdom_ref_config(kingdom, config)
         else:
             taxon_config = config
-        chosen = select_accessions_by_tier(records, taxon_config, total_cap=max_seqs_per_taxon)
+        chosen = select_accessions_by_tier(
+            records, taxon_config, total_cap=max_seqs_per_taxon, subtype_out=subtype_out,
+        )
         if not chosen:
             dark_taxids[taxid] = "no_qualifying"
             continue
@@ -2592,11 +2615,15 @@ def curate_extracted_fasta(
     deduplicate: bool = True,
     filter_xr: bool = False,
     verbose: bool = True,
+    subtype_by_accession: Optional[Dict[str, str]] = None,
+    min_length_barcode: Optional[int] = None,
 ) -> Dict[str, int]:
     """Filter and deduplicate an extracted reference FASTA in-place.
 
     Removes:
-    - Sequences shorter than *min_length* bp
+    - Sequences shorter than *min_length* bp (or *min_length_barcode* bp for
+      sequences *subtype_by_accession* identifies as barcode markers -- see
+      below)
     - Sequences with > *max_n_fraction* ambiguous/N bases
     - Exact-duplicate sequences (same MD5 regardless of taxid/header) — keeps
       the first occurrence; if a custom-ref copy and an NT copy of the same
@@ -2616,6 +2643,27 @@ def curate_extracted_fasta(
     file again and writes only the kept sequences to a temp file, then renames
     atomically. Peak RAM is one sequence at a time, not the entire FASTA.
 
+    Parameters
+    ----------
+    subtype_by_accession:
+        Optional ``{accession: subtype}`` map (see
+        :func:`extract_sequences_tier_sorted`'s *subtype_out* parameter --
+        this is normally that same dict, passed straight through). When
+        provided together with *min_length_barcode*, a sequence whose
+        accession maps to ``"barcode"`` uses *min_length_barcode* as its
+        length floor instead of the blanket *min_length* -- 2026-07 audit
+        finding: without this, a single blanket cutoff (CLI default 300bp)
+        silently deleted valid short barcode-tier sequences (down to
+        ``min_length_barcode=200`` per :func:`select_accessions_by_tier`)
+        that had ALREADY survived tier selection specifically because that
+        earlier, more lenient floor allowed them through. Both this
+        parameter and *min_length_barcode* default to None/unused, so
+        existing callers that don't pass them see no behavior change.
+    min_length_barcode:
+        Length floor (bp) applied instead of *min_length* to sequences
+        identified as barcode markers via *subtype_by_accession*. Ignored
+        if *subtype_by_accession* is not also provided.
+
     Returns stats dict with keys: n_in, n_removed_length, n_removed_n,
     n_removed_dup, n_removed_xr, n_out.
     (n_removed_xr counts both XR_ and XM_ removals when filter_xr=True.)
@@ -2634,11 +2682,18 @@ def curate_extracted_fasta(
     def _evaluate(hdr: str, parts: List[str]) -> bool:
         nonlocal n_removed_length, n_removed_n, n_removed_dup, n_removed_xr
         seq = "".join(parts)
-        if len(seq) < min_length:
+        acc = hdr[1:].split("|")[0].split()[0]
+        _floor = min_length
+        if (
+            subtype_by_accession is not None
+            and min_length_barcode is not None
+            and subtype_by_accession.get(acc) == "barcode"
+        ):
+            _floor = min_length_barcode
+        if len(seq) < _floor:
             n_removed_length += 1
             return False
         if filter_xr:
-            acc = hdr[1:].split("|")[0].split()[0]
             if acc.startswith(("XR_", "XM_")):
                 n_removed_xr += 1
                 return False
