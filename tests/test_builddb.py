@@ -1352,6 +1352,52 @@ class TestClassifySequenceTier:
         assert tier == 5
         assert sub == "gbl"
 
+    def test_partial_mito_genomic_dna_fragment_not_promoted_to_tier1(self):
+        """2026-07 audit finding (RefKing critical re-review, adversarial
+        agent): an EARLIER version of the non-RefSeq-organelle Tier 1 fix
+        used the broader _NUCLEAR_COMPLETE_KW set (including "genomic dna"),
+        which wrongly promoted explicitly PARTIAL organelle fragments whose
+        titles happen to contain "genomic dna" -- a real, common GenBank
+        title style. Confirmed via a real production NT title
+        (FN821966.1). Correctly falls to Tier 4 barcode here (12S rRNA
+        keyword match), not Tier 1."""
+        tier, sub = classify_sequence_tier(
+            "FN821966.1", 328,
+            "mitochondrial genomic DNA containing partial 12S rRNA gene",
+        )
+        assert tier != 1
+
+    def test_numt_chimera_not_promoted_to_tier1(self):
+        """2026-07 audit finding (RefKing critical re-review, adversarial
+        agent): the same earlier, over-broad fix also wrongly promoted real
+        NUMTs (nuclear mitochondrial DNA insertions) whose title describes a
+        NUCLEAR chromosome that merely CONTAINS a mitochondrial-genome
+        insertion -- exactly the chimera scenario organelle_max_length's
+        safety ceiling exists to catch, and at 14.7kb this slips under a
+        typical ~20kb animal mt length cap if wrongly tagged "mito".
+        Confirmed via a real production NT title (AF227907.1)."""
+        tier, sub = classify_sequence_tier(
+            "AF227907.1", 14722,
+            "Homo sapiens chromosome 17 sequence containing mitochondrial genome insertion",
+        )
+        assert tier != 1
+        assert sub != "mito"
+
+    def test_nuclear_gene_named_for_mito_function_not_promoted_to_tier1(self):
+        """2026-07 audit finding (RefKing critical re-review, adversarial
+        agent): a nuclear gene merely NAMED for mitochondrial function (not
+        an actual organelle genome sequence) was wrongly promoted by the
+        earlier, over-broad fix via "chromosome" + "mitochondrial" both
+        appearing in the title without either actually describing a
+        complete organelle genome. Confirmed via a real production NT
+        title (AL049703.1)."""
+        tier, sub = classify_sequence_tier(
+            "AL049703.1", 2121,
+            "chromosome X, isoform of mitochondrial apoptosis inducing factor",
+        )
+        assert tier != 1
+        assert sub != "mito"
+
     def test_bacterial_complete_genome_tier2(self):
         tier, sub = classify_sequence_tier("NC_000913", 4641652, "Escherichia coli str. K-12 substr. MG1655, complete genome")
         assert tier == 2

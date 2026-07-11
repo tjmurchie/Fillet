@@ -1145,6 +1145,17 @@ _ORGANELLE_KW: frozenset = frozenset([
 _NUCLEAR_COMPLETE_KW: frozenset = frozenset([
     "chromosome", "complete genome", "complete sequence", "genomic dna",
 ])
+# Narrower subset used ONLY for the non-NC_ organelle (Tier 1) completeness
+# check below -- "chromosome" and "genomic dna" are too generic there (see
+# the commit fixing this): "chromosome" appears in NUMT titles describing a
+# NUCLEAR chromosome that merely CONTAINS a mitochondrial-genome insertion
+# (e.g. "Homo sapiens chromosome 17 sequence containing mitochondrial genome
+# insertion" -- exactly the chimera this tier's length-ceiling safety net is
+# supposed to catch, not admit), and "genomic dna" appears routinely in
+# explicitly PARTIAL organelle fragment titles (e.g. "mitochondrial genomic
+# DNA containing partial 12S rRNA gene"). Confirmed via an adversarial
+# re-review against real production NT titles.
+_ORGANELLE_COMPLETE_KW: frozenset = frozenset(["complete genome", "complete sequence"])
 _SCAFFOLD_EXCLUDE_KW: frozenset = frozenset([
     "unplaced genomic scaffold", "unlocalized scaffold",
     "whole genome shotgun sequence", "wgs contig", "genomic scaffold",
@@ -1234,21 +1245,25 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     # Tier 1: Organelle genomes. NC_* accessions with an organelle keyword
     # qualify unconditionally (RefSeq's own curation is the quality signal).
     # A non-RefSeq accession ALSO qualifies if the title explicitly says the
-    # sequence is a COMPLETE genome/sequence (reusing _NUCLEAR_COMPLETE_KW,
-    # the same "complete genome"/"complete sequence"/etc. tokens Tier 2 uses
-    # for nuclear/bacterial genomes) -- real DDBJ/GenBank-only mitogenome
-    # accessions with no RefSeq NC_ mirror (common for non-model taxa, e.g.
-    # AP009156.1/AB038556.1 titled "...mitochondrial DNA, complete genome")
-    # were previously demoted to tier 5 "gbl" purely for lacking the NC_
-    # prefix -- both competing for the wrong cap AND bypassing
-    # organelle_max_length/plastid_max_length's NUMT/chimera safety ceiling
-    # entirely (gbl has no length ceiling). Requiring the explicit "complete"
-    # keyword (not just any organelle-keyword substring) for the non-NC_
-    # path keeps partial/fragment organelle titles (e.g. a partial COI gene
-    # mentioning "mitochondrial") out of tier 1 -- those still correctly
-    # fall through to the Tier 4 barcode check below.
+    # sequence is a complete genome/sequence, using the NARROW
+    # _ORGANELLE_COMPLETE_KW set (NOT the broader _NUCLEAR_COMPLETE_KW --
+    # see that set's own comment for why "chromosome"/"genomic dna" are
+    # unsafe here) -- real DDBJ/GenBank-only mitogenome accessions with no
+    # RefSeq NC_ mirror (common for non-model taxa, e.g. AP009156.1/
+    # AB038556.1 titled "...mitochondrial DNA, complete genome") were
+    # previously demoted to tier 5 "gbl" purely for lacking the NC_ prefix --
+    # both competing for the wrong cap AND bypassing organelle_max_length/
+    # plastid_max_length's NUMT/chimera safety ceiling entirely (gbl has no
+    # length ceiling). An EARLIER version of this fix used the broader
+    # _NUCLEAR_COMPLETE_KW set and was itself a confirmed regression --
+    # "chromosome"+"mitochondrial" together wrongly promoted real NUMTs
+    # (e.g. "Homo sapiens chromosome 17 sequence containing mitochondrial
+    # genome insertion") and "genomic dna"+"mitochondrial" wrongly promoted
+    # explicitly partial fragments (e.g. "mitochondrial genomic DNA
+    # containing partial 12S rRNA gene") -- both now correctly excluded,
+    # confirmed via regression tests using these exact real-world titles.
     if any(kw in tl for kw in _ORGANELLE_KW) and (
-        _NC_PREFIX.match(acc) or any(kw in tl for kw in _NUCLEAR_COMPLETE_KW)
+        _NC_PREFIX.match(acc) or any(kw in tl for kw in _ORGANELLE_COMPLETE_KW)
     ):
         subtype = "plastid" if ("chloroplast" in tl or "plastid" in tl or "plastome" in tl) else "mito"
         return (1, subtype)
