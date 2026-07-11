@@ -563,6 +563,8 @@ results/MySample/
 │   └── MySample/                         ← intermediate + working files
 │       ├── MySample.taxon_summary.tsv    ← main classification table
 │       ├── MySample.read_assignments.tsv ← per-read assignments
+│       ├── MySample.supplementary_report.tsv  ← publication-ready per-taxon table (+ .xlsx if openpyxl installed)
+│       ├── MySample_damage_plots.pdf     ← mapDamage-style smile+FLD plots, top taxa (+ one PNG per page)
 │       ├── MySample.last.maf             ← alignment output (large)
 │       ├── pipeline_summary.json         ← read fate counts per stage
 │       ├── pipeline_runtime.json         ← stage timing
@@ -573,6 +575,11 @@ results/MySample/
 ├── Comparisons/                          ← .fltcomp multi-sample files
 └── Metadata/                             ← sample sheet, pipeline params
 ```
+
+**New in this release, both written by default alongside `taxon_summary.tsv`:**
+
+- **`{prefix}.supplementary_report.tsv`** (+ `.xlsx` if `openpyxl` is installed): one flat, publication-ready table combining every authenticity metric Fillet computes — read counts, fragment-length stats, damage, breadth/stacking/window metrics, composite authenticity, authenticity tier, blank fraction, ecological/fossil support — with per-taxon read-level aggregates not summarized anywhere else (mean/min/max percent identity, mean bitscore, mean e-value). Designed to be attached directly as a manuscript supplementary data file. Disable with `--no-supplementary-report`; regenerate later from an existing `.fillet` file with `fillet supplementary-report MySample.fillet`.
+- **`{prefix}_damage_plots.pdf`** (+ one PNG per page): mapDamage-style authentication plots (5′ C→T, 3′ G→A, fragment-length distribution) for the top authenticated taxa (default: top 20, `authenticity_tier` 1–3), one row per taxon. Disable with `--no-damage-plots`; adjust selection with `--damage-plots-top-n`/`--damage-plots-max-tier`.
 
 For a batch, `Libraries/` contains one `.fillet` per sample plus a combined `.fltcomp` file.
 
