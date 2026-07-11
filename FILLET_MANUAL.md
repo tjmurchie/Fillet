@@ -1238,9 +1238,8 @@ The primary result file. Each row is one detected taxon. Key columns:
 | `taxid` | NCBI taxonomy ID |
 | `name` | Scientific name |
 | `rank` | Taxonomic rank (species, genus, family...) |
-| `hard_reads` | Raw read count assigned (ignoring posteriors) |
-| `weighted_reads` | Posterior-weighted read count |
-| `direct_weighted_reads` | Reads assigned directly to this taxon (not via LCA from children) |
+| `direct_hard_reads` / `cumulative_hard_reads` | Raw read count assigned directly to this node / this node plus all descendants (ignoring posteriors) — there is no single unqualified `hard_reads` column |
+| `direct_weighted_reads` / `cumulative_weighted_reads` | Posterior-weighted read count, direct vs. cumulative (same distinction as above) — there is no single unqualified `weighted_reads` column |
 | `mean_posterior` | Average posterior probability across assigned reads |
 | `best_reference_breadth` | Fraction of the best-covered reference sequence covered by alignments |
 | `mean_damage_score` | Mean C→T rate at position 1 across all assigned reads |
@@ -1271,20 +1270,33 @@ The primary result file. Each row is one detected taxon. Key columns:
 | `child_distribution` | JSON dict of child taxid → fraction (top 5 children) |
 | `flags` | Pipe-separated warning flags (see below) |
 
-**`flags` values:**
-- `single_reference_species` — the taxon is at species rank and all direct reads align to a single reference accession; corroboration from multiple accessions is absent. Informational only unless `--min-unique-references-for-species` is set.
+**`flags` values** (`;`-separated in the `flags` column — NOT `|`/pipe-separated as an earlier version of this manual, and `docs/GETTING_STARTED.md`, incorrectly stated; see `summarize_assignments()` in `relic_lca.py`, `row.flags = ";".join(flags)`). The full set of possible values, not previously fully documented here:
+- `negative_control_overlap` — this taxon (from a non-control sample) has reads also seen in a negative control.
 - `conflicted_reads_present` — some reads have cross-clade conflict; check `direct_conflicted_fraction`.
-- `high_ses_warning` — stack excess score is very high; manual review recommended.
+- `low_read_support` — `cumulative_hard_reads` is below `min_cumulative_reads_for_confident_call`.
+- `no_reference_length_for_breadth` — evidence reads exist but reference length metadata was unavailable, so breadth could not be computed.
+- `low_reference_breadth` — `best_reference_breadth` is below `min_best_reference_breadth_for_confident_call` despite sufficient read count.
+- `stacked_locus_warning` — most reads pile onto a single locus (`stack_concentration` at or above the configured threshold).
+- `high_ses_warning` — `stack_excess_score` exceeds 2000 (empirically the fingerprint of conserved-locus cross-clade false positives; genuine detections rarely exceed ~1250), or `mean_windows_per_ref` is below 3 (fewer than 3 distinct genomic regions covered).
+- `single_reference_species` — the taxon is at species rank and all direct reads align to a single reference accession; corroboration from multiple accessions is absent. Informational only unless `--min-unique-references-for-species` is set.
+- `incongruent_with_dominant` — the taxon's family/order is absent from the sample's dominant clades (a possible sign of an unexpected or spurious detection given the rest of the sample's composition).
+- `user_contaminant` — manually marked as a contaminant (taxid or name matches a supplied contaminants list); this also forces `authenticity_tier` to 0.
+- `stacking_present_but_supported` — stacking is present but sufficient independent evidence still supports the call.
+- `short_reference_unassessable` — the reference is too short to meaningfully assess stacking.
+- `windows_rank_promoted` — the call was rank-adjusted based on window-coverage evidence (`windows_rank_promote_threshold`).
+- `short_fragment_only` — informational fragment-length caveat only; does not affect `confidence_tier` or which taxa/read counts appear in the output.
 
 ### 10.2 `read_assignments.tsv`
 
-Per-read classification results. Each row is one read. Columns include the read ID, assigned taxid, posterior probability, assignment status (`confident`, `em_reclassified`, `conflicted_cross_clade`, etc.), and the best hit details.
+Per-read classification results. Each row is one read. Columns include the read ID, assigned taxid, posterior probability, assignment status, and the best hit details. The `status` column's real values are `assigned` (the base case), `unclassified:no_candidate_hits` (no hit passed filtering), and semicolon-appended compound suffixes layered onto either of those by later pipeline stages — e.g. `assigned;conflicted_cross_clade` (cross-clade conflict flag), `assigned;em_coherence_lift:unclassified` or `...;em_coherence_lift:unclassified(lca_too_broad:...)` (demoted by EM-coherence-lift), and `assigned;rank_cap:unclassified(NAME@rank)` (demoted by the rank cap) — not the fixed enum-style values (`confident`, `em_reclassified`) an earlier version of this manual implied.
 
 This file is large for real datasets (gigabytes for millions of reads) but is essential for any re-analysis, sensitivity studies, or integration with other tools.
 
 ### 10.3 `fillet_damage.csv`
 
-The full damage pattern matrix: for each detected taxon, the C→T rate at positions 1–30 from the 5′ end and G→A rates at positions 1–30 from the 3′ end. This is the data source for the GUI's damage panel plot.
+**Corrected 2026-07-11 — an earlier version of this manual described this file incorrectly.** `fillet_damage.csv` is NOT a per-position damage matrix; it is a single-scalar-per-taxon summary in a **metaDMG-compatible format**, written specifically so that MetaMerge (TackleBox) can ingest Fillet results the same way it ingests real metaDMG output. Its actual columns (`report.py`) are: `sample`, `tax_id`, `tax_name`, `tax_rank`, `tax_path`, `N_reads`, `N_alignments`, `damage` (Fillet's own single aggregate damage estimate), `significance`, `rho_Ac`, `MAP_valid`. `significance` and `rho_Ac` are metaDMG-specific Bayesian model outputs that Fillet does not compute — they are written as `0.0` purely so the file is structurally valid for MetaMerge, and MetaMerge itself treats any record with `significance=0` as damage-unsupported unless the `damage` column itself is non-zero.
+
+The actual **per-position** "smile plot" data (C→T rate at each position from the 5′ end, G→A from the 3′ end) that the GUI's damage panel displays is computed live, on demand, from the `.fillet` database's `read_assignment` payloads via `compute_damage_pattern()` — it is not pre-computed into a static file at all. The live viewer's HTTP API defaults to 15 positions (`n_pos=15`); the desktop GUI's damage panel requests and displays 25 positions from each terminus (`_N_POS = 25` in `damage_panel.py`). There is no "positions 1–30" file or API default anywhere in the current codebase, contrary to an earlier version of this section.
 
 ### 10.4 `.fillet` database (formerly `viewer.sqlite`)
 
@@ -1293,10 +1305,12 @@ The primary output database. From v0.9 onwards the file is named `{prefix}.fille
 - `taxon` — all taxa with their summary metrics
 - `summary` — per-taxon JSON metrics blobs (for the spider chart)
 - `dark_taxon` — taxa detected at low confidence or excluded
-- `read_assignment` — per-read assignments with status codes and payload JSON
-- `coverage_data` — alignment coordinates for the coverage panel
+- `read_assignment` — per-read assignments with status codes and payload JSON; the coverage panel's alignment coordinates are read from this table's `payload_json` blob (`best_sstart`/`best_send`), not a separate table — an earlier version of this manual described a dedicated `coverage_data` table, which does not exist
+- `deconvolution` / `deconvolution_meta` — species-level disambiguation results (Section 9's within-clade deconvolution)
+- `read_fate_summary` — per-sample, per-stage, per-fate read counts (the funnel behind `fillet read-fate`)
+- `sample_meta` — per-sample metadata (age_BP, depth_cm, site_name, latitude, longitude)
 - `pipeline_params` — parameters used at each pipeline stage (stage, key, value)
-- `meta` — versions JSON, sample ID list, run timestamp
+- `meta` — key/value store: Fillet version and tool-versions JSON
 
 The `pipeline_params` table captures the exact settings (e-value, DB paths, Fillet version, etc.) so results are reproducible and comparable across samples via `fillet export-unassigned` and `diff_pipeline_params()`.
 
@@ -1378,7 +1392,7 @@ fillet gui path/to/comparison.fltcomp   # multi-sample view
 The central panel displays detected taxa as a Reingold-Tilford (RT) phylogenetic tree. Each node represents a taxon at the rank where RELIC made its final LCA assignment. Node properties:
 
 - **Size** scales with weighted read count (more reads = larger circle).
-- **Colour** reflects the selected colour-by mode (default: authenticity tier). Tier 1 (★) is rendered in gold/yellow; tier 2 (●) in blue-green; tier 5 and below in grey.
+- **Colour** reflects the selected colour-by mode (default: authenticity tier): Tier 1 (★) green, Tier 2 (●) blue, Tier 3 (◆) gold, Tier 4 (▲) orange, Tier 5 (○) blue-grey, Tier 0 (✕, flagged) red — corrected from an earlier version of this manual, which had gold at Tier 1 and blue-green at Tier 2, neither of which matches the actual `_AUTH_TIER_COLORS` mapping in `tree_graphics.py`.
 - **Spider lines** radiate from nodes when "show spider" is enabled — miniature radar charts at each node showing the 7-spoke authenticity profile.
 
 **Navigation:**
@@ -1399,13 +1413,15 @@ The **spider chart** (also called a radar chart) is a 7-spoke radial plot displa
 
 | Spoke | Metric | What a full spoke means |
 |---|---|---|
-| **Damage** | `mean_damage_score / 0.10` | Strong C→T signal (≥10% rate) |
-| **Breadth** | `best_reference_breadth` | Full reference coverage |
-| **Posterior** | `mean_posterior` | All reads confidently assigned |
-| **Windows** | `log10(mean_windows_per_ref) / 2` | Many distinct covered regions |
-| **Reads** | `log10(evidence_reads) / 4` | Large read count |
+| **Damage** | Best available of 3 fallbacks (`spider_widget.py::metrics_to_values`): a live per-read pos-1 C→T value if available (÷0.225), else pre-computed `terminus_ct_5p` (÷0.10), else `mean_damage_score` (÷0.05) | Strong C→T signal |
+| **Breadth** | `best_reference_breadth`, clamped 0–1 directly (no scaling) | Full reference coverage |
+| **Posterior** | `mean_posterior`, clamped 0–1 directly | All reads confidently assigned |
+| **Windows** | `log1p(mean_windows_per_ref) / log1p(10)` | Many distinct covered regions (saturates at 10 windows/ref) |
+| **Reads** | `log1p(direct_weighted_reads) / log1p(1000)` (falls back to `direct_hard_reads` for older files) | Large read count (saturates at 1,000 reads) |
 | **Blank ctrl** | `1 - blank_fraction` | Absent from blank controls |
-| **Composite** | `composite_authenticity / 0.8` | Overall authenticity score |
+| **Composite** | `composite_authenticity / 0.6` | Overall authenticity score |
+
+**Note**: this table was corrected 2026-07-11 — an earlier version of this manual used `log10`/different saturation points for Windows and Reads (these are actually distinct, per-spoke display formulas using `log1p`, not the same formulas used internally by `_composite_authenticity()`'s own `windows_term`/`reads_term`, which use `log10` with different denominators — see Section 9.2), and used a stale `/0.8` divisor for the Composite spoke (the actual divisor was recalibrated to `/0.6` alongside the Phase 2 composite-weight calibration).
 
 A "perfect" authentic aDNA detection would fill the entire heptagon. A stacking false positive would show full "Reads" and partial "Posterior" but near-zero "Windows" and "Breadth" spokes — visually distinctive from a genuine TP.
 
@@ -1425,7 +1441,7 @@ The panel uses data from `fillet_damage.csv` embedded in the SQLite database. Re
 
 Displays the reference coverage map: for the highest-covered reference accession, shows the depth at each 50 bp window across the reference length. Genuine detections show broad, relatively uniform coverage; stacking false positives show a single sharp peak.
 
-The panel loads alignment coordinates from the `coverage_data` table and renders them as a histogram. For very long references (e.g., full bacterial chromosomes of 5 Mb), windows are binned for display.
+The panel loads alignment coordinates from `read_assignment`'s per-read `payload_json` field (`best_sstart`/`best_send`) — there is no separate `coverage_data` table, contrary to an earlier version of this manual — and renders them as a histogram. For very long references (e.g., full bacterial chromosomes of 5 Mb), windows are binned for display.
 
 **Source:** `coverage_panel.py`
 

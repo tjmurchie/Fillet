@@ -617,7 +617,7 @@ happens on write, so these are exactly what you'll see in the file / need to ref
 | `blank_fraction` | Reads also seen in negative controls / total reads |
 | `direct_conflicted_fraction` | Fraction of direct reads with evidence for multiple clades (near 1 at species = cross-species artefact) |
 | `eco_support` | TRUE if confirmed plausible by regional/palaeo database |
-| `flags` | Pipe-separated warning flags |
+| `flags` | Semicolon-separated warning flags (e.g. `stacked_locus_warning;low_read_support`) |
 
 ---
 
