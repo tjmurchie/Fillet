@@ -221,6 +221,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "0.0 = disabled (default). Recommended: 0.3.")
     c.add_argument("--no-deconvolve", action="store_true", dest="no_deconvolve",
                    help="Skip within-clade Bayesian deconvolution step.")
+    c.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report",
+                   help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx (written by "
+                        "default alongside taxon_summary.tsv). Use 'fillet supplementary-report' "
+                        "to generate it later for an existing .fillet file.")
     c.add_argument("--mini-db", action="store_true", dest="mini_db",
                    help="Enable per-clade mini-DB enrichment during deconvolution. "
                         "Builds a targeted LAST DB for each ambiguous clade and re-aligns reads "
@@ -660,6 +664,9 @@ Example:
                          help="[Experimental] Damage likelihood weight (default: 0.0 = off). Requires LAST output.")
     met_clf.add_argument("--no-deconvolve", action="store_true", dest="no_deconvolve",
                          help="Skip within-clade Bayesian deconvolution step.")
+    met_clf.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report",
+                         help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx (written "
+                              "by default alongside taxon_summary.tsv).")
     met_clf.add_argument("--mini-db", action="store_true", dest="mini_db",
                          help="Enable per-clade mini-DB enrichment during deconvolution. "
                               "Recommended for bone samples with high endogenous content. "
@@ -843,6 +850,7 @@ Example:
     bmet.add_argument("--no-resume", dest="resume", action="store_false")
     bmet.add_argument("--config", metavar="TOML")
     bmet.add_argument("--no-deconvolve", action="store_true", dest="no_deconvolve")
+    bmet.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report")
     bmet.add_argument("--mini-db", action="store_true", dest="mini_db",
                       help="Enable per-clade mini-DB enrichment during deconvolution (default: off).")
     bmet.add_argument("--max-clade-seqs", type=int, default=5000, dest="max_clade_seqs_per_taxon",
@@ -1082,6 +1090,30 @@ Example:
                     help="Restrict to a single sample_id.")
     eu.add_argument("--max-reads", type=int, default=0, metavar="N",
                     help="Limit output to N reads (0 = no limit).")
+
+    # ── supplementary-report ──────────────────────────────────────────────────
+    sr = sub.add_parser(
+        "supplementary-report",
+        help="Write a single, publication-ready per-taxon evidence table.",
+        description=(
+            "Combines every authenticity-relevant metric Fillet computes (damage, breadth, "
+            "stacking/window metrics, composite authenticity, authenticity tier, blank "
+            "fraction, ecological/fossil support, fragment-length stats) with per-taxon "
+            "read-level aggregates not summarized elsewhere (mean/min/max percent identity, "
+            "mean bitscore, mean e-value) into one flat table, suitable for direct use as a "
+            "manuscript supplementary data file. Writes TSV always, and an Excel workbook "
+            "(with a second 'Field Notes' sheet) if openpyxl is installed. This is "
+            "automatically written alongside taxon_summary.tsv at the end of every "
+            "`fillet metagenome`/`fillet batch` run unless --no-supplementary-report is "
+            "passed; use this command to regenerate it later for an existing .fillet file."
+        ),
+    )
+    sr.add_argument("db", metavar="FILLET_DB", help="Path to the .fillet database.")
+    sr.add_argument("--output", "-o", metavar="PREFIX", default=None,
+                    help="Output path prefix (default: alongside the input .fillet file, "
+                         "same basename).")
+    sr.add_argument("--no-xlsx", dest="write_xlsx", action="store_false", default=True,
+                    help="Skip writing the Excel workbook even if openpyxl is installed.")
 
     # ── assembly-candidates ───────────────────────────────────────────────────
     ac = sub.add_parser(
@@ -1517,6 +1549,9 @@ Example run:
     bt_clf.add_argument("--config", metavar="TOML")
     bt_clf.add_argument("--em-iterations", type=int, default=1)
     bt_clf.add_argument("--max-viewer-reads", type=int, default=5000)
+    bt_clf.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report",
+                        help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx per sample "
+                             "(written by default alongside taxon_summary.tsv).")
     bt_clf.add_argument("--no-merge", dest="merge_at_end", action="store_false", default=True,
                         help="Skip merging all SQLite outputs at the end.")
     bt_clf.add_argument(
@@ -1831,6 +1866,19 @@ def cmd_classify(args: argparse.Namespace) -> int:
     write_holi_compat(outdir, summaries, taxonomy=tax)
     write_read2tax(outdir, assignments)
     write_krona_like(outdir, assignments, tax)
+
+    # Publication-ready per-taxon supplementary table (default on; see cmd_supplementary_report
+    # for the standalone command that regenerates this from an existing .fillet file).
+    if not getattr(args, "no_supplementary_report", False):
+        from .supplementary_report import (
+            aggregate_read_stats_by_taxon, build_supplementary_rows, write_supplementary_report,
+        )
+        read_stats = aggregate_read_stats_by_taxon(assignments)
+        supp_rows = build_supplementary_rows(summaries, read_stats)
+        if supp_rows:
+            supp_written = write_supplementary_report(supp_rows, outdir / args.prefix)
+            for _fmt, _path in supp_written.items():
+                print(f"[Fillet] Wrote: {_path} ({_fmt})")
 
     if not args.no_viewer:
         payload = build_viewer_payload(tax, assignments, summaries, max_reads=args.max_viewer_reads)
@@ -2321,6 +2369,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         ref_mode=getattr(args, "ref_mode", "full"),
         mode=getattr(args, "mode", "auto"),
         em_iterations=getattr(args, "em_iterations", 1),
+        no_supplementary_report=getattr(args, "no_supplementary_report", False),
         max_viewer_reads=getattr(args, "max_viewer_reads", 5000),
         min_length=getattr(args, "min_length", 24),
         dedup=getattr(args, "dedup", True),
@@ -2446,6 +2495,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         dirichlet_alpha=getattr(args, "dirichlet_alpha", 0.0),
         damage_weight=getattr(args, "damage_weight", 0.0),
         no_deconvolve=getattr(args, "no_deconvolve", False),
+        no_supplementary_report=getattr(args, "no_supplementary_report", False),
         use_mini_db=getattr(args, "mini_db", False),
         max_clade_seqs_per_taxon=getattr(args, "max_clade_seqs_per_taxon", 5000),
         max_clade_db_mb=getattr(args, "max_clade_db_mb", 50.0),
@@ -2784,6 +2834,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         config=getattr(args, "config", None),
         em_iterations=getattr(args, "em_iterations", 1),
         no_deconvolve=getattr(args, "no_deconvolve", False),
+        no_supplementary_report=getattr(args, "no_supplementary_report", False),
         use_mini_db=getattr(args, "mini_db", False),
         max_clade_seqs_per_taxon=getattr(args, "max_clade_seqs_per_taxon", 5000),
         max_clade_db_mb=getattr(args, "max_clade_db_mb", 50.0),
@@ -3059,6 +3110,31 @@ def cmd_plausibility(args: argparse.Namespace) -> int:
     if weights:
         print(f"[fillet plausibility] Pass to classify with:")
         print(f"  fillet classify --regional-taxa {args.output} --regional-prior-weight 1.0 ...")
+    return 0
+
+
+def cmd_supplementary_report(args: argparse.Namespace) -> int:
+    """Write a publication-ready per-taxon supplementary table from an existing .fillet file."""
+    from .supplementary_report import (
+        build_supplementary_rows, write_supplementary_report,
+        load_summaries_from_fillet_db, load_read_stats_from_fillet_db,
+    )
+
+    db_path = Path(args.db)
+    if not db_path.exists():
+        print(f"Error: {db_path} not found.", file=sys.stderr)
+        return 1
+
+    summaries = load_summaries_from_fillet_db(db_path)
+    read_stats = load_read_stats_from_fillet_db(db_path)
+    rows = build_supplementary_rows(summaries, read_stats)
+    if not rows:
+        print(f"Warning: no classified taxa found in {db_path}.", file=sys.stderr)
+
+    out_prefix = Path(args.output) if getattr(args, "output", None) else db_path.with_suffix("")
+    written = write_supplementary_report(rows, out_prefix, write_xlsx=args.write_xlsx)
+    for fmt, path in written.items():
+        print(f"[Fillet] Wrote: {path} ({fmt})")
     return 0
 
 
@@ -3627,6 +3703,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_decompress(args)
     if args.cmd == "export-unassigned":
         return cmd_export_unassigned(args)
+    if args.cmd == "supplementary-report":
+        return cmd_supplementary_report(args)
     if args.cmd == "versions":
         return cmd_versions(args)
     if args.cmd == "migrate-output":

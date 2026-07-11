@@ -398,6 +398,7 @@ def write_viewer_sqlite(
             "best_hit_name": a.best_hit_name,
             "best_bitscore": a.best_bitscore,
             "best_pident": a.best_pident,
+            "best_evalue": a.best_evalue,
             "best_qcov": a.best_qcov,
             "best_sstart": a.best_sstart,
             "best_send": a.best_send,

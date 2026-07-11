@@ -222,3 +222,66 @@ class TestExportUnassignedIntegration:
         args = argparse.Namespace(db=str(db), output=None, status=None, sample=None, max_reads=0)
         from fillet.cli import cmd_export_unassigned
         assert cmd_export_unassigned(args) == 0
+
+
+# ── supplementary-report CLI integration ─────────────────────────────────────
+
+class TestSupplementaryReportIntegration:
+    def _make_fillet(self, path: Path) -> None:
+        from fillet.relic_lca import ReadAssignment, TaxonSummary
+        from fillet.taxonomy import Taxonomy
+        from fillet.viewer_sqlite import write_viewer_sqlite
+        import tempfile
+
+        nodes = "1\t|\t1\t|\tno rank\t|\n9\t|\t1\t|\tspecies\t|\n"
+        names = ("1\t|\tall\t|\t\t|\tscientific name\t|\n"
+                 "9\t|\tBison bison\t|\t\t|\tscientific name\t|\n")
+        with tempfile.TemporaryDirectory() as d:
+            nodes_p = Path(d) / "nodes.dmp"
+            names_p = Path(d) / "names.dmp"
+            nodes_p.write_text(nodes)
+            names_p.write_text(names)
+            tax = Taxonomy.from_paths(nodes=str(nodes_p), names=str(names_p))
+
+        assignments = [
+            ReadAssignment(
+                read_id="r1", sample_id="S1", assigned_taxid="9",
+                assigned_name="Bison bison", assigned_rank="species",
+                posterior=0.95, entropy=0.1, status="assigned", reason="",
+                n_hits_raw=1, n_hits_used=1,
+                best_hit_taxid="9", best_hit_name="Bison bison",
+                best_bitscore=200.0, best_pident=97.0, best_evalue=1e-40, best_qcov=1.0,
+            ),
+        ]
+        summaries = [TaxonSummary(
+            taxid="9", name="Bison bison", rank="species", sample_id="S1",
+            direct_hard_reads=1, cumulative_hard_reads=1,
+        )]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_viewer_sqlite(path, tax, assignments, summaries)
+
+    def test_writes_tsv_next_to_input_by_default(self, tmp_path):
+        db = tmp_path / "Libraries" / "Sample1.fillet"
+        self._make_fillet(db)
+        args = argparse.Namespace(db=str(db), output=None, write_xlsx=False)
+        from fillet.cli import cmd_supplementary_report
+        assert cmd_supplementary_report(args) == 0
+        out = db.with_suffix(".supplementary_report.tsv")
+        assert out.exists()
+        lines = [l for l in out.read_text().splitlines() if not l.startswith("#")]
+        assert lines[0].split("\t")[:4] == ["sample_id", "taxid", "name", "rank"]
+        assert "Bison bison" in lines[1]
+
+    def test_custom_output_prefix(self, tmp_path):
+        db = tmp_path / "Libraries" / "Sample1.fillet"
+        self._make_fillet(db)
+        out_prefix = tmp_path / "custom_name"
+        args = argparse.Namespace(db=str(db), output=str(out_prefix), write_xlsx=False)
+        from fillet.cli import cmd_supplementary_report
+        assert cmd_supplementary_report(args) == 0
+        assert (tmp_path / "custom_name.supplementary_report.tsv").exists()
+
+    def test_missing_db_returns_error(self, tmp_path):
+        args = argparse.Namespace(db=str(tmp_path / "nope.fillet"), output=None, write_xlsx=False)
+        from fillet.cli import cmd_supplementary_report
+        assert cmd_supplementary_report(args) == 1

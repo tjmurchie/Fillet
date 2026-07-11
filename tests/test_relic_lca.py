@@ -5245,3 +5245,44 @@ class TestNoCandidateHitsSurfacesBestRawHit:
         assert a.n_hits_raw == 0
         assert a.best_bitscore == 0.0
         assert a.best_hit_taxid == ""
+
+
+class TestBestEvalueRetention:
+    """best_evalue mirrors best_bitscore/best_pident's retention pattern so that a
+    per-taxon supplementary report can aggregate mean e-value alongside mean bitscore/
+    identity without re-parsing alignment_evidence_json per read."""
+
+    def _clf(self):
+        from fillet.config import load_config
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        cfg = load_config(None)
+        return SmartLCAClassifier(tax, cfg)
+
+    def test_best_evalue_populated_on_no_candidate_hits_path(self):
+        from fillet.io import Hit
+        clf = self._clf()
+        # aln_len=10 fails the default min_aln_len filter -> no-candidate-hits branch.
+        hits = [
+            Hit(read_id="r1", subject_id="acc_9_0", taxid="9",
+                bitscore=999.0, evalue=1.5e-40, pident=99.0, aln_len=10, qlen=10),
+        ]
+        a = clf.classify_read("r1", hits, sample_id="s1")
+        assert a.status == "unclassified:no_candidate_hits"
+        assert a.best_evalue == 1.5e-40
+
+    def test_best_evalue_populated_on_assigned_path(self):
+        from fillet.io import Hit
+        clf = self._clf()
+        hits = [
+            Hit(read_id="r1", subject_id="acc_9_0", taxid="9",
+                bitscore=200.0, evalue=2.5e-50, pident=99.0, aln_len=50,
+                qstart=1, qend=50, qlen=50, qcov=1.0),
+        ]
+        a = clf.classify_read("r1", hits, sample_id="s1")
+        assert a.status == "assigned"
+        assert a.best_evalue == 2.5e-50
+
+    def test_best_evalue_defaults_to_zero_for_empty_hits(self):
+        clf = self._clf()
+        a = clf.classify_read("r1", [], sample_id="s1")
+        assert a.best_evalue == 0.0

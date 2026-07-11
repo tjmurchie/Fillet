@@ -45,7 +45,7 @@ def _make_tax() -> Taxonomy:
         return Taxonomy.from_paths(nodes=str(nodes), names=str(names))
 
 
-def _assignment(taxid, sid="S1", posterior=0.9, read_id="r1", best_hit_taxid=None):
+def _assignment(taxid, sid="S1", posterior=0.9, read_id="r1", best_hit_taxid=None, best_evalue=0.0):
     return ReadAssignment(
         read_id=read_id, sample_id=sid, assigned_taxid=taxid,
         assigned_name="", assigned_rank="",
@@ -55,6 +55,7 @@ def _assignment(taxid, sid="S1", posterior=0.9, read_id="r1", best_hit_taxid=Non
         best_hit_taxid=best_hit_taxid if best_hit_taxid is not None else taxid,
         best_hit_name="",
         best_bitscore=300.0, best_pident=95.0, best_qcov=0.9,
+        best_evalue=best_evalue,
         best_subject_id="acc1",
         lca_taxid=taxid, lca_name="",
     )
@@ -73,6 +74,22 @@ class TestPayloadJsonBestHitTaxid:
         reads = db.reads(["2"])
         assert len(reads) == 1
         assert reads[0]["best_hit_taxid"] == "99999"
+
+
+class TestPayloadJsonBestEvalue:
+    """best_evalue must round-trip through payload_json (added alongside
+    best_bitscore/best_pident) so a per-taxon supplementary report can aggregate
+    mean e-value without falling back to a silently-missing 0.0 for every read."""
+
+    def test_best_evalue_present_in_reads_output(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", best_evalue=3.2e-45)]
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [])
+        db = ViewerDB(db_path)
+        reads = db.reads(["2"])
+        assert len(reads) == 1
+        assert reads[0]["best_evalue"] == 3.2e-45
 
 
 class TestMaxPerRefSesRoundTrip:

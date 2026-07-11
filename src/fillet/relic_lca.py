@@ -137,6 +137,7 @@ class ReadAssignment:
     best_sstart: Optional[int] = None
     best_send: Optional[int] = None
     best_slen: Optional[int] = None
+    best_evalue: float = 0.0
     second_path_taxid: str = ""
     second_path_name: str = ""
     second_path_posterior: float = 0.0
@@ -1411,6 +1412,7 @@ class RelicLCAClassifier:
                 best_hit_name=self.taxonomy.name(best_raw.taxid) if best_raw else "",
                 best_bitscore=best_raw.bitscore if best_raw else 0.0,
                 best_pident=best_raw.pident if best_raw else 0.0,
+                best_evalue=best_raw.evalue if best_raw else 0.0,
                 best_qcov=best_raw.query_coverage if best_raw else None,
                 best_subject_id=best_raw.subject_id if best_raw else "",
                 best_subject_name=(best_raw.subject_name or "") if best_raw else "",
@@ -1495,6 +1497,7 @@ class RelicLCAClassifier:
             best_hit_name=self.taxonomy.name(best.taxid),
             best_bitscore=best.bitscore,
             best_pident=best.pident,
+            best_evalue=best.evalue,
             best_qcov=best.query_coverage,
             read_len=read_len,
             read_sequence=sequence,
