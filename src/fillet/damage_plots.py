@@ -408,25 +408,33 @@ def _render_spoke_panel(
     ax.set_theta_offset(math.pi / 2)
     ax.set_theta_direction(-1)
     ax.set_xticks(angles)
-    # Default tick-label placement is bypassed in favour of two explicitly
-    # positioned text layers below (name, then value) -- matplotlib's polar
-    # tick-label "pad" does not reliably keep enough radial clearance from a
-    # second, independently-placed text layer, and the two would otherwise
-    # visually merge into unreadable overlapping text.
+    # Default tick-label placement is bypassed in favour of the two-line
+    # annotations below -- matplotlib's polar tick-label "pad" does not
+    # reliably keep enough radial clearance from a second, independently
+    # radius-placed text layer, and the two would otherwise visually merge.
     ax.set_xticklabels([""] * n)
     ax.tick_params(axis="x", length=0)
     # No radial (0.5/1.0) tick labels -- the zone-boundary rings already mark
     # the scale visually and bare numbers here just clutter the centre.
     ax.set_yticks([])
-    NAME_R = 1.20
-    VALUE_R = 1.48
+    # Name (top line) and value (bottom line, colour-matched to the wedge's
+    # zone) are anchored to the SAME (angle, radius) data point and offset in
+    # fixed POINT space (not radius) via annotate -- since radius-based
+    # placement made the two lines' separation (and their clearance from
+    # neighbouring spokes / the RELIC Score title) vary with each label's
+    # text length and the chart's rendered size, occasionally overlapping.
+    # Anchoring both lines to one point keeps them a single, fixed-size block
+    # regardless of value/label length.
+    LABEL_R = 1.28
     for ang, name, lbl, v in zip(angles, names, value_labels, values):
-        ax.text(ang, NAME_R, name, ha="center", va="center", fontsize=6,
-                color="#333333", clip_on=False)
-        # Value label coloured to match its own wedge's zone colour, so the
-        # number and the wedge read as one unit at a glance.
-        ax.text(ang, VALUE_R, lbl, ha="center", va="center", fontsize=6,
-                color=COL_ZONE[zone_for(v)], clip_on=False)
+        ax.annotate(name, xy=(ang, LABEL_R), xycoords="data",
+                    xytext=(0, 6), textcoords="offset points",
+                    ha="center", va="bottom", fontsize=6,
+                    color="#333333", clip_on=False, annotation_clip=False)
+        ax.annotate(lbl, xy=(ang, LABEL_R), xycoords="data",
+                    xytext=(0, -1), textcoords="offset points",
+                    ha="center", va="top", fontsize=6,
+                    color=COL_ZONE[zone_for(v)], clip_on=False, annotation_clip=False)
     # Extra pad -- the Damage spoke's name/value labels sit directly above
     # the circle (at the top/north position), so the title needs to clear
     # both of them rather than sitting at its default just-above-the-axes spot.
