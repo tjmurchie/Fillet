@@ -8,10 +8,11 @@ Generates, for the top N most-supported taxa in a run, a 5-panel row:
   4. reference coverage depth profile (teal) -- validates breadth of
      coverage and visually flags read-stacking on a single locus
   5. authentication spoke chart -- the same 7-spoke authenticity scoring
-     used by the GUI's spider chart (gui/spider_widget.py), so a taxon's
-     overall evidence profile (damage, coverage, posterior, reads,
-     blank-control, composite, identity) is visible alongside its smile/FLD
-     plots without opening the GUI.
+     used by the GUI's spider chart (gui/spider_widget.py: damage, coverage,
+     posterior, reads, blank-control, robustness, identity), bordered by the
+     RELIC Score (composite_authenticity, not a spoke -- see
+     authenticity_spokes.py), visible alongside a taxon's smile/FLD plots
+     without opening the GUI.
 
 Panels 1-3 match the visual design of Murchie et al.'s
 mapDamage_DamageFLD_Plots.R (Supplementary Code, A51 Bone Paper) but are
@@ -39,7 +40,7 @@ Key functions:
 
 Called by: cli.py (cmd_classify, gated by --no-damage-plots)
 Calls:     relic_lca.py (ReadAssignment, TaxonSummary, compute_damage_pattern),
-           authenticity_spokes.py (metrics_to_values, zone_for)
+           authenticity_spokes.py (metrics_to_values, zone_for, relic_score_from_metrics)
 """
 from __future__ import annotations
 
@@ -49,7 +50,7 @@ import dataclasses
 import json
 
 from .relic_lca import ReadAssignment, TaxonSummary, compute_damage_pattern
-from .authenticity_spokes import SPOKE_NAMES, metrics_to_values, tac_from_spoke_values, zone_for
+from .authenticity_spokes import SPOKE_NAMES, metrics_to_values, relic_score_from_metrics, zone_for
 
 COL_CT = "#C0392B"   # 5' C->T (red)
 COL_GA = "#2980B9"   # 3' G->A (blue)
@@ -57,8 +58,11 @@ COL_FLD = "#5DC288"  # fragment length distribution (green)
 COL_FLD_LINE = "#1B5E20"  # FLD smoothed trendline + mean/median markers (dark green)
 COL_COV = "#17A2A2"  # reference coverage depth (teal)
 
-# Authentication-spoke zone colors (matches gui/spider_widget.py's palette)
-COL_ZONE = {"green": "#2ECC71", "amber": "#E0A028", "red": "#E03838"}
+# Authentication-spoke zone colors (5 shades, matches gui/spider_widget.py's palette)
+COL_ZONE = {
+    "green": "#2ECC71", "yellow_green": "#8BC34A", "yellow": "#F1C40F",
+    "orange": "#E67E22", "red": "#E03838",
+}
 
 DEFAULT_TOP_N = 20
 DEFAULT_MAX_TIER = 3       # only tiers 1-3 (highest/high/moderate authenticity)
@@ -272,31 +276,33 @@ def _render_spoke_panel(
     ax,
     names: List[str],
     values: List[float],
-    tac: Optional[float] = None,
+    relic_score: Optional[float] = None,
     value_labels: Optional[List[str]] = None,
 ) -> None:
     """Panel 5: authentication spoke chart -- the same 7-spoke authenticity
     scoring used by the GUI's spider chart (authenticity_spokes.metrics_to_values:
-    Damage, Coverage, Posterior, Reads, Blank ctrl, Composite, Identity),
+    Damage, Coverage, Posterior, Reads, Blank ctrl, Robustness, Identity),
     rendered as a small radar/polar plot for direct visual/data consistency
     with the GUI's 4th (Authentication) panel.
 
-    Each spoke is coloured independently by its OWN zone (green/amber/red,
-    authenticity_spokes.zone_for()) rather than the whole shape sharing one
-    colour driven only by the overall average -- a single weak spoke (e.g.
-    Breadth) would otherwise be invisible inside an overall-green fill.
+    Each spoke is coloured independently by its OWN zone (one of 5 shades,
+    red through green, authenticity_spokes.zone_for()) rather than the whole
+    shape sharing one colour driven only by the overall average -- a single
+    weak spoke (e.g. Coverage) would otherwise be invisible inside an
+    overall-green fill.
 
-    `tac` ("Total Authenticity Composite") should be computed by the caller
-    via authenticity_spokes.tac_from_spoke_values() (excludes the Composite
-    spoke from its own average -- see that module for why) and passed in
-    explicitly. Falls back to a plain mean(values) when omitted, for callers
-    supplying a custom, non-standard spoke set.
+    `relic_score` (composite_authenticity, normalised via
+    authenticity_spokes.relic_score_from_metrics()) is NOT one of the 7
+    spokes -- it's a weighted recombination of most of the others, not an
+    independent evidence axis -- so it's rendered as the chart's outer border
+    colour instead of a wedge. Falls back to a plain mean(values) when
+    omitted, for callers supplying a custom, non-standard spoke set.
     """
     import math
     import matplotlib.patheffects as pe
 
-    if tac is None:
-        tac = sum(values) / len(values) if values else 0.0
+    if relic_score is None:
+        relic_score = sum(values) / len(values) if values else 0.0
     if value_labels is None:
         value_labels = [f"{v:.2f}" for v in values]
 
@@ -305,9 +311,15 @@ def _render_spoke_panel(
     closed_angles = angles + [angles[0]]
     closed_values = list(values) + [values[0]]
 
+    # RELIC Score border: the "how does this all add up" verdict, kept
+    # visually separate from the individual evidence spokes that feed it.
+    border_color = COL_ZONE[zone_for(relic_score)]
+    ax.spines["polar"].set_color(border_color)
+    ax.spines["polar"].set_linewidth(2.5)
+
     # Neutral shape outline/fill so the overall silhouette is still visible;
     # the per-spoke radial lines + markers below carry the actual
-    # green/amber/red signal.
+    # per-spoke zone signal.
     ax.plot(closed_angles, closed_values, color="#888888", linewidth=1.0, alpha=0.6)
     ax.fill(closed_angles, closed_values, color="#888888", alpha=0.08)
 
@@ -330,12 +342,12 @@ def _render_spoke_panel(
     ax.set_theta_direction(-1)
     ax.set_xticks(angles)
     ax.set_xticklabels(names, fontsize=6)
-    ax.set_yticks([0.33, 0.67, 1.0])
-    ax.set_yticklabels(["0.33", "0.67", "1.0"], fontsize=5, color="#888888")
+    ax.set_yticks([0.2, 0.4, 0.6, 0.8, 1.0])
+    ax.set_yticklabels(["0.2", "0.4", "0.6", "0.8", "1.0"], fontsize=5, color="#888888")
     # Radial scale labels default to sitting on top of whichever spoke is at
     # angle 0 -- move them into the gap halfway between two spokes instead.
     ax.set_rlabel_position(180.0 / n if n else 0.0)
-    ax.set_title(f"Authentication  (TAC = {tac:.2f})", fontsize=8, loc="left")
+    ax.set_title(f"Authentication  (RELIC Score = {relic_score:.2f})", fontsize=8, loc="left")
     ax.tick_params(labelsize=6)
 
 
@@ -448,23 +460,25 @@ def render_damage_fld_page(
         _render_coverage_panel(ax_cov, data.get("coverage") or {})
 
         # Panel 5: authentication spoke chart. metrics_to_values() already
-        # includes Identity (from TaxonSummary.mean_pident) as its own spoke,
+        # includes Identity (from TaxonSummary.mean_pident/mean_qcov) and
+        # Robustness (mean_entropy/mean_hit_uniqueness) as their own spokes,
         # shared with the GUI spider chart -- no separate computation needed
-        # here. tac_from_spoke_values() excludes Composite from its own
-        # average (Composite is itself a blend of several other spokes; see
-        # authenticity_spokes.py) so TAC means the same thing everywhere.
+        # here. The RELIC Score (border colour) is computed independently
+        # from the same metrics dict, since composite_authenticity is no
+        # longer one of the spoke values at all.
+        summary_metrics = dataclasses.asdict(summary)
         spoke_values = data.get("spoke_values")
         if spoke_values is None:
-            spoke_values = metrics_to_values(dataclasses.asdict(summary))
+            spoke_values = metrics_to_values(summary_metrics)
         spoke_values = list(spoke_values)
-        tac = tac_from_spoke_values(spoke_values)
+        relic_score = relic_score_from_metrics(summary_metrics)
         spoke_names = list(SPOKE_NAMES[:len(spoke_values)])
         identity_idx = spoke_names.index("Identity") if "Identity" in spoke_names else None
         spoke_labels = [
             f"{summary.mean_pident:.1f}%" if i == identity_idx else f"{v:.2f}"
             for i, v in enumerate(spoke_values)
         ]
-        _render_spoke_panel(ax_spoke, spoke_names, spoke_values, tac=tac, value_labels=spoke_labels)
+        _render_spoke_panel(ax_spoke, spoke_names, spoke_values, relic_score=relic_score, value_labels=spoke_labels)
 
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     return fig

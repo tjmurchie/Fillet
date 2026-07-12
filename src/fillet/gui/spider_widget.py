@@ -5,11 +5,13 @@ Read Evidence-weighted Likelihoods for Inferred Classification (RELIC-LCA).
 Renders 7 authenticity-evidence spokes for the currently selected taxon.
 All values normalised to [0, 1].  A FULLY expanded chart = perfect evidence;
 small spokes = caution for that metric.  Each spoke wedge is independently
-coloured by its zone (green / amber / red), and spoke length encodes the value.
-TAC (Total Authenticity Composite) — the mean of the 6 non-Composite spokes
-(Composite is itself a blend of several of the others, so it's excluded from
-TAC's own average to avoid double-counting -- see authenticity_spokes.py) —
-is displayed and coloured by its own zone.
+coloured by its zone (one of 5 shades, red through green), and spoke length
+encodes the value.  The RELIC Score (composite_authenticity, normalised) is
+NOT one of the 7 spokes -- it's a weighted recombination of most of the
+others, not an independent evidence axis -- so it's instead shown as a
+coloured ring around the whole chart (same 5-shade scale), the "how does
+this all add up" verdict kept visually separate from the individual
+evidence spokes that feed it.
 """
 from __future__ import annotations
 
@@ -34,10 +36,17 @@ _C_TEXT  = QColor("#e6edf3")
 _C_DIM   = QColor("#7890a0")
 _C_TITLE = QColor("#5588aa")
 
-# Zone thresholds (spoke fraction)
-_ZONE_GREEN_THR = 0.67   # above this = green zone
-_ZONE_AMBER_THR = 0.33   # above this, below green = amber zone
-                          # below amber = red zone
+# 5-zone colour system (quintiles of the normalised [0, 1] value), matching
+# authenticity_spokes.zone_for() exactly -- applied to every spoke AND the
+# RELIC Score ring. Grid rings are drawn at these same 4 boundaries.
+_ZONE_THRESHOLDS = [0.8, 0.6, 0.4, 0.2]  # descending: green, yellow_green, yellow, orange; else red
+_ZONE_SOLID: Dict[str, QColor] = {
+    "green":        QColor(46, 204, 113),
+    "yellow_green": QColor(139, 195, 74),
+    "yellow":       QColor(241, 196, 15),
+    "orange":       QColor(230, 126, 34),
+    "red":          QColor(224, 56, 56),
+}
 
 _TIER_PALETTE: Dict[int, QColor] = {
     1: QColor("#1a9850"),   # Tier 1 — Fillet green
@@ -52,22 +61,28 @@ _DEFAULT_FILL = QColor("#1a9850")
 _RELIC_FULLNAME = "Read Evidence-weighted Likelihoods for Inferred Classification"
 
 
+def _zone_name(v: float) -> str:
+    if v >= 0.8:
+        return "green"
+    if v >= 0.6:
+        return "yellow_green"
+    if v >= 0.4:
+        return "yellow"
+    if v >= 0.2:
+        return "orange"
+    return "red"
+
+
 def _zone_fill(v: float) -> QColor:
     """Semi-transparent wedge fill colour for a spoke value."""
-    if v >= _ZONE_GREEN_THR:
-        return QColor(46, 204, 113, 48)
-    if v >= _ZONE_AMBER_THR:
-        return QColor(224, 160, 40, 58)
-    return QColor(224, 56, 56, 68)
+    c = QColor(_ZONE_SOLID[_zone_name(v)])
+    c.setAlpha(52)
+    return c
 
 
 def _zone_solid(v: float) -> QColor:
-    """Fully-opaque zone colour (tip dots, TAC text)."""
-    if v >= _ZONE_GREEN_THR:
-        return QColor(46, 204, 113)
-    if v >= _ZONE_AMBER_THR:
-        return QColor(224, 160, 40)
-    return QColor(224, 56, 56)
+    """Fully-opaque zone colour (tip dots, RELIC Score ring/text)."""
+    return _ZONE_SOLID[_zone_name(v)]
 
 
 # ── spoke definitions ─────────────────────────────────────────────────────────
@@ -76,13 +91,14 @@ def _zone_solid(v: float) -> QColor:
 _SPOKES: List[Tuple[str, str, str]] = [
     (
         "Damage", "Dmg",
-        "aDNA deamination damage — terminal C→T and G→A misincorporation.\n"
-        "Uses terminus_ct_5p (5-position-average C→T rate at 5′ terminus) when\n"
-        "available in the classification metrics (all files classified by Fillet v0.9+).\n"
-        "For older files, falls back to the mean per-read deamination score.\n\n"
-        "Terminus C→T norms (5-pos avg): <2% → red, 2–5% → amber, 5%+ → green.\n"
-        "  (≈ pos-1 values: <3%, 3–8%, 8%+; i.e. '8% deaminated' = amber/green)\n"
-        "Mean score fallback norms: <1.6% → red, 1.6–3.3% → amber, 3.3%+ → green.\n"
+        "aDNA deamination damage — PEAK (not averaged) terminal C→T/G→A rate,\n"
+        "the two termini averaged together. A single well-preserved read's real\n"
+        "damage signal shouldn't be diluted by averaging in less-damaged reads.\n"
+        "Uses max_terminus_ct_5p/max_terminus_ga_3p when available (all files\n"
+        "classified by Fillet v0.9+); falls back to the older 5-position-average\n"
+        "fields, then mean_damage_score, for older files.\n\n"
+        "Norms: <5% → red, ~5% → mid-scale, ≥10% → green (human-friendly\n"
+        "mapDamage-style cutoffs).\n"
         "Higher is stronger evidence of authentic ancient DNA.\n"
         "Load the Damage panel to see full per-position C→T and G→A plots."
     ),
@@ -106,14 +122,19 @@ _SPOKES: List[Tuple[str, str, str]] = [
         "RELIC-LCA posterior probability of the taxonomic assignment.\n"
         "The EM classifier estimates how uniquely the reads support this clade\n"
         "vs. all competing taxa (0 = highly ambiguous, 1 = unambiguous).\n"
-        "Higher = assignment is more confident."
+        "Higher = assignment is more confident.\n"
+        "CAUTION: a read piled onto one conserved locus can produce a high\n"
+        "posterior with no real corroborating evidence, since nothing competes\n"
+        "at that locus to create doubt. Read this spoke alongside Coverage --\n"
+        "high Posterior + low Coverage is the classic single-locus-stacking\n"
+        "false-positive signature."
     ),
     (
         "Reads", "Rds",
-        "Read support: log₁₀(direct_weighted_reads+1) / log₁₀(10 000), capped at 1.\n"
+        "Read support: log₁₀(direct_weighted_reads+1) / log₁₀(1 000+1), capped at 1.\n"
         "Uses posterior-weighted read counts from the EM classifier.\n"
         "A log scale so both low-abundance taxa and abundant taxa are visible.\n"
-        "1000 reads ≈ 0.75; 10 000 reads ≈ 1.0.\n"
+        "Calibrated against real benchmark data (median genuine TP ~373 reads).\n"
         "Higher = more reads support this classification."
     ),
     (
@@ -125,32 +146,30 @@ _SPOKES: List[Tuple[str, str, str]] = [
         "Higher = less blank-control signal = less likely to be a contaminant."
     ),
     (
-        "Composite", "Comp",
-        "RELIC-LCA composite authenticity score (composite_authenticity, 0–1).\n"
-        "Combines breadth (29-44%, dominant -- rises when damage weight is low),\n"
-        "read support (18%), coverage uniformity (Gini, 20%), damage (0-15%, scaled\n"
-        "by kingdom-specific damage_weight), global stacking excess score (6%),\n"
-        "per-reference SES (5%), posterior (4%), and reference coverage windows (3%).\n"
-        "Breadth/reads/damage are the strongest discriminants (Phase 2 calibration,\n"
-        "AUROC 0.71); posterior and windows are the weakest -- posterior in particular\n"
-        "is often INVERSELY correlated with genuineness for single-locus stacking FPs\n"
-        "(high posterior + low Gini/SES is the classic conserved-locus false-positive\n"
-        "signature this composite exists to catch).\n"
-        "Normalised: raw score / 0.8 → amber zone is typical for genuine taxa;\n"
-        "green (>0.54) = strong evidence; red (<0.27) = investigate further.\n"
-        "Higher = more likely a genuine ancient detection.\n"
-        "NOTE: Composite is a blend of several of the OTHER spokes here (most of\n"
-        "Coverage, plus Reads/Damage/Posterior) plus a global stacking excess\n"
-        "score not shown separately -- not an independent axis. TAC below\n"
-        "excludes this spoke from its own average for exactly that reason\n"
-        "(see authenticity_spokes.py)."
+        "Robustness", "Rob",
+        "Merged Entropy + UniqWeight score -- two angles on the same underlying\n"
+        "question: could another taxon plausibly explain this same evidence?\n"
+        "  • Entropy (mean_entropy) — how spread the read-level evidence was\n"
+        "    across ALL candidate taxa, not just the winner. Normalised against\n"
+        "    THIS node's own rank-specific entropy-pullup ceiling (the same\n"
+        "    threshold the classifier itself uses to decide a call is too\n"
+        "    ambiguous to trust at that rank).\n"
+        "  • UniqWeight (mean_hit_uniqueness) — is the winning alignment on a\n"
+        "    genomically unique region, or one shared/conserved across many\n"
+        "    taxonomic orders? Only meaningful when a run used --uniqweight;\n"
+        "    defaults to a flattering 1.0 (fully unique) when it wasn't run,\n"
+        "    which this spoke cannot currently distinguish from a genuinely\n"
+        "    unique locus -- a known limitation.\n"
+        "Higher = the call is less likely to be a database-bias artefact or a\n"
+        "toss-up between close relatives."
     ),
     (
         "Identity", "Idn",
-        "Mean percent identity (best_pident) across every read that reaches\n"
-        "this node -- pure sequence-similarity evidence, independent of\n"
-        "coverage/breadth/damage/posterior.\n"
-        "Norms: 85% → red floor, 95% → green-zone boundary, 100% → full.\n"
+        "Mean percent identity (best_pident), discounted by mean query coverage\n"
+        "(mean_qcov) -- 100% identity over only 90% of the read is weaker\n"
+        "evidence than 100% over the full length, so the uncovered fraction is\n"
+        "treated as 0% identity rather than ignored.\n"
+        "Norms: 85% → red floor, ~95% → green-zone boundary, 100% → full.\n"
         "Calibrated against confirmed spurious cross-mapping hits (cluster at\n"
         "92-96% identity) vs. genuine TPs (typically ≥92-98%).\n"
         "Higher = stronger sequence-level support for this exact assignment."
@@ -159,7 +178,7 @@ _SPOKES: List[Tuple[str, str, str]] = [
 N_SPOKES = len(_SPOKES)
 
 # Grid ring fractions (drawn as context lines at zone boundaries)
-_RINGS = [_ZONE_AMBER_THR, _ZONE_GREEN_THR, 1.00]
+_RINGS = [0.2, 0.4, 0.6, 0.8, 1.00]
 
 
 # ── normalisation ─────────────────────────────────────────────────────────────
@@ -167,7 +186,7 @@ _RINGS = [_ZONE_AMBER_THR, _ZONE_GREEN_THR, 1.00]
 # dependency) so damage_plots.py's static authentication panel can reuse the
 # exact same formulas without pulling in qtpy. Re-exported here so existing
 # callers of gui.spider_widget.metrics_to_values are unaffected.
-from ..authenticity_spokes import metrics_to_values, tac_from_spoke_values  # noqa: E402
+from ..authenticity_spokes import metrics_to_values, relic_score_from_metrics  # noqa: E402
 
 
 # ── main widget ───────────────────────────────────────────────────────────────
@@ -175,10 +194,13 @@ from ..authenticity_spokes import metrics_to_values, tac_from_spoke_values  # no
 class SpiderGraphWidget(QWidget):
     """Radar / spider chart for RELIC-LCA authenticity metrics.
 
-    Each spoke wedge is independently coloured green / amber / red based on
-    that metric's zone, and spoke length encodes the normalised value.
-    TAC (Total Authenticity Composite) — mean of the 6 non-Composite spokes —
-    is shown below the title.
+    Each spoke wedge is independently coloured by its own zone (one of 5
+    shades, red through green) and spoke length encodes the normalised
+    value. The RELIC Score (composite_authenticity, normalised) is shown as
+    a coloured ring around the whole chart, using the same 5-shade scale --
+    it's a recombination of most of the individual spokes, not an
+    independent axis, so it's kept visually distinct from them rather than
+    drawn as an 8th spoke.
 
     Use ``set_node(metrics)`` for a single taxon or
     ``set_nodes(list_of_metrics)`` for multi-selection (plots an average).
@@ -188,6 +210,7 @@ class SpiderGraphWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._values: Optional[List[float]] = None
+        self._relic_score: Optional[float]  = None
         self._tier: Optional[int]           = None
         self._label: str                    = ""
         self._multi: bool                   = False
@@ -200,15 +223,13 @@ class SpiderGraphWidget(QWidget):
         lines = [
             f"RELIC-LCA — {_RELIC_FULLNAME}",
             "",
-            "Each spoke wedge is coloured by its zone (green = good, amber = borderline, red = caution).",
+            "Each spoke wedge is coloured by its own zone (5 shades, red through green).",
             "Spoke length encodes the normalised value — a tiny blip means very low support.",
             "",
-            "TAC (Total Authenticity Composite): mean of the 6 non-Composite spoke",
-            "values (Composite is a blend of several of the others, so it's excluded",
-            "from TAC's own average to avoid double-counting them).",
-            "  TAC ≥ 0.67 = green (strong overall evidence)",
-            "  TAC 0.33–0.67 = amber (borderline)",
-            "  TAC < 0.33 = red (weak evidence — treat with caution)",
+            "RELIC Score (composite_authenticity, normalised): shown as the ring colour",
+            "around the whole chart, not a spoke -- it's a weighted recombination of most",
+            "of the other spokes (breadth/gini/reads/damage/SES/posterior/windows), not an",
+            "independent evidence axis, so it's kept visually separate from them.",
             "",
             "Authenticity spokes (larger = better evidence):",
             "",
@@ -218,13 +239,14 @@ class SpiderGraphWidget(QWidget):
             for ln in tip.splitlines():
                 lines.append(f"      {ln}")
             lines.append("")
-        lines.append("Zone rings:  inner red boundary = 0.33  |  outer green boundary = 0.67")
+        lines.append("Zone rings (quintiles): red < 0.2 < orange < 0.4 < yellow < 0.6 < yellow-green < 0.8 < green")
         self.setToolTip("\n".join(lines))
 
     # ── public API ────────────────────────────────────────────────────────────
 
     def set_node(self, metrics: dict, label: str = "", terminus_ct: float = None) -> None:
         self._values = metrics_to_values(metrics, terminus_ct=terminus_ct)
+        self._relic_score = relic_score_from_metrics(metrics)
         self._tier   = (metrics or {}).get("authenticity_tier")
         if self._tier is None:
             by_s = (metrics or {}).get("by_sample") or {}
@@ -242,6 +264,7 @@ class SpiderGraphWidget(QWidget):
         all_v = [metrics_to_values(m or {}) for m in metrics_list]
         n = len(all_v)
         self._values = [sum(v[i] for v in all_v) / n for i in range(N_SPOKES)]
+        self._relic_score = sum(relic_score_from_metrics(m or {}) for m in metrics_list) / n
         self._tier   = None
         self._label  = f"{n} taxa · avg"
         self._multi  = True
@@ -249,6 +272,7 @@ class SpiderGraphWidget(QWidget):
 
     def clear(self) -> None:
         self._values = None
+        self._relic_score = None
         self._tier   = None
         self._label  = ""
         self._multi  = False
@@ -265,15 +289,26 @@ class SpiderGraphWidget(QWidget):
     def _paint(self, p: QPainter, rect) -> None:
         W, H = rect.width(), rect.height()
         MARGIN  = 34   # space for spoke labels
-        TITLE_H = 26   # two header lines: "RELIC-LCA" + "TAC = ..."
+        TITLE_H = 26   # two header lines: "RELIC-LCA" + "RELIC Score = ..."
+        RING_W  = 3.0  # RELIC Score border ring thickness
         cx = W / 2.0
         cy = (H + TITLE_H) / 2.0
-        R  = min(W / 2.0 - MARGIN, (H - TITLE_H) / 2.0 - MARGIN)
+        R  = min(W / 2.0 - MARGIN, (H - TITLE_H) / 2.0 - MARGIN) - RING_W
         if R < 16:
             return
 
         # ── background ───────────────────────────────────────────────────────
         p.fillRect(rect, _C_BG)
+
+        # ── RELIC Score border ring ──────────────────────────────────────────
+        # The one-number "how does this all add up" verdict, kept OFF the
+        # spoke wheel (it's a recombination of most of the spokes, not an
+        # independent axis) and rendered as a ring colour instead.
+        if self._relic_score is not None:
+            ring_col = _zone_solid(self._relic_score)
+            p.setPen(QPen(ring_col, RING_W))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QPointF(cx, cy), R + RING_W, R + RING_W)
 
         # ── header lines ─────────────────────────────────────────────────────
         tf = QFont("Segoe UI", 7, QFont.Bold)
@@ -281,12 +316,11 @@ class SpiderGraphWidget(QWidget):
         p.setPen(_C_TITLE)
         p.drawText(QPointF(4, 11), "RELIC-LCA")
 
-        if self._values:
-            tac = tac_from_spoke_values(self._values)
-            tac_col = _zone_solid(tac)
+        if self._relic_score is not None:
+            score_col = _zone_solid(self._relic_score)
             p.setFont(QFont("Segoe UI", 7))
-            p.setPen(tac_col)
-            p.drawText(QPointF(4, 23), f"TAC = {tac:.2f}")
+            p.setPen(score_col)
+            p.drawText(QPointF(4, 23), f"RELIC Score = {self._relic_score:.2f}")
 
         # ── per-spoke coloured wedge backgrounds ─────────────────────────────
         # Each wedge spans the sector "belonging" to spoke i.

@@ -1,38 +1,38 @@
 """authenticity_spokes — shared, Qt-free authenticity-spoke normalisation.
 
-Single source of truth for the 7-spoke [Damage, Coverage, Posterior, Reads,
-Blank ctrl, Composite, Identity] authenticity scoring used by both the GUI's
-spider chart (gui/spider_widget.py) and the static per-taxon authentication
-panel in damage_plots.py. Split out of spider_widget.py so the latter (which
-has no Qt dependency, per its own module docstring) doesn't have to import
-qtpy just to reuse this normalisation logic.
+Single source of truth for the 7-spoke [Damage, Coverage, Identity, Reads,
+Posterior, Blank ctrl, Robustness] authenticity scoring used by both the
+GUI's spider chart (gui/spider_widget.py) and the static per-taxon
+authentication panel in damage_plots.py, plus the RELIC Score (formerly
+"Composite"/"TAC") shown as a border/ring colour around both charts rather
+than a spoke. Split out of spider_widget.py so the latter (which has no Qt
+dependency, per its own module docstring) doesn't have to import qtpy just
+to reuse this normalisation logic.
 
-Redundancy notes (2026-07, Tyler's "reduce spoke overlap" request):
-- Coverage merges what used to be 4 semi-redundant coverage-shape signals
-  into one: best_reference_breadth (does coverage reach a lot of the
-  genome?), mean_windows_per_ref (how many distinct regions?), coverage_gini
-  (is DEPTH within the covered region even, or piled on one spot?), and
-  stack_concentration (is one single reference dominating?). The first two
-  were previously separate spokes (Breadth, Windows) that mostly moved
-  together in practice; Gini/stack_concentration were previously invisible,
-  buried only inside Composite's own weighted formula. One well-designed
-  spoke beats four thin, overlapping ones.
-- Composite is itself a weighted blend of several of the OTHER spokes
-  (breadth, gini, reads, damage, SES, posterior, windows -- see
-  relic_lca._composite_authenticity), not an independent evidence axis. TAC
-  ("Total Authenticity Composite", the one-number summary shown in both the
-  GUI and the static panel) therefore deliberately EXCLUDES Composite from
-  its own average via tac_from_spoke_values() -- including it would
-  double-count those components a second time rather than add independent
-  information. Composite is still shown as its own spoke (so the recombined
-  filtering score itself is visible), just not folded into TAC.
-- Do not confuse TAC with TAS (Taxonomic Accuracy Score, comparison/
-  taxonomic_accuracy_score.py): TAC is a per-taxon display summary computable
-  on ANY real sample (no ground truth needed). TAS is a benchmark-only metric
-  (recall-rightness minus recall-wrongness) that requires simulated data with
-  a KNOWN true taxon per read -- it is not affected by how many spokes this
-  module shows, only by whether the underlying classifier calls are actually
-  right or wrong.
+Design notes:
+- Coverage merges 4 signals that mostly move together for genuine hits but
+  each catch a distinct failure mode a stacking FP can slip through:
+  best_reference_breadth, mean_windows_per_ref, coverage_gini (depth
+  evenness), stack_concentration (single-reference dominance).
+- Robustness merges Entropy (how many OTHER taxa were nearly as plausible
+  for this read?) and UniqWeight/mean_hit_uniqueness (how conserved/shared
+  is the genomic region the winning hit landed on?) -- two angles on the
+  same underlying question: is this call resting on a locus that could just
+  as easily have supported a close relative, or a database-bias artefact?
+- RELIC Score (composite_authenticity) is ITSELF a weighted blend of most of
+  the other spokes (breadth, gini, reads, damage, SES, posterior, windows --
+  see relic_lca._composite_authenticity) plus a global stacking-excess term
+  not otherwise shown -- not an independent evidence axis, so it is not one
+  of the 7 spoke wedges. It's rendered as a border/ring colour around the
+  whole chart instead: the "how does this all add up" verdict, kept visually
+  and conceptually separate from the individual evidence axes that feed it.
+- Do not confuse the RELIC Score with TAS (Taxonomic Accuracy Score,
+  Comparisons/alpha-comparisons/taxonomic_accuracy_score.py): the RELIC Score
+  is a per-taxon display summary computable on ANY real sample (no ground
+  truth needed). TAS is a benchmark-only metric (recall-rightness minus
+  recall-wrongness) that requires simulated data with a KNOWN true taxon per
+  read -- entirely separate from anything in this module, unaffected by any
+  of the spoke/scoring changes here.
 """
 from __future__ import annotations
 
@@ -40,45 +40,77 @@ import math
 from typing import Dict, List, Optional
 
 SPOKE_NAMES: List[str] = [
-    "Damage", "Coverage", "Posterior", "Reads", "Blank ctrl", "Composite", "Identity",
+    "Damage", "Coverage", "Posterior", "Reads", "Blank ctrl", "Robustness", "Identity",
 ]
-SPOKE_SHORT: List[str] = ["Dmg", "Cov", "Post", "Rds", "Blk", "Comp", "Idn"]
+SPOKE_SHORT: List[str] = ["Dmg", "Cov", "Post", "Rds", "Blk", "Rob", "Idn"]
 
-# Index of "Composite" within SPOKE_NAMES/the metrics_to_values() output --
-# excluded from tac_from_spoke_values()'s own average (see module docstring).
-COMPOSITE_SPOKE_INDEX = SPOKE_NAMES.index("Composite")
-
-# Zone thresholds (spoke fraction) -- above GREEN_THR = green zone, above
-# AMBER_THR (below GREEN_THR) = amber zone, below AMBER_THR = red zone.
-ZONE_GREEN_THR = 0.67
-ZONE_AMBER_THR = 0.33
+# 5-zone colour system (quintiles of the normalised [0, 1] spoke value),
+# applied uniformly to every spoke AND the RELIC Score border/ring.
+ZONE_NAMES: List[str] = ["red", "orange", "yellow", "yellow_green", "green"]
 
 
 def zone_for(v: float) -> str:
-    """Return "green" / "amber" / "red" for a normalised [0, 1] spoke value."""
-    if v >= ZONE_GREEN_THR:
+    """Return one of ZONE_NAMES for a normalised [0, 1] spoke/score value."""
+    if v >= 0.8:
         return "green"
-    if v >= ZONE_AMBER_THR:
-        return "amber"
+    if v >= 0.6:
+        return "yellow_green"
+    if v >= 0.4:
+        return "yellow"
+    if v >= 0.2:
+        return "orange"
     return "red"
 
 
-def tac_from_spoke_values(values: List[float]) -> float:
-    """Total Authenticity Composite: mean of the spoke values, EXCLUDING the
-    Composite spoke itself (see module docstring for why)."""
-    others = [v for i, v in enumerate(values) if i != COMPOSITE_SPOKE_INDEX]
-    return sum(others) / len(others) if others else 0.0
+# Entropy-pullup ceilings per rank (relic_lca.py's RelicLCAClassifier defaults:
+# max_entropy_for_species/genus/family/order) -- reused here as the Robustness
+# spoke's entropy normalisation anchor rather than inventing new calibration:
+# a taxon whose entropy sits AT its own rank's pullup ceiling is already at
+# the point the classifier itself treats it as too ambiguous to trust at that
+# rank, so that's a sensible "this spoke bottoms out" reference point.
+_ENTROPY_RANK_CEILING: Dict[str, float] = {
+    "species": 1.80, "subspecies": 1.80, "strain": 1.80, "isolate": 1.80,
+    "varietas": 1.80, "forma": 1.80,
+    "genus": 2.20,
+    "family": 3.00,
+    "order": 3.50,
+}
+_DEFAULT_ENTROPY_CEILING = 1.80  # conservative default for other/unranked nodes
+
+
+def _entropy_ceiling_for_rank(rank: Optional[str]) -> float:
+    key = (rank or "").strip().lower().replace(" ", "_")
+    return _ENTROPY_RANK_CEILING.get(key, _DEFAULT_ENTROPY_CEILING)
 
 
 def identity_to_spoke_value(pident: float) -> float:
-    """Normalise mean percent identity (0-100) to a [0, 1] spoke value.
+    """Normalise (query-coverage-discounted) percent identity (0-100) to a
+    [0, 1] spoke value.
 
     85% -> 0.0 (red-zone floor; below this is not credible for a surviving
-    hit), 95% -> 0.67 (green-zone boundary), 100% -> 1.0. Calibrated against
+    hit), 95% -> green-zone boundary, 100% -> 1.0. Calibrated against
     relic_lca.py's own empirical notes: confirmed spurious cross-mapping hits
     cluster at 92-96% identity, while genuine TPs are typically >=92-98%.
     """
     return max(0.0, min(1.0, (pident - 85.0) / 15.0))
+
+
+def relic_score_from_metrics(m: dict) -> float:
+    """The RELIC Score (composite_authenticity, normalised) -- the chart's
+    border/ring colour, NOT one of the spoke wedges (see module docstring).
+    """
+    m = m or {}
+
+    def _best(key: str) -> float:
+        v = float(m.get(key) or 0)
+        if v == 0:
+            by_s = m.get("by_sample") or {}
+            vals = [float((sm or {}).get(key) or 0) for sm in by_s.values()]
+            v = max(vals) if vals else 0
+        return v
+
+    comp = _best("composite_authenticity")
+    return max(0.0, min(1.0, comp / 0.6))
 
 
 def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[float]:
@@ -87,11 +119,13 @@ def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[floa
     values, in SPOKE_NAMES order.
 
     terminus_ct: optional override (from a live per-position damage
-    computation) for the Damage spoke. When None, uses terminus_ct_5p from
-    the metrics dict if present (pre-computed 5-pos-average), else falls
-    back to mean_damage_score.
+    computation, CT only) for the Damage spoke. When None, uses the stored
+    peak terminal rate (max_terminus_ct_5p/max_terminus_ga_3p) if present,
+    else falls back to the older 5-position-average fields, else
+    mean_damage_score.
     """
     m = m or {}
+    rank = m.get("rank")
 
     # Fall back to per-sample values when the top-level aggregate is missing.
     def _best(key: str) -> float:
@@ -114,48 +148,74 @@ def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[floa
     # descendant's reads too), not a schema-compatible direct-reads count.
     reads   = _best("direct_weighted_reads") or _best("direct_hard_reads")
     blank   = _best("blank_fraction")
-    comp    = _best("composite_authenticity")
     pident  = _best("mean_pident")
+    qcov    = _best("mean_qcov")
+    entropy_val = _best("mean_entropy")
+    # mean_hit_uniqueness's real default is 1.0 (not 0.0) whenever UniqWeight
+    # wasn't run, or ran but every read happened to land on a fully-unique
+    # region -- these two cases are NOT distinguishable from this dict alone.
+    # Falling through _best()'s "0 -> try by_sample" path would incorrectly
+    # treat a genuinely-absent field as 0.0 (worst case) rather than 1.0
+    # (its real historical default), so this one is read directly.
+    uniqweight_val = float(m.get("mean_hit_uniqueness", 1.0) or 1.0)
 
-    # Damage spoke normalisation (three tiers, best available metric wins):
-    #   1. Live pos-1 C->T (most precise; only available when a caller supplies one)
-    #      Norms: 5% pos-1 = amber, 15% = green, 22.5% = full.
-    #   2. Pre-computed terminus_ct_5p (5-pos average; always in v0.9+ files)
-    #      Norms: 2% = amber (~3% pos-1), 5% = green (~8%), 10% = full (~15%).
-    #   3. mean_damage_score fallback for old files without terminus_ct_5p.
-    #      Norms: 1.6% = amber, 3.3% = green, 5% = full.
+    # Damage: peak (not averaged) terminal rate, CT and GA rates averaged
+    # together. A single well-preserved read's real damage signal shouldn't
+    # be diluted by averaging in less-damaged reads across the whole taxon.
+    # Tiered fallback (best available wins): live CT override (from an
+    # on-demand per-position computation) > stored peak fields
+    # (max_terminus_ct_5p/ga_3p) > older 5-position-average fields
+    # (terminus_ct_5p/ga_3p) > mean_damage_score (oldest legacy files).
+    # Norms: <5% -> red, ~5% -> mid-scale, >=10% -> green (0.05/0.10 human-
+    # friendly cutoffs, matching mapDamage-style reporting conventions).
+    max_ct = _best("max_terminus_ct_5p")
+    max_ga = _best("max_terminus_ga_3p")
     if terminus_ct is not None:
-        v_dmg = min(terminus_ct / 0.225, 1.0)
+        ct_component = terminus_ct
+    elif max_ct > 0:
+        ct_component = max_ct
     else:
-        tc = _best("terminus_ct_5p")
-        if tc > 0:
-            v_dmg = min(tc / 0.10, 1.0)   # 10% 5-pos-avg (~15% pos-1) = full spoke
-        else:
-            v_dmg = min(dmg / 0.05, 1.0)
-    # Coverage: merges 4 signals that mostly move together for genuine hits
-    # but each catch a distinct failure mode a stacking FP can slip through --
-    # breadth (does coverage reach much of the genome?), windows (how many
-    # distinct 50bp regions, log-scaled, 5+ -> green), evenness (1 - Gini:
-    # is DEPTH within the covered region spread out, or piled on one spot?),
-    # and non-stacking (1 - stack_concentration: is one reference dominating
-    # all others?). All four are already bounded fractions -- a plain mean
-    # is a reasonable single "how good AND even is the coverage" score.
+        ct_component = _best("terminus_ct_5p")
+    ga_component = max_ga if max_ga > 0 else _best("terminus_ga_3p")
+    if ct_component > 0 or ga_component > 0:
+        peak_avg = (ct_component + ga_component) / 2.0
+        v_dmg = max(0.0, min(1.0, peak_avg / 0.10))
+    else:
+        v_dmg = min(dmg / 0.05, 1.0)
+
+    # Coverage: see module docstring.
     v_breadth   = max(0.0, min(1.0, breadth))
     v_windows   = min(math.log1p(windows) / math.log1p(10.0), 1.0)
     v_evenness  = max(0.0, min(1.0, 1.0 - gini))
     v_nonstack  = max(0.0, min(1.0, 1.0 - stack))
     v_coverage  = (v_breadth + v_windows + v_evenness + v_nonstack) / 4.0
+
     v_post    = max(0.0, min(1.0, post))
     # Reads (direct_weighted_reads) on log scale: 1 000 reads = 1.0
     #   10 reads -> 0.28 (red)  100 reads -> 0.57 (amber)  1 000+ reads -> green
     v_reads  = min(math.log1p(reads) / math.log1p(1000), 1.0)
     v_blank  = max(0.0, min(1.0, 1.0 - blank))
-    # Composite authenticity: normalised / 0.6 so that >=0.40 raw -> green zone.
-    v_comp   = max(0.0, min(1.0, comp / 0.6))
-    # mean_pident defaults to 0.0 when absent (older files / no reads) -- that
-    # correctly floors to a red-zone Identity spoke rather than a misleading
-    # full/empty one, matching every other spoke's "no data = weakest zone"
-    # convention above.
-    v_identity = identity_to_spoke_value(pident) if pident > 0 else 0.0
 
-    return [v_dmg, v_coverage, v_post, v_reads, v_blank, v_comp, v_identity]
+    # Robustness: see module docstring. Entropy is normalised against the
+    # SAME rank's own entropy-pullup ceiling used during classification (so a
+    # species node and a genus node are graded on their own, different,
+    # already-calibrated scale, not one shared number). UniqWeight's real
+    # ambiguity (not-run vs. genuinely fully-unique) is a known, documented
+    # limitation, not resolved here.
+    ceiling = _entropy_ceiling_for_rank(rank)
+    v_entropy_component = max(0.0, min(1.0, 1.0 - (entropy_val / ceiling if ceiling > 0 else 0.0)))
+    v_uniq_component = max(0.0, min(1.0, uniqweight_val))
+    v_robustness = (v_entropy_component + v_uniq_component) / 2.0
+
+    # Identity: mean percent identity discounted by mean query coverage --
+    # 100% identity over only 90% of the read is weaker evidence than 100%
+    # over the full length, so the uncovered fraction is treated as 0%
+    # identity rather than simply ignored. qcov defaults to 0.0 on older
+    # files that never tracked it; treat that as "assume full-length" (no
+    # discount) rather than "zero coverage", matching this module's general
+    # graceful-degradation-for-old-files convention.
+    qcov_factor = qcov if qcov > 0 else 1.0
+    effective_pident = pident * qcov_factor
+    v_identity = identity_to_spoke_value(effective_pident) if pident > 0 else 0.0
+
+    return [v_dmg, v_coverage, v_post, v_reads, v_blank, v_robustness, v_identity]
