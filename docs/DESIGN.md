@@ -8,7 +8,7 @@ Fillet replaces brittle hard-threshold LCA with a weighted, auditable evidence m
 
 ## Why not just use MEGAN?
 
-MEGAN's tree GUI is excellent, but its classifier is frustrating for ancient DNA metagenomics: hard parameters create cliff effects, and MEGAN assigns many reads to very broad nodes (Bacteria, root) that RELIC-LCA resolves to genus or family. In benchmarks on simulated ancient DNA (gargammel), Fillet recovers ~6.8× more reads to their correct taxon (recall-rightness 0.935 vs MEGAN 0.134), while Taxonomic Accuracy Score (TAS) is 0.918 vs MEGAN 0.696.
+MEGAN's tree GUI is excellent, but its classifier is frustrating for ancient DNA metagenomics: hard parameters create cliff effects, and MEGAN assigns many reads to very broad nodes (Bacteria, root) that RELIC-LCA resolves to genus or family. In benchmarks on simulated ancient DNA (gargammel), Fillet recovers ~6.8× more reads to their correct taxon (weighted_rightness 0.935 vs MEGAN's recall_rightness 0.134), while Taxonomic Accuracy Score (TAS) is 0.918 vs MEGAN 0.696 (`Comparisons/alpha-comparisons/results/classifier_tas_summary.csv`, `up+bac+euk+damage` scenario).
 
 Fillet keeps the useful interactive tree idea while making the classifier independent, scriptable, and transparent.
 
@@ -59,7 +59,7 @@ The EM pass treats the sample as a mixture of taxa. After initial classification
 - In the M-step, the abundance estimates are updated.
 - Reads whose assignment changes are marked `em_refined` in the output.
 
-`em_iterations=0` skips EM entirely and streams reads without materialising all in memory — use this for files >1 GB. `cum_posts`/`cum_dmg` accumulators use running sums (O(unique_taxids) memory) rather than per-read lists.
+`em_iterations=0` skips EM entirely and streams reads without materialising all in memory — use this for files >1 GB. Downstream per-taxon aggregation (`summarize_assignments()`) uses running-sum accumulators (`cum_post_sum`, `cum_dmg_sum`, `cum_dmg_cnt`, `cum_dmg_max` — O(unique_taxids) memory) rather than per-read lists.
 
 ---
 
@@ -88,7 +88,7 @@ Each taxon receives a `composite_authenticity` score combining:
 
 A `direct_conflicted_fraction` field records the fraction of direct reads with `conflicted_cross_clade` flag — near 1.0 at species/genus level signals cross-species artifact risk. GUI shows an amber `~` badge when ≥50%.
 
-Authenticity tiers (1–4) are computed from threshold combinations; the GUI `AuthPanel` shows the tier breakdown and authentication criteria. In the spider chart, **Composite** spoke = `composite_authenticity / 0.6`.
+Authenticity tiers (1–4) are computed from threshold combinations; the GUI `AuthenticationPanel` shows the tier breakdown and authentication criteria. In the spider chart, **Composite** spoke = `composite_authenticity / 0.6`.
 
 **Phase 2 calibrated weights** (2026-06-30, AUROC 0.54→0.71 on garg_up_bac_euk_damage):
 - Breadth 0.29, Gini 0.20, Reads 0.18, Damage 0.15×damage_weight, SES 0.06, per-ref SES 0.05, Posterior 0.04, Windows 0.03
@@ -116,7 +116,7 @@ For mixed-kingdom datasets: stacking metrics are unreliable (large eukaryote gen
 
 Each alignment hit is down-weighted by the uniqueness of its reference window (50 bp sliding windows, k-mer sharing fraction across all DB sequences). Hits to highly conserved windows (e.g., rbcL, matK, 16S rRNA) get low scores; hits to unique windows get weight 1.0.
 
-A SQLite uniqueness index is built once with `fillet build-db --build-uniqueness-index`. If a non-SQLite file is passed (e.g., a legacy `.tsv.gz` index), UniqWeight gracefully disables with a warning rather than crashing — classification proceeds with all weights at 1.0.
+A SQLite uniqueness index is built once with the standalone `tools/build_uniweight_index.py` script, then loaded at classification time with `--uniqueness-index PATH` and enabled with `--uniqweight` (default off). If a non-SQLite file is passed (e.g., a legacy `.tsv.gz` index), UniqWeight gracefully disables with a warning rather than crashing — classification proceeds with all weights at 1.0.
 
 **Note on the original "no FP impact" benchmark result:** an earlier benchmark reported UniqWeight had no effect on garg_up_bac_euk_damage FPs and attributed this to biology (conserved cp gene positions shared equally by TP and FP taxa). That attribution was later found to be wrong — the benchmark had silently passed a plain `.tsv.gz` file rather than a proper SQLite index to `--uniqueness-index`, so the graceful-degradation path above was silently engaged and UniqWeight never actually ran. UniqWeight has since been redesigned around order-diversity weighting (per-window uniqueness weighted by how many distinct taxonomic orders share the window) and is numerically validated to work; it is part of the default recommended pipeline for mixed-kingdom benchmarks via `--uniqweight`.
 
@@ -146,13 +146,16 @@ Computed per taxon per sample; stored in `taxon_summary.tsv`. A taxon with `blan
 
 **`.fillet` extension.** SQLite databases with extension `.fillet` (SCHEMA_VERSION 4). The file contains all classification results, alignment evidence, taxonomy, and metadata in a single portable file. Can be compressed with `fillet compress` (zstd, LZ4, or gzip).
 
-**SQLite schema (SCHEMA_VERSION 4).** Key tables:
-- `taxa` — taxonomy nodes with counts, flags, authenticity metrics
-- `reads` — read assignments with `read_fate` (classified / no_hits / em_demoted / lca_broad / rank_capped / contaminant)
-- `alignments` — per-read alignment evidence (JSON-encoded)
-- `samples` — sample metadata (name, path, pipeline params)
+**SQLite schema (SCHEMA_VERSION 4).** Key tables (`viewer_sqlite.py`):
+- `taxon` — taxonomy nodes (name, rank, parent_taxid)
+- `summary` — per-taxon `TaxonSummary` metrics (`metrics_json`), one row per (sample, taxid)
+- `read_assignment` — per-read classification results, including a `payload_json` blob that carries the alignment evidence (qseq/sseq, coordinates, bitscore/pident/evalue) — there is no separate alignments table
+- `pipeline_params` — per-sample pipeline configuration (ref_mode, thresholds, etc.)
 - `sample_meta` — spatial/temporal metadata (age_BP, depth_cm, site_name, latitude, longitude, extra_json)
-- `assembly_candidates` — reads shortlisted for targeted assembly
+- `deconvolution` / `deconvolution_meta` — within-clade source-library deconvolution results
+- `dark_taxon`, `read_fate_summary`, `filter_removals` — supporting tables for the dark-taxa view, read-fate panel, and filter-removal audit trail
+
+There is no stored `assembly_candidates` table — assembly readiness is computed on demand from the tables above by `assembly_readiness.get_assembly_candidates()` (`fillet assembly-candidates` CLI command).
 
 **Virtual unclassified branch.** `__unclassified__` synthetic root with 5 children:
 - `__no_hits__` — no alignments passing quality filters
@@ -161,9 +164,9 @@ Computed per taxon per sample; stored in `taxon_summary.tsv`. A taxon with `blan
 - `__rank_capped__` — capped at rank ceiling
 - `__contaminants__` — user-marked contaminants
 
-**Read fate tracking.** Every input read has a documented fate: `classified`, `no_hits`, `lca_broad`, `rank_capped`, `em_demoted`, `dedup_dropped`, `low_complexity_dropped`, `screening_dropped`, `contaminant`. The `read_fate` distribution is shown in the `ReadFatePanel` in the GUI.
+**Read fate tracking.** Every input read has a documented fate (`read_fate.py`'s `FATE_LABELS`), spanning preprocessing through classification: `input`, `dropped_dedup`, `dropped_adapter`, `dropped_short`, `dropped_quality`, `passed_preprocessing`, `screen_taxa_found`, `screen_no_hit_pct` (screening is informational only — reads are never filtered by it), `with_alignments`, `no_alignments`, `assigned`, `unclassified_no_hits`, `unclassified_em_demoted`, `unclassified_lca_broad`, `unclassified_rank_capped`, `unclassified_other`, `contamination_flagged`, `excluded_by_filter`, `novel_reads`. The distribution is shown in the GUI's `ReadFatePanel`.
 
-**TSV outputs.** Also written alongside the `.fillet` file: `taxon_summary.tsv`, `read_assignments.tsv`, `alignment_evidence.tsv`.
+**TSV outputs.** Also written alongside the `.fillet` file: `taxon_summary.tsv`, `read_assignments.tsv` (alignment evidence is embedded as a JSON column on each row, not a separate file).
 
 ---
 
@@ -183,18 +186,18 @@ The subset LAST DB is shared across samples with the same KrakenUniq profile (`-
 
 ## Viewer and GUI design
 
-**Qt desktop GUI** (`fillet gui`): a PyQt6 application. Key components:
+**Qt desktop GUI** (`fillet gui`): built on `qtpy` (Qt-binding-agnostic), with PyQt6 as the bundled default backend. Key components:
 
 - `TaxonGraphicsTree` — Reingold-Tilford layout; pie-chart nodes with per-sample colour slices; spider nodes for multi-metric overlay; `NoIndex` bulk draw for performance
 - `CoveragePanel` — read coverage across reference sequence; supports multi-node overlay
 - `DamagePanel` — R-style damage plot (C→T / G→A per position); supports multi-node overlay
-- `AuthPanel` — authenticity tier breakdown; eco_support badges; multi-node overlay
-- `SpiderWidget` — 7-spoke radar chart per taxon: Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite
+- `AuthenticationPanel` — authenticity tier breakdown; eco_support badges; multi-node overlay
+- `SpiderGraphWidget` — 7-spoke radar chart per taxon: Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite (normalisation logic lives in the Qt-free `authenticity_spokes.py`, shared with `damage_plots.py`'s static authentication panel)
 - `TopTaxaPanel` — ranked taxon list with read counts and review marks
-- `CommunityAnalysisPanel` — 9 chart types: Horn-Morisita ordination (default), NMDS, PCA, alpha diversity, SIMPER, ANOSIM, betadisper, envfit, biplot; **Stratigraphic** chart with climate overlays
+- `CommunityAnalysisPanel` — 10 chart types: PCoA (Horn-Morisita distance by default in sedaDNA mode), NMDS, PCA, Alpha Diversity, Rarefaction, SIMPER, Stacked Bar, Heatmap, Bubble Plot, Stratigraphic (with climate overlays); PERMANOVA/ANOSIM/betadisper/envfit and biplot arrows are overlays/stats on top of these charts, not separate chart types
 - `ReadFatePanel` — read fate distribution (pie + table)
 - `AssemblyPanel` — assembly candidate reads and metrics
-- `MergeDialog` — merge multiple `.fillet` files into a combined project
+- `MergeWizardDialog` (aliased `MergeSamplesDialog`) — merge multiple `.fillet` files into a combined project
 - `DeconvolveDialog` — deconvolution of community composition by source library
 
 **Stratigraphic chart** requires `sample_meta.age_BP` or `sample_meta.depth_cm` to be populated (from the `.fillet` SQLite `sample_meta` table or imported via the Metadata button). Available climate overlays: LR04 benthic δ¹⁸O, MIS stage boundaries, GISP2 B-core accumulation, GISP2 D-core depth, GISP2 δ¹⁸O (Grootes & Stuiver 1997).
@@ -210,10 +213,10 @@ The subset LAST DB is shared across samples with the same KrakenUniq profile (`-
 `fillet metagenome` runs the full pipeline for a single sample:
 
 ```
-preprocess → screen → build-db → align → classify → report
+(preprocess) → screen → build-db → align → classify
 ```
 
-Each stage writes output to a subdirectory; `--from-stage` and `--to-stage` control which stages run. `--resume` skips stages whose output already exists.
+Preprocessing runs by default (stage 0) but is not itself a resumable `--from-stage` target; `--from-stage {screen,build-db,align,classify}` starts from a later stage using existing output. Report generation (TSV/SQLite/supplementary report/damage plots) happens as part of the classify stage's output writing, not as a separate stage. `--resume` retries failed/incomplete alignment chunks rather than skipping whole stages.
 
 ---
 
@@ -227,7 +230,9 @@ A single-number read-level accuracy metric that distinguishes:
 TAS = recall-rightness - recall-wrongness
 ```
 
-Phase 7 benchmark (2026-06-30): Fillet mean_TAS=0.851 (weighted_rightness=0.909, weighted_wrongness=0.058, species_recall=0.500) vs MEGAN mean_TAS=0.697 (weighted_rightness=0.782, weighted_wrongness=0.085, species_recall=0.134) on garg_up_bac_euk_damage benchmark. Fillet recovers 3.7× more species correctly. Plots generated by `comparison/plot_tas.py`.
+> **Benchmark-number discrepancy, not yet resolved:** this section's Fillet mean_TAS (0.851) does not match the checked-in benchmark data. The last committed results file, `Comparisons/alpha-comparisons/results/classifier_tas_summary.csv` (2026-06-21), gives Fillet mean_tas=0.918 (weighted_rightness=0.935, weighted_wrongness=0.018) vs MEGAN mean_tas=0.697 (weighted_rightness=0.782, weighted_wrongness=0.085) on the `up+bac+euk+damage` scenario — matching the "Why not just use MEGAN?" section above, not the 0.851 figure below. The 0.851 number (dated 2026-06-30, one round later) may reflect a real interim benchmark regression that was subsequently investigated and improved further in later phases, but no corresponding CSV for that round is checked into the repo, so it can't be independently verified here. Treat the 0.918 figure as the last verifiable ground truth until a newer results file is committed.
+
+Phase 7 benchmark (2026-06-30, unverified against checked-in data — see note above): Fillet mean_TAS=0.851 (weighted_rightness=0.909, weighted_wrongness=0.058) vs MEGAN mean_TAS=0.697 (weighted_rightness=0.782, weighted_wrongness=0.085) on garg_up_bac_euk_damage benchmark. Plots generated by `Comparisons/alpha-comparisons/plot_comparison.py` (TAS computed by `Comparisons/alpha-comparisons/taxonomic_accuracy_score.py`).
 
 ---
 

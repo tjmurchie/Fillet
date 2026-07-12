@@ -2,11 +2,31 @@
 
 All notable changes to Fillet are documented here.
 
-## [Unreleased] — 2026-07-08
+## [Unreleased]
+
+### Added
+
+**Damage plots: coverage panel + authentication spoke chart (2026-07-11)**
+- `fillet classify`/`metagenome`/`batch`/`batch-metagenome`'s auto-generated per-taxon damage plot (see below) gained two panels: a reference-coverage depth profile (`taxon_coverage_profile()`, binned read depth across the taxon's primary reference accession, from `ReadAssignment.best_sstart`/`best_send`/`best_slen`) that makes read-stacking visually obvious and validates breadth of coverage, and an authentication spoke chart reusing the GUI spider chart's exact 7-spoke authenticity formulas (Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite) as a small polar plot.
+- The spoke-scoring logic (previously only in `gui/spider_widget.py`, which imports `qtpy` at module level) was extracted into a new dependency-free `authenticity_spokes.py` so `damage_plots.py` (explicitly designed to have no Qt dependency) can reuse it without pulling in a GUI toolkit; `spider_widget.py` now imports from there instead of duplicating the formulas.
+- `select_top_taxa()`/`generate_damage_plots()` now also include any taxon with Tier A/B genome-assembly readiness (see `assembly_readiness.py` fixes below), even outside the top-N-by-reads/max-tier cut — a taxon with enough coverage to be assembly-viable is worth a damage/coverage plot regardless of read-count rank. New `assess_candidates_from_summaries()` in `assembly_readiness.py` computes this in-process, directly off a run's live `TaxonSummary` objects, since the `.fillet` SQLite file the DB-path assembly-readiness function normally reads from doesn't exist yet at the point damage plots are generated in the same run.
 
 ### Fixed
 
-**`fillet batch`: quick RELIC-LCA overrides (including the 0.20 composite-authenticity default) were silently inert**
+**Assembly-readiness panel: 5 bugs causing "nothing useful populating, rankings don't make sense" (2026-07-11)**
+- `_assess_taxon()`'s estimated breadth% used a 1 kb window-size constant, but `n_covered_windows` (`relic_lca.py`) counts distinct **50 bp** bins — a ~20× overestimation that could misclassify near-empty coverage as a high assembly tier.
+- `primary_accession` was always `None`: the code read `metrics.get("top_accession")`/`metrics.get("best_subject_id")` from `TaxonSummary`'s `metrics_json`, but that blob never carried either key (only per-read `read_assignment.payload_json` does). Added `_load_primary_accessions()` to tally the most-common reference accession per taxon directly from `read_assignment`.
+- GUI (`gui/assembly_panel.py`) kingdom-filter dropdown offered `Eukaryota`/`Viridiplantae`/`Metazoa`, which never matched the real backend kingdom strings (`fungi`/`plants`/`animals`/`eukaryotes`) — filtering silently did nothing. Genome-type filter had the same bug (`cp` vs. the real `chloroplast`).
+- The summary panel's "COMPETITIVE" tier counter always showed 0: it checked `candidate.tier == "COMPETITIVE"`, but competitive candidates keep their `A`/`B` tier and only set a separate `competitive_flag`.
+
+**`fillet supplementary-report` — publication-ready per-taxon table (2026-07-11)**
+- New standalone CLI command and default-on output (`{prefix}.supplementary_report.tsv`/`.xlsx`) alongside every `classify`/`metagenome`/`batch`/`batch-metagenome` run, combining ~35 existing per-taxon metrics (damage, breadth, stacking/window metrics, composite authenticity, authenticity tier, blank fraction, eco/pal/fos support, fragment-length stats) with 3 new per-taxon read-level aggregates: mean/min/max percent identity, mean bitscore, mean e-value. Disable with `--no-supplementary-report`.
+- `ReadAssignment.best_evalue` added as a flat field (previously only nested in the per-read `alignment_evidence_json` blob).
+
+**Auto-generated mapDamage-style damage + fragment-length-distribution plots (2026-07-11)**
+- New default-on output `{prefix}_damage_plots.pdf`/`.png`: for the top-N most-supported taxa (default 20, restricted to authenticity tiers 1–3), a per-taxon row reproducing `mapDamage_DamageFLD_Plots.R`'s visual design (5′ C→T deamination, 3′ G→A reversed, fragment-length histogram), computed directly from a run's own alignment evidence. Disable with `--no-damage-plots`; tune with `--damage-plots-top-n`/`--damage-plots-max-tier`.
+
+**`fillet batch`: quick RELIC-LCA overrides (including the 0.20 composite-authenticity default) were silently inert (2026-07-08)**
 - `fillet batch` now correctly applies `_QUICK_LCA_CLI_DEFAULTS` (`min_composite_authenticity = 0.20`) and the rest of the "quick RELIC-LCA overrides" group. Previously these CLI defaults were only wired up for `classify`/`metagenome`/`batch-metagenome`; every `fillet batch` run classified with `min_composite_authenticity=0.0` (and other override defaults inert) regardless of what the CLI help implied.
 - `fillet batch` also gained the full set of flags this fix now makes meaningful: `--ref-mode {full,organelles-markers,organelles-only,organelles-nuclear}`, `--last-m`, `--last-min-score`, `--mode {auto,bacteria-genome,animal-mito,plant-chloroplast,fungi-its,mixed}`, and the complete "quick RELIC-LCA overrides" argument group (previously only available on `fillet metagenome`/`fillet batch-metagenome`).
 
@@ -23,13 +43,7 @@ All notable changes to Fillet are documented here.
 **CLI: `FILLET_NO_WAVE` environment variable**
 - Setting `FILLET_NO_WAVE=1` disables the decorative animated ocean-wave footer in the TUI batch-display and falls back to a plain footer. Added because some terminal multiplexers (GNU screen, especially older versions) have buggy handling of the astral-plane emoji glyphs the animation uses, which can garble the footer.
 
----
-
-## [Unreleased] — 2026-06-21
-
-### Added
-
-**GUI: Community Analysis tab**
+**GUI: Community Analysis tab (2026-06-21)**
 - New "Community Analysis" tab in the Analysis panel providing a complete community ecology workspace for multi-sample comparisons.
 - **Multi-plot canvas** (1×1 / 1×2 / 2×1 / 2×2 layouts): each slot is independently configurable with its own chart type and options.
 - **9 chart types**: PCoA, NMDS, PCA (Hellinger), Alpha Diversity, Rarefaction Curves, SIMPER, Stacked Bar, Heatmap, Bubble Plot.
@@ -88,13 +102,9 @@ All notable changes to Fillet are documented here.
 **CLI: `--threads` default changed to 80 % of available CPUs**
 - All `fillet` CLI commands now default `--threads` to `max(4, int(os.cpu_count() * 0.8))` instead of the previous hardcoded value of 16. This ensures at least 20 % of CPU capacity remains available for other users on shared servers. The computed default is shown in the `--help` output for `fillet batch`.
 
----
-
-## [Unreleased] — 2026-06-19
-
 ### Added
 
-**RELIC-LCA: eukaryote-specific stacking filter (default on)**
+**RELIC-LCA: eukaryote-specific stacking filter, default on (2026-06-19)**
 - `max_stack_concentration_filter_eukaryotes` (default 0.93): hard filter for extreme stacking in plants, animals, fungi, and other eukaryotes. Fires only when stk ≥ threshold AND mean_windows_per_ref < `max_eukaryote_stacking_windows` (default 3.0). This joint condition identifies cross-genus conserved-locus false positives (e.g., rbcL/matK reads from *Galium* matching *Tresanthera condamineoides*) while preserving all genuine TP organellar signals (validated on real ancient sedaDNA: 220+ FPs removed, zero TP losses). Disable with `--max-stack-concentration-filter-eukaryotes 0.0`. CLI flags: `--max-stack-concentration-filter-eukaryotes`, `--max-eukaryote-stacking-windows`.
 - Distinct from the bacteria/archaea `_STACKING_FILTER_KINGDOMS` path — eukaryotes are intentionally excluded from that filter because TP organellar signals on small references can superficially resemble stacking at low coverage.
 - **Note:** calibrated on real sedaDNA; gargammel benchmark validation is pending.

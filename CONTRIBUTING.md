@@ -5,10 +5,10 @@ Thank you for your interest in contributing. Fillet is research software in acti
 ## Getting started
 
 ```bash
-git clone https://github.com/tjmurchie/fillet.git
-cd fillet
+git clone https://github.com/tjmurchie/Fillet.git
+cd Fillet
 pip install -e '.[dev,gui]'
-pytest -q --ignore=tests/test_mini_db_scalability.py   # 1595+ tests passing
+pytest -q --ignore=tests/test_mini_db_scalability.py   # 2400+ tests passing
 ```
 
 ## Running the tests
@@ -19,7 +19,7 @@ pytest tests/test_damage_and_em.py  # specific file
 pytest -k "em"                      # keyword filter
 ```
 
-Tests use only Python stdlib + pytest — no external tools required. Do not mock the taxonomy or classifier internals; use the synthetic fixture data in `src/fillet/data/synthetic/`.
+Tests use only Python stdlib + pytest — no external tools required, no fixture files or `conftest.py`. Do not mock the taxonomy or classifier internals; build minimal `ReadAssignment`/`TaxonSummary`/`Taxonomy` objects directly in the test module (see the `_ra()`/`_summary()`-style helpers at the top of most `test_*.py` files for the established pattern).
 
 ## Code style
 
