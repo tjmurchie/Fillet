@@ -341,6 +341,10 @@ def write_viewer_sqlite(
             "terminus_ct_5p": getattr(s, "terminus_ct_5p", 0.0),
             "terminus_ga_3p": getattr(s, "terminus_ga_3p", 0.0),
             "mean_pident": getattr(s, "mean_pident", 0.0),
+            "mean_qcov": getattr(s, "mean_qcov", 0.0),
+            "mean_entropy": getattr(s, "mean_entropy", 0.0),
+            "max_terminus_ct_5p": getattr(s, "max_terminus_ct_5p", 0.0),
+            "max_terminus_ga_3p": getattr(s, "max_terminus_ga_3p", 0.0),
             "direct_weighted_reads": s.direct_weighted_reads,
             "mean_windows_per_ref": getattr(s, "mean_windows_per_ref", 0.0),
             "n_covered_windows": getattr(s, "n_covered_windows", 0),
@@ -871,6 +875,20 @@ class ViewerDB:
             if pident:
                 cur_pident = m.get("mean_pident")
                 m["mean_pident"] = pident if not cur_pident else min(cur_pident, pident)
+            # mean_qcov: same min-reduction logic as mean_pident (both feed the
+            # Identity spoke's coverage discount) -- the weakest per-sample
+            # query coverage is the more conservative cross-sample summary.
+            qcov = metrics.get("mean_qcov")
+            if qcov:
+                cur_qcov = m.get("mean_qcov")
+                m["mean_qcov"] = qcov if not cur_qcov else min(cur_qcov, qcov)
+            # mean_entropy: the OPPOSITE direction from the max()-based fields
+            # below -- higher entropy means more ambiguity, so the max across
+            # samples is the more cautious ("worst case ambiguity") summary,
+            # not the min.
+            ent = metrics.get("mean_entropy")
+            if ent:
+                m["mean_entropy"] = max(float(m.get("mean_entropy") or 0), ent)
             for k in ["mean_posterior", "blank_fraction", "best_reference_breadth",
                       "mean_reference_breadth", "top_locus_fraction",
                       "mean_damage_score", "max_damage_score", "stack_concentration",
@@ -879,7 +897,8 @@ class ViewerDB:
                       "stack_excess_score", "stack_excluded_breadth",
                       "direct_conflicted_fraction", "frac_reads_24_30bp", "median_frag_len",
                       "proportion_posterior_mean", "proportion_ci_low", "proportion_ci_high",
-                      "terminus_ct_5p", "terminus_ga_3p"]:
+                      "terminus_ct_5p", "terminus_ga_3p",
+                      "max_terminus_ct_5p", "max_terminus_ga_3p"]:
                 m[k] = max(float(m.get(k) or 0), float(metrics.get(k) or 0))
             # Bool "supported/flagged if true in ANY sample" fields.
             for k in ["eco_support", "pal_support", "fos_support", "windows_capped",

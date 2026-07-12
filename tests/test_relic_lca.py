@@ -298,6 +298,48 @@ def test_mean_pident_computed_from_read_identity():
     assert by_taxid["6"].mean_pident == pytest.approx(97.0)
 
 
+def test_mean_qcov_and_mean_entropy_computed_from_reads():
+    """mean_qcov (Identity spoke's coverage discount) and mean_entropy
+    (Robustness spoke) are means of best_qcov/entropy across every read
+    reaching a node -- same cumulative scope as mean_pident."""
+    from fillet.relic_lca import ReadAssignment
+
+    tax = _make_small_taxonomy()
+    assignments = [
+        ReadAssignment(f"r{i}", "s1", "7", "Bacillus anthracis", "species",
+                        1.0, ent, "assigned", "", 1, 1, "7", "Bacillus anthracis",
+                        100, 95.0, qcov)
+        for i, (qcov, ent) in enumerate([(0.9, 0.5), (1.0, 0.2), (0.95, 0.8), (1.0, 0.1), (0.85, 1.2)])
+    ]
+    rows = summarize_assignments(tax, assignments, config={"summary": {"min_direct_reads_for_output": 1}})
+    by_taxid = {r.taxid: r for r in rows}
+    assert by_taxid["7"].mean_qcov == pytest.approx(0.94)
+    assert by_taxid["7"].mean_entropy == pytest.approx(0.56)
+
+
+def test_max_terminus_rates_are_peak_not_average():
+    """max_terminus_ct_5p/ga_3p are the PEAK per-read terminal damage rate,
+    not the mean (terminus_ct_5p/terminus_ga_3p) -- a single well-preserved
+    read's real damage signal shouldn't be diluted by less-damaged reads."""
+    from fillet.relic_lca import ReadAssignment
+
+    tax = _make_small_taxonomy()
+    assignments = [
+        ReadAssignment(f"r{i}", "s1", "7", "Bacillus anthracis", "species",
+                        1.0, 0.0, "assigned", "", 1, 1, "7", "Bacillus anthracis",
+                        100, 95.0, 1.0,
+                        damage_ct_5p=ct, damage_ga_3p=ga, damage_score=(ct + ga) / 2,
+                        damage_computable=True)
+        for i, (ct, ga) in enumerate([(0.05, 0.02), (0.22, 0.18), (0.10, 0.03)])
+    ]
+    rows = summarize_assignments(tax, assignments, config={"summary": {"min_direct_reads_for_output": 1}})
+    by_taxid = {r.taxid: r for r in rows}
+    row = by_taxid["7"]
+    assert row.max_terminus_ct_5p == pytest.approx(0.22)
+    assert row.max_terminus_ga_3p == pytest.approx(0.18)
+    assert row.terminus_ct_5p == pytest.approx((0.05 + 0.22 + 0.10) / 3)  # mean, for comparison
+
+
 def test_summary_flags_negative_controls():
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)

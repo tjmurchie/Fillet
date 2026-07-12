@@ -212,6 +212,46 @@ class TestMeanPidentRoundTrip:
         assert node["metrics"]["mean_pident"] == pytest.approx(91.0)
 
 
+class TestMeanQcovMeanEntropyRoundTrip:
+    """mean_qcov (Identity spoke's coverage discount) and mean_entropy
+    (Robustness spoke) must survive both metrics_json write AND payload()'s
+    cross-sample aggregation, same bug class as mean_pident above."""
+
+    def test_present_in_payload_metrics(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2")]
+        summary = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            mean_qcov=0.92, mean_entropy=0.7,
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [summary])
+        db = ViewerDB(db_path)
+        payload = db.payload()
+        node = _find_node(payload["tree"], "2")
+        assert node is not None
+        assert node["metrics"]["mean_qcov"] == pytest.approx(0.92)
+        assert node["metrics"]["mean_entropy"] == pytest.approx(0.7)
+
+    def test_qcov_aggregation_takes_minimum_entropy_takes_maximum(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        summaries = [
+            TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+                         mean_qcov=0.99, mean_entropy=0.2),
+            TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+                         mean_qcov=0.80, mean_entropy=0.9),
+        ]
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, summaries)
+        db = ViewerDB(db_path)
+        payload = db.payload()
+        node = _find_node(payload["tree"], "2")
+        assert node is not None
+        assert node["metrics"]["mean_qcov"] == pytest.approx(0.80)   # weakest sample
+        assert node["metrics"]["mean_entropy"] == pytest.approx(0.9)  # worst-case ambiguity
+
+
 class TestRemainingMissingMetricsAggregation:
     """2026-07 audit finding (found while proactively fixing the root cause
     ahead of a GUI data-binding audit): 9 more TaxonSummary fields were

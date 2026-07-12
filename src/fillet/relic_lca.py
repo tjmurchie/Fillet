@@ -233,6 +233,23 @@ class TaxonSummary:
     # unlike count-based fields (direct_hard_reads) where rollup would double-
     # count a passthrough node's own evidence.
     mean_pident: float = 0.0
+    # Mean query coverage (best_qcov, 0-1) across every read reaching this node --
+    # same cumulative scope as mean_pident above. Used to discount the Identity
+    # spoke: a short, high-identity partial alignment is weaker evidence than a
+    # full-length one at the same identity.
+    mean_qcov: float = 0.0
+    # Mean per-read Shannon entropy (bits, ReadAssignment.entropy) across every
+    # read reaching this node -- low entropy = the read's evidence was
+    # concentrated on this clade with little competing support elsewhere; high
+    # entropy = many taxa were nearly as plausible. Feeds the Robustness spoke.
+    mean_entropy: float = 0.0
+    # Peak (not averaged) terminal deamination rate across every read reaching
+    # this node -- max(damage_ct_5p)/max(damage_ga_3p), NOT the 5-position mean
+    # terminus_ct_5p/terminus_ga_3p above. A single well-preserved read showing
+    # strong terminal damage is real positive evidence even when most reads are
+    # less damaged; averaging in less-damaged reads dilutes that signal.
+    max_terminus_ct_5p: float = 0.0
+    max_terminus_ga_3p: float = 0.0
     flags: str = ""
     # Normalized abundance (Item 17)
     reads_per_million: float = 0.0     # RPM (hard reads / total input reads × 1e6)
@@ -2172,6 +2189,13 @@ def summarize_assignments(
     # Sum of per-read best_pident, for computing mean_pident (always available,
     # unlike damage stats which need qseq/sseq -- accumulated for every read).
     cum_pident_sum: Dict[Tuple[str, str], float] = {}
+    # Sum of per-read best_qcov, for mean_qcov (Identity spoke's coverage discount).
+    cum_qcov_sum: Dict[Tuple[str, str], float] = {}
+    # Sum of per-read entropy (bits), for mean_entropy (Robustness spoke).
+    cum_entropy_sum: Dict[Tuple[str, str], float] = {}
+    # Peak (not summed) per-read terminal damage rates, for max_terminus_ct_5p/ga_3p.
+    cum_ct_max: Dict[Tuple[str, str], float] = {}
+    cum_ga_max: Dict[Tuple[str, str], float] = {}
     # Count of direct reads where the best hit was a barcode locus (for barcode_fraction).
     direct_barcode: Dict[Tuple[str, str], int] = {}
     # Per-read read_len for directly-assigned reads (for fragment-length summary stats).
@@ -2225,8 +2249,14 @@ def summarize_assignments(
                     cum_dmg_max[akey] = d
                 cum_ct_sum[akey] = cum_ct_sum.get(akey, 0.0) + a.damage_ct_5p
                 cum_ga_sum[akey] = cum_ga_sum.get(akey, 0.0) + a.damage_ga_3p
+                if a.damage_ct_5p > cum_ct_max.get(akey, 0.0):
+                    cum_ct_max[akey] = a.damage_ct_5p
+                if a.damage_ga_3p > cum_ga_max.get(akey, 0.0):
+                    cum_ga_max[akey] = a.damage_ga_3p
             cum_uq_sum[akey] = cum_uq_sum.get(akey, 0.0) + a.posterior * a.mean_hit_uniqueness
             cum_pident_sum[akey] = cum_pident_sum.get(akey, 0.0) + a.best_pident
+            cum_qcov_sum[akey] = cum_qcov_sum.get(akey, 0.0) + (a.best_qcov or 0.0)
+            cum_entropy_sum[akey] = cum_entropy_sum.get(akey, 0.0) + a.entropy
 
     rows: Dict[Tuple[str, str], TaxonSummary] = {}
     for (sample, taxid) in cum_hard:
@@ -2241,7 +2271,11 @@ def summarize_assignments(
         max_dmg = cum_dmg_max.get(key, 0.0)
         term_ct = cum_ct_sum.get(key, 0.0) / dmg_cnt if dmg_cnt > 0 else 0.0
         term_ga = cum_ga_sum.get(key, 0.0) / dmg_cnt if dmg_cnt > 0 else 0.0
+        max_term_ct = cum_ct_max.get(key, 0.0)
+        max_term_ga = cum_ga_max.get(key, 0.0)
         mean_pident = cum_pident_sum.get(key, 0.0) / n_hard if n_hard > 0 else 0.0
+        mean_qcov = cum_qcov_sum.get(key, 0.0) / n_hard if n_hard > 0 else 0.0
+        mean_entropy = cum_entropy_sum.get(key, 0.0) / n_hard if n_hard > 0 else 0.0
         _W = 50  # bin width for SES calculation
         _ses = (max_50bp_bin * total_ref_len) / (ev_reads * _W) if ev_reads > 0 and total_ref_len > 0 else 0.0
         rows[key] = TaxonSummary(
@@ -2277,7 +2311,11 @@ def summarize_assignments(
             max_damage_score=max_dmg,
             terminus_ct_5p=term_ct,
             terminus_ga_3p=term_ga,
+            max_terminus_ct_5p=max_term_ct,
+            max_terminus_ga_3p=max_term_ga,
             mean_pident=mean_pident,
+            mean_qcov=mean_qcov,
+            mean_entropy=mean_entropy,
             mean_hit_uniqueness=cum_uq_sum.get(key, post_sum) / post_sum if post_sum > 0 else 1.0,
             barcode_fraction=(
                 direct_barcode.get(key, 0) / direct_hard[key]
