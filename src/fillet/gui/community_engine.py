@@ -1095,7 +1095,13 @@ def species_scores(
 ) -> List[Dict[str, Any]]:
     """Correlate each taxon with ordination axes for biplot arrows.
 
-    Returns list of {label, r1, r2, r2_total} for the top n_arrows taxa.
+    Returns list of {label, row_idx, r1, r2, r2_total} for the top n_arrows
+    taxa. `row_idx` is each taxon's row position in `mat`/`taxa_labels` --
+    callers needing to look up other index-parallel data (e.g. a taxid from
+    a parallel `nodes` list) should use this rather than re-deriving the row
+    via `taxa_labels.index(label)`, since taxon display names are not
+    guaranteed unique (real NCBI homonyms exist) and `.index()` would
+    silently return the WRONG taxon's row for a duplicate name.
     """
     from scipy import stats as scipy_stats
 
@@ -1114,7 +1120,7 @@ def species_scores(
             r2, _ = scipy_stats.pearsonr(row, coords[:, 1])
         except Exception:
             r1, r2 = 0.0, 0.0
-        scores.append({"label": label, "r1": float(r1), "r2": float(r2),
+        scores.append({"label": label, "row_idx": i, "r1": float(r1), "r2": float(r2),
                        "r2_total": r1 ** 2 + r2 ** 2})
 
     scores.sort(key=lambda x: -x["r2_total"])

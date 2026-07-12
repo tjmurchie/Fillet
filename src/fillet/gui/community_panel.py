@@ -1089,7 +1089,12 @@ class _PlotSlot(QWidget):
                 continue
             dx = sc["r1"] * scale
             dy = sc["r2"] * scale
-            node_idx = self._taxa_labels.index(sc["label"]) if sc["label"] in self._taxa_labels else -1
+            # Use species_scores()'s own row index rather than
+            # taxa_labels.index(label) -- taxon display names aren't
+            # guaranteed unique (real NCBI homonyms exist), so a name-based
+            # lookup can silently resolve to a DIFFERENT taxon's row and
+            # colour this arrow by the wrong kingdom.
+            node_idx = sc.get("row_idx", -1)
             if node_idx >= 0 and node_idx < len(self._nodes):
                 nd = self._nodes[node_idx]
                 tid = str(nd.get("taxid", ""))

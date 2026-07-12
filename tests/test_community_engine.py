@@ -800,6 +800,7 @@ def test_species_scores_shape(mat_3taxa_3samples):
     assert len(scores) <= 2
     for sc in scores:
         assert "label" in sc
+        assert "row_idx" in sc
         assert "r1" in sc
         assert "r2" in sc
         assert "r2_total" in sc
@@ -810,6 +811,32 @@ def test_species_scores_too_few_samples():
     coords = np.array([[0.1, 0.2]])
     scores = species_scores(mat, coords, ["T1", "T2"], n_arrows=2)
     assert scores == []
+
+
+def test_species_scores_row_idx_disambiguates_duplicate_labels(mat_3taxa_3samples):
+    # 2026-07 audit finding: community_panel.py's biplot arrow colouring used
+    # to look up a taxon's row via `taxa_labels.index(label)` -- silently
+    # wrong whenever two taxa share the same display name (a real
+    # possibility with NCBI homonyms), since .index() always returns the
+    # FIRST matching row regardless of which one a given score actually came
+    # from. row_idx lets a caller identify the correct row directly.
+    D = compute_distance(mat_3taxa_3samples, "Bray-Curtis")
+    coords, _ = run_pcoa(D)
+    duplicate_taxa = ["SameName", "SameName", "T3"]
+    scores = species_scores(mat_3taxa_3samples, coords, duplicate_taxa, n_arrows=3)
+    assert len(scores) == 3
+    row_indices = sorted(sc["row_idx"] for sc in scores)
+    assert row_indices == [0, 1, 2]
+    for sc in scores:
+        # Each score's own row_idx must correlate against ITS OWN matrix
+        # row, not whichever "SameName" row .index() happens to find first.
+        expected_row = mat_3taxa_3samples[sc["row_idx"]]
+        totals = mat_3taxa_3samples.sum(axis=0).astype(float)
+        totals[totals == 0] = 1
+        expected_props = expected_row / totals
+        import scipy.stats as scipy_stats
+        expected_r1, _ = scipy_stats.pearsonr(expected_props, coords[:, 0])
+        assert sc["r1"] == pytest.approx(expected_r1)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
