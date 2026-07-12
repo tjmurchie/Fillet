@@ -7643,6 +7643,9 @@ class FilletMainWindow(QMainWindow):
     # ── Merge & Reclassify ────────────────────────────────────────────────────
 
     def _open_merge_dialog(self) -> None:
+        if self._db is None:
+            QMessageBox.information(self, "No database open", "Open a database first.")
+            return
         from .merge_dialog import MergeSamplesDialog
         dlg = MergeSamplesDialog(self._db, parent=self)
         dlg.merge_done.connect(self._on_merge_done)

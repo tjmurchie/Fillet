@@ -224,3 +224,39 @@ class TestNoAmbiguousShortcuts:
         finally:
             win.close()
             win.deleteLater()
+
+
+class TestMergeDialogNoDatabaseGuard:
+    """2026-07-12 audit finding: unlike every sibling data-dependent action
+    (open_additional_db, save_merged_db, reclassify_subtree_dialog,
+    extract_reads -- all show a "No database open" message and return),
+    _open_merge_dialog() had no `self._db is None` guard at all. Clicking
+    "Merge samples & Rerun RELIC-LCA" with no database loaded didn't crash
+    (MergeSamplesDialog._populate_samples() already no-ops on a None db) but
+    silently opened an empty, non-functional dialog instead of guiding the
+    user like its siblings do.
+    """
+
+    def test_no_database_shows_message_and_never_constructs_the_dialog(self, monkeypatch):
+        from fillet.gui.main_window import FilletMainWindow
+
+        win = FilletMainWindow()
+        try:
+            assert win._db is None
+            shown = {}
+            monkeypatch.setattr(
+                "fillet.gui.main_window.QMessageBox.information",
+                lambda *a, **k: shown.setdefault("called", True),
+            )
+            from unittest.mock import MagicMock
+            import fillet.gui.merge_dialog as merge_dialog_mod
+            spy = MagicMock()
+            monkeypatch.setattr(merge_dialog_mod, "MergeSamplesDialog", spy)
+
+            win._open_merge_dialog()
+
+            assert shown.get("called") is True
+            spy.assert_not_called()
+        finally:
+            win.close()
+            win.deleteLater()
