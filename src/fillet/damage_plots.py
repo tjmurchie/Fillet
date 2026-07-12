@@ -276,7 +276,14 @@ def _render_coverage_panel(ax, cov: Dict[str, object], assembly_note: str = "") 
         ax.tick_params(labelsize=6)
         return
 
-    positions = list(range(1, len(depth) + 1))
+    # Real bp coordinates, not bin index -- a 200-bin x-axis reading "1-200"
+    # falsely implies a ~200bp reference regardless of the real accession
+    # length (which can be 16 kb, 4.6 Mb, etc.). Each bin's x position is its
+    # bp midpoint, so the depth profile is directly readable against the
+    # real genome coordinates.
+    slen = int(cov.get("slen") or 0) or len(depth)
+    bin_width_bp = slen / len(depth)
+    positions = [(i + 0.5) * bin_width_bp for i in range(len(depth))]
     mean_depth = sum(depth) / len(depth)
     peak_depth = max(depth)
     ax.fill_between(positions, depth, color=COL_COV, alpha=0.35, step="mid")
@@ -285,15 +292,15 @@ def _render_coverage_panel(ax, cov: Dict[str, object], assembly_note: str = "") 
         ax.axhline(mean_depth, color="#888888", linewidth=0.8, linestyle="--")
     acc = cov.get("accession", "")
     title = (
-        f"Reference Coverage — {acc}\n"
+        f"Reference Coverage — {acc}  ({slen:,} bp)\n"
         f"breadth {cov.get('breadth_pct', 0.0):.0f}%  peak {peak_depth}×  mean {mean_depth:.1f}×"
     )
     if assembly_note:
         title += f"\n{assembly_note}"
     ax.set_title(title, fontsize=8, loc="left")
-    ax.set_xlabel("Position along reference (binned)", fontsize=7)
+    ax.set_xlabel("Position along reference (bp)", fontsize=7)
     ax.set_ylabel("Read depth", fontsize=7)
-    ax.set_xlim(1, len(depth))
+    ax.set_xlim(0, slen)
     ax.set_ylim(bottom=0)
     ax.tick_params(labelsize=6)
 
@@ -311,11 +318,16 @@ def _render_spoke_panel(
     rendered as a small radar/polar plot for direct visual/data consistency
     with the GUI's 4th (Authentication) panel.
 
-    Each spoke is coloured independently by its OWN zone (one of 5 shades,
-    red through green, authenticity_spokes.zone_for()) rather than the whole
-    shape sharing one colour driven only by the overall average -- a single
-    weak spoke (e.g. Coverage) would otherwise be invisible inside an
-    overall-green fill.
+    Each spoke is rendered as a filled WEDGE (a polar bar, like a nightingale/
+    rose chart) rather than a line-and-marker radar spoke -- all wedges meet
+    at the centre, and adjacent wedges share an edge, so the whole shape
+    reads as one continuous ring of varying radius rather than a spider-web
+    outline. Each wedge is coloured independently by its OWN zone (one of 5
+    shades, red through green, authenticity_spokes.zone_for()) -- a single
+    weak spoke (e.g. Coverage) is never hidden inside an overall-green shape.
+    Value labels sit OUTSIDE the circle, combined with each spoke's category
+    name, rather than inside the wedge -- avoids the low-value labels all
+    crowding together near the centre.
 
     `relic_score` (composite_authenticity, normalised via
     authenticity_spokes.relic_score_from_metrics()) is NOT one of the 7
@@ -325,7 +337,7 @@ def _render_spoke_panel(
     omitted, for callers supplying a custom, non-standard spoke set.
     """
     import math
-    import matplotlib.patheffects as pe
+    import numpy as _np
 
     if relic_score is None:
         relic_score = sum(values) / len(values) if values else 0.0
@@ -333,43 +345,41 @@ def _render_spoke_panel(
         value_labels = [f"{v:.2f}" for v in values]
 
     n = len(values)
-    angles = [2 * math.pi * i / n for i in range(n)]
-    closed_angles = angles + [angles[0]]
-    closed_values = list(values) + [values[0]]
+    step = 2 * math.pi / n
+    angles = [step * i for i in range(n)]
 
     # RELIC Score border: the "how does this all add up" verdict, kept
     # visually separate from the individual evidence spokes that feed it.
+    # Thin relative to the wedges themselves so it doesn't crowd the
+    # category labels just outside it.
     border_color = COL_ZONE[zone_for(relic_score)]
     ax.spines["polar"].set_color(border_color)
-    ax.spines["polar"].set_linewidth(2.5)
+    ax.spines["polar"].set_linewidth(1.5)
 
-    # Neutral shape outline/fill so the overall silhouette is still visible;
-    # the per-spoke radial lines + markers below carry the actual
-    # per-spoke zone signal.
-    ax.plot(closed_angles, closed_values, color="#888888", linewidth=1.0, alpha=0.6)
-    ax.fill(closed_angles, closed_values, color="#888888", alpha=0.08)
+    bar_colors = [COL_ZONE[zone_for(v)] for v in values]
+    ax.bar(angles, values, width=step, bottom=0.0, color=bar_colors,
+           edgecolor="white", linewidth=1.0, align="center", zorder=3, alpha=0.85)
 
-    for ang, val, lbl in zip(angles, values, value_labels):
-        color = COL_ZONE[zone_for(val)]
-        ax.plot([ang, ang], [0, val], color=color, linewidth=2.2, solid_capstyle="round", zorder=4)
-        ax.plot(ang, val, "o", color=color, markersize=4, zorder=5)
-        # Label sits INSIDE the spoke (short of the tip), not beyond r=1.0 --
-        # placing it past the tip (as an earlier version did) collides with
-        # the category name ring matplotlib draws just outside the circle
-        # for any spoke near the max value (e.g. "1.00" landing on top of
-        # "Posterior"). A white stroke keeps it legible over the radial line.
-        label_r = max(0.12, val - 0.15)
-        ax.text(ang, label_r, lbl, ha="center", va="center",
-                fontsize=5.5, color=color, zorder=6,
-                path_effects=[pe.withStroke(linewidth=2, foreground="white")])
+    # Zone-boundary rings drawn ON TOP of the wedges (semi-transparent white)
+    # so the scale stays visible regardless of wedge colour underneath.
+    ring_theta = _np.linspace(0, 2 * math.pi, 100)
+    for r in (0.2, 0.4, 0.6, 0.8, 1.0):
+        ax.plot(ring_theta, [r] * len(ring_theta), color="white", linewidth=0.6, alpha=0.6, zorder=4)
 
     ax.set_ylim(0, 1)
     ax.set_theta_offset(math.pi / 2)
     ax.set_theta_direction(-1)
     ax.set_xticks(angles)
-    ax.set_xticklabels(names, fontsize=6)
-    ax.set_yticks([0.2, 0.4, 0.6, 0.8, 1.0])
-    ax.set_yticklabels(["0.2", "0.4", "0.6", "0.8", "1.0"], fontsize=5, color="#888888")
+    # Category name + value combined into one outer label, at a fixed radius
+    # just past the circle for every spoke regardless of its value -- avoids
+    # low-value labels clustering unreadably near the centre.
+    ax.set_xticklabels([f"{name}\n{lbl}" for name, lbl in zip(names, value_labels)], fontsize=6)
+    ax.tick_params(axis="x", pad=8)
+    # Only two radial reference labels (0.5, 1.0) rather than all 5 ring
+    # boundaries -- the rings themselves still mark all 5 zones visually,
+    # this just avoids a cluttered wall of numbers near the centre.
+    ax.set_yticks([0.5, 1.0])
+    ax.set_yticklabels(["0.5", "1.0"], fontsize=5, color="#666666")
     # Radial scale labels default to sitting on top of whichever spoke is at
     # angle 0 -- move them into the gap halfway between two spokes instead.
     ax.set_rlabel_position(180.0 / n if n else 0.0)
@@ -448,8 +458,9 @@ def render_damage_fld_page(
         ax_ga.tick_params(labelsize=6)
 
         # Panel 3: fragment length distribution -- bars (raw histogram) with
-        # a smoothed trendline drawn ON TOP (not instead of) the bars, plus
-        # mean/median reference lines.
+        # a smoothed trendline drawn ON TOP (not instead of) the bars. Mean/
+        # median are reported in the title text only, not as vertical lines
+        # (keeps the plot area free of clutter).
         if lengths:
             capped = [min(l, fld_max_bp) for l in lengths]
             bins = list(range(min(capped), fld_max_bp + 2))
@@ -458,17 +469,21 @@ def render_damage_fld_page(
             median_len = statistics.median(lengths)
 
             if len(counts) >= 3:
-                # Simple moving-average smoothing (no scipy dependency, matching
-                # this module's minimal-deps design) over the raw bar heights.
-                window = min(7, len(counts) if len(counts) % 2 == 1 else len(counts) - 1)
+                # Gaussian-weighted smoothing (no scipy dependency, matching
+                # this module's minimal-deps design) -- a wide window relative
+                # to the data range so the trendline reads as a broad shape
+                # guide, not a curve hugging every bar.
+                window = max(9, (len(counts) // 3) | 1)  # odd, scales with data range
+                window = min(window, len(counts) if len(counts) % 2 == 1 else len(counts) - 1)
                 window = max(3, window)
-                kernel = np.ones(window) / window
+                sigma = window / 4.0
+                xs = np.arange(window) - window // 2
+                kernel = np.exp(-0.5 * (xs / sigma) ** 2)
+                kernel /= kernel.sum()
                 smoothed = np.convolve(counts, kernel, mode="same")
                 bin_centers = (np.asarray(edges[:-1]) + np.asarray(edges[1:])) / 2
-                ax_fld.plot(bin_centers, smoothed, color=COL_FLD_LINE, linewidth=1.4, alpha=0.85)
+                ax_fld.plot(bin_centers, smoothed, color=COL_FLD_LINE, linewidth=1.6, alpha=0.85)
 
-            ax_fld.axvline(mean_len, color="#555555", linestyle="--", linewidth=1.0)
-            ax_fld.axvline(median_len, color="#555555", linestyle=":", linewidth=1.2)
             ax_fld.set_title(
                 f"Fragment Length Distribution\n"
                 f"mean = {mean_len:.1f} bp   median = {median_len:.0f} bp   n = {len(lengths):,}",

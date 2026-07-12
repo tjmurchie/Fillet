@@ -279,7 +279,7 @@ class TestRenderDamageFldPage:
         fig = render_damage_fld_page([(summary, data)], "Test Page")
         ax_spoke = fig.axes[4]
         labels = [t.get_text() for t in ax_spoke.get_xticklabels()]
-        assert "Identity" in labels
+        assert any(lbl.startswith("Identity") for lbl in labels)
         import matplotlib.pyplot as plt
         plt.close(fig)
 
@@ -293,7 +293,7 @@ class TestRenderDamageFldPage:
         fig = render_damage_fld_page([(summary, data)], "Test Page")
         ax_spoke = fig.axes[4]
         labels = [t.get_text() for t in ax_spoke.get_xticklabels()]
-        assert "Identity" not in labels
+        assert not any(lbl.startswith("Identity") for lbl in labels)
         import matplotlib.pyplot as plt
         plt.close(fig)
 
