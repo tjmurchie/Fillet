@@ -175,3 +175,51 @@ class TestOpenFileDialogPasteFilterNoNameError:
         _open_file_with_path_bar(None, "Test", "/tmp", "All (*)")
 
         assert "error" not in captured, f"eventFilter raised: {captured.get('error')!r}"
+
+
+class TestNoAmbiguousShortcuts:
+    """2026-07-12 audit finding: two pairs of QActions on the same window
+    shared an identical shortcut ("Add samples from database" vs "Open
+    compressed database" both on Ctrl+Shift+O; "Open project" vs the
+    "Samples panel" dock-visibility toggle both on Ctrl+Shift+P) -- both
+    share this window as their shortcut context, so Qt could not reliably
+    dispatch either key combo to the intended action. Fixed by moving the
+    second action in each pair to an unused key (Ctrl+Shift+Z / Ctrl+Shift+K
+    respectively). This test guards against the whole bug class, not just
+    those two specific keys -- the only known INTENTIONAL duplicate is the
+    "Analyze" view toggle, reachable identically from both the View and
+    Analysis menus and wired to the same slot.
+    """
+
+    def test_no_two_distinct_actions_share_a_shortcut(self):
+        from qtpy.QtWidgets import QAction
+
+        from fillet.gui.main_window import FilletMainWindow
+
+        win = FilletMainWindow()
+        try:
+            attr_by_action = {
+                val: attr for attr, val in vars(win).items() if isinstance(val, QAction)
+            }
+            allowed_duplicate_texts = {frozenset({"&Analyze", "Go to &Analyze view"})}
+            seen: dict = {}
+            for action in win.findChildren(QAction):
+                seq = action.shortcut()
+                if seq.isEmpty():
+                    continue
+                key = seq.toString()
+                if key not in seen:
+                    seen[key] = action
+                    continue
+                prev = seen[key]
+                pair_texts = frozenset({prev.text(), action.text()})
+                if pair_texts in allowed_duplicate_texts:
+                    continue
+                prev_name = attr_by_action.get(prev, prev.text())
+                cur_name = attr_by_action.get(action, action.text())
+                pytest.fail(
+                    f"Ambiguous shortcut {key!r} shared by {prev_name!r} and {cur_name!r}"
+                )
+        finally:
+            win.close()
+            win.deleteLater()

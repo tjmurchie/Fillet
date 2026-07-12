@@ -5357,7 +5357,10 @@ class FilletMainWindow(QMainWindow):
 
         fm.addSeparator()
         act_open_compressed = QAction("Open &compressed database…", self)
-        act_open_compressed.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        # Was Ctrl+Shift+O, colliding with act_add's own Ctrl+Shift+O above --
+        # both actions share this window as their shortcut context, so Qt
+        # could not reliably trigger either one via that key combo.
+        act_open_compressed.setShortcut(QKeySequence("Ctrl+Shift+Z"))
         act_open_compressed.setToolTip(
             "Open a compressed .fillet.zip or .fillet.zst archive — "
             "decompresses to a temp file and loads it automatically"
@@ -5456,7 +5459,11 @@ class FilletMainWindow(QMainWindow):
         self._act_sample_dock = QAction("&Samples panel", self)
         self._act_sample_dock.setCheckable(True)
         self._act_sample_dock.setChecked(True)
-        self._act_sample_dock.setShortcut(QKeySequence("Ctrl+Shift+P"))
+        # Was Ctrl+Shift+P, colliding with act_open_proj's own Ctrl+Shift+P
+        # (File > Open project) -- both actions share this window as their
+        # shortcut context, so Qt could not reliably trigger either via that
+        # key combo.
+        self._act_sample_dock.setShortcut(QKeySequence("Ctrl+Shift+K"))
         self._act_sample_dock.triggered.connect(
             lambda checked: self._sample_dock.setVisible(checked)
         )
@@ -6128,7 +6135,7 @@ class FilletMainWindow(QMainWindow):
         self._sample_dock.setWidget(self._sample_filter)
         _sample_title = _DockTitleBar(
             "Samples", self._sample_dock, side="left",
-            shortcut_hint="Ctrl+Shift+P"
+            shortcut_hint="Ctrl+Shift+K"
         )
         self._sample_dock.setTitleBarWidget(_sample_title)
         self._sample_dock.visibilityChanged.connect(
@@ -7820,10 +7827,13 @@ class FilletMainWindow(QMainWindow):
             ("", "Search & navigation"),
             ("Ctrl+F",              "Focus search box"),
             ("Enter  (in search)", "Switch to list and select first result"),
+            ("J",                   "Select next taxon"),
+            ("K",                   "Select previous taxon"),
             ("", "Tree view"),
             ("Ctrl++  /  Ctrl+=",   "Expand all nodes"),
             ("Ctrl+-",              "Collapse all nodes"),
             ("Home",                "Fit tree to window"),
+            ("Ctrl+Shift+R",        "Redraw tree"),
             ("Ctrl+Scroll",         "Zoom"),
             ("Middle-drag",         "Pan"),
             ("Double-click node",   "Toggle collapse"),
