@@ -17,6 +17,7 @@ from fillet.damage_plots import (
     render_damage_fld_page,
     generate_damage_plots,
     _assembly_note_for_candidate,
+    _detect_fld_spike,
     DEFAULT_TOP_N,
     DEFAULT_N_POS,
     DEFAULT_DAMAGE_YMAX,
@@ -269,6 +270,72 @@ class TestRenderDamageFldPage:
         assert "mean" in title
         import matplotlib.pyplot as plt
         plt.close(fig)
+
+    def test_ga_yaxis_moved_to_right_side(self):
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
+        data = {"ct_5p": [0.1, 0.05], "ga_3p": [0.1, 0.05], "lengths": [40]}
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        ax_ga = fig.axes[1]
+        assert ax_ga.yaxis.get_ticks_position() == "right"
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+
+    def test_fld_panel_clips_axis_and_annotates_a_real_spike(self):
+        # A realistic unmerged-read-artefact scenario: a smooth, broad
+        # distribution from 25-90bp plus a huge pile-up of reads at exactly
+        # 51bp (the raw sequencer read length) -- far more than any bin in
+        # the smooth part of the distribution.
+        rng_lengths = []
+        for length in range(25, 91):
+            # Roughly bell-shaped counts, nothing close to spike scale.
+            rng_lengths.extend([length] * max(1, 20 - abs(length - 45) // 2))
+        spike_lengths = [51] * 5000
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
+        data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": rng_lengths + spike_lengths}
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        ax_fld = fig.axes[2]
+        _, ymax = ax_fld.get_ylim()
+        # The visible axis must be scaled to the BULK of the distribution,
+        # not the 5,000-read spike bin.
+        assert ymax < 200
+        assert len(ax_fld.texts) >= 1
+        assert any("51" in t.get_text() and "spike" in t.get_text() for t in ax_fld.texts)
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+
+    def test_fld_panel_does_not_clip_a_smooth_distribution(self):
+        # A normal, smooth distribution (no artefact spike) must NOT trigger
+        # any special clipping or annotation -- autoscaling stays default.
+        lengths = []
+        for length in range(25, 91):
+            lengths.extend([length] * max(1, 20 - abs(length - 45) // 2))
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
+        data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": lengths}
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        ax_fld = fig.axes[2]
+        assert not any("spike" in t.get_text() for t in ax_fld.texts)
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+
+
+class TestDetectFldSpike:
+    def test_no_spike_in_smooth_distribution(self):
+        counts = [1, 3, 6, 10, 14, 18, 20, 18, 14, 10, 6, 3, 1]
+        assert _detect_fld_spike(counts) is None
+
+    def test_flags_a_narrow_dominant_spike(self):
+        counts = [1, 3, 6, 10, 14, 18, 20, 18, 14, 10, 6, 3, 1]
+        counts[6] = 5000  # a single bin wildly above its neighbours
+        assert _detect_fld_spike(counts) == 6
+
+    def test_ignores_spike_below_min_count(self):
+        # Disproportionate relative to its neighbours, but below min_count
+        # -- too small an absolute sample to treat as a real artefact.
+        counts = [1, 2, 1, 2, 1, 20, 1, 2, 1, 2, 1]
+        assert _detect_fld_spike(counts, min_count=30) is None
+
+    def test_too_few_bins_returns_none(self):
+        assert _detect_fld_spike([5, 100, 5]) is None
 
     def test_spoke_panel_includes_identity_by_default(self):
         # No "spoke_values" key -> falls back to metrics_to_values(summary),

@@ -476,6 +476,43 @@ def _render_spoke_panel(
     ax.tick_params(labelsize=6)
 
 
+def _detect_fld_spike(counts, min_count: int = 30, mad_k: float = 8.0) -> Optional[int]:
+    """Flag a single fragment-length histogram bin as a likely sequencer-
+    artefact spike (e.g. unmerged paired-end reads padded to the raw
+    machine read length -- commonly 50/51bp for a 2x50 run -- piling up at
+    exactly that length) rather than part of the genuine fragment-length
+    distribution.
+
+    Real aDNA fragment-length distributions are smooth and unimodal; an
+    artefact spike is a narrow, disproportionate outlier relative to its own
+    immediate neighbours. Detected via median absolute deviation (MAD)
+    against each bin's own neighbourhood (excluding itself) rather than a
+    fixed count threshold, so a real (even if tall) peak bin in a smooth
+    distribution does not trip this -- only a bin far outside what its
+    neighbours would predict does. Returns the flagged bin's index, or None
+    if nothing stands out enough to treat as an artefact.
+    """
+    import numpy as np
+
+    counts = np.asarray(counts, dtype=float)
+    n = len(counts)
+    if n < 5:
+        return None
+    best_idx = None
+    best_ratio = 1.0
+    for i in range(n):
+        neighbourhood = np.delete(counts, i)
+        median = np.median(neighbourhood)
+        mad = np.median(np.abs(neighbourhood - median)) or 1.0
+        threshold = median + mad_k * mad
+        if counts[i] > threshold and counts[i] >= min_count:
+            ratio = counts[i] / max(threshold, 1.0)
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_idx = i
+    return best_idx
+
+
 def render_damage_fld_page(
     rows_data: List[Tuple[TaxonSummary, Dict[str, object]]],
     page_title: str,
@@ -523,17 +560,30 @@ def render_damage_fld_page(
     # eat a growing fraction of a short (few-row) page or too little of a
     # tall (many-row) one.
     top_margin = min(0.12, 0.35 / n_rows)
-    gs = GridSpec(n_rows, 5, figure=fig, width_ratios=[1, 1, 1, 1, 0.85],
+    # 6 outer columns, not 5: column 2 is a deliberately blank "spacer" (no
+    # Axes ever placed in it), not one of the 5 real panels. GridSpec only
+    # supports ONE uniform wspace for every column gap in a single instance,
+    # but the CT/GA pair's now-tight nested gap (below) leaves the standalone
+    # G->A y-axis tick labels (now on its right, facing the FLD panel) and
+    # the FLD panel's own left-side "Read count" ylabel competing for the
+    # SAME narrow default gap -- a blank spacer column absorbs that one
+    # boundary's extra width need without widening every other gap too.
+    gs = GridSpec(n_rows, 6, figure=fig, width_ratios=[1, 1, 0.3, 1, 1, 0.85],
                   wspace=0.32, hspace=0.85, top=1.0 - top_margin, bottom=0.05,
                   left=0.045, right=0.99)
     fig.suptitle(page_title, fontsize=11, fontweight="bold", x=0.02, y=0.99, ha="left", va="top")
 
     for row_i, (summary, data) in enumerate(rows_data):
-        ax_ct = fig.add_subplot(gs[row_i, 0])
-        ax_ga = fig.add_subplot(gs[row_i, 1])
-        ax_fld = fig.add_subplot(gs[row_i, 2])
-        ax_cov = fig.add_subplot(gs[row_i, 3])
-        ax_spoke = fig.add_subplot(gs[row_i, 4], projection="polar")
+        # C->T and G->A are one conceptual "smile plot" pair (5' and 3'
+        # termini of the same reads) -- nested in their own sub-GridSpec so
+        # they can share a much tighter gap than the rest of the row without
+        # affecting the wspace between the other, unrelated panels.
+        ct_ga_gs = gs[row_i, 0:2].subgridspec(1, 2, wspace=0.06)
+        ax_ct = fig.add_subplot(ct_ga_gs[0, 0])
+        ax_ga = fig.add_subplot(ct_ga_gs[0, 1])
+        ax_fld = fig.add_subplot(gs[row_i, 3])
+        ax_cov = fig.add_subplot(gs[row_i, 4])
+        ax_spoke = fig.add_subplot(gs[row_i, 5], projection="polar")
 
         ct = data["ct_5p"]
         ga = data["ga_3p"]
@@ -560,12 +610,22 @@ def render_damage_fld_page(
         ax_ct.set_ylim(0, damage_ymax)
         ax_ct.tick_params(labelsize=6)
 
-        # Panel 2: 3' G->A, x-axis reversed so both panels rise toward outer edges
+        # Panel 2: 3' G->A, x-axis reversed so both panels rise toward outer
+        # edges. Y-axis moved to the right side (mirroring the C->T panel's
+        # left-side axis) since the pair sits right next to each other now --
+        # reads as one shared "smile plot" unit with axes on the OUTSIDE
+        # edges rather than a duplicate axis sitting in the middle gap.
         ax_ga.fill_between(positions, ga, color=COL_GA, alpha=0.18)
         ax_ga.plot(positions, ga, color=COL_GA, linewidth=1.2, marker="o", markersize=2)
         ax_ga.set_title(f"3' G→A   max G→A = {max_ga * 100:.0f}%", fontsize=8, loc="left")
         ax_ga.set_xlabel("Position from 3' end", fontsize=7)
-        ax_ga.set_ylabel("G→A frequency", fontsize=7)
+        # No text ylabel here (unlike the C->T panel) -- with the pair now
+        # sitting right next to each other, a rotated "G->A frequency" label
+        # on the right competed for the same narrow gap the FLD panel's own
+        # left-side ylabel needs, and the two visibly overlapped. The C->T
+        # panel's label plus this panel's own title/tick numbers already
+        # make it clear both share the same frequency scale.
+        ax_ga.yaxis.tick_right()
         ax_ga.set_xlim(n_pos, 1)  # reversed
         ax_ga.set_ylim(0, damage_ymax)
         ax_ga.tick_params(labelsize=6)
@@ -576,10 +636,48 @@ def render_damage_fld_page(
         # (keeps the plot area free of clutter).
         if lengths:
             capped = [min(l, fld_max_bp) for l in lengths]
-            bins = list(range(min(capped), fld_max_bp + 2))
+            # Edges offset by half a bp so each integer length value falls
+            # at the CENTRE of its own bin (e.g. bin [50.5, 51.5) for the
+            # 51bp value) rather than at a bin boundary -- otherwise a
+            # single-length pile-up (e.g. the unmerged-read artefact spike
+            # below) gets its bin CENTRE reported as one off from its real
+            # value (51bp reads showing as "52 bp").
+            bins = [x - 0.5 for x in range(min(capped), fld_max_bp + 2)]
             counts, edges, _patches = ax_fld.hist(capped, bins=bins, color=COL_FLD, edgecolor="none")
             mean_len = sum(lengths) / len(lengths)
             median_len = statistics.median(lengths)
+            bin_centers = (np.asarray(edges[:-1]) + np.asarray(edges[1:])) / 2
+
+            # Unmerged paired-end reads sometimes pad out to the raw
+            # sequencer read length (commonly 50/51bp for a 2x50 run) rather
+            # than a genuine aDNA fragment length, producing one narrow bin
+            # wildly taller than the rest of an otherwise smooth
+            # distribution. Left alone, autoscaling to that bin's height
+            # squashes the real distribution's shape into an unreadable
+            # sliver -- detect it and rescale the VISIBLE axis to the bulk
+            # of the distribution instead, letting that one bar run off the
+            # top of the plot with a label reporting its true height rather
+            # than distorting the whole panel's scale.
+            spike_idx = _detect_fld_spike(counts)
+            smoothing_counts = counts
+            if spike_idx is not None:
+                bulk_counts = np.delete(counts, spike_idx)
+                bulk_max = bulk_counts.max() if bulk_counts.size else counts.max()
+                ymax = bulk_max * 1.25 if bulk_max > 0 else counts[spike_idx]
+                ax_fld.set_ylim(0, ymax)
+                # De-spiked only for the smoothing input -- the huge raw
+                # value would otherwise pull the trendline up for several
+                # neighbouring bins too (the smoothing kernel's own window),
+                # distorting the "real" shape the trendline is meant to show.
+                smoothing_counts = counts.copy()
+                smoothing_counts[spike_idx] = np.median(bulk_counts) if bulk_counts.size else 0.0
+                ax_fld.annotate(
+                    f"{bin_centers[spike_idx]:.0f} bp spike, n={int(counts[spike_idx]):,}\n"
+                    f"(off-scale -- likely unmerged-read artefact)",
+                    xy=(bin_centers[spike_idx], ymax), xytext=(bin_centers[spike_idx], ymax * 0.82),
+                    ha="center", va="top", fontsize=5.5, color="#B33A3A",
+                    arrowprops=dict(arrowstyle="-|>", color="#B33A3A", lw=1.0),
+                )
 
             if len(counts) >= 3:
                 # Gaussian-weighted smoothing (no scipy dependency, matching
@@ -593,8 +691,7 @@ def render_damage_fld_page(
                 xs = np.arange(window) - window // 2
                 kernel = np.exp(-0.5 * (xs / sigma) ** 2)
                 kernel /= kernel.sum()
-                smoothed = np.convolve(counts, kernel, mode="same")
-                bin_centers = (np.asarray(edges[:-1]) + np.asarray(edges[1:])) / 2
+                smoothed = np.convolve(smoothing_counts, kernel, mode="same")
                 ax_fld.plot(bin_centers, smoothed, color=COL_FLD_LINE, linewidth=1.6, alpha=0.85)
 
             ax_fld.set_title(
