@@ -310,8 +310,8 @@ def _render_coverage_panel(ax, cov: Dict[str, object], assembly_note: str = "") 
                 fontsize=7, color="grey", transform=ax.transAxes)
         ax.set_title("Reference Coverage", fontsize=8, loc="left")
         ax.set_xlabel("Position along reference", fontsize=7)
-        ax.set_ylabel("Read depth", fontsize=7)
-        ax.tick_params(labelsize=6)
+        ax.set_ylabel("Read depth", fontsize=7, labelpad=2)
+        ax.tick_params(labelsize=6, pad=2)
         return
 
     # Real bp coordinates, not bin index -- a 200-bin x-axis reading "1-200"
@@ -342,10 +342,10 @@ def _render_coverage_panel(ax, cov: Dict[str, object], assembly_note: str = "") 
         title += f"\n{assembly_note}"
     ax.set_title(title, fontsize=8, loc="left")
     ax.set_xlabel("Position along reference (bp)", fontsize=7)
-    ax.set_ylabel("Read depth", fontsize=7)
+    ax.set_ylabel("Read depth", fontsize=7, labelpad=2)
     ax.set_xlim(0, slen)
     ax.set_ylim(bottom=0)
-    ax.tick_params(labelsize=6)
+    ax.tick_params(labelsize=6, pad=2)
     _apply_bp_axis_formatter(ax, slen)
 
 
@@ -543,53 +543,61 @@ def render_damage_fld_page(
     from matplotlib.gridspec import GridSpec
 
     n_rows = len(rows_data)
-    # Panels sized closer to square (rather than wide landscape rectangles) to
-    # cut total page width -- moves closer to fitting a portrait 8.5x11 page
-    # while keeping all 5 panels for one taxon on a single row. The polar
-    # spoke panel gets a narrower column than the 4 rectangular panels: a
-    # polar Axes keeps an equal aspect ratio internally, so giving it the same
-    # column width as the others left it centred in a mostly-empty cell
-    # (bounded by row height, not column width) -- narrowing its column and
-    # tightening the gap before it removes that dead space instead of just
-    # padding a same-size circle.
-    ROW_H = 2.4
-    fig = plt.figure(figsize=(13.5, ROW_H * n_rows))
-    # hspace set explicitly (rather than relying on tight_layout, which warns
-    # it doesn't fully support polar Axes and under-spaced rows once the
-    # figure got narrower) -- generous enough to clear each row's own 2-line
-    # title plus the polar panel's annotated spoke labels, which sit outside
-    # its nominal Axes bbox via clip_on=False and can bleed into a
-    # neighbouring row if rows sit too close together.
-    # top leaves headroom for the figure-level suptitle above row 0's own
-    # title, scaled by 1/n_rows since GridSpec's top/bottom fractions are of
-    # the WHOLE figure height, not each row -- a fixed absolute value would
-    # eat a growing fraction of a short (few-row) page or too little of a
-    # tall (many-row) one.
-    top_margin = min(0.12, 0.35 / n_rows)
-    # 6 outer columns, not 5: column 2 is a deliberately blank "spacer" (no
-    # Axes ever placed in it), not one of the 5 real panels. GridSpec only
-    # supports ONE uniform wspace for every column gap in a single instance,
-    # but the CT/GA pair's now-tight nested gap (below) leaves the standalone
-    # G->A y-axis tick labels (now on its right, facing the FLD panel) and
-    # the FLD panel's own left-side "Read count" ylabel competing for the
-    # SAME narrow default gap -- a blank spacer column absorbs that one
-    # boundary's extra width need without widening every other gap too.
-    gs = GridSpec(n_rows, 6, figure=fig, width_ratios=[1, 1, 0.12, 1, 1, 0.7],
-                  wspace=0.15, hspace=0.85, top=1.0 - top_margin, bottom=0.05,
-                  left=0.045, right=0.99)
+    # Every gap is now an explicit, empty spacer COLUMN with its own
+    # width_ratio (not GridSpec's automatic wspace fraction-of-average-width
+    # padding, wspace=0 below) -- lets ROW_H/PANEL_W map directly to real
+    # inches with no fractional-padding math to invert, so the 4 rectangular
+    # panels come out at a precise, predictable aspect ratio regardless of
+    # how tight the gaps are. The polar spoke panel keeps a narrower column
+    # (a polar Axes holds an equal aspect ratio internally, so a full-width
+    # column just centres a smaller circle in empty space); the CT/GA->FLD
+    # boundary keeps an extra-wide gap since the standalone G->A y-axis tick
+    # labels (on its right, facing FLD) and FLD's own left-side "Read count"
+    # ylabel both need room in that one spot.
+    ROW_H = 1.9            # panel height, in inches -- smallest that kept tick/title text legible
+    PANEL_W = ROW_H * 1.18  # slightly WIDER than tall (not a perfect square) -- extra width helps
+                            # the coverage panel show its spread more clearly
+    # Gaps are FIXED absolute inches, not scaled by ROW_H -- the tick-label/
+    # ylabel text they need to clear is a fixed font size regardless of how
+    # small the panels themselves get, so a gap that scaled down with ROW_H
+    # (as an earlier version of this function did) stopped being wide enough
+    # for that text the moment ROW_H shrank, even though it "looked"
+    # proportionally the same.
+    GAP_TIGHT = 0.06   # inside the CT/GA pair (neither has a competing label here)
+    GAP_WIDE = 0.72    # CT/GA pair -> FLD (extra room -- both sides' tick labels compete here)
+    GAP_NORM = 0.34    # FLD->Coverage, Coverage->Spoke
+    SPOKE_W = 0.85 * ROW_H
+    col_ratios = [PANEL_W, GAP_TIGHT, PANEL_W, GAP_WIDE, PANEL_W, GAP_NORM, PANEL_W, GAP_NORM, SPOKE_W]
+    LEFT, RIGHT = 0.025, 0.998
+    fig_width = sum(col_ratios) / (RIGHT - LEFT)
+    # Vertical margins are ALSO fixed absolute inches, not fractions of the
+    # figure height (GridSpec's top/bottom/hspace are fractions by default)
+    # -- the same fixed-font-size problem as the horizontal gaps above. A
+    # fixed fraction of a shrinking ROW_H*n_rows figure height would eat a
+    # growing share of each row's own axes height, squashing the panels back
+    # into landscape rectangles rather than keeping them square as ROW_H
+    # shrinks. TITLE_H covers each row's own (up to 2-line) title above its
+    # panels; XLABEL_H covers the x tick labels + xlabel below them;
+    # SUPTITLE_H is the extra one-time space the page-level suptitle needs
+    # above row 0's own title.
+    TITLE_H, XLABEL_H, SUPTITLE_H = 0.42, 0.34, 0.30
+    fig_height = SUPTITLE_H + n_rows * (ROW_H + TITLE_H + XLABEL_H)
+    fig = plt.figure(figsize=(fig_width, fig_height))
+    top = 1.0 - (SUPTITLE_H + TITLE_H) / fig_height
+    bottom = XLABEL_H / fig_height
+    hspace = (TITLE_H + XLABEL_H) / ROW_H
+    gs = GridSpec(n_rows, 9, figure=fig, width_ratios=col_ratios,
+                  wspace=0.0, hspace=hspace, top=top, bottom=bottom,
+                  left=LEFT, right=RIGHT)
     fig.suptitle(page_title, fontsize=11, fontweight="bold", x=0.02, y=0.99, ha="left", va="top")
 
     for row_i, (summary, data) in enumerate(rows_data):
-        # C->T and G->A are one conceptual "smile plot" pair (5' and 3'
-        # termini of the same reads) -- nested in their own sub-GridSpec so
-        # they can share a much tighter gap than the rest of the row without
-        # affecting the wspace between the other, unrelated panels.
-        ct_ga_gs = gs[row_i, 0:2].subgridspec(1, 2, wspace=0.06)
-        ax_ct = fig.add_subplot(ct_ga_gs[0, 0])
-        ax_ga = fig.add_subplot(ct_ga_gs[0, 1])
-        ax_fld = fig.add_subplot(gs[row_i, 3])
-        ax_cov = fig.add_subplot(gs[row_i, 4])
-        ax_spoke = fig.add_subplot(gs[row_i, 5], projection="polar")
+        # Columns: 0=CT, 1=gap, 2=GA, 3=gap, 4=FLD, 5=gap, 6=Coverage, 7=gap, 8=Spoke.
+        ax_ct = fig.add_subplot(gs[row_i, 0])
+        ax_ga = fig.add_subplot(gs[row_i, 2])
+        ax_fld = fig.add_subplot(gs[row_i, 4])
+        ax_cov = fig.add_subplot(gs[row_i, 6])
+        ax_spoke = fig.add_subplot(gs[row_i, 8], projection="polar")
 
         ct = data["ct_5p"]
         ga = data["ga_3p"]
@@ -611,10 +619,10 @@ def render_damage_fld_page(
         )
         ax_ct.set_title(title, fontsize=8, loc="left", fontweight="bold")
         ax_ct.set_xlabel("Position from 5' end", fontsize=7)
-        ax_ct.set_ylabel("C→T frequency", fontsize=7)
+        ax_ct.set_ylabel("C→T frequency", fontsize=7, labelpad=2)
         ax_ct.set_xlim(1, n_pos)
         ax_ct.set_ylim(0, damage_ymax)
-        ax_ct.tick_params(labelsize=6)
+        ax_ct.tick_params(labelsize=6, pad=2)
 
         # Panel 2: 3' G->A, x-axis reversed so both panels rise toward outer
         # edges. Y-axis moved to the right side (mirroring the C->T panel's
@@ -634,7 +642,7 @@ def render_damage_fld_page(
         ax_ga.yaxis.tick_right()
         ax_ga.set_xlim(n_pos, 1)  # reversed
         ax_ga.set_ylim(0, damage_ymax)
-        ax_ga.tick_params(labelsize=6)
+        ax_ga.tick_params(labelsize=6, pad=2)
 
         # Panel 3: fragment length distribution -- bars (raw histogram) with
         # a smoothed trendline drawn ON TOP (not instead of) the bars. Mean/
@@ -710,8 +718,8 @@ def render_damage_fld_page(
                         fontsize=7, color="grey", transform=ax_fld.transAxes)
             ax_fld.set_title("Fragment Length Distribution", fontsize=8, loc="left")
         ax_fld.set_xlabel("Fragment length (bp)", fontsize=7)
-        ax_fld.set_ylabel("Read count", fontsize=7)
-        ax_fld.tick_params(labelsize=6)
+        ax_fld.set_ylabel("Read count", fontsize=7, labelpad=2)
+        ax_fld.tick_params(labelsize=6, pad=2)
 
         # Panel 4: reference coverage depth profile
         _render_coverage_panel(ax_cov, data.get("coverage") or {}, assembly_note=data.get("assembly_note", ""))
