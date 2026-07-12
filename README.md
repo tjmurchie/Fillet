@@ -369,7 +369,7 @@ strongly in the blank as in the sample — almost certainly contamination. Value
 0.1 and 0.5 are flagged as "borderline" and carry reduced composite authenticity scores.
 
 The blank fraction is displayed as one of the seven spokes on the spider chart (inverted:
-high spoke = low contamination risk).
+high spoke = low contamination risk) as **Blank ctrl**.
 
 ### Stage 11 — Ecological plausibility prior (optional)
 
@@ -429,24 +429,37 @@ A separate 3-level `confidence_tier` (HIGH/MEDIUM/LOW) summarises raw evidence *
 
 ## The 7-spoke spider chart
 
-Every taxon in the GUI has a radar chart summarising all RELIC evidence dimensions:
+Every taxon in the GUI (and every static per-taxon authentication panel from
+`fillet supplementary-report`) has a chart summarising all RELIC evidence dimensions.
+Each spoke is drawn as a filled coloured wedge (not a line), independently shaded by
+its own value on a 5-colour scale (red → orange → yellow → yellow-green → green,
+quintiles of the 0–1 range). The normalisation logic lives in `authenticity_spokes.py`
+(no Qt dependency) and is shared identically between the GUI (`gui/spider_widget.py`)
+and the static plots (`damage_plots.py`).
 
 | Spoke | Metric | What it shows |
 |---|---|---|
-| **Damage** | `mean_damage_score` / `terminus_ct_5p` | Terminal C→T and G→A deamination — the hallmark of ancient DNA |
-| **Breadth** | `best_reference_breadth` | Fraction of the reference genome covered by reads — distinguishes real organisms from hotspot stacking |
-| **Posterior** | `mean_posterior` | Average Bayesian posterior from RELIC-LCA — confidence of the LCA assignment |
-| **Windows** | `mean_windows_per_ref` (log-scaled, saturates at 10) | Distinct reference windows covered, averaged per reference accession — additional breadth metric robust to repeat regions |
+| **Damage** | peak (max, not averaged) terminal C→T/G→A rate, `max_terminus_ct_5p`/`max_terminus_ga_3p` | The strongest single-position deamination signal — the hallmark of ancient DNA. Norms: <5% red, ~5% mid-scale, ≥10% green |
+| **Coverage** | mean of 4 sub-signals: breadth, windows (log-scaled), evenness (`1 − coverage_gini`), non-stacking (`1 − stack_concentration`) | Merges the former separate Breadth/Windows spokes with Gini evenness and stacking concentration — genuine taxa score well on all four at once; a stacking false positive at one conserved locus fails all four at once |
+| **Posterior** | `mean_posterior` | Average Bayesian posterior from RELIC-LCA — confidence of the LCA assignment. High Posterior + low Coverage is the classic single-locus-stacking false-positive signature |
 | **Reads** | `direct_weighted_reads` (log-scaled, saturates at 1,000) | EM-weighted reads assigned directly to this taxon (not via LCA pullup) |
 | **Blank ctrl** | `1 − blank_fraction` | Absence from negative controls — high spoke = not contamination |
-| **Composite** | `composite_authenticity / 0.6` | Scaled composite score (see [Stage 12](#stage-12--composite-authenticity-score-and-authentication-tiers)) — not a simple average of the other 6 spokes, since composite includes Gini/SES stacking terms this chart doesn't otherwise show, and does not include blank fraction |
+| **Robustness** | mean of Entropy (`mean_entropy`, normalised against this node's own rank-specific entropy-pullup ceiling) and UniqWeight (`mean_hit_uniqueness`) | Merges the former separate Entropy and UniqWeight concepts — both ask "could another taxon plausibly explain this same evidence?" UniqWeight defaults to a flattering 1.0 when a run didn't use it, which this spoke cannot currently distinguish from a genuinely unique locus (a known limitation) |
+| **Identity** | mean percent identity (`mean_pident`) discounted by mean query coverage (`mean_qcov`), then rescaled so 85% → 0.0 (red floor) and 100% → 1.0 | Sequence-level support for the exact assignment. **The spoke value is not the raw percent identity** — a near-perfect 99%, full-coverage hit reads as ~0.93 on this spoke, not 0.99, because the scale is stretched across the 85–100% range where real TP/FP discrimination happens rather than across the full 0–100% range |
 
-A taxon with all seven spokes extended to the outer ring has strong damage evidence, broad
-reference coverage across many windows, high EM confidence, abundant direct reads, is absent
-from blank controls, and has a high composite authenticity score. Real ancient DNA taxa
-typically show a distinctive "wing" shape: high Damage, Breadth, Windows, and Composite,
-with moderate Reads and Posterior (many reads are LCA-assigned to ancestor nodes, and EM
-posteriors are naturally < 1 in complex communities).
+The **RELIC Score** (`composite_authenticity`, normalised — see [Stage 12](#stage-12--composite-authenticity-score-and-authentication-tiers))
+is shown as a coloured ring/border around the whole chart rather than as an 8th spoke: it is
+a weighted recombination of most of the individual spokes (breadth, gini, reads, damage, SES,
+posterior, windows) plus a global stacking-excess term not otherwise shown, so it's not an
+independent evidence axis — kept visually and conceptually separate from the spokes that feed it.
+It uses the same 5-colour scale as the spokes.
+
+A taxon with all seven spokes extended to the outer ring, and a green RELIC Score border, has
+strong damage evidence, broad even reference coverage, high EM confidence, abundant direct
+reads, is absent from blank controls, shows low ambiguity/conservation risk, and has strong
+sequence identity. Real ancient DNA taxa typically show a distinctive "wing" shape: high
+Damage, Coverage, and Identity, with moderate Reads and Posterior (many reads are
+LCA-assigned to ancestor nodes, and EM posteriors are naturally < 1 in complex communities).
 
 ---
 
@@ -542,7 +555,7 @@ fillet gui path/to/Comparisons/batch.fltcomp   # multi-sample view
 
 **Panels:**
 - **Taxonomy tree**: Reingold-Tilford layout, pie-chart nodes, per-sample proportions, 6-level authentication tier badges (★●◆▲○✕), sqrt/linear/log radius scaling, smart collapse for large trees
-- **Spider chart**: 7-spoke radar (Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite) — at-a-glance RELIC evidence summary per taxon
+- **Spider chart**: 7-spoke filled-wedge chart (Damage, Coverage, Posterior, Reads, Blank ctrl, Robustness, Identity) with RELIC Score shown as a border ring — at-a-glance RELIC evidence summary per taxon
 - **Top taxa table**: switchable normalisation (reads / RPM / relative abundance), quality flags, damage scores, review marks
 - **Coverage panel**: per-reference read depth tracks for any selected taxon — visualise breadth vs stacking
 - **Damage panel**: C→T 5′ / G→A 3′ frequency curves, fragment length distribution; loads a ≤ 400-read fast preview immediately — click "Load All Reads" for the full profile

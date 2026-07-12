@@ -278,7 +278,10 @@ class TestRenderDamageFldPage:
         data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40]}
         fig = render_damage_fld_page([(summary, data)], "Test Page")
         ax_spoke = fig.axes[4]
-        labels = [t.get_text() for t in ax_spoke.get_xticklabels()]
+        # Spoke name/value labels are drawn manually (ax.text), not via
+        # set_xticklabels, so real category and value clearance can both be
+        # controlled explicitly -- see _render_spoke_panel's NAME_R/VALUE_R.
+        labels = [t.get_text() for t in ax_spoke.texts]
         assert any(lbl.startswith("Identity") for lbl in labels)
         import matplotlib.pyplot as plt
         plt.close(fig)
@@ -292,7 +295,7 @@ class TestRenderDamageFldPage:
         data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40], "spoke_values": [0.5] * 6}
         fig = render_damage_fld_page([(summary, data)], "Test Page")
         ax_spoke = fig.axes[4]
-        labels = [t.get_text() for t in ax_spoke.get_xticklabels()]
+        labels = [t.get_text() for t in ax_spoke.texts]
         assert not any(lbl.startswith("Identity") for lbl in labels)
         import matplotlib.pyplot as plt
         plt.close(fig)

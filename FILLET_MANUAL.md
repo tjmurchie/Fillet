@@ -1417,23 +1417,39 @@ The central panel displays detected taxa as a Reingold-Tilford (RT) phylogenetic
 
 ### 11.3 The RELIC Spider Chart
 
-The **spider chart** (also called a radar chart) is a 7-spoke radial plot displaying the key authenticity dimensions for the selected taxon:
+The **spider chart** is a 7-spoke chart displaying the key authenticity dimensions for the
+selected taxon. Each spoke is a filled coloured wedge (not a line), independently shaded on a
+5-colour scale (red → orange → yellow → yellow-green → green, quintiles of 0–1). The
+normalisation lives in `authenticity_spokes.py` (no Qt dependency), shared identically between
+the GUI (`spider_widget.py`) and the static authentication panel rendered by
+`fillet supplementary-report` (`damage_plots.py`).
 
 | Spoke | Metric | What a full spoke means |
 |---|---|---|
-| **Damage** | Best available of 3 fallbacks (`spider_widget.py::metrics_to_values`): a live per-read pos-1 C→T value if available (÷0.225), else pre-computed `terminus_ct_5p` (÷0.10), else `mean_damage_score` (÷0.05) | Strong C→T signal |
-| **Breadth** | `best_reference_breadth`, clamped 0–1 directly (no scaling) | Full reference coverage |
+| **Damage** | Peak (max, not averaged) terminal rate: `max_terminus_ct_5p`/`max_terminus_ga_3p` when available, averaged together, ÷0.10; falls back to older 5-position-average fields, then `mean_damage_score`, for older files | Strong single-position C→T/G→A signal (≥10% → green) |
+| **Coverage** | Mean of 4 sub-signals: breadth (`best_reference_breadth`), windows (`log1p(mean_windows_per_ref)/log1p(10)`), evenness (`1 - coverage_gini`), non-stacking (`1 - stack_concentration`) | Broad, even coverage across the reference on all four measures at once |
 | **Posterior** | `mean_posterior`, clamped 0–1 directly | All reads confidently assigned |
-| **Windows** | `log1p(mean_windows_per_ref) / log1p(10)` | Many distinct covered regions (saturates at 10 windows/ref) |
 | **Reads** | `log1p(direct_weighted_reads) / log1p(1000)` (falls back to `direct_hard_reads` for older files) | Large read count (saturates at 1,000 reads) |
 | **Blank ctrl** | `1 - blank_fraction` | Absent from blank controls |
-| **Composite** | `composite_authenticity / 0.6` | Overall authenticity score |
+| **Robustness** | Mean of Entropy (`mean_entropy`, normalised against this node's own rank-specific entropy-pullup ceiling) and UniqWeight (`mean_hit_uniqueness`) | Low ambiguity vs. competing taxa AND a genomically unique winning alignment |
+| **Identity** | `mean_pident` discounted by `mean_qcov` (uncovered read fraction treated as 0% identity), then rescaled so 85% → 0.0 and 100% → 1.0 | Strong, full-length sequence match. Note: the spoke value is *not* the raw percent identity — a 99%, full-coverage hit reads as ~0.93, not 0.99, since the scale is stretched across the 85–100% range where real TP/FP discrimination happens |
 
-**Note**: this table was corrected 2026-07-11 — an earlier version of this manual used `log10`/different saturation points for Windows and Reads (these are actually distinct, per-spoke display formulas using `log1p`, not the same formulas used internally by `_composite_authenticity()`'s own `windows_term`/`reads_term`, which use `log10` with different denominators — see Section 9.2), and used a stale `/0.8` divisor for the Composite spoke (the actual divisor was recalibrated to `/0.6` alongside the Phase 2 composite-weight calibration).
+The **RELIC Score** (`composite_authenticity / 0.6`, clamped to 1) is *not* one of the 7 spokes —
+it is shown as a coloured ring/border around the whole chart, using the same 5-colour scale,
+since it is itself a weighted recombination of most of the individual spokes (breadth, gini,
+reads, damage, SES, posterior, windows) plus a global stacking-excess term not otherwise shown,
+rather than an independent evidence axis.
 
-A "perfect" authentic aDNA detection would fill the entire heptagon. A stacking false positive would show full "Reads" and partial "Posterior" but near-zero "Windows" and "Breadth" spokes — visually distinctive from a genuine TP.
+**Note**: this table was rewritten 2026-07-11 for the current 7-spoke set (Damage, Coverage,
+Posterior, Reads, Blank ctrl, Robustness, Identity) with RELIC Score as a border ring; an earlier
+version described a now-retired spoke set (Damage, Breadth, Posterior, Windows, Reads, Blank
+ctrl, Composite-as-a-spoke).
 
-**Source:** `spider_widget.py`
+A "perfect" authentic aDNA detection would fill all seven wedges to the outer ring with a green
+RELIC Score border. A stacking false positive would show full "Reads" and partial "Posterior"
+but near-zero "Coverage" — visually distinctive from a genuine TP.
+
+**Source:** `authenticity_spokes.py` (shared normalisation), `spider_widget.py` (GUI rendering)
 
 ### 11.4 The Damage Panel
 
@@ -2079,7 +2095,7 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 **TAS (Taxonomic Accuracy Score)** — a per-read, phylogenetic-distance-aware benchmark metric, `TAS = Lineage Recall − Lineage Divergence` (range −1 to +1), where Lineage Recall is the fraction of the true taxon's lineage depth correctly recovered by a call (1.0 = exact species match; 0.0 = entirely wrong branch) and Lineage Divergence is the fraction of the call's own lineage depth that diverges from the truth (0.0 = the call is an ancestor of the truth; 1.0 = no shared lineage at all beyond the root). This is a different, more precise definition than an earlier version of this glossary entry gave ("recall-rightness combining detection fraction and FP penalty") — that description conflates TAS with a since-deprecated, differently-defined internal metric (`recall_rightness`) from earlier in this project's benchmark development. [NUMBER NOT CONFIRMED — do not cite]: this manual previously stated "Fillet-nuclear TAS = 0.918 vs. MEGAN TAS = 0.696" for "the primary benchmark scenario," but as of 2026-07-11 three different top-line TAS numbers for that same nominal scenario coexist across this project's own working documents (0.851, 0.918, and a current-best 0.9274 after later TAS-scoring-bug fixes) and have not yet been reconciled — see `docs/PAPER_DRAFT.md`'s flagged callout after its Abstract for the full detail. Removed the specific number from this glossary entry rather than repeat a value that may already be superseded; confirm the current canonical figure before quoting one here again.
 
-**UniqWeight** — Fillet's per-alignment uniqueness weighting system (renamed from "UniWeight"); multiplies each hit's bitscore by how unique the aligned reference window is, downweighting alignments to conserved positions. Redesigned around order-diversity weighting; enable with `--uniqweight`.
+**UniqWeight** — Fillet's per-alignment uniqueness weighting system (renamed from "UniWeight"); multiplies each hit's bitscore by how unique the aligned reference window is, downweighting alignments to conserved positions. Redesigned around order-diversity weighting; enabled by default, disable with `--no-uniqweight`.
 
 **viewer.sqlite** — Legacy name for the Fillet SQLite database (pre-v0.9). Now called `.fillet`. The GUI and CLI accept both extensions.
 

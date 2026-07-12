@@ -256,6 +256,34 @@ def _assembly_note_for_candidate(cand) -> str:
     return note
 
 
+def _apply_bp_axis_formatter(ax, slen: int, threshold: int = 1_000_000) -> None:
+    """Format the x-axis ticks of a bp-coordinate axis as consistent
+    scientific notation (e.g. "1E6", "2E6") for large references.
+
+    Matplotlib's default ScalarFormatter shows a single shared "1e6"
+    multiplier text off to the side of the axis rather than labelling each
+    tick, which reads oddly next to plain "0", "1", "2" tick numbers. Left
+    as plain integers for shorter (organelle-scale, <1 Mb) references where
+    that default formatting is already clear.
+    """
+    if slen < threshold:
+        return
+    import math
+    import matplotlib.ticker as mticker
+
+    exp = int(math.floor(math.log10(slen)))
+
+    def _fmt(x, _pos, _exp=exp):
+        if x == 0:
+            return "0"
+        val = x / (10 ** _exp)
+        if abs(val - round(val)) < 1e-6:
+            return f"{int(round(val))}E{_exp}"
+        return f"{val:.1f}E{_exp}"
+
+    ax.xaxis.set_major_formatter(mticker.FuncFormatter(_fmt))
+
+
 def _render_coverage_panel(ax, cov: Dict[str, object], assembly_note: str = "") -> None:
     """Panel 4: reference coverage depth profile -- validates breadth of
     coverage across the primary reference and visually flags stacking
@@ -303,6 +331,7 @@ def _render_coverage_panel(ax, cov: Dict[str, object], assembly_note: str = "") 
     ax.set_xlim(0, slen)
     ax.set_ylim(bottom=0)
     ax.tick_params(labelsize=6)
+    _apply_bp_axis_formatter(ax, slen)
 
 
 def _render_spoke_panel(
@@ -356,8 +385,17 @@ def _render_spoke_panel(
     ax.spines["polar"].set_color(border_color)
     ax.spines["polar"].set_linewidth(1.5)
 
+    # A true-zero (or near-zero) value renders as a literally invisible
+    # sliver in a polar bar chart, which reads as "no data for this spoke"
+    # rather than "very weak evidence" -- floor the rendered bar height only
+    # (not the colour zone or the printed value) so every spoke stays visible.
+    # Needs to clear the wedge's own 1pt white edge stroke, which otherwise
+    # swallows the entire fill at very small heights (a 0.03 floor renders as
+    # pure white -- edge-on-edge -- not a visible coloured sliver).
+    MIN_WEDGE = 0.08
+    bar_heights = [max(MIN_WEDGE, v) for v in values]
     bar_colors = [COL_ZONE[zone_for(v)] for v in values]
-    ax.bar(angles, values, width=step, bottom=0.0, color=bar_colors,
+    ax.bar(angles, bar_heights, width=step, bottom=0.0, color=bar_colors,
            edgecolor="white", linewidth=1.0, align="center", zorder=3, alpha=0.85)
 
     # Zone-boundary rings drawn ON TOP of the wedges (semi-transparent white)
@@ -370,20 +408,29 @@ def _render_spoke_panel(
     ax.set_theta_offset(math.pi / 2)
     ax.set_theta_direction(-1)
     ax.set_xticks(angles)
-    # Category name + value combined into one outer label, at a fixed radius
-    # just past the circle for every spoke regardless of its value -- avoids
-    # low-value labels clustering unreadably near the centre.
-    ax.set_xticklabels([f"{name}\n{lbl}" for name, lbl in zip(names, value_labels)], fontsize=6)
-    ax.tick_params(axis="x", pad=8)
-    # Only two radial reference labels (0.5, 1.0) rather than all 5 ring
-    # boundaries -- the rings themselves still mark all 5 zones visually,
-    # this just avoids a cluttered wall of numbers near the centre.
-    ax.set_yticks([0.5, 1.0])
-    ax.set_yticklabels(["0.5", "1.0"], fontsize=5, color="#666666")
-    # Radial scale labels default to sitting on top of whichever spoke is at
-    # angle 0 -- move them into the gap halfway between two spokes instead.
-    ax.set_rlabel_position(180.0 / n if n else 0.0)
-    ax.set_title(f"Authentication  (RELIC Score = {relic_score:.2f})", fontsize=8, loc="left")
+    # Default tick-label placement is bypassed in favour of two explicitly
+    # positioned text layers below (name, then value) -- matplotlib's polar
+    # tick-label "pad" does not reliably keep enough radial clearance from a
+    # second, independently-placed text layer, and the two would otherwise
+    # visually merge into unreadable overlapping text.
+    ax.set_xticklabels([""] * n)
+    ax.tick_params(axis="x", length=0)
+    # No radial (0.5/1.0) tick labels -- the zone-boundary rings already mark
+    # the scale visually and bare numbers here just clutter the centre.
+    ax.set_yticks([])
+    NAME_R = 1.20
+    VALUE_R = 1.48
+    for ang, name, lbl, v in zip(angles, names, value_labels, values):
+        ax.text(ang, NAME_R, name, ha="center", va="center", fontsize=6,
+                color="#333333", clip_on=False)
+        # Value label coloured to match its own wedge's zone colour, so the
+        # number and the wedge read as one unit at a glance.
+        ax.text(ang, VALUE_R, lbl, ha="center", va="center", fontsize=6,
+                color=COL_ZONE[zone_for(v)], clip_on=False)
+    # Extra pad -- the Damage spoke's name/value labels sit directly above
+    # the circle (at the top/north position), so the title needs to clear
+    # both of them rather than sitting at its default just-above-the-axes spot.
+    ax.set_title(f"RELIC Score = {relic_score:.2f}", fontsize=8, loc="left", pad=26)
     ax.tick_params(labelsize=6)
 
 
@@ -486,7 +533,7 @@ def render_damage_fld_page(
 
             ax_fld.set_title(
                 f"Fragment Length Distribution\n"
-                f"mean = {mean_len:.1f} bp   median = {median_len:.0f} bp   n = {len(lengths):,}",
+                f"mean = {mean_len:.1f} bp   median = {median_len:.0f} bp",
                 fontsize=8, loc="left",
             )
         else:
