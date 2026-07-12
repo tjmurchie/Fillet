@@ -64,6 +64,16 @@ COL_ZONE = {
     "orange": "#E67E22", "red": "#E03838",
 }
 
+
+def _darken(hex_color: str, factor: float = 0.55) -> str:
+    """Scale an RGB hex colour's channels down toward black -- used for
+    in-wedge value text, since the same bright hue as the wedge's own fill
+    (COL_ZONE) is low-contrast against it."""
+    r = int(hex_color[1:3], 16)
+    g = int(hex_color[3:5], 16)
+    b = int(hex_color[5:7], 16)
+    return f"#{int(r * factor):02X}{int(g * factor):02X}{int(b * factor):02X}"
+
 DEFAULT_TOP_N = 20
 DEFAULT_MAX_TIER = 3       # only tiers 1-3 (highest/high/moderate authenticity)
 DEFAULT_N_POS = 25         # positions from each terminus, matching the GUI's damage_panel.py
@@ -452,22 +462,18 @@ def _render_spoke_panel(
 
     # Value labels: placed INSIDE their own wedge (not a separate outside
     # layer) at roughly its half-radius, coloured to match the wedge's zone
-    # with a white outline stroke so they stay readable regardless of the
-    # fill colour underneath (same hue text-on-fill would otherwise have
-    # very low contrast).
-    for ang, lbl, v, bar_h in zip(angles, value_labels, values, bar_heights):
-        # Floor kept fairly high (not just "just above 0") so that several
-        # adjacent LOW-value wedges (arc length ~ radius, so short wedges
-        # near the very centre leave almost no room between neighbours)
-        # still land with enough angular separation to stay legible --
-        # accepted trade-off: a short wedge's value can sit slightly past
-        # its own fill into a neighbour's, but the white outline keeps it
-        # readable regardless of what's underneath.
-        val_r = max(0.35, bar_h * 0.65)
-        txt = ax.text(ang, val_r, lbl, ha="center", va="center", fontsize=6,
-                       fontweight="bold", color=COL_ZONE[zone_for(v)],
+    # coloured a few shades DARKER than the wedge's own zone colour (not the
+    # same bright hue -- illegible on a similar-lightness fill) with a thin
+    # white outline as extra insurance. Fixed radius (not scaled off the
+    # wedge's own height) so every value sits in the same predictable spot
+    # regardless of that spoke's value -- avoids several adjacent low
+    # wedges' labels landing at slightly different radii and colliding.
+    VALUE_R = 0.62
+    for ang, lbl, v in zip(angles, value_labels, values):
+        txt = ax.text(ang, VALUE_R, lbl, ha="center", va="center", fontsize=6,
+                       fontweight="bold", color=_darken(COL_ZONE[zone_for(v)]),
                        clip_on=False, zorder=6)
-        txt.set_path_effects([patheffects.withStroke(linewidth=2.0, foreground="white")])
+        txt.set_path_effects([patheffects.withStroke(linewidth=1.5, foreground="white")])
 
     # Modest pad -- the Damage spoke's name label sits near-horizontal
     # directly above the circle (top/north position), so the title still
@@ -568,8 +574,8 @@ def render_damage_fld_page(
     # the FLD panel's own left-side "Read count" ylabel competing for the
     # SAME narrow default gap -- a blank spacer column absorbs that one
     # boundary's extra width need without widening every other gap too.
-    gs = GridSpec(n_rows, 6, figure=fig, width_ratios=[1, 1, 0.3, 1, 1, 0.85],
-                  wspace=0.32, hspace=0.85, top=1.0 - top_margin, bottom=0.05,
+    gs = GridSpec(n_rows, 6, figure=fig, width_ratios=[1, 1, 0.12, 1, 1, 0.7],
+                  wspace=0.15, hspace=0.85, top=1.0 - top_margin, bottom=0.05,
                   left=0.045, right=0.99)
     fig.suptitle(page_title, fontsize=11, fontweight="bold", x=0.02, y=0.99, ha="left", va="top")
 
