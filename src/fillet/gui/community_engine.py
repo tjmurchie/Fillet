@@ -130,8 +130,11 @@ class CommunityScope:
     auth_filter:
         One of the values in AUTH_FILTER_LABELS. Default "Supported (Tier 1–3)".
     min_reads:
-        Minimum direct reads (hard_reads) a taxon must have in at least one
-        sample to be included. Default 1.
+        Minimum direct reads (hard_reads) a taxon must have to be included.
+        This is a CUMULATIVE total across every loaded sample (hard_reads is
+        cumulative_hard_reads, already rolled up cross-sample), NOT a
+        per-sample minimum -- a taxon with 1 read in each of 5 samples
+        passes a min_reads=5 filter. Default 1.
     sedadna_mode:
         When True, changes default distance metric to Horn-Morisita.
     leaf_priority:

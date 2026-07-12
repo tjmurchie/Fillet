@@ -1789,7 +1789,11 @@ class CommunityAnalysisPanel(QWidget):
         self._min_reads_spin.setRange(1, 100)
         self._min_reads_spin.setValue(self._scope.min_reads)
         self._min_reads_spin.setFixedSize(52, 24)
-        self._min_reads_spin.setToolTip("Minimum direct reads a taxon must have in at least one sample.")
+        self._min_reads_spin.setToolTip(
+            "Minimum direct reads a taxon must have, summed across ALL loaded "
+            "samples (not a per-sample minimum -- e.g. 1 read in each of 5 "
+            "samples passes a filter of 5)."
+        )
         self._min_reads_spin.valueChanged.connect(self._on_scope_changed)
         lay.addWidget(self._min_reads_spin)
 

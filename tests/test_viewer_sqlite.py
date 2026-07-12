@@ -292,6 +292,34 @@ class TestRemainingMissingMetricsAggregation:
         assert m["stack_excess_score"] == pytest.approx(2.5)  # max
         assert m["stack_excluded_breadth"] == pytest.approx(0.7)  # max
 
+    def test_hard_reads_sums_across_samples_not_per_sample_max(self, tmp_path):
+        """2026-07-13 audit finding: gui/community_engine.py's CommunityScope
+        docstring and the Community Analysis panel's "Min reads" tooltip both
+        claimed min_reads requires a taxon to have that many reads "in at
+        least one sample" -- but the filter reads hard_reads directly off
+        this aggregated payload, and hard_reads sums additively across every
+        sample (confirmed here), not per-sample. A taxon with 3 reads in one
+        sample and 7 in another has hard_reads=10 in the aggregate, passing
+        a min_reads=10 filter despite no single sample ever reaching 10.
+        Fixed the docstring/tooltip to describe this correctly rather than
+        changing the (long-established, intentional) cumulative behavior."""
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            direct_hard_reads=3, cumulative_hard_reads=3,
+        )
+        s2 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+            direct_hard_reads=7, cumulative_hard_reads=7,
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["hard_reads"] == 10  # additive: 3 + 7, neither sample alone reaches 10
+        assert m["direct_hard_reads"] == 10
+
     def test_confidence_tier_worst_wins(self, tmp_path):
         """LOW must win over HIGH across samples -- a taxon confidently
         called in one sample shouldn't hide a low-confidence call elsewhere."""
