@@ -178,7 +178,7 @@ Several tools exist for DNA-based taxonomic classification, each with serious li
 
 **KRAKEN2 / KrakenUniq** — Fast k-mer–based classifiers. Excellent for microbiome research but were designed for modern, undamaged reads of known length. They cannot accommodate deamination damage, do not provide posterior probabilities, and are prone to false positives from conserved sequences in aDNA contexts.
 
-**MEGAN (MEtaGenome ANalyzer)** — A widely used tool that imports BLAST (or DIAMOND) output and applies a Lowest Common Ancestor (LCA) algorithm to assign reads. MEGAN was a conceptual inspiration for Fillet. Its limitations include: BLAST's standard substitution matrix penalises deamination damage as mismatches, reducing scores for correctly assigned ancient reads; MEGAN's LCA implementation does not use probabilistic posteriors; and it has limited authenticity filtering. In Fillet beta-test benchmarks on gargammel-simulated ancient DNA datasets (scenarios derived from Murchie et al., 2026), MEGAN achieves a Taxonomic Accuracy Score (TAS) recall-rightness of 0.134, while Fillet-nuclear achieves 0.935 on the same scenario — Fillet recovers approximately 6.8× more correctly classified reads.
+**MEGAN (MEtaGenome ANalyzer)** — A widely used tool that imports BLAST (or DIAMOND) output and applies a Lowest Common Ancestor (LCA) algorithm to assign reads. MEGAN was a conceptual inspiration for Fillet. Its limitations include: BLAST's standard substitution matrix penalises deamination damage as mismatches, reducing scores for correctly assigned ancient reads; MEGAN's LCA implementation does not use probabilistic posteriors; and it has limited authenticity filtering. In Fillet beta-test benchmarks on gargammel-simulated ancient DNA datasets (scenarios derived from Murchie et al., 2026), MEGAN achieves a recall-rightness of 0.134, while Fillet-nuclear achieves 0.935 on the same scenario — Fillet recovers approximately 6.8× more correctly classified reads. (Recall-rightness is a distinct, simpler metric from the Taxonomic Accuracy Score (TAS) discussed elsewhere in this manual — see the Glossary in Section 16 — not an alternate name for it.)
 
 **Heuristic damage-filtering approaches** — Some labs apply simple post-hoc filters (e.g., discard all taxa without a certain damage score). These approaches are coarse and lose genuine signal along with noise.
 
@@ -1792,8 +1792,8 @@ Analyses the current classification results and tiers each organism by estimated
 
 | Tier | Criteria | Interpretation |
 |------|----------|----------------|
-| A | ≥50 direct reads (mito) or ≥200 (bacteria); ≥8 distinct reference windows; stk ≤ 0.50 | High-confidence assembly candidate |
-| B | ≥15 (mito) or ≥50 (bacteria); ≥3 windows | Partial coverage — worth attempting |
+| A | ≥50 direct reads, ≥8 windows, stk ≤ 0.50 (mito) — or ≥200 reads, ≥30 windows, stk ≤ 0.30 (bacteria); genome-type-specific thresholds, see `assembly_readiness.py`'s `DEFAULT_THRESHOLDS` | High-confidence assembly candidate |
+| B | ≥15 reads, ≥3 windows (mito) — or ≥50 reads, ≥8 windows (bacteria) | Partial coverage — worth attempting |
 | C | Below B thresholds | Low coverage; de novo unlikely to succeed |
 | D | Very high estimated depth (≥20×) AND breadth (genome-type-specific threshold) | De novo assembly viable, not just reference-mapped — rare in aDNA, mostly seen in well-preserved bacterial genomes. Corrected 2026-07 — an earlier version of this manual described Tier D backwards ("very few reads... detection only"), which is the opposite of what the code actually assigns. |
 | COMPETITIVE | Two or more species in the same genus are both Tier A/B and have `direct_conflicted_fraction` > 0.30 | Do not assemble independently; reads are ambiguous between species |

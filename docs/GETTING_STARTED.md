@@ -174,11 +174,15 @@ kraken2-build --standard --db /data/kraken2-standard --threads 32
 > **NFS and Kraken2**: loading the 222 GB hash over NFS can take 15–60 minutes the first time.
 > The process will appear hung (D-state) — this is normal. Do not kill it.
 
-### Optional: NT accession uniqueness index
+### Optional: NT accession metadata index
 
-The uniqueness index enables UniqWeight scoring, which down-weights alignment hits against
-highly conserved references (e.g. ribosomal RNA in thousands of organisms). It is optional
-but recommended for mixed-kingdom samples.
+`fillet build-nt-index` builds `nt_accession_index.tsv.gz`, a plain-gzip accession-to-genome-size
+lookup that speeds up repeated DB builds against the same NT version. **This is a different file
+from UniqWeight's own uniqueness index** (`<last_db_prefix>.uniqueness.db`, a SQLite file) —
+passing this one to `--uniqueness-index` will not enable UniqWeight; see the note under `fillet
+batch`'s `--uniqweight` flag below. UniqWeight itself needs no separate build step: it is enabled
+by default and its index is auto-built alongside the LAST DB during `fillet batch`/`fillet
+metagenome`'s normal build stage.
 
 ```bash
 # Build once (~6 hours; index is ~1.8 GB compressed):
@@ -188,7 +192,6 @@ fillet build-nt-index \
 
 # Pass per-run:
 --nt-index /data/NCBI_NT/nt_accession_index.tsv.gz
-# (or --uniqueness-index in fillet batch)
 ```
 
 ---
@@ -483,14 +486,13 @@ classification pass. Run `fillet batch --help` for the full current list.
 # Skip merging all SQLite outputs at the end:
 --no-merge                      # skip if you want to merge manually later
 
-# UniqWeight (off by default; recommended way to enable it):
---uniqweight                    # auto-discovers the SQLite uniqueness index built alongside
-                                 # the shared LAST DB (<last_db_prefix>.uniqueness.db).
-                                 # Only pass --uniqueness-index PATH directly if you built one
-                                 # separately with tools/build_uniweight_index.py -- do NOT
-                                 # point it at nt_accession_index.tsv.gz, that is a different
-                                 # file (accession-to-genome-size lookup) and silently will
-                                 # NOT enable UniqWeight.
+# UniqWeight (enabled by default; the index auto-builds alongside the shared
+# LAST DB at <last_db_prefix>.uniqueness.db, no flag needed):
+--no-uniqweight                 # disable it for this run
+# Only pass --uniqueness-index PATH directly if you built one separately
+# with tools/build_uniweight_index.py -- do NOT point it at
+# nt_accession_index.tsv.gz, that is a different file (accession-to-genome-
+# size lookup) and silently will NOT enable UniqWeight.
 
 # Quick RELIC-LCA overrides (same flags as `fillet metagenome`/`fillet classify`):
 --min-composite-authenticity 0.20   # applied by default on every `fillet batch` run;
@@ -736,20 +738,22 @@ Hover over any metric bar for a tooltip explaining what it measures.
 
 ### Spider chart (7 spokes)
 
-A radar chart showing 7 independent lines of evidence for the selected taxon:
+A radar/wedge chart showing 7 independent lines of evidence for the selected taxon:
 
 | Spoke | What it measures |
 |-------|-----------------|
-| Damage | Terminal C→T 5′ deamination fraction (0–1, where 1 = 100% deaminated) |
-| Breadth | Fraction of best reference covered |
+| Damage | Peak terminal C→T/G→A deamination rate |
+| Coverage | Merged breadth + windows + evenness (Gini) + non-stacking signal |
 | Posterior | Mean RELIC-LCA posterior probability |
-| Windows | Number of distinct reference windows covered |
 | Reads | Weighted read count (log-scaled) |
 | Blank ctrl | Inverse blank fraction (1 = not in controls; 0 = entirely in controls) |
-| Composite | Combined authenticity score from all dimensions |
+| Robustness | Merged entropy (ambiguity vs. other taxa) + UniqWeight (locus uniqueness) |
+| Identity | Mean percent identity, discounted by query coverage |
 
-All spokes at maximum = strongest possible evidence. A lopsided chart with one low spoke
-warrants scrutiny.
+The **RELIC Score** (composite authenticity) is shown as a coloured border/ring around the whole
+chart rather than as an 8th spoke — it's a weighted recombination of most of the individual
+spokes, not an independent evidence axis. All spokes at maximum = strongest possible evidence. A
+lopsided chart with one low spoke warrants scrutiny.
 
 ### Alignment inspector
 
@@ -1342,8 +1346,11 @@ fillet metagenome \
 
 ### Composite authenticity threshold
 
-The composite authenticity score (0–1) combines damage, breadth, posterior, and blank fraction.
-Rough guidance:
+The composite authenticity score (0–1) combines posterior, windows, coverage evenness (Gini),
+stacking-excess (SES), reference breadth, damage, per-reference SES, and read count — it does
+NOT include blank fraction, which is tracked as a separate contamination check (see the blank
+fraction section above). See FILLET_MANUAL.md §9.2 for the exact per-term weights. Rough
+guidance:
 
 | Score | Interpretation |
 |-------|----------------|
