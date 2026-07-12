@@ -49,11 +49,12 @@ import dataclasses
 import json
 
 from .relic_lca import ReadAssignment, TaxonSummary, compute_damage_pattern
-from .authenticity_spokes import SPOKE_SHORT, metrics_to_values, zone_for
+from .authenticity_spokes import SPOKE_NAMES, metrics_to_values, zone_for
 
 COL_CT = "#C0392B"   # 5' C->T (red)
 COL_GA = "#2980B9"   # 3' G->A (blue)
 COL_FLD = "#5DC288"  # fragment length distribution (green)
+COL_FLD_LINE = "#1B5E20"  # FLD smoothed trendline + mean/median markers (dark green)
 COL_COV = "#17A2A2"  # reference coverage depth (teal)
 
 # Authentication-spoke zone colors (matches gui/spider_widget.py's palette)
@@ -65,6 +66,12 @@ DEFAULT_N_POS = 25         # positions from each terminus, matching the GUI's da
 DEFAULT_ROWS_PER_PAGE = 4  # matches the R script's page layout
 DEFAULT_FLD_MAX_BP = 90
 DEFAULT_COV_BINS = 200     # bins across the primary reference for the coverage panel
+# Fixed y-axis ceiling for the C->T/G->A damage panels so every taxon (and
+# both termini within one taxon) plot on the SAME scale -- comparing curve
+# height across taxa/pages is meaningless if each panel autoscales to its
+# own max. 0.3 (30%) comfortably covers real aDNA terminal deamination rates;
+# the true max is still reported in the panel title even when it's clipped.
+DEFAULT_DAMAGE_YMAX = 0.3
 
 
 def select_top_taxa(
@@ -161,6 +168,41 @@ def taxon_damage_and_fld(
         "n_reads_damage": pattern["n_reads"],
         "lengths": lengths,
     }
+
+
+def taxon_mean_identity(
+    assignments: Sequence[ReadAssignment],
+    sample_id: str,
+    taxid: str,
+) -> Optional[float]:
+    """Mean best_pident (percent identity, 0-100) across reads directly
+    assigned to (sample_id, taxid) -- the reviewer-facing "average read
+    identity %" metric, not otherwise tracked on TaxonSummary itself (unlike
+    supplementary_report.py, which aggregates the same ReadAssignment.best_pident
+    field into a full-run TSV; this is the same statistic, computed narrowly
+    for one taxon's authentication panel).
+
+    Returns None when no read has a usable (nonzero) best_pident, e.g. reads
+    built without alignment-derived per-read fields.
+    """
+    pidents = [
+        a.best_pident for a in assignments
+        if a.sample_id == sample_id and a.assigned_taxid == taxid and a.best_pident
+    ]
+    if not pidents:
+        return None
+    return sum(pidents) / len(pidents)
+
+
+def _identity_to_spoke_value(pident: float) -> float:
+    """Normalise mean percent identity to a [0, 1] spoke value.
+
+    85% -> 0.0 (red zone floor; below this is not credible for a surviving
+    hit), 95% -> 0.67 (green-zone boundary), 100% -> 1.0. Calibrated against
+    relic_lca.py's own empirical notes: confirmed spurious cross-mapping hits
+    cluster at 92-96% identity, while genuine TPs are typically >=92-98%.
+    """
+    return max(0.0, min(1.0, (pident - 85.0) / 15.0))
 
 
 def taxon_coverage_profile(
@@ -261,28 +303,75 @@ def _render_coverage_panel(ax, cov: Dict[str, object]) -> None:
     ax.tick_params(labelsize=6)
 
 
-def _render_spoke_panel(ax, spoke_values: List[float]) -> None:
-    """Panel 5: authentication spoke chart -- the same 7-spoke authenticity
-    scoring as the GUI's spider chart (authenticity_spokes.metrics_to_values),
-    rendered as a small filled radar/polar plot for direct visual/data
-    consistency with the GUI's 4th (Authentication) panel."""
+def _render_spoke_panel(
+    ax,
+    names: List[str],
+    values: List[float],
+    tac: Optional[float] = None,
+    value_labels: Optional[List[str]] = None,
+) -> None:
+    """Panel 5: authentication spoke chart -- the GUI's 7-spoke authenticity
+    scoring (authenticity_spokes.metrics_to_values) plus, when available, an
+    8th "Identity" spoke (mean percent-identity across the taxon's directly-
+    assigned reads -- not tracked by the GUI's spider chart, added here since
+    reviewers specifically look for a reported average alignment identity).
+    Rendered as a small radar/polar plot for direct visual/data consistency
+    with the GUI's 4th (Authentication) panel.
+
+    Each spoke is coloured independently by its OWN zone (green/amber/red,
+    authenticity_spokes.zone_for()) rather than the whole shape sharing one
+    colour driven only by the overall average -- a single weak spoke (e.g.
+    Breadth) would otherwise be invisible inside an overall-green fill.
+
+    `tac` ("Total Authenticity Composite") is the mean of the 7 GUI spokes
+    specifically -- passed in explicitly (rather than recomputed as
+    mean(values)) so that adding the Identity spoke here never changes what
+    TAC means relative to the GUI's own spider chart. Falls back to
+    mean(values) when omitted (e.g. only the 7 GUI spokes are supplied).
+    """
     import math
+    import matplotlib.patheffects as pe
 
-    n = len(spoke_values)
-    angles = [2 * math.pi * i / n for i in range(n)] + [0.0]
-    values = list(spoke_values) + [spoke_values[0]]
-    tac = sum(spoke_values) / n if n else 0.0
-    color = COL_ZONE[zone_for(tac)]
+    if tac is None:
+        tac = sum(values) / len(values) if values else 0.0
+    if value_labels is None:
+        value_labels = [f"{v:.2f}" for v in values]
 
-    ax.plot(angles, values, color=color, linewidth=1.2)
-    ax.fill(angles, values, color=color, alpha=0.25)
+    n = len(values)
+    angles = [2 * math.pi * i / n for i in range(n)]
+    closed_angles = angles + [angles[0]]
+    closed_values = list(values) + [values[0]]
+
+    # Neutral shape outline/fill so the overall silhouette is still visible;
+    # the per-spoke radial lines + markers below carry the actual
+    # green/amber/red signal.
+    ax.plot(closed_angles, closed_values, color="#888888", linewidth=1.0, alpha=0.6)
+    ax.fill(closed_angles, closed_values, color="#888888", alpha=0.08)
+
+    for ang, val, lbl in zip(angles, values, value_labels):
+        color = COL_ZONE[zone_for(val)]
+        ax.plot([ang, ang], [0, val], color=color, linewidth=2.2, solid_capstyle="round", zorder=4)
+        ax.plot(ang, val, "o", color=color, markersize=4, zorder=5)
+        # Label sits INSIDE the spoke (short of the tip), not beyond r=1.0 --
+        # placing it past the tip (as an earlier version did) collides with
+        # the category name ring matplotlib draws just outside the circle
+        # for any spoke near the max value (e.g. "1.00" landing on top of
+        # "Posterior"). A white stroke keeps it legible over the radial line.
+        label_r = max(0.12, val - 0.15)
+        ax.text(ang, label_r, lbl, ha="center", va="center",
+                fontsize=5.5, color=color, zorder=6,
+                path_effects=[pe.withStroke(linewidth=2, foreground="white")])
+
     ax.set_ylim(0, 1)
     ax.set_theta_offset(math.pi / 2)
     ax.set_theta_direction(-1)
-    ax.set_xticks(angles[:-1])
-    ax.set_xticklabels(SPOKE_SHORT, fontsize=6)
+    ax.set_xticks(angles)
+    ax.set_xticklabels(names, fontsize=6)
     ax.set_yticks([0.33, 0.67, 1.0])
-    ax.set_yticklabels([])
+    ax.set_yticklabels(["0.33", "0.67", "1.0"], fontsize=5, color="#888888")
+    # Radial scale labels default to sitting on top of whichever spoke is at
+    # angle 0 -- move them into the gap halfway between two spokes instead.
+    ax.set_rlabel_position(180.0 / n if n else 0.0)
     ax.set_title(f"Authentication  (TAC = {tac:.2f})", fontsize=8, loc="left")
     ax.tick_params(labelsize=6)
 
@@ -291,6 +380,7 @@ def render_damage_fld_page(
     rows_data: List[Tuple[TaxonSummary, Dict[str, object]]],
     page_title: str,
     fld_max_bp: int = DEFAULT_FLD_MAX_BP,
+    damage_ymax: float = DEFAULT_DAMAGE_YMAX,
 ) -> "Any":
     """Render one page (one row per taxon) as a matplotlib Figure.
 
@@ -301,14 +391,17 @@ def render_damage_fld_page(
     they render an explanatory placeholder rather than a misleading blank
     panel, so this function stays usable with the older 3-key data shape.
     """
+    import statistics
+
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    import numpy as np
     from matplotlib.gridspec import GridSpec
 
     n_rows = len(rows_data)
-    fig = plt.figure(figsize=(18, 2.4 * n_rows))
-    gs = GridSpec(n_rows, 5, figure=fig, width_ratios=[1, 1, 1, 1, 0.8])
+    fig = plt.figure(figsize=(19, 2.4 * n_rows))
+    gs = GridSpec(n_rows, 5, figure=fig, width_ratios=[1, 1, 1, 1, 1])
     fig.suptitle(page_title, fontsize=11, fontweight="bold", x=0.02, ha="left")
 
     for row_i, (summary, data) in enumerate(rows_data):
@@ -323,36 +416,61 @@ def render_damage_fld_page(
         lengths = data["lengths"]
         n_pos = len(ct)
         positions = list(range(1, n_pos + 1))
+        max_ct = max(ct) if ct else 0.0
+        max_ga = max(ga) if ga else 0.0
 
-        # Panel 1: 5' C->T
+        # Panel 1: 5' C->T. Fixed y-axis ceiling (damage_ymax) so every
+        # taxon/page is on the SAME scale -- an autoscaled axis makes curve
+        # height meaningless when comparing taxa side by side. The real max
+        # is still reported in the title even if the curve itself is clipped.
         ax_ct.fill_between(positions, ct, color=COL_CT, alpha=0.18)
         ax_ct.plot(positions, ct, color=COL_CT, linewidth=1.2, marker="o", markersize=2)
-        title = f"{summary.name}\nn = {summary.cumulative_hard_reads:,}"
+        title = (
+            f"{summary.name}\n"
+            f"n = {summary.cumulative_hard_reads:,}   max C→T = {max_ct * 100:.0f}%"
+        )
         ax_ct.set_title(title, fontsize=8, loc="left", fontweight="bold")
         ax_ct.set_xlabel("Position from 5' end", fontsize=7)
         ax_ct.set_ylabel("C→T frequency", fontsize=7)
         ax_ct.set_xlim(1, n_pos)
-        ax_ct.set_ylim(bottom=0)
+        ax_ct.set_ylim(0, damage_ymax)
         ax_ct.tick_params(labelsize=6)
 
         # Panel 2: 3' G->A, x-axis reversed so both panels rise toward outer edges
         ax_ga.fill_between(positions, ga, color=COL_GA, alpha=0.18)
         ax_ga.plot(positions, ga, color=COL_GA, linewidth=1.2, marker="o", markersize=2)
-        ax_ga.set_title("3' G→A", fontsize=8, loc="left")
+        ax_ga.set_title(f"3' G→A   max G→A = {max_ga * 100:.0f}%", fontsize=8, loc="left")
         ax_ga.set_xlabel("Position from 3' end", fontsize=7)
         ax_ga.set_ylabel("G→A frequency", fontsize=7)
         ax_ga.set_xlim(n_pos, 1)  # reversed
-        ax_ga.set_ylim(bottom=0)
+        ax_ga.set_ylim(0, damage_ymax)
         ax_ga.tick_params(labelsize=6)
 
-        # Panel 3: fragment length distribution
+        # Panel 3: fragment length distribution -- bars (raw histogram) with
+        # a smoothed trendline drawn ON TOP (not instead of) the bars, plus
+        # mean/median reference lines.
         if lengths:
             capped = [min(l, fld_max_bp) for l in lengths]
             bins = list(range(min(capped), fld_max_bp + 2))
-            ax_fld.hist(capped, bins=bins, color=COL_FLD, edgecolor="none")
+            counts, edges, _patches = ax_fld.hist(capped, bins=bins, color=COL_FLD, edgecolor="none")
             mean_len = sum(lengths) / len(lengths)
+            median_len = statistics.median(lengths)
+
+            if len(counts) >= 3:
+                # Simple moving-average smoothing (no scipy dependency, matching
+                # this module's minimal-deps design) over the raw bar heights.
+                window = min(7, len(counts) if len(counts) % 2 == 1 else len(counts) - 1)
+                window = max(3, window)
+                kernel = np.ones(window) / window
+                smoothed = np.convolve(counts, kernel, mode="same")
+                bin_centers = (np.asarray(edges[:-1]) + np.asarray(edges[1:])) / 2
+                ax_fld.plot(bin_centers, smoothed, color=COL_FLD_LINE, linewidth=1.4, alpha=0.85)
+
+            ax_fld.axvline(mean_len, color="#555555", linestyle="--", linewidth=1.0)
+            ax_fld.axvline(median_len, color="#555555", linestyle=":", linewidth=1.2)
             ax_fld.set_title(
-                f"Fragment Length Distribution\nmean = {mean_len:.1f} bp  n = {len(lengths):,}",
+                f"Fragment Length Distribution\n"
+                f"mean = {mean_len:.1f} bp   median = {median_len:.0f} bp   n = {len(lengths):,}",
                 fontsize=8, loc="left",
             )
         else:
@@ -366,11 +484,23 @@ def render_damage_fld_page(
         # Panel 4: reference coverage depth profile
         _render_coverage_panel(ax_cov, data.get("coverage") or {})
 
-        # Panel 5: authentication spoke chart
+        # Panel 5: authentication spoke chart. TAC is always the mean of just
+        # the 7 GUI spokes, computed BEFORE the optional Identity spoke is
+        # appended, so TAC's meaning never depends on whether identity data
+        # happened to be available for this taxon.
         spoke_values = data.get("spoke_values")
         if spoke_values is None:
             spoke_values = metrics_to_values(dataclasses.asdict(summary))
-        _render_spoke_panel(ax_spoke, spoke_values)
+        tac = sum(spoke_values) / len(spoke_values) if spoke_values else 0.0
+        spoke_names = list(SPOKE_NAMES)
+        spoke_values = list(spoke_values)
+        spoke_labels = [f"{v:.2f}" for v in spoke_values]
+        mean_identity = data.get("mean_identity")
+        if mean_identity is not None:
+            spoke_names.append("Identity")
+            spoke_values.append(_identity_to_spoke_value(mean_identity))
+            spoke_labels.append(f"{mean_identity:.1f}%")
+        _render_spoke_panel(ax_spoke, spoke_names, spoke_values, tac=tac, value_labels=spoke_labels)
 
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     return fig
@@ -389,6 +519,7 @@ def generate_damage_plots(
     taxonomy=None,
     ref_mode: str = "",
     include_assembly_candidates: bool = True,
+    damage_ymax: float = DEFAULT_DAMAGE_YMAX,
 ) -> Dict[str, List[str]]:
     """Select the top-N taxa (plus any Tier A/B assembly candidates, see
     select_top_taxa()), compute damage + FLD data for each, and write a
@@ -415,6 +546,7 @@ def generate_damage_plots(
         row = taxon_damage_and_fld(assignments, s.sample_id, s.taxid, n_pos=n_pos)
         row["coverage"] = taxon_coverage_profile(assignments, s.sample_id, s.taxid)
         row["spoke_values"] = metrics_to_values(dataclasses.asdict(s))
+        row["mean_identity"] = taxon_mean_identity(assignments, s.sample_id, s.taxid)
         rows_data.append((s, row))
 
     outdir = Path(outdir)
@@ -434,7 +566,7 @@ def generate_damage_plots(
                 f"{prefix} — top authenticated taxa ({pg + 1}/{n_pages})"
                 if n_pages > 1 else f"{prefix} — top authenticated taxa"
             )
-            fig = render_damage_fld_page(page_rows, page_title)
+            fig = render_damage_fld_page(page_rows, page_title, damage_ymax=damage_ymax)
             pdf.savefig(fig)
             if write_png:
                 png_path = outdir / f"{prefix}_damage_plots_page{pg + 1:02d}.png"

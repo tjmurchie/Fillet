@@ -14,10 +14,13 @@ from fillet.damage_plots import (
     select_top_taxa,
     taxon_damage_and_fld,
     taxon_coverage_profile,
+    taxon_mean_identity,
+    _identity_to_spoke_value,
     render_damage_fld_page,
     generate_damage_plots,
     DEFAULT_TOP_N,
     DEFAULT_N_POS,
+    DEFAULT_DAMAGE_YMAX,
 )
 
 
@@ -34,7 +37,8 @@ def _hit_json(qseq, sseq):
 
 
 def _ra(taxid, sample_id="s1", read_id="r1", read_len=50, qseq=None, sseq=None,
-        best_subject_id="", best_sstart=None, best_send=None, best_slen=None):
+        best_subject_id="", best_sstart=None, best_send=None, best_slen=None,
+        best_pident=95.0):
     evidence = _hit_json(qseq or "A" * read_len, sseq or "A" * read_len)
     return ReadAssignment(
         read_id=read_id, sample_id=sample_id, assigned_taxid=taxid,
@@ -42,7 +46,7 @@ def _ra(taxid, sample_id="s1", read_id="r1", read_len=50, qseq=None, sseq=None,
         posterior=0.9, entropy=0.1, status="assigned", reason="",
         n_hits_raw=1, n_hits_used=1,
         best_hit_taxid=taxid, best_hit_name="",
-        best_bitscore=100.0, best_pident=95.0, best_qcov=1.0,
+        best_bitscore=100.0, best_pident=best_pident, best_qcov=1.0,
         read_len=read_len,
         alignment_evidence_json=evidence,
         best_subject_id=best_subject_id, best_sstart=best_sstart,
@@ -226,12 +230,100 @@ class TestTaxonCoverageProfile:
         assert max(data["depth"]) == 20
 
 
+class TestTaxonMeanIdentity:
+    def test_no_matching_reads_returns_none(self):
+        assert taxon_mean_identity([], "s1", "9") is None
+
+    def test_averages_pident_across_matching_reads(self):
+        assignments = [
+            _ra("9", read_id="r1", best_pident=96.0),
+            _ra("9", read_id="r2", best_pident=98.0),
+        ]
+        assert taxon_mean_identity(assignments, "s1", "9") == pytest.approx(97.0)
+
+    def test_ignores_other_taxa_and_samples(self):
+        assignments = [
+            _ra("9", sample_id="s1", read_id="r1", best_pident=90.0),
+            _ra("10", sample_id="s1", read_id="r2", best_pident=50.0),  # different taxid
+            _ra("9", sample_id="s2", read_id="r3", best_pident=50.0),   # different sample
+        ]
+        assert taxon_mean_identity(assignments, "s1", "9") == pytest.approx(90.0)
+
+
+class TestIdentityToSpokeValue:
+    def test_floor_at_85_percent(self):
+        assert _identity_to_spoke_value(85.0) == 0.0
+        assert _identity_to_spoke_value(70.0) == 0.0  # clamped, not negative
+
+    def test_full_marks_at_100_percent(self):
+        assert _identity_to_spoke_value(100.0) == pytest.approx(1.0)
+
+    def test_high_identity_is_well_into_green_zone(self):
+        # 95% is the documented green-zone boundary calibration point.
+        assert _identity_to_spoke_value(95.0) == pytest.approx(0.667, abs=0.01)
+        assert _identity_to_spoke_value(98.0) > 0.667
+
+
 class TestRenderDamageFldPage:
     def test_returns_a_figure_with_one_row_per_taxon(self):
         summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
         data = {"ct_5p": [0.2, 0.1, 0.05], "ga_3p": [0.2, 0.1, 0.05], "lengths": [40, 50, 60]}
         fig = render_damage_fld_page([(summary, data)], "Test Page")
         assert len(fig.axes) == 5  # 1 row x 5 panels
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+
+    def test_ct_and_ga_panels_share_a_fixed_yaxis_ceiling(self):
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
+        data = {"ct_5p": [0.05, 0.02], "ga_3p": [0.01, 0.005], "lengths": [40]}
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        ax_ct, ax_ga = fig.axes[0], fig.axes[1]
+        assert ax_ct.get_ylim() == pytest.approx((0, DEFAULT_DAMAGE_YMAX))
+        assert ax_ga.get_ylim() == pytest.approx((0, DEFAULT_DAMAGE_YMAX))
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+
+    def test_ct_title_reports_max_damage_percentage(self):
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
+        data = {"ct_5p": [0.45, 0.10], "ga_3p": [0.02, 0.01], "lengths": [40]}
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        ax_ct, ax_ga = fig.axes[0], fig.axes[1]
+        assert "45%" in ax_ct.get_title(loc="left")
+        assert "2%" in ax_ga.get_title(loc="left")
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+
+    def test_fld_title_reports_median_alongside_mean(self):
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
+        data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [30, 40, 50, 200]}
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        ax_fld = fig.axes[2]
+        title = ax_fld.get_title(loc="left")
+        assert "median" in title
+        assert "mean" in title
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+
+    def test_spoke_panel_includes_identity_when_provided(self):
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
+        data = {
+            "ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40],
+            "spoke_values": [0.5] * 7, "mean_identity": 98.2,
+        }
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        ax_spoke = fig.axes[4]
+        labels = [t.get_text() for t in ax_spoke.get_xticklabels()]
+        assert "Identity" in labels
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+
+    def test_spoke_panel_omits_identity_when_not_provided(self):
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
+        data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40], "spoke_values": [0.5] * 7}
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        ax_spoke = fig.axes[4]
+        labels = [t.get_text() for t in ax_spoke.get_xticklabels()]
+        assert "Identity" not in labels
         import matplotlib.pyplot as plt
         plt.close(fig)
 
