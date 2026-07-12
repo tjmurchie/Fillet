@@ -287,6 +287,27 @@ def test_format_json_output():
     assert "stages" in parsed
 
 
+def test_format_table_totals_show_na_when_input_count_unavailable():
+    """source="classify_only" (read_fate_from_sqlite() with no
+    pipeline_summary.json) never populates an "input" count, so
+    totals["input"] is legitimately 0 -- the FINAL ASSIGNED/NOVEL totals
+    must not compute a percentage against that as if it were a real
+    denominator (previously produced a nonsensical "50000.0% of input")."""
+    counts = {"assigned": 500, "unclassified_no_hits": 100}
+    report = _build_report("S1", counts, "classify_only")
+    assert report.totals["input"] == 0
+    out = format_fate_table(report, fmt="table")
+    assert "% of input" not in out.split("FINAL ASSIGNED")[1].split("\n")[0]
+    assert "N/A" in out
+
+
+def test_format_table_totals_show_real_percentage_when_input_known():
+    counts = {"input": 1000, "assigned": 600}
+    report = _build_report("S1", counts, "full")
+    out = format_fate_table(report, fmt="table")
+    assert "60.0% of input" in out
+
+
 # ──────────────────────────────────────────────────────────────
 # read_fate: read_fate_from_sqlite
 # ──────────────────────────────────────────────────────────────

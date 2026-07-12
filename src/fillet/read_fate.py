@@ -351,11 +351,20 @@ def format_fate_table(
     inp = report.totals.get("input", 0)
     assigned = report.totals.get("assigned", 0)
     novel = report.totals.get("novel", 0)
-    pct_a = 100 * assigned / max(1, inp)
-    pct_n = 100 * novel / max(1, inp)
+    # inp is legitimately 0 when no raw input-read count is available (e.g.
+    # source="classify_only", no pipeline_summary.json found) -- computing a
+    # percentage against a max(1, inp) floor in that case produces a
+    # nonsensical inflated figure (e.g. "50000.0% of input") rather than a
+    # meaningful ratio, since the floor of 1 is not a real denominator.
+    if inp > 0:
+        pct_a_str = f"{100 * assigned / inp:.1f}% of input"
+        pct_n_str = f"{100 * novel / inp:.1f}% of input"
+    else:
+        pct_a_str = "N/A -- no input-read count available"
+        pct_n_str = "N/A -- no input-read count available"
     for txt in [
-        f"  FINAL ASSIGNED:  {assigned:>12,}  ({pct_a:.1f}% of input)",
-        f"  NOVEL / UNKNOWN: {novel:>12,}  ({pct_n:.1f}% of input)  [aligned but unclassified]",
+        f"  FINAL ASSIGNED:  {assigned:>12,}  ({pct_a_str})",
+        f"  NOVEL / UNKNOWN: {novel:>12,}  ({pct_n_str})  [aligned but unclassified]",
     ]:
         lines.append("║" + txt[:W].ljust(W) + "║")
 
