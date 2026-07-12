@@ -5498,7 +5498,13 @@ class FilletMainWindow(QMainWindow):
 
         self._act_analyze = QAction("Go to &Analyze view", self)
         self._act_analyze.setCheckable(True)
-        self._act_analyze.setShortcut(QKeySequence("Ctrl+Shift+A"))
+        # No shortcut here -- View > &Analyze (_act_analyze_view, above) already
+        # owns Ctrl+Shift+A and triggers the identical lambda. Two enabled
+        # QActions sharing a key sequence in the same shortcut context is a
+        # genuine Qt ambiguous-shortcut collision (confirmed during the
+        # 2026-07-12 audit pass that also fixed the Ctrl+Shift+O/P collisions)
+        # -- Qt blocks BOTH from firing, it doesn't matter that they call the
+        # same slot.
         self._act_analyze.triggered.connect(lambda: self._switch_view("analyze"))
         am.addAction(self._act_analyze)
 

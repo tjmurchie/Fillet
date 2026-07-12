@@ -178,17 +178,22 @@ class TestOpenFileDialogPasteFilterNoNameError:
 
 
 class TestNoAmbiguousShortcuts:
-    """2026-07-12 audit finding: two pairs of QActions on the same window
-    shared an identical shortcut ("Add samples from database" vs "Open
-    compressed database" both on Ctrl+Shift+O; "Open project" vs the
-    "Samples panel" dock-visibility toggle both on Ctrl+Shift+P) -- both
-    share this window as their shortcut context, so Qt could not reliably
-    dispatch either key combo to the intended action. Fixed by moving the
-    second action in each pair to an unused key (Ctrl+Shift+Z / Ctrl+Shift+K
-    respectively). This test guards against the whole bug class, not just
-    those two specific keys -- the only known INTENTIONAL duplicate is the
-    "Analyze" view toggle, reachable identically from both the View and
-    Analysis menus and wired to the same slot.
+    """2026-07-12 audit finding: THREE pairs of QActions on the same window
+    shared an identical shortcut -- "Add samples from database" vs "Open
+    compressed database" (Ctrl+Shift+O), "Open project" vs the "Samples
+    panel" dock-visibility toggle (Ctrl+Shift+P), and View > &Analyze vs
+    Analysis > "Go to &Analyze view" (Ctrl+Shift+A). All three pairs share
+    this window as their shortcut context, so Qt could not reliably dispatch
+    any of those key combos to either intended action.
+
+    The View/Analysis &Analyze pair was INITIALLY assumed harmless in this
+    test's first version, on the theory that both wire to the identical
+    lambda -- but Qt's ambiguous-shortcut dispatch has no notion of "same
+    slot, so it's fine": it blocks BOTH actions from firing regardless of
+    what they're connected to. Fixed by leaving the shortcut on only ONE
+    action per duplicate pair (the other stays reachable via its menu, just
+    without a key binding) -- so this test now asserts NO two live QActions
+    share a shortcut, full stop, with no allowlist for "intentional" pairs.
     """
 
     def test_no_two_distinct_actions_share_a_shortcut(self):
@@ -201,7 +206,6 @@ class TestNoAmbiguousShortcuts:
             attr_by_action = {
                 val: attr for attr, val in vars(win).items() if isinstance(val, QAction)
             }
-            allowed_duplicate_texts = {frozenset({"&Analyze", "Go to &Analyze view"})}
             seen: dict = {}
             for action in win.findChildren(QAction):
                 seq = action.shortcut()
@@ -212,9 +216,6 @@ class TestNoAmbiguousShortcuts:
                     seen[key] = action
                     continue
                 prev = seen[key]
-                pair_texts = frozenset({prev.text(), action.text()})
-                if pair_texts in allowed_duplicate_texts:
-                    continue
                 prev_name = attr_by_action.get(prev, prev.text())
                 cur_name = attr_by_action.get(action, action.text())
                 pytest.fail(
