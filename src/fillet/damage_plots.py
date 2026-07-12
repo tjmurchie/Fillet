@@ -319,8 +319,13 @@ def _render_coverage_panel(ax, cov: Dict[str, object], assembly_note: str = "") 
     if mean_depth > 0:
         ax.axhline(mean_depth, color="#888888", linewidth=0.8, linestyle="--")
     acc = cov.get("accession", "")
+    # Reference length used to sit in a "(N bp)" parenthetical here, but it's
+    # now directly readable from the x-axis itself (see
+    # _apply_bp_axis_formatter/set_xlim above) -- dropped to shorten the
+    # title line, which was overflowing past the panel's own right edge for
+    # long accessions.
     title = (
-        f"Reference Coverage — {acc}  ({slen:,} bp)\n"
+        f"Reference Coverage — {acc}\n"
         f"breadth {cov.get('breadth_pct', 0.0):.0f}%  peak {peak_depth}×  mean {mean_depth:.1f}×"
     )
     if assembly_note:
@@ -354,9 +359,13 @@ def _render_spoke_panel(
     outline. Each wedge is coloured independently by its OWN zone (one of 5
     shades, red through green, authenticity_spokes.zone_for()) -- a single
     weak spoke (e.g. Coverage) is never hidden inside an overall-green shape.
-    Value labels sit OUTSIDE the circle, combined with each spoke's category
-    name, rather than inside the wedge -- avoids the low-value labels all
-    crowding together near the centre.
+    Category-name labels wrap tangentially around the circle's circumference
+    (rotated to align with it, flipped upright wherever that rotation would
+    otherwise render upside-down) rather than sitting straight out
+    horizontally -- keeps adjacent labels from colliding regardless of where
+    around the circle they land. Value labels sit INSIDE their own wedge
+    (white-outlined so they read over any fill colour) rather than as a
+    separate outside layer, saving the horizontal room that used to reserve.
 
     `relic_score` (composite_authenticity, normalised via
     authenticity_spokes.relic_score_from_metrics()) is NOT one of the 7
@@ -366,7 +375,9 @@ def _render_spoke_panel(
     omitted, for callers supplying a custom, non-standard spoke set.
     """
     import math
+
     import numpy as _np
+    from matplotlib import patheffects
 
     if relic_score is None:
         relic_score = sum(values) / len(values) if values else 0.0
@@ -417,28 +428,51 @@ def _render_spoke_panel(
     # No radial (0.5/1.0) tick labels -- the zone-boundary rings already mark
     # the scale visually and bare numbers here just clutter the centre.
     ax.set_yticks([])
-    # Name (top line) and value (bottom line, colour-matched to the wedge's
-    # zone) are anchored to the SAME (angle, radius) data point and offset in
-    # fixed POINT space (not radius) via annotate -- since radius-based
-    # placement made the two lines' separation (and their clearance from
-    # neighbouring spokes / the RELIC Score title) vary with each label's
-    # text length and the chart's rendered size, occasionally overlapping.
-    # Anchoring both lines to one point keeps them a single, fixed-size block
-    # regardless of value/label length.
-    LABEL_R = 1.28
-    for ang, name, lbl, v in zip(angles, names, value_labels, values):
-        ax.annotate(name, xy=(ang, LABEL_R), xycoords="data",
-                    xytext=(0, 6), textcoords="offset points",
-                    ha="center", va="bottom", fontsize=6,
-                    color="#333333", clip_on=False, annotation_clip=False)
-        ax.annotate(lbl, xy=(ang, LABEL_R), xycoords="data",
-                    xytext=(0, -1), textcoords="offset points",
-                    ha="center", va="top", fontsize=6,
-                    color=COL_ZONE[zone_for(v)], clip_on=False, annotation_clip=False)
-    # Extra pad -- the Damage spoke's name/value labels sit directly above
-    # the circle (at the top/north position), so the title needs to clear
-    # both of them rather than sitting at its default just-above-the-axes spot.
-    ax.set_title(f"RELIC Score = {relic_score:.2f}", fontsize=8, loc="left", pad=26)
+
+    # Category-name labels: rotated tangent to the circle ("wrap around it")
+    # instead of sitting straight out horizontally, so a label's footprint
+    # runs ALONG the circumference rather than radiating outward into its
+    # neighbours' space -- the classic circular-barplot label trick. The
+    # raw tangent angle is corrected (+180) whenever it would render text
+    # upside-down, so every label still reads left-to-right the normal way:
+    # top labels sit ~horizontal, side labels rotate up to ~90 deg to hug the
+    # circle, bottom labels rotate the same way top ones do (never flipped
+    # to upside-down), matching top/side treatment.
+    LABEL_R = 1.12
+    for ang, name in zip(angles, names):
+        disp_deg = math.degrees(math.pi / 2 - ang)
+        rot = (disp_deg - 90) % 360
+        if rot > 180:
+            rot -= 360
+        if rot > 90 or rot < -90:
+            rot = ((rot + 180 + 180) % 360) - 180
+        ax.text(ang, LABEL_R, name, ha="center", va="center", fontsize=6,
+                 color="#333333", rotation=rot, rotation_mode="anchor",
+                 clip_on=False)
+
+    # Value labels: placed INSIDE their own wedge (not a separate outside
+    # layer) at roughly its half-radius, coloured to match the wedge's zone
+    # with a white outline stroke so they stay readable regardless of the
+    # fill colour underneath (same hue text-on-fill would otherwise have
+    # very low contrast).
+    for ang, lbl, v, bar_h in zip(angles, value_labels, values, bar_heights):
+        # Floor kept fairly high (not just "just above 0") so that several
+        # adjacent LOW-value wedges (arc length ~ radius, so short wedges
+        # near the very centre leave almost no room between neighbours)
+        # still land with enough angular separation to stay legible --
+        # accepted trade-off: a short wedge's value can sit slightly past
+        # its own fill into a neighbour's, but the white outline keeps it
+        # readable regardless of what's underneath.
+        val_r = max(0.35, bar_h * 0.65)
+        txt = ax.text(ang, val_r, lbl, ha="center", va="center", fontsize=6,
+                       fontweight="bold", color=COL_ZONE[zone_for(v)],
+                       clip_on=False, zorder=6)
+        txt.set_path_effects([patheffects.withStroke(linewidth=2.0, foreground="white")])
+
+    # Modest pad -- the Damage spoke's name label sits near-horizontal
+    # directly above the circle (top/north position), so the title still
+    # needs a little clearance from it.
+    ax.set_title(f"RELIC Score = {relic_score:.2f}", fontsize=8, loc="left", pad=14)
     ax.tick_params(labelsize=6)
 
 
