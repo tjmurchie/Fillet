@@ -649,9 +649,12 @@ class _NodeItem(QGraphicsEllipseItem):
         if n == 0 or r < 4:
             return
         tier   = self._auth_tier or 0
-        colors = {1: QColor("#1a9850"), 2: QColor("#3498e0"), 3: QColor("#c8a010"),
-                  4: QColor("#e08028"), 5: QColor("#e03838"), 0: QColor("#555555")}
-        base_col  = colors.get(tier, self._color)
+        # Reuses the canonical tier palette (also used by auth_panel.py's
+        # _TIER_COLORS) instead of a separate inline dict -- that dict had
+        # tier 0 ("Rejected") and tier 5 ("Uncertain") swapped relative to
+        # every other tier-colour consumer in the GUI, so a flagged taxon's
+        # mini spider glyph showed grey instead of red.
+        base_col  = _AUTH_TIER_COLORS.get(tier, self._color)
         grid_col  = QColor("#2c3a4a")
         fill_col  = QColor(base_col); fill_col.setAlpha(70)
         edge_col  = QColor(base_col); edge_col.setAlpha(220)

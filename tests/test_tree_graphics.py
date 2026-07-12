@@ -101,3 +101,59 @@ class TestSmartCollapseCriticalFlags:
         node = _make_node(flags=["phylo_isolated"])
         node.reads = 100
         assert _smart_collapse_node(node, min_reads=1, large_tree=False, depth_cap=99) is True
+
+
+# ─── Qt-requiring tests below (mini spider-glyph tier colours) ─────────────────
+# 2026-07 audit finding: _draw_spider_node's own inline tier-colour dict had
+# tier 0 ("Rejected") and tier 5 ("Uncertain") swapped relative to
+# _AUTH_TIER_COLORS (also used by auth_panel.py's _TIER_COLORS) -- a flagged
+# taxon's mini spider glyph showed grey instead of red.
+import pytest
+
+qtpy = pytest.importorskip("qtpy")
+from qtpy.QtGui import QColor  # noqa: E402
+from qtpy.QtWidgets import QApplication  # noqa: E402
+from unittest.mock import MagicMock  # noqa: E402
+
+from fillet.gui.tree_graphics import _NodeItem, _AUTH_TIER_COLORS  # noqa: E402
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+def _spider_node_item(tier):
+    data = {
+        "taxid": "9", "name": "Test", "rank": "species", "flags": [],
+        "metrics": {"authenticity_tier": tier, "by_sample": {}}, "children": [],
+    }
+    layout_node = _LayoutNode(data, depth=0, parent=None)
+    item = _NodeItem(layout_node, radius=10.0, color=QColor("#888888"), sample_colors={})
+    item._spider_vals = [0.5] * 7
+    return item
+
+
+class TestSpiderNodeTierColours:
+    def test_tier_zero_uses_the_canonical_red_not_grey(self):
+        item = _spider_node_item(tier=0)
+        painter = MagicMock()
+        item._draw_spider_node(painter, r=10.0)
+        outer_border_pen = painter.setPen.call_args_list[-1].args[0]
+        assert outer_border_pen.color().name() == _AUTH_TIER_COLORS[0].darker(130).name()
+
+    def test_tier_five_uses_the_canonical_blue_grey_not_red(self):
+        item = _spider_node_item(tier=5)
+        painter = MagicMock()
+        item._draw_spider_node(painter, r=10.0)
+        outer_border_pen = painter.setPen.call_args_list[-1].args[0]
+        assert outer_border_pen.color().name() == _AUTH_TIER_COLORS[5].darker(130).name()
+
+    def test_tiers_one_through_four_match_canonical_palette(self):
+        for tier in (1, 2, 3, 4):
+            item = _spider_node_item(tier=tier)
+            painter = MagicMock()
+            item._draw_spider_node(painter, r=10.0)
+            outer_border_pen = painter.setPen.call_args_list[-1].args[0]
+            assert outer_border_pen.color().name() == _AUTH_TIER_COLORS[tier].darker(130).name()
