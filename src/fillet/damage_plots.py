@@ -466,9 +466,33 @@ def render_damage_fld_page(
     from matplotlib.gridspec import GridSpec
 
     n_rows = len(rows_data)
-    fig = plt.figure(figsize=(19, 2.4 * n_rows))
-    gs = GridSpec(n_rows, 5, figure=fig, width_ratios=[1, 1, 1, 1, 1])
-    fig.suptitle(page_title, fontsize=11, fontweight="bold", x=0.02, ha="left")
+    # Panels sized closer to square (rather than wide landscape rectangles) to
+    # cut total page width -- moves closer to fitting a portrait 8.5x11 page
+    # while keeping all 5 panels for one taxon on a single row. The polar
+    # spoke panel gets a narrower column than the 4 rectangular panels: a
+    # polar Axes keeps an equal aspect ratio internally, so giving it the same
+    # column width as the others left it centred in a mostly-empty cell
+    # (bounded by row height, not column width) -- narrowing its column and
+    # tightening the gap before it removes that dead space instead of just
+    # padding a same-size circle.
+    ROW_H = 2.4
+    fig = plt.figure(figsize=(13.5, ROW_H * n_rows))
+    # hspace set explicitly (rather than relying on tight_layout, which warns
+    # it doesn't fully support polar Axes and under-spaced rows once the
+    # figure got narrower) -- generous enough to clear each row's own 2-line
+    # title plus the polar panel's annotated spoke labels, which sit outside
+    # its nominal Axes bbox via clip_on=False and can bleed into a
+    # neighbouring row if rows sit too close together.
+    # top leaves headroom for the figure-level suptitle above row 0's own
+    # title, scaled by 1/n_rows since GridSpec's top/bottom fractions are of
+    # the WHOLE figure height, not each row -- a fixed absolute value would
+    # eat a growing fraction of a short (few-row) page or too little of a
+    # tall (many-row) one.
+    top_margin = min(0.12, 0.35 / n_rows)
+    gs = GridSpec(n_rows, 5, figure=fig, width_ratios=[1, 1, 1, 1, 0.85],
+                  wspace=0.32, hspace=0.85, top=1.0 - top_margin, bottom=0.05,
+                  left=0.045, right=0.99)
+    fig.suptitle(page_title, fontsize=11, fontweight="bold", x=0.02, y=0.99, ha="left", va="top")
 
     for row_i, (summary, data) in enumerate(rows_data):
         ax_ct = fig.add_subplot(gs[row_i, 0])
@@ -576,7 +600,6 @@ def render_damage_fld_page(
         ]
         _render_spoke_panel(ax_spoke, spoke_names, spoke_values, relic_score=relic_score, value_labels=spoke_labels)
 
-    fig.tight_layout(rect=(0, 0, 1, 0.96))
     return fig
 
 
