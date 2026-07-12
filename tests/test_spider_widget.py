@@ -19,7 +19,7 @@ qtpy = pytest.importorskip("qtpy")
 from fillet.gui.spider_widget import metrics_to_values
 
 
-READS_INDEX = 4  # [v_dmg, v_breadth, v_post, v_windows, v_reads, v_blank, v_comp]
+READS_INDEX = 3  # [v_dmg, v_coverage, v_post, v_reads, v_blank, v_comp, v_identity]
 
 
 class TestReadsSpokeNoCumulativeFallback:

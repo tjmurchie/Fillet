@@ -1,5 +1,7 @@
-"""Tests for authenticity_spokes.py -- Qt-free 8-spoke authenticity scoring
+"""Tests for authenticity_spokes.py -- Qt-free 7-spoke authenticity scoring
 shared by gui/spider_widget.py and damage_plots.py's authentication panel.
+
+Spoke order: [Damage, Coverage, Posterior, Reads, Blank ctrl, Composite, Identity].
 
 Deliberately does NOT importorskip qtpy (unlike test_spider_widget.py) --
 this module must be usable without a Qt dependency at all.
@@ -14,27 +16,36 @@ from fillet.authenticity_spokes import (
     tac_from_spoke_values, identity_to_spoke_value,
 )
 
+READS_INDEX = 3
+BLANK_INDEX = 4
+IDENTITY_INDEX = 6
+
 
 class TestMetricsToValues:
-    def test_returns_eight_values_in_spoke_order(self):
+    def test_returns_seven_values_in_spoke_order(self):
         values = metrics_to_values({})
-        assert len(values) == len(SPOKE_NAMES) == 8
+        assert len(values) == len(SPOKE_NAMES) == 7
 
-    def test_empty_metrics_all_zero_except_blank_ctrl(self):
-        # blank_fraction defaults to 0 (no blank-control signal), so the
-        # Blank ctrl spoke (index 5) is 1.0 -- "no evidence of contamination"
-        # is a different thing from "no evidence at all" for that one spoke.
+    def test_empty_metrics(self):
+        # blank_fraction defaults to 0 (no blank-control signal), so Blank
+        # ctrl is 1.0 -- "no evidence of contamination" isn't "no evidence at
+        # all" for that one spoke. Coverage lands at 0.5, not 0, because two
+        # of its four sub-signals (coverage_gini, stack_concentration) are
+        # ALSO 0 by default, which reads as "perfectly even"/"no stacking"
+        # rather than "never computed" -- a known ambiguity (ideally gated on
+        # evidence_reads > 0), not fully resolved here; Breadth/Windows being
+        # genuinely 0 in this same scenario keeps the overall Coverage value
+        # from misleadingly reading as strong evidence.
         values = metrics_to_values({})
-        for i, v in enumerate(values):
-            assert v == (1.0 if i == 5 else 0.0)
+        assert values == pytest.approx([0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0])
 
     def test_identity_spoke_reflects_mean_pident(self):
         values = metrics_to_values({"mean_pident": 98.0})
-        assert values[7] == pytest.approx(identity_to_spoke_value(98.0))
+        assert values[IDENTITY_INDEX] == pytest.approx(identity_to_spoke_value(98.0))
 
     def test_identity_spoke_zero_when_no_pident_data(self):
         values = metrics_to_values({"mean_pident": 0.0})
-        assert values[7] == 0.0
+        assert values[IDENTITY_INDEX] == 0.0
 
     def test_reads_spoke_does_not_fall_back_to_cumulative_hard_reads(self):
         # "hard_reads" is cumulative_hard_reads (relic_lca.py rolls this up to
@@ -43,17 +54,29 @@ class TestMetricsToValues:
         values = metrics_to_values({
             "direct_weighted_reads": 0.0, "direct_hard_reads": 0, "hard_reads": 50000,
         })
-        assert values[4] == 0.0  # Reads spoke index
+        assert values[READS_INDEX] == 0.0
 
     def test_blank_fraction_inverted_for_blank_ctrl_spoke(self):
         values = metrics_to_values({"blank_fraction": 1.0})
-        assert values[5] == 0.0  # fully blank -> zero blank-ctrl spoke
+        assert values[BLANK_INDEX] == 0.0  # fully blank -> zero blank-ctrl spoke
         values = metrics_to_values({"blank_fraction": 0.0})
-        assert values[5] == 1.0
+        assert values[BLANK_INDEX] == 1.0
 
     def test_terminus_ct_override_takes_precedence_over_metrics_dict(self):
         values_with_override = metrics_to_values({"terminus_ct_5p": 0.0}, terminus_ct=0.225)
         assert values_with_override[0] == 1.0  # 0.225 / 0.225 == full spoke
+
+    def test_coverage_spoke_rewards_broad_even_coverage(self):
+        good = metrics_to_values({
+            "best_reference_breadth": 0.8, "mean_windows_per_ref": 10,
+            "coverage_gini": 0.1, "stack_concentration": 0.05,
+        })
+        bad = metrics_to_values({
+            "best_reference_breadth": 0.02, "mean_windows_per_ref": 1,
+            "coverage_gini": 0.95, "stack_concentration": 0.9,
+        })
+        assert good[1] > 0.8
+        assert bad[1] < 0.2
 
 
 class TestZoneFor:

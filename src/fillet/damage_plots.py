@@ -7,9 +7,9 @@ Generates, for the top N most-supported taxa in a run, a 5-panel row:
   3. fragment-length distribution (green)
   4. reference coverage depth profile (teal) -- validates breadth of
      coverage and visually flags read-stacking on a single locus
-  5. authentication spoke chart -- the same 8-spoke authenticity scoring
+  5. authentication spoke chart -- the same 7-spoke authenticity scoring
      used by the GUI's spider chart (gui/spider_widget.py), so a taxon's
-     overall evidence profile (damage, breadth, posterior, windows, reads,
+     overall evidence profile (damage, coverage, posterior, reads,
      blank-control, composite, identity) is visible alongside its smile/FLD
      plots without opening the GUI.
 
@@ -275,11 +275,11 @@ def _render_spoke_panel(
     tac: Optional[float] = None,
     value_labels: Optional[List[str]] = None,
 ) -> None:
-    """Panel 5: authentication spoke chart -- the same 8-spoke authenticity
+    """Panel 5: authentication spoke chart -- the same 7-spoke authenticity
     scoring used by the GUI's spider chart (authenticity_spokes.metrics_to_values:
-    Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite,
-    Identity), rendered as a small radar/polar plot for direct visual/data
-    consistency with the GUI's 4th (Authentication) panel.
+    Damage, Coverage, Posterior, Reads, Blank ctrl, Composite, Identity),
+    rendered as a small radar/polar plot for direct visual/data consistency
+    with the GUI's 4th (Authentication) panel.
 
     Each spoke is coloured independently by its OWN zone (green/amber/red,
     authenticity_spokes.zone_for()) rather than the whole shape sharing one

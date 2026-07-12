@@ -1,21 +1,38 @@
 """authenticity_spokes — shared, Qt-free authenticity-spoke normalisation.
 
-Single source of truth for the 8-spoke [Damage, Breadth, Posterior, Windows,
-Reads, Blank ctrl, Composite, Identity] authenticity scoring used by both the
-GUI's spider chart (gui/spider_widget.py) and the static per-taxon
-authentication panel in damage_plots.py. Split out of spider_widget.py so the
-latter (which has no Qt dependency, per its own module docstring) doesn't
-have to import qtpy just to reuse this normalisation logic.
+Single source of truth for the 7-spoke [Damage, Coverage, Posterior, Reads,
+Blank ctrl, Composite, Identity] authenticity scoring used by both the GUI's
+spider chart (gui/spider_widget.py) and the static per-taxon authentication
+panel in damage_plots.py. Split out of spider_widget.py so the latter (which
+has no Qt dependency, per its own module docstring) doesn't have to import
+qtpy just to reuse this normalisation logic.
 
-Composite is itself a weighted blend of several of the OTHER spokes (breadth,
-gini, reads, damage, SES, posterior, windows -- see
-relic_lca._composite_authenticity), not an independent evidence axis. TAC
-("Total Authenticity Composite", the one-number summary shown in both the GUI
-and the static panel) therefore deliberately EXCLUDES Composite from its own
-average via tac_from_spoke_values() -- including it would double-count those
-components a second time rather than add independent information. Composite
-is still shown as its own spoke (so the recombined score itself is visible),
-just not folded into TAC.
+Redundancy notes (2026-07, Tyler's "reduce spoke overlap" request):
+- Coverage merges what used to be 4 semi-redundant coverage-shape signals
+  into one: best_reference_breadth (does coverage reach a lot of the
+  genome?), mean_windows_per_ref (how many distinct regions?), coverage_gini
+  (is DEPTH within the covered region even, or piled on one spot?), and
+  stack_concentration (is one single reference dominating?). The first two
+  were previously separate spokes (Breadth, Windows) that mostly moved
+  together in practice; Gini/stack_concentration were previously invisible,
+  buried only inside Composite's own weighted formula. One well-designed
+  spoke beats four thin, overlapping ones.
+- Composite is itself a weighted blend of several of the OTHER spokes
+  (breadth, gini, reads, damage, SES, posterior, windows -- see
+  relic_lca._composite_authenticity), not an independent evidence axis. TAC
+  ("Total Authenticity Composite", the one-number summary shown in both the
+  GUI and the static panel) therefore deliberately EXCLUDES Composite from
+  its own average via tac_from_spoke_values() -- including it would
+  double-count those components a second time rather than add independent
+  information. Composite is still shown as its own spoke (so the recombined
+  filtering score itself is visible), just not folded into TAC.
+- Do not confuse TAC with TAS (Taxonomic Accuracy Score, comparison/
+  taxonomic_accuracy_score.py): TAC is a per-taxon display summary computable
+  on ANY real sample (no ground truth needed). TAS is a benchmark-only metric
+  (recall-rightness minus recall-wrongness) that requires simulated data with
+  a KNOWN true taxon per read -- it is not affected by how many spokes this
+  module shows, only by whether the underlying classifier calls are actually
+  right or wrong.
 """
 from __future__ import annotations
 
@@ -23,9 +40,9 @@ import math
 from typing import Dict, List, Optional
 
 SPOKE_NAMES: List[str] = [
-    "Damage", "Breadth", "Posterior", "Windows", "Reads", "Blank ctrl", "Composite", "Identity",
+    "Damage", "Coverage", "Posterior", "Reads", "Blank ctrl", "Composite", "Identity",
 ]
-SPOKE_SHORT: List[str] = ["Dmg", "Brd", "Post", "Win", "Rds", "Blk", "Comp", "Idn"]
+SPOKE_SHORT: List[str] = ["Dmg", "Cov", "Post", "Rds", "Blk", "Comp", "Idn"]
 
 # Index of "Composite" within SPOKE_NAMES/the metrics_to_values() output --
 # excluded from tac_from_spoke_values()'s own average (see module docstring).
@@ -66,7 +83,7 @@ def identity_to_spoke_value(pident: float) -> float:
 
 def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[float]:
     """Convert a node metrics dict (TaxonSummary field names, e.g. from
-    dataclasses.asdict() or a metrics_json blob) to 8 normalised [0, 1] spoke
+    dataclasses.asdict() or a metrics_json blob) to 7 normalised [0, 1] spoke
     values, in SPOKE_NAMES order.
 
     terminus_ct: optional override (from a live per-position damage
@@ -87,8 +104,10 @@ def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[floa
 
     dmg     = _best("mean_damage_score")
     breadth = _best("best_reference_breadth")
-    post    = _best("mean_posterior")
     windows = _best("mean_windows_per_ref")
+    gini    = _best("coverage_gini")
+    stack   = _best("stack_concentration")
+    post    = _best("mean_posterior")
     # Prefer direct_weighted_reads; fall back to direct_hard_reads for older files.
     # Do NOT fall further back to "hard_reads" -- that field is
     # cumulative_hard_reads (relic_lca.py rolls this up to include every
@@ -113,11 +132,20 @@ def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[floa
             v_dmg = min(tc / 0.10, 1.0)   # 10% 5-pos-avg (~15% pos-1) = full spoke
         else:
             v_dmg = min(dmg / 0.05, 1.0)
-    v_breadth = max(0.0, min(1.0, breadth))
+    # Coverage: merges 4 signals that mostly move together for genuine hits
+    # but each catch a distinct failure mode a stacking FP can slip through --
+    # breadth (does coverage reach much of the genome?), windows (how many
+    # distinct 50bp regions, log-scaled, 5+ -> green), evenness (1 - Gini:
+    # is DEPTH within the covered region spread out, or piled on one spot?),
+    # and non-stacking (1 - stack_concentration: is one reference dominating
+    # all others?). All four are already bounded fractions -- a plain mean
+    # is a reasonable single "how good AND even is the coverage" score.
+    v_breadth   = max(0.0, min(1.0, breadth))
+    v_windows   = min(math.log1p(windows) / math.log1p(10.0), 1.0)
+    v_evenness  = max(0.0, min(1.0, 1.0 - gini))
+    v_nonstack  = max(0.0, min(1.0, 1.0 - stack))
+    v_coverage  = (v_breadth + v_windows + v_evenness + v_nonstack) / 4.0
     v_post    = max(0.0, min(1.0, post))
-    # Windows (mean_windows_per_ref) on log scale -- 5+ = green zone (0.67):
-    #   1 window -> 0.30 (red zone)  3 windows -> 0.60 (amber)  5+ windows -> green
-    v_windows = min(math.log1p(windows) / math.log1p(10.0), 1.0)
     # Reads (direct_weighted_reads) on log scale: 1 000 reads = 1.0
     #   10 reads -> 0.28 (red)  100 reads -> 0.57 (amber)  1 000+ reads -> green
     v_reads  = min(math.log1p(reads) / math.log1p(1000), 1.0)
@@ -130,4 +158,4 @@ def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[floa
     # convention above.
     v_identity = identity_to_spoke_value(pident) if pident > 0 else 0.0
 
-    return [v_dmg, v_breadth, v_post, v_windows, v_reads, v_blank, v_comp, v_identity]
+    return [v_dmg, v_coverage, v_post, v_reads, v_blank, v_comp, v_identity]

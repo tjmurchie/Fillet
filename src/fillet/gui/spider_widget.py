@@ -2,11 +2,11 @@
 
 Read Evidence-weighted Likelihoods for Inferred Classification (RELIC-LCA).
 
-Renders 8 authenticity-evidence spokes for the currently selected taxon.
+Renders 7 authenticity-evidence spokes for the currently selected taxon.
 All values normalised to [0, 1].  A FULLY expanded chart = perfect evidence;
 small spokes = caution for that metric.  Each spoke wedge is independently
 coloured by its zone (green / amber / red), and spoke length encodes the value.
-TAC (Total Authenticity Composite) — the mean of the 7 non-Composite spokes
+TAC (Total Authenticity Composite) — the mean of the 6 non-Composite spokes
 (Composite is itself a blend of several of the others, so it's excluded from
 TAC's own average to avoid double-counting -- see authenticity_spokes.py) —
 is displayed and coloured by its own zone.
@@ -87,11 +87,19 @@ _SPOKES: List[Tuple[str, str, str]] = [
         "Load the Damage panel to see full per-position C→T and G→A plots."
     ),
     (
-        "Breadth", "Brd",
-        "Reference genome breadth — fraction of reference length covered by ≥1 read.\n"
-        "Genuine taxa have reads spread across the reference.\n"
-        "Stacked false positives concentrate at conserved loci (breadth ≈ 0).\n"
-        "Higher = reads are more evenly distributed across the genome."
+        "Coverage", "Cov",
+        "Merged coverage-shape score (mean of 4 sub-signals, each catching a\n"
+        "distinct failure mode a stacking false positive can slip through):\n"
+        "  • Breadth — fraction of reference length covered by ≥1 read\n"
+        "  • Windows — distinct 50 bp genomic windows covered (log scale,\n"
+        "    5+ windows = green; stacked FPs concentrate in 1–2)\n"
+        "  • Evenness (1 − coverage_gini) — is DEPTH within the covered region\n"
+        "    spread out, or piled on one spot?\n"
+        "  • Non-stacking (1 − stack_concentration) — is one reference\n"
+        "    dominating all others?\n"
+        "Genuine taxa score well on all four simultaneously; stacked FPs at a\n"
+        "conserved locus fail all four simultaneously.\n"
+        "Higher = broader, more even coverage across the genome."
     ),
     (
         "Posterior", "Post",
@@ -99,14 +107,6 @@ _SPOKES: List[Tuple[str, str, str]] = [
         "The EM classifier estimates how uniquely the reads support this clade\n"
         "vs. all competing taxa (0 = highly ambiguous, 1 = unambiguous).\n"
         "Higher = assignment is more confident."
-    ),
-    (
-        "Windows", "Win",
-        "Distinct 50 bp genomic windows covered per reference accession\n"
-        "(mean_windows_per_ref). Genuine taxa spread reads across many windows;\n"
-        "stacked FPs concentrate at a single conserved locus (1–2 windows).\n"
-        "Normalised on a log scale: 1 window → red, 3–4 windows → amber,\n"
-        "5+ windows → green zone. Higher = more distributed coverage."
     ),
     (
         "Reads", "Rds",
@@ -139,10 +139,11 @@ _SPOKES: List[Tuple[str, str, str]] = [
         "Normalised: raw score / 0.8 → amber zone is typical for genuine taxa;\n"
         "green (>0.54) = strong evidence; red (<0.27) = investigate further.\n"
         "Higher = more likely a genuine ancient detection.\n"
-        "NOTE: Composite is a blend of several of the OTHER spokes here (breadth,\n"
-        "reads, damage, posterior, windows) plus Gini/SES (not shown separately) --\n"
-        "not an independent axis. TAC below excludes this spoke from its own\n"
-        "average for exactly that reason (see authenticity_spokes.py)."
+        "NOTE: Composite is a blend of several of the OTHER spokes here (most of\n"
+        "Coverage, plus Reads/Damage/Posterior) plus a global stacking excess\n"
+        "score not shown separately -- not an independent axis. TAC below\n"
+        "excludes this spoke from its own average for exactly that reason\n"
+        "(see authenticity_spokes.py)."
     ),
     (
         "Identity", "Idn",
@@ -176,7 +177,7 @@ class SpiderGraphWidget(QWidget):
 
     Each spoke wedge is independently coloured green / amber / red based on
     that metric's zone, and spoke length encodes the normalised value.
-    TAC (Total Authenticity Composite) — mean of the 7 non-Composite spokes —
+    TAC (Total Authenticity Composite) — mean of the 6 non-Composite spokes —
     is shown below the title.
 
     Use ``set_node(metrics)`` for a single taxon or
@@ -202,7 +203,7 @@ class SpiderGraphWidget(QWidget):
             "Each spoke wedge is coloured by its zone (green = good, amber = borderline, red = caution).",
             "Spoke length encodes the normalised value — a tiny blip means very low support.",
             "",
-            "TAC (Total Authenticity Composite): mean of the 7 non-Composite spoke",
+            "TAC (Total Authenticity Composite): mean of the 6 non-Composite spoke",
             "values (Composite is a blend of several of the others, so it's excluded",
             "from TAC's own average to avoid double-counting them).",
             "  TAC ≥ 0.67 = green (strong overall evidence)",

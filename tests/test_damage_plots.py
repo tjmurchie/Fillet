@@ -281,12 +281,13 @@ class TestRenderDamageFldPage:
         import matplotlib.pyplot as plt
         plt.close(fig)
 
-    def test_spoke_panel_omits_identity_for_legacy_7value_spoke_lists(self):
-        # A caller supplying an explicit 7-value spoke_values list (pre-Identity
-        # shape) still renders without crashing -- truncates the spoke names
-        # to match rather than indexing past the end of the list.
+    def test_spoke_panel_omits_identity_for_legacy_short_spoke_lists(self):
+        # A caller supplying an explicit, shorter spoke_values list (e.g. an
+        # older pre-Identity shape) still renders without crashing --
+        # truncates the spoke names to match rather than indexing past the
+        # end of the list.
         summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
-        data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40], "spoke_values": [0.5] * 7}
+        data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40], "spoke_values": [0.5] * 6}
         fig = render_damage_fld_page([(summary, data)], "Test Page")
         ax_spoke = fig.axes[4]
         labels = [t.get_text() for t in ax_spoke.get_xticklabels()]
