@@ -100,13 +100,25 @@ def add_lca_override_args(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("quick RELIC-LCA overrides", "Override common config values from the command line. These are base/floor settings; RELIC-LCA still scores evidence continuously and can stop at a stable ancestor rather than forcing a brittle species call.")
     for flag, _section, key, caster in QUICK_LCA_FLAGS:
         arg_name = flag
-        kwargs = {"dest": key, "default": _QUICK_LCA_CLI_DEFAULTS.get(key, None)}
+        cli_default = _QUICK_LCA_CLI_DEFAULTS.get(key, None)
+        kwargs = {"dest": key, "default": cli_default}
         if caster is int:
             kwargs["type"] = int
         elif caster is float:
             kwargs["type"] = float
         else:
             kwargs["type"] = str
+        if key in _QUICK_LCA_CLI_DEFAULTS:
+            # This flag's CLI-visible default differs from relic_lca.py's own
+            # internal code default (0.0, unchanged -- only CLI invocations get
+            # the stricter value) -- `--help` would otherwise show no default
+            # at all, hiding the exact gap that made earlier benchmark phases
+            # believe a filter was off when the CLI had actually applied one.
+            kwargs["help"] = (
+                f"(CLI default: {cli_default}; library/code default remains 0.0 -- "
+                f"only `fillet` CLI invocations apply {cli_default} automatically). "
+                f"Pass 0 to disable."
+            )
         g.add_argument(arg_name, **kwargs)
     # Boolean flag: graduated cross-clade penalty (on by default)
     g.add_argument(
@@ -280,13 +292,14 @@ def build_parser() -> argparse.ArgumentParser:
              "conserved loci shared across many taxa (e.g. plant cp genes, rRNA).",
     )
     c.add_argument(
-        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false",
-        help="Enable UniqWeight per-alignment uniqueness weighting "
-             "(off by default; reduces conserved-locus FPs when the NT accession index is available).",
+        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false", default=False,
+        help="Enable UniqWeight per-alignment uniqueness weighting (default; reduces "
+             "conserved-locus FPs when a uniqueness index is available; degrades gracefully "
+             "to disabled if no index is found).",
     )
     c.add_argument(
-        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
-        help="Disable UniqWeight (default). Use --uniqweight to enable.",
+        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true",
+        help="Disable UniqWeight. Enabled by default.",
     )
     add_lca_override_args(c)
 
@@ -776,12 +789,13 @@ Example:
              "Enables UniqWeight: downweights conserved-locus alignments to reduce FPs.",
     )
     met_clf.add_argument(
-        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false",
-        help="Enable UniqWeight (off by default). Downweights conserved-locus alignments when index is available.",
+        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false", default=False,
+        help="Enable UniqWeight (default). Downweights conserved-locus alignments when index is available; "
+             "the DB-build stage auto-builds the index.",
     )
     met_clf.add_argument(
-        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
-        help="Disable UniqWeight (default). Use --uniqweight to enable.",
+        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true",
+        help="Disable UniqWeight. Enabled by default.",
     )
     met_clf.add_argument("--verbose", "-v", action="store_true", default=True)
     met_clf.add_argument("--yes", "-y", action="store_true",
@@ -921,12 +935,12 @@ Example:
              "Enables UniqWeight for all samples in the batch.",
     )
     bmet.add_argument(
-        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false",
-        help="Enable UniqWeight for all samples (off by default).",
+        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false", default=False,
+        help="Enable UniqWeight for all samples (default).",
     )
     bmet.add_argument(
-        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
-        help="Disable UniqWeight for all samples (default). Use --uniqweight to enable.",
+        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true",
+        help="Disable UniqWeight for all samples. Enabled by default.",
     )
     bmet.add_argument("--yes", "-y", action="store_true")
     bmet.add_argument("--verbose", "-v", action="store_true", default=True)
@@ -1585,12 +1599,12 @@ Example run:
              "Enables UniqWeight.",
     )
     bt_clf.add_argument(
-        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false",
-        help="Enable UniqWeight (off by default). Downweights conserved-locus alignments.",
+        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false", default=False,
+        help="Enable UniqWeight (default). Downweights conserved-locus alignments.",
     )
     bt_clf.add_argument(
-        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true", default=True,
-        help="Disable UniqWeight (default). Use --uniqweight to enable.",
+        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true",
+        help="Disable UniqWeight. Enabled by default.",
     )
     add_lca_override_args(bt)
 
@@ -1669,6 +1683,54 @@ def _load_tax(args: argparse.Namespace) -> Taxonomy:
     return Taxonomy.from_paths(nodes=args.nodes, names=args.names, taxonomy_tsv=args.taxonomy_tsv, root_taxid=args.root_taxid)
 
 
+def _resolve_uniweight_for_classify(args: argparse.Namespace, argv: Sequence[str]):
+    """Resolve the UniqWeight index for a standalone `classify` run.
+
+    UniqWeight is enabled by default, but a bare `classify` run (unlike
+    metagenome/batch) never builds a DB itself, so it has no way to produce a
+    missing index -- only fail loudly when the user explicitly asked for it
+    (the exact silent-inertness that made UniqWeight never actually run in
+    earlier benchmark phases); otherwise degrade gracefully to disabled, same
+    as if it had never been requested at all.
+
+    Returns (uq_con, uq_path); both None when UniqWeight is disabled or no
+    index could be resolved.
+    """
+    if getattr(args, "no_uniweight", False):
+        return None, None
+    from .metagenome import _auto_discover_uniweight_index
+    from .builddb import load_uniqueness_index
+
+    uq_path = getattr(args, "uniqueness_index", None) or _auto_discover_uniweight_index(
+        getattr(args, "blast_db_dir", None),
+        getattr(args, "last_db_prefix", None),
+    )
+    uq_con = load_uniqueness_index(Path(uq_path)) if uq_path else None
+    if uq_con is not None:
+        return uq_con, uq_path
+
+    _explicit = any(a in ("--uniqweight", "--uniweight") for a in argv)
+    if _explicit:
+        raise SystemExit(
+            "UniqWeight was requested (--uniqweight) but no valid uniqueness index "
+            f"could be loaded (resolved path: {uq_path!r}).\n"
+            "  • For a batch/metagenome run it is auto-built at "
+            "<last_db_prefix>.uniqueness.db — check the build stage succeeded.\n"
+            "  • Or pass --uniqueness-index PATH to a SQLite index built by "
+            "tools/build_uniweight_index.py.\n"
+            "  • Do NOT pass nt_accession_index.tsv.gz (that is the accession lookup, "
+            "not a uniqueness index).\n"
+            "Refusing to run with UniqWeight silently disabled."
+        )
+    print(
+        "[Fillet] UniqWeight is enabled by default but no uniqueness index was found "
+        "-- continuing with UniqWeight disabled. Pass --uniqueness-index PATH to enable "
+        "it, or --no-uniqweight to silence this message.",
+        file=sys.stderr,
+    )
+    return None, None
+
+
 def cmd_classify(args: argparse.Namespace) -> int:
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1689,41 +1751,17 @@ def cmd_classify(args: argparse.Namespace) -> int:
     else:
         fossil_taxa = read_support_table(getattr(args, "fossil_table", None))
     sample_depths = _read_depth_file(getattr(args, "depth_file", None))
-    uq_con = None
-    if not getattr(args, "no_uniweight", True):
-        from .metagenome import _auto_discover_uniweight_index
-        from .builddb import load_uniqueness_index, read_uniqueness_meta
-        uq_path = getattr(args, "uniqueness_index", None) or _auto_discover_uniweight_index(
-            getattr(args, "blast_db_dir", None),
-            getattr(args, "last_db_prefix", None),
-        )
-        if uq_path:
-            uq_con = load_uniqueness_index(Path(uq_path))
-        # Fail loudly rather than silently continuing with weighting disabled — the
-        # exact silent-inertness that made UniqWeight never actually run in Phases 6/7/8.
-        if uq_con is None:
-            raise SystemExit(
-                "UniqWeight was requested (--uniqweight) but no valid uniqueness index "
-                f"could be loaded (resolved path: {uq_path!r}).\n"
-                "  • For a batch/metagenome run it is auto-built at "
-                "<last_db_prefix>.uniqueness.db — check the build stage succeeded.\n"
-                "  • Or pass --uniqueness-index PATH to a SQLite index built by "
-                "tools/build_uniweight_index.py.\n"
-                "  • Do NOT pass nt_accession_index.tsv.gz (that is the accession lookup, "
-                "not a uniqueness index).\n"
-                "Refusing to run with UniqWeight silently disabled."
-            )
+    uq_con, uq_path = _resolve_uniweight_for_classify(args, sys.argv)
+    if uq_con is not None and getattr(args, "verbose", False):
+        from .builddb import read_uniqueness_meta
         _uq_meta = read_uniqueness_meta(uq_con)
-        if getattr(args, "verbose", False):
-            print(
-                f"[Fillet] UniqWeight index: {uq_path} "
-                f"(variant={_uq_meta.get('variant', 'unknown')}, "
-                f"rank={_uq_meta.get('diversity_rank', '?') or 'n/a'}, "
-                f"rows={_uq_meta.get('n_rows', '?')})",
-                file=sys.stderr,
-            )
-    else:
-        uq_path = None
+        print(
+            f"[Fillet] UniqWeight index: {uq_path} "
+            f"(variant={_uq_meta.get('variant', 'unknown')}, "
+            f"rank={_uq_meta.get('diversity_rank', '?') or 'n/a'}, "
+            f"rows={_uq_meta.get('n_rows', '?')})",
+            file=sys.stderr,
+        )
     dirichlet_alpha = float(getattr(args, "dirichlet_alpha", 0.0))
     damage_weight = float(getattr(args, "damage_weight", 0.0))
     if dirichlet_alpha > 0.0 or damage_weight > 0.0:
@@ -2423,7 +2461,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         use_shared_db=getattr(args, "use_shared_db", True),
         fossil_table=getattr(args, "fossil_table", None),
         uniqueness_index=getattr(args, "uniqueness_index", None),
-        no_uniweight=getattr(args, "no_uniweight", True),
+        no_uniweight=getattr(args, "no_uniweight", False),
         log_file=getattr(args, "log_file", None),
         verbose=True,
     )
@@ -2573,7 +2611,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         },
         mode=getattr(args, "mode", "auto"),
         uniqueness_index=getattr(args, "uniqueness_index", None),
-        no_uniweight=getattr(args, "no_uniweight", True),
+        no_uniweight=getattr(args, "no_uniweight", False),
     )
     return 0
 
@@ -2900,7 +2938,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         lca_overrides=global_lca_overrides,
         regional_taxa=getattr(args, "regional_taxa", None),
         uniqueness_index=getattr(args, "uniqueness_index", None),
-        no_uniweight=getattr(args, "no_uniweight", True),
+        no_uniweight=getattr(args, "no_uniweight", False),
         track_dropped_reads=getattr(args, "track_dropped_reads", False),
         yes=getattr(args, "yes", True),
         verbose=getattr(args, "verbose", True),

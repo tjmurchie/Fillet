@@ -1,0 +1,137 @@
+"""Tests for fillet.cli argparse defaults and UniqWeight resolution.
+
+UniqWeight is enabled by default across classify/metagenome/batch/
+batch-metagenome. `classify` (unlike metagenome/batch) never builds a DB
+itself, so `_resolve_uniweight_for_classify` must degrade gracefully to
+disabled when no index is found -- unless the user explicitly passed
+--uniqweight, in which case it should fail loudly rather than silently
+running without it (the exact silent-inertness bug that made UniqWeight
+never actually engage in earlier benchmark phases).
+"""
+from __future__ import annotations
+
+import argparse
+
+import pytest
+
+from fillet.cli import build_parser, _resolve_uniweight_for_classify
+
+
+def _parse(argv):
+    return build_parser().parse_args(argv)
+
+
+class TestQuickLcaOverrideDefaults:
+    def test_min_composite_authenticity_cli_default_is_020_not_code_default(self):
+        # relic_lca.py's own internal default is 0.0 -- only CLI invocations
+        # apply the stricter 0.20 (Phase 2 calibrated) value automatically.
+        ns = _parse(["classify", "--input", "x", "--outdir", "y", "--nodes", "z"])
+        assert ns.min_composite_authenticity == 0.20
+
+    def test_min_composite_authenticity_help_text_documents_the_cli_default(self):
+        # `--help` previously showed NO help text at all for this flag (or any
+        # of the other ~25 "quick RELIC-LCA overrides" flags), hiding the exact
+        # CLI-default-vs-code-default gap that made earlier benchmark phases
+        # believe a filter was inactive when the CLI had silently applied one.
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        help_text = subparsers["classify"].format_help()
+        assert "--min-composite-authenticity" in help_text
+        # Skip the first (usage-line) occurrence -- the actual help text sits
+        # under the second occurrence, in the argument-group listing below it.
+        idx = help_text.index("--min-composite-authenticity", help_text.index("--min-composite-authenticity") + 1)
+        snippet = help_text[idx:idx + 400]
+        assert "0.2" in snippet
+
+    def test_min_composite_authenticity_explicit_zero_disables(self):
+        ns = _parse([
+            "classify", "--input", "x", "--outdir", "y", "--nodes", "z",
+            "--min-composite-authenticity", "0",
+        ])
+        assert ns.min_composite_authenticity == 0.0
+
+
+class TestUniweightDefaultsEnabled:
+    def test_classify_defaults_enabled(self):
+        ns = _parse(["classify", "--input", "x", "--outdir", "y", "--nodes", "z"])
+        assert ns.no_uniweight is False
+
+    def test_metagenome_defaults_enabled(self):
+        ns = _parse(["metagenome", "--sample-id", "x", "--outdir", "y", "--nodes", "z"])
+        assert ns.no_uniweight is False
+
+    def test_batch_defaults_enabled(self):
+        ns = _parse(["batch"])
+        assert ns.no_uniweight is False
+
+    def test_batch_metagenome_defaults_enabled(self):
+        ns = _parse([
+            "batch-metagenome", "--samples", "x", "--shared-db-dir", "y", "--nodes", "z",
+        ])
+        assert ns.no_uniweight is False
+
+    def test_no_uniqweight_flag_disables(self):
+        ns = _parse([
+            "classify", "--input", "x", "--outdir", "y", "--nodes", "z", "--no-uniqweight",
+        ])
+        assert ns.no_uniweight is True
+
+    def test_explicit_uniqweight_flag_still_enables(self):
+        ns = _parse([
+            "classify", "--input", "x", "--outdir", "y", "--nodes", "z", "--uniqweight",
+        ])
+        assert ns.no_uniweight is False
+
+
+class TestResolveUniweightForClassify:
+    def test_disabled_returns_none(self):
+        args = argparse.Namespace(no_uniweight=True)
+        assert _resolve_uniweight_for_classify(args, []) == (None, None)
+
+    def test_implicit_default_with_no_index_degrades_gracefully(self, capsys):
+        # UniqWeight enabled by default, but no index resolvable and the
+        # user never typed --uniqweight -- must not raise, just warn.
+        args = argparse.Namespace(
+            no_uniweight=False, uniqueness_index=None,
+            blast_db_dir=None, last_db_prefix=None,
+        )
+        uq_con, uq_path = _resolve_uniweight_for_classify(args, ["fillet", "classify"])
+        assert uq_con is None
+        assert uq_path is None
+        assert "continuing with UniqWeight disabled" in capsys.readouterr().err
+
+    def test_explicit_request_with_no_index_raises(self):
+        args = argparse.Namespace(
+            no_uniweight=False, uniqueness_index=None,
+            blast_db_dir=None, last_db_prefix=None,
+        )
+        with pytest.raises(SystemExit, match="Refusing to run with UniqWeight silently disabled"):
+            _resolve_uniweight_for_classify(args, ["fillet", "classify", "--uniqweight"])
+
+    def test_explicit_request_with_invalid_index_path_raises(self, tmp_path):
+        bad = tmp_path / "not_sqlite.tsv.gz"
+        bad.write_bytes(b"\x1f\x8bnot a sqlite file")
+        args = argparse.Namespace(
+            no_uniweight=False, uniqueness_index=str(bad),
+            blast_db_dir=None, last_db_prefix=None,
+        )
+        with pytest.raises(SystemExit):
+            _resolve_uniweight_for_classify(args, ["fillet", "classify", "--uniweight"])
+
+    def test_valid_index_path_loads_successfully(self, tmp_path):
+        import sqlite3
+
+        index_path = tmp_path / "index.uniqueness.db"
+        con = sqlite3.connect(index_path)
+        con.execute("CREATE TABLE meta (key TEXT, value TEXT)")
+        con.execute("CREATE TABLE uniqueness (accession TEXT, window50 INTEGER, score REAL)")
+        con.commit()
+        con.close()
+
+        args = argparse.Namespace(
+            no_uniweight=False, uniqueness_index=str(index_path),
+            blast_db_dir=None, last_db_prefix=None,
+        )
+        uq_con, uq_path = _resolve_uniweight_for_classify(args, ["fillet", "classify"])
+        assert uq_con is not None
+        assert uq_path == str(index_path)
+        uq_con.close()

@@ -614,25 +614,33 @@ The chunk plan is saved to `chunk_plan.json` in the output directory, which allo
 
 ### 6.7 UniqWeight: The Uniqueness Index
 
-**What is UniqWeight?** UniqWeight (renamed from "UniWeight") is an **opt-in** feature. It is disabled by default — you must explicitly build the uniqueness index and pass it to the classifier (or pass `--uniqweight`, which auto-discovers the index from `--blast-db-dir`). When active, for every 50 bp window across every reference sequence in the database, it computes how unique that window is compared to all other sequences. A window with a uniqueness score of 1.0 is found only in one sequence in the entire database. A score near 0 means that window is shared by many sequences.
+**What is UniqWeight?** UniqWeight (renamed from "UniWeight") is **enabled by default** across
+`classify`/`metagenome`/`batch`/`batch-metagenome`. For every 50 bp window across every
+reference sequence in the database, it computes how unique that window is compared to all
+other sequences. A window with a uniqueness score of 1.0 is found only in one sequence in the
+entire database. A score near 0 means that window is shared by many sequences. Pass
+`--no-uniqweight` to disable it.
 
-**How to enable it:** The simplest path is `--uniqweight` alone — Fillet auto-builds the index
-alongside the LAST DB at `<last_db_prefix>.uniqueness.db` and auto-discovers it at classification
-time:
+**How it engages:** `fillet metagenome`/`fillet batch` auto-build the index alongside the LAST DB
+at `<last_db_prefix>.uniqueness.db` during the build stage and auto-discover it at classification
+time — no flag needed:
 ```bash
-fillet metagenome ... --uniqweight
+fillet metagenome ...   # UniqWeight builds and engages automatically
 ```
-To build or rebuild the index by hand (there is no `fillet` subcommand for this — it is a
-standalone script, not part of the CLI), use `tools/build_uniweight_index.py`:
+`fillet classify` never builds a DB itself, so if no index can be resolved (via
+`--uniqueness-index` or auto-discovery from `--blast-db-dir`/`--last-db-prefix`), it degrades
+gracefully to disabled and prints a note, rather than failing the run. To build or rebuild the
+index by hand (there is no `fillet` subcommand for this — it is a standalone script, not part
+of the CLI), use `tools/build_uniweight_index.py`:
 ```bash
 python tools/build_uniweight_index.py --fasta subset_db.fasta --output uniqueness.db
-fillet metagenome ... --uniqueness-index uniqueness.db --uniqweight
+fillet classify ... --uniqueness-index uniqueness.db
 ```
 **Do not** pass `nt_accession_index.tsv.gz` (built by `fillet build-nt-index`) to
 `--uniqueness-index` — that is a different file (an accession-to-genome-size lookup), and this
-exact mistake is the historical cause of UniqWeight's early "null result" (see below). When no
-`--uniqueness-index` is available, every hit defaults to `uniqueness_weight = 1.0` (no effect on
-scores).
+exact mistake is the historical cause of UniqWeight's early "null result" (see below). Passing
+`--uniqweight` explicitly with no resolvable index raises a hard error instead of silently
+degrading, since an explicit request should not silently no-op the way the historical bug did.
 
 **How it is built** (`build_uniqueness_index()` in `builddb.py`): The function iterates across all reference sequences, hashes every 50 bp window, and assigns lower uniqueness scores to windows that appear in many accessions. The index is stored as a compressed lookup table keyed by accession and start position.
 
@@ -646,7 +654,7 @@ Alignments to highly unique reference regions carry more weight; alignments to c
 
 **History — the original null result was a config bug, not a real test:** Early benchmarks reported that UniqWeight (then called "UniWeight") produced zero improvement in mixed-kingdom (bacteria + eukaryote + damage) scenarios, and that result was originally attributed to biology (conserved chloroplast loci shared equally by TP and FP plant taxa). That attribution was later found to be wrong: the benchmark runs had silently passed a plain gzip TSV file (`nt_accession_index.tsv.gz`) to `--uniqueness-index` instead of a proper SQLite uniqueness index. Fillet's non-SQLite-file handling degrades gracefully (every hit falls back to `uniqueness_weight = 1.0`, i.e. no-op) rather than erroring, so the feature was never actually engaged in those runs — it was not tested and found ineffective, it was simply never turned on.
 
-**Current status — redesigned around order-diversity weighting.** UniqWeight has since been redesigned so that per-window uniqueness is weighted by how many distinct taxonomic orders share that window, rather than treating all sharing sequences as equally uninformative (a window shared by 60 species within one genus is far less ambiguous than a window shared by species spread across 60 different orders). This order-diversity-weighted version is numerically validated to work and is engaged in the default recommended pipeline for mixed-kingdom benchmarks, built alongside the shared/per-sample LAST DB via `--uniqweight` on `fillet batch` and `fillet metagenome`. Specific FP-reduction figures for the redesigned version are tracked in the project benchmark notes rather than in this manual.
+**Current status — redesigned around order-diversity weighting, enabled by default.** UniqWeight has since been redesigned so that per-window uniqueness is weighted by how many distinct taxonomic orders share that window, rather than treating all sharing sequences as equally uninformative (a window shared by 60 species within one genus is far less ambiguous than a window shared by species spread across 60 different orders). This order-diversity-weighted version is numerically validated to work and is now the default for `fillet batch` and `fillet metagenome` (index auto-built alongside the shared/per-sample LAST DB) with no flag needed; pass `--no-uniqweight` to disable. Specific FP-reduction figures for the redesigned version are tracked in the project benchmark notes rather than in this manual.
 
 ### 6.8 Key Parameters for Stage 2
 
@@ -1055,7 +1063,7 @@ bits_factor = clamp((h.bitscore * h.uniqueness_weight) / max(max_bits, 1.0))
 
 A hit to a region that appears in many other reference sequences receives a uniqueness weight near 0; a hit to a region found only in one sequence receives a weight near 1. This downweights alignments to conserved loci and upweights alignments to taxon-specific regions.
 
-**History and current status:** Early benchmarks reported UniqWeight (then called "UniWeight") had zero effect on FP counts in mixed-kingdom scenarios. That result was a silent configuration bug, not a genuine test — the benchmark passed a plain gzip TSV file rather than a proper SQLite uniqueness index to `--uniqueness-index`, and Fillet's graceful-degradation handling for an unrecognised index file (`uniqueness_weight = 1.0` for every hit) meant the feature never actually engaged. UniqWeight has since been redesigned around order-diversity weighting (per-window uniqueness weighted by how many distinct taxonomic orders share the window, rather than raw sequence-sharing count) and is numerically validated to work; it is part of the default recommended pipeline for mixed-kingdom benchmarks via `--uniqweight`. It remains opt-in and adds moderate overhead (index lookup per hit).
+**History and current status:** Early benchmarks reported UniqWeight (then called "UniWeight") had zero effect on FP counts in mixed-kingdom scenarios. That result was a silent configuration bug, not a genuine test — the benchmark passed a plain gzip TSV file rather than a proper SQLite uniqueness index to `--uniqueness-index`, and Fillet's graceful-degradation handling for an unrecognised index file (`uniqueness_weight = 1.0` for every hit) meant the feature never actually engaged. UniqWeight has since been redesigned around order-diversity weighting (per-window uniqueness weighted by how many distinct taxonomic orders share the window, rather than raw sequence-sharing count) and is numerically validated to work; it is now enabled by default (index auto-built during `fillet batch`/`fillet metagenome`'s build stage). Pass `--no-uniqweight` to disable it; it adds moderate overhead (index lookup per hit).
 
 ### 8.13 Step 11: Blank/Negative Control Integration
 
