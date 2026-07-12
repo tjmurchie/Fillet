@@ -340,6 +340,7 @@ def write_viewer_sqlite(
             "max_damage_score": s.max_damage_score,
             "terminus_ct_5p": getattr(s, "terminus_ct_5p", 0.0),
             "terminus_ga_3p": getattr(s, "terminus_ga_3p", 0.0),
+            "mean_pident": getattr(s, "mean_pident", 0.0),
             "direct_weighted_reads": s.direct_weighted_reads,
             "mean_windows_per_ref": getattr(s, "mean_windows_per_ref", 0.0),
             "n_covered_windows": getattr(s, "n_covered_windows", 0),
@@ -862,6 +863,14 @@ class ViewerDB:
             if min_fl:
                 cur_min_fl = m.get("min_frag_len")
                 m["min_frag_len"] = min_fl if not cur_min_fl else min(cur_min_fl, min_fl)
+            # mean_pident: also a min-reduction (unlike the max()-based "most
+            # concerning" fields below) -- the weakest identity across samples
+            # is the more informative/conservative cross-sample summary for a
+            # sequence-similarity metric, not the strongest.
+            pident = metrics.get("mean_pident")
+            if pident:
+                cur_pident = m.get("mean_pident")
+                m["mean_pident"] = pident if not cur_pident else min(cur_pident, pident)
             for k in ["mean_posterior", "blank_fraction", "best_reference_breadth",
                       "mean_reference_breadth", "top_locus_fraction",
                       "mean_damage_score", "max_damage_score", "stack_concentration",

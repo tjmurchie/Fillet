@@ -14,8 +14,6 @@ from fillet.damage_plots import (
     select_top_taxa,
     taxon_damage_and_fld,
     taxon_coverage_profile,
-    taxon_mean_identity,
-    _identity_to_spoke_value,
     render_damage_fld_page,
     generate_damage_plots,
     DEFAULT_TOP_N,
@@ -24,11 +22,11 @@ from fillet.damage_plots import (
 )
 
 
-def _summary(taxid, name, tier, cum_hard, sample_id="s1"):
+def _summary(taxid, name, tier, cum_hard, sample_id="s1", mean_pident=0.0):
     return TaxonSummary(
         taxid=taxid, name=name, rank="species", sample_id=sample_id,
         direct_hard_reads=cum_hard, cumulative_hard_reads=cum_hard,
-        authenticity_tier=tier,
+        authenticity_tier=tier, mean_pident=mean_pident,
     )
 
 
@@ -230,40 +228,6 @@ class TestTaxonCoverageProfile:
         assert max(data["depth"]) == 20
 
 
-class TestTaxonMeanIdentity:
-    def test_no_matching_reads_returns_none(self):
-        assert taxon_mean_identity([], "s1", "9") is None
-
-    def test_averages_pident_across_matching_reads(self):
-        assignments = [
-            _ra("9", read_id="r1", best_pident=96.0),
-            _ra("9", read_id="r2", best_pident=98.0),
-        ]
-        assert taxon_mean_identity(assignments, "s1", "9") == pytest.approx(97.0)
-
-    def test_ignores_other_taxa_and_samples(self):
-        assignments = [
-            _ra("9", sample_id="s1", read_id="r1", best_pident=90.0),
-            _ra("10", sample_id="s1", read_id="r2", best_pident=50.0),  # different taxid
-            _ra("9", sample_id="s2", read_id="r3", best_pident=50.0),   # different sample
-        ]
-        assert taxon_mean_identity(assignments, "s1", "9") == pytest.approx(90.0)
-
-
-class TestIdentityToSpokeValue:
-    def test_floor_at_85_percent(self):
-        assert _identity_to_spoke_value(85.0) == 0.0
-        assert _identity_to_spoke_value(70.0) == 0.0  # clamped, not negative
-
-    def test_full_marks_at_100_percent(self):
-        assert _identity_to_spoke_value(100.0) == pytest.approx(1.0)
-
-    def test_high_identity_is_well_into_green_zone(self):
-        # 95% is the documented green-zone boundary calibration point.
-        assert _identity_to_spoke_value(95.0) == pytest.approx(0.667, abs=0.01)
-        assert _identity_to_spoke_value(98.0) > 0.667
-
-
 class TestRenderDamageFldPage:
     def test_returns_a_figure_with_one_row_per_taxon(self):
         summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
@@ -304,12 +268,12 @@ class TestRenderDamageFldPage:
         import matplotlib.pyplot as plt
         plt.close(fig)
 
-    def test_spoke_panel_includes_identity_when_provided(self):
-        summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
-        data = {
-            "ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40],
-            "spoke_values": [0.5] * 7, "mean_identity": 98.2,
-        }
+    def test_spoke_panel_includes_identity_by_default(self):
+        # No "spoke_values" key -> falls back to metrics_to_values(summary),
+        # which now always includes Identity (from TaxonSummary.mean_pident)
+        # as a real 8th spoke, shared with the GUI spider chart.
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10, mean_pident=98.2)
+        data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40]}
         fig = render_damage_fld_page([(summary, data)], "Test Page")
         ax_spoke = fig.axes[4]
         labels = [t.get_text() for t in ax_spoke.get_xticklabels()]
@@ -317,7 +281,10 @@ class TestRenderDamageFldPage:
         import matplotlib.pyplot as plt
         plt.close(fig)
 
-    def test_spoke_panel_omits_identity_when_not_provided(self):
+    def test_spoke_panel_omits_identity_for_legacy_7value_spoke_lists(self):
+        # A caller supplying an explicit 7-value spoke_values list (pre-Identity
+        # shape) still renders without crashing -- truncates the spoke names
+        # to match rather than indexing past the end of the list.
         summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
         data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40], "spoke_values": [0.5] * 7}
         fig = render_damage_fld_page([(summary, data)], "Test Page")

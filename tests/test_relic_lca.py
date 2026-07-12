@@ -277,6 +277,27 @@ def test_bovid_cluster_beats_isolated_dolphin():
     assert "conflicted" in a.status
 
 
+def test_mean_pident_computed_from_read_identity():
+    """TaxonSummary.mean_pident (reviewer-facing 'average read identity %',
+    used as the spider chart's Identity spoke) is the mean best_pident across
+    every read reaching a node -- same cumulative ancestor-rollup scope as
+    mean_damage_score/mean_posterior above it, not direct-only."""
+    from fillet.relic_lca import ReadAssignment
+
+    tax = _make_small_taxonomy()
+    assignments = [
+        ReadAssignment(f"r{i}", "s1", "7", "Bacillus anthracis", "species",
+                        1.0, 0.0, "assigned", "", 1, 1, "7", "Bacillus anthracis",
+                        100, pident, 1.0)
+        for i, pident in enumerate([96.0, 98.0, 97.0, 99.0, 95.0])
+    ]
+    rows = summarize_assignments(tax, assignments, config={"summary": {"min_direct_reads_for_output": 1}})
+    by_taxid = {r.taxid: r for r in rows}
+    assert by_taxid["7"].mean_pident == pytest.approx(97.0)
+    # Ancestor (family) rollup sees the same reads -> same mean.
+    assert by_taxid["6"].mean_pident == pytest.approx(97.0)
+
+
 def test_summary_flags_negative_controls():
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)

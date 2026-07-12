@@ -596,7 +596,7 @@ class _NodeItem(QGraphicsEllipseItem):
         self._search_match = False
         self._label_item: Optional[QGraphicsTextItem] = None
 
-        # Pre-compute spider spoke values (7 spokes matching spider_widget)
+        # Pre-compute spider spoke values (matches spider_widget's spoke set/order)
         m = layout_node.data.get("metrics") or {}
         self._spider_vals: List[float] = _spider_metrics_to_values(m)
 

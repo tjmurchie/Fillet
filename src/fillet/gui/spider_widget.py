@@ -2,12 +2,14 @@
 
 Read Evidence-weighted Likelihoods for Inferred Classification (RELIC-LCA).
 
-Renders 7 authenticity-evidence spokes for the currently selected taxon.
+Renders 8 authenticity-evidence spokes for the currently selected taxon.
 All values normalised to [0, 1].  A FULLY expanded chart = perfect evidence;
 small spokes = caution for that metric.  Each spoke wedge is independently
 coloured by its zone (green / amber / red), and spoke length encodes the value.
-TAC (Total Authenticity Composite) — the mean of all 7 spokes — is displayed
-and coloured by its own zone.
+TAC (Total Authenticity Composite) — the mean of the 7 non-Composite spokes
+(Composite is itself a blend of several of the others, so it's excluded from
+TAC's own average to avoid double-counting -- see authenticity_spokes.py) —
+is displayed and coloured by its own zone.
 """
 from __future__ import annotations
 
@@ -136,7 +138,21 @@ _SPOKES: List[Tuple[str, str, str]] = [
         "signature this composite exists to catch).\n"
         "Normalised: raw score / 0.8 → amber zone is typical for genuine taxa;\n"
         "green (>0.54) = strong evidence; red (<0.27) = investigate further.\n"
-        "Higher = more likely a genuine ancient detection."
+        "Higher = more likely a genuine ancient detection.\n"
+        "NOTE: Composite is a blend of several of the OTHER spokes here (breadth,\n"
+        "reads, damage, posterior, windows) plus Gini/SES (not shown separately) --\n"
+        "not an independent axis. TAC below excludes this spoke from its own\n"
+        "average for exactly that reason (see authenticity_spokes.py)."
+    ),
+    (
+        "Identity", "Idn",
+        "Mean percent identity (best_pident) across every read that reaches\n"
+        "this node -- pure sequence-similarity evidence, independent of\n"
+        "coverage/breadth/damage/posterior.\n"
+        "Norms: 85% → red floor, 95% → green-zone boundary, 100% → full.\n"
+        "Calibrated against confirmed spurious cross-mapping hits (cluster at\n"
+        "92-96% identity) vs. genuine TPs (typically ≥92-98%).\n"
+        "Higher = stronger sequence-level support for this exact assignment."
     ),
 ]
 N_SPOKES = len(_SPOKES)
@@ -150,7 +166,7 @@ _RINGS = [_ZONE_AMBER_THR, _ZONE_GREEN_THR, 1.00]
 # dependency) so damage_plots.py's static authentication panel can reuse the
 # exact same formulas without pulling in qtpy. Re-exported here so existing
 # callers of gui.spider_widget.metrics_to_values are unaffected.
-from ..authenticity_spokes import metrics_to_values  # noqa: E402
+from ..authenticity_spokes import metrics_to_values, tac_from_spoke_values  # noqa: E402
 
 
 # ── main widget ───────────────────────────────────────────────────────────────
@@ -160,8 +176,8 @@ class SpiderGraphWidget(QWidget):
 
     Each spoke wedge is independently coloured green / amber / red based on
     that metric's zone, and spoke length encodes the normalised value.
-    TAC (Total Authenticity Composite) — mean of all 7 spokes — is shown
-    below the title.
+    TAC (Total Authenticity Composite) — mean of the 7 non-Composite spokes —
+    is shown below the title.
 
     Use ``set_node(metrics)`` for a single taxon or
     ``set_nodes(list_of_metrics)`` for multi-selection (plots an average).
@@ -186,7 +202,9 @@ class SpiderGraphWidget(QWidget):
             "Each spoke wedge is coloured by its zone (green = good, amber = borderline, red = caution).",
             "Spoke length encodes the normalised value — a tiny blip means very low support.",
             "",
-            "TAC (Total Authenticity Composite): mean of all 7 spoke values.",
+            "TAC (Total Authenticity Composite): mean of the 7 non-Composite spoke",
+            "values (Composite is a blend of several of the others, so it's excluded",
+            "from TAC's own average to avoid double-counting them).",
             "  TAC ≥ 0.67 = green (strong overall evidence)",
             "  TAC 0.33–0.67 = amber (borderline)",
             "  TAC < 0.33 = red (weak evidence — treat with caution)",
@@ -263,7 +281,7 @@ class SpiderGraphWidget(QWidget):
         p.drawText(QPointF(4, 11), "RELIC-LCA")
 
         if self._values:
-            tac = sum(self._values) / len(self._values)
+            tac = tac_from_spoke_values(self._values)
             tac_col = _zone_solid(tac)
             p.setFont(QFont("Segoe UI", 7))
             p.setPen(tac_col)

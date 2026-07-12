@@ -7,11 +7,11 @@ Generates, for the top N most-supported taxa in a run, a 5-panel row:
   3. fragment-length distribution (green)
   4. reference coverage depth profile (teal) -- validates breadth of
      coverage and visually flags read-stacking on a single locus
-  5. authentication spoke chart -- the same 7-spoke authenticity scoring
+  5. authentication spoke chart -- the same 8-spoke authenticity scoring
      used by the GUI's spider chart (gui/spider_widget.py), so a taxon's
      overall evidence profile (damage, breadth, posterior, windows, reads,
-     blank-control, composite) is visible alongside its smile/FLD plots
-     without opening the GUI.
+     blank-control, composite, identity) is visible alongside its smile/FLD
+     plots without opening the GUI.
 
 Panels 1-3 match the visual design of Murchie et al.'s
 mapDamage_DamageFLD_Plots.R (Supplementary Code, A51 Bone Paper) but are
@@ -49,7 +49,7 @@ import dataclasses
 import json
 
 from .relic_lca import ReadAssignment, TaxonSummary, compute_damage_pattern
-from .authenticity_spokes import SPOKE_NAMES, metrics_to_values, zone_for
+from .authenticity_spokes import SPOKE_NAMES, metrics_to_values, tac_from_spoke_values, zone_for
 
 COL_CT = "#C0392B"   # 5' C->T (red)
 COL_GA = "#2980B9"   # 3' G->A (blue)
@@ -170,41 +170,6 @@ def taxon_damage_and_fld(
     }
 
 
-def taxon_mean_identity(
-    assignments: Sequence[ReadAssignment],
-    sample_id: str,
-    taxid: str,
-) -> Optional[float]:
-    """Mean best_pident (percent identity, 0-100) across reads directly
-    assigned to (sample_id, taxid) -- the reviewer-facing "average read
-    identity %" metric, not otherwise tracked on TaxonSummary itself (unlike
-    supplementary_report.py, which aggregates the same ReadAssignment.best_pident
-    field into a full-run TSV; this is the same statistic, computed narrowly
-    for one taxon's authentication panel).
-
-    Returns None when no read has a usable (nonzero) best_pident, e.g. reads
-    built without alignment-derived per-read fields.
-    """
-    pidents = [
-        a.best_pident for a in assignments
-        if a.sample_id == sample_id and a.assigned_taxid == taxid and a.best_pident
-    ]
-    if not pidents:
-        return None
-    return sum(pidents) / len(pidents)
-
-
-def _identity_to_spoke_value(pident: float) -> float:
-    """Normalise mean percent identity to a [0, 1] spoke value.
-
-    85% -> 0.0 (red zone floor; below this is not credible for a surviving
-    hit), 95% -> 0.67 (green-zone boundary), 100% -> 1.0. Calibrated against
-    relic_lca.py's own empirical notes: confirmed spurious cross-mapping hits
-    cluster at 92-96% identity, while genuine TPs are typically >=92-98%.
-    """
-    return max(0.0, min(1.0, (pident - 85.0) / 15.0))
-
-
 def taxon_coverage_profile(
     assignments: Sequence[ReadAssignment],
     sample_id: str,
@@ -310,24 +275,22 @@ def _render_spoke_panel(
     tac: Optional[float] = None,
     value_labels: Optional[List[str]] = None,
 ) -> None:
-    """Panel 5: authentication spoke chart -- the GUI's 7-spoke authenticity
-    scoring (authenticity_spokes.metrics_to_values) plus, when available, an
-    8th "Identity" spoke (mean percent-identity across the taxon's directly-
-    assigned reads -- not tracked by the GUI's spider chart, added here since
-    reviewers specifically look for a reported average alignment identity).
-    Rendered as a small radar/polar plot for direct visual/data consistency
-    with the GUI's 4th (Authentication) panel.
+    """Panel 5: authentication spoke chart -- the same 8-spoke authenticity
+    scoring used by the GUI's spider chart (authenticity_spokes.metrics_to_values:
+    Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite,
+    Identity), rendered as a small radar/polar plot for direct visual/data
+    consistency with the GUI's 4th (Authentication) panel.
 
     Each spoke is coloured independently by its OWN zone (green/amber/red,
     authenticity_spokes.zone_for()) rather than the whole shape sharing one
     colour driven only by the overall average -- a single weak spoke (e.g.
     Breadth) would otherwise be invisible inside an overall-green fill.
 
-    `tac` ("Total Authenticity Composite") is the mean of the 7 GUI spokes
-    specifically -- passed in explicitly (rather than recomputed as
-    mean(values)) so that adding the Identity spoke here never changes what
-    TAC means relative to the GUI's own spider chart. Falls back to
-    mean(values) when omitted (e.g. only the 7 GUI spokes are supplied).
+    `tac` ("Total Authenticity Composite") should be computed by the caller
+    via authenticity_spokes.tac_from_spoke_values() (excludes the Composite
+    spoke from its own average -- see that module for why) and passed in
+    explicitly. Falls back to a plain mean(values) when omitted, for callers
+    supplying a custom, non-standard spoke set.
     """
     import math
     import matplotlib.patheffects as pe
@@ -484,22 +447,23 @@ def render_damage_fld_page(
         # Panel 4: reference coverage depth profile
         _render_coverage_panel(ax_cov, data.get("coverage") or {})
 
-        # Panel 5: authentication spoke chart. TAC is always the mean of just
-        # the 7 GUI spokes, computed BEFORE the optional Identity spoke is
-        # appended, so TAC's meaning never depends on whether identity data
-        # happened to be available for this taxon.
+        # Panel 5: authentication spoke chart. metrics_to_values() already
+        # includes Identity (from TaxonSummary.mean_pident) as its own spoke,
+        # shared with the GUI spider chart -- no separate computation needed
+        # here. tac_from_spoke_values() excludes Composite from its own
+        # average (Composite is itself a blend of several other spokes; see
+        # authenticity_spokes.py) so TAC means the same thing everywhere.
         spoke_values = data.get("spoke_values")
         if spoke_values is None:
             spoke_values = metrics_to_values(dataclasses.asdict(summary))
-        tac = sum(spoke_values) / len(spoke_values) if spoke_values else 0.0
-        spoke_names = list(SPOKE_NAMES)
         spoke_values = list(spoke_values)
-        spoke_labels = [f"{v:.2f}" for v in spoke_values]
-        mean_identity = data.get("mean_identity")
-        if mean_identity is not None:
-            spoke_names.append("Identity")
-            spoke_values.append(_identity_to_spoke_value(mean_identity))
-            spoke_labels.append(f"{mean_identity:.1f}%")
+        tac = tac_from_spoke_values(spoke_values)
+        spoke_names = list(SPOKE_NAMES[:len(spoke_values)])
+        identity_idx = spoke_names.index("Identity") if "Identity" in spoke_names else None
+        spoke_labels = [
+            f"{summary.mean_pident:.1f}%" if i == identity_idx else f"{v:.2f}"
+            for i, v in enumerate(spoke_values)
+        ]
         _render_spoke_panel(ax_spoke, spoke_names, spoke_values, tac=tac, value_labels=spoke_labels)
 
     fig.tight_layout(rect=(0, 0, 1, 0.96))
@@ -546,7 +510,6 @@ def generate_damage_plots(
         row = taxon_damage_and_fld(assignments, s.sample_id, s.taxid, n_pos=n_pos)
         row["coverage"] = taxon_coverage_profile(assignments, s.sample_id, s.taxid)
         row["spoke_values"] = metrics_to_values(dataclasses.asdict(s))
-        row["mean_identity"] = taxon_mean_identity(assignments, s.sample_id, s.taxid)
         rows_data.append((s, row))
 
     outdir = Path(outdir)

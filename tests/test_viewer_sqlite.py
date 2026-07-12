@@ -170,6 +170,48 @@ def _find_node(tree, tid):
     return None
 
 
+class TestMeanPidentRoundTrip:
+    """mean_pident (the spider chart's Identity spoke, promoted from a
+    damage_plots.py-local computation to a real TaxonSummary field so the GUI
+    spider chart shows it too) must survive both the metrics_json write AND
+    payload()'s own separate cross-sample aggregation -- same bug class as
+    max_per_ref_ses/best_reference_span above (this is the exact write-side
+    gap those two entries warn every new field is at risk of)."""
+
+    def test_present_in_payload_metrics(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2")]
+        summary = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            mean_pident=97.5,
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [summary])
+        db = ViewerDB(db_path)
+        payload = db.payload()
+        node = _find_node(payload["tree"], "2")
+        assert node is not None
+        assert node["metrics"]["mean_pident"] == pytest.approx(97.5)
+
+    def test_cross_sample_aggregation_takes_the_minimum(self, tmp_path):
+        # The weakest identity across samples is the more conservative
+        # cross-sample summary for a sequence-similarity metric (unlike the
+        # max()-based "most concerning" convention used for damage/breadth).
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        summaries = [
+            TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S1", mean_pident=99.0),
+            TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S2", mean_pident=91.0),
+        ]
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, summaries)
+        db = ViewerDB(db_path)
+        payload = db.payload()
+        node = _find_node(payload["tree"], "2")
+        assert node is not None
+        assert node["metrics"]["mean_pident"] == pytest.approx(91.0)
+
+
 class TestRemainingMissingMetricsAggregation:
     """2026-07 audit finding (found while proactively fixing the root cause
     ahead of a GUI data-binding audit): 9 more TaxonSummary fields were

@@ -1,11 +1,21 @@
 """authenticity_spokes — shared, Qt-free authenticity-spoke normalisation.
 
-Single source of truth for the 7-spoke [Damage, Breadth, Posterior, Windows,
-Reads, Blank ctrl, Composite] authenticity scoring used by both the GUI's
-spider chart (gui/spider_widget.py) and the static per-taxon authentication
-panel in damage_plots.py. Split out of spider_widget.py so the latter (which
-has no Qt dependency, per its own module docstring) doesn't have to import
-qtpy just to reuse this normalisation logic.
+Single source of truth for the 8-spoke [Damage, Breadth, Posterior, Windows,
+Reads, Blank ctrl, Composite, Identity] authenticity scoring used by both the
+GUI's spider chart (gui/spider_widget.py) and the static per-taxon
+authentication panel in damage_plots.py. Split out of spider_widget.py so the
+latter (which has no Qt dependency, per its own module docstring) doesn't
+have to import qtpy just to reuse this normalisation logic.
+
+Composite is itself a weighted blend of several of the OTHER spokes (breadth,
+gini, reads, damage, SES, posterior, windows -- see
+relic_lca._composite_authenticity), not an independent evidence axis. TAC
+("Total Authenticity Composite", the one-number summary shown in both the GUI
+and the static panel) therefore deliberately EXCLUDES Composite from its own
+average via tac_from_spoke_values() -- including it would double-count those
+components a second time rather than add independent information. Composite
+is still shown as its own spoke (so the recombined score itself is visible),
+just not folded into TAC.
 """
 from __future__ import annotations
 
@@ -13,9 +23,13 @@ import math
 from typing import Dict, List, Optional
 
 SPOKE_NAMES: List[str] = [
-    "Damage", "Breadth", "Posterior", "Windows", "Reads", "Blank ctrl", "Composite",
+    "Damage", "Breadth", "Posterior", "Windows", "Reads", "Blank ctrl", "Composite", "Identity",
 ]
-SPOKE_SHORT: List[str] = ["Dmg", "Brd", "Post", "Win", "Rds", "Blk", "Comp"]
+SPOKE_SHORT: List[str] = ["Dmg", "Brd", "Post", "Win", "Rds", "Blk", "Comp", "Idn"]
+
+# Index of "Composite" within SPOKE_NAMES/the metrics_to_values() output --
+# excluded from tac_from_spoke_values()'s own average (see module docstring).
+COMPOSITE_SPOKE_INDEX = SPOKE_NAMES.index("Composite")
 
 # Zone thresholds (spoke fraction) -- above GREEN_THR = green zone, above
 # AMBER_THR (below GREEN_THR) = amber zone, below AMBER_THR = red zone.
@@ -32,9 +46,27 @@ def zone_for(v: float) -> str:
     return "red"
 
 
+def tac_from_spoke_values(values: List[float]) -> float:
+    """Total Authenticity Composite: mean of the spoke values, EXCLUDING the
+    Composite spoke itself (see module docstring for why)."""
+    others = [v for i, v in enumerate(values) if i != COMPOSITE_SPOKE_INDEX]
+    return sum(others) / len(others) if others else 0.0
+
+
+def identity_to_spoke_value(pident: float) -> float:
+    """Normalise mean percent identity (0-100) to a [0, 1] spoke value.
+
+    85% -> 0.0 (red-zone floor; below this is not credible for a surviving
+    hit), 95% -> 0.67 (green-zone boundary), 100% -> 1.0. Calibrated against
+    relic_lca.py's own empirical notes: confirmed spurious cross-mapping hits
+    cluster at 92-96% identity, while genuine TPs are typically >=92-98%.
+    """
+    return max(0.0, min(1.0, (pident - 85.0) / 15.0))
+
+
 def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[float]:
     """Convert a node metrics dict (TaxonSummary field names, e.g. from
-    dataclasses.asdict() or a metrics_json blob) to 7 normalised [0, 1] spoke
+    dataclasses.asdict() or a metrics_json blob) to 8 normalised [0, 1] spoke
     values, in SPOKE_NAMES order.
 
     terminus_ct: optional override (from a live per-position damage
@@ -64,6 +96,7 @@ def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[floa
     reads   = _best("direct_weighted_reads") or _best("direct_hard_reads")
     blank   = _best("blank_fraction")
     comp    = _best("composite_authenticity")
+    pident  = _best("mean_pident")
 
     # Damage spoke normalisation (three tiers, best available metric wins):
     #   1. Live pos-1 C->T (most precise; only available when a caller supplies one)
@@ -91,5 +124,10 @@ def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[floa
     v_blank  = max(0.0, min(1.0, 1.0 - blank))
     # Composite authenticity: normalised / 0.6 so that >=0.40 raw -> green zone.
     v_comp   = max(0.0, min(1.0, comp / 0.6))
+    # mean_pident defaults to 0.0 when absent (older files / no reads) -- that
+    # correctly floors to a red-zone Identity spoke rather than a misleading
+    # full/empty one, matching every other spoke's "no data = weakest zone"
+    # convention above.
+    v_identity = identity_to_spoke_value(pident) if pident > 0 else 0.0
 
-    return [v_dmg, v_breadth, v_post, v_windows, v_reads, v_blank, v_comp]
+    return [v_dmg, v_breadth, v_post, v_windows, v_reads, v_blank, v_comp, v_identity]

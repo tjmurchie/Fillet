@@ -226,6 +226,13 @@ class TaxonSummary:
     # Only populated when qseq/sseq was present in the BLAST output.
     terminus_ct_5p: float = 0.0
     terminus_ga_3p: float = 0.0
+    # Mean percent identity (best_pident, 0-100) across every read that reaches
+    # this node -- same cumulative (ancestor-rollup) scope as mean_damage_score/
+    # terminus_ct_5p/mean_posterior above, not direct-only: a genus/family node
+    # legitimately summarises "reads that landed somewhere in this subtree",
+    # unlike count-based fields (direct_hard_reads) where rollup would double-
+    # count a passthrough node's own evidence.
+    mean_pident: float = 0.0
     flags: str = ""
     # Normalized abundance (Item 17)
     reads_per_million: float = 0.0     # RPM (hard reads / total input reads × 1e6)
@@ -2162,6 +2169,9 @@ def summarize_assignments(
     cum_ga_sum: Dict[Tuple[str, str], float] = {}
     # Posterior-weighted sum of per-read mean_hit_uniqueness, for computing taxon-level mean.
     cum_uq_sum: Dict[Tuple[str, str], float] = {}
+    # Sum of per-read best_pident, for computing mean_pident (always available,
+    # unlike damage stats which need qseq/sseq -- accumulated for every read).
+    cum_pident_sum: Dict[Tuple[str, str], float] = {}
     # Count of direct reads where the best hit was a barcode locus (for barcode_fraction).
     direct_barcode: Dict[Tuple[str, str], int] = {}
     # Per-read read_len for directly-assigned reads (for fragment-length summary stats).
@@ -2216,6 +2226,7 @@ def summarize_assignments(
                 cum_ct_sum[akey] = cum_ct_sum.get(akey, 0.0) + a.damage_ct_5p
                 cum_ga_sum[akey] = cum_ga_sum.get(akey, 0.0) + a.damage_ga_3p
             cum_uq_sum[akey] = cum_uq_sum.get(akey, 0.0) + a.posterior * a.mean_hit_uniqueness
+            cum_pident_sum[akey] = cum_pident_sum.get(akey, 0.0) + a.best_pident
 
     rows: Dict[Tuple[str, str], TaxonSummary] = {}
     for (sample, taxid) in cum_hard:
@@ -2230,6 +2241,7 @@ def summarize_assignments(
         max_dmg = cum_dmg_max.get(key, 0.0)
         term_ct = cum_ct_sum.get(key, 0.0) / dmg_cnt if dmg_cnt > 0 else 0.0
         term_ga = cum_ga_sum.get(key, 0.0) / dmg_cnt if dmg_cnt > 0 else 0.0
+        mean_pident = cum_pident_sum.get(key, 0.0) / n_hard if n_hard > 0 else 0.0
         _W = 50  # bin width for SES calculation
         _ses = (max_50bp_bin * total_ref_len) / (ev_reads * _W) if ev_reads > 0 and total_ref_len > 0 else 0.0
         rows[key] = TaxonSummary(
@@ -2265,6 +2277,7 @@ def summarize_assignments(
             max_damage_score=max_dmg,
             terminus_ct_5p=term_ct,
             terminus_ga_3p=term_ga,
+            mean_pident=mean_pident,
             mean_hit_uniqueness=cum_uq_sum.get(key, post_sum) / post_sum if post_sum > 0 else 1.0,
             barcode_fraction=(
                 direct_barcode.get(key, 0) / direct_hard[key]
