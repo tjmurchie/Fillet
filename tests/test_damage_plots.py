@@ -13,6 +13,7 @@ from fillet.relic_lca import ReadAssignment, TaxonSummary
 from fillet.damage_plots import (
     select_top_taxa,
     taxon_damage_and_fld,
+    taxon_coverage_profile,
     render_damage_fld_page,
     generate_damage_plots,
     DEFAULT_TOP_N,
@@ -32,7 +33,8 @@ def _hit_json(qseq, sseq):
     return json.dumps([{"qseq": qseq, "sseq": sseq}])
 
 
-def _ra(taxid, sample_id="s1", read_id="r1", read_len=50, qseq=None, sseq=None):
+def _ra(taxid, sample_id="s1", read_id="r1", read_len=50, qseq=None, sseq=None,
+        best_subject_id="", best_sstart=None, best_send=None, best_slen=None):
     evidence = _hit_json(qseq or "A" * read_len, sseq or "A" * read_len)
     return ReadAssignment(
         read_id=read_id, sample_id=sample_id, assigned_taxid=taxid,
@@ -43,6 +45,8 @@ def _ra(taxid, sample_id="s1", read_id="r1", read_len=50, qseq=None, sseq=None):
         best_bitscore=100.0, best_pident=95.0, best_qcov=1.0,
         read_len=read_len,
         alignment_evidence_json=evidence,
+        best_subject_id=best_subject_id, best_sstart=best_sstart,
+        best_send=best_send, best_slen=best_slen,
     )
 
 
@@ -86,6 +90,68 @@ class TestSelectTopTaxa:
         assert DEFAULT_TOP_N == 20
 
 
+class TestSelectTopTaxaAssemblyCandidates:
+    """select_top_taxa(taxonomy=...) tops up the read-count selection with any
+    Tier A/B assembly-readiness candidate, even outside the top-N/max_tier cut
+    (see assembly_readiness.assess_candidates_from_summaries())."""
+
+    def _taxonomy(self):
+        from fillet.taxonomy import Taxonomy, Taxon
+        return Taxonomy(taxa={
+            "1": Taxon(taxid="1", parent="1", rank="root", name="root"),
+            "33208": Taxon(taxid="33208", parent="1", rank="kingdom", name="Metazoa"),
+            "9": Taxon(taxid="9", parent="33208", rank="species", name="Bison bison"),
+            "10": Taxon(taxid="10", parent="33208", rank="species", name="Canis lupus"),
+        })
+
+    def test_low_read_but_assembly_viable_taxon_is_added(self):
+        # "10" is excluded from the top-N-by-reads/max_tier pass (tier 5, below
+        # max_tier=3) but has enough reads/windows/stk to be a Tier A/B mito
+        # assembly candidate, and must still be topped up into the selection.
+        top_read_taxon = TaxonSummary(
+            taxid="9", name="Bison bison", rank="species", sample_id="s1",
+            direct_hard_reads=500, cumulative_hard_reads=500, authenticity_tier=1,
+        )
+        assembly_only_taxon = TaxonSummary(
+            taxid="10", name="Canis lupus", rank="species", sample_id="s1",
+            direct_hard_reads=60, cumulative_hard_reads=60, authenticity_tier=5,
+            n_covered_windows=10, stack_concentration=0.1,
+        )
+        summaries = [top_read_taxon, assembly_only_taxon]
+
+        without_taxonomy = select_top_taxa(summaries, top_n=1, max_tier=3)
+        assert [s.taxid for s in without_taxonomy] == ["9"]
+
+        with_taxonomy = select_top_taxa(
+            summaries, top_n=1, max_tier=3, taxonomy=self._taxonomy(),
+        )
+        assert {s.taxid for s in with_taxonomy} == {"9", "10"}
+
+    def test_no_assembly_candidates_leaves_selection_unchanged(self):
+        summary = TaxonSummary(
+            taxid="9", name="Bison bison", rank="species", sample_id="s1",
+            direct_hard_reads=1, cumulative_hard_reads=1, authenticity_tier=1,
+        )
+        selected = select_top_taxa([summary], top_n=5, taxonomy=self._taxonomy())
+        assert [s.taxid for s in selected] == ["9"]
+
+    def test_include_assembly_candidates_false_disables_topup(self):
+        top_read_taxon = TaxonSummary(
+            taxid="9", name="Bison bison", rank="species", sample_id="s1",
+            direct_hard_reads=500, cumulative_hard_reads=500, authenticity_tier=1,
+        )
+        assembly_only_taxon = TaxonSummary(
+            taxid="10", name="Canis lupus", rank="species", sample_id="s1",
+            direct_hard_reads=60, cumulative_hard_reads=60, authenticity_tier=5,
+            n_covered_windows=10, stack_concentration=0.1,
+        )
+        selected = select_top_taxa(
+            [top_read_taxon, assembly_only_taxon], top_n=1, max_tier=3,
+            taxonomy=self._taxonomy(), include_assembly_candidates=False,
+        )
+        assert [s.taxid for s in selected] == ["9"]
+
+
 class TestTaxonDamageAndFld:
     def test_only_matching_sample_and_taxid_included(self):
         assignments = [
@@ -121,12 +187,51 @@ class TestTaxonDamageAndFld:
         assert len(data["ct_5p"]) == DEFAULT_N_POS  # taxon_damage_and_fld's own default n_pos
 
 
+class TestTaxonCoverageProfile:
+    def test_no_matching_reads_returns_empty_profile(self):
+        data = taxon_coverage_profile([], "s1", "9")
+        assert data["accession"] == ""
+        assert data["depth"] == []
+        assert data["breadth_pct"] == 0.0
+
+    def test_reads_without_coordinates_are_ignored(self):
+        assignments = [_ra("9", read_id="r1", read_len=40)]  # no best_subject_id/sstart/send/slen
+        data = taxon_coverage_profile(assignments, "s1", "9")
+        assert data["accession"] == ""
+
+    def test_picks_most_common_accession_as_primary(self):
+        assignments = [
+            _ra("9", read_id="r1", best_subject_id="ACC_A", best_sstart=1, best_send=10, best_slen=100),
+            _ra("9", read_id="r2", best_subject_id="ACC_A", best_sstart=20, best_send=30, best_slen=100),
+            _ra("9", read_id="r3", best_subject_id="ACC_B", best_sstart=1, best_send=10, best_slen=50),
+        ]
+        data = taxon_coverage_profile(assignments, "s1", "9", n_bins=100)
+        assert data["accession"] == "ACC_A"
+        assert data["n_reads"] == 2
+
+    def test_full_coverage_reports_100_percent_breadth(self):
+        assignments = [
+            _ra("9", read_id="r1", best_subject_id="ACC_A", best_sstart=1, best_send=100, best_slen=100),
+        ]
+        data = taxon_coverage_profile(assignments, "s1", "9", n_bins=10)
+        assert data["breadth_pct"] == pytest.approx(100.0)
+
+    def test_stacked_reads_show_narrow_breadth(self):
+        assignments = [
+            _ra("9", read_id=f"r{i}", best_subject_id="ACC_A", best_sstart=1, best_send=5, best_slen=1000)
+            for i in range(20)
+        ]
+        data = taxon_coverage_profile(assignments, "s1", "9", n_bins=100)
+        assert data["breadth_pct"] < 5.0
+        assert max(data["depth"]) == 20
+
+
 class TestRenderDamageFldPage:
     def test_returns_a_figure_with_one_row_per_taxon(self):
         summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
         data = {"ct_5p": [0.2, 0.1, 0.05], "ga_3p": [0.2, 0.1, 0.05], "lengths": [40, 50, 60]}
         fig = render_damage_fld_page([(summary, data)], "Test Page")
-        assert len(fig.axes) == 3  # 1 row x 3 panels
+        assert len(fig.axes) == 5  # 1 row x 5 panels
         import matplotlib.pyplot as plt
         plt.close(fig)
 
@@ -134,7 +239,7 @@ class TestRenderDamageFldPage:
         summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
         data = {"ct_5p": [0.2, 0.1], "ga_3p": [0.2, 0.1], "lengths": []}
         fig = render_damage_fld_page([(summary, data)], "Test Page")
-        assert len(fig.axes) == 3
+        assert len(fig.axes) == 5
         import matplotlib.pyplot as plt
         plt.close(fig)
 
@@ -144,7 +249,23 @@ class TestRenderDamageFldPage:
             (_summary("10", "B", tier=1, cum_hard=5), {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [50]}),
         ]
         fig = render_damage_fld_page(rows, "Test Page")
-        assert len(fig.axes) == 6  # 2 rows x 3 panels
+        assert len(fig.axes) == 10  # 2 rows x 5 panels
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+
+    def test_missing_coverage_data_renders_placeholder_not_a_crash(self):
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
+        data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40], "coverage": {}}
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        assert len(fig.axes) == 5
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+
+    def test_missing_spoke_values_falls_back_to_computing_from_summary(self):
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
+        data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40]}  # no spoke_values key
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        assert len(fig.axes) == 5
         import matplotlib.pyplot as plt
         plt.close(fig)
 

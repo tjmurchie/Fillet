@@ -146,77 +146,11 @@ _RINGS = [_ZONE_AMBER_THR, _ZONE_GREEN_THR, 1.00]
 
 
 # ── normalisation ─────────────────────────────────────────────────────────────
-
-def metrics_to_values(m: dict, terminus_ct: float = None) -> List[float]:
-    """Convert a node metrics dict to 7 normalised [0, 1] spoke values.
-
-    Larger spoke = better evidence.  Zone thresholds:
-      0.33 = amber/yellow (borderline)
-      0.67 = green (good evidence)
-
-    terminus_ct: optional override (from live DmgWorker pos-1 result) for the
-    Damage spoke.  When None, uses terminus_ct_5p from the metrics dict if
-    present (pre-computed 5-pos-average), else falls back to mean_damage_score.
-    """
-    m = m or {}
-
-    # Fall back to per-sample values when the top-level aggregate is missing.
-    def _best(key: str) -> float:
-        v = float(m.get(key) or 0)
-        if v == 0:
-            by_s = m.get("by_sample") or {}
-            vals = [float((sm or {}).get(key) or 0) for sm in by_s.values()]
-            v = max(vals) if vals else 0
-        return v
-
-    dmg     = _best("mean_damage_score")
-    breadth = _best("best_reference_breadth")
-    post    = _best("mean_posterior")
-    windows = _best("mean_windows_per_ref")
-    # Prefer direct_weighted_reads; fall back to direct_hard_reads for older files.
-    # Do NOT fall further back to "hard_reads" -- that field is
-    # cumulative_hard_reads (relic_lca.py rolls this up to include every
-    # descendant's reads too), not a schema-compatible direct-reads count.
-    # An LCA-collapsed ancestor node with zero reads assigned directly to it
-    # would otherwise show a maxed-out Reads spoke driven entirely by
-    # descendant reads it has no direct evidence for (2026-07 audit finding,
-    # same bug class already fixed in assembly_readiness.py/krona_panel.py).
-    reads   = _best("direct_weighted_reads") or _best("direct_hard_reads")
-    blank   = _best("blank_fraction")
-    comp    = _best("composite_authenticity")
-
-    # Damage spoke normalisation (three tiers, best available metric wins):
-    #   1. DmgWorker pos-1 CT (most precise; only available after Damage panel loads)
-    #      Norms: 5% pos-1 = amber, 15% = green, 22.5% = full.
-    #   2. Pre-computed terminus_ct_5p (5-pos average; always in v0.9+ files)
-    #      Norms: 2% = amber (≈3% pos-1), 5% = green (≈8%), 10% = full (≈15%).
-    #   3. mean_damage_score fallback for old files without terminus_ct_5p.
-    #      Norms: 1.6% = amber, 3.3% = green, 5% = full.
-    if terminus_ct is not None:
-        v_dmg = min(terminus_ct / 0.225, 1.0)
-    else:
-        tc = _best("terminus_ct_5p")
-        if tc > 0:
-            v_dmg = min(tc / 0.10, 1.0)   # 10% 5-pos-avg (≈15% pos-1) = full spoke
-        else:
-            v_dmg = min(dmg / 0.05, 1.0)
-    v_breadth = max(0.0, min(1.0, breadth))
-    v_post    = max(0.0, min(1.0, post))
-    # Windows (mean_windows_per_ref) on log scale — 5+ = green zone (0.67):
-    #   1 window → 0.30 (red zone)  3 windows → 0.60 (amber)  5+ windows → green
-    v_windows = min(math.log1p(windows) / math.log1p(10.0), 1.0)
-    # Reads (direct_weighted_reads) on log scale: 1 000 reads = 1.0
-    # Phase 2 calibration: lowered saturation from 10,000 → 1,000 (median genuine aDNA TP
-    # has ~373 direct reads; 10k was 27× too high, leaving most real taxa in amber zone).
-    #   10 reads → 0.28 (red)  100 reads → 0.57 (amber)  1 000+ reads → green
-    v_reads  = min(math.log1p(reads) / math.log1p(1000), 1.0)
-    v_blank  = max(0.0, min(1.0, 1.0 - blank))
-    # Composite authenticity: normalised / 0.6 so that ≥0.40 raw → green zone.
-    # Phase 2: divisor lowered 0.8→0.6 reflecting recalibrated weights (breadth+reads dominant;
-    # typical genuine TP composite now centres ~0.45–0.55 raw with new weights).
-    v_comp   = max(0.0, min(1.0, comp / 0.6))
-
-    return [v_dmg, v_breadth, v_post, v_windows, v_reads, v_blank, v_comp]
+# The actual [0,1] spoke normalisation lives in authenticity_spokes.py (no Qt
+# dependency) so damage_plots.py's static authentication panel can reuse the
+# exact same formulas without pulling in qtpy. Re-exported here so existing
+# callers of gui.spider_widget.metrics_to_values are unaffected.
+from ..authenticity_spokes import metrics_to_values  # noqa: E402
 
 
 # ── main widget ───────────────────────────────────────────────────────────────

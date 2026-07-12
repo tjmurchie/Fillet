@@ -63,6 +63,7 @@ __all__ = [
     "SiblingAlternative",
     "CompetitiveGroup",
     "get_assembly_candidates",
+    "assess_candidates_from_summaries",
     "format_candidates_table",
     "TIER_DESCRIPTIONS",
     "GENOME_TYPE_SIZES",
@@ -293,6 +294,86 @@ def get_assembly_candidates(
 
     finally:
         con.close()
+
+
+class _LiveTaxonomyAdapter:
+    """Duck-types the {taxid: (name, rank, parent_taxid)} dict that
+    _kingdom_from_taxon_map()/_get_genus_taxid()/_assess_taxon() expect, backed
+    by a live Taxonomy object (taxonomy.py) instead of rows read back from a
+    .fillet SQLite file. Lets in-process callers (e.g. damage_plots.py, during
+    the same run that produces `summaries`, before any .fillet file exists)
+    reuse the exact same tiering logic as get_assembly_candidates().
+    """
+
+    def __init__(self, taxonomy) -> None:
+        self._tax = taxonomy
+
+    def get(self, taxid, default=None):
+        if not self._tax.exists(taxid):
+            return default
+        return (self._tax.name(taxid), self._tax.rank(taxid), self._tax.parent(taxid))
+
+
+def _primary_accessions_from_assignments(assignments) -> Dict[str, str]:
+    """In-memory equivalent of _load_primary_accessions() for callers that
+    already hold a List[ReadAssignment] in process (ReadAssignment.best_subject_id
+    is a flat field here, unlike the SQLite path's payload_json blob)."""
+    from collections import Counter
+
+    counts: Dict[str, Counter] = {}
+    for a in assignments:
+        if not a.assigned_taxid or a.assigned_taxid == "0":
+            continue
+        acc = getattr(a, "best_subject_id", "") or ""
+        if acc:
+            counts.setdefault(a.assigned_taxid, Counter())[acc] += 1
+    return {taxid: ctr.most_common(1)[0][0] for taxid, ctr in counts.items() if ctr}
+
+
+def assess_candidates_from_summaries(
+    summaries: List,
+    taxonomy,
+    ref_mode: str = "",
+    thresholds: Optional[Dict] = None,
+    assignments: Optional[List] = None,
+) -> List[AssemblyCandidate]:
+    """In-process equivalent of get_assembly_candidates() that works directly
+    off a pipeline run's live TaxonSummary objects, without requiring a
+    .fillet SQLite file to already exist.
+
+    TaxonSummary's own field names (direct_weighted_reads, n_covered_windows,
+    stack_concentration, composite_authenticity, direct_conflicted_fraction,
+    median_frag_len, ...) are identical to the metrics_json keys _assess_taxon()
+    reads from the SQLite path, so dataclasses.asdict(summary) is a drop-in
+    `metrics` dict for that same function -- no duplicated tiering logic.
+    """
+    import dataclasses
+
+    thr = _merge_thresholds(thresholds)
+    taxon_map = _LiveTaxonomyAdapter(taxonomy)
+    primary_accs = _primary_accessions_from_assignments(assignments) if assignments else {}
+
+    candidates: List[AssemblyCandidate] = []
+    for s in summaries:
+        metrics = dataclasses.asdict(s)
+        cand = _assess_taxon(
+            taxid=s.taxid,
+            metrics=metrics,
+            taxon_map=taxon_map,
+            sample_id=s.sample_id,
+            ref_mode=ref_mode,
+            thr=thr,
+            acc_sizes={},
+            primary_acc=primary_accs.get(s.taxid),
+        )
+        if cand is not None:
+            candidates.append(cand)
+
+    _detect_competitive(candidates, taxon_map)
+
+    _tier_order = {"A": 0, "B": 1, "C": 2, "D": 3, "COMPETITIVE": 4, "?": 5}
+    candidates.sort(key=lambda c: (_tier_order.get(c.tier, 6), -c.direct_reads))
+    return candidates
 
 
 def format_candidates_table(

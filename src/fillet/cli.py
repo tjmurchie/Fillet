@@ -1911,6 +1911,8 @@ def cmd_classify(args: argparse.Namespace) -> int:
             prefix=args.prefix,
             top_n=getattr(args, "damage_plots_top_n", 20),
             max_tier=getattr(args, "damage_plots_max_tier", 3),
+            taxonomy=tax,
+            ref_mode=getattr(args, "ref_mode", "full"),
         )
         for _fmt, _paths in dmg_written.items():
             for _path in _paths:
