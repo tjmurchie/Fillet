@@ -238,10 +238,34 @@ def taxon_coverage_profile(
     }
 
 
-def _render_coverage_panel(ax, cov: Dict[str, object]) -> None:
+def _assembly_note_for_candidate(cand) -> str:
+    """One-line coverage-panel annotation from an assembly_readiness
+    AssemblyCandidate: assembly tier + primary reference, plus a
+    competitive-mapping warning when relevant. Empty for Tier C/D/"?"
+    candidates -- only A/B (viable-now/worth-attempting) are worth calling
+    out on the plot."""
+    if cand.tier not in ("A", "B"):
+        return ""
+    note = f"Tier {cand.tier} assembly candidate"
+    if cand.primary_accession:
+        note += f" — recommended reference: {cand.primary_accession}"
+    if cand.competitive_flag and cand.competitive_group:
+        others = [n for _, n, _ in cand.competitive_group.species if n != cand.taxon_name][:2]
+        if others:
+            note += f"\n⚡ competitive-map alongside: {', '.join(others)}"
+    return note
+
+
+def _render_coverage_panel(ax, cov: Dict[str, object], assembly_note: str = "") -> None:
     """Panel 4: reference coverage depth profile -- validates breadth of
     coverage across the primary reference and visually flags stacking
-    (a single tall spike vs. reads spread broadly)."""
+    (a single tall spike vs. reads spread broadly).
+
+    assembly_note: optional extra title line (assembly_readiness.py's tier/
+    competitive-mapping verdict for this taxon's primary accession -- see
+    generate_damage_plots()), shown only when the taxon is an assembly
+    candidate.
+    """
     depth = cov.get("depth") or []
     if not depth:
         ax.text(0.5, 0.5, "No coordinate data available", ha="center", va="center",
@@ -260,11 +284,13 @@ def _render_coverage_panel(ax, cov: Dict[str, object]) -> None:
     if mean_depth > 0:
         ax.axhline(mean_depth, color="#888888", linewidth=0.8, linestyle="--")
     acc = cov.get("accession", "")
-    ax.set_title(
+    title = (
         f"Reference Coverage — {acc}\n"
-        f"breadth {cov.get('breadth_pct', 0.0):.0f}%  peak {peak_depth}×  mean {mean_depth:.1f}×",
-        fontsize=8, loc="left",
+        f"breadth {cov.get('breadth_pct', 0.0):.0f}%  peak {peak_depth}×  mean {mean_depth:.1f}×"
     )
+    if assembly_note:
+        title += f"\n{assembly_note}"
+    ax.set_title(title, fontsize=8, loc="left")
     ax.set_xlabel("Position along reference (binned)", fontsize=7)
     ax.set_ylabel("Read depth", fontsize=7)
     ax.set_xlim(1, len(depth))
@@ -457,7 +483,7 @@ def render_damage_fld_page(
         ax_fld.tick_params(labelsize=6)
 
         # Panel 4: reference coverage depth profile
-        _render_coverage_panel(ax_cov, data.get("coverage") or {})
+        _render_coverage_panel(ax_cov, data.get("coverage") or {}, assembly_note=data.get("assembly_note", ""))
 
         # Panel 5: authentication spoke chart. metrics_to_values() already
         # includes Identity (from TaxonSummary.mean_pident/mean_qcov) and
@@ -519,11 +545,28 @@ def generate_damage_plots(
     if not top_taxa:
         return {}
 
+    # Recommended-reference/assembly-tier annotation for the coverage panel,
+    # when a taxonomy is available -- reuses assembly_readiness.py's own
+    # tiering rather than recomputing anything.
+    assembly_notes_by_taxid: Dict[str, str] = {}
+    if taxonomy is not None:
+        from .assembly_readiness import assess_candidates_from_summaries
+        try:
+            cands = assess_candidates_from_summaries(
+                summaries, taxonomy, ref_mode=ref_mode, assignments=assignments,
+            )
+            assembly_notes_by_taxid = {
+                c.taxon_id: _assembly_note_for_candidate(c) for c in cands
+            }
+        except Exception:
+            assembly_notes_by_taxid = {}
+
     rows_data = []
     for s in top_taxa:
         row = taxon_damage_and_fld(assignments, s.sample_id, s.taxid, n_pos=n_pos)
         row["coverage"] = taxon_coverage_profile(assignments, s.sample_id, s.taxid)
         row["spoke_values"] = metrics_to_values(dataclasses.asdict(s))
+        row["assembly_note"] = assembly_notes_by_taxid.get(s.taxid, "")
         rows_data.append((s, row))
 
     outdir = Path(outdir)

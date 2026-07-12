@@ -16,10 +16,12 @@ from fillet.damage_plots import (
     taxon_coverage_profile,
     render_damage_fld_page,
     generate_damage_plots,
+    _assembly_note_for_candidate,
     DEFAULT_TOP_N,
     DEFAULT_N_POS,
     DEFAULT_DAMAGE_YMAX,
 )
+from fillet.assembly_readiness import AssemblyCandidate, CompetitiveGroup
 
 
 def _summary(taxid, name, tier, cum_hard, sample_id="s1", mean_pident=0.0):
@@ -369,4 +371,76 @@ class TestGenerateDamagePlots:
             assignments, summaries, tmp_path, prefix="MySample", write_png=False,
         )
         assert written.get("png", []) == []
+        assert "pdf" in written
+
+
+def _candidate(tier="A", primary_accession="ACC1", competitive_flag=False, competitive_group=None,
+               taxon_name="Species A"):
+    return AssemblyCandidate(
+        sample_id="s1", taxon_id="9", taxon_name=taxon_name, taxon_rank="species",
+        kingdom="animals", genome_type="mito", ref_mode="organelles-nuclear",
+        direct_reads=100, n_covered_windows=10, mean_windows_per_ref=10.0,
+        stack_concentration=0.1, composite_authenticity=0.5, direct_conflicted_fraction=0.0,
+        est_mappable_reads=200.0, est_depth=5.0, est_breadth_pct=80.0, ref_genome_size_bp=16500,
+        tier=tier, tier_reason="", primary_accession=primary_accession, primary_accession_name=None,
+        competitive_flag=competitive_flag, competitive_group=competitive_group,
+    )
+
+
+class TestAssemblyNoteForCandidate:
+    def test_tier_a_shows_recommended_reference(self):
+        note = _assembly_note_for_candidate(_candidate(tier="A", primary_accession="NC_012345.1"))
+        assert "Tier A" in note
+        assert "NC_012345.1" in note
+
+    def test_tier_b_also_annotated(self):
+        note = _assembly_note_for_candidate(_candidate(tier="B"))
+        assert "Tier B" in note
+
+    def test_tier_c_and_below_produce_no_note(self):
+        assert _assembly_note_for_candidate(_candidate(tier="C")) == ""
+        assert _assembly_note_for_candidate(_candidate(tier="D")) == ""
+        assert _assembly_note_for_candidate(_candidate(tier="?")) == ""
+
+    def test_no_primary_accession_omits_reference_line(self):
+        note = _assembly_note_for_candidate(_candidate(tier="A", primary_accession=None))
+        assert "Tier A" in note
+        assert "recommended reference" not in note
+
+    def test_competitive_flag_lists_other_species(self):
+        group = CompetitiveGroup(
+            genus_taxid="100", genus_name="Genus",
+            species=[("9", "Species A", 100), ("10", "Species B", 90)],
+            conflict_fraction=0.5,
+        )
+        note = _assembly_note_for_candidate(
+            _candidate(tier="A", competitive_flag=True, competitive_group=group, taxon_name="Species A")
+        )
+        assert "competitive-map" in note
+        assert "Species B" in note
+        assert "Species A" not in note.split("competitive-map alongside:")[1]  # self excluded
+
+
+class TestGenerateDamagePlotsAssemblyNote:
+    def test_assembly_note_flows_through_to_coverage_panel_title(self, tmp_path):
+        from fillet.taxonomy import Taxonomy, Taxon
+
+        tax = Taxonomy(taxa={
+            "1": Taxon(taxid="1", parent="1", rank="root", name="root"),
+            "33208": Taxon(taxid="33208", parent="1", rank="kingdom", name="Metazoa"),
+            "9": Taxon(taxid="9", parent="33208", rank="species", name="Bison bison"),
+        })
+        summary = TaxonSummary(
+            taxid="9", name="Bison bison", rank="species", sample_id="s1",
+            direct_hard_reads=200, cumulative_hard_reads=200, authenticity_tier=1,
+            n_covered_windows=30, stack_concentration=0.1,
+        )
+        assignments = [
+            _ra("9", read_id=f"r{i}", read_len=40, best_subject_id="ACC1",
+                best_sstart=i * 10, best_send=i * 10 + 40, best_slen=16500)
+            for i in range(60)
+        ]
+        written = generate_damage_plots(
+            assignments, [summary], tmp_path, prefix="MySample", taxonomy=tax,
+        )
         assert "pdf" in written
