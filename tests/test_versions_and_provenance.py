@@ -403,3 +403,42 @@ class TestExportUnassigned:
         from fillet.cli import cmd_export_unassigned
         rc = cmd_export_unassigned(args)
         assert rc == 1
+
+    def test_works_against_zip_format_fillet(self, tmp_path):
+        """A .fillet file may be a Phase-B zip container, not raw SQLite
+        (viewer_sqlite.py's _wrap_sqlite_in_zip/_detect_fillet_fmt). This
+        command used a bare sqlite3.connect() and crashed with
+        "file is not a database" on any zip-format .fillet, unlike every
+        other read path (ViewerDB) which handles both transparently."""
+        import argparse
+        from fillet.viewer_sqlite import _wrap_sqlite_in_zip
+
+        sqlite_db = self._make_fillet(tmp_path)
+        zip_db = tmp_path / "zipped.fillet"
+        _wrap_sqlite_in_zip(sqlite_db, zip_db)
+
+        out = tmp_path / "out.tsv"
+        args = argparse.Namespace(db=str(zip_db), output=str(out), status=None, sample=None, max_reads=0)
+        from fillet.cli import cmd_export_unassigned
+        rc = cmd_export_unassigned(args)
+        assert rc == 0
+        lines = out.read_text().splitlines()
+        assert len(lines) == 3  # header + 2 unassigned reads, same as the sqlite-format test
+
+    def test_zip_format_temp_file_cleaned_up(self, tmp_path):
+        import argparse
+        import glob
+        import tempfile
+        from fillet.viewer_sqlite import _wrap_sqlite_in_zip
+
+        sqlite_db = self._make_fillet(tmp_path)
+        zip_db = tmp_path / "zipped.fillet"
+        _wrap_sqlite_in_zip(sqlite_db, zip_db)
+
+        before = set(glob.glob(str(Path(tempfile.gettempdir()) / "*fillet_tmp.db")))
+        out = tmp_path / "out.tsv"
+        args = argparse.Namespace(db=str(zip_db), output=str(out), status=None, sample=None, max_reads=0)
+        from fillet.cli import cmd_export_unassigned
+        cmd_export_unassigned(args)
+        after = set(glob.glob(str(Path(tempfile.gettempdir()) / "*fillet_tmp.db")))
+        assert after == before  # no leftover extracted temp DB

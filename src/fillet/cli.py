@@ -3191,6 +3191,7 @@ def cmd_export_unassigned(args: argparse.Namespace) -> int:
     import io
     import json as _json
     import sqlite3
+    from .viewer_sqlite import _detect_fillet_fmt, _extract_db_from_zip
 
     db_path = args.db
     if not Path(db_path).exists():
@@ -3203,7 +3204,16 @@ def cmd_export_unassigned(args: argparse.Namespace) -> int:
     sample_filter = getattr(args, "sample", None)
     max_reads = getattr(args, "max_reads", 0) or 0
 
-    con = sqlite3.connect(db_path)
+    # A .fillet file may be a raw SQLite file or a Phase-B zip container
+    # (see viewer_sqlite.py's zip-container helpers) -- ViewerDB already
+    # handles both transparently; this bare sqlite3.connect() didn't, and
+    # would raise "file is not a database" on any zip-format .fillet.
+    zip_cleanup = None
+    sqlite_path = db_path
+    if _detect_fillet_fmt(db_path) == "zip":
+        sqlite_path, zip_cleanup = _extract_db_from_zip(db_path)
+
+    con = sqlite3.connect(sqlite_path)
     con.row_factory = sqlite3.Row
 
     where_clauses = ["status != 'assigned'"]
@@ -3258,6 +3268,8 @@ def cmd_export_unassigned(args: argparse.Namespace) -> int:
         if getattr(args, "output", None):
             out_fh.close()
         con.close()
+        if zip_cleanup is not None:
+            zip_cleanup()
 
     if getattr(args, "output", None):
         print(f"[fillet export-unassigned] {n} reads → {args.output}", file=sys.stderr)
