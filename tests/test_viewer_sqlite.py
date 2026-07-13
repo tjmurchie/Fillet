@@ -25,7 +25,7 @@ import pytest
 
 from fillet.relic_lca import ReadAssignment, TaxonSummary
 from fillet.taxonomy import Taxonomy
-from fillet.viewer_sqlite import write_viewer_sqlite, ViewerDB
+from fillet.viewer_sqlite import write_viewer_sqlite, write_simulation_results_to_db, ViewerDB
 
 
 def _make_tax() -> Taxonomy:
@@ -518,3 +518,147 @@ class TestReadsChunkingDoesNotDropLaterChunks:
             f"990-taxid chunk it landed in via Python set-iteration order; "
             f"got top posteriors {sorted(posteriors, reverse=True)}"
         )
+
+
+# ── Phase D: --simulation persistence (simulation_truth/simulation_summary) ─
+
+def _sim_read_row(read_id, true_taxid, called_taxid, category="TP_exact",
+                   recall=1.0, divergence=0.0, tas=1.0):
+    return {
+        "read_id": read_id, "true_taxid": true_taxid, "called_taxid": called_taxid,
+        "category": category, "lineage_recall": recall, "lineage_divergence": divergence, "tas": tas,
+    }
+
+
+def _sim_taxon_row(taxid, name="Species S1", n_simulated=10, n_TP_exact=8, n_near_TP=0,
+                    n_pTP=0, n_FP_moderate=0, n_FP_severe=0, n_unclassified=2, n_TN=0,
+                    recall=0.8, divergence=0.0, mean_tas=0.8):
+    return {
+        "taxid": taxid, "name": name, "n_simulated": n_simulated, "n_TP_exact": n_TP_exact,
+        "n_near_TP": n_near_TP, "n_pTP": n_pTP, "n_FP_moderate": n_FP_moderate,
+        "n_FP_severe": n_FP_severe, "n_unclassified": n_unclassified, "n_TN": n_TN,
+        "recall": recall, "divergence": divergence, "mean_tas": mean_tas,
+    }
+
+
+class TestSimulationTablesAlwaysExist:
+    def test_tables_exist_even_when_simulation_never_used(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])
+        db = ViewerDB(db_path)
+        assert db._has_table("simulation_truth")
+        assert db._has_table("simulation_summary")
+        assert db.has_simulation_data() is False
+        assert db.simulation_summary() == {}
+        assert db.simulation_reads() == []
+
+
+class TestWriteViewerSqliteWithSimulationRows:
+    def test_simulation_rows_written_and_queryable(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        read_rows = [
+            _sim_read_row("r1", "2", "2"),
+            _sim_read_row("r2", "2", "0", category="unclassified", recall=0.0, tas=0.0),
+        ]
+        taxon_rows = [_sim_taxon_row("2")]
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1", simulation_read_rows=read_rows, simulation_taxon_rows=taxon_rows,
+        )
+        db = ViewerDB(db_path)
+        assert db.has_simulation_data() is True
+
+        reads = db.simulation_reads()
+        assert {r["read_id"] for r in reads} == {"r1", "r2"}
+        r1 = next(r for r in reads if r["read_id"] == "r1")
+        assert r1["category"] == "TP_exact"
+        assert r1["sample_id"] == "S1"
+
+        summary = db.simulation_summary()
+        assert summary["2"]["n_simulated"] == 10
+        assert summary["2"]["n_TP_exact"] == 8
+
+    def test_no_simulation_rows_leaves_tables_empty(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])
+        db = ViewerDB(db_path)
+        assert db.has_simulation_data() is False
+
+
+class TestSimulationSummaryFiltersAndAggregation:
+    def _db_with_two_samples(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "2", "2")],
+            simulation_taxon_rows=[_sim_taxon_row("2", n_simulated=10, n_TP_exact=8, n_unclassified=2, recall=0.8)],
+        )
+        # Retrofit a second sample's results into the SAME db, mirroring how
+        # write_simulation_results_to_db() would be used for a second run.
+        write_simulation_results_to_db(
+            db_path, "S2",
+            [_sim_read_row("r2", "2", "2")],
+            [_sim_taxon_row("2", n_simulated=20, n_TP_exact=10, n_unclassified=10, recall=0.5)],
+        )
+        return ViewerDB(db_path)
+
+    def test_filtered_by_sample_returns_only_that_sample(self, tmp_path):
+        db = self._db_with_two_samples(tmp_path)
+        s1 = db.simulation_summary(sample_id="S1")
+        assert s1["2"]["n_simulated"] == 10
+        s2 = db.simulation_summary(sample_id="S2")
+        assert s2["2"]["n_simulated"] == 20
+
+    def test_unfiltered_sums_counts_across_samples(self, tmp_path):
+        db = self._db_with_two_samples(tmp_path)
+        agg = db.simulation_summary()
+        assert agg["2"]["n_simulated"] == 30
+        assert agg["2"]["n_TP_exact"] == 18
+        assert agg["2"]["n_unclassified"] == 12
+        # recall recomputed from SUMMED counts, not naively averaged: (30-12)/30
+        assert agg["2"]["recall"] == pytest.approx(18 / 30)
+
+    def test_simulation_reads_filtered_by_true_taxid_and_sample(self, tmp_path):
+        db = self._db_with_two_samples(tmp_path)
+        reads = db.simulation_reads(taxid="2", sample_id="S2")
+        assert len(reads) == 1
+        assert reads[0]["read_id"] == "r2"
+
+
+class TestWriteSimulationResultsToDb:
+    def test_retrofits_into_existing_db_created_without_simulation_tables_populated(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])  # no simulation data yet
+        db = ViewerDB(db_path)
+        assert db.has_simulation_data() is False
+        db.close()
+
+        write_simulation_results_to_db(
+            db_path, "S1", [_sim_read_row("r1", "2", "2")], [_sim_taxon_row("2")],
+        )
+        db2 = ViewerDB(db_path)
+        assert db2.has_simulation_data() is True
+        assert db2.simulation_summary()["2"]["n_simulated"] == 10
+
+    def test_creates_tables_on_a_db_predating_the_feature_entirely(self, tmp_path):
+        # Simulates an OLD .fillet file written before simulation_truth/
+        # simulation_summary existed at all (no CREATE TABLE IF NOT EXISTS
+        # ever ran for them).
+        import sqlite3
+        db_path = tmp_path / "old.sqlite"
+        con = sqlite3.connect(str(db_path))
+        con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.commit()
+        con.close()
+
+        write_simulation_results_to_db(
+            db_path, "S1", [_sim_read_row("r1", "2", "2")], [_sim_taxon_row("2")],
+        )
+        db = ViewerDB(db_path)
+        assert db.has_simulation_data() is True

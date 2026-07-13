@@ -383,6 +383,51 @@ class TestScoreSimulationIntegration:
         assert len(rows) == 2  # only S1's 2 reads, S2's excluded by --sample
         assert all("NC_1.1:+:1:50:a/1" in r or "NC_2.1:+:1:50:b/1" in r for r in rows)
 
+    def test_fillet_db_input_with_sample_persists_into_db(self, tmp_path, capsys):
+        """Phase D: --sample scopes results to one sample_id, unambiguous
+        enough to persist into the .fillet database itself, not just TSVs."""
+        from fillet.viewer_sqlite import ViewerDB
+        db = tmp_path / "run.fillet"
+        self._make_fillet_db(db)
+        nt_idx = tmp_path / "nt_accession_index.tsv.gz"
+        self._write_nt_index(nt_idx)
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+
+        args = self._base_args(tmp_path, input=str(db), sample="S1", sim_nt_index=str(nt_idx),
+                                taxonomy_tsv=str(tax_tsv))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 0
+        captured = capsys.readouterr()
+        assert "Persisted simulation results into" in captured.out
+
+        viewer = ViewerDB(db)
+        assert viewer.has_simulation_data() is True
+        summary = viewer.simulation_summary(sample_id="S1")
+        assert summary  # non-empty
+
+    def test_fillet_db_input_without_sample_does_not_persist(self, tmp_path, capsys):
+        """No --sample means results span an unknown mix of samples (no
+        per-read sample attribution survives an unfiltered load) -- must NOT
+        guess a sample_id and write DB rows under the wrong key."""
+        from fillet.viewer_sqlite import ViewerDB
+        db = tmp_path / "run.fillet"
+        self._make_fillet_db(db)
+        nt_idx = tmp_path / "nt_accession_index.tsv.gz"
+        self._write_nt_index(nt_idx)
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+
+        args = self._base_args(tmp_path, input=str(db), sim_nt_index=str(nt_idx),
+                                taxonomy_tsv=str(tax_tsv))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 0
+        captured = capsys.readouterr()
+        assert "not persisted" in captured.out
+
+        viewer = ViewerDB(db)
+        assert viewer.has_simulation_data() is False
+
     def test_missing_input_returns_error(self, tmp_path):
         args = self._base_args(tmp_path, input=str(tmp_path / "nope.tsv"),
                                 sim_nt_index=str(tmp_path / "idx.tsv.gz"))
@@ -488,7 +533,7 @@ class TestInlineSimulationScoring:
             simulation=True, sim_nt_index=str(self._nt_index(tmp_path)),
             sim_min_resolution_fraction=0.5, prefix="S1",
         )
-        _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        result = _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
         reads_out = tmp_path / "S1.simulation_reads.tsv"
         summary_out = tmp_path / "S1.simulation_summary.tsv"
         assert reads_out.exists() and summary_out.exists()
@@ -496,13 +541,24 @@ class TestInlineSimulationScoring:
         captured = capsys.readouterr()
         assert "Wrote:" in captured.out
 
+        # Phase D: the return value feeds write_viewer_sqlite()'s DB
+        # persistence -- must match what was written to the TSVs, not just
+        # print success and discard the data.
+        assert result is not None
+        read_rows, taxon_rows = result
+        # Only NC_1.1's accession is in this fixture's nt_index (_nt_index()) --
+        # NC_2.1 never resolves, so ground truth only covers the first read.
+        assert {r["read_id"] for r in read_rows} == {"NC_1.1:+:1:50:a/1"}
+        assert len(taxon_rows) >= 1
+
     def test_missing_nt_index_warns_and_skips_without_crashing(self, tmp_path, capsys):
         from fillet.cli import _run_inline_simulation_scoring
         args = argparse.Namespace(
             simulation=True, sim_nt_index=None, sim_min_resolution_fraction=0.5, prefix="S1",
         )
-        _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        result = _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
         assert not (tmp_path / "S1.simulation_reads.tsv").exists()
+        assert result is None
         captured = capsys.readouterr()
         assert "WARNING" in captured.err
         assert "--simulation-nt-index" in captured.err
@@ -517,8 +573,9 @@ class TestInlineSimulationScoring:
             simulation=True, sim_nt_index=str(empty_idx),
             sim_min_resolution_fraction=0.5, prefix="S1",
         )
-        _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        result = _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
         assert not (tmp_path / "S1.simulation_reads.tsv").exists()
+        assert result is None
         captured = capsys.readouterr()
         assert "WARNING" in captured.err
         assert "scoring skipped for S1" in captured.err

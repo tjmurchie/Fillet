@@ -1816,7 +1816,7 @@ def _run_inline_simulation_scoring(
     assignments: "List[ReadAssignment]",
     tax: "Taxonomy",
     outdir: Path,
-) -> None:
+) -> "Optional[Tuple[List[Dict], List[Dict]]]":
     """The --simulation hook fired at the end of cmd_classify (and therefore
     every metagenome/batch/bmet run, all of which construct a classify_args
     Namespace and call cmd_classify internally).
@@ -1828,13 +1828,20 @@ def _run_inline_simulation_scoring(
     (printed to stderr, not swallowed) so a misconfigured --simulation run
     is never silently a no-op -- matching this project's established
     fail-loud-not-silent convention for ground-truth/weighting features.
+
+    Returns (read_rows, taxon_rows) -- the same row lists written to the TSVs
+    below -- so the caller can also persist them into the .fillet SQLite via
+    write_viewer_sqlite()'s simulation_read_rows/simulation_taxon_rows params
+    (Phase D). Returns None if scoring didn't run (missing index, unresolvable
+    ground truth) -- the caller must not write empty simulation tables in
+    that case, since that would look identical to "ran, found nothing."
     """
     sim_nt_index = getattr(args, "sim_nt_index", None)
     if not sim_nt_index:
         print("[Fillet] WARNING: --simulation requires --simulation-nt-index "
               "(path to nt_accession_index.tsv.gz) -- skipping simulation scoring.",
               file=sys.stderr)
-        return
+        return None
 
     from .simulation import (
         build_ground_truth_from_read_ids, load_dedup_dropped_ids, read_scores_to_rows,
@@ -1849,7 +1856,7 @@ def _run_inline_simulation_scoring(
     except ValueError as e:
         print(f"[Fillet] WARNING: --simulation scoring skipped for {args.prefix}: {e}",
               file=sys.stderr)
-        return
+        return None
 
     # True-negative accounting: reads dropped as PCR duplicates never reach
     # `assignments` at all, so they're invisible to the ground truth built
@@ -1877,15 +1884,18 @@ def _run_inline_simulation_scoring(
     sim_result = score_simulation(ground_truth, called_taxids, tax, dedup_dropped_ids=dedup_dropped_ids)
     sim_reads_path = outdir / f"{args.prefix}.simulation_reads.tsv"
     sim_summary_path = outdir / f"{args.prefix}.simulation_summary.tsv"
-    write_tsv(sim_reads_path, read_scores_to_rows(sim_result.scores),
+    read_rows = read_scores_to_rows(sim_result.scores)
+    taxon_rows = taxon_summaries_to_rows(sim_result.taxon_summaries)
+    write_tsv(sim_reads_path, read_rows,
               ["read_id", "true_taxid", "called_taxid", "category",
                "lineage_recall", "lineage_divergence", "tas"])
-    write_tsv(sim_summary_path, taxon_summaries_to_rows(sim_result.taxon_summaries),
+    write_tsv(sim_summary_path, taxon_rows,
               ["taxid", "name", "n_simulated", "n_TP_exact", "n_near_TP", "n_pTP",
                "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
                "divergence", "mean_tas"])
     print(f"[Fillet] Wrote: {sim_reads_path} ({sim_result.n_scored_reads} reads)")
     print(f"[Fillet] Wrote: {sim_summary_path} ({len(sim_result.taxon_summaries)} simulated taxa)")
+    return read_rows, taxon_rows
 
 
 def cmd_classify(args: argparse.Namespace) -> int:
@@ -2098,9 +2108,12 @@ def cmd_classify(args: argparse.Namespace) -> int:
 
     # --simulation: grade this run's own calls against ART/gargammel ground truth
     # (opt-in, off by default -- see 'fillet score-simulation' for the standalone
-    # post-hoc form of the same scoring).
+    # post-hoc form of the same scoring). sim_rows_for_db feeds write_viewer_sqlite()
+    # below (Phase D persistence) so results are queryable by the GUI without
+    # re-parsing the sidecar TSVs -- None when scoring didn't run at all.
+    sim_rows_for_db = None
     if getattr(args, "simulation", False):
-        _run_inline_simulation_scoring(args, assignments, tax, outdir)
+        sim_rows_for_db = _run_inline_simulation_scoring(args, assignments, tax, outdir)
 
     # Auto-generated mapDamage-style smile+FLD plots for the top authenticated taxa
     # (default on; see docs/PAPER_DRAFT.md-style A51 mapDamage_DamageFLD_Plots.R for
@@ -2126,10 +2139,14 @@ def cmd_classify(args: argparse.Namespace) -> int:
     if getattr(args, "sqlite_viewer", True):
         sqlite_path = outdir / f"{args.prefix}.fillet"
         _dark_tsv = outdir / "dark_taxids.tsv"
+        _sim_read_rows, _sim_taxon_rows = sim_rows_for_db if sim_rows_for_db else (None, None)
         write_viewer_sqlite(sqlite_path, tax, assignments, summaries,
                             nodes_dmp_path=getattr(args, "nodes", None),
                             deconvolution_rows=deconv_rows or None,
-                            dark_taxids_tsv=_dark_tsv if _dark_tsv.exists() else None)
+                            dark_taxids_tsv=_dark_tsv if _dark_tsv.exists() else None,
+                            simulation_sample_id=args.prefix,
+                            simulation_read_rows=_sim_read_rows,
+                            simulation_taxon_rows=_sim_taxon_rows)
 
     print(f"[Fillet] Wrote: {assign_path}")
     print(f"[Fillet] Wrote: {summary_path}")
@@ -3462,11 +3479,31 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
                        "divergence", "mean_tas"]
     reads_path = Path(f"{out_prefix}.simulation_reads.tsv")
     summary_path = Path(f"{out_prefix}.simulation_summary.tsv")
-    write_tsv(reads_path, read_scores_to_rows(result.scores), reads_fields)
-    write_tsv(summary_path, taxon_summaries_to_rows(result.taxon_summaries), summary_fields)
+    read_rows = read_scores_to_rows(result.scores)
+    taxon_rows = taxon_summaries_to_rows(result.taxon_summaries)
+    write_tsv(reads_path, read_rows, reads_fields)
+    write_tsv(summary_path, taxon_rows, summary_fields)
 
     print(f"[Fillet] Wrote: {reads_path} ({result.n_scored_reads} reads)")
     print(f"[Fillet] Wrote: {summary_path} ({len(result.taxon_summaries)} simulated taxa)")
+
+    # Also persist into the .fillet database itself (Phase D), not just sidecar
+    # TSVs, so the GUI can query results without re-parsing anything -- only
+    # when the input WAS a .fillet file and --sample unambiguously scopes every
+    # row to one sample_id (an unfiltered multi-sample DB has no per-read
+    # sample attribution left in `called_taxids` to key the DB rows on).
+    if is_fillet_db and args.sample:
+        from .viewer_sqlite import write_simulation_results_to_db
+        try:
+            write_simulation_results_to_db(input_path, args.sample, read_rows, taxon_rows)
+            print(f"[Fillet] Persisted simulation results into {input_path} (sample={args.sample!r})")
+        except Exception as e:
+            print(f"[Fillet] WARNING: could not persist simulation results into "
+                  f"{input_path}: {e}", file=sys.stderr)
+    elif is_fillet_db and not args.sample:
+        print(f"[Fillet] Note: not persisted into {input_path} -- pass --sample to scope "
+              f"results to one sample_id for database persistence (TSVs above already "
+              f"cover all samples).")
     return 0
 
 

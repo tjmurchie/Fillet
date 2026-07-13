@@ -141,6 +141,114 @@ def _wrap_sqlite_in_zip(sqlite_path: str | Path, zip_path: str | Path, level: in
 
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _write_simulation_tables(
+    cur: "sqlite3.Cursor",
+    sample_id: str,
+    read_rows: Optional[List[Dict]],
+    taxon_rows: Optional[List[Dict]],
+) -> None:
+    """Insert --simulation results (from simulation.py's read_scores_to_rows()/
+    taxon_summaries_to_rows()) into the simulation_truth/simulation_summary
+    tables. Shared by write_viewer_sqlite() (fresh DB) and
+    write_simulation_results_to_db() (retrofitting an existing .fillet file).
+    Assumes the two tables already exist (CREATE TABLE IF NOT EXISTS in both
+    callers) -- a no-op if both row lists are empty/None.
+    """
+    if read_rows:
+        cur.executemany(
+            """INSERT OR REPLACE INTO simulation_truth
+            (read_key, read_id, sample_id, true_taxid, called_taxid, category,
+             lineage_recall, lineage_divergence, tas)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            [
+                (
+                    f"{sample_id}::{r['read_id']}", r["read_id"], sample_id,
+                    r["true_taxid"], r["called_taxid"], r["category"],
+                    float(r["lineage_recall"]), float(r["lineage_divergence"]), float(r["tas"]),
+                )
+                for r in read_rows
+            ],
+        )
+    if taxon_rows:
+        cur.executemany(
+            """INSERT OR REPLACE INTO simulation_summary
+            (taxid, sample_id, name, n_simulated, n_TP_exact, n_near_TP, n_pTP,
+             n_FP_moderate, n_FP_severe, n_unclassified, n_TN, recall, divergence, mean_tas)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            [
+                (
+                    r["taxid"], sample_id, r["name"],
+                    int(r["n_simulated"]), int(r["n_TP_exact"]), int(r["n_near_TP"]), int(r["n_pTP"]),
+                    int(r["n_FP_moderate"]), int(r["n_FP_severe"]), int(r["n_unclassified"]), int(r["n_TN"]),
+                    float(r["recall"]), float(r["divergence"]), float(r["mean_tas"]),
+                )
+                for r in taxon_rows
+            ],
+        )
+
+
+def write_simulation_results_to_db(
+    db_path: str | Path,
+    sample_id: str,
+    read_rows: List[Dict],
+    taxon_rows: List[Dict],
+) -> None:
+    """Retrofit --simulation results into an EXISTING .fillet database (raw
+    SQLite only -- zip-container .fillet files aren't writable in place; the
+    caller should decompress/recompress around this if needed). Used by
+    `fillet score-simulation` when its INPUT was a .fillet file, so results
+    persist for the GUI the same way a fresh --simulation run's do, not just
+    as sidecar TSVs.
+
+    Creates the two tables if they don't exist yet (an older .fillet file
+    predating this feature) rather than assuming write_viewer_sqlite() already
+    made them.
+    """
+    con = sqlite3.connect(str(db_path))
+    try:
+        cur = con.cursor()
+        cur.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS simulation_truth(
+                read_key TEXT PRIMARY KEY,
+                read_id TEXT,
+                sample_id TEXT,
+                true_taxid TEXT,
+                called_taxid TEXT,
+                category TEXT,
+                lineage_recall REAL,
+                lineage_divergence REAL,
+                tas REAL
+            );
+            CREATE INDEX IF NOT EXISTS idx_simtruth_sample ON simulation_truth(sample_id);
+            CREATE INDEX IF NOT EXISTS idx_simtruth_true_taxid ON simulation_truth(true_taxid);
+            CREATE INDEX IF NOT EXISTS idx_simtruth_category ON simulation_truth(category);
+            CREATE TABLE IF NOT EXISTS simulation_summary(
+                taxid TEXT,
+                sample_id TEXT,
+                name TEXT,
+                n_simulated INTEGER DEFAULT 0,
+                n_TP_exact INTEGER DEFAULT 0,
+                n_near_TP INTEGER DEFAULT 0,
+                n_pTP INTEGER DEFAULT 0,
+                n_FP_moderate INTEGER DEFAULT 0,
+                n_FP_severe INTEGER DEFAULT 0,
+                n_unclassified INTEGER DEFAULT 0,
+                n_TN INTEGER DEFAULT 0,
+                recall REAL DEFAULT 0,
+                divergence REAL DEFAULT 0,
+                mean_tas REAL DEFAULT 0,
+                PRIMARY KEY(taxid, sample_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_simsummary_sample ON simulation_summary(sample_id);
+            """
+        )
+        _write_simulation_tables(cur, sample_id, read_rows, taxon_rows)
+        con.commit()
+    finally:
+        con.close()
+
+
 def write_viewer_sqlite(
     db_path: str | Path,
     taxonomy: Taxonomy,
@@ -154,6 +262,9 @@ def write_viewer_sqlite(
     run_config: Optional[Dict] = None,
     sample_metadata: Optional[Dict[str, Dict]] = None,
     zip_container: bool = False,
+    simulation_sample_id: Optional[str] = None,
+    simulation_read_rows: Optional[List[Dict]] = None,
+    simulation_taxon_rows: Optional[List[Dict]] = None,
 ) -> None:
     """Write an SQLite-backed Fillet viewer database.
 
@@ -269,6 +380,38 @@ def write_viewer_sqlite(
             longitude REAL,
             extra_json TEXT
         );
+        CREATE TABLE IF NOT EXISTS simulation_truth(
+            read_key TEXT PRIMARY KEY,
+            read_id TEXT,
+            sample_id TEXT,
+            true_taxid TEXT,
+            called_taxid TEXT,
+            category TEXT,
+            lineage_recall REAL,
+            lineage_divergence REAL,
+            tas REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_simtruth_sample ON simulation_truth(sample_id);
+        CREATE INDEX IF NOT EXISTS idx_simtruth_true_taxid ON simulation_truth(true_taxid);
+        CREATE INDEX IF NOT EXISTS idx_simtruth_category ON simulation_truth(category);
+        CREATE TABLE IF NOT EXISTS simulation_summary(
+            taxid TEXT,
+            sample_id TEXT,
+            name TEXT,
+            n_simulated INTEGER DEFAULT 0,
+            n_TP_exact INTEGER DEFAULT 0,
+            n_near_TP INTEGER DEFAULT 0,
+            n_pTP INTEGER DEFAULT 0,
+            n_FP_moderate INTEGER DEFAULT 0,
+            n_FP_severe INTEGER DEFAULT 0,
+            n_unclassified INTEGER DEFAULT 0,
+            n_TN INTEGER DEFAULT 0,
+            recall REAL DEFAULT 0,
+            divergence REAL DEFAULT 0,
+            mean_tas REAL DEFAULT 0,
+            PRIMARY KEY(taxid, sample_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_simsummary_sample ON simulation_summary(sample_id);
         """
     )
     samples = sorted({a.sample_id for a in assignments} | {s.sample_id for s in summaries})
@@ -490,6 +633,9 @@ def write_viewer_sqlite(
                     "INSERT OR REPLACE INTO dark_taxon(taxid, reason, chunk_id) VALUES(?,?,?)",
                     _dark_rows,
                 )
+
+    if simulation_sample_id and (simulation_read_rows or simulation_taxon_rows):
+        _write_simulation_tables(cur, simulation_sample_id, simulation_read_rows, simulation_taxon_rows)
 
     if sample_metadata:
         _meta_rows = []
@@ -792,6 +938,94 @@ class ViewerDB:
     def meta(self) -> Dict[str, str]:
         rows = self.con.execute("SELECT key,value FROM meta").fetchall()
         return {r["key"]: r["value"] for r in rows}
+
+    def _has_table(self, name: str) -> bool:
+        row = self.con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+        return row is not None
+
+    def has_simulation_data(self) -> bool:
+        """True if this .fillet was written by a --simulation run (or scored
+        after the fact via `fillet score-simulation` against this file) --
+        older .fillet files predating this feature have no such data.
+        GUI code should gate the "Simulation" colour-by mode and any
+        simulation-specific panels on this, not just table presence, since an
+        empty simulation_summary table (tables exist, e.g. from a fresh
+        write_viewer_sqlite() call on a non-simulation run) means "not run",
+        not "no data.\""""
+        if not self._has_table("simulation_summary"):
+            return False
+        row = self.con.execute("SELECT 1 FROM simulation_summary LIMIT 1").fetchone()
+        return row is not None
+
+    def simulation_summary(self, sample_id: Optional[str] = None) -> Dict[str, Dict[str, object]]:
+        """Per-true-taxon simulation grading, aggregated across samples unless
+        *sample_id* restricts to one. Returns {taxid: {name, n_simulated,
+        n_TP_exact, ..., n_TN, recall, divergence, mean_tas}} -- {} if this
+        .fillet has no simulation data (has_simulation_data() is False) or the
+        table predates this feature (older .fillet files).
+        """
+        if not self._has_table("simulation_summary"):
+            return {}
+        count_cols = [
+            "n_simulated", "n_TP_exact", "n_near_TP", "n_pTP",
+            "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN",
+        ]
+        if sample_id is not None:
+            rows = self.con.execute(
+                "SELECT * FROM simulation_summary WHERE sample_id=?", (sample_id,)
+            ).fetchall()
+            return {
+                r["taxid"]: {
+                    "name": r["name"],
+                    **{c: r[c] for c in count_cols},
+                    "recall": r["recall"], "divergence": r["divergence"], "mean_tas": r["mean_tas"],
+                }
+                for r in rows
+            }
+        # No sample filter: sum counts across samples, recompute recall/divergence/mean_tas
+        # from the summed counts rather than naively averaging per-sample rates.
+        rows = self.con.execute("SELECT * FROM simulation_summary").fetchall()
+        agg: Dict[str, Dict[str, object]] = {}
+        tas_weighted: Dict[str, float] = {}
+        div_weighted: Dict[str, float] = {}
+        for r in rows:
+            d = agg.setdefault(r["taxid"], {"name": r["name"], **{c: 0 for c in count_cols}})
+            for c in count_cols:
+                d[c] += r[c]
+            tas_weighted[r["taxid"]] = tas_weighted.get(r["taxid"], 0.0) + r["mean_tas"] * r["n_simulated"]
+            div_weighted[r["taxid"]] = div_weighted.get(r["taxid"], 0.0) + r["divergence"] * r["n_simulated"]
+        for taxid, d in agg.items():
+            n = d["n_simulated"]
+            eligible = n - d["n_TN"]
+            d["recall"] = (eligible - d["n_unclassified"]) / eligible if eligible > 0 else 0.0
+            d["divergence"] = div_weighted[taxid] / n if n > 0 else 0.0
+            d["mean_tas"] = tas_weighted[taxid] / n if n > 0 else 0.0
+        return agg
+
+    def simulation_reads(
+        self, taxid: Optional[str] = None, sample_id: Optional[str] = None, limit: int = 10000,
+    ) -> List[Dict[str, object]]:
+        """Per-read simulation grading rows, optionally filtered to one true
+        taxid and/or sample. [] if this .fillet has no simulation data.
+        """
+        if not self._has_table("simulation_truth"):
+            return []
+        where, params = [], []
+        if taxid is not None:
+            where.append("true_taxid=?")
+            params.append(taxid)
+        if sample_id is not None:
+            where.append("sample_id=?")
+            params.append(sample_id)
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        rows = self.con.execute(
+            f"SELECT read_id, sample_id, true_taxid, called_taxid, category, "
+            f"lineage_recall, lineage_divergence, tas FROM simulation_truth {clause} LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def taxonomy_age_warning(self, warn_after_days: int = 180) -> Optional[str]:
         """Return a warning string if the stored taxonomy is older than warn_after_days, else None."""
