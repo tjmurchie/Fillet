@@ -824,6 +824,8 @@ class AnalysisPanel(QWidget):
             self._assembly_panel.set_data(tree_data, samples, sample_colors, active_samples)
         if getattr(self, "_read_fate_panel", None) is not None:
             self._read_fate_panel.set_data(tree_data, samples, sample_colors, active_samples)
+        if getattr(self, "_simulation_panel", None) is not None:
+            self._simulation_panel.set_data(tree_data, samples, sample_colors, active_samples)
 
     def set_db_path(self, db_path: str) -> None:
         """Forward db_path to panels that query the SQLite database directly."""
@@ -833,6 +835,8 @@ class AnalysisPanel(QWidget):
             self._read_fate_panel.set_db_path(db_path)
         if getattr(self, "_community_panel", None) is not None:
             self._community_panel.set_db_path(db_path)
+        if getattr(self, "_simulation_panel", None) is not None:
+            self._simulation_panel.set_db_path(db_path)
 
     def set_selection(self, taxids: List[str]) -> None:
         self._taxa_sel.set_auto_taxids(taxids)
@@ -1178,6 +1182,18 @@ class AnalysisPanel(QWidget):
             _ph.setAlignment(Qt.AlignCenter)
             self._read_fate_panel = None
             self._main_tabs.addTab(_ph, "Read Fate")
+
+        # ── Simulation tab ────────────────────────────────────────────────────
+        try:
+            from .simulation_panel import SimulationBreakdownPanel
+            self._simulation_panel = SimulationBreakdownPanel()
+            self._main_tabs.addTab(self._simulation_panel, "Simulation")
+        except Exception as _se:
+            from qtpy.QtWidgets import QLabel as _QL
+            _ph = _QL(f"Simulation unavailable:\n{_se}")
+            _ph.setAlignment(Qt.AlignCenter)
+            self._simulation_panel = None
+            self._main_tabs.addTab(_ph, "Simulation")
 
         # Select first chart
         for i in range(self._chart_list.count()):

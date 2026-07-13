@@ -708,6 +708,18 @@ class TaxonDetailPanel(QWidget):
             "A high fraction for one child (e.g. Mustelidae 72%) suggests that clade is the "
             "likely source, but the LCA algorithm conservatively collapsed to the parent rank "
             "because reads also hit sister clades.",
+        "Simulated reads":
+            "Total number of ART/gargammel-simulated reads whose true source taxon (recovered "
+            "from the read header's embedded accession) is this taxon, per fillet score-simulation.",
+        "Recall":
+            "Fraction of this taxon's eligible simulated reads (excluding correctly-recognized "
+            "PCR duplicates) that received any classification call at all, rather than going unclassified.",
+        "Divergence":
+            "Mean taxonomic-lineage distance between each simulated read's call and its true source "
+            "taxon. 0 = every call was an exact species match.",
+        "Mean TAS":
+            "Mean Taxonomic Accuracy Score across this taxon's simulated reads — combines recall "
+            "and divergence into a single 0-1 score (1 = perfect recall with zero divergence).",
     }
 
     def __init__(self, parent=None):
@@ -1082,6 +1094,47 @@ class TaxonDetailPanel(QWidget):
             if est_dmg > 0:
                 self._add_metric_row(g3, r, "Est. damage rate", f"{est_dmg:.4f}"); r += 1
             vbox.addLayout(g3)
+
+        # ── Simulation Ground Truth (only when this run has simulation data) ──
+        sim_n = int(m.get("simulation_n_simulated") or 0)
+        if sim_n > 0:
+            vbox.addWidget(self._make_section_header(
+                "Simulation Ground Truth",
+                "Grading of this taxon's calls against known simulated-read ground truth "
+                "(fillet score-simulation / --simulation): how many reads landed in each "
+                "severity category, plus recall/divergence/mean TAS."
+            ))
+            g_sim = self._make_grid()
+            r = 0
+            self._add_metric_row(g_sim, r, "Simulated reads", f"{sim_n:,}"); r += 1
+            for label, field, color in (
+                ("TP exact",       "simulation_n_TP_exact",     SIM_TP_EXACT),
+                ("pTP (ancestor)", "simulation_n_pTP",          SIM_PTP),
+                ("Near TP",        "simulation_n_near_TP",      SIM_NEAR_TP),
+                ("TN (dedup)",     "simulation_n_TN",           SIM_TN),
+                ("FP moderate",    "simulation_n_FP_moderate",  SIM_FP_MODERATE),
+                ("FP severe",      "simulation_n_FP_severe",    SIM_FP_SEVERE),
+                ("Unclassified",   "simulation_n_unclassified", SIM_UNCLASSIFIED),
+            ):
+                cnt = int(m.get(field) or 0)
+                if cnt == 0:
+                    continue
+                pct = cnt / sim_n * 100 if sim_n else 0.0
+                fl = self._make_field_label(label)
+                vl = self._make_value_label(f"{cnt:,}  ({pct:.1f}%)")
+                vl.setStyleSheet(
+                    f"color: {color.name()}; font-family: Consolas, monospace; font-size: 9pt;"
+                )
+                g_sim.addWidget(fl, r, 0)
+                g_sim.addWidget(vl, r, 1)
+                r += 1
+            self._add_metric_row(g_sim, r, "Recall",
+                                 f"{float(m.get('simulation_recall') or 0):.3f}"); r += 1
+            self._add_metric_row(g_sim, r, "Divergence",
+                                 f"{float(m.get('simulation_divergence') or 0):.3f}"); r += 1
+            self._add_metric_row(g_sim, r, "Mean TAS",
+                                 f"{float(m.get('simulation_mean_tas') or 0):.3f}"); r += 1
+            vbox.addLayout(g_sim)
 
         # ── Normalisation + Evidence ──────────────────────────────────────────
         if rpm > 0 or rel_ab > 0 or eco or pal or fos or bayes_mean > 0:
@@ -6286,6 +6339,15 @@ class FilletMainWindow(QMainWindow):
         self.addDockWidget(Qt.LeftDockWidgetArea, self._metadata_dock)
         self.tabifyDockWidget(self._legend_dock, self._metadata_dock)
 
+        from .simulation_panel import SimulationSummaryPanel
+        self._sim_summary_dock = QDockWidget("Simulation Summary", self)
+        self._sim_summary_dock.setObjectName("dock_simulation_summary")
+        self._sim_summary_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self._sim_summary_panel = SimulationSummaryPanel()
+        self._sim_summary_dock.setWidget(self._sim_summary_panel)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self._sim_summary_dock)
+        self.tabifyDockWidget(self._metadata_dock, self._sim_summary_dock)
+
         self._lookup_dock = QDockWidget("Organism Lookup", self)
         self._lookup_dock.setObjectName("dock_organism_lookup")
         self._lookup_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
@@ -7208,6 +7270,11 @@ class FilletMainWindow(QMainWindow):
             self._db_path = path
             self._top_taxa_needs_load = True    # loaded lazily on first "Top Taxa" tab visit
             self._assembly_needs_load = True    # loaded lazily on first "Assembly" tab visit
+            if hasattr(self, "_sim_summary_panel"):
+                try:
+                    self._sim_summary_panel.set_db_path(path)
+                except Exception:
+                    pass  # non-critical dock -- never block DB load on a summary refresh failure
             db_hash = _hash_path(path)
             self._db_hash = db_hash
             self._bookmarks_panel.set_db_hash(db_hash)

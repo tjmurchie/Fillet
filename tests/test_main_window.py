@@ -60,6 +60,55 @@ class TestDetailPanelTierZero:
         assert "Authenticity" not in panel._field_labels
 
 
+class TestDetailPanelSimulationSection:
+    """Phase E: 'Simulation Ground Truth' detail-panel section (main_window.py's
+    TaxonDetailPanel.show_node()), populated straight from the simulation_* fields
+    ViewerDB.payload() attaches to a node's metrics -- no extra DB query."""
+
+    def test_no_simulation_data_omits_section(self):
+        panel = TaxonDetailPanel()
+        node = {
+            "taxid": "1", "name": "PlainTaxon", "rank": "species",
+            "metrics": {"by_sample": {}},
+        }
+        panel.show_node(node)
+        assert "Simulated reads" not in panel._field_labels
+
+    def test_zero_simulated_reads_omits_section(self):
+        panel = TaxonDetailPanel()
+        node = {
+            "taxid": "2", "name": "NeverSimulated", "rank": "species",
+            "metrics": {"by_sample": {}, "simulation_n_simulated": 0},
+        }
+        panel.show_node(node)
+        assert "Simulated reads" not in panel._field_labels
+
+    def test_simulation_data_present_shows_section_and_counts(self):
+        panel = TaxonDetailPanel()
+        node = {
+            "taxid": "3", "name": "SimTaxon", "rank": "species",
+            "metrics": {
+                "by_sample": {},
+                "simulation_n_simulated": 10,
+                "simulation_n_TP_exact": 8,
+                "simulation_n_FP_severe": 2,
+                "simulation_recall": 1.0,
+                "simulation_divergence": 0.2,
+                "simulation_mean_tas": 0.8,
+            },
+        }
+        panel.show_node(node)
+        assert "Simulated reads" in panel._field_labels
+        assert "TP exact" in panel._field_labels
+        assert "FP severe" in panel._field_labels
+        assert "Recall" in panel._field_labels
+        assert "Divergence" in panel._field_labels
+        assert "Mean TAS" in panel._field_labels
+        # Zero-count categories not present in this node must not render a row
+        assert "Near TP" not in panel._field_labels
+        assert "TN (dedup)" not in panel._field_labels
+
+
 class TestDataTableTierFormat:
     def _tier_cell(self, table, metrics):
         cols = [key for _, key, _ in table._COLS]
