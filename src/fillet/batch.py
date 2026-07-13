@@ -1698,6 +1698,19 @@ def run_batch_pipeline(
             print(f"  Benchmark context: {benchmark_context_json_path}")
             print(tracker.terminal_summary())
 
+        # Phase D: auto-generated "run at a glance" dashboard plot. A plotting
+        # failure must never turn an otherwise-successful --benchmark run into
+        # a failed one -- same convention as --no-damage-plots' own call site.
+        try:
+            from .benchmark_plots import generate_benchmark_plots
+            _bench_plots = generate_benchmark_plots(tracker, outdir, prefix="benchmark")
+            if verbose:
+                for _fmt, _path in _bench_plots.items():
+                    print(f"  Benchmark plot ({_fmt}): {_path}")
+        except Exception as _plot_exc:
+            if verbose:
+                print(f"  Benchmark plot generation failed (non-fatal): {_plot_exc}")
+
     return {
         "n_samples": n_samples,
         "n_complete": n_complete,

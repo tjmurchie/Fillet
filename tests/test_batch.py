@@ -887,6 +887,32 @@ class TestBenchmarkSubStageCallbacks:
         assert "tracker.write_context_json(" in source
         assert "tracker.terminal_summary()" in source
 
+    def test_run_batch_pipeline_generates_benchmark_plots_and_never_lets_it_abort_the_run(self):
+        """Phase D: run_batch_pipeline must call generate_benchmark_plots(...)
+        and wrap it in its own try/except -- a matplotlib/plotting failure
+        must never turn an otherwise-successful --benchmark run into a
+        failed one, same convention as --no-damage-plots' own call site."""
+        import ast
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod.run_batch_pipeline)
+        assert "generate_benchmark_plots(" in source
+
+        tree = ast.parse(source)
+        found_wrapped_call = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Try):
+                if any(
+                    isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Name)
+                    and n.func.id == "generate_benchmark_plots"
+                    for n in ast.walk(node)
+                ):
+                    found_wrapped_call = True
+                    assert node.handlers, "generate_benchmark_plots(...) call has a try with no except"
+        assert found_wrapped_call, "generate_benchmark_plots(...) is not wrapped in a try/except"
+
 
 class TestBuildSharedDbKingdomAwareTiering:
     """_build_shared_db must use the kingdom-aware tiered extraction pipeline
