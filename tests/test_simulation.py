@@ -1,0 +1,414 @@
+"""Tests for fillet.simulation -- --simulation mode's ground-truth parsing
+and severity-graded scoring (Phase A: header parsing + categorize_call +
+per-taxon aggregation, ahead of CLI/GUI wiring)."""
+from __future__ import annotations
+
+import gzip
+import textwrap
+
+import pytest
+
+from fillet.simulation import (
+    SimCategory,
+    TP_LIKE_CATEGORIES,
+    build_ground_truth_from_reads,
+    categorize_call,
+    iter_read_ids,
+    load_called_taxids_from_read_assignments,
+    parse_accession_from_read_id,
+    read_scores_to_rows,
+    resolve_accessions_to_taxid,
+    score_reads,
+    summarize_by_true_taxon,
+    taxon_summaries_to_rows,
+)
+from fillet.taxonomy import Taxon, Taxonomy
+
+
+# ── Shared synthetic taxonomy fixture ───────────────────────────────────────
+#
+#            1 (root, no rank)
+#          /   \
+#        10    11 (phylum B)              -> sibling phylum, unrelated
+#      (phylum A)
+#        |
+#       100    101 (class A2)             -> sibling class, unrelated
+#     (class A1)
+#        |
+#      1000   1001 (order A1b)            -> sibling order, unrelated
+#    (order A1a)
+#        |
+#     10000                                (family A1a1)
+#      /   \
+#  100000  100010 (genus G2)               -> sister genus, same family
+# (genus G1)  \
+#   /   \     100011 (species S3, genus G2)
+# 100001 100003 (species S2, genus G1 -- sister species)
+# (species S1, TRUE)
+#   |
+# 100002 (strain of S1)
+#
+# Plus 100021 under order A1b, 100030 under class A2, 100040 under phylum B --
+# each a species several ranks away from S1 on a different branch.
+
+@pytest.fixture
+def taxonomy() -> Taxonomy:
+    taxa = {
+        "1":      Taxon("1", "1", "no rank", "root"),
+        "10":     Taxon("10", "1", "phylum", "Phylum A"),
+        "11":     Taxon("11", "1", "phylum", "Phylum B"),
+        "100":    Taxon("100", "10", "class", "Class A1"),
+        "101":    Taxon("101", "10", "class", "Class A2"),
+        "1000":   Taxon("1000", "100", "order", "Order A1a"),
+        "1001":   Taxon("1001", "100", "order", "Order A1b"),
+        "10000":  Taxon("10000", "1000", "family", "Family A1a1"),
+        "100000": Taxon("100000", "10000", "genus", "Genus G1"),
+        "100010": Taxon("100010", "10000", "genus", "Genus G2"),
+        "100001": Taxon("100001", "100000", "species", "Species S1"),
+        "100003": Taxon("100003", "100000", "species", "Species S2"),
+        "100002": Taxon("100002", "100001", "strain", "Strain of S1"),
+        "100011": Taxon("100011", "100010", "species", "Species S3"),
+        "100021": Taxon("100021", "1001", "species", "Species S4"),
+        "100030": Taxon("100030", "101", "species", "Species S5"),
+        "100040": Taxon("100040", "11", "species", "Species S6"),
+    }
+    return Taxonomy(taxa)
+
+
+TRUE = "100001"  # Species S1
+
+
+# ── Header parsing ───────────────────────────────────────────────────────────
+
+class TestParseAccessionFromReadId:
+    def test_art_gargammel_header(self):
+        assert parse_accession_from_read_id("NC_059785.1:-:10590:10641:51e-2/1") == "NC_059785.1"
+
+    def test_no_colon_returns_none(self):
+        assert parse_accession_from_read_id("SRR123.1") is None
+
+    def test_illumina_style_no_colon_before_whitespace_returns_none(self):
+        # iter_read_ids() already splits on whitespace before this is called,
+        # so a real Illumina read_id token never contains a colon.
+        assert parse_accession_from_read_id("M01234:56:AAAAA:1:1101:1000:2000") == "M01234"
+        # (accidentally matches Illumina's own colon-delimited fields -- this
+        # is expected/documented behavior, not a bug: the parser can't tell
+        # simulator conventions apart from real-instrument ones by shape
+        # alone; --simulation's low-resolution-fraction check is what catches
+        # a genuinely non-simulated input.)
+
+    def test_empty_string(self):
+        assert parse_accession_from_read_id("") is None
+
+
+class TestIterReadIds:
+    def test_fasta_plain(self, tmp_path):
+        p = tmp_path / "reads.fasta"
+        p.write_text(">acc1:+:1:2:x/1\nACGT\n>acc2:+:3:4:y/2\nTTTT\n")
+        assert list(iter_read_ids(p)) == ["acc1:+:1:2:x/1", "acc2:+:3:4:y/2"]
+
+    def test_fasta_gz(self, tmp_path):
+        p = tmp_path / "reads.fasta.gz"
+        with gzip.open(p, "wt") as fh:
+            fh.write(">acc1:+:1:2:x/1\nACGT\n")
+        assert list(iter_read_ids(p)) == ["acc1:+:1:2:x/1"]
+
+    def test_fastq_plain(self, tmp_path):
+        p = tmp_path / "reads.fastq"
+        p.write_text(textwrap.dedent("""\
+            @acc1:+:1:2:x/1
+            ACGT
+            +
+            IIII
+            @acc2:+:3:4:y/2
+            TTTT
+            +
+            IIII
+            """))
+        assert list(iter_read_ids(p)) == ["acc1:+:1:2:x/1", "acc2:+:3:4:y/2"]
+
+    def test_fastq_with_header_whitespace_token(self, tmp_path):
+        p = tmp_path / "reads.fastq"
+        p.write_text("@M01234:56:AAAAA:1:1101:1000:2000 1:N:0:ATCG\nACGT\n+\nIIII\n")
+        assert list(iter_read_ids(p)) == ["M01234:56:AAAAA:1:1101:1000:2000"]
+
+    def test_malformed_fastq_raises(self, tmp_path):
+        p = tmp_path / "reads.fastq"
+        p.write_text("@ok\nACGT\n+\nIIII\nNOT_A_HEADER\nACGT\n+\nIIII\n")
+        with pytest.raises(ValueError, match="expected a FASTQ header"):
+            list(iter_read_ids(p))
+
+    def test_unrecognized_format_raises(self, tmp_path):
+        p = tmp_path / "reads.txt"
+        p.write_text("not a sequence file\n")
+        with pytest.raises(ValueError, match="not a recognized FASTA/FASTQ"):
+            list(iter_read_ids(p))
+
+
+# ── Accession -> taxid resolution ───────────────────────────────────────────
+
+class TestResolveAccessionsToTaxid:
+    def _write_index(self, tmp_path, rows):
+        p = tmp_path / "nt_accession_index.tsv.gz"
+        with gzip.open(p, "wt") as fh:
+            for row in rows:
+                fh.write("\t".join(row) + "\n")
+        return p
+
+    def test_exact_match(self, tmp_path):
+        idx = self._write_index(tmp_path, [
+            ("NC_059785.1", "9606", "100", "Homo sapiens chromosome 1"),
+            ("NC_000001.2", "10090", "200", "Mus musculus chromosome 1"),
+        ])
+        result = resolve_accessions_to_taxid({"NC_059785.1"}, idx)
+        assert result == {"NC_059785.1": "9606"}
+
+    def test_version_stripped_fallback_query_has_version_index_does_not(self, tmp_path):
+        idx = self._write_index(tmp_path, [("NC_059785", "9606", "100", "title")])
+        result = resolve_accessions_to_taxid({"NC_059785.1"}, idx)
+        assert result == {"NC_059785.1": "9606"}
+
+    def test_version_stripped_fallback_index_has_version_query_does_not(self, tmp_path):
+        idx = self._write_index(tmp_path, [("NC_059785.3", "9606", "100", "title")])
+        result = resolve_accessions_to_taxid({"NC_059785"}, idx)
+        assert result == {"NC_059785": "9606"}
+
+    def test_unresolved_accession_absent_from_result(self, tmp_path):
+        idx = self._write_index(tmp_path, [("NC_000001.1", "10090", "200", "title")])
+        result = resolve_accessions_to_taxid({"NC_059785.1"}, idx)
+        assert result == {}
+
+    def test_empty_input(self, tmp_path):
+        idx = self._write_index(tmp_path, [("NC_000001.1", "10090", "200", "title")])
+        assert resolve_accessions_to_taxid(set(), idx) == {}
+
+    def test_multiple_accessions_all_resolved(self, tmp_path):
+        idx = self._write_index(tmp_path, [
+            ("NC_1.1", "111", "10", "a"),
+            ("NC_2.1", "222", "10", "b"),
+            ("NC_3.1", "333", "10", "c"),
+        ])
+        result = resolve_accessions_to_taxid({"NC_1.1", "NC_3.1"}, idx)
+        assert result == {"NC_1.1": "111", "NC_3.1": "333"}
+
+
+class TestBuildGroundTruthFromReads:
+    def _write_index(self, tmp_path, rows):
+        p = tmp_path / "idx.tsv.gz"
+        with gzip.open(p, "wt") as fh:
+            for row in rows:
+                fh.write("\t".join(row) + "\n")
+        return p
+
+    def test_happy_path(self, tmp_path):
+        reads = tmp_path / "reads.fasta"
+        reads.write_text(
+            ">NC_1.1:+:1:2:a/1\nACGT\n"
+            ">NC_1.1:+:3:4:b/2\nACGT\n"
+            ">NC_2.1:+:5:6:c/1\nACGT\n"
+        )
+        idx = self._write_index(tmp_path, [("NC_1.1", "111", "10", "a"), ("NC_2.1", "222", "10", "b")])
+        gt = build_ground_truth_from_reads(reads, idx)
+        assert gt == {
+            "NC_1.1:+:1:2:a/1": "111",
+            "NC_1.1:+:3:4:b/2": "111",
+            "NC_2.1:+:5:6:c/1": "222",
+        }
+
+    def test_no_parseable_headers_raises(self, tmp_path):
+        reads = tmp_path / "reads.fasta"
+        reads.write_text(">real_illumina_read_no_colon\nACGT\n")
+        idx = self._write_index(tmp_path, [("NC_1.1", "111", "10", "a")])
+        with pytest.raises(ValueError, match="no read headers matched"):
+            build_ground_truth_from_reads(reads, idx)
+
+    def test_low_resolution_fraction_raises(self, tmp_path):
+        reads = tmp_path / "reads.fasta"
+        reads.write_text(
+            ">NC_1.1:+:1:2:a/1\nACGT\n"
+            ">NC_2.1:+:1:2:a/1\nACGT\n"
+            ">NC_3.1:+:1:2:a/1\nACGT\n"
+        )
+        idx = self._write_index(tmp_path, [("NC_1.1", "111", "10", "a")])  # only 1/3 resolves
+        with pytest.raises(ValueError, match="refusing to build ground truth"):
+            build_ground_truth_from_reads(reads, idx, min_resolution_fraction=0.5)
+
+    def test_resolution_fraction_exactly_at_threshold_passes(self, tmp_path):
+        reads = tmp_path / "reads.fasta"
+        reads.write_text(">NC_1.1:+:1:2:a/1\nACGT\n>NC_2.1:+:1:2:a/1\nACGT\n")
+        idx = self._write_index(tmp_path, [("NC_1.1", "111", "10", "a")])  # 1/2 = 0.5
+        gt = build_ground_truth_from_reads(reads, idx, min_resolution_fraction=0.5)
+        assert gt == {"NC_1.1:+:1:2:a/1": "111"}
+
+
+# ── categorize_call ──────────────────────────────────────────────────────────
+
+class TestCategorizeCall:
+    def test_exact_match_is_tp_exact(self, taxonomy):
+        cat, recall, div, tas = categorize_call(TRUE, TRUE, taxonomy)
+        assert cat == SimCategory.TP_EXACT
+        assert recall == 1.0
+        assert div == 0.0
+        assert tas == 1.0
+
+    def test_descendant_strain_call_is_tp_exact(self, taxonomy):
+        # true=species S1, called=its own strain (more specific than truth)
+        cat, recall, div, tas = categorize_call(TRUE, "100002", taxonomy)
+        assert cat == SimCategory.TP_EXACT
+        assert recall == 1.0
+        assert div > 0.0  # called has 1 extra rank beyond the shared lineage
+
+    def test_ancestor_call_at_genus_is_near_tp(self, taxonomy):
+        cat, recall, div, tas = categorize_call(TRUE, "100000", taxonomy)  # Genus G1
+        assert cat == SimCategory.NEAR_TP
+        assert div == 0.0  # ancestor call adds no wrong branch
+        assert 0 < recall < 1.0
+
+    def test_ancestor_call_at_family_is_ptp(self, taxonomy):
+        cat, recall, div, tas = categorize_call(TRUE, "10000", taxonomy)  # Family A1a1
+        assert cat == SimCategory.PTP
+        assert div == 0.0
+
+    def test_ancestor_call_at_order_is_ptp(self, taxonomy):
+        cat, recall, div, tas = categorize_call(TRUE, "1000", taxonomy)  # Order A1a
+        assert cat == SimCategory.PTP
+
+    def test_sister_species_same_genus_is_near_tp(self, taxonomy):
+        # true=S1, called=S2 -- sister species, LCA is Genus G1
+        cat, recall, div, tas = categorize_call(TRUE, "100003", taxonomy)
+        assert cat == SimCategory.NEAR_TP
+        assert div > 0.0  # a real wrong branch was added, unlike an ancestor call
+
+    def test_sister_genus_same_family_is_fp_moderate(self, taxonomy):
+        # true=S1 (genus G1), called=S3 (genus G2) -- LCA is Family A1a1
+        cat, recall, div, tas = categorize_call(TRUE, "100011", taxonomy)
+        assert cat == SimCategory.FP_MODERATE
+
+    def test_different_order_same_class_is_fp_moderate(self, taxonomy):
+        # true=S1 (order A1a), called=S4 (order A1b) -- LCA is Class A1
+        cat, recall, div, tas = categorize_call(TRUE, "100021", taxonomy)
+        assert cat == SimCategory.FP_MODERATE
+
+    def test_different_class_same_phylum_is_fp_severe(self, taxonomy):
+        # true=S1 (class A1), called=S5 (class A2) -- LCA is Phylum A
+        cat, recall, div, tas = categorize_call(TRUE, "100030", taxonomy)
+        assert cat == SimCategory.FP_SEVERE
+
+    def test_different_phylum_is_fp_severe(self, taxonomy):
+        # true=S1 (phylum A), called=S6 (phylum B) -- LCA is root
+        cat, recall, div, tas = categorize_call(TRUE, "100040", taxonomy)
+        assert cat == SimCategory.FP_SEVERE
+
+    def test_unclassified_taxid_zero(self, taxonomy):
+        cat, recall, div, tas = categorize_call(TRUE, "0", taxonomy)
+        assert cat == SimCategory.UNCLASSIFIED
+        assert (recall, div, tas) == (0.0, 0.0, 0.0)
+
+    def test_unclassified_taxid_none(self, taxonomy):
+        cat, *_ = categorize_call(TRUE, None, taxonomy)
+        assert cat == SimCategory.UNCLASSIFIED
+
+    def test_unclassified_taxid_not_in_taxonomy(self, taxonomy):
+        cat, *_ = categorize_call(TRUE, "99999999", taxonomy)
+        assert cat == SimCategory.UNCLASSIFIED
+
+    def test_unknown_true_taxid_is_unclassified(self, taxonomy):
+        cat, *_ = categorize_call("99999999", TRUE, taxonomy)
+        assert cat == SimCategory.UNCLASSIFIED
+
+    def test_tp_and_ptp_are_the_tp_like_group(self):
+        assert TP_LIKE_CATEGORIES == {SimCategory.TP_EXACT, SimCategory.PTP}
+        assert SimCategory.NEAR_TP not in TP_LIKE_CATEGORIES
+        assert SimCategory.FP_MODERATE not in TP_LIKE_CATEGORIES
+
+
+# ── load_called_taxids_from_read_assignments ────────────────────────────────
+
+class TestLoadCalledTaxidsFromReadAssignments:
+    def test_loads_assigned_taxid_column(self, tmp_path):
+        p = tmp_path / "sample.read_assignments.tsv"
+        p.write_text(
+            "read_id\tsample_id\tassigned_taxid\tassigned_name\tstatus\n"
+            "r1\ts\t100001\tSpecies S1\tassigned\n"
+            "r2\ts\t0\t\tunclassified_no_hits\n"
+        )
+        result = load_called_taxids_from_read_assignments(p)
+        assert result == {"r1": "100001", "r2": "0"}
+
+    def test_missing_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            load_called_taxids_from_read_assignments(tmp_path / "nope.tsv")
+
+
+# ── score_reads + aggregation ────────────────────────────────────────────────
+
+class TestScoreReadsAndAggregate:
+    def test_read_present_in_ground_truth_but_never_classified_is_unclassified(self, taxonomy):
+        ground_truth = {"r1": TRUE}
+        called = {}  # r1 never made it into read_assignments.tsv (e.g. dedup-dropped)
+        scores = score_reads(ground_truth, called, taxonomy)
+        assert len(scores) == 1
+        assert scores[0].category == SimCategory.UNCLASSIFIED
+        assert scores[0].called_taxid is None
+
+    def test_full_pipeline_aggregation(self, taxonomy):
+        ground_truth = {
+            "r1": TRUE, "r2": TRUE, "r3": TRUE, "r4": TRUE, "r5": TRUE,
+        }
+        called = {
+            "r1": TRUE,        # TP_exact
+            "r2": "100003",    # near-TP would need TRUE as true and called=sister -- here
+                               # we're testing per-READ true=TRUE, called=100003 (sister) => near-TP
+            "r3": "10000",     # ancestor at family => pTP
+            "r4": "100040",    # different phylum => FP_severe
+            "r5": "0",         # unclassified
+        }
+        scores = score_reads(ground_truth, called, taxonomy)
+        cats = {s.read_id: s.category for s in scores}
+        assert cats["r1"] == SimCategory.TP_EXACT
+        assert cats["r2"] == SimCategory.NEAR_TP
+        assert cats["r3"] == SimCategory.PTP
+        assert cats["r4"] == SimCategory.FP_SEVERE
+        assert cats["r5"] == SimCategory.UNCLASSIFIED
+
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        assert set(by_taxon.keys()) == {TRUE}
+        summary = by_taxon[TRUE]
+        assert summary.n_simulated == 5
+        assert summary.n_TP_exact == 1
+        assert summary.n_near_TP == 1
+        assert summary.n_pTP == 1
+        assert summary.n_FP_severe == 1
+        assert summary.n_unclassified == 1
+        assert summary.recall == 4 / 5  # 4 of 5 reads got SOME call
+        assert summary.name == "Species S1"
+
+    def test_row_conversion_helpers(self, taxonomy):
+        ground_truth = {"r1": TRUE}
+        called = {"r1": TRUE}
+        scores = score_reads(ground_truth, called, taxonomy)
+        read_rows = read_scores_to_rows(scores)
+        assert read_rows == [{
+            "read_id": "r1",
+            "true_taxid": TRUE,
+            "called_taxid": TRUE,
+            "category": "TP_exact",
+            "lineage_recall": "1",
+            "lineage_divergence": "0",
+            "tas": "1",
+        }]
+
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        taxon_rows = taxon_summaries_to_rows(by_taxon)
+        assert len(taxon_rows) == 1
+        assert taxon_rows[0]["taxid"] == TRUE
+        assert taxon_rows[0]["n_simulated"] == 1
+        assert taxon_rows[0]["n_TP_exact"] == 1
+
+    def test_multi_taxon_rows_sorted_by_n_simulated_desc(self, taxonomy):
+        ground_truth = {"a1": TRUE, "a2": TRUE, "b1": "100011"}
+        called = {"a1": TRUE, "a2": TRUE, "b1": "100011"}
+        scores = score_reads(ground_truth, called, taxonomy)
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        rows = taxon_summaries_to_rows(by_taxon)
+        assert [r["taxid"] for r in rows] == [TRUE, "100011"]

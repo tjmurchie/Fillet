@@ -1,0 +1,443 @@
+"""Ground-truth parsing and severity-graded scoring for ``--simulation`` mode.
+
+ART/gargammel-simulated reads embed their true source reference accession
+directly in the read header (``<accession>:<strand>:<start>:<end>:<frag>/<mate>``,
+e.g. ``NC_059785.1:-:10590:10641:51e-2/1``). This module:
+
+1. Recovers each read's true source taxon by parsing that header and resolving
+   the accession to a taxid via the same NT accession index UniqWeight already
+   uses (:mod:`fillet.builddb`'s ``build_nt_accession_index``/
+   ``load_nt_accession_index``) — see :func:`build_ground_truth_from_reads`.
+2. Grades Fillet's own per-read call against that known truth using the same
+   lineage-distance math already validated in
+   ``Comparisons/alpha-comparisons/taxonomic_accuracy_score.py``, generalized
+   from "closest of a whole scenario's simulated taxa" to "the read's own
+   single known true taxon" — see :func:`categorize_call`.
+3. Buckets every call into one of 6 severity categories (the unified scheme
+   from ``project_fp_categorization_revision.md``): TP-exact, near-TP,
+   pTP (conservative ancestor), FP-moderate, FP-severe, or unclassified.
+
+No Qt dependency — fully testable without a display, matching the pattern
+already used by community_engine.py.
+"""
+from __future__ import annotations
+
+import csv
+import gzip
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+from .io import open_text
+from .taxonomy import Taxonomy
+
+
+# ── Category vocabulary ─────────────────────────────────────────────────────
+
+class SimCategory(str, Enum):
+    """Severity-graded outcome of one read's call vs. its known true source.
+
+    Ordered roughly best-to-worst; string values match the vocabulary in
+    ``project_fp_categorization_revision.md`` so output files read the same
+    as that plan's own language.
+    """
+
+    TP_EXACT = "TP_exact"
+    NEAR_TP = "near_TP"
+    PTP = "pTP"
+    FP_MODERATE = "FP_moderate"
+    FP_SEVERE = "FP_severe"
+    UNCLASSIFIED = "unclassified"
+
+
+# Categories that should read as "green" (correct) in the GUI colour mode —
+# exposed here so tree_graphics.py/main_window.py don't have to duplicate the
+# TP/ancestor grouping logic when they add the "Simulation" colour-by mode.
+TP_LIKE_CATEGORIES = frozenset({SimCategory.TP_EXACT, SimCategory.PTP})
+
+_NEAR_TP_RANKS = frozenset({"genus"})
+_MODERATE_RANKS = frozenset({"family", "order", "class"})
+# Everything else (phylum/kingdom/domain/superkingdom/"no rank", or no shared
+# rank at all) is FP_SEVERE — matches fp_deep_investigation.py's existing
+# NEAR-genus < NEAR-family/order/class < FP-distant severity ordering.
+
+
+# ── Read-header ground-truth parsing ────────────────────────────────────────
+
+# ART/gargammel convention: "<accession>:<strand>:<start>:<end>:<frag_id>/<mate>".
+# The accession itself may contain internal dots (version suffix, e.g. "NC_059785.1")
+# but never a colon, so "everything before the first colon" is unambiguous.
+_ACCESSION_RE = re.compile(r"^([^:\s]+):")
+
+
+def parse_accession_from_read_id(read_id: str) -> Optional[str]:
+    """Extract the source accession from an ART/gargammel-style read ID.
+
+    Returns ``None`` if *read_id* doesn't match this convention (e.g. real,
+    non-simulated data, or a different simulator's header format) — callers
+    must not treat a ``None`` as "resolved to no taxon", it means "this read
+    ID carries no recoverable ground truth at all".
+    """
+    m = _ACCESSION_RE.match(read_id)
+    return m.group(1) if m else None
+
+
+def _detect_seq_format(path: str | Path) -> str:
+    with open_text(path) as fh:
+        first = fh.readline()
+    if first.startswith(">"):
+        return "fasta"
+    if first.startswith("@"):
+        return "fastq"
+    raise ValueError(
+        f"{path}: not a recognized FASTA/FASTQ file (first line: {first[:80]!r})"
+    )
+
+
+def iter_read_ids(path: str | Path) -> Iterator[str]:
+    """Yield each read's ID (first whitespace-delimited header token) from a
+    FASTA or FASTQ file (gzip-transparent, auto-detected format).
+
+    Streams line-by-line rather than loading records into memory — simulated
+    input files can be many millions of reads.
+    """
+    fmt = _detect_seq_format(path)
+    with open_text(path) as fh:
+        if fmt == "fasta":
+            for line in fh:
+                if line.startswith(">"):
+                    yield line[1:].rstrip("\n").split()[0]
+        else:
+            for i, line in enumerate(fh):
+                if i % 4 == 0:
+                    if not line.startswith("@"):
+                        raise ValueError(
+                            f"{path}: expected a FASTQ header at record {i // 4} "
+                            f"but got: {line[:80]!r} — file may be truncated or malformed"
+                        )
+                    yield line[1:].rstrip("\n").split()[0]
+
+
+def resolve_accessions_to_taxid(
+    accessions: Iterable[str],
+    nt_accession_index_path: str | Path,
+) -> Dict[str, str]:
+    """Resolve reference accessions to their NCBI taxid via the NT accession
+    index (the same gzip TSV ``accession\\ttaxid\\tlength\\ttitle`` format
+    UniqWeight's reference lookups already use).
+
+    Streams the index (it can have tens of millions of rows) rather than
+    loading it fully into memory, and stops as soon as every requested
+    accession is resolved. Tries an exact match first, then a version-stripped
+    ("NC_059785" vs "NC_059785.1") fallback, since simulated-read headers and
+    the index don't always agree on whether a version suffix is present.
+    """
+    wanted = {a for a in accessions if a}
+    if not wanted:
+        return {}
+    wanted_bare = {a.split(".", 1)[0]: a for a in wanted}
+    resolved: Dict[str, str] = {}
+
+    with gzip.open(str(nt_accession_index_path), "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            acc, _, rest = line.partition("\t")
+            if not acc:
+                continue
+            orig = None
+            if acc in wanted:
+                orig = acc
+            else:
+                bare = acc.split(".", 1)[0]
+                orig = wanted_bare.get(bare)
+            if orig is not None and orig not in resolved:
+                taxid, _, _ = rest.partition("\t")
+                if taxid:
+                    resolved[orig] = taxid
+                    wanted.discard(orig)
+            if not wanted:
+                break
+    return resolved
+
+
+def build_ground_truth_from_reads(
+    query_path: str | Path,
+    nt_accession_index_path: str | Path,
+    min_resolution_fraction: float = 0.5,
+) -> Dict[str, str]:
+    """Parse every read ID in *query_path* and resolve it to a true taxid.
+
+    Returns ``{read_id: true_taxid}``. Raises ``ValueError`` (fails loud, not
+    silent — matching this project's own hard-won UniqWeight lesson: a
+    ground-truth/weighting feature that silently produces near-empty or wrong
+    data is worse than one that refuses to run) if:
+
+    - no read header matches the ART/gargammel accession convention at all
+      (``--simulation`` was likely turned on against non-simulated data), or
+    - fewer than *min_resolution_fraction* of the accessions found in headers
+      actually resolve to a taxid via the accession index (the index may be
+      stale, or the headers reference sequences outside NT).
+    """
+    read_accessions: Dict[str, str] = {}
+    for read_id in iter_read_ids(query_path):
+        acc = parse_accession_from_read_id(read_id)
+        if acc:
+            read_accessions[read_id] = acc
+
+    if not read_accessions:
+        raise ValueError(
+            f"{query_path}: no read headers matched the ART/gargammel simulated-read "
+            f"header convention ('<accession>:<strand>:<start>:<end>:.../<mate>') — "
+            f"--simulation mode requires reads simulated in this format."
+        )
+
+    unique_accessions = set(read_accessions.values())
+    acc_to_taxid = resolve_accessions_to_taxid(unique_accessions, nt_accession_index_path)
+
+    resolved_fraction = len(acc_to_taxid) / len(unique_accessions)
+    if resolved_fraction < min_resolution_fraction:
+        raise ValueError(
+            f"{query_path}: only {len(acc_to_taxid)}/{len(unique_accessions)} "
+            f"({resolved_fraction:.0%}) of read-header accessions resolved to a taxid "
+            f"via {nt_accession_index_path} — refusing to build ground truth from a "
+            f"mostly-unresolved accession set. Check the accession index is current "
+            f"and covers these references."
+        )
+
+    return {
+        read_id: acc_to_taxid[acc]
+        for read_id, acc in read_accessions.items()
+        if acc in acc_to_taxid
+    }
+
+
+# ── Per-read categorization / scoring ───────────────────────────────────────
+
+@dataclass
+class ReadScore:
+    read_id: str
+    true_taxid: Optional[str]
+    called_taxid: Optional[str]
+    category: SimCategory
+    lineage_recall: float
+    lineage_divergence: float
+    tas: float
+
+
+def categorize_call(
+    true_taxid: Optional[str],
+    called_taxid: Optional[str],
+    taxonomy: Taxonomy,
+) -> Tuple[SimCategory, float, float, float]:
+    """Grade one read's classification call against its known true source taxon.
+
+    Returns ``(category, lineage_recall, lineage_divergence, tas)``.
+
+    ``lineage_recall``/``lineage_divergence``/``tas`` are the continuous
+    per-read analogue of ``taxonomic_accuracy_score.py``'s ``compute_tas``
+    (recall = shared lineage depth / true depth; divergence = wrong-branch
+    depth / called depth; TAS = recall - divergence), specialized to a single
+    known true taxon per read rather than "closest of a whole scenario's
+    simulated taxa" — this is *more* precise, not an approximation, since a
+    simulated read's true source is actually known here.
+
+    Note on one deliberate edge case: if *called_taxid* is a MORE specific
+    descendant of *true_taxid* (e.g. true is a species, called is one of its
+    named strains), this is graded TP_EXACT even though ``lineage_divergence``
+    is nonzero (the formula measures "how many called-taxon ranks lie past
+    the shared lineage", which is inherently >0 for a strain-level call on a
+    species-level truth) — the categorical grade and the continuous score are
+    reporting two different things and can legitimately disagree here.
+    """
+    if called_taxid in (None, "0", "") or not taxonomy.exists(called_taxid):
+        return SimCategory.UNCLASSIFIED, 0.0, 0.0, 0.0
+    if true_taxid is None or not taxonomy.exists(true_taxid):
+        return SimCategory.UNCLASSIFIED, 0.0, 0.0, 0.0
+
+    true_lin = taxonomy.lineage(true_taxid)
+    called_lin = taxonomy.lineage(called_taxid)
+    true_set = set(true_lin)
+    called_set = set(called_lin)
+
+    shared_n = sum(1 for x in called_lin if x in true_set)
+    recall = shared_n / len(true_lin) if true_lin else 0.0
+    divergence = (len(called_lin) - shared_n) / max(len(called_lin), 1)
+    tas = recall - divergence
+
+    if called_taxid == true_taxid:
+        return SimCategory.TP_EXACT, recall, divergence, tas
+
+    if true_taxid in called_set:
+        # called is a MORE specific descendant of true (e.g. an exact strain) --
+        # still the right organism, just resolved deeper than the ground truth.
+        return SimCategory.TP_EXACT, recall, divergence, tas
+
+    if called_taxid in true_set:
+        # called stopped short of the true rank -- a conservative "called-up" call.
+        r = taxonomy.rank(called_taxid)
+        category = SimCategory.NEAR_TP if r in _NEAR_TP_RANKS else SimCategory.PTP
+        return category, recall, divergence, tas
+
+    # Sister branch: neither is an ancestor of the other. Grade by how close
+    # the nearest common ancestor is.
+    lca_taxid = taxonomy.lca([true_taxid, called_taxid])
+    lca_rank = taxonomy.rank(lca_taxid) if lca_taxid else "no rank"
+    if lca_rank in _NEAR_TP_RANKS:
+        category = SimCategory.NEAR_TP
+    elif lca_rank in _MODERATE_RANKS:
+        category = SimCategory.FP_MODERATE
+    else:
+        category = SimCategory.FP_SEVERE
+    return category, recall, divergence, tas
+
+
+def score_reads(
+    ground_truth: Dict[str, str],
+    called_taxids: Dict[str, Optional[str]],
+    taxonomy: Taxonomy,
+) -> List[ReadScore]:
+    """Score every read in *ground_truth* against its call in *called_taxids*.
+
+    A read present in *ground_truth* but absent from *called_taxids* (never
+    made it into ``read_assignments.tsv`` at all -- e.g. dropped before
+    classification, such as by PCR-duplicate removal) is scored as
+    ``UNCLASSIFIED`` with ``called_taxid=None``, distinct from a read that
+    reached classification but got no confident call (``assigned_taxid="0"``).
+    Callers that want to separate "true negative (correctly deduplicated)"
+    from "reached classification but failed to resolve" should cross-reference
+    read_fate.py's fate categories by read_id.
+    """
+    scores: List[ReadScore] = []
+    for read_id, true_taxid in ground_truth.items():
+        called_taxid = called_taxids.get(read_id)
+        category, recall, divergence, tas = categorize_call(true_taxid, called_taxid, taxonomy)
+        scores.append(ReadScore(
+            read_id=read_id,
+            true_taxid=true_taxid,
+            called_taxid=called_taxid,
+            category=category,
+            lineage_recall=recall,
+            lineage_divergence=divergence,
+            tas=tas,
+        ))
+    return scores
+
+
+def load_called_taxids_from_read_assignments(tsv_path: str | Path) -> Dict[str, Optional[str]]:
+    """Load ``{read_id: assigned_taxid}`` from a Fillet ``*.read_assignments.tsv``.
+
+    Reads the real per-sample export (``relic_lca.assignments_to_rows()`` via
+    ``write_tsv`` in metagenome.py) -- columns are the ``ReadAssignment``
+    dataclass field names, so the assigned-taxid column is ``assigned_taxid``,
+    not ``taxid``.
+    """
+    tsv_path = Path(tsv_path)
+    if not tsv_path.exists():
+        raise FileNotFoundError(f"read_assignments.tsv not found: {tsv_path}")
+    out: Dict[str, Optional[str]] = {}
+    with open(tsv_path, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            out[row["read_id"]] = row.get("assigned_taxid") or None
+    return out
+
+
+# ── Per-taxon aggregation ───────────────────────────────────────────────────
+
+@dataclass
+class TaxonSimSummary:
+    """Per-simulated-taxon rollup of its reads' categorized outcomes."""
+
+    taxid: str
+    name: str = ""
+    n_simulated: int = 0
+    n_TP_exact: int = 0
+    n_near_TP: int = 0
+    n_pTP: int = 0
+    n_FP_moderate: int = 0
+    n_FP_severe: int = 0
+    n_unclassified: int = 0
+    mean_tas: float = 0.0
+    recall: float = 0.0        # fraction of this taxon's reads NOT unclassified
+    divergence: float = 0.0    # read-weighted mean lineage_divergence
+
+    _CATEGORY_FIELD = {
+        SimCategory.TP_EXACT: "n_TP_exact",
+        SimCategory.NEAR_TP: "n_near_TP",
+        SimCategory.PTP: "n_pTP",
+        SimCategory.FP_MODERATE: "n_FP_moderate",
+        SimCategory.FP_SEVERE: "n_FP_severe",
+        SimCategory.UNCLASSIFIED: "n_unclassified",
+    }
+
+
+def summarize_by_true_taxon(
+    scores: Sequence[ReadScore],
+    taxonomy: Optional[Taxonomy] = None,
+) -> Dict[str, TaxonSimSummary]:
+    """Roll per-read scores up into one :class:`TaxonSimSummary` per true taxon.
+
+    This is the "out of N reads for organism X, how many were TP vs. FP and
+    why" breakdown -- directly answers which simulated organisms are most
+    FP-prone.
+    """
+    by_taxon: Dict[str, TaxonSimSummary] = {}
+    tas_sums: Dict[str, float] = {}
+    divergence_sums: Dict[str, float] = {}
+
+    for s in scores:
+        if s.true_taxid is None:
+            continue
+        summary = by_taxon.setdefault(s.true_taxid, TaxonSimSummary(taxid=s.true_taxid))
+        if taxonomy is not None and not summary.name:
+            summary.name = taxonomy.name(s.true_taxid)
+        summary.n_simulated += 1
+        field_name = TaxonSimSummary._CATEGORY_FIELD[s.category]
+        setattr(summary, field_name, getattr(summary, field_name) + 1)
+        tas_sums[s.true_taxid] = tas_sums.get(s.true_taxid, 0.0) + s.tas
+        divergence_sums[s.true_taxid] = divergence_sums.get(s.true_taxid, 0.0) + s.lineage_divergence
+
+    for taxid, summary in by_taxon.items():
+        n = summary.n_simulated
+        if n:
+            summary.mean_tas = tas_sums[taxid] / n
+            summary.divergence = divergence_sums[taxid] / n
+            summary.recall = (n - summary.n_unclassified) / n
+    return by_taxon
+
+
+def read_scores_to_rows(scores: Sequence[ReadScore]) -> List[Dict[str, object]]:
+    return [
+        {
+            "read_id": s.read_id,
+            "true_taxid": s.true_taxid or "",
+            "called_taxid": s.called_taxid or "",
+            "category": s.category.value,
+            "lineage_recall": f"{s.lineage_recall:.6g}",
+            "lineage_divergence": f"{s.lineage_divergence:.6g}",
+            "tas": f"{s.tas:.6g}",
+        }
+        for s in scores
+    ]
+
+
+def taxon_summaries_to_rows(summaries: Dict[str, TaxonSimSummary]) -> List[Dict[str, object]]:
+    rows = []
+    for summary in summaries.values():
+        rows.append({
+            "taxid": summary.taxid,
+            "name": summary.name,
+            "n_simulated": summary.n_simulated,
+            "n_TP_exact": summary.n_TP_exact,
+            "n_near_TP": summary.n_near_TP,
+            "n_pTP": summary.n_pTP,
+            "n_FP_moderate": summary.n_FP_moderate,
+            "n_FP_severe": summary.n_FP_severe,
+            "n_unclassified": summary.n_unclassified,
+            "recall": f"{summary.recall:.6g}",
+            "divergence": f"{summary.divergence:.6g}",
+            "mean_tas": f"{summary.mean_tas:.6g}",
+        })
+    rows.sort(key=lambda r: (-r["n_simulated"], r["taxid"]))
+    return rows
