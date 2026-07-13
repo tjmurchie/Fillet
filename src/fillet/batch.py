@@ -567,25 +567,29 @@ def _build_shared_db(
 # so they're independently unit-testable with a mock display/tracker.
 # ---------------------------------------------------------------------------
 
-def _bench_stage_cb(display, tracker, lib_id: str):
+def _bench_stage_cb(display, tracker, lib_id: str, phase_tag: str = ""):
     """Returns a stage_callback(lbl) closure: updates the TUI footer AND, if
-    benchmarking is on, starts a tracker step named '{lib_id}: {lbl}'."""
+    benchmarking is on, starts a tracker step named '{lib_id}: {lbl}' tagged
+    with *phase_tag* (Phase C's condensed-phase grouping key -- e.g. every
+    per-sample preprocess/screen sub-step rolls back up to "Preprocess +
+    Screen" in the condensed summary CSV/terminal printout)."""
     def _cb(lbl: str) -> None:
         display.sample_stage(lib_id, lbl)
         if tracker:
-            tracker.start_step(f"{lib_id}: {lbl}")
+            tracker.start_step(f"{lib_id}: {lbl}", phase_tag=phase_tag or None)
     return _cb
 
 
 def _bench_substage_cb(display, tracker, label: str, watch: Optional[List[str]] = None,
-                        total: Optional[int] = None) -> None:
+                        total: Optional[int] = None, phase_tag: str = "Build shared LAST DB") -> None:
     """substage_cb(label, watch, total) -- same signature as
     BatchDisplay.set_db_substage, since this REPLACES it as the substage_cb
     passed to _build_shared_db(); updates the TUI footer AND, if benchmarking
-    is on, starts a tracker step named 'DB build: {label}'."""
+    is on, starts a tracker step named 'DB build: {label}' tagged with
+    *phase_tag* (every DB-build sub-stage rolls up to one phase)."""
     display.set_db_substage(label, watch, total=total)
     if tracker:
-        tracker.start_step(f"DB build: {label}")
+        tracker.start_step(f"DB build: {label}", phase_tag=phase_tag)
 
 
 # ---------------------------------------------------------------------------
@@ -842,6 +846,11 @@ def run_batch_pipeline(
     if _sample_weights:
         display.set_sample_weights(_sample_weights)
     _total_input_bytes = sum(_sample_weights.values())
+    if tracker:
+        tracker.set_run_context(
+            threads=threads, n_samples=n_samples, ref_mode=ref_mode,
+            total_input_bytes=_total_input_bytes,
+        )
     display.set_heuristic_eta_inputs(_total_input_bytes, threads)
     if _total_input_bytes > 0:
         from .batch_display import _heuristic_eta_hours
@@ -960,7 +969,7 @@ def run_batch_pipeline(
                     max_kraken_dup_rate=max_kraken_dup_rate,
                     threads=threads,
                     verbose=verbose,
-                    stage_callback=_bench_stage_cb(display, tracker, lib_id),
+                    stage_callback=_bench_stage_cb(display, tracker, lib_id, "Preprocess + Screen"),
                 )
 
                 raw_taxids = screen_result["raw_taxids"]
@@ -1047,6 +1056,16 @@ def run_batch_pipeline(
                 no_uniweight=no_uniweight,
                 ref_mode=ref_mode,
                 substage_cb=functools.partial(_bench_substage_cb, display, tracker),
+            )
+
+        if tracker:
+            _db_prefix = Path(db_build_result["shared_db_prefix"])
+            _db_size_bytes = sum(
+                p.stat().st_size for p in _db_prefix.parent.glob(_db_prefix.name + ".*")
+                if p.is_file()
+            )
+            tracker.set_run_context(
+                n_sequences=db_build_result.get("n_sequences"), db_size_bytes=_db_size_bytes,
             )
 
         # Write union taxid list for reference
@@ -1179,7 +1198,7 @@ def run_batch_pipeline(
                     no_uniweight=no_uniweight,
                     track_dropped_reads=track_dropped_reads,
                     verbose=verbose,
-                    stage_callback=_bench_stage_cb(display, tracker, lib_id),
+                    stage_callback=_bench_stage_cb(display, tracker, lib_id, "Align + Classify"),
                 )
 
                 prep = screen_data.get("preprocess_stats", {})
@@ -1377,7 +1396,7 @@ def run_batch_pipeline(
                     no_uniweight=no_uniweight,
                     track_dropped_reads=track_dropped_reads,
                     verbose=verbose,
-                    stage_callback=_bench_stage_cb(display, tracker, lib_id),
+                    stage_callback=_bench_stage_cb(display, tracker, lib_id, "Full pipeline"),
                 )
 
                 prep = sample_result.get("preprocess_stats", {})
@@ -1662,12 +1681,22 @@ def run_batch_pipeline(
             pass
 
     benchmark_csv_path = None
+    benchmark_summary_csv_path = None
+    benchmark_context_json_path = None
     if tracker is not None:
         tracker.stop()
-        benchmark_csv_path = Path(benchmark_output) if benchmark_output else outdir / "benchmark.csv"
+        _bench_base = Path(benchmark_output) if benchmark_output else outdir / "benchmark.csv"
+        benchmark_csv_path = _bench_base
+        benchmark_summary_csv_path = _bench_base.with_name(_bench_base.stem + "_summary.csv")
+        benchmark_context_json_path = _bench_base.with_name(_bench_base.stem + "_context.json")
         tracker.write_csv(benchmark_csv_path)
+        tracker.write_summary_csv(benchmark_summary_csv_path)
+        tracker.write_context_json(benchmark_context_json_path)
         if verbose:
             print(f"  Benchmark CSV: {benchmark_csv_path}")
+            print(f"  Benchmark summary CSV: {benchmark_summary_csv_path}")
+            print(f"  Benchmark context: {benchmark_context_json_path}")
+            print(tracker.terminal_summary())
 
     return {
         "n_samples": n_samples,
@@ -1677,6 +1706,8 @@ def run_batch_pipeline(
         "stats_tsv": str(outdir / "batch_stats.tsv"),
         "outdir": str(outdir),
         "benchmark_csv": str(benchmark_csv_path) if benchmark_csv_path else None,
+        "benchmark_summary_csv": str(benchmark_summary_csv_path) if benchmark_summary_csv_path else None,
+        "benchmark_context_json": str(benchmark_context_json_path) if benchmark_context_json_path else None,
     }
 
 

@@ -255,3 +255,179 @@ class TestRealTimingSmoke:
         assert step.peak_mem_mb > 0
         assert step.max_threads >= 1
         assert step.peak_processes >= 1
+
+
+class TestPhaseTagAndCondensedRows:
+    """Phase C: condensed 3(-4)-phase merge -- every fine-grained step
+    (Phase B's per-sample/per-substage granularity) rolls back up to its
+    top-level phase via phase_tag, recovering a meaningful 'how long did
+    Preprocess+Screen actually take' number."""
+
+    def _tracker_with_synthetic_steps(self):
+        t = ResourceTracker("condensed-test", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="Yukon: preprocessing (fastp)",
+                start_time="t0", end_time="t1", wall_time_s=10.0,
+                cpu_user_s=4.0, cpu_system_s=1.0, cpu_total_s=5.0, cpu_efficiency=0.5,
+                peak_mem_mb=100.0, avg_mem_mb=80.0, max_threads=4, peak_processes=3,
+                disk_read_mb=1.0, disk_write_mb=2.0, phase_tag="Preprocess + Screen",
+            ),
+            StepRecord(
+                step_num=2, step_name="Yukon: screening (krakenuniq)",
+                start_time="t1", end_time="t2", wall_time_s=20.0,
+                cpu_user_s=8.0, cpu_system_s=2.0, cpu_total_s=10.0, cpu_efficiency=0.5,
+                peak_mem_mb=200.0, avg_mem_mb=150.0, max_threads=8, peak_processes=6,
+                disk_read_mb=3.0, disk_write_mb=4.0, phase_tag="Preprocess + Screen",
+            ),
+            StepRecord(
+                step_num=3, step_name="DB build: Building lastdb index ...",
+                start_time="t2", end_time="t3", wall_time_s=30.0,
+                cpu_user_s=12.0, cpu_system_s=3.0, cpu_total_s=15.0, cpu_efficiency=0.5,
+                peak_mem_mb=300.0, avg_mem_mb=250.0, max_threads=12, peak_processes=2,
+                disk_read_mb=5.0, disk_write_mb=6.0, phase_tag="Build shared LAST DB",
+            ),
+        ]
+        return t
+
+    def test_condensed_rows_group_by_phase_tag(self):
+        t = self._tracker_with_synthetic_steps()
+        rows = t.condensed_phase_rows()
+        assert [r.step_name for r in rows] == ["Preprocess + Screen", "Build shared LAST DB"]
+
+    def test_condensed_row_sums_wall_and_cpu_time_within_a_phase(self):
+        t = self._tracker_with_synthetic_steps()
+        rows = t.condensed_phase_rows()
+        preprocess = rows[0]
+        assert preprocess.wall_time_s == pytest.approx(30.0)  # 10 + 20
+        assert preprocess.cpu_total_s == pytest.approx(15.0)  # 5 + 10
+
+    def test_condensed_rows_are_numbered_sequentially_not_from_original_step_num(self):
+        t = self._tracker_with_synthetic_steps()
+        rows = t.condensed_phase_rows()
+        assert [r.step_num for r in rows] == [1, 2]
+
+    def test_condensed_rows_empty_when_no_steps(self):
+        t = ResourceTracker("empty-test", interval_s=1.0)
+        assert t.condensed_phase_rows() == []
+
+    def test_start_step_defaults_phase_tag_to_step_name(self):
+        t = ResourceTracker("default-tag-test", interval_s=0.05)
+        t.start()
+        t.start_step("solo-step")  # no phase_tag given
+        t.stop()
+        assert t.steps[0].phase_tag == "solo-step"
+
+    def test_start_step_uses_explicit_phase_tag_when_given(self):
+        t = ResourceTracker("explicit-tag-test", interval_s=0.05)
+        t.start()
+        t.start_step("Yukon: aligning (lastal)", phase_tag="Align + Classify")
+        t.stop()
+        assert t.steps[0].phase_tag == "Align + Classify"
+
+    def test_to_row_encodes_phase_tag_into_notes_not_a_new_csv_column(self):
+        # Full per-step CSV must stay byte-for-byte BenchMark-schema-compatible
+        # -- phase_tag rides in the existing `notes` column, not a new one.
+        record = StepRecord(
+            step_num=1, step_name="a", start_time="t0", end_time="t1",
+            wall_time_s=1.0, cpu_user_s=0.0, cpu_system_s=0.0, cpu_total_s=0.0,
+            cpu_efficiency=0.0, peak_mem_mb=0.0, avg_mem_mb=0.0,
+            max_threads=0, peak_processes=0, disk_read_mb=0.0, disk_write_mb=0.0,
+            phase_tag="Preprocess + Screen",
+        )
+        row = record.to_row()
+        assert set(row.keys()) == set(CSV_COLUMNS) - {
+            "run_id", "session_name", "tool_name", "dataset", "run_date",
+            "hostname", "cpu_model", "cpu_count_logical", "cpu_count_physical",
+            "total_ram_gb",
+        }
+        assert row["notes"] == "phase:Preprocess + Screen"
+
+    def test_total_row_never_gets_a_phase_note(self):
+        t = self._tracker_with_synthetic_steps()
+        total = t.total_row()
+        assert total.to_row()["notes"] == ""
+
+
+class TestRunContext:
+    def test_set_run_context_merges_not_replaces(self):
+        t = ResourceTracker("ctx-test", interval_s=1.0)
+        t.set_run_context(threads=100)
+        t.set_run_context(n_samples=1)
+        assert t.run_context == {"threads": 100, "n_samples": 1}
+
+    def test_write_context_json_includes_host_spec_and_run_context(self, tmp_path):
+        t = ResourceTracker("ctx-test", interval_s=1.0)
+        t.set_run_context(threads=100, n_samples=1, ref_mode="organelles-nuclear")
+        out = tmp_path / "ctx.json"
+        t.write_context_json(out)
+        import json
+        payload = json.loads(out.read_text())
+        assert payload["threads"] == 100
+        assert payload["ref_mode"] == "organelles-nuclear"
+        assert payload["hostname"] == t.hostname
+        assert payload["cpu_count_logical"] == t.cpu_count_logical
+
+
+class TestWriteSummaryCsv:
+    def test_summary_csv_has_one_row_per_phase_plus_total(self, tmp_path):
+        t = ResourceTracker("summary-test", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="a", start_time="t0", end_time="t1",
+                wall_time_s=5.0, cpu_user_s=2.0, cpu_system_s=1.0, cpu_total_s=3.0,
+                cpu_efficiency=0.6, peak_mem_mb=50.0, avg_mem_mb=40.0,
+                max_threads=2, peak_processes=2, disk_read_mb=0.5, disk_write_mb=0.5,
+                phase_tag="Phase 1",
+            ),
+            StepRecord(
+                step_num=2, step_name="b", start_time="t1", end_time="t2",
+                wall_time_s=5.0, cpu_user_s=2.0, cpu_system_s=1.0, cpu_total_s=3.0,
+                cpu_efficiency=0.6, peak_mem_mb=50.0, avg_mem_mb=40.0,
+                max_threads=2, peak_processes=2, disk_read_mb=0.5, disk_write_mb=0.5,
+                phase_tag="Phase 2",
+            ),
+        ]
+        out = tmp_path / "summary.csv"
+        t.write_summary_csv(out)
+        with open(out, newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == 3  # 2 phases + TOTAL
+        assert [r["step_name"] for r in rows] == ["Phase 1", "Phase 2", "TOTAL"]
+
+    def test_summary_csv_header_matches_full_csv_schema(self, tmp_path):
+        t = ResourceTracker("summary-test", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="a", start_time="t0", end_time="t1",
+                wall_time_s=5.0, cpu_user_s=2.0, cpu_system_s=1.0, cpu_total_s=3.0,
+                cpu_efficiency=0.6, peak_mem_mb=50.0, avg_mem_mb=40.0,
+                max_threads=2, peak_processes=2, disk_read_mb=0.5, disk_write_mb=0.5,
+            ),
+        ]
+        out = tmp_path / "summary.csv"
+        t.write_summary_csv(out)
+        with open(out, newline="") as fh:
+            header = next(csv.reader(fh))
+        assert header == CSV_COLUMNS
+
+
+class TestTerminalSummary:
+    def test_no_steps_gives_a_clear_no_data_message(self):
+        t = ResourceTracker("term-test", interval_s=1.0)
+        assert "no --benchmark steps" in t.terminal_summary()
+
+    def test_summary_includes_each_phase_and_a_total_line(self):
+        t = ResourceTracker("term-test", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="a", start_time="t0", end_time="t1",
+                wall_time_s=5.0, cpu_user_s=2.0, cpu_system_s=1.0, cpu_total_s=3.0,
+                cpu_efficiency=0.6, peak_mem_mb=50.0, avg_mem_mb=40.0,
+                max_threads=2, peak_processes=2, disk_read_mb=0.5, disk_write_mb=0.5,
+                phase_tag="Preprocess + Screen",
+            ),
+        ]
+        text = t.terminal_summary()
+        assert "Preprocess + Screen" in text
+        assert "TOTAL" in text

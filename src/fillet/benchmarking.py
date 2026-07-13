@@ -20,6 +20,7 @@ No Qt dependency -- pure python/psutil, fully testable without a display.
 from __future__ import annotations
 
 import csv
+import json
 import os
 import platform
 import socket
@@ -63,8 +64,18 @@ class StepRecord:
     disk_write_mb: float
     is_summary: bool = False
     notes: str = ""
+    # Which of the 3 (or 4, single-phase mode) top-level pipeline phases this
+    # step belongs to (Phase C's condensed-phase grouping key). NOT one of
+    # BenchMark's own CSV_COLUMNS -- encoded into the `notes` column instead
+    # (see to_row()) so the full per-step CSV stays byte-for-byte schema-
+    # compatible with BenchMark's own reporter.py rather than gaining a new,
+    # non-portable column.
+    phase_tag: str = ""
 
     def to_row(self) -> Dict[str, object]:
+        notes = self.notes
+        if self.phase_tag and not self.is_summary:
+            notes = f"phase:{self.phase_tag}" + (f"; {notes}" if notes else "")
         return {
             "step_num": self.step_num, "step_name": self.step_name,
             "start_time": self.start_time, "end_time": self.end_time,
@@ -80,7 +91,7 @@ class StepRecord:
             "disk_read_mb": round(self.disk_read_mb, 3),
             "disk_write_mb": round(self.disk_write_mb, 3),
             "is_summary": self.is_summary,
-            "notes": self.notes,
+            "notes": notes,
         }
 
 
@@ -237,6 +248,7 @@ class ResourceTracker:
         self._sampler: Optional[_Sampler] = None
         self._step_num = 0
         self._step_name: Optional[str] = None
+        self._step_phase_tag: str = ""
         self._step_start_wall: float = 0.0
         self._step_start_time_str: str = ""
         self._step_start_cum: tuple = (0.0, 0.0, 0, 0)
@@ -247,6 +259,11 @@ class ResourceTracker:
         self.cpu_count_physical = psutil.cpu_count(logical=False) or 0
         self.total_ram_gb = psutil.virtual_memory().total / 1e9
         self.run_date = time.strftime("%Y-%m-%d")
+
+        # Phase C: run-context metadata (threads, sample count, per-sample
+        # input size, ref_mode, DB size, ...) -- caller-supplied via
+        # set_run_context(), purely descriptive, never affects tracking.
+        self.run_context: Dict[str, object] = {}
 
     @property
     def run_id(self) -> str:
@@ -259,17 +276,24 @@ class ResourceTracker:
         self._sampler = _Sampler(os.getpid(), self.interval_s)
         self._sampler.start()
 
-    def start_step(self, name: str) -> None:
+    def start_step(self, name: str, phase_tag: Optional[str] = None) -> None:
         """Begin a new named step, auto-closing any currently open step first
         (mirrors how Fillet's own phase/stage callbacks are boundary markers,
         not paired begin/end calls -- no separate 'end phase 1' event exists
-        in batch.py/metagenome.py today)."""
+        in batch.py/metagenome.py today).
+
+        *phase_tag* is Phase C's condensed-phase grouping key (e.g. "Preprocess
+        + Screen" for every fine-grained per-sample sub-step that belongs to
+        that phase) -- defaults to *name* itself when omitted, so a step with
+        no explicit phase is simply its own one-step phase.
+        """
         if self._sampler is None:
             self.start()
         if self._step_name is not None:
             self.end_step()
         self._step_num += 1
         self._step_name = name
+        self._step_phase_tag = phase_tag if phase_tag is not None else name
         self._step_start_wall = time.monotonic()
         self._step_start_time_str = _now_iso()
         self._step_start_cum = self._sampler.snapshot_cumulative()
@@ -298,9 +322,11 @@ class ResourceTracker:
             peak_mem_mb=peak_rss_b / 1e6, avg_mem_mb=avg_rss_b / 1e6,
             max_threads=max_threads, peak_processes=peak_processes,
             disk_read_mb=max(0.0, disk_read_mb), disk_write_mb=max(0.0, disk_write_mb),
+            phase_tag=self._step_phase_tag,
         )
         self.steps.append(record)
         self._step_name = None
+        self._step_phase_tag = ""
         return record
 
     def stop(self) -> None:
@@ -309,32 +335,68 @@ class ResourceTracker:
         if self._sampler is not None:
             self._sampler.stop()
 
+    def set_run_context(self, **kwargs: object) -> None:
+        """Record descriptive run-context metadata (Phase C) -- e.g. threads,
+        n_samples, ref_mode, per-sample input size, DB size. Purely
+        informational, never affects tracking. Merges into any previously
+        set context rather than replacing it wholesale."""
+        self.run_context.update(kwargs)
+
+    @staticmethod
+    def _aggregate(step_num: int, step_name: str, records: List[StepRecord]) -> StepRecord:
+        """Shared aggregation logic behind total_row()/condensed_phase_rows() --
+        sums additive fields, maxes point-in-time fields, recomputes
+        cpu_efficiency from the aggregated totals rather than averaging
+        per-record efficiencies."""
+        total_wall = sum(s.wall_time_s for s in records)
+        total_cpu_user = sum(s.cpu_user_s for s in records)
+        total_cpu_system = sum(s.cpu_system_s for s in records)
+        total_cpu = total_cpu_user + total_cpu_system
+        return StepRecord(
+            step_num=step_num, step_name=step_name,
+            start_time=records[0].start_time, end_time=records[-1].end_time,
+            wall_time_s=total_wall, cpu_user_s=total_cpu_user, cpu_system_s=total_cpu_system,
+            cpu_total_s=total_cpu,
+            cpu_efficiency=(total_cpu / total_wall) if total_wall > 0 else 0.0,
+            peak_mem_mb=max(s.peak_mem_mb for s in records),
+            avg_mem_mb=(sum(s.avg_mem_mb for s in records) / len(records)),
+            max_threads=max(s.max_threads for s in records),
+            peak_processes=max(s.peak_processes for s in records),
+            disk_read_mb=sum(s.disk_read_mb for s in records),
+            disk_write_mb=sum(s.disk_write_mb for s in records),
+        )
+
     def total_row(self) -> Optional[StepRecord]:
         """The BenchMark-convention TOTAL summary row (step_num=0), or None
         if no steps were ever recorded."""
         if not self.steps:
             return None
-        total_wall = sum(s.wall_time_s for s in self.steps)
-        total_cpu_user = sum(s.cpu_user_s for s in self.steps)
-        total_cpu_system = sum(s.cpu_system_s for s in self.steps)
-        total_cpu = total_cpu_user + total_cpu_system
-        return StepRecord(
-            step_num=0, step_name="TOTAL",
-            start_time=self.steps[0].start_time, end_time=self.steps[-1].end_time,
-            wall_time_s=total_wall, cpu_user_s=total_cpu_user, cpu_system_s=total_cpu_system,
-            cpu_total_s=total_cpu,
-            cpu_efficiency=(total_cpu / total_wall) if total_wall > 0 else 0.0,
-            peak_mem_mb=max(s.peak_mem_mb for s in self.steps),
-            avg_mem_mb=(sum(s.avg_mem_mb for s in self.steps) / len(self.steps)),
-            max_threads=max(s.max_threads for s in self.steps),
-            peak_processes=max(s.peak_processes for s in self.steps),
-            disk_read_mb=sum(s.disk_read_mb for s in self.steps),
-            disk_write_mb=sum(s.disk_write_mb for s in self.steps),
-            is_summary=True,
-        )
+        row = self._aggregate(0, "TOTAL", self.steps)
+        row.is_summary = True
+        return row
 
-    def write_csv(self, path: str | Path) -> None:
-        """Write the full per-step CSV + TOTAL row, BenchMark-schema-compatible."""
+    def condensed_phase_rows(self) -> List[StepRecord]:
+        """Phase C: merge every fine-grained step back into its top-level
+        phase (grouped by phase_tag, in first-seen order) -- recovers a
+        meaningful "how long did Preprocess+Screen actually take" number even
+        though Phase B's per-sample/per-substage steps individually only cover
+        a slice of that phase each. [] if no steps were ever recorded."""
+        if not self.steps:
+            return []
+        order: List[str] = []
+        groups: Dict[str, List[StepRecord]] = {}
+        for s in self.steps:
+            tag = s.phase_tag or s.step_name
+            if tag not in groups:
+                order.append(tag)
+                groups[tag] = []
+            groups[tag].append(s)
+        return [
+            self._aggregate(i, tag, groups[tag])
+            for i, tag in enumerate(order, start=1)
+        ]
+
+    def _write_rows_csv(self, path: str | Path, rows: List[StepRecord]) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         run_context = {
@@ -346,12 +408,64 @@ class ResourceTracker:
             "cpu_count_physical": self.cpu_count_physical,
             "total_ram_gb": round(self.total_ram_gb, 2),
         }
-        rows = [s.to_row() for s in self.steps]
-        total = self.total_row()
-        if total is not None:
-            rows.append(total.to_row())
         with open(path, "w", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
             writer.writeheader()
             for row in rows:
-                writer.writerow({**run_context, **row})
+                writer.writerow({**run_context, **row.to_row()})
+
+    def write_csv(self, path: str | Path) -> None:
+        """Write the full per-step CSV + TOTAL row, BenchMark-schema-compatible."""
+        rows = list(self.steps)
+        total = self.total_row()
+        if total is not None:
+            rows.append(total)
+        self._write_rows_csv(path, rows)
+
+    def write_summary_csv(self, path: str | Path) -> None:
+        """Phase C: write the condensed 3(-4)-phase CSV + grand total, same
+        BenchMark-compatible schema as write_csv() -- just pre-aggregated."""
+        rows = self.condensed_phase_rows()
+        total = self.total_row()
+        if total is not None:
+            rows.append(total)
+        self._write_rows_csv(path, rows)
+
+    def write_context_json(self, path: str | Path) -> None:
+        """Phase C: write host spec + caller-supplied run-context metadata
+        (set_run_context()) as JSON, for run-to-run comparability/ETA
+        planning -- separate from the CSVs since this is fixed-per-run
+        metadata, not a per-step measurement."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "run_id": self.run_id, "session_name": self.session_name,
+            "tool_name": self.tool_name, "dataset": self.dataset,
+            "run_date": self.run_date, "hostname": self.hostname,
+            "cpu_model": self.cpu_model,
+            "cpu_count_logical": self.cpu_count_logical,
+            "cpu_count_physical": self.cpu_count_physical,
+            "total_ram_gb": round(self.total_ram_gb, 2),
+            **self.run_context,
+        }
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, default=str)
+
+    def terminal_summary(self) -> str:
+        """Phase C: printed condensed-phase-breakdown + grand-total summary
+        block for the pipeline's end-of-run terminal output."""
+        phases = self.condensed_phase_rows()
+        total = self.total_row()
+        if total is None:
+            return "  (no --benchmark steps recorded)"
+        lines = ["  Benchmark summary:"]
+        for p in phases:
+            lines.append(
+                f"    {p.step_name:<40s} {p.wall_time_s:>8.1f}s wall  "
+                f"{p.cpu_total_s:>8.1f}s CPU  peak {p.peak_mem_mb:>8.0f} MB"
+            )
+        lines.append(
+            f"    {'TOTAL':<40s} {total.wall_time_s:>8.1f}s wall  "
+            f"{total.cpu_total_s:>8.1f}s CPU  peak {total.peak_mem_mb:>8.0f} MB"
+        )
+        return "\n".join(lines)

@@ -765,7 +765,7 @@ class TestBenchmarkSubStageCallbacks:
         cb = _bench_stage_cb(display, tracker, "sample1")
         cb("preprocessing (fastp)")
         display.sample_stage.assert_called_once_with("sample1", "preprocessing (fastp)")
-        tracker.start_step.assert_called_once_with("sample1: preprocessing (fastp)")
+        tracker.start_step.assert_called_once_with("sample1: preprocessing (fastp)", phase_tag=None)
 
     def test_bench_stage_cb_works_with_no_tracker(self):
         # benchmark=False -> tracker is None; must not crash, still update display.
@@ -781,8 +781,20 @@ class TestBenchmarkSubStageCallbacks:
         cb_b = _bench_stage_cb(display, tracker, "sampleB")
         cb_a("classifying (RELIC-LCA)")
         cb_b("classifying (RELIC-LCA)")
-        tracker.start_step.assert_any_call("sampleA: classifying (RELIC-LCA)")
-        tracker.start_step.assert_any_call("sampleB: classifying (RELIC-LCA)")
+        tracker.start_step.assert_any_call("sampleA: classifying (RELIC-LCA)", phase_tag=None)
+        tracker.start_step.assert_any_call("sampleB: classifying (RELIC-LCA)", phase_tag=None)
+
+    def test_bench_stage_cb_forwards_phase_tag_phase_c(self):
+        """Phase C: the condensed-phase grouping key must reach
+        tracker.start_step() so per-sample sub-steps roll back up to the
+        right top-level phase in the summary CSV."""
+        display = MagicMock()
+        tracker = MagicMock()
+        cb = _bench_stage_cb(display, tracker, "sample1", "Preprocess + Screen")
+        cb("screening (krakenuniq)")
+        tracker.start_step.assert_called_once_with(
+            "sample1: screening (krakenuniq)", phase_tag="Preprocess + Screen"
+        )
 
     def test_bench_substage_cb_updates_display_and_starts_a_tracker_step(self):
         display = MagicMock()
@@ -791,13 +803,23 @@ class TestBenchmarkSubStageCallbacks:
         display.set_db_substage.assert_called_once_with(
             "Building lastdb index ...", ["a.suf"], total=3
         )
-        tracker.start_step.assert_called_once_with("DB build: Building lastdb index ...")
+        tracker.start_step.assert_called_once_with(
+            "DB build: Building lastdb index ...", phase_tag="Build shared LAST DB"
+        )
 
     def test_bench_substage_cb_works_with_no_tracker(self):
         display = MagicMock()
         _bench_substage_cb(display, None, "Extracting tier-sorted references", None, total=4)
         display.set_db_substage.assert_called_once_with(
             "Extracting tier-sorted references", None, total=4
+        )
+
+    def test_bench_substage_cb_accepts_a_custom_phase_tag(self):
+        display = MagicMock()
+        tracker = MagicMock()
+        _bench_substage_cb(display, tracker, "Building lastdb index ...", phase_tag="Custom Phase")
+        tracker.start_step.assert_called_once_with(
+            "DB build: Building lastdb index ...", phase_tag="Custom Phase"
         )
 
     def test_run_batch_pipeline_wraps_every_stage_and_substage_callback(self):
@@ -844,6 +866,26 @@ class TestBenchmarkSubStageCallbacks:
             assert _calls_bench_helper(kw.value, "_bench_substage_cb"), (
                 f"substage_cb= at line {kw.lineno} does not use _bench_substage_cb"
             )
+
+    def test_run_batch_pipeline_calls_phase_c_context_and_summary_writers(self):
+        """Phase C: run_batch_pipeline must call tracker.set_run_context(...)
+        (threads/n_samples/ref_mode/DB size) and write both the condensed
+        summary CSV and the run-context JSON alongside the full per-step CSV
+        -- static source check, mirroring the other forwarding-regression
+        tests in this file (a heavy full-pipeline mock is disproportionate
+        to what's a mechanical 'is this method actually called' check)."""
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod.run_batch_pipeline)
+        assert "tracker.set_run_context(" in source
+        assert source.count("tracker.set_run_context(") >= 2, (
+            "expected at least 2 set_run_context() calls (initial threads/n_samples/"
+            "ref_mode + a later DB-size update)"
+        )
+        assert "tracker.write_summary_csv(" in source
+        assert "tracker.write_context_json(" in source
+        assert "tracker.terminal_summary()" in source
 
 
 class TestBuildSharedDbKingdomAwareTiering:
