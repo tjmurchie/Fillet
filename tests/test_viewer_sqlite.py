@@ -25,7 +25,10 @@ import pytest
 
 from fillet.relic_lca import ReadAssignment, TaxonSummary
 from fillet.taxonomy import Taxonomy
-from fillet.viewer_sqlite import write_viewer_sqlite, write_simulation_results_to_db, ViewerDB
+from fillet.viewer_sqlite import (
+    write_viewer_sqlite, write_simulation_results_to_db,
+    write_simulation_metadata_to_db, ViewerDB,
+)
 
 
 def _make_tax() -> Taxonomy:
@@ -736,3 +739,67 @@ class TestSimulationDataInPayload:
         db = ViewerDB(db_path)
         node = _find_node(db.payload()["tree"], "2")
         assert "simulation_category" not in node["metrics"]
+
+
+class TestSimulationMetadataPersistence:
+    """Phase F: --simulation-metadata's descriptive context (damage/fragment-
+    length params, age, free-form notes) round-trips through the .fillet
+    meta table, both the fresh-write and existing-file-retrofit paths."""
+
+    def test_absent_by_default(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])
+        db = ViewerDB(db_path)
+        assert db.simulation_metadata() == {}
+
+    def test_written_on_fresh_db_and_queryable(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_metadata={"sim_tool": "gargammel+ART", "damage_nick": "0.03"},
+        )
+        db = ViewerDB(db_path)
+        assert db.simulation_metadata() == {"sim_tool": "gargammel+ART", "damage_nick": "0.03"}
+
+    def test_empty_dict_writes_nothing(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [], simulation_metadata={})
+        db = ViewerDB(db_path)
+        assert db.simulation_metadata() == {}
+
+    def test_retrofit_into_existing_db(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])  # no metadata yet
+        write_simulation_metadata_to_db(db_path, {"sim_age_bp": "20000"})
+        db = ViewerDB(db_path)
+        assert db.simulation_metadata() == {"sim_age_bp": "20000"}
+
+    def test_retrofit_with_empty_dict_does_not_overwrite_existing(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_metadata={"sim_tool": "gargammel"},
+        )
+        write_simulation_metadata_to_db(db_path, {})  # no-op, must not wipe the row above
+        db = ViewerDB(db_path)
+        assert db.simulation_metadata() == {"sim_tool": "gargammel"}
+
+    def test_malformed_json_in_meta_returns_empty_not_a_crash(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])
+        import sqlite3
+        con = sqlite3.connect(str(db_path))
+        con.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('simulation_metadata_json', ?)",
+            ("not valid json{{{",),
+        )
+        con.commit()
+        con.close()
+        db = ViewerDB(db_path)
+        assert db.simulation_metadata() == {}

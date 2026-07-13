@@ -601,3 +601,75 @@ def taxon_summaries_to_rows(summaries: Dict[str, TaxonSimSummary]) -> List[Dict[
         })
     rows.sort(key=lambda r: (-r["n_simulated"], r["taxid"]))
     return rows
+
+
+# ── Simulation-variable metadata (Phase F) ─────────────────────────────────
+# Optional descriptive context for a simulated run -- damage/fragment-length
+# parameters, sequencing read length, simulated age, etc. Carried through into
+# the .fillet database and GUI as informational context alongside the scores
+# above; never read by categorize_call()/score_reads()/score_simulation() --
+# it has zero effect on scoring.
+
+SIMULATION_METADATA_FIELDS: Dict[str, str] = {
+    # Structured half of Phase F: keys matching gargammel's own CLI parameter
+    # names 1:1 where applicable, so values can be copied straight out of a
+    # gargammel command line. Any key NOT in this dict is still accepted,
+    # stored, and displayed verbatim by parse_simulation_metadata_file() below
+    # (the free-form half of Phase F's "support both" decision) -- it just
+    # doesn't get one of these friendly labels in reports/GUI.
+    "sim_tool": "Simulation tool",
+    "damage_nick": "Damage: nick rate (deamSim -damage arg 1)",
+    "damage_lambda": "Damage: overhang decay λ (deamSim -damage arg 2)",
+    "damage_dsdeam": "Damage: double-strand deamination rate (deamSim -damage arg 3)",
+    "damage_ssdeam": "Damage: single-strand deamination rate (deamSim -damage arg 4)",
+    "frag_length_dist": "Fragment length distribution (fixed/lognormal)",
+    "frag_length_fixed": "Fragment length, fixed bp (fragSim -l)",
+    "frag_length_min": "Fragment length min bp (fragSim -m)",
+    "frag_length_max": "Fragment length max bp (fragSim -M)",
+    "frag_length_loc": "Fragment length lognormal loc (fragSim --loc)",
+    "frag_length_scale": "Fragment length lognormal scale (fragSim --scale)",
+    "read_length": "Sequencing read length bp (adptSim/art_illumina -l)",
+    "sim_age_bp": "Simulated age (years BP)",
+}
+
+
+def parse_simulation_metadata_file(path: str | Path) -> Dict[str, str]:
+    """Parse an optional --simulation-metadata file.
+
+    Format: 2-column TSV, one ``key<TAB>value`` pair per line. Blank lines and
+    lines starting with ``#`` are ignored. Any key is accepted -- keys in
+    SIMULATION_METADATA_FIELDS get a friendly label in reports/GUI, any other
+    key is still stored and displayed verbatim (the free-form escape hatch).
+
+    Raises FileNotFoundError if *path* doesn't exist, or ValueError on a
+    malformed line -- fails loud rather than silently dropping a value, per
+    this project's established ground-truth/metadata convention.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Simulation metadata file not found: {p}")
+    result: Dict[str, str] = {}
+    with open_text(str(p)) as fh:
+        for lineno, raw in enumerate(fh, start=1):
+            line = raw.rstrip("\n").rstrip("\r")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = line.split("\t", 1)
+            if len(parts) != 2:
+                raise ValueError(f"{p}:{lineno}: expected 'key<TAB>value', got: {raw!r}")
+            key, value = parts[0].strip(), parts[1].strip()
+            if not key:
+                raise ValueError(f"{p}:{lineno}: empty key")
+            result[key] = value
+    return result
+
+
+def simulation_metadata_to_rows(metadata: Dict[str, str]) -> List[Dict[str, str]]:
+    """Flatten a simulation-metadata dict into TSV-writable rows, sorted with
+    recognized (structured) keys first, alphabetically within each group."""
+    def _sort_key(key: str) -> Tuple[bool, str]:
+        return (key not in SIMULATION_METADATA_FIELDS, key)
+    return [
+        {"key": key, "label": SIMULATION_METADATA_FIELDS.get(key, key), "value": metadata[key]}
+        for key in sorted(metadata.keys(), key=_sort_key)
+    ]

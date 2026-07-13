@@ -491,6 +491,61 @@ class TestScoreSimulationIntegration:
         from fillet.cli import cmd_score_simulation
         assert cmd_score_simulation(args) == 1
 
+    def test_simulation_metadata_written_as_tsv(self, tmp_path):
+        ra_tsv = tmp_path / "S1.read_assignments.tsv"
+        self._write_read_assignments_tsv(ra_tsv)
+        nt_idx = tmp_path / "nt_accession_index.tsv.gz"
+        self._write_nt_index(nt_idx)
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+        meta_file = tmp_path / "meta.tsv"
+        meta_file.write_text("damage_nick\t0.03\n")
+
+        args = self._base_args(tmp_path, input=str(ra_tsv), sim_nt_index=str(nt_idx),
+                                taxonomy_tsv=str(tax_tsv), sim_metadata_file=str(meta_file))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 0
+
+        metadata_out = tmp_path / "S1.read_assignments.simulation_metadata.tsv"
+        assert metadata_out.exists()
+        assert "damage_nick" in metadata_out.read_text()
+
+    def test_malformed_simulation_metadata_returns_error(self, tmp_path):
+        ra_tsv = tmp_path / "S1.read_assignments.tsv"
+        self._write_read_assignments_tsv(ra_tsv)
+        nt_idx = tmp_path / "nt_accession_index.tsv.gz"
+        self._write_nt_index(nt_idx)
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+        meta_file = tmp_path / "meta.tsv"
+        meta_file.write_text("no tab on this line\n")
+
+        args = self._base_args(tmp_path, input=str(ra_tsv), sim_nt_index=str(nt_idx),
+                                taxonomy_tsv=str(tax_tsv), sim_metadata_file=str(meta_file))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 1
+
+    def test_simulation_metadata_persists_into_db_regardless_of_sample_filter(self, tmp_path):
+        """Unlike read/taxon rows, metadata is run-level -- persisted whenever
+        the input is a .fillet file, even without --sample scoping it."""
+        from fillet.viewer_sqlite import ViewerDB
+        db = tmp_path / "run.fillet"
+        self._make_fillet_db(db)
+        nt_idx = tmp_path / "nt_accession_index.tsv.gz"
+        self._write_nt_index(nt_idx)
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+        meta_file = tmp_path / "meta.tsv"
+        meta_file.write_text("sim_age_bp\t13000\n")
+
+        args = self._base_args(tmp_path, input=str(db), sim_nt_index=str(nt_idx),
+                                taxonomy_tsv=str(tax_tsv), sim_metadata_file=str(meta_file))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 0
+
+        viewer = ViewerDB(db)
+        assert viewer.simulation_metadata() == {"sim_age_bp": "13000"}
+
 
 # ── --simulation inline pipeline hook (fired from cmd_classify, and therefore
 # every metagenome/batch/bmet run too, since they all build a classify_args
@@ -545,11 +600,14 @@ class TestInlineSimulationScoring:
         # persistence -- must match what was written to the TSVs, not just
         # print success and discard the data.
         assert result is not None
-        read_rows, taxon_rows = result
+        read_rows, taxon_rows, sim_metadata = result
         # Only NC_1.1's accession is in this fixture's nt_index (_nt_index()) --
         # NC_2.1 never resolves, so ground truth only covers the first read.
         assert {r["read_id"] for r in read_rows} == {"NC_1.1:+:1:50:a/1"}
         assert len(taxon_rows) >= 1
+        # No --simulation-metadata given -- Phase F metadata is {}, not None,
+        # so callers can always pass it straight to write_viewer_sqlite().
+        assert sim_metadata == {}
 
     def test_missing_nt_index_warns_and_skips_without_crashing(self, tmp_path, capsys):
         from fillet.cli import _run_inline_simulation_scoring
@@ -626,6 +684,59 @@ class TestInlineSimulationScoring:
         _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
         assert (tmp_path / "S1.simulation_reads.tsv").exists()
 
+    def test_simulation_metadata_file_parsed_written_and_returned(self, tmp_path, capsys):
+        """Phase F: --simulation-metadata is parsed, written to its own sidecar
+        TSV, and threaded through the return value for DB persistence."""
+        from fillet.cli import _run_inline_simulation_scoring
+        meta_file = tmp_path / "meta.tsv"
+        meta_file.write_text("sim_tool\tgargammel+ART\nsim_age_bp\t20000\n")
+        args = argparse.Namespace(
+            simulation=True, sim_nt_index=str(self._nt_index(tmp_path)),
+            sim_min_resolution_fraction=0.5, prefix="S1",
+            sim_metadata_file=str(meta_file),
+        )
+        result = _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        assert result is not None
+        _read_rows, _taxon_rows, sim_metadata = result
+        assert sim_metadata == {"sim_tool": "gargammel+ART", "sim_age_bp": "20000"}
+
+        metadata_out = tmp_path / "S1.simulation_metadata.tsv"
+        assert metadata_out.exists()
+        metadata_lines = metadata_out.read_text().splitlines()
+        assert metadata_lines[0].split("\t") == ["key", "label", "value"]
+        assert any("gargammel+ART" in line for line in metadata_lines)
+        captured = capsys.readouterr()
+        assert "S1.simulation_metadata.tsv" in captured.out
+
+    def test_missing_simulation_metadata_file_warns_but_still_scores(self, tmp_path, capsys):
+        from fillet.cli import _run_inline_simulation_scoring
+        args = argparse.Namespace(
+            simulation=True, sim_nt_index=str(self._nt_index(tmp_path)),
+            sim_min_resolution_fraction=0.5, prefix="S1",
+            sim_metadata_file=str(tmp_path / "nope.tsv"),
+        )
+        result = _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        assert result is not None
+        _read_rows, _taxon_rows, sim_metadata = result
+        assert sim_metadata == {}
+        assert (tmp_path / "S1.simulation_reads.tsv").exists()
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.err
+        assert "--simulation-metadata" in captured.err
+
+    def test_no_simulation_metadata_attribute_at_all_is_backward_compatible(self, tmp_path):
+        # Namespaces built before Phase F (no sim_metadata_file attribute)
+        # must behave exactly as before -- getattr(..., None) fallback.
+        from fillet.cli import _run_inline_simulation_scoring
+        args = argparse.Namespace(
+            simulation=True, sim_nt_index=str(self._nt_index(tmp_path)),
+            sim_min_resolution_fraction=0.5, prefix="S1",
+        )
+        result = _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        assert result is not None
+        assert result[2] == {}
+        assert not (tmp_path / "S1.simulation_metadata.tsv").exists()
+
 
 class TestSimulationCliFlagParsing:
     """--simulation / --simulation-nt-index / --simulation-min-resolution-fraction
@@ -645,10 +756,12 @@ class TestSimulationCliFlagParsing:
             subcmd, *extra,
             "--simulation", "--simulation-nt-index", "idx.tsv.gz",
             "--simulation-min-resolution-fraction", "0.7",
+            "--simulation-metadata", "meta.tsv",
         ])
         assert ns.simulation is True
         assert ns.sim_nt_index == "idx.tsv.gz"
         assert ns.sim_min_resolution_fraction == 0.7
+        assert ns.sim_metadata_file == "meta.tsv"
 
     def test_simulation_defaults_off(self):
         from fillet.cli import build_parser
@@ -657,3 +770,13 @@ class TestSimulationCliFlagParsing:
         assert ns.simulation is False
         assert ns.sim_nt_index is None
         assert ns.sim_min_resolution_fraction == 0.5
+        assert ns.sim_metadata_file is None
+
+    def test_score_simulation_has_simulation_metadata_flag(self):
+        from fillet.cli import build_parser
+        parser = build_parser()
+        ns = parser.parse_args([
+            "score-simulation", "in.tsv", "--nt-index", "idx.tsv.gz",
+            "--taxonomy-tsv", "tax.tsv", "--simulation-metadata", "meta.tsv",
+        ])
+        assert ns.sim_metadata_file == "meta.tsv"

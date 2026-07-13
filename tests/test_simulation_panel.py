@@ -94,14 +94,18 @@ class TestLoadWorkerQueriesViewerDB:
             simulation_sample_id="S1",
             simulation_read_rows=[_sim_read_row("r1", "2", "2")],
             simulation_taxon_rows=[_sim_taxon_row("2", n_simulated=10, n_TP_exact=8, n_unclassified=2)],
+            simulation_metadata={"sim_tool": "gargammel"},
         )
         worker = _LoadWorker(str(db_path), None)
         captured = {}
-        worker.finished.connect(lambda summary, error: captured.update(summary=summary, error=error))
+        worker.finished.connect(
+            lambda summary, metadata, error: captured.update(summary=summary, metadata=metadata, error=error)
+        )
         worker.run()  # run synchronously in this thread -- no .start() needed for the test
         assert captured["error"] == ""
         assert "2" in captured["summary"]
         assert captured["summary"]["2"]["n_TP_exact"] == 8
+        assert captured["metadata"] == {"sim_tool": "gargammel"}
 
     def test_run_emits_error_message_on_bad_path(self, tmp_path):
         # sqlite3 auto-creates an empty (but valid) db for a merely-nonexistent
@@ -111,9 +115,12 @@ class TestLoadWorkerQueriesViewerDB:
         bad_path.write_text("this is not a sqlite database")
         worker = _LoadWorker(str(bad_path), None)
         captured = {}
-        worker.finished.connect(lambda summary, error: captured.update(summary=summary, error=error))
+        worker.finished.connect(
+            lambda summary, metadata, error: captured.update(summary=summary, metadata=metadata, error=error)
+        )
         worker.run()
         assert captured["summary"] == {}
+        assert captured["metadata"] == {}
         assert captured["error"] != ""
 
 
@@ -179,3 +186,49 @@ class TestSummaryPanelAggregatesAcrossTaxa:
         text = panel._text.toPlainText()
         assert "0.480" in text
         assert "0.600" not in text
+
+
+class TestSummaryPanelRendersMetadata:
+    """Phase F: the run-level summary dock also shows simulation-variable
+    metadata (damage/fragment-length params, age, free-form notes) when
+    present -- descriptive context alongside the scores, never affecting them."""
+
+    def test_no_metadata_omits_parameters_section(self):
+        panel = SimulationSummaryPanel()
+        panel._render({"2": _sim_taxon_row("2")}, metadata=None)
+        assert "Simulation Parameters" not in panel._text.toPlainText()
+
+    def test_empty_metadata_dict_omits_parameters_section(self):
+        panel = SimulationSummaryPanel()
+        panel._render({"2": _sim_taxon_row("2")}, metadata={})
+        assert "Simulation Parameters" not in panel._text.toPlainText()
+
+    def test_metadata_present_shows_section_with_friendly_label(self):
+        panel = SimulationSummaryPanel()
+        panel._render({"2": _sim_taxon_row("2")}, metadata={"damage_nick": "0.03"})
+        text = panel._text.toPlainText()
+        assert "Simulation Parameters" in text
+        assert "0.03" in text
+        assert "nick rate" in text  # friendly label from SIMULATION_METADATA_FIELDS
+
+    def test_unrecognized_key_still_shown_with_raw_key_as_label(self):
+        panel = SimulationSummaryPanel()
+        panel._render({"2": _sim_taxon_row("2")}, metadata={"my_custom_note": "hello"})
+        text = panel._text.toPlainText()
+        assert "my_custom_note" in text
+        assert "hello" in text
+
+    def test_html_special_characters_in_value_are_escaped_not_broken(self):
+        # A free-form note is user-supplied text rendered as HTML -- must not
+        # let '<'/'>' fragments be interpreted as real markup. Capture the
+        # raw HTML string passed to setHtml() directly (rather than relying
+        # on Qt's own re-serialization) to check escaping happened before
+        # Qt ever parsed it.
+        panel = SimulationSummaryPanel()
+        captured_html = []
+        panel._text.setHtml = captured_html.append
+        panel._render({"2": _sim_taxon_row("2")}, metadata={"notes": "<b>bold</b> & <script>"})
+        assert len(captured_html) == 1
+        assert "&lt;b&gt;bold&lt;/b&gt;" in captured_html[0]
+        assert "<b>bold</b>" not in captured_html[0]
+        assert "<script>" not in captured_html[0]

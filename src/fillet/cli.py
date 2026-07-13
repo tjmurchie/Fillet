@@ -116,6 +116,17 @@ def add_simulation_args(p: argparse.ArgumentParser) -> None:
              "before --simulation's ground truth is trusted (default: 0.5). See "
              "'fillet score-simulation --help' for why this exists.",
     )
+    p.add_argument(
+        "--simulation-metadata", dest="sim_metadata_file", default=None, metavar="FILE",
+        help="Optional descriptive context for this simulated run (damage/fragment-"
+             "length params, sequencing read length, simulated age, tool, or any "
+             "free-form note) carried through into the .fillet database and GUI "
+             "alongside the scores -- never used in scoring itself. 2-column TSV: "
+             "one 'key<TAB>value' per line ('#' comments allowed). See "
+             "fillet.simulation.SIMULATION_METADATA_FIELDS for the recognized "
+             "structured keys (matching gargammel's own CLI parameter names); any "
+             "other key is accepted too as free-form context.",
+    )
 
 
 _QUICK_LCA_CLI_DEFAULTS: Dict[str, Any] = {
@@ -1223,6 +1234,13 @@ Example:
                           "preprocess_reads() when --track-dropped-reads was used for the "
                           "original run). When given, reads dropped as PCR duplicates are "
                           "graded as true negatives (TN) instead of counted as lost.")
+    ss.add_argument("--simulation-metadata", dest="sim_metadata_file", default=None, metavar="FILE",
+                     help="Optional descriptive context for this simulated run (damage/"
+                          "fragment-length params, read length, simulated age, tool, or any "
+                          "free-form note), written to {PREFIX}.simulation_metadata.tsv and "
+                          "persisted into the .fillet database if INPUT is one -- never used "
+                          "in scoring itself. 2-column TSV: 'key<TAB>value' per line. See "
+                          "fillet.simulation.SIMULATION_METADATA_FIELDS for recognized keys.")
 
     # ── assembly-candidates ───────────────────────────────────────────────────
     ac = sub.add_parser(
@@ -1816,7 +1834,7 @@ def _run_inline_simulation_scoring(
     assignments: "List[ReadAssignment]",
     tax: "Taxonomy",
     outdir: Path,
-) -> "Optional[Tuple[List[Dict], List[Dict]]]":
+) -> "Optional[Tuple[List[Dict], List[Dict], Dict[str, str]]]":
     """The --simulation hook fired at the end of cmd_classify (and therefore
     every metagenome/batch/bmet run, all of which construct a classify_args
     Namespace and call cmd_classify internally).
@@ -1829,12 +1847,15 @@ def _run_inline_simulation_scoring(
     is never silently a no-op -- matching this project's established
     fail-loud-not-silent convention for ground-truth/weighting features.
 
-    Returns (read_rows, taxon_rows) -- the same row lists written to the TSVs
-    below -- so the caller can also persist them into the .fillet SQLite via
-    write_viewer_sqlite()'s simulation_read_rows/simulation_taxon_rows params
-    (Phase D). Returns None if scoring didn't run (missing index, unresolvable
-    ground truth) -- the caller must not write empty simulation tables in
-    that case, since that would look identical to "ran, found nothing."
+    Returns (read_rows, taxon_rows, metadata) -- read_rows/taxon_rows are the
+    same row lists written to the TSVs below, and metadata is the parsed
+    --simulation-metadata file ({} if none given or unreadable, Phase F) --
+    so the caller can also persist all three into the .fillet SQLite via
+    write_viewer_sqlite()'s simulation_read_rows/simulation_taxon_rows/
+    simulation_metadata params (Phase D/F). Returns None if scoring didn't
+    run at all (missing index, unresolvable ground truth) -- the caller must
+    not write empty simulation tables in that case, since that would look
+    identical to "ran, found nothing."
     """
     sim_nt_index = getattr(args, "sim_nt_index", None)
     if not sim_nt_index:
@@ -1895,7 +1916,26 @@ def _run_inline_simulation_scoring(
                "divergence", "mean_tas"])
     print(f"[Fillet] Wrote: {sim_reads_path} ({sim_result.n_scored_reads} reads)")
     print(f"[Fillet] Wrote: {sim_summary_path} ({len(sim_result.taxon_summaries)} simulated taxa)")
-    return read_rows, taxon_rows
+
+    # Phase F: optional descriptive context (damage/fragment-length params,
+    # age, free-form notes) -- purely informational, never fed back into the
+    # scoring above. A missing/unreadable file is a warning, not a failure.
+    sim_metadata: Dict[str, str] = {}
+    sim_metadata_file = getattr(args, "sim_metadata_file", None)
+    if sim_metadata_file:
+        from .simulation import parse_simulation_metadata_file, simulation_metadata_to_rows
+        try:
+            sim_metadata = parse_simulation_metadata_file(sim_metadata_file)
+            sim_metadata_path = outdir / f"{args.prefix}.simulation_metadata.tsv"
+            write_tsv(sim_metadata_path, simulation_metadata_to_rows(sim_metadata),
+                      ["key", "label", "value"])
+            print(f"[Fillet] Wrote: {sim_metadata_path} ({len(sim_metadata)} field(s))")
+        except (FileNotFoundError, ValueError) as e:
+            print(f"[Fillet] WARNING: --simulation-metadata could not be read for "
+                  f"{args.prefix} (continuing without it): {e}", file=sys.stderr)
+            sim_metadata = {}
+
+    return read_rows, taxon_rows, sim_metadata
 
 
 def cmd_classify(args: argparse.Namespace) -> int:
@@ -2139,14 +2179,17 @@ def cmd_classify(args: argparse.Namespace) -> int:
     if getattr(args, "sqlite_viewer", True):
         sqlite_path = outdir / f"{args.prefix}.fillet"
         _dark_tsv = outdir / "dark_taxids.tsv"
-        _sim_read_rows, _sim_taxon_rows = sim_rows_for_db if sim_rows_for_db else (None, None)
+        _sim_read_rows, _sim_taxon_rows, _sim_metadata = (
+            sim_rows_for_db if sim_rows_for_db else (None, None, None)
+        )
         write_viewer_sqlite(sqlite_path, tax, assignments, summaries,
                             nodes_dmp_path=getattr(args, "nodes", None),
                             deconvolution_rows=deconv_rows or None,
                             dark_taxids_tsv=_dark_tsv if _dark_tsv.exists() else None,
                             simulation_sample_id=args.prefix,
                             simulation_read_rows=_sim_read_rows,
-                            simulation_taxon_rows=_sim_taxon_rows)
+                            simulation_taxon_rows=_sim_taxon_rows,
+                            simulation_metadata=_sim_metadata)
 
     print(f"[Fillet] Wrote: {assign_path}")
     print(f"[Fillet] Wrote: {summary_path}")
@@ -3487,6 +3530,22 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
     print(f"[Fillet] Wrote: {reads_path} ({result.n_scored_reads} reads)")
     print(f"[Fillet] Wrote: {summary_path} ({len(result.taxon_summaries)} simulated taxa)")
 
+    # Phase F: optional descriptive context (damage/fragment-length params,
+    # age, free-form notes) -- purely informational, never fed into scoring.
+    sim_metadata: Dict[str, str] = {}
+    sim_metadata_file = getattr(args, "sim_metadata_file", None)
+    if sim_metadata_file:
+        from .simulation import parse_simulation_metadata_file, simulation_metadata_to_rows
+        try:
+            sim_metadata = parse_simulation_metadata_file(sim_metadata_file)
+            metadata_path = Path(f"{out_prefix}.simulation_metadata.tsv")
+            write_tsv(metadata_path, simulation_metadata_to_rows(sim_metadata),
+                      ["key", "label", "value"])
+            print(f"[Fillet] Wrote: {metadata_path} ({len(sim_metadata)} field(s))")
+        except (FileNotFoundError, ValueError) as e:
+            print(f"Error: --simulation-metadata: {e}", file=sys.stderr)
+            return 1
+
     # Also persist into the .fillet database itself (Phase D), not just sidecar
     # TSVs, so the GUI can query results without re-parsing anything -- only
     # when the input WAS a .fillet file and --sample unambiguously scopes every
@@ -3504,6 +3563,18 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
         print(f"[Fillet] Note: not persisted into {input_path} -- pass --sample to scope "
               f"results to one sample_id for database persistence (TSVs above already "
               f"cover all samples).")
+
+    # Metadata is run-level, not per-sample -- persisted whenever the input
+    # is a .fillet file at all, regardless of --sample (unlike the read/taxon
+    # rows above, which need --sample to key rows to one sample_id).
+    if is_fillet_db and sim_metadata:
+        from .viewer_sqlite import write_simulation_metadata_to_db
+        try:
+            write_simulation_metadata_to_db(input_path, sim_metadata)
+            print(f"[Fillet] Persisted simulation metadata into {input_path}")
+        except Exception as e:
+            print(f"[Fillet] WARNING: could not persist simulation metadata into "
+                  f"{input_path}: {e}", file=sys.stderr)
     return 0
 
 

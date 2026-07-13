@@ -9,6 +9,7 @@ Requires a .fillet db_path; calls ViewerDB.simulation_summary() on demand.
 """
 from __future__ import annotations
 
+import html as _html
 from typing import Dict, List, Optional
 
 from qtpy.QtWidgets import (
@@ -49,7 +50,7 @@ _FLOAT_KEYS = {"recall", "divergence", "mean_tas"}
 
 
 class _LoadWorker(QThread):
-    finished = Signal(dict, str)  # {taxid: row-dict}, error message
+    finished = Signal(dict, dict, str)  # {taxid: row-dict}, metadata dict, error message
 
     def __init__(self, db_path: str, sample_id: Optional[str]):
         super().__init__()
@@ -61,9 +62,10 @@ class _LoadWorker(QThread):
             from fillet.viewer_sqlite import ViewerDB
             db = ViewerDB(self._db_path)
             summary = db.simulation_summary(sample_id=self._sample_id)
-            self.finished.emit(summary, "")
+            metadata = db.simulation_metadata()  # Phase F -- run-level, not sample-scoped
+            self.finished.emit(summary, metadata, "")
         except Exception as exc:
-            self.finished.emit({}, str(exc))
+            self.finished.emit({}, {}, str(exc))
 
 
 class SimulationBreakdownPanel(QWidget):
@@ -174,7 +176,7 @@ class SimulationBreakdownPanel(QWidget):
         self._worker.finished.connect(self._on_loaded)
         self._worker.start()
 
-    def _on_loaded(self, summary: dict, error: str) -> None:
+    def _on_loaded(self, summary: dict, metadata: dict, error: str) -> None:
         self._refresh_btn.setEnabled(True)
         if error:
             self._status_lbl.setText(f"Error: {error}")
@@ -287,11 +289,14 @@ class SimulationSummaryPanel(QWidget):
             return
         self._worker = _LoadWorker(db_path, None)  # sample_id=None: always the whole-run aggregate
         self._worker.finished.connect(
-            lambda summary, error: self._render(summary if not error else {})
+            lambda summary, metadata, error: self._render(
+                summary if not error else {}, metadata if not error else {}
+            )
         )
         self._worker.start()
 
-    def _render(self, summary: Dict[str, Dict[str, object]]) -> None:
+    def _render(self, summary: Dict[str, Dict[str, object]],
+                metadata: Optional[Dict[str, str]] = None) -> None:
         if not summary:
             self._text.setHtml('<div style="color:#7890a0;">No simulation data in this run.</div>')
             return
@@ -335,4 +340,17 @@ class SimulationSummaryPanel(QWidget):
             + _row("Mean TAS", f"{mean_tas:.3f}")
             + "</table>"
         )
+        if metadata:
+            from fillet.simulation import simulation_metadata_to_rows
+            meta_rows = simulation_metadata_to_rows(metadata)
+            html += (
+                '<div style="color:#3d5570; font-size:7pt; letter-spacing:1px; '
+                'text-transform:uppercase; margin-top:8px;">Simulation Parameters</div>'
+                '<table style="font-size:9pt;">'
+                # Values (and unrecognized keys' labels) are user-supplied free-form
+                # text (Phase F) -- escape before embedding in HTML so a value
+                # containing '<'/'>'/'&' can't break the rendered table layout.
+                + "".join(_row(_html.escape(r["label"]), _html.escape(r["value"])) for r in meta_rows)
+                + "</table>"
+            )
         self._text.setHtml(html)

@@ -10,6 +10,7 @@ import textwrap
 import pytest
 
 from fillet.simulation import (
+    SIMULATION_METADATA_FIELDS,
     SimCategory,
     TP_LIKE_CATEGORIES,
     build_ground_truth_from_read_ids,
@@ -20,10 +21,12 @@ from fillet.simulation import (
     load_called_taxids_from_read_assignments,
     load_dedup_dropped_ids,
     parse_accession_from_read_id,
+    parse_simulation_metadata_file,
     read_scores_to_rows,
     resolve_accessions_to_taxid,
     score_reads,
     score_simulation,
+    simulation_metadata_to_rows,
     summarize_by_true_taxon,
     taxon_summaries_to_rows,
 )
@@ -608,3 +611,70 @@ class TestRecallExcludesTrueNegatives:
         by_taxon = summarize_by_true_taxon(scores, taxonomy)
         rows = taxon_summaries_to_rows(by_taxon)
         assert rows[0]["n_TN"] == 1
+
+
+class TestParseSimulationMetadataFile:
+    """Phase F: optional --simulation-metadata file -- descriptive context
+    carried through to the .fillet DB/GUI, never read by scoring itself."""
+
+    def test_parses_key_tab_value_pairs(self, tmp_path):
+        p = tmp_path / "meta.tsv"
+        p.write_text("sim_tool\tgargammel+ART\ndamage_nick\t0.03\n")
+        result = parse_simulation_metadata_file(p)
+        assert result == {"sim_tool": "gargammel+ART", "damage_nick": "0.03"}
+
+    def test_blank_lines_and_comments_ignored(self, tmp_path):
+        p = tmp_path / "meta.tsv"
+        p.write_text("# a comment\n\nsim_age_bp\t20000\n   \n# another\n")
+        result = parse_simulation_metadata_file(p)
+        assert result == {"sim_age_bp": "20000"}
+
+    def test_unrecognized_key_still_accepted_free_form(self, tmp_path):
+        p = tmp_path / "meta.tsv"
+        p.write_text("some_custom_note\tanything goes here\n")
+        result = parse_simulation_metadata_file(p)
+        assert result == {"some_custom_note": "anything goes here"}
+        assert "some_custom_note" not in SIMULATION_METADATA_FIELDS
+
+    def test_malformed_line_raises_value_error(self, tmp_path):
+        p = tmp_path / "meta.tsv"
+        p.write_text("this line has no tab at all\n")
+        with pytest.raises(ValueError):
+            parse_simulation_metadata_file(p)
+
+    def test_empty_key_raises_value_error(self, tmp_path):
+        p = tmp_path / "meta.tsv"
+        p.write_text("\tvalue with no key\n")
+        with pytest.raises(ValueError):
+            parse_simulation_metadata_file(p)
+
+    def test_missing_file_raises_file_not_found(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            parse_simulation_metadata_file(tmp_path / "does_not_exist.tsv")
+
+    def test_gzip_file_supported(self, tmp_path):
+        p = tmp_path / "meta.tsv.gz"
+        with gzip.open(p, "wt") as fh:
+            fh.write("read_length\t75\n")
+        result = parse_simulation_metadata_file(p)
+        assert result == {"read_length": "75"}
+
+
+class TestSimulationMetadataToRows:
+    def test_structured_keys_sort_before_free_form_keys(self):
+        rows = simulation_metadata_to_rows({
+            "zzz_custom": "x", "sim_tool": "gargammel", "aaa_custom": "y",
+        })
+        keys_in_order = [r["key"] for r in rows]
+        # Both structured keys (recognized) come before both free-form keys,
+        # regardless of alphabetical position ("aaa_custom" < "sim_tool").
+        assert keys_in_order.index("sim_tool") < keys_in_order.index("aaa_custom")
+        assert keys_in_order.index("sim_tool") < keys_in_order.index("zzz_custom")
+
+    def test_recognized_key_gets_friendly_label(self):
+        rows = simulation_metadata_to_rows({"damage_nick": "0.03"})
+        assert rows[0]["label"] == SIMULATION_METADATA_FIELDS["damage_nick"]
+
+    def test_unrecognized_key_uses_key_as_label(self):
+        rows = simulation_metadata_to_rows({"my_custom_field": "value"})
+        assert rows[0]["label"] == "my_custom_field"

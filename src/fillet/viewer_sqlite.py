@@ -249,6 +249,30 @@ def write_simulation_results_to_db(
         con.close()
 
 
+def write_simulation_metadata_to_db(db_path: str | Path, metadata: Dict[str, str]) -> None:
+    """Retrofit Phase F simulation-variable metadata (damage/fragment-length
+    params, age, free-form notes -- see simulation.py's
+    SIMULATION_METADATA_FIELDS/parse_simulation_metadata_file()) into an
+    EXISTING .fillet database's meta table, the same key (`simulation_metadata_json`)
+    write_viewer_sqlite() writes for a fresh DB. Used by `fillet score-simulation`
+    for the standalone post-hoc scoring path. No-op if *metadata* is empty --
+    an empty dict must never overwrite metadata a prior run already wrote.
+    """
+    if not metadata:
+        return
+    con = sqlite3.connect(str(db_path))
+    try:
+        cur = con.cursor()
+        cur.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        cur.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('simulation_metadata_json', ?)",
+            (_j(metadata),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
 def write_viewer_sqlite(
     db_path: str | Path,
     taxonomy: Taxonomy,
@@ -265,6 +289,7 @@ def write_viewer_sqlite(
     simulation_sample_id: Optional[str] = None,
     simulation_read_rows: Optional[List[Dict]] = None,
     simulation_taxon_rows: Optional[List[Dict]] = None,
+    simulation_metadata: Optional[Dict[str, str]] = None,
 ) -> None:
     """Write an SQLite-backed Fillet viewer database.
 
@@ -427,6 +452,8 @@ def write_viewer_sqlite(
         meta_rows.append(("nodes_dmp_date", nodes_date))
     if run_config:
         meta_rows.append(("run_config", _j(run_config)))
+    if simulation_metadata:
+        meta_rows.append(("simulation_metadata_json", _j(simulation_metadata)))
     try:
         from .versions import collect_versions
         _vers = collect_versions(nodes_dmp_path=nodes_dmp_path)
@@ -958,6 +985,22 @@ class ViewerDB:
             return False
         row = self.con.execute("SELECT 1 FROM simulation_summary LIMIT 1").fetchone()
         return row is not None
+
+    def simulation_metadata(self) -> Dict[str, str]:
+        """Phase F: optional descriptive context for a simulated run (damage/
+        fragment-length params, age, free-form notes -- see simulation.py's
+        SIMULATION_METADATA_FIELDS/parse_simulation_metadata_file()). {} if
+        no --simulation-metadata was ever supplied for this .fillet file.
+        Never affects scoring -- purely descriptive.
+        """
+        raw = self.meta().get("simulation_metadata_json")
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
 
     def simulation_summary(self, sample_id: Optional[str] = None) -> Dict[str, Dict[str, object]]:
         """Per-true-taxon simulation grading, aggregated across samples unless
