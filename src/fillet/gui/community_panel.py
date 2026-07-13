@@ -1318,7 +1318,12 @@ class _PlotSlot(QWidget):
         ax.set_yticks(list(y))
         ax.set_yticklabels(names, fontsize=7)
         ax.set_xlabel("Contribution to dissimilarity (%)", fontsize=8)
-        ax.set_title(f"SIMPER: {g1} vs {g2}", fontsize=9)
+        # SIMPER always decomposes Bray-Curtis dissimilarity specifically (the standard
+        # method has no equivalent per-taxon decomposition for other metrics) -- name it
+        # explicitly in the chart itself, not just the tab label/tooltip, since a metric
+        # other than Bray-Curtis (e.g. sedaDNA mode's Horn-Morisita default) may be
+        # selected for PERMANOVA/ordination elsewhere in this same panel.
+        ax.set_title(f"SIMPER (Bray-Curtis): {g1} vs {g2}", fontsize=9)
         ax.invert_yaxis()
 
         # Cumulative line
