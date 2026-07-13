@@ -780,3 +780,74 @@ class TestSimulationCliFlagParsing:
             "--taxonomy-tsv", "tax.tsv", "--simulation-metadata", "meta.tsv",
         ])
         assert ns.sim_metadata_file == "meta.tsv"
+
+    def test_cli_forwards_sim_metadata_file_to_each_pipeline_entry_point(self):
+        """cmd_batch/cmd_metagenome/cmd_batch_metagenome must each forward
+        sim_metadata_file=getattr(args, "sim_metadata_file", None) into their
+        respective run_*_pipeline(...) call -- caught as a real gap while
+        wiring Phase F: run_batch_pipeline/run_metagenome_pipeline/
+        run_batch_metagenome_pipeline all gained a sim_metadata_file
+        PARAMETER, but the CLI's own call sites weren't passing a value into
+        it at all, so --simulation-metadata was silently inert everywhere
+        except direct `fillet classify` use."""
+        import ast
+        import inspect
+        import fillet.cli as cli_mod
+
+        source = inspect.getsource(cli_mod)
+        tree = ast.parse(source)
+        target_fns = {"run_batch_pipeline", "run_metagenome_pipeline", "run_batch_metagenome_pipeline"}
+        call_sites = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in target_fns
+        ]
+        assert len(call_sites) >= 3, (
+            f"expected >=3 pipeline-entry-point call sites in cli.py, found {len(call_sites)}"
+        )
+        for call in call_sites:
+            kwarg_names = {kw.arg for kw in call.keywords}
+            assert "sim_metadata_file" in kwarg_names, (
+                f"{call.func.id} call at cli.py:{call.lineno} is missing "
+                "sim_metadata_file=getattr(args, \"sim_metadata_file\", None)"
+            )
+
+
+class TestBenchmarkCliFlagParsing:
+    """Benchmark Mode Phase A: --benchmark/--benchmark-output are wired into
+    `fillet batch` only (matching today's per-top-level-phase BenchMark
+    granularity) -- metagenome/batch-metagenome/classify are a later phase,
+    per the plan file's phased delivery."""
+
+    def test_benchmark_flags_parse_on_batch(self):
+        from fillet.cli import build_parser
+        parser = build_parser()
+        ns = parser.parse_args([
+            "batch", "--metadata", "x", "--outdir", "y", "--nodes", "z",
+            "--benchmark", "--benchmark-output", "bench.csv",
+        ])
+        assert ns.benchmark is True
+        assert ns.benchmark_output == "bench.csv"
+
+    def test_benchmark_defaults_off_on_batch(self):
+        from fillet.cli import build_parser
+        parser = build_parser()
+        ns = parser.parse_args(["batch", "--metadata", "x", "--outdir", "y", "--nodes", "z"])
+        assert ns.benchmark is False
+        assert ns.benchmark_output is None
+
+    @pytest.mark.parametrize("subcmd,extra", [
+        ("classify", ["--input", "x", "--outdir", "y", "--nodes", "z", "--names", "w"]),
+        ("metagenome", ["--outdir", "y", "--sample-id", "s1", "--nodes", "z", "--names", "w"]),
+        ("batch-metagenome", ["--samples", "x", "--shared-db-dir", "d",
+                              "--nodes", "z", "--names", "w"]),
+    ])
+    def test_benchmark_not_yet_wired_into_other_subcommands(self, subcmd, extra):
+        # Phase A scope guard: if this starts failing because --benchmark got
+        # added to one of these parsers, update this test (and the plan file's
+        # phase tracking) deliberately rather than let scope silently drift.
+        from fillet.cli import build_parser
+        parser = build_parser()
+        with pytest.raises(SystemExit):
+            parser.parse_args([subcmd, *extra, "--benchmark"])

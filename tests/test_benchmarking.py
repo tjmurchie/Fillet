@@ -1,0 +1,257 @@
+"""Tests for fillet.benchmarking -- Benchmark Mode's in-process
+CPU/RAM/I/O/wall-time tracker (Phase A: core ResourceTracker + BenchMark-
+schema-compatible CSV writer, ahead of pipeline wiring).
+"""
+from __future__ import annotations
+
+import csv
+import time
+
+import pytest
+
+from fillet.benchmarking import CSV_COLUMNS, ResourceTracker, StepRecord, _cpu_model
+
+
+class TestCsvColumnsSchemaCompatibility:
+    """CSV_COLUMNS must match BenchMark's own reporter.py::CSV_COLUMNS
+    verbatim (name AND order) -- BenchMark merge/its R plotting script read
+    columns by name, but the header row itself is what a human/tool first
+    checks for 'is this the same schema'."""
+
+    def test_exact_column_list(self):
+        assert CSV_COLUMNS == [
+            "run_id", "session_name", "tool_name", "dataset", "run_date", "hostname",
+            "cpu_model", "cpu_count_logical", "cpu_count_physical", "total_ram_gb",
+            "step_num", "step_name", "start_time", "end_time", "wall_time_s",
+            "cpu_user_s", "cpu_system_s", "cpu_total_s", "cpu_efficiency",
+            "peak_mem_mb", "avg_mem_mb", "max_threads", "peak_processes",
+            "disk_read_mb", "disk_write_mb", "is_summary", "notes",
+        ]
+
+
+class TestCpuModel:
+    def test_never_raises_and_returns_nonempty_string(self):
+        result = _cpu_model()
+        assert isinstance(result, str)
+        assert result  # never "" -- falls back to "unknown"
+
+
+class TestResourceTrackerStepLifecycle:
+    def test_start_step_increments_step_num(self):
+        t = ResourceTracker("test-session", interval_s=0.05)
+        t.start()
+        t.start_step("step-one")
+        assert t._step_num == 1
+        t.start_step("step-two")
+        assert t._step_num == 2
+        t.stop()
+
+    def test_start_step_auto_closes_previous_step(self):
+        # No paired "end phase 1" event exists in batch.py/metagenome.py --
+        # a new start_step() must implicitly close whatever was open.
+        t = ResourceTracker("test-session", interval_s=0.05)
+        t.start()
+        t.start_step("step-one")
+        time.sleep(0.15)
+        t.start_step("step-two")  # implicitly ends step-one
+        t.stop()  # implicitly ends step-two
+        assert len(t.steps) == 2
+        assert t.steps[0].step_name == "step-one"
+        assert t.steps[1].step_name == "step-two"
+        assert t.steps[0].wall_time_s > 0
+
+    def test_stop_finalizes_an_open_step(self):
+        t = ResourceTracker("test-session", interval_s=0.05)
+        t.start()
+        t.start_step("only-step")
+        time.sleep(0.1)
+        t.stop()
+        assert len(t.steps) == 1
+        assert t.steps[0].step_name == "only-step"
+        assert t.steps[0].wall_time_s >= 0.05  # generous lower bound, avoids CI flakiness
+
+    def test_end_step_with_no_open_step_returns_none(self):
+        t = ResourceTracker("test-session", interval_s=0.05)
+        t.start()
+        assert t.end_step() is None
+        t.stop()
+
+    def test_no_steps_recorded_gives_none_total_row(self):
+        t = ResourceTracker("test-session", interval_s=0.05)
+        t.start()
+        t.stop()
+        assert t.steps == []
+        assert t.total_row() is None
+
+    def test_start_step_auto_starts_sampler_if_not_already_started(self):
+        # Forgetting the explicit start() call must not crash/no-op silently.
+        t = ResourceTracker("test-session", interval_s=0.05)
+        t.start_step("step-one")
+        time.sleep(0.1)
+        t.stop()
+        assert len(t.steps) == 1
+
+
+class TestTotalRowAggregation:
+    """Deterministic aggregation checks using directly-constructed
+    StepRecords (bypasses timing-based start_step/end_step to avoid flaky
+    real-clock assertions)."""
+
+    def _tracker_with_synthetic_steps(self):
+        t = ResourceTracker("synthetic", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="a", start_time="t0", end_time="t1",
+                wall_time_s=10.0, cpu_user_s=4.0, cpu_system_s=1.0, cpu_total_s=5.0,
+                cpu_efficiency=0.5, peak_mem_mb=100.0, avg_mem_mb=80.0,
+                max_threads=4, peak_processes=3, disk_read_mb=1.0, disk_write_mb=2.0,
+            ),
+            StepRecord(
+                step_num=2, step_name="b", start_time="t1", end_time="t2",
+                wall_time_s=20.0, cpu_user_s=8.0, cpu_system_s=2.0, cpu_total_s=10.0,
+                cpu_efficiency=0.5, peak_mem_mb=200.0, avg_mem_mb=150.0,
+                max_threads=8, peak_processes=6, disk_read_mb=3.0, disk_write_mb=4.0,
+            ),
+        ]
+        return t
+
+    def test_total_row_sums_wall_and_cpu_time(self):
+        t = self._tracker_with_synthetic_steps()
+        total = t.total_row()
+        assert total.step_num == 0
+        assert total.step_name == "TOTAL"
+        assert total.is_summary is True
+        assert total.wall_time_s == pytest.approx(30.0)
+        assert total.cpu_user_s == pytest.approx(12.0)
+        assert total.cpu_system_s == pytest.approx(3.0)
+        assert total.cpu_total_s == pytest.approx(15.0)
+
+    def test_total_row_maxes_peak_mem_and_process_counts(self):
+        t = self._tracker_with_synthetic_steps()
+        total = t.total_row()
+        assert total.peak_mem_mb == pytest.approx(200.0)
+        assert total.max_threads == 8
+        assert total.peak_processes == 6
+
+    def test_total_row_sums_disk_io(self):
+        t = self._tracker_with_synthetic_steps()
+        total = t.total_row()
+        assert total.disk_read_mb == pytest.approx(4.0)
+        assert total.disk_write_mb == pytest.approx(6.0)
+
+    def test_total_row_cpu_efficiency_recomputed_from_totals(self):
+        t = self._tracker_with_synthetic_steps()
+        total = t.total_row()
+        assert total.cpu_efficiency == pytest.approx(15.0 / 30.0)
+
+    def test_zero_wall_time_gives_zero_efficiency_not_zerodivision(self):
+        t = ResourceTracker("edge-case", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="instant", start_time="t0", end_time="t0",
+                wall_time_s=0.0, cpu_user_s=0.0, cpu_system_s=0.0, cpu_total_s=0.0,
+                cpu_efficiency=0.0, peak_mem_mb=1.0, avg_mem_mb=1.0,
+                max_threads=1, peak_processes=1, disk_read_mb=0.0, disk_write_mb=0.0,
+            ),
+        ]
+        total = t.total_row()
+        assert total.cpu_efficiency == 0.0
+
+
+class TestWriteCsv:
+    def test_header_matches_csv_columns_exactly(self, tmp_path):
+        t = ResourceTracker("csv-test", tool_name="fillet", dataset="unit-test", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="a", start_time="t0", end_time="t1",
+                wall_time_s=5.0, cpu_user_s=2.0, cpu_system_s=1.0, cpu_total_s=3.0,
+                cpu_efficiency=0.6, peak_mem_mb=50.0, avg_mem_mb=40.0,
+                max_threads=2, peak_processes=2, disk_read_mb=0.5, disk_write_mb=0.5,
+            ),
+        ]
+        out = tmp_path / "bench.csv"
+        t.write_csv(out)
+        with open(out, newline="") as fh:
+            reader = csv.reader(fh)
+            header = next(reader)
+        assert header == CSV_COLUMNS
+
+    def test_writes_one_row_per_step_plus_total_row(self, tmp_path):
+        t = ResourceTracker("csv-test", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="a", start_time="t0", end_time="t1",
+                wall_time_s=5.0, cpu_user_s=2.0, cpu_system_s=1.0, cpu_total_s=3.0,
+                cpu_efficiency=0.6, peak_mem_mb=50.0, avg_mem_mb=40.0,
+                max_threads=2, peak_processes=2, disk_read_mb=0.5, disk_write_mb=0.5,
+            ),
+            StepRecord(
+                step_num=2, step_name="b", start_time="t1", end_time="t2",
+                wall_time_s=5.0, cpu_user_s=2.0, cpu_system_s=1.0, cpu_total_s=3.0,
+                cpu_efficiency=0.6, peak_mem_mb=50.0, avg_mem_mb=40.0,
+                max_threads=2, peak_processes=2, disk_read_mb=0.5, disk_write_mb=0.5,
+            ),
+        ]
+        out = tmp_path / "bench.csv"
+        t.write_csv(out)
+        with open(out, newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == 3  # 2 steps + 1 TOTAL
+        assert rows[-1]["step_name"] == "TOTAL"
+        assert rows[-1]["is_summary"] == "True"
+        assert rows[0]["is_summary"] == "False"
+
+    def test_run_context_columns_constant_across_all_rows(self, tmp_path):
+        t = ResourceTracker("csv-test", tool_name="fillet", dataset="my-dataset", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="a", start_time="t0", end_time="t1",
+                wall_time_s=5.0, cpu_user_s=2.0, cpu_system_s=1.0, cpu_total_s=3.0,
+                cpu_efficiency=0.6, peak_mem_mb=50.0, avg_mem_mb=40.0,
+                max_threads=2, peak_processes=2, disk_read_mb=0.5, disk_write_mb=0.5,
+            ),
+        ]
+        out = tmp_path / "bench.csv"
+        t.write_csv(out)
+        with open(out, newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        for row in rows:
+            assert row["tool_name"] == "fillet"
+            assert row["dataset"] == "my-dataset"
+            assert row["session_name"] == "csv-test"
+            assert row["run_id"] == t.run_id
+
+    def test_no_steps_writes_header_only_no_total_row(self, tmp_path):
+        t = ResourceTracker("csv-test", interval_s=1.0)
+        out = tmp_path / "bench.csv"
+        t.write_csv(out)
+        with open(out, newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        assert rows == []
+
+    def test_creates_parent_directories(self, tmp_path):
+        t = ResourceTracker("csv-test", interval_s=1.0)
+        out = tmp_path / "nested" / "dirs" / "bench.csv"
+        t.write_csv(out)
+        assert out.exists()
+
+
+class TestRealTimingSmoke:
+    """One end-to-end real-clock test (loose bounds, tolerant of CI jitter)
+    to confirm the sampler thread + step lifecycle actually measure
+    something plausible against a real running process, not just synthetic
+    data structures."""
+
+    def test_sleep_step_reports_plausible_wall_time(self):
+        t = ResourceTracker("smoke-test", interval_s=0.05)
+        t.start()
+        t.start_step("sleep-step")
+        time.sleep(0.2)
+        t.stop()
+        assert len(t.steps) == 1
+        step = t.steps[0]
+        # Generous bounds -- this is a real wall-clock measurement, not exact.
+        assert 0.1 <= step.wall_time_s <= 3.0
+        assert step.peak_mem_mb > 0
+        assert step.max_threads >= 1
+        assert step.peak_processes >= 1

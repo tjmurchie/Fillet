@@ -608,6 +608,7 @@ def run_batch_pipeline(
     simulation: bool = False,
     sim_nt_index: Optional[str] = None,
     sim_min_resolution_fraction: float = 0.5,
+    sim_metadata_file: Optional[str] = None,
     no_damage_plots: bool = False,
     damage_plots_top_n: int = 20,
     damage_plots_max_tier: int = 3,
@@ -633,6 +634,9 @@ def run_batch_pipeline(
     log_file: Optional[str | Path] = None,
     # Quick RELIC-LCA overrides (min_composite_authenticity, stacking/SES filters, etc.)
     lca_overrides: Optional[Dict[str, Any]] = None,
+    # Benchmark Mode (opt-in; see fillet.benchmarking.ResourceTracker)
+    benchmark: bool = False,
+    benchmark_output: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """Run the full metagenomics pipeline on every library in the metadata file.
 
@@ -653,6 +657,14 @@ def run_batch_pipeline(
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     _setup_batch_dirs(outdir)
+
+    # --benchmark: in-process CPU/RAM/disk-I/O/wall-time tracking, per top-level
+    # phase (Phase A granularity -- see fillet.benchmarking.ResourceTracker).
+    tracker = None
+    if benchmark:
+        from .benchmarking import ResourceTracker
+        tracker = ResourceTracker(session_name=outdir.name, dataset=metadata_path.stem)
+        tracker.start()
 
     # --simulation needs the per-read dedup-dropped list (see preprocess_reads()'s
     # track_dropped_reads) to count PCR duplicates as true negatives -- auto-enable
@@ -817,6 +829,8 @@ def run_batch_pipeline(
             print_phase_header(1, 3, "Preprocess + screen all samples", n_samples,
                                description=_PHASE1_DESC)
         display.set_phase(1, 3, f"Preprocess + Screen  ({_prep_label} → {_screen_label})", n_samples=n_samples)
+        if tracker:
+            tracker.start_step("Preprocess + Screen")
 
         all_raw_taxids: Set[str] = set()
         screening_cache: Dict[str, Dict[str, Any]] = {}  # lib_id → {query, raw_taxids, ...}
@@ -974,6 +988,8 @@ def run_batch_pipeline(
         from .metagenome import _db_exists
 
         display.set_phase(2, 3, "Build shared LAST DB  (blastdbcmd → lastdb)", n_samples=0)
+        if tracker:
+            tracker.start_step("Build shared LAST DB")
 
         if skip_build_if_exists and _db_exists(shared_db_prefix):
             if verbose:
@@ -1010,6 +1026,8 @@ def run_batch_pipeline(
             print_lca_settings(config, last_train_file, uniqueness_index, no_uniweight,
                                blast_db_dir=blast_db_dir)
         display.set_phase(3, 3, "Align + Classify  (lastal → RELIC-LCA)", n_samples=n_samples)
+        if tracker:
+            tracker.start_step("Align + Classify")
 
         for idx, sample in enumerate(samples, start=1):
             lib_id = sample["library_id"]
@@ -1113,6 +1131,7 @@ def run_batch_pipeline(
                     simulation=simulation,
                     sim_nt_index=sim_nt_index,
                     sim_min_resolution_fraction=sim_min_resolution_fraction,
+                    sim_metadata_file=sim_metadata_file,
                     no_damage_plots=no_damage_plots,
                     damage_plots_top_n=damage_plots_top_n,
                     damage_plots_max_tier=damage_plots_max_tier,
@@ -1215,6 +1234,8 @@ def run_batch_pipeline(
             print_lca_settings(config, last_train_file, uniqueness_index, no_uniweight,
                                blast_db_dir=blast_db_dir)
         display.set_phase(1, 1, f"Full pipeline  ({_prep_label} → {_screen_label} → lastal → RELIC-LCA)", n_samples=n_samples)
+        if tracker:
+            tracker.start_step("Full pipeline")
 
         for idx, sample in enumerate(samples, start=1):
             lib_id = sample["library_id"]
@@ -1308,6 +1329,7 @@ def run_batch_pipeline(
                     simulation=simulation,
                     sim_nt_index=sim_nt_index,
                     sim_min_resolution_fraction=sim_min_resolution_fraction,
+                    sim_metadata_file=sim_metadata_file,
                     no_damage_plots=no_damage_plots,
                     damage_plots_top_n=damage_plots_top_n,
                     damage_plots_max_tier=damage_plots_max_tier,
@@ -1462,6 +1484,7 @@ def run_batch_pipeline(
                     simulation=simulation,
                     sim_nt_index=sim_nt_index,
                     sim_min_resolution_fraction=sim_min_resolution_fraction,
+                    sim_metadata_file=sim_metadata_file,
                     no_damage_plots=no_damage_plots,
                     damage_plots_top_n=damage_plots_top_n,
                     damage_plots_max_tier=damage_plots_max_tier,
@@ -1603,6 +1626,14 @@ def run_batch_pipeline(
         except Exception:
             pass
 
+    benchmark_csv_path = None
+    if tracker is not None:
+        tracker.stop()
+        benchmark_csv_path = Path(benchmark_output) if benchmark_output else outdir / "benchmark.csv"
+        tracker.write_csv(benchmark_csv_path)
+        if verbose:
+            print(f"  Benchmark CSV: {benchmark_csv_path}")
+
     return {
         "n_samples": n_samples,
         "n_complete": n_complete,
@@ -1610,6 +1641,7 @@ def run_batch_pipeline(
         "merged_sqlite": str(merged_sqlite) if merged_sqlite else None,
         "stats_tsv": str(outdir / "batch_stats.tsv"),
         "outdir": str(outdir),
+        "benchmark_csv": str(benchmark_csv_path) if benchmark_csv_path else None,
     }
 
 

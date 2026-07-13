@@ -129,6 +129,27 @@ def add_simulation_args(p: argparse.ArgumentParser) -> None:
     )
 
 
+def add_benchmark_args(p: argparse.ArgumentParser) -> None:
+    """--benchmark and its supporting flags. Phase A wires this into `fillet
+    batch` only (matching today's per-top-level-phase BenchMark granularity);
+    extending to metagenome/bmet/batch-metagenome/classify is a later phase.
+    See fillet.benchmarking's module docstring for the in-process CPU/RAM/
+    I/O/wall-time tracker this enables (BenchMark-CSV-schema-compatible, no
+    external screen/daemon needed).
+    """
+    p.add_argument(
+        "--benchmark", action="store_true", default=False,
+        help="Track CPU/RAM/disk-I/O/wall-time per pipeline step (in-process, no "
+             "external tool needed) and write a BenchMark-schema-compatible CSV "
+             "at {outdir}/benchmark.csv (override with --benchmark-output). "
+             "Opt-in only -- zero overhead when unused.",
+    )
+    p.add_argument(
+        "--benchmark-output", dest="benchmark_output", default=None, metavar="PATH",
+        help="Path for the --benchmark CSV (default: {outdir}/benchmark.csv).",
+    )
+
+
 _QUICK_LCA_CLI_DEFAULTS: Dict[str, Any] = {
     # min_composite_authenticity: applied by default in all CLI runs (Phase 2 calibrated).
     # Removes ~35 FPs with 0 TP losses at the garg_up_bac_euk_damage benchmark threshold.
@@ -1680,6 +1701,7 @@ Example run:
                         help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx per sample "
                              "(written by default alongside taxon_summary.tsv).")
     add_simulation_args(bt_clf)
+    add_benchmark_args(bt_clf)
     bt_clf.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
                         help="Skip auto-generating mapDamage-style smile+FLD plots per sample "
                              "(written by default to {prefix}_damage_plots.pdf/.png).")
@@ -2672,6 +2694,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         simulation=getattr(args, "simulation", False),
         sim_nt_index=getattr(args, "sim_nt_index", None),
         sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
+        sim_metadata_file=getattr(args, "sim_metadata_file", None),
         no_damage_plots=getattr(args, "no_damage_plots", False),
         damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
         damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
@@ -2689,6 +2712,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
         uniqueness_index=getattr(args, "uniqueness_index", None),
         no_uniweight=getattr(args, "no_uniweight", False),
         log_file=getattr(args, "log_file", None),
+        benchmark=getattr(args, "benchmark", False),
+        benchmark_output=getattr(args, "benchmark_output", None),
         verbose=True,
     )
     return 0
@@ -2804,6 +2829,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         simulation=getattr(args, "simulation", False),
         sim_nt_index=getattr(args, "sim_nt_index", None),
         sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
+        sim_metadata_file=getattr(args, "sim_metadata_file", None),
         no_damage_plots=getattr(args, "no_damage_plots", False),
         damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
         damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
@@ -3149,6 +3175,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         simulation=getattr(args, "simulation", False),
         sim_nt_index=getattr(args, "sim_nt_index", None),
         sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
+        sim_metadata_file=getattr(args, "sim_metadata_file", None),
         no_damage_plots=getattr(args, "no_damage_plots", False),
         damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
         damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),

@@ -860,6 +860,40 @@ class TestFromStage:
         mocks["align"].assert_called_once()
 
 
+class TestBatchMetagenomePipelineForwardsSimMetadataFile:
+    """Simulation Mode Phase F's --simulation-metadata support: every
+    run_metagenome_pipeline(...) call site inside run_batch_metagenome_pipeline
+    must forward sim_metadata_file=sim_metadata_file, otherwise the flag
+    silently does nothing for `fillet batch-metagenome` even though the
+    parameter exists on run_batch_metagenome_pipeline's own signature --
+    same regression class as batch.py's lca_overrides/sim_metadata_file
+    forwarding checks (test_batch.py)."""
+
+    def test_forwards_sim_metadata_file(self):
+        import ast
+        import inspect
+        import fillet.metagenome as metagenome_mod
+
+        source = inspect.getsource(metagenome_mod.run_batch_metagenome_pipeline)
+        tree = ast.parse(source)
+        call_sites = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "run_metagenome_pipeline"
+        ]
+        assert len(call_sites) >= 2, (
+            f"expected >=2 run_metagenome_pipeline call sites in "
+            f"run_batch_metagenome_pipeline, found {len(call_sites)}"
+        )
+        for call in call_sites:
+            kwarg_names = {kw.arg for kw in call.keywords}
+            assert "sim_metadata_file" in kwarg_names, (
+                f"run_metagenome_pipeline call at line {call.lineno} is missing "
+                "sim_metadata_file=sim_metadata_file"
+            )
+
+
 # ---------------------------------------------------------------------------
 # run_batch_metagenome_pipeline tests
 # ---------------------------------------------------------------------------

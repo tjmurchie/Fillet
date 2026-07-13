@@ -576,6 +576,64 @@ class TestCLISkipBuildIfExists:
         assert captured["lca_overrides"]["min_composite_authenticity"] == 0.20
         assert captured["lca_overrides"]["max_stack_concentration_filter"] == 0.4
 
+    def test_cmd_batch_forwards_benchmark_flags_to_run_batch_pipeline(self, tmp_path):
+        """Benchmark Mode Phase A: --benchmark/--benchmark-output must reach
+        run_batch_pipeline, mirroring the lca_overrides forwarding check above."""
+        import fillet.cli as cli_mod
+        from fillet.cli import build_parser
+
+        captured: dict = {}
+
+        def fake_pipeline(**kwargs):
+            captured.update(kwargs)
+
+        meta = tmp_path / "meta.tsv"
+        meta.write_text("library_id\tr1_path\n")
+        bench_out = tmp_path / "custom_bench.csv"
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "batch", "--metadata", str(meta), "--outdir", str(tmp_path),
+            "--nodes", str(tmp_path / "nodes.dmp"), "--yes",
+            "--benchmark", "--benchmark-output", str(bench_out),
+        ])
+
+        with patch("fillet.batch.run_batch_pipeline", fake_pipeline):
+            try:
+                cli_mod.cmd_batch(args)
+            except Exception:
+                pass
+
+        assert captured.get("benchmark") is True
+        assert captured.get("benchmark_output") == str(bench_out)
+
+    def test_cmd_batch_benchmark_defaults_off(self, tmp_path):
+        import fillet.cli as cli_mod
+        from fillet.cli import build_parser
+
+        captured: dict = {}
+
+        def fake_pipeline(**kwargs):
+            captured.update(kwargs)
+
+        meta = tmp_path / "meta.tsv"
+        meta.write_text("library_id\tr1_path\n")
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "batch", "--metadata", str(meta), "--outdir", str(tmp_path),
+            "--nodes", str(tmp_path / "nodes.dmp"), "--yes",
+        ])
+
+        with patch("fillet.batch.run_batch_pipeline", fake_pipeline):
+            try:
+                cli_mod.cmd_batch(args)
+            except Exception:
+                pass
+
+        assert captured.get("benchmark") is False
+        assert captured.get("benchmark_output") is None
+
     def test_run_batch_pipeline_forwards_lca_overrides_to_metagenome_pipeline(self):
         """Every run_metagenome_pipeline(...) call site inside run_batch_pipeline
         (shared-DB path, per-library-DB path, merged-replicate reclassify path)
@@ -607,6 +665,92 @@ class TestCLISkipBuildIfExists:
                 f"run_metagenome_pipeline call at batch.py:{call.lineno} is missing "
                 "lca_overrides=lca_overrides"
             )
+
+    def test_run_batch_pipeline_forwards_sim_metadata_file_to_metagenome_pipeline(self):
+        """Same class of bug as the lca_overrides check above, caught while
+        wiring Simulation Mode Phase F's --simulation-metadata support through
+        `fillet batch`: run_batch_pipeline()'s own sim_metadata_file parameter
+        existed, but none of its 3 run_metagenome_pipeline(...) call sites
+        actually forwarded it -- so --simulation-metadata silently did
+        nothing for `fillet batch` (it worked for `fillet classify` and
+        `fillet metagenome` directly, since those don't go through this
+        internal forwarding step)."""
+        import ast
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod)
+        tree = ast.parse(source)
+        call_sites = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "run_metagenome_pipeline"
+        ]
+        assert len(call_sites) >= 3
+        for call in call_sites:
+            kwarg_names = {kw.arg for kw in call.keywords}
+            assert "sim_metadata_file" in kwarg_names, (
+                f"run_metagenome_pipeline call at batch.py:{call.lineno} is missing "
+                "sim_metadata_file=sim_metadata_file"
+            )
+
+    def test_run_batch_pipeline_starts_a_benchmark_step_at_every_phase_boundary(self):
+        """Benchmark Mode Phase A: every display.set_phase(...) call site
+        (the 4 top-level phase boundaries: shared-DB-mode's 3 phases +
+        single-phase mode's 1) must have a paired tracker.start_step(...)
+        call immediately after it, or --benchmark silently produces a CSV
+        with 0 or 1 steps regardless of how many phases the run actually
+        went through."""
+        import ast
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod)
+        tree = ast.parse(source)
+
+        # Find every function-body statement list and look for a
+        # set_phase(...) statement immediately followed by an `if tracker:`
+        # block containing a start_step(...) call.
+        set_phase_count = 0
+        paired_count = 0
+
+        class _Visitor(ast.NodeVisitor):
+            def visit(self, node):
+                # Check every statement-list field (.body AND .orelse -- an
+                # `if`/`else` block's alternate branch lives in .orelse, not
+                # .body; missing this undercounts set_phase() call sites that
+                # sit inside an `else:` branch, like the per-library-DB mode).
+                for body in (getattr(node, "body", None), getattr(node, "orelse", None)):
+                    if not isinstance(body, list):
+                        continue
+                    for i, stmt in enumerate(body):
+                        call = None
+                        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                            call = stmt.value
+                        if (call is not None and isinstance(call.func, ast.Attribute)
+                                and call.func.attr == "set_phase"):
+                            nonlocal set_phase_count
+                            set_phase_count += 1
+                            nxt = body[i + 1] if i + 1 < len(body) else None
+                            if isinstance(nxt, ast.If):
+                                found = any(
+                                    isinstance(n, ast.Call)
+                                    and isinstance(n.func, ast.Attribute)
+                                    and n.func.attr == "start_step"
+                                    for n in ast.walk(nxt)
+                                )
+                                if found:
+                                    nonlocal paired_count
+                                    paired_count += 1
+                super().generic_visit(node)
+
+        _Visitor().visit(tree)
+        assert set_phase_count >= 4, f"expected >=4 set_phase() call sites, found {set_phase_count}"
+        assert paired_count == set_phase_count, (
+            f"{set_phase_count - paired_count} of {set_phase_count} set_phase() call sites "
+            "have no adjacent tracker.start_step(...) call"
+        )
 
 
 class TestBuildSharedDbKingdomAwareTiering:
