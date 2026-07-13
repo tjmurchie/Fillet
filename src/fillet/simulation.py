@@ -161,33 +161,16 @@ def resolve_accessions_to_taxid(
     return resolved
 
 
-def build_ground_truth_from_reads(
-    query_path: str | Path,
+def _ground_truth_from_read_accessions(
+    read_accessions: Dict[str, str],
     nt_accession_index_path: str | Path,
-    min_resolution_fraction: float = 0.5,
+    min_resolution_fraction: float,
+    source_desc: str,
 ) -> Dict[str, str]:
-    """Parse every read ID in *query_path* and resolve it to a true taxid.
-
-    Returns ``{read_id: true_taxid}``. Raises ``ValueError`` (fails loud, not
-    silent — matching this project's own hard-won UniqWeight lesson: a
-    ground-truth/weighting feature that silently produces near-empty or wrong
-    data is worse than one that refuses to run) if:
-
-    - no read header matches the ART/gargammel accession convention at all
-      (``--simulation`` was likely turned on against non-simulated data), or
-    - fewer than *min_resolution_fraction* of the accessions found in headers
-      actually resolve to a taxid via the accession index (the index may be
-      stale, or the headers reference sequences outside NT).
-    """
-    read_accessions: Dict[str, str] = {}
-    for read_id in iter_read_ids(query_path):
-        acc = parse_accession_from_read_id(read_id)
-        if acc:
-            read_accessions[read_id] = acc
-
+    """Shared resolve + fail-loud-check step for both ground-truth builders below."""
     if not read_accessions:
         raise ValueError(
-            f"{query_path}: no read headers matched the ART/gargammel simulated-read "
+            f"{source_desc}: no read headers matched the ART/gargammel simulated-read "
             f"header convention ('<accession>:<strand>:<start>:<end>:.../<mate>') — "
             f"--simulation mode requires reads simulated in this format."
         )
@@ -198,7 +181,7 @@ def build_ground_truth_from_reads(
     resolved_fraction = len(acc_to_taxid) / len(unique_accessions)
     if resolved_fraction < min_resolution_fraction:
         raise ValueError(
-            f"{query_path}: only {len(acc_to_taxid)}/{len(unique_accessions)} "
+            f"{source_desc}: only {len(acc_to_taxid)}/{len(unique_accessions)} "
             f"({resolved_fraction:.0%}) of read-header accessions resolved to a taxid "
             f"via {nt_accession_index_path} — refusing to build ground truth from a "
             f"mostly-unresolved accession set. Check the accession index is current "
@@ -210,6 +193,66 @@ def build_ground_truth_from_reads(
         for read_id, acc in read_accessions.items()
         if acc in acc_to_taxid
     }
+
+
+def build_ground_truth_from_reads(
+    query_path: str | Path,
+    nt_accession_index_path: str | Path,
+    min_resolution_fraction: float = 0.5,
+) -> Dict[str, str]:
+    """Parse every read ID in *query_path* (a FASTA/FASTQ file) and resolve it
+    to a true taxid.
+
+    Returns ``{read_id: true_taxid}``. Use this when ground truth is needed
+    for reads that never reached classification at all (e.g. PCR-duplicate
+    removal) -- it re-reads the original input file rather than relying on
+    already-classified read IDs. If every read of interest already has a
+    classification outcome, prefer :func:`build_ground_truth_from_read_ids`
+    instead, which needs no extra file I/O.
+
+    Raises ``ValueError`` (fails loud, not silent — matching this project's
+    own hard-won UniqWeight lesson: a ground-truth/weighting feature that
+    silently produces near-empty or wrong data is worse than one that refuses
+    to run) if no header matches the ART/gargammel accession convention at
+    all, or if fewer than *min_resolution_fraction* of the accessions found
+    resolve to a taxid via the accession index.
+    """
+    read_accessions: Dict[str, str] = {}
+    for read_id in iter_read_ids(query_path):
+        acc = parse_accession_from_read_id(read_id)
+        if acc:
+            read_accessions[read_id] = acc
+    return _ground_truth_from_read_accessions(
+        read_accessions, nt_accession_index_path, min_resolution_fraction, str(query_path),
+    )
+
+
+def build_ground_truth_from_read_ids(
+    read_ids: Iterable[str],
+    nt_accession_index_path: str | Path,
+    min_resolution_fraction: float = 0.5,
+) -> Dict[str, str]:
+    """Resolve ground truth directly from already-known read IDs (e.g. the
+    ``read_id`` field of Fillet's own ``ReadAssignment`` records), with no
+    file I/O.
+
+    A simulated read's ID is preserved verbatim from its original FASTQ/FASTA
+    header all the way through preprocessing, alignment, and classification
+    (confirmed: ``fastq_to_fasta``'s header parsing keeps the first
+    whitespace-delimited token unchanged) — so once reads are already loaded
+    for classification, there is no need to re-read the original input file
+    just to recover ground truth. This is the entry point ``--simulation``
+    mode uses inline during a normal pipeline run; :func:`build_ground_truth_from_reads`
+    (file-based) is for scoring reads that never reached classification at all.
+    """
+    read_accessions: Dict[str, str] = {}
+    for read_id in read_ids:
+        acc = parse_accession_from_read_id(read_id)
+        if acc:
+            read_accessions[read_id] = acc
+    return _ground_truth_from_read_accessions(
+        read_accessions, nt_accession_index_path, min_resolution_fraction, "read IDs",
+    )
 
 
 # ── Per-read categorization / scoring ───────────────────────────────────────
@@ -341,6 +384,79 @@ def load_called_taxids_from_read_assignments(tsv_path: str | Path) -> Dict[str, 
         for row in reader:
             out[row["read_id"]] = row.get("assigned_taxid") or None
     return out
+
+
+def load_called_taxids_from_fillet_db(
+    db_path: str | Path,
+    sample_id: Optional[str] = None,
+) -> Dict[str, Optional[str]]:
+    """Load ``{read_id: assigned_taxid}`` directly from a ``.fillet`` SQLite
+    file's ``read_assignment`` table (works even after the raw
+    ``*.read_assignments.tsv`` sidecar has been cleaned up/compressed away).
+
+    A ``.fillet`` file may be a raw SQLite file or a Phase-B zip container
+    (see ``viewer_sqlite.py``) -- handled the same way ``cmd_export_unassigned``
+    already does, via ``_detect_fillet_fmt``/``_extract_db_from_zip``.
+    """
+    import sqlite3
+
+    from .viewer_sqlite import _detect_fillet_fmt, _extract_db_from_zip
+
+    db_path = str(db_path)
+    if not Path(db_path).exists():
+        raise FileNotFoundError(f".fillet database not found: {db_path}")
+
+    zip_cleanup = None
+    sqlite_path = db_path
+    if _detect_fillet_fmt(db_path) == "zip":
+        sqlite_path, zip_cleanup = _extract_db_from_zip(db_path)
+
+    out: Dict[str, Optional[str]] = {}
+    try:
+        con = sqlite3.connect(sqlite_path)
+        try:
+            sql = "SELECT read_id, assigned_taxid FROM read_assignment"
+            params: List[str] = []
+            if sample_id is not None:
+                sql += " WHERE sample_id = ?"
+                params.append(sample_id)
+            for read_id, assigned_taxid in con.execute(sql, params):
+                out[read_id] = assigned_taxid or None
+        finally:
+            con.close()
+    finally:
+        if zip_cleanup is not None:
+            zip_cleanup()
+    return out
+
+
+# ── Orchestration ────────────────────────────────────────────────────────────
+
+@dataclass
+class SimulationScoringResult:
+    scores: List[ReadScore]
+    taxon_summaries: Dict[str, TaxonSimSummary]
+    n_ground_truth_reads: int
+    n_scored_reads: int
+
+
+def score_simulation(
+    ground_truth: Dict[str, str],
+    called_taxids: Dict[str, Optional[str]],
+    taxonomy: Taxonomy,
+) -> SimulationScoringResult:
+    """The single entry point both the standalone ``fillet score-simulation``
+    command and the inline ``--simulation`` pipeline hook call: score every
+    ground-truth read and roll the scores up per true taxon.
+    """
+    scores = score_reads(ground_truth, called_taxids, taxonomy)
+    taxon_summaries = summarize_by_true_taxon(scores, taxonomy)
+    return SimulationScoringResult(
+        scores=scores,
+        taxon_summaries=taxon_summaries,
+        n_ground_truth_reads=len(ground_truth),
+        n_scored_reads=len(scores),
+    )
 
 
 # ── Per-taxon aggregation ───────────────────────────────────────────────────

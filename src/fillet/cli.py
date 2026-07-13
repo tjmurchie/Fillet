@@ -88,6 +88,36 @@ def add_taxonomy_args(p: argparse.ArgumentParser, required: bool = True) -> None
     p.add_argument("--root-taxid", default="1")
 
 
+def add_simulation_args(p: argparse.ArgumentParser) -> None:
+    """--simulation and its supporting flags, shared by classify/metagenome/batch/bmet.
+
+    See 'fillet score-simulation' for the standalone post-hoc form of the same
+    scoring, and fillet.simulation's module docstring for the ART/gargammel
+    ground-truth mechanism.
+    """
+    p.add_argument(
+        "--simulation", action="store_true", default=False,
+        help="Grade this run's own calls against ART/gargammel simulation ground truth "
+             "(auto-recovered from read IDs -- no manual per-species read-count file "
+             "needed) and write {prefix}.simulation_reads.tsv/.simulation_summary.tsv "
+             "alongside the usual outputs. Requires --simulation-nt-index. See "
+             "'fillet score-simulation' to run this later against an existing run instead.",
+    )
+    p.add_argument(
+        "--simulation-nt-index", dest="sim_nt_index", default=None, metavar="FILE",
+        help="Path to the NT accession index (nt_accession_index.tsv.gz, built by "
+             "'fillet build-nt-index') used by --simulation to resolve each read's true "
+             "source accession to a taxid. Required when --simulation is set.",
+    )
+    p.add_argument(
+        "--simulation-min-resolution-fraction", dest="sim_min_resolution_fraction",
+        type=float, default=0.5, metavar="FRACTION",
+        help="Minimum fraction of read-header accessions that must resolve to a taxid "
+             "before --simulation's ground truth is trusted (default: 0.5). See "
+             "'fillet score-simulation --help' for why this exists.",
+    )
+
+
 _QUICK_LCA_CLI_DEFAULTS: Dict[str, Any] = {
     # min_composite_authenticity: applied by default in all CLI runs (Phase 2 calibrated).
     # Removes ~35 FPs with 0 TP losses at the garg_up_bac_euk_damage benchmark threshold.
@@ -237,6 +267,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx (written by "
                         "default alongside taxon_summary.tsv). Use 'fillet supplementary-report' "
                         "to generate it later for an existing .fillet file.")
+    add_simulation_args(c)
     c.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
                    help="Skip auto-generating mapDamage-style smile+fragment-length-distribution "
                         "plots for the top authenticated taxa (written by default to "
@@ -688,6 +719,7 @@ Example:
     met_clf.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report",
                          help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx (written "
                               "by default alongside taxon_summary.tsv).")
+    add_simulation_args(met_clf)
     met_clf.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
                          help="Skip auto-generating mapDamage-style smile+FLD plots for the top "
                               "authenticated taxa (written by default to {prefix}_damage_plots.pdf/.png).")
@@ -878,6 +910,7 @@ Example:
     bmet.add_argument("--config", metavar="TOML")
     bmet.add_argument("--no-deconvolve", action="store_true", dest="no_deconvolve")
     bmet.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report")
+    add_simulation_args(bmet)
     bmet.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots")
     bmet.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n", metavar="N")
     bmet.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER")
@@ -1144,6 +1177,47 @@ Example:
                          "same basename).")
     sr.add_argument("--no-xlsx", dest="write_xlsx", action="store_false", default=True,
                     help="Skip writing the Excel workbook even if openpyxl is installed.")
+
+    # ── score-simulation ───────────────────────────────────────────────────────
+    ss = sub.add_parser(
+        "score-simulation",
+        help="Grade an existing run's calls against known ART/gargammel simulation ground truth.",
+        description=(
+            "Recovers each read's TRUE source taxon by parsing its read ID's embedded "
+            "reference accession (the ART/gargammel convention: "
+            "'<accession>:<strand>:<start>:<end>:<frag>/<mate>') and resolving it via an "
+            "NT accession index -- no manual per-species read-count file needed. Grades "
+            "every read's actual classification call against that truth into 6 severity "
+            "categories (TP_exact/near_TP/pTP/FP_moderate/FP_severe/unclassified) using "
+            "the same lineage-distance math as the project's TAS scorer. Works against "
+            "EITHER a raw *.read_assignments.tsv OR an existing .fillet database (input "
+            "format auto-detected from the file), so a run can be scored retroactively "
+            "even after its intermediate TSVs have been cleaned up/compressed away. "
+            "This is the standalone form of the scoring that '--simulation' auto-runs "
+            "inline at the end of a 'fillet batch'/'fillet metagenome' run."
+        ),
+    )
+    ss.add_argument("input", metavar="INPUT",
+                     help="Path to a *.read_assignments.tsv OR a .fillet database.")
+    ss.add_argument("--sample", metavar="SAMPLE_ID", default=None,
+                     help="Restrict to a single sample_id (only meaningful for a "
+                          "multi-sample .fillet database; ignored for a TSV input, "
+                          "which is always single-sample).")
+    ss.add_argument("--nt-index", required=True, dest="sim_nt_index", metavar="FILE",
+                     help="Path to the NT accession index (nt_accession_index.tsv.gz, "
+                          "built by 'fillet build-nt-index') used to resolve each read's "
+                          "true source accession to a taxid.")
+    add_taxonomy_args(ss, required=True)
+    ss.add_argument("--output", "-o", metavar="PREFIX", default=None,
+                     help="Output path prefix for {PREFIX}.simulation_reads.tsv / "
+                          "{PREFIX}.simulation_summary.tsv (default: alongside the input, "
+                          "same basename).")
+    ss.add_argument("--min-resolution-fraction", type=float, default=0.5,
+                     dest="sim_min_resolution_fraction", metavar="FRACTION",
+                     help="Minimum fraction of read-header accessions that must resolve "
+                          "to a taxid before ground truth is trusted (default: 0.5). "
+                          "Refuses to run below this -- a low resolution rate usually "
+                          "means the input isn't ART/gargammel-simulated data.")
 
     # ── assembly-candidates ───────────────────────────────────────────────────
     ac = sub.add_parser(
@@ -1582,6 +1656,7 @@ Example run:
     bt_clf.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report",
                         help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx per sample "
                              "(written by default alongside taxon_summary.tsv).")
+    add_simulation_args(bt_clf)
     bt_clf.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
                         help="Skip auto-generating mapDamage-style smile+FLD plots per sample "
                              "(written by default to {prefix}_damage_plots.pdf/.png).")
@@ -1729,6 +1804,60 @@ def _resolve_uniweight_for_classify(args: argparse.Namespace, argv: Sequence[str
         file=sys.stderr,
     )
     return None, None
+
+
+def _run_inline_simulation_scoring(
+    args: argparse.Namespace,
+    assignments: "List[ReadAssignment]",
+    tax: "Taxonomy",
+    outdir: Path,
+) -> None:
+    """The --simulation hook fired at the end of cmd_classify (and therefore
+    every metagenome/batch/bmet run, all of which construct a classify_args
+    Namespace and call cmd_classify internally).
+
+    A failure here does NOT abort the run -- this sample's real
+    classification outputs are already written and valid by the time this
+    is called; simulation scoring is a diagnostic layered on top, not part
+    of the pipeline's own correctness. The warning is deliberately loud
+    (printed to stderr, not swallowed) so a misconfigured --simulation run
+    is never silently a no-op -- matching this project's established
+    fail-loud-not-silent convention for ground-truth/weighting features.
+    """
+    sim_nt_index = getattr(args, "sim_nt_index", None)
+    if not sim_nt_index:
+        print("[Fillet] WARNING: --simulation requires --simulation-nt-index "
+              "(path to nt_accession_index.tsv.gz) -- skipping simulation scoring.",
+              file=sys.stderr)
+        return
+
+    from .simulation import (
+        build_ground_truth_from_read_ids, read_scores_to_rows, score_simulation,
+        taxon_summaries_to_rows,
+    )
+    try:
+        ground_truth = build_ground_truth_from_read_ids(
+            (a.read_id for a in assignments), sim_nt_index,
+            min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
+        )
+    except ValueError as e:
+        print(f"[Fillet] WARNING: --simulation scoring skipped for {args.prefix}: {e}",
+              file=sys.stderr)
+        return
+
+    called_taxids = {a.read_id: (a.assigned_taxid or None) for a in assignments}
+    sim_result = score_simulation(ground_truth, called_taxids, tax)
+    sim_reads_path = outdir / f"{args.prefix}.simulation_reads.tsv"
+    sim_summary_path = outdir / f"{args.prefix}.simulation_summary.tsv"
+    write_tsv(sim_reads_path, read_scores_to_rows(sim_result.scores),
+              ["read_id", "true_taxid", "called_taxid", "category",
+               "lineage_recall", "lineage_divergence", "tas"])
+    write_tsv(sim_summary_path, taxon_summaries_to_rows(sim_result.taxon_summaries),
+              ["taxid", "name", "n_simulated", "n_TP_exact", "n_near_TP", "n_pTP",
+               "n_FP_moderate", "n_FP_severe", "n_unclassified", "recall",
+               "divergence", "mean_tas"])
+    print(f"[Fillet] Wrote: {sim_reads_path} ({sim_result.n_scored_reads} reads)")
+    print(f"[Fillet] Wrote: {sim_summary_path} ({len(sim_result.taxon_summaries)} simulated taxa)")
 
 
 def cmd_classify(args: argparse.Namespace) -> int:
@@ -1938,6 +2067,12 @@ def cmd_classify(args: argparse.Namespace) -> int:
             supp_written = write_supplementary_report(supp_rows, outdir / args.prefix)
             for _fmt, _path in supp_written.items():
                 print(f"[Fillet] Wrote: {_path} ({_fmt})")
+
+    # --simulation: grade this run's own calls against ART/gargammel ground truth
+    # (opt-in, off by default -- see 'fillet score-simulation' for the standalone
+    # post-hoc form of the same scoring).
+    if getattr(args, "simulation", False):
+        _run_inline_simulation_scoring(args, assignments, tax, outdir)
 
     # Auto-generated mapDamage-style smile+FLD plots for the top authenticated taxa
     # (default on; see docs/PAPER_DRAFT.md-style A51 mapDamage_DamageFLD_Plots.R for
@@ -2446,6 +2581,9 @@ def cmd_batch(args: argparse.Namespace) -> int:
         mode=getattr(args, "mode", "auto"),
         em_iterations=getattr(args, "em_iterations", 1),
         no_supplementary_report=getattr(args, "no_supplementary_report", False),
+        simulation=getattr(args, "simulation", False),
+        sim_nt_index=getattr(args, "sim_nt_index", None),
+        sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
         no_damage_plots=getattr(args, "no_damage_plots", False),
         damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
         damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
@@ -2575,6 +2713,9 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         damage_weight=getattr(args, "damage_weight", 0.0),
         no_deconvolve=getattr(args, "no_deconvolve", False),
         no_supplementary_report=getattr(args, "no_supplementary_report", False),
+        simulation=getattr(args, "simulation", False),
+        sim_nt_index=getattr(args, "sim_nt_index", None),
+        sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
         no_damage_plots=getattr(args, "no_damage_plots", False),
         damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
         damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
@@ -2917,6 +3058,9 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         em_iterations=getattr(args, "em_iterations", 1),
         no_deconvolve=getattr(args, "no_deconvolve", False),
         no_supplementary_report=getattr(args, "no_supplementary_report", False),
+        simulation=getattr(args, "simulation", False),
+        sim_nt_index=getattr(args, "sim_nt_index", None),
+        sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
         no_damage_plots=getattr(args, "no_damage_plots", False),
         damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
         damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
@@ -3220,6 +3364,65 @@ def cmd_supplementary_report(args: argparse.Namespace) -> int:
     written = write_supplementary_report(rows, out_prefix, write_xlsx=args.write_xlsx)
     for fmt, path in written.items():
         print(f"[Fillet] Wrote: {path} ({fmt})")
+    return 0
+
+
+def cmd_score_simulation(args: argparse.Namespace) -> int:
+    """Grade an existing run's classification calls against ART/gargammel simulation ground truth."""
+    from .simulation import (
+        build_ground_truth_from_read_ids, load_called_taxids_from_fillet_db,
+        load_called_taxids_from_read_assignments, read_scores_to_rows, score_simulation,
+        taxon_summaries_to_rows,
+    )
+    from .viewer_sqlite import _detect_fillet_fmt
+
+    input_path = Path(args.input)
+    if not input_path.exists():
+        print(f"Error: {input_path} not found.", file=sys.stderr)
+        return 1
+
+    # _detect_fillet_fmt only distinguishes zip vs. not-zip (it defaults to
+    # "sqlite" on anything that isn't a zip, including a plain TSV) -- also
+    # check the real SQLite magic bytes before trusting a non-zip file is a
+    # .fillet database rather than a *.read_assignments.tsv.
+    with open(input_path, "rb") as fh:
+        magic = fh.read(16)
+    is_fillet_db = _detect_fillet_fmt(input_path) == "zip" or magic[:6] == b"SQLite"
+    if is_fillet_db:
+        called_taxids = load_called_taxids_from_fillet_db(input_path, sample_id=args.sample)
+    else:
+        called_taxids = load_called_taxids_from_read_assignments(input_path)
+
+    if not called_taxids:
+        sample_note = f" for sample {args.sample!r}" if args.sample else ""
+        print(f"Error: no read assignments found in {input_path}{sample_note}.", file=sys.stderr)
+        return 1
+
+    try:
+        ground_truth = build_ground_truth_from_read_ids(
+            called_taxids.keys(), args.sim_nt_index,
+            min_resolution_fraction=args.sim_min_resolution_fraction,
+        )
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    taxonomy = _load_tax(args)
+    result = score_simulation(ground_truth, called_taxids, taxonomy)
+
+    out_prefix = Path(args.output) if getattr(args, "output", None) else input_path.with_suffix("")
+    reads_fields = ["read_id", "true_taxid", "called_taxid", "category",
+                     "lineage_recall", "lineage_divergence", "tas"]
+    summary_fields = ["taxid", "name", "n_simulated", "n_TP_exact", "n_near_TP", "n_pTP",
+                       "n_FP_moderate", "n_FP_severe", "n_unclassified", "recall",
+                       "divergence", "mean_tas"]
+    reads_path = Path(f"{out_prefix}.simulation_reads.tsv")
+    summary_path = Path(f"{out_prefix}.simulation_summary.tsv")
+    write_tsv(reads_path, read_scores_to_rows(result.scores), reads_fields)
+    write_tsv(summary_path, taxon_summaries_to_rows(result.taxon_summaries), summary_fields)
+
+    print(f"[Fillet] Wrote: {reads_path} ({result.n_scored_reads} reads)")
+    print(f"[Fillet] Wrote: {summary_path} ({len(result.taxon_summaries)} simulated taxa)")
     return 0
 
 
@@ -3802,6 +4005,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_export_unassigned(args)
     if args.cmd == "supplementary-report":
         return cmd_supplementary_report(args)
+    if args.cmd == "score-simulation":
+        return cmd_score_simulation(args)
     if args.cmd == "versions":
         return cmd_versions(args)
     if args.cmd == "migrate-output":

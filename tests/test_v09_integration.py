@@ -285,3 +285,231 @@ class TestSupplementaryReportIntegration:
         args = argparse.Namespace(db=str(tmp_path / "nope.fillet"), output=None, write_xlsx=False)
         from fillet.cli import cmd_supplementary_report
         assert cmd_supplementary_report(args) == 1
+
+
+# ── score-simulation CLI integration ─────────────────────────────────────────
+
+class TestScoreSimulationIntegration:
+    def _write_nt_index(self, path: Path) -> None:
+        import gzip
+        with gzip.open(path, "wt") as fh:
+            fh.write("NC_1.1\t9606\t1000\tHomo sapiens chromosome\n")
+            fh.write("NC_2.1\t10090\t1000\tMus musculus chromosome\n")
+
+    def _write_taxonomy_tsv(self, path: Path) -> None:
+        path.write_text(
+            "taxid\tparent_taxid\trank\tname\n"
+            "1\t1\tno rank\troot\n"
+            "10\t1\tgenus\tGenus G\n"
+            "9606\t10\tspecies\tHomo sapiens\n"
+            "10090\t10\tspecies\tMus musculus\n"
+        )
+
+    def _write_read_assignments_tsv(self, path: Path) -> None:
+        path.write_text(
+            "read_id\tsample_id\tassigned_taxid\tassigned_name\tstatus\n"
+            "NC_1.1:+:1:50:a/1\tS1\t9606\tHomo sapiens\tassigned\n"
+            "NC_2.1:+:1:50:b/1\tS1\t10090\tMus musculus\tassigned\n"
+            "NC_1.1:+:60:110:c/1\tS1\t0\t\tunclassified_no_hits\n"
+        )
+
+    def _make_fillet_db(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(path))
+        con.execute(
+            "CREATE TABLE read_assignment(read_key TEXT PRIMARY KEY, read_id TEXT, "
+            "sample_id TEXT, assigned_taxid TEXT, payload_json TEXT NOT NULL)"
+        )
+        rows = [
+            ("S1:r1", "NC_1.1:+:1:50:a/1", "S1", "9606"),
+            ("S1:r2", "NC_2.1:+:1:50:b/1", "S1", "10090"),
+            ("S2:r1", "NC_1.1:+:200:250:d/1", "S2", "9606"),
+        ]
+        con.executemany("INSERT INTO read_assignment VALUES(?,?,?,?,'{}')", rows)
+        con.commit()
+        con.close()
+
+    def _base_args(self, tmp_path, **overrides):
+        defaults = dict(
+            sample=None, output=None, sim_min_resolution_fraction=0.5,
+            taxonomy_tsv=None, nodes=None, names=None, root_taxid="1",
+        )
+        defaults.update(overrides)
+        return argparse.Namespace(**defaults)
+
+    def test_tsv_input_writes_both_outputs(self, tmp_path):
+        ra_tsv = tmp_path / "S1.read_assignments.tsv"
+        self._write_read_assignments_tsv(ra_tsv)
+        nt_idx = tmp_path / "nt_accession_index.tsv.gz"
+        self._write_nt_index(nt_idx)
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+
+        args = self._base_args(tmp_path, input=str(ra_tsv), sim_nt_index=str(nt_idx),
+                                taxonomy_tsv=str(tax_tsv))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 0
+
+        reads_out = tmp_path / "S1.read_assignments.simulation_reads.tsv"
+        summary_out = tmp_path / "S1.read_assignments.simulation_summary.tsv"
+        assert reads_out.exists() and summary_out.exists()
+        reads_lines = reads_out.read_text().splitlines()
+        assert reads_lines[0].split("\t") == [
+            "read_id", "true_taxid", "called_taxid", "category",
+            "lineage_recall", "lineage_divergence", "tas",
+        ]
+        assert len(reads_lines) == 4  # header + 3 reads
+        assert "TP_exact" in reads_out.read_text()
+        assert "unclassified" in reads_out.read_text()
+
+    def test_fillet_db_input_with_sample_filter(self, tmp_path):
+        db = tmp_path / "run.fillet"
+        self._make_fillet_db(db)
+        nt_idx = tmp_path / "nt_accession_index.tsv.gz"
+        self._write_nt_index(nt_idx)
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+
+        out_prefix = tmp_path / "s1_only"
+        args = self._base_args(tmp_path, input=str(db), sample="S1", sim_nt_index=str(nt_idx),
+                                taxonomy_tsv=str(tax_tsv), output=str(out_prefix))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 0
+
+        reads_out = tmp_path / "s1_only.simulation_reads.tsv"
+        assert reads_out.exists()
+        rows = reads_out.read_text().splitlines()[1:]
+        assert len(rows) == 2  # only S1's 2 reads, S2's excluded by --sample
+        assert all("NC_1.1:+:1:50:a/1" in r or "NC_2.1:+:1:50:b/1" in r for r in rows)
+
+    def test_missing_input_returns_error(self, tmp_path):
+        args = self._base_args(tmp_path, input=str(tmp_path / "nope.tsv"),
+                                sim_nt_index=str(tmp_path / "idx.tsv.gz"))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 1
+
+    def test_low_resolution_rate_returns_error_not_garbage_output(self, tmp_path):
+        # accessions in read headers don't exist in the (empty-of-matches) index
+        ra_tsv = tmp_path / "S1.read_assignments.tsv"
+        self._write_read_assignments_tsv(ra_tsv)
+        nt_idx = tmp_path / "empty_index.tsv.gz"
+        import gzip
+        with gzip.open(nt_idx, "wt") as fh:
+            fh.write("NC_UNRELATED.1\t1\t10\ttitle\n")
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+
+        args = self._base_args(tmp_path, input=str(ra_tsv), sim_nt_index=str(nt_idx),
+                                taxonomy_tsv=str(tax_tsv))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 1
+        assert not (tmp_path / "S1.read_assignments.simulation_reads.tsv").exists()
+
+
+# ── --simulation inline pipeline hook (fired from cmd_classify, and therefore
+# every metagenome/batch/bmet run too, since they all build a classify_args
+# Namespace and call cmd_classify internally) ───────────────────────────────
+
+class TestInlineSimulationScoring:
+    def _assignments(self):
+        from fillet.relic_lca import ReadAssignment
+        common = dict(
+            sample_id="S1", assigned_name="", assigned_rank="", posterior=0.0,
+            entropy=0.0, reason="", n_hits_raw=1, n_hits_used=1,
+            best_hit_taxid="", best_hit_name="", best_bitscore=100.0,
+            best_pident=95.0, best_evalue=1e-30, best_qcov=0.9,
+        )
+        return [
+            ReadAssignment(read_id="NC_1.1:+:1:50:a/1", assigned_taxid="9606",
+                            status="assigned", **common),
+            ReadAssignment(read_id="NC_2.1:+:1:50:b/1", assigned_taxid="0",
+                            status="unclassified_no_hits", **common),
+        ]
+
+    def _taxonomy(self):
+        from fillet.taxonomy import Taxon, Taxonomy
+        return Taxonomy({
+            "1": Taxon("1", "1", "no rank", "root"),
+            "10": Taxon("10", "1", "genus", "Genus G"),
+            "9606": Taxon("9606", "10", "species", "Homo sapiens"),
+        })
+
+    def _nt_index(self, tmp_path):
+        import gzip
+        p = tmp_path / "idx.tsv.gz"
+        with gzip.open(p, "wt") as fh:
+            fh.write("NC_1.1\t9606\t1000\ttitle\n")
+        return p
+
+    def test_writes_outputs_when_configured(self, tmp_path, capsys):
+        from fillet.cli import _run_inline_simulation_scoring
+        args = argparse.Namespace(
+            simulation=True, sim_nt_index=str(self._nt_index(tmp_path)),
+            sim_min_resolution_fraction=0.5, prefix="S1",
+        )
+        _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        reads_out = tmp_path / "S1.simulation_reads.tsv"
+        summary_out = tmp_path / "S1.simulation_summary.tsv"
+        assert reads_out.exists() and summary_out.exists()
+        assert "TP_exact" in reads_out.read_text()
+        captured = capsys.readouterr()
+        assert "Wrote:" in captured.out
+
+    def test_missing_nt_index_warns_and_skips_without_crashing(self, tmp_path, capsys):
+        from fillet.cli import _run_inline_simulation_scoring
+        args = argparse.Namespace(
+            simulation=True, sim_nt_index=None, sim_min_resolution_fraction=0.5, prefix="S1",
+        )
+        _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        assert not (tmp_path / "S1.simulation_reads.tsv").exists()
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.err
+        assert "--simulation-nt-index" in captured.err
+
+    def test_unresolvable_ground_truth_warns_and_skips_without_crashing(self, tmp_path, capsys):
+        import gzip
+        from fillet.cli import _run_inline_simulation_scoring
+        empty_idx = tmp_path / "empty.tsv.gz"
+        with gzip.open(empty_idx, "wt") as fh:
+            fh.write("NC_UNRELATED.1\t1\t10\ttitle\n")
+        args = argparse.Namespace(
+            simulation=True, sim_nt_index=str(empty_idx),
+            sim_min_resolution_fraction=0.5, prefix="S1",
+        )
+        _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        assert not (tmp_path / "S1.simulation_reads.tsv").exists()
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.err
+        assert "scoring skipped for S1" in captured.err
+
+
+class TestSimulationCliFlagParsing:
+    """--simulation / --simulation-nt-index / --simulation-min-resolution-fraction
+    parse with the expected dest names on every subcommand that gets them."""
+
+    @pytest.mark.parametrize("subcmd,extra", [
+        ("classify", ["--input", "x", "--outdir", "y", "--nodes", "z", "--names", "w"]),
+        ("metagenome", ["--outdir", "y", "--sample-id", "s1", "--nodes", "z", "--names", "w"]),
+        ("batch", ["--metadata", "x", "--outdir", "y", "--nodes", "z", "--names", "w"]),
+        ("batch-metagenome", ["--samples", "x", "--shared-db-dir", "d",
+                              "--nodes", "z", "--names", "w"]),
+    ])
+    def test_simulation_flags_parse_with_expected_dests(self, subcmd, extra):
+        from fillet.cli import build_parser
+        parser = build_parser()
+        ns = parser.parse_args([
+            subcmd, *extra,
+            "--simulation", "--simulation-nt-index", "idx.tsv.gz",
+            "--simulation-min-resolution-fraction", "0.7",
+        ])
+        assert ns.simulation is True
+        assert ns.sim_nt_index == "idx.tsv.gz"
+        assert ns.sim_min_resolution_fraction == 0.7
+
+    def test_simulation_defaults_off(self):
+        from fillet.cli import build_parser
+        parser = build_parser()
+        ns = parser.parse_args(["classify", "--input", "x", "--outdir", "y", "--nodes", "z", "--names", "w"])
+        assert ns.simulation is False
+        assert ns.sim_nt_index is None
+        assert ns.sim_min_resolution_fraction == 0.5

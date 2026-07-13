@@ -4,6 +4,7 @@ per-taxon aggregation, ahead of CLI/GUI wiring)."""
 from __future__ import annotations
 
 import gzip
+import sqlite3
 import textwrap
 
 import pytest
@@ -11,14 +12,17 @@ import pytest
 from fillet.simulation import (
     SimCategory,
     TP_LIKE_CATEGORIES,
+    build_ground_truth_from_read_ids,
     build_ground_truth_from_reads,
     categorize_call,
     iter_read_ids,
+    load_called_taxids_from_fillet_db,
     load_called_taxids_from_read_assignments,
     parse_accession_from_read_id,
     read_scores_to_rows,
     resolve_accessions_to_taxid,
     score_reads,
+    score_simulation,
     summarize_by_true_taxon,
     taxon_summaries_to_rows,
 )
@@ -241,6 +245,35 @@ class TestBuildGroundTruthFromReads:
         assert gt == {"NC_1.1:+:1:2:a/1": "111"}
 
 
+class TestBuildGroundTruthFromReadIds:
+    def _write_index(self, tmp_path, rows):
+        p = tmp_path / "idx.tsv.gz"
+        with gzip.open(p, "wt") as fh:
+            for row in rows:
+                fh.write("\t".join(row) + "\n")
+        return p
+
+    def test_no_file_io_needed(self, tmp_path):
+        idx = self._write_index(tmp_path, [("NC_1.1", "111", "10", "a")])
+        gt = build_ground_truth_from_read_ids(["NC_1.1:+:1:2:a/1", "NC_1.1:+:3:4:b/2"], idx)
+        assert gt == {"NC_1.1:+:1:2:a/1": "111", "NC_1.1:+:3:4:b/2": "111"}
+
+    def test_no_parseable_ids_raises(self, tmp_path):
+        idx = self._write_index(tmp_path, [("NC_1.1", "111", "10", "a")])
+        with pytest.raises(ValueError, match="no read headers matched"):
+            build_ground_truth_from_read_ids(["plain_illumina_read"], idx)
+
+    def test_matches_file_based_result_for_the_same_reads(self, tmp_path):
+        # The whole point of this function: same result as the file-based
+        # builder, without touching the original FASTQ/FASTA at all.
+        idx = self._write_index(tmp_path, [("NC_1.1", "111", "10", "a"), ("NC_2.1", "222", "10", "b")])
+        reads = tmp_path / "reads.fasta"
+        reads.write_text(">NC_1.1:+:1:2:a/1\nACGT\n>NC_2.1:+:5:6:c/1\nACGT\n")
+        from_file = build_ground_truth_from_reads(reads, idx)
+        from_ids = build_ground_truth_from_read_ids(["NC_1.1:+:1:2:a/1", "NC_2.1:+:5:6:c/1"], idx)
+        assert from_file == from_ids
+
+
 # ── categorize_call ──────────────────────────────────────────────────────────
 
 class TestCategorizeCall:
@@ -340,6 +373,38 @@ class TestLoadCalledTaxidsFromReadAssignments:
             load_called_taxids_from_read_assignments(tmp_path / "nope.tsv")
 
 
+class TestLoadCalledTaxidsFromFilletDb:
+    def _make_db(self, tmp_path, rows):
+        p = tmp_path / "run.fillet"
+        con = sqlite3.connect(p)
+        con.execute(
+            "CREATE TABLE read_assignment(read_key TEXT PRIMARY KEY, read_id TEXT, "
+            "sample_id TEXT, assigned_taxid TEXT, payload_json TEXT NOT NULL)"
+        )
+        for i, (read_id, sample_id, assigned_taxid) in enumerate(rows):
+            con.execute(
+                "INSERT INTO read_assignment VALUES (?, ?, ?, ?, '{}')",
+                (f"key{i}", read_id, sample_id, assigned_taxid),
+            )
+        con.commit()
+        con.close()
+        return p
+
+    def test_loads_all_samples_when_unfiltered(self, tmp_path):
+        db = self._make_db(tmp_path, [("r1", "s1", "100001"), ("r2", "s2", "0")])
+        result = load_called_taxids_from_fillet_db(db)
+        assert result == {"r1": "100001", "r2": "0"}
+
+    def test_filters_by_sample_id(self, tmp_path):
+        db = self._make_db(tmp_path, [("r1", "s1", "100001"), ("r2", "s2", "100003")])
+        result = load_called_taxids_from_fillet_db(db, sample_id="s1")
+        assert result == {"r1": "100001"}
+
+    def test_missing_db_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            load_called_taxids_from_fillet_db(tmp_path / "nope.fillet")
+
+
 # ── score_reads + aggregation ────────────────────────────────────────────────
 
 class TestScoreReadsAndAggregate:
@@ -412,3 +477,20 @@ class TestScoreReadsAndAggregate:
         by_taxon = summarize_by_true_taxon(scores, taxonomy)
         rows = taxon_summaries_to_rows(by_taxon)
         assert [r["taxid"] for r in rows] == [TRUE, "100011"]
+
+
+class TestScoreSimulation:
+    def test_orchestration_matches_manual_pipeline(self, taxonomy):
+        ground_truth = {"r1": TRUE, "r2": TRUE, "r3": "100011"}
+        called = {"r1": TRUE, "r2": "0", "r3": "100011"}
+        result = score_simulation(ground_truth, called, taxonomy)
+        assert result.n_ground_truth_reads == 3
+        assert result.n_scored_reads == 3
+        assert {s.read_id: s.category for s in result.scores} == {
+            "r1": SimCategory.TP_EXACT,
+            "r2": SimCategory.UNCLASSIFIED,
+            "r3": SimCategory.TP_EXACT,
+        }
+        assert set(result.taxon_summaries.keys()) == {TRUE, "100011"}
+        assert result.taxon_summaries[TRUE].n_simulated == 2
+        assert result.taxon_summaries[TRUE].n_unclassified == 1
