@@ -105,8 +105,15 @@ class _DmgWorker(QObject):
                 _log.debug("_DmgWorker.run fetched %d reads", len(all_reads))
                 self.progress.emit(2, 3)
 
-                # Group by sample_id in Python (filter to selected if specified)
-                if self._selected:
+                # Group by sample_id in Python (filter to selected if specified).
+                # None = no filter active (show everything); [] = the user
+                # explicitly unchecked every sample (show nothing) -- these are
+                # NOT the same thing, a truthy check here collapsed them.
+                if self._selected is None:
+                    groups = [("__ALL__", all_reads)]
+                elif not self._selected:
+                    groups = []
+                else:
                     sel = set(self._selected)
                     by_sample: dict = {}
                     for r in all_reads:
@@ -114,8 +121,6 @@ class _DmgWorker(QObject):
                         if sid in sel:
                             by_sample.setdefault(sid, []).append(r)
                     groups = list(by_sample.items()) if by_sample else [("__ALL__", all_reads)]
-                else:
-                    groups = [("__ALL__", all_reads)]
 
                 results = []
                 for sid, reads_list in groups:
@@ -1097,10 +1102,13 @@ class DamagePanel(QWidget):
         selected_samples: Optional[List[str]] = None,
         limit: Optional[int] = _DMG_READ_LIMIT,
     ) -> None:
-        # Store state for "Load All" reload
+        # Store state for "Load All" reload. None vs [] must both survive
+        # verbatim here -- a truthy "if selected_samples" collapsed an
+        # explicit empty selection into "no filter", same bug as _DmgWorker's
+        # own truthy check below.
         self._last_taxids = list(taxids)
         self._last_db_path = db.path
-        self._last_selected = list(selected_samples) if selected_samples else None
+        self._last_selected = list(selected_samples) if selected_samples is not None else None
         self._current_limit = limit
 
         loading_mode = "Loading all reads" if limit is None else f"Loading damage"
@@ -1129,7 +1137,7 @@ class DamagePanel(QWidget):
         self._primary_taxid = taxids[0] if taxids else ""
         self._load_finished_emitted = False   # arm the guard for this load cycle
         thread = QThread(self)
-        worker = _DmgWorker(db.path, taxids, selected_samples or None, limit=limit)
+        worker = _DmgWorker(db.path, taxids, selected_samples, limit=limit)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.finished.connect(self._on_loaded)

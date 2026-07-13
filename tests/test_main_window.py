@@ -309,3 +309,49 @@ class TestMergeDialogNoDatabaseGuard:
         finally:
             win.close()
             win.deleteLater()
+
+
+class TestSampleFilterEmptySelectionNotCoercedToNone:
+    """2026-07 audit finding: 'select zero samples' was indistinguishable
+    from 'select all' -- the 6 inspector-panel load handlers coerced
+    `selected_samples() or None`, collapsing an explicit empty selection
+    into "no filter active" before it ever reached damage_panel.py/
+    coverage_panel.py/alignment_panel.py (whose own workers already do the
+    `is not None` check correctly, so passing the tainted value straight
+    through was the actual bug). Static source check -- constructing a real
+    FilletMainWindow with a loaded .fillet DB + an inspector selection just
+    to exercise 6 near-identical one-line call sites is disproportionate to
+    what's a mechanical 'was the or-None coercion actually removed' check."""
+
+    def test_no_inspector_load_handler_still_coerces_empty_selection_to_none(self):
+        import ast
+        import inspect
+        import fillet.gui.main_window as main_window_mod
+
+        source = inspect.getsource(main_window_mod)
+        assert "selected_samples() or None" not in source, (
+            "an inspector-panel call site still coerces [] to None -- "
+            "'select zero samples' will be indistinguishable from 'select all' again"
+        )
+
+        tree = ast.parse(source)
+        target_methods = {
+            "_on_inspector_load", "_load_overlay_panels", "_on_overlay_visibility_changed",
+            "_on_inspector_load_aln", "_on_inspector_load_cov", "_on_inspector_load_dmg",
+        }
+        found_methods = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name in target_methods:
+                found_methods.add(node.name)
+                calls_selected_samples = any(
+                    isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute)
+                    and n.func.attr == "selected_samples"
+                    for n in ast.walk(node)
+                )
+                assert calls_selected_samples, (
+                    f"{node.name} no longer calls selected_samples() at all"
+                )
+        assert found_methods == target_methods, (
+            f"expected to find all 6 inspector-load methods, found {found_methods}"
+        )

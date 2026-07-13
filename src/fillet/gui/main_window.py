@@ -6765,7 +6765,13 @@ class FilletMainWindow(QMainWindow):
         taxids, name = self._get_inspector_taxids()
         if not taxids or self._db is None:
             return
-        selected = self._sample_filter.selected_samples() or None
+        # NOT "or None" -- an explicit empty selection ("user unchecked every
+        # sample") must stay a real [], distinct from None ("no filter
+        # active"/untouched, which is_none() in the panels below also treats
+        # as show-everything). Coercing [] to None here made "select zero
+        # samples" indistinguishable from "select all" throughout the
+        # aln/cov/dmg inspector panels.
+        selected = self._sample_filter.selected_samples()
         self._loading_start("Loading…", panels={"aln", "cov", "dmg"})
         self._aln_panel.load_reads(taxids, name, self._db, selected)
         self._cov_panel.load_coverage(taxids, name, self._db, selected)
@@ -6788,7 +6794,13 @@ class FilletMainWindow(QMainWindow):
             groups = list(self._overlay_groups)
         if not groups:
             return
-        selected = self._sample_filter.selected_samples() or None
+        # NOT "or None" -- an explicit empty selection ("user unchecked every
+        # sample") must stay a real [], distinct from None ("no filter
+        # active"/untouched, which is_none() in the panels below also treats
+        # as show-everything). Coercing [] to None here made "select zero
+        # samples" indistinguishable from "select all" throughout the
+        # aln/cov/dmg inspector panels.
+        selected = self._sample_filter.selected_samples()
         # Format for panel.load_overlay: [(name, hex_color, taxids)]
         dmg_groups = [(name, hexc, [tid]) for tid, name, hexc in groups]
         cov_groups = [(name, hexc, [tid]) for tid, name, hexc in groups]
@@ -6816,7 +6828,13 @@ class FilletMainWindow(QMainWindow):
                   if tid in active_set]
         if not groups:
             return
-        selected = self._sample_filter.selected_samples() or None
+        # NOT "or None" -- an explicit empty selection ("user unchecked every
+        # sample") must stay a real [], distinct from None ("no filter
+        # active"/untouched, which is_none() in the panels below also treats
+        # as show-everything). Coercing [] to None here made "select zero
+        # samples" indistinguishable from "select all" throughout the
+        # aln/cov/dmg inspector panels.
+        selected = self._sample_filter.selected_samples()
         dmg_groups = [(name, hexc, [tid]) for tid, name, hexc in groups]
         cov_groups = [(name, hexc, [tid]) for tid, name, hexc in groups]
         self._dmg_panel.load_overlay(dmg_groups, self._db, selected)
@@ -6833,7 +6851,13 @@ class FilletMainWindow(QMainWindow):
             return
         if not self._confirm_load("Alignment panel"):
             return
-        selected = self._sample_filter.selected_samples() or None
+        # NOT "or None" -- an explicit empty selection ("user unchecked every
+        # sample") must stay a real [], distinct from None ("no filter
+        # active"/untouched, which is_none() in the panels below also treats
+        # as show-everything). Coercing [] to None here made "select zero
+        # samples" indistinguishable from "select all" throughout the
+        # aln/cov/dmg inspector panels.
+        selected = self._sample_filter.selected_samples()
         self._loading_start("Loading reads…", panels={"aln"})
         self._aln_panel.load_reads(taxids, name, self._db, selected)
         self._inspect_dock.setVisible(True)
@@ -6847,7 +6871,13 @@ class FilletMainWindow(QMainWindow):
             return
         if not self._confirm_load("Coverage panel"):
             return
-        selected = self._sample_filter.selected_samples() or None
+        # NOT "or None" -- an explicit empty selection ("user unchecked every
+        # sample") must stay a real [], distinct from None ("no filter
+        # active"/untouched, which is_none() in the panels below also treats
+        # as show-everything). Coercing [] to None here made "select zero
+        # samples" indistinguishable from "select all" throughout the
+        # aln/cov/dmg inspector panels.
+        selected = self._sample_filter.selected_samples()
         self._loading_start("Loading coverage…", panels={"cov"})
         self._cov_panel.load_coverage(taxids, name, self._db, selected)
         self._inspect_dock.setVisible(True)
@@ -6859,7 +6889,13 @@ class FilletMainWindow(QMainWindow):
         taxids, name = self._get_inspector_taxids()
         if not taxids or self._db is None:
             return
-        selected = self._sample_filter.selected_samples() or None
+        # NOT "or None" -- an explicit empty selection ("user unchecked every
+        # sample") must stay a real [], distinct from None ("no filter
+        # active"/untouched, which is_none() in the panels below also treats
+        # as show-everything). Coercing [] to None here made "select zero
+        # samples" indistinguishable from "select all" throughout the
+        # aln/cov/dmg inspector panels.
+        selected = self._sample_filter.selected_samples()
         self._loading_start("Loading damage…", panels={"dmg"})
         self._dmg_panel.load_damage(taxids, name, self._db, selected)
         self._inspect_dock.setVisible(True)

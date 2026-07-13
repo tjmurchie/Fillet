@@ -150,7 +150,20 @@ class _CovWorker(QObject):
             db = ViewerDB(self._db_path)
             try:
                 self.progress.emit(0, 4)
-                if self._selected:
+                # None = no filter active (show everything); [] = the user
+                # explicitly unchecked every sample (show nothing) -- these
+                # are NOT the same thing, a truthy check here collapsed them
+                # (same bug class already fixed in damage_panel.py's _DmgWorker).
+                if self._selected is None:
+                    reads_cov = db.coverage(self._taxids, sample="__ALL__", limit=_COV_READ_LIMIT)
+                    self.reads_ready.emit(reads_cov.get("total_reads", 0))
+                    self.progress.emit(3, 4)
+                    cov = reads_cov
+                elif not self._selected:
+                    self.reads_ready.emit(0)
+                    self.progress.emit(3, 4)
+                    cov = {"subjects": [], "total_reads": 0}
+                else:
                     sel = set(self._selected)
                     reads = db.reads(self._taxids, sample="__ALL__", limit=_COV_READ_LIMIT,
                                      descendants=True, ordered=False)
@@ -182,11 +195,6 @@ class _CovWorker(QObject):
                     sorted_subs = sorted(subjects.values(),
                                          key=lambda x: len(x["intervals"]), reverse=True)[:10]
                     cov = {"subjects": sorted_subs, "total_reads": len(reads)}
-                else:
-                    reads_cov = db.coverage(self._taxids, sample="__ALL__", limit=_COV_READ_LIMIT)
-                    self.reads_ready.emit(reads_cov.get("total_reads", 0))
-                    self.progress.emit(3, 4)
-                    cov = reads_cov
                 self.progress.emit(4, 4)
                 _log.debug("_CovWorker done: %d subjects", len(cov.get("subjects") or []))
                 self.finished.emit(cov)
