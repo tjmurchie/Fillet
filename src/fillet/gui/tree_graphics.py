@@ -868,6 +868,25 @@ class _NodeItem(QGraphicsEllipseItem):
                 Qt.AlignCenter, "\U0001F9B4"  # 🦴
             )
 
+        # Ecological plausibility badge (top-right of node) — shown when eco_support=True
+        # (taxon confirmed present in the GBIF/palaeo regional-taxa list). The data was
+        # already computed and copied onto this item (self._eco_support) but had no
+        # visual representation anywhere in the GUI until this badge.
+        if self._eco_support:
+            badge_r = max(4.0, r * 0.42)
+            bx = r - badge_r * 0.5
+            by = -r + badge_r * 0.5
+            painter.setBrush(QBrush(QColor("#26a69a")))  # teal-green
+            painter.setPen(QPen(QColor("#0d1117"), 0.8))
+            painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
+            font = QFont("Segoe UI", max(4, int(badge_r * 0.85)))
+            painter.setFont(font)
+            painter.setPen(QPen(QColor("#d5fff5")))
+            painter.drawText(
+                QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
+                Qt.AlignCenter, "\U0001F30D"  # 🌍
+            )
+
         # Deconvolution badge (top-left of node) — teal "D" when node was deconvolved
         if self._deconv_sensitivity:
             badge_r = max(4.0, r * 0.42)

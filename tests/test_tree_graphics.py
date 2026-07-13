@@ -236,3 +236,32 @@ class TestSpiderNodeTierColours:
             item._draw_spider_node(painter, r=10.0)
             outer_border_pen = painter.setPen.call_args_list[-1].args[0]
             assert outer_border_pen.color().name() == _AUTH_TIER_COLORS[tier].darker(130).name()
+
+
+class TestEcoSupportBadge:
+    """2026-07 audit finding: eco_support (GBIF/palaeo regional-taxa confirmation)
+    was correctly computed with cross-sample fallback (_LayoutNode.eco_support)
+    and copied onto _NodeItem (self._eco_support) but never actually drawn --
+    no badge anywhere in the tree, unlike fos_support's fossil badge."""
+
+    def _node_item(self, eco_support):
+        data = {
+            "taxid": "9", "name": "Test", "rank": "species", "flags": [],
+            "metrics": {"eco_support": eco_support, "by_sample": {}}, "children": [],
+        }
+        layout_node = _LayoutNode(data, depth=0, parent=None)
+        return _NodeItem(layout_node, radius=10.0, color=QColor("#888888"), sample_colors={})
+
+    def test_eco_support_true_draws_globe_badge(self):
+        item = self._node_item(eco_support=True)
+        painter = MagicMock()
+        item._paint_impl(painter)
+        texts = [c.args[-1] for c in painter.drawText.call_args_list]
+        assert "\U0001F30D" in texts
+
+    def test_eco_support_false_draws_no_globe_badge(self):
+        item = self._node_item(eco_support=False)
+        painter = MagicMock()
+        item._paint_impl(painter)
+        texts = [c.args[-1] for c in painter.drawText.call_args_list]
+        assert "\U0001F30D" not in texts
