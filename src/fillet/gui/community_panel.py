@@ -680,6 +680,8 @@ class _GroupEditorDialog(QDialog):
 class _PlotSlot(QWidget):
     """One configurable plot within the community multi-plot canvas."""
 
+    dist_metric_changed = Signal(str)
+
     def __init__(self, slot_id: int, parent=None) -> None:
         super().__init__(parent)
         self._slot_id = slot_id
@@ -895,6 +897,7 @@ class _PlotSlot(QWidget):
     def _on_dist_changed(self, metric: str) -> None:
         self._distance_metric = metric
         self.render()
+        self.dist_metric_changed.emit(metric)
 
     def _on_alpha_changed(self, metric: str) -> None:
         self._alpha_metric = metric
@@ -1631,6 +1634,7 @@ class CommunityAnalysisPanel(QWidget):
         self._group_colors: Dict[str, str] = {}
         self._group_shapes: Dict[str, str] = {}
         self._envfit_field: str = "None"
+        self._stats_metric: str = ""
         self._stats_worker: Optional[_StatsWorker] = None
         self._debounce = QTimer()
         self._debounce.setSingleShot(True)
@@ -2017,6 +2021,14 @@ class CommunityAnalysisPanel(QWidget):
             slot._chart = chart
             self._canvas_grid.addWidget(slot, row, col)
             self._slots.append(slot)
+            if idx == 0:
+                # _start_stats() reads its distance metric from slot 0 specifically
+                # (see its own "Use default distance metric from first slot" comment)
+                # -- without this, changing slot 0's metric dropdown updates its own
+                # chart but silently leaves PERMANOVA/ANOSIM/betadisper computed
+                # against the PREVIOUS metric, with no on-screen indication they're
+                # now stale.
+                slot.dist_metric_changed.connect(lambda _metric: self._stats_debounce.start(600))
 
         self._update_all_slots()
 
@@ -2191,6 +2203,7 @@ class CommunityAnalysisPanel(QWidget):
 
         # Use default distance metric from first slot
         metric = self._slots[0]._get_dist_metric() if self._slots else "Bray-Curtis"
+        self._stats_metric = metric
         try:
             D = compute_distance(self._mat, metric)
         except Exception:
@@ -2210,16 +2223,23 @@ class CommunityAnalysisPanel(QWidget):
         self._stats_worker.start()
 
     def _on_stats_result(self, out: dict) -> None:
+        # Name the metric these numbers were actually computed against -- shown
+        # on-screen and carried into the exported TSV (_export_stats() just dumps
+        # each label's current text verbatim), so switching the distance-metric
+        # dropdown can never leave a stale, unlabeled result on screen with no
+        # way to tell which metric it came from.
+        metric_tag = f" [{self._stats_metric}]" if self._stats_metric else ""
+
         perm = out.get("permanova") or {}
         if "error" in perm:
-            self._stats_permanova.setText(f"PERMANOVA: error — {perm['error']}")
+            self._stats_permanova.setText(f"PERMANOVA{metric_tag}: error — {perm['error']}")
         else:
             R2 = perm.get("R2", 0)
             F = perm.get("F", 0)
             p = perm.get("p", 1)
             sig = "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "ns"
             self._stats_permanova.setText(
-                f"PERMANOVA: R²={R2:.3f}  F={F:.2f}  p={p:.4f} {sig}"
+                f"PERMANOVA{metric_tag}: R²={R2:.3f}  F={F:.2f}  p={p:.4f} {sig}"
             )
             # Color code by significance
             color = "#27ae60" if p < 0.05 else "#7890a0"
@@ -2227,26 +2247,26 @@ class CommunityAnalysisPanel(QWidget):
 
         anosim = out.get("anosim") or {}
         if "error" in anosim:
-            self._stats_anosim.setText("ANOSIM: error")
+            self._stats_anosim.setText(f"ANOSIM{metric_tag}: error")
         else:
             R = anosim.get("R", 0)
             p2 = anosim.get("p", 1)
             sig2 = "***" if p2 < 0.001 else "**" if p2 < 0.01 else "*" if p2 < 0.05 else "ns"
-            self._stats_anosim.setText(f"ANOSIM: R={R:.3f}  p={p2:.4f} {sig2}")
+            self._stats_anosim.setText(f"ANOSIM{metric_tag}: R={R:.3f}  p={p2:.4f} {sig2}")
             color2 = "#27ae60" if p2 < 0.05 else "#7890a0"
             self._stats_anosim.setStyleSheet(f"color: {color2}; font-size: 9px;")
 
         bd = out.get("betadisper")
         if bd is None:
-            self._stats_betadisper.setText("betadisper: —")
+            self._stats_betadisper.setText(f"betadisper{metric_tag}: —")
         else:
             F_bd = bd.get("F", 0)
             p_bd = bd.get("p", 1)
             if p_bd < 0.05:
-                msg = f"betadisper: ⚠ p={p_bd:.4f} (unequal spread — interpret PERMANOVA carefully)"
+                msg = f"betadisper{metric_tag}: ⚠ p={p_bd:.4f} (unequal spread — interpret PERMANOVA carefully)"
                 self._stats_betadisper.setStyleSheet("color: #f39c12; font-size: 9px;")
             else:
-                msg = f"betadisper: p={p_bd:.4f} (homogeneous spread ✓)"
+                msg = f"betadisper{metric_tag}: p={p_bd:.4f} (homogeneous spread ✓)"
                 self._stats_betadisper.setStyleSheet("color: #27ae60; font-size: 9px;")
             self._stats_betadisper.setText(msg)
 
