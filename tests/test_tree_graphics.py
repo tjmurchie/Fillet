@@ -22,7 +22,11 @@ properly to the real data in the files"):
 """
 from __future__ import annotations
 
-from fillet.gui.tree_graphics import TaxonGraphicsTree, _LayoutNode, _smart_collapse_node
+import pytest
+
+from fillet.gui.tree_graphics import (
+    TaxonGraphicsTree, _LayoutNode, _build_layout_tree, _node_passes_support, _smart_collapse_node,
+)
 
 
 def _make_node(metrics=None, flags=None, taxid="9", name="Test", rank="species"):
@@ -101,6 +105,81 @@ class TestSmartCollapseCriticalFlags:
         node = _make_node(flags=["phylo_isolated"])
         node.reads = 100
         assert _smart_collapse_node(node, min_reads=1, large_tree=False, depth_cap=99) is True
+
+
+class TestVirtualNodeSurvivesSupportFilter:
+    """2026-07 audit finding: _node_passes_support() (the function actually used
+    to prune leaves in _build_layout_tree) never checked is_virtual_node, unlike
+    a separate, dead _passes_support_filter() method elsewhere in this file that
+    already documented the intended behavior ("always show the unclassified
+    branch"). Virtual leaves (the synthetic __no_hits__ etc. children of the
+    "Unclassified & Excluded" branch) have no real mean_damage/mean_posterior
+    (always 0) and no authenticity_tier -- every "moderate"/"confident"/"high"
+    preset requires reads/damage/posterior/tier thresholds a virtual leaf can
+    never clear, so the whole branch silently vanished under any filter
+    stricter than "all", with no indication it was filtered rather than empty.
+    """
+
+    def _virtual_leaf(self, reads=0):
+        data = {
+            "taxid": "__no_hits__", "name": "No hits", "rank": "no rank",
+            "is_virtual_node": True, "virtual_category": "no_hits",
+            "flags": [], "metrics": {"hard_reads": reads, "by_sample": {}}, "children": [],
+        }
+        return _LayoutNode(data, depth=1, parent=None)
+
+    def _real_leaf(self, reads=0):
+        data = {
+            "taxid": "9", "name": "Real taxon", "rank": "species",
+            "flags": [], "metrics": {"hard_reads": reads, "by_sample": {}}, "children": [],
+        }
+        return _LayoutNode(data, depth=1, parent=None)
+
+    @pytest.mark.parametrize("sf", ["moderate", "confident", "high", "flagged"])
+    def test_virtual_leaf_passes_every_filter_level(self, sf):
+        node = self._virtual_leaf(reads=0)
+        assert _node_passes_support(node, sf) is True
+
+    @pytest.mark.parametrize("sf", ["moderate", "confident", "high"])
+    def test_real_leaf_with_same_weak_metrics_still_fails(self, sf):
+        # Confirms the fix didn't accidentally weaken real filtering --
+        # only is_virtual_node nodes get the bypass.
+        node = self._real_leaf(reads=0)
+        assert _node_passes_support(node, sf) is False
+
+    def test_virtual_branch_survives_build_layout_tree_pruning(self):
+        data = {
+            "taxid": "1", "name": "root", "rank": "no rank",
+            "metrics": {"hard_reads": 500, "by_sample": {}},
+            "children": [
+                {
+                    "taxid": "__unclassified__", "name": "Unclassified & Excluded",
+                    "rank": "no rank", "is_virtual_node": True,
+                    "metrics": {"hard_reads": 5, "by_sample": {}},
+                    "children": [
+                        {
+                            "taxid": "__no_hits__", "name": "No hits",
+                            "rank": "no rank", "is_virtual_node": True,
+                            "metrics": {"hard_reads": 5, "by_sample": {}},
+                            "children": [],
+                        },
+                    ],
+                },
+                {
+                    "taxid": "9", "name": "Real taxon", "rank": "species",
+                    "metrics": {"hard_reads": 3, "by_sample": {}},  # too few reads for "high"
+                    "children": [],
+                },
+            ],
+        }
+        root = _build_layout_tree(data, support_filter="high")
+        assert root is not None
+        child_taxids = {c.taxid for c in root.children}
+        assert "__unclassified__" in child_taxids, "virtual branch was pruned"
+        assert "9" not in child_taxids, "low-read real taxon should still be pruned"
+        virtual_branch = next(c for c in root.children if c.taxid == "__unclassified__")
+        assert len(virtual_branch.children) == 1
+        assert virtual_branch.children[0].taxid == "__no_hits__"
 
 
 # ─── Qt-requiring tests below (mini spider-glyph tier colours) ─────────────────

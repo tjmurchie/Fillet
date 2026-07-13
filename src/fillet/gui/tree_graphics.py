@@ -431,6 +431,10 @@ _SUPPORT_LEVELS: Dict[str, dict] = {
 
 def _node_passes_support(node: "_LayoutNode", sf: str) -> bool:
     """Return True if the node meets the minimum support threshold for level sf."""
+    if node.is_virtual_node:
+        return True  # always show the unclassified/excluded branch, regardless of filter --
+        # virtual leaves have no real mean_damage/mean_posterior (always 0), so they would
+        # otherwise fail every "moderate"/"confident"/"high" preset and silently vanish.
     if sf not in _SUPPORT_LEVELS:
         return True
     lvl = _SUPPORT_LEVELS[sf]
