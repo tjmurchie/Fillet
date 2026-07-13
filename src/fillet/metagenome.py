@@ -511,6 +511,7 @@ def run_metagenome_pipeline(
     simulation: bool = False,
     sim_nt_index: Optional[str] = None,
     sim_min_resolution_fraction: float = 0.5,
+    sim_dedup_dropped_path: Optional[str] = None,
     no_damage_plots: bool = False,
     damage_plots_top_n: int = 20,
     damage_plots_max_tier: int = 3,
@@ -584,6 +585,13 @@ def run_metagenome_pipeline(
     outdir.mkdir(parents=True, exist_ok=True)
     _dirs = _SampleDirs(outdir, sample_id)
     _dirs.makedirs()
+
+    # --simulation needs the per-read dedup-dropped list (see preprocess_reads()'s
+    # track_dropped_reads) to count PCR duplicates as true negatives rather than
+    # lumping them in with genuinely lost reads -- auto-enable it so this works
+    # without requiring the user to separately remember --track-dropped-reads.
+    if simulation:
+        track_dropped_reads = True
 
     # Auto-discover a pre-built UniqWeight SQLite index if not explicitly provided.
     # Only SQLite *.uniqueness.db files are accepted — the NT accession tsv.gz
@@ -757,6 +765,7 @@ def run_metagenome_pipeline(
         print(flush=True)
 
     result: Dict[str, Any] = {}
+    prep_stats: Dict[str, Any] = {}  # stays {} when do_preprocess is False (resumed/query-direct runs)
     stage = 0
 
     # ── STAGE 0: FASTQ / BAM preprocessing ───────────────────────────────────
@@ -1558,6 +1567,7 @@ def run_metagenome_pipeline(
         simulation=simulation,
         sim_nt_index=sim_nt_index,
         sim_min_resolution_fraction=sim_min_resolution_fraction,
+        sim_dedup_dropped_path=sim_dedup_dropped_path or prep_stats.get("dedup_dropped_path"),
         no_damage_plots=no_damage_plots,
         damage_plots_top_n=damage_plots_top_n,
         damage_plots_max_tier=damage_plots_max_tier,
@@ -1804,6 +1814,7 @@ def run_batch_metagenome_pipeline(
     simulation: bool = False,
     sim_nt_index: Optional[str] = None,
     sim_min_resolution_fraction: float = 0.5,
+    sim_dedup_dropped_path: Optional[str] = None,
     no_damage_plots: bool = False,
     damage_plots_top_n: int = 20,
     damage_plots_max_tier: int = 3,
@@ -1855,6 +1866,11 @@ def run_batch_metagenome_pipeline(
     """
     shared_db_outdir = Path(shared_db_outdir)
     shared_db_outdir.mkdir(parents=True, exist_ok=True)
+
+    # --simulation needs the per-read dedup-dropped list (see run_metagenome_pipeline's
+    # own identical override) so PCR duplicates can be graded as true negatives.
+    if simulation:
+        track_dropped_reads = True
 
     def _sample_lca(s: Dict) -> Dict[str, Any]:
         """Merge global lca_overrides with any per-sample _lca_overrides from the sample sheet."""
@@ -1963,6 +1979,7 @@ def run_batch_metagenome_pipeline(
         # The DB is placed at group_db_prefix (shared location).
         first = group_samples[0]
         fsid = first["sample_id"]
+        _first_sim_dedup_dropped_path = screened[fsid].get("preprocess_stats", {}).get("dedup_dropped_path")
         run_metagenome_pipeline(
             query=screened[fsid]["query"],
             sample_id=fsid,
@@ -2004,6 +2021,7 @@ def run_batch_metagenome_pipeline(
             simulation=simulation,
             sim_nt_index=sim_nt_index,
             sim_min_resolution_fraction=sim_min_resolution_fraction,
+            sim_dedup_dropped_path=_first_sim_dedup_dropped_path,
             no_damage_plots=no_damage_plots,
             damage_plots_top_n=damage_plots_top_n,
             damage_plots_max_tier=damage_plots_max_tier,
@@ -2111,6 +2129,7 @@ def run_batch_metagenome_pipeline(
                 simulation=simulation,
                 sim_nt_index=sim_nt_index,
                 sim_min_resolution_fraction=sim_min_resolution_fraction,
+                sim_dedup_dropped_path=screened[sid].get("preprocess_stats", {}).get("dedup_dropped_path"),
                 no_damage_plots=no_damage_plots,
                 damage_plots_top_n=damage_plots_top_n,
                 damage_plots_max_tier=damage_plots_max_tier,

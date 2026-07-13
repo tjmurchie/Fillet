@@ -28,7 +28,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .io import open_text
 from .taxonomy import Taxonomy
@@ -50,6 +50,14 @@ class SimCategory(str, Enum):
     FP_MODERATE = "FP_moderate"
     FP_SEVERE = "FP_severe"
     UNCLASSIFIED = "unclassified"
+    # A read correctly recognized as a PCR duplicate and dropped before
+    # classification ever had a chance to run on it -- a good outcome, not a
+    # lost simulated read. Distinct from UNCLASSIFIED, which means the read
+    # DID reach classification (or was never a duplicate) but got no confident
+    # call. Only produced when the caller supplies dedup_dropped_ids to
+    # score_reads()/score_simulation(); without it, dedup-dropped reads fall
+    # into UNCLASSIFIED same as before (backward compatible).
+    TN = "TN"
 
 
 # Categories that should read as "green" (correct) in the GUI colour mode —
@@ -255,6 +263,23 @@ def build_ground_truth_from_read_ids(
     )
 
 
+def load_dedup_dropped_ids(path: str | Path) -> Set[str]:
+    """Load the set of read IDs dropped during PCR-duplicate removal.
+
+    Reads ``preprocess_reads()``'s ``{prefix}.dedup_dropped.txt`` (written
+    whenever ``track_dropped_reads=True``) -- one read ID per line, no header,
+    no reason column (dedup is the only reason this particular file exists
+    for). Used by ``--simulation`` to grade these reads as true negatives
+    (correctly-recognized duplicates) rather than lumping them in with
+    genuinely lost reads -- see :class:`SimCategory`'s ``TN`` member.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"dedup-dropped-reads file not found: {path}")
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        return {line.strip() for line in fh if line.strip()}
+
+
 # ── Per-read categorization / scoring ───────────────────────────────────────
 
 @dataclass
@@ -339,6 +364,7 @@ def score_reads(
     ground_truth: Dict[str, str],
     called_taxids: Dict[str, Optional[str]],
     taxonomy: Taxonomy,
+    dedup_dropped_ids: Optional[Set[str]] = None,
 ) -> List[ReadScore]:
     """Score every read in *ground_truth* against its call in *called_taxids*.
 
@@ -347,14 +373,20 @@ def score_reads(
     classification, such as by PCR-duplicate removal) is scored as
     ``UNCLASSIFIED`` with ``called_taxid=None``, distinct from a read that
     reached classification but got no confident call (``assigned_taxid="0"``).
-    Callers that want to separate "true negative (correctly deduplicated)"
-    from "reached classification but failed to resolve" should cross-reference
-    read_fate.py's fate categories by read_id.
+
+    If *dedup_dropped_ids* is given (see :func:`load_dedup_dropped_ids`), a
+    read that would otherwise score ``UNCLASSIFIED`` because it never reached
+    classification is instead scored ``TN`` when its read_id is in that set --
+    a correctly-recognized PCR duplicate, not a lost read. Omit it (the
+    default) to get the original UNCLASSIFIED-only behavior.
     """
     scores: List[ReadScore] = []
     for read_id, true_taxid in ground_truth.items():
         called_taxid = called_taxids.get(read_id)
         category, recall, divergence, tas = categorize_call(true_taxid, called_taxid, taxonomy)
+        if (category == SimCategory.UNCLASSIFIED and called_taxid is None
+                and dedup_dropped_ids and read_id in dedup_dropped_ids):
+            category = SimCategory.TN
         scores.append(ReadScore(
             read_id=read_id,
             true_taxid=true_taxid,
@@ -444,12 +476,15 @@ def score_simulation(
     ground_truth: Dict[str, str],
     called_taxids: Dict[str, Optional[str]],
     taxonomy: Taxonomy,
+    dedup_dropped_ids: Optional[Set[str]] = None,
 ) -> SimulationScoringResult:
     """The single entry point both the standalone ``fillet score-simulation``
     command and the inline ``--simulation`` pipeline hook call: score every
     ground-truth read and roll the scores up per true taxon.
+
+    See :func:`score_reads` for *dedup_dropped_ids* (true-negative accounting).
     """
-    scores = score_reads(ground_truth, called_taxids, taxonomy)
+    scores = score_reads(ground_truth, called_taxids, taxonomy, dedup_dropped_ids=dedup_dropped_ids)
     taxon_summaries = summarize_by_true_taxon(scores, taxonomy)
     return SimulationScoringResult(
         scores=scores,
@@ -474,8 +509,9 @@ class TaxonSimSummary:
     n_FP_moderate: int = 0
     n_FP_severe: int = 0
     n_unclassified: int = 0
+    n_TN: int = 0              # correctly-recognized PCR duplicates, not lost reads
     mean_tas: float = 0.0
-    recall: float = 0.0        # fraction of this taxon's reads NOT unclassified
+    recall: float = 0.0        # fraction of ELIGIBLE reads (n_simulated - n_TN) NOT unclassified
     divergence: float = 0.0    # read-weighted mean lineage_divergence
 
     _CATEGORY_FIELD = {
@@ -485,6 +521,7 @@ class TaxonSimSummary:
         SimCategory.FP_MODERATE: "n_FP_moderate",
         SimCategory.FP_SEVERE: "n_FP_severe",
         SimCategory.UNCLASSIFIED: "n_unclassified",
+        SimCategory.TN: "n_TN",
     }
 
 
@@ -519,7 +556,13 @@ def summarize_by_true_taxon(
         if n:
             summary.mean_tas = tas_sums[taxid] / n
             summary.divergence = divergence_sums[taxid] / n
-            summary.recall = (n - summary.n_unclassified) / n
+            # Recall is measured over ELIGIBLE reads only -- a correctly-recognized
+            # PCR duplicate (TN) was never a real classification opportunity, so it
+            # shouldn't count against recall the way a genuine loss does. When
+            # n_TN is 0 (the default, no dedup_dropped_ids supplied) this reduces
+            # to the original (n - n_unclassified) / n formula exactly.
+            eligible = n - summary.n_TN
+            summary.recall = (eligible - summary.n_unclassified) / eligible if eligible > 0 else 0.0
     return by_taxon
 
 
@@ -551,6 +594,7 @@ def taxon_summaries_to_rows(summaries: Dict[str, TaxonSimSummary]) -> List[Dict[
             "n_FP_moderate": summary.n_FP_moderate,
             "n_FP_severe": summary.n_FP_severe,
             "n_unclassified": summary.n_unclassified,
+            "n_TN": summary.n_TN,
             "recall": f"{summary.recall:.6g}",
             "divergence": f"{summary.divergence:.6g}",
             "mean_tas": f"{summary.mean_tas:.6g}",

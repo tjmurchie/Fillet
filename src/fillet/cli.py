@@ -1218,6 +1218,11 @@ Example:
                           "to a taxid before ground truth is trusted (default: 0.5). "
                           "Refuses to run below this -- a low resolution rate usually "
                           "means the input isn't ART/gargammel-simulated data.")
+    ss.add_argument("--dedup-dropped-file", dest="sim_dedup_dropped_file", default=None, metavar="FILE",
+                     help="Optional: path to a {prefix}.dedup_dropped.txt file (written by "
+                          "preprocess_reads() when --track-dropped-reads was used for the "
+                          "original run). When given, reads dropped as PCR duplicates are "
+                          "graded as true negatives (TN) instead of counted as lost.")
 
     # ── assembly-candidates ───────────────────────────────────────────────────
     ac = sub.add_parser(
@@ -1832,21 +1837,44 @@ def _run_inline_simulation_scoring(
         return
 
     from .simulation import (
-        build_ground_truth_from_read_ids, read_scores_to_rows, score_simulation,
-        taxon_summaries_to_rows,
+        build_ground_truth_from_read_ids, load_dedup_dropped_ids, read_scores_to_rows,
+        score_simulation, taxon_summaries_to_rows,
     )
+    min_resolution_fraction = getattr(args, "sim_min_resolution_fraction", 0.5)
     try:
         ground_truth = build_ground_truth_from_read_ids(
             (a.read_id for a in assignments), sim_nt_index,
-            min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
+            min_resolution_fraction=min_resolution_fraction,
         )
     except ValueError as e:
         print(f"[Fillet] WARNING: --simulation scoring skipped for {args.prefix}: {e}",
               file=sys.stderr)
         return
 
+    # True-negative accounting: reads dropped as PCR duplicates never reach
+    # `assignments` at all, so they're invisible to the ground truth built
+    # above. Extend it with their own true taxa (resolved the same way, from
+    # their own read IDs -- no raw-FASTQ re-read needed) and mark them TN
+    # rather than counting them as lost. Best-effort: a missing/unreadable
+    # dedup-dropped file just means no TN accounting this run, not a failure.
+    dedup_dropped_ids = None
+    sim_dedup_dropped_path = getattr(args, "sim_dedup_dropped_path", None)
+    if sim_dedup_dropped_path:
+        try:
+            dedup_dropped_ids = load_dedup_dropped_ids(sim_dedup_dropped_path)
+            dropped_ground_truth = build_ground_truth_from_read_ids(
+                dedup_dropped_ids, sim_nt_index,
+                min_resolution_fraction=min_resolution_fraction,
+            )
+            ground_truth.update(dropped_ground_truth)
+        except (FileNotFoundError, ValueError) as e:
+            print(f"[Fillet] WARNING: --simulation could not incorporate dedup-dropped "
+                  f"reads for {args.prefix} (continuing without true-negative "
+                  f"accounting): {e}", file=sys.stderr)
+            dedup_dropped_ids = None
+
     called_taxids = {a.read_id: (a.assigned_taxid or None) for a in assignments}
-    sim_result = score_simulation(ground_truth, called_taxids, tax)
+    sim_result = score_simulation(ground_truth, called_taxids, tax, dedup_dropped_ids=dedup_dropped_ids)
     sim_reads_path = outdir / f"{args.prefix}.simulation_reads.tsv"
     sim_summary_path = outdir / f"{args.prefix}.simulation_summary.tsv"
     write_tsv(sim_reads_path, read_scores_to_rows(sim_result.scores),
@@ -1854,7 +1882,7 @@ def _run_inline_simulation_scoring(
                "lineage_recall", "lineage_divergence", "tas"])
     write_tsv(sim_summary_path, taxon_summaries_to_rows(sim_result.taxon_summaries),
               ["taxid", "name", "n_simulated", "n_TP_exact", "n_near_TP", "n_pTP",
-               "n_FP_moderate", "n_FP_severe", "n_unclassified", "recall",
+               "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
                "divergence", "mean_tas"])
     print(f"[Fillet] Wrote: {sim_reads_path} ({sim_result.n_scored_reads} reads)")
     print(f"[Fillet] Wrote: {sim_summary_path} ({len(sim_result.taxon_summaries)} simulated taxa)")
@@ -3371,8 +3399,8 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
     """Grade an existing run's classification calls against ART/gargammel simulation ground truth."""
     from .simulation import (
         build_ground_truth_from_read_ids, load_called_taxids_from_fillet_db,
-        load_called_taxids_from_read_assignments, read_scores_to_rows, score_simulation,
-        taxon_summaries_to_rows,
+        load_called_taxids_from_read_assignments, load_dedup_dropped_ids,
+        read_scores_to_rows, score_simulation, taxon_summaries_to_rows,
     )
     from .viewer_sqlite import _detect_fillet_fmt
 
@@ -3407,14 +3435,30 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
+    # Optional true-negative accounting: reads dropped as PCR duplicates never
+    # reach `called_taxids` at all, so they're invisible to the ground truth
+    # built above unless explicitly supplied here.
+    dedup_dropped_ids = None
+    dedup_dropped_path = getattr(args, "sim_dedup_dropped_file", None)
+    if dedup_dropped_path:
+        try:
+            dedup_dropped_ids = load_dedup_dropped_ids(dedup_dropped_path)
+            ground_truth.update(build_ground_truth_from_read_ids(
+                dedup_dropped_ids, args.sim_nt_index,
+                min_resolution_fraction=args.sim_min_resolution_fraction,
+            ))
+        except (FileNotFoundError, ValueError) as e:
+            print(f"Error: --dedup-dropped-file: {e}", file=sys.stderr)
+            return 1
+
     taxonomy = _load_tax(args)
-    result = score_simulation(ground_truth, called_taxids, taxonomy)
+    result = score_simulation(ground_truth, called_taxids, taxonomy, dedup_dropped_ids=dedup_dropped_ids)
 
     out_prefix = Path(args.output) if getattr(args, "output", None) else input_path.with_suffix("")
     reads_fields = ["read_id", "true_taxid", "called_taxid", "category",
                      "lineage_recall", "lineage_divergence", "tas"]
     summary_fields = ["taxid", "name", "n_simulated", "n_TP_exact", "n_near_TP", "n_pTP",
-                       "n_FP_moderate", "n_FP_severe", "n_unclassified", "recall",
+                       "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
                        "divergence", "mean_tas"]
     reads_path = Path(f"{out_prefix}.simulation_reads.tsv")
     summary_path = Path(f"{out_prefix}.simulation_summary.tsv")

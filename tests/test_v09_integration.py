@@ -332,6 +332,7 @@ class TestScoreSimulationIntegration:
     def _base_args(self, tmp_path, **overrides):
         defaults = dict(
             sample=None, output=None, sim_min_resolution_fraction=0.5,
+            sim_dedup_dropped_file=None,
             taxonomy_tsv=None, nodes=None, names=None, root_taxid="1",
         )
         defaults.update(overrides)
@@ -404,6 +405,46 @@ class TestScoreSimulationIntegration:
         from fillet.cli import cmd_score_simulation
         assert cmd_score_simulation(args) == 1
         assert not (tmp_path / "S1.read_assignments.simulation_reads.tsv").exists()
+
+    def test_dedup_dropped_file_produces_tn_rows(self, tmp_path):
+        ra_tsv = tmp_path / "S1.read_assignments.tsv"
+        self._write_read_assignments_tsv(ra_tsv)
+        nt_idx = tmp_path / "nt_accession_index.tsv.gz"
+        self._write_nt_index(nt_idx)
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+        dedup_dropped = tmp_path / "S1.dedup_dropped.txt"
+        # A duplicate of an already-classified read's own accession -- simulates
+        # a PCR duplicate of the Homo sapiens read that never reached classification.
+        dedup_dropped.write_text("NC_1.1:+:500:550:dup/1\n")
+
+        args = self._base_args(tmp_path, input=str(ra_tsv), sim_nt_index=str(nt_idx),
+                                taxonomy_tsv=str(tax_tsv), sim_dedup_dropped_file=str(dedup_dropped))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 0
+
+        reads_out = tmp_path / "S1.read_assignments.simulation_reads.tsv"
+        summary_out = tmp_path / "S1.read_assignments.simulation_summary.tsv"
+        reads_text = reads_out.read_text()
+        assert "NC_1.1:+:500:550:dup/1" in reads_text
+        assert "\tTN\t" in reads_text
+        summary_lines = summary_out.read_text().splitlines()
+        assert summary_lines[0].split("\t")[:1] == ["taxid"]
+        assert "n_TN" in summary_lines[0].split("\t")
+
+    def test_missing_dedup_dropped_file_returns_error(self, tmp_path):
+        ra_tsv = tmp_path / "S1.read_assignments.tsv"
+        self._write_read_assignments_tsv(ra_tsv)
+        nt_idx = tmp_path / "nt_accession_index.tsv.gz"
+        self._write_nt_index(nt_idx)
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+
+        args = self._base_args(tmp_path, input=str(ra_tsv), sim_nt_index=str(nt_idx),
+                                taxonomy_tsv=str(tax_tsv),
+                                sim_dedup_dropped_file=str(tmp_path / "nope.txt"))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 1
 
 
 # ── --simulation inline pipeline hook (fired from cmd_classify, and therefore
@@ -481,6 +522,52 @@ class TestInlineSimulationScoring:
         captured = capsys.readouterr()
         assert "WARNING" in captured.err
         assert "scoring skipped for S1" in captured.err
+
+    def test_dedup_dropped_path_produces_tn_row(self, tmp_path, capsys):
+        # A duplicate read of the already-classified Homo sapiens read, dropped
+        # at dedup before ever reaching `assignments` -- must score TN, not
+        # UNCLASSIFIED, once sim_dedup_dropped_path is supplied.
+        from fillet.cli import _run_inline_simulation_scoring
+        dedup_dropped = tmp_path / "S1.dedup_dropped.txt"
+        dedup_dropped.write_text("NC_1.1:+:900:950:dup/1\n")
+        args = argparse.Namespace(
+            simulation=True, sim_nt_index=str(self._nt_index(tmp_path)),
+            sim_min_resolution_fraction=0.5, prefix="S1",
+            sim_dedup_dropped_path=str(dedup_dropped),
+        )
+        _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        reads_text = (tmp_path / "S1.simulation_reads.tsv").read_text()
+        assert "NC_1.1:+:900:950:dup/1" in reads_text
+        assert "\tTN\t" in reads_text
+        summary_header = (tmp_path / "S1.simulation_summary.tsv").read_text().splitlines()[0]
+        assert "n_TN" in summary_header.split("\t")
+
+    def test_missing_dedup_dropped_path_warns_but_still_writes_normal_output(self, tmp_path, capsys):
+        # A best-effort gap (e.g. stale path from an interrupted run) must not
+        # abort the whole --simulation scoring pass -- only TN accounting is lost.
+        from fillet.cli import _run_inline_simulation_scoring
+        args = argparse.Namespace(
+            simulation=True, sim_nt_index=str(self._nt_index(tmp_path)),
+            sim_min_resolution_fraction=0.5, prefix="S1",
+            sim_dedup_dropped_path=str(tmp_path / "nonexistent.dedup_dropped.txt"),
+        )
+        _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        assert (tmp_path / "S1.simulation_reads.tsv").exists()
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.err
+        assert "could not incorporate dedup-dropped reads" in captured.err
+        assert "TP_exact" in (tmp_path / "S1.simulation_reads.tsv").read_text()
+
+    def test_no_dedup_dropped_path_attribute_at_all_is_backward_compatible(self, tmp_path):
+        # Namespaces built before Phase C (no sim_dedup_dropped_path attribute)
+        # must behave exactly as before -- getattr(..., None) fallback.
+        from fillet.cli import _run_inline_simulation_scoring
+        args = argparse.Namespace(
+            simulation=True, sim_nt_index=str(self._nt_index(tmp_path)),
+            sim_min_resolution_fraction=0.5, prefix="S1",
+        )
+        _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        assert (tmp_path / "S1.simulation_reads.tsv").exists()
 
 
 class TestSimulationCliFlagParsing:

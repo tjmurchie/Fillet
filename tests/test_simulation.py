@@ -18,6 +18,7 @@ from fillet.simulation import (
     iter_read_ids,
     load_called_taxids_from_fillet_db,
     load_called_taxids_from_read_assignments,
+    load_dedup_dropped_ids,
     parse_accession_from_read_id,
     read_scores_to_rows,
     resolve_accessions_to_taxid,
@@ -494,3 +495,116 @@ class TestScoreSimulation:
         assert set(result.taxon_summaries.keys()) == {TRUE, "100011"}
         assert result.taxon_summaries[TRUE].n_simulated == 2
         assert result.taxon_summaries[TRUE].n_unclassified == 1
+
+
+# ── Phase C: true-negative (PCR-duplicate) accounting ───────────────────────
+
+class TestLoadDedupDroppedIds:
+    def test_reads_one_id_per_line(self, tmp_path):
+        p = tmp_path / "sample.dedup_dropped.txt"
+        p.write_text("NC_1.1:+:1:2:a/1\nNC_2.1:+:3:4:b/1\n")
+        assert load_dedup_dropped_ids(p) == {"NC_1.1:+:1:2:a/1", "NC_2.1:+:3:4:b/1"}
+
+    def test_strips_whitespace_and_skips_blank_lines(self, tmp_path):
+        p = tmp_path / "sample.dedup_dropped.txt"
+        p.write_text("  read1  \n\nread2\n\n")
+        assert load_dedup_dropped_ids(p) == {"read1", "read2"}
+
+    def test_missing_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            load_dedup_dropped_ids(tmp_path / "nope.txt")
+
+    def test_empty_file_returns_empty_set(self, tmp_path):
+        p = tmp_path / "empty.txt"
+        p.write_text("")
+        assert load_dedup_dropped_ids(p) == set()
+
+
+class TestTrueNegativeScoring:
+    def test_dedup_dropped_read_scores_as_tn_not_unclassified(self, taxonomy):
+        ground_truth = {"r1": TRUE, "r2": TRUE}
+        called = {"r1": TRUE}  # r2 never reached classification (dropped at dedup)
+        dedup_dropped_ids = {"r2"}
+
+        scores = score_reads(ground_truth, called, taxonomy, dedup_dropped_ids=dedup_dropped_ids)
+        cats = {s.read_id: s.category for s in scores}
+        assert cats["r1"] == SimCategory.TP_EXACT
+        assert cats["r2"] == SimCategory.TN
+
+    def test_without_dedup_dropped_ids_same_read_is_unclassified(self, taxonomy):
+        # Backward compatibility: omitting the parameter must reproduce the
+        # exact pre-Phase-C behavior.
+        ground_truth = {"r2": TRUE}
+        called = {}
+        scores = score_reads(ground_truth, called, taxonomy)
+        assert scores[0].category == SimCategory.UNCLASSIFIED
+
+    def test_reached_classification_read_never_becomes_tn_even_if_id_matches(self, taxonomy):
+        # A read that DID get a call (even an explicit "0"/rejected one) is not
+        # a dedup casualty -- dedup_dropped_ids matching by coincidence must
+        # not override a real classification outcome.
+        ground_truth = {"r1": TRUE}
+        called = {"r1": "0"}
+        scores = score_reads(ground_truth, called, taxonomy, dedup_dropped_ids={"r1"})
+        assert scores[0].category == SimCategory.UNCLASSIFIED
+
+    def test_empty_dedup_dropped_ids_behaves_like_none(self, taxonomy):
+        ground_truth = {"r2": TRUE}
+        called = {}
+        scores = score_reads(ground_truth, called, taxonomy, dedup_dropped_ids=set())
+        assert scores[0].category == SimCategory.UNCLASSIFIED
+
+    def test_score_simulation_forwards_dedup_dropped_ids(self, taxonomy):
+        ground_truth = {"r1": TRUE, "r2": TRUE}
+        called = {"r1": TRUE}
+        result = score_simulation(ground_truth, called, taxonomy, dedup_dropped_ids={"r2"})
+        assert {s.read_id: s.category for s in result.scores} == {
+            "r1": SimCategory.TP_EXACT, "r2": SimCategory.TN,
+        }
+        assert result.taxon_summaries[TRUE].n_TN == 1
+        assert result.taxon_summaries[TRUE].n_unclassified == 0
+
+
+class TestRecallExcludesTrueNegatives:
+    def test_recall_denominator_excludes_tn_reads(self, taxonomy):
+        # 4 reads for TRUE: 1 TP, 1 genuinely unclassified, 2 TN (dedup).
+        # Eligible = 4 - 2 = 2; recall = (2 - 1) / 2 = 0.5 -- NOT (4-1)/4=0.75,
+        # which would wrongly treat correctly-deduped reads as classification
+        # failures.
+        ground_truth = {"r1": TRUE, "r2": TRUE, "r3": TRUE, "r4": TRUE}
+        called = {"r1": TRUE}  # r2 unclassified-for-real, r3/r4 dedup-dropped
+        scores = score_reads(ground_truth, called, taxonomy, dedup_dropped_ids={"r3", "r4"})
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        summary = by_taxon[TRUE]
+        assert summary.n_simulated == 4
+        assert summary.n_TN == 2
+        assert summary.n_unclassified == 1
+        assert summary.recall == pytest.approx(0.5)
+
+    def test_recall_formula_reduces_to_original_when_no_tn(self, taxonomy):
+        # n_TN=0 (no dedup_dropped_ids supplied) must reproduce the exact
+        # pre-Phase-C formula: (n - n_unclassified) / n.
+        ground_truth = {"r1": TRUE, "r2": TRUE, "r3": TRUE}
+        called = {"r1": TRUE}
+        scores = score_reads(ground_truth, called, taxonomy)
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        summary = by_taxon[TRUE]
+        assert summary.n_TN == 0
+        assert summary.recall == pytest.approx((3 - 2) / 3)
+
+    def test_all_reads_tn_gives_zero_recall_not_zerodivision(self, taxonomy):
+        ground_truth = {"r1": TRUE}
+        called = {}
+        scores = score_reads(ground_truth, called, taxonomy, dedup_dropped_ids={"r1"})
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        summary = by_taxon[TRUE]
+        assert summary.n_TN == 1
+        assert summary.recall == 0.0
+
+    def test_taxon_summary_row_includes_n_tn(self, taxonomy):
+        ground_truth = {"r1": TRUE}
+        called = {}
+        scores = score_reads(ground_truth, called, taxonomy, dedup_dropped_ids={"r1"})
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        rows = taxon_summaries_to_rows(by_taxon)
+        assert rows[0]["n_TN"] == 1

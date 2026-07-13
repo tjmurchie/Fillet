@@ -654,6 +654,12 @@ def run_batch_pipeline(
     outdir.mkdir(parents=True, exist_ok=True)
     _setup_batch_dirs(outdir)
 
+    # --simulation needs the per-read dedup-dropped list (see preprocess_reads()'s
+    # track_dropped_reads) to count PCR duplicates as true negatives -- auto-enable
+    # it so this works without the user separately remembering --track-dropped-reads.
+    if simulation:
+        track_dropped_reads = True
+
     # ── Log file setup ───────────────────────────────────────────────────────
     _log_fh = None
     _orig_stdout = sys.stdout
@@ -1029,6 +1035,11 @@ def run_batch_pipeline(
                 continue
 
             preprocessed_query = screen_data["query"]
+            # Phase 1 already ran preprocess_reads() (fresh or resumed-from-cache
+            # via BatchProgress) -- its dedup-dropped-reads path (when tracked)
+            # lives in the cached preprocess_stats, since this call supplies
+            # `query=` directly and never re-triggers Stage 0 itself.
+            sim_dedup_dropped_path = screen_data.get("preprocess_stats", {}).get("dedup_dropped_path")
             display.sample_starting(idx, lib_id)
 
             if verbose:
@@ -1062,6 +1073,7 @@ def run_batch_pipeline(
                     query=preprocessed_query,
                     sample_id=lib_id,
                     outdir=outdir,
+                    sim_dedup_dropped_path=sim_dedup_dropped_path,
                     # Supply union taxid file (skip Stage 1 Kraken2)
                     taxid_file=str(union_taxid_file),
                     kraken_db=None,
@@ -1424,6 +1436,11 @@ def run_batch_pipeline(
                 db_prefix = (group_results[0].get("last_db_prefix")
                              or (str(shared_db_prefix) if shared_db_prefix else None))
 
+                # NOTE: no sim_dedup_dropped_path here -- a merged MAF combines reads
+                # from multiple libraries, each with its own dedup-dropped file, so
+                # there's no single per-library path to attribute. --simulation's
+                # true-negative accounting is intentionally skipped for merged output
+                # (falls back to counting those reads as unclassified, not wrong data).
                 merge_result = run_metagenome_pipeline(
                     query=None,
                     sample_id=group_name,
