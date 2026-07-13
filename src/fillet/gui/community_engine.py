@@ -872,17 +872,22 @@ def run_nmds(
     n_components: int = 2,
     n_init: int = 20,
     max_iter: int = 300,
-) -> Tuple[np.ndarray, float]:
+) -> Tuple[np.ndarray, Optional[float]]:
     """Non-metric MDS ordination.
 
     Returns (coords, stress). Stress < 0.10 is good; < 0.20 is acceptable.
+    stress is None when scikit-learn is unavailable: the returned coords are
+    then a PCoA fallback, not a true non-metric MDS solution, and there is no
+    real stress value to report — callers must not treat None as a stress of 0.
     """
     try:
         from sklearn.manifold import MDS
     except ImportError:
-        # Fall back to PCoA if sklearn missing
+        # Fall back to PCoA if sklearn missing. None (not 0.0) signals that no
+        # real NMDS stress was computed, so callers can't mistake this for a
+        # perfect-fit NMDS solution.
         coords, _ = run_pcoa(D)
-        return coords[:, :n_components] if coords.shape[1] >= n_components else coords, 0.0
+        return coords[:, :n_components] if coords.shape[1] >= n_components else coords, None
 
     n = D.shape[0]
     if n < 3:

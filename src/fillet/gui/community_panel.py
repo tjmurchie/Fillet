@@ -1155,15 +1155,23 @@ class _PlotSlot(QWidget):
         coords, stress = run_nmds(D)
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
-        # Stress badge
-        stress_color = ("#27ae60" if stress < 0.1 else
-                        "#f39c12" if stress < 0.2 else "#e74c3c")
-        stress_label = (f"Stress = {stress:.3f} ✓" if stress < 0.2
-                        else f"Stress = {stress:.3f} ⚠")
+        # Stress badge — stress is None when scikit-learn is unavailable and
+        # run_nmds() fell back to PCoA; that must read as a warning, not a
+        # fabricated "perfect fit" (see run_nmds()'s docstring).
+        if stress is None:
+            stress_color = "#e74c3c"
+            stress_label = "PCoA fallback (scikit-learn unavailable) ⚠ not true NMDS"
+            title = f"NMDS fallback — {metric}"
+        else:
+            stress_color = ("#27ae60" if stress < 0.1 else
+                            "#f39c12" if stress < 0.2 else "#e74c3c")
+            stress_label = (f"Stress = {stress:.3f} ✓" if stress < 0.2
+                            else f"Stress = {stress:.3f} ⚠")
+            title = f"NMDS — {metric}"
         ax.text(0.98, 0.02, stress_label, transform=ax.transAxes,
                 ha="right", va="bottom", fontsize=7, color=stress_color,
                 bbox=dict(boxstyle="round,pad=0.3", facecolor="#1a2233", edgecolor=stress_color))
-        self._scatter_ordination(ax, coords, f"NMDS — {metric}", "NMDS1", "NMDS2")
+        self._scatter_ordination(ax, coords, title, "NMDS1", "NMDS2")
 
     def _render_pca(self) -> None:
         # Hellinger transform → PCA

@@ -658,19 +658,44 @@ def test_run_nmds_shape(mat_3taxa_3samples):
     D = compute_distance(mat_3taxa_3samples, "Bray-Curtis")
     coords, stress = run_nmds(D, n_components=2, n_init=2)
     assert coords.shape == (3, 2)
-    assert stress >= 0
+    assert stress is None or stress >= 0
 
 
 def test_run_nmds_stress_range(mat_3taxa_3samples):
     D = compute_distance(mat_3taxa_3samples, "Horn-Morisita (sedaDNA)")
     _, stress = run_nmds(D, n_init=3)
-    assert 0.0 <= stress
+    assert stress is None or 0.0 <= stress
 
 
 def test_run_nmds_few_samples():
     D = np.zeros((2, 2))
     coords, stress = run_nmds(D, n_components=2)
     assert coords.shape[0] == 2
+
+
+def test_run_nmds_sklearn_missing_reports_none_not_zero(mat_3taxa_3samples, monkeypatch):
+    """A missing scikit-learn must not be indistinguishable from a perfect-fit NMDS.
+
+    Regression for a real bug: the fallback used to return stress=0.0, which
+    the GUI (community_panel.py) rendered as a green "Stress = 0.000 (perfect
+    fit)" badge — a fabricated result a user could mistake for genuine NMDS
+    convergence. The fallback must report stress=None instead, so callers
+    can tell "no real NMDS was computed" apart from "NMDS converged to 0".
+    """
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _blocked_import(name, *args, **kwargs):
+        if name == "sklearn" or name.startswith("sklearn."):
+            raise ImportError("sklearn blocked for this test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _blocked_import)
+    D = compute_distance(mat_3taxa_3samples, "Bray-Curtis")
+    coords, stress = run_nmds(D, n_components=2, n_init=2)
+    assert stress is None
+    assert coords.shape[0] == 3
 
 
 # ─────────────────────────────────────────────────────────────────────────────
