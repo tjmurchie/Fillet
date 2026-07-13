@@ -1202,6 +1202,38 @@ class ViewerDB:
             for f in str(r["flags"] or "").split(";"):
                 if f:
                     flags.setdefault(tid, set()).add(f)
+        # Attach --simulation grading (Phase E) to each taxon's metrics dict, the
+        # same way every other cross-sample aggregate field above already gets
+        # attached -- tree_graphics.py's colour-by-simulation-truth mode and any
+        # simulation panels read it straight off the node like everything else.
+        # dominant_category = whichever of the 6 (7, with TN) categories has the
+        # most reads for this taxon; ties broken by _SIM_CATEGORY_FIELDS' order
+        # (best-to-worst), which only matters in the pathological all-zero case
+        # (guarded against below -- a taxon with n_simulated=0 gets no category
+        # at all, never a fabricated "TP_exact" from an empty tie).
+        if self.has_simulation_data():
+            _SIM_CATEGORY_FIELDS = [
+                ("TP_exact", "n_TP_exact"), ("pTP", "n_pTP"), ("near_TP", "n_near_TP"),
+                ("TN", "n_TN"), ("FP_moderate", "n_FP_moderate"), ("FP_severe", "n_FP_severe"),
+                ("unclassified", "n_unclassified"),
+            ]
+            for tid, sd in self.simulation_summary().items():
+                if sd.get("n_simulated", 0) <= 0:
+                    continue
+                m = by_tax.setdefault(tid, _blank_metrics())
+                dominant_category, dominant_count = None, 0
+                for cat, field in _SIM_CATEGORY_FIELDS:
+                    n = sd.get(field, 0)
+                    if n > dominant_count:
+                        dominant_category, dominant_count = cat, n
+                m["simulation_category"] = dominant_category
+                m["simulation_n_simulated"] = sd.get("n_simulated", 0)
+                m["simulation_recall"] = sd.get("recall", 0.0)
+                m["simulation_divergence"] = sd.get("divergence", 0.0)
+                m["simulation_mean_tas"] = sd.get("mean_tas", 0.0)
+                for cat, field in _SIM_CATEGORY_FIELDS:
+                    m[f"simulation_{field}"] = sd.get(field, 0)
+
         # Fetch deconvolution sensitivity per clade taxid for badge rendering
         _deconv_sens: Dict[str, str] = {}
         try:

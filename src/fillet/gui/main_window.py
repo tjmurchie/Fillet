@@ -40,6 +40,31 @@ C_ORANGE  = QColor("#e08028")   # logo orange (ant / fish highlight accents)
 C_RED     = QColor("#e03838")   # logo red (Amanita mushroom cap)
 C_PURPLE  = QColor("#20c0b0")   # logo teal (right DNA strand / teal fish)
 
+# --simulation "colour by simulation truth" mode -- a dedicated palette, not
+# reusing the logo colours above (Tyler, 2026-07-13: fresh palette, not tied
+# to the existing tier system). Ordered best-to-worst; TP_exact/pTP/near_TP
+# are all "good" (green family, near_TP a distinct lime/yellow-green so it
+# doesn't read as identical to a real ancestor call), TN is a separate
+# "good, but a different kind of good" grey-green, unclassified reuses the
+# existing C_DIM ("no evidence" grey) since it means the same thing here.
+SIM_TP_EXACT     = QColor("#2ecc71")   # bright green -- exact species match
+SIM_PTP          = QColor("#4a7a5a")   # desaturated/darker green -- correct ancestor call
+SIM_NEAR_TP      = QColor("#a8c93a")   # lime/yellow-green -- right genus, wrong species
+SIM_FP_MODERATE  = QColor("#f39c12")   # orange -- off-lineage, same order/class
+SIM_FP_SEVERE    = QColor("#e74c3c")   # red -- genuinely wrong (different phylum/kingdom)
+SIM_TN           = QColor("#8a9e8a")   # grey-green/sage -- correctly-recognized PCR duplicate
+SIM_UNCLASSIFIED = C_DIM               # no call reached this read at all
+
+_SIM_CATEGORY_COLORS = {
+    "TP_exact": SIM_TP_EXACT,
+    "pTP": SIM_PTP,
+    "near_TP": SIM_NEAR_TP,
+    "FP_moderate": SIM_FP_MODERATE,
+    "FP_severe": SIM_FP_SEVERE,
+    "TN": SIM_TN,
+    "unclassified": SIM_UNCLASSIFIED,
+}
+
 # Tree-panel-specific color overrides (can differ from main panel theme)
 # apply_tree_style() mutates these; tree_graphics.py imports and uses them.
 C_TREE_BG   = QColor("#0d1220")
@@ -4374,6 +4399,7 @@ class _TreeOptionsPanel(QFrame):
         self._color_combo.addItem("Blank frac", "blank")
         self._color_combo.addItem("Posterior", "posterior")
         self._color_combo.addItem("Sample (dominant)", "sample")
+        self._color_combo.addItem("Simulation truth", "simulation")
         self._color_combo.setFixedHeight(26)
         self._color_combo.setToolTip(
             "What metric drives node colour:\n"
@@ -4383,7 +4409,12 @@ class _TreeOptionsPanel(QFrame):
             "Blank frac: red when contamination fraction is high.\n"
             "Posterior: confidence of assignment (green=high).\n"
             "Sample (dominant): colour each node by the sample that\n"
-            "  contributes the most reads to it."
+            "  contributes the most reads to it.\n"
+            "Simulation truth: --simulation ground-truth grading (green=correct,\n"
+            "  lime=near-correct, orange/red=false positive, sage=true-negative\n"
+            "  duplicate). Only meaningful for a run scored with --simulation or\n"
+            "  'fillet score-simulation' -- otherwise every node shows the neutral\n"
+            "  border colour (no simulation data)."
         )
         form.addRow("Color by:", self._color_combo)
 

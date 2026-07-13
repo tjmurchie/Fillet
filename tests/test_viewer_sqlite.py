@@ -662,3 +662,77 @@ class TestWriteSimulationResultsToDb:
         )
         db = ViewerDB(db_path)
         assert db.has_simulation_data() is True
+
+
+# ── Phase E: --simulation grading attached to payload() tree nodes ──────────
+
+def _find_node(node, tid):
+    if node["taxid"] == tid:
+        return node
+    for c in node["children"]:
+        found = _find_node(c, tid)
+        if found:
+            return found
+    return None
+
+
+class TestSimulationDataInPayload:
+    def test_dominant_category_attached_to_matching_node(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "2", "2")],
+            simulation_taxon_rows=[_sim_taxon_row(
+                "2", n_simulated=10, n_TP_exact=8, n_unclassified=2, recall=0.8, mean_tas=0.8,
+            )],
+        )
+        db = ViewerDB(db_path)
+        node = _find_node(db.payload()["tree"], "2")
+        assert node is not None
+        m = node["metrics"]
+        assert m["simulation_category"] == "TP_exact"  # 8 > 2 unclassified
+        assert m["simulation_n_simulated"] == 10
+        assert m["simulation_recall"] == pytest.approx(0.8)
+        assert m["simulation_mean_tas"] == pytest.approx(0.8)
+        assert m["simulation_n_TP_exact"] == 8
+        assert m["simulation_n_unclassified"] == 2
+
+    def test_dominant_category_picks_the_largest_count(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "2", "2")],
+            simulation_taxon_rows=[_sim_taxon_row(
+                "2", n_simulated=10, n_TP_exact=2, n_FP_severe=7, n_unclassified=1,
+            )],
+        )
+        db = ViewerDB(db_path)
+        node = _find_node(db.payload()["tree"], "2")
+        assert node["metrics"]["simulation_category"] == "FP_severe"
+
+    def test_no_simulation_data_leaves_metrics_without_the_field(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])  # no --simulation
+        db = ViewerDB(db_path)
+        node = _find_node(db.payload()["tree"], "2")
+        assert "simulation_category" not in node["metrics"]
+
+    def test_zero_simulated_reads_does_not_fabricate_a_category(self, tmp_path):
+        # Guards the tie-break: a taxon with n_simulated=0 must never get a
+        # bogus "TP_exact" from the all-zero-counts tie.
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[],
+            simulation_taxon_rows=[_sim_taxon_row("2", n_simulated=0, n_TP_exact=0, n_unclassified=0)],
+        )
+        db = ViewerDB(db_path)
+        node = _find_node(db.payload()["tree"], "2")
+        assert "simulation_category" not in node["metrics"]

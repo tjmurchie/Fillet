@@ -29,7 +29,7 @@ from .main_window import (
     C_BG, C_BORDER, C_TEXT, C_DIM, C_GREEN, C_YELLOW, C_ORANGE, C_RED,
     C_TREE_BG, C_TREE_TEXT, C_TREE_DIM,
     SAMPLE_PALETTE, _support_color, _collect_nodes, _max_reads_in_tree,
-    RANK_ORDER,
+    RANK_ORDER, _SIM_CATEGORY_COLORS,
 )
 
 # ─── Layout constants ──────────────────────────────────────────────────────────
@@ -154,6 +154,15 @@ class _LayoutNode:
         self.virtual_tooltip: str = str(data.get("virtual_tooltip") or "")
         # Deconvolution badge — sensitivity level used, or None if not deconvolved
         self.deconvolution_sensitivity: Optional[str] = data.get("deconvolution_sensitivity") or None
+        # --simulation ground-truth grading (Phase E) — dominant category (by read
+        # count) for this taxon, or None if this taxon was never a simulated taxon
+        # (no data, not "unclassified" — see ViewerDB.payload()'s own guard against
+        # attaching a category from an all-zero/empty tie).
+        self.simulation_category: Optional[str] = m.get("simulation_category") or None
+        self.simulation_n_simulated: int = int(m.get("simulation_n_simulated") or 0)
+        self.simulation_recall: float = float(m.get("simulation_recall") or 0.0)
+        self.simulation_divergence: float = float(m.get("simulation_divergence") or 0.0)
+        self.simulation_mean_tas: float = float(m.get("simulation_mean_tas") or 0.0)
 
     def visible_children(self) -> List["_LayoutNode"]:
         if self.collapsed:
@@ -527,6 +536,10 @@ def _metric_color(
         if post >= 0.4:
             return C_ORANGE
         return C_RED
+    if color_by == "simulation":
+        if node.simulation_category is None:
+            return C_BORDER  # not a simulated taxon at all -- distinct from "unclassified"
+        return _SIM_CATEGORY_COLORS.get(node.simulation_category, C_BORDER)
     if color_by == "sample" and sample_colors:
         # Color by dominant sample (the one contributing the most reads)
         by_s = node.by_sample

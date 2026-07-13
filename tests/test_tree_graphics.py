@@ -25,7 +25,8 @@ from __future__ import annotations
 import pytest
 
 from fillet.gui.tree_graphics import (
-    TaxonGraphicsTree, _LayoutNode, _build_layout_tree, _node_passes_support, _smart_collapse_node,
+    TaxonGraphicsTree, _LayoutNode, _build_layout_tree, _metric_color,
+    _node_passes_support, _smart_collapse_node,
 )
 
 
@@ -180,6 +181,65 @@ class TestVirtualNodeSurvivesSupportFilter:
         virtual_branch = next(c for c in root.children if c.taxid == "__unclassified__")
         assert len(virtual_branch.children) == 1
         assert virtual_branch.children[0].taxid == "__no_hits__"
+
+
+class TestSimulationColorMode:
+    """Phase E: 'colour by simulation truth' -- _LayoutNode picks up the
+    simulation_* fields ViewerDB.payload() attaches, and _metric_color()'s
+    "simulation" branch maps each dominant category to the dedicated palette
+    from main_window.py (Tyler, 2026-07-13: a fresh palette, not the existing
+    tier colours -- confirmed exact category->colour mapping here)."""
+
+    @pytest.fixture(autouse=True)
+    def _pin_theme(self):
+        # C_BORDER/C_DIM are module-level QColor singletons that apply_theme()
+        # mutates in place -- another test module elsewhere in the suite may
+        # leave them on a non-default theme. Pin to Dark Navy (the hardcoded
+        # hex values below assume it) so this test is order-independent.
+        from fillet.gui.main_window import apply_theme
+        apply_theme("Dark Navy")
+        yield
+        apply_theme("Dark Navy")
+
+    def _node_with_category(self, category):
+        return _make_node(metrics={
+            "simulation_category": category, "simulation_n_simulated": 10,
+            "simulation_recall": 0.8, "simulation_divergence": 0.0,
+            "simulation_mean_tas": 0.8, "by_sample": {},
+        })
+
+    def test_layout_node_picks_up_simulation_fields(self):
+        node = self._node_with_category("TP_exact")
+        assert node.simulation_category == "TP_exact"
+        assert node.simulation_n_simulated == 10
+        assert node.simulation_recall == pytest.approx(0.8)
+        assert node.simulation_mean_tas == pytest.approx(0.8)
+
+    def test_no_simulation_data_is_none_not_a_stale_default(self):
+        node = _make_node(metrics={"by_sample": {}})
+        assert node.simulation_category is None
+
+    @pytest.mark.parametrize("category,expected_name", [
+        ("TP_exact", "#2ecc71"),
+        ("pTP", "#4a7a5a"),
+        ("near_TP", "#a8c93a"),
+        ("FP_moderate", "#f39c12"),
+        ("FP_severe", "#e74c3c"),
+        ("TN", "#8a9e8a"),
+        ("unclassified", "#7890a0"),
+    ])
+    def test_each_category_maps_to_its_own_colour(self, category, expected_name):
+        node = self._node_with_category(category)
+        color = _metric_color(node, "simulation")
+        assert color.name() == expected_name
+
+    def test_non_simulated_taxon_gets_the_neutral_border_colour_not_a_category_colour(self):
+        # A taxon that was never a simulated taxon at all is distinct from
+        # "unclassified" (which means it WAS simulated but got no call) --
+        # must not collapse to the same colour as either real category.
+        node = _make_node(metrics={"by_sample": {}})
+        color = _metric_color(node, "simulation")
+        assert color.name() == "#2c3a4a"  # C_BORDER
 
 
 # ─── Qt-requiring tests below (mini spider-glyph tier colours) ─────────────────
