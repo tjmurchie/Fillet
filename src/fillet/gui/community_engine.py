@@ -1192,7 +1192,14 @@ def run_envfit(
 def alpha_significance(
     values_by_group: Dict[str, List[float]],
 ) -> Dict[str, Any]:
-    """Kruskal-Wallis + Dunn's test (FDR) for alpha diversity group differences.
+    """Kruskal-Wallis + pairwise Mann-Whitney U (Benjamini-Hochberg corrected)
+    for alpha diversity group differences.
+
+    NOT Dunn's test: Dunn's test computes pairwise z-statistics from the
+    single pooled rank sums of the overall Kruskal-Wallis ranking, whereas
+    this re-ranks each pair independently via Mann-Whitney U -- a different
+    test with different p-values in general, even though both are common,
+    valid Kruskal-Wallis post-hoc choices.
 
     Returns dict with: H, p_kw, pairwise (dict of (g1,g2)->p_adjusted), letters.
     """
@@ -1211,7 +1218,8 @@ def alpha_significance(
     except Exception:
         return {"H": 0.0, "p_kw": 1.0, "pairwise": {}, "letters": {}}
 
-    # Pairwise Dunn's test with Benjamini-Hochberg correction
+    # Pairwise Mann-Whitney U (NOT Dunn's test -- see docstring above) with
+    # Benjamini-Hochberg correction
     pairs = [(groups[i], groups[j])
              for i in range(len(groups)) for j in range(i + 1, len(groups))]
     raw_p = []

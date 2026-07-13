@@ -149,8 +149,9 @@ _TT: Dict[str, str] = {
     "alpha": (
         "<b>Alpha Diversity</b><br>"
         "Measures diversity within each sample. Displayed as boxplots per group with "
-        "Kruskal-Wallis significance (H statistic, p-value) and Dunn's post-hoc compact "
-        "letter display (different letters = p < 0.05 after BH correction).<br>"
+        "Kruskal-Wallis significance (H statistic, p-value) and a pairwise Mann-Whitney U "
+        "post-hoc compact letter display (different letters = p < 0.05 after BH "
+        "correction; not Dunn's test, which uses pooled rank sums instead).<br>"
         "<b>aDNA note:</b> Shannon H′ is most commonly reported; Simpson 1-D is more "
         "robust to rare singletons (which may be false positives in aDNA). "
         "Chao1 ⚠ is flagged — singletons in aDNA often reflect noise, not rare taxa."
