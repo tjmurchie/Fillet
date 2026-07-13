@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from fillet.batch import BatchProgress, _numbered_dir
+from fillet.batch import BatchProgress, _numbered_dir, _bench_stage_cb, _bench_substage_cb
 
 
 # ── _numbered_dir ────────────────────────────────────────────────────────────
@@ -751,6 +751,99 @@ class TestCLISkipBuildIfExists:
             f"{set_phase_count - paired_count} of {set_phase_count} set_phase() call sites "
             "have no adjacent tracker.start_step(...) call"
         )
+
+
+class TestBenchmarkSubStageCallbacks:
+    """Benchmark Mode Phase B: wraps the EXISTING stage_callback/substage_cb
+    hooks (already threaded through for the TUI footer) so --benchmark gets
+    real sub-step resolution -- no new instrumentation at any lower-level
+    call site, just a wrapper at each existing hook."""
+
+    def test_bench_stage_cb_updates_display_and_starts_a_tracker_step(self):
+        display = MagicMock()
+        tracker = MagicMock()
+        cb = _bench_stage_cb(display, tracker, "sample1")
+        cb("preprocessing (fastp)")
+        display.sample_stage.assert_called_once_with("sample1", "preprocessing (fastp)")
+        tracker.start_step.assert_called_once_with("sample1: preprocessing (fastp)")
+
+    def test_bench_stage_cb_works_with_no_tracker(self):
+        # benchmark=False -> tracker is None; must not crash, still update display.
+        display = MagicMock()
+        cb = _bench_stage_cb(display, None, "sample1")
+        cb("aligning (lastal)")
+        display.sample_stage.assert_called_once_with("sample1", "aligning (lastal)")
+
+    def test_bench_stage_cb_is_per_sample_not_shared(self):
+        display = MagicMock()
+        tracker = MagicMock()
+        cb_a = _bench_stage_cb(display, tracker, "sampleA")
+        cb_b = _bench_stage_cb(display, tracker, "sampleB")
+        cb_a("classifying (RELIC-LCA)")
+        cb_b("classifying (RELIC-LCA)")
+        tracker.start_step.assert_any_call("sampleA: classifying (RELIC-LCA)")
+        tracker.start_step.assert_any_call("sampleB: classifying (RELIC-LCA)")
+
+    def test_bench_substage_cb_updates_display_and_starts_a_tracker_step(self):
+        display = MagicMock()
+        tracker = MagicMock()
+        _bench_substage_cb(display, tracker, "Building lastdb index ...", ["a.suf"], total=3)
+        display.set_db_substage.assert_called_once_with(
+            "Building lastdb index ...", ["a.suf"], total=3
+        )
+        tracker.start_step.assert_called_once_with("DB build: Building lastdb index ...")
+
+    def test_bench_substage_cb_works_with_no_tracker(self):
+        display = MagicMock()
+        _bench_substage_cb(display, None, "Extracting tier-sorted references", None, total=4)
+        display.set_db_substage.assert_called_once_with(
+            "Extracting tier-sorted references", None, total=4
+        )
+
+    def test_run_batch_pipeline_wraps_every_stage_and_substage_callback(self):
+        """Every stage_callback=/substage_cb= call site inside run_batch_pipeline
+        must use the _bench_* wrappers (not the raw display.sample_stage/
+        set_db_substage passed directly), or --benchmark silently produces a
+        CSV with no preprocess/screen/DB-build/align/classify sub-step
+        resolution -- same regression class as the sim_metadata_file/
+        lca_overrides forwarding checks elsewhere in this file."""
+        import ast
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod.run_batch_pipeline)
+        tree = ast.parse(source)
+
+        stage_kwargs = []
+        substage_kwargs = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "stage_callback":
+                stage_kwargs.append(node)
+            if isinstance(node, ast.keyword) and node.arg == "substage_cb":
+                substage_kwargs.append(node)
+
+        assert len(stage_kwargs) >= 3, f"expected >=3 stage_callback= sites, found {len(stage_kwargs)}"
+        assert len(substage_kwargs) >= 1, f"expected >=1 substage_cb= site, found {len(substage_kwargs)}"
+
+        def _calls_bench_helper(value, helper_name):
+            return any(
+                isinstance(n, ast.Call)
+                and (
+                    (isinstance(n.func, ast.Name) and n.func.id == helper_name)
+                    or (isinstance(n.func, ast.Attribute) and n.func.attr == "partial"
+                        and any(isinstance(a, ast.Name) and a.id == helper_name for a in n.args))
+                )
+                for n in ast.walk(value)
+            )
+
+        for kw in stage_kwargs:
+            assert _calls_bench_helper(kw.value, "_bench_stage_cb"), (
+                f"stage_callback= at line {kw.lineno} does not use _bench_stage_cb"
+            )
+        for kw in substage_kwargs:
+            assert _calls_bench_helper(kw.value, "_bench_substage_cb"), (
+                f"substage_cb= at line {kw.lineno} does not use _bench_substage_cb"
+            )
 
 
 class TestBuildSharedDbKingdomAwareTiering:

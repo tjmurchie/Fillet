@@ -55,6 +55,7 @@ Directory layout (v0.9+)::
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
@@ -558,6 +559,36 @@ def _build_shared_db(
 
 
 # ---------------------------------------------------------------------------
+# --benchmark step-callback wrappers (Phase B): wrap the EXISTING stage_callback/
+# substage_cb hooks already threaded through for the TUI footer so --benchmark
+# gets real sub-step resolution (preprocess vs. screening, each DB-build
+# sub-stage, per-sample align vs. classify) with no new instrumentation needed
+# at any lower-level call site. Module-level (not nested in run_batch_pipeline)
+# so they're independently unit-testable with a mock display/tracker.
+# ---------------------------------------------------------------------------
+
+def _bench_stage_cb(display, tracker, lib_id: str):
+    """Returns a stage_callback(lbl) closure: updates the TUI footer AND, if
+    benchmarking is on, starts a tracker step named '{lib_id}: {lbl}'."""
+    def _cb(lbl: str) -> None:
+        display.sample_stage(lib_id, lbl)
+        if tracker:
+            tracker.start_step(f"{lib_id}: {lbl}")
+    return _cb
+
+
+def _bench_substage_cb(display, tracker, label: str, watch: Optional[List[str]] = None,
+                        total: Optional[int] = None) -> None:
+    """substage_cb(label, watch, total) -- same signature as
+    BatchDisplay.set_db_substage, since this REPLACES it as the substage_cb
+    passed to _build_shared_db(); updates the TUI footer AND, if benchmarking
+    is on, starts a tracker step named 'DB build: {label}'."""
+    display.set_db_substage(label, watch, total=total)
+    if tracker:
+        tracker.start_step(f"DB build: {label}")
+
+
+# ---------------------------------------------------------------------------
 # Main batch runner
 # ---------------------------------------------------------------------------
 
@@ -658,8 +689,12 @@ def run_batch_pipeline(
     outdir.mkdir(parents=True, exist_ok=True)
     _setup_batch_dirs(outdir)
 
-    # --benchmark: in-process CPU/RAM/disk-I/O/wall-time tracking, per top-level
-    # phase (Phase A granularity -- see fillet.benchmarking.ResourceTracker).
+    # --benchmark: in-process CPU/RAM/disk-I/O/wall-time tracking. Phase A wired
+    # only the 4 top-level phase boundaries; Phase B additionally wraps the
+    # existing stage_callback/substage_cb hooks (already threaded through for
+    # the TUI footer) so --benchmark gets real sub-step resolution -- preprocess
+    # vs. screening, each DB-build sub-stage, and per-sample align vs. classify
+    # -- with no new instrumentation needed at any lower-level call site.
     tracker = None
     if benchmark:
         from .benchmarking import ResourceTracker
@@ -925,7 +960,7 @@ def run_batch_pipeline(
                     max_kraken_dup_rate=max_kraken_dup_rate,
                     threads=threads,
                     verbose=verbose,
-                    stage_callback=lambda lbl, _lid=lib_id: display.sample_stage(_lid, lbl),
+                    stage_callback=_bench_stage_cb(display, tracker, lib_id),
                 )
 
                 raw_taxids = screen_result["raw_taxids"]
@@ -1011,7 +1046,7 @@ def run_batch_pipeline(
                 min_ref_length=min_ref_length,
                 no_uniweight=no_uniweight,
                 ref_mode=ref_mode,
-                substage_cb=display.set_db_substage,
+                substage_cb=functools.partial(_bench_substage_cb, display, tracker),
             )
 
         # Write union taxid list for reference
@@ -1144,7 +1179,7 @@ def run_batch_pipeline(
                     no_uniweight=no_uniweight,
                     track_dropped_reads=track_dropped_reads,
                     verbose=verbose,
-                    stage_callback=lambda lbl, _lid=lib_id: display.sample_stage(_lid, lbl),
+                    stage_callback=_bench_stage_cb(display, tracker, lib_id),
                 )
 
                 prep = screen_data.get("preprocess_stats", {})
@@ -1342,7 +1377,7 @@ def run_batch_pipeline(
                     no_uniweight=no_uniweight,
                     track_dropped_reads=track_dropped_reads,
                     verbose=verbose,
-                    stage_callback=lambda lbl, _lid=lib_id: display.sample_stage(_lid, lbl),
+                    stage_callback=_bench_stage_cb(display, tracker, lib_id),
                 )
 
                 prep = sample_result.get("preprocess_stats", {})
