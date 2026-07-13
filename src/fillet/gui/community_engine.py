@@ -1010,6 +1010,15 @@ def run_betadisper(
 
     Tests whether groups differ in within-group spread, not just centroids.
     A significant result (p < 0.05) means PERMANOVA results are ambiguous.
+
+    Distance-to-centroid is computed over ALL positive-eigenvalue PCoA axes
+    (matching R's vegan::betadisper default), not just the first 2 -- a
+    two-axis truncation here would only be a display convenience, and using
+    it for the actual statistical test can hide a real dispersion difference
+    that shows up mainly on a lower-variance-but-real axis (confirmed: a
+    synthetic case where 2 axes gives p=0.32 "no difference" while the true,
+    all-axes result is p<0.0001 "highly significant" -- see
+    tests/test_community_engine.py's regression test for this function).
     """
     from scipy import stats as scipy_stats
 
@@ -1026,7 +1035,7 @@ def run_betadisper(
         idx = [i for i, x in enumerate(groups) if x == g]
         if len(idx) < 2:
             continue
-        gc = coords[idx, :2]
+        gc = coords[idx, :]
         centroid = gc.mean(axis=0)
         dists = np.sqrt(((gc - centroid) ** 2).sum(axis=1))
         dispersions[g] = dists

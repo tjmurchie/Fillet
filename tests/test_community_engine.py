@@ -777,6 +777,32 @@ def test_betadisper_single_group():
     assert result is None
 
 
+def test_betadisper_uses_all_axes_not_just_first_two():
+    """Regression: run_betadisper() used to truncate distance-to-centroid to
+    coords[:, :2], discarding real variance on axis 3+. Constructed so the
+    group-A/group-B dispersion difference lives entirely on the 3rd PCoA
+    axis, invisible on axes 1-2 alone -- a 2-axis-only computation reports
+    "no significant difference" (p > 0.05) while the true, all-axes result
+    is highly significant (p << 0.05). This is a real correctness bug, not a
+    contrived edge case: PERMDISP is specifically meant to catch dispersion
+    differences that could invalidate a PERMANOVA result, and one hidden on
+    a real, lower-variance axis is exactly the failure mode it exists for.
+    """
+    from scipy.spatial.distance import pdist, squareform
+
+    pts_a = [[10, 3, 3], [10, 3, -3], [10, -3, 3], [10, -3, -3]]      # spread on axis 3 (z=+-3)
+    pts_b = [[-10, 3, 0.1], [-10, 3, -0.1], [-10, -3, 0.1], [-10, -3, -0.1]]  # tight on axis 3
+    pts = np.array(pts_a + pts_b, dtype=float)
+    groups = ["A"] * 4 + ["B"] * 4
+    D = squareform(pdist(pts))
+
+    result = run_betadisper(D, groups)
+    assert result is not None
+    # The true dispersion difference is large and highly significant.
+    assert result["p"] < 0.01
+    assert result["group_dispersions"]["A"] > result["group_dispersions"]["B"]
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # SIMPER
 # ─────────────────────────────────────────────────────────────────────────────
