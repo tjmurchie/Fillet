@@ -64,6 +64,20 @@ def _assignment(taxid, sid="S1", posterior=0.9, read_id="r1", best_hit_taxid=Non
     )
 
 
+def _assignment_with_subject(subject_id, n_reads, taxid="2", sid="S1"):
+    """N ReadAssignments all mapping to the same subject_id, for building
+    ViewerDB.coverage()'s per-subject read-count grouping in tests."""
+    out = []
+    for i in range(n_reads):
+        a = _assignment(taxid, sid=sid, read_id=f"{subject_id}_r{i}")
+        a.best_subject_id = subject_id
+        a.best_sstart = 1
+        a.best_send = 50
+        a.best_slen = 100
+        out.append(a)
+    return out
+
+
 class TestPayloadJsonBestHitTaxid:
     """best_hit_taxid must round-trip through payload_json so
     cmd_export_unassigned's top_hit_taxid column isn't always blank."""
@@ -644,6 +658,30 @@ class TestReadsSampleListScopesTheQueryNotJustFiltersAfter:
         reads = db.reads(["2"], sample=["S_target"], limit=5, ordered=False)
         assert len(reads) == 2
         assert {r["sample_id"] for r in reads} == {"S_target"}
+
+
+class TestCoverageAllSubjectsUntruncated:
+    """2026-07-14 audit finding, MEDIUM severity: ViewerDB.coverage()'s
+    'subjects' key was capped to the top 10 by read count, and callers scored
+    coverage quality from that same capped list -- so a taxon with >10
+    covered references got a coverage score reflecting only its busiest 10
+    loci, silently inconsistent with the untruncated 'total_reads' count
+    shown next to it. coverage() must also return the full, untruncated set
+    (as 'all_subjects') so callers can score correctly."""
+
+    def test_all_subjects_holds_every_subject_subjects_holds_top_10(self, tmp_path):
+        tax = _make_tax()
+        asgns = []
+        for i in range(15):
+            asgns.extend(_assignment_with_subject(f"acc{i}", n_reads=1 if i >= 10 else 2))
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [])
+        db = ViewerDB(db_path)
+        result = db.coverage(["2"], sample="__ALL__", limit=1000)
+        assert len(result["subjects"]) == 10
+        assert len(result["all_subjects"]) == 15
+        got_ids = {s["subject_id"] for s in result["all_subjects"]}
+        assert got_ids == {f"acc{i}" for i in range(15)}
 
 
 # ── Phase D: --simulation persistence (simulation_truth/simulation_summary) ─

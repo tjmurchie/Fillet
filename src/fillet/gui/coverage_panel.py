@@ -199,8 +199,9 @@ class _CovWorker(QObject):
                                 "read_id": r.get("read_id") or "",
                             })
                     sorted_subs = sorted(subjects.values(),
-                                         key=lambda x: len(x["intervals"]), reverse=True)[:10]
-                    cov = {"subjects": sorted_subs, "total_reads": len(reads)}
+                                         key=lambda x: len(x["intervals"]), reverse=True)
+                    cov = {"subjects": sorted_subs[:10], "all_subjects": sorted_subs,
+                           "total_reads": len(reads)}
                 self.progress.emit(4, 4)
                 _log.debug("_CovWorker done: %d subjects", len(cov.get("subjects") or []))
                 self.finished.emit(cov)
@@ -1058,20 +1059,30 @@ class CoveragePanel(QWidget):
 
     def _on_loaded(self, cov: dict) -> None:
         subjects = cov.get("subjects") or []
+        # Score from the FULL subject set, not just the top 10 shown in the
+        # track view -- otherwise a taxon with many low-read-count references
+        # gets a score that only reflects its busiest 10 loci, silently
+        # inconsistent with the (untruncated) reads count shown next to it.
+        all_subjects = cov.get("all_subjects") or subjects
         n_reads = cov.get("total_reads", 0)
         name = getattr(self, "_taxon_name", "?")
         n_refs = len(subjects)
+        n_refs_total = len(all_subjects)
         if n_refs == 0:
             self._title_label.setText(
                 f"No coverage data for {name} (requires inspection-format BLAST)"
             )
             self._score_badge.hide()
         else:
-            self._title_label.setText(
-                f"{name}  ·  {n_reads} reads  ·  {n_refs} reference sequence{'s' if n_refs != 1 else ''}"
-                f"  (top {n_refs} shown)"
+            shown_note = (
+                f"  (top {n_refs} of {n_refs_total} shown)" if n_refs_total > n_refs
+                else f"  (all shown)"
             )
-            score, breadth, evenness = _coverage_score(subjects)
+            self._title_label.setText(
+                f"{name}  ·  {n_reads} reads  ·  {n_refs_total} reference sequence{'s' if n_refs_total != 1 else ''}"
+                f"{shown_note}"
+            )
+            score, breadth, evenness = _coverage_score(all_subjects)
             color = _score_badge_style(score)
             self._score_badge.setText(f"Score {score:.2f}")
             self._score_badge.setStyleSheet(

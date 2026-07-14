@@ -1501,9 +1501,12 @@ class ViewerDB:
                 "posterior": float(r.get("posterior") or 0),
                 "read_id": r.get("read_id") or "",
             })
-        # Sort by interval count descending, return top 10
-        sorted_subs = sorted(subjects.values(), key=lambda x: len(x["intervals"]), reverse=True)[:10]
-        return {"subjects": sorted_subs, "total_reads": len(reads)}
+        # Sort by interval count descending. "subjects" is capped to the top 10
+        # for track rendering; "all_subjects" keeps the full set so callers can
+        # compute a coverage score that isn't skewed by dropping low-read-count
+        # references the busiest 10 subjects don't represent.
+        sorted_subs = sorted(subjects.values(), key=lambda x: len(x["intervals"]), reverse=True)
+        return {"subjects": sorted_subs[:10], "all_subjects": sorted_subs, "total_reads": len(reads)}
 
     def damage_pattern(self, taxids: Iterable[str], sample: str = "__ALL__", n_pos: int = 15, limit: int = 10000) -> Dict[str, object]:
         """Compute per-position C→T (5') and G→A (3') damage rates across reads.

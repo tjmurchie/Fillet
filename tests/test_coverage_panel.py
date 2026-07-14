@@ -59,12 +59,12 @@ class _FakeDB:
                                "slen": 100, "intervals": []}], "total_reads": 2}
 
 
-def _run_worker(selected):
+def _run_worker(selected, fake_db=_FakeDB):
     worker = _CovWorker("fake.fillet", ["9606"], selected)
     captured = {}
     worker.finished.connect(lambda cov: captured.update(cov=cov))
     worker.error.connect(lambda msg: captured.update(error=msg))
-    with patch("fillet.viewer_sqlite.ViewerDB", _FakeDB):
+    with patch("fillet.viewer_sqlite.ViewerDB", fake_db):
         worker.run()
     return captured
 
@@ -116,3 +116,98 @@ class TestCovWorkerScopesTheQueryToSelectedSamples:
             "must query with sample=['S1'] (scoping the limit to just the "
             "selected sample), not sample='__ALL__' followed by a Python filter"
         )
+
+
+def _make_subject(sid, n_reads, breadth_frac):
+    """Synthetic coverage subject: n_reads intervals all covering the first
+    breadth_frac fraction of a 100bp reference (fully overlapping, so evenness
+    stays high and only breadth varies)."""
+    slen = 100
+    covered = max(1, int(slen * breadth_frac))
+    intervals = [{"a": 0, "b": covered, "posterior": 0.9, "read_id": f"{sid}_{i}"}
+                 for i in range(n_reads)]
+    return {"subject_id": sid, "name": sid, "slen": slen, "intervals": intervals}
+
+
+class _ManySubjectsFakeDB:
+    """15 distinct subjects: 10 well-covered 'good' ones with 5 reads each
+    (sorted first, so they land in the top-10 'subjects' display cap) and 5
+    poorly-covered 'bad' ones with 1 read each (sorted after, so they only
+    show up in the untruncated 'all_subjects' set)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.con = MagicMock()
+
+    def reads(self, taxids, sample="__ALL__", limit=None, descendants=True, ordered=False):
+        reads = []
+        for i in range(10):
+            for j in range(5):
+                reads.append({"sample_id": "S1", "best_subject_id": f"good{i}",
+                              "best_hit_name": f"good{i}", "best_slen": 100,
+                              "best_sstart": 1, "best_send": 100, "posterior": 0.9,
+                              "read_id": f"good{i}_{j}"})
+        for i in range(5):
+            reads.append({"sample_id": "S1", "best_subject_id": f"bad{i}",
+                          "best_hit_name": f"bad{i}", "best_slen": 100,
+                          "best_sstart": 1, "best_send": 2, "posterior": 0.9,
+                          "read_id": f"bad{i}"})
+        return reads
+
+
+class TestCovWorkerCoverageIncludesAllSubjects:
+    """2026-07-14 audit finding, MEDIUM severity: the coverage Score badge
+    was computed from only the top-10-by-read-count subjects, silently
+    inconsistent with the untruncated reads-count text shown next to it.
+    _CovWorker's manual per-selected-samples branch must return the full,
+    untruncated subject set (as 'all_subjects') alongside the display-capped
+    'subjects' list, so the caller can score the true full set."""
+
+    def test_all_subjects_present_and_untruncated(self):
+        captured = _run_worker(["S1"], fake_db=_ManySubjectsFakeDB)
+        assert "error" not in captured
+        cov = captured["cov"]
+        assert len(cov["subjects"]) == 10
+        assert len(cov["all_subjects"]) == 15
+        got_ids = {s["subject_id"] for s in cov["all_subjects"]}
+        assert got_ids == {f"good{i}" for i in range(10)} | {f"bad{i}" for i in range(5)}
+
+
+class TestScoreBadgeUsesFullSubjectSetNotJustTop10:
+    """Same finding as above, but at the render layer: CoveragePanel._on_loaded
+    must compute the Score badge from cov['all_subjects'] (the full set), not
+    cov['subjects'] (the top-10-by-read-count display cap) -- otherwise a
+    taxon with >10 covered references gets a score reflecting only its
+    busiest 10 loci while the title text beside it reports the true total."""
+
+    def _build_cov(self):
+        good = [_make_subject(f"good{i}", n_reads=5, breadth_frac=1.0) for i in range(10)]
+        bad = [_make_subject(f"bad{i}", n_reads=1, breadth_frac=0.01) for i in range(5)]
+        all_subs = sorted(good + bad, key=lambda x: len(x["intervals"]), reverse=True)
+        return {"subjects": all_subs[:10], "all_subjects": all_subs, "total_reads": 55}
+
+    def test_score_reflects_all_subjects_not_just_top_10(self):
+        from fillet.gui.coverage_panel import CoveragePanel
+        panel = CoveragePanel()
+        panel._taxon_name = "TestTaxon"
+        panel._on_loaded(self._build_cov())
+        badge_text = panel._score_badge.text()
+        assert badge_text.startswith("Score ")
+        score = float(badge_text.split(" ")[1])
+        # A top-10-only score would be ~1.0 (all 10 displayed subjects are
+        # the fully-covered "good" ones) -- the true score across all 15
+        # subjects (10 good + 5 nearly-uncovered "bad") must be measurably
+        # lower, proving the badge used the full set, not the display cap.
+        assert score < 0.9, (
+            f"score badge = {score} looks like it was computed from only the "
+            f"top-10 'good' subjects, ignoring the 5 poorly-covered ones"
+        )
+
+    def test_title_reports_the_true_total_not_the_display_cap(self):
+        from fillet.gui.coverage_panel import CoveragePanel
+        panel = CoveragePanel()
+        panel._taxon_name = "TestTaxon"
+        panel._on_loaded(self._build_cov())
+        title = panel._title_label.text()
+        assert "15 reference sequences" in title
+        assert "top 10 of 15 shown" in title
