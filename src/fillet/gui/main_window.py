@@ -7376,6 +7376,31 @@ class FilletMainWindow(QMainWindow):
         _curr = _idx_to_mode.get(self._stack.currentIndex())
         if _curr in self._dirty_views:
             self._load_view(_curr)
+        self._refresh_inspector_panels_if_visible()
+
+    def _refresh_inspector_panels_if_visible(self) -> None:
+        """2026-07 audit finding: neither damage_panel.py nor coverage_panel.py
+        (nor alignment_panel.py) refreshed when the Samples-tab filter changed
+        -- once loaded for a taxon, all 3 kept showing data computed under a
+        STALE sample selection until the user re-clicked the taxon. Re-run the
+        currently-inspected taxon's aln/cov/dmg loads with the latest
+        selection, but only when the inspector dock is actually open --
+        otherwise every filter tweak would eagerly load data nobody is
+        looking at, or unexpectedly pop the dock open/resize it (unlike
+        _on_inspector_load(), this never touches dock visibility/size)."""
+        if not self._inspect_dock.isVisible() or self._db is None:
+            return
+        multi = self._tree_widget._multi_selected_taxids
+        if len(multi) > 1 and self._overlay_groups:
+            self._load_overlay_panels()
+            return
+        taxids, name = self._get_inspector_taxids()
+        if not taxids:
+            return
+        selected = self._sample_filter.selected_samples()
+        self._aln_panel.load_reads(taxids, name, self._db, selected)
+        self._cov_panel.load_coverage(taxids, name, self._db, selected)
+        self._dmg_panel.load_damage(taxids, name, self._db, selected)
 
     def _load_view(self, mode: str) -> None:
         """Build one non-tree view on demand (lazy-load on first visit after a data change)."""

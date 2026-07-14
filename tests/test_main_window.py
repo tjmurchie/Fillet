@@ -355,3 +355,93 @@ class TestSampleFilterEmptySelectionNotCoercedToNone:
         assert found_methods == target_methods, (
             f"expected to find all 6 inspector-load methods, found {found_methods}"
         )
+
+
+class TestRefreshInspectorPanelsOnFilterChange:
+    """2026-07 audit finding: damage_panel.py/coverage_panel.py/
+    alignment_panel.py never refreshed when the Samples-tab filter changed --
+    once loaded for a taxon, all 3 kept showing data computed under a STALE
+    sample selection until the user re-clicked the taxon. Bound-method tests
+    against a MagicMock 'self' (constructing a real FilletMainWindow with a
+    loaded .fillet DB + an open inspector dock just to exercise this one
+    method's branching is disproportionate to what's a handful of
+    conditional attribute-based dispatch checks)."""
+
+    def _make_self(self, *, dock_visible=True, db=object(), multi=(),
+                   overlay_groups=None, taxids=None, name="Taxon X"):
+        from unittest.mock import MagicMock
+        m = MagicMock()
+        m._inspect_dock.isVisible.return_value = dock_visible
+        m._db = db
+        m._tree_widget._multi_selected_taxids = multi
+        m._overlay_groups = overlay_groups if overlay_groups is not None else []
+        m._get_inspector_taxids.return_value = (taxids if taxids is not None else ["9606"], name)
+        m._sample_filter.selected_samples.return_value = ["S1"]
+        return m
+
+    def _call(self, m):
+        import fillet.gui.main_window as main_window_mod
+        main_window_mod.FilletMainWindow._refresh_inspector_panels_if_visible(m)
+
+    def test_dock_not_visible_does_nothing(self):
+        m = self._make_self(dock_visible=False)
+        self._call(m)
+        m._aln_panel.load_reads.assert_not_called()
+        m._cov_panel.load_coverage.assert_not_called()
+        m._dmg_panel.load_damage.assert_not_called()
+
+    def test_no_db_loaded_does_nothing(self):
+        m = self._make_self(db=None)
+        self._call(m)
+        m._aln_panel.load_reads.assert_not_called()
+        m._cov_panel.load_coverage.assert_not_called()
+        m._dmg_panel.load_damage.assert_not_called()
+
+    def test_no_taxon_currently_inspected_does_nothing(self):
+        m = self._make_self(taxids=[])
+        self._call(m)
+        m._aln_panel.load_reads.assert_not_called()
+
+    def test_reloads_all_3_panels_with_the_current_selection(self):
+        m = self._make_self(taxids=["9606"], name="Homo sapiens")
+        self._call(m)
+        m._aln_panel.load_reads.assert_called_once_with(["9606"], "Homo sapiens", m._db, ["S1"])
+        m._cov_panel.load_coverage.assert_called_once_with(["9606"], "Homo sapiens", m._db, ["S1"])
+        m._dmg_panel.load_damage.assert_called_once_with(["9606"], "Homo sapiens", m._db, ["S1"])
+
+    def test_reloads_with_an_explicitly_empty_selection_not_none(self):
+        # Must forward whatever selected_samples() returns verbatim -- this is
+        # exactly the None-vs-[] distinction fixed elsewhere in this file;
+        # a refresh path re-introducing "or None" here would silently undo it.
+        m = self._make_self()
+        m._sample_filter.selected_samples.return_value = []
+        self._call(m)
+        m._dmg_panel.load_damage.assert_called_once_with(["9606"], "Taxon X", m._db, [])
+
+    def test_multi_selection_with_overlay_active_uses_overlay_reload_instead(self):
+        m = self._make_self(multi=["1", "2", "3"], overlay_groups=[("a", None, ["1"])])
+        self._call(m)
+        m._load_overlay_panels.assert_called_once()
+        m._dmg_panel.load_damage.assert_not_called()
+
+    def test_multi_selection_without_overlay_falls_through_to_normal_reload(self):
+        # >1 selected but no overlay groups configured yet -- same guard
+        # _on_inspector_load() itself uses.
+        m = self._make_self(multi=["1", "2", "3"], overlay_groups=[])
+        self._call(m)
+        m._load_overlay_panels.assert_not_called()
+        m._dmg_panel.load_damage.assert_called_once()
+
+    def test_does_not_touch_dock_visibility_or_size_unlike_on_inspector_load(self):
+        m = self._make_self()
+        self._call(m)
+        m._inspect_dock.setVisible.assert_not_called()
+        m.resizeDocks.assert_not_called()
+
+    def test_refresh_views_calls_the_new_refresh_method(self):
+        """_refresh_views() must actually call the new method, or the fix
+        above is dead code no filter-change path ever reaches."""
+        import inspect
+        import fillet.gui.main_window as main_window_mod
+        source = inspect.getsource(main_window_mod.FilletMainWindow._refresh_views)
+        assert "_refresh_inspector_panels_if_visible()" in source
