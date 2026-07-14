@@ -1666,10 +1666,24 @@ def merge_viewer_dbs(
     conflicts: List[str] = []
     root_taxid = "1"
 
+    # Cache virtual branch counts the same way write_viewer_sqlite() does, so
+    # a merged .fltcomp doesn't always fall back to the slow SQL-COUNT path
+    # (itself skipped entirely on databases >500MB, silently losing the
+    # "Unclassified & Excluded" branch there). Only safe to sum a source's
+    # own cached count when we're taking ALL of that source's samples with
+    # no conflicts -- a partial select_samples/exclude_samples filter or a
+    # duplicate sample_id (INSERT OR IGNORE silently drops its rows) would
+    # make a naive sum wrong, so those cases just skip the cache instead
+    # (falls back to today's SQL-scan behavior, never a wrong number).
+    _vbc_keys = ("no_hits", "em_demoted", "lca_broad", "rank_capped")
+    _merged_vbc: Dict[str, int] = {k: 0 for k in _vbc_keys}
+    _vbc_safe = True
+
     for i, src_path in enumerate(input_paths):
         src_con = sqlite3.connect(str(Path(src_path)))
         meta = dict(src_con.execute("SELECT key, value FROM meta").fetchall())
         src_samples: List[str] = json.loads(meta.get("samples", "[]"))
+        _src_samples_full = set(src_samples)
 
         if i == 0:
             root_taxid = meta.get("root_taxid", "1")
@@ -1686,9 +1700,24 @@ def merge_viewer_dbs(
                 seen_samples.add(sid)
             else:
                 conflicts.append(sid)
+                _vbc_safe = False
 
         # The set of sample IDs that passed the filter for this source DB
         active_samples: Set[str] = set(src_samples)
+
+        if active_samples != _src_samples_full:
+            _vbc_safe = False  # partial filter -- source's cached total no longer applies
+        if _vbc_safe:
+            _src_vbc_json = meta.get("virtual_branch_counts")
+            if _src_vbc_json:
+                try:
+                    _src_vbc = json.loads(_src_vbc_json)
+                    for k in _vbc_keys:
+                        _merged_vbc[k] += int(_src_vbc.get(k, 0))
+                except Exception:
+                    _vbc_safe = False
+            else:
+                _vbc_safe = False  # older source file, no cache to sum
 
         # taxon — INSERT OR IGNORE so the first DB's taxonomy wins for conflicts
         out_cur.executemany(
@@ -1791,16 +1820,19 @@ def merge_viewer_dbs(
 
         src_con.close()
 
+    _meta_inserts = [
+        ("schema_version", str(SCHEMA_VERSION)),
+        ("created_at", time.strftime("%Y-%m-%d %H:%M:%S")),
+        ("root_taxid", root_taxid),
+        ("samples", json.dumps(all_samples)),
+        ("viewer_note", f"Merged from {len(input_paths)} databases."),
+        ("merged_sources", json.dumps([str(p) for p in input_paths])),
+    ]
+    if _vbc_safe:
+        _meta_inserts.append(("virtual_branch_counts", json.dumps(_merged_vbc)))
     out_cur.executemany(
         "INSERT INTO meta(key, value) VALUES(?,?)",
-        [
-            ("schema_version", str(SCHEMA_VERSION)),
-            ("created_at", time.strftime("%Y-%m-%d %H:%M:%S")),
-            ("root_taxid", root_taxid),
-            ("samples", json.dumps(all_samples)),
-            ("viewer_note", f"Merged from {len(input_paths)} databases."),
-            ("merged_sources", json.dumps([str(p) for p in input_paths])),
-        ],
+        _meta_inserts,
     )
     out_con.commit()
     out_con.close()

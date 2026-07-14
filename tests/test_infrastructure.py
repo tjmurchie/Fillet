@@ -1407,6 +1407,101 @@ class TestViewerSqliteCoverageGaps:
         assert "sA" in result["samples"]
         assert "sB" not in result["samples"]
 
+    def test_merge_viewer_dbs_sums_cached_virtual_branch_counts(self, tmp_path):
+        """Audit finding: merge_viewer_dbs() never cached virtual_branch_counts
+        into the merged output's meta table, so a merged .fltcomp always fell
+        back to the slow SQL-COUNT scan for the "Unclassified & Excluded"
+        branch (itself skipped entirely above 500MB, silently losing that UI
+        branch). Two clean single-sample sources with no filtering/conflicts
+        must have their cached counts summed into the merged output."""
+        from fillet.viewer_sqlite import write_viewer_sqlite, merge_viewer_dbs
+        tax = _mini_tax()
+
+        a1 = ReadAssignment(
+            read_id="r1", sample_id="sA", assigned_taxid="0", assigned_name="",
+            assigned_rank="", posterior=0.0, entropy=0.0,
+            status="unclassified:no_candidate_hits", reason="",
+            n_hits_raw=0, n_hits_used=0, best_hit_taxid="", best_hit_name="",
+            best_bitscore=0.0, best_pident=0.0, best_qcov=0.0,
+            alignment_evidence_json="[]",
+        )
+        db1 = tmp_path / "a.sqlite"
+        write_viewer_sqlite(db1, tax, [a1], [])
+
+        b1 = ReadAssignment(
+            read_id="r1", sample_id="sB", assigned_taxid="0", assigned_name="",
+            assigned_rank="", posterior=0.0, entropy=0.0,
+            status="unclassified:no_candidate_hits", reason="",
+            n_hits_raw=0, n_hits_used=0, best_hit_taxid="", best_hit_name="",
+            best_bitscore=0.0, best_pident=0.0, best_qcov=0.0,
+            alignment_evidence_json="[]",
+        )
+        b2 = ReadAssignment(
+            read_id="r2", sample_id="sB", assigned_taxid="0", assigned_name="",
+            assigned_rank="", posterior=0.0, entropy=0.0,
+            status="rank_cap:unclassified", reason="",
+            n_hits_raw=0, n_hits_used=0, best_hit_taxid="", best_hit_name="",
+            best_bitscore=0.0, best_pident=0.0, best_qcov=0.0,
+            alignment_evidence_json="[]",
+        )
+        db2 = tmp_path / "b.sqlite"
+        write_viewer_sqlite(db2, tax, [b1, b2], [])
+
+        out = tmp_path / "merged.sqlite"
+        merge_viewer_dbs([db1, db2], out)
+
+        import sqlite3, json as _json
+        con = sqlite3.connect(str(out))
+        row = con.execute("SELECT value FROM meta WHERE key='virtual_branch_counts'").fetchone()
+        con.close()
+        assert row is not None, "merged output must cache virtual_branch_counts"
+        vbc = _json.loads(row[0])
+        assert vbc["no_hits"] == 2  # a1 + b1
+        assert vbc["rank_capped"] == 1  # b2
+        assert vbc["em_demoted"] == 0
+        assert vbc["lca_broad"] == 0
+
+    def test_merge_viewer_dbs_skips_vbc_cache_when_filtered(self, tmp_path):
+        """A source with a partial sample filter (select_samples/exclude_samples
+        excluding some but not all of its samples) must NOT contribute its
+        cached count -- it covers samples not actually included in the merge,
+        so summing it in would silently overcount. The merged output must
+        fall back to no cached key at all (today's existing SQL-scan path)
+        rather than write a wrong number."""
+        from fillet.viewer_sqlite import write_viewer_sqlite, merge_viewer_dbs
+        tax = _mini_tax()
+
+        a1 = ReadAssignment(
+            read_id="r1", sample_id="sA", assigned_taxid="0", assigned_name="",
+            assigned_rank="", posterior=0.0, entropy=0.0,
+            status="unclassified:no_candidate_hits", reason="",
+            n_hits_raw=0, n_hits_used=0, best_hit_taxid="", best_hit_name="",
+            best_bitscore=0.0, best_pident=0.0, best_qcov=0.0,
+            alignment_evidence_json="[]",
+        )
+        a2 = ReadAssignment(
+            read_id="r2", sample_id="sB", assigned_taxid="0", assigned_name="",
+            assigned_rank="", posterior=0.0, entropy=0.0,
+            status="unclassified:no_candidate_hits", reason="",
+            n_hits_raw=0, n_hits_used=0, best_hit_taxid="", best_hit_name="",
+            best_bitscore=0.0, best_pident=0.0, best_qcov=0.0,
+            alignment_evidence_json="[]",
+        )
+        db1 = tmp_path / "a.sqlite"
+        write_viewer_sqlite(db1, tax, [a1, a2], [])
+
+        out = tmp_path / "merged.sqlite"
+        merge_viewer_dbs([db1], out, select_samples=["sA"])  # excludes sB
+
+        import sqlite3
+        con = sqlite3.connect(str(out))
+        row = con.execute("SELECT value FROM meta WHERE key='virtual_branch_counts'").fetchone()
+        con.close()
+        assert row is None, (
+            "a partially-filtered source's cached count must not be summed in "
+            "-- it would overcount reads from the excluded sample"
+        )
+
     def test_merge_viewer_dbs_copies_deconvolution(self, tmp_path):
         """Line 679: deconvolution rows are copied when table exists in source."""
         from fillet.viewer_sqlite import write_viewer_sqlite, merge_viewer_dbs
