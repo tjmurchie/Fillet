@@ -14,6 +14,28 @@ class Taxon:
     children: List[str] = field(default_factory=list)
 
 
+class AmbiguousNameError(ValueError):
+    """Raised by Taxonomy.name_to_taxid() when a name matches more than one
+    taxid -- callers must not silently pick one, since a wrong guess here
+    would poison ground-truth resolution (same fail-loud philosophy as the
+    project's other silent-failure lessons)."""
+
+    def __init__(self, name: str, candidate_taxids: Iterable[str]):
+        candidates = sorted(candidate_taxids)
+        super().__init__(
+            f"name {name!r} matches multiple taxids ({', '.join(candidates)}) -- "
+            f"cannot resolve unambiguously"
+        )
+        self.name = name
+        self.candidate_taxids = candidates
+
+
+# name_class values in names.dmp that from_ncbi(load_synonyms=True) retains
+# alongside "scientific name" -- never mixed into Taxon.name itself, only
+# into the separate reverse-lookup index used by name_to_taxid().
+_SYNONYM_NAME_CLASSES = {"synonym", "genbank synonym", "common name"}
+
+
 class Taxonomy:
     """Small, dependency-free NCBI taxonomy helper.
 
@@ -26,6 +48,13 @@ class Taxonomy:
         self.root_taxid = str(root_taxid)
         self._lineage_cache: Dict[str, List[str]] = {}
         self._depth_cache: Dict[str, int] = {}
+        # name_to_taxid() reverse indices: lowercased name -> set of taxids.
+        # _sciname_index is lazily built from self.taxa on first use (works
+        # for any Taxonomy regardless of how it was constructed). _synonym_index
+        # is only ever populated by from_ncbi(load_synonyms=True), since
+        # synonyms aren't retained on Taxon itself.
+        self._sciname_index: Optional[Dict[str, Set[str]]] = None
+        self._synonym_index: Dict[str, Set[str]] = {}
         self._rebuild_children()
 
     def _rebuild_children(self) -> None:
@@ -38,7 +67,18 @@ class Taxonomy:
             t.children.sort(key=lambda x: (self.taxa[x].rank, self.taxa[x].name, x))
 
     @classmethod
-    def from_ncbi(cls, nodes: str | Path, names: str | Path, root_taxid: str = "1") -> "Taxonomy":
+    def from_ncbi(
+        cls, nodes: str | Path, names: str | Path, root_taxid: str = "1",
+        *, load_synonyms: bool = False,
+    ) -> "Taxonomy":
+        """Load from standard NCBI nodes.dmp/names.dmp.
+
+        *load_synonyms*: when True, also retains "synonym"/"genbank synonym"/
+        "common name" entries into a separate reverse-lookup index (never
+        into Taxon.name, which stays scientific-name-only) so name_to_taxid()
+        can match on them too. Defaults to False -- zero behavior/memory
+        change for every existing caller that doesn't need name-based lookup.
+        """
         taxa: Dict[str, Taxon] = {}
         with open(nodes, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -47,6 +87,7 @@ class Taxonomy:
                     continue
                 taxid, parent, rank = parts[0], parts[1], parts[2]
                 taxa[taxid] = Taxon(taxid=taxid, parent=parent, rank=rank, name=taxid)
+        synonyms: Dict[str, Set[str]] = {}
         with open(names, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 parts = [p.strip() for p in line.split("|")]
@@ -55,7 +96,11 @@ class Taxonomy:
                 taxid, name, _unique, name_class = parts[0], parts[1], parts[2], parts[3]
                 if name_class == "scientific name" and taxid in taxa:
                     taxa[taxid].name = name
-        return cls(taxa, root_taxid=root_taxid)
+                elif load_synonyms and name_class in _SYNONYM_NAME_CLASSES and taxid in taxa:
+                    synonyms.setdefault(name.lower(), set()).add(taxid)
+        tax = cls(taxa, root_taxid=root_taxid)
+        tax._synonym_index = synonyms
+        return tax
 
     @classmethod
     def from_tsv(cls, path: str | Path, root_taxid: str = "1") -> "Taxonomy":
@@ -188,3 +233,37 @@ class Taxonomy:
 
     def sort_deepest_first(self, taxids: Iterable[str | int]) -> List[str]:
         return sorted([str(t) for t in taxids], key=lambda x: (self.depth(x), self.name(x)), reverse=True)
+
+    def name_to_taxid(self, name: str) -> Optional[str]:
+        """Reverse lookup: scientific name (or, if loaded via
+        ``from_ncbi(load_synonyms=True)``, a synonym/common name) -> taxid.
+
+        Case-insensitive. Prefers a scientific-name match over a synonym
+        match. Returns None if nothing matches. Raises AmbiguousNameError
+        (never silently picks one) if *name* matches more than one taxid at
+        the same preference tier -- a genuine data ambiguity, not something
+        to guess through.
+        """
+        key = name.strip().lower()
+        if not key:
+            return None
+        if self._sciname_index is None:
+            index: Dict[str, Set[str]] = {}
+            for taxon in self.taxa.values():
+                # A taxon with no real scientific-name entry defaults to
+                # name==taxid (see from_ncbi/from_tsv) -- skip those so they
+                # don't spuriously "match" their own taxid string as a name.
+                if taxon.name and taxon.name != taxon.taxid:
+                    index.setdefault(taxon.name.lower(), set()).add(taxon.taxid)
+            self._sciname_index = index
+        sci_hits = self._sciname_index.get(key)
+        if sci_hits:
+            if len(sci_hits) > 1:
+                raise AmbiguousNameError(name, sci_hits)
+            return next(iter(sci_hits))
+        syn_hits = self._synonym_index.get(key)
+        if syn_hits:
+            if len(syn_hits) > 1:
+                raise AmbiguousNameError(name, syn_hits)
+            return next(iter(syn_hits))
+        return None

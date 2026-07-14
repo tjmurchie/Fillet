@@ -107,7 +107,20 @@ def add_simulation_args(p: argparse.ArgumentParser) -> None:
         "--simulation-nt-index", dest="sim_nt_index", default=None, metavar="FILE",
         help="Path to the NT accession index (nt_accession_index.tsv.gz, built by "
              "'fillet build-nt-index') used by --simulation to resolve each read's true "
-             "source accession to a taxid. Required when --simulation is set.",
+             "source accession to a taxid. At least one of this or "
+             "--simulation-ground-truth-manifest is required when --simulation is set.",
+    )
+    p.add_argument(
+        "--simulation-ground-truth-manifest", dest="sim_manifest", default=None, metavar="FILE",
+        help="Offline, index-independent alternative (or supplement) to "
+             "--simulation-nt-index: a CSV/TSV mapping simulated-read accessions to "
+             "their true taxid and/or species name, for when a simulation's original "
+             "reference accessions (e.g. WGS-contig genomes fetched directly from NCBI "
+             "at build time) have since fallen out of the current NT snapshot. Tried "
+             "AFTER the NT index, only for accessions the index couldn't resolve. "
+             "Column names are auto-detected case-insensitively (accession/acc/...; "
+             "taxid/tax_id/...; species/spp/name/...) -- see "
+             "fillet.simulation.load_ground_truth_manifest.",
     )
     p.add_argument(
         "--simulation-min-resolution-fraction", dest="sim_min_resolution_fraction",
@@ -1248,10 +1261,18 @@ Example:
                      help="Restrict to a single sample_id (only meaningful for a "
                           "multi-sample .fillet database; ignored for a TSV input, "
                           "which is always single-sample).")
-    ss.add_argument("--nt-index", required=True, dest="sim_nt_index", metavar="FILE",
+    ss.add_argument("--nt-index", dest="sim_nt_index", default=None, metavar="FILE",
                      help="Path to the NT accession index (nt_accession_index.tsv.gz, "
                           "built by 'fillet build-nt-index') used to resolve each read's "
-                          "true source accession to a taxid.")
+                          "true source accession to a taxid. At least one of this or "
+                          "--manifest is required.")
+    ss.add_argument("--manifest", dest="sim_manifest", default=None, metavar="FILE",
+                     help="Offline, index-independent alternative (or supplement) to "
+                          "--nt-index: a CSV/TSV mapping simulated-read accessions to "
+                          "their true taxid and/or species name, for when a simulation's "
+                          "original reference accessions are no longer in the current NT "
+                          "snapshot. Tried AFTER --nt-index, only for accessions it "
+                          "couldn't resolve. See fillet.simulation.load_ground_truth_manifest.")
     add_taxonomy_args(ss, required=True)
     ss.add_argument("--output", "-o", metavar="PREFIX", default=None,
                      help="Output path prefix for {PREFIX}.simulation_reads.tsv / "
@@ -1893,9 +1914,10 @@ def _run_inline_simulation_scoring(
     identical to "ran, found nothing."
     """
     sim_nt_index = getattr(args, "sim_nt_index", None)
-    if not sim_nt_index:
-        print("[Fillet] WARNING: --simulation requires --simulation-nt-index "
-              "(path to nt_accession_index.tsv.gz) -- skipping simulation scoring.",
+    sim_manifest = getattr(args, "sim_manifest", None)
+    if not sim_nt_index and not sim_manifest:
+        print("[Fillet] WARNING: --simulation requires --simulation-nt-index and/or "
+              "--simulation-ground-truth-manifest -- skipping simulation scoring.",
               file=sys.stderr)
         return None
 
@@ -1908,6 +1930,7 @@ def _run_inline_simulation_scoring(
         ground_truth = build_ground_truth_from_read_ids(
             (a.read_id for a in assignments), sim_nt_index,
             min_resolution_fraction=min_resolution_fraction,
+            manifest_path=sim_manifest, taxonomy=tax,
         )
     except ValueError as e:
         print(f"[Fillet] WARNING: --simulation scoring skipped for {args.prefix}: {e}",
@@ -1928,6 +1951,7 @@ def _run_inline_simulation_scoring(
             dropped_ground_truth = build_ground_truth_from_read_ids(
                 dedup_dropped_ids, sim_nt_index,
                 min_resolution_fraction=min_resolution_fraction,
+                manifest_path=sim_manifest, taxonomy=tax,
             )
             ground_truth.update(dropped_ground_truth)
         except (FileNotFoundError, ValueError) as e:
@@ -2750,6 +2774,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         no_supplementary_report=getattr(args, "no_supplementary_report", False),
         simulation=getattr(args, "simulation", False),
         sim_nt_index=getattr(args, "sim_nt_index", None),
+        sim_manifest=getattr(args, "sim_manifest", None),
         sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
         sim_metadata_file=getattr(args, "sim_metadata_file", None),
         no_damage_plots=getattr(args, "no_damage_plots", False),
@@ -2912,6 +2937,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
             no_supplementary_report=getattr(args, "no_supplementary_report", False),
             simulation=getattr(args, "simulation", False),
             sim_nt_index=getattr(args, "sim_nt_index", None),
+            sim_manifest=getattr(args, "sim_manifest", None),
             sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
             sim_metadata_file=getattr(args, "sim_metadata_file", None),
             no_damage_plots=getattr(args, "no_damage_plots", False),
@@ -3262,6 +3288,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         no_supplementary_report=getattr(args, "no_supplementary_report", False),
         simulation=getattr(args, "simulation", False),
         sim_nt_index=getattr(args, "sim_nt_index", None),
+        sim_manifest=getattr(args, "sim_manifest", None),
         sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
         sim_metadata_file=getattr(args, "sim_metadata_file", None),
         no_damage_plots=getattr(args, "no_damage_plots", False),
@@ -3603,10 +3630,20 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
         print(f"Error: no read assignments found in {input_path}{sample_note}.", file=sys.stderr)
         return 1
 
+    sim_manifest = getattr(args, "sim_manifest", None)
+    if not args.sim_nt_index and not sim_manifest:
+        print("Error: at least one of --nt-index or --manifest is required.", file=sys.stderr)
+        return 1
+
+    # Loaded before ground-truth resolution (not after, as this used to be)
+    # so it can be passed in for the manifest's species-name fallback tier.
+    taxonomy = _load_tax(args)
+
     try:
         ground_truth = build_ground_truth_from_read_ids(
             called_taxids.keys(), args.sim_nt_index,
             min_resolution_fraction=args.sim_min_resolution_fraction,
+            manifest_path=sim_manifest, taxonomy=taxonomy,
         )
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -3623,12 +3660,12 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
             ground_truth.update(build_ground_truth_from_read_ids(
                 dedup_dropped_ids, args.sim_nt_index,
                 min_resolution_fraction=args.sim_min_resolution_fraction,
+                manifest_path=sim_manifest, taxonomy=taxonomy,
             ))
         except (FileNotFoundError, ValueError) as e:
             print(f"Error: --dedup-dropped-file: {e}", file=sys.stderr)
             return 1
 
-    taxonomy = _load_tax(args)
     result = score_simulation(ground_truth, called_taxids, taxonomy, dedup_dropped_ids=dedup_dropped_ids)
 
     out_prefix = Path(args.output) if getattr(args, "output", None) else input_path.with_suffix("")

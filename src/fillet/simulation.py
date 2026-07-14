@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .io import open_text
-from .taxonomy import Taxonomy
+from .taxonomy import AmbiguousNameError, Taxonomy
 
 
 # ── Category vocabulary ─────────────────────────────────────────────────────
@@ -169,31 +169,198 @@ def resolve_accessions_to_taxid(
     return resolved
 
 
+# ── Ground-truth manifest (offline, index-independent resolution) ──────────
+
+# Header aliases (matched case-insensitively) recognized when auto-detecting
+# a ground-truth manifest's columns. The "accession"/"spp"/"taxid" literal
+# names match an existing real-world manifest (a simulation panel's own
+# provenance CSV) with no reformatting required.
+_MANIFEST_ACCESSION_ALIASES = frozenset({
+    "accession", "acc", "accession.version", "accver", "sequence_id", "seqid", "seq_id",
+})
+_MANIFEST_TAXID_ALIASES = frozenset({
+    "taxid", "tax_id", "taxonomy_id", "ncbi_taxid", "taxonid",
+})
+_MANIFEST_SPECIES_ALIASES = frozenset({
+    "spp", "species", "name", "scientific_name", "sci_name", "organism", "taxon", "taxon_name",
+})
+
+
+@dataclass
+class GroundTruthManifest:
+    """A loaded ground-truth manifest: per-accession (taxid, species_name)
+    pairs, dual-keyed by full and version-stripped accession (mirrors
+    resolve_accessions_to_taxid's own version-tolerant matching)."""
+    entries: Dict[str, Tuple[Optional[str], Optional[str]]] = field(default_factory=dict)
+
+
+def load_ground_truth_manifest(path: str | Path) -> GroundTruthManifest:
+    """Load a ground-truth manifest (CSV or TSV) mapping simulated-read
+    accessions to their true taxid and/or species name -- an offline,
+    index-independent alternative to nt_accession_index.tsv.gz for when a
+    simulation's original reference accessions have since fallen out of the
+    current NT snapshot (e.g. WGS-contig accessions fetched directly from
+    NCBI at simulation-build time, before the reference database was last
+    refreshed). Column names are matched case-insensitively against a small
+    alias set, so e.g. a CSV with literal headers "accession,spp,taxid" is
+    read as-is with no reformatting.
+
+    Fails loud (ValueError) on: no accession column found; more than one
+    column matching the same role (ambiguous header); neither a taxid nor a
+    species-name column found; a row with no accession value; a row with an
+    accession but neither a taxid nor a species name.
+    """
+    path = Path(path)
+    with open_text(path) as fh:
+        text = fh.read()
+    if not text.strip():
+        raise ValueError(f"{path}: empty ground-truth manifest file")
+    lines = text.splitlines()
+    # A ".csv"-named file with tab-delimited content (or the reverse) is
+    # sniffed from the header line rather than trusted blindly from the
+    # extension alone.
+    delimiter = "\t" if path.suffix.lower() in (".tsv", ".tab") else ","
+    if "\t" in lines[0] and delimiter == ",":
+        delimiter = "\t"
+    reader = csv.DictReader(lines, delimiter=delimiter)
+    if not reader.fieldnames:
+        raise ValueError(f"{path}: no header row found")
+
+    def _find_role(aliases: frozenset) -> Optional[str]:
+        matches = [h for h in reader.fieldnames if h.strip().lower() in aliases]
+        if len(matches) > 1:
+            raise ValueError(
+                f"{path}: ambiguous header -- columns {matches} all match the same role"
+            )
+        return matches[0] if matches else None
+
+    acc_col = _find_role(_MANIFEST_ACCESSION_ALIASES)
+    if acc_col is None:
+        raise ValueError(
+            f"{path}: no accession column found (looked for one of "
+            f"{sorted(_MANIFEST_ACCESSION_ALIASES)} in header {reader.fieldnames})"
+        )
+    taxid_col = _find_role(_MANIFEST_TAXID_ALIASES)
+    species_col = _find_role(_MANIFEST_SPECIES_ALIASES)
+    if taxid_col is None and species_col is None:
+        raise ValueError(
+            f"{path}: neither a taxid nor a species-name column found in header "
+            f"{reader.fieldnames} -- need at least one to resolve ground truth"
+        )
+
+    manifest = GroundTruthManifest()
+    for lineno, row in enumerate(reader, start=2):  # header is line 1
+        acc = (row.get(acc_col) or "").strip()
+        if not acc:
+            raise ValueError(f"{path}:{lineno}: row has no accession value")
+        taxid = (row.get(taxid_col) or "").strip() if taxid_col else ""
+        species = (row.get(species_col) or "").strip() if species_col else ""
+        if not taxid and not species:
+            raise ValueError(
+                f"{path}:{lineno}: accession {acc!r} has neither a taxid nor a "
+                f"species name -- cannot resolve ground truth for this row"
+            )
+        pair = (taxid or None, species or None)
+        manifest.entries[acc] = pair
+        manifest.entries.setdefault(acc.split(".", 1)[0], pair)
+    return manifest
+
+
+def resolve_accessions_via_manifest(
+    accessions: Iterable[str],
+    manifest: GroundTruthManifest,
+    taxonomy: Optional[Taxonomy] = None,
+) -> Dict[str, str]:
+    """Resolve accessions to taxids via a loaded ground-truth manifest.
+
+    For each accession: use the manifest's own taxid directly if present
+    (and, when *taxonomy* is supplied, still a real taxid in it -- guards
+    against a manifest taxid merged/deleted in a newer taxonomy dump); else
+    fall back to resolving the manifest's species name via
+    ``Taxonomy.name_to_taxid()`` (requires *taxonomy*). An accession absent
+    from the manifest, or one that can't be resolved either way, is simply
+    omitted from the result (same contract as ``resolve_accessions_to_taxid``).
+
+    Ambiguous species-name matches are collected across the whole call and
+    raised together as one ``ValueError`` at the end (not on the first hit),
+    so a large manifest reports every problem name at once.
+    """
+    resolved: Dict[str, str] = {}
+    ambiguous: Dict[str, List[str]] = {}
+    for acc in accessions:
+        pair = manifest.entries.get(acc) or manifest.entries.get(acc.split(".", 1)[0])
+        if pair is None:
+            continue
+        taxid, species = pair
+        if taxid and (taxonomy is None or taxonomy.exists(taxid)):
+            resolved[acc] = taxid
+            continue
+        if species and taxonomy is not None:
+            try:
+                name_taxid = taxonomy.name_to_taxid(species)
+            except AmbiguousNameError as exc:
+                ambiguous[species] = exc.candidate_taxids
+                continue
+            if name_taxid:
+                resolved[acc] = name_taxid
+    if ambiguous:
+        details = "; ".join(f"{name!r} -> {cands}" for name, cands in sorted(ambiguous.items()))
+        raise ValueError(
+            f"ground-truth manifest: {len(ambiguous)} species name(s) resolved "
+            f"ambiguously via taxonomy and could not be used: {details}"
+        )
+    return resolved
+
+
 def _ground_truth_from_read_accessions(
     read_accessions: Dict[str, str],
-    nt_accession_index_path: str | Path,
+    nt_accession_index_path: Optional[str | Path],
     min_resolution_fraction: float,
     source_desc: str,
+    manifest_path: Optional[str | Path] = None,
+    taxonomy: Optional[Taxonomy] = None,
 ) -> Dict[str, str]:
-    """Shared resolve + fail-loud-check step for both ground-truth builders below."""
+    """Shared resolve + fail-loud-check step for both ground-truth builders below.
+
+    Tries the NT accession index first (fast, exact match for still-current
+    accessions), then resolves any remaining unresolved accessions via a
+    ground-truth manifest if one is supplied, and checks the resolution
+    threshold against the union of both. At least one of
+    *nt_accession_index_path*/*manifest_path* must be given.
+    """
     if not read_accessions:
         raise ValueError(
             f"{source_desc}: no read headers matched the ART/gargammel simulated-read "
             f"header convention ('<accession>:<strand>:<start>:<end>:.../<mate>') — "
             f"--simulation mode requires reads simulated in this format."
         )
+    if not nt_accession_index_path and not manifest_path:
+        raise ValueError(
+            f"{source_desc}: no ground-truth resolution source supplied -- need at "
+            f"least one of an NT accession index or a ground-truth manifest."
+        )
 
     unique_accessions = set(read_accessions.values())
-    acc_to_taxid = resolve_accessions_to_taxid(unique_accessions, nt_accession_index_path)
+    acc_to_taxid: Dict[str, str] = {}
+    sources_tried: List[str] = []
+    if nt_accession_index_path:
+        acc_to_taxid.update(resolve_accessions_to_taxid(unique_accessions, nt_accession_index_path))
+        sources_tried.append(f"NT index ({nt_accession_index_path})")
+    if manifest_path:
+        remaining = unique_accessions - set(acc_to_taxid)
+        if remaining:
+            manifest = load_ground_truth_manifest(manifest_path)
+            acc_to_taxid.update(resolve_accessions_via_manifest(remaining, manifest, taxonomy))
+        sources_tried.append(f"manifest ({manifest_path})")
 
     resolved_fraction = len(acc_to_taxid) / len(unique_accessions)
     if resolved_fraction < min_resolution_fraction:
         raise ValueError(
             f"{source_desc}: only {len(acc_to_taxid)}/{len(unique_accessions)} "
             f"({resolved_fraction:.0%}) of read-header accessions resolved to a taxid "
-            f"via {nt_accession_index_path} — refusing to build ground truth from a "
-            f"mostly-unresolved accession set. Check the accession index is current "
-            f"and covers these references."
+            f"via {' + '.join(sources_tried)} — refusing to build ground truth from a "
+            f"mostly-unresolved accession set. Check the accession index/manifest is "
+            f"current and covers these references."
         )
 
     return {
@@ -205,8 +372,10 @@ def _ground_truth_from_read_accessions(
 
 def build_ground_truth_from_reads(
     query_path: str | Path,
-    nt_accession_index_path: str | Path,
+    nt_accession_index_path: Optional[str | Path] = None,
     min_resolution_fraction: float = 0.5,
+    manifest_path: Optional[str | Path] = None,
+    taxonomy: Optional[Taxonomy] = None,
 ) -> Dict[str, str]:
     """Parse every read ID in *query_path* (a FASTA/FASTQ file) and resolve it
     to a true taxid.
@@ -222,8 +391,9 @@ def build_ground_truth_from_reads(
     own hard-won UniqWeight lesson: a ground-truth/weighting feature that
     silently produces near-empty or wrong data is worse than one that refuses
     to run) if no header matches the ART/gargammel accession convention at
-    all, or if fewer than *min_resolution_fraction* of the accessions found
-    resolve to a taxid via the accession index.
+    all, if neither *nt_accession_index_path* nor *manifest_path* is given,
+    or if fewer than *min_resolution_fraction* of the accessions found
+    resolve to a taxid via whichever source(s) are supplied.
     """
     read_accessions: Dict[str, str] = {}
     for read_id in iter_read_ids(query_path):
@@ -232,13 +402,16 @@ def build_ground_truth_from_reads(
             read_accessions[read_id] = acc
     return _ground_truth_from_read_accessions(
         read_accessions, nt_accession_index_path, min_resolution_fraction, str(query_path),
+        manifest_path=manifest_path, taxonomy=taxonomy,
     )
 
 
 def build_ground_truth_from_read_ids(
     read_ids: Iterable[str],
-    nt_accession_index_path: str | Path,
+    nt_accession_index_path: Optional[str | Path] = None,
     min_resolution_fraction: float = 0.5,
+    manifest_path: Optional[str | Path] = None,
+    taxonomy: Optional[Taxonomy] = None,
 ) -> Dict[str, str]:
     """Resolve ground truth directly from already-known read IDs (e.g. the
     ``read_id`` field of Fillet's own ``ReadAssignment`` records), with no
@@ -252,6 +425,11 @@ def build_ground_truth_from_read_ids(
     just to recover ground truth. This is the entry point ``--simulation``
     mode uses inline during a normal pipeline run; :func:`build_ground_truth_from_reads`
     (file-based) is for scoring reads that never reached classification at all.
+
+    *manifest_path*/*taxonomy*: optional ground-truth manifest fallback (see
+    :func:`load_ground_truth_manifest`) for accessions the NT index doesn't
+    cover. At least one of *nt_accession_index_path*/*manifest_path* must be
+    given.
     """
     read_accessions: Dict[str, str] = {}
     for read_id in read_ids:
@@ -260,6 +438,7 @@ def build_ground_truth_from_read_ids(
             read_accessions[read_id] = acc
     return _ground_truth_from_read_accessions(
         read_accessions, nt_accession_index_path, min_resolution_fraction, "read IDs",
+        manifest_path=manifest_path, taxonomy=taxonomy,
     )
 
 

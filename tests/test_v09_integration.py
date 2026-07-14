@@ -434,6 +434,37 @@ class TestScoreSimulationIntegration:
         from fillet.cli import cmd_score_simulation
         assert cmd_score_simulation(args) == 1
 
+    def test_neither_nt_index_nor_manifest_returns_error(self, tmp_path):
+        """--nt-index used to be required=True at the argparse level; now
+        that a manifest is an equally-valid alternative, cmd_score_simulation
+        itself must enforce at-least-one-of rather than silently proceeding
+        with no resolution source at all."""
+        ra_tsv = tmp_path / "S1.read_assignments.tsv"
+        self._write_read_assignments_tsv(ra_tsv)
+        args = self._base_args(tmp_path, input=str(ra_tsv), sim_nt_index=None, sim_manifest=None)
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 1
+
+    def test_manifest_alone_no_nt_index_resolves_ground_truth(self, tmp_path):
+        """The actual new capability: a manifest alone (no NT index at all)
+        is sufficient to score a run, for accessions the current NT
+        snapshot no longer covers."""
+        ra_tsv = tmp_path / "S1.read_assignments.tsv"
+        self._write_read_assignments_tsv(ra_tsv)
+        manifest = tmp_path / "manifest.csv"
+        manifest.write_text(
+            "accession,taxid\nNC_1.1,9606\nNC_2.1,10090\n", encoding="utf-8",
+        )
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+        args = self._base_args(tmp_path, input=str(ra_tsv), sim_nt_index=None,
+                                sim_manifest=str(manifest), taxonomy_tsv=str(tax_tsv))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 0
+        reads_out = tmp_path / "S1.read_assignments.simulation_reads.tsv"
+        assert reads_out.exists()
+        assert "TP_exact" in reads_out.read_text()
+
     def test_low_resolution_rate_returns_error_not_garbage_output(self, tmp_path):
         # accessions in read headers don't exist in the (empty-of-matches) index
         ra_tsv = tmp_path / "S1.read_assignments.tsv"
@@ -755,11 +786,13 @@ class TestSimulationCliFlagParsing:
         ns = parser.parse_args([
             subcmd, *extra,
             "--simulation", "--simulation-nt-index", "idx.tsv.gz",
+            "--simulation-ground-truth-manifest", "manifest.csv",
             "--simulation-min-resolution-fraction", "0.7",
             "--simulation-metadata", "meta.tsv",
         ])
         assert ns.simulation is True
         assert ns.sim_nt_index == "idx.tsv.gz"
+        assert ns.sim_manifest == "manifest.csv"
         assert ns.sim_min_resolution_fraction == 0.7
         assert ns.sim_metadata_file == "meta.tsv"
 
@@ -769,6 +802,7 @@ class TestSimulationCliFlagParsing:
         ns = parser.parse_args(["classify", "--input", "x", "--outdir", "y", "--nodes", "z", "--names", "w"])
         assert ns.simulation is False
         assert ns.sim_nt_index is None
+        assert ns.sim_manifest is None
         assert ns.sim_min_resolution_fraction == 0.5
         assert ns.sim_metadata_file is None
 
@@ -780,6 +814,21 @@ class TestSimulationCliFlagParsing:
             "--taxonomy-tsv", "tax.tsv", "--simulation-metadata", "meta.tsv",
         ])
         assert ns.sim_metadata_file == "meta.tsv"
+
+    def test_score_simulation_has_manifest_flag_and_nt_index_is_optional(self):
+        """--nt-index used to be required=True; a ground-truth manifest is
+        now an equally-valid alternative resolution source, so parsing
+        --manifest alone (with no --nt-index at all) must succeed at the
+        argparse level -- cmd_score_simulation itself enforces the real
+        at-least-one-of-{--nt-index,--manifest} requirement."""
+        from fillet.cli import build_parser
+        parser = build_parser()
+        ns = parser.parse_args([
+            "score-simulation", "in.tsv", "--manifest", "manifest.csv",
+            "--taxonomy-tsv", "tax.tsv",
+        ])
+        assert ns.sim_manifest == "manifest.csv"
+        assert ns.sim_nt_index is None
 
     def test_cli_forwards_sim_metadata_file_to_each_pipeline_entry_point(self):
         """cmd_batch/cmd_metagenome/cmd_batch_metagenome must each forward
@@ -811,6 +860,37 @@ class TestSimulationCliFlagParsing:
             assert "sim_metadata_file" in kwarg_names, (
                 f"{call.func.id} call at cli.py:{call.lineno} is missing "
                 "sim_metadata_file=getattr(args, \"sim_metadata_file\", None)"
+            )
+
+    def test_cli_forwards_sim_manifest_to_each_pipeline_entry_point(self):
+        """Same forwarding-gap regression class as sim_metadata_file above,
+        checked up front this time rather than after the fact: cmd_batch/
+        cmd_metagenome/cmd_batch_metagenome must each pass
+        sim_manifest=getattr(args, "sim_manifest", None) into their
+        respective run_*_pipeline(...) call, or --simulation-ground-truth-
+        manifest would be silently inert everywhere except direct
+        `fillet classify` use."""
+        import ast
+        import inspect
+        import fillet.cli as cli_mod
+
+        source = inspect.getsource(cli_mod)
+        tree = ast.parse(source)
+        target_fns = {"run_batch_pipeline", "run_metagenome_pipeline", "run_batch_metagenome_pipeline"}
+        call_sites = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in target_fns
+        ]
+        assert len(call_sites) >= 3, (
+            f"expected >=3 pipeline-entry-point call sites in cli.py, found {len(call_sites)}"
+        )
+        for call in call_sites:
+            kwarg_names = {kw.arg for kw in call.keywords}
+            assert "sim_manifest" in kwarg_names, (
+                f"{call.func.id} call at cli.py:{call.lineno} is missing "
+                "sim_manifest=getattr(args, \"sim_manifest\", None)"
             )
 
 

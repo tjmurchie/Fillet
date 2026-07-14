@@ -11,6 +11,7 @@ import pytest
 
 from fillet.simulation import (
     SIMULATION_METADATA_FIELDS,
+    GroundTruthManifest,
     SimCategory,
     TP_LIKE_CATEGORIES,
     build_ground_truth_from_read_ids,
@@ -20,17 +21,19 @@ from fillet.simulation import (
     load_called_taxids_from_fillet_db,
     load_called_taxids_from_read_assignments,
     load_dedup_dropped_ids,
+    load_ground_truth_manifest,
     parse_accession_from_read_id,
     parse_simulation_metadata_file,
     read_scores_to_rows,
     resolve_accessions_to_taxid,
+    resolve_accessions_via_manifest,
     score_reads,
     score_simulation,
     simulation_metadata_to_rows,
     summarize_by_true_taxon,
     taxon_summaries_to_rows,
 )
-from fillet.taxonomy import Taxon, Taxonomy
+from fillet.taxonomy import AmbiguousNameError, Taxon, Taxonomy
 
 
 # ── Shared synthetic taxonomy fixture ───────────────────────────────────────
@@ -276,6 +279,205 @@ class TestBuildGroundTruthFromReadIds:
         from_file = build_ground_truth_from_reads(reads, idx)
         from_ids = build_ground_truth_from_read_ids(["NC_1.1:+:1:2:a/1", "NC_2.1:+:5:6:c/1"], idx)
         assert from_file == from_ids
+
+
+class TestLoadGroundTruthManifest:
+    """The offline, index-independent alternative to nt_accession_index.tsv.gz
+    -- for simulations whose original accessions (e.g. WGS-contig genomes
+    fetched directly from NCBI at build time) have since fallen out of the
+    current NT snapshot."""
+
+    def test_reads_the_real_yukon_manifest_column_shape(self, tmp_path):
+        """accession,spp,sim_tax_path,taxid -- the real shape of the
+        provenance CSV this feature was built to unblock. sim_tax_path
+        matches no alias and is correctly ignored."""
+        p = tmp_path / "manifest.csv"
+        p.write_text(
+            "accession,spp,sim_tax_path,taxid\n"
+            "JBBKVL010000348.1,Janthinobacterium svalbardensis,NCBI;Bacteria;...,368607\n"
+            "CP047234.1,Bacillus amyloliquefaciens,NCBI;Bacteria;...,1390\n",
+            encoding="utf-8",
+        )
+        manifest = load_ground_truth_manifest(p)
+        assert manifest.entries["JBBKVL010000348.1"] == ("368607", "Janthinobacterium svalbardensis")
+        assert manifest.entries["CP047234.1"] == ("1390", "Bacillus amyloliquefaciens")
+
+    def test_tsv_with_alias_headers(self, tmp_path):
+        p = tmp_path / "manifest.tsv"
+        p.write_text("acc\ttax_id\tspecies\nNC_1.1\t111\tSomething sp.\n", encoding="utf-8")
+        manifest = load_ground_truth_manifest(p)
+        assert manifest.entries["NC_1.1"] == ("111", "Something sp.")
+
+    def test_content_sniffed_when_extension_disagrees(self, tmp_path):
+        """A .csv-named file with tab-delimited content is sniffed from the
+        header line rather than trusted blindly from the extension."""
+        p = tmp_path / "manifest.csv"
+        p.write_text("accession\ttaxid\nNC_1.1\t111\n", encoding="utf-8")
+        manifest = load_ground_truth_manifest(p)
+        assert manifest.entries["NC_1.1"] == ("111", None)
+
+    def test_version_stripped_key_also_present(self, tmp_path):
+        p = tmp_path / "manifest.csv"
+        p.write_text("accession,taxid\nNC_1.5,111\n", encoding="utf-8")
+        manifest = load_ground_truth_manifest(p)
+        assert manifest.entries["NC_1.5"] == ("111", None)
+        assert manifest.entries["NC_1"] == ("111", None)
+
+    def test_species_only_row_no_taxid_column(self, tmp_path):
+        p = tmp_path / "manifest.csv"
+        p.write_text("accession,spp\nNC_1.1,Urocitellus parryii\n", encoding="utf-8")
+        manifest = load_ground_truth_manifest(p)
+        assert manifest.entries["NC_1.1"] == (None, "Urocitellus parryii")
+
+    def test_no_accession_column_raises(self, tmp_path):
+        p = tmp_path / "manifest.csv"
+        p.write_text("taxid,spp\n111,Something\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="no accession column"):
+            load_ground_truth_manifest(p)
+
+    def test_neither_taxid_nor_species_column_raises(self, tmp_path):
+        p = tmp_path / "manifest.csv"
+        p.write_text("accession,sim_tax_path\nNC_1.1,NCBI;...\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="neither a taxid nor a species-name column"):
+            load_ground_truth_manifest(p)
+
+    def test_ambiguous_header_raises(self, tmp_path):
+        p = tmp_path / "manifest.csv"
+        p.write_text("accession,acc,taxid\nNC_1.1,NC_1.1,111\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="ambiguous header"):
+            load_ground_truth_manifest(p)
+
+    def test_row_missing_accession_value_raises_with_line_number(self, tmp_path):
+        p = tmp_path / "manifest.csv"
+        p.write_text("accession,taxid\n,111\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=r"manifest\.csv:2: row has no accession value"):
+            load_ground_truth_manifest(p)
+
+    def test_row_missing_both_taxid_and_species_raises(self, tmp_path):
+        p = tmp_path / "manifest.csv"
+        p.write_text("accession,taxid,spp\nNC_1.1,,\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="neither a taxid nor a"):
+            load_ground_truth_manifest(p)
+
+    def test_empty_file_raises(self, tmp_path):
+        p = tmp_path / "manifest.csv"
+        p.write_text("", encoding="utf-8")
+        with pytest.raises(ValueError, match="empty ground-truth manifest"):
+            load_ground_truth_manifest(p)
+
+
+class TestResolveAccessionsViaManifest:
+    def _manifest(self, tmp_path, rows):
+        p = tmp_path / "manifest.csv"
+        text = "accession,taxid,spp\n" + "\n".join(",".join(r) for r in rows) + "\n"
+        p.write_text(text, encoding="utf-8")
+        return load_ground_truth_manifest(p)
+
+    def test_resolves_via_taxid_when_no_taxonomy_supplied(self, tmp_path):
+        manifest = self._manifest(tmp_path, [("NC_1.1", "111", "Species A")])
+        result = resolve_accessions_via_manifest(["NC_1.1"], manifest)
+        assert result == {"NC_1.1": "111"}
+
+    def test_falls_back_to_species_name_when_taxid_missing(self, tmp_path):
+        manifest = self._manifest(tmp_path, [("NC_1.1", "", "Species A")])
+        tax = Taxonomy({"1": Taxon("1", "1", "no rank", "root"), "999": Taxon("999", "1", "species", "Species A")})
+        result = resolve_accessions_via_manifest(["NC_1.1"], manifest, taxonomy=tax)
+        assert result == {"NC_1.1": "999"}
+
+    def test_falls_back_to_species_name_when_manifest_taxid_no_longer_exists(self, tmp_path):
+        """The manifest's own taxid was merged/deleted in a newer taxonomy
+        dump -- name resolution repairs it rather than using a dead taxid."""
+        manifest = self._manifest(tmp_path, [("NC_1.1", "12345_does_not_exist", "Species A")])
+        tax = Taxonomy({"1": Taxon("1", "1", "no rank", "root"), "999": Taxon("999", "1", "species", "Species A")})
+        result = resolve_accessions_via_manifest(["NC_1.1"], manifest, taxonomy=tax)
+        assert result == {"NC_1.1": "999"}
+
+    def test_accession_absent_from_manifest_simply_omitted(self, tmp_path):
+        manifest = self._manifest(tmp_path, [("NC_1.1", "111", "Species A")])
+        result = resolve_accessions_via_manifest(["NC_9999.1"], manifest)
+        assert result == {}
+
+    def test_version_stripped_match(self, tmp_path):
+        manifest = self._manifest(tmp_path, [("NC_1.5", "111", "Species A")])
+        result = resolve_accessions_via_manifest(["NC_1.9"], manifest)
+        assert result == {"NC_1.9": "111"}
+
+    def test_ambiguous_species_name_raises_aggregated_across_whole_call(self, tmp_path):
+        manifest = self._manifest(tmp_path, [
+            ("NC_1.1", "", "Shared name"),
+            ("NC_2.1", "", "Shared name"),
+        ])
+        tax = Taxonomy({
+            "1": Taxon("1", "1", "no rank", "root"),
+            "10": Taxon("10", "1", "species", "Shared name"),
+            "20": Taxon("20", "1", "species", "Shared name"),
+        })
+        with pytest.raises(ValueError, match="ambiguously"):
+            resolve_accessions_via_manifest(["NC_1.1", "NC_2.1"], manifest, taxonomy=tax)
+
+
+class TestGroundTruthComposedResolution:
+    """_ground_truth_from_read_accessions (exercised via the public builders):
+    NT-index-first, manifest-backfill-for-the-remainder, union against the
+    resolution threshold -- the actual fix for simulations whose accessions
+    the current NT index doesn't cover."""
+
+    def _index(self, tmp_path, rows):
+        p = tmp_path / "idx.tsv.gz"
+        with gzip.open(p, "wt") as fh:
+            for row in rows:
+                fh.write("\t".join(row) + "\n")
+        return p
+
+    def _manifest(self, tmp_path, rows):
+        p = tmp_path / "manifest.csv"
+        text = "accession,taxid\n" + "\n".join(f"{a},{t}" for a, t in rows) + "\n"
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_manifest_backfills_what_the_index_cannot_resolve(self, tmp_path):
+        """The actual bug this closes: accessions the index doesn't cover
+        (simulated from genomes since removed from NT) resolve via the
+        manifest instead, rather than failing the whole run."""
+        idx = self._index(tmp_path, [("NC_1.1", "111", "10", "a")])
+        manifest = self._manifest(tmp_path, [("JBBKVL010000348.1", "368607")])
+        gt = build_ground_truth_from_read_ids(
+            ["NC_1.1:+:1:2:a/1", "JBBKVL010000348.1:+:1:2:a/1"],
+            nt_accession_index_path=idx, manifest_path=manifest,
+        )
+        assert gt == {"NC_1.1:+:1:2:a/1": "111", "JBBKVL010000348.1:+:1:2:a/1": "368607"}
+
+    def test_manifest_only_no_index_at_all(self, tmp_path):
+        manifest = self._manifest(tmp_path, [("JBBKVL010000348.1", "368607")])
+        gt = build_ground_truth_from_read_ids(
+            ["JBBKVL010000348.1:+:1:2:a/1"], manifest_path=manifest,
+        )
+        assert gt == {"JBBKVL010000348.1:+:1:2:a/1": "368607"}
+
+    def test_neither_source_supplied_raises(self, tmp_path):
+        with pytest.raises(ValueError, match="no ground-truth resolution source"):
+            build_ground_truth_from_read_ids(["NC_1.1:+:1:2:a/1"])
+
+    def test_index_alone_insufficient_but_union_with_manifest_passes_threshold(self, tmp_path):
+        """Reproduces the actual stuck-dataset shape: an index that resolves
+        far too little alone (below threshold) is rescued by the manifest
+        covering the rest, so the union clears min_resolution_fraction."""
+        idx = self._index(tmp_path, [("NC_1.1", "111", "10", "a")])  # 1/3 alone -> below 0.5
+        manifest = self._manifest(tmp_path, [("NC_2.1", "222"), ("NC_3.1", "333")])
+        gt = build_ground_truth_from_read_ids(
+            ["NC_1.1:+:1:2:a/1", "NC_2.1:+:1:2:a/1", "NC_3.1:+:1:2:a/1"],
+            nt_accession_index_path=idx, manifest_path=manifest, min_resolution_fraction=0.5,
+        )
+        assert gt == {"NC_1.1:+:1:2:a/1": "111", "NC_2.1:+:1:2:a/1": "222", "NC_3.1:+:1:2:a/1": "333"}
+
+    def test_below_threshold_even_with_both_sources_still_raises(self, tmp_path):
+        idx = self._index(tmp_path, [("NC_1.1", "111", "10", "a")])
+        manifest = self._manifest(tmp_path, [("NC_2.1", "222")])
+        with pytest.raises(ValueError, match="refusing to build ground truth"):
+            build_ground_truth_from_read_ids(
+                ["NC_1.1:+:1:2:a/1", "NC_2.1:+:1:2:a/1", "NC_3.1:+:1:2:a/1", "NC_4.1:+:1:2:a/1"],
+                nt_accession_index_path=idx, manifest_path=manifest, min_resolution_fraction=0.9,
+            )
 
 
 # ── categorize_call ──────────────────────────────────────────────────────────
