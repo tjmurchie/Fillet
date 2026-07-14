@@ -272,6 +272,20 @@ def load_batch_metadata(path: str | Path) -> List[Dict[str, Any]]:
                                 row.get("is_control", "FALSE"),
                                 row.get("control_type", "")
                             )),
+
+            # Per-sample stage overrides (pipeline/TUI unification Phase C) --
+            # let a batch row jump into a later pipeline stage for that one
+            # library, e.g. to resume after a partial run or reclassify from
+            # an existing MAF without re-screening/re-aligning. All optional;
+            # a row with none of these behaves exactly as before this feature.
+            "from_stage": row.get("from_stage", "").strip().lower() or None,
+            "maf_path": row.get("maf_path", "").strip() or None,
+            "taxid_file": row.get("taxid_file", "").strip() or None,
+            "last_db_prefix": row.get("last_db_prefix", "").strip() or None,
+            "skip_build_db": (
+                _normalise_bool(row["skip_build_db"])
+                if row.get("skip_build_db", "").strip() else None
+            ),
         }
 
         # Derive material_category if not explicit

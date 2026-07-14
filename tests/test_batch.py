@@ -342,6 +342,224 @@ class TestBatchmetaNewColumns:
         assert any("unknown sample_type" in e for e in errors)
 
 
+class TestBatchmetaStageOverrideColumns:
+    """Pipeline/TUI unification Phase C: from_stage/maf_path/taxid_file/
+    last_db_prefix/skip_build_db are new optional TSV columns, letting a
+    real `fillet batch` row jump into a later pipeline stage for that one
+    library -- previously only reachable per-sample in-memory (e.g. from
+    `fillet metagenome`'s CLI flags), never from a metadata sheet."""
+
+    def _make_row(self, **kwargs):
+        base = {
+            "library_id": "L1", "sample_id": "S1", "batch_id": "",
+            "platform": "NextSeq1000", "sequencing_type": "PE",
+            "library_type": "shotgun", "r1_path": "", "r2_path": "",
+            "sample_age_type": "ancient", "material_type": "sediment",
+            "material_category": "", "is_control": "FALSE", "control_type": "",
+            "age_bp": "", "age_uncertainty": "", "site_name": "", "context": "",
+            "latitude": "", "longitude": "", "country": "", "region": "",
+            "group": "", "notes": "", "include": "TRUE",
+        }
+        base.update(kwargs)
+        return base
+
+    def _load_row(self, tmp_path, **kwargs):
+        import csv
+        row = self._make_row(**kwargs)
+        tsv = tmp_path / "meta.tsv"
+        with open(tsv, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(row.keys()), delimiter="\t")
+            w.writeheader()
+            w.writerow(row)
+        from fillet.batchmeta import load_batch_metadata
+        samples = load_batch_metadata(tsv)
+        assert len(samples) == 1
+        return samples[0]
+
+    def test_all_5_columns_absent_default_to_none(self, tmp_path):
+        s = self._load_row(tmp_path)
+        assert s["from_stage"] is None
+        assert s["maf_path"] is None
+        assert s["taxid_file"] is None
+        assert s["last_db_prefix"] is None
+        assert s["skip_build_db"] is None
+
+    def test_from_stage_parsed_lowercased(self, tmp_path):
+        s = self._load_row(tmp_path, from_stage="Classify")
+        assert s["from_stage"] == "classify"
+
+    def test_maf_path_and_taxid_file_and_last_db_prefix_parsed(self, tmp_path):
+        s = self._load_row(
+            tmp_path, maf_path="/x/y.maf", taxid_file="/x/taxids.txt",
+            last_db_prefix="/x/db/prefix",
+        )
+        assert s["maf_path"] == "/x/y.maf"
+        assert s["taxid_file"] == "/x/taxids.txt"
+        assert s["last_db_prefix"] == "/x/db/prefix"
+
+    def test_skip_build_db_true(self, tmp_path):
+        s = self._load_row(tmp_path, skip_build_db="TRUE")
+        assert s["skip_build_db"] is True
+
+    def test_skip_build_db_false_explicit(self, tmp_path):
+        s = self._load_row(tmp_path, skip_build_db="FALSE")
+        assert s["skip_build_db"] is False
+
+    def test_skip_build_db_blank_is_none_not_false(self, tmp_path):
+        """Blank must stay None (falls back to the engine-level default),
+        not False -- False would wrongly force a rebuild for every row on
+        a sheet that doesn't use this column at all."""
+        s = self._load_row(tmp_path, skip_build_db="")
+        assert s["skip_build_db"] is None
+
+
+class TestValidateSampleOptions:
+    """Pipeline/TUI unification Phase C: validate_sample_options() surfaces
+    the same from_stage/maf_path/taxid_file prerequisite checks
+    run_metagenome_pipeline() already does internally, per-sample and up
+    front (before Phase 1 screening starts) instead of failing mid-batch on
+    whichever sample happens to have the bad override."""
+
+    def test_no_from_stage_is_always_clean(self, tmp_path):
+        from fillet.batch import validate_sample_options
+
+        errors, warnings = validate_sample_options(
+            [{"library_id": "L1"}], tmp_path, use_shared_db=False,
+        )
+        assert errors == []
+        assert warnings == []
+
+    def test_unknown_from_stage_value_is_an_error(self, tmp_path):
+        from fillet.batch import validate_sample_options
+
+        errors, warnings = validate_sample_options(
+            [{"library_id": "L1", "from_stage": "bogus"}], tmp_path, use_shared_db=False,
+        )
+        assert any("from_stage='bogus'" in e or 'from_stage="bogus"' in e or "bogus" in e for e in errors)
+
+    def test_from_stage_with_shared_db_is_an_error(self, tmp_path):
+        """Per-sample stage overrides aren't supported in shared-DB mode yet
+        (deferred, needs group-DB-aware design) -- must fail loud, not
+        silently ignore the override or crash obscurely deep in Phase 1/2."""
+        from fillet.batch import validate_sample_options
+
+        errors, warnings = validate_sample_options(
+            [{"library_id": "L1", "from_stage": "classify", "query": "q.fasta"}],
+            tmp_path, use_shared_db=True,
+        )
+        assert any("use_shared_db=False" in e for e in errors)
+
+    def test_from_stage_align_without_query_or_discoverable_file_is_an_error(self, tmp_path):
+        from fillet.batch import validate_sample_options
+
+        errors, warnings = validate_sample_options(
+            [{"library_id": "L1", "from_stage": "align"}], tmp_path, use_shared_db=False,
+        )
+        assert any("requires query" in e for e in errors)
+
+    def test_from_stage_align_with_explicit_query_but_no_db_is_an_error(self, tmp_path):
+        from fillet.batch import validate_sample_options
+
+        (tmp_path / "q.fasta").write_text(">r1\nACGT\n")
+        errors, warnings = validate_sample_options(
+            [{"library_id": "L1", "from_stage": "align", "query": str(tmp_path / "q.fasta")}],
+            tmp_path, use_shared_db=False,
+        )
+        assert any("existing LAST DB" in e for e in errors)
+
+    def test_from_stage_classify_without_maf_is_an_error(self, tmp_path):
+        from fillet.batch import validate_sample_options
+
+        (tmp_path / "q.fasta").write_text(">r1\nACGT\n")
+        errors, warnings = validate_sample_options(
+            [{"library_id": "L1", "from_stage": "classify", "query": str(tmp_path / "q.fasta")}],
+            tmp_path, use_shared_db=False,
+        )
+        assert any("existing MAF file" in e for e in errors)
+
+    def test_from_stage_classify_with_real_maf_is_clean(self, tmp_path):
+        from fillet.batch import validate_sample_options
+
+        (tmp_path / "q.fasta").write_text(">r1\nACGT\n")
+        (tmp_path / "existing.maf").write_text("##maf version=1\n")
+        errors, warnings = validate_sample_options(
+            [{
+                "library_id": "L1", "from_stage": "classify",
+                "query": str(tmp_path / "q.fasta"),
+                "maf_path": str(tmp_path / "existing.maf"),
+            }],
+            tmp_path, use_shared_db=False,
+        )
+        assert errors == []
+        assert warnings == []
+
+    def test_maf_path_without_classify_is_a_warning_not_error(self, tmp_path):
+        from fillet.batch import validate_sample_options
+
+        (tmp_path / "q.fasta").write_text(">r1\nACGT\n")
+        errors, warnings = validate_sample_options(
+            [{
+                "library_id": "L1", "from_stage": "screen",
+                "query": str(tmp_path / "q.fasta"),
+                "maf_path": "/some/path.maf",
+            }],
+            tmp_path, use_shared_db=False,
+        )
+        assert errors == []
+        assert any("maf_path" in w and "ignored" in w for w in warnings)
+
+    def test_taxid_file_with_align_is_a_warning(self, tmp_path):
+        from fillet.batch import validate_sample_options
+
+        (tmp_path / "q.fasta").write_text(">r1\nACGT\n")
+        db_prefix = tmp_path / "db"
+        (tmp_path / "db.suf").write_text("fake")
+        errors, warnings = validate_sample_options(
+            [{
+                "library_id": "L1", "from_stage": "align",
+                "query": str(tmp_path / "q.fasta"),
+                "last_db_prefix": str(db_prefix),
+                "taxid_file": "/some/taxids.txt",
+            }],
+            tmp_path, use_shared_db=False,
+        )
+        assert errors == []
+        assert any("taxid_file" in w and "ignored" in w for w in warnings)
+
+    def test_skip_build_db_with_align_is_a_warning(self, tmp_path):
+        from fillet.batch import validate_sample_options
+
+        (tmp_path / "q.fasta").write_text(">r1\nACGT\n")
+        db_prefix = tmp_path / "db"
+        (tmp_path / "db.suf").write_text("fake")
+        errors, warnings = validate_sample_options(
+            [{
+                "library_id": "L1", "from_stage": "align",
+                "query": str(tmp_path / "q.fasta"),
+                "last_db_prefix": str(db_prefix),
+                "skip_build_db": True,
+            }],
+            tmp_path, use_shared_db=False,
+        )
+        assert errors == []
+        assert any("redundant" in w for w in warnings)
+
+    def test_run_pipeline_raises_on_stage_override_error(self, tmp_path):
+        """End-to-end: run_pipeline itself must call validate_sample_options
+        and abort before any real work when it reports an error."""
+        import fillet.batch as batch_mod
+
+        sample = {"library_id": "L1", "from_stage": "bogus"}
+        with pytest.raises(ValueError, match="stage-override error"):
+            batch_mod.run_pipeline(
+                [sample],
+                outdir=str(tmp_path / "out"),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+                use_shared_db=False,
+                verbose=False,
+            )
+
+
 class TestBatchmetaSiteCountryAgeYearsBpAliases:
     """load_batch_metadata() must also recognize site_country/age_years_bp as
     aliases for country/age_BP -- a real, established alternate convention
@@ -2058,6 +2276,11 @@ class TestRunPipelinePerSampleStageOverrides:
         return captured
 
     def test_from_stage_and_maf_path_forwarded(self, tmp_path):
+        # validate_sample_options() (Phase C) requires from_stage='classify's
+        # maf_path to actually exist on disk -- create it so this test
+        # exercises the forwarding logic, not the (separately tested)
+        # up-front validation guard.
+        (tmp_path / "existing.maf").write_text("##maf version=1\n")
         sample = {
             "library_id": "lib1",
             "query": str(tmp_path / "q.fasta"),

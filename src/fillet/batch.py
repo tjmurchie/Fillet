@@ -64,7 +64,7 @@ import time
 import traceback
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .batchmeta import (load_batch_metadata, validate_batch_metadata,
                         is_two_color_platform, get_merged_groups)
@@ -202,6 +202,120 @@ def _numbered_dir(n: int, total: int, lib_id: str) -> str:
     width = max(2, len(str(total)))
     safe = lib_id.replace("/", "_").replace("\\", "_").replace(" ", "_")
     return f"{n:0{width}d}_{safe}"
+
+
+_VALID_FROM_STAGES = {"screen", "build-db", "align", "classify"}
+
+
+def validate_sample_options(
+    samples: List[Dict[str, Any]], outdir: str | Path, use_shared_db: bool,
+) -> Tuple[List[str], List[str]]:
+    """Validate per-sample from_stage/maf_path/taxid_file/last_db_prefix/
+    skip_build_db overrides before any expensive pipeline work starts --
+    surfaces the same prerequisite checks run_metagenome_pipeline() already
+    does internally (mirrors its _FROM_MAP/auto-discovery logic exactly),
+    just per-sample and up front instead of failing mid-batch on sample 187.
+
+    Returns ``(errors, warnings)``. Errors are fatal (caller should abort
+    before running anything); warnings describe a harmless-but-pointless
+    flag combination and do not stop the run.
+    """
+    from .metagenome import _SampleDirs, _find_existing, _db_exists
+
+    outdir = Path(outdir)
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    for s in samples:
+        lib_id = s.get("library_id", "?")
+        from_stage = s.get("from_stage")
+        maf_path = s.get("maf_path")
+        taxid_file = s.get("taxid_file")
+        last_db_prefix = s.get("last_db_prefix")
+        query = s.get("query")
+        skip_build_db = s.get("skip_build_db")
+
+        if not from_stage:
+            if maf_path:
+                warnings.append(
+                    f"{lib_id}: maf_path is set but from_stage is not given -- ignored "
+                    "(maf_path only has an effect with from_stage='classify')"
+                )
+            continue
+
+        if from_stage not in _VALID_FROM_STAGES:
+            errors.append(
+                f"{lib_id}: from_stage={from_stage!r} is not one of "
+                f"{sorted(_VALID_FROM_STAGES)}"
+            )
+            continue
+
+        # Per-sample stage overrides only make sense against the per-library
+        # ("legacy"/--no-shared-db) code path today -- a shared DB's build
+        # depends on the union of every sample's screened taxids, so one
+        # sample silently skipping screening/DB-build via from_stage would
+        # either exclude it from that union or need it to reuse a DB built
+        # for a different, larger taxid set. Not yet supported; Phase D
+        # scope, not this one.
+        if use_shared_db:
+            errors.append(
+                f"{lib_id}: from_stage={from_stage!r} is only supported with "
+                "use_shared_db=False (--no-shared-db) currently -- shared-DB "
+                "batches don't yet support per-sample stage overrides"
+            )
+            continue
+
+        _dirs = _SampleDirs(outdir, lib_id)
+
+        if not query:
+            _auto_q = _find_existing(
+                _dirs.prep_dir / f"{lib_id}.dedup.fasta",
+                outdir / "preprocessing" / f"{lib_id}.dedup.fasta",
+            )
+            if not _auto_q.exists():
+                errors.append(
+                    f"{lib_id}: from_stage={from_stage!r} requires query (a "
+                    f"preprocessed FASTA) -- none given and none found at {_auto_q}"
+                )
+
+        if from_stage == "classify":
+            _maf = Path(maf_path) if maf_path else _find_existing(
+                _dirs.maf_path, outdir / f"{lib_id}.last.maf",
+            )
+            if not _maf.exists():
+                errors.append(
+                    f"{lib_id}: from_stage='classify' requires an existing MAF "
+                    f"file -- none given and none found at {_maf}"
+                )
+        elif maf_path:
+            warnings.append(
+                f"{lib_id}: maf_path is set but from_stage={from_stage!r}, not "
+                "'classify' -- ignored"
+            )
+
+        if from_stage == "align":
+            _db = Path(last_db_prefix) if last_db_prefix else _find_existing(
+                _dirs.last_db_prefix, outdir / "subset_last_db" / lib_id,
+            )
+            if not _db_exists(_db):
+                errors.append(
+                    f"{lib_id}: from_stage='align' requires an existing LAST DB "
+                    f"-- none found at {_db}"
+                )
+
+        if from_stage in ("align", "classify") and taxid_file:
+            warnings.append(
+                f"{lib_id}: taxid_file is set but from_stage={from_stage!r} "
+                "already skips screening -- ignored"
+            )
+
+        if skip_build_db and from_stage in ("align", "classify"):
+            warnings.append(
+                f"{lib_id}: skip_build_db is set but from_stage={from_stage!r} "
+                "already skips the DB build -- redundant"
+            )
+
+    return errors, warnings
 
 
 def _derived_batch_stats(
@@ -819,6 +933,23 @@ def run_pipeline(
                 print(f"    ✗  {e}", file=sys.stderr)
             _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
             raise ValueError(f"{len(errors)} metadata error(s) — fix before running batch")
+
+    # Per-sample stage-override validation (from_stage/maf_path/taxid_file/
+    # last_db_prefix/skip_build_db) -- runs regardless of metadata_path, since
+    # an ad-hoc in-memory sample (e.g. fillet metagenome) can carry these keys
+    # too. Fails fast, before any real screening/DB-build work starts, rather
+    # than mid-batch on whichever sample happens to have the bad override.
+    _stage_errors, _stage_warnings = validate_sample_options(samples, outdir, use_shared_db)
+    if _stage_warnings and verbose:
+        print("\n  Stage-override warnings:", file=sys.stderr)
+        for w in _stage_warnings:
+            print(f"    !  {w}", file=sys.stderr)
+    if _stage_errors:
+        print("\n  Stage-override errors:", file=sys.stderr)
+        for e in _stage_errors:
+            print(f"    ✗  {e}", file=sys.stderr)
+        _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
+        raise ValueError(f"{len(_stage_errors)} stage-override error(s) — fix before running batch")
 
     # ── Load fossil records (age/site-resolved) ──────────────────────────────
     _fossil_records = read_fossil_table_structured(fossil_table) if fossil_table else []
