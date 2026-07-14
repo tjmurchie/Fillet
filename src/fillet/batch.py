@@ -1122,10 +1122,12 @@ def run_pipeline(
                     print(f"  ✗  {lib_id}  screening FAILED: {exc}", file=sys.stderr)
                 display.sample_failed(lib_id)
                 if stop_on_error:
+                    display.stop()
                     _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
 
         if not all_raw_taxids:
+            display.stop()
             _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
             raise RuntimeError("No taxids found across any sample — check Kraken2 results.")
 
@@ -1142,6 +1144,7 @@ def run_pipeline(
             db_build_result: Dict[str, Any] = {"shared_db_prefix": str(shared_db_prefix)}
         else:
             if not blast_db_dir and not custom_ref_fastas:
+                display.stop()
                 _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                 raise ValueError("--blast-db-dir or --custom-ref-fasta is required to build the LAST database")
             db_build_result = _build_shared_db(
@@ -1391,6 +1394,7 @@ def run_pipeline(
                     print(f"  └─ ✗  {lib_id}  FAILED: {exc}", file=sys.stderr)
                 display.sample_failed(lib_id)
                 if stop_on_error:
+                    display.stop()
                     _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
 
@@ -1626,6 +1630,7 @@ def run_pipeline(
                     print(f"  └─ ✗  {lib_id}  FAILED: {exc}", file=sys.stderr)
                 display.sample_failed(lib_id)
                 if stop_on_error:
+                    display.stop()
                     _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
 

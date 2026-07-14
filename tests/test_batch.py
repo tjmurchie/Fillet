@@ -1088,6 +1088,120 @@ class TestBenchmarkTrackerFinalizedOnEveryExitPath:
         )
 
 
+class TestDisplayStoppedBeforeStopOnErrorRaises:
+    """Independent adversarial verification of Phase B (pipeline/TUI unification,
+    2026-07-14, commit c5202a5) found a real regression: run_pipeline's
+    stop_on_error=True exception paths called _finalize_benchmark_tracker(...)
+    before re-raising, but never display.stop() -- LiveBatchDisplay.start()
+    writes raw ANSI codes on a real TTY to hide the cursor and constrain the
+    scroll region (DECSTBM); only stop() resets them. Previously only
+    `fillet batch` (which never stop_on_error's on a real TTY without the
+    user explicitly asking) exercised this engine; now standalone `fillet
+    metagenome` hard-codes stop_on_error=True, so a failing run on a real
+    terminal left the cursor hidden and the scroll region truncated after
+    the traceback printed, until the user manually ran `tput reset`. Fixed
+    by adding display.stop() immediately before each of the 5 raise sites
+    that occur after LiveBatchDisplay is constructed (2 earlier guard raises
+    -- "no samples", "no taxids found" pre-display-construction -- correctly
+    do not, since display doesn't exist yet at that point)."""
+
+    def test_every_post_display_construction_raise_stops_the_display_first(self):
+        """Static source check mirroring the existing _finalize_benchmark_
+        tracker-before-raise test: every raise statement immediately preceded
+        by a call to _finalize_benchmark_tracker(...) AND located after
+        LiveBatchDisplay's construction in the source must have display.stop()
+        immediately before THAT."""
+        import ast
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod.run_pipeline)
+        tree = ast.parse(source)
+        display_construction_lineno = source[:source.index("display = LiveBatchDisplay(")].count("\n") + 1
+
+        def _is_call(stmt, name):
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                return False
+            func = stmt.value.func
+            if isinstance(func, ast.Name):
+                return func.id == name
+            if isinstance(func, ast.Attribute):
+                return func.attr == name
+            return False
+
+        post_display_raises_with_finalize = 0
+        also_stops_display = 0
+
+        class _Visitor(ast.NodeVisitor):
+            def visit(self, node):
+                for body in (getattr(node, "body", None), getattr(node, "orelse", None)):
+                    if not isinstance(body, list):
+                        continue
+                    for i, stmt in enumerate(body):
+                        if not isinstance(stmt, ast.Raise):
+                            continue
+                        if stmt.lineno <= display_construction_lineno:
+                            continue
+                        prev = body[i - 1] if i > 0 else None
+                        if prev is not None and _is_call(prev, "_finalize_benchmark_tracker"):
+                            nonlocal post_display_raises_with_finalize
+                            post_display_raises_with_finalize += 1
+                            prev2 = body[i - 2] if i > 1 else None
+                            if prev2 is not None and _is_call(prev2, "stop"):
+                                nonlocal also_stops_display
+                                also_stops_display += 1
+                super().generic_visit(node)
+
+        _Visitor().visit(tree)
+        assert post_display_raises_with_finalize >= 5, (
+            f"expected >=5 post-display-construction finalize-then-raise sites, "
+            f"found {post_display_raises_with_finalize}"
+        )
+        assert also_stops_display == post_display_raises_with_finalize, (
+            f"{post_display_raises_with_finalize - also_stops_display} of "
+            f"{post_display_raises_with_finalize} post-display-construction raise "
+            "site(s) call _finalize_benchmark_tracker but never display.stop() -- "
+            "a real TTY would be left with a hidden cursor / truncated scroll "
+            "region on that exit path"
+        )
+
+    def test_stop_on_error_pipeline_failure_stops_display_before_propagating(self, tmp_path):
+        """Real behavioral test: force a sample's pipeline call to raise with
+        stop_on_error=True, spy on LiveBatchDisplay.stop, confirm it was
+        called before the exception reaches the caller."""
+        import fillet.batch as batch_mod
+        from fillet.batch_display import LiveBatchDisplay
+
+        stopped = []
+        _real_stop = LiveBatchDisplay.stop
+
+        def _spy_stop(self):
+            stopped.append(True)
+            return _real_stop(self)
+
+        def _failing_pipeline(**kwargs):
+            raise RuntimeError("simulated pipeline failure")
+
+        sample = {"library_id": "lib1", "query": str(tmp_path / "q.fasta")}
+
+        with patch.object(LiveBatchDisplay, "stop", _spy_stop):
+            with patch.object(batch_mod, "run_metagenome_pipeline", _failing_pipeline):
+                with pytest.raises(RuntimeError, match="simulated pipeline failure"):
+                    batch_mod.run_pipeline(
+                        [sample],
+                        outdir=str(tmp_path / "out"),
+                        nodes_path=str(tmp_path / "nodes.dmp"),
+                        use_shared_db=False,
+                        stop_on_error=True,
+                        verbose=False,
+                    )
+        assert stopped == [True], (
+            "display.stop() must be called before the exception propagates out "
+            "of run_pipeline, or a real TTY is left with a hidden cursor / "
+            "truncated scroll region"
+        )
+
+
 class TestRunPipelineIsTheSharedEngineBehindRunBatchPipeline:
     """Pipeline/TUI unification Phase A (2026-07-14, plan approved via Plan
     Mode): run_batch_pipeline's real body moved into a new run_pipeline(
