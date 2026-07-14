@@ -49,14 +49,14 @@ _ZONE_SOLID: Dict[str, QColor] = {
 }
 
 _TIER_PALETTE: Dict[int, QColor] = {
-    1: QColor("#1a9850"),   # Tier 1 — Fillet green
+    1: QColor("#50b840"),   # Tier 1 — Fillet green
     2: QColor("#3498e0"),   # Tier 2 — blue
     3: QColor("#c8a010"),   # Tier 3 — amber
     4: QColor("#e08028"),   # Tier 4 — orange
-    5: QColor("#e03838"),   # Tier 5 — red
-    0: QColor("#555555"),   # Tier 0 — grey (no evidence)
+    5: QColor("#7890a0"),   # Tier 5 — blue-grey (present only, minimal evidence)
+    0: QColor("#e03838"),   # Tier 0 — red (rejected/flagged)
 }
-_DEFAULT_FILL = QColor("#1a9850")
+_DEFAULT_FILL = QColor("#50b840")
 
 _RELIC_FULLNAME = "Read Evidence-weighted Likelihoods for Inferred Classification"
 
