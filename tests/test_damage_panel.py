@@ -76,14 +76,14 @@ class TestDmgWorkerSelectedSamplesNoneVsEmpty:
         assert results[0][0] == "S1"
         assert results[0][1]["total_reads"] == 1
 
-    def test_selection_with_no_matching_reads_falls_back_to_all(self):
-        # Pre-existing (not this bug's scope) behavior: if the selected
-        # sample(s) genuinely have zero reads, the worker falls back to
-        # showing everything rather than a misleading blank chart. Documented
-        # here so this test suite doesn't silently start failing if that
-        # separate design choice is ever revisited.
+    def test_selection_with_no_matching_reads_shows_nothing_not_all(self):
+        # 2026-07 adversarial-verification finding: this used to fall back to
+        # showing the pooled aggregate of the DESELECTED samples (labeled
+        # "__ALL__", no visual cue it wasn't the selection's own data) --
+        # functionally the same confusion as the None-vs-[] bug this file
+        # fixes elsewhere, and inconsistent with _CovWorker (coverage_panel.py),
+        # which already correctly showed nothing for this exact case. Fixed
+        # to match: a selection with zero matching reads shows no data.
         captured = _run_worker(["S_not_present"])
         assert "error" not in captured
-        results = captured["results"]
-        assert len(results) == 1
-        assert results[0][0] == "__ALL__"
+        assert captured["results"] == []

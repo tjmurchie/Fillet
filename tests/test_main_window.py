@@ -20,6 +20,7 @@ from qtpy.QtWidgets import QApplication  # noqa: E402
 from fillet.gui.main_window import (  # noqa: E402
     TaxonDetailPanel,
     TaxaDataTable,
+    SampleFilterPanel,
     _support_color,
     _open_file_with_path_bar,
 )
@@ -355,6 +356,93 @@ class TestSampleFilterEmptySelectionNotCoercedToNone:
         assert found_methods == target_methods, (
             f"expected to find all 6 inspector-load methods, found {found_methods}"
         )
+
+
+class TestSelectedSamplesNoneWhenNoSamplesKnownAtAll:
+    """2026-07 adversarial-verification finding: the just-fixed invariant
+    ("selected_samples() only returns [] via explicit user action") was
+    actually FALSE -- a checkbox tree with zero rows (a legacy .fillet file
+    predating the "samples" meta key, or a genuinely empty/all-unclassified
+    run) also returns [] structurally, with no user action at all. Since []
+    now means "show nothing" everywhere downstream, this inverted intent for
+    that edge case: a DB with no known sample list but real underlying data
+    would render every inspector panel as empty. Fixed by returning None
+    (the "no filter" value) specifically when the checkbox tree itself has
+    zero rows, distinct from real rows that are all unchecked."""
+
+    def test_returns_none_when_no_samples_set_at_all(self):
+        panel = SampleFilterPanel()
+        assert panel.selected_samples() is None
+
+    def test_returns_full_list_when_samples_set_and_all_checked_by_default(self):
+        panel = SampleFilterPanel()
+        panel.set_samples(["S1", "S2"], {})
+        assert panel.selected_samples() == ["S1", "S2"]
+
+    def test_returns_empty_list_when_real_rows_are_all_explicitly_unchecked(self):
+        from qtpy.QtCore import Qt
+        panel = SampleFilterPanel()
+        panel.set_samples(["S1", "S2"], {})
+        for i in range(panel._tree.topLevelItemCount()):
+            panel._tree.topLevelItem(i).setCheckState(0, Qt.Unchecked)
+        assert panel.selected_samples() == []
+
+
+class TestLoadDeconvolutionNoneVsEmptySelection:
+    """2026-07 adversarial-verification finding: _load_deconvolution was a
+    7th selected_samples() consumer missed by the original None-vs-[] fix --
+    its bare `if sample_ids:` truthy check collapsed None (no filter) and []
+    (explicit zero-sample selection) into the same "query all samples"
+    branch, same bug class already fixed at every other call site in this
+    file."""
+
+    def _panel_with_deconvolution_table(self, tmp_path):
+        import sqlite3
+        db_path = tmp_path / "v.sqlite"
+        con = sqlite3.connect(str(db_path))
+        con.execute(
+            "CREATE TABLE deconvolution(clade_taxid TEXT, sample_id TEXT, species_name TEXT, "
+            "proportion_mean REAL, proportion_ci_low REAL, proportion_ci_high REAL, bayes_factor REAL)"
+        )
+        con.executemany(
+            "INSERT INTO deconvolution VALUES(?,?,?,?,?,?,?)",
+            [
+                ("9606", "S1", "Species A", 0.8, 0.7, 0.9, 5.0),
+                ("9606", "S2", "Species B", 0.6, 0.5, 0.7, 3.0),
+            ],
+        )
+        con.commit()
+        con.close()
+
+        from unittest.mock import MagicMock
+        win = MagicMock()
+        win._db = MagicMock()
+        win._db.con = sqlite3.connect(str(db_path))
+        return win
+
+    def _call(self, win, taxid, sample_ids):
+        import fillet.gui.main_window as main_window_mod
+        return main_window_mod.FilletMainWindow._load_deconvolution(win, taxid, sample_ids)
+
+    def test_none_queries_all_samples(self, tmp_path):
+        win = self._panel_with_deconvolution_table(tmp_path)
+        rows = self._call(win, "9606", None)
+        assert rows is not None
+        assert len(rows) == 2
+
+    def test_empty_list_returns_none_without_querying_all(self, tmp_path):
+        # The bug: an explicit zero-sample selection must NOT fall back to
+        # showing every sample's deconvolution proportions.
+        win = self._panel_with_deconvolution_table(tmp_path)
+        rows = self._call(win, "9606", [])
+        assert rows is None
+
+    def test_populated_list_filters_to_those_samples(self, tmp_path):
+        win = self._panel_with_deconvolution_table(tmp_path)
+        rows = self._call(win, "9606", ["S1"])
+        assert rows is not None
+        assert len(rows) == 1
+        assert rows[0]["name"] == "Species A"
 
 
 class TestRefreshInspectorPanelsOnFilterChange:

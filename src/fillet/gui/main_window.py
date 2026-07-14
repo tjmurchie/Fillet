@@ -1839,7 +1839,18 @@ class SampleFilterPanel(QWidget):
         self._rebuild_sample_rows()
         self._rebuild_group_row()
 
-    def selected_samples(self) -> List[str]:
+    def selected_samples(self) -> Optional[List[str]]:
+        """Checked sample IDs, or None if there are no known samples at all
+        (e.g. a legacy `.fillet` file predating the "samples" meta key, or a
+        genuinely empty/all-unclassified run -- self._samples/the checkbox
+        tree itself has zero rows). This is deliberately distinct from an
+        empty LIST, which means real rows exist and the user explicitly
+        unchecked every one of them. Every downstream consumer treats None
+        as "no filter active" and [] as "show nothing" -- collapsing the
+        "nothing to filter" case into [] would make it indistinguishable
+        from a genuine all-unchecked selection and wrongly hide real data."""
+        if self._tree.topLevelItemCount() == 0:
+            return None
         return [
             self._tree.topLevelItem(i).data(_COL_SAMPLE, Qt.UserRole)
             for i in range(self._tree.topLevelItemCount())
@@ -7567,10 +7578,20 @@ class FilletMainWindow(QMainWindow):
         self._bottom_bar.set_selection("", 0)
 
     def _load_deconvolution(
-        self, taxid: str, sample_ids: List[str]
+        self, taxid: str, sample_ids: Optional[List[str]]
     ) -> Optional[List[dict]]:
-        """Query deconvolution results for taxid from the loaded DB, if available."""
+        """Query deconvolution results for taxid from the loaded DB, if available.
+
+        sample_ids is None -> no filter active (query all samples); [] -> the
+        user explicitly selected zero samples (return nothing, no query
+        needed); a populated list -> filter to those sample_ids. A bare
+        truthy check here previously collapsed None and [] into the same
+        "query all samples" behavior -- the same bug class already fixed at
+        every other selected_samples() consumer in this file.
+        """
         if self._db is None or not taxid:
+            return None
+        if sample_ids is not None and not sample_ids:
             return None
         try:
             conn = self._db.con  # direct sqlite3 connection on ViewerDB
@@ -7581,7 +7602,7 @@ class FilletMainWindow(QMainWindow):
             )
             if cur.fetchone() is None:
                 return None
-            if sample_ids:
+            if sample_ids is not None:
                 placeholders = ",".join("?" * len(sample_ids))
                 cur.execute(
                     f"SELECT species_name, proportion_mean, proportion_ci_low, "

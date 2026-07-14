@@ -120,7 +120,14 @@ class _DmgWorker(QObject):
                         sid = r.get("sample_id") or "__UNKNOWN__"
                         if sid in sel:
                             by_sample.setdefault(sid, []).append(r)
-                    groups = list(by_sample.items()) if by_sample else [("__ALL__", all_reads)]
+                    # If the selected sample(s) genuinely have zero reads for
+                    # this taxon, show nothing -- NOT the pooled aggregate of
+                    # the deselected samples (that used to silently substitute
+                    # other samples' data with no visual cue it wasn't the
+                    # selection's own data, functionally the same confusion as
+                    # the None-vs-[] bug this file already fixes elsewhere).
+                    # Matches _CovWorker's own behavior for the same case.
+                    groups = list(by_sample.items())
 
                 results = []
                 for sid, reads_list in groups:
