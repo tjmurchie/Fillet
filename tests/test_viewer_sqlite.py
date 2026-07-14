@@ -362,6 +362,64 @@ class TestRemainingMissingMetricsAggregation:
         assert m["stacking_status"] == "stacking_fp"
 
 
+class TestTopChildSoftCallLcaAnnotationRoundTrip:
+    """relic_lca.py computes top_child_name/top_child_fraction (the tree's
+    soft-call LCA annotation -- "most of this node's reads actually point to
+    one specific child") and even exports top_child_fraction to a CSV column,
+    but neither field was ever written into write_viewer_sqlite()'s
+    metrics_json -- the GUI-facing feature (tree_graphics.py reads both off a
+    node's aggregated metrics) has been dead in every .fillet file regardless
+    of the upstream computation being correct, a persistence gap rather than
+    a computation bug."""
+
+    def test_present_in_payload_metrics(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2")]
+        summary = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            top_child_name="Child A", top_child_fraction=0.87,
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [summary])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["top_child_name"] == "Child A"
+        assert m["top_child_fraction"] == pytest.approx(0.87)
+
+    def test_aggregation_takes_the_most_dominant_samples_child_not_an_independent_max(self, tmp_path):
+        """The fraction and name are a linked pair (like authenticity_tier/
+        badge) -- must not independently max the fraction while separately
+        picking a name from a different sample, which could report a
+        fraction that never actually belonged to the reported child."""
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            top_child_name="Child A", top_child_fraction=0.40,
+        )
+        s2 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+            top_child_name="Child B", top_child_fraction=0.91,
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["top_child_fraction"] == pytest.approx(0.91)
+        assert m["top_child_name"] == "Child B"   # paired with the winning fraction, not "Child A"
+
+    def test_no_soft_call_data_defaults_cleanly(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2")]
+        summary = TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S1")
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [summary])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m.get("top_child_fraction") in (0, 0.0, None)
+        assert not m.get("top_child_name")
+
+
 class TestSecondRoundMissingMetricsAggregation:
     """2026-07 audit finding (found while directly auditing spider_widget.py's
     terminus_ct_5p usage, which surfaced a systematic re-check of every

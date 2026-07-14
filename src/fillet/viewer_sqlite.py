@@ -545,6 +545,8 @@ def write_viewer_sqlite(
             "frac_reads_24_30bp": getattr(s, "frac_reads_24_30bp", 0.0),
             "short_fragment_only": bool(getattr(s, "short_fragment_only", False)),
             "length_cutoff_survival": getattr(s, "length_cutoff_survival", "{}"),
+            "top_child_name": getattr(s, "top_child_name", "") or "",
+            "top_child_fraction": getattr(s, "top_child_fraction", 0.0),
         }
         cur.execute(
             "INSERT OR REPLACE INTO summary(taxid,sample_id,metrics_json,flags) VALUES(?,?,?,?)",
@@ -1217,6 +1219,16 @@ class ViewerDB:
                 if cur_tier is None or int(tier) < int(cur_tier):
                     m["authenticity_tier"] = int(tier)
                     m["authenticity_badge"] = metrics.get("authenticity_badge") or ""
+            # Soft-call LCA annotation (top_child_name/top_child_fraction): a linked
+            # pair like authenticity_tier/badge above -- take whichever SAMPLE shows
+            # the single most dominant child (highest fraction), not an independent
+            # max of the fraction and a separately-chosen name (which could pair a
+            # fraction from one sample with an unrelated child's name from another).
+            top_frac = metrics.get("top_child_fraction")
+            if top_frac:
+                if float(top_frac) > float(m.get("top_child_fraction") or 0):
+                    m["top_child_fraction"] = float(top_frac)
+                    m["top_child_name"] = metrics.get("top_child_name") or ""
             # Worst (most concerning) confidence_tier across samples: LOW beats
             # MEDIUM beats HIGH, so a taxon that's only confidently called in
             # SOME samples doesn't silently hide behind a HIGH from another.
