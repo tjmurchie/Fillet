@@ -107,6 +107,27 @@ def _run(cmd: List[str], log_path: Optional[Path] = None) -> None:
         subprocess.check_call(cmd)
 
 
+def _query_fingerprint(path: Path) -> str:
+    """Cheap content fingerprint of a (potentially very large) query FASTA:
+    file size plus a hash of its first and last 1 MiB. Bounded I/O cost
+    regardless of file size (no full-file hash), while still catching the
+    realistic ways a query FASTA changes between runs -- different content,
+    truncation, a different preprocessing pass -- that same-size-and-mtime
+    alone would miss (mtime is not compared at all, since copying/rsyncing
+    a file can preserve mtime while changing content, and a resumed run may
+    legitimately touch the file without changing it)."""
+    import hashlib
+    size = path.stat().st_size
+    h = hashlib.sha256()
+    with path.open('rb') as fh:
+        head = fh.read(1024 * 1024)
+        h.update(head)
+        if size > len(head):
+            fh.seek(max(0, size - 1024 * 1024))
+            h.update(fh.read())
+    return f"{size}:{h.hexdigest()}"
+
+
 def _combine_chunks(chunk_paths: List[Path], output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.with_suffix(output.suffix + '.tmp')
@@ -145,11 +166,29 @@ def run_chunked_alignment(
 
     Completion is tracked per chunk using .done flag files. Interrupted chunks are rerun.
     The final output is concatenated from chunk outputs in FASTA order.
+
+    ``resume`` trusts existing chunk outputs/.done flags purely by name+
+    existence, with no link to *query*'s own content -- reusing the SAME
+    *workdir* for a query FASTA that has since changed (different
+    preprocessing, a bugfix, a restart with different input) would silently
+    reuse stale alignment results. A fingerprint of *query* is checked before
+    trusting any cached chunks; a mismatch wipes ``alignment_chunks/`` so
+    everything reruns cleanly, rather than mixing old and new chunk outputs.
     """
     query = Path(query)
     output = Path(output)
     workdir = Path(workdir)
     chunk_dir = workdir / 'alignment_chunks'
+    if resume:
+        fp_path = workdir / 'query.fingerprint'
+        current_fp = _query_fingerprint(query)
+        if fp_path.exists() and fp_path.read_text(encoding='utf-8').strip() != current_fp:
+            if verbose:
+                print(f"[Fillet align] query FASTA changed since the cached chunks in "
+                      f"{chunk_dir} were built -- discarding them and realigning from scratch")
+            shutil.rmtree(chunk_dir, ignore_errors=True)
+        workdir.mkdir(parents=True, exist_ok=True)
+        fp_path.write_text(current_fp, encoding='utf-8')
     chunk_dir.mkdir(parents=True, exist_ok=True)
     log_path = workdir / 'alignment.log'
 

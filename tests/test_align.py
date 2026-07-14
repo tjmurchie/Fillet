@@ -13,6 +13,7 @@ from fillet.align import (
     _open_text,
     _run,
     _combine_chunks,
+    _query_fingerprint,
     count_fasta_records,
     iter_fasta_chunks,
     format_hms,
@@ -291,6 +292,134 @@ def test_run_chunked_resume(tmp_path):
                 blast_db="/db/nt", verbose=False, resume=True, chunk_size=10,
             )
     assert result.resumed_chunks >= 1
+
+
+# ── query fingerprint: resume must not trust cached chunks from different input ──
+
+class TestQueryFingerprint:
+    def test_identical_content_gives_identical_fingerprint(self, tmp_path):
+        a = tmp_path / "a.fa"
+        b = tmp_path / "b.fa"
+        content = ">r1\nACGTACGT\n>r2\nTTTTACGT\n"
+        a.write_text(content)
+        b.write_text(content)
+        assert _query_fingerprint(a) == _query_fingerprint(b)
+
+    def test_different_content_gives_different_fingerprint(self, tmp_path):
+        a = tmp_path / "a.fa"
+        b = tmp_path / "b.fa"
+        a.write_text(">r1\nACGTACGT\n")
+        b.write_text(">r1\nTTTTTTTT\n")
+        assert _query_fingerprint(a) != _query_fingerprint(b)
+
+    def test_large_file_only_reads_head_and_tail(self, tmp_path):
+        """Must not require reading the whole file -- bounded I/O regardless
+        of size, since Phase-10-scale query FASTAs can be hundreds of MB."""
+        f = tmp_path / "big.fa"
+        # >2 MiB so head+tail (1 MiB each) don't overlap the whole file.
+        f.write_bytes(b">r1\n" + b"A" * (3 * 1024 * 1024) + b"\n")
+        fp = _query_fingerprint(f)
+        assert fp.startswith(f"{f.stat().st_size}:")
+
+        # Changing ONLY the middle (outside the read head/tail windows) must
+        # not change the fingerprint -- this is an accepted tradeoff of a
+        # bounded-cost fingerprint, not a bug; the real defect this guards
+        # against (a genuinely different/regenerated query FASTA) always
+        # changes size and/or the head/tail.
+        mid = bytearray(f.read_bytes())
+        mid[len(mid) // 2] = ord("C")
+        f.write_bytes(bytes(mid))
+        assert _query_fingerprint(f) == fp
+
+
+class TestResumeDiscardsStaleChunksOnQueryChange:
+    """2026-07 audit finding: run_chunked_alignment(resume=True) trusted a
+    .done flag + chunk-output existence with no link to the query FASTA's own
+    content. Reusing the same workdir for a query that has since changed
+    (different preprocessing, a bugfix, a restart with different input)
+    would silently reuse stale alignment results with no error or warning."""
+
+    def _prep_stale_chunk(self, tmp_path, out):
+        chunk_dir = tmp_path / "alignment_chunks"
+        chunk_dir.mkdir()
+        stem = f"{out.stem}.chunk00001"
+        (chunk_dir / f"{stem}.done").write_text("2026-01-01\n")
+        (chunk_dir / f"{stem}.outfmt6").write_text("r1\tref1\t99\t8\n")
+        return chunk_dir
+
+    def test_first_run_has_no_fingerprint_to_compare_and_keeps_existing_chunks(self, tmp_path):
+        """Matches the pre-existing test_run_chunked_resume behavior: with no
+        stored fingerprint yet (e.g. an already-in-progress run from before
+        this fix shipped), don't destroy real cached work on the first call --
+        just start tracking a fingerprint going forward."""
+        q = tmp_path / "q.fa"
+        q.write_text(">r1\nACGTACGT\n>r2\nTTTTACGT\n")
+        out = tmp_path / "results.tsv"
+        self._prep_stale_chunk(tmp_path, out)
+
+        with patch("fillet.align.shutil.which", return_value="/usr/bin/blastn"):
+            with patch("fillet.align.subprocess.check_call"):
+                result = run_chunked_alignment(
+                    aligner="blast", query=q, output=out, workdir=tmp_path,
+                    blast_db="/db/nt", verbose=False, resume=True, chunk_size=10,
+                )
+        assert result.resumed_chunks >= 1
+        assert (tmp_path / "query.fingerprint").exists()
+
+    def test_same_query_on_second_run_keeps_cached_chunks(self, tmp_path):
+        q = tmp_path / "q.fa"
+        q.write_text(">r1\nACGTACGT\n>r2\nTTTTACGT\n")
+        out = tmp_path / "results.tsv"
+        (tmp_path / "query.fingerprint").write_text(_query_fingerprint(q), encoding="utf-8")
+        self._prep_stale_chunk(tmp_path, out)
+
+        with patch("fillet.align.shutil.which", return_value="/usr/bin/blastn"):
+            with patch("fillet.align.subprocess.check_call"):
+                result = run_chunked_alignment(
+                    aligner="blast", query=q, output=out, workdir=tmp_path,
+                    blast_db="/db/nt", verbose=False, resume=True, chunk_size=10,
+                )
+        assert result.resumed_chunks >= 1
+
+    @staticmethod
+    def _fake_check_call(cmd, **kwargs):
+        # Write a fake blast output so the real (non-resumed) chunk path's
+        # own .replace() has something to find.
+        tmp = Path(cmd[cmd.index("-out") + 1])
+        tmp.write_text("r1\tref1\t99\t8\t0\t0\t1\t8\t1\t8\t1e-5\t20\t1\tSome taxon\n",
+                       encoding="utf-8")
+
+    def test_different_query_on_second_run_discards_cached_chunks(self, tmp_path):
+        q = tmp_path / "q.fa"
+        q.write_text(">r1\nACGTACGT\n>r2\nTTTTACGT\n")
+        out = tmp_path / "results.tsv"
+        # Fingerprint on disk belongs to a DIFFERENT (earlier) query content.
+        old_q = tmp_path / "old_q.fa"
+        old_q.write_text(">r1\nGGGGGGGG\n")
+        (tmp_path / "query.fingerprint").write_text(_query_fingerprint(old_q), encoding="utf-8")
+        self._prep_stale_chunk(tmp_path, out)
+
+        with patch("fillet.align.shutil.which", return_value="/usr/bin/blastn"):
+            with patch("fillet.align.subprocess.check_call", side_effect=self._fake_check_call):
+                result = run_chunked_alignment(
+                    aligner="blast", query=q, output=out, workdir=tmp_path,
+                    blast_db="/db/nt", verbose=False, resume=True, chunk_size=10,
+                )
+        assert result.resumed_chunks == 0
+        # The stored fingerprint must now reflect the NEW query, not the old one.
+        assert (tmp_path / "query.fingerprint").read_text(encoding="utf-8").strip() == _query_fingerprint(q)
+
+    def test_resume_false_never_checks_or_writes_a_fingerprint(self, tmp_path):
+        q = tmp_path / "q.fa"
+        q.write_text(">r1\nACGTACGT\n")
+        out = tmp_path / "results.tsv"
+        with patch("fillet.align.shutil.which", return_value="/usr/bin/blastn"):
+            with patch("fillet.align.subprocess.check_call", side_effect=self._fake_check_call):
+                run_chunked_alignment(
+                    aligner="blast", query=q, output=out, workdir=tmp_path,
+                    blast_db="/db/nt", verbose=False, resume=False, chunk_size=10,
+                )
+        assert not (tmp_path / "query.fingerprint").exists()
 
 
 # ── run_chunked_alignment — LAST options (train_file, min_score, last_m) ─────
