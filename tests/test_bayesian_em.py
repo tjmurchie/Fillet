@@ -548,3 +548,65 @@ def test_classify_groups_with_em_actually_changed_branch():
     result = clf.classify_groups_with_em(groups, "s1", em_iterations=1)
     r1 = next(r for r in result if r.read_id == "r1")
     assert r1.em_refined == 1  # assignment changed → dc_replace was called
+
+
+class TestCmdClassifyWarnsOnBayesianModeGaps:
+    """cmd_classify must always warn (not silently degrade) when --dirichlet-alpha/
+    --damage-weight select BayesianRelicLCAClassifier, which has no constructor
+    path for uniqueness_index/barcode_index at all and skips the base
+    classifier's post-EM coherence-lift/rank-cap cleanup steps -- both real,
+    confirmed gaps (see project_pending_decisions.md item 1). Currently a
+    dormant path (both flags default 0.0, no production config touches them),
+    so a loud warning (not a hard refuse) is the proportionate fix."""
+
+    def _args(self, tmp_path, extra):
+        from fillet.cli import build_parser
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n9606\t|\t1\t|\tspecies\t|\n")
+        names = tmp_path / "names.dmp"
+        names.write_text(
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n"
+            "9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n"
+        )
+        acc2taxid = tmp_path / "acc2taxid.tsv"
+        acc2taxid.write_text("ACC1\t9606\n")
+        blast_hits = tmp_path / "hits.tsv"
+        blast_hits.write_text("read1\tACC1\t100.0\t50\t0\t0\t1\t50\t1\t50\t1e-30\t95.0\n")
+        outdir = tmp_path / "out"
+        parser = build_parser()
+        return parser.parse_args([
+            "classify", "--input", str(blast_hits), "--outdir", str(outdir),
+            "--nodes", str(nodes), "--names", str(names),
+            "--acc2taxid", str(acc2taxid),
+            "--no-viewer", "--no-deconvolve", "--no-supplementary-report",
+            "--no-damage-plots", "--em-iterations", "0",
+            *extra,
+        ])
+
+    def test_warns_when_dirichlet_alpha_set(self, tmp_path, capsys):
+        import fillet.cli as cli_mod
+
+        args = self._args(tmp_path, ["--dirichlet-alpha", "0.5"])
+        rc = cli_mod.cmd_classify(args)
+        assert rc == 0
+        err = capsys.readouterr().err
+        assert "WARNING" in err and "UniqWeight" in err and "coherence-lift" in err
+
+    def test_warns_when_damage_weight_set(self, tmp_path, capsys):
+        import fillet.cli as cli_mod
+
+        args = self._args(tmp_path, ["--damage-weight", "0.3"])
+        rc = cli_mod.cmd_classify(args)
+        assert rc == 0
+        err = capsys.readouterr().err
+        assert "WARNING" in err and "Bayesian" in err
+
+    def test_no_warning_on_standard_classifier_path(self, tmp_path, capsys):
+        import fillet.cli as cli_mod
+
+        args = self._args(tmp_path, [])
+        rc = cli_mod.cmd_classify(args)
+        assert rc == 0
+        err = capsys.readouterr().err
+        assert "Bayesian" not in err

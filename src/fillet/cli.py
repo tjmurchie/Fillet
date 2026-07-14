@@ -2028,6 +2028,21 @@ def cmd_classify(args: argparse.Namespace) -> int:
             dirichlet_alpha=dirichlet_alpha,
             damage_likelihood_weight=damage_weight,
         )
+        # BayesianRelicLCAClassifier has no constructor path for
+        # uniqueness_index/barcode_index at all, and its own EM loop skips the
+        # base classifier's post-EM coherence-lift and rank-cap cleanup steps
+        # (copied-then-diverged code) -- always print this, not gated on
+        # --verbose, since it's a correctness caveat, not routine progress info.
+        print(
+            "[Fillet] WARNING: --dirichlet-alpha/--damage-weight select the "
+            "experimental Bayesian classifier variant, which does NOT support "
+            "UniqWeight, the barcode-locus downweight, or the standard "
+            "classifier's post-EM coherence-lift/rank-cap cleanup steps -- all "
+            "silently unavailable for this run, regardless of --uniqweight/"
+            "--uniqueness-index/other flags. Results are not directly "
+            "comparable to a standard (non-Bayesian) run.",
+            file=sys.stderr,
+        )
         if args.verbose:
             print(
                 f"[Fillet] Experimental Bayesian mode: "
