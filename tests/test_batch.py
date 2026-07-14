@@ -467,6 +467,62 @@ class TestValidateSampleOptions:
         )
         assert any("existing LAST DB" in e for e in errors)
 
+    def test_from_stage_align_finds_a_db_at_the_legacy_flat_layout(self, tmp_path):
+        """Independent verification finding: a LAST DB 'prefix' is never
+        itself a real file/dir -- the real files are <prefix>.suf/.prj/etc
+        (siblings). The previous implementation resolved the auto-discovered
+        prefix via _find_existing() (a plain Path.exists() check), which is
+        always False on a bare prefix -- so it always silently fell through
+        to the NEW nested-layout candidate regardless of where the DB
+        actually lives, giving a false "no LAST DB found" error for a sample
+        whose DB only exists at the legacy flat outdir/subset_last_db/<id>
+        layout (run_metagenome_pipeline() itself correctly finds it via
+        _db_exists()-driven candidate selection, so validation must match)."""
+        from fillet.batch import validate_sample_options
+
+        (tmp_path / "q.fasta").write_text(">r1\nACGT\n")
+        legacy_db_dir = tmp_path / "subset_last_db"
+        legacy_db_dir.mkdir()
+        (legacy_db_dir / "L1.suf").write_text("fake last db suffix array")
+        errors, warnings = validate_sample_options(
+            [{"library_id": "L1", "from_stage": "align", "query": str(tmp_path / "q.fasta")}],
+            tmp_path, use_shared_db=False,
+        )
+        assert errors == [], (
+            f"a real DB at the legacy flat layout must not be reported missing: {errors}"
+        )
+
+    def test_from_stage_build_db_without_taxid_file_or_report_is_an_error(self, tmp_path):
+        """Independent verification finding: run_metagenome_pipeline() raises
+        ValueError when from_stage='build-db' has neither taxid_file nor an
+        existing screening report on disk -- validate_sample_options() had no
+        check for this at all, so a bad build-db override would pass
+        validation cleanly and only fail deep inside the pipeline, exactly
+        the failure mode this feature exists to catch up front."""
+        from fillet.batch import validate_sample_options
+
+        (tmp_path / "q.fasta").write_text(">r1\nACGT\n")
+        errors, warnings = validate_sample_options(
+            [{"library_id": "L1", "from_stage": "build-db", "query": str(tmp_path / "q.fasta")}],
+            tmp_path, use_shared_db=False,
+        )
+        assert any("build-db" in e and "screening report" in e for e in errors)
+
+    def test_from_stage_build_db_with_taxid_file_is_clean(self, tmp_path):
+        from fillet.batch import validate_sample_options
+
+        (tmp_path / "q.fasta").write_text(">r1\nACGT\n")
+        (tmp_path / "taxids.txt").write_text("9606\n10090\n")
+        errors, warnings = validate_sample_options(
+            [{
+                "library_id": "L1", "from_stage": "build-db",
+                "query": str(tmp_path / "q.fasta"),
+                "taxid_file": str(tmp_path / "taxids.txt"),
+            }],
+            tmp_path, use_shared_db=False,
+        )
+        assert errors == []
+
     def test_from_stage_classify_without_maf_is_an_error(self, tmp_path):
         from fillet.batch import validate_sample_options
 

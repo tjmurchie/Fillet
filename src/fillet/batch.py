@@ -293,10 +293,39 @@ def validate_sample_options(
                 "'classify' -- ignored"
             )
 
-        if from_stage == "align":
-            _db = Path(last_db_prefix) if last_db_prefix else _find_existing(
-                _dirs.last_db_prefix, outdir / "subset_last_db" / lib_id,
+        if from_stage == "build-db" and not taxid_file:
+            _report = _find_existing(
+                _dirs.screen_dir / f"{lib_id}.krakenuniq.report.txt",
+                outdir / "screening" / f"{lib_id}.krakenuniq.report.txt",
             )
+            if not _report.exists():
+                _report = _find_existing(
+                    _dirs.screen_dir / f"{lib_id}.kraken2.report.txt",
+                    outdir / "screening" / f"{lib_id}.kraken2.report.txt",
+                )
+            if not _report.exists():
+                errors.append(
+                    f"{lib_id}: from_stage='build-db' requires either taxid_file "
+                    f"or an existing screening report -- none found at {_report}"
+                )
+
+        if from_stage == "align":
+            # A LAST DB "prefix" is never itself a real file/dir -- the actual
+            # files are <prefix>.suf/.prj/etc (siblings). _find_existing()'s
+            # Path.exists() check is always False on a bare prefix, so it can
+            # never distinguish the new nested layout from the legacy flat one
+            # -- mirror run_metagenome_pipeline()'s own _db_exists()-driven
+            # candidate resolution (metagenome.py) instead of _find_existing.
+            if last_db_prefix:
+                _db = Path(last_db_prefix)
+            else:
+                _legacy_db = outdir / "subset_last_db" / lib_id
+                if _db_exists(_dirs.last_db_prefix):
+                    _db = _dirs.last_db_prefix
+                elif _db_exists(_legacy_db):
+                    _db = _legacy_db
+                else:
+                    _db = _dirs.last_db_prefix
             if not _db_exists(_db):
                 errors.append(
                     f"{lib_id}: from_stage='align' requires an existing LAST DB "
