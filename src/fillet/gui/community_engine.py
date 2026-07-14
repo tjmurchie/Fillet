@@ -430,6 +430,14 @@ def _node_hard_reads(node: dict) -> int:
         return 0
 
 
+def _node_direct_hard_reads(node: dict) -> int:
+    v = (node.get("metrics") or {}).get("direct_hard_reads")
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _node_eco_support(node: dict) -> bool:
     v = (node.get("metrics") or {}).get("eco_support")
     return bool(v)
@@ -540,8 +548,15 @@ def build_scoped_matrix(
         passing.append(node)
         passing_tids.add(taxid)
 
-    # Leaf-priority: suppress parent taxa whose children are already in the set
-    # Build child taxid set from tree (parent_taxid → [child_taxids])
+    # Leaf-priority: suppress parent taxa whose children are already in the set --
+    # UNLESS the parent itself has real direct-to-this-rank reads (reads that
+    # resolved no further than this rank -- distinct from, and never counted by,
+    # its children's own direct reads). Dropping those entirely silently loses
+    # real read counts from rarefaction/alpha-diversity totals for any
+    # mixed-resolution lineage. A suppressed parent WITH direct reads is kept as
+    # a separate row using ONLY its direct count (never the cumulative rollup,
+    # which would double-count its already-included children).
+    direct_only_tids: set = set()
     if scope.leaf_priority and passing:
         has_passing_child: set = set()
         for node in all_nodes:
@@ -549,8 +564,16 @@ def build_scoped_matrix(
                 ctid = str(child.get("taxid", ""))
                 if ctid in passing_tids:
                     has_passing_child.add(str(node.get("taxid", "")))
-        passing = [n for n in passing
-                   if str(n.get("taxid", "")) not in has_passing_child]
+        kept: List[dict] = []
+        for n in passing:
+            tid = str(n.get("taxid", ""))
+            if tid not in has_passing_child:
+                kept.append(n)
+                continue
+            if _node_direct_hard_reads(n) > 0:
+                direct_only_tids.add(tid)
+                kept.append(n)
+        passing = kept
 
     if not passing:
         return [], np.zeros((0, len(samples)), dtype=np.int64), []
@@ -558,13 +581,18 @@ def build_scoped_matrix(
     # Build matrix
     taxa_labels = []
     for n in passing:
-        taxa_labels.append(n.get("name") or str(n.get("taxid", "?")))
+        label = n.get("name") or str(n.get("taxid", "?"))
+        if str(n.get("taxid", "")) in direct_only_tids:
+            label = f"{label} (unresolved to species)"
+        taxa_labels.append(label)
 
     mat = np.zeros((len(passing), len(samples)), dtype=np.int64)
     for i, node in enumerate(passing):
+        tid = str(node.get("taxid", ""))
         by_s = (node.get("metrics") or {}).get("by_sample") or {}
+        field = "direct_hard_reads" if tid in direct_only_tids else "hard_reads"
         for j, sid in enumerate(samples):
-            v = (by_s.get(sid) or {}).get("hard_reads")
+            v = (by_s.get(sid) or {}).get(field)
             try:
                 mat[i, j] = int(v)
             except (TypeError, ValueError):

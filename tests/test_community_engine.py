@@ -465,6 +465,56 @@ def test_scoped_matrix_leaf_priority(simple_tree):
     assert taxa[0] == "Bacillus anthracis"
 
 
+def test_scoped_matrix_leaf_priority_keeps_parent_direct_reads():
+    """2026-07 audit finding: leaf_priority previously dropped a suppressed
+    parent taxon ENTIRELY, even when it had real reads that resolved no
+    further than its own rank (direct_hard_reads > 0, distinct from its
+    child's own reads) -- silently understating total sample depth for any
+    mixed-resolution lineage, affecting rarefaction/alpha-diversity totals.
+    A suppressed parent WITH direct reads must now be kept as a separate
+    "unresolved to species" row using ONLY its direct count -- never the
+    cumulative hard_reads rollup, which would double-count the child."""
+    tree = {
+        "name": "root", "taxid": "1", "rank": "no rank",
+        "children": [{
+            "name": "Bacteria", "taxid": "2", "rank": "superkingdom",
+            "children": [{
+                "name": "Bacillaceae", "taxid": "186817", "rank": "genus",
+                "metrics": {
+                    "hard_reads": 50,           # cumulative: 30 direct + 20 from the child
+                    "direct_hard_reads": 30,    # resolved no further than genus
+                    "authenticity_tier": 1,
+                    "by_sample": {
+                        "S1": {"hard_reads": 50, "direct_hard_reads": 30},
+                    },
+                },
+                "children": [{
+                    "name": "Bacillus anthracis", "taxid": "1392", "rank": "species",
+                    "metrics": {
+                        "hard_reads": 20,
+                        "direct_hard_reads": 20,
+                        "authenticity_tier": 1,
+                        "by_sample": {"S1": {"hard_reads": 20, "direct_hard_reads": 20}},
+                    },
+                    "children": [],
+                }],
+            }],
+        }],
+    }
+    scope = CommunityScope(
+        kingdom_filter="Bacteria", rank_filter="genus_below",
+        auth_filter="All assigned", min_reads=1, leaf_priority=True,
+    )
+    taxa, mat, nodes = build_scoped_matrix(tree, ["S1"], scope)
+    assert len(taxa) == 2
+    genus_row = next(i for i, t in enumerate(taxa) if "Bacillaceae" in t)
+    species_row = next(i for i, t in enumerate(taxa) if t == "Bacillus anthracis")
+    assert "unresolved to species" in taxa[genus_row]
+    assert mat[genus_row, 0] == 30       # the genus's OWN direct reads, not the 50-read rollup
+    assert mat[species_row, 0] == 20     # the child's own reads, unaffected
+    assert mat.sum() == 50                # total sample depth preserved, no double-count
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Distance metrics
 # ─────────────────────────────────────────────────────────────────────────────
