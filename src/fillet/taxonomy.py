@@ -145,8 +145,16 @@ class Taxonomy:
             self.taxa[taxid] = Taxon(taxid=taxid, parent=self.root_taxid, rank=rank, name=name or taxid)
             if self.root_taxid in self.taxa:
                 self.taxa[self.root_taxid].children.append(taxid)
+            # Invalidate the lazily-built name_to_taxid() reverse index (if any
+            # was already built) -- otherwise this newly-added taxon's name
+            # would silently never be findable by name_to_taxid() for the rest
+            # of this Taxonomy's lifetime, even though exists()/name() see it
+            # fine. Cheap: only actually rebuilds on the next name_to_taxid()
+            # call, and only if the index had been built at all.
+            self._sciname_index = None
         elif name and self.taxa[taxid].name == taxid:
             self.taxa[taxid].name = name
+            self._sciname_index = None
 
     def exists(self, taxid: str | int | None) -> bool:
         return str(taxid) in self.taxa if taxid is not None else False

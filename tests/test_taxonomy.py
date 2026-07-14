@@ -70,6 +70,36 @@ class TestNameToTaxidScientificName:
         tax = Taxonomy(taxa)
         assert tax.name_to_taxid("Bison bison") == "9"
 
+    def test_ensure_taxon_added_after_first_lookup_is_still_findable(self):
+        """The scientific-name reverse index is lazily built and cached on
+        first name_to_taxid() call. If ensure_taxon() adds a brand-new taxon
+        AFTER that first call, the cache must not silently go stale -- the
+        new taxon's name has to be resolvable on the next call, not lost for
+        the rest of this Taxonomy's lifetime (exists()/name() would report it
+        fine, which would make the gap easy to miss)."""
+        taxa = {"1": Taxon("1", "1", "no rank", "root"), "9": Taxon("9", "1", "species", "Bison bison")}
+        tax = Taxonomy(taxa)
+        # Trigger the lazy cache build before the new taxon exists.
+        assert tax.name_to_taxid("Bison bison") == "9"
+        assert tax.name_to_taxid("Ovis canadensis") is None
+        tax.ensure_taxon("99", name="Ovis canadensis", rank="species")
+        assert tax.exists("99") is True
+        assert tax.name_to_taxid("Ovis canadensis") == "99"
+
+    def test_ensure_taxon_renaming_auto_named_taxon_after_first_lookup_is_findable(self):
+        """Same staleness risk via the other ensure_taxon() write path: giving
+        a real name to a taxon that previously had only its auto-name
+        (name == taxid) must also be reflected in a name_to_taxid() call made
+        after the cache was already built."""
+        taxa = {
+            "1": Taxon("1", "1", "no rank", "root"),
+            "50": Taxon("50", "1", "species", "50"),  # auto-named placeholder
+        }
+        tax = Taxonomy(taxa)
+        assert tax.name_to_taxid("Canis lupus") is None  # builds the cache
+        tax.ensure_taxon("50", name="Canis lupus")
+        assert tax.name_to_taxid("Canis lupus") == "50"
+
 
 class TestNameToTaxidSynonyms:
     def test_synonyms_not_loaded_by_default(self, tmp_path):
