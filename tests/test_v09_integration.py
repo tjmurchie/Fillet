@@ -858,19 +858,36 @@ class TestBenchmarkCliFlagParsing:
         assert ns.benchmark is False
         assert ns.benchmark_output is None
 
-    @pytest.mark.parametrize("subcmd,extra", [
-        ("metagenome", ["--outdir", "y", "--sample-id", "s1", "--nodes", "z", "--names", "w"]),
-        ("batch-metagenome", ["--samples", "x", "--shared-db-dir", "d",
-                              "--nodes", "z", "--names", "w"]),
-    ])
-    def test_benchmark_not_yet_wired_into_other_subcommands(self, subcmd, extra):
+    def test_benchmark_flags_parse_on_metagenome(self):
+        from fillet.cli import build_parser
+        parser = build_parser()
+        ns = parser.parse_args([
+            "metagenome", "--outdir", "y", "--sample-id", "s1", "--nodes", "z", "--names", "w",
+            "--benchmark", "--benchmark-output", "bench.csv",
+        ])
+        assert ns.benchmark is True
+        assert ns.benchmark_output == "bench.csv"
+
+    def test_benchmark_defaults_off_on_metagenome(self):
+        from fillet.cli import build_parser
+        parser = build_parser()
+        ns = parser.parse_args([
+            "metagenome", "--outdir", "y", "--sample-id", "s1", "--nodes", "z", "--names", "w",
+        ])
+        assert ns.benchmark is False
+        assert ns.benchmark_output is None
+
+    def test_benchmark_not_yet_wired_into_batch_metagenome(self):
         # Phase A/E scope guard: if this starts failing because --benchmark got
-        # added to one of these parsers, update this test (and the plan file's
-        # phase tracking) deliberately rather than let scope silently drift.
+        # added to batch-metagenome's parser, update this test (and the plan
+        # file's phase tracking) deliberately rather than let scope silently drift.
         from fillet.cli import build_parser
         parser = build_parser()
         with pytest.raises(SystemExit):
-            parser.parse_args([subcmd, *extra, "--benchmark"])
+            parser.parse_args([
+                "batch-metagenome", "--samples", "x", "--shared-db-dir", "d",
+                "--nodes", "z", "--names", "w", "--benchmark",
+            ])
 
 
 class TestClassifyBenchmarkModePhaseE:
@@ -1023,3 +1040,156 @@ class TestClassifyBenchmarkModePhaseE:
         rc = cli_mod.cmd_classify(args)
         assert rc == 0
         assert not (outdir / "benchmark.csv").exists()
+
+
+class TestMetagenomeBenchmarkModePhaseE:
+    """Phase E (stretch): cmd_metagenome's own --benchmark support. A real
+    end-to-end `fillet metagenome` run needs actual KrakenUniq/lastal
+    binaries, so this uses monkeypatch to replace run_metagenome_pipeline
+    itself (mirroring test_metagenome.py's own established pattern of
+    patching cmd_classify/run_metagenome_pipeline at the module level) --
+    this still exercises the REAL cmd_metagenome wiring code (tracker
+    creation, stage_callback threading, try/finally), just without needing
+    a real reference DB or aligner installed."""
+
+    def test_tracker_only_created_when_benchmark_flag_is_set(self):
+        import inspect
+        import fillet.cli as cli_mod
+
+        source = inspect.getsource(cli_mod.cmd_metagenome)
+        assert 'getattr(args, "benchmark", False)' in source
+
+    def test_stage_callback_forwarded_only_when_tracker_exists(self):
+        import inspect
+        import fillet.cli as cli_mod
+
+        source = inspect.getsource(cli_mod.cmd_metagenome)
+        assert "stage_callback=_bench_stage_cb if tracker is not None else None" in source, (
+            "must pass None (not the wrapper) when --benchmark wasn't requested, "
+            "so the default ASCII stage animation still runs for a normal run"
+        )
+
+    def test_run_metagenome_pipeline_wrapped_in_try_finally(self):
+        import ast
+        import inspect
+        import fillet.cli as cli_mod
+
+        source = inspect.getsource(cli_mod.cmd_metagenome)
+        tree = ast.parse(source)
+
+        def _calls(node, name):
+            return any(
+                isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name
+                for n in ast.walk(node)
+            )
+
+        found = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Try) and node.finalbody and _calls(node, "run_metagenome_pipeline"):
+                found = True
+                assert any(_calls(stmt, "finalize_benchmark_tracker") for stmt in node.finalbody), (
+                    "finally block must call finalize_benchmark_tracker(...)"
+                )
+        assert found, (
+            "run_metagenome_pipeline(...) must be wrapped in a try/finally so "
+            "an exception from any of its many internal raise sites still "
+            "finalizes (and doesn't lose) --benchmark output"
+        )
+
+    def test_end_to_end_writes_benchmark_csv_when_flag_set(self, tmp_path, monkeypatch):
+        import fillet.cli as cli_mod
+        import fillet.metagenome as metagenome_mod
+        from fillet.cli import build_parser
+
+        captured = {}
+
+        def _fake_pipeline(**kwargs):
+            captured.update(kwargs)
+            cb = kwargs.get("stage_callback")
+            if cb is not None:
+                cb("aligning (lastal)")
+                cb("classifying (RELIC-LCA)")
+            return {}
+
+        monkeypatch.setattr(metagenome_mod, "run_metagenome_pipeline", _fake_pipeline)
+
+        query = tmp_path / "reads.fasta"
+        query.write_text(">read1\nACGT\n")
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        outdir = tmp_path / "out"
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "metagenome", "--query", str(query), "--sample-id", "s1",
+            "--outdir", str(outdir), "--nodes", str(nodes), "--yes",
+            "--benchmark",
+        ])
+        rc = cli_mod.cmd_metagenome(args)
+        assert rc == 0
+        assert captured.get("stage_callback") is not None
+        assert (outdir / "benchmark.csv").exists()
+        assert (outdir / "benchmark_summary.csv").exists()
+        assert (outdir / "benchmark_context.json").exists()
+
+    def test_end_to_end_no_benchmark_files_when_flag_not_set(self, tmp_path, monkeypatch):
+        import fillet.cli as cli_mod
+        import fillet.metagenome as metagenome_mod
+        from fillet.cli import build_parser
+
+        captured = {}
+
+        def _fake_pipeline(**kwargs):
+            captured.update(kwargs)
+            return {}
+
+        monkeypatch.setattr(metagenome_mod, "run_metagenome_pipeline", _fake_pipeline)
+
+        query = tmp_path / "reads.fasta"
+        query.write_text(">read1\nACGT\n")
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        outdir = tmp_path / "out"
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "metagenome", "--query", str(query), "--sample-id", "s1",
+            "--outdir", str(outdir), "--nodes", str(nodes), "--yes",
+        ])
+        rc = cli_mod.cmd_metagenome(args)
+        assert rc == 0
+        assert captured.get("stage_callback") is None
+        assert not (outdir / "benchmark.csv").exists()
+
+    def test_finalize_called_even_when_pipeline_raises(self, tmp_path, monkeypatch):
+        """The try/finally must still write benchmark output when
+        run_metagenome_pipeline() itself raises -- exactly the gap the
+        Benchmark Mode adversarial-verification pass found and fixed in
+        run_batch_pipeline()/cmd_classify (see feature_simulation_and_
+        benchmark_mode.md)."""
+        import fillet.cli as cli_mod
+        import fillet.metagenome as metagenome_mod
+        from fillet.cli import build_parser
+
+        def _failing_pipeline(**kwargs):
+            raise RuntimeError("simulated pipeline failure")
+
+        monkeypatch.setattr(metagenome_mod, "run_metagenome_pipeline", _failing_pipeline)
+
+        query = tmp_path / "reads.fasta"
+        query.write_text(">read1\nACGT\n")
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        outdir = tmp_path / "out"
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "metagenome", "--query", str(query), "--sample-id", "s1",
+            "--outdir", str(outdir), "--nodes", str(nodes), "--yes",
+            "--benchmark",
+        ])
+        with pytest.raises(RuntimeError, match="simulated pipeline failure"):
+            cli_mod.cmd_metagenome(args)
+        assert (outdir / "benchmark.csv").exists(), (
+            "benchmark output must still be written when the pipeline raises"
+        )
