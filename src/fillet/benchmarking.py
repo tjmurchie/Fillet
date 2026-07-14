@@ -28,7 +28,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 import psutil
 
@@ -124,8 +124,31 @@ class _Sampler:
     folded into the running cumulative total, losing that pid from a later
     children() call can't un-count the work it already did.
 
+    PID REUSE: `cum_*` is NOT simply "sum of the last-seen value per pid" --
+    that formulation is NOT actually monotonic, because the OS can reuse a
+    pid for an unrelated new process after the original one exits, and a
+    naive per-pid overwrite would silently replace the old (larger)
+    cpu_times()/io_counters() value with the new process's much smaller one,
+    making the cumulative total visibly DECREASE. Detected here: cpu_times()
+    only grows over a single process's own lifetime, so a same-pid value that
+    goes DOWN between polls can only mean pid reuse -- the OLD value is
+    folded into `_closed_*` (a separate, append-only accumulator) before the
+    dict entry is overwritten with the new process's own value. The same
+    fold-into-closed step also runs for any pid that simply disappears from
+    a later `children()` call (already-exited, not reused yet) -- this both
+    preserves its contribution AND bounds `_last_cpu`/`_last_io`'s memory
+    growth over a multi-day, many-subprocess run instead of accumulating one
+    dict entry per subprocess ever spawned.
+
     Peak/avg RSS and thread/process counts are genuinely point-in-time
     (not cumulative work), so those reset per step via reset_step_stats().
+
+    KNOWN LIMITATION, not fully solved: a subprocess that spawns AND exits
+    entirely between two polls (faster than `interval_s`) is never observed
+    by `children(recursive=True)` at all, so its CPU/disk work is invisible
+    -- the fold-into-closed mechanism above only protects a process that
+    survived to be SEEN at least once, not one whose entire lifetime fits
+    inside one polling gap.
     """
 
     def __init__(self, root_pid: int, interval_s: float) -> None:
@@ -139,8 +162,14 @@ class _Sampler:
         self.cum_cpu_system_s = 0.0
         self.cum_disk_read_b = 0
         self.cum_disk_write_b = 0
-        self._last_cpu: Dict[int, tuple] = {}       # pid -> (user, system) last seen
-        self._last_io: Dict[int, tuple] = {}         # pid -> (read_bytes, write_bytes) last seen
+        self._last_cpu: Dict[int, tuple] = {}       # pid -> (user, system) of the CURRENTLY live process at that pid
+        self._last_io: Dict[int, tuple] = {}         # pid -> (read_bytes, write_bytes), same scope
+        # Permanently-accumulated contribution of every pid that has exited
+        # (or been reused) since tracking started -- never decreases, never pruned.
+        self._closed_cpu_user_s = 0.0
+        self._closed_cpu_system_s = 0.0
+        self._closed_disk_read_b = 0
+        self._closed_disk_write_b = 0
 
         self.step_peak_rss_b = 0
         self.step_rss_sum_b = 0
@@ -184,6 +213,7 @@ class _Sampler:
         n_threads = 0
         n_procs = 0
         with self._lock:
+            seen_pids: Set[int] = set()
             for p in procs:
                 try:
                     with p.oneshot():
@@ -193,21 +223,50 @@ class _Sampler:
                 except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                     continue
                 pid = p.pid
-                self._last_cpu[pid] = (cpu.user, cpu.system)
+                seen_pids.add(pid)
+                new_cpu = (cpu.user, cpu.system)
+                prev_cpu = self._last_cpu.get(pid)
+                if prev_cpu is not None and (new_cpu[0] < prev_cpu[0] or new_cpu[1] < prev_cpu[1]):
+                    # A real process's own cpu_times() only grows over its lifetime --
+                    # a same-pid value that went DOWN can only mean the OS reused this
+                    # pid for a different process. Fold the old (now-gone) process's
+                    # value into the permanent closed-accumulator before overwriting,
+                    # so its already-recorded work is never un-counted.
+                    self._closed_cpu_user_s += prev_cpu[0]
+                    self._closed_cpu_system_s += prev_cpu[1]
+                self._last_cpu[pid] = new_cpu
                 total_rss += mem.rss
                 n_threads += nth
                 n_procs += 1
                 try:
                     io = p.io_counters()
-                    self._last_io[pid] = (io.read_bytes, io.write_bytes)
+                    new_io = (io.read_bytes, io.write_bytes)
+                    prev_io = self._last_io.get(pid)
+                    if prev_io is not None and (new_io[0] < prev_io[0] or new_io[1] < prev_io[1]):
+                        self._closed_disk_read_b += prev_io[0]
+                        self._closed_disk_write_b += prev_io[1]
+                    self._last_io[pid] = new_io
                 except (psutil.NoSuchProcess, psutil.AccessDenied,
                         psutil.ZombieProcess, AttributeError):
                     pass  # io_counters() unavailable on some platforms/permissions
 
-            self.cum_cpu_user_s = sum(u for u, _ in self._last_cpu.values())
-            self.cum_cpu_system_s = sum(s for _, s in self._last_cpu.values())
-            self.cum_disk_read_b = sum(r for r, _ in self._last_io.values())
-            self.cum_disk_write_b = sum(w for _, w in self._last_io.values())
+            # Any pid tracked last poll but absent this poll has genuinely
+            # exited (not just reused-and-still-present) -- fold its final
+            # value into closed and drop it, bounding dict growth over a
+            # multi-day run with many short-lived subprocesses.
+            for dead_pid in [pid for pid in self._last_cpu if pid not in seen_pids]:
+                u, s = self._last_cpu.pop(dead_pid)
+                self._closed_cpu_user_s += u
+                self._closed_cpu_system_s += s
+            for dead_pid in [pid for pid in self._last_io if pid not in seen_pids]:
+                r, w = self._last_io.pop(dead_pid)
+                self._closed_disk_read_b += r
+                self._closed_disk_write_b += w
+
+            self.cum_cpu_user_s = self._closed_cpu_user_s + sum(u for u, _ in self._last_cpu.values())
+            self.cum_cpu_system_s = self._closed_cpu_system_s + sum(s for _, s in self._last_cpu.values())
+            self.cum_disk_read_b = self._closed_disk_read_b + sum(r for r, _ in self._last_io.values())
+            self.cum_disk_write_b = self._closed_disk_write_b + sum(w for _, w in self._last_io.values())
 
             self.step_peak_rss_b = max(self.step_peak_rss_b, total_rss)
             self.step_rss_sum_b += total_rss
@@ -347,11 +406,23 @@ class ResourceTracker:
         """Shared aggregation logic behind total_row()/condensed_phase_rows() --
         sums additive fields, maxes point-in-time fields, recomputes
         cpu_efficiency from the aggregated totals rather than averaging
-        per-record efficiencies."""
+        per-record efficiencies.
+
+        avg_mem_mb is likewise recomputed as a WALL-TIME-WEIGHTED average
+        (not a naive mean-of-per-step-means): a plain
+        `sum(avg_mem_mb) / len(records)` would let a long, low-memory step
+        and a short, high-memory step contribute equally, badly overstating
+        the combined average whenever step durations vary widely (e.g. a
+        30-minute low-memory preprocessing step averaged in with a 5-second
+        high-memory sub-step)."""
         total_wall = sum(s.wall_time_s for s in records)
         total_cpu_user = sum(s.cpu_user_s for s in records)
         total_cpu_system = sum(s.cpu_system_s for s in records)
         total_cpu = total_cpu_user + total_cpu_system
+        if total_wall > 0:
+            avg_mem_mb = sum(s.avg_mem_mb * s.wall_time_s for s in records) / total_wall
+        else:
+            avg_mem_mb = sum(s.avg_mem_mb for s in records) / len(records)
         return StepRecord(
             step_num=step_num, step_name=step_name,
             start_time=records[0].start_time, end_time=records[-1].end_time,
@@ -359,7 +430,7 @@ class ResourceTracker:
             cpu_total_s=total_cpu,
             cpu_efficiency=(total_cpu / total_wall) if total_wall > 0 else 0.0,
             peak_mem_mb=max(s.peak_mem_mb for s in records),
-            avg_mem_mb=(sum(s.avg_mem_mb for s in records) / len(records)),
+            avg_mem_mb=avg_mem_mb,
             max_threads=max(s.max_threads for s in records),
             peak_processes=max(s.peak_processes for s in records),
             disk_read_mb=sum(s.disk_read_mb for s in records),
@@ -469,3 +540,64 @@ class ResourceTracker:
             f"{total.cpu_total_s:>8.1f}s CPU  peak {total.peak_mem_mb:>8.0f} MB"
         )
         return "\n".join(lines)
+
+
+def finalize_benchmark_tracker(tracker: Optional["ResourceTracker"], outdir: Path,
+                                benchmark_output: Optional[str | Path],
+                                verbose: bool) -> Dict[str, Optional[str]]:
+    """Stop *tracker* and write its CSV/summary/context/plot outputs.
+
+    Shared by every --benchmark-enabled command (`fillet batch`, `fillet
+    classify`). Must be called from EVERY exit path of the caller -- normal
+    completion and every early-exit/exception escape point alike -- not just
+    the bottom of the function. 2026-07 adversarial-verification finding:
+    `run_batch_pipeline()` originally called this logic only at its very end,
+    so any exception escaping its per-library try/except blocks (a
+    stop_on_error re-raise, or an unconditional validation RuntimeError/
+    ValueError) skipped it entirely, silently discarding all benchmark
+    output -- including the one step that was open at the moment of failure,
+    exactly the run you'd most want timing data for.
+
+    A no-op (returns all-None) when *tracker* is None (--benchmark wasn't
+    requested). Never raises -- a benchmark-writing failure must never mask
+    or replace whatever real exception the caller is already propagating.
+    """
+    if tracker is None:
+        return {"benchmark_csv": None, "benchmark_summary_csv": None, "benchmark_context_json": None}
+    try:
+        tracker.stop()
+        _bench_base = Path(benchmark_output) if benchmark_output else outdir / "benchmark.csv"
+        csv_path = _bench_base
+        summary_path = _bench_base.with_name(_bench_base.stem + "_summary.csv")
+        context_path = _bench_base.with_name(_bench_base.stem + "_context.json")
+        tracker.write_csv(csv_path)
+        tracker.write_summary_csv(summary_path)
+        tracker.write_context_json(context_path)
+        if verbose:
+            print(f"  Benchmark CSV: {csv_path}")
+            print(f"  Benchmark summary CSV: {summary_path}")
+            print(f"  Benchmark context: {context_path}")
+            print(tracker.terminal_summary())
+
+        # Phase D: auto-generated "run at a glance" dashboard plot. A plotting
+        # failure must never turn an otherwise-successful --benchmark run into
+        # a failed one -- same convention as --no-damage-plots' own call site.
+        try:
+            from .benchmark_plots import generate_benchmark_plots
+            _bench_plots = generate_benchmark_plots(tracker, outdir, prefix="benchmark")
+            if verbose:
+                for _fmt, _path in _bench_plots.items():
+                    print(f"  Benchmark plot ({_fmt}): {_path}")
+        except Exception as _plot_exc:
+            if verbose:
+                print(f"  Benchmark plot generation failed (non-fatal): {_plot_exc}")
+
+        return {
+            "benchmark_csv": str(csv_path),
+            "benchmark_summary_csv": str(summary_path),
+            "benchmark_context_json": str(context_path),
+        }
+    except Exception as _bench_exc:
+        if verbose:
+            print(f"  Benchmark output writing failed (non-fatal): {_bench_exc}")
+        return {"benchmark_csv": None, "benchmark_summary_csv": None, "benchmark_context_json": None}

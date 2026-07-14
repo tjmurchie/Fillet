@@ -74,6 +74,10 @@ from .batch_display import (
     print_tools_section, print_batch_summary,
     _tui_width, _fmt_elapsed, _mini_bar, _ram_str, _cpu_str, _eta_str,
 )
+# Aliased under its old private name so every existing call site/regression
+# test in this module keeps working unchanged -- lives in benchmarking.py so
+# fillet classify's own --benchmark support (cmd_classify, cli.py) can reuse it too.
+from .benchmarking import finalize_benchmark_tracker as _finalize_benchmark_tracker
 from .io import read_fossil_table_structured, filter_fossil_taxa_for_sample
 from .metagenome import run_metagenome_pipeline, run_screening_phase
 from .progress import PipelineDisplay, hms
@@ -725,6 +729,7 @@ def run_batch_pipeline(
         print(f"\n  Loading metadata from {metadata_path} ...")
     samples = load_batch_metadata(metadata_path)
     if not samples:
+        _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
         raise ValueError(f"No samples found in {metadata_path}")
 
     errors = validate_batch_metadata(samples)
@@ -732,6 +737,7 @@ def run_batch_pipeline(
         print("\n  Metadata validation errors:", file=sys.stderr)
         for e in errors:
             print(f"    ✗  {e}", file=sys.stderr)
+        _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
         raise ValueError(f"{len(errors)} metadata error(s) — fix before running batch")
 
     # ── Load fossil records (age/site-resolved) ──────────────────────────────
@@ -1023,9 +1029,11 @@ def run_batch_pipeline(
                     print(f"  ✗  {lib_id}  screening FAILED: {exc}", file=sys.stderr)
                 display.sample_failed(lib_id)
                 if stop_on_error:
+                    _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
 
         if not all_raw_taxids:
+            _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
             raise RuntimeError("No taxids found across any sample — check Kraken2 results.")
 
         # ── Build shared LAST DB (once for the whole batch) ────────────────────
@@ -1041,6 +1049,7 @@ def run_batch_pipeline(
             db_build_result: Dict[str, Any] = {"shared_db_prefix": str(shared_db_prefix)}
         else:
             if not blast_db_dir and not custom_ref_fastas:
+                _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                 raise ValueError("--blast-db-dir or --custom-ref-fasta is required to build the LAST database")
             db_build_result = _build_shared_db(
                 all_raw_taxids=all_raw_taxids,
@@ -1271,6 +1280,7 @@ def run_batch_pipeline(
                     print(f"  └─ ✗  {lib_id}  FAILED: {exc}", file=sys.stderr)
                 display.sample_failed(lib_id)
                 if stop_on_error:
+                    _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
 
             _write_batch_stats(stats, outdir, stats_json)
@@ -1471,6 +1481,7 @@ def run_batch_pipeline(
                     print(f"  └─ ✗  {lib_id}  FAILED: {exc}", file=sys.stderr)
                 display.sample_failed(lib_id)
                 if stop_on_error:
+                    _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
 
             _write_batch_stats(stats, outdir, stats_json)
@@ -1680,36 +1691,7 @@ def run_batch_pipeline(
         except Exception:
             pass
 
-    benchmark_csv_path = None
-    benchmark_summary_csv_path = None
-    benchmark_context_json_path = None
-    if tracker is not None:
-        tracker.stop()
-        _bench_base = Path(benchmark_output) if benchmark_output else outdir / "benchmark.csv"
-        benchmark_csv_path = _bench_base
-        benchmark_summary_csv_path = _bench_base.with_name(_bench_base.stem + "_summary.csv")
-        benchmark_context_json_path = _bench_base.with_name(_bench_base.stem + "_context.json")
-        tracker.write_csv(benchmark_csv_path)
-        tracker.write_summary_csv(benchmark_summary_csv_path)
-        tracker.write_context_json(benchmark_context_json_path)
-        if verbose:
-            print(f"  Benchmark CSV: {benchmark_csv_path}")
-            print(f"  Benchmark summary CSV: {benchmark_summary_csv_path}")
-            print(f"  Benchmark context: {benchmark_context_json_path}")
-            print(tracker.terminal_summary())
-
-        # Phase D: auto-generated "run at a glance" dashboard plot. A plotting
-        # failure must never turn an otherwise-successful --benchmark run into
-        # a failed one -- same convention as --no-damage-plots' own call site.
-        try:
-            from .benchmark_plots import generate_benchmark_plots
-            _bench_plots = generate_benchmark_plots(tracker, outdir, prefix="benchmark")
-            if verbose:
-                for _fmt, _path in _bench_plots.items():
-                    print(f"  Benchmark plot ({_fmt}): {_path}")
-        except Exception as _plot_exc:
-            if verbose:
-                print(f"  Benchmark plot generation failed (non-fatal): {_plot_exc}")
+    _bench_paths = _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
 
     return {
         "n_samples": n_samples,
@@ -1718,9 +1700,9 @@ def run_batch_pipeline(
         "merged_sqlite": str(merged_sqlite) if merged_sqlite else None,
         "stats_tsv": str(outdir / "batch_stats.tsv"),
         "outdir": str(outdir),
-        "benchmark_csv": str(benchmark_csv_path) if benchmark_csv_path else None,
-        "benchmark_summary_csv": str(benchmark_summary_csv_path) if benchmark_summary_csv_path else None,
-        "benchmark_context_json": str(benchmark_context_json_path) if benchmark_context_json_path else None,
+        "benchmark_csv": _bench_paths["benchmark_csv"],
+        "benchmark_summary_csv": _bench_paths["benchmark_summary_csv"],
+        "benchmark_context_json": _bench_paths["benchmark_context_json"],
     }
 
 

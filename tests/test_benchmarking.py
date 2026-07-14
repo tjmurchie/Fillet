@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import csv
 import time
+from unittest.mock import patch
 
 import pytest
 
-from fillet.benchmarking import CSV_COLUMNS, ResourceTracker, StepRecord, _cpu_model
+from fillet.benchmarking import CSV_COLUMNS, ResourceTracker, StepRecord, _cpu_model, _Sampler
 
 
 class TestCsvColumnsSchemaCompatibility:
@@ -144,6 +145,35 @@ class TestTotalRowAggregation:
         total = t.total_row()
         assert total.cpu_efficiency == pytest.approx(15.0 / 30.0)
 
+    def test_cpu_efficiency_recompute_actually_differs_from_naive_average(self):
+        # 2026-07 adversarial-verification finding: the shared synthetic
+        # fixture's two steps both happen to have cpu_efficiency=0.5, so a
+        # naive mean-of-per-step-efficiencies bug would produce the exact
+        # same 0.5 as the correct recompute-from-summed-totals -- the test
+        # above could not actually tell the two implementations apart. This
+        # uses steps with genuinely different per-step efficiencies so a
+        # regression to naive averaging would be caught.
+        t = ResourceTracker("discriminating-test", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="a", start_time="t0", end_time="t1",
+                wall_time_s=10.0, cpu_user_s=4.0, cpu_system_s=1.0, cpu_total_s=5.0,
+                cpu_efficiency=0.5, peak_mem_mb=1.0, avg_mem_mb=1.0,
+                max_threads=1, peak_processes=1, disk_read_mb=0.0, disk_write_mb=0.0,
+            ),
+            StepRecord(
+                step_num=2, step_name="b", start_time="t1", end_time="t2",
+                wall_time_s=100.0, cpu_user_s=8.0, cpu_system_s=2.0, cpu_total_s=10.0,
+                cpu_efficiency=0.1, peak_mem_mb=1.0, avg_mem_mb=1.0,
+                max_threads=1, peak_processes=1, disk_read_mb=0.0, disk_write_mb=0.0,
+            ),
+        ]
+        total = t.total_row()
+        naive_average = (0.5 + 0.1) / 2  # == 0.3, the bug this guards against
+        correct_recompute = 15.0 / 110.0  # == ~0.136, from summed totals
+        assert total.cpu_efficiency == pytest.approx(correct_recompute)
+        assert total.cpu_efficiency != pytest.approx(naive_average)
+
     def test_zero_wall_time_gives_zero_efficiency_not_zerodivision(self):
         t = ResourceTracker("edge-case", interval_s=1.0)
         t.steps = [
@@ -156,6 +186,53 @@ class TestTotalRowAggregation:
         ]
         total = t.total_row()
         assert total.cpu_efficiency == 0.0
+
+    def test_avg_mem_mb_is_wall_time_weighted_not_a_naive_mean_of_means(self):
+        # 2026-07 adversarial-verification finding: `sum(avg_mem_mb) / len()`
+        # ignores each step's duration -- a long, low-memory step and a
+        # short, high-memory step contributed EQUALLY, badly overstating the
+        # combined average. Repro: a 1000s step averaging 200 MB plus a 1s
+        # step averaging 9000 MB. Naive mean-of-means = 4600 MB; the correct
+        # time-weighted average is ~208.9 MB.
+        t = ResourceTracker("weighted-avg-test", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="long-low-mem", start_time="t0", end_time="t1",
+                wall_time_s=1000.0, cpu_user_s=0.0, cpu_system_s=0.0, cpu_total_s=0.0,
+                cpu_efficiency=0.0, peak_mem_mb=200.0, avg_mem_mb=200.0,
+                max_threads=1, peak_processes=1, disk_read_mb=0.0, disk_write_mb=0.0,
+            ),
+            StepRecord(
+                step_num=2, step_name="short-high-mem", start_time="t1", end_time="t2",
+                wall_time_s=1.0, cpu_user_s=0.0, cpu_system_s=0.0, cpu_total_s=0.0,
+                cpu_efficiency=0.0, peak_mem_mb=9000.0, avg_mem_mb=9000.0,
+                max_threads=1, peak_processes=1, disk_read_mb=0.0, disk_write_mb=0.0,
+            ),
+        ]
+        total = t.total_row()
+        naive_mean_of_means = (200.0 + 9000.0) / 2  # == 4600, the bug
+        correct_weighted = (200.0 * 1000.0 + 9000.0 * 1.0) / 1001.0  # ~208.99
+        assert total.avg_mem_mb == pytest.approx(correct_weighted, rel=1e-3)
+        assert total.avg_mem_mb != pytest.approx(naive_mean_of_means, rel=0.1)
+
+    def test_avg_mem_mb_falls_back_to_plain_mean_when_total_wall_time_is_zero(self):
+        t = ResourceTracker("zero-wall-test", interval_s=1.0)
+        t.steps = [
+            StepRecord(
+                step_num=1, step_name="a", start_time="t0", end_time="t0",
+                wall_time_s=0.0, cpu_user_s=0.0, cpu_system_s=0.0, cpu_total_s=0.0,
+                cpu_efficiency=0.0, peak_mem_mb=10.0, avg_mem_mb=10.0,
+                max_threads=1, peak_processes=1, disk_read_mb=0.0, disk_write_mb=0.0,
+            ),
+            StepRecord(
+                step_num=2, step_name="b", start_time="t0", end_time="t0",
+                wall_time_s=0.0, cpu_user_s=0.0, cpu_system_s=0.0, cpu_total_s=0.0,
+                cpu_efficiency=0.0, peak_mem_mb=20.0, avg_mem_mb=20.0,
+                max_threads=1, peak_processes=1, disk_read_mb=0.0, disk_write_mb=0.0,
+            ),
+        ]
+        total = t.total_row()
+        assert total.avg_mem_mb == pytest.approx(15.0)  # plain mean, no ZeroDivisionError
 
 
 class TestWriteCsv:
@@ -431,3 +508,115 @@ class TestTerminalSummary:
         text = t.terminal_summary()
         assert "Preprocess + Screen" in text
         assert "TOTAL" in text
+
+
+class _FakeProc:
+    """Minimal stand-in for psutil.Process, just enough for _Sampler._poll_once()."""
+
+    def __init__(self, pid, cpu_user, cpu_system, rss=0, threads=1,
+                 io_read=0, io_write=0):
+        self.pid = pid
+        self._cpu_user = cpu_user
+        self._cpu_system = cpu_system
+        self._rss = rss
+        self._threads = threads
+        self._io_read = io_read
+        self._io_write = io_write
+
+    def oneshot(self):
+        import contextlib
+        return contextlib.nullcontext()
+
+    def cpu_times(self):
+        from collections import namedtuple
+        return namedtuple("cpu_times", ["user", "system"])(self._cpu_user, self._cpu_system)
+
+    def memory_info(self):
+        from collections import namedtuple
+        return namedtuple("memory_info", ["rss"])(self._rss)
+
+    def num_threads(self):
+        return self._threads
+
+    def io_counters(self):
+        from collections import namedtuple
+        return namedtuple("io_counters", ["read_bytes", "write_bytes"])(self._io_read, self._io_write)
+
+    def children(self, recursive=True):
+        return []
+
+
+class TestSamplerPidReuseDoesNotUncountWork:
+    """2026-07 adversarial-verification finding: `cum_cpu_*_s` was computed
+    as `sum(last-seen-value-per-pid)`, which is NOT actually monotonic --
+    the OS can reuse a pid for an unrelated new process after the original
+    exits, and a naive per-pid overwrite silently replaces the old (larger)
+    value with the new process's smaller one, making the cumulative total
+    visibly DECREASE. Fixed via a permanent closed-accumulator that absorbs
+    a pid's last-known value before its dict entry is ever overwritten with
+    a smaller one (or dropped because the pid vanished from a later poll)."""
+
+    def _sampler_with_one_fake_child(self, pid, cpu_user, cpu_system):
+        s = _Sampler.__new__(_Sampler)  # bypass __init__'s real _poll_once() seed
+        s._root_pid = 1
+        s._interval_s = 1.0
+        import threading
+        s._lock = threading.Lock()
+        s._stop_evt = threading.Event()
+        s._thread = None
+        s.cum_cpu_user_s = 0.0
+        s.cum_cpu_system_s = 0.0
+        s.cum_disk_read_b = 0
+        s.cum_disk_write_b = 0
+        s._last_cpu = {}
+        s._last_io = {}
+        s._closed_cpu_user_s = 0.0
+        s._closed_cpu_system_s = 0.0
+        s._closed_disk_read_b = 0
+        s._closed_disk_write_b = 0
+        s.step_peak_rss_b = 0
+        s.step_rss_sum_b = 0
+        s.step_rss_n = 0
+        s.step_max_threads = 0
+        s.step_peak_processes = 0
+        self._poll_with_child(s, pid, cpu_user, cpu_system)
+        return s
+
+    def _poll_with_child(self, sampler, pid, cpu_user, cpu_system):
+        root = _FakeProc(1, 0.0, 0.0)
+        root.children = lambda recursive=True: [_FakeProc(pid, cpu_user, cpu_system)]
+        with patch("psutil.Process", return_value=root):
+            sampler._poll_once()
+
+    def test_cumulative_cpu_never_decreases_across_a_pid_reuse_event(self):
+        sampler = self._sampler_with_one_fake_child(pid=500, cpu_user=30.0, cpu_system=20.0)
+        assert sampler.cum_cpu_user_s == pytest.approx(30.0)
+        assert sampler.cum_cpu_system_s == pytest.approx(20.0)
+        before = sampler.cum_cpu_user_s + sampler.cum_cpu_system_s
+
+        # Same pid, but now a smaller cpu_times() -- only possible via pid reuse
+        # (a real process's own cpu_times() only grows over its lifetime).
+        self._poll_with_child(sampler, pid=500, cpu_user=0.1, cpu_system=0.0)
+        after = sampler.cum_cpu_user_s + sampler.cum_cpu_system_s
+
+        assert after >= before, (
+            f"cumulative CPU total decreased from {before} to {after} across a "
+            "simulated pid-reuse event -- violates the documented monotonic invariant"
+        )
+        # The old process's full 50.0s must still be counted, plus the new one's 0.1s.
+        assert after == pytest.approx(before + 0.1)
+
+    def test_pid_that_disappears_entirely_is_folded_into_closed_not_lost(self):
+        sampler = self._sampler_with_one_fake_child(pid=600, cpu_user=12.0, cpu_system=3.0)
+        assert sampler.cum_cpu_user_s == pytest.approx(12.0)
+        before = sampler.cum_cpu_user_s + sampler.cum_cpu_system_s
+
+        # Next poll: the pid-600 process is gone, no children reported at all.
+        root = _FakeProc(1, 0.0, 0.0)
+        root.children = lambda recursive=True: []
+        with patch("psutil.Process", return_value=root):
+            sampler._poll_once()
+
+        after = sampler.cum_cpu_user_s + sampler.cum_cpu_system_s
+        assert after == pytest.approx(before)  # not lost, not double-counted
+        assert 600 not in sampler._last_cpu  # pruned, bounding memory growth

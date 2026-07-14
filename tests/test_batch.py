@@ -869,11 +869,13 @@ class TestBenchmarkSubStageCallbacks:
 
     def test_run_batch_pipeline_calls_phase_c_context_and_summary_writers(self):
         """Phase C: run_batch_pipeline must call tracker.set_run_context(...)
-        (threads/n_samples/ref_mode/DB size) and write both the condensed
-        summary CSV and the run-context JSON alongside the full per-step CSV
-        -- static source check, mirroring the other forwarding-regression
-        tests in this file (a heavy full-pipeline mock is disproportionate
-        to what's a mechanical 'is this method actually called' check)."""
+        (threads/n_samples/ref_mode/DB size) directly, and (via the shared
+        _finalize_benchmark_tracker() helper -- see the try/finally coverage
+        test below) write both the condensed summary CSV and the run-context
+        JSON alongside the full per-step CSV -- static source check,
+        mirroring the other forwarding-regression tests in this file (a
+        heavy full-pipeline mock is disproportionate to what's a mechanical
+        'is this method actually called' check)."""
         import inspect
         import fillet.batch as batch_mod
 
@@ -883,20 +885,24 @@ class TestBenchmarkSubStageCallbacks:
             "expected at least 2 set_run_context() calls (initial threads/n_samples/"
             "ref_mode + a later DB-size update)"
         )
-        assert "tracker.write_summary_csv(" in source
-        assert "tracker.write_context_json(" in source
-        assert "tracker.terminal_summary()" in source
+        finalize_source = inspect.getsource(batch_mod._finalize_benchmark_tracker)
+        assert "tracker.write_summary_csv(" in finalize_source
+        assert "tracker.write_context_json(" in finalize_source
+        assert "tracker.terminal_summary()" in finalize_source
 
     def test_run_batch_pipeline_generates_benchmark_plots_and_never_lets_it_abort_the_run(self):
-        """Phase D: run_batch_pipeline must call generate_benchmark_plots(...)
+        """Phase D: benchmark finalization must call generate_benchmark_plots(...)
         and wrap it in its own try/except -- a matplotlib/plotting failure
         must never turn an otherwise-successful --benchmark run into a
-        failed one, same convention as --no-damage-plots' own call site."""
+        failed one, same convention as --no-damage-plots' own call site.
+        This logic lives in _finalize_benchmark_tracker() (extracted out of
+        run_batch_pipeline itself so it can also run from early-exit paths --
+        see TestBenchmarkTrackerFinalizedOnEveryExitPath below)."""
         import ast
         import inspect
         import fillet.batch as batch_mod
 
-        source = inspect.getsource(batch_mod.run_batch_pipeline)
+        source = inspect.getsource(batch_mod._finalize_benchmark_tracker)
         assert "generate_benchmark_plots(" in source
 
         tree = ast.parse(source)
@@ -912,6 +918,129 @@ class TestBenchmarkSubStageCallbacks:
                     found_wrapped_call = True
                     assert node.handlers, "generate_benchmark_plots(...) call has a try with no except"
         assert found_wrapped_call, "generate_benchmark_plots(...) is not wrapped in a try/except"
+
+
+class TestBenchmarkTrackerFinalizedOnEveryExitPath:
+    """2026-07 adversarial-verification finding: the original benchmark
+    finalization block (tracker.stop()/write_csv/write_summary_csv/
+    write_context_json/plot generation) lived ONLY at the very end of
+    run_batch_pipeline(). Any exception escaping the per-library try/except
+    blocks -- stop_on_error=True re-raising a per-library failure, or the
+    unconditional `raise RuntimeError("No taxids found across any sample...")`
+    when screening produces nothing usable -- propagated straight out of the
+    function with no benchmark output written at all, discarding exactly the
+    run you'd most want timing data for. Fixed by extracting the finalization
+    logic into _finalize_benchmark_tracker() and calling it at every escape
+    point, not just normal completion."""
+
+    def test_finalize_benchmark_tracker_is_a_noop_when_tracker_is_none(self, tmp_path):
+        from fillet.batch import _finalize_benchmark_tracker
+
+        result = _finalize_benchmark_tracker(None, tmp_path, None, verbose=False)
+        assert result == {
+            "benchmark_csv": None,
+            "benchmark_summary_csv": None,
+            "benchmark_context_json": None,
+        }
+        assert list(tmp_path.iterdir()) == []
+
+    def test_finalize_benchmark_tracker_stops_and_writes_all_three_outputs(self, tmp_path):
+        from fillet.benchmarking import ResourceTracker
+        from fillet.batch import _finalize_benchmark_tracker
+
+        tracker = ResourceTracker(session_name="unit-test", dataset="unit-test")
+        tracker.start_step("only step")
+        result = _finalize_benchmark_tracker(tracker, tmp_path, None, verbose=False)
+
+        assert result["benchmark_csv"] == str(tmp_path / "benchmark.csv")
+        assert result["benchmark_summary_csv"] == str(tmp_path / "benchmark_summary.csv")
+        assert result["benchmark_context_json"] == str(tmp_path / "benchmark_context.json")
+        assert (tmp_path / "benchmark.csv").exists()
+        assert (tmp_path / "benchmark_summary.csv").exists()
+        assert (tmp_path / "benchmark_context.json").exists()
+
+    def test_finalize_benchmark_tracker_honours_custom_benchmark_output_path(self, tmp_path):
+        from fillet.benchmarking import ResourceTracker
+        from fillet.batch import _finalize_benchmark_tracker
+
+        tracker = ResourceTracker(session_name="unit-test", dataset="unit-test")
+        tracker.start_step("only step")
+        custom = tmp_path / "custom_bench.csv"
+        result = _finalize_benchmark_tracker(tracker, tmp_path, custom, verbose=False)
+
+        assert result["benchmark_csv"] == str(custom)
+        assert result["benchmark_summary_csv"] == str(tmp_path / "custom_bench_summary.csv")
+        assert custom.exists()
+
+    def test_finalize_benchmark_tracker_never_raises_even_if_writing_fails(self, tmp_path):
+        from fillet.benchmarking import ResourceTracker
+        from fillet.batch import _finalize_benchmark_tracker
+
+        tracker = ResourceTracker(session_name="unit-test", dataset="unit-test")
+        tracker.start_step("only step")
+        # A directory passed as the CSV "file" path makes write_csv's open()
+        # fail -- finalization must swallow this, not let it mask/replace
+        # whatever real exception the caller is already propagating.
+        bogus_dir = tmp_path / "benchmark.csv"
+        bogus_dir.mkdir()
+        result = _finalize_benchmark_tracker(tracker, tmp_path, None, verbose=False)
+        assert result == {
+            "benchmark_csv": None,
+            "benchmark_summary_csv": None,
+            "benchmark_context_json": None,
+        }
+
+    def test_every_raise_that_escapes_run_batch_pipeline_finalizes_the_tracker_first(self):
+        """Static source check: every bare top-level `raise` inside
+        run_batch_pipeline's own body (the stop_on_error re-raises and the
+        "no taxids found" RuntimeError) must be immediately preceded by a
+        call to _finalize_benchmark_tracker(...), or benchmark output is
+        silently lost on that exit path -- same regression class as the
+        set_phase()/start_step() pairing check above. A heavy full-pipeline
+        mock that actually drives every failure path is disproportionate to
+        what's a mechanical 'was the helper called right before raising'
+        check."""
+        import ast
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod.run_batch_pipeline)
+        tree = ast.parse(source)
+
+        def _calls_finalize(stmt):
+            return (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id == "_finalize_benchmark_tracker"
+            )
+
+        raise_count = 0
+        finalized_count = 0
+
+        class _Visitor(ast.NodeVisitor):
+            def visit(self, node):
+                for body in (getattr(node, "body", None), getattr(node, "orelse", None)):
+                    if not isinstance(body, list):
+                        continue
+                    for i, stmt in enumerate(body):
+                        if isinstance(stmt, ast.Raise):
+                            nonlocal raise_count
+                            raise_count += 1
+                            prev = body[i - 1] if i > 0 else None
+                            if prev is not None and _calls_finalize(prev):
+                                nonlocal finalized_count
+                                finalized_count += 1
+                super().generic_visit(node)
+
+        _Visitor().visit(tree)
+        assert raise_count >= 7, f"expected >=7 raise statements, found {raise_count}"
+        assert finalized_count == raise_count, (
+            f"{raise_count - finalized_count} of {raise_count} raise statement(s) in "
+            "run_batch_pipeline are not immediately preceded by a call to "
+            "_finalize_benchmark_tracker(...) -- benchmark output would be silently "
+            "lost on that exit path"
+        )
 
 
 class TestBuildSharedDbKingdomAwareTiering:
