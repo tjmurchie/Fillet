@@ -1076,6 +1076,134 @@ class TestBenchmarkTrackerFinalizedOnEveryExitPath:
         )
 
 
+class TestBuildSharedDbProactiveMemoryCap:
+    """Pending-decision item 6 (2026-07-14, Tyler's own approved recommendation):
+    _build_shared_db previously always extracted fully uncapped first, only
+    reactively re-extracting with an auto-computed cap if the result would need
+    >90% of available RAM -- so a very large taxid set briefly materialized a
+    fully uncapped intermediate FASTA that run_metagenome_pipeline's own
+    non-chunked-DB path (which proactively caps via suggest_max_seqs_per_taxon
+    BEFORE extraction) would never build in the first place. Now matches that
+    proactive behavior."""
+
+    def _nodes(self, tmp_path):
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        return nodes
+
+    def test_proactive_cap_applied_to_first_extraction_when_ram_is_tight(self, tmp_path):
+        from fillet.batch import _build_shared_db
+        from unittest.mock import patch
+
+        captured_caps = []
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None, **kwargs):
+            captured_caps.append(max_seqs_per_taxon)
+            Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                 "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
+             patch("fillet.builddb.build_last_db", return_value=None), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
+             patch("fillet.builddb._available_ram_gb", return_value=1.0):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+            )
+
+        assert len(captured_caps) == 1, "expected exactly one extraction call (reactive cap must not also fire)"
+        assert captured_caps[0] is not None, (
+            "max_seqs_per_taxon was left unset, so the FIRST extraction call must already "
+            "carry a proactively-suggested cap instead of running fully uncapped"
+        )
+        assert captured_caps[0] > 0
+
+    def test_no_proactive_cap_when_user_set_an_explicit_value(self, tmp_path):
+        """An explicit --max-seqs-per-taxon must reach extraction completely
+        unmodified -- proactive suggestion only fills in when unset."""
+        from fillet.batch import _build_shared_db
+        from unittest.mock import patch
+
+        captured_caps = []
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None, **kwargs):
+            captured_caps.append(max_seqs_per_taxon)
+            Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                 "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
+             patch("fillet.builddb.build_last_db", return_value=None), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
+             patch("fillet.builddb._available_ram_gb", return_value=1.0):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+                max_seqs_per_taxon=42,
+            )
+
+        assert captured_caps == [42], (
+            "an explicit --max-seqs-per-taxon must reach extraction verbatim, "
+            "not be overridden by the proactive auto-suggestion"
+        )
+
+    def test_no_proactive_cap_needed_message_when_ram_is_ample(self, tmp_path, capsys):
+        """With ample RAM, suggest_max_seqs_per_taxon's own formula can still
+        return a (very large) suggested cap -- this just confirms verbose
+        output only prints the auto-cap message when a cap is actually
+        computed, and that a huge cap doesn't crash anything downstream."""
+        from fillet.batch import _build_shared_db
+        from unittest.mock import patch
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None, **kwargs):
+            Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                 "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
+             patch("fillet.builddb.build_last_db", return_value=None), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
+             patch("fillet.builddb._available_ram_gb", return_value=1000.0):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=True,
+            )
+
+        captured = capsys.readouterr()
+        assert "Memory auto-cap" in captured.out
+
+
 class TestBuildSharedDbKingdomAwareTiering:
     """_build_shared_db must use the kingdom-aware tiered extraction pipeline
     (extract_sequences_tier_sorted + get_kingdom_ref_config + filter_reference_sequences),
@@ -1506,7 +1634,17 @@ class TestBuildSharedDbCuration:
         assert len(extract_caps) == 2, (
             f"Expected 2 extraction calls (initial + lastdb-cap only), got {extract_caps}"
         )
-        assert extract_caps[0] is None, "First extraction must be uncapped"
+        # Pending-decision item 6 (2026-07-14): _build_shared_db now proactively
+        # suggests a per-taxon cap BEFORE the first extraction (matching
+        # run_metagenome_pipeline's own suggest_max_seqs_per_taxon usage)
+        # instead of always extracting fully uncapped first -- so the first
+        # call is capped too now (here, with _available_ram_gb mocked to a
+        # tiny 0.001 GB, the proactive suggestion is a small int). The
+        # reactive lastdb-cap re-extraction (2nd call) still fires on top of
+        # that as a safety net, since estimate_lastdb_memory_gb is separately
+        # mocked to a constant 9000.0 regardless of the first call's actual
+        # (now-capped) output size.
+        assert extract_caps[0] is not None, "First extraction should be proactively capped"
         assert extract_caps[1] is not None, "Second extraction must have a lastdb cap"
         # Scope extraction used instead of a 3rd blastdbcmd call; no taxon subsampling.
         assert len(scope_calls) == 1, "extract_uniweight_scope must be called once"

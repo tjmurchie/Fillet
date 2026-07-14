@@ -313,6 +313,31 @@ def _build_shared_db(
             if not _nt_index_path.exists():
                 _nt_index_path = None
 
+            # Proactively suggest a per-taxon cap BEFORE extraction when none was
+            # given, matching run_metagenome_pipeline()'s own non-chunked-DB path
+            # (suggest_max_seqs_per_taxon) instead of always extracting fully
+            # uncapped first and only reactively re-extracting if the result
+            # would need >90% of RAM (below) -- avoids ever materializing an
+            # oversized intermediate FASTA for a very large taxid set. The
+            # reactive check stays in place as a safety net: this estimate runs
+            # before any sequences are pulled (conservative per its own
+            # docstring), while the reactive check uses the ACTUAL resulting
+            # FASTA size and can still tighten the cap further in the rare case
+            # this estimate wasn't conservative enough.
+            _eff_max_seqs = max_seqs_per_taxon
+            if _eff_max_seqs is None and n_expanded > 0:
+                from .builddb import suggest_max_seqs_per_taxon
+                _avail_gb_pre = _available_ram_gb()
+                _eff_max_seqs = suggest_max_seqs_per_taxon(n_expanded, _avail_gb_pre)
+                if _eff_max_seqs is not None:
+                    _effective_cap = _eff_max_seqs
+                    if verbose:
+                        print(
+                            f"     Memory auto-cap: {_avail_gb_pre:.0f} GB available → "
+                            f"max {_eff_max_seqs:,} seqs/taxon "
+                            f"(override with --max-seqs-per-taxon)", flush=True,
+                        )
+
             if verbose:
                 print("     Extracting tier-sorted references (this is the slow step) ...", flush=True)
             if substage_cb:
@@ -331,7 +356,7 @@ def _build_shared_db(
                 blast_db_dir=str(blast_db_dir),
                 output_fasta=fasta_path,
                 ref_mode=ref_mode,
-                max_seqs_per_taxon=max_seqs_per_taxon,
+                max_seqs_per_taxon=_eff_max_seqs,
                 verbose=False,
                 index_path=_nt_index_path,
                 taxon_kingdoms=taxon_kingdoms,
