@@ -342,6 +342,39 @@ class TestBatchmetaNewColumns:
         assert any("unknown sample_type" in e for e in errors)
 
 
+class TestBatchmetaSiteCountryAgeYearsBpAliases:
+    """load_batch_metadata() must also recognize site_country/age_years_bp as
+    aliases for country/age_BP -- a real, established alternate convention
+    (every sheet in at least one production project uses this spelling
+    exclusively), not a typo to reject. Previously silently produced blank
+    country/age_BP for every sheet using this convention, with no error."""
+
+    _make_row = TestBatchmetaNewColumns._make_row
+    _load_row = TestBatchmetaNewColumns._load_row
+
+    def test_site_country_alias_populates_country(self, tmp_path):
+        s = self._load_row(tmp_path, library_id="L1", country="", site_country="Chile")
+        assert s["country"] == "Chile"
+
+    def test_age_years_bp_alias_populates_age_bp(self, tmp_path):
+        s = self._load_row(tmp_path, library_id="L1", age_bp="", age_years_bp="13000")
+        assert s["age_BP"] == "13000"
+
+    def test_canonical_column_still_wins_when_both_present(self, tmp_path):
+        s = self._load_row(
+            tmp_path, library_id="L1",
+            country="Canada", site_country="Chile",
+            age_bp="20000", age_years_bp="13000",
+        )
+        assert s["country"] == "Canada"
+        assert s["age_BP"] == "20000"
+
+    def test_neither_present_is_none(self, tmp_path):
+        s = self._load_row(tmp_path, library_id="L1")
+        assert s["country"] is None
+        assert s["age_BP"] is None
+
+
 # ── merge_mafs ───────────────────────────────────────────────────────────────
 
 class TestMergeMAFs:

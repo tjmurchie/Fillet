@@ -31,12 +31,13 @@ Schema (column names are case-insensitive):
     batch_id           — sequencing batch identifier
     group              — analysis group (MetaMerge compatible)
     age_BP             — estimated age in years before present
+                         (age_years_bp also accepted, same meaning)
     age_uncertainty    — ± years
     site_name          — site or locality
     context            — stratigraphic / sampling context
     latitude           — decimal degrees
     longitude          — decimal degrees
-    country
+    country            — (site_country also accepted, same meaning)
     region
     notes
 
@@ -250,14 +251,16 @@ def load_batch_metadata(path: str | Path) -> List[Dict[str, Any]]:
             "is_control": _normalise_bool(row.get("is_control", "FALSE")),
             "control_type": row.get("control_type", "").strip().lower() or None,
 
-            # Metadata
-            "age_BP": row.get("age_bp", row.get("age_BP", "")).strip() or None,
+            # Metadata. age_bp/country also accept the site_country/age_years_bp
+            # spelling -- a real, established alternate convention (every sheet
+            # in at least one production project uses it), not a typo to reject.
+            "age_BP": (row.get("age_bp") or row.get("age_years_bp") or "").strip() or None,
             "age_uncertainty": row.get("age_uncertainty", "").strip() or None,
             "site_name": row.get("site_name", "").strip() or None,
             "context": row.get("context", "").strip() or None,
             "latitude": row.get("latitude", "").strip() or None,
             "longitude": row.get("longitude", "").strip() or None,
-            "country": row.get("country", "").strip() or None,
+            "country": (row.get("country") or row.get("site_country") or "").strip() or None,
             "region": row.get("region", "").strip() or None,
             "group": row.get("group", "").strip() or None,
             "notes": row.get("notes", "").strip() or None,
