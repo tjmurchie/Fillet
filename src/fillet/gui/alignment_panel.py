@@ -255,12 +255,17 @@ class _LoadWorker(QObject):
             db = ViewerDB(self._db_path)
             try:
                 self.progress.emit(0, 3)
-                reads = db.reads(self._taxids, sample="__ALL__", limit=_READ_CAP, descendants=True)
+                # Scope the query to exactly the selected samples (SQL
+                # sample_id IN (...)) rather than fetching "__ALL__" under the
+                # same global limit and filtering in Python afterward -- the
+                # cap is ordered by posterior/read_len, not by sample, so it
+                # could still be entirely consumed by OTHER (deselected)
+                # samples' higher-scoring reads before reaching a real,
+                # populated selected sample, silently showing "no data" for it.
+                sample_arg = list(self._selected) if self._selected is not None else "__ALL__"
+                reads = db.reads(self._taxids, sample=sample_arg, limit=_READ_CAP, descendants=True)
                 self.progress.emit(2, 3)
                 total_fetched = len(reads)
-                if self._selected is not None:
-                    sel = set(self._selected)
-                    reads = [r for r in reads if r.get("sample_id") in sel]
                 _log.debug("_LoadWorker done: %d reads", len(reads))
                 self.progress.emit(3, 3)
                 self.finished.emit(reads, total_fetched)

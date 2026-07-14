@@ -1330,7 +1330,7 @@ class ViewerDB:
     def reads(
         self,
         taxids: Iterable[str],
-        sample: str = "__ALL__",
+        sample: "str | Iterable[str]" = "__ALL__",
         limit: Optional[int] = 250,
         descendants: bool = True,
         ordered: bool = True,
@@ -1340,6 +1340,16 @@ class ViewerDB:
 
         Parameters
         ----------
+        sample    : "__ALL__" (no filter), a single sample_id, or an iterable
+                    of sample_ids to scope the query to exactly those samples
+                    (SQL `sample_id IN (...)`, not fetched-then-Python-filtered).
+                    Passing a specific set of samples here rather than fetching
+                    "__ALL__" and filtering afterward matters when *limit* is
+                    set: filtering post-fetch can silently return zero rows for
+                    a real, populated sample if the global limit was consumed
+                    entirely by OTHER samples' rows before the query reached
+                    this one (especially likely with ordered=False, which has
+                    no deterministic priority order at all).
         ordered   : sort results by posterior DESC then read_len DESC.
                     Pass False for fast unordered retrieval (no full-scan sort).
                     When False, the in-memory final sort is also skipped.
@@ -1348,12 +1358,14 @@ class ViewerDB:
                     the selected node has thousands of descendants (avoids huge
                     multi-chunk queries that are slow to sort on large DBs).
         """
+        samples = self._normalize_sample_arg(sample)
+
         # Route virtual-branch taxids (prefixed with __) to their own SQL logic
         taxid_list = list(taxids)
         if any(str(t).startswith("__") for t in taxid_list):
             result: List[Dict[str, object]] = []
             for vtid in taxid_list:
-                result.extend(self._reads_virtual(str(vtid), sample, limit))
+                result.extend(self._reads_virtual(str(vtid), samples, limit))
             if ordered:
                 result.sort(key=lambda r: (-(r.get("posterior") or 0), -(r.get("read_len") or 0)))
             return result[:limit]
@@ -1378,9 +1390,7 @@ class ViewerDB:
             ph = ",".join("?" for _ in chunk)
             params: List[object] = list(chunk)
             sql = f"SELECT payload_json FROM read_assignment WHERE assigned_taxid IN ({ph})"
-            if sample and sample != "__ALL__":
-                sql += " AND sample_id=?"
-                params.append(sample)
+            sql, params = self._append_sample_clause(sql, params, samples)
             if ordered:
                 sql += " ORDER BY posterior DESC, read_len DESC"
             if limit is not None:
@@ -1394,7 +1404,36 @@ class ViewerDB:
             result.sort(key=lambda r: (-(r.get("posterior") or 0), -(r.get("read_len") or 0)))
         return result[:limit] if limit is not None else result
 
-    def _reads_virtual(self, vtid: str, sample: str, limit: int) -> List[Dict[str, object]]:
+    @staticmethod
+    def _normalize_sample_arg(sample: "str | Iterable[str]") -> "str | List[str]":
+        """"__ALL__"/a bare sample_id string pass through unchanged; any other
+        iterable (list/set/tuple of sample_ids) becomes a plain list, ready for
+        an IN (...) clause. A str is itself iterable, so it must be excluded
+        from the "is this a collection" check -- otherwise a single sample_id
+        string would be iterated character-by-character."""
+        if isinstance(sample, str):
+            return sample
+        return list(sample)
+
+    @staticmethod
+    def _append_sample_clause(
+        sql: str, params: List[object], sample: "str | List[str]"
+    ) -> Tuple[str, List[object]]:
+        """Append a sample_id filter to *sql*/*params* for either a single
+        sample or a list of samples (IN clause) -- shared by reads()'s main
+        query and _reads_virtual()."""
+        if isinstance(sample, list):
+            if not sample:
+                return sql + " AND 0", params  # explicit empty selection -> no rows, ever
+            ph = ",".join("?" for _ in sample)
+            return sql + f" AND sample_id IN ({ph})", params + list(sample)
+        if sample and sample != "__ALL__":
+            return sql + " AND sample_id=?", params + [sample]
+        return sql, params
+
+    def _reads_virtual(
+        self, vtid: str, sample: "str | List[str]", limit: int
+    ) -> List[Dict[str, object]]:
         """Fetch reads for a virtual-branch category node (taxid starts with __)."""
         _STATUS_CONDS = {
             "__no_hits__":      "assigned_taxid='0' AND status LIKE 'unclassified:no_candidate_hits%'",
@@ -1419,9 +1458,7 @@ class ViewerDB:
             ph = ",".join("?" for _ in ctids)
             sql = f"SELECT payload_json FROM read_assignment WHERE assigned_taxid IN ({ph})"
             params: List[object] = list(ctids)
-            if sample and sample != "__ALL__":
-                sql += " AND sample_id=?"
-                params.append(sample)
+            sql, params = self._append_sample_clause(sql, params, sample)
             sql += " ORDER BY posterior DESC LIMIT ?"
             params.append(limit)
             with self._lock:
@@ -1433,9 +1470,7 @@ class ViewerDB:
             return []
         params_plain: List[object] = []
         sql = f"SELECT payload_json FROM read_assignment WHERE {cond}"
-        if sample and sample != "__ALL__":
-            sql += " AND sample_id=?"
-            params_plain.append(sample)
+        sql, params_plain = self._append_sample_clause(sql, params_plain, sample)
         sql += " ORDER BY posterior DESC LIMIT ?"
         params_plain.append(limit)
         with self._lock:

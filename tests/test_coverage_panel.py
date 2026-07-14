@@ -34,7 +34,7 @@ class _FakeDB:
         self.con = MagicMock()
 
     def reads(self, taxids, sample="__ALL__", limit=None, descendants=True, ordered=False):
-        return [
+        all_reads = [
             {"sample_id": "S1", "best_subject_id": "acc1", "best_hit_name": "n1",
              "best_slen": 100, "best_sstart": 1, "best_send": 50, "posterior": 0.9,
              "read_id": "r1"},
@@ -42,6 +42,17 @@ class _FakeDB:
              "best_slen": 100, "best_sstart": 1, "best_send": 50, "posterior": 0.9,
              "read_id": "r2"},
         ]
+        # Mirror ViewerDB.reads()'s real contract: "__ALL__" (or a falsy
+        # value) means no filter; a single sample_id string or a list of
+        # sample_ids scopes the result server-side -- the worker under test
+        # no longer does its own redundant Python-side membership filtering,
+        # so this fake must actually filter (a fake that always returns
+        # everything would silently hide a regression where the worker
+        # forgot to pass `sample` through to the real DB at all).
+        if not sample or sample == "__ALL__":
+            return all_reads
+        wanted = {sample} if isinstance(sample, str) else set(sample)
+        return [r for r in all_reads if r["sample_id"] in wanted]
 
     def coverage(self, taxids, sample="__ALL__", limit=10000):
         return {"subjects": [{"subject_id": "acc-unfiltered", "name": "unfiltered",
@@ -80,3 +91,28 @@ class TestCovWorkerSelectedSamplesNoneVsEmpty:
         cov = captured["cov"]
         assert cov["total_reads"] == 1
         assert cov["subjects"][0]["subject_id"] == "acc1"
+
+
+class TestCovWorkerScopesTheQueryToSelectedSamples:
+    """2026-07 audit finding, HIGH severity: _CovWorker previously fetched
+    sample="__ALL__" under a single global limit, then filtered down to
+    selected samples in Python -- a real, populated selected sample could be
+    starved out if the global cap was consumed by OTHER (deselected)
+    samples' rows first. The fix pushes the sample filter into the query
+    itself (ViewerDB.reads()'s new list-of-sample_ids support)."""
+
+    def test_selected_samples_passed_as_a_list_not_all(self):
+        calls = []
+        real_reads = _FakeDB.reads
+
+        def _spy_reads(self, taxids, sample="__ALL__", **kwargs):
+            calls.append(sample)
+            return real_reads(self, taxids, sample=sample, **kwargs)
+
+        with patch("fillet.viewer_sqlite.ViewerDB", _FakeDB):
+            with patch.object(_FakeDB, "reads", _spy_reads):
+                _run_worker(["S1"])
+        assert calls == [["S1"]], (
+            "must query with sample=['S1'] (scoping the limit to just the "
+            "selected sample), not sample='__ALL__' followed by a Python filter"
+        )

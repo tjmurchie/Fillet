@@ -581,6 +581,71 @@ class TestReadsChunkingDoesNotDropLaterChunks:
         )
 
 
+class TestReadsSampleListScopesTheQueryNotJustFiltersAfter:
+    """2026-07 audit finding, HIGH severity: damage_panel.py's _DmgWorker,
+    coverage_panel.py's _CovWorker, and alignment_panel.py's _LoadWorker all
+    fetched reads for sample="__ALL__" under a single global `limit`, THEN
+    filtered down to the GUI's selected samples in Python -- so a real,
+    populated selected sample could show "no data" if the global cap was
+    entirely consumed by OTHER (deselected) samples' reads before the query
+    ever reached the selected one. reads() now accepts a list of sample_ids
+    and scopes the SQL query itself (sample_id IN (...)) so `limit` applies
+    to only the samples actually being viewed."""
+
+    def test_sample_list_returns_only_matching_samples(self, tmp_path):
+        tax = _make_tax()
+        asgns = [
+            _assignment("2", sid="S1", read_id="r1"),
+            _assignment("2", sid="S2", read_id="r2"),
+            _assignment("2", sid="S3", read_id="r3"),
+        ]
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [])
+        db = ViewerDB(db_path)
+        reads = db.reads(["2"], sample=["S1", "S3"], limit=100)
+        got_sids = {r["sample_id"] for r in reads}
+        assert got_sids == {"S1", "S3"}
+
+    def test_single_sample_string_still_works_unchanged(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1", read_id="r1"), _assignment("2", sid="S2", read_id="r2")]
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [])
+        db = ViewerDB(db_path)
+        reads = db.reads(["2"], sample="S1", limit=100)
+        assert {r["sample_id"] for r in reads} == {"S1"}
+
+    def test_empty_sample_list_returns_no_rows(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1", read_id="r1")]
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [])
+        db = ViewerDB(db_path)
+        assert db.reads(["2"], sample=[], limit=100) == []
+
+    def test_low_limit_no_longer_starves_a_real_selected_sample(self, tmp_path):
+        """The actual bug this fix closes: a small `limit` must scope to the
+        SELECTED sample's own reads, not get consumed by a deselected
+        sample's reads before the query ever reaches the selection."""
+        tax = _make_tax()
+        # S_noisy has far more reads than the tiny limit; S_target has just 2.
+        asgns = (
+            [_assignment("2", sid="S_noisy", read_id=f"noisy{i}", posterior=0.99)
+             for i in range(50)]
+            + [_assignment("2", sid="S_target", read_id="t1", posterior=0.5),
+               _assignment("2", sid="S_target", read_id="t2", posterior=0.5)]
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [])
+        db = ViewerDB(db_path)
+        # A tiny limit that would previously have been entirely consumed by
+        # S_noisy's rows (fetched under sample="__ALL__") before ever
+        # reaching S_target's own reads.
+        reads = db.reads(["2"], sample=["S_target"], limit=5, ordered=False)
+        assert len(reads) == 2
+        assert {r["sample_id"] for r in reads} == {"S_target"}
+
+
 # ── Phase D: --simulation persistence (simulation_truth/simulation_summary) ─
 
 def _sim_read_row(read_id, true_taxid, called_taxid, category="TP_exact",

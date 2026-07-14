@@ -35,10 +35,21 @@ class _FakeDB:
 
     def reads(self, taxids, sample="__ALL__", limit=None, descendants=True,
               ordered=False, max_desc=0):
-        return [
+        all_reads = [
             {"sample_id": "S1", "hits": [], "read_len": 50, "read_sequence": "A" * 50},
             {"sample_id": "S2", "hits": [], "read_len": 50, "read_sequence": "A" * 50},
         ]
+        # Mirror ViewerDB.reads()'s real contract: "__ALL__" (or a falsy
+        # value) means no filter; a single sample_id string or a list of
+        # sample_ids scopes the result server-side -- the worker under test
+        # no longer does its own redundant Python-side membership filtering,
+        # so this fake must actually filter (a fake that always returns
+        # everything would silently hide a regression where the worker
+        # forgot to pass `sample` through to the real DB at all).
+        if not sample or sample == "__ALL__":
+            return all_reads
+        wanted = {sample} if isinstance(sample, str) else set(sample)
+        return [r for r in all_reads if r["sample_id"] in wanted]
 
 
 def _run_worker(selected):
@@ -87,3 +98,55 @@ class TestDmgWorkerSelectedSamplesNoneVsEmpty:
         captured = _run_worker(["S_not_present"])
         assert "error" not in captured
         assert captured["results"] == []
+
+
+class TestDmgWorkerScopesTheQueryToSelectedSamples:
+    """2026-07 audit finding, HIGH severity: _DmgWorker previously fetched
+    sample="__ALL__" under a single global `limit`, then filtered down to
+    selected samples in Python -- a real, populated selected sample could be
+    entirely starved out if the global cap was consumed by OTHER (deselected)
+    samples' rows first (especially likely with ordered=False, which has no
+    deterministic priority order at all). The fix pushes the sample filter
+    into the query itself (ViewerDB.reads()'s new list-of-sample_ids support)."""
+
+    def test_selected_samples_passed_as_a_list_not_all(self):
+        calls = []
+        real_reads = _FakeDB.reads
+
+        def _spy_reads(self, taxids, sample="__ALL__", **kwargs):
+            calls.append(sample)
+            return real_reads(self, taxids, sample=sample, **kwargs)
+
+        with patch("fillet.viewer_sqlite.ViewerDB", _FakeDB):
+            with patch.object(_FakeDB, "reads", _spy_reads):
+                _run_worker(["S1"])
+        assert calls == [["S1"]], (
+            "must query with sample=['S1'] (scoping the LIMIT to just the "
+            "selected sample), not sample='__ALL__' followed by a Python filter"
+        )
+
+    def test_none_selection_still_queries_all(self):
+        calls = []
+        real_reads = _FakeDB.reads
+
+        def _spy_reads(self, taxids, sample="__ALL__", **kwargs):
+            calls.append(sample)
+            return real_reads(self, taxids, sample=sample, **kwargs)
+
+        with patch("fillet.viewer_sqlite.ViewerDB", _FakeDB):
+            with patch.object(_FakeDB, "reads", _spy_reads):
+                _run_worker(None)
+        assert calls == ["__ALL__"]
+
+    def test_empty_selection_never_even_queries_the_db(self):
+        calls = []
+        real_reads = _FakeDB.reads
+
+        def _spy_reads(self, taxids, sample="__ALL__", **kwargs):
+            calls.append(sample)
+            return real_reads(self, taxids, sample=sample, **kwargs)
+
+        with patch("fillet.viewer_sqlite.ViewerDB", _FakeDB):
+            with patch.object(_FakeDB, "reads", _spy_reads):
+                _run_worker([])
+        assert calls == []

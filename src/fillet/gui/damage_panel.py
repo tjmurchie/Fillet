@@ -96,30 +96,41 @@ class _DmgWorker(QObject):
             db = ViewerDB(self._db_path)
             try:
                 self.progress.emit(0, 3)
-                # Single query for all samples — mirrors alignment panel approach
-                all_reads = db.reads(
-                    self._taxids, sample="__ALL__",
-                    limit=self._limit, descendants=True,
-                    ordered=False, max_desc=self._max_desc,
-                )
-                _log.debug("_DmgWorker.run fetched %d reads", len(all_reads))
-                self.progress.emit(2, 3)
-
-                # Group by sample_id in Python (filter to selected if specified).
                 # None = no filter active (show everything); [] = the user
                 # explicitly unchecked every sample (show nothing) -- these are
                 # NOT the same thing, a truthy check here collapsed them.
+                #
+                # When specific samples ARE selected, scope the query to
+                # exactly those samples (SQL sample_id IN (...)) rather than
+                # fetching "__ALL__" under the same global `limit` and
+                # filtering in Python afterward -- with ordered=False (no
+                # deterministic priority order), the global cap could be
+                # entirely consumed by OTHER (deselected) samples' rows
+                # before the query ever reached the selected sample's own
+                # reads, silently showing "no data" for a selection that
+                # actually has plenty of real reads.
                 if self._selected is None:
+                    all_reads = db.reads(
+                        self._taxids, sample="__ALL__",
+                        limit=self._limit, descendants=True,
+                        ordered=False, max_desc=self._max_desc,
+                    )
+                    _log.debug("_DmgWorker.run fetched %d reads", len(all_reads))
                     groups = [("__ALL__", all_reads)]
                 elif not self._selected:
                     groups = []
                 else:
-                    sel = set(self._selected)
+                    sel_reads = db.reads(
+                        self._taxids, sample=list(self._selected),
+                        limit=self._limit, descendants=True,
+                        ordered=False, max_desc=self._max_desc,
+                    )
+                    _log.debug("_DmgWorker.run fetched %d reads (scoped to %d selected samples)",
+                               len(sel_reads), len(self._selected))
                     by_sample: dict = {}
-                    for r in all_reads:
+                    for r in sel_reads:
                         sid = r.get("sample_id") or "__UNKNOWN__"
-                        if sid in sel:
-                            by_sample.setdefault(sid, []).append(r)
+                        by_sample.setdefault(sid, []).append(r)
                     # If the selected sample(s) genuinely have zero reads for
                     # this taxon, show nothing -- NOT the pooled aggregate of
                     # the deselected samples (that used to silently substitute
@@ -128,6 +139,7 @@ class _DmgWorker(QObject):
                     # the None-vs-[] bug this file already fixes elsewhere).
                     # Matches _CovWorker's own behavior for the same case.
                     groups = list(by_sample.items())
+                self.progress.emit(2, 3)
 
                 results = []
                 for sid, reads_list in groups:

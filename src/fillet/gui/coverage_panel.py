@@ -164,11 +164,17 @@ class _CovWorker(QObject):
                     self.progress.emit(3, 4)
                     cov = {"subjects": [], "total_reads": 0}
                 else:
-                    sel = set(self._selected)
-                    reads = db.reads(self._taxids, sample="__ALL__", limit=_COV_READ_LIMIT,
+                    # Scope the query to exactly the selected samples (SQL
+                    # sample_id IN (...)) rather than fetching "__ALL__" under
+                    # the same global limit and filtering in Python afterward
+                    # -- with ordered=False, the cap could be entirely consumed
+                    # by OTHER (deselected) samples' rows before the query ever
+                    # reached the selected sample's own reads, silently
+                    # showing "no data" for a selection that actually has
+                    # plenty of real reads.
+                    reads = db.reads(self._taxids, sample=list(self._selected), limit=_COV_READ_LIMIT,
                                      descendants=True, ordered=False)
                     self.progress.emit(2, 4)
-                    reads = [r for r in reads if r.get("sample_id") in sel]
                     self.reads_ready.emit(len(reads))   # let UI update title
                     self.progress.emit(3, 4)
                     subjects: Dict[str, dict] = {}

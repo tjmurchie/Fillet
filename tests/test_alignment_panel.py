@@ -326,3 +326,94 @@ def test_status_containing_dead_flag_names_no_longer_forces_red():
     from fillet.gui.main_window import C_GREEN
     color = _read_color(0.95, 0.15, "phylo_isolated low_read_support")
     assert color.name() == C_GREEN.name()
+
+
+# ─── _LoadWorker: sample-filter query scoping ─────────────────────────────────
+# 2026-07 audit finding, HIGH severity, same class as damage_panel.py's
+# _DmgWorker / coverage_panel.py's _CovWorker: _LoadWorker previously fetched
+# sample="__ALL__" under a single global limit, then filtered down to
+# selected samples in Python -- a real, populated selected sample could be
+# starved out if the global cap was consumed by OTHER (deselected) samples'
+# rows first (ordered by posterior/read_len, not by sample). The fix pushes
+# the sample filter into the query itself (ViewerDB.reads()'s new
+# list-of-sample_ids support).
+
+_qtpy = pytest.importorskip("qtpy")
+from qtpy.QtWidgets import QApplication  # noqa: E402
+from unittest.mock import MagicMock, patch  # noqa: E402
+from fillet.gui.alignment_panel import _LoadWorker  # noqa: E402
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+class _FakeDB:
+    def __init__(self, path):
+        self.path = path
+        self.con = MagicMock()
+
+    def reads(self, taxids, sample="__ALL__", limit=None, descendants=True):
+        all_reads = [
+            {"sample_id": "S1", "read_id": "r1"},
+            {"sample_id": "S2", "read_id": "r2"},
+        ]
+        if not sample or sample == "__ALL__":
+            return all_reads
+        wanted = {sample} if isinstance(sample, str) else set(sample)
+        return [r for r in all_reads if r["sample_id"] in wanted]
+
+
+def _run_worker(selected):
+    worker = _LoadWorker("fake.fillet", ["9606"], selected)
+    captured = {}
+    worker.finished.connect(lambda reads, total: captured.update(reads=reads, total=total))
+    worker.error.connect(lambda msg: captured.update(error=msg))
+    with patch("fillet.viewer_sqlite.ViewerDB", _FakeDB):
+        worker.run()
+    return captured
+
+
+class TestLoadWorkerScopesTheQueryToSelectedSamples:
+    def test_none_selection_queries_all_and_returns_both_samples(self):
+        captured = _run_worker(None)
+        assert "error" not in captured
+        assert {r["sample_id"] for r in captured["reads"]} == {"S1", "S2"}
+        assert captured["total"] == 2
+
+    def test_specific_selection_filters_to_that_sample_only(self):
+        captured = _run_worker(["S1"])
+        assert "error" not in captured
+        assert [r["sample_id"] for r in captured["reads"]] == ["S1"]
+        assert captured["total"] == 1  # "total" now reflects the scoped-query count, not the global pool
+
+    def test_selected_samples_passed_as_a_list_not_all(self):
+        calls = []
+        real_reads = _FakeDB.reads
+
+        def _spy_reads(self, taxids, sample="__ALL__", **kwargs):
+            calls.append(sample)
+            return real_reads(self, taxids, sample=sample, **kwargs)
+
+        with patch("fillet.viewer_sqlite.ViewerDB", _FakeDB):
+            with patch.object(_FakeDB, "reads", _spy_reads):
+                _run_worker(["S1"])
+        assert calls == [["S1"]], (
+            "must query with sample=['S1'] (scoping the limit to just the "
+            "selected sample), not sample='__ALL__' followed by a Python filter"
+        )
+
+    def test_none_selection_passes_all_through(self):
+        calls = []
+        real_reads = _FakeDB.reads
+
+        def _spy_reads(self, taxids, sample="__ALL__", **kwargs):
+            calls.append(sample)
+            return real_reads(self, taxids, sample=sample, **kwargs)
+
+        with patch("fillet.viewer_sqlite.ViewerDB", _FakeDB):
+            with patch.object(_FakeDB, "reads", _spy_reads):
+                _run_worker(None)
+        assert calls == ["__ALL__"]
