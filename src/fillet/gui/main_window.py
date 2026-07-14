@@ -6785,7 +6785,8 @@ class FilletMainWindow(QMainWindow):
         selected = self._sample_filter.selected_samples()
         self._loading_start("Loading…", panels={"aln", "cov", "dmg"})
         self._aln_panel.load_reads(taxids, name, self._db, selected)
-        self._cov_panel.load_coverage(taxids, name, self._db, selected)
+        node_metrics = (self._last_selected_node or {}).get("metrics")
+        self._cov_panel.load_coverage(taxids, name, self._db, selected, node_metrics)
         self._dmg_panel.load_damage(taxids, name, self._db, selected)
         self._bottom_bar.mark_loaded()
         self._inspect_dock.setVisible(True)
@@ -6890,7 +6891,8 @@ class FilletMainWindow(QMainWindow):
         # aln/cov/dmg inspector panels.
         selected = self._sample_filter.selected_samples()
         self._loading_start("Loading coverage…", panels={"cov"})
-        self._cov_panel.load_coverage(taxids, name, self._db, selected)
+        node_metrics = (self._last_selected_node or {}).get("metrics")
+        self._cov_panel.load_coverage(taxids, name, self._db, selected, node_metrics)
         self._inspect_dock.setVisible(True)
         cur = self._inspect_dock.height()
         if cur < 180:
@@ -7410,7 +7412,8 @@ class FilletMainWindow(QMainWindow):
             return
         selected = self._sample_filter.selected_samples()
         self._aln_panel.load_reads(taxids, name, self._db, selected)
-        self._cov_panel.load_coverage(taxids, name, self._db, selected)
+        node_metrics = (self._last_selected_node or {}).get("metrics")
+        self._cov_panel.load_coverage(taxids, name, self._db, selected, node_metrics)
         self._dmg_panel.load_damage(taxids, name, self._db, selected)
 
     def _load_view(self, mode: str) -> None:

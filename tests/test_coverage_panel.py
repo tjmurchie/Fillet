@@ -211,3 +211,80 @@ class TestScoreBadgeUsesFullSubjectSetNotJustTop10:
         title = panel._title_label.text()
         assert "15 reference sequences" in title
         assert "top 10 of 15 shown" in title
+
+
+class TestCanonicalStackingMetricsSurfaced:
+    """2026-07-14 audit finding, MEDIUM severity: coverage_panel.py never
+    surfaced the project's own authoritative pre-computed coverage/stacking
+    metrics (stack_concentration, coverage_gini, stacking_status,
+    max_stack_depth, top_locus_fraction, best_reference_breadth) -- it only
+    ever showed its own recomputed _coverage_score proxy, so a taxon could
+    have a high Score badge here while relic_lca.py's own stacking filters
+    had already flagged it as a likely conserved-locus false positive, with
+    no indication to the user that the two disagree."""
+
+    def _cov(self):
+        return {"subjects": [], "total_reads": 0}
+
+    def test_hidden_when_no_node_metrics_provided(self):
+        from fillet.gui.coverage_panel import CoveragePanel
+        panel = CoveragePanel()
+        panel._taxon_name = "TestTaxon"
+        panel._node_metrics = {}
+        panel._on_loaded(self._cov())
+        assert panel._canon_metrics_label.isHidden()
+
+    def test_shown_with_node_metrics_values(self):
+        from fillet.gui.coverage_panel import CoveragePanel
+        panel = CoveragePanel()
+        panel._taxon_name = "TestTaxon"
+        panel._node_metrics = {
+            "stack_concentration": 0.42, "coverage_gini": 0.31, "max_stack_depth": 12,
+            "top_locus_fraction": 0.58, "best_reference_breadth": 0.64,
+            "stacking_status": "", "flags": [],
+        }
+        panel._on_loaded(self._cov())
+        assert not panel._canon_metrics_label.isHidden()
+        text = panel._canon_metrics_label.text()
+        assert "0.42" in text
+        assert "0.31" in text
+        assert "12" in text
+        assert "0.58" in text
+        assert "64%" in text
+
+    def test_stacking_present_but_supported_flagged_as_concerning(self):
+        from fillet.gui.coverage_panel import CoveragePanel
+        panel = CoveragePanel()
+        panel._taxon_name = "TestTaxon"
+        panel._node_metrics = {
+            "stack_concentration": 0.75, "coverage_gini": 0.6, "max_stack_depth": 40,
+            "top_locus_fraction": 0.9, "best_reference_breadth": 0.05,
+            "stacking_status": "stacking_present_but_supported", "flags": [],
+        }
+        panel._on_loaded(self._cov())
+        text = panel._canon_metrics_label.text()
+        assert "stacking present" in text.lower()
+        assert "⚠" in text
+        style = panel._canon_metrics_label.styleSheet()
+        assert "#c8a010" in style  # amber, not the plain dim colour
+
+    def test_load_overlay_clears_node_metrics_since_no_single_taxon_applies(self):
+        from unittest.mock import MagicMock, patch
+        from fillet.gui.coverage_panel import CoveragePanel
+        panel = CoveragePanel()
+        panel._taxon_name = "TestTaxon"
+        panel._node_metrics = {
+            "stack_concentration": 0.9, "stacking_status": "stacking_present_but_supported", "flags": [],
+        }
+        panel._on_loaded(self._cov())
+        assert not panel._canon_metrics_label.isHidden()
+        fake_db = MagicMock()
+        fake_db.path = "x"
+        # Stub out the real overlay loader -- this test only cares that
+        # load_overlay() clears the single-taxon metrics strip before it
+        # gets anywhere near spinning up real background threads/DB access.
+        with patch("fillet.gui.coverage_panel._CovOverlayLoader") as MockLoader:
+            MockLoader.return_value = MagicMock()
+            panel.load_overlay([("GroupA", "#ff0000", ["9606"])], fake_db)
+        assert panel._canon_metrics_label.isHidden()
+        assert panel._node_metrics == {}

@@ -456,7 +456,7 @@ class TestRefreshInspectorPanelsOnFilterChange:
     conditional attribute-based dispatch checks)."""
 
     def _make_self(self, *, dock_visible=True, db=object(), multi=(),
-                   overlay_groups=None, taxids=None, name="Taxon X"):
+                   overlay_groups=None, taxids=None, name="Taxon X", node_metrics=None):
         from unittest.mock import MagicMock
         m = MagicMock()
         m._inspect_dock.isVisible.return_value = dock_visible
@@ -465,6 +465,7 @@ class TestRefreshInspectorPanelsOnFilterChange:
         m._overlay_groups = overlay_groups if overlay_groups is not None else []
         m._get_inspector_taxids.return_value = (taxids if taxids is not None else ["9606"], name)
         m._sample_filter.selected_samples.return_value = ["S1"]
+        m._last_selected_node = {"metrics": node_metrics} if node_metrics is not None else None
         return m
 
     def _call(self, m):
@@ -491,10 +492,12 @@ class TestRefreshInspectorPanelsOnFilterChange:
         m._aln_panel.load_reads.assert_not_called()
 
     def test_reloads_all_3_panels_with_the_current_selection(self):
-        m = self._make_self(taxids=["9606"], name="Homo sapiens")
+        m = self._make_self(taxids=["9606"], name="Homo sapiens", node_metrics={"stack_concentration": 0.5})
         self._call(m)
         m._aln_panel.load_reads.assert_called_once_with(["9606"], "Homo sapiens", m._db, ["S1"])
-        m._cov_panel.load_coverage.assert_called_once_with(["9606"], "Homo sapiens", m._db, ["S1"])
+        m._cov_panel.load_coverage.assert_called_once_with(
+            ["9606"], "Homo sapiens", m._db, ["S1"], {"stack_concentration": 0.5}
+        )
         m._dmg_panel.load_damage.assert_called_once_with(["9606"], "Homo sapiens", m._db, ["S1"])
 
     def test_reloads_with_an_explicitly_empty_selection_not_none(self):

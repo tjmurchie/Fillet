@@ -124,6 +124,16 @@ def _score_badge_style(score: float) -> str:
     return "#e03838"       # red
 
 
+# stacking_status values relic_lca.py's summarize_assignments() can actually
+# leave on a taxon that survives to the viewer -- "stacking_fp" rows are
+# dropped entirely before being written out, so they never reach here.
+_STACKING_STATUS_DESCRIPTIONS = {
+    "": "not flagged",
+    "short_reference_unassessable": "reference too short to assess stacking",
+    "stacking_present_but_supported": "stacking present, but sufficient non-stacked evidence remains",
+}
+
+
 # ─── Async loader ─────────────────────────────────────────────────────────────
 
 _COV_READ_LIMIT = 2000   # max reads to fetch for coverage panel
@@ -833,6 +843,7 @@ class CoveragePanel(QWidget):
         self._thread: Optional[QThread] = None
         self._worker: Optional[_CovWorker] = None
         self._overlay_loader: Optional[_CovOverlayLoader] = None
+        self._node_metrics: dict = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -897,6 +908,18 @@ class CoveragePanel(QWidget):
 
         layout.addLayout(hdr)
 
+        # Surfaces the project's own authoritative per-taxon stacking/coverage
+        # metrics (computed once by relic_lca.py and stored in metrics_json) so
+        # they don't silently diverge from this panel's own recomputed Score
+        # badge -- e.g. a taxon can have a high breadth×evenness Score here
+        # while relic_lca.py's stack_concentration/stacking_status already
+        # flagged it as a likely conserved-locus false positive.
+        self._canon_metrics_label = QLabel("")
+        self._canon_metrics_label.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
+        self._canon_metrics_label.setWordWrap(True)
+        self._canon_metrics_label.hide()
+        layout.addWidget(self._canon_metrics_label)
+
         self._view = CoverageGraphicsView()
         layout.addWidget(self._view, stretch=1)
 
@@ -941,10 +964,17 @@ class CoveragePanel(QWidget):
         taxon_name: str,
         db,
         selected_samples: Optional[List[str]] = None,
+        node_metrics: Optional[dict] = None,
     ) -> None:
+        # node_metrics is the currently-selected taxon's own aggregated
+        # metrics dict (node["metrics"] from the tree payload) -- only
+        # meaningful for a single taxon/collapsed-subtree selection, not a
+        # multi-node overlay (see load_overlay(), which clears it instead).
+        self._node_metrics = node_metrics or {}
         self._title_label.setText(f"Loading coverage for {taxon_name}…")
         self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
         self._score_badge.hide()
+        self._canon_metrics_label.hide()
 
         try:
             if self._thread is not None and self._thread.isRunning():
@@ -992,6 +1022,12 @@ class CoveragePanel(QWidget):
         selected_samples: Optional[List[str]] = None,
     ) -> None:
         """Load coverage for multiple node groups and render in grouped-section view."""
+        # An overlay spans several taxa at once -- there's no single "the"
+        # canonical stacking metrics set to show, so hide the strip entirely
+        # rather than showing one arbitrary node's numbers as if they applied
+        # to all of them.
+        self._node_metrics = {}
+        self._canon_metrics_label.hide()
         if self._overlay_loader is not None:
             self._overlay_loader.cancel()
             self._overlay_loader = None
@@ -1056,6 +1092,8 @@ class CoveragePanel(QWidget):
         self._title_label.setText("Coverage tracks")
         self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
         self._score_badge.hide()
+        self._node_metrics = {}
+        self._canon_metrics_label.hide()
 
     def _on_loaded(self, cov: dict) -> None:
         subjects = cov.get("subjects") or []
@@ -1100,6 +1138,7 @@ class CoveragePanel(QWidget):
             )
             self._score_badge.show()
         self._title_label.setStyleSheet(f"color: {C_TEXT.name()};")
+        self._render_canon_metrics()
         try:
             self._view.load_coverage(subjects, name)
         except Exception as exc:
@@ -1108,6 +1147,53 @@ class CoveragePanel(QWidget):
             self._title_label.setStyleSheet(f"color: {C_RED.name()};")
         finally:
             self.load_finished.emit()
+
+    def _render_canon_metrics(self) -> None:
+        """Show the project's own authoritative per-taxon stacking/coverage
+        metrics (relic_lca.py's TaxonSummary, aggregated across samples by
+        ViewerDB.payload()) alongside this panel's own recomputed Score badge
+        -- so the two can never silently disagree without the user knowing
+        both exist. Only meaningful for a single taxon/collapsed-subtree
+        selection; load_overlay()/clear() reset _node_metrics to {} instead
+        of calling this."""
+        m = self._node_metrics
+        if not m:
+            self._canon_metrics_label.hide()
+            return
+        stacking = m.get("stacking_status") or ""
+        stacking_desc = _STACKING_STATUS_DESCRIPTIONS.get(stacking, stacking or "not flagged")
+        flags = m.get("flags") or []
+        concerning = stacking == "stacking_present_but_supported" or "stacked_locus_warning" in flags
+        stack_conc = float(m.get("stack_concentration") or 0.0)
+        gini = float(m.get("coverage_gini") or 0.0)
+        max_depth = int(m.get("max_stack_depth") or 0)
+        top_locus = float(m.get("top_locus_fraction") or 0.0)
+        best_breadth = float(m.get("best_reference_breadth") or 0.0)
+        text = (
+            f"Project metrics — stacking: {stacking_desc}"
+            f"{'  ⚠' if concerning else ''}"
+            f"   ·   concentration={stack_conc:.2f}   ·   gini={gini:.2f}"
+            f"   ·   max depth={max_depth}   ·   top-locus={top_locus:.2f}"
+            f"   ·   best breadth={best_breadth * 100:.0f}%"
+        )
+        self._canon_metrics_label.setText(text)
+        self._canon_metrics_label.setStyleSheet(
+            f"color: {'#c8a010' if concerning else C_DIM.name()}; font-size: 8pt;"
+        )
+        self._canon_metrics_label.setToolTip(
+            "These are the project's own authoritative per-taxon metrics computed\n"
+            "once during classification (relic_lca.py) and used by its stacking/\n"
+            "authenticity filters -- shown here for comparison with this panel's own\n"
+            "recomputed Score badge above, which is a different (breadth×evenness)\n"
+            "calculation over only the reads fetched for this view.\n\n"
+            f"stack_concentration = {stack_conc:.3f}  (peak stack depth / evidence reads)\n"
+            f"coverage_gini       = {gini:.3f}  (Gini coefficient of 50bp-bin depth)\n"
+            f"max_stack_depth     = {max_depth}\n"
+            f"top_locus_fraction  = {top_locus:.3f}\n"
+            f"best_reference_breadth = {best_breadth:.3f}\n"
+            f"stacking_status     = {stacking or '(not assessed)'}"
+        )
+        self._canon_metrics_label.show()
 
     def _on_error(self, msg: str) -> None:
         self._title_label.setText(f"Error: {msg}")
