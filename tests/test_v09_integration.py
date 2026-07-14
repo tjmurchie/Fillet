@@ -818,9 +818,10 @@ class TestBenchmarkCliFlagParsing:
     """Benchmark Mode Phase A wired --benchmark/--benchmark-output into
     `fillet batch` (per-top-level-phase granularity); Phase E (stretch,
     2026-07) added `fillet classify` (coarse: read+classify /
-    summarize+deconvolve / write-reports steps, see cmd_classify).
-    metagenome/batch-metagenome remain deliberately unwired -- see
-    add_benchmark_args()'s docstring in cli.py for why."""
+    summarize+deconvolve / write-reports steps, see cmd_classify), `fillet
+    metagenome` (also coarse), and `fillet batch-metagenome` (mixed
+    granularity -- see add_benchmark_args()'s docstring in cli.py for the
+    concurrency-safety reasoning behind Phase 3's coarse tracking)."""
 
     def test_benchmark_flags_parse_on_batch(self):
         from fillet.cli import build_parser
@@ -877,17 +878,31 @@ class TestBenchmarkCliFlagParsing:
         assert ns.benchmark is False
         assert ns.benchmark_output is None
 
-    def test_benchmark_not_yet_wired_into_batch_metagenome(self):
-        # Phase A/E scope guard: if this starts failing because --benchmark got
-        # added to batch-metagenome's parser, update this test (and the plan
-        # file's phase tracking) deliberately rather than let scope silently drift.
+    def test_benchmark_flags_parse_on_batch_metagenome(self):
+        # Phase E stretch scope, now wired (2026-07-14): Phase 1 (screening)
+        # and Phase 2 (per-group shared-DB build) are sequential and get real
+        # step-level tracking; Phase 3 (align+classify) runs concurrently via
+        # ThreadPoolExecutor and is tracked as ONE coarse step instead (see
+        # run_batch_metagenome_pipeline's own docstring/comments).
         from fillet.cli import build_parser
         parser = build_parser()
-        with pytest.raises(SystemExit):
-            parser.parse_args([
-                "batch-metagenome", "--samples", "x", "--shared-db-dir", "d",
-                "--nodes", "z", "--names", "w", "--benchmark",
-            ])
+        ns = parser.parse_args([
+            "batch-metagenome", "--samples", "x", "--shared-db-dir", "d",
+            "--nodes", "z", "--names", "w",
+            "--benchmark", "--benchmark-output", "bench.csv",
+        ])
+        assert ns.benchmark is True
+        assert ns.benchmark_output == "bench.csv"
+
+    def test_benchmark_defaults_off_on_batch_metagenome(self):
+        from fillet.cli import build_parser
+        parser = build_parser()
+        ns = parser.parse_args([
+            "batch-metagenome", "--samples", "x", "--shared-db-dir", "d",
+            "--nodes", "z", "--names", "w",
+        ])
+        assert ns.benchmark is False
+        assert ns.benchmark_output is None
 
 
 class TestClassifyBenchmarkModePhaseE:

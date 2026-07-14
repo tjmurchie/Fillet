@@ -133,16 +133,19 @@ def add_benchmark_args(p: argparse.ArgumentParser) -> None:
     """--benchmark and its supporting flags. Phase A wired this into `fillet
     batch` (per-top-level-phase granularity); Phase E (stretch) added `fillet
     classify` (coarse: read+classify / summarize+deconvolve / write-reports
-    steps) and `fillet metagenome` (also coarse: `run_metagenome_pipeline()`
+    steps), `fillet metagenome` (also coarse: `run_metagenome_pipeline()`
     only calls its own `stage_callback` param for aligning ×2 + classifying,
     not preprocessing/screening/DB-build, so everything up to the first
     aligning callback is tracked as one "Preprocess + screen + build DB" step
-    -- see cmd_metagenome). `batch-metagenome` remains unwired: its Phase-3
-    ThreadPoolExecutor concurrency makes the current single-shared-tracker
-    design unsafe for per-sample steps without a bigger redesign. See
-    fillet.benchmarking's module docstring for the in-process CPU/RAM/I/O/
-    wall-time tracker this enables (BenchMark-CSV-schema-compatible, no
-    external screen/daemon needed).
+    -- see cmd_metagenome), and `fillet batch-metagenome` (mixed granularity:
+    Phase 1 screening and Phase 2 shared-DB-build are sequential and get real
+    per-step/per-group resolution; Phase 3 align+classify runs samples
+    CONCURRENTLY via ThreadPoolExecutor, which the tracker's single-current-
+    step design can't safely attribute per-sample, so it's tracked as ONE
+    coarse step covering the whole concurrent phase -- see
+    run_batch_metagenome_pipeline). See fillet.benchmarking's module
+    docstring for the in-process CPU/RAM/I/O/wall-time tracker this enables
+    (BenchMark-CSV-schema-compatible, no external screen/daemon needed).
     """
     p.add_argument(
         "--benchmark", action="store_true", default=False,
@@ -1041,6 +1044,7 @@ Example:
              "Example: --threads 100 --threads-per-sample 20 → 5 samples × 20t each.",
     )
     add_lca_override_args(bmet)
+    add_benchmark_args(bmet)
 
     dcv = sub.add_parser(
         "deconvolve",
@@ -3286,6 +3290,8 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         yes=getattr(args, "yes", True),
         verbose=getattr(args, "verbose", True),
         threads_per_sample=getattr(args, "threads_per_sample", 16),
+        benchmark=getattr(args, "benchmark", False),
+        benchmark_output=getattr(args, "benchmark_output", None),
     )
     return 0
 

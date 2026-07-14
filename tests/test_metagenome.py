@@ -876,11 +876,22 @@ class TestBatchMetagenomePipelineForwardsSimMetadataFile:
 
         source = inspect.getsource(metagenome_mod.run_batch_metagenome_pipeline)
         tree = ast.parse(source)
+        # Phase 2's call is wrapped as _guarded(run_metagenome_pipeline, ...)
+        # (Benchmark Mode: flushes benchmark data before re-raising on
+        # failure) -- the keyword args live on the SAME ast.Call node either
+        # way, just with run_metagenome_pipeline passed positionally instead
+        # of being the call target, so both shapes need matching.
         call_sites = [
             node for node in ast.walk(tree)
             if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "run_metagenome_pipeline"
+            and (
+                (isinstance(node.func, ast.Name) and node.func.id == "run_metagenome_pipeline")
+                or (
+                    isinstance(node.func, ast.Name) and node.func.id == "_guarded"
+                    and node.args and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == "run_metagenome_pipeline"
+                )
+            )
         ]
         assert len(call_sites) >= 2, (
             f"expected >=2 run_metagenome_pipeline call sites in "
@@ -1310,6 +1321,229 @@ class TestBatchMetagenomePipeline:
 
         captured = capsys.readouterr()
         assert "Phase 3" in captured.out
+
+
+class TestBatchMetagenomeBenchmarkMode:
+    """Benchmark Mode Phase E (stretch, previously deferred): --benchmark for
+    `fillet batch-metagenome`. Phase 1 (screening) and Phase 2 (per-group
+    shared-DB build) are sequential, so they get real step-level tracking;
+    Phase 3 (align+classify) runs samples CONCURRENTLY via ThreadPoolExecutor
+    -- ResourceTracker's single-current-step design can't safely attribute
+    per-sample steps there, so it's tracked as ONE coarse step covering the
+    whole phase instead. Deliberately not a subclass of
+    TestBatchMetagenomePipeline (would silently re-collect and re-run all of
+    its unrelated tests too) -- small fixture helpers duplicated instead."""
+
+    def _nodes(self, tmp_path: Path) -> str:
+        p = tmp_path / "nodes.dmp"
+        p.write_text(
+            "1\t|\t1\t|\tno rank\t|\n"
+            "9999\t|\t55153\t|\tspecies\t|\n",
+            encoding="utf-8",
+        )
+        return str(p)
+
+    def _sample(self, tmp_path: Path, sid: str, gid: str = "g1") -> dict:
+        outdir = tmp_path / sid
+        outdir.mkdir(parents=True, exist_ok=True)
+        fasta = outdir / "preprocessing" / f"{sid}.dedup.fasta"
+        fasta.parent.mkdir(parents=True, exist_ok=True)
+        fasta.write_text(f">{sid}_r1\nACGT\n", encoding="utf-8")
+        return {
+            "sample_id": sid,
+            "outdir": str(outdir),
+            "group_id": gid,
+            "query": str(fasta),
+        }
+
+    def _screening_result(self, fasta_path: str, taxids: set) -> dict:
+        return {"query": fasta_path, "raw_taxids": taxids, "preprocess_stats": {}}
+
+    def test_benchmark_off_by_default_never_constructs_tracker(self, tmp_path, monkeypatch):
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+        s2 = self._sample(tmp_path, "s2", "g1")
+        screen_mock = MagicMock(side_effect=[
+            self._screening_result(s1["query"], {"9999"}),
+            self._screening_result(s2["query"], {"55153"}),
+        ])
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", MagicMock(return_value={}))
+        tracker_mock = MagicMock()
+        monkeypatch.setattr("fillet.benchmarking.ResourceTracker", tracker_mock)
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        run_batch_metagenome_pipeline(
+            samples=[s1, s2], shared_db_outdir=str(tmp_path / "shared_dbs"),
+            nodes_path=nodes, blast_db_dir="/fake/blast", verbose=False,
+        )
+        tracker_mock.assert_not_called()
+
+    def test_benchmark_on_writes_csv_with_expected_step_names(self, tmp_path, monkeypatch):
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+        s2 = self._sample(tmp_path, "s2", "g1")
+        screen_mock = MagicMock(side_effect=[
+            self._screening_result(s1["query"], {"9999"}),
+            self._screening_result(s2["query"], {"55153"}),
+        ])
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", MagicMock(return_value={}))
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        shared_db_outdir = tmp_path / "shared_dbs"
+        run_batch_metagenome_pipeline(
+            samples=[s1, s2], shared_db_outdir=str(shared_db_outdir),
+            nodes_path=nodes, blast_db_dir="/fake/blast", verbose=False,
+            benchmark=True,
+        )
+        csv_path = shared_db_outdir / "benchmark.csv"
+        assert csv_path.exists()
+        step_names = csv_path.read_text(encoding="utf-8")
+        assert "Phase 1: Screening" in step_names
+        assert "Phase 2 [g1]: build shared DB" in step_names
+        assert "Phase 3" in step_names
+
+    def test_phase3_concurrent_samples_get_one_coarse_step_not_per_sample(self, tmp_path, monkeypatch):
+        """The actual concurrency-safety point of this fix: with >1 sample
+        remaining and enough thread budget to run them in parallel, Phase 3
+        must appear as exactly ONE tracker step, never one per sample (which
+        would race on ResourceTracker's single-current-step state)."""
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+        s2 = self._sample(tmp_path, "s2", "g1")
+        s3 = self._sample(tmp_path, "s3", "g1")
+        screen_mock = MagicMock(side_effect=[
+            self._screening_result(s1["query"], {"9999"}),
+            self._screening_result(s2["query"], {"55153"}),
+            self._screening_result(s3["query"], {"48086"}),
+        ])
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", MagicMock(return_value={}))
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        shared_db_outdir = tmp_path / "shared_dbs"
+        run_batch_metagenome_pipeline(
+            samples=[s1, s2, s3], shared_db_outdir=str(shared_db_outdir),
+            nodes_path=nodes, blast_db_dir="/fake/blast", verbose=False,
+            benchmark=True, threads=32, threads_per_sample=4,  # -> _n_parallel = 8
+        )
+        import csv
+        csv_path = shared_db_outdir / "benchmark.csv"
+        with open(csv_path, newline="", encoding="utf-8") as fh:
+            step_names = [row["step_name"] for row in csv.DictReader(fh)]
+        phase3_rows = [n for n in step_names if n.startswith("Phase 3")]
+        assert len(phase3_rows) == 1, (
+            f"expected exactly 1 coarse Phase 3 step regardless of sample count, "
+            f"got {len(phase3_rows)}: {phase3_rows}"
+        )
+
+    def test_exception_in_screening_still_flushes_benchmark_output(self, tmp_path, monkeypatch):
+        """A failure inside Phase 1 (before Phase 2/3 ever run) must not
+        silently discard whatever benchmark data was already collected --
+        same bug class run_batch_pipeline's own benchmark wiring hit
+        (7 raise/escape sites, not just the bottom of the function)."""
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+        screen_mock = MagicMock(side_effect=RuntimeError("screening blew up"))
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", MagicMock(return_value={}))
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        shared_db_outdir = tmp_path / "shared_dbs"
+        with pytest.raises(RuntimeError, match="screening blew up"):
+            run_batch_metagenome_pipeline(
+                samples=[s1], shared_db_outdir=str(shared_db_outdir),
+                nodes_path=nodes, blast_db_dir="/fake/blast", verbose=False,
+                benchmark=True,
+            )
+        csv_path = shared_db_outdir / "benchmark.csv"
+        assert csv_path.exists(), (
+            "benchmark.csv must exist even though the pipeline raised -- "
+            "the original exception must still propagate (checked above), "
+            "but benchmark output collected before the failure must not be lost"
+        )
+
+    def test_benchmark_output_override_path_respected(self, tmp_path, monkeypatch):
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+        screen_mock = MagicMock(return_value=self._screening_result(s1["query"], {"9999"}))
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", MagicMock(return_value={}))
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        custom_path = tmp_path / "custom_bench.csv"
+        run_batch_metagenome_pipeline(
+            samples=[s1], shared_db_outdir=str(tmp_path / "shared_dbs"),
+            nodes_path=nodes, blast_db_dir="/fake/blast", verbose=False,
+            benchmark=True, benchmark_output=str(custom_path),
+        )
+        assert custom_path.exists()
+
+
+class TestCmdBatchMetagenomeForwardsBenchmarkFlags:
+    """--benchmark/--benchmark-output must reach run_batch_metagenome_pipeline
+    from `fillet batch-metagenome`, mirroring cmd_batch's own equivalent
+    forwarding check (test_batch.py) -- the CLI-layer half of wiring bmet
+    into Benchmark Mode Phase E."""
+
+    def _samples_tsv(self, tmp_path):
+        p = tmp_path / "samples.tsv"
+        p.write_text("sample_id\toutdir\tquery\ns1\t" + str(tmp_path / "s1") + "\t"
+                     + str(tmp_path / "s1.fasta") + "\n", encoding="utf-8")
+        return p
+
+    def test_forwards_benchmark_flags(self, tmp_path):
+        import fillet.cli as cli_mod
+        from fillet.cli import build_parser
+        from unittest.mock import patch
+
+        captured: dict = {}
+
+        def fake_pipeline(*_a, **kwargs):
+            captured.update(kwargs)
+
+        samples_tsv = self._samples_tsv(tmp_path)
+        bench_out = tmp_path / "custom_bench.csv"
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "batch-metagenome", "--samples", str(samples_tsv),
+            "--shared-db-dir", str(tmp_path / "shared_dbs"),
+            "--nodes", str(tmp_path / "nodes.dmp"), "--yes",
+            "--benchmark", "--benchmark-output", str(bench_out),
+        ])
+
+        with patch("fillet.metagenome.run_batch_metagenome_pipeline", fake_pipeline):
+            cli_mod.cmd_batch_metagenome(args)
+
+        assert captured.get("benchmark") is True
+        assert captured.get("benchmark_output") == str(bench_out)
+
+    def test_benchmark_defaults_off(self, tmp_path):
+        import fillet.cli as cli_mod
+        from fillet.cli import build_parser
+        from unittest.mock import patch
+
+        captured: dict = {}
+
+        def fake_pipeline(*_a, **kwargs):
+            captured.update(kwargs)
+
+        samples_tsv = self._samples_tsv(tmp_path)
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "batch-metagenome", "--samples", str(samples_tsv),
+            "--shared-db-dir", str(tmp_path / "shared_dbs"),
+            "--nodes", str(tmp_path / "nodes.dmp"), "--yes",
+        ])
+
+        with patch("fillet.metagenome.run_batch_metagenome_pipeline", fake_pipeline):
+            cli_mod.cmd_batch_metagenome(args)
+
+        assert captured.get("benchmark") is False
+        assert captured.get("benchmark_output") is None
 
 
 # ---------------------------------------------------------------------------

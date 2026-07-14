@@ -1844,6 +1844,8 @@ def run_batch_metagenome_pipeline(
     yes: bool = True,
     verbose: bool = True,
     threads_per_sample: int = 16,
+    benchmark: bool = False,
+    benchmark_output: Optional[str | Path] = None,
 ) -> None:
     """Run the metagenomics pipeline for multiple samples sharing one LAST DB per group.
 
@@ -1874,6 +1876,42 @@ def run_batch_metagenome_pipeline(
     # own identical override) so PCR duplicates can be graded as true negatives.
     if simulation:
         track_dropped_reads = True
+
+    # Benchmark Mode Phase E (stretch): tracker owned here (mirrors
+    # run_batch_pipeline's own internal-construction convention), not by the
+    # CLI layer. Phase 3 runs samples CONCURRENTLY via ThreadPoolExecutor --
+    # ResourceTracker.start_step() assumes one step is open at a time, so
+    # per-sample sub-steps there would race. Phase 3 is tracked as ONE coarse
+    # step instead (no stage_callback threaded into its per-sample calls);
+    # Phase 1 (sequential screening) and Phase 2 (sequential per-group DB
+    # build + first-sample run) get real step-level resolution since nothing
+    # runs concurrently there.
+    tracker = None
+    if benchmark:
+        from .benchmarking import ResourceTracker
+        tracker = ResourceTracker(session_name=shared_db_outdir.name, dataset=f"{len(samples)} samples")
+        tracker.set_run_context(
+            threads=threads, n_samples=len(samples), threads_per_sample=threads_per_sample,
+        )
+        tracker.start_step("Phase 1: Screening")
+
+    def _finalize_bench() -> None:
+        if tracker is not None:
+            from .benchmarking import finalize_benchmark_tracker
+            finalize_benchmark_tracker(tracker, shared_db_outdir, benchmark_output, verbose)
+
+    def _guarded(fn, *a, **kw):
+        """Call fn(*a, **kw); on any exception, flush whatever benchmark data
+        was already collected before letting the exception propagate --
+        otherwise a failure partway through Phase 1/2 would silently discard
+        it (same bug class run_batch_pipeline's own benchmark wiring hit and
+        fixed: every exception-escape path needs its own finalize call, not
+        just the bottom of the function)."""
+        try:
+            return fn(*a, **kw)
+        except Exception:
+            _finalize_bench()
+            raise
 
     def _sample_lca(s: Dict) -> Dict[str, Any]:
         """Merge global lca_overrides with any per-sample _lca_overrides from the sample sheet."""
@@ -1918,7 +1956,8 @@ def run_batch_metagenome_pipeline(
                       flush=True)
             screened[sid] = {"query": auto_query, "raw_taxids": raw_taxids}
         else:
-            result = run_screening_phase(
+            result = _guarded(
+                run_screening_phase,
                 query=s.get("query"),
                 fastq_r1=s.get("fastq_r1"),
                 fastq_r2=s.get("fastq_r2"),
@@ -1977,13 +2016,23 @@ def run_batch_metagenome_pipeline(
             "\n".join(sorted(all_taxids)) + "\n", encoding="utf-8"
         )
 
+        if tracker is not None:
+            tracker.start_step(f"Phase 2 [{gid}]: build shared DB", phase_tag="Build shared DB(s)")
+
+        def _group_stage_cb(label: str, _gid: str = gid) -> None:
+            if tracker is not None:
+                tracker.start_step(f"Phase 2 [{_gid}]: {label}", phase_tag="Build shared DB(s)")
+
         # Run full pipeline for the first sample using the unioned taxid file.
         # from_stage='build-db' + taxid_file → skip screen → build DB + align + classify.
-        # The DB is placed at group_db_prefix (shared location).
+        # The DB is placed at group_db_prefix (shared location). Sequential
+        # (one group at a time, no concurrency here) so a per-substep
+        # stage_callback is safe, unlike Phase 3 below.
         first = group_samples[0]
         fsid = first["sample_id"]
         _first_sim_dedup_dropped_path = screened[fsid].get("preprocess_stats", {}).get("dedup_dropped_path")
-        run_metagenome_pipeline(
+        _guarded(
+            run_metagenome_pipeline,
             query=screened[fsid]["query"],
             sample_id=fsid,
             outdir=first["outdir"],
@@ -2051,6 +2100,7 @@ def run_batch_metagenome_pipeline(
             track_dropped_reads=track_dropped_reads,
             yes=yes,
             verbose=verbose,
+            stage_callback=_group_stage_cb if tracker is not None else None,
         )
         done_samples.add(fsid)
 
@@ -2064,6 +2114,12 @@ def run_batch_metagenome_pipeline(
     _tps = max(4, threads_per_sample)        # threads per sample (floor at 4)
     _n_parallel = max(1, threads // _tps)    # how many samples run at once
     _actual_tps = threads // _n_parallel     # evenly distribute (may be > _tps)
+
+    if tracker is not None and remaining:
+        tracker.start_step(
+            f"Phase 3: Align + classify ({len(remaining)} samples, {_n_parallel} concurrent)",
+            phase_tag="Align + Classify",
+        )
 
     if verbose and remaining:
         print(
@@ -2191,6 +2247,11 @@ def run_batch_metagenome_pipeline(
     finally:
         if display is not None:
             display.stop()
+        # Runs exactly once regardless of outcome (success, an escaped
+        # exception from the executor itself, or falling through to the
+        # errors-list raise below) -- per-sample failures inside _run_one
+        # never escape this try, so this is the one place that needs it.
+        _finalize_bench()
 
     if errors:
         msg = "\n".join(f"  {sid}: {exc}" for sid, exc in errors)
