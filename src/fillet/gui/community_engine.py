@@ -821,30 +821,59 @@ def alpha_diversity(mat: np.ndarray, metric: str) -> np.ndarray:
     return np.array([fn(mat[:, j]) for j in range(mat.shape[1])])
 
 
+def _expected_richness(total: int, counts: np.ndarray, d: int) -> float:
+    """Hurlbert's (1971) analytical expected species richness in a random
+    sample of size d drawn without replacement from a community of `total`
+    individuals with per-species counts `counts` (nonzero counts only):
+
+        E[S(d)] = S - sum_i [C(N - n_i, d) / C(N, d)]
+
+    i.e. total species minus, for each species, the probability that NONE
+    of its n_i individuals land in the sample. Exact and deterministic --
+    matches R's vegan::rarefy -- so a rarefaction curve at a given depth
+    always returns the identical value, not a fresh random subsample.
+    """
+    if d <= 0:
+        return 0.0
+    d = min(d, total)
+    if d == total:
+        return float(len(counts))
+    # log C(N, d) minus the common d! term (cancels against each species'
+    # own C(N - n_i, d), which shares the same d! denominator).
+    log_base = math.lgamma(total + 1) - math.lgamma(total - d + 1)
+    expected_absent = 0.0
+    for n_i in counts:
+        n_i = int(n_i)
+        if total - n_i < d:
+            continue  # C(N - n_i, d) = 0 -- species i is guaranteed present at this depth
+        log_ratio = (math.lgamma(total - n_i + 1) - math.lgamma(total - n_i - d + 1)) - log_base
+        expected_absent += math.exp(log_ratio)
+    return float(len(counts)) - expected_absent
+
+
 def rarefaction_curve(
     col: np.ndarray,
     steps: int = 20,
     rng: Optional[np.random.Generator] = None,
 ) -> Tuple[List[int], List[float]]:
-    """Rarefaction curve for one sample column. Returns (depths, richness)."""
+    """Rarefaction curve for one sample column. Returns (depths, richness).
+
+    Uses Hurlbert's (1971) analytical expected-richness formula rather than
+    a single random subsampling draw per depth -- the previous single-draw
+    approach added avoidable stochastic jaggedness to a curve otherwise
+    presented as smooth/deterministic (repeated calls at the same depth
+    could return different richness values purely from sampling noise).
+    `rng` is accepted for backward compatibility with existing callers but
+    no longer used -- the analytical formula has no randomness to seed.
+    """
     total = int(col.sum())
     if total == 0:
         return [0], [0.0]
-    if rng is None:
-        rng = np.random.default_rng(42)
     depths_f = [i * total / steps for i in range(steps + 1)]
     depths = sorted(set(int(x) for x in depths_f))
-    pool = []
-    for idx, cnt in enumerate(col.astype(int)):
-        pool.extend([idx] * int(cnt))
-    pool_arr = np.array(pool, dtype=int)
-    richness = []
-    for d in depths:
-        if d == 0:
-            richness.append(0.0)
-        else:
-            sub = rng.choice(pool_arr, size=min(d, len(pool_arr)), replace=False)
-            richness.append(float(len(np.unique(sub))))
+    counts = col.astype(np.int64)
+    counts_nonzero = counts[counts > 0]
+    richness = [_expected_richness(total, counts_nonzero, d) for d in depths]
     return depths, richness
 
 

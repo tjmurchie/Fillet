@@ -669,6 +669,61 @@ def test_rarefaction_curve_zero():
     assert richness == [0.0]
 
 
+class TestRarefactionCurveIsAnalyticalNotMonteCarlo:
+    """2026-07 audit finding: rarefaction_curve() previously drew ONE random
+    subsample per depth (rng.choice(..., replace=False)) instead of an
+    averaged/analytical expected value -- adding avoidable stochastic
+    jaggedness to a curve presented as deterministic (two calls at the same
+    depth could return different richness purely from sampling noise). Now
+    uses Hurlbert's (1971) analytical expected-richness formula instead."""
+
+    def test_repeated_calls_are_byte_identical(self):
+        """The whole point of the fix: no RNG-driven variance between calls."""
+        col = np.array([3, 7, 1, 12, 0, 4], dtype=np.int64)
+        d1, r1 = rarefaction_curve(col, steps=15)
+        d2, r2 = rarefaction_curve(col, steps=15)
+        assert d1 == d2
+        assert r1 == r2  # exact equality, not approx -- deterministic, not "usually similar"
+
+    def test_matches_hand_computed_expected_richness(self):
+        """2 species, 2 individuals each (AABB), sample depth 2: brute-force
+        enumeration of all C(4,2)=6 possible draws gives E[richness] =
+        (1*{AA} + 1*{BB} + 4*{AB, richness 2}) / 6 = 10/6 = 5/3 -- an exact,
+        independently-verifiable check that the formula itself is correct,
+        not just "looks plausible"."""
+        col = np.array([2, 2], dtype=np.int64)
+        depths, richness = rarefaction_curve(col, steps=2)  # depths: 0, 2, 4
+        assert depths == [0, 2, 4]
+        assert richness[depths.index(2)] == pytest.approx(5.0 / 3.0, abs=1e-9)
+
+    def test_single_draw_expected_richness_matches_uniform_pick_probability(self):
+        """1 individual sampled from 2 equally-abundant species must always
+        yield exactly 1 species (trivially, any single draw is one species) --
+        an exact sanity check independent of the AABB case above."""
+        col = np.array([1, 1], dtype=np.int64)
+        depths, richness = rarefaction_curve(col, steps=2)  # depths: 0, 1, 2
+        assert depths == [0, 1, 2]
+        assert richness[depths.index(1)] == pytest.approx(1.0)
+
+    def test_richness_never_decreases_with_depth(self):
+        """A real property of any correct rarefaction curve -- adding more
+        individuals to the sample can never reduce expected richness."""
+        col = np.array([5, 15, 2, 30, 1, 8], dtype=np.int64)
+        depths, richness = rarefaction_curve(col, steps=25)
+        for prev, cur in zip(richness, richness[1:]):
+            assert cur >= prev - 1e-9
+
+    def test_rng_argument_accepted_but_no_longer_changes_the_result(self):
+        """Backward compatibility: community_panel.py still passes rng= --
+        must not error, and (since there's no randomness left) must return
+        the identical curve regardless of what's passed."""
+        col = np.array([4, 9, 2, 17], dtype=np.int64)
+        d_none, r_none = rarefaction_curve(col, steps=10, rng=None)
+        d_seeded, r_seeded = rarefaction_curve(col, steps=10, rng=np.random.default_rng(123))
+        assert d_none == d_seeded
+        assert r_none == r_seeded
+
+
 def test_rarefaction_plateau_flat():
     depths = list(range(0, 101, 10))
     richness = [d / 10 if d < 50 else 5.0 for d in depths]
