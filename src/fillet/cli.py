@@ -146,11 +146,11 @@ def add_benchmark_args(p: argparse.ArgumentParser) -> None:
     """--benchmark and its supporting flags. Phase A wired this into `fillet
     batch` (per-top-level-phase granularity); Phase E (stretch) added `fillet
     classify` (coarse: read+classify / summarize+deconvolve / write-reports
-    steps), `fillet metagenome` (also coarse: `run_metagenome_pipeline()`
-    only calls its own `stage_callback` param for aligning ×2 + classifying,
-    not preprocessing/screening/DB-build, so everything up to the first
-    aligning callback is tracked as one "Preprocess + screen + build DB" step
-    -- see cmd_metagenome), and `fillet batch-metagenome` (mixed granularity:
+    steps). `fillet metagenome` routes through the same `run_pipeline()`
+    engine as `fillet batch` (pipeline/TUI unification Phase B -- see
+    cmd_metagenome), so it gets the same real per-step resolution `fillet
+    batch` does, not a coarse single step. `fillet batch-metagenome` has
+    mixed granularity:
     Phase 1 screening and Phase 2 shared-DB-build are sequential and get real
     per-step/per-group resolution; Phase 3 align+classify runs samples
     CONCURRENTLY via ThreadPoolExecutor, which the tracker's single-current-
@@ -2803,9 +2803,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
 
 def cmd_metagenome(args: argparse.Namespace) -> int:
     """Stage-by-stage metagenomics pipeline with nice progress display."""
-    from .metagenome import run_metagenome_pipeline
+    from .batch import run_pipeline
     from .batchmeta import is_two_color_platform
-    from .benchmarking import ResourceTracker, finalize_benchmark_tracker
 
     # Validate input: need exactly one of --query, --fastq-r1, or --bam
     # (unless --from-stage is used, in which case --query may be auto-discovered)
@@ -2863,125 +2862,117 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
             print("  Aborted.")
             return 1
 
-    # Benchmark Mode Phase E (stretch): coarse tracking for a direct `fillet
-    # metagenome` run. run_metagenome_pipeline()'s own stage_callback is only
-    # invoked for aligning x2 + classifying (not preprocessing/screening/DB-
-    # build), so everything up to the first callback is one coarse step.
-    # Passing a callback also disables the default ASCII stage animation
-    # (stage_callback is None -> animate=True) -- an accepted --benchmark
-    # tradeoff, matching cmd_batch's TUI-vs-benchmark relationship. Must be
-    # created AFTER the confirmation prompt above, not before it -- declining
-    # the prompt returns 1 from a path outside the try/finally below, so a
-    # tracker created earlier (and its live sampler thread) would be silently
-    # discarded with no benchmark output ever written.
-    tracker = None
-    if getattr(args, "benchmark", False):
-        tracker = ResourceTracker(
-            session_name=Path(args.outdir).name, dataset=args.sample_id,
-        )
-        tracker.set_run_context(threads=getattr(args, "threads", None), n_samples=1)
-        tracker.start_step("Preprocess + screen + build DB")
-    benchmark_output = getattr(args, "benchmark_output", None)
     verbose = getattr(args, "verbose", True)
 
-    def _bench_stage_cb(label: str) -> None:
-        if tracker is not None:
-            tracker.start_step(label)
+    # A single ad-hoc sample, routed through the same shared pipeline engine
+    # `fillet batch`/`fillet batch-metagenome` use -- gives standalone `fillet
+    # metagenome` the wave-footer TUI and full --benchmark sub-step tracking
+    # for free. use_shared_db=False selects the per-library code path (no
+    # group-DB concept makes sense for a single sample); batch_bookkeeping=
+    # False suppresses batch_progress.json/batch_stats.* (this isn't a batch).
+    sample = {
+        "library_id": args.sample_id,
+        "r1_path": getattr(args, "fastq_r1", None),
+        "r2_path": getattr(args, "fastq_r2", None),
+        "bam_path": getattr(args, "bam", None),
+        "query": getattr(args, "query", None),
+        "taxid_file": getattr(args, "taxid_file", None),
+        "from_stage": getattr(args, "from_stage", None),
+        "maf_path": getattr(args, "maf", None),
+        "last_db_prefix": getattr(args, "last_db_prefix", None),
+        "two_color_chemistry": poly_g,
+    }
 
-    try:
-        run_metagenome_pipeline(
-            fastq_r1=getattr(args, "fastq_r1", None),
-            fastq_r2=getattr(args, "fastq_r2", None),
-            bam=getattr(args, "bam", None),
-            preprocess_tool=getattr(args, "preprocess_tool", "auto"),
-            min_length=getattr(args, "min_length", 24),
-            dedup=getattr(args, "dedup", True),
-            adapter_check=getattr(args, "adapter_check", True),
-            track_dropped_reads=getattr(args, "track_dropped_reads", False),
-            poly_g_trim=poly_g,
-            query=getattr(args, "query", None),
-            sample_id=args.sample_id,
-            outdir=args.outdir,
-            kraken_db=getattr(args, "kraken_db", None),
-            screener=args.screener,
-            min_kraken_reads=args.min_kraken_reads,
-            min_kraken_unique_kmers=args.min_kraken_unique_kmers,
-            max_kraken_dup_rate=getattr(args, "max_kraken_dup_rate", None),
-            taxid_file=getattr(args, "taxid_file", None),
-            nodes_path=args.nodes,
-            blast_db_dir=getattr(args, "blast_db_dir", None),
-            custom_ref_fastas=getattr(args, "custom_ref_fasta", None) or [],
-            last_db_prefix=getattr(args, "last_db_prefix", None),
-            skip_build_if_exists=bool(getattr(args, "skip_build_db", False)),
-            max_seed_rank=getattr(args, "max_seed_rank", "family"),
-            last_train_file=getattr(args, "last_train_file", None),
-            last_min_score=getattr(args, "last_min_score", None),
-            last_m=getattr(args, "last_m", None),
-            evalue=args.evalue,
-            max_target_seqs=args.max_target_seqs,
-            max_hsps=getattr(args, "max_hsps", 1),
-            chunk_size=args.chunk_size,
-            resume=bool(args.resume),
-            threads=args.threads,
-            last_threads=getattr(args, "last_threads", None),
-            taxonomy_tsv=getattr(args, "taxonomy_tsv", None),
-            names_path=getattr(args, "names", None),
-            root_taxid=getattr(args, "root_taxid", "1"),
-            sample_sheet=getattr(args, "sample_sheet", None),
-            regional_taxa=getattr(args, "regional_taxa", None),
-            config=getattr(args, "config", None),
-            em_iterations=getattr(args, "em_iterations", 1),
-            dirichlet_alpha=getattr(args, "dirichlet_alpha", 0.0),
-            damage_weight=getattr(args, "damage_weight", 0.0),
-            no_deconvolve=getattr(args, "no_deconvolve", False),
-            no_supplementary_report=getattr(args, "no_supplementary_report", False),
-            simulation=getattr(args, "simulation", False),
-            sim_nt_index=getattr(args, "sim_nt_index", None),
-            sim_manifest=getattr(args, "sim_manifest", None),
-            sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
-            sim_metadata_file=getattr(args, "sim_metadata_file", None),
-            no_damage_plots=getattr(args, "no_damage_plots", False),
-            damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
-            damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
-            use_mini_db=getattr(args, "mini_db", False),
-            max_clade_seqs_per_taxon=getattr(args, "max_clade_seqs_per_taxon", 5000),
-            max_clade_db_mb=getattr(args, "max_clade_db_mb", 50.0),
-            mini_db_timeout_min=getattr(args, "mini_db_timeout_min", 30.0),
-            max_parallel_mini_dbs=getattr(args, "max_parallel_mini_dbs", 1),
-            curate_refs=not getattr(args, 'no_curate_refs', False),
-            min_ref_length=getattr(args, 'min_ref_length', 300),
-            max_ref_n_fraction=getattr(args, 'max_ref_n_fraction', 0.5),
-            ref_scope=getattr(args, 'ref_scope', 'all'),
-            ref_mode=getattr(args, 'ref_mode', 'full'),
-            nt_index_path=getattr(args, 'nt_index', None),
-            custom_ref_taxid_map=getattr(args, 'custom_ref_taxid_map', None),
-            dedup_similarity=getattr(args, 'dedup_similarity', 0.90),
-            max_seqs_per_taxon=getattr(args, "max_seqs_per_taxon", None) or None,
-            chunked_db=getattr(args, "chunked_db", True),
-            chunked_db_rank=getattr(args, "chunked_db_rank", None),
-            parallel_chunks=getattr(args, "parallel_chunks", 1),
-            chunk_timeout_sec=getattr(args, "chunk_timeout_sec", 1800),
-            keep_chunk_mafs=getattr(args, "keep_chunk_mafs", True),
-            yes=getattr(args, "yes", False),
-            max_viewer_reads=getattr(args, "max_viewer_reads", 5000),
-            no_viewer=getattr(args, "no_viewer", False),
-            sqlite_viewer=getattr(args, "sqlite_viewer", True),
-            from_stage=getattr(args, "from_stage", None),
-            maf_path=getattr(args, "maf", None),
-            verbose=getattr(args, "verbose", True),
-            lca_overrides={
-                **{key: getattr(args, key, None) for _f, _s, key, _c in QUICK_LCA_FLAGS},
-                "suppress_unclassified_nodes": getattr(args, "suppress_unclassified_nodes", False),
-                "cross_clade_graduated_off": getattr(args, "cross_clade_graduated_off", False),
-            },
-            mode=getattr(args, "mode", "auto"),
-            uniqueness_index=getattr(args, "uniqueness_index", None),
-            no_uniweight=getattr(args, "no_uniweight", False),
-            stage_callback=_bench_stage_cb if tracker is not None else None,
-        )
-    finally:
-        if tracker is not None:
-            finalize_benchmark_tracker(tracker, Path(args.outdir), benchmark_output, verbose)
+    run_pipeline(
+        [sample],
+        outdir=args.outdir,
+        use_shared_db=False,
+        batch_bookkeeping=False,
+        # A real batch keeps going after one library fails (stop_on_error=
+        # False is run_pipeline's default); a single ad-hoc sample has no
+        # "other samples" to keep going for, so its failure must propagate
+        # (non-zero exit, real traceback) exactly like standalone `fillet
+        # metagenome` did before routing through this shared engine.
+        stop_on_error=True,
+        preprocess_tool=getattr(args, "preprocess_tool", "auto"),
+        min_length=getattr(args, "min_length", 24),
+        dedup=getattr(args, "dedup", True),
+        adapter_check=getattr(args, "adapter_check", True),
+        track_dropped_reads=getattr(args, "track_dropped_reads", False),
+        kraken_db=getattr(args, "kraken_db", None),
+        screener=args.screener,
+        min_kraken_reads=args.min_kraken_reads,
+        min_kraken_unique_kmers=args.min_kraken_unique_kmers,
+        max_kraken_dup_rate=getattr(args, "max_kraken_dup_rate", None),
+        nodes_path=args.nodes,
+        blast_db_dir=getattr(args, "blast_db_dir", None),
+        custom_ref_fastas=getattr(args, "custom_ref_fasta", None) or [],
+        skip_build_if_exists=bool(getattr(args, "skip_build_db", False)),
+        max_seed_rank=getattr(args, "max_seed_rank", "family"),
+        last_train_file=getattr(args, "last_train_file", None),
+        last_min_score=getattr(args, "last_min_score", None),
+        last_m=getattr(args, "last_m", None),
+        evalue=args.evalue,
+        max_target_seqs=args.max_target_seqs,
+        max_hsps=getattr(args, "max_hsps", 1),
+        chunk_size=args.chunk_size,
+        resume=bool(args.resume),
+        threads=args.threads,
+        last_threads=getattr(args, "last_threads", None),
+        taxonomy_tsv=getattr(args, "taxonomy_tsv", None),
+        names_path=getattr(args, "names", None),
+        root_taxid=getattr(args, "root_taxid", "1"),
+        sample_sheet=getattr(args, "sample_sheet", None),
+        regional_taxa=getattr(args, "regional_taxa", None),
+        config=getattr(args, "config", None),
+        em_iterations=getattr(args, "em_iterations", 1),
+        dirichlet_alpha=getattr(args, "dirichlet_alpha", 0.0),
+        damage_weight=getattr(args, "damage_weight", 0.0),
+        no_deconvolve=getattr(args, "no_deconvolve", False),
+        no_supplementary_report=getattr(args, "no_supplementary_report", False),
+        simulation=getattr(args, "simulation", False),
+        sim_nt_index=getattr(args, "sim_nt_index", None),
+        sim_manifest=getattr(args, "sim_manifest", None),
+        sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
+        sim_metadata_file=getattr(args, "sim_metadata_file", None),
+        no_damage_plots=getattr(args, "no_damage_plots", False),
+        damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
+        damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
+        use_mini_db=getattr(args, "mini_db", False),
+        max_clade_seqs_per_taxon=getattr(args, "max_clade_seqs_per_taxon", 5000),
+        max_clade_db_mb=getattr(args, "max_clade_db_mb", 50.0),
+        mini_db_timeout_min=getattr(args, "mini_db_timeout_min", 30.0),
+        max_parallel_mini_dbs=getattr(args, "max_parallel_mini_dbs", 1),
+        curate_refs=not getattr(args, 'no_curate_refs', False),
+        min_ref_length=getattr(args, 'min_ref_length', 300),
+        max_ref_n_fraction=getattr(args, 'max_ref_n_fraction', 0.5),
+        ref_scope=getattr(args, 'ref_scope', 'all'),
+        ref_mode=getattr(args, 'ref_mode', 'full'),
+        nt_index_path=getattr(args, 'nt_index', None),
+        custom_ref_taxid_map=getattr(args, 'custom_ref_taxid_map', None),
+        dedup_similarity=getattr(args, 'dedup_similarity', 0.90),
+        max_seqs_per_taxon=getattr(args, "max_seqs_per_taxon", None) or None,
+        chunked_db=getattr(args, "chunked_db", True),
+        chunked_db_rank=getattr(args, "chunked_db_rank", None),
+        parallel_chunks=getattr(args, "parallel_chunks", 1),
+        chunk_timeout_sec=getattr(args, "chunk_timeout_sec", 1800),
+        keep_chunk_mafs=getattr(args, "keep_chunk_mafs", True),
+        yes=getattr(args, "yes", False),
+        max_viewer_reads=getattr(args, "max_viewer_reads", 5000),
+        no_viewer=getattr(args, "no_viewer", False),
+        sqlite_viewer=getattr(args, "sqlite_viewer", True),
+        verbose=verbose,
+        lca_overrides={
+            **{key: getattr(args, key, None) for _f, _s, key, _c in QUICK_LCA_FLAGS},
+            "suppress_unclassified_nodes": getattr(args, "suppress_unclassified_nodes", False),
+            "cross_clade_graduated_off": getattr(args, "cross_clade_graduated_off", False),
+        },
+        mode=getattr(args, "mode", "auto"),
+        uniqueness_index=getattr(args, "uniqueness_index", None),
+        no_uniweight=getattr(args, "no_uniweight", False),
+        benchmark=getattr(args, "benchmark", False),
+        benchmark_output=getattr(args, "benchmark_output", None),
+    )
     return 0
 
 

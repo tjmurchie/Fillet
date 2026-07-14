@@ -15,6 +15,7 @@ import argparse
 import json
 import sqlite3
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -845,7 +846,7 @@ class TestSimulationCliFlagParsing:
 
         source = inspect.getsource(cli_mod)
         tree = ast.parse(source)
-        target_fns = {"run_batch_pipeline", "run_metagenome_pipeline", "run_batch_metagenome_pipeline"}
+        target_fns = {"run_batch_pipeline", "run_pipeline", "run_batch_metagenome_pipeline"}
         call_sites = [
             node for node in ast.walk(tree)
             if isinstance(node, ast.Call)
@@ -876,7 +877,7 @@ class TestSimulationCliFlagParsing:
 
         source = inspect.getsource(cli_mod)
         tree = ast.parse(source)
-        target_fns = {"run_batch_pipeline", "run_metagenome_pipeline", "run_batch_metagenome_pipeline"}
+        target_fns = {"run_batch_pipeline", "run_pipeline", "run_batch_metagenome_pipeline"}
         call_sites = [
             node for node in ast.walk(tree)
             if isinstance(node, ast.Call)
@@ -1138,75 +1139,96 @@ class TestClassifyBenchmarkModePhaseE:
 
 
 class TestMetagenomeBenchmarkModePhaseE:
-    """Phase E (stretch): cmd_metagenome's own --benchmark support. A real
-    end-to-end `fillet metagenome` run needs actual KrakenUniq/lastal
-    binaries, so this uses monkeypatch to replace run_metagenome_pipeline
-    itself (mirroring test_metagenome.py's own established pattern of
-    patching cmd_classify/run_metagenome_pipeline at the module level) --
-    this still exercises the REAL cmd_metagenome wiring code (tracker
-    creation, stage_callback threading, try/finally), just without needing
-    a real reference DB or aligner installed."""
+    """Phase E (stretch) originally gave cmd_metagenome its own bespoke
+    ResourceTracker + stage_callback + try/finally, mirroring cmd_classify.
+    Pipeline/TUI unification Phase B (2026-07-14, 'full parity' scope) routed
+    cmd_metagenome through the shared run_pipeline() engine instead (the same
+    one `fillet batch` uses) -- that engine already owns ResourceTracker
+    construction/stepping/finalization internally (with strictly finer
+    per-phase granularity than cmd_metagenome's old coarse single-step
+    version), so cmd_metagenome's own bespoke tracker code was deleted
+    entirely. These tests now check the actual current contract: --benchmark/
+    --benchmark-output are forwarded into run_pipeline(...), and the
+    confirmation prompt still gates whether run_pipeline (and therefore any
+    tracker) runs at all."""
 
-    def test_tracker_only_created_when_benchmark_flag_is_set(self):
+    def test_cmd_metagenome_has_no_bespoke_tracker_code_left(self):
+        """The old bespoke ResourceTracker/_bench_stage_cb wiring must be
+        fully gone -- if it reappeared, run_pipeline's own tracker and
+        cmd_metagenome's old one could double-track or fight over stdout."""
         import inspect
         import fillet.cli as cli_mod
 
         source = inspect.getsource(cli_mod.cmd_metagenome)
-        assert 'getattr(args, "benchmark", False)' in source
+        assert "ResourceTracker(" not in source
+        assert "_bench_stage_cb" not in source
+        assert "run_metagenome_pipeline" not in source
 
-    def test_stage_callback_forwarded_only_when_tracker_exists(self):
-        import inspect
+    def test_benchmark_flags_forwarded_to_run_pipeline(self, tmp_path):
         import fillet.cli as cli_mod
-
-        source = inspect.getsource(cli_mod.cmd_metagenome)
-        assert "stage_callback=_bench_stage_cb if tracker is not None else None" in source, (
-            "must pass None (not the wrapper) when --benchmark wasn't requested, "
-            "so the default ASCII stage animation still runs for a normal run"
-        )
-
-    def test_run_metagenome_pipeline_wrapped_in_try_finally(self):
-        import ast
-        import inspect
-        import fillet.cli as cli_mod
-
-        source = inspect.getsource(cli_mod.cmd_metagenome)
-        tree = ast.parse(source)
-
-        def _calls(node, name):
-            return any(
-                isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name
-                for n in ast.walk(node)
-            )
-
-        found = False
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Try) and node.finalbody and _calls(node, "run_metagenome_pipeline"):
-                found = True
-                assert any(_calls(stmt, "finalize_benchmark_tracker") for stmt in node.finalbody), (
-                    "finally block must call finalize_benchmark_tracker(...)"
-                )
-        assert found, (
-            "run_metagenome_pipeline(...) must be wrapped in a try/finally so "
-            "an exception from any of its many internal raise sites still "
-            "finalizes (and doesn't lose) --benchmark output"
-        )
-
-    def test_end_to_end_writes_benchmark_csv_when_flag_set(self, tmp_path, monkeypatch):
-        import fillet.cli as cli_mod
-        import fillet.metagenome as metagenome_mod
         from fillet.cli import build_parser
 
         captured = {}
 
-        def _fake_pipeline(**kwargs):
+        def fake_run_pipeline(samples, **kwargs):
             captured.update(kwargs)
-            cb = kwargs.get("stage_callback")
-            if cb is not None:
-                cb("aligning (lastal)")
-                cb("classifying (RELIC-LCA)")
             return {}
 
-        monkeypatch.setattr(metagenome_mod, "run_metagenome_pipeline", _fake_pipeline)
+        query = tmp_path / "reads.fasta"
+        query.write_text(">read1\nACGT\n")
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        outdir = tmp_path / "out"
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "metagenome", "--query", str(query), "--sample-id", "s1",
+            "--outdir", str(outdir), "--nodes", str(nodes), "--yes",
+            "--benchmark", "--benchmark-output", str(tmp_path / "bench.csv"),
+        ])
+        with patch("fillet.batch.run_pipeline", fake_run_pipeline):
+            rc = cli_mod.cmd_metagenome(args)
+        assert rc == 0
+        assert captured["benchmark"] is True
+        assert captured["benchmark_output"] == str(tmp_path / "bench.csv")
+
+    def test_benchmark_defaults_off_when_flag_not_set(self, tmp_path):
+        import fillet.cli as cli_mod
+        from fillet.cli import build_parser
+
+        captured = {}
+
+        def fake_run_pipeline(samples, **kwargs):
+            captured.update(kwargs)
+            return {}
+
+        query = tmp_path / "reads.fasta"
+        query.write_text(">read1\nACGT\n")
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        outdir = tmp_path / "out"
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "metagenome", "--query", str(query), "--sample-id", "s1",
+            "--outdir", str(outdir), "--nodes", str(nodes), "--yes",
+        ])
+        with patch("fillet.batch.run_pipeline", fake_run_pipeline):
+            rc = cli_mod.cmd_metagenome(args)
+        assert rc == 0
+        assert captured["benchmark"] is False
+        assert captured["benchmark_output"] is None
+
+    def test_end_to_end_writes_benchmark_csv_when_flag_set(self, tmp_path):
+        """A real (mocked-at-run_metagenome_pipeline-only) `fillet metagenome
+        --benchmark` run must produce benchmark.csv/summary/context, now
+        written by run_pipeline's own tracker rather than cmd_metagenome's."""
+        import fillet.batch as batch_mod
+        import fillet.cli as cli_mod
+        from fillet.cli import build_parser
+
+        def _fake_pipeline(**kwargs):
+            return {"library_id": kwargs.get("sample_id")}
 
         query = tmp_path / "reads.fasta"
         query.write_text(">read1\nACGT\n")
@@ -1220,25 +1242,20 @@ class TestMetagenomeBenchmarkModePhaseE:
             "--outdir", str(outdir), "--nodes", str(nodes), "--yes",
             "--benchmark",
         ])
-        rc = cli_mod.cmd_metagenome(args)
+        with patch.object(batch_mod, "run_metagenome_pipeline", _fake_pipeline):
+            rc = cli_mod.cmd_metagenome(args)
         assert rc == 0
-        assert captured.get("stage_callback") is not None
         assert (outdir / "benchmark.csv").exists()
         assert (outdir / "benchmark_summary.csv").exists()
         assert (outdir / "benchmark_context.json").exists()
 
-    def test_end_to_end_no_benchmark_files_when_flag_not_set(self, tmp_path, monkeypatch):
+    def test_end_to_end_no_benchmark_files_when_flag_not_set(self, tmp_path):
+        import fillet.batch as batch_mod
         import fillet.cli as cli_mod
-        import fillet.metagenome as metagenome_mod
         from fillet.cli import build_parser
 
-        captured = {}
-
         def _fake_pipeline(**kwargs):
-            captured.update(kwargs)
-            return {}
-
-        monkeypatch.setattr(metagenome_mod, "run_metagenome_pipeline", _fake_pipeline)
+            return {"library_id": kwargs.get("sample_id")}
 
         query = tmp_path / "reads.fasta"
         query.write_text(">read1\nACGT\n")
@@ -1251,26 +1268,22 @@ class TestMetagenomeBenchmarkModePhaseE:
             "metagenome", "--query", str(query), "--sample-id", "s1",
             "--outdir", str(outdir), "--nodes", str(nodes), "--yes",
         ])
-        rc = cli_mod.cmd_metagenome(args)
+        with patch.object(batch_mod, "run_metagenome_pipeline", _fake_pipeline):
+            rc = cli_mod.cmd_metagenome(args)
         assert rc == 0
-        assert captured.get("stage_callback") is None
         assert not (outdir / "benchmark.csv").exists()
 
-    def test_finalize_called_even_when_pipeline_raises(self, tmp_path, monkeypatch):
-        """The try/finally must still write benchmark output when
-        run_metagenome_pipeline() itself raises -- exactly the gap the
-        Benchmark Mode adversarial-verification pass found and fixed in
-        run_batch_pipeline()/cmd_classify (see feature_simulation_and_
-        benchmark_mode.md)."""
+    def test_finalize_called_even_when_pipeline_raises(self, tmp_path):
+        """run_pipeline's own _finalize_benchmark_tracker-before-every-raise
+        guarantee (see test_batch.py's TestBenchmarkTrackerFinalizedOnEvery
+        ExitPath) must hold end-to-end through cmd_metagenome too."""
+        import fillet.batch as batch_mod
         import fillet.cli as cli_mod
-        import fillet.metagenome as metagenome_mod
         from fillet.cli import build_parser
 
         def _failing_pipeline(**kwargs):
             raise RuntimeError("simulated pipeline failure")
 
-        monkeypatch.setattr(metagenome_mod, "run_metagenome_pipeline", _failing_pipeline)
-
         query = tmp_path / "reads.fasta"
         query.write_text(">read1\nACGT\n")
         nodes = tmp_path / "nodes.dmp"
@@ -1283,62 +1296,44 @@ class TestMetagenomeBenchmarkModePhaseE:
             "--outdir", str(outdir), "--nodes", str(nodes), "--yes",
             "--benchmark",
         ])
-        with pytest.raises(RuntimeError, match="simulated pipeline failure"):
-            cli_mod.cmd_metagenome(args)
+        with patch.object(batch_mod, "run_metagenome_pipeline", _failing_pipeline):
+            with pytest.raises(RuntimeError, match="simulated pipeline failure"):
+                cli_mod.cmd_metagenome(args)
         assert (outdir / "benchmark.csv").exists(), (
             "benchmark output must still be written when the pipeline raises"
         )
 
-    def test_tracker_created_after_not_before_the_confirmation_prompt(self):
-        """Independent adversarial verification found a real gap: an earlier
-        version created the ResourceTracker (and started its live sampler
-        thread) BEFORE the "Proceed? [Y/n]" prompt. Declining the prompt
-        returns 1 from a path outside the try/finally around
-        run_metagenome_pipeline(...), so that tracker (and its thread) was
-        silently discarded with no benchmark output ever written -- same bug
-        class run_batch_pipeline() had before its own try/finally fix. Static
-        check: the tracker-creation block must appear AFTER the prompt's
-        `return 1`, not before it."""
+    def test_tracker_creation_gated_behind_the_confirmation_prompt(self):
+        """Independent adversarial verification (pre-Phase-B) found a real
+        gap: an earlier version created the ResourceTracker (and started its
+        live sampler thread) BEFORE the "Proceed? [Y/n]" prompt, so declining
+        silently discarded an already-started tracker/thread with no
+        benchmark output ever written. Now that run_pipeline (not
+        cmd_metagenome) owns tracker creation, the equivalent guarantee is
+        structural: run_pipeline must not even be called until after the
+        prompt returns -- checked statically since the prompt's `return 1`
+        already makes this true by construction."""
         import inspect
         import fillet.cli as cli_mod
 
         source = inspect.getsource(cli_mod.cmd_metagenome)
         prompt_idx = source.index('input("  Proceed? [Y/n]: ")')
-        tracker_idx = source.index("tracker = None")
-        assert tracker_idx > prompt_idx, (
-            "ResourceTracker creation must come after the confirmation prompt, "
-            "not before it -- otherwise declining the prompt silently discards "
-            "an already-started tracker/sampler thread with no benchmark output"
+        run_pipeline_idx = source.index("run_pipeline(\n")
+        assert run_pipeline_idx > prompt_idx, (
+            "run_pipeline(...) (which owns ResourceTracker construction) must be "
+            "called after the confirmation prompt, not before it -- otherwise "
+            "declining the prompt could run the pipeline anyway"
         )
 
-    def test_declining_the_prompt_with_benchmark_set_never_constructs_a_tracker(
-        self, tmp_path, monkeypatch,
-    ):
-        """The actual behavioral regression test for the gap above. A plain
-        "no benchmark.csv exists" check does NOT discriminate the bug from
-        the fix (neither path writes a CSV when the pipeline never runs) --
-        the real defect was a ResourceTracker (and its live background
-        sampler thread) being constructed and then silently abandoned.
-        Spies on ResourceTracker's own constructor to confirm it is never
-        instantiated at all when the user declines the prompt."""
+    def test_declining_the_prompt_never_calls_run_pipeline(self, tmp_path):
+        """The behavioral regression test for the gap above: declining the
+        prompt must mean run_pipeline (and therefore any ResourceTracker) is
+        never invoked at all."""
         import fillet.cli as cli_mod
-        import fillet.metagenome as metagenome_mod
         from fillet.cli import build_parser
-        from fillet.benchmarking import ResourceTracker
 
-        constructed = []
-        _real_init = ResourceTracker.__init__
-
-        def _spy_init(self, *a, **kw):
-            constructed.append(True)
-            return _real_init(self, *a, **kw)
-
-        monkeypatch.setattr(ResourceTracker, "__init__", _spy_init)
-        monkeypatch.setattr(
-            metagenome_mod, "run_metagenome_pipeline",
-            lambda **kwargs: pytest.fail("pipeline must not run when the prompt is declined"),
-        )
-        monkeypatch.setattr("builtins.input", lambda *_a, **_k: "n")
+        def _fail_if_called(samples, **kwargs):
+            pytest.fail("run_pipeline must not be called when the prompt is declined")
 
         query = tmp_path / "reads.fasta"
         query.write_text(">read1\nACGT\n")
@@ -1352,9 +1347,7 @@ class TestMetagenomeBenchmarkModePhaseE:
             "--outdir", str(outdir), "--nodes", str(nodes),
             "--benchmark",
         ])
-        rc = cli_mod.cmd_metagenome(args)
+        with patch("builtins.input", lambda *_a, **_k: "n"):
+            with patch("fillet.batch.run_pipeline", _fail_if_called):
+                rc = cli_mod.cmd_metagenome(args)
         assert rc == 1
-        assert constructed == [], (
-            "ResourceTracker (and its live sampler thread) must not be "
-            "constructed at all when the confirmation prompt is declined"
-        )

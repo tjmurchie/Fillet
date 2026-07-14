@@ -1775,3 +1775,474 @@ class TestBuildSharedDbCuration:
         mock_subsample.assert_not_called()
         assert len(uniweight_calls) == 1, "build_uniqueness_index must be called once"
         assert uniweight_calls[0].get("diversity_rank") == "order"
+
+
+class TestRunPipelineFullParitySignature:
+    """Pipeline/TUI unification Phase B 'full parity' (2026-07-14, Tyler's
+    explicit AskUserQuestion choice over a narrower MVP): cmd_metagenome's
+    call to run_metagenome_pipeline used 84 kwargs, but run_pipeline's
+    signature (as extracted at Phase A) only had 65 -- 17 real configuration
+    knobs (dirichlet_alpha, damage_weight, use_mini_db, max_clade_seqs_per_
+    taxon, max_clade_db_mb, mini_db_timeout_min, max_parallel_mini_dbs,
+    ref_scope, curate_refs, dedup_similarity, custom_ref_taxid_map,
+    nt_index_path, no_deconvolve, no_viewer, max_ref_n_fraction, max_hsps,
+    last_threads) plus a later-discovered 18th (yes, for the chunk-rank-
+    menu auto-confirm) were missing entirely. This class locks in that the
+    signature genuinely has them now and that run_pipeline/run_batch_pipeline
+    stay in lockstep (only `samples` may differ)."""
+
+    _NEW_PARAMS = {
+        "dirichlet_alpha", "damage_weight", "use_mini_db",
+        "max_clade_seqs_per_taxon", "max_clade_db_mb", "mini_db_timeout_min",
+        "max_parallel_mini_dbs", "ref_scope", "curate_refs", "dedup_similarity",
+        "custom_ref_taxid_map", "nt_index_path", "no_deconvolve", "no_viewer",
+        "max_ref_n_fraction", "max_hsps", "last_threads", "yes",
+    }
+
+    def test_run_pipeline_signature_has_all_18_new_params(self):
+        import ast
+        import fillet.batch as batch_mod
+
+        tree = ast.parse(inspect_source(batch_mod.run_pipeline))
+        func_def = tree.body[0]
+        params = {a.arg for a in func_def.args.kwonlyargs}
+        missing = self._NEW_PARAMS - params
+        assert not missing, f"run_pipeline is missing {missing}"
+
+    def test_run_pipeline_and_run_batch_pipeline_signatures_differ_only_by_samples(self):
+        import ast
+        import fillet.batch as batch_mod
+
+        def _kwonly(fn):
+            tree = ast.parse(inspect_source(fn))
+            func_def = tree.body[0]
+            names = [a.arg for a in func_def.args.args] + [a.arg for a in func_def.args.kwonlyargs]
+            return set(names)
+
+        rp = _kwonly(batch_mod.run_pipeline)
+        rbp = _kwonly(batch_mod.run_batch_pipeline)
+        assert rp - rbp == {"samples"}
+        assert rbp - rp == set()
+
+
+def inspect_source(fn):
+    import inspect
+    return inspect.getsource(fn)
+
+
+class TestRunPipelineTrackDroppedReadsForwardedToScreening:
+    """A real pre-existing gap found while adding query/taxid_file screening
+    support (Phase B): --simulation auto-enables track_dropped_reads (so
+    dedup-dropped reads count as true negatives), and it was forwarded to
+    both run_metagenome_pipeline call sites, but NEVER to Phase 1's own
+    run_screening_phase() call -- meaning every freshly-screened (not
+    resumed-from-cache) batch sample silently ran Stage 0 preprocessing
+    with track_dropped_reads=False regardless of --simulation/--track-
+    dropped-reads. Fixed alongside the query/taxid_file additions since it's
+    the exact same call site."""
+
+    def test_track_dropped_reads_forwarded_to_run_screening_phase(self, tmp_path):
+        import fillet.batch as batch_mod
+
+        captured = {}
+
+        def fake_screen(**kwargs):
+            captured.update(kwargs)
+            return {"query": str(tmp_path / "q.fasta"), "raw_taxids": {"9606"},
+                    "preprocess_stats": {}, "screener_unclassified_fraction": None}
+
+        def fake_classify(**kwargs):
+            return {"library_id": kwargs.get("sample_id")}
+
+        sample = {"library_id": "lib1", "r1_path": str(tmp_path / "r1.fastq.gz")}
+
+        with patch.object(batch_mod, "run_screening_phase", fake_screen), \
+             patch.object(batch_mod, "run_metagenome_pipeline", fake_classify), \
+             patch.object(batch_mod, "_build_shared_db", return_value={"shared_db_prefix": str(tmp_path / "db")}):
+            try:
+                batch_mod.run_pipeline(
+                    [sample],
+                    outdir=str(tmp_path / "out"),
+                    nodes_path=str(tmp_path / "nodes.dmp"),
+                    blast_db_dir=str(tmp_path / "blastdb"),
+                    use_shared_db=True,
+                    track_dropped_reads=True,
+                    verbose=False,
+                )
+            except Exception:
+                pass  # only care that Phase 1's screening call got the kwarg
+
+        assert captured.get("track_dropped_reads") is True, (
+            "run_pipeline must forward track_dropped_reads to run_screening_phase "
+            "(Phase 1), not just to the later run_metagenome_pipeline calls"
+        )
+
+    def test_query_and_taxid_file_forwarded_to_run_screening_phase(self, tmp_path):
+        import fillet.batch as batch_mod
+
+        captured = {}
+
+        def fake_screen(**kwargs):
+            captured.update(kwargs)
+            return {"query": str(tmp_path / "q.fasta"), "raw_taxids": {"9606"},
+                    "preprocess_stats": {}, "screener_unclassified_fraction": None}
+
+        def fake_classify(**kwargs):
+            return {"library_id": kwargs.get("sample_id")}
+
+        sample = {
+            "library_id": "lib1",
+            "query": str(tmp_path / "preprocessed.fasta"),
+            "taxid_file": str(tmp_path / "taxids.txt"),
+        }
+
+        with patch.object(batch_mod, "run_screening_phase", fake_screen), \
+             patch.object(batch_mod, "run_metagenome_pipeline", fake_classify), \
+             patch.object(batch_mod, "_build_shared_db", return_value={"shared_db_prefix": str(tmp_path / "db")}):
+            try:
+                batch_mod.run_pipeline(
+                    [sample],
+                    outdir=str(tmp_path / "out"),
+                    nodes_path=str(tmp_path / "nodes.dmp"),
+                    blast_db_dir=str(tmp_path / "blastdb"),
+                    use_shared_db=True,
+                    verbose=False,
+                )
+            except Exception:
+                pass
+
+        assert captured.get("query") == str(tmp_path / "preprocessed.fasta")
+        assert captured.get("taxid_file") == str(tmp_path / "taxids.txt")
+
+
+class TestRunPipelinePerSampleStageOverrides:
+    """Phase B, Task 4: a sample dict's own from_stage/maf_path/last_db_prefix/
+    skip_build_db override run_pipeline's engine-computed defaults in the
+    per-library ('legacy'/--no-shared-db) loop -- the code path a single
+    ad-hoc `fillet metagenome` sample actually uses (no group to share a DB
+    with). Neither key exists on a metadata-TSV-loaded sample today, so this
+    is purely additive for real `fillet batch` callers."""
+
+    def _run_with_sample(self, tmp_path, sample, **engine_kwargs):
+        import fillet.batch as batch_mod
+
+        captured = {}
+
+        def fake_classify(**kwargs):
+            captured.update(kwargs)
+            return {"library_id": kwargs.get("sample_id")}
+
+        with patch.object(batch_mod, "run_metagenome_pipeline", fake_classify):
+            batch_mod.run_pipeline(
+                [sample],
+                outdir=str(tmp_path / "out"),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+                use_shared_db=False,
+                verbose=False,
+                **engine_kwargs,
+            )
+        return captured
+
+    def test_from_stage_and_maf_path_forwarded(self, tmp_path):
+        sample = {
+            "library_id": "lib1",
+            "query": str(tmp_path / "q.fasta"),
+            "from_stage": "classify",
+            "maf_path": str(tmp_path / "existing.maf"),
+        }
+        captured = self._run_with_sample(tmp_path, sample)
+        assert captured["from_stage"] == "classify"
+        assert captured["maf_path"] == str(tmp_path / "existing.maf")
+        assert captured["query"] == str(tmp_path / "q.fasta")
+
+    def test_sample_last_db_prefix_overrides_engine_default(self, tmp_path):
+        custom_prefix = tmp_path / "my_own_db" / "lib1"
+        sample = {
+            "library_id": "lib1",
+            "query": str(tmp_path / "q.fasta"),
+            "last_db_prefix": str(custom_prefix),
+        }
+        captured = self._run_with_sample(tmp_path, sample)
+        assert captured["last_db_prefix"] == custom_prefix
+
+    def test_no_sample_override_falls_back_to_engine_computed_prefix(self, tmp_path):
+        sample = {"library_id": "lib1", "query": str(tmp_path / "q.fasta")}
+        captured = self._run_with_sample(tmp_path, sample)
+        assert captured["last_db_prefix"] == tmp_path / "out" / "shared_last_db" / "lib1" / "lib1"
+
+    def test_sample_skip_build_db_overrides_engine_flag(self, tmp_path):
+        sample = {
+            "library_id": "lib1",
+            "query": str(tmp_path / "q.fasta"),
+            "skip_build_db": True,
+        }
+        captured = self._run_with_sample(tmp_path, sample, skip_build_if_exists=False)
+        assert captured["skip_build_if_exists"] is True
+
+    def test_no_sample_skip_build_db_falls_back_to_engine_flag(self, tmp_path):
+        sample = {"library_id": "lib1", "query": str(tmp_path / "q.fasta")}
+        captured = self._run_with_sample(tmp_path, sample, skip_build_if_exists=True)
+        assert captured["skip_build_if_exists"] is True
+
+
+class TestRunPipelineValidationSkippedWithoutMetadataPath:
+    """validate_batch_metadata() enforces TSV-sheet conventions (a platform
+    column, r1_path/bam_path, an is_control key) that don't apply to a
+    standalone ad-hoc sample built directly by e.g. `fillet metagenome`
+    (which may use --query/--from-stage with no platform at all, and has no
+    is_control key). run_batch_metagenome_pipeline (the other existing in-
+    memory-samples-list orchestrator) never called this validation either --
+    it's specific to metadata_path-loaded batches."""
+
+    def test_query_only_sample_with_no_platform_or_is_control_does_not_raise_validation_error(self, tmp_path):
+        import fillet.batch as batch_mod
+
+        def fake_classify(**kwargs):
+            return {"library_id": kwargs.get("sample_id")}
+
+        # No platform, no is_control, no r1_path/bam_path -- would fail all
+        # three of validate_batch_metadata's checks (and its unconditional
+        # s["is_control"] would KeyError) if that validation ran.
+        sample = {"library_id": "lib1", "query": str(tmp_path / "q.fasta")}
+
+        with patch.object(batch_mod, "run_metagenome_pipeline", fake_classify):
+            result = batch_mod.run_pipeline(
+                [sample],
+                outdir=str(tmp_path / "out"),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+                use_shared_db=False,
+                verbose=False,
+            )
+        assert result is not None
+
+    def test_metadata_path_loaded_batch_still_validated(self, tmp_path):
+        import fillet.batch as batch_mod
+
+        meta = tmp_path / "meta.tsv"
+        # Missing platform column entirely -> validate_batch_metadata error.
+        meta.write_text("library_id\tr1_path\nlib1\t" + str(tmp_path / "r1.fastq.gz") + "\n")
+
+        with pytest.raises(ValueError, match="metadata error"):
+            batch_mod.run_batch_pipeline(
+                metadata_path=str(meta),
+                outdir=str(tmp_path / "out"),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+            )
+
+
+class TestCmdMetagenomeRoutesThroughRunPipeline:
+    """Phase B's actual delivery: cmd_metagenome (cli.py) now builds a
+    1-sample list and calls the shared run_pipeline() engine instead of
+    calling run_metagenome_pipeline directly -- this is what gives standalone
+    `fillet metagenome` the wave-footer TUI and full --benchmark sub-step
+    tracking `fillet batch` already had."""
+
+    def _base_args(self, tmp_path, **overrides):
+        from fillet.cli import build_parser
+
+        parser = build_parser()
+        argv = [
+            "metagenome",
+            "--query", str(tmp_path / "reads.fasta"),
+            "--sample-id", "lib1",
+            "--outdir", str(tmp_path / "out"),
+            "--nodes", str(tmp_path / "nodes.dmp"),
+            "--blast-db-dir", str(tmp_path / "blastdb"),
+            "--yes",
+        ]
+        args = parser.parse_args(argv)
+        for k, v in overrides.items():
+            setattr(args, k, v)
+        return args
+
+    def test_cmd_metagenome_calls_run_pipeline_not_run_metagenome_pipeline_directly(self, tmp_path):
+        import fillet.cli as cli_mod
+
+        captured = {}
+
+        def fake_run_pipeline(samples, **kwargs):
+            captured["samples"] = samples
+            captured["kwargs"] = kwargs
+            return {}
+
+        args = self._base_args(tmp_path)
+        with patch("fillet.batch.run_pipeline", fake_run_pipeline):
+            cli_mod.cmd_metagenome(args)
+
+        assert "samples" in captured, "cmd_metagenome must call run_pipeline"
+        assert len(captured["samples"]) == 1
+        sample = captured["samples"][0]
+        assert sample["library_id"] == "lib1"
+        assert sample["query"] == str(tmp_path / "reads.fasta")
+        assert captured["kwargs"]["use_shared_db"] is False
+        assert captured["kwargs"]["batch_bookkeeping"] is False
+
+    def test_cmd_metagenome_forwards_yes_flag(self, tmp_path):
+        import fillet.cli as cli_mod
+
+        captured = {}
+
+        def fake_run_pipeline(samples, **kwargs):
+            captured.update(kwargs)
+            return {}
+
+        args = self._base_args(tmp_path)
+        with patch("fillet.batch.run_pipeline", fake_run_pipeline):
+            cli_mod.cmd_metagenome(args)
+
+        assert captured["yes"] is True, (
+            "cmd_metagenome must forward --yes to run_pipeline (chunk-rank-menu "
+            "auto-confirm) -- dropping it would silently reintroduce a stdin block "
+            "for automated/scripted `fillet metagenome --yes` invocations"
+        )
+
+    def test_cmd_metagenome_forwards_from_stage_maf_and_last_db_prefix_as_sample_keys(self, tmp_path):
+        import fillet.cli as cli_mod
+
+        captured = {}
+
+        def fake_run_pipeline(samples, **kwargs):
+            captured["samples"] = samples
+            return {}
+
+        args = self._base_args(
+            tmp_path,
+            from_stage="classify",
+            maf=str(tmp_path / "existing.maf"),
+            last_db_prefix=str(tmp_path / "custom_db" / "lib1"),
+        )
+        with patch("fillet.batch.run_pipeline", fake_run_pipeline):
+            cli_mod.cmd_metagenome(args)
+
+        sample = captured["samples"][0]
+        assert sample["from_stage"] == "classify"
+        assert sample["maf_path"] == str(tmp_path / "existing.maf")
+        assert sample["last_db_prefix"] == str(tmp_path / "custom_db" / "lib1")
+
+    def test_cmd_metagenome_forwards_benchmark_flags(self, tmp_path):
+        import fillet.cli as cli_mod
+
+        captured = {}
+
+        def fake_run_pipeline(samples, **kwargs):
+            captured.update(kwargs)
+            return {}
+
+        args = self._base_args(tmp_path, benchmark=True, benchmark_output=str(tmp_path / "bench.csv"))
+        with patch("fillet.batch.run_pipeline", fake_run_pipeline):
+            cli_mod.cmd_metagenome(args)
+
+        assert captured["benchmark"] is True
+        assert captured["benchmark_output"] == str(tmp_path / "bench.csv")
+
+    def test_cmd_metagenome_forwards_new_phase_b_params(self, tmp_path):
+        """Spot-check a sample of the 17 previously-missing params (the actual
+        cause of Phase B's scope): if these silently dropped on the floor, a
+        standalone `fillet metagenome --dirichlet-alpha 0.5` etc. would run
+        with the wrong config and nobody would notice until results looked off."""
+        import fillet.cli as cli_mod
+
+        captured = {}
+
+        def fake_run_pipeline(samples, **kwargs):
+            captured.update(kwargs)
+            return {}
+
+        args = self._base_args(
+            tmp_path,
+            dirichlet_alpha=0.5,
+            damage_weight=0.3,
+            mini_db=True,
+            max_clade_seqs_per_taxon=1234,
+            last_threads=7,
+            max_hsps=3,
+            no_viewer=True,
+        )
+        with patch("fillet.batch.run_pipeline", fake_run_pipeline):
+            cli_mod.cmd_metagenome(args)
+
+        assert captured["dirichlet_alpha"] == 0.5
+        assert captured["damage_weight"] == 0.3
+        assert captured["use_mini_db"] is True
+        assert captured["max_clade_seqs_per_taxon"] == 1234
+        assert captured["last_threads"] == 7
+        assert captured["max_hsps"] == 3
+        assert captured["no_viewer"] is True
+
+
+class TestBatchBookkeepingSuppressionForStandaloneRuns:
+    """Phase B, Task 5: standalone single-sample callers (fillet metagenome)
+    don't want batch_progress.json/batch_stats.*/batch_run_log.txt cluttering
+    their output dir the way a real multi-sample `fillet batch` run does.
+    batch_bookkeeping=False (cmd_metagenome's default via run_pipeline) must
+    suppress all of these without touching in-memory resume/stats logic."""
+
+    def test_batch_progress_write_enabled_false_never_writes_the_json_file(self, tmp_path):
+        from fillet.batch import BatchProgress
+
+        path = tmp_path / "batch_progress.json"
+        progress = BatchProgress(path, write_enabled=False)
+        progress.set_status("lib1", "complete", outdir=str(tmp_path))
+        assert not path.exists()
+        # In-memory state must still be tracked correctly even though nothing
+        # is persisted to disk.
+        assert progress.status("lib1") == "complete"
+
+    def test_batch_progress_write_enabled_true_writes_the_json_file(self, tmp_path):
+        from fillet.batch import BatchProgress
+
+        path = tmp_path / "batch_progress.json"
+        progress = BatchProgress(path, write_enabled=True)
+        progress.set_status("lib1", "complete", outdir=str(tmp_path))
+        assert path.exists()
+
+    def test_run_pipeline_with_batch_bookkeeping_false_writes_no_bookkeeping_files(self, tmp_path):
+        import fillet.batch as batch_mod
+
+        def fake_classify(**kwargs):
+            return {"library_id": kwargs.get("sample_id"), "reads_assigned": 10, "taxa_with_reads": 1}
+
+        sample = {"library_id": "lib1", "query": str(tmp_path / "q.fasta")}
+        outdir = tmp_path / "out"
+
+        with patch.object(batch_mod, "run_metagenome_pipeline", fake_classify):
+            batch_mod.run_pipeline(
+                [sample],
+                outdir=str(outdir),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+                use_shared_db=False,
+                batch_bookkeeping=False,
+                verbose=False,
+            )
+
+        assert not (outdir / "batch_progress.json").exists()
+        assert not (outdir / "batch_stats.tsv").exists()
+        assert not (outdir / "batch_stats.json").exists()
+        assert not (outdir / "batch_run_log.txt").exists()
+
+    def test_run_pipeline_with_batch_bookkeeping_true_writes_bookkeeping_files(self, tmp_path):
+        import fillet.batch as batch_mod
+
+        def fake_classify(**kwargs):
+            return {"library_id": kwargs.get("sample_id"), "reads_assigned": 10, "taxa_with_reads": 1}
+
+        sample = {"library_id": "lib1", "query": str(tmp_path / "q.fasta")}
+        outdir = tmp_path / "out"
+
+        # batch_run_log.txt is only written from the final-summary block,
+        # which is itself gated behind `verbose` -- exercise both flags true
+        # here (real `fillet batch` runs use verbose=True) rather than
+        # conflating "bookkeeping suppressed" with "summary printing off".
+        with patch.object(batch_mod, "run_metagenome_pipeline", fake_classify):
+            batch_mod.run_pipeline(
+                [sample],
+                outdir=str(outdir),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+                use_shared_db=False,
+                batch_bookkeeping=True,
+                verbose=True,
+            )
+
+        assert (outdir / "batch_progress.json").exists()
+        assert (outdir / "batch_stats.tsv").exists()
+        assert (outdir / "batch_run_log.txt").exists()

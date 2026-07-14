@@ -147,9 +147,14 @@ class BatchProgress:
     Valid statuses: pending → screened → complete | failed
     """
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, write_enabled: bool = True):
         self.path = path
         self._state: Dict[str, Any] = {}
+        # Standalone single-sample callers (batch_bookkeeping=False in
+        # run_pipeline) still want the in-memory resume-detection logic to
+        # work normally -- they just don't want batch_progress.json written
+        # to disk at all.
+        self._write_enabled = write_enabled
         if path.exists():
             try:
                 self._state = json.loads(path.read_text(encoding="utf-8"))
@@ -173,6 +178,8 @@ class BatchProgress:
         return self._state.get(lib_id, {}).get(field)
 
     def _save(self) -> None:
+        if not self._write_enabled:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(
             json.dumps(self._state, indent=2, default=str), encoding="utf-8"
@@ -651,6 +658,12 @@ def run_pipeline(
     parallel_chunks: int = 1,
     chunk_timeout_sec: int = 1800,
     keep_chunk_mafs: bool = True,
+    ref_scope: str = "all",
+    curate_refs: bool = True,
+    max_ref_n_fraction: float = 0.5,
+    dedup_similarity: float = 0.9,
+    nt_index_path: Optional[str | Path] = None,
+    custom_ref_taxid_map: Optional[str | Path] = None,
     # Alignment
     last_train_file: Optional[str | Path] = None,
     last_min_score: Optional[int] = None,
@@ -659,6 +672,8 @@ def run_pipeline(
     max_target_seqs: int = 2000,
     chunk_size: int = 50000,
     threads: int = 16,
+    last_threads: Optional[int] = None,
+    max_hsps: int = 1,
     # Classify
     taxonomy_tsv: Optional[str] = None,
     names_path: Optional[str] = None,
@@ -669,6 +684,9 @@ def run_pipeline(
     ref_mode: str = "full",
     mode: str = "auto",
     em_iterations: int = 1,
+    dirichlet_alpha: float = 0.0,
+    damage_weight: float = 0.0,
+    no_deconvolve: bool = False,
     no_supplementary_report: bool = False,
     simulation: bool = False,
     sim_nt_index: Optional[str] = None,
@@ -679,6 +697,7 @@ def run_pipeline(
     damage_plots_top_n: int = 20,
     damage_plots_max_tier: int = 3,
     max_viewer_reads: int = 5000,
+    no_viewer: bool = False,
     sqlite_viewer: bool = True,
     # Preprocessing defaults (overridden per-sample by platform)
     min_length: int = 24,
@@ -686,11 +705,25 @@ def run_pipeline(
     adapter_check: bool = True,
     track_dropped_reads: bool = False,
     preprocess_tool: str = "auto",
+    # Mini-DB deconvolution (post-classification, ambiguous-clade re-analysis)
+    use_mini_db: bool = False,
+    max_clade_seqs_per_taxon: int = 5000,
+    max_clade_db_mb: float = 50.0,
+    mini_db_timeout_min: float = 30.0,
+    max_parallel_mini_dbs: int = 1,
     # Batch control
     resume: bool = True,
+    # Standalone single-sample callers (e.g. fillet metagenome) don't want
+    # batch_progress.json/batch_stats.* cluttering their output dir -- set
+    # False to skip writing them (real multi-sample batches keep True).
+    batch_bookkeeping: bool = True,
     merge_at_end: bool = True,
     verbose: bool = True,
     stop_on_error: bool = False,
+    # Auto-confirm the interactive chunk-rank-options menu (and any other
+    # yes/no prompts inside run_metagenome_pipeline) instead of blocking on
+    # stdin -- needed for standalone `fillet metagenome --yes` parity.
+    yes: bool = False,
     # Age/site-resolved fossil support
     fossil_table: Optional[str] = None,
     # UniqWeight
@@ -773,13 +806,19 @@ def run_pipeline(
             f"No samples found" + (f" in {metadata_path}" if metadata_path else "")
         )
 
-    errors = validate_batch_metadata(samples)
-    if errors:
-        print("\n  Metadata validation errors:", file=sys.stderr)
-        for e in errors:
-            print(f"    ✗  {e}", file=sys.stderr)
-        _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
-        raise ValueError(f"{len(errors)} metadata error(s) — fix before running batch")
+    # validate_batch_metadata() enforces TSV-sheet conventions (platform column
+    # required, r1_path/bam_path required, is_control key present) that don't
+    # apply to a standalone ad-hoc sample built directly by e.g. `fillet
+    # metagenome` (which may use --query/--from-stage with no platform at
+    # all) -- only enforce it for real metadata-sheet-loaded batches.
+    if metadata_path:
+        errors = validate_batch_metadata(samples)
+        if errors:
+            print("\n  Metadata validation errors:", file=sys.stderr)
+            for e in errors:
+                print(f"    ✗  {e}", file=sys.stderr)
+            _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
+            raise ValueError(f"{len(errors)} metadata error(s) — fix before running batch")
 
     # ── Load fossil records (age/site-resolved) ──────────────────────────────
     _fossil_records = read_fossil_table_structured(fossil_table) if fossil_table else []
@@ -788,7 +827,7 @@ def run_pipeline(
         shutil.copy2(metadata_path, outdir / "Metadata" / f"batch_metadata_copy{metadata_path.suffix}")
 
     n_samples = len(samples)
-    progress = BatchProgress(outdir / "batch_progress.json")
+    progress = BatchProgress(outdir / "batch_progress.json", write_enabled=batch_bookkeeping)
     stats = BatchStats(samples)
 
     stats_json = outdir / "batch_stats.json"
@@ -1003,6 +1042,16 @@ def run_pipeline(
                     fastq_r1=sample.get("r1_path") or None,
                     fastq_r2=sample.get("r2_path") or None,
                     bam=sample.get("bam_path") or None,
+                    # A sample may supply an already-preprocessed FASTA directly
+                    # (skips Stage 0) or an already-known taxid file (skips Stage
+                    # 1 Kraken2/KrakenUniq entirely) -- neither key exists on a
+                    # metadata-TSV-loaded sample today (load_batch_metadata has
+                    # no such columns), so this is purely additive for existing
+                    # `fillet batch` callers; it's how a single ad-hoc sample
+                    # (e.g. `fillet metagenome --query ...`) can flow through
+                    # this same engine.
+                    query=sample.get("query") or None,
+                    taxid_file=sample.get("taxid_file") or None,
                     preprocess_tool=preprocess_tool,
                     min_length=min_length,
                     dedup=dedup,
@@ -1017,6 +1066,7 @@ def run_pipeline(
                     max_kraken_dup_rate=max_kraken_dup_rate,
                     threads=threads,
                     verbose=verbose,
+                    track_dropped_reads=track_dropped_reads,
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Preprocess + Screen"),
                 )
 
@@ -1053,7 +1103,8 @@ def run_pipeline(
                     "taxids_raw": screen_result.get("taxids_from_screener"),
                     **_derived_batch_stats(prep, screen_result.get("screener_unclassified_fraction")),
                 })
-                _write_batch_stats(stats, outdir, stats_json)
+                if batch_bookkeeping:
+                    _write_batch_stats(stats, outdir, stats_json)
                 display.sample_done(lib_id, time.time() - _screen_t0,
                                     reads=prep.get("after_dedup", 0) or 0,
                                     taxa=len(raw_taxids))
@@ -1213,10 +1264,18 @@ def run_pipeline(
                     parallel_chunks=parallel_chunks,
                     chunk_timeout_sec=chunk_timeout_sec,
                     keep_chunk_mafs=keep_chunk_mafs,
+                    ref_scope=ref_scope,
+                    curate_refs=curate_refs,
+                    max_ref_n_fraction=max_ref_n_fraction,
+                    dedup_similarity=dedup_similarity,
+                    nt_index_path=nt_index_path,
+                    custom_ref_taxid_map=custom_ref_taxid_map,
                     # Alignment + classification
                     last_train_file=last_train_file,
                     last_min_score=last_min_score,
                     last_m=last_m,
+                    last_threads=last_threads,
+                    max_hsps=max_hsps,
                     ref_mode=ref_mode,
                     mode=mode,
                     evalue=evalue,
@@ -1232,6 +1291,10 @@ def run_pipeline(
                     config=config,
                     lca_overrides=lca_overrides,
                     em_iterations=em_iterations,
+                    dirichlet_alpha=dirichlet_alpha,
+                    damage_weight=damage_weight,
+                    no_deconvolve=no_deconvolve,
+                    yes=yes,
                     no_supplementary_report=no_supplementary_report,
                     simulation=simulation,
                     sim_nt_index=sim_nt_index,
@@ -1242,13 +1305,18 @@ def run_pipeline(
                     damage_plots_top_n=damage_plots_top_n,
                     damage_plots_max_tier=damage_plots_max_tier,
                     max_viewer_reads=max_viewer_reads,
-                    no_viewer=False,
+                    no_viewer=no_viewer,
                     sqlite_viewer=sqlite_viewer,
                     fossil_taxa_override=_fos_taxa if _fos_taxa else None,
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
                     uniqueness_index=uniqueness_index,
                     no_uniweight=no_uniweight,
                     track_dropped_reads=track_dropped_reads,
+                    use_mini_db=use_mini_db,
+                    max_clade_seqs_per_taxon=max_clade_seqs_per_taxon,
+                    max_clade_db_mb=max_clade_db_mb,
+                    mini_db_timeout_min=mini_db_timeout_min,
+                    max_parallel_mini_dbs=max_parallel_mini_dbs,
                     verbose=verbose,
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Align + Classify"),
                 )
@@ -1326,7 +1394,8 @@ def run_pipeline(
                     _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
 
-            _write_batch_stats(stats, outdir, stats_json)
+            if batch_bookkeeping:
+                _write_batch_stats(stats, outdir, stats_json)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # PER-LIBRARY DB MODE (legacy / --no-shared-db)
@@ -1355,10 +1424,21 @@ def run_pipeline(
                     print(f"  ✓  [{idx:>{len(str(n_samples))}}/{n_samples}]  {lib_id}  — already complete")
                 continue
 
-            if last_db_prefix_base:
+            # A sample's own last_db_prefix/skip_build_db override the engine-
+            # computed defaults below -- neither key exists on a metadata-TSV
+            # sample today, so this is purely additive; it's how a single
+            # ad-hoc sample (e.g. `fillet metagenome --last-db-prefix ...`)
+            # flows through this same engine.
+            if sample.get("last_db_prefix"):
+                db_prefix = Path(sample["last_db_prefix"])
+            elif last_db_prefix_base:
                 db_prefix = Path(last_db_prefix_base) / lib_id / lib_id
             else:
                 db_prefix = outdir / "shared_last_db" / lib_id / lib_id
+            _sample_skip_build = sample.get("skip_build_db")
+            _skip_build_if_exists = (
+                _sample_skip_build if _sample_skip_build is not None else skip_build_if_exists
+            )
 
             display.sample_starting(idx, lib_id)
             if verbose:
@@ -1390,6 +1470,10 @@ def run_pipeline(
                     fastq_r1=sample.get("r1_path") or None,
                     fastq_r2=sample.get("r2_path") or None,
                     bam=sample.get("bam_path") or None,
+                    query=sample.get("query") or None,
+                    taxid_file=sample.get("taxid_file") or None,
+                    from_stage=sample.get("from_stage") or None,
+                    maf_path=sample.get("maf_path") or None,
                     preprocess_tool=preprocess_tool,
                     min_length=min_length,
                     dedup=dedup,
@@ -1405,7 +1489,7 @@ def run_pipeline(
                     nodes_path=nodes_path,
                     blast_db_dir=blast_db_dir,
                     last_db_prefix=db_prefix,
-                    skip_build_if_exists=skip_build_if_exists,
+                    skip_build_if_exists=_skip_build_if_exists,
                     custom_ref_fastas=custom_ref_fastas or [],
                     max_seed_rank=max_seed_rank,
                     max_seqs_per_taxon=max_seqs_per_taxon,
@@ -1414,9 +1498,17 @@ def run_pipeline(
                     parallel_chunks=parallel_chunks,
                     chunk_timeout_sec=chunk_timeout_sec,
                     keep_chunk_mafs=keep_chunk_mafs,
+                    ref_scope=ref_scope,
+                    curate_refs=curate_refs,
+                    max_ref_n_fraction=max_ref_n_fraction,
+                    dedup_similarity=dedup_similarity,
+                    nt_index_path=nt_index_path,
+                    custom_ref_taxid_map=custom_ref_taxid_map,
                     last_train_file=last_train_file,
                     last_min_score=last_min_score,
                     last_m=last_m,
+                    last_threads=last_threads,
+                    max_hsps=max_hsps,
                     ref_mode=ref_mode,
                     mode=mode,
                     evalue=evalue,
@@ -1432,6 +1524,10 @@ def run_pipeline(
                     config=config,
                     lca_overrides=lca_overrides,
                     em_iterations=em_iterations,
+                    dirichlet_alpha=dirichlet_alpha,
+                    damage_weight=damage_weight,
+                    no_deconvolve=no_deconvolve,
+                    yes=yes,
                     no_supplementary_report=no_supplementary_report,
                     simulation=simulation,
                     sim_nt_index=sim_nt_index,
@@ -1442,13 +1538,18 @@ def run_pipeline(
                     damage_plots_top_n=damage_plots_top_n,
                     damage_plots_max_tier=damage_plots_max_tier,
                     max_viewer_reads=max_viewer_reads,
-                    no_viewer=False,
+                    no_viewer=no_viewer,
                     sqlite_viewer=sqlite_viewer,
                     fossil_taxa_override=_fos_taxa if _fos_taxa else None,
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
                     uniqueness_index=uniqueness_index,
                     no_uniweight=no_uniweight,
                     track_dropped_reads=track_dropped_reads,
+                    use_mini_db=use_mini_db,
+                    max_clade_seqs_per_taxon=max_clade_seqs_per_taxon,
+                    max_clade_db_mb=max_clade_db_mb,
+                    mini_db_timeout_min=mini_db_timeout_min,
+                    max_parallel_mini_dbs=max_parallel_mini_dbs,
                     verbose=verbose,
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Full pipeline"),
                 )
@@ -1528,7 +1629,8 @@ def run_pipeline(
                     _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
 
-            _write_batch_stats(stats, outdir, stats_json)
+            if batch_bookkeeping:
+                _write_batch_stats(stats, outdir, stats_json)
 
     # ── Merged-replicate files (.fltmerge) ───────────────────────────────────
     merged_groups = get_merged_groups(samples)
@@ -1589,6 +1691,10 @@ def run_pipeline(
                     lca_overrides=lca_overrides,
                     mode=mode,
                     em_iterations=em_iterations,
+                    dirichlet_alpha=dirichlet_alpha,
+                    damage_weight=damage_weight,
+                    no_deconvolve=no_deconvolve,
+                    yes=yes,
                     no_supplementary_report=no_supplementary_report,
                     simulation=simulation,
                     sim_nt_index=sim_nt_index,
@@ -1599,6 +1705,7 @@ def run_pipeline(
                     damage_plots_top_n=damage_plots_top_n,
                     damage_plots_max_tier=damage_plots_max_tier,
                     max_viewer_reads=max_viewer_reads,
+                    no_viewer=no_viewer,
                     sqlite_viewer=sqlite_viewer,
                     verbose=verbose,
                 )
@@ -1696,7 +1803,8 @@ def run_pipeline(
         print(sep)
         print(f"  Batch complete  ·  {_fmt_elapsed(elapsed)}  ·  {n_complete}/{n_samples} libraries OK"
               + (f"  ·  {n_failed} failed" if n_failed else ""))
-        print(f"  Stats:    {outdir / 'batch_stats.tsv'}")
+        if batch_bookkeeping:
+            print(f"  Stats:    {outdir / 'batch_stats.tsv'}")
         if merged_sqlite:
             print(f"  Compare:  {merged_sqlite}")
             print(f"  Open GUI: fillet gui {merged_sqlite}")
@@ -1712,8 +1820,9 @@ def run_pipeline(
         print()
         stats.print_summary()
         run_log_path = outdir / "batch_run_log.txt"
-        stats.write_run_log(run_log_path)
-        print(f"\n  Run log: {run_log_path}")
+        if batch_bookkeeping:
+            stats.write_run_log(run_log_path)
+            print(f"\n  Run log: {run_log_path}")
 
         # ── End-of-run summary with output files and top taxa ─────────────────
         print_batch_summary(
@@ -1722,8 +1831,8 @@ def run_pipeline(
             elapsed_sec=time.time() - batch_start,
             n_ok=n_complete,
             n_failed=n_failed,
-            run_log_path=run_log_path,
-            batch_stats_path=outdir / "batch_stats.tsv",
+            run_log_path=run_log_path if batch_bookkeeping else None,
+            batch_stats_path=(outdir / "batch_stats.tsv") if batch_bookkeeping else None,
             merged_sqlite=merged_sqlite,
             config_path=config,
         )
@@ -1776,6 +1885,12 @@ def run_batch_pipeline(
     parallel_chunks: int = 1,
     chunk_timeout_sec: int = 1800,
     keep_chunk_mafs: bool = True,
+    ref_scope: str = "all",
+    curate_refs: bool = True,
+    max_ref_n_fraction: float = 0.5,
+    dedup_similarity: float = 0.9,
+    nt_index_path: Optional[str | Path] = None,
+    custom_ref_taxid_map: Optional[str | Path] = None,
     # Alignment
     last_train_file: Optional[str | Path] = None,
     last_min_score: Optional[int] = None,
@@ -1784,6 +1899,8 @@ def run_batch_pipeline(
     max_target_seqs: int = 2000,
     chunk_size: int = 50000,
     threads: int = 16,
+    last_threads: Optional[int] = None,
+    max_hsps: int = 1,
     # Classify
     taxonomy_tsv: Optional[str] = None,
     names_path: Optional[str] = None,
@@ -1794,6 +1911,9 @@ def run_batch_pipeline(
     ref_mode: str = "full",
     mode: str = "auto",
     em_iterations: int = 1,
+    dirichlet_alpha: float = 0.0,
+    damage_weight: float = 0.0,
+    no_deconvolve: bool = False,
     no_supplementary_report: bool = False,
     simulation: bool = False,
     sim_nt_index: Optional[str] = None,
@@ -1804,6 +1924,7 @@ def run_batch_pipeline(
     damage_plots_top_n: int = 20,
     damage_plots_max_tier: int = 3,
     max_viewer_reads: int = 5000,
+    no_viewer: bool = False,
     sqlite_viewer: bool = True,
     # Preprocessing defaults (overridden per-sample by platform)
     min_length: int = 24,
@@ -1811,11 +1932,25 @@ def run_batch_pipeline(
     adapter_check: bool = True,
     track_dropped_reads: bool = False,
     preprocess_tool: str = "auto",
+    # Mini-DB deconvolution (post-classification, ambiguous-clade re-analysis)
+    use_mini_db: bool = False,
+    max_clade_seqs_per_taxon: int = 5000,
+    max_clade_db_mb: float = 50.0,
+    mini_db_timeout_min: float = 30.0,
+    max_parallel_mini_dbs: int = 1,
     # Batch control
     resume: bool = True,
+    # Standalone single-sample callers (e.g. fillet metagenome) don't want
+    # batch_progress.json/batch_stats.* cluttering their output dir -- set
+    # False to skip writing them (real multi-sample batches keep True).
+    batch_bookkeeping: bool = True,
     merge_at_end: bool = True,
     verbose: bool = True,
     stop_on_error: bool = False,
+    # Auto-confirm the interactive chunk-rank-options menu (and any other
+    # yes/no prompts inside run_metagenome_pipeline) instead of blocking on
+    # stdin -- needed for standalone `fillet metagenome --yes` parity.
+    yes: bool = False,
     # Age/site-resolved fossil support
     fossil_table: Optional[str] = None,
     # UniqWeight
@@ -1859,6 +1994,12 @@ def run_batch_pipeline(
         parallel_chunks=parallel_chunks,
         chunk_timeout_sec=chunk_timeout_sec,
         keep_chunk_mafs=keep_chunk_mafs,
+        ref_scope=ref_scope,
+        curate_refs=curate_refs,
+        max_ref_n_fraction=max_ref_n_fraction,
+        dedup_similarity=dedup_similarity,
+        nt_index_path=nt_index_path,
+        custom_ref_taxid_map=custom_ref_taxid_map,
         last_train_file=last_train_file,
         last_min_score=last_min_score,
         last_m=last_m,
@@ -1866,6 +2007,8 @@ def run_batch_pipeline(
         max_target_seqs=max_target_seqs,
         chunk_size=chunk_size,
         threads=threads,
+        last_threads=last_threads,
+        max_hsps=max_hsps,
         taxonomy_tsv=taxonomy_tsv,
         names_path=names_path,
         root_taxid=root_taxid,
@@ -1875,6 +2018,9 @@ def run_batch_pipeline(
         ref_mode=ref_mode,
         mode=mode,
         em_iterations=em_iterations,
+        dirichlet_alpha=dirichlet_alpha,
+        damage_weight=damage_weight,
+        no_deconvolve=no_deconvolve,
         no_supplementary_report=no_supplementary_report,
         simulation=simulation,
         sim_nt_index=sim_nt_index,
@@ -1885,16 +2031,24 @@ def run_batch_pipeline(
         damage_plots_top_n=damage_plots_top_n,
         damage_plots_max_tier=damage_plots_max_tier,
         max_viewer_reads=max_viewer_reads,
+        no_viewer=no_viewer,
         sqlite_viewer=sqlite_viewer,
         min_length=min_length,
         dedup=dedup,
         adapter_check=adapter_check,
         track_dropped_reads=track_dropped_reads,
         preprocess_tool=preprocess_tool,
+        use_mini_db=use_mini_db,
+        max_clade_seqs_per_taxon=max_clade_seqs_per_taxon,
+        max_clade_db_mb=max_clade_db_mb,
+        mini_db_timeout_min=mini_db_timeout_min,
+        max_parallel_mini_dbs=max_parallel_mini_dbs,
         resume=resume,
+        batch_bookkeeping=batch_bookkeeping,
         merge_at_end=merge_at_end,
         verbose=verbose,
         stop_on_error=stop_on_error,
+        yes=yes,
         fossil_table=fossil_table,
         uniqueness_index=uniqueness_index,
         no_uniweight=no_uniweight,
