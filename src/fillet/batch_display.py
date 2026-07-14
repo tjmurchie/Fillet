@@ -138,9 +138,12 @@ _CATCH_MARK_CHAR = "☠"    # text-presentation skull & crossbones: no variation
                           # to the water and blend in (a colour emoji would ignore the code)
 
 # ── Hidden minigame ────────────────────────────────────────────────────────────
-# Press ← / → during a run to take the wheel: steer the boat to catch fish and dodge
-# sharks 🦈 and the deep lurkers 🦑/🐙.  Hit one and the boat becomes a white wreck for
-# a few seconds, then the animation returns to normal.  Press q to quit back to ambient.
+# Press ← / → during a run to take the wheel: steer the boat.  Press ↓ to lower a
+# fishing line beneath the boat and ↑ to raise it — the hook must directly touch a
+# fish to land it, not just pass nearby.  Dodge sharks 🦈 and the deep lurkers 🦑/🐙:
+# either one reaching the boat's own cell, OR biting the hook instead of a fish,
+# wrecks the boat (a white wreck for a few seconds, then the animation resumes).
+# Press q to quit back to ambient.
 _GAME_BOAT_STEP        = 3.0    # columns the boat moves per arrow press
 _GAME_SPAWN_INTERVAL   = 2.5    # much faster sea-creature spawns while playing
 _GAME_MAX_CREATURES    = 6      # more creatures on screen while playing
@@ -149,6 +152,10 @@ _GAME_MONSTER_INTERVAL = 18.0   # horrors surface as a periodic hazard while pla
 _GAME_HORROR_SENSE     = 16.0   # cols: a horror only notices the boat once it drifts this close
 _GAME_HORROR_SPEED     = 2.4    # cols/s: top speed a roused horror creeps toward the boat (slow, evadable)
 _GAME_HORROR_ACCEL     = 1.2    # per-sec easing toward pursuit speed — it looms/hovers, then closes in
+_GAME_HORROR_RISE_ACCEL = 0.8   # per-sec easing of the horror's OWN depth toward the boat's row while
+                                # hunting (and back toward the sea floor once out of range) -- without
+                                # this it stays pinned to the very bottom, where an adjacent-CELL crash
+                                # check (see _game_collisions) could never actually reach the boat.
 _GAME_CRASH_S          = 5.0    # a wrecked boat sits this long (with a countdown), then respawns
 _GAME_THROW_COOLDOWN_S = 2.0    # min seconds between fish throws
 _GAME_THROW_UP         = 2.6    # initial lob velocity (rows/s) applied UPWARD, so bait arcs
@@ -159,17 +166,39 @@ _BAIT_BG               = 88     # dark-red cell behind the thrown fish → reads
 _DEATH_MARK_CHAR       = "💀"   # big colour skull on the boat when you die (vs the ☠ catch flash)
 _GAME_DEATH_MSG        = {"shark":  "SHARK ATTACK!",
                           "horror": "CONSUMED BY AN ELDRITCH HORROR!"}
+_HOOKABLE_FISH         = frozenset({"🐟", "🐠"})   # what the hook can actually land
+_HOOKABLE_DANGER       = frozenset({"🦈"})          # hooking one of these wrecks the boat instead
+
+# Fishing line: ↓ lowers it a row, ↑ raises it a row (max reach = bottom of the panel).
+# Plain box-drawing/ASCII glyphs only (not emoji) -- this project has repeatedly hit
+# terminal-multiplexer rendering bugs with astral-plane emoji glyphs (see _WAVE_DISABLED's
+# own docstring); a thin vertical line + hook has no such risk and reads clearly at 1
+# column wide regardless of terminal/font.
+_LINE_CHAR   = "│"
+_HOOK_CHAR   = "J"
+_LINE_COLOR  = 253    # near-white grey monofilament line
+_HOOK_COLOR  = 220    # gold hook tip -- the one cell that actually matters, made to stand out
+
+# "+1"/"-1" score flashes: fixed in the top-centre of the panel (not tied to the
+# fish/boat position) so they're never clipped at an edge and read like a scoreboard
+# blip, not something the player has to track down mid-scene.
+_SCORE_FLASH_S      = 1.0
+_SCORE_FLASH_CATCH  = ("+1", 46)     # bright green
+_SCORE_FLASH_THROW  = ("-1", 196)    # bright red
 
 # Deep-water horrors: an eldritch lurker that VERY rarely rises from the abyss along
 # the bottom row, drifts slowly across, and sinks away.  Kept on its own track so it
 # never interacts with the boat, fish, or birds — it just looms in the deep.
 _MONSTER_TYPES: List[Tuple[str, int, int]] = [
-    ("🦑", 2, 183),   # kraken / giant squid — light lavender-pink. 141's RGB(175,135,255) nearly
-                      # matched the water palette's own brightest "crest" tone (max RGB(175,255,255)
-                      # across all 3 phase palettes) -- visually merged whenever the kraken passed
-                      # near bright water. 183 = RGB(215,175,255): red channel (215) exceeds the
-                      # water palette's red ceiling (175) in every phase, so it can't blend in.
-    ("🐙", 2, 177),   # abyssal octopus — light orchid, RGB(215,95,255): same red>175 margin, distinct hue from kraken
+    ("🦑", 2, 208),   # kraken / giant squid — bright orange, RGB(255,135,0). An earlier pastel
+                      # lavender (183, RGB 215,175,255) had a distinct RED channel from the water
+                      # palette's own teal/cyan family, but shared its high green+blue channels --
+                      # still read as a "light cool" tone against bright water in practice (real,
+                      # repeated live reports it still blended). A fully warm, saturated hue (zero
+                      # green/blue) can't share ANY channel family with a palette that's always
+                      # green≈blue and red-starved.
+    ("🐙", 2, 199),   # abyssal octopus — hot pink, RGB(255,0,175). Same reasoning: distinct from
+                      # both the water (which never has hue this warm) and the kraken's own orange.
 ]
 _MONSTER_WEIGHTS        = (4.0, 1.0)   # relative pick weights, aligned with _MONSTER_TYPES
 _MAX_MONSTERS           = 1            # at most one lurking at a time
@@ -261,13 +290,24 @@ class _WaveAnimState:
         self._game_throw = False           # queued request to throw a fish
         self._game_quit = False            # queued request to leave game mode
 
+        # Fishing line: 0 = raised/stowed; N = hook sits N rows below the boat.
+        # Only the hook's own cell (the line's tip) can land a fish or bite something
+        # dangerous -- the line segments above it are cosmetic, not interactive.
+        self.line_len = 0
+        self._game_line_dy = 0             # queued vertical line moves (+1 down / -1 up)
+        self.score_flashes: List[Tuple[str, int, float]] = []  # (text, color, expire) -- fixed position
+
     # ── Minigame control (called from the input layer; applied in _wave_grid) ──
     def game_key(self, key: str) -> None:
-        """Feed a key event: 'left' / 'right' / 'throw' / 'quit'."""
+        """Feed a key event: 'left' / 'right' / 'down' / 'up' / 'throw' / 'quit'."""
         if key == "left":
             self._game_dx -= 1
         elif key == "right":
             self._game_dx += 1
+        elif key == "down":
+            self._game_line_dy += 1
+        elif key == "up":
+            self._game_line_dy -= 1
         elif key == "throw":
             self._game_throw = True
         elif key == "quit":
@@ -288,7 +328,7 @@ class _WaveAnimState:
         # Counters first so they are never clipped by the wave panel; controls hint last.
         return (f"  MINIGAME  fish:{self.game_fish}  alive:{alive:.0f}s  "
                 f"sharks:{self.game_shark_hits}  horrors:{self.game_horror_hits}{cd}"
-                f"   space=throw  q=quit")
+                f"   ↓/↑=line  space=throw  q=quit")
 
 
 _wave_anim = _WaveAnimState()
@@ -307,6 +347,8 @@ def _game_begin(state: "_WaveAnimState", elapsed: float, auto_col: int) -> None:
     state.bait = []
     state.throw_ready_at = 0.0
     state.game_spawn_n = 0
+    state.line_len = 0
+    state.score_flashes = []
 
 
 def _game_end(state: "_WaveAnimState") -> None:
@@ -315,6 +357,7 @@ def _game_end(state: "_WaveAnimState") -> None:
     state.crashed_until = 0.0
     state.death_cause = ""
     state.bait = []
+    state.line_len = 0
 
 
 def _game_throw_fish(state: "_WaveAnimState", elapsed: float, boat_col: int, boat_row: int) -> None:
@@ -335,6 +378,8 @@ def _game_throw_fish(state: "_WaveAnimState", elapsed: float, boat_col: int, boa
     state.bait.append(_WaveCreature(
         "🐟", 2, 220, float(boat_col), float(boat_row), float(boat_row),
         _GAME_THROW_HSPEED * direction, -_GAME_THROW_UP, 0.0, 0.0))
+    text, color = _SCORE_FLASH_THROW
+    state.score_flashes.append((text, color, elapsed + _SCORE_FLASH_S))
 
 
 def _game_step(state: "_WaveAnimState", elapsed: float, width: int, auto_col: int) -> int:
@@ -368,7 +413,7 @@ def _game_step(state: "_WaveAnimState", elapsed: float, width: int, auto_col: in
 def _decode_keys(data: bytes) -> List[str]:
     """Decode a raw terminal byte string into game key names.
 
-    Recognises the ← / → arrow escape sequences (ESC [ D / ESC [ C) and q/Q (quit);
+    Recognises the ←/→/↑/↓ arrow escape sequences (ESC [ D/C/A/B) and q/Q (quit);
     everything else is ignored.  Returns keys in order so rapid presses all register."""
     keys: List[str] = []
     i, n = 0, len(data)
@@ -379,6 +424,10 @@ def _decode_keys(data: bytes) -> List[str]:
                 keys.append("right")
             elif arrow == b"D":
                 keys.append("left")
+            elif arrow == b"B":
+                keys.append("down")
+            elif arrow == b"A":
+                keys.append("up")
             i += 3
             continue
         if data[i:i + 1] in (b" ", b"f", b"F"):
@@ -403,19 +452,25 @@ def _crest_glyph_index(col: int, elapsed: float) -> int:
     return int(0.7 * col - 0.6 * elapsed) % len(_CREST_CHARS)
 
 
-def _game_collisions(state: "_WaveAnimState", elapsed: float, boat_col: int) -> None:
-    """In game mode, wreck the boat only when a shark/lurker actually reaches it.
+def _game_collisions(state: "_WaveAnimState", elapsed: float, boat_col: int, boat_row: int) -> None:
+    """In game mode, wreck the boat only when a shark/lurker actually reaches its cell.
 
-    A strike lands when the creature's rendered cells overlap the hull, OR it sits one
-    empty column away AND is moving into the boat (about to step onto it next frame) —
-    never from two or more columns off.  Integer rendered cells are used so the strike
-    matches exactly what's drawn on screen (float spans triggered it a column too early).
+    A strike needs BOTH dimensions adjacent -- column overlap/near-miss (as before: cells
+    overlap the hull, OR it sits one empty column away AND is moving into the boat, about
+    to step onto it next frame) AND the entity's own row within 1 of the boat's. Integer
+    rendered cells are used so the strike matches exactly what's drawn on screen (float
+    spans triggered it a column too early). Requiring row adjacency too fixes a real bug:
+    a predator/horror many rows away (e.g. a horror looming at the sea floor while the
+    boat rides the surface) could previously wreck the boat purely from column alignment,
+    reading to the player as "caught from several spaces away."
     """
     if not state.game_on or state.crashed_until:
         return
     b0, b1 = boat_col, boat_col + 2               # boat occupies rendered cells [b0, b1)
 
-    def _strikes(x: float, cols: int, vx: float) -> bool:
+    def _strikes(x: float, cols: int, vx: float, y: float) -> bool:
+        if abs(int(y) - boat_row) > 1:            # not row-adjacent -- can't reach the boat at all
+            return False
         e0 = int(x); e1 = e0 + cols               # entity's rendered cells [e0, e1)
         if e0 < b1 and e1 > b0:                   # cells overlap the hull → direct hit
             return True
@@ -423,9 +478,9 @@ def _game_collisions(state: "_WaveAnimState", elapsed: float, boat_col: int) -> 
             return (e0 - b1) <= 1 and vx < 0      # ≤1 empty col away AND moving left, into the boat
         return (b0 - e1) <= 1 and vx > 0          # to the LEFT, ≤1 away AND moving right, into the boat
 
-    shark = any(_strikes(c.x, c.cols, c.vx)
+    shark = any(_strikes(c.x, c.cols, c.vx, c.y)
                 for c in state.creatures if c.char in _PREDATORS)
-    horror = any(_strikes(m.x, m.cols, m.vx) for m in state.monsters)
+    horror = any(_strikes(m.x, m.cols, m.vx, m.y) for m in state.monsters)
     if shark or horror:
         state.crashed_until = elapsed + _GAME_CRASH_S
         if horror:                                     # horror takes precedence for the banner
@@ -580,18 +635,19 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     boat0, boat1 = float(boat_col), float(boat_col + 2)
     shark_spans = [(c.x, c.x + c.cols) for c in state.creatures if c.char in _PREDATORS]
 
-    boat_landed = False        # land at most one fish per frame → the tally ticks up 1-by-1
+    boat_landed = False        # land at most one fish per frame (ambient mode only)
     survivors: List[_WaveCreature] = []
     for c in state.creatures:
         if c.char in _PREDATORS:
             survivors.append(c)
             continue
         cx0, cx1 = c.x, c.x + c.cols
-        if (not boat_landed and not state.crashed_until and c.char in _BIRD_PREY
-                and boat0 < cx1 and boat1 > cx0):
+        if (not state.game_on and not boat_landed and not state.crashed_until
+                and c.char in _BIRD_PREY and boat0 < cx1 and boat1 > cx0):
+            # Ambient (no minigame running) decorative auto-catch: the boat passing over
+            # a fish lands it. IN the minigame, landing a fish instead requires the
+            # fishing line's hook to actually touch it -- see the hook block below.
             state.boat_catch += 1
-            if state.game_on:
-                state.game_fish += 1
             # Flash the skull in the water just BELOW the boat's row, never on it — else
             # a same-row catch would overwrite the hull and the ship would flash to a skull.
             mark_row = min(n_rows - 1, max(int(c.y), boat_row + 1))
@@ -618,17 +674,24 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     # ── Update the deep lurker (drifts its patch; stalks the boat once it strays near) ──
     live_monsters: List[_WaveCreature] = []
     for m in state.monsters:
+        hunting = False
         if state.game_on and not state.crashed_until:
             dxb = boat_col - m.x
-            if abs(dxb) <= _GAME_HORROR_SENSE and dxb:
+            hunting = abs(dxb) <= _GAME_HORROR_SENSE and bool(dxb)
+            if hunting:
                 # Player strayed into its waters: the horror stirs and creeps toward the
                 # boat.  Ease toward the pursuit velocity so it looms/hovers, not darts;
                 # out of range it just keeps drifting its patch.
                 target_vx = math.copysign(_GAME_HORROR_SPEED, dxb)
                 m.vx += (target_vx - m.vx) * min(1.0, _GAME_HORROR_ACCEL * dt)
+        # Rise toward the boat's own row while hunting, sink back toward the sea floor
+        # once out of range -- without this it stays pinned to the bottom row forever,
+        # where a row-adjacent collision/hook check could never actually reach the boat.
+        target_base_y = float(boat_row) if hunting else float(n_rows - 1)
+        m.base_y += (target_base_y - m.base_y) * min(1.0, _GAME_HORROR_RISE_ACCEL * dt)
         m.x += m.vx * dt
         m.y_phase += m.y_freq * dt
-        m.y = m.base_y + m.y_amp * math.sin(m.y_phase)   # bob just above the sea floor
+        m.y = m.base_y + m.y_amp * math.sin(m.y_phase)   # bob around its current depth
         if -(m.cols + 4) < m.x < width + 4:              # cull once fully off either edge
             live_monsters.append(m)
     state.monsters = live_monsters
@@ -664,8 +727,54 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
                 live_bait.append(bf)                  # still arcing; culled once it sinks away
         state.bait = live_bait
 
+    # Minigame: the fishing line. ↓/↑ (queued as _game_line_dy) reel it down/up by one
+    # row per press; only the HOOK's own cell (the line's tip, one row past boat_row +
+    # line_len) can land a fish or bite something dangerous -- passing nearby is not
+    # enough, matching how the boat itself now needs row+column adjacency to be struck.
+    if state.game_on and not state.crashed_until:
+        max_line = max(0, (n_rows - 1) - boat_row)
+        if state._game_line_dy:
+            state.line_len = max(0, min(max_line, state.line_len + state._game_line_dy))
+        state._game_line_dy = 0
+        state.line_len = min(state.line_len, max_line)   # boat_row itself can drift each frame
+        if state.line_len > 0:
+            hook_row = boat_row + state.line_len
+            hook_col = boat_col + 1
+
+            def _at_hook(x: float, cols: int, y: float) -> bool:
+                return int(y) == hook_row and int(x) <= hook_col < x + cols
+
+            hooked_fish = next((c for c in state.creatures
+                               if c.char in _HOOKABLE_FISH and _at_hook(c.x, c.cols, c.y)), None)
+            if hooked_fish is not None:
+                state.creatures.remove(hooked_fish)
+                state.game_fish += 1
+                state.catch_marks.append((hooked_fish.x, hook_row, elapsed + _CATCH_FLASH_S))
+                text, color = _SCORE_FLASH_CATCH
+                state.score_flashes.append((text, color, elapsed + _SCORE_FLASH_S))
+            else:
+                hooked_shark = any(c.char in _HOOKABLE_DANGER and _at_hook(c.x, c.cols, c.y)
+                                   for c in state.creatures)
+                hooked_horror = any(_at_hook(m.x, m.cols, m.y) for m in state.monsters)
+                if hooked_shark or hooked_horror:
+                    state.crashed_until = elapsed + _GAME_CRASH_S
+                    state.line_len = 0
+                    if hooked_horror:                  # horror takes precedence for the banner
+                        state.game_horror_hits += 1
+                        state.death_cause = "horror"
+                    else:
+                        state.game_shark_hits += 1
+                        state.death_cause = "shark"
+    else:
+        state.line_len = 0
+        state._game_line_dy = 0
+
+    # Expire score flashes ("+1" catch / "-1" throw).
+    if state.score_flashes:
+        state.score_flashes = [f for f in state.score_flashes if f[2] > elapsed]
+
     # Minigame: a shark or lurker overlapping the player's boat wrecks it.
-    _game_collisions(state, elapsed, boat_col)
+    _game_collisions(state, elapsed, boat_col, boat_row)
 
     # ── Bird ⇄ creature collisions ─────────────────────────────────────────────
     if state.birds:
@@ -851,6 +960,17 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     else:
         fg[boat_row].append((boat_col, f"\033[38;5;231m{_BOAT_CHAR}\033[0m", 2))
 
+    # The fishing line: plain segments down to the hook, hook cell coloured to stand out.
+    if state.game_on and not state.crashed_until and state.line_len > 0:
+        line_col = boat_col + 1
+        if 0 <= line_col < width:
+            for r in range(boat_row + 1, boat_row + state.line_len):
+                if 0 <= r < n_rows:
+                    fg[r].append((line_col, f"\033[38;5;{_LINE_COLOR}m{_LINE_CHAR}\033[0m", 1))
+            hook_row = boat_row + state.line_len
+            if 0 <= hook_row < n_rows:
+                fg[hook_row].append((line_col, f"\033[38;5;{_HOOK_COLOR}m{_HOOK_CHAR}\033[0m", 1))
+
     # Render at the object's TRUE column and skip it while any part is off-screen —
     # do NOT clamp to the edge, or a slow mover (a drifting cloud) sits pinned at the
     # left/right edge for many frames before appearing to move.
@@ -901,6 +1021,14 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
         col = _onscreen_col(mx, 1)
         if col is not None and 0 <= mrow < n_rows:
             fg[mrow].append((col, f"\033[38;5;{_catch_color}m{_CATCH_MARK_CHAR}\033[0m", 1))
+
+    # "+1"/"-1" score flashes: fixed top-centre of the panel, overlays whatever's there
+    # (clouds/birds included) for the brief moment it's shown -- a scoreboard blip, not
+    # a game object that needs to avoid other elements.
+    if state.score_flashes:
+        flash_col = max(0, min(width - 2, width // 2 - 1))
+        text, color = state.score_flashes[-1][0], state.score_flashes[-1][1]
+        fg[0].append((flash_col, f"\033[1;38;5;{color}m{text}\033[0m", 2))
 
     # ── Render ────────────────────────────────────────────────────────────────
     lines: List[str] = []

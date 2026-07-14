@@ -545,12 +545,152 @@ class TestMinigame:
         bd._wave_grid(80, 0.2, n_rows=5)
         assert st.boat_catch == before             # no fishing while wrecked
 
-    def test_game_fish_counter_increments(self):
+    def test_boat_passing_over_a_fish_does_not_auto_catch_in_game_mode(self):
+        """2026-07 redesign: in the minigame, landing a fish requires the fishing
+        line's hook to actually touch it -- the boat merely passing over a fish
+        (the old ambient/decorative mechanic) must no longer count."""
         st = self._quiet()
         bc = self._enter_game(st)
         st.creatures.append(_creature("🐟", x=float(bc), y=1.5))
         bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.game_fish == 0
+        assert st.boat_catch == 0
+
+    def test_game_fish_counter_increments_only_via_the_hook(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.game_key("down")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.line_len == 1
+        boat_row = min(int(_surf_at(bc, 0.1)), 3)
+        hook_row = boat_row + st.line_len
+        st.creatures.append(_creature("🐟", x=float(bc + 1), y=float(hook_row)))
+        bd._wave_grid(80, 0.1, n_rows=5)
         assert st.game_fish == 1
+        assert not any(c.char == "🐟" for c in st.creatures)   # landed, removed from the sea
+
+    def test_fish_one_row_off_the_hook_is_not_caught(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.game_key("down")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        boat_row = min(int(_surf_at(bc, 0.1)), 3)
+        hook_row = boat_row + st.line_len
+        st.creatures.append(_creature("🐟", x=float(bc + 1), y=float(hook_row + 1)))  # one row past the hook
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.game_fish == 0
+        assert any(c.char == "🐟" for c in st.creatures)   # still swimming, untouched
+
+    def test_hooking_a_shark_wrecks_the_boat(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.game_key("down")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        boat_row = min(int(_surf_at(bc, 0.1)), 3)
+        hook_row = boat_row + st.line_len
+        st.creatures.append(_creature("🦈", x=float(bc + 1), y=float(hook_row), color=250))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.crashed_until and st.death_cause == "shark"
+        assert st.line_len == 0                            # line stows on a wreck
+
+    def test_hooking_a_horror_wrecks_the_boat(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.game_key("down")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        boat_row = min(int(_surf_at(bc, 0.1)), 3)
+        hook_row = boat_row + st.line_len
+        char, cols, color = bd._MONSTER_TYPES[0]
+        st.monsters.append(bd._WaveCreature(char, cols, color, float(bc + 1), float(hook_row),
+                                            float(hook_row), 0.0, 0.0, 0.0, 0.0))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.crashed_until and st.death_cause == "horror"
+
+    def test_line_length_bounded_by_down_and_up_presses(self):
+        st = self._quiet()
+        self._enter_game(st)
+        for _ in range(20):                                # way more than any reachable max
+            st.game_key("down")
+            bd._wave_grid(80, 0.1, n_rows=5)
+        max_line = st.line_len
+        assert max_line > 0
+        st.game_key("down")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.line_len == max_line                      # can't extend past the panel bottom
+        for _ in range(20):
+            st.game_key("up")
+            bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.line_len == 0                              # fully retracted, never negative
+
+    def test_line_stows_on_quit_and_on_respawn(self):
+        st = self._quiet()
+        self._enter_game(st)
+        st.game_key("down")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.line_len > 0
+        st.game_key("quit")
+        bd._wave_grid(80, 0.2, n_rows=5)
+        assert st.line_len == 0
+
+    def test_catch_flashes_a_green_plus_one(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.game_key("down")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        boat_row = min(int(_surf_at(bc, 0.1)), 3)
+        hook_row = boat_row + st.line_len
+        st.creatures.append(_creature("🐟", x=float(bc + 1), y=float(hook_row)))
+        lines = bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.score_flashes and st.score_flashes[0][0] == "+1"
+        assert any("+1" in ln for ln in lines)
+
+    def test_throw_flashes_a_red_minus_one(self):
+        st = self._quiet()
+        self._enter_game(st)
+        st.game_fish = 1
+        st.game_key("throw")
+        lines = bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.score_flashes and st.score_flashes[0][0] == "-1"
+        assert any("-1" in ln for ln in lines)
+
+    def test_score_flash_expires(self):
+        st = self._quiet()
+        self._enter_game(st)
+        st.game_fish = 1
+        st.game_key("throw")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.score_flashes
+        bd._wave_grid(80, 0.1 + bd._SCORE_FLASH_S + 0.2, n_rows=5)
+        assert not st.score_flashes
+
+    def test_monster_colors_are_warm_not_a_pastel_that_reads_blue(self):
+        """2026-07 finding: the earlier fix (183/177) had a distinct RED channel
+        from the water's teal/cyan palette but shared its high green+blue
+        channels (both pastel colors had green AND blue >= 175, well within the
+        water's own range), and was repeatedly still reported as reading
+        blue-ish in practice. Every _WATER_PALETTES entry has green AND blue
+        both >= 95 (its lowest channel value) -- a monster color with either
+        channel BELOW that floor can't share hue-family with any water tone."""
+
+        def _rgb(ansi256: int):
+            # 16-231 is the 6x6x6 cube; steps are 0,95,135,175,215,255.
+            steps = [0, 95, 135, 175, 215, 255]
+            i = ansi256 - 16
+            r, g, b = i // 36, (i // 6) % 6, i % 6
+            return steps[r], steps[g], steps[b]
+
+        for palette in bd._WATER_PALETTES.values():
+            for c in palette:
+                _, g, b = _rgb(c)
+                assert g >= 95 and b >= 95   # sanity check on the premise itself
+
+        for _char, _cols, color in bd._MONSTER_TYPES:
+            r, g, b = _rgb(color)
+            assert min(g, b) < 95, (
+                f"monster color {color} = RGB({r},{g},{b}) has both green and blue "
+                f">= 95 -- shares hue-family with every water palette tone, which "
+                f"never goes below 95 on either channel"
+            )
 
     def test_hud_reports_counters_and_clears_in_ambient(self):
         st = self._quiet()
@@ -566,11 +706,13 @@ class TestMinigame:
     def test_decode_keys_parses_arrows_throw_and_quit(self):
         assert bd._decode_keys(b"\x1b[C") == ["right"]
         assert bd._decode_keys(b"\x1b[D") == ["left"]
+        assert bd._decode_keys(b"\x1b[B") == ["down"]
+        assert bd._decode_keys(b"\x1b[A") == ["up"]
         assert bd._decode_keys(b" ") == ["throw"] and bd._decode_keys(b"f") == ["throw"]
         assert bd._decode_keys(b"q") == ["quit"]
         # a burst of presses, in order; unrelated bytes ignored
         assert bd._decode_keys(b"\x1b[C\x1b[C x\x1b[Dq") == ["right", "right", "throw", "left", "quit"]
-        assert bd._decode_keys(b"\x1b[A\x1b[B") == []      # up/down ignored
+        assert bd._decode_keys(b"\x1b[A\x1b[B") == ["up", "down"]
 
     def test_game_mode_boosts_spawns(self):
         bd._random.seed(0)
@@ -605,32 +747,52 @@ class TestMinigame:
         assert st.creatures and all(c.char == "🐟" for c in st.creatures)  # ammo, not a threat
 
     # ── Collision: a shark/lurker must actually reach the boat, not strike from afar ──
+    # y=2.5 -> int(y)=2, so boat_row=2 is exactly row-adjacent (distance 0) for these.
     def test_overlapping_shark_wrecks(self):
         st = self._quiet(); bc = self._enter_game(st)
         st.creatures = [_creature("🦈", x=float(bc), y=2.5, color=250)]   # on the hull
-        bd._game_collisions(st, 1.0, bc)
+        bd._game_collisions(st, 1.0, bc, boat_row=2)
         assert st.crashed_until and st.death_cause == "shark"
 
     def test_shark_two_cols_away_does_not_wreck(self):
         st = self._quiet(); bc = self._enter_game(st)
         sh = _creature("🦈", x=float(bc + 4), y=2.5, color=250); sh.vx = -6.0  # ≥2 cols off, closing
         st.creatures = [sh]
-        bd._game_collisions(st, 1.0, bc)
+        bd._game_collisions(st, 1.0, bc, boat_row=2)
         assert not st.crashed_until                        # too far — no strike even while closing
 
     def test_shark_one_col_away_and_closing_wrecks(self):
         st = self._quiet(); bc = self._enter_game(st)
         sh = _creature("🦈", x=float(bc + 3), y=2.5, color=250); sh.vx = -6.0  # 1 empty col, closing in
         st.creatures = [sh]
-        bd._game_collisions(st, 1.0, bc)
+        bd._game_collisions(st, 1.0, bc, boat_row=2)
         assert st.crashed_until and st.death_cause == "shark"
 
     def test_shark_one_col_away_but_moving_off_does_not_wreck(self):
         st = self._quiet(); bc = self._enter_game(st)
         sh = _creature("🦈", x=float(bc + 3), y=2.5, color=250); sh.vx = +6.0  # adjacent but fleeing
         st.creatures = [sh]
-        bd._game_collisions(st, 1.0, bc)
+        bd._game_collisions(st, 1.0, bc, boat_row=2)
         assert not st.crashed_until                        # not about to move in → safe
+
+    def test_shark_column_adjacent_but_several_rows_away_does_not_wreck(self):
+        """2026-07 finding: column adjacency alone previously wrecked the boat
+        regardless of vertical distance -- a shark several rows away (e.g. deep
+        underwater while the boat rides the surface) could sink the boat purely
+        from column alignment, reading to the player as "caught from several
+        spaces away." Row adjacency is now required too."""
+        st = self._quiet(); bc = self._enter_game(st)
+        sh = _creature("🦈", x=float(bc), y=4.9, color=250)   # same column, far below (int(y)=4)
+        st.creatures = [sh]
+        bd._game_collisions(st, 1.0, bc, boat_row=1)          # boat near the surface
+        assert not st.crashed_until
+
+    def test_shark_row_adjacent_one_row_off_still_wrecks(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        sh = _creature("🦈", x=float(bc), y=2.9, color=250)    # int(y)=2, boat_row=1 -> distance 1
+        st.creatures = [sh]
+        bd._game_collisions(st, 1.0, bc, boat_row=1)
+        assert st.crashed_until and st.death_cause == "shark"
 
     # ── Horror: stalks the boat once it strays near, otherwise drifts its patch ──
     def test_horror_pursues_boat_when_close(self):
