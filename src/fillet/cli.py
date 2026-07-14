@@ -130,12 +130,16 @@ def add_simulation_args(p: argparse.ArgumentParser) -> None:
 
 
 def add_benchmark_args(p: argparse.ArgumentParser) -> None:
-    """--benchmark and its supporting flags. Phase A wires this into `fillet
-    batch` only (matching today's per-top-level-phase BenchMark granularity);
-    extending to metagenome/bmet/batch-metagenome/classify is a later phase.
-    See fillet.benchmarking's module docstring for the in-process CPU/RAM/
-    I/O/wall-time tracker this enables (BenchMark-CSV-schema-compatible, no
-    external screen/daemon needed).
+    """--benchmark and its supporting flags. Phase A wired this into `fillet
+    batch` (per-top-level-phase granularity); Phase E (stretch) adds `fillet
+    classify` (coarse: read+classify / summarize+deconvolve / write-reports
+    steps) -- metagenome/bmet/batch-metagenome remain unwired (metagenome's
+    own pipeline function lacks stage_callback hooks for its preprocessing/
+    screening stages; batch-metagenome's Phase-3 ThreadPoolExecutor
+    concurrency makes the current single-shared-tracker design unsafe for
+    per-sample steps). See fillet.benchmarking's module docstring for the
+    in-process CPU/RAM/I/O/wall-time tracker this enables (BenchMark-CSV-
+    schema-compatible, no external screen/daemon needed).
     """
     p.add_argument(
         "--benchmark", action="store_true", default=False,
@@ -300,6 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "default alongside taxon_summary.tsv). Use 'fillet supplementary-report' "
                         "to generate it later for an existing .fillet file.")
     add_simulation_args(c)
+    add_benchmark_args(c)
     c.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
                    help="Skip auto-generating mapDamage-style smile+fragment-length-distribution "
                         "plots for the top authenticated taxa (written by default to "
@@ -1963,6 +1968,25 @@ def _run_inline_simulation_scoring(
 def cmd_classify(args: argparse.Namespace) -> int:
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
+
+    # Benchmark Mode Phase E (stretch): coarse per-phase tracking for a
+    # direct `fillet classify` run. Internal callers (run_metagenome_pipeline's
+    # constructed classify_args Namespace) never set benchmark=True, so this
+    # is inert unless a user runs `fillet classify --benchmark` directly.
+    from .benchmarking import ResourceTracker, finalize_benchmark_tracker
+    tracker = None
+    if getattr(args, "benchmark", False):
+        tracker = ResourceTracker(
+            session_name=outdir.name, dataset=getattr(args, "prefix", "classify") or "classify",
+        )
+        tracker.set_run_context(
+            threads=getattr(args, "threads", None),
+            n_samples=len(args.input) if getattr(args, "input", None) else 0,
+        )
+        tracker.start_step("Read inputs + classify")
+    benchmark_output = getattr(args, "benchmark_output", None)
+    verbose = getattr(args, "verbose", False)
+
     cfg = load_config(args.config)
     cfg = apply_mode_profile(cfg, getattr(args, "mode", "auto"))
     cfg = apply_config_overrides(cfg, args)
@@ -2032,9 +2056,11 @@ def cmd_classify(args: argparse.Namespace) -> int:
     inputs = list(args.input)
     sample_ids = args.sample_id or [infer_sample_id(x) for x in inputs]
     if len(sample_ids) != len(inputs):
+        finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
         raise SystemExit("--sample-id must have same number of values as --input")
     fastas = args.query_fasta or [None] * len(inputs)
     if len(fastas) != len(inputs):
+        finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
         raise SystemExit("--query-fasta must have same number of values as --input")
 
     em_iterations = int(getattr(args, "em_iterations", 1))
@@ -2089,6 +2115,9 @@ def cmd_classify(args: argparse.Namespace) -> int:
         _fossil_taxa_by_sample = None
         _fos_evidence_by_sample = None
 
+    if tracker is not None:
+        tracker.start_step("Summarize + deconvolve")
+
     _filter_removal_log: dict = {}
     summaries = summarize_assignments(
         tax, assignments,
@@ -2134,6 +2163,9 @@ def cmd_classify(args: argparse.Namespace) -> int:
             deconv_fields = list(deconv_rows[0].keys()) if deconv_rows else []
             write_tsv(deconv_path, deconv_rows, deconv_fields)
             print(f"[Fillet] Wrote: {deconv_path} ({len(deconv_results)} clade(s))")
+
+    if tracker is not None:
+        tracker.start_step("Write reports")
 
     assignment_fields = list(assignments_to_rows(assignments[:1])[0].keys()) if assignments else list(ReadAssignment.__dataclass_fields__.keys())
     summary_fields = list(summaries_to_rows(summaries[:1])[0].keys()) if summaries else list(TaxonSummary.__dataclass_fields__.keys())
@@ -2220,6 +2252,8 @@ def cmd_classify(args: argparse.Namespace) -> int:
     if getattr(args, "sqlite_viewer", True):
         print(f"[Fillet] Wrote: {outdir / (args.prefix + '.fillet')}")
         print(f"[Fillet] Serve large viewer with: fillet serve-viewer --db {outdir / (args.prefix + '.fillet')} --port 8765")
+    if tracker is not None:
+        finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
     return 0
 
 

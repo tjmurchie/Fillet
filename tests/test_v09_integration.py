@@ -815,10 +815,12 @@ class TestSimulationCliFlagParsing:
 
 
 class TestBenchmarkCliFlagParsing:
-    """Benchmark Mode Phase A: --benchmark/--benchmark-output are wired into
-    `fillet batch` only (matching today's per-top-level-phase BenchMark
-    granularity) -- metagenome/batch-metagenome/classify are a later phase,
-    per the plan file's phased delivery."""
+    """Benchmark Mode Phase A wired --benchmark/--benchmark-output into
+    `fillet batch` (per-top-level-phase granularity); Phase E (stretch,
+    2026-07) added `fillet classify` (coarse: read+classify /
+    summarize+deconvolve / write-reports steps, see cmd_classify).
+    metagenome/batch-metagenome remain deliberately unwired -- see
+    add_benchmark_args()'s docstring in cli.py for why."""
 
     def test_benchmark_flags_parse_on_batch(self):
         from fillet.cli import build_parser
@@ -837,17 +839,187 @@ class TestBenchmarkCliFlagParsing:
         assert ns.benchmark is False
         assert ns.benchmark_output is None
 
+    def test_benchmark_flags_parse_on_classify(self):
+        from fillet.cli import build_parser
+        parser = build_parser()
+        ns = parser.parse_args([
+            "classify", "--input", "x", "--outdir", "y", "--nodes", "z", "--names", "w",
+            "--benchmark", "--benchmark-output", "bench.csv",
+        ])
+        assert ns.benchmark is True
+        assert ns.benchmark_output == "bench.csv"
+
+    def test_benchmark_defaults_off_on_classify(self):
+        from fillet.cli import build_parser
+        parser = build_parser()
+        ns = parser.parse_args([
+            "classify", "--input", "x", "--outdir", "y", "--nodes", "z", "--names", "w",
+        ])
+        assert ns.benchmark is False
+        assert ns.benchmark_output is None
+
     @pytest.mark.parametrize("subcmd,extra", [
-        ("classify", ["--input", "x", "--outdir", "y", "--nodes", "z", "--names", "w"]),
         ("metagenome", ["--outdir", "y", "--sample-id", "s1", "--nodes", "z", "--names", "w"]),
         ("batch-metagenome", ["--samples", "x", "--shared-db-dir", "d",
                               "--nodes", "z", "--names", "w"]),
     ])
     def test_benchmark_not_yet_wired_into_other_subcommands(self, subcmd, extra):
-        # Phase A scope guard: if this starts failing because --benchmark got
+        # Phase A/E scope guard: if this starts failing because --benchmark got
         # added to one of these parsers, update this test (and the plan file's
         # phase tracking) deliberately rather than let scope silently drift.
         from fillet.cli import build_parser
         parser = build_parser()
         with pytest.raises(SystemExit):
             parser.parse_args([subcmd, *extra, "--benchmark"])
+
+
+class TestClassifyBenchmarkModePhaseE:
+    """Phase E (stretch): cmd_classify's own --benchmark support. Static
+    source checks mirroring test_batch.py's benchmark-wiring regression
+    tests -- a heavy full end-to-end classify invocation (real BLAST hits,
+    taxonomy dump, acc2taxid, etc.) is disproportionate to what's a
+    mechanical 'is the tracker created/stepped/finalized at the right
+    points' check."""
+
+    def test_tracker_only_created_when_benchmark_flag_is_set(self):
+        import inspect
+        import fillet.cli as cli_mod
+
+        source = inspect.getsource(cli_mod.cmd_classify)
+        assert 'getattr(args, "benchmark", False)' in source, (
+            "cmd_classify must gate ResourceTracker creation on args.benchmark "
+            "-- internal callers (run_metagenome_pipeline's constructed "
+            "classify_args Namespace) never set benchmark=True, so an "
+            "ungated tracker would start polling on every classify call"
+        )
+
+    def test_at_least_two_start_step_boundaries(self):
+        import inspect
+        import fillet.cli as cli_mod
+
+        source = inspect.getsource(cli_mod.cmd_classify)
+        assert source.count("tracker.start_step(") >= 2, (
+            "expected >=2 tracker.start_step(...) phase boundaries in cmd_classify "
+            "(read+classify / summarize+deconvolve / write-reports)"
+        )
+
+    def test_finalize_called_at_normal_completion_and_every_raise_site(self):
+        import ast
+        import inspect
+        import fillet.cli as cli_mod
+
+        source = inspect.getsource(cli_mod.cmd_classify)
+        tree = ast.parse(source)
+
+        def _calls_finalize(stmt):
+            return (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id == "finalize_benchmark_tracker"
+            )
+
+        raise_count = 0
+        finalized_before_raise = 0
+
+        class _Visitor(ast.NodeVisitor):
+            def visit(self, node):
+                for body in (getattr(node, "body", None), getattr(node, "orelse", None)):
+                    if not isinstance(body, list):
+                        continue
+                    for i, stmt in enumerate(body):
+                        if isinstance(stmt, ast.Raise):
+                            nonlocal raise_count
+                            raise_count += 1
+                            prev = body[i - 1] if i > 0 else None
+                            if prev is not None and _calls_finalize(prev):
+                                nonlocal finalized_before_raise
+                                finalized_before_raise += 1
+                super().generic_visit(node)
+
+        _Visitor().visit(tree)
+        assert raise_count >= 2, f"expected >=2 raise statements, found {raise_count}"
+        assert finalized_before_raise == raise_count, (
+            f"{raise_count - finalized_before_raise} of {raise_count} raise "
+            "statement(s) in cmd_classify are not preceded by a call to "
+            "finalize_benchmark_tracker(...) -- benchmark output would be "
+            "silently lost on that exit path"
+        )
+        assert source.count("finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)") == raise_count + 1, (
+            "expected one finalize_benchmark_tracker(...) call per raise site "
+            "plus exactly one more at normal completion"
+        )
+
+    def test_end_to_end_writes_benchmark_csv_and_summary(self, tmp_path, monkeypatch):
+        """A real (if minimal) `fillet classify --benchmark` run must produce
+        benchmark.csv + benchmark_summary.csv + benchmark_context.json
+        alongside the usual outputs."""
+        import fillet.cli as cli_mod
+        from fillet.cli import build_parser
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text(
+            "1\t|\t1\t|\tno rank\t|\n"
+            "9606\t|\t1\t|\tspecies\t|\n"
+        )
+        names = tmp_path / "names.dmp"
+        names.write_text(
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n"
+            "9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n"
+        )
+        acc2taxid = tmp_path / "acc2taxid.tsv"
+        acc2taxid.write_text("ACC1\t9606\n")
+        blast_hits = tmp_path / "hits.tsv"
+        blast_hits.write_text(
+            "read1\tACC1\t100.0\t50\t0\t0\t1\t50\t1\t50\t1e-30\t95.0\n"
+        )
+        outdir = tmp_path / "out"
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "classify", "--input", str(blast_hits), "--outdir", str(outdir),
+            "--nodes", str(nodes), "--names", str(names),
+            "--acc2taxid", str(acc2taxid),
+            "--no-viewer", "--no-deconvolve", "--no-supplementary-report",
+            "--no-damage-plots", "--em-iterations", "0",
+            "--benchmark",
+        ])
+        rc = cli_mod.cmd_classify(args)
+        assert rc == 0
+        assert (outdir / "benchmark.csv").exists()
+        assert (outdir / "benchmark_summary.csv").exists()
+        assert (outdir / "benchmark_context.json").exists()
+
+    def test_end_to_end_no_benchmark_files_when_flag_not_set(self, tmp_path):
+        import fillet.cli as cli_mod
+        from fillet.cli import build_parser
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text(
+            "1\t|\t1\t|\tno rank\t|\n"
+            "9606\t|\t1\t|\tspecies\t|\n"
+        )
+        names = tmp_path / "names.dmp"
+        names.write_text(
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n"
+            "9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n"
+        )
+        acc2taxid = tmp_path / "acc2taxid.tsv"
+        acc2taxid.write_text("ACC1\t9606\n")
+        blast_hits = tmp_path / "hits.tsv"
+        blast_hits.write_text(
+            "read1\tACC1\t100.0\t50\t0\t0\t1\t50\t1\t50\t1e-30\t95.0\n"
+        )
+        outdir = tmp_path / "out"
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "classify", "--input", str(blast_hits), "--outdir", str(outdir),
+            "--nodes", str(nodes), "--names", str(names),
+            "--acc2taxid", str(acc2taxid),
+            "--no-viewer", "--no-deconvolve", "--no-supplementary-report",
+            "--no-damage-plots", "--em-iterations", "0",
+        ])
+        rc = cli_mod.cmd_classify(args)
+        assert rc == 0
+        assert not (outdir / "benchmark.csv").exists()
