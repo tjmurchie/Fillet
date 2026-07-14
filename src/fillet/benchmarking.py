@@ -548,15 +548,12 @@ def finalize_benchmark_tracker(tracker: Optional["ResourceTracker"], outdir: Pat
     """Stop *tracker* and write its CSV/summary/context/plot outputs.
 
     Shared by every --benchmark-enabled command (`fillet batch`, `fillet
-    classify`). Must be called from EVERY exit path of the caller -- normal
-    completion and every early-exit/exception escape point alike -- not just
-    the bottom of the function. 2026-07 adversarial-verification finding:
-    `run_batch_pipeline()` originally called this logic only at its very end,
-    so any exception escaping its per-library try/except blocks (a
-    stop_on_error re-raise, or an unconditional validation RuntimeError/
-    ValueError) skipped it entirely, silently discarding all benchmark
-    output -- including the one step that was open at the moment of failure,
-    exactly the run you'd most want timing data for.
+    classify`, `fillet metagenome`). Must be called from EVERY exit path of
+    the caller -- normal completion and every early-exit/exception escape
+    point alike, not just the bottom of the function. A caller with several
+    internal raise sites (validation errors, per-item failure re-raises)
+    needs a call before each one; a caller with a single call into a deeper
+    pipeline function can instead wrap that call in try/finally.
 
     A no-op (returns all-None) when *tracker* is None (--benchmark wasn't
     requested). Never raises -- a benchmark-writing failure must never mask

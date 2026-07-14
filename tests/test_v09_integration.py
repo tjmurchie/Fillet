@@ -1193,3 +1193,73 @@ class TestMetagenomeBenchmarkModePhaseE:
         assert (outdir / "benchmark.csv").exists(), (
             "benchmark output must still be written when the pipeline raises"
         )
+
+    def test_tracker_created_after_not_before_the_confirmation_prompt(self):
+        """Independent adversarial verification found a real gap: an earlier
+        version created the ResourceTracker (and started its live sampler
+        thread) BEFORE the "Proceed? [Y/n]" prompt. Declining the prompt
+        returns 1 from a path outside the try/finally around
+        run_metagenome_pipeline(...), so that tracker (and its thread) was
+        silently discarded with no benchmark output ever written -- same bug
+        class run_batch_pipeline() had before its own try/finally fix. Static
+        check: the tracker-creation block must appear AFTER the prompt's
+        `return 1`, not before it."""
+        import inspect
+        import fillet.cli as cli_mod
+
+        source = inspect.getsource(cli_mod.cmd_metagenome)
+        prompt_idx = source.index('input("  Proceed? [Y/n]: ")')
+        tracker_idx = source.index("tracker = None")
+        assert tracker_idx > prompt_idx, (
+            "ResourceTracker creation must come after the confirmation prompt, "
+            "not before it -- otherwise declining the prompt silently discards "
+            "an already-started tracker/sampler thread with no benchmark output"
+        )
+
+    def test_declining_the_prompt_with_benchmark_set_never_constructs_a_tracker(
+        self, tmp_path, monkeypatch,
+    ):
+        """The actual behavioral regression test for the gap above. A plain
+        "no benchmark.csv exists" check does NOT discriminate the bug from
+        the fix (neither path writes a CSV when the pipeline never runs) --
+        the real defect was a ResourceTracker (and its live background
+        sampler thread) being constructed and then silently abandoned.
+        Spies on ResourceTracker's own constructor to confirm it is never
+        instantiated at all when the user declines the prompt."""
+        import fillet.cli as cli_mod
+        import fillet.metagenome as metagenome_mod
+        from fillet.cli import build_parser
+        from fillet.benchmarking import ResourceTracker
+
+        constructed = []
+        _real_init = ResourceTracker.__init__
+
+        def _spy_init(self, *a, **kw):
+            constructed.append(True)
+            return _real_init(self, *a, **kw)
+
+        monkeypatch.setattr(ResourceTracker, "__init__", _spy_init)
+        monkeypatch.setattr(
+            metagenome_mod, "run_metagenome_pipeline",
+            lambda **kwargs: pytest.fail("pipeline must not run when the prompt is declined"),
+        )
+        monkeypatch.setattr("builtins.input", lambda *_a, **_k: "n")
+
+        query = tmp_path / "reads.fasta"
+        query.write_text(">read1\nACGT\n")
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        outdir = tmp_path / "out"
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "metagenome", "--query", str(query), "--sample-id", "s1",
+            "--outdir", str(outdir), "--nodes", str(nodes),
+            "--benchmark",
+        ])
+        rc = cli_mod.cmd_metagenome(args)
+        assert rc == 1
+        assert constructed == [], (
+            "ResourceTracker (and its live sampler thread) must not be "
+            "constructed at all when the confirmation prompt is declined"
+        )

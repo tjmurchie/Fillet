@@ -261,8 +261,8 @@ def print_preprocess_stats(prep_stats: Dict[str, Any], sample_id: str) -> None:
 def reconstruct_preprocess_stats_from_disk(prep_dir: str | Path, lib_id: str) -> Dict[str, Any]:
     """Best-effort reconstruction of preprocess_stats from files left on disk by a
     prior run, for samples that finished screening BEFORE BatchProgress started
-    caching this dict (added 2026-07-08) -- so a batch_progress.json populated by
-    an earlier run can still show real detail on resume instead of nothing.
+    caching this dict -- so a batch_progress.json populated by an earlier run
+    can still show real detail on resume instead of nothing.
 
     Recovers raw_reads from the fastp JSON report, and after_trim/
     after_adapter_check/after_dedup/dedup_dropped by counting FASTA records in the
@@ -1416,13 +1416,13 @@ def run_metagenome_pipeline(
     align_workdir = _dirs.align_work
     # batch.py's merged-replicate (.fltmerge) logic reads this back from the
     # returned result dict (result["maf_path"]) to find each completed sample's
-    # MAF for merge_mafs() -- confirmed via the 2026-07 audit that this key was
-    # NEVER being set here, only written into the separate pipeline_runtime.json
-    # snapshot (_pipeline_config["maf_path"], below) which batch.py never reads.
-    # Silently meant every merged-replicate group's maf_paths_for_group list was
-    # always empty, so the `< 2` check always fired and no group was EVER
-    # actually merged via `fillet batch`, regardless of how many samples in it
-    # completed successfully.
+    # MAF for merge_mafs() -- this key must actually be set here, not only
+    # written into the separate pipeline_runtime.json snapshot
+    # (_pipeline_config["maf_path"], below), which batch.py never reads.
+    # Omitting it would silently leave every merged-replicate group's
+    # maf_paths_for_group list empty, so the `< 2` check would always fire and
+    # no group would ever actually merge via `fillet batch`, regardless of how
+    # many samples in it completed successfully.
     result["maf_path"] = str(aligned)
 
     if _from <= 3:

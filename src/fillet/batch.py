@@ -202,10 +202,10 @@ def _derived_batch_stats(
 ) -> Dict[str, Any]:
     """Compute batch_stats.tsv's pct_merged/reads_classified/pct_classified from
     data the pipeline already produces but never threaded into stats.update() --
-    these three columns (plus 5 others still undone -- see the 2026-07 audit's
-    batchstats.py entry) were defined in the output schema and even shown in that
-    module's own docstring usage example, but silently always empty/"NA" in
-    every batch_stats.tsv/xlsx/json ever written by `fillet batch`.
+    these three columns were defined in batchstats.py's output schema and even
+    shown in that module's own docstring usage example, but silently always
+    empty/"NA" in every batch_stats.tsv/xlsx/json ever written by `fillet batch`.
+    Several other defined-but-unpopulated columns remain (not addressed here).
 
     prep: a sample's preprocess_stats dict (may be {} if preprocessing was
         skipped, e.g. a pre-processed FASTA was supplied directly).
@@ -902,9 +902,9 @@ def run_batch_pipeline(
                     cached_prep_stats = progress.get_field(lib_id, "preprocess_stats") or {}
                     if not cached_prep_stats:
                         # This sample was screened by an earlier run, before
-                        # preprocess_stats started being cached (2026-07-08) --
-                        # recover what we can from the preprocessing files that
-                        # run still left on disk, rather than showing nothing.
+                        # preprocess_stats started being cached -- recover what
+                        # we can from the preprocessing files that run still
+                        # left on disk, rather than showing nothing.
                         from .metagenome import reconstruct_preprocess_stats_from_disk
                         cached_prep_stats = reconstruct_preprocess_stats_from_disk(
                             Path(cached_query).parent, lib_id

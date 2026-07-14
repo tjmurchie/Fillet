@@ -2782,27 +2782,6 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
     if platform and not poly_g:
         poly_g = is_two_color_platform(platform)
 
-    # Benchmark Mode Phase E (stretch): coarse tracking for a direct `fillet
-    # metagenome` run. run_metagenome_pipeline()'s own stage_callback is only
-    # invoked for aligning x2 + classifying (not preprocessing/screening/DB-
-    # build), so everything up to the first callback is one coarse step.
-    # Passing a callback also disables the default ASCII stage animation
-    # (stage_callback is None -> animate=True) -- an accepted --benchmark
-    # tradeoff, matching cmd_batch's TUI-vs-benchmark relationship.
-    tracker = None
-    if getattr(args, "benchmark", False):
-        tracker = ResourceTracker(
-            session_name=Path(args.outdir).name, dataset=args.sample_id,
-        )
-        tracker.set_run_context(threads=getattr(args, "threads", None), n_samples=1)
-        tracker.start_step("Preprocess + screen + build DB")
-    benchmark_output = getattr(args, "benchmark_output", None)
-    verbose = getattr(args, "verbose", True)
-
-    def _bench_stage_cb(label: str) -> None:
-        if tracker is not None:
-            tracker.start_step(label)
-
     if not getattr(args, "yes", False):
         print()
         print("  Fillet metagenome pipeline")
@@ -2839,6 +2818,31 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         if ans and ans not in ("y", "yes"):
             print("  Aborted.")
             return 1
+
+    # Benchmark Mode Phase E (stretch): coarse tracking for a direct `fillet
+    # metagenome` run. run_metagenome_pipeline()'s own stage_callback is only
+    # invoked for aligning x2 + classifying (not preprocessing/screening/DB-
+    # build), so everything up to the first callback is one coarse step.
+    # Passing a callback also disables the default ASCII stage animation
+    # (stage_callback is None -> animate=True) -- an accepted --benchmark
+    # tradeoff, matching cmd_batch's TUI-vs-benchmark relationship. Must be
+    # created AFTER the confirmation prompt above, not before it -- declining
+    # the prompt returns 1 from a path outside the try/finally below, so a
+    # tracker created earlier (and its live sampler thread) would be silently
+    # discarded with no benchmark output ever written.
+    tracker = None
+    if getattr(args, "benchmark", False):
+        tracker = ResourceTracker(
+            session_name=Path(args.outdir).name, dataset=args.sample_id,
+        )
+        tracker.set_run_context(threads=getattr(args, "threads", None), n_samples=1)
+        tracker.start_step("Preprocess + screen + build DB")
+    benchmark_output = getattr(args, "benchmark_output", None)
+    verbose = getattr(args, "verbose", True)
+
+    def _bench_stage_cb(label: str) -> None:
+        if tracker is not None:
+            tracker.start_step(label)
 
     try:
         run_metagenome_pipeline(
