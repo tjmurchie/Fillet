@@ -625,9 +625,10 @@ def _bench_substage_cb(display, tracker, label: str, watch: Optional[List[str]] 
 # Main batch runner
 # ---------------------------------------------------------------------------
 
-def run_batch_pipeline(
+def run_pipeline(
+    samples: List[Dict[str, Any]],
     *,
-    metadata_path: str | Path,
+    metadata_path: Optional[str | Path] = None,
     outdir: str | Path,
     # Screening
     kraken_db: Optional[str | Path] = None,
@@ -703,10 +704,20 @@ def run_batch_pipeline(
     benchmark: bool = False,
     benchmark_output: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
-    """Run the full metagenomics pipeline on every library in the metadata file.
+    """Run the full metagenomics pipeline on every sample in *samples*.
+
+    This is the shared engine underneath fillet batch/metagenome/batch-metagenome
+    -- callers build their own in-memory samples list from whatever input shape
+    they have (a metadata TSV, a single ad-hoc sample, a sample sheet) and hand
+    it here. See run_batch_pipeline() for the metadata-TSV-driven thin wrapper
+    most callers actually want.
 
     Parameters
     ----------
+    metadata_path : optional, only used for display/provenance (banner text,
+        benchmark dataset naming, copying the original file into the output
+        dir's Metadata/ folder for the record) -- never used to load *samples*
+        itself, which the caller must already have built.
     use_shared_db : build one shared LAST database from the union of all Kraken2
         hits across the whole batch, then align every library against it.
         This runs blastdbcmd exactly once per batch instead of once per library.
@@ -718,7 +729,7 @@ def run_batch_pipeline(
     from .metagenome import (_setup_batch_dirs, _SampleDirs,
                              FILLET_EXT, FLTCOMP_EXT, FLTMERGE_EXT, _DIR_MERGED)
 
-    metadata_path = Path(metadata_path)
+    metadata_path = Path(metadata_path) if metadata_path else None
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     _setup_batch_dirs(outdir)
@@ -732,7 +743,10 @@ def run_batch_pipeline(
     tracker = None
     if benchmark:
         from .benchmarking import ResourceTracker
-        tracker = ResourceTracker(session_name=outdir.name, dataset=metadata_path.stem)
+        tracker = ResourceTracker(
+            session_name=outdir.name,
+            dataset=metadata_path.stem if metadata_path else outdir.name,
+        )
         tracker.start()
 
     # --simulation needs the per-read dedup-dropped list (see preprocess_reads()'s
@@ -750,13 +764,14 @@ def run_batch_pipeline(
         _log_fh = open(_log_path, "w", encoding="utf-8", buffering=1)
         sys.stdout = _TeeStream(_orig_stdout, _log_fh)  # type: ignore[assignment]
 
-    # ── Load and validate metadata ───────────────────────────────────────────
-    if verbose:
-        print(f"\n  Loading metadata from {metadata_path} ...")
-    samples = load_batch_metadata(metadata_path)
+    # ── Validate the (already-loaded) sample list ────────────────────────────
+    if verbose and metadata_path:
+        print(f"\n  Loaded metadata from {metadata_path} ...")
     if not samples:
         _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
-        raise ValueError(f"No samples found in {metadata_path}")
+        raise ValueError(
+            f"No samples found" + (f" in {metadata_path}" if metadata_path else "")
+        )
 
     errors = validate_batch_metadata(samples)
     if errors:
@@ -769,7 +784,8 @@ def run_batch_pipeline(
     # ── Load fossil records (age/site-resolved) ──────────────────────────────
     _fossil_records = read_fossil_table_structured(fossil_table) if fossil_table else []
 
-    shutil.copy2(metadata_path, outdir / "Metadata" / f"batch_metadata_copy{metadata_path.suffix}")
+    if metadata_path:
+        shutil.copy2(metadata_path, outdir / "Metadata" / f"batch_metadata_copy{metadata_path.suffix}")
 
     n_samples = len(samples)
     progress = BatchProgress(outdir / "batch_progress.json")
@@ -1733,6 +1749,160 @@ def run_batch_pipeline(
         "benchmark_summary_csv": _bench_paths["benchmark_summary_csv"],
         "benchmark_context_json": _bench_paths["benchmark_context_json"],
     }
+
+
+def run_batch_pipeline(
+    *,
+    metadata_path: str | Path,
+    outdir: str | Path,
+    # Screening
+    kraken_db: Optional[str | Path] = None,
+    screener: str = "auto",
+    min_kraken_reads: int = 5,
+    min_kraken_unique_kmers: int = 50,
+    max_kraken_dup_rate: Optional[float] = None,
+    # DB build
+    nodes_path: str | Path,
+    blast_db_dir: Optional[str | Path] = None,
+    last_db_prefix_base: Optional[str | Path] = None,
+    skip_build_if_exists: bool = True,
+    custom_ref_fastas: Optional[List[str | Path]] = None,
+    use_shared_db: bool = True,
+    max_seed_rank: str = "family",
+    max_seqs_per_taxon: Optional[int] = None,
+    min_ref_length: int = 300,
+    chunked_db: bool = True,
+    chunked_db_rank: Optional[str] = None,
+    parallel_chunks: int = 1,
+    chunk_timeout_sec: int = 1800,
+    keep_chunk_mafs: bool = True,
+    # Alignment
+    last_train_file: Optional[str | Path] = None,
+    last_min_score: Optional[int] = None,
+    last_m: Optional[int] = None,
+    evalue: str = "1e-5",
+    max_target_seqs: int = 2000,
+    chunk_size: int = 50000,
+    threads: int = 16,
+    # Classify
+    taxonomy_tsv: Optional[str] = None,
+    names_path: Optional[str] = None,
+    root_taxid: str = "1",
+    sample_sheet: Optional[str] = None,
+    regional_taxa: Optional[str] = None,
+    config: Optional[str] = None,
+    ref_mode: str = "full",
+    mode: str = "auto",
+    em_iterations: int = 1,
+    no_supplementary_report: bool = False,
+    simulation: bool = False,
+    sim_nt_index: Optional[str] = None,
+    sim_manifest: Optional[str] = None,
+    sim_min_resolution_fraction: float = 0.5,
+    sim_metadata_file: Optional[str] = None,
+    no_damage_plots: bool = False,
+    damage_plots_top_n: int = 20,
+    damage_plots_max_tier: int = 3,
+    max_viewer_reads: int = 5000,
+    sqlite_viewer: bool = True,
+    # Preprocessing defaults (overridden per-sample by platform)
+    min_length: int = 24,
+    dedup: bool = True,
+    adapter_check: bool = True,
+    track_dropped_reads: bool = False,
+    preprocess_tool: str = "auto",
+    # Batch control
+    resume: bool = True,
+    merge_at_end: bool = True,
+    verbose: bool = True,
+    stop_on_error: bool = False,
+    # Age/site-resolved fossil support
+    fossil_table: Optional[str] = None,
+    # UniqWeight
+    uniqueness_index: Optional[str | Path] = None,
+    no_uniweight: bool = False,
+    # Log file
+    log_file: Optional[str | Path] = None,
+    # Quick RELIC-LCA overrides (min_composite_authenticity, stacking/SES filters, etc.)
+    lca_overrides: Optional[Dict[str, Any]] = None,
+    # Benchmark Mode (opt-in; see fillet.benchmarking.ResourceTracker)
+    benchmark: bool = False,
+    benchmark_output: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Thin wrapper around run_pipeline(): loads *metadata_path* into an
+    in-memory samples list, then delegates everything else. See
+    run_pipeline() for the full parameter documentation -- every parameter
+    here is forwarded through unchanged.
+    """
+    metadata_path = Path(metadata_path)
+    samples = load_batch_metadata(metadata_path)
+    return run_pipeline(
+        samples,
+        metadata_path=metadata_path,
+        outdir=outdir,
+        kraken_db=kraken_db,
+        screener=screener,
+        min_kraken_reads=min_kraken_reads,
+        min_kraken_unique_kmers=min_kraken_unique_kmers,
+        max_kraken_dup_rate=max_kraken_dup_rate,
+        nodes_path=nodes_path,
+        blast_db_dir=blast_db_dir,
+        last_db_prefix_base=last_db_prefix_base,
+        skip_build_if_exists=skip_build_if_exists,
+        custom_ref_fastas=custom_ref_fastas,
+        use_shared_db=use_shared_db,
+        max_seed_rank=max_seed_rank,
+        max_seqs_per_taxon=max_seqs_per_taxon,
+        min_ref_length=min_ref_length,
+        chunked_db=chunked_db,
+        chunked_db_rank=chunked_db_rank,
+        parallel_chunks=parallel_chunks,
+        chunk_timeout_sec=chunk_timeout_sec,
+        keep_chunk_mafs=keep_chunk_mafs,
+        last_train_file=last_train_file,
+        last_min_score=last_min_score,
+        last_m=last_m,
+        evalue=evalue,
+        max_target_seqs=max_target_seqs,
+        chunk_size=chunk_size,
+        threads=threads,
+        taxonomy_tsv=taxonomy_tsv,
+        names_path=names_path,
+        root_taxid=root_taxid,
+        sample_sheet=sample_sheet,
+        regional_taxa=regional_taxa,
+        config=config,
+        ref_mode=ref_mode,
+        mode=mode,
+        em_iterations=em_iterations,
+        no_supplementary_report=no_supplementary_report,
+        simulation=simulation,
+        sim_nt_index=sim_nt_index,
+        sim_manifest=sim_manifest,
+        sim_min_resolution_fraction=sim_min_resolution_fraction,
+        sim_metadata_file=sim_metadata_file,
+        no_damage_plots=no_damage_plots,
+        damage_plots_top_n=damage_plots_top_n,
+        damage_plots_max_tier=damage_plots_max_tier,
+        max_viewer_reads=max_viewer_reads,
+        sqlite_viewer=sqlite_viewer,
+        min_length=min_length,
+        dedup=dedup,
+        adapter_check=adapter_check,
+        track_dropped_reads=track_dropped_reads,
+        preprocess_tool=preprocess_tool,
+        resume=resume,
+        merge_at_end=merge_at_end,
+        verbose=verbose,
+        stop_on_error=stop_on_error,
+        fossil_table=fossil_table,
+        uniqueness_index=uniqueness_index,
+        no_uniweight=no_uniweight,
+        log_file=log_file,
+        lca_overrides=lca_overrides,
+        benchmark=benchmark,
+        benchmark_output=benchmark_output,
+    )
 
 
 def _write_batch_stats(stats: BatchStats, outdir: Path, json_path: Path) -> None:

@@ -866,7 +866,11 @@ class TestBenchmarkSubStageCallbacks:
         import inspect
         import fillet.batch as batch_mod
 
-        source = inspect.getsource(batch_mod.run_batch_pipeline)
+        # Phase A (pipeline/TUI unification, 2026-07-14): run_batch_pipeline is
+        # now a thin metadata-TSV-loading wrapper around run_pipeline(), which
+        # owns all the actual stage_callback/tracker/raise logic this test
+        # inspects -- introspect that function, not the wrapper.
+        source = inspect.getsource(batch_mod.run_pipeline)
         tree = ast.parse(source)
 
         stage_kwargs = []
@@ -912,7 +916,11 @@ class TestBenchmarkSubStageCallbacks:
         import inspect
         import fillet.batch as batch_mod
 
-        source = inspect.getsource(batch_mod.run_batch_pipeline)
+        # Phase A (pipeline/TUI unification, 2026-07-14): run_batch_pipeline is
+        # now a thin metadata-TSV-loading wrapper around run_pipeline(), which
+        # owns all the actual stage_callback/tracker/raise logic this test
+        # inspects -- introspect that function, not the wrapper.
+        source = inspect.getsource(batch_mod.run_pipeline)
         assert "tracker.set_run_context(" in source
         assert source.count("tracker.set_run_context(") >= 2, (
             "expected at least 2 set_run_context() calls (initial threads/n_samples/"
@@ -1037,7 +1045,11 @@ class TestBenchmarkTrackerFinalizedOnEveryExitPath:
         import inspect
         import fillet.batch as batch_mod
 
-        source = inspect.getsource(batch_mod.run_batch_pipeline)
+        # Phase A (pipeline/TUI unification, 2026-07-14): run_batch_pipeline is
+        # now a thin metadata-TSV-loading wrapper around run_pipeline(), which
+        # owns all the actual stage_callback/tracker/raise logic this test
+        # inspects -- introspect that function, not the wrapper.
+        source = inspect.getsource(batch_mod.run_pipeline)
         tree = ast.parse(source)
 
         def _calls_finalize(stmt):
@@ -1073,6 +1085,118 @@ class TestBenchmarkTrackerFinalizedOnEveryExitPath:
             "run_batch_pipeline are not immediately preceded by a call to "
             "_finalize_benchmark_tracker(...) -- benchmark output would be silently "
             "lost on that exit path"
+        )
+
+
+class TestRunPipelineIsTheSharedEngineBehindRunBatchPipeline:
+    """Pipeline/TUI unification Phase A (2026-07-14, plan approved via Plan
+    Mode): run_batch_pipeline's real body moved into a new run_pipeline(
+    samples, ...) that takes an already-built in-memory samples list instead
+    of loading a metadata TSV itself -- the shared engine future callers
+    (fillet metagenome in a later phase) will drive directly. run_batch_pipeline
+    becomes a thin wrapper: load the TSV, forward everything (plus the loaded
+    samples) into run_pipeline. No behavior change for any existing caller of
+    run_batch_pipeline itself."""
+
+    def test_run_pipeline_works_with_an_in_memory_samples_list_no_metadata_path(self, tmp_path):
+        """The actual point of this refactor: run_pipeline can be driven by a
+        samples list built entirely in memory, with no TSV file and no
+        metadata_path at all -- confirmed by exercising the real (unmocked)
+        top of the function up to its own early 'no samples' guard, which
+        needs no heavy pipeline mocking to reach."""
+        from fillet.batch import run_pipeline
+
+        with pytest.raises(ValueError, match="No samples found") as exc_info:
+            run_pipeline(
+                [],  # empty samples list, no metadata_path to load it from
+                outdir=str(tmp_path / "out"),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+            )
+        assert " in " not in str(exc_info.value), (
+            "with no metadata_path, the error must not claim samples were "
+            "looked for 'in' some file that was never actually read"
+        )
+
+    def test_run_batch_pipeline_still_names_the_file_in_the_no_samples_error(self, tmp_path):
+        """run_batch_pipeline's real callers must see the SAME error message
+        as before this refactor (naming the actual metadata file) -- this is
+        the behavior-preservation half of the same guard tested above."""
+        from fillet.batch import run_batch_pipeline
+
+        meta = tmp_path / "meta.tsv"
+        # A row that parses fine (so load_batch_metadata's own "no data rows"
+        # guard doesn't fire first) but is excluded via include=FALSE, so the
+        # RETURNED samples list is empty -- exercising run_pipeline's own
+        # "no samples" guard, not load_batch_metadata's separate one.
+        meta.write_text("library_id\tr1_path\tinclude\nlib1\tr1.fastq.gz\tFALSE\n")
+
+        with pytest.raises(ValueError, match="No samples found") as exc_info:
+            run_batch_pipeline(
+                metadata_path=str(meta),
+                outdir=str(tmp_path / "out"),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+            )
+        assert str(meta) in str(exc_info.value), (
+            "run_batch_pipeline must still name the metadata file in this error, "
+            "unlike run_pipeline() called directly with no metadata_path"
+        )
+
+    def test_run_batch_pipeline_forwards_loaded_samples_and_metadata_path_to_run_pipeline(self, tmp_path):
+        import fillet.batch as batch_mod
+
+        meta = tmp_path / "meta.tsv"
+        meta.write_text("library_id\tr1_path\n" + "lib1\t" + str(tmp_path / "r1.fastq.gz") + "\n")
+
+        captured = {}
+
+        def fake_run_pipeline(samples, **kwargs):
+            captured["samples"] = samples
+            captured["kwargs"] = kwargs
+            return {}
+
+        with patch.object(batch_mod, "run_pipeline", fake_run_pipeline):
+            batch_mod.run_batch_pipeline(
+                metadata_path=str(meta),
+                outdir=str(tmp_path / "out"),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+            )
+
+        assert len(captured["samples"]) == 1
+        assert captured["samples"][0]["library_id"] == "lib1"
+        assert captured["kwargs"]["metadata_path"] == Path(meta)
+
+    def test_run_batch_pipeline_forwards_every_one_of_its_own_parameters_to_run_pipeline(self):
+        """AST-based completeness check, same pattern as this file's existing
+        sim_metadata_file/lca_overrides/benchmark forwarding-regression tests:
+        a hand-written 64-parameter forwarding call is exactly the kind of
+        thing that silently drops one parameter under a refactor. Confirms
+        every keyword-only parameter in run_batch_pipeline's own signature
+        (except metadata_path, which is passed positionally via `samples` +
+        explicitly as metadata_path=metadata_path -- both still checked) is
+        forwarded into the run_pipeline(...) call in its body."""
+        import ast
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod.run_batch_pipeline)
+        tree = ast.parse(source)
+        func_def = tree.body[0]
+        assert isinstance(func_def, ast.FunctionDef)
+        own_params = {a.arg for a in func_def.args.kwonlyargs}
+
+        call_sites = [
+            node for node in ast.walk(func_def)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "run_pipeline"
+        ]
+        assert len(call_sites) == 1, f"expected exactly 1 run_pipeline(...) call, found {len(call_sites)}"
+        forwarded = {kw.arg for kw in call_sites[0].keywords}
+
+        missing = own_params - forwarded
+        assert not missing, (
+            f"run_batch_pipeline has parameter(s) {missing} that are NOT forwarded "
+            f"into its run_pipeline(...) call -- they would silently have no effect"
         )
 
 
