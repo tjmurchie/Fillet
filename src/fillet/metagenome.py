@@ -35,8 +35,9 @@ import os
 import shutil
 import time
 from contextlib import nullcontext
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from .align import count_fasta_records, run_chunked_alignment
 from .builddb import expand_taxids, filter_seeds_by_rank, extract_sequences_tier_sorted, build_last_db
@@ -1775,6 +1776,177 @@ def run_metagenome_pipeline(
     return result
 
 
+@dataclass(frozen=True)
+class AlignClassifyConfig:
+    """The ~48 run_metagenome_pipeline() config params that are identical
+    across every one of this project's per-sample align+classify call sites
+    (run_pipeline's Phase 3 loop and legacy per-library loop in batch.py;
+    run_batch_metagenome_pipeline's group-DB-build and Phase 3 _run_one in
+    this file) -- built once per caller/run and passed by reference into
+    run_sample_align_classify(), instead of each call site re-listing all 48
+    kwargs independently. That triplication was a real drift risk (the same
+    class of bug as this project's em_coherence_lift/lca_too_broad cross-file
+    categorization mismatch and the 3-file GUI sample-filter pattern), not
+    just verbose.
+
+    Deliberately excludes params that genuinely vary per sample/invocation
+    (query, sample_id, outdir, last_db_prefix, threads, last_threads, verbose,
+    lca_overrides, from_stage, maf_path, taxid_file, skip_build_if_exists,
+    sim_dedup_dropped_path, fossil_taxa_override, fos_evidence_texts_override,
+    stage_callback) -- those stay explicit arguments on
+    run_sample_align_classify() itself.
+    """
+    nodes_path: str | Path = None
+    names_path: Optional[str] = None
+    blast_db_dir: Optional[str | Path] = None
+    custom_ref_taxid_map: Optional[str | Path] = None
+    nt_index_path: Optional[str | Path] = None
+    ref_scope: str = "all"
+    ref_mode: str = "full"
+    curate_refs: bool = True
+    max_ref_n_fraction: float = 0.5
+    dedup_similarity: float = 0.9
+    last_train_file: Optional[str | Path] = None
+    last_min_score: Optional[int] = None
+    last_m: Optional[int] = None
+    max_hsps: int = 1
+    evalue: str = "1e-5"
+    max_target_seqs: int = 2000
+    chunk_size: int = 50000
+    resume: bool = True
+    taxonomy_tsv: Optional[str] = None
+    root_taxid: str = "1"
+    sample_sheet: Optional[str] = None
+    regional_taxa: Optional[str] = None
+    config: Optional[str] = None
+    em_iterations: int = 1
+    dirichlet_alpha: float = 0.0
+    damage_weight: float = 0.0
+    no_deconvolve: bool = False
+    no_supplementary_report: bool = False
+    simulation: bool = False
+    sim_nt_index: Optional[str] = None
+    sim_manifest: Optional[str] = None
+    sim_min_resolution_fraction: float = 0.5
+    sim_metadata_file: Optional[str] = None
+    no_damage_plots: bool = False
+    damage_plots_top_n: int = 20
+    damage_plots_max_tier: int = 3
+    use_mini_db: bool = False
+    max_clade_seqs_per_taxon: int = 5000
+    max_clade_db_mb: float = 50.0
+    mini_db_timeout_min: float = 30.0
+    max_parallel_mini_dbs: int = 1
+    max_viewer_reads: int = 5000
+    no_viewer: bool = False
+    sqlite_viewer: bool = True
+    uniqueness_index: Optional[str | Path] = None
+    no_uniweight: bool = False
+    track_dropped_reads: bool = False
+    yes: bool = False
+    # These 10 are constant within a single orchestrator's own run (batch.py's
+    # run_pipeline passes real values at both its call sites) but are NOT
+    # currently supported by run_batch_metagenome_pipeline's own 2 call sites
+    # (no --custom-ref-fasta/--mode/chunked-DB-family equivalents there) --
+    # kept in this shared config with defaults matching run_metagenome_
+    # pipeline's own, so a future caller that doesn't set them gets today's
+    # unsupported-there behavior exactly, not a silent new capability.
+    custom_ref_fastas: Optional[List[str | Path]] = None
+    max_seed_rank: str = "family"
+    max_seqs_per_taxon: Optional[int] = None
+    chunked_db: bool = True
+    chunked_db_rank: Optional[str] = None
+    parallel_chunks: int = 1
+    chunk_timeout_sec: int = 1800
+    keep_chunk_mafs: bool = True
+    min_ref_length: int = 300
+    mode: str = "auto"
+    # Stage 0/1 (preprocessing + screening) config -- only meaningful for a
+    # caller whose sample hasn't already been preprocessed/screened by a
+    # separate phase (e.g. run_pipeline's legacy per-library loop, which runs
+    # the FULL pipeline per sample). Phase-3-style callers (already-screened
+    # samples, pre-built shared DB) leave these at their defaults, which
+    # matches run_metagenome_pipeline's own "no preprocessing requested"
+    # behavior exactly since they also don't pass fastq_r1/bam.
+    preprocess_tool: str = "auto"
+    min_length: int = 24
+    dedup: bool = True
+    adapter_check: bool = True
+    kraken_db: Optional[str | Path] = None
+    screener: str = "auto"
+    min_kraken_reads: int = 5
+    min_kraken_unique_kmers: int = 50
+    max_kraken_dup_rate: Optional[float] = None
+
+
+def run_sample_align_classify(
+    sample: Dict[str, Any],
+    cfg: AlignClassifyConfig,
+    *,
+    query: Optional[str | Path] = None,
+    fastq_r1: Optional[str | Path] = None,
+    fastq_r2: Optional[str | Path] = None,
+    bam: Optional[str | Path] = None,
+    poly_g_trim: bool = False,
+    sample_id: str,
+    outdir: str | Path,
+    last_db_prefix: str | Path,
+    threads: int,
+    last_threads: Optional[int] = None,
+    verbose: bool = True,
+    from_stage: Optional[str] = None,
+    maf_path: Optional[str | Path] = None,
+    taxid_file: Optional[str | Path] = None,
+    skip_build_if_exists: bool = True,
+    sim_dedup_dropped_path: Optional[str] = None,
+    fossil_taxa_override: Optional[List[str]] = None,
+    fos_evidence_texts_override: Optional[List[str]] = None,
+    lca_overrides: Optional[Dict[str, Any]] = None,
+    stage_callback: Optional[Callable] = None,
+) -> Dict[str, Any]:
+    """Thin adapter shared by every per-sample align+classify call site in
+    this project: builds the run_metagenome_pipeline(...) call from a shared
+    AlignClassifyConfig plus this invocation's per-sample/per-call args,
+    returns sample_result, raises on failure.
+
+    Deliberately owns NO display/stats/progress/results-list mutation --
+    those stay caller-side, since run_pipeline's Phase 3 (LiveBatchDisplay,
+    scalar single-active-sample state) and run_batch_metagenome_pipeline's
+    Phase 3 (BatchSamplesDisplay, slot-indexed concurrent state) have
+    incompatible per-sample event APIs that can't be unified here without a
+    genuine multi-slot LiveBatchDisplay (deferred, separate future work).
+    `sample` itself is currently unused by the adapter body (every value it
+    could supply is already passed explicitly by the caller) -- kept as the
+    first positional argument so callers can extend it later (e.g. reading
+    a new per-sample override key) without changing every call site's
+    argument order.
+    """
+    kwargs = {f.name: getattr(cfg, f.name) for f in fields(cfg)}
+    return run_metagenome_pipeline(
+        query=query,
+        fastq_r1=fastq_r1,
+        fastq_r2=fastq_r2,
+        bam=bam,
+        poly_g_trim=poly_g_trim,
+        sample_id=sample_id,
+        outdir=outdir,
+        last_db_prefix=last_db_prefix,
+        threads=threads,
+        last_threads=last_threads,
+        verbose=verbose,
+        from_stage=from_stage,
+        maf_path=maf_path,
+        taxid_file=taxid_file,
+        skip_build_if_exists=skip_build_if_exists,
+        sim_dedup_dropped_path=sim_dedup_dropped_path,
+        fossil_taxa_override=fossil_taxa_override,
+        fos_evidence_texts_override=fos_evidence_texts_override,
+        lca_overrides=lca_overrides,
+        stage_callback=stage_callback,
+        **kwargs,
+    )
+
+
 def run_batch_metagenome_pipeline(
     samples: List[Dict[str, Any]],
     *,
@@ -2241,7 +2413,9 @@ def run_batch_metagenome_pipeline(
     try:
         if _n_parallel == 1:
             for s in remaining:
-                _run_one(s)
+                _sid, exc = _run_one(s)
+                if exc is not None:
+                    errors.append((_sid, exc))
         else:
             with _cf.ThreadPoolExecutor(max_workers=_n_parallel) as pool:
                 futures = {pool.submit(_run_one, s): s["sample_id"] for s in remaining}

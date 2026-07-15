@@ -1224,6 +1224,7 @@ class TestMetagenomeBenchmarkModePhaseE:
         --benchmark` run must produce benchmark.csv/summary/context, now
         written by run_pipeline's own tracker rather than cmd_metagenome's."""
         import fillet.batch as batch_mod
+        import fillet.metagenome as metagenome_mod
         import fillet.cli as cli_mod
         from fillet.cli import build_parser
 
@@ -1242,7 +1243,7 @@ class TestMetagenomeBenchmarkModePhaseE:
             "--outdir", str(outdir), "--nodes", str(nodes), "--yes",
             "--benchmark",
         ])
-        with patch.object(batch_mod, "run_metagenome_pipeline", _fake_pipeline):
+        with patch.object(metagenome_mod, "run_metagenome_pipeline", _fake_pipeline):
             rc = cli_mod.cmd_metagenome(args)
         assert rc == 0
         assert (outdir / "benchmark.csv").exists()
@@ -1251,6 +1252,7 @@ class TestMetagenomeBenchmarkModePhaseE:
 
     def test_end_to_end_no_benchmark_files_when_flag_not_set(self, tmp_path):
         import fillet.batch as batch_mod
+        import fillet.metagenome as metagenome_mod
         import fillet.cli as cli_mod
         from fillet.cli import build_parser
 
@@ -1268,7 +1270,7 @@ class TestMetagenomeBenchmarkModePhaseE:
             "metagenome", "--query", str(query), "--sample-id", "s1",
             "--outdir", str(outdir), "--nodes", str(nodes), "--yes",
         ])
-        with patch.object(batch_mod, "run_metagenome_pipeline", _fake_pipeline):
+        with patch.object(metagenome_mod, "run_metagenome_pipeline", _fake_pipeline):
             rc = cli_mod.cmd_metagenome(args)
         assert rc == 0
         assert not (outdir / "benchmark.csv").exists()
@@ -1278,6 +1280,7 @@ class TestMetagenomeBenchmarkModePhaseE:
         guarantee (see test_batch.py's TestBenchmarkTrackerFinalizedOnEvery
         ExitPath) must hold end-to-end through cmd_metagenome too."""
         import fillet.batch as batch_mod
+        import fillet.metagenome as metagenome_mod
         import fillet.cli as cli_mod
         from fillet.cli import build_parser
 
@@ -1296,7 +1299,7 @@ class TestMetagenomeBenchmarkModePhaseE:
             "--outdir", str(outdir), "--nodes", str(nodes), "--yes",
             "--benchmark",
         ])
-        with patch.object(batch_mod, "run_metagenome_pipeline", _failing_pipeline):
+        with patch.object(metagenome_mod, "run_metagenome_pipeline", _failing_pipeline):
             with pytest.raises(RuntimeError, match="simulated pipeline failure"):
                 cli_mod.cmd_metagenome(args)
         assert (outdir / "benchmark.csv").exists(), (

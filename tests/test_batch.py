@@ -942,15 +942,16 @@ class TestCLISkipBuildIfExists:
         assert captured.get("benchmark_output") is None
 
     def test_run_batch_pipeline_forwards_lca_overrides_to_metagenome_pipeline(self):
-        """Every run_metagenome_pipeline(...) call site inside run_batch_pipeline
-        (shared-DB path, per-library-DB path, merged-replicate reclassify path)
-        must pass lca_overrides=lca_overrides — otherwise the CLI-level fix
-        (min_composite_authenticity=0.20 default reaching a `fillet batch` run)
-        is inert, exactly like the pre-fix bug. Static source check: mocking the
-        full run_batch_pipeline call chain (screening/DB-build/progress state) to
-        drive this end-to-end is disproportionate to what's a mechanical 3-site
-        kwarg addition; this catches the same regression (a call site losing the
-        kwarg) far more robustly than a fragile heavy-mock integration test."""
+        """Every per-sample align+classify call site inside run_pipeline (the
+        shared-DB path and per-library-DB path -- both now via the shared
+        run_sample_align_classify() adapter, pipeline/TUI unification Phase
+        D.1 -- plus the merged-replicate reclassify path, still a direct
+        run_metagenome_pipeline(...) call) must pass lca_overrides --
+        otherwise the CLI-level fix (min_composite_authenticity=0.20 default
+        reaching a `fillet batch` run) is inert, exactly like the pre-fix
+        bug. Static source check: mocking the full run_batch_pipeline call
+        chain (screening/DB-build/progress state) to drive this end-to-end
+        is disproportionate to what's a mechanical kwarg-forwarding check."""
         import ast
         import inspect
         import fillet.batch as batch_mod
@@ -961,45 +962,74 @@ class TestCLISkipBuildIfExists:
             node for node in ast.walk(tree)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id == "run_metagenome_pipeline"
+            and node.func.id in ("run_metagenome_pipeline", "run_sample_align_classify")
         ]
         assert len(call_sites) >= 3, (
-            f"expected >=3 run_metagenome_pipeline call sites in batch.py, found {len(call_sites)}"
+            f"expected >=3 run_metagenome_pipeline/run_sample_align_classify call "
+            f"sites in batch.py, found {len(call_sites)}"
         )
         for call in call_sites:
             kwarg_names = {kw.arg for kw in call.keywords}
             assert "lca_overrides" in kwarg_names, (
-                f"run_metagenome_pipeline call at batch.py:{call.lineno} is missing "
-                "lca_overrides=lca_overrides"
+                f"call at batch.py:{call.lineno} is missing lca_overrides=lca_overrides"
             )
 
     def test_run_batch_pipeline_forwards_sim_metadata_file_to_metagenome_pipeline(self):
         """Same class of bug as the lca_overrides check above, caught while
         wiring Simulation Mode Phase F's --simulation-metadata support through
         `fillet batch`: run_batch_pipeline()'s own sim_metadata_file parameter
-        existed, but none of its 3 run_metagenome_pipeline(...) call sites
+        existed, but none of its run_metagenome_pipeline(...) call sites
         actually forwarded it -- so --simulation-metadata silently did
-        nothing for `fillet batch` (it worked for `fillet classify` and
-        `fillet metagenome` directly, since those don't go through this
-        internal forwarding step)."""
+        nothing for `fillet batch`. Since Phase D.1, sim_metadata_file for the
+        2 run_sample_align_classify() call sites is forwarded via the shared
+        AlignClassifyConfig (built once, unconditionally forwarded to
+        run_metagenome_pipeline by the adapter's own **kwargs unpacking --
+        structurally impossible to drop per-call-site now) -- so the thing
+        actually worth checking there is that AlignClassifyConfig(...) is
+        itself constructed with sim_metadata_file=sim_metadata_file, not that
+        every call site repeats the kwarg."""
         import ast
         import inspect
         import fillet.batch as batch_mod
 
         source = inspect.getsource(batch_mod)
         tree = ast.parse(source)
-        call_sites = [
+
+        # The one remaining direct run_metagenome_pipeline(...) call
+        # (merged-replicate reclassify) must still forward it explicitly.
+        direct_calls = [
             node for node in ast.walk(tree)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "run_metagenome_pipeline"
         ]
-        assert len(call_sites) >= 3
-        for call in call_sites:
+        assert len(direct_calls) >= 1
+        for call in direct_calls:
             kwarg_names = {kw.arg for kw in call.keywords}
             assert "sim_metadata_file" in kwarg_names, (
                 f"run_metagenome_pipeline call at batch.py:{call.lineno} is missing "
                 "sim_metadata_file=sim_metadata_file"
+            )
+
+        # The shared AlignClassifyConfig (used by both run_sample_align_
+        # classify call sites) must be built with the real sim_metadata_file
+        # value, not a dropped/hardcoded one.
+        config_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "AlignClassifyConfig"
+        ]
+        assert len(config_calls) >= 1, "expected an AlignClassifyConfig(...) construction in batch.py"
+        for call in config_calls:
+            kwargs_by_name = {kw.arg: kw.value for kw in call.keywords}
+            assert "sim_metadata_file" in kwargs_by_name, (
+                f"AlignClassifyConfig(...) at batch.py:{call.lineno} is missing sim_metadata_file"
+            )
+            value_src = ast.unparse(kwargs_by_name["sim_metadata_file"])
+            assert value_src == "sim_metadata_file", (
+                f"AlignClassifyConfig(...) at batch.py:{call.lineno} passes "
+                f"sim_metadata_file={value_src!r}, expected the real sim_metadata_file variable"
             )
 
     def test_run_batch_pipeline_starts_a_benchmark_step_at_every_phase_boundary(self):
@@ -1444,6 +1474,7 @@ class TestDisplayStoppedBeforeStopOnErrorRaises:
         stop_on_error=True, spy on LiveBatchDisplay.stop, confirm it was
         called before the exception reaches the caller."""
         import fillet.batch as batch_mod
+        import fillet.metagenome as metagenome_mod
         from fillet.batch_display import LiveBatchDisplay
 
         stopped = []
@@ -1459,7 +1490,7 @@ class TestDisplayStoppedBeforeStopOnErrorRaises:
         sample = {"library_id": "lib1", "query": str(tmp_path / "q.fasta")}
 
         with patch.object(LiveBatchDisplay, "stop", _spy_stop):
-            with patch.object(batch_mod, "run_metagenome_pipeline", _failing_pipeline):
+            with patch.object(metagenome_mod, "run_metagenome_pipeline", _failing_pipeline):
                 with pytest.raises(RuntimeError, match="simulated pipeline failure"):
                     batch_mod.run_pipeline(
                         [sample],
@@ -2313,6 +2344,7 @@ class TestRunPipelinePerSampleStageOverrides:
 
     def _run_with_sample(self, tmp_path, sample, **engine_kwargs):
         import fillet.batch as batch_mod
+        import fillet.metagenome as metagenome_mod
 
         captured = {}
 
@@ -2320,7 +2352,11 @@ class TestRunPipelinePerSampleStageOverrides:
             captured.update(kwargs)
             return {"library_id": kwargs.get("sample_id")}
 
-        with patch.object(batch_mod, "run_metagenome_pipeline", fake_classify):
+        # Phase D.1: the legacy per-library loop now calls run_metagenome_
+        # pipeline via the shared run_sample_align_classify() adapter
+        # (metagenome.py), not directly -- patch the adapter's own internal
+        # reference, the real interception point now.
+        with patch.object(metagenome_mod, "run_metagenome_pipeline", fake_classify):
             batch_mod.run_pipeline(
                 [sample],
                 outdir=str(tmp_path / "out"),

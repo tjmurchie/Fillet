@@ -55,6 +55,7 @@ Directory layout (v0.9+)::
 """
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import os
@@ -79,7 +80,10 @@ from .batch_display import (
 # fillet classify's own --benchmark support (cmd_classify, cli.py) can reuse it too.
 from .benchmarking import finalize_benchmark_tracker as _finalize_benchmark_tracker
 from .io import read_fossil_table_structured, filter_fossil_taxa_for_sample
-from .metagenome import run_metagenome_pipeline, run_screening_phase
+from .metagenome import (
+    run_metagenome_pipeline, run_screening_phase,
+    AlignClassifyConfig, run_sample_align_classify,
+)
 from .progress import PipelineDisplay, hms
 
 
@@ -1108,6 +1112,86 @@ def run_pipeline(
         print()
     display.start()
 
+    # The ~48 run_metagenome_pipeline() config params that are identical for
+    # every sample in this batch -- built once here rather than re-listed at
+    # each per-sample align+classify call site (see AlignClassifyConfig's own
+    # docstring for why this consolidation matters).
+    align_classify_cfg = AlignClassifyConfig(
+        nodes_path=nodes_path,
+        names_path=names_path,
+        blast_db_dir=blast_db_dir,
+        custom_ref_taxid_map=custom_ref_taxid_map,
+        nt_index_path=nt_index_path,
+        ref_scope=ref_scope,
+        ref_mode=ref_mode,
+        curate_refs=curate_refs,
+        max_ref_n_fraction=max_ref_n_fraction,
+        dedup_similarity=dedup_similarity,
+        last_train_file=last_train_file,
+        last_min_score=last_min_score,
+        last_m=last_m,
+        max_hsps=max_hsps,
+        evalue=evalue,
+        max_target_seqs=max_target_seqs,
+        chunk_size=chunk_size,
+        resume=resume,
+        taxonomy_tsv=taxonomy_tsv,
+        root_taxid=root_taxid,
+        sample_sheet=sample_sheet,
+        regional_taxa=regional_taxa,
+        config=config,
+        em_iterations=em_iterations,
+        dirichlet_alpha=dirichlet_alpha,
+        damage_weight=damage_weight,
+        no_deconvolve=no_deconvolve,
+        no_supplementary_report=no_supplementary_report,
+        simulation=simulation,
+        sim_nt_index=sim_nt_index,
+        sim_manifest=sim_manifest,
+        sim_min_resolution_fraction=sim_min_resolution_fraction,
+        sim_metadata_file=sim_metadata_file,
+        no_damage_plots=no_damage_plots,
+        damage_plots_top_n=damage_plots_top_n,
+        damage_plots_max_tier=damage_plots_max_tier,
+        use_mini_db=use_mini_db,
+        max_clade_seqs_per_taxon=max_clade_seqs_per_taxon,
+        max_clade_db_mb=max_clade_db_mb,
+        mini_db_timeout_min=mini_db_timeout_min,
+        max_parallel_mini_dbs=max_parallel_mini_dbs,
+        max_viewer_reads=max_viewer_reads,
+        no_viewer=no_viewer,
+        sqlite_viewer=sqlite_viewer,
+        uniqueness_index=uniqueness_index,
+        no_uniweight=no_uniweight,
+        track_dropped_reads=track_dropped_reads,
+        yes=yes,
+        custom_ref_fastas=custom_ref_fastas or [],
+        max_seed_rank=max_seed_rank,
+        max_seqs_per_taxon=max_seqs_per_taxon,
+        chunked_db=chunked_db,
+        chunked_db_rank=chunked_db_rank,
+        parallel_chunks=parallel_chunks,
+        chunk_timeout_sec=chunk_timeout_sec,
+        keep_chunk_mafs=keep_chunk_mafs,
+        mode=mode,
+        preprocess_tool=preprocess_tool,
+        min_length=min_length,
+        dedup=dedup,
+        adapter_check=adapter_check,
+        kraken_db=kraken_db,
+        screener=screener,
+        min_kraken_reads=min_kraken_reads,
+        min_kraken_unique_kmers=min_kraken_unique_kmers,
+        max_kraken_dup_rate=max_kraken_dup_rate,
+    )
+    # Phase 3 (shared-DB align+classify) always supplies an already-
+    # preprocessed FASTA directly and has already screened via Phase 1 --
+    # kraken_db=None matches run_metagenome_pipeline's own "no screening
+    # requested" signal exactly (today's code hardcodes this too), unlike
+    # the legacy per-library loop above, which does its own Stage 1
+    # screening per sample and needs the real kraken_db value.
+    align_classify_cfg_prescreened = dataclasses.replace(align_classify_cfg, kraken_db=None)
+
     # ═══════════════════════════════════════════════════════════════════════════
     # TWO-PHASE SHARED-DB MODE
     # ═══════════════════════════════════════════════════════════════════════════
@@ -1405,7 +1489,8 @@ def run_pipeline(
                     _fossil_records, sample.get("site_name"), sample.get("age_BP")
                 ) if _fossil_records else (None, [])
 
-                sample_result = run_metagenome_pipeline(
+                sample_result = run_sample_align_classify(
+                    sample, align_classify_cfg_prescreened,
                     # Supply preprocessed FASTA directly (skip Stage 0)
                     query=preprocessed_query,
                     sample_id=lib_id,
@@ -1413,73 +1498,14 @@ def run_pipeline(
                     sim_dedup_dropped_path=sim_dedup_dropped_path,
                     # Supply union taxid file (skip Stage 1 Kraken2)
                     taxid_file=str(union_taxid_file),
-                    kraken_db=None,
                     # Point at pre-built shared DB (skip Stage 2)
-                    nodes_path=nodes_path,
-                    blast_db_dir=blast_db_dir,
                     last_db_prefix=shared_db_prefix,
                     skip_build_if_exists=True,
-                    custom_ref_fastas=custom_ref_fastas or [],
-                    max_seed_rank=max_seed_rank,
-                    max_seqs_per_taxon=max_seqs_per_taxon,
-                    chunked_db=chunked_db,
-                    chunked_db_rank=chunked_db_rank,
-                    parallel_chunks=parallel_chunks,
-                    chunk_timeout_sec=chunk_timeout_sec,
-                    keep_chunk_mafs=keep_chunk_mafs,
-                    ref_scope=ref_scope,
-                    curate_refs=curate_refs,
-                    max_ref_n_fraction=max_ref_n_fraction,
-                    dedup_similarity=dedup_similarity,
-                    nt_index_path=nt_index_path,
-                    custom_ref_taxid_map=custom_ref_taxid_map,
-                    # Alignment + classification
-                    last_train_file=last_train_file,
-                    last_min_score=last_min_score,
-                    last_m=last_m,
                     last_threads=last_threads,
-                    max_hsps=max_hsps,
-                    ref_mode=ref_mode,
-                    mode=mode,
-                    evalue=evalue,
-                    max_target_seqs=max_target_seqs,
-                    chunk_size=chunk_size,
                     threads=threads,
-                    resume=resume,
-                    taxonomy_tsv=taxonomy_tsv,
-                    names_path=names_path,
-                    root_taxid=root_taxid,
-                    sample_sheet=sample_sheet,
-                    regional_taxa=regional_taxa,
-                    config=config,
                     lca_overrides=lca_overrides,
-                    em_iterations=em_iterations,
-                    dirichlet_alpha=dirichlet_alpha,
-                    damage_weight=damage_weight,
-                    no_deconvolve=no_deconvolve,
-                    yes=yes,
-                    no_supplementary_report=no_supplementary_report,
-                    simulation=simulation,
-                    sim_nt_index=sim_nt_index,
-                    sim_manifest=sim_manifest,
-                    sim_min_resolution_fraction=sim_min_resolution_fraction,
-                    sim_metadata_file=sim_metadata_file,
-                    no_damage_plots=no_damage_plots,
-                    damage_plots_top_n=damage_plots_top_n,
-                    damage_plots_max_tier=damage_plots_max_tier,
-                    max_viewer_reads=max_viewer_reads,
-                    no_viewer=no_viewer,
-                    sqlite_viewer=sqlite_viewer,
                     fossil_taxa_override=_fos_taxa if _fos_taxa else None,
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
-                    uniqueness_index=uniqueness_index,
-                    no_uniweight=no_uniweight,
-                    track_dropped_reads=track_dropped_reads,
-                    use_mini_db=use_mini_db,
-                    max_clade_seqs_per_taxon=max_clade_seqs_per_taxon,
-                    max_clade_db_mb=max_clade_db_mb,
-                    mini_db_timeout_min=mini_db_timeout_min,
-                    max_parallel_mini_dbs=max_parallel_mini_dbs,
                     verbose=verbose,
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Align + Classify"),
                 )
@@ -1630,7 +1656,8 @@ def run_pipeline(
                 _fos_taxa, _fos_ev = filter_fossil_taxa_for_sample(
                     _fossil_records, sample.get("site_name"), sample.get("age_BP")
                 ) if _fossil_records else (None, [])
-                sample_result = run_metagenome_pipeline(
+                sample_result = run_sample_align_classify(
+                    sample, align_classify_cfg,
                     fastq_r1=sample.get("r1_path") or None,
                     fastq_r2=sample.get("r2_path") or None,
                     bam=sample.get("bam_path") or None,
@@ -1638,82 +1665,16 @@ def run_pipeline(
                     taxid_file=sample.get("taxid_file") or None,
                     from_stage=sample.get("from_stage") or None,
                     maf_path=sample.get("maf_path") or None,
-                    preprocess_tool=preprocess_tool,
-                    min_length=min_length,
-                    dedup=dedup,
-                    adapter_check=adapter_check,
                     poly_g_trim=sample_poly_g,
                     sample_id=lib_id,
                     outdir=outdir,
-                    kraken_db=kraken_db,
-                    screener=screener,
-                    min_kraken_reads=min_kraken_reads,
-                    min_kraken_unique_kmers=min_kraken_unique_kmers,
-                    max_kraken_dup_rate=max_kraken_dup_rate,
-                    nodes_path=nodes_path,
-                    blast_db_dir=blast_db_dir,
                     last_db_prefix=db_prefix,
                     skip_build_if_exists=_skip_build_if_exists,
-                    custom_ref_fastas=custom_ref_fastas or [],
-                    max_seed_rank=max_seed_rank,
-                    max_seqs_per_taxon=max_seqs_per_taxon,
-                    chunked_db=chunked_db,
-                    chunked_db_rank=chunked_db_rank,
-                    parallel_chunks=parallel_chunks,
-                    chunk_timeout_sec=chunk_timeout_sec,
-                    keep_chunk_mafs=keep_chunk_mafs,
-                    ref_scope=ref_scope,
-                    curate_refs=curate_refs,
-                    max_ref_n_fraction=max_ref_n_fraction,
-                    dedup_similarity=dedup_similarity,
-                    nt_index_path=nt_index_path,
-                    custom_ref_taxid_map=custom_ref_taxid_map,
-                    last_train_file=last_train_file,
-                    last_min_score=last_min_score,
-                    last_m=last_m,
                     last_threads=last_threads,
-                    max_hsps=max_hsps,
-                    ref_mode=ref_mode,
-                    mode=mode,
-                    evalue=evalue,
-                    max_target_seqs=max_target_seqs,
-                    chunk_size=chunk_size,
                     threads=threads,
-                    resume=resume,
-                    taxonomy_tsv=taxonomy_tsv,
-                    names_path=names_path,
-                    root_taxid=root_taxid,
-                    sample_sheet=sample_sheet,
-                    regional_taxa=regional_taxa,
-                    config=config,
                     lca_overrides=lca_overrides,
-                    em_iterations=em_iterations,
-                    dirichlet_alpha=dirichlet_alpha,
-                    damage_weight=damage_weight,
-                    no_deconvolve=no_deconvolve,
-                    yes=yes,
-                    no_supplementary_report=no_supplementary_report,
-                    simulation=simulation,
-                    sim_nt_index=sim_nt_index,
-                    sim_manifest=sim_manifest,
-                    sim_min_resolution_fraction=sim_min_resolution_fraction,
-                    sim_metadata_file=sim_metadata_file,
-                    no_damage_plots=no_damage_plots,
-                    damage_plots_top_n=damage_plots_top_n,
-                    damage_plots_max_tier=damage_plots_max_tier,
-                    max_viewer_reads=max_viewer_reads,
-                    no_viewer=no_viewer,
-                    sqlite_viewer=sqlite_viewer,
                     fossil_taxa_override=_fos_taxa if _fos_taxa else None,
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
-                    uniqueness_index=uniqueness_index,
-                    no_uniweight=no_uniweight,
-                    track_dropped_reads=track_dropped_reads,
-                    use_mini_db=use_mini_db,
-                    max_clade_seqs_per_taxon=max_clade_seqs_per_taxon,
-                    max_clade_db_mb=max_clade_db_mb,
-                    mini_db_timeout_min=mini_db_timeout_min,
-                    max_parallel_mini_dbs=max_parallel_mini_dbs,
                     verbose=verbose,
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Full pipeline"),
                 )

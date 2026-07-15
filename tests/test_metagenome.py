@@ -1036,6 +1036,47 @@ class TestBatchMetagenomePipeline:
         assert second_call_kwargs.get("from_stage") == "align"
         assert third_call_kwargs.get("from_stage")  == "align"
 
+    def test_sequential_phase3_failure_is_collected_and_raised(
+        self, tmp_path, monkeypatch
+    ):
+        """Pipeline/TUI unification Phase D.1: with default threads=16/
+        threads_per_sample=16, _n_parallel is 1 (the sequential fallback,
+        no ThreadPoolExecutor) -- _run_one's (sample_id, exception) return
+        was previously discarded there, so a Phase-3 sample failure was
+        printed but never collected into errors/never raised, unlike the
+        concurrent branch. A fully-sequential run could silently exit 0
+        despite every sample failing. Confirms the fix: this must now raise,
+        matching the concurrent branch's existing behavior."""
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+        s2 = self._sample(tmp_path, "s2", "g1")
+
+        screen_mock = MagicMock(side_effect=[
+            self._screening_result(s1["query"], {"9999"}),
+            self._screening_result(s2["query"], {"55153"}),
+        ])
+
+        def _pipeline_side_effect(**kwargs):
+            if kwargs.get("from_stage") == "align":
+                raise RuntimeError("simulated Phase 3 failure")
+            return {}
+
+        pipeline_mock = MagicMock(side_effect=_pipeline_side_effect)
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        with pytest.raises(RuntimeError, match="simulated Phase 3 failure"):
+            run_batch_metagenome_pipeline(
+                samples=[s1, s2],
+                shared_db_outdir=str(tmp_path / "shared_dbs"),
+                nodes_path=nodes,
+                blast_db_dir="/fake/blast",
+                verbose=False,
+                # defaults: threads=16, threads_per_sample=16 -> _n_parallel=1
+                # (the sequential branch this test specifically targets)
+            )
+
     # ── taxid union ───────────────────────────────────────────────────────────
 
     def test_taxid_union_written_to_file(
@@ -3281,3 +3322,120 @@ class TestAutoDiscoverUniqWeightIndex:
     def test_returns_none_when_neither_given(self):
         from fillet.metagenome import _auto_discover_uniweight_index
         assert _auto_discover_uniweight_index() is None
+
+
+class TestAlignClassifyConfigAndAdapter:
+    """Pipeline/TUI unification Phase D.1: AlignClassifyConfig + run_sample_
+    align_classify() collapse the ~55-60-kwarg run_metagenome_pipeline(...)
+    call that used to be independently duplicated at every per-sample
+    align+classify call site (run_pipeline's Phase 3 loop and legacy
+    per-library loop in batch.py; run_batch_metagenome_pipeline's group-DB-
+    build and Phase 3 _run_one in this file) into one shared config object
+    + one thin adapter -- that triplication was a real drift risk (the same
+    class of bug as this project's em_coherence_lift/lca_too_broad cross-
+    file categorization mismatch), not just verbose."""
+
+    def test_config_and_adapter_signatures_are_disjoint_and_valid(self):
+        """Every AlignClassifyConfig field and every run_sample_align_
+        classify explicit parameter must be a real run_metagenome_pipeline
+        parameter name, with zero overlap between the two (a param can't be
+        both a shared-config field AND an explicit adapter arg -- that would
+        make **kwargs collide with a duplicate-keyword TypeError)."""
+        import dataclasses
+        import inspect
+        from fillet.metagenome import (
+            AlignClassifyConfig, run_sample_align_classify, run_metagenome_pipeline,
+        )
+
+        cfg_fields = {f.name for f in dataclasses.fields(AlignClassifyConfig)}
+        adapter_sig = inspect.signature(run_sample_align_classify)
+        adapter_explicit = {n for n in adapter_sig.parameters if n not in ("sample", "cfg")}
+        rmp_params = set(inspect.signature(run_metagenome_pipeline).parameters.keys())
+
+        assert cfg_fields & adapter_explicit == set(), (
+            f"AlignClassifyConfig fields and adapter explicit params must be disjoint, "
+            f"found overlap: {cfg_fields & adapter_explicit}"
+        )
+        not_real = (cfg_fields | adapter_explicit) - rmp_params
+        assert not_real == set(), (
+            f"AlignClassifyConfig/adapter reference param(s) that don't exist on "
+            f"run_metagenome_pipeline: {not_real}"
+        )
+
+    def test_adapter_forwards_every_config_field_unmodified(self):
+        from unittest.mock import patch
+        import fillet.metagenome as mm
+        from fillet.metagenome import AlignClassifyConfig, run_sample_align_classify
+
+        captured = {}
+
+        def fake(**kwargs):
+            captured.update(kwargs)
+            return {"ok": True}
+
+        cfg = AlignClassifyConfig(nodes_path="n.dmp", evalue="1e-99", chunked_db=False)
+        with patch.object(mm, "run_metagenome_pipeline", fake):
+            result = run_sample_align_classify(
+                {"library_id": "L1"}, cfg,
+                query="q.fasta", sample_id="L1", outdir="/tmp/out",
+                last_db_prefix="/tmp/db", threads=4,
+            )
+        assert result == {"ok": True}
+        assert captured["nodes_path"] == "n.dmp"
+        assert captured["evalue"] == "1e-99"
+        assert captured["chunked_db"] is False
+        # Every config field must reach run_metagenome_pipeline, not just a
+        # cherry-picked subset -- this is the actual point of the adapter.
+        import dataclasses
+        for f in dataclasses.fields(cfg):
+            assert f.name in captured, f"config field {f.name!r} never reached run_metagenome_pipeline"
+
+    def test_adapter_forwards_explicit_per_call_args(self):
+        from unittest.mock import patch
+        import fillet.metagenome as mm
+        from fillet.metagenome import AlignClassifyConfig, run_sample_align_classify
+
+        captured = {}
+
+        def fake(**kwargs):
+            captured.update(kwargs)
+            return {"ok": True}
+
+        cfg = AlignClassifyConfig()
+        with patch.object(mm, "run_metagenome_pipeline", fake):
+            run_sample_align_classify(
+                {"library_id": "L1"}, cfg,
+                query="q.fasta", sample_id="L1", outdir="/tmp/out",
+                last_db_prefix="/tmp/db", threads=4,
+                from_stage="align", maf_path="/tmp/x.maf", taxid_file="/tmp/t.txt",
+                lca_overrides={"min_composite_authenticity": 0.2},
+                fossil_taxa_override=["9606"], fos_evidence_texts_override=["evidence"],
+            )
+        assert captured["from_stage"] == "align"
+        assert captured["maf_path"] == "/tmp/x.maf"
+        assert captured["taxid_file"] == "/tmp/t.txt"
+        assert captured["lca_overrides"] == {"min_composite_authenticity": 0.2}
+        assert captured["fossil_taxa_override"] == ["9606"]
+        assert captured["fos_evidence_texts_override"] == ["evidence"]
+
+    def test_config_is_frozen(self):
+        from fillet.metagenome import AlignClassifyConfig
+        import dataclasses
+
+        cfg = AlignClassifyConfig(nodes_path="n.dmp")
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            cfg.nodes_path = "other.dmp"
+
+    def test_dataclasses_replace_overrides_a_single_field(self):
+        """batch.py's Phase 3 uses dataclasses.replace(align_classify_cfg,
+        kraken_db=None) to get a 'screening already done' variant of the
+        shared config without duplicating all other fields -- confirm this
+        actually produces an independent, correctly-overridden copy."""
+        from fillet.metagenome import AlignClassifyConfig
+        import dataclasses
+
+        cfg = AlignClassifyConfig(nodes_path="n.dmp", kraken_db="/data/krakendb")
+        cfg2 = dataclasses.replace(cfg, kraken_db=None)
+        assert cfg2.kraken_db is None
+        assert cfg2.nodes_path == "n.dmp"
+        assert cfg.kraken_db == "/data/krakendb"  # original untouched
