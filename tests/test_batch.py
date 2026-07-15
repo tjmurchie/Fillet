@@ -1870,6 +1870,84 @@ class TestBuildSharedDbResumeStillChecksUniqWeight:
         mock_build_last_db.assert_not_called()
         mock_uq.assert_called_once()              # but DOES attempt the missing UniqWeight build
 
+    def test_existing_invalid_uniqweight_index_gets_rebuilt(self, tmp_path):
+        """Real production incident (Phase 10, Patagonia project, 2026-07-15):
+        a `.uniqueness.db` left behind by a killed mid-write build failed to
+        even open ("attempt to write a readonly database"), yet the file
+        still EXISTED on disk. A bare existence check would silently trust it
+        and skip straight to classification with UniqWeight actually inert --
+        must instead detect the failed load, delete the broken file, and
+        rebuild from scratch."""
+        from fillet.batch import _build_shared_db
+
+        prefix = self._make_existing_db(tmp_path)
+        uq_path = tmp_path / "shared" / "batch_shared.uniqueness.db"
+        uq_path.write_bytes(b"not a real sqlite file")
+        journal_path = tmp_path / "shared" / "batch_shared.uniqueness.db-journal"
+        journal_path.write_bytes(b"leftover rollback journal")
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted") as mock_extract, \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db, \
+             patch("fillet.builddb.build_uniqueness_index") as mock_uq, \
+             patch("fillet.builddb.extract_uniweight_scope",
+                   return_value=(1, 1, 100)), \
+             patch("fillet.builddb.load_uniqueness_index") as mock_load, \
+             patch("fillet.builddb.read_uniqueness_meta",
+                   return_value={"variant": "order_diversity", "diversity_rank": "order", "n_rows": 1}):
+            # First call (validating the existing file) fails to load; second
+            # call (after the rebuild) succeeds -- matches load_uniqueness_index's
+            # real behavior of returning None for an unreadable/corrupt file.
+            mock_load.side_effect = [None, MagicMock()]
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=None,
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=False,
+                no_uniweight=False,
+            )
+
+        mock_extract.assert_not_called()
+        mock_build_last_db.assert_not_called()
+        mock_uq.assert_called_once()   # the broken index was NOT silently trusted
+        assert not journal_path.exists(), "leftover rollback journal must be cleared before rebuilding"
+
+    def test_existing_valid_uniqweight_index_is_reused_without_rebuild(self, tmp_path):
+        """The counterpart to the corruption case above: a genuinely valid
+        existing index must NOT be rebuilt (this is the whole point of the
+        resume fast path -- rebuilding UniqWeight every single resume would
+        defeat it)."""
+        from fillet.batch import _build_shared_db
+
+        prefix = self._make_existing_db(tmp_path)
+        (tmp_path / "shared" / "batch_shared.uniqueness.db").write_bytes(b"fake-but-validated-via-mock")
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted") as mock_extract, \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db, \
+             patch("fillet.builddb.build_uniqueness_index") as mock_uq, \
+             patch("fillet.builddb.extract_uniweight_scope") as mock_scope, \
+             patch("fillet.builddb.load_uniqueness_index") as mock_load, \
+             patch("fillet.builddb.read_uniqueness_meta",
+                   return_value={"variant": "order_diversity", "diversity_rank": "order", "n_rows": 42}):
+            mock_load.return_value = MagicMock()
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=None,
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=False,
+                no_uniweight=False,
+            )
+
+        mock_extract.assert_not_called()
+        mock_build_last_db.assert_not_called()
+        mock_scope.assert_not_called()   # no scope re-extraction for an already-valid index
+        mock_uq.assert_not_called()      # no rebuild -- the whole point of validating first
+
     def test_force_rebuild_ignores_existing_db_when_skip_build_if_exists_false(self, tmp_path):
         """skip_build_if_exists=False must still force a full rebuild even when
         the LAST DB already exists -- preserves the pre-existing escape hatch,

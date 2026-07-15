@@ -672,7 +672,48 @@ def _build_shared_db(
                 extract_uniweight_scope as _extract_scope,
             )
             _uq_path = shared_db_prefix.parent / (shared_db_prefix.name + ".uniqueness.db")
-            if not _uq_path.exists():
+            # An EXISTING file must still be validated, not just present --
+            # confirmed as a real gap live in production (Phase 10, Patagonia
+            # resume, 2026-07-15): a `.uniqueness.db` left behind by a killed
+            # mid-write build (a `.uniqueness.db-journal` sitting next to it is
+            # the tell) failed to even open ("attempt to write a readonly
+            # database"), yet the OLD bare-existence check here would have
+            # silently trusted it and skipped straight to classification --
+            # exactly the "silently classifying with UniqWeight inert" failure
+            # this project has been burned by before, just one layer deeper
+            # (an unreadable file instead of a readable-but-wrong one).
+            _uq_valid = False
+            _uq_meta: Dict[str, Any] = {}
+            if _uq_path.exists():
+                from .builddb import load_uniqueness_index, read_uniqueness_meta
+                _uq_con = load_uniqueness_index(_uq_path)
+                if _uq_con is not None:
+                    _uq_meta = read_uniqueness_meta(_uq_con)
+                    _uq_con.close()
+                    _uq_valid = _uq_meta.get("variant") == "order_diversity"
+                    if not _uq_valid and verbose:
+                        print(
+                            f"     [UniqWeight] existing index has unexpected variant "
+                            f"{_uq_meta.get('variant')!r} — rebuilding", flush=True,
+                        )
+                elif verbose:
+                    print(
+                        f"     [UniqWeight] existing index at {_uq_path.name} failed "
+                        "validation (likely from an interrupted build) — rebuilding",
+                        flush=True,
+                    )
+                if not _uq_valid:
+                    # Clear the broken file (and any leftover rollback journal)
+                    # so the fresh build below starts from a clean slate.
+                    _uq_path.unlink(missing_ok=True)
+                    Path(str(_uq_path) + "-journal").unlink(missing_ok=True)
+                elif verbose:
+                    print(
+                        f"     UniqWeight index: {_uq_path.name} (existing, validated) "
+                        f"variant={_uq_meta.get('variant')}, rank={_uq_meta.get('diversity_rank')}, "
+                        f"rows={_uq_meta.get('n_rows')}", flush=True,
+                    )
+            if not _uq_valid:
                 _scope_fa = shared_db_prefix.parent / (shared_db_prefix.name + ".uq_scope.fa")
                 _n_in, _n_out, _scope_bytes = _extract_scope(fasta_path, _scope_fa)
                 _scope_gb = _scope_bytes / (1024 ** 3)
