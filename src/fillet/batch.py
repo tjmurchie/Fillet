@@ -399,6 +399,7 @@ def _build_shared_db(
     min_ref_length: int = 300,
     no_uniweight: bool = False,
     ref_mode: str = "full",
+    skip_build_if_exists: bool = True,
     substage_cb=None,  # optional callable(label: str) to update TUI footer substage
 ) -> Dict[str, Any]:
     """Expand taxids from all samples, run kingdom-aware tiered extraction once, build shared lastdb.
@@ -423,214 +424,235 @@ def _build_shared_db(
     fasta_path = shared_db_prefix.parent / (shared_db_prefix.name + ".combined.fa")
     union_taxid_file = shared_db_prefix.parent / "batch_union_taxids.txt"
 
-    if verbose:
-        print()
-        print("  ── Building shared LAST database ──────────────────────────────")
-        print(f"     Seed taxids (union): {len(all_raw_taxids):,}")
-        print(f"     Output prefix:       {shared_db_prefix}", flush=True)
-
     log_buf = _io.StringIO()
     handler = logging.StreamHandler(log_buf)
     logger = logging.getLogger("fillet.builddb")
     logger.addHandler(handler)
 
+    # A resume/restart where the LAST DB index itself already exists (the
+    # expensive multi-hour extraction/filter/curate/build_last_db work) but
+    # UniqWeight's own index hadn't finished building yet (e.g. interrupted
+    # mid-build) must not silently skip UniqWeight -- confirmed as a real gap
+    # live in production (Phase 10, Patagonia project, 2026-07-15): the ONLY
+    # existing skip check was the caller's coarse _db_exists(shared_db_prefix),
+    # which treated "lastdb built" and "lastdb+UniqWeight built" as the same
+    # thing. _lastdb_already_built short-circuits straight to the UniqWeight
+    # section below (idempotent via its own `if not _uq_path.exists()` check)
+    # using the already-on-disk fasta_path, instead of skipping this whole
+    # function -- run_pipeline's own caller now always calls this function.
+    from .metagenome import _db_exists
+    _lastdb_already_built = skip_build_if_exists and _db_exists(shared_db_prefix)
+
     n_expanded = n_nt_seqs = n_custom_seqs = 0
     try:
-        filtered_seeds, n_rank_dropped = filter_seeds_by_rank(
-            all_raw_taxids, str(nodes_path), max_seed_rank
-        )
-        if verbose and n_rank_dropped:
-            print(f"     Rank filter ({max_seed_rank}): dropped {n_rank_dropped:,} high-rank seeds, "
-                  f"{len(filtered_seeds):,} remaining", flush=True)
-        expanded = expand_taxids(filtered_seeds, str(nodes_path))
-        n_expanded = len(expanded)
-        if verbose:
-            print(f"     After expansion:     {n_expanded:,}", flush=True)
-
-        _effective_cap: Optional[int] = max_seqs_per_taxon  # tracks the cap actually used
-        # Accumulates {accession: subtype} across extraction so curation can apply
-        # the correct per-subtype length floor (e.g. barcode markers) instead of
-        # one blanket cutoff. Declared here (not inside the branch below) so it's
-        # always defined by the time curate_extracted_fasta is called further down,
-        # even when the branch below is skipped (empty taxid set).
-        _subtype_map: Dict[str, str] = {}
-
-        if blast_db_dir and expanded:
-            taxon_kingdoms = build_taxon_kingdom_map_from_nodes(expanded, str(nodes_path))
+        if _lastdb_already_built:
             if verbose:
-                from collections import Counter as _Counter
-                _kc = _Counter(taxon_kingdoms.values())
-                print(f"     Kingdom map ({ref_mode}): "
-                      + ", ".join(f"{k}={v:,}" for k, v in sorted(_kc.items())), flush=True)
-
-            _nt_index_path = Path(str(blast_db_dir)) / "nt_accession_index.tsv.gz"
-            if not _nt_index_path.exists():
-                _nt_index_path = None
-
-            # Proactively suggest a per-taxon cap BEFORE extraction when none was
-            # given, matching run_metagenome_pipeline()'s own non-chunked-DB path
-            # (suggest_max_seqs_per_taxon) instead of always extracting fully
-            # uncapped first and only reactively re-extracting if the result
-            # would need >90% of RAM (below) -- avoids ever materializing an
-            # oversized intermediate FASTA for a very large taxid set. The
-            # reactive check stays in place as a safety net: this estimate runs
-            # before any sequences are pulled (conservative per its own
-            # docstring), while the reactive check uses the ACTUAL resulting
-            # FASTA size and can still tighten the cap further in the rare case
-            # this estimate wasn't conservative enough.
-            _eff_max_seqs = max_seqs_per_taxon
-            if _eff_max_seqs is None and n_expanded > 0:
-                from .builddb import suggest_max_seqs_per_taxon
-                _avail_gb_pre = _available_ram_gb()
-                _eff_max_seqs = suggest_max_seqs_per_taxon(n_expanded, _avail_gb_pre)
-                if _eff_max_seqs is not None:
-                    _effective_cap = _eff_max_seqs
-                    if verbose:
-                        print(
-                            f"     Memory auto-cap: {_avail_gb_pre:.0f} GB available → "
-                            f"max {_eff_max_seqs:,} seqs/taxon "
-                            f"(override with --max-seqs-per-taxon)", flush=True,
-                        )
-
+                print()
+                print("  \u2500\u2500 Shared LAST database already built \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
+                print(f"     Output prefix:       {shared_db_prefix}")
+                print("     Skipping extraction/curation/lastdb build; "
+                      "checking UniqWeight index ...", flush=True)
+        else:
             if verbose:
-                print("     Extracting tier-sorted references (this is the slow step) ...", flush=True)
-            if substage_cb:
-                # Real step count varies with which optional sub-builds run: extract
-                # + lastdb + barcode always happen here, +1 more when UniqWeight is
-                # on. A stale hardcoded total previously made the footer's DB-build
-                # bar hit "100%" a full step early (right as barcode building
-                # started) and sit there through the rest of the build.
-                _expected_db_steps = 3 + (0 if no_uniweight else 1)
-                substage_cb("Extracting tier-sorted references",
-                            [str(fasta_path), str(fasta_path.with_suffix(".tmp"))],
-                            total=_expected_db_steps)
-
-            n_nt_seqs, _dark_taxids = extract_sequences_tier_sorted(
-                taxids=expanded,
-                blast_db_dir=str(blast_db_dir),
-                output_fasta=fasta_path,
-                ref_mode=ref_mode,
-                max_seqs_per_taxon=_eff_max_seqs,
-                verbose=False,
-                index_path=_nt_index_path,
-                taxon_kingdoms=taxon_kingdoms,
-                subtype_out=_subtype_map,
+                print()
+                print("  ── Building shared LAST database ──────────────────────────────")
+                print(f"     Seed taxids (union): {len(all_raw_taxids):,}")
+                print(f"     Output prefix:       {shared_db_prefix}", flush=True)
+            filtered_seeds, n_rank_dropped = filter_seeds_by_rank(
+                all_raw_taxids, str(nodes_path), max_seed_rank
             )
+            if verbose and n_rank_dropped:
+                print(f"     Rank filter ({max_seed_rank}): dropped {n_rank_dropped:,} high-rank seeds, "
+                      f"{len(filtered_seeds):,} remaining", flush=True)
+            expanded = expand_taxids(filtered_seeds, str(nodes_path))
+            n_expanded = len(expanded)
+            if verbose:
+                print(f"     After expansion:     {n_expanded:,}", flush=True)
 
-            # Kingdom-aware tiering already excludes eukaryote nuclear chromosomes
-            # (organelle genomes + barcode markers only) and caps bacteria/archaea to
-            # complete genomes, so the FASTA is far smaller than the old flat extraction
-            # ever produced. Kept as a safety net in case a huge bacteria-heavy taxid set
-            # still exceeds lastdb's RAM budget.
-            if n_nt_seqs > 0 and max_seqs_per_taxon is None:
-                fasta_bytes = fasta_path.stat().st_size
-                need_gb = estimate_lastdb_memory_gb(fasta_bytes)
-                avail_gb = _available_ram_gb()
-                if need_gb > avail_gb * 0.90:
-                    avg_seq_bytes = fasta_bytes / n_nt_seqs
-                    target_bytes = (avail_gb * 0.40 / 9.0) * (1024 ** 3)
-                    auto_cap = max(1, int(target_bytes / avg_seq_bytes / n_expanded))
+            _effective_cap: Optional[int] = max_seqs_per_taxon  # tracks the cap actually used
+            # Accumulates {accession: subtype} across extraction so curation can apply
+            # the correct per-subtype length floor (e.g. barcode markers) instead of
+            # one blanket cutoff. Declared here (not inside the branch below) so it's
+            # always defined by the time curate_extracted_fasta is called further down,
+            # even when the branch below is skipped (empty taxid set).
+            _subtype_map: Dict[str, str] = {}
+
+            if blast_db_dir and expanded:
+                taxon_kingdoms = build_taxon_kingdom_map_from_nodes(expanded, str(nodes_path))
+                if verbose:
+                    from collections import Counter as _Counter
+                    _kc = _Counter(taxon_kingdoms.values())
+                    print(f"     Kingdom map ({ref_mode}): "
+                          + ", ".join(f"{k}={v:,}" for k, v in sorted(_kc.items())), flush=True)
+
+                _nt_index_path = Path(str(blast_db_dir)) / "nt_accession_index.tsv.gz"
+                if not _nt_index_path.exists():
+                    _nt_index_path = None
+
+                # Proactively suggest a per-taxon cap BEFORE extraction when none was
+                # given, matching run_metagenome_pipeline()'s own non-chunked-DB path
+                # (suggest_max_seqs_per_taxon) instead of always extracting fully
+                # uncapped first and only reactively re-extracting if the result
+                # would need >90% of RAM (below) -- avoids ever materializing an
+                # oversized intermediate FASTA for a very large taxid set. The
+                # reactive check stays in place as a safety net: this estimate runs
+                # before any sequences are pulled (conservative per its own
+                # docstring), while the reactive check uses the ACTUAL resulting
+                # FASTA size and can still tighten the cap further in the rare case
+                # this estimate wasn't conservative enough.
+                _eff_max_seqs = max_seqs_per_taxon
+                if _eff_max_seqs is None and n_expanded > 0:
+                    from .builddb import suggest_max_seqs_per_taxon
+                    _avail_gb_pre = _available_ram_gb()
+                    _eff_max_seqs = suggest_max_seqs_per_taxon(n_expanded, _avail_gb_pre)
+                    if _eff_max_seqs is not None:
+                        _effective_cap = _eff_max_seqs
+                        if verbose:
+                            print(
+                                f"     Memory auto-cap: {_avail_gb_pre:.0f} GB available → "
+                                f"max {_eff_max_seqs:,} seqs/taxon "
+                                f"(override with --max-seqs-per-taxon)", flush=True,
+                            )
+
+                if verbose:
+                    print("     Extracting tier-sorted references (this is the slow step) ...", flush=True)
+                if substage_cb:
+                    # Real step count varies with which optional sub-builds run: extract
+                    # + lastdb + barcode always happen here, +1 more when UniqWeight is
+                    # on. A stale hardcoded total previously made the footer's DB-build
+                    # bar hit "100%" a full step early (right as barcode building
+                    # started) and sit there through the rest of the build.
+                    _expected_db_steps = 3 + (0 if no_uniweight else 1)
+                    substage_cb("Extracting tier-sorted references",
+                                [str(fasta_path), str(fasta_path.with_suffix(".tmp"))],
+                                total=_expected_db_steps)
+
+                n_nt_seqs, _dark_taxids = extract_sequences_tier_sorted(
+                    taxids=expanded,
+                    blast_db_dir=str(blast_db_dir),
+                    output_fasta=fasta_path,
+                    ref_mode=ref_mode,
+                    max_seqs_per_taxon=_eff_max_seqs,
+                    verbose=False,
+                    index_path=_nt_index_path,
+                    taxon_kingdoms=taxon_kingdoms,
+                    subtype_out=_subtype_map,
+                )
+
+                # Kingdom-aware tiering already excludes eukaryote nuclear chromosomes
+                # (organelle genomes + barcode markers only) and caps bacteria/archaea to
+                # complete genomes, so the FASTA is far smaller than the old flat extraction
+                # ever produced. Kept as a safety net in case a huge bacteria-heavy taxid set
+                # still exceeds lastdb's RAM budget.
+                if n_nt_seqs > 0 and max_seqs_per_taxon is None:
+                    fasta_bytes = fasta_path.stat().st_size
+                    need_gb = estimate_lastdb_memory_gb(fasta_bytes)
+                    avail_gb = _available_ram_gb()
+                    if need_gb > avail_gb * 0.90:
+                        avg_seq_bytes = fasta_bytes / n_nt_seqs
+                        target_bytes = (avail_gb * 0.40 / 9.0) * (1024 ** 3)
+                        auto_cap = max(1, int(target_bytes / avg_seq_bytes / n_expanded))
+                        if verbose:
+                            print(
+                                f"     WARNING: FASTA is {fasta_bytes / (1024**3):.0f} GB — lastdb "
+                                f"would need ~{need_gb:.0f} GB RAM (only {avail_gb:.0f} GB available).",
+                                flush=True,
+                            )
+                            print(
+                                f"     Auto-capping to {auto_cap} seqs/taxon and re-extracting ...",
+                                flush=True,
+                            )
+                        fasta_path.unlink()
+                        # This re-extraction selects an entirely different (smaller)
+                        # accession subset than the discarded first attempt -- reset
+                        # the subtype map rather than accumulating stale entries.
+                        _subtype_map.clear()
+                        n_nt_seqs, _dark_taxids = extract_sequences_tier_sorted(
+                            taxids=expanded,
+                            blast_db_dir=str(blast_db_dir),
+                            output_fasta=fasta_path,
+                            ref_mode=ref_mode,
+                            max_seqs_per_taxon=auto_cap,
+                            verbose=False,
+                            index_path=_nt_index_path,
+                            taxon_kingdoms=taxon_kingdoms,
+                            subtype_out=_subtype_map,
+                        )
+                        _effective_cap = auto_cap
+
+                # Phase C quality filters: N-content, adapter contamination, low-complexity.
+                # Applied after extraction (streaming, low-memory safe for large FASTAs).
+                if n_nt_seqs > 0 and fasta_path.exists() and fasta_path.stat().st_size > 0:
+                    if substage_cb:
+                        substage_cb("Filtering references (adapter/low-complexity contamination)",
+                                    [str(fasta_path)], total=_expected_db_steps)
+                    _qf_stats = filter_reference_sequences(fasta_path, verbose=False)
+                    n_nt_seqs = _qf_stats["n_out"]
                     if verbose:
                         print(
-                            f"     WARNING: FASTA is {fasta_bytes / (1024**3):.0f} GB — lastdb "
-                            f"would need ~{need_gb:.0f} GB RAM (only {avail_gb:.0f} GB available).",
+                            f"     Reference QC: {_qf_stats['n_in']:,} → {_qf_stats['n_out']:,} sequences "
+                            f"({_qf_stats['n_removed_adapter']:,} adapter-contaminated, "
+                            f"{_qf_stats['n_removed_complexity']:,} low-complexity, "
+                            f"{_qf_stats['n_removed_n']:,} N-heavy removed)",
                             flush=True,
                         )
-                        print(
-                            f"     Auto-capping to {auto_cap} seqs/taxon and re-extracting ...",
-                            flush=True,
-                        )
-                    fasta_path.unlink()
-                    # This re-extraction selects an entirely different (smaller)
-                    # accession subset than the discarded first attempt -- reset
-                    # the subtype map rather than accumulating stale entries.
-                    _subtype_map.clear()
-                    n_nt_seqs, _dark_taxids = extract_sequences_tier_sorted(
-                        taxids=expanded,
-                        blast_db_dir=str(blast_db_dir),
-                        output_fasta=fasta_path,
-                        ref_mode=ref_mode,
-                        max_seqs_per_taxon=auto_cap,
-                        verbose=False,
-                        index_path=_nt_index_path,
-                        taxon_kingdoms=taxon_kingdoms,
-                        subtype_out=_subtype_map,
-                    )
-                    _effective_cap = auto_cap
+            else:
+                fasta_path.write_text("", encoding="utf-8")
 
-            # Phase C quality filters: N-content, adapter contamination, low-complexity.
-            # Applied after extraction (streaming, low-memory safe for large FASTAs).
-            if n_nt_seqs > 0 and fasta_path.exists() and fasta_path.stat().st_size > 0:
-                if substage_cb:
-                    substage_cb("Filtering references (adapter/low-complexity contamination)",
-                                [str(fasta_path)], total=_expected_db_steps)
-                _qf_stats = filter_reference_sequences(fasta_path, verbose=False)
-                n_nt_seqs = _qf_stats["n_out"]
+            if custom_ref_fastas:
+                from .metagenome import _append_fasta
+                for ref in custom_ref_fastas:
+                    n_custom_seqs += _append_fasta(ref, fasta_path)
+
+            if verbose:
+                print(f"     NT sequences:        {n_nt_seqs:,}", flush=True)
+
+            # Curate: dedup + remove short sequences and XR_/NR_ predicted ncRNA (e.g. U6
+            # snRNA at 107 bp) that cause spurious cross-eukaryote hits. Runs after the
+            # tier-sorted extraction + adapter/low-complexity filtering above.
+            if fasta_path.exists() and fasta_path.stat().st_size > 0:
+                from .builddb import curate_extracted_fasta
+                _curate_stats = curate_extracted_fasta(
+                    fasta_path=fasta_path,
+                    min_length=min_ref_length,
+                    filter_xr=True,
+                    verbose=verbose,
+                    subtype_by_accession=_subtype_map,
+                    # 200bp matches RefModeConfig.min_length_barcode's default
+                    # (confirmed universal across every shipped ref_mode preset --
+                    # none override it), i.e. the same floor select_accessions_by_tier
+                    # already used when it originally admitted these barcode sequences.
+                    min_length_barcode=200,
+                )
                 if verbose:
                     print(
-                        f"     Reference QC: {_qf_stats['n_in']:,} → {_qf_stats['n_out']:,} sequences "
-                        f"({_qf_stats['n_removed_adapter']:,} adapter-contaminated, "
-                        f"{_qf_stats['n_removed_complexity']:,} low-complexity, "
-                        f"{_qf_stats['n_removed_n']:,} N-heavy removed)",
+                        f"     Curation: {_curate_stats['n_in']:,} → {_curate_stats['n_out']:,} sequences "
+                        f"({_curate_stats['n_removed_length']:,} short, "
+                        f"{_curate_stats.get('n_removed_xr', 0):,} predicted (XR_/XM_), "
+                        f"{_curate_stats['n_removed_dup']:,} dupes removed)",
                         flush=True,
                     )
-        else:
-            fasta_path.write_text("", encoding="utf-8")
+                n_nt_seqs = _curate_stats["n_out"]
 
-        if custom_ref_fastas:
-            from .metagenome import _append_fasta
-            for ref in custom_ref_fastas:
-                n_custom_seqs += _append_fasta(ref, fasta_path)
-
-        if verbose:
-            print(f"     NT sequences:        {n_nt_seqs:,}", flush=True)
-
-        # Curate: dedup + remove short sequences and XR_/NR_ predicted ncRNA (e.g. U6
-        # snRNA at 107 bp) that cause spurious cross-eukaryote hits. Runs after the
-        # tier-sorted extraction + adapter/low-complexity filtering above.
-        if fasta_path.exists() and fasta_path.stat().st_size > 0:
-            from .builddb import curate_extracted_fasta
-            _curate_stats = curate_extracted_fasta(
-                fasta_path=fasta_path,
-                min_length=min_ref_length,
-                filter_xr=True,
-                verbose=verbose,
-                subtype_by_accession=_subtype_map,
-                # 200bp matches RefModeConfig.min_length_barcode's default
-                # (confirmed universal across every shipped ref_mode preset --
-                # none override it), i.e. the same floor select_accessions_by_tier
-                # already used when it originally admitted these barcode sequences.
-                min_length_barcode=200,
-            )
             if verbose:
-                print(
-                    f"     Curation: {_curate_stats['n_in']:,} → {_curate_stats['n_out']:,} sequences "
-                    f"({_curate_stats['n_removed_length']:,} short, "
-                    f"{_curate_stats.get('n_removed_xr', 0):,} predicted (XR_/XM_), "
-                    f"{_curate_stats['n_removed_dup']:,} dupes removed)",
-                    flush=True,
-                )
-            n_nt_seqs = _curate_stats["n_out"]
+                print("     Building lastdb index ...", flush=True)
+            if substage_cb:
+                # lastdb writes these index files (not the combined.fa) — watch their
+                # combined size so the footer moves during indexing.
+                _lastdb_exts = (".suf", ".bck", ".tis", ".sds", ".ssp", ".des", ".prj")
+                substage_cb("Building lastdb index ...",
+                            [str(shared_db_prefix) + e for e in _lastdb_exts])
 
-        if verbose:
-            print("     Building lastdb index ...", flush=True)
-        if substage_cb:
-            # lastdb writes these index files (not the combined.fa) — watch their
-            # combined size so the footer moves during indexing.
-            _lastdb_exts = (".suf", ".bck", ".tis", ".sds", ".ssp", ".des", ".prj")
-            substage_cb("Building lastdb index ...",
-                        [str(shared_db_prefix) + e for e in _lastdb_exts])
-
-        # Cap lastdb threads at 16 — lastdb's suffix array sort does not scale
-        # beyond ~16 threads and can stall indefinitely with 100 threads due to
-        # memory bandwidth contention on large (>100 GB) databases.
-        _lastdb_threads = min(threads, 16)
-        build_last_db(
-            input_fasta=fasta_path,
-            output_prefix=shared_db_prefix,
-            threads=_lastdb_threads,
-            verbose=False,
-        )
+            # Cap lastdb threads at 16 — lastdb's suffix array sort does not scale
+            # beyond ~16 threads and can stall indefinitely with 100 threads due to
+            # memory bandwidth contention on large (>100 GB) databases.
+            _lastdb_threads = min(threads, 16)
+            build_last_db(
+                input_fasta=fasta_path,
+                output_prefix=shared_db_prefix,
+                threads=_lastdb_threads,
+                verbose=False,
+            )
 
         # Build the order-diversity UniqWeight index so per-sample
         # run_metagenome_pipeline() calls find it automatically at
@@ -1395,30 +1417,35 @@ def run_pipeline(
         if tracker:
             tracker.start_step("Build shared LAST DB")
 
-        if skip_build_if_exists and _db_exists(shared_db_prefix):
-            if verbose:
-                print(f"\n  Shared LAST DB already exists — skipping build: {shared_db_prefix}")
-            db_build_result: Dict[str, Any] = {"shared_db_prefix": str(shared_db_prefix)}
-        else:
+        # _build_shared_db() is now ALWAYS called (not skipped entirely when the
+        # LAST DB already exists) -- it has its own internal, finer-grained
+        # _lastdb_already_built fast path that reuses the on-disk LAST DB but
+        # still checks/builds the UniqWeight index if that hadn't finished yet.
+        # A coarse "skip the whole function" shortcut here would silently leave
+        # UniqWeight permanently unbuilt on any resume/restart where the LAST DB
+        # happened to already exist -- confirmed as a real gap live in production
+        # (Phase 10, Patagonia project, 2026-07-15).
+        if not (skip_build_if_exists and _db_exists(shared_db_prefix)):
             if not blast_db_dir and not custom_ref_fastas:
                 display.stop()
                 _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                 raise ValueError("--blast-db-dir or --custom-ref-fasta is required to build the LAST database")
-            db_build_result = _build_shared_db(
-                all_raw_taxids=all_raw_taxids,
-                nodes_path=nodes_path,
-                blast_db_dir=blast_db_dir,
-                custom_ref_fastas=custom_ref_fastas,
-                shared_db_prefix=shared_db_prefix,
-                threads=threads,
-                verbose=verbose,
-                max_seed_rank=max_seed_rank,
-                max_seqs_per_taxon=max_seqs_per_taxon,
-                min_ref_length=min_ref_length,
-                no_uniweight=no_uniweight,
-                ref_mode=ref_mode,
-                substage_cb=functools.partial(_bench_substage_cb, display, tracker),
-            )
+        db_build_result = _build_shared_db(
+            all_raw_taxids=all_raw_taxids,
+            nodes_path=nodes_path,
+            blast_db_dir=blast_db_dir,
+            custom_ref_fastas=custom_ref_fastas,
+            shared_db_prefix=shared_db_prefix,
+            threads=threads,
+            verbose=verbose,
+            max_seed_rank=max_seed_rank,
+            max_seqs_per_taxon=max_seqs_per_taxon,
+            min_ref_length=min_ref_length,
+            no_uniweight=no_uniweight,
+            ref_mode=ref_mode,
+            skip_build_if_exists=skip_build_if_exists,
+            substage_cb=functools.partial(_bench_substage_cb, display, tracker),
+        )
 
         if tracker:
             _db_prefix = Path(db_build_result["shared_db_prefix"])

@@ -1780,6 +1780,177 @@ class TestBuildSharedDbProactiveMemoryCap:
         assert "Memory auto-cap" in captured.out
 
 
+class TestBuildSharedDbResumeStillChecksUniqWeight:
+    """Real production incident (Phase 10, Patagonia project, 2026-07-15): a
+    resume/restart where the LAST DB (.suf etc.) already existed but
+    UniqWeight's own index hadn't finished building yet (interrupted mid-build)
+    used to silently skip UniqWeight forever -- the ONLY existing skip check
+    was the caller's coarse _db_exists(shared_db_prefix), treating "lastdb
+    built" and "lastdb+UniqWeight built" as the same thing. _build_shared_db
+    must now internally distinguish these: skip the expensive extraction/
+    curation/lastdb-build steps when the LAST DB already exists, but still
+    check/build the UniqWeight index if it's missing."""
+
+    def _nodes(self, tmp_path):
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        return nodes
+
+    def _make_existing_db(self, tmp_path):
+        """A shared_db_prefix with a real .suf file (so _db_exists() is True)
+        plus the .combined.fa the UniqWeight section reads from -- mirrors
+        exactly what's left on disk after a completed lastdb build."""
+        shared_dir = tmp_path / "shared"
+        shared_dir.mkdir()
+        prefix = shared_dir / "batch_shared"
+        (shared_dir / "batch_shared.suf").write_bytes(b"fake-lastdb-suffix-array")
+        (shared_dir / "batch_shared.combined.fa").write_text(
+            ">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n"
+        )
+        return prefix
+
+    def test_resume_skips_extraction_and_lastdb_build(self, tmp_path):
+        from fillet.batch import _build_shared_db
+
+        prefix = self._make_existing_db(tmp_path)
+        with patch("fillet.builddb.extract_sequences_tier_sorted") as mock_extract, \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db, \
+             patch("fillet.builddb.filter_reference_sequences") as mock_filter, \
+             patch("fillet.builddb.curate_extracted_fasta") as mock_curate, \
+             patch("fillet.builddb.build_uniqueness_index") as mock_uq, \
+             patch("fillet.builddb.extract_uniweight_scope",
+                   return_value=(1, 1, 100)) as mock_scope, \
+             patch("fillet.builddb.load_uniqueness_index") as mock_load, \
+             patch("fillet.builddb.read_uniqueness_meta",
+                   return_value={"variant": "order_diversity", "diversity_rank": "order", "n_rows": 1}):
+            mock_load.return_value.__bool__ = lambda self: True
+            (tmp_path / "shared" / "batch_shared.uniqueness.db").write_bytes(b"")
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=None,          # deliberately absent -- resume must not need it
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=False,
+                no_uniweight=True,          # isolate this test to the resume-skip behavior only
+            )
+
+        mock_extract.assert_not_called()
+        mock_build_last_db.assert_not_called()
+        mock_filter.assert_not_called()
+        mock_curate.assert_not_called()
+
+    def test_resume_still_builds_missing_uniqweight_index(self, tmp_path):
+        from fillet.batch import _build_shared_db
+
+        prefix = self._make_existing_db(tmp_path)
+        # No .uniqueness.db on disk -- this is the exact interrupted-mid-build state.
+        with patch("fillet.builddb.extract_sequences_tier_sorted") as mock_extract, \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db, \
+             patch("fillet.builddb.build_uniqueness_index") as mock_uq, \
+             patch("fillet.builddb.extract_uniweight_scope",
+                   return_value=(1, 1, 100)), \
+             patch("fillet.builddb.load_uniqueness_index") as mock_load, \
+             patch("fillet.builddb.read_uniqueness_meta",
+                   return_value={"variant": "order_diversity", "diversity_rank": "order", "n_rows": 1}):
+            mock_load.return_value = MagicMock()   # anything non-None: "loaded OK"
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=None,
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=False,
+                no_uniweight=False,
+            )
+
+        mock_extract.assert_not_called()          # still skips the expensive lastdb rebuild
+        mock_build_last_db.assert_not_called()
+        mock_uq.assert_called_once()              # but DOES attempt the missing UniqWeight build
+
+    def test_force_rebuild_ignores_existing_db_when_skip_build_if_exists_false(self, tmp_path):
+        """skip_build_if_exists=False must still force a full rebuild even when
+        the LAST DB already exists -- preserves the pre-existing escape hatch,
+        this fix must not silently make forced rebuilds impossible."""
+        from fillet.batch import _build_shared_db
+
+        prefix = self._make_existing_db(tmp_path)
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None, **kwargs):
+            Path(output_fasta).write_text(">NC_002.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract) as mock_extract, \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db, \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                 "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=False,
+                no_uniweight=True,
+                skip_build_if_exists=False,
+            )
+
+        mock_extract.assert_called_once()
+        mock_build_last_db.assert_called_once()
+
+
+class TestRunPipelinePhase2AlwaysCallsBuildSharedDb:
+    """run_pipeline's Phase 2 must always call _build_shared_db() (never skip
+    it entirely) so _build_shared_db's own internal resume-vs-rebuild logic
+    (see TestBuildSharedDbResumeStillChecksUniqWeight) is reachable from a real
+    `fillet batch` run -- a caller-level "skip the whole call" shortcut would
+    defeat that fix by never even attempting the missing UniqWeight index."""
+
+    def test_build_shared_db_is_called_even_when_db_already_exists(self, tmp_path, monkeypatch):
+        import fillet.batch as batch_mod
+        from fillet.batch import run_pipeline
+
+        # run_pipeline resolves shared_db_prefix as last_db_prefix_base/"batch_shared"
+        # (see db_base/shared_db_prefix below) -- the .suf must live there for
+        # _db_exists() to see it as already built.
+        (tmp_path / "batch_shared.suf").write_bytes(b"fake")
+
+        mock_build = MagicMock(return_value={"shared_db_prefix": str(tmp_path / "batch_shared")})
+        monkeypatch.setattr(batch_mod, "_build_shared_db", mock_build)
+
+        sample = {
+            "sample_id": "s1", "library_id": "s1",
+            "query": str(tmp_path / "s1.fasta"),
+        }
+        (tmp_path / "s1.fasta").write_text(">r1\nACGT\n")
+
+        monkeypatch.setattr(
+            batch_mod, "run_screening_phase",
+            MagicMock(return_value={"query": str(tmp_path / "s1.fasta"), "raw_taxids": {"1"},
+                                     "preprocess_stats": {}}),
+        )
+        import fillet.metagenome as metagenome_mod
+        monkeypatch.setattr(metagenome_mod, "run_metagenome_pipeline", MagicMock(return_value={}))
+
+        run_pipeline(
+            samples=[sample],
+            outdir=tmp_path / "out",
+            nodes_path=tmp_path / "nodes.dmp",
+            use_shared_db=True,
+            last_db_prefix_base=tmp_path,
+            verbose=False,
+        )
+
+        mock_build.assert_called_once()
+
+
 class TestBuildSharedDbKingdomAwareTiering:
     """_build_shared_db must use the kingdom-aware tiered extraction pipeline
     (extract_sequences_tier_sorted + get_kingdom_ref_config + filter_reference_sequences),
