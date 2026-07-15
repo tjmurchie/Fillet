@@ -1093,6 +1093,26 @@ def _ram_str() -> str:
         return ""
 
 
+_CPU_SCAN_TIMEOUT_SEC = 1.0
+_cpu_scan_executor: Optional[Any] = None   # lazy singleton: concurrent.futures.ThreadPoolExecutor
+_cpu_scan_future: Optional[Any] = None     # the one outstanding children(recursive=True) call, if any
+_cpu_scan_last_pids: "set" = set()
+
+
+def _scan_child_pids(root_pid: int):
+    """psutil.Process(root_pid).children(recursive=True) walks a system-wide
+    /proc ppid map internally (there's no cheaper way to find descendants) --
+    on a shared multi-tenant box, a single misbehaving process ANYWHERE on the
+    box (not necessarily Fillet's own) can make that scan block indefinitely.
+    Isolated into its own function so _cpu_str() can bound it with a timeout
+    instead of calling it inline."""
+    import psutil
+    try:
+        return {root_pid} | {p.pid for p in psutil.Process(root_pid).children(recursive=True)}
+    except psutil.NoSuchProcess:
+        return {root_pid}
+
+
 def _cpu_str(proc_cache: Dict[int, Any]) -> str:
     """Sum %CPU across Fillet's own current subprocess tree (fastp/krakenuniq/
     lastal/...), NOT psutil.cpu_percent()'s system-wide-across-all-cores average.
@@ -1105,16 +1125,43 @@ def _cpu_str(proc_cache: Dict[int, Any]) -> str:
     psutil's cpu_percent(interval=None) needs the SAME Process object across
     calls to report a meaningful delta — a fresh object every call always
     reads 0 (or a meaningless lifetime-average on the very first call).
+
+    The subprocess-tree scan (`_scan_child_pids`) runs in a persistent
+    single-worker background thread with a bounded wait (`_CPU_SCAN_TIMEOUT_SEC`)
+    rather than inline — confirmed live in production (Phase 10, 2026-07-15) that
+    a hung system-wide /proc scan on a shared box can block this call
+    indefinitely; since this whole function runs under LiveBatchDisplay's
+    redraw lock, that hang doesn't just freeze the footer -- it holds the lock
+    hostage, which then deadlocks the *pipeline itself* the next time the main
+    thread needs that same lock for a phase transition. On timeout this falls
+    back to the last successfully-scanned pid set (or just the root pid) rather
+    than blocking; the same single worker/future is reused across calls (never
+    resubmitted while still outstanding), so a permanently-hung scan leaks at
+    most one background thread for the process's lifetime, not one per tick.
     """
     try:
         import psutil
         import os
+        import concurrent.futures
+        global _cpu_scan_executor, _cpu_scan_future, _cpu_scan_last_pids
+
         root_pid = os.getpid()
-        live_pids = {root_pid}
+        if _cpu_scan_executor is None:
+            _cpu_scan_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="fillet-cpu-scan"
+            )
+        if _cpu_scan_future is None or _cpu_scan_future.done():
+            if _cpu_scan_future is not None:
+                try:
+                    _cpu_scan_last_pids = _cpu_scan_future.result()
+                except Exception:
+                    pass  # keep the previous _cpu_scan_last_pids; harmless staleness
+            _cpu_scan_future = _cpu_scan_executor.submit(_scan_child_pids, root_pid)
         try:
-            live_pids |= {p.pid for p in psutil.Process(root_pid).children(recursive=True)}
-        except psutil.NoSuchProcess:
-            pass
+            live_pids = _cpu_scan_future.result(timeout=_CPU_SCAN_TIMEOUT_SEC)
+            _cpu_scan_last_pids = live_pids
+        except concurrent.futures.TimeoutError:
+            live_pids = _cpu_scan_last_pids or {root_pid}
         for pid in list(proc_cache):
             if pid not in live_pids:
                 del proc_cache[pid]

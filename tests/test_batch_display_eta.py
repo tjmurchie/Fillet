@@ -477,3 +477,109 @@ class TestCpuStrOwnProcessTree:
         _cpu_str(cache)
         assert len(cache) > 0   # the same dict object gained entries
 
+
+class TestCpuStrScanTimeout:
+    """Regression coverage for a real production incident (Phase 10, Patagonia
+    project, 2026-07-15): psutil's Process.children(recursive=True) walks a
+    system-wide /proc ppid map internally, and a single misbehaving process
+    ANYWHERE on a shared multi-tenant box hung that scan indefinitely.
+    _cpu_str() runs under LiveBatchDisplay's redraw lock, so the hang didn't
+    just freeze the footer -- it held that lock hostage, which would have
+    deadlocked the whole pipeline the next time the main thread needed it for
+    a phase transition. These tests confirm the scan is now bounded by a
+    timeout, reuses one persistent worker (no per-tick thread leak), and
+    recovers once the underlying scan eventually completes."""
+
+    def setup_method(self):
+        # Module-level scan state persists by design (across real _bg_thread
+        # ticks) -- reset it before each test so tests don't leak into each
+        # other via shared globals.
+        import fillet.batch_display as bd
+        if bd._cpu_scan_executor is not None:
+            bd._cpu_scan_executor.shutdown(wait=False, cancel_futures=False)
+        bd._cpu_scan_executor = None
+        bd._cpu_scan_future = None
+        bd._cpu_scan_last_pids = set()
+
+    teardown_method = setup_method
+
+    def test_hung_scan_does_not_block_past_the_timeout(self, monkeypatch):
+        import time
+        import threading
+        import fillet.batch_display as bd
+
+        never_returns = threading.Event()
+
+        def _hanging_scan(root_pid):
+            never_returns.wait()   # blocks forever in this test (event never set)
+            return {root_pid}
+
+        monkeypatch.setattr(bd, "_scan_child_pids", _hanging_scan)
+        monkeypatch.setattr(bd, "_CPU_SCAN_TIMEOUT_SEC", 0.2)
+
+        t0 = time.monotonic()
+        s = _cpu_str({})
+        elapsed = time.monotonic() - t0
+
+        assert s.startswith("CPU ")            # falls back gracefully, no crash
+        assert elapsed < 2.0                    # bounded, not an indefinite hang
+        never_returns.set()                     # let the leaked worker exit cleanly
+
+    def test_hung_scan_reuses_one_worker_not_one_per_tick(self, monkeypatch):
+        """A permanently-stuck scan must not spawn a new background thread on
+        every redraw tick (Fillet's real redraw loop calls this every ~2s for
+        the life of a multi-day run -- one leaked thread for the whole hang is
+        acceptable, thousands would not be)."""
+        import threading
+        import fillet.batch_display as bd
+
+        never_returns = threading.Event()
+        call_count = {"n": 0}
+
+        def _hanging_scan(root_pid):
+            call_count["n"] += 1
+            never_returns.wait()
+            return {root_pid}
+
+        monkeypatch.setattr(bd, "_scan_child_pids", _hanging_scan)
+        monkeypatch.setattr(bd, "_CPU_SCAN_TIMEOUT_SEC", 0.05)
+
+        cache = {}
+        for _ in range(5):
+            _cpu_str(cache)
+
+        assert call_count["n"] == 1   # only the first tick submitted a scan
+        never_returns.set()
+
+    def test_recovers_once_the_hung_scan_finally_completes(self, monkeypatch):
+        import threading
+        import fillet.batch_display as bd
+
+        gate = threading.Event()
+        real_pid = __import__("os").getpid()
+        fake_child_pid = real_pid + 1  # doesn't need to be a real process for this check
+
+        def _gated_scan(root_pid):
+            gate.wait()
+            return {root_pid, fake_child_pid}
+
+        monkeypatch.setattr(bd, "_scan_child_pids", _gated_scan)
+        monkeypatch.setattr(bd, "_CPU_SCAN_TIMEOUT_SEC", 0.05)
+
+        cache = {}
+        _cpu_str(cache)          # times out immediately, scan still pending
+        assert fake_child_pid not in cache
+
+        gate.set()               # let the background scan finish
+        import time
+        # Poll briefly for the future to resolve rather than sleeping a fixed,
+        # possibly-flaky duration.
+        deadline = time.monotonic() + 2.0
+        while bd._cpu_scan_future is not None and not bd._cpu_scan_future.done():
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.01)
+
+        _cpu_str(cache)          # this call should now observe the real result
+        assert bd._cpu_scan_last_pids == {real_pid, fake_child_pid}
+
