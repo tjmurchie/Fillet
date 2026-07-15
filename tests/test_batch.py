@@ -1032,6 +1032,39 @@ class TestCLISkipBuildIfExists:
                 f"sim_metadata_file={value_src!r}, expected the real sim_metadata_file variable"
             )
 
+    def test_align_classify_config_forwards_adapter_check(self):
+        """Independent verification of Phase D.1 found: the OLD Phase 3
+        (shared-DB) run_metagenome_pipeline(...) call never passed
+        adapter_check at all, so --no-adapter-check was silently ignored
+        there (always ran the function's hardcoded True default). Now that
+        AlignClassifyConfig(...) unconditionally includes
+        adapter_check=adapter_check, Phase 3 correctly respects the flag --
+        confirmed here so this doesn't regress back to being silently
+        dropped if the config construction is ever touched again."""
+        import ast
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod)
+        tree = ast.parse(source)
+        config_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "AlignClassifyConfig"
+        ]
+        assert len(config_calls) >= 1
+        for call in config_calls:
+            kwargs_by_name = {kw.arg: kw.value for kw in call.keywords}
+            assert "adapter_check" in kwargs_by_name, (
+                f"AlignClassifyConfig(...) at batch.py:{call.lineno} is missing adapter_check"
+            )
+            value_src = ast.unparse(kwargs_by_name["adapter_check"])
+            assert value_src == "adapter_check", (
+                f"AlignClassifyConfig(...) at batch.py:{call.lineno} passes "
+                f"adapter_check={value_src!r}, expected the real adapter_check variable"
+            )
+
     def test_run_batch_pipeline_starts_a_benchmark_step_at_every_phase_boundary(self):
         """Benchmark Mode Phase A: every display.set_phase(...) call site
         (the 4 top-level phase boundaries: shared-DB-mode's 3 phases +

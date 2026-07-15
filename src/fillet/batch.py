@@ -1116,6 +1116,19 @@ def run_pipeline(
     # every sample in this batch -- built once here rather than re-listed at
     # each per-sample align+classify call site (see AlignClassifyConfig's own
     # docstring for why this consolidation matters).
+    #
+    # Deliberate behavior fix picked up by this consolidation (found by
+    # independent verification, not by design): the OLD Phase 3 (shared-DB)
+    # run_metagenome_pipeline(...) call never passed adapter_check at all, so
+    # it always ran with the function's hardcoded default (True) regardless
+    # of --no-adapter-check -- silently re-running the Hamming-1 adapter-
+    # remnant check a second time on a FASTA Phase 1 already checked (see
+    # run_metagenome_pipeline's own "apply the same adapter remnant check...
+    # for FASTQ inputs" comment -- its intent was always to mirror Phase 1's
+    # flag, not hardcode True). Now that adapter_check=adapter_check reaches
+    # Phase 3 unconditionally via this shared config, --no-adapter-check
+    # correctly skips that redundant second pass. Confirmed via a real
+    # invocation that this doesn't fire at all when the flag is off.
     align_classify_cfg = AlignClassifyConfig(
         nodes_path=nodes_path,
         names_path=names_path,

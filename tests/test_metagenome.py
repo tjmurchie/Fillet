@@ -3439,3 +3439,56 @@ class TestAlignClassifyConfigAndAdapter:
         assert cfg2.kraken_db is None
         assert cfg2.nodes_path == "n.dmp"
         assert cfg.kraken_db == "/data/krakendb"  # original untouched
+
+
+class TestPhase3NowRespectsAdapterCheckFlag:
+    """Independent verification of Phase D.1's adapter extraction (commit
+    3f2f58c) found a real, previously-unacknowledged behavior change: the OLD
+    run_pipeline Phase 3 (shared-DB) run_metagenome_pipeline(...) call never
+    passed adapter_check at all, so it always ran with the function's
+    hardcoded default (True) regardless of --no-adapter-check -- silently
+    re-running the Hamming-1 adapter-remnant check a SECOND time on a FASTA
+    Phase 1 had already checked (see the "apply the same adapter remnant
+    check... for FASTQ inputs" comment at this exact call site -- its intent
+    was always to mirror the flag, not hardcode True). Since AlignClassify
+    Config now unconditionally includes adapter_check=adapter_check, Phase 3
+    correctly skips this redundant pass when the user says --no-adapter-check.
+    This is a genuine fix, not a regression -- confirmed here with a direct
+    test, not left as an undocumented side effect."""
+
+    def test_adapter_check_true_runs_the_check_on_a_directly_supplied_query(
+        self, tmp_path, pipeline_kwargs, monkeypatch,
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+        fake_filter = MagicMock(return_value=(1, 0))
+        monkeypatch.setattr("fillet.preprocessing.filter_adapters_fasta", fake_filter)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**{**pipeline_kwargs, "adapter_check": True})
+
+        assert fake_filter.call_count == 1, (
+            "adapter_check=True must run the adapter-remnant check on a "
+            "directly-supplied query FASTA"
+        )
+
+    def test_adapter_check_false_skips_the_check_on_a_directly_supplied_query(
+        self, tmp_path, pipeline_kwargs, monkeypatch,
+    ):
+        """The specific behavior Phase 3 silently ignored before this
+        refactor: --no-adapter-check (adapter_check=False) must skip this
+        redundant re-check entirely when query is supplied directly (the
+        exact shape of run_pipeline's Phase 3 call)."""
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+        fake_filter = MagicMock(return_value=(1, 0))
+        monkeypatch.setattr("fillet.preprocessing.filter_adapters_fasta", fake_filter)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**{**pipeline_kwargs, "adapter_check": False})
+
+        assert fake_filter.call_count == 0, (
+            "adapter_check=False must skip the adapter-remnant check entirely "
+            "-- this was silently ignored for run_pipeline's Phase 3 before "
+            "the AlignClassifyConfig refactor made adapter_check reach it at all"
+        )
