@@ -978,12 +978,16 @@ class ViewerDB:
 
     def schema_version(self) -> Optional[int]:
         """The SCHEMA_VERSION this .fillet file was written with, or None if
-        unparseable/missing (a pre-versioning file, or a corrupt/foreign one).
-        Not enforced as a hard open-time gate -- callers that care about a
-        stale schema (e.g. a column added after this file was written) should
-        use per-column defensive reads instead, matching this project's
-        established "absence means degrade gracefully, don't crash" convention
-        (see simulation_summary()'s own use of _table_columns() below)."""
+        unparseable/missing (a pre-versioning file, or a corrupt/foreign one --
+        including one with no `meta` table at all, e.g. a non-Fillet SQLite
+        file passed by mistake). Not enforced as a hard open-time gate --
+        callers that care about a stale schema (e.g. a column added after this
+        file was written) should use per-column defensive reads instead,
+        matching this project's established "absence means degrade gracefully,
+        don't crash" convention (see simulation_summary()'s own use of
+        _table_columns() below)."""
+        if not self._has_table("meta"):
+            return None
         raw = self.meta().get("schema_version")
         try:
             return int(raw) if raw is not None else None

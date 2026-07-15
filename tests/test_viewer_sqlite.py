@@ -898,6 +898,22 @@ class TestSchemaVersion:
         db = ViewerDB(db_path)
         assert db.schema_version() is None
 
+    def test_none_when_meta_table_missing_entirely(self, tmp_path):
+        """Independent-verification finding (2026-07-15): schema_version()'s own
+        docstring promises None for "a corrupt/foreign" file, but a file with
+        no `meta` table at all (the most likely real shape of a non-Fillet
+        SQLite file passed by mistake) raised sqlite3.OperationalError instead,
+        since meta() itself does an unguarded SELECT with no table-existence
+        check. Currently unreachable in production (schema_version() has no
+        real callers yet), but worth matching its own documented contract."""
+        db_path = tmp_path / "no_meta_table.sqlite"
+        con = sqlite3.connect(db_path)
+        con.execute("CREATE TABLE something_unrelated(x INTEGER)")
+        con.commit()
+        con.close()
+        db = ViewerDB(db_path)
+        assert db.schema_version() is None
+
 
 class TestWriteSimulationResultsToDb:
     def test_retrofits_into_existing_db_created_without_simulation_tables_populated(self, tmp_path):
