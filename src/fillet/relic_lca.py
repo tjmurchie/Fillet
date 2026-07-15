@@ -2812,8 +2812,18 @@ def summarize_assignments(
             continue
         # Check eco/pal/fos support by taxid, name, or ancestors
         anc_and_self = set(taxonomy.ancestors(row.taxid, include_self=True)) | {row.name}
-        row.eco_support = regional_taxa and bool(anc_and_self & set(regional_taxa.keys()))
-        row.pal_support = palynology_taxa and bool(anc_and_self & palynology_taxa)
+        # bool(X and ...) not "X and bool(...)": when regional_taxa/palynology_taxa/
+        # fossil_taxa is falsy (the common case -- e.g. an empty set/dict when that
+        # data source wasn't supplied to this run), a bare "X and bool(...)" short-
+        # circuits to X ITSELF (e.g. a literal set()), not False -- these 3 fields
+        # are documented/typed as bool and every downstream consumer (the XLSX
+        # writer in particular) assumes that; a raw set()/dict() here previously
+        # crashed write_supplementary_report()'s XLSX export ("Cannot convert
+        # set() to Excel") and silently wrote the literal string "set()" into
+        # taxon_summary.tsv's pal_support column for any run without a palynology
+        # table (i.e. nearly every real run to date).
+        row.eco_support = bool(regional_taxa and (anc_and_self & set(regional_taxa.keys())))
+        row.pal_support = bool(palynology_taxa and (anc_and_self & palynology_taxa))
         # Per-sample (site/age-resolved) fossil support takes priority over the batch-wide set
         _sample_fos = fossil_taxa_by_sample.get(row.sample_id) if fossil_taxa_by_sample else None
         if _sample_fos is not None:
@@ -2821,7 +2831,7 @@ def summarize_assignments(
             if row.fos_support:
                 row.fos_evidence_text = "; ".join(fos_evidence_by_sample.get(row.sample_id, []))
         else:
-            row.fos_support = fossil_taxa and bool(anc_and_self & fossil_taxa)
+            row.fos_support = bool(fossil_taxa and (anc_and_self & fossil_taxa))
         # Count independent positive evidence lines
         ev = [
             row.mean_damage_score >= _dmg_tier2,

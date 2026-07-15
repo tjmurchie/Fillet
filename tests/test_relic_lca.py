@@ -298,6 +298,43 @@ def test_mean_pident_computed_from_read_identity():
     assert by_taxid["6"].mean_pident == pytest.approx(97.0)
 
 
+def test_eco_pal_fos_support_are_real_bools_not_raw_containers():
+    """2026-07-15, found while investigating a real Phase 10 crash: `row.x =
+    container and bool(...)` short-circuits to CONTAINER ITSELF (e.g. a
+    literal `set()`) when the container is falsy/empty, not to `False` --
+    `eco_support`/`pal_support`/`fos_support` are documented/typed as bool and
+    write_supplementary_report()'s XLSX writer crashed with "Cannot convert
+    set() to Excel" on exactly this (a run with no --palynology table, which
+    is effectively every real run to date, silently wrote the literal string
+    "set()" into taxon_summary.tsv's pal_support column instead of "False").
+    """
+    from fillet.relic_lca import ReadAssignment
+
+    tax = _make_small_taxonomy()
+    assignments = [
+        ReadAssignment("r1", "s1", "7", "Bacillus anthracis", "species",
+                        1.0, 0.0, "assigned", "", 1, 1, "7", "Bacillus anthracis",
+                        100, 97.0, 1.0),
+    ]
+    # No regional_taxa/palynology_taxa/fossil_taxa passed at all -- every one
+    # defaults to an empty container internally (dict()/set()/set()).
+    rows = summarize_assignments(tax, assignments, config={"summary": {"min_direct_reads_for_output": 1}})
+    row = {r.taxid: r for r in rows}["7"]
+    assert row.eco_support is False
+    assert row.pal_support is False
+    assert row.fos_support is False
+
+    # A genuine match must still evaluate True, not just "not the empty case".
+    rows2 = summarize_assignments(
+        tax, assignments, config={"summary": {"min_direct_reads_for_output": 1}},
+        palynology_taxa={"Bacillus anthracis"},
+        fossil_taxa={"Bacillus anthracis"},
+    )
+    row2 = {r.taxid: r for r in rows2}["7"]
+    assert row2.pal_support is True
+    assert row2.fos_support is True
+
+
 def test_mean_qcov_and_mean_entropy_computed_from_reads():
     """mean_qcov (Identity spoke's coverage discount) and mean_entropy
     (Robustness spoke) are means of best_qcov/entropy across every read
