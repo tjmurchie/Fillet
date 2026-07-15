@@ -2529,11 +2529,55 @@ class TestVerboseOutputCoverage:
             verbose=False,
             yes=True,
         )
-        # The pipeline ran without raising; runtime log was read and written
+        # The pipeline ran without raising; runtime log was read and written.
+        # Pre-existing bug (found by independent audit, 2026-07-15): `json`
+        # was used at this exact read-modify-write site but never imported
+        # anywhere in the module -- every call raised NameError, silently
+        # swallowed by a bare `except Exception: pass`, so this OLD assertion
+        # (file exists + is valid JSON) passed regardless, since PipelineDisplay
+        # itself also writes to runtime_path independently. Checking for the
+        # "config" key specifically is what actually exercises this snippet.
         assert runtime_log.exists()
         updated = _json.loads(runtime_log.read_text())
         assert isinstance(updated, dict)
+        assert "config" in updated, "the config snapshot was never merged in and written"
+        assert updated["config"]["sample_id"] == "s_log"
+        assert updated.get("prior_key") == "prior_val", "prior runtime_log content must be preserved, not clobbered"
 
+    def test_pipeline_summary_json_written(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        """The missing `json` import (independent audit, 2026-07-15) also
+        silently broke this second, unrelated write site: pipeline_summary.json
+        was never actually written by any call to run_metagenome_pipeline, in
+        any mode, ever -- the NameError was swallowed by the same bare
+        `except Exception: pass` pattern."""
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+        from fillet.metagenome import run_metagenome_pipeline
+
+        outdir = tmp_path / "out_summary"
+        outdir.mkdir()
+
+        result = run_metagenome_pipeline(
+            query=str(fasta_query),
+            sample_id="s_summary",
+            outdir=str(outdir),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+        )
+
+        assert "pipeline_summary_path" in result, "pipeline_summary.json write must have succeeded"
+        ps_path = Path(result["pipeline_summary_path"])
+        assert ps_path.exists()
+        import json as _json
+        _json.loads(ps_path.read_text(encoding="utf-8"))  # must parse as valid JSON
 
     def test_verbose_pipeline_bam_input(
         self, tmp_path, nodes_file, monkeypatch
