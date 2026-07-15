@@ -1376,7 +1376,17 @@ def run_pipeline(
                     continue
                 # Fall through to re-run screening if cache is stale
 
-            if cur_status == "complete":
+            # Independent-audit finding (2026-07-15, pre-existing since
+            # 2026-06-19): this check was missing the `resume` gate its
+            # sibling above (and the analogous Phase 3 check) both have, so
+            # `--no-resume` on an outdir with a leftover batch_progress.json
+            # from an earlier run silently skipped screening any sample
+            # already marked "complete" -- its taxids never reached
+            # all_raw_taxids, and it vanished from Phase 3 too (no entry in
+            # screening_cache). If every sample was previously complete,
+            # all_raw_taxids stays empty and the pipeline raises
+            # "No taxids found across any sample" immediately.
+            if resume and cur_status == "complete":
                 n_complete += 1
                 if verbose:
                     print(f"  ✓  [{idx}/{n_samples}]  {lib_id}  — already complete")

@@ -2694,6 +2694,60 @@ class TestRunPipelineTrackDroppedReadsForwardedToScreening:
         assert captured.get("taxid_file") == str(tmp_path / "taxids.txt")
 
 
+class TestRunPipelineNoResumeStillScreensPreviouslyCompleteSamples:
+    """Independent-audit finding (2026-07-15, pre-existing since 2026-06-19):
+    Phase 1's own "already complete" skip check (`if cur_status == "complete":
+    ... continue`) was missing the `resume` gate its sibling check above it
+    (and the analogous Phase 3 check) both have. --no-resume on an outdir
+    with a leftover batch_progress.json from an earlier run silently skipped
+    screening any sample already marked "complete" -- its taxids never
+    reached all_raw_taxids, and it vanished from Phase 3 too. If EVERY
+    sample was previously complete, all_raw_taxids stays empty and the
+    pipeline crashes with "No taxids found across any sample" immediately."""
+
+    def test_no_resume_screens_a_sample_marked_complete_from_a_prior_run(self, tmp_path):
+        import fillet.batch as batch_mod
+        from fillet.batch import BatchProgress
+
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        # Simulate a leftover progress file from an earlier completed run.
+        BatchProgress(outdir / "batch_progress.json").set_status("lib1", "complete")
+
+        captured = {}
+
+        def fake_screen(**kwargs):
+            captured["called"] = True
+            return {"query": str(tmp_path / "q.fasta"), "raw_taxids": {"9606"},
+                    "preprocess_stats": {}, "screener_unclassified_fraction": None}
+
+        def fake_classify(**kwargs):
+            return {"library_id": kwargs.get("sample_id")}
+
+        sample = {"library_id": "lib1", "r1_path": str(tmp_path / "r1.fastq.gz")}
+
+        with patch.object(batch_mod, "run_screening_phase", fake_screen), \
+             patch.object(batch_mod, "run_metagenome_pipeline", fake_classify), \
+             patch.object(batch_mod, "_build_shared_db", return_value={"shared_db_prefix": str(tmp_path / "db")}):
+            try:
+                batch_mod.run_pipeline(
+                    [sample],
+                    outdir=str(outdir),
+                    nodes_path=str(tmp_path / "nodes.dmp"),
+                    blast_db_dir=str(tmp_path / "blastdb"),
+                    use_shared_db=True,
+                    resume=False,
+                    verbose=False,
+                )
+            except Exception:
+                pass  # only care that Phase 1's screening call happened at all
+
+        assert captured.get("called"), (
+            "--no-resume must re-screen a sample even if a leftover "
+            "batch_progress.json marks it 'complete'"
+        )
+
+
 class TestRunPipelinePerSampleStageOverrides:
     """Phase B, Task 4: a sample dict's own from_stage/maf_path/last_db_prefix/
     skip_build_db override run_pipeline's engine-computed defaults in the
