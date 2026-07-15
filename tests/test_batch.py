@@ -1984,6 +1984,48 @@ class TestBuildSharedDbResumeStillChecksUniqWeight:
         mock_scope.assert_not_called()   # no scope re-extraction for an already-valid index
         mock_uq.assert_not_called()      # no rebuild -- the whole point of validating first
 
+    def test_corrupt_index_still_validated_and_warned_about_even_without_combined_fa(self, tmp_path, capsys):
+        """Independent-audit finding (2026-07-15): the whole UniqWeight block
+        used to be gated on `fasta_path.exists()` at the very top, so a missing
+        `.combined.fa` (nothing in this file ever deletes it today, but it's a
+        many-GB intermediate and disk-space cleanup is a real future
+        possibility) silently skipped validating -- let alone rebuilding -- an
+        existing-but-corrupt index entirely, with no warning at all. Corrupt
+        index + missing combined.fa must still be DETECTED and reported, even
+        though it can't be rebuilt without the source FASTA."""
+        from fillet.batch import _build_shared_db
+
+        shared_dir = tmp_path / "shared"
+        shared_dir.mkdir()
+        prefix = shared_dir / "batch_shared"
+        (shared_dir / "batch_shared.suf").write_bytes(b"fake-lastdb-suffix-array")
+        # Deliberately NO batch_shared.combined.fa this time.
+        (shared_dir / "batch_shared.uniqueness.db").write_bytes(b"not a real sqlite file")
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted") as mock_extract, \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db, \
+             patch("fillet.builddb.build_uniqueness_index") as mock_uq, \
+             patch("fillet.builddb.extract_uniweight_scope") as mock_scope, \
+             patch("fillet.builddb.load_uniqueness_index", return_value=None):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=None,
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=True,
+                no_uniweight=False,
+            )
+
+        out = capsys.readouterr().out
+        assert "failed validation" in out          # the corruption WAS detected...
+        assert "cannot verify/build" in out         # ...and clearly reported, not silent
+        mock_extract.assert_not_called()
+        mock_build_last_db.assert_not_called()
+        mock_scope.assert_not_called()   # can't rebuild without the source FASTA
+        mock_uq.assert_not_called()
+
     def test_force_rebuild_ignores_existing_db_when_skip_build_if_exists_false(self, tmp_path):
         """skip_build_if_exists=False must still force a full rebuild even when
         the LAST DB already exists -- preserves the pre-existing escape hatch,

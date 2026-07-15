@@ -666,7 +666,7 @@ def _build_shared_db(
         # OOM-safe: build_uniqueness_index() shards Pass 1 by k-mer hash to fit
         # max_ram_gb, trading time (more passes) for memory — it never skips and
         # never subsamples. The LAST DB keeps the full curated FASTA regardless.
-        if not no_uniweight and fasta_path.exists() and fasta_path.stat().st_size > 0:
+        if not no_uniweight:
             from .builddb import (
                 build_uniqueness_index as _build_uq_index,
                 extract_uniweight_scope as _extract_scope,
@@ -713,7 +713,29 @@ def _build_shared_db(
                         f"variant={_uq_meta.get('variant')}, rank={_uq_meta.get('diversity_rank')}, "
                         f"rows={_uq_meta.get('n_rows')}", flush=True,
                     )
-            if not _uq_valid:
+            if _uq_valid:
+                pass
+            elif not (fasta_path.exists() and fasta_path.stat().st_size > 0):
+                # The validation check above runs regardless of fasta_path (an
+                # EXISTING index doesn't need it to be re-opened and checked),
+                # but actually building/rebuilding one does -- it's the source
+                # extract_uniweight_scope() reads from. Confirmed as a real gap
+                # by independent audit (2026-07-15): this whole block used to
+                # be gated on fasta_path.exists() at the top, so a missing
+                # combined.fa (nothing in this file ever cleans it up today,
+                # but disk-space pressure is a real future possibility given
+                # how large it gets) silently skipped validating -- let alone
+                # rebuilding -- an existing-but-corrupt index entirely, with
+                # no warning at all, reopening the exact incident this fix
+                # exists to close under a different trigger.
+                if verbose:
+                    print(
+                        f"     [UniqWeight] WARNING: cannot verify/build the UniqWeight "
+                        f"index — {fasta_path.name} (combined reference FASTA) is "
+                        "missing. UniqWeight will be unavailable until the shared DB "
+                        "is rebuilt.", flush=True,
+                    )
+            else:
                 _scope_fa = shared_db_prefix.parent / (shared_db_prefix.name + ".uq_scope.fa")
                 _n_in, _n_out, _scope_bytes = _extract_scope(fasta_path, _scope_fa)
                 _scope_gb = _scope_bytes / (1024 ** 3)
