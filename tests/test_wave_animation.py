@@ -2,7 +2,15 @@
 their food-web interactions (bird snatches surface fish; breaching shark/dolphin
 snatches the low bird).  Birds fly in the top sky row and never touch the water."""
 
+import re
+
 import fillet.batch_display as bd
+
+_ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+
+def _strip_ansi(s: str) -> str:
+    return _ANSI_RE.sub("", s)
 
 
 def _reset_anim():
@@ -489,6 +497,42 @@ class TestMinigame:
         bd._wave_grid(80, 0.1, n_rows=5)
         assert st.death_cause == "horror"
         assert "ELDRITCH HORROR" in st.game_hud()
+
+    def test_hud_color_none_when_not_playing(self):
+        """2026-07-15: the HUD row used to be plain, uncoloured text regardless
+        of state -- easy to miss the footer had switched into game mode at all,
+        and the death banner ("SHARK ATTACK!" etc) had no visual alarm despite
+        sitting below the wave panel where the action just happened."""
+        st = self._quiet()
+        bd._wave_grid(80, 0.0, n_rows=5)
+        assert not st.game_on
+        assert st.game_hud_color() is None
+
+    def test_hud_color_is_light_blue_while_playing(self):
+        st = self._quiet()
+        self._enter_game(st)
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.game_on and not st.crashed_until
+        assert st.game_hud_color() == bd._GAME_HUD_COLOR
+
+    def test_hud_color_flashes_between_two_colours_while_crashed(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.crashed_until > 0
+        # int(elapsed * hz) % 2 toggles every 1/hz seconds -- two full toggle
+        # intervals later (2/hz) lands back on the same parity/colour; one
+        # toggle interval later (1/hz) lands on the other one.
+        st.last_elapsed = 0.0
+        color_a = st.game_hud_color()
+        st.last_elapsed = 1.0 / bd._DEATH_FLASH_HZ + 0.01
+        color_b = st.game_hud_color()
+        st.last_elapsed = 2.0 / bd._DEATH_FLASH_HZ + 0.01
+        color_c = st.game_hud_color()
+        assert color_a in bd._DEATH_FLASH_COLORS
+        assert color_b != color_a
+        assert color_c == color_a
 
     def test_throw_costs_a_fish_and_launches_bait(self):
         st = self._quiet()
@@ -977,6 +1021,90 @@ class TestWaveDisableSwitch:
         assert any("\033[38;5;" in ln for ln in lines), (
             "wave panel should render normally when _WAVE_DISABLED is not set (sanity check)"
         )
+
+
+class TestGameHudRowColoring:
+    """2026-07-15: the footer's row 5 (system resources, replaced by the game
+    HUD while playing) was always plain/uncoloured text -- no visual sign the
+    footer had switched modes at all, and the death banner had no alarm colour
+    despite sitting below the wave panel where the actual action just happened."""
+
+    def _quiet(self):
+        st = _reset_anim()
+        st.initialized = True
+        st.last_tick = 0.0
+        for a in ("last_spawn", "last_bird_spawn", "last_cloud_spawn", "last_monster_spawn"):
+            setattr(st, a, 1e9)
+        return st
+
+    def test_hud_row_uncoloured_when_not_playing(self, monkeypatch):
+        from fillet.batch_display import LiveBatchDisplay
+
+        monkeypatch.setattr(bd, "_WAVE_DISABLED", False)
+        self._quiet()
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        lines = disp._build_footer_lines(160)
+        # Row 5 is whichever line holds the RAM/CPU text (or is blank if neither
+        # is available in this sandbox) -- assert the game's own light-blue HUD
+        # colour never appears anywhere in the footer while ambient.
+        assert not any(f"\033[38;5;{bd._GAME_HUD_COLOR}m" in ln for ln in lines)
+
+    def test_hud_row_coloured_light_blue_while_playing(self, monkeypatch):
+        from fillet.batch_display import LiveBatchDisplay
+
+        monkeypatch.setattr(bd, "_WAVE_DISABLED", False)
+        st = self._quiet()
+        st.game_key("right")
+        bd._wave_grid(160, 0.1, n_rows=5)
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        lines = disp._build_footer_lines(160)
+        colored = [ln for ln in lines if f"\033[38;5;{bd._GAME_HUD_COLOR}m" in ln]
+        assert len(colored) == 1
+        assert "MINIGAME" in _strip_ansi(colored[0])
+
+    def test_hud_row_still_correctly_padded_when_coloured(self, monkeypatch):
+        """The colour wrap must not desync the fixed-width column math that
+        keeps this row's TEXT portion aligned with the wave panel graphic
+        appended after it. Comparing whole-line len() to the terminal width w
+        isn't reliable here -- the wave panel legitimately contains 2-column
+        emoji (e.g. the boat ⛵) that count as 1 Python character but occupy 2
+        terminal columns, so exact byte-length varies frame to frame depending
+        on what's rendered. What must NOT vary is the fixed-width TEXT portion
+        itself: exactly left_w (w - _WAVE_W) characters, identical to what the
+        same plain text would produce with no colour at all -- a naive
+        "colour before padding" bug would either truncate mid-escape-sequence
+        or size the padding off the escaped (longer) string, corrupting this."""
+        from fillet.batch_display import LiveBatchDisplay
+        from fillet.batch_display import _WAVE_W
+
+        monkeypatch.setattr(bd, "_WAVE_DISABLED", False)
+        st = self._quiet()
+        st.game_key("right")
+        bd._wave_grid(160, 0.1, n_rows=5)
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        w = 160
+        left_w = w - _WAVE_W
+        lines = disp._build_footer_lines(w)
+        hud_line = next(ln for ln in lines if "MINIGAME" in _strip_ansi(ln))
+        text_portion = _strip_ansi(hud_line)[:left_w]
+        expected = st.game_hud()[:left_w].ljust(left_w)
+        assert text_portion == expected
+
+    def test_hud_row_flashes_during_death_banner(self, monkeypatch):
+        from fillet.batch_display import LiveBatchDisplay
+
+        monkeypatch.setattr(bd, "_WAVE_DISABLED", False)
+        st = self._quiet()
+        st.game_key("right")
+        bd._wave_grid(160, 0.0, n_rows=5)
+        bc = int(st.boat_manual)
+        st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+        bd._wave_grid(160, 0.1, n_rows=5)
+        assert st.crashed_until > 0
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        lines = disp._build_footer_lines(160)
+        hud_line = next(ln for ln in lines if "SHARK ATTACK" in _strip_ansi(ln))
+        assert any(f"\033[38;5;{c}m" in hud_line for c in bd._DEATH_FLASH_COLORS)
 
 
 class TestSeparatorLinesNeverExactlyTerminalWidth:

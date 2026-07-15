@@ -171,6 +171,17 @@ _GAME_DEATH_MSG        = {"shark":  "SHARK ATTACK!",
 _HOOKABLE_FISH         = frozenset({"🐟", "🐠"})   # what the hook can actually land
 _HOOKABLE_DANGER       = frozenset({"🦈"})          # hooking one of these wrecks the boat instead
 
+# The minigame HUD replaces the footer's normal RAM/CPU row (row 5) with plain,
+# uncoloured text -- easy to miss that the footer changed mode at all, and the
+# death banner in particular sat far from the actual on-screen action with no
+# visual alarm (Tyler, 2026-07-15). game_hud_color() below picks the colour;
+# _with_wave() applies it AFTER the row's fixed-width padding so the invisible
+# escape bytes never skew the column alignment with the wave panel appended
+# after this row.
+_GAME_HUD_COLOR       = 117          # light/sky blue -- marks "this row is the game HUD now"
+_DEATH_FLASH_COLORS   = (196, 226)   # bright red / bright yellow, alternated
+_DEATH_FLASH_HZ       = 3.0          # toggles per second -- fast enough to read as "flashing"
+
 # Fishing line: ↓ lowers it a row, ↑ raises it a row (max reach = bottom of the panel).
 # Plain box-drawing/ASCII glyphs only (not emoji) -- this project has repeatedly hit
 # terminal-multiplexer rendering bugs with astral-plane emoji glyphs (see _WAVE_DISABLED's
@@ -331,6 +342,22 @@ class _WaveAnimState:
         return (f"  MINIGAME  fish:{self.game_fish}  alive:{alive:.0f}s  "
                 f"sharks:{self.game_shark_hits}  horrors:{self.game_horror_hits}{cd}"
                 f"   ↓/↑=line  space=throw  q=quit")
+
+    def game_hud_color(self) -> Optional[int]:
+        """ANSI-256 colour for game_hud()'s text, or None for the row's usual
+        (uncoloured) default. While actually playing, a light blue marks this
+        row as "the game HUD now" -- previously plain text, easy to miss that
+        anything about the footer changed at all. During the death banner, the
+        colour alternates between the 2 _DEATH_FLASH_COLORS so it actually
+        draws the eye, since this row sits below the wave panel where the real
+        action just happened and used to be no more visually alarming than
+        the ordinary RAM/CPU line it replaces."""
+        if not (self.game_on or self.crashed_until):
+            return None
+        if self.crashed_until:
+            idx = int(self.last_elapsed * _DEATH_FLASH_HZ) % len(_DEATH_FLASH_COLORS)
+            return _DEATH_FLASH_COLORS[idx]
+        return _GAME_HUD_COLOR
 
 
 _wave_anim = _WaveAnimState()
@@ -2952,12 +2979,22 @@ class LiveBatchDisplay:
             if (w > _WAVE_W + 20 and not _WAVE_DISABLED) else []
         )
 
-        def _with_wave(left: str, wave_idx: int) -> str:
-            """Return left text padded to (w - _WAVE_W) then wave row appended."""
+        def _with_wave(left: str, wave_idx: int, color: Optional[int] = None) -> str:
+            """Return left text padded to (w - _WAVE_W) then wave row appended.
+
+            *color*, if given, wraps the fixed-width LEFT text (never the wave
+            panel graphic, which is already coloured on its own) in that
+            ANSI-256 foreground colour -- applied AFTER truncation/padding so
+            the invisible escape bytes never skew the fixed-width column math
+            that keeps this row aligned with the wave panel appended after it.
+            """
             if not wave_panel or wave_idx >= len(wave_panel):
-                return left
+                return f"\033[38;5;{color}m{left}\033[0m" if color is not None else left
             left_w = w - _WAVE_W
-            return left[:left_w].ljust(left_w) + wave_panel[wave_idx]
+            padded = left[:left_w].ljust(left_w)
+            if color is not None:
+                padded = f"\033[38;5;{color}m{padded}\033[0m"
+            return padded + wave_panel[wave_idx]
 
         # Row 2 — stage label + active sample; sky lane (wave row 0) on the right.
         if self._phase_n:
@@ -3042,10 +3079,15 @@ class LiveBatchDisplay:
         lines.append(_with_wave(g_line, 2))
 
         # Row 5 — system resources, or the minigame HUD while playing (text-only so it
-        # never throws off the wave-panel column alignment on this row).
+        # never throws off the wave-panel column alignment on this row). Coloured
+        # (light blue while playing, flashing red/yellow during the death banner)
+        # so it's obvious this row switched into game mode at all, and the death
+        # message actually draws the eye instead of sitting as plain text.
         hud = _wave_anim.game_hud()
+        hud_color: Optional[int] = None
         if hud:
             res_line = hud
+            hud_color = _wave_anim.game_hud_color()
         else:
             ram = _ram_str()
             cpu = _cpu_str(self._proc_cache)
@@ -3058,7 +3100,7 @@ class LiveBatchDisplay:
             if _wave_anim.boat_catch:
                 res_parts.append(f"fish caught: {_wave_anim.boat_catch}")
             res_line = "  " + "  ·  ".join(res_parts) if res_parts else ""
-        lines.append(_with_wave(res_line, 3))
+        lines.append(_with_wave(res_line, 3, color=hud_color))
 
         # Row 6 — completion count on left; deep-water wave[4] on right.  Pack only
         # as many *complete* checkmark entries as fit before the wave panel begins,
