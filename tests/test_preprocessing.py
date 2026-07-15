@@ -149,6 +149,52 @@ class TestFastqToFasta:
         records = read_fasta(fa)
         assert records[0] == ("read1", "ACGTACGT")
 
+    def test_mate_suffix_appended_to_name(self, tmp_path):
+        fq = tmp_path / "reads.fastq"
+        fa = tmp_path / "reads.fasta"
+        write_fastq(fq, [("read1", "ACGTACGT")])
+        fastq_to_fasta(fq, fa, min_length=1, mate_suffix="/1")
+        records = read_fasta(fa)
+        assert records[0][0] == "read1/1"
+
+    def test_mate_suffix_not_duplicated_if_already_present(self, tmp_path):
+        fq = tmp_path / "reads.fastq"
+        fa = tmp_path / "reads.fasta"
+        write_fastq(fq, [("read1/2", "ACGTACGT")])
+        fastq_to_fasta(fq, fa, min_length=1, mate_suffix="/2")
+        records = read_fasta(fa)
+        assert records[0][0] == "read1/2"  # not "read1/2/2"
+
+    def test_no_mate_suffix_by_default(self, tmp_path):
+        fq = tmp_path / "reads.fastq"
+        fa = tmp_path / "reads.fasta"
+        write_fastq(fq, [("read1", "ACGTACGT")])
+        fastq_to_fasta(fq, fa, min_length=1)
+        records = read_fasta(fa)
+        assert records[0][0] == "read1"
+
+    def test_mate_suffix_disambiguates_real_illumina_style_unmerged_pair(self, tmp_path):
+        """Audit finding (preprocessing.py, 2026-07-08): a real Illumina/
+        bcl2fastq2 header has NO whitespace-free mate marker -- it's
+        `@<id> <mate>:N:0:<index>` (space before the descriptor), which this
+        function's own whitespace-split name parsing drops entirely. Without
+        mate_suffix, R1 and R2 of the same unmerged pair write the IDENTICAL
+        name into a shared FASTA and get silently grouped as one read by
+        io.py:group_hits_by_read downstream."""
+        r1_fq = tmp_path / "r1.fastq"
+        r2_fq = tmp_path / "r2.fastq"
+        write_fastq(r1_fq, [("SRR000:1:1:1:1 1:N:0:INDEX", "ACGTACGT")])
+        write_fastq(r2_fq, [("SRR000:1:1:1:1 2:N:0:INDEX", "TTTTAAAA")])
+
+        fa = tmp_path / "shared.fasta"
+        fastq_to_fasta(r1_fq, fa, min_length=1, mate_suffix="/1")
+        fastq_to_fasta(r2_fq, fa, min_length=1, append=True, mate_suffix="/2")
+
+        records = read_fasta(fa)
+        names = [r[0] for r in records]
+        assert names == ["SRR000:1:1:1:1/1", "SRR000:1:1:1:1/2"]
+        assert len(set(names)) == 2, "R1 and R2 must not collide on the same read_id"
+
 
 # ── filter_adapters_fasta ────────────────────────────────────────────────────
 
@@ -696,6 +742,45 @@ class TestPreprocessReads:
         # 1 merged + 1 unmerged = 2 reads
         assert stats["after_trim"] == 2
         assert stats.get("unmerged_reads") == 1
+
+    def test_unmerged_r1_and_r2_do_not_collide_on_real_illumina_headers(self, tmp_path):
+        """Audit finding (preprocessing.py, 2026-07-08): both unmerged mates
+        of the SAME pair get appended into one shared FASTA. A real Illumina/
+        bcl2fastq2 header (`@<id> <mate>:N:0:<index>`, mate number after a
+        SPACE) has no whitespace-free part distinguishing R1 from R2 --
+        fastq_to_fasta's name parsing takes only the first whitespace token,
+        so without a mate suffix R1 and R2 write the IDENTICAL name into the
+        shared FASTA, and io.py:group_hits_by_read (which groups purely by
+        read_id equality) would silently merge their alignment hits into one
+        read, conflating two reads' evidence into a single LCA call."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        unmerged_r1 = outdir / "s.unmerged_r1.fastq.gz"
+        unmerged_r2 = outdir / "s.unmerged_r2.fastq.gz"
+        self._make_fastq_gz(merged_fq, [])
+        # Same pair ID, real Illumina-style mate descriptor after a space --
+        # the exact header shape that collides without the mate_suffix fix.
+        self._make_fastq_gz(unmerged_r1, [("PAIR1 1:N:0:INDEX", "A" * 30)])
+        self._make_fastq_gz(unmerged_r2, [("PAIR1 2:N:0:INDEX", "T" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, unmerged_r1, unmerged_r2
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=False, adapter_check=False,
+                )
+        records = read_fasta(fasta)
+        names = [r[0] for r in records]
+        assert len(names) == 2
+        assert len(set(names)) == 2, (
+            f"R1 and R2 of the same unmerged pair must not collide on read_id: {names}"
+        )
+        assert names == ["PAIR1/1", "PAIR1/2"]
 
     def test_adapter_check_with_removal(self, tmp_path):
         """Line 482: when adapters are removed, work_fasta switches to checked file."""

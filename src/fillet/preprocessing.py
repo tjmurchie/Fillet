@@ -136,10 +136,20 @@ def fastq_to_fasta(
     fasta_path: str | Path,
     min_length: int = 24,
     append: bool = False,
+    mate_suffix: Optional[str] = None,
 ) -> int:
     """Convert a (possibly gzipped) FASTQ to FASTA, dropping reads shorter than min_length.
 
-    Returns number of sequences written.
+    mate_suffix: appended to each read name (e.g. "/1", "/2") unless the name
+    already ends with it -- real Illumina/bcl2fastq2 headers put the mate
+    number in a SPACE-separated descriptor (`@<id> <mate>:N:0:<index>`), which
+    this function's own whitespace-split name parsing below silently drops,
+    so R1 and R2 of an unmerged pair would otherwise write the IDENTICAL name
+    into a shared FASTA and get incorrectly grouped as one read downstream
+    (`io.py:group_hits_by_read` groups purely by read_id equality). Only
+    needed by callers writing separate mates into the same FASTA (unmerged PE
+    reads); the primary merged-read path has no such collision since each
+    merged pair already collapses to one name.
     """
     fasta_path = Path(fasta_path)
     fasta_path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,6 +165,8 @@ def fastq_to_fasta(
             fq.readline()   # qual
             if len(seq) >= min_length:
                 name = header[1:].rstrip("\n").split()[0]
+                if mate_suffix and not name.endswith(mate_suffix):
+                    name += mate_suffix
                 fa.write(f">{name}\n{seq}\n")
                 n += 1
     return n
@@ -501,11 +513,19 @@ def preprocess_reads(
         trimmed_fasta = outdir / f"{prefix}.trimmed.fasta"
         n_trimmed = fastq_to_fasta(merged_fq, trimmed_fasta, min_length=min_length)
 
-        # Append non-overlapping reads — they still carry taxonomic signal
+        # Append non-overlapping reads — they still carry taxonomic signal.
+        # mate_suffix disambiguates R1 from R2 in the shared FASTA -- real
+        # Illumina headers have no whitespace-free mate marker (see
+        # fastq_to_fasta's own docstring), so without this R1 and R2 of the
+        # same unmerged pair would write the identical name and get silently
+        # grouped as one read downstream.
         n_unmerged = 0
-        for unm in (unmerged_r1, unmerged_r2):
+        for mate_num, unm in enumerate((unmerged_r1, unmerged_r2), start=1):
             if unm and unm.exists() and unm.stat().st_size > 0:
-                n_unmerged += fastq_to_fasta(unm, trimmed_fasta, min_length=min_length, append=True)
+                n_unmerged += fastq_to_fasta(
+                    unm, trimmed_fasta, min_length=min_length, append=True,
+                    mate_suffix=f"/{mate_num}",
+                )
                 unm.unlink(missing_ok=True)
 
         stats["raw_reads"] = fastp_stats.get("raw_reads")   # total input reads (both mates for PE)
