@@ -503,6 +503,31 @@ class TestCategorizeCall:
         assert div == 0.0  # ancestor call adds no wrong branch
         assert 0 < recall < 1.0
 
+    def test_true_below_species_call_at_parent_species_is_tp_conservative(self, taxonomy):
+        """2026-07-15 (Tyler): when the TRUE simulated taxon is itself below
+        species rank (subspecies/strain/etc.) and Fillet's call correctly
+        resolves to its immediate parent species, this is functionally a true
+        positive -- the organism was identified correctly, nothing below
+        species rank is realistically resolvable from short aDNA reads anyway
+        -- but kept as its own distinct category rather than folded into
+        TP_EXACT or PTP."""
+        # true=100002 (Strain of S1, rank "strain"), called=100001 (Species S1,
+        # its real parent) -- called is an ancestor of true, stopping exactly
+        # at species rank.
+        cat, recall, div, tas = categorize_call("100002", TRUE, taxonomy)
+        assert cat == SimCategory.TP_CONSERVATIVE
+        assert div == 0.0  # ancestor call adds no wrong branch
+        assert 0 < recall < 1.0
+
+    def test_true_below_species_call_at_genus_is_still_near_tp_not_conservative(self, taxonomy):
+        """The new TP_CONSERVATIVE bucket is scoped precisely to a call that
+        stops exactly at the true taxon's parent SPECIES -- a call that stops
+        even further up (e.g. genus) for the same below-species true taxon is
+        NOT specially exempted, it's graded exactly like any other genus-rank
+        ancestor call."""
+        cat, *_ = categorize_call("100002", "100000", taxonomy)  # Genus G1
+        assert cat == SimCategory.NEAR_TP
+
     def test_ancestor_call_at_family_is_ptp(self, taxonomy):
         cat, recall, div, tas = categorize_call(TRUE, "10000", taxonomy)  # Family A1a1
         assert cat == SimCategory.PTP
@@ -556,7 +581,9 @@ class TestCategorizeCall:
         assert cat == SimCategory.UNCLASSIFIED
 
     def test_tp_and_ptp_are_the_tp_like_group(self):
-        assert TP_LIKE_CATEGORIES == {SimCategory.TP_EXACT, SimCategory.PTP}
+        assert TP_LIKE_CATEGORIES == {
+            SimCategory.TP_EXACT, SimCategory.TP_CONSERVATIVE, SimCategory.PTP,
+        }
         assert SimCategory.NEAR_TP not in TP_LIKE_CATEGORIES
         assert SimCategory.FP_MODERATE not in TP_LIKE_CATEGORIES
 
@@ -653,6 +680,21 @@ class TestScoreReadsAndAggregate:
         assert summary.n_unclassified == 1
         assert summary.recall == 4 / 5  # 4 of 5 reads got SOME call
         assert summary.name == "Species S1"
+
+    def test_tp_conservative_counted_and_treated_as_recalled(self, taxonomy):
+        """A below-species true taxon whose call correctly stops at its parent
+        species contributes to n_TP_conservative, is NOT unclassified, and
+        counts as recalled the same as any other non-unclassified category."""
+        ground_truth = {"r1": "100002"}  # true = strain of S1
+        called = {"r1": TRUE}            # called = Species S1 (its parent)
+        scores = score_reads(ground_truth, called, taxonomy)
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        summary = by_taxon["100002"]
+        assert summary.n_TP_conservative == 1
+        assert summary.n_unclassified == 0
+        assert summary.recall == 1.0
+        rows = taxon_summaries_to_rows(by_taxon)
+        assert rows[0]["n_TP_conservative"] == 1
 
     def test_row_conversion_helpers(self, taxonomy):
         ground_truth = {"r1": TRUE}

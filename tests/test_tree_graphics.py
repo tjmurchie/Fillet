@@ -221,6 +221,7 @@ class TestSimulationColorMode:
 
     @pytest.mark.parametrize("category,expected_name", [
         ("TP_exact", "#2ecc71"),
+        ("TP_conservative", "#5fd48a"),
         ("pTP", "#4a7a5a"),
         ("near_TP", "#a8c93a"),
         ("FP_moderate", "#f39c12"),

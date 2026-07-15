@@ -101,7 +101,7 @@ FIELD_NOTES: Dict[str, str] = {
 # (cli.py's _run_inline_simulation_scoring / `fillet score-simulation`) exactly,
 # so rows built from either source are interchangeable.
 SIMULATION_SUMMARY_FIELDS: Tuple[str, ...] = (
-    "taxid", "name", "n_simulated", "n_TP_exact", "n_near_TP", "n_pTP",
+    "taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
     "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN",
     "recall", "divergence", "mean_tas",
 )

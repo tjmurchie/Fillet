@@ -1973,7 +1973,7 @@ def _run_inline_simulation_scoring(
               ["read_id", "true_taxid", "called_taxid", "category",
                "lineage_recall", "lineage_divergence", "tas"])
     write_tsv(sim_summary_path, taxon_rows,
-              ["taxid", "name", "n_simulated", "n_TP_exact", "n_near_TP", "n_pTP",
+              ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
                "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
                "divergence", "mean_tas"])
     print(f"[Fillet] Wrote: {sim_reads_path} ({sim_result.n_scored_reads} reads)")
@@ -3714,7 +3714,7 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
     out_prefix = Path(args.output) if getattr(args, "output", None) else input_path.with_suffix("")
     reads_fields = ["read_id", "true_taxid", "called_taxid", "category",
                      "lineage_recall", "lineage_divergence", "tas"]
-    summary_fields = ["taxid", "name", "n_simulated", "n_TP_exact", "n_near_TP", "n_pTP",
+    summary_fields = ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
                        "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
                        "divergence", "mean_tas"]
     reads_path = Path(f"{out_prefix}.simulation_reads.tsv")

@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -694,11 +695,12 @@ def _sim_read_row(read_id, true_taxid, called_taxid, category="TP_exact",
     }
 
 
-def _sim_taxon_row(taxid, name="Species S1", n_simulated=10, n_TP_exact=8, n_near_TP=0,
-                    n_pTP=0, n_FP_moderate=0, n_FP_severe=0, n_unclassified=2, n_TN=0,
+def _sim_taxon_row(taxid, name="Species S1", n_simulated=10, n_TP_exact=8, n_TP_conservative=0,
+                    n_near_TP=0, n_pTP=0, n_FP_moderate=0, n_FP_severe=0, n_unclassified=2, n_TN=0,
                     recall=0.8, divergence=0.0, mean_tas=0.8):
     return {
         "taxid": taxid, "name": name, "n_simulated": n_simulated, "n_TP_exact": n_TP_exact,
+        "n_TP_conservative": n_TP_conservative,
         "n_near_TP": n_near_TP, "n_pTP": n_pTP, "n_FP_moderate": n_FP_moderate,
         "n_FP_severe": n_FP_severe, "n_unclassified": n_unclassified, "n_TN": n_TN,
         "recall": recall, "divergence": divergence, "mean_tas": mean_tas,
@@ -808,6 +810,93 @@ class TestSimulationSummaryFiltersAndAggregation:
         write_viewer_sqlite(db_path, tax, [_assignment("2")], [])
         db = ViewerDB(db_path)
         assert db.simulation_sample_ids() == []
+
+    def test_n_tp_conservative_round_trips(self, tmp_path):
+        """2026-07-15: new TP_conservative category (true taxon below species
+        rank, call correctly resolves to its parent species) gets its own
+        simulation_summary column, distinct from n_TP_exact/n_pTP."""
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "2", "2", category="TP_conservative")],
+            simulation_taxon_rows=[_sim_taxon_row("2", n_TP_exact=5, n_TP_conservative=3, n_unclassified=2)],
+        )
+        db = ViewerDB(db_path)
+        summary = db.simulation_summary()
+        assert summary["2"]["n_TP_exact"] == 5
+        assert summary["2"]["n_TP_conservative"] == 3
+
+
+class TestSimulationSummaryBackwardCompatibility:
+    """2026-07-15 (project_pending_decisions.md item 10): simulation_summary()
+    must not raise a raw sqlite3 error when reading an OLDER .fillet file
+    whose simulation_summary table predates a column the current code now
+    expects (n_TP_conservative, added in SCHEMA_VERSION 5) -- it should
+    degrade to 0 for that column instead."""
+
+    def _old_schema_db(self, tmp_path) -> "Path":
+        db_path = tmp_path / "old.sqlite"
+        con = sqlite3.connect(db_path)
+        # Deliberately the PRE-2026-07-15 schema: no n_TP_conservative column.
+        con.execute(
+            "CREATE TABLE simulation_summary(taxid TEXT, sample_id TEXT, name TEXT, "
+            "n_simulated INTEGER DEFAULT 0, n_TP_exact INTEGER DEFAULT 0, "
+            "n_near_TP INTEGER DEFAULT 0, n_pTP INTEGER DEFAULT 0, "
+            "n_FP_moderate INTEGER DEFAULT 0, n_FP_severe INTEGER DEFAULT 0, "
+            "n_unclassified INTEGER DEFAULT 0, n_TN INTEGER DEFAULT 0, "
+            "recall REAL DEFAULT 0, divergence REAL DEFAULT 0, mean_tas REAL DEFAULT 0, "
+            "PRIMARY KEY(taxid, sample_id))"
+        )
+        con.execute(
+            "INSERT INTO simulation_summary VALUES ('2','S1','Species S1',10,8,0,0,0,0,2,0,0.8,0.0,0.8)"
+        )
+        con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+        con.commit()
+        con.close()
+        return db_path
+
+    def test_scoped_read_defaults_missing_column_to_zero(self, tmp_path):
+        db = ViewerDB(self._old_schema_db(tmp_path))
+        summary = db.simulation_summary(sample_id="S1")
+        assert summary["2"]["n_TP_exact"] == 8
+        assert summary["2"]["n_TP_conservative"] == 0
+
+    def test_unscoped_aggregate_read_defaults_missing_column_to_zero(self, tmp_path):
+        db = ViewerDB(self._old_schema_db(tmp_path))
+        summary = db.simulation_summary()
+        assert summary["2"]["n_TP_exact"] == 8
+        assert summary["2"]["n_TP_conservative"] == 0
+
+
+class TestSchemaVersion:
+    def test_returns_current_version_for_a_freshly_written_file(self, tmp_path):
+        from fillet.viewer_sqlite import SCHEMA_VERSION
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])
+        db = ViewerDB(db_path)
+        assert db.schema_version() == SCHEMA_VERSION
+
+    def test_none_when_meta_has_no_schema_version_key(self, tmp_path):
+        db_path = tmp_path / "no_version.sqlite"
+        con = sqlite3.connect(db_path)
+        con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+        con.commit()
+        con.close()
+        db = ViewerDB(db_path)
+        assert db.schema_version() is None
+
+    def test_none_when_schema_version_value_is_unparseable(self, tmp_path):
+        db_path = tmp_path / "bad_version.sqlite"
+        con = sqlite3.connect(db_path)
+        con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+        con.execute("INSERT INTO meta VALUES ('schema_version', 'not-a-number')")
+        con.commit()
+        con.close()
+        db = ViewerDB(db_path)
+        assert db.schema_version() is None
 
 
 class TestWriteSimulationResultsToDb:

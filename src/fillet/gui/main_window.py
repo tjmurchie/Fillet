@@ -42,12 +42,18 @@ C_PURPLE  = QColor("#20c0b0")   # logo teal (right DNA strand / teal fish)
 
 # --simulation "colour by simulation truth" mode -- a dedicated palette, not
 # reusing the logo colours above (Tyler, 2026-07-13: fresh palette, not tied
-# to the existing tier system). Ordered best-to-worst; TP_exact/pTP/near_TP
-# are all "good" (green family, near_TP a distinct lime/yellow-green so it
-# doesn't read as identical to a real ancestor call), TN is a separate
+# to the existing tier system). Ordered best-to-worst; TP_exact/TP_conservative/
+# pTP/near_TP are all "good" (green family, near_TP a distinct lime/yellow-green
+# so it doesn't read as identical to a real ancestor call), TN is a separate
 # "good, but a different kind of good" grey-green, unclassified reuses the
 # existing C_DIM ("no evidence" grey) since it means the same thing here.
-SIM_TP_EXACT     = QColor("#2ecc71")   # bright green -- exact species match
+SIM_TP_EXACT       = QColor("#2ecc71")   # bright green -- exact species match
+# A slightly less saturated green than TP_EXACT but still clearly "the bright
+# TP-family green" (2026-07-15, Tyler: "basically treated as an exact TP but
+# its own category") -- true taxon is below species rank (subspecies/strain),
+# call correctly stops at the parent species; distinct from PTP's darker,
+# more muted green (a genuinely coarser/worse ancestor call).
+SIM_TP_CONSERVATIVE = QColor("#5fd48a")
 SIM_PTP          = QColor("#4a7a5a")   # desaturated/darker green -- correct ancestor call
 SIM_NEAR_TP      = QColor("#a8c93a")   # lime/yellow-green -- right genus, wrong species
 SIM_FP_MODERATE  = QColor("#f39c12")   # orange -- off-lineage, same order/class
@@ -57,6 +63,7 @@ SIM_UNCLASSIFIED = C_DIM               # no call reached this read at all
 
 _SIM_CATEGORY_COLORS = {
     "TP_exact": SIM_TP_EXACT,
+    "TP_conservative": SIM_TP_CONSERVATIVE,
     "pTP": SIM_PTP,
     "near_TP": SIM_NEAR_TP,
     "FP_moderate": SIM_FP_MODERATE,
@@ -1108,7 +1115,8 @@ class TaxonDetailPanel(QWidget):
             r = 0
             self._add_metric_row(g_sim, r, "Simulated reads", f"{sim_n:,}"); r += 1
             for label, field, color in (
-                ("TP exact",       "simulation_n_TP_exact",     SIM_TP_EXACT),
+                ("TP exact",       "simulation_n_TP_exact",        SIM_TP_EXACT),
+                ("TP conservative","simulation_n_TP_conservative", SIM_TP_CONSERVATIVE),
                 ("pTP (ancestor)", "simulation_n_pTP",          SIM_PTP),
                 ("Near TP",        "simulation_n_near_TP",      SIM_NEAR_TP),
                 ("TN (dedup)",     "simulation_n_TN",           SIM_TN),

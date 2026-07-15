@@ -13,9 +13,12 @@ e.g. ``NC_059785.1:-:10590:10641:51e-2/1``). This module:
    ``Comparisons/alpha-comparisons/taxonomic_accuracy_score.py``, generalized
    from "closest of a whole scenario's simulated taxa" to "the read's own
    single known true taxon" — see :func:`categorize_call`.
-3. Buckets every call into one of 6 severity categories (the unified scheme
-   from ``project_fp_categorization_revision.md``): TP-exact, near-TP,
-   pTP (conservative ancestor), FP-moderate, FP-severe, or unclassified.
+3. Buckets every call into one of 7 severity categories (the unified scheme
+   from ``project_fp_categorization_revision.md``): TP-exact, TP-conservative
+   (true taxon is below species rank and the call correctly stops at its
+   parent species -- functionally a true positive, kept as its own bucket
+   rather than folded into TP-exact or pTP), near-TP, pTP (conservative
+   ancestor), FP-moderate, FP-severe, or unclassified.
 
 No Qt dependency — fully testable without a display, matching the pattern
 already used by community_engine.py.
@@ -45,6 +48,13 @@ class SimCategory(str, Enum):
     """
 
     TP_EXACT = "TP_exact"
+    # True taxon is below species rank (subspecies/strain/serotype/etc.) and
+    # Fillet's call correctly resolves to its immediate parent species --
+    # functionally a true positive (the organism was correctly identified;
+    # nothing below species rank is realistically resolvable from short aDNA
+    # reads anyway), but kept distinct from TP_EXACT/PTP for reporting
+    # granularity (Tyler, 2026-07-15).
+    TP_CONSERVATIVE = "TP_conservative"
     NEAR_TP = "near_TP"
     PTP = "pTP"
     FP_MODERATE = "FP_moderate"
@@ -63,7 +73,7 @@ class SimCategory(str, Enum):
 # Categories that should read as "green" (correct) in the GUI colour mode —
 # exposed here so tree_graphics.py/main_window.py don't have to duplicate the
 # TP/ancestor grouping logic when they add the "Simulation" colour-by mode.
-TP_LIKE_CATEGORIES = frozenset({SimCategory.TP_EXACT, SimCategory.PTP})
+TP_LIKE_CATEGORIES = frozenset({SimCategory.TP_EXACT, SimCategory.TP_CONSERVATIVE, SimCategory.PTP})
 
 _NEAR_TP_RANKS = frozenset({"genus"})
 _MODERATE_RANKS = frozenset({"family", "order", "class"})
@@ -523,7 +533,17 @@ def categorize_call(
     if called_taxid in true_set:
         # called stopped short of the true rank -- a conservative "called-up" call.
         r = taxonomy.rank(called_taxid)
-        category = SimCategory.NEAR_TP if r in _NEAR_TP_RANKS else SimCategory.PTP
+        if r == "species":
+            # true_taxid is below species rank (subspecies/strain/etc.) and the
+            # call correctly resolved to its parent species -- the organism was
+            # identified correctly, so this is graded as its own TP-adjacent
+            # bucket rather than PTP (which otherwise also covers calls that
+            # stop meaningfully short, e.g. at family/order).
+            category = SimCategory.TP_CONSERVATIVE
+        elif r in _NEAR_TP_RANKS:
+            category = SimCategory.NEAR_TP
+        else:
+            category = SimCategory.PTP
         return category, recall, divergence, tas
 
     # Sister branch: neither is an ancestor of the other. Grade by how close
@@ -683,6 +703,7 @@ class TaxonSimSummary:
     name: str = ""
     n_simulated: int = 0
     n_TP_exact: int = 0
+    n_TP_conservative: int = 0
     n_near_TP: int = 0
     n_pTP: int = 0
     n_FP_moderate: int = 0
@@ -695,6 +716,7 @@ class TaxonSimSummary:
 
     _CATEGORY_FIELD = {
         SimCategory.TP_EXACT: "n_TP_exact",
+        SimCategory.TP_CONSERVATIVE: "n_TP_conservative",
         SimCategory.NEAR_TP: "n_near_TP",
         SimCategory.PTP: "n_pTP",
         SimCategory.FP_MODERATE: "n_FP_moderate",
@@ -768,6 +790,7 @@ def taxon_summaries_to_rows(summaries: Dict[str, TaxonSimSummary]) -> List[Dict[
             "name": summary.name,
             "n_simulated": summary.n_simulated,
             "n_TP_exact": summary.n_TP_exact,
+            "n_TP_conservative": summary.n_TP_conservative,
             "n_near_TP": summary.n_near_TP,
             "n_pTP": summary.n_pTP,
             "n_FP_moderate": summary.n_FP_moderate,

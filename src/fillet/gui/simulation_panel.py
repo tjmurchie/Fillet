@@ -36,6 +36,7 @@ _COLUMNS = [
     ("Taxon",         "name",             200),
     ("Simulated",     "n_simulated",       80),
     ("TP exact",      "n_TP_exact",        70),
+    ("TP conserv.",   "n_TP_conservative", 75),
     ("pTP",           "n_pTP",             55),
     ("Near TP",       "n_near_TP",         70),
     ("TN",            "n_TN",              55),

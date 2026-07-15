@@ -566,6 +566,28 @@ class TestScoreSimulationIntegration:
         assert "TP_exact" in reads_out.read_text()
         assert "unclassified" in reads_out.read_text()
 
+    def test_summary_tsv_header_includes_n_tp_conservative(self, tmp_path):
+        """2026-07-15: cmd_score_simulation's hardcoded summary TSV fieldnames
+        list originally omitted the new n_TP_conservative field -- since
+        write_tsv() uses csv.DictWriter(..., extrasaction="ignore"), the
+        column would have been silently dropped from every `fillet
+        score-simulation` summary output rather than raising any error."""
+        ra_tsv = tmp_path / "S1.read_assignments.tsv"
+        self._write_read_assignments_tsv(ra_tsv)
+        nt_idx = tmp_path / "nt_accession_index.tsv.gz"
+        self._write_nt_index(nt_idx)
+        tax_tsv = tmp_path / "taxonomy.tsv"
+        self._write_taxonomy_tsv(tax_tsv)
+
+        args = self._base_args(tmp_path, input=str(ra_tsv), sim_nt_index=str(nt_idx),
+                                taxonomy_tsv=str(tax_tsv))
+        from fillet.cli import cmd_score_simulation
+        assert cmd_score_simulation(args) == 0
+
+        summary_out = tmp_path / "S1.read_assignments.simulation_summary.tsv"
+        header = summary_out.read_text().splitlines()[0].split("\t")
+        assert "n_TP_conservative" in header
+
     def test_fillet_db_input_with_sample_filter(self, tmp_path):
         db = tmp_path / "run.fillet"
         self._make_fillet_db(db)
@@ -842,6 +864,21 @@ class TestInlineSimulationScoring:
         # No --simulation-metadata given -- Phase F metadata is {}, not None,
         # so callers can always pass it straight to write_viewer_sqlite().
         assert sim_metadata == {}
+
+    def test_summary_tsv_header_includes_n_tp_conservative(self, tmp_path):
+        """2026-07-15: the inline --simulation classify hook has its OWN
+        hardcoded summary-TSV fieldnames list (separate from cmd_score_simulation's
+        standalone one) -- must independently include the new field too, or it
+        would be silently dropped here even after the standalone path was fixed."""
+        from fillet.cli import _run_inline_simulation_scoring
+        args = argparse.Namespace(
+            simulation=True, sim_nt_index=str(self._nt_index(tmp_path)),
+            sim_min_resolution_fraction=0.5, prefix="S1",
+        )
+        _run_inline_simulation_scoring(args, self._assignments(), self._taxonomy(), tmp_path)
+        summary_out = tmp_path / "S1.simulation_summary.tsv"
+        header = summary_out.read_text().splitlines()[0].split("\t")
+        assert "n_TP_conservative" in header
 
     def test_missing_nt_index_warns_and_skips_without_crashing(self, tmp_path, capsys):
         from fillet.cli import _run_inline_simulation_scoring

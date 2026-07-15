@@ -39,7 +39,12 @@ from .relic_lca import ReadAssignment, TaxonSummary, compute_damage_pattern
 from .taxonomy import Taxonomy
 from .viewer import _blank_metrics, build_viewer_payload
 
-SCHEMA_VERSION = 4
+# Bumped 2026-07-15 (v4->v5): simulation_summary gained the n_TP_conservative
+# column. Written but not itself enforced as a hard gate on open -- see
+# ViewerDB.schema_version()/the defensive column-read in simulation_summary()
+# below, which is the actual fix for "opening an older .fillet file with code
+# that expects a newer column" (project_pending_decisions.md item 10).
+SCHEMA_VERSION = 5
 
 
 def _j(x: object) -> str:
@@ -172,13 +177,14 @@ def _write_simulation_tables(
     if taxon_rows:
         cur.executemany(
             """INSERT OR REPLACE INTO simulation_summary
-            (taxid, sample_id, name, n_simulated, n_TP_exact, n_near_TP, n_pTP,
+            (taxid, sample_id, name, n_simulated, n_TP_exact, n_TP_conservative, n_near_TP, n_pTP,
              n_FP_moderate, n_FP_severe, n_unclassified, n_TN, recall, divergence, mean_tas)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             [
                 (
                     r["taxid"], sample_id, r["name"],
-                    int(r["n_simulated"]), int(r["n_TP_exact"]), int(r["n_near_TP"]), int(r["n_pTP"]),
+                    int(r["n_simulated"]), int(r["n_TP_exact"]), int(r.get("n_TP_conservative", 0)),
+                    int(r["n_near_TP"]), int(r["n_pTP"]),
                     int(r["n_FP_moderate"]), int(r["n_FP_severe"]), int(r["n_unclassified"]), int(r["n_TN"]),
                     float(r["recall"]), float(r["divergence"]), float(r["mean_tas"]),
                 )
@@ -229,6 +235,7 @@ def write_simulation_results_to_db(
                 name TEXT,
                 n_simulated INTEGER DEFAULT 0,
                 n_TP_exact INTEGER DEFAULT 0,
+                n_TP_conservative INTEGER DEFAULT 0,
                 n_near_TP INTEGER DEFAULT 0,
                 n_pTP INTEGER DEFAULT 0,
                 n_FP_moderate INTEGER DEFAULT 0,
@@ -425,6 +432,7 @@ def write_viewer_sqlite(
             name TEXT,
             n_simulated INTEGER DEFAULT 0,
             n_TP_exact INTEGER DEFAULT 0,
+            n_TP_conservative INTEGER DEFAULT 0,
             n_near_TP INTEGER DEFAULT 0,
             n_pTP INTEGER DEFAULT 0,
             n_FP_moderate INTEGER DEFAULT 0,
@@ -968,11 +976,33 @@ class ViewerDB:
         rows = self.con.execute("SELECT key,value FROM meta").fetchall()
         return {r["key"]: r["value"] for r in rows}
 
+    def schema_version(self) -> Optional[int]:
+        """The SCHEMA_VERSION this .fillet file was written with, or None if
+        unparseable/missing (a pre-versioning file, or a corrupt/foreign one).
+        Not enforced as a hard open-time gate -- callers that care about a
+        stale schema (e.g. a column added after this file was written) should
+        use per-column defensive reads instead, matching this project's
+        established "absence means degrade gracefully, don't crash" convention
+        (see simulation_summary()'s own use of _table_columns() below)."""
+        raw = self.meta().get("schema_version")
+        try:
+            return int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+
     def _has_table(self, name: str) -> bool:
         row = self.con.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
         ).fetchone()
         return row is not None
+
+    def _table_columns(self, name: str) -> Set[str]:
+        """Real column names a table has in THIS file -- lets a reader stay
+        forward-compatible with an older .fillet file missing a column a newer
+        Fillet version added (e.g. simulation_summary's n_TP_conservative,
+        added in SCHEMA_VERSION 5) instead of raising a raw sqlite3
+        IndexError/KeyError the moment that column is indexed."""
+        return {r[1] for r in self.con.execute(f"PRAGMA table_info({name})")}
 
     def has_simulation_data(self) -> bool:
         """True if this .fillet was written by a --simulation run (or scored
@@ -1022,9 +1052,18 @@ class ViewerDB:
         if not self._has_table("simulation_summary"):
             return {}
         count_cols = [
-            "n_simulated", "n_TP_exact", "n_near_TP", "n_pTP",
+            "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
             "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN",
         ]
+        # Defensive against an older .fillet file whose simulation_summary
+        # table predates a column this code now expects (e.g. n_TP_conservative,
+        # added in SCHEMA_VERSION 5) -- read 0 for a genuinely-missing column
+        # instead of letting sqlite3.Row raise IndexError on it.
+        present = self._table_columns("simulation_summary")
+
+        def _get(r: sqlite3.Row, c: str) -> int:
+            return r[c] if c in present else 0
+
         if sample_id is not None:
             rows = self.con.execute(
                 "SELECT * FROM simulation_summary WHERE sample_id=?", (sample_id,)
@@ -1032,7 +1071,7 @@ class ViewerDB:
             return {
                 r["taxid"]: {
                     "name": r["name"],
-                    **{c: r[c] for c in count_cols},
+                    **{c: _get(r, c) for c in count_cols},
                     "recall": r["recall"], "divergence": r["divergence"], "mean_tas": r["mean_tas"],
                 }
                 for r in rows
@@ -1046,7 +1085,7 @@ class ViewerDB:
         for r in rows:
             d = agg.setdefault(r["taxid"], {"name": r["name"], **{c: 0 for c in count_cols}})
             for c in count_cols:
-                d[c] += r[c]
+                d[c] += _get(r, c)
             tas_weighted[r["taxid"]] = tas_weighted.get(r["taxid"], 0.0) + r["mean_tas"] * r["n_simulated"]
             div_weighted[r["taxid"]] = div_weighted.get(r["taxid"], 0.0) + r["divergence"] * r["n_simulated"]
         for taxid, d in agg.items():
@@ -1269,14 +1308,15 @@ class ViewerDB:
         # same way every other cross-sample aggregate field above already gets
         # attached -- tree_graphics.py's colour-by-simulation-truth mode and any
         # simulation panels read it straight off the node like everything else.
-        # dominant_category = whichever of the 6 (7, with TN) categories has the
+        # dominant_category = whichever of the 7 (8, with TN) categories has the
         # most reads for this taxon; ties broken by _SIM_CATEGORY_FIELDS' order
         # (best-to-worst), which only matters in the pathological all-zero case
         # (guarded against below -- a taxon with n_simulated=0 gets no category
         # at all, never a fabricated "TP_exact" from an empty tie).
         if self.has_simulation_data():
             _SIM_CATEGORY_FIELDS = [
-                ("TP_exact", "n_TP_exact"), ("pTP", "n_pTP"), ("near_TP", "n_near_TP"),
+                ("TP_exact", "n_TP_exact"), ("TP_conservative", "n_TP_conservative"),
+                ("pTP", "n_pTP"), ("near_TP", "n_near_TP"),
                 ("TN", "n_TN"), ("FP_moderate", "n_FP_moderate"), ("FP_severe", "n_FP_severe"),
                 ("unclassified", "n_unclassified"),
             ]
