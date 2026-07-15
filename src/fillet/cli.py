@@ -477,6 +477,27 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "bacteria-genome", "animal-mito", "plant-chloroplast", "fungi-its", "mixed"],
         help="Classification mode profile. See 'fillet classify --help' for details.",
     )
+    w.add_argument(
+        "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
+        help="SQLite order-diversity uniqueness index built by "
+             "`tools/build_uniweight_index.py` (or auto-built alongside the LAST DB as "
+             "<last_db_prefix>.uniqueness.db). Auto-discovered from --last-db-prefix if not "
+             "provided. Do NOT pass nt_accession_index.tsv.gz -- that is a separate, "
+             "plain-gzip accession-to-genome-size lookup, not a uniqueness index; passing it "
+             "here will not enable UniqWeight. "
+             "Applies UniqWeight: per-alignment uniqueness weights reduce false positives from "
+             "conserved loci shared across many taxa (e.g. plant cp genes, rRNA).",
+    )
+    w.add_argument(
+        "--uniqweight", "--uniweight", dest="no_uniweight", action="store_false", default=False,
+        help="Enable UniqWeight per-alignment uniqueness weighting (default; reduces "
+             "conserved-locus FPs when a uniqueness index is available; degrades gracefully "
+             "to disabled if no index is found).",
+    )
+    w.add_argument(
+        "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true",
+        help="Disable UniqWeight. Enabled by default.",
+    )
     add_lca_override_args(w)
 
 
@@ -941,8 +962,7 @@ Example:
              "N ÷ slots threads. Example: --threads 100 --threads-per-sample 16 "
              "→ 6 samples in parallel × 16t each.",
     )
-    bmet.add_argument("--nodes", required=True, metavar="NODES_DMP")
-    bmet.add_argument("--names", metavar="NAMES_DMP")
+    add_taxonomy_args(bmet, required=True)
     bmet.add_argument("--kraken-db", metavar="DIR", dest="kraken_db")
     bmet.add_argument("--screener", choices=["auto", "krakenuniq", "kraken2"], default="auto")
     bmet.add_argument("--min-kraken-reads", type=int, default=5, dest="min_kraken_reads")
@@ -3058,6 +3078,7 @@ def cmd_workflow(args: argparse.Namespace) -> int:
         verbose=True if args.verbose else False,
         em_iterations=getattr(args, "em_iterations", 1),
         uniqueness_index=getattr(args, "uniqueness_index", None),
+        no_uniweight=getattr(args, "no_uniweight", False),
     )
     # transfer quick LCA override attributes
     for _flag, _section, key, _caster in QUICK_LCA_FLAGS:
@@ -3284,6 +3305,8 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         max_kraken_dup_rate=getattr(args, "max_kraken_dup_rate", None),
         nodes_path=args.nodes,
         names_path=getattr(args, "names", None),
+        taxonomy_tsv=getattr(args, "taxonomy_tsv", None),
+        root_taxid=getattr(args, "root_taxid", "1"),
         blast_db_dir=getattr(args, "blast_db_dir", None),
         max_seed_rank=getattr(args, "max_seed_rank", "family"),
         max_seqs_per_taxon=getattr(args, "max_seqs_per_taxon", None) or None,

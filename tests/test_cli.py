@@ -81,6 +81,134 @@ class TestUniweightDefaultsEnabled:
         ])
         assert ns.no_uniweight is False
 
+    def test_workflow_defaults_enabled(self):
+        """Audit finding, fixed 2026-07-15: `fillet workflow` had no
+        --uniqweight/--no-uniqweight/--uniqueness-index flags at all -- UniqWeight
+        was completely unreachable via this one-shot subcommand, unlike every
+        other classify/metagenome/batch/bmet entry point."""
+        ns = _parse([
+            "workflow", "--query", "x.fa", "--sample-id", "s1", "--outdir", "y",
+            "--db", "db", "--nodes", "z", "--names", "z2",
+        ])
+        assert ns.no_uniweight is False
+        assert ns.uniqueness_index is None
+
+    def test_workflow_no_uniqweight_flag_disables(self):
+        ns = _parse([
+            "workflow", "--query", "x.fa", "--sample-id", "s1", "--outdir", "y",
+            "--db", "db", "--nodes", "z", "--names", "z2", "--no-uniqweight",
+        ])
+        assert ns.no_uniweight is True
+
+
+class TestWorkflowThreadsUniweightIntoClassifyArgs:
+    """The flags existing on the parser isn't enough on its own -- cmd_workflow()
+    builds a SEPARATE classify_args Namespace it hands to cmd_classify(), and
+    the audit's own documented "5th silent-failure path" was this exact
+    threading gap (a flag that looks like it should work but silently never
+    reaches the actual classifier)."""
+
+    def test_no_uniweight_and_uniqueness_index_reach_classify_args(self, tmp_path, monkeypatch):
+        from fillet import cli as cli_mod
+
+        query = tmp_path / "x.fa"
+        query.write_text(">r1\nACGT\n")
+        ns = _parse([
+            "workflow", "--query", str(query), "--sample-id", "s1",
+            "--outdir", str(tmp_path / "out"), "--db", "db",
+            "--nodes", "z", "--names", "z2", "--yes",
+            "--uniqweight", "--uniqueness-index", "/path/to/index.db",
+        ])
+
+        captured = {}
+        monkeypatch.setattr(cli_mod, "run_chunked_alignment", lambda **kw: None)
+
+        def _fake_cmd_classify(classify_args):
+            captured["args"] = classify_args
+            return 0
+
+        monkeypatch.setattr(cli_mod, "cmd_classify", _fake_cmd_classify)
+        assert cli_mod.cmd_workflow(ns) == 0
+        assert captured["args"].no_uniweight is False
+        assert captured["args"].uniqueness_index == "/path/to/index.db"
+
+    def test_no_uniqweight_reaches_classify_args(self, tmp_path, monkeypatch):
+        from fillet import cli as cli_mod
+
+        query = tmp_path / "x.fa"
+        query.write_text(">r1\nACGT\n")
+        ns = _parse([
+            "workflow", "--query", str(query), "--sample-id", "s1",
+            "--outdir", str(tmp_path / "out"), "--db", "db",
+            "--nodes", "z", "--names", "z2", "--yes", "--no-uniqweight",
+        ])
+
+        captured = {}
+        monkeypatch.setattr(cli_mod, "run_chunked_alignment", lambda **kw: None)
+
+        def _fake_cmd_classify(classify_args):
+            captured["args"] = classify_args
+            return 0
+
+        monkeypatch.setattr(cli_mod, "cmd_classify", _fake_cmd_classify)
+        assert cli_mod.cmd_workflow(ns) == 0
+        assert captured["args"].no_uniweight is True
+
+
+class TestBatchMetagenomeAcceptsTaxonomyTsv:
+    """Audit finding, fixed 2026-07-15: batch-metagenome was locked into NCBI
+    --nodes/--names, unlike classify/metagenome/batch/workflow which all
+    already support --taxonomy-tsv as a curated-taxonomy alternative."""
+
+    def test_taxonomy_tsv_accepted_as_alternative_to_nodes(self):
+        ns = _parse([
+            "batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "d",
+            "--taxonomy-tsv", "tax.tsv",
+        ])
+        assert ns.taxonomy_tsv == "tax.tsv"
+        assert ns.nodes is None
+        assert ns.root_taxid == "1"
+
+    def test_nodes_still_works_as_before(self):
+        ns = _parse([
+            "batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "d",
+            "--nodes", "n.dmp", "--names", "nm.dmp",
+        ])
+        assert ns.nodes == "n.dmp"
+        assert ns.taxonomy_tsv is None
+
+    def test_neither_nodes_nor_taxonomy_tsv_is_an_error(self):
+        with pytest.raises(SystemExit):
+            _parse(["batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "d"])
+
+    def test_taxonomy_tsv_and_root_taxid_reach_run_batch_metagenome_pipeline(self, tmp_path, monkeypatch):
+        from fillet import cli as cli_mod
+        import fillet.metagenome as metagenome_mod
+
+        samples_tsv = tmp_path / "samples.tsv"
+        samples_tsv.write_text(
+            "sample_id\toutdir\tquery\n"
+            "s1\t" + str(tmp_path / "s1_out") + "\t" + str(tmp_path / "s1.fa") + "\n"
+        )
+        ns = _parse([
+            "batch-metagenome", "--samples", str(samples_tsv), "--shared-db-dir", str(tmp_path / "shared"),
+            "--taxonomy-tsv", "tax.tsv", "--root-taxid", "131567", "--yes",
+        ])
+
+        captured = {}
+
+        def _fake_run(samples, **kw):
+            captured.update(kw)
+
+        # cmd_batch_metagenome does `from .metagenome import run_batch_metagenome_pipeline`
+        # INSIDE the function body -- patch the source module, not fillet.cli's own
+        # namespace (which never holds a module-level reference to it at all).
+        monkeypatch.setattr(metagenome_mod, "run_batch_metagenome_pipeline", _fake_run)
+        assert cli_mod.cmd_batch_metagenome(ns) == 0
+        assert captured["taxonomy_tsv"] == "tax.tsv"
+        assert captured["root_taxid"] == "131567"
+        assert captured["nodes_path"] is None
+
 
 class TestResolveUniweightForClassify:
     def test_disabled_returns_none(self):
