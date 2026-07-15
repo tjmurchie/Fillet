@@ -257,6 +257,32 @@ class TestBarChartSmoke:
         assert fig is not None
         plt.close("all")
 
+    def test_stratigraphic_plot_accepts_samples_kwarg_and_filters(self):
+        """Audit finding (2026-07-15): stratigraphic_plot() had no `samples`
+        parameter at all, while cmd_plot's CLI wiring unconditionally passes
+        samples=args.samples for every plot type -- fillet plot --type strat
+        crashed with TypeError on every real invocation. Confirms the param
+        now exists AND actually restricts which samples are plotted (not
+        just accepted-and-ignored)."""
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from fillet.plot import stratigraphic_plot
+        rows = [
+            {"sample_id": "s1", "name": "Bison bison", "rank": "species",
+             "cumulative_hard_reads": "10", "depth_cm": "10"},
+            {"sample_id": "s2", "name": "Bison bison", "rank": "species",
+             "cumulative_hard_reads": "8",  "depth_cm": "20"},
+        ]
+        fig = stratigraphic_plot(rows, samples=["s1"])
+        assert fig is not None
+        ax_taxa = fig.axes[0]
+        # y-tick labels embed the (filtered) sample IDs, e.g. "s1\n(10 cm)"
+        ytick_labels = [t.get_text() for t in ax_taxa.get_yticklabels()]
+        assert any("s1" in lbl for lbl in ytick_labels)
+        assert not any("s2" in lbl for lbl in ytick_labels)
+        plt.close("all")
+
     def test_bar_chart_normalize_returns_figure(self):
         import matplotlib
         matplotlib.use("Agg")
@@ -404,6 +430,19 @@ class TestStratigraphicWithClimate:
         assert fig is not None
         plt.close("all")
 
+    def test_accepts_samples_kwarg(self):
+        """Audit finding (2026-07-15): no `samples` parameter existed at all,
+        while cmd_plot's CLI wiring unconditionally passes samples=args.samples
+        for every plot type -- fillet plot --type strat-climate crashed with
+        TypeError on every real invocation, regardless of --climate-file."""
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from fillet.plot import stratigraphic_with_climate
+        fig = stratigraphic_with_climate(self._rows(), samples=["s1"])
+        assert fig is not None
+        plt.close("all")
+
 
 # ---------------------------------------------------------------------------
 # stratigraphic_with_paleoclimate
@@ -424,6 +463,18 @@ class TestStratigraphicWithPaleoclimate:
         import matplotlib.pyplot as plt
         from fillet.plot import stratigraphic_with_paleoclimate
         fig = stratigraphic_with_paleoclimate(self._rows())
+        assert fig is not None
+        plt.close("all")
+
+    def test_accepts_samples_kwarg(self):
+        """Same audit finding as stratigraphic_with_climate's own test above --
+        this is the code path fillet plot --type strat-climate --show-lr04
+        (or any other bundled-overlay flag) actually takes."""
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from fillet.plot import stratigraphic_with_paleoclimate
+        fig = stratigraphic_with_paleoclimate(self._rows(), samples=["s1"], show_lr04=True)
         assert fig is not None
         plt.close("all")
 

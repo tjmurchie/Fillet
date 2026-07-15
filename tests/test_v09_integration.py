@@ -360,6 +360,73 @@ class TestSupplementaryReportIntegration:
         assert not db.with_suffix(".supplementary_report_simulation.tsv").exists()
 
 
+class TestPlotClimateFileMutualExclusion:
+    """Audit finding (2026-07-15, cli.py Tier 3 follow-up): `--climate-file`
+    (a user-supplied custom climate CSV) and the bundled reference-curve
+    overlay flags (--show-lr04/--show-gisp2-b/--show-gisp2-d/--show-mis/
+    --14c-dates) are genuinely mutually exclusive at the plot.py function
+    level (stratigraphic_with_paleoclimate() has no parameter for a custom
+    climate series at all) -- combining them used to silently drop the
+    user's --climate-file with zero indication. cmd_plot must now warn."""
+
+    def _write_tsv(self, path: Path) -> None:
+        path.write_text(
+            "sample_id\tname\trank\tcumulative_hard_reads\tdepth_cm\tage_BP\n"
+            "s1\tBison bison\tspecies\t10\t10\t500\n",
+            encoding="utf-8",
+        )
+
+    def _base_args(self, tmp_path: Path, tsv: Path, out: Path, **overrides) -> argparse.Namespace:
+        defaults = dict(
+            input=[str(tsv)], plot_type="strat-climate", out=str(out),
+            metric="cumulative_hard_reads", rank=None, top_n=20, min_reads=1,
+            taxa=None, samples=None, title=None, normalize=False, log_scale=False,
+            dpi=150, width=None, height=None, climate_file=None, climate_label="Climate proxy",
+            show_lr04=False, show_gisp2_b=False, show_gisp2_d=False, show_mis=False,
+            use_age=False, dates_14c=None,
+        )
+        defaults.update(overrides)
+        return argparse.Namespace(**defaults)
+
+    def test_warns_when_climate_file_combined_with_bundled_overlay(self, tmp_path, capsys):
+        tsv = tmp_path / "taxon_summary.tsv"
+        self._write_tsv(tsv)
+        climate_csv = tmp_path / "custom_climate.csv"
+        climate_csv.write_text("age_BP,value\n500,1.0\n", encoding="utf-8")
+        out = tmp_path / "out.png"
+
+        args = self._base_args(tmp_path, tsv, out, climate_file=str(climate_csv), show_lr04=True)
+        from fillet.cli import cmd_plot
+        assert cmd_plot(args) == 0
+        err = capsys.readouterr().err
+        assert "WARNING" in err
+        assert "--climate-file is ignored" in err
+
+    def test_no_warning_when_only_climate_file_given(self, tmp_path, capsys):
+        tsv = tmp_path / "taxon_summary.tsv"
+        self._write_tsv(tsv)
+        climate_csv = tmp_path / "custom_climate.csv"
+        climate_csv.write_text("age_BP,value\n500,1.0\n", encoding="utf-8")
+        out = tmp_path / "out.png"
+
+        args = self._base_args(tmp_path, tsv, out, climate_file=str(climate_csv))
+        from fillet.cli import cmd_plot
+        assert cmd_plot(args) == 0
+        err = capsys.readouterr().err
+        assert "WARNING" not in err
+
+    def test_no_warning_when_only_bundled_overlay_given(self, tmp_path, capsys):
+        tsv = tmp_path / "taxon_summary.tsv"
+        self._write_tsv(tsv)
+        out = tmp_path / "out.png"
+
+        args = self._base_args(tmp_path, tsv, out, show_lr04=True)
+        from fillet.cli import cmd_plot
+        assert cmd_plot(args) == 0
+        err = capsys.readouterr().err
+        assert "WARNING" not in err
+
+
 # ── score-simulation CLI integration ─────────────────────────────────────────
 
 class TestScoreSimulationIntegration:

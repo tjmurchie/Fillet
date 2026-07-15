@@ -511,7 +511,10 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--width", type=float, default=None, help="Figure width in inches.")
     pl.add_argument("--height", type=float, default=None, help="Figure height in inches.")
     pl.add_argument("--climate-file", dest="climate_file", default=None, metavar="CSV",
-                    help="User-supplied climate proxy CSV/TSV (columns: depth/age, value).")
+                    help="User-supplied climate proxy CSV/TSV (columns: depth/age, value). "
+                         "Mutually exclusive with --show-lr04/--show-gisp2-b/--show-gisp2-d/"
+                         "--show-mis/--14c-dates (the bundled reference-curve overlays) -- "
+                         "combining them ignores this file with a warning.")
     pl.add_argument("--climate-label", dest="climate_label", default="Climate proxy",
                     help="Label for user-supplied climate proxy panel.")
     pl.add_argument("--show-lr04", dest="show_lr04", action="store_true", default=False,
@@ -3121,7 +3124,22 @@ def cmd_plot(args: argparse.Namespace) -> int:
             from .paleoclimate import load_14c_dates
             radiocarbon_dates = load_14c_dates(dates_14c_path)
         if show_lr04 or show_gisp2_b or show_gisp2_d or show_mis or radiocarbon_dates:
-            # New path: bundled overlays
+            # New path: bundled overlays. stratigraphic_with_paleoclimate() has
+            # no parameter for a user-supplied climate series at all -- this
+            # isn't just a CLI wiring gap, --climate-file and the bundled
+            # overlay flags are genuinely mutually exclusive at the function
+            # level. Silently dropping a --climate-file the user explicitly
+            # asked for (previously the case, with zero indication it was
+            # ignored) is exactly the "silent, not fail-loud" gap this
+            # project's audit has repeatedly flagged elsewhere -- warn instead.
+            if getattr(args, "climate_file", None):
+                print(
+                    "[Fillet] WARNING: --climate-file is ignored when combined with "
+                    "--show-lr04/--show-gisp2-b/--show-gisp2-d/--show-mis/--14c-dates "
+                    "(the bundled-overlay plot has no support for a custom climate "
+                    "series). Drop those flags to use --climate-file instead.",
+                    file=sys.stderr,
+                )
             del kwargs["normalize"]  # stratigraphic_with_paleoclimate handles it
             fig = stratigraphic_with_paleoclimate(
                 rows,

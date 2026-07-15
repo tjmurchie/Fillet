@@ -316,6 +316,7 @@ def stratigraphic_plot(
     min_reads: int = 1,
     top_n: int = 15,
     taxa: Optional[Sequence[str]] = None,
+    samples: Optional[Sequence[str]] = None,
     depth_col: str = "depth_cm",
     age_col: str = "age_BP",
     use_age: bool = False,
@@ -333,7 +334,7 @@ def stratigraphic_plot(
 
     pivot, taxa_list, sample_list = pivot_for_plot(
         rows, metric=metric, rank_filter=rank_filter, min_reads=min_reads,
-        top_n=top_n, taxa=taxa, samples=None,
+        top_n=top_n, taxa=taxa, samples=samples,
     )
 
     if pivot.empty:
@@ -585,6 +586,7 @@ def stratigraphic_with_paleoclimate(
     min_reads: int = 1,
     top_n: int = 15,
     taxa: Optional[Sequence[str]] = None,
+    samples: Optional[Sequence[str]] = None,
     depth_col: str = "depth_cm",
     age_col: str = "age_BP",
     use_age: bool = True,
@@ -655,7 +657,7 @@ def stratigraphic_with_paleoclimate(
     # ── Taxon data ────────────────────────────────────────────────────────────
     pivot, taxa_list, sample_list = pivot_for_plot(
         rows, metric=metric, rank_filter=rank_filter, min_reads=min_reads,
-        top_n=top_n, taxa=taxa, samples=None,
+        top_n=top_n, taxa=taxa, samples=samples,
     )
 
     if pivot.empty:
@@ -756,6 +758,7 @@ def stratigraphic_with_climate(
     min_reads: int = 1,
     top_n: int = 15,
     taxa: Optional[Sequence[str]] = None,
+    samples: Optional[Sequence[str]] = None,
     depth_col: str = "depth_cm",
     age_col: str = "age_BP",
     use_age: bool = False,
@@ -785,7 +788,7 @@ def stratigraphic_with_climate(
 
     pivot, taxa_list, sample_list = pivot_for_plot(
         rows, metric=metric, rank_filter=rank_filter, min_reads=min_reads,
-        top_n=top_n, taxa=taxa, samples=None,
+        top_n=top_n, taxa=taxa, samples=samples,
     )
 
     # Sample age/depth anchors for converting the climate panel's real ages
