@@ -8906,20 +8906,18 @@ class FilletMainWindow(QMainWindow):
         dlg.exec()
 
     def reclassify_subtree_dialog(self, taxids: List[str], taxon_name: str) -> None:
-        if self._db is None:
-            QMessageBox.information(self, "No database", "Open a database first.")
-            return
-        from .run_dialog import ReclassifySubtreeDialog
-        dlg = ReclassifySubtreeDialog(self._db, taxids, taxon_name, parent=self)
-        result = dlg.exec()
-        if result == QDialog.Accepted and dlg.result_sqlite:
-            load_it = QMessageBox.question(
-                self, "Load result",
-                f"Load the re-classification result?\n\n{dlg.result_sqlite}",
-                QMessageBox.Yes | QMessageBox.No,
-            )
-            if load_it == QMessageBox.Yes:
-                self.open_db(dlg.result_sqlite)
+        # ReclassifySubtreeDialog has never worked (confirmed via the codebase
+        # audit, 2026-07-10): it never uses the taxids/subtree it's given, and
+        # builds a `fillet classify` command missing that subcommand's own
+        # required --input/taxonomy arguments. Properly fixing it needs
+        # read-extraction logic that doesn't exist anywhere in this dialog --
+        # a real feature build, not a patch (see
+        # project_experimental_or_dormant_features.md item 4). Disabled with a
+        # clear message rather than left silently broken and reachable.
+        QMessageBox.information(
+            self, "Not yet implemented",
+            "Re-classifying a subtree is not yet implemented.",
+        )
 
     def _open_deconvolve_dialog(self) -> None:
         """Open the after-action deconvolution dialog."""

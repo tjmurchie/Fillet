@@ -312,6 +312,61 @@ class TestMergeDialogNoDatabaseGuard:
             win.deleteLater()
 
 
+class TestReclassifySubtreeDialogDisabled:
+    """2026-07-10 audit finding (project_experimental_or_dormant_features.md
+    item 4): ReclassifySubtreeDialog has never worked -- it never uses the
+    taxids/subtree it's given, and builds a `fillet classify` command missing
+    that subcommand's own required --input/taxonomy arguments. Properly fixing
+    it needs read-extraction logic that doesn't exist anywhere in the dialog --
+    a real feature build, not a patch. Disabled with a clear "not yet
+    implemented" message (2026-07-15) rather than left silently broken and
+    reachable from the tree's right-click context menu."""
+
+    def test_shows_not_implemented_message_and_never_constructs_the_dialog(self, monkeypatch):
+        from fillet.gui.main_window import FilletMainWindow
+
+        win = FilletMainWindow()
+        try:
+            shown = {}
+            monkeypatch.setattr(
+                "fillet.gui.main_window.QMessageBox.information",
+                lambda *a, **k: shown.setdefault("args", a),
+            )
+            from unittest.mock import MagicMock
+            import fillet.gui.run_dialog as run_dialog_mod
+            spy = MagicMock()
+            monkeypatch.setattr(run_dialog_mod, "ReclassifySubtreeDialog", spy)
+
+            win.reclassify_subtree_dialog(["9", "10"], "Bison bison")
+
+            assert "args" in shown
+            assert "not yet implemented" in shown["args"][-1].lower()
+            spy.assert_not_called()
+        finally:
+            win.close()
+            win.deleteLater()
+
+    def test_shows_message_even_with_no_database_loaded(self, monkeypatch):
+        """The dialog was never usable regardless of db state -- confirm the
+        message fires unconditionally rather than only after some earlier
+        `self._db is None` guard some other refactor might reintroduce."""
+        from fillet.gui.main_window import FilletMainWindow
+
+        win = FilletMainWindow()
+        try:
+            assert win._db is None
+            shown = {}
+            monkeypatch.setattr(
+                "fillet.gui.main_window.QMessageBox.information",
+                lambda *a, **k: shown.setdefault("called", True),
+            )
+            win.reclassify_subtree_dialog(["9"], "Bison bison")
+            assert shown.get("called") is True
+        finally:
+            win.close()
+            win.deleteLater()
+
+
 class TestSampleFilterEmptySelectionNotCoercedToNone:
     """2026-07 audit finding: 'select zero samples' was indistinguishable
     from 'select all' -- the 6 inspector-panel load handlers coerced
