@@ -35,13 +35,14 @@ import os
 import shutil
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from .align import count_fasta_records, run_chunked_alignment
 from .builddb import expand_taxids, filter_seeds_by_rank, extract_sequences_tier_sorted, build_last_db
 from .progress import PipelineDisplay, BatchSamplesDisplay, hms
+from .batch_display import LiveBatchDisplay
 
 
 FILLET_EXT = ".fillet"       # single-sample viewer database
@@ -2094,191 +2095,259 @@ def run_batch_metagenome_pipeline(
         merged.update(s.get("_lca_overrides") or {})
         return merged
 
-    # ── Phase 1: Screen (or auto-discover) all samples ────────────────────────
-    screened: Dict[str, Dict[str, Any]] = {}
-    if verbose:
-        print(f"\n[batch] Phase 1 — screening {len(samples)} sample(s)", flush=True)
+    # Shared per-sample align+classify config (pipeline/TUI unification
+    # Phase D.2) -- same AlignClassifyConfig/run_sample_align_classify
+    # adapter run_pipeline's Phase 3/legacy loops already use (batch.py),
+    # collapsing this function's own 2 duplicated ~55-70-kwarg
+    # run_metagenome_pipeline(...) calls (Phase 2's first-sample build-db,
+    # Phase 3's per-remaining-sample align). Screening-only fields
+    # (kraken_db, screener, min_kraken_reads, min_kraken_unique_kmers,
+    # max_kraken_dup_rate, preprocess_tool, min_length, dedup, adapter_check,
+    # mode) are deliberately left at the dataclass's own defaults -- this
+    # function has no CLI-level control over them at all (absent from its
+    # own signature above), and neither of its 2 OLD calls ever passed them
+    # either (screening's already done by Phase 1's own direct
+    # run_screening_phase() call, unrelated to this config).
+    align_classify_cfg = AlignClassifyConfig(
+        nodes_path=nodes_path,
+        names_path=names_path,
+        blast_db_dir=blast_db_dir,
+        custom_ref_taxid_map=custom_ref_taxid_map,
+        nt_index_path=nt_index_path,
+        ref_scope=ref_scope,
+        ref_mode=ref_mode,
+        curate_refs=curate_refs,
+        max_ref_n_fraction=max_ref_n_fraction,
+        dedup_similarity=dedup_similarity,
+        last_train_file=last_train_file,
+        last_min_score=last_min_score,
+        last_m=last_m,
+        max_hsps=max_hsps,
+        evalue=evalue,
+        max_target_seqs=max_target_seqs,
+        chunk_size=chunk_size,
+        resume=resume,
+        taxonomy_tsv=taxonomy_tsv,
+        root_taxid=root_taxid,
+        sample_sheet=sample_sheet,
+        regional_taxa=regional_taxa,
+        config=config,
+        em_iterations=em_iterations,
+        dirichlet_alpha=dirichlet_alpha,
+        damage_weight=damage_weight,
+        no_deconvolve=no_deconvolve,
+        no_supplementary_report=no_supplementary_report,
+        simulation=simulation,
+        sim_nt_index=sim_nt_index,
+        sim_manifest=sim_manifest,
+        sim_min_resolution_fraction=sim_min_resolution_fraction,
+        sim_metadata_file=sim_metadata_file,
+        no_damage_plots=no_damage_plots,
+        damage_plots_top_n=damage_plots_top_n,
+        damage_plots_max_tier=damage_plots_max_tier,
+        use_mini_db=use_mini_db,
+        max_clade_seqs_per_taxon=max_clade_seqs_per_taxon,
+        max_clade_db_mb=max_clade_db_mb,
+        mini_db_timeout_min=mini_db_timeout_min,
+        max_parallel_mini_dbs=max_parallel_mini_dbs,
+        max_viewer_reads=max_viewer_reads,
+        no_viewer=no_viewer,
+        sqlite_viewer=sqlite_viewer,
+        uniqueness_index=uniqueness_index,
+        no_uniweight=no_uniweight,
+        track_dropped_reads=track_dropped_reads,
+        yes=yes,
+        custom_ref_fastas=custom_ref_fastas or [],
+        max_seed_rank=max_seed_rank,
+        max_seqs_per_taxon=max_seqs_per_taxon,
+        chunked_db=chunked_db,
+        chunked_db_rank=chunked_db_rank,
+        parallel_chunks=parallel_chunks,
+        chunk_timeout_sec=chunk_timeout_sec,
+        keep_chunk_mafs=keep_chunk_mafs,
+        min_ref_length=min_ref_length,
+    )
 
-    for s in samples:
-        sid = s["sample_id"]
-        outdir = Path(s["outdir"])
+    # Wave-footer TUI (pipeline/TUI unification Phase D.2) for Phase 1/2's
+    # sequential work -- mirrors run_pipeline's own construction (batch.py).
+    # Phase 3's concurrent work keeps BatchSamplesDisplay (a fixed slot-grid;
+    # LiveBatchDisplay models one active sample and has no multi-slot concept
+    # -- that's Phase E, still deferred). live_display.stop() is called
+    # unconditionally before Phase 3 begins (see the try/finally below), so
+    # the hand-off from one display to the other is always clean even if
+    # Phase 1/2 raises.
+    live_display = LiveBatchDisplay(
+        len(samples), global_total=len(samples) * 2, verbose=verbose,
+    )
+    live_display.start()
 
-        # Check for an existing screening report (new path first, legacy fallback)
-        _sdirs2 = _SampleDirs(outdir, sid)
-        report = _find_existing(
-            _sdirs2.screen_dir / f"{sid}.krakenuniq.report.txt",
-            outdir / "screening" / f"{sid}.krakenuniq.report.txt",
-        )
-        if not report.exists():
+    try:
+        # ── Phase 1: Screen (or auto-discover) all samples ─────────────────────
+        screened: Dict[str, Dict[str, Any]] = {}
+        if verbose:
+            print(f"\n[batch] Phase 1 — screening {len(samples)} sample(s)", flush=True)
+        live_display.set_phase(1, 3, "Screen  (KrakenUniq/Kraken2)", n_samples=len(samples))
+
+        for idx, s in enumerate(samples, start=1):
+            sid = s["sample_id"]
+            outdir = Path(s["outdir"])
+
+            # Check for an existing screening report (new path first, legacy fallback)
+            _sdirs2 = _SampleDirs(outdir, sid)
             report = _find_existing(
-                _sdirs2.screen_dir / f"{sid}.kraken2.report.txt",
-                outdir / "screening" / f"{sid}.kraken2.report.txt",
+                _sdirs2.screen_dir / f"{sid}.krakenuniq.report.txt",
+                outdir / "screening" / f"{sid}.krakenuniq.report.txt",
             )
-        auto_query = s.get("query") or str(_find_existing(
-            _sdirs2.prep_dir / f"{sid}.dedup.fasta",
-            outdir / "preprocessing" / f"{sid}.dedup.fasta",
-        ))
-        if report.exists() and Path(auto_query).exists():
-            from .krakenutils import parse_krakenuniq_report
-            raw_taxids = parse_krakenuniq_report(
-                report,
-                min_reads=min_kraken_reads,
-                min_unique_kmers=min_kraken_unique_kmers,
-                max_dup_rate=max_kraken_dup_rate,
-            )
-            if verbose:
-                print(f"  [{sid}] reusing existing screening report: {len(raw_taxids):,} taxids",
-                      flush=True)
-            screened[sid] = {"query": auto_query, "raw_taxids": raw_taxids}
-        else:
-            result = _guarded(
-                run_screening_phase,
-                query=s.get("query"),
-                fastq_r1=s.get("fastq_r1"),
-                fastq_r2=s.get("fastq_r2"),
-                sample_id=sid,
-                outdir=outdir,
-                kraken_db=kraken_db,
-                screener=screener,
-                min_kraken_reads=min_kraken_reads,
-                min_kraken_unique_kmers=min_kraken_unique_kmers,
-                max_kraken_dup_rate=max_kraken_dup_rate,
-                nodes_path=nodes_path,
-                threads=threads,
-                verbose=verbose,
-                track_dropped_reads=track_dropped_reads,
-            )
-            screened[sid] = result
+            if not report.exists():
+                report = _find_existing(
+                    _sdirs2.screen_dir / f"{sid}.kraken2.report.txt",
+                    outdir / "screening" / f"{sid}.kraken2.report.txt",
+                )
+            auto_query = s.get("query") or str(_find_existing(
+                _sdirs2.prep_dir / f"{sid}.dedup.fasta",
+                outdir / "preprocessing" / f"{sid}.dedup.fasta",
+            ))
+            if report.exists() and Path(auto_query).exists():
+                from .krakenutils import parse_krakenuniq_report
+                raw_taxids = parse_krakenuniq_report(
+                    report,
+                    min_reads=min_kraken_reads,
+                    min_unique_kmers=min_kraken_unique_kmers,
+                    max_dup_rate=max_kraken_dup_rate,
+                )
+                if verbose:
+                    print(f"  [{sid}] reusing existing screening report: {len(raw_taxids):,} taxids",
+                          flush=True)
+                screened[sid] = {"query": auto_query, "raw_taxids": raw_taxids}
+                # No display calls here -- an instant report-reuse never has an
+                # "in progress" period this run (mirrors run_pipeline's own
+                # resumed-and-skipped samples, which likewise skip
+                # sample_starting/sample_done -- see batch.py's Phase 3
+                # "already complete" continue).
+            else:
+                live_display.sample_starting(idx, sid)
+                _screen_t0 = time.time()
+                try:
+                    result = _guarded(
+                        run_screening_phase,
+                        query=s.get("query"),
+                        fastq_r1=s.get("fastq_r1"),
+                        fastq_r2=s.get("fastq_r2"),
+                        sample_id=sid,
+                        outdir=outdir,
+                        kraken_db=kraken_db,
+                        screener=screener,
+                        min_kraken_reads=min_kraken_reads,
+                        min_kraken_unique_kmers=min_kraken_unique_kmers,
+                        max_kraken_dup_rate=max_kraken_dup_rate,
+                        nodes_path=nodes_path,
+                        threads=threads,
+                        verbose=verbose,
+                        track_dropped_reads=track_dropped_reads,
+                        stage_callback=lambda lbl, _sid=sid: live_display.sample_stage(_sid, lbl),
+                    )
+                except Exception:
+                    live_display.sample_failed(sid)
+                    raise
+                screened[sid] = result
+                live_display.sample_done(
+                    sid, time.time() - _screen_t0,
+                    reads=result.get("preprocess_stats", {}).get("after_dedup", 0) or 0,
+                    taxa=len(result["raw_taxids"]),
+                )
 
-    # ── Phase 2: Build one shared DB per group ────────────────────────────────
-    groups: Dict[str, List[Dict]] = {}
-    for s in samples:
-        gid = s.get("group_id", "default")
-        groups.setdefault(gid, []).append(s)
+        # ── Phase 2: Build one shared DB per group ──────────────────────────────
+        groups: Dict[str, List[Dict]] = {}
+        for s in samples:
+            gid = s.get("group_id", "default")
+            groups.setdefault(gid, []).append(s)
 
-    group_db_prefixes: Dict[str, Path] = {}
-    done_samples: Set[str] = set()
-
-    if verbose:
-        print(f"\n[batch] Phase 2 — building {len(groups)} shared DB(s)", flush=True)
-
-    for gid, group_samples in groups.items():
-        group_db_dir = shared_db_outdir / gid
-        group_db_dir.mkdir(parents=True, exist_ok=True)
-        group_db_prefix = group_db_dir / gid
-        group_db_prefixes[gid] = group_db_prefix
-
-        if _db_exists(group_db_prefix):
-            if verbose:
-                print(f"  [group:{gid}] shared DB exists — skipping build", flush=True)
-            continue
-
-        # Union taxids from all samples in this group
-        all_taxids: Set[str] = set()
-        for s in group_samples:
-            all_taxids |= screened[s["sample_id"]]["raw_taxids"]
+        group_db_prefixes: Dict[str, Path] = {}
+        done_samples: Set[str] = set()
 
         if verbose:
-            n_sids = [s["sample_id"] for s in group_samples]
-            print(
-                f"  [group:{gid}] unioning {len(all_taxids):,} taxids "
-                f"from {len(group_samples)} samples: {', '.join(n_sids)}",
-                flush=True,
+            print(f"\n[batch] Phase 2 — building {len(groups)} shared DB(s)", flush=True)
+        live_display.set_phase(2, 3, "Build shared DB(s)  (blastdbcmd → lastdb)", n_samples=0)
+
+        for _gidx, (gid, group_samples) in enumerate(groups.items(), start=1):
+            group_db_dir = shared_db_outdir / gid
+            group_db_dir.mkdir(parents=True, exist_ok=True)
+            group_db_prefix = group_db_dir / gid
+            group_db_prefixes[gid] = group_db_prefix
+
+            if _db_exists(group_db_prefix):
+                if verbose:
+                    print(f"  [group:{gid}] shared DB exists — skipping build", flush=True)
+                continue
+
+            # Union taxids from all samples in this group
+            all_taxids: Set[str] = set()
+            for s in group_samples:
+                all_taxids |= screened[s["sample_id"]]["raw_taxids"]
+
+            if verbose:
+                n_sids = [s["sample_id"] for s in group_samples]
+                print(
+                    f"  [group:{gid}] unioning {len(all_taxids):,} taxids "
+                    f"from {len(group_samples)} samples: {', '.join(n_sids)}",
+                    flush=True,
+                )
+
+            taxid_file = group_db_dir / f"{gid}.taxids.txt"
+            taxid_file.write_text(
+                "\n".join(sorted(all_taxids)) + "\n", encoding="utf-8"
             )
 
-        taxid_file = group_db_dir / f"{gid}.taxids.txt"
-        taxid_file.write_text(
-            "\n".join(sorted(all_taxids)) + "\n", encoding="utf-8"
-        )
-
-        if tracker is not None:
-            tracker.start_step(f"Phase 2 [{gid}]: build shared DB", phase_tag="Build shared DB(s)")
-
-        def _group_stage_cb(label: str, _gid: str = gid) -> None:
             if tracker is not None:
-                tracker.start_step(f"Phase 2 [{_gid}]: {label}", phase_tag="Build shared DB(s)")
+                tracker.start_step(f"Phase 2 [{gid}]: build shared DB", phase_tag="Build shared DB(s)")
 
-        # Run full pipeline for the first sample using the unioned taxid file.
-        # from_stage='build-db' + taxid_file → skip screen → build DB + align + classify.
-        # The DB is placed at group_db_prefix (shared location). Sequential
-        # (one group at a time, no concurrency here) so a per-substep
-        # stage_callback is safe, unlike Phase 3 below.
-        first = group_samples[0]
-        fsid = first["sample_id"]
-        _first_sim_dedup_dropped_path = screened[fsid].get("preprocess_stats", {}).get("dedup_dropped_path")
-        _guarded(
-            run_metagenome_pipeline,
-            query=screened[fsid]["query"],
-            sample_id=fsid,
-            outdir=first["outdir"],
-            from_stage="build-db",
-            taxid_file=str(taxid_file),
-            last_db_prefix=group_db_prefix,
-            nodes_path=nodes_path,
-            names_path=names_path,
-            blast_db_dir=blast_db_dir,
-            custom_ref_fastas=custom_ref_fastas or [],
-            max_seed_rank=max_seed_rank,
-            max_seqs_per_taxon=max_seqs_per_taxon,
-            chunked_db=chunked_db,
-            chunked_db_rank=chunked_db_rank,
-            parallel_chunks=parallel_chunks,
-            chunk_timeout_sec=chunk_timeout_sec,
-            keep_chunk_mafs=keep_chunk_mafs,
-            last_train_file=last_train_file,
-            last_min_score=last_min_score,
-            last_m=last_m,
-            evalue=evalue,
-            max_target_seqs=max_target_seqs,
-            max_hsps=max_hsps,
-            chunk_size=chunk_size,
-            resume=resume,
-            threads=threads,
-            last_threads=last_threads,
-            taxonomy_tsv=taxonomy_tsv,
-            root_taxid=root_taxid,
-            sample_sheet=sample_sheet,
-            regional_taxa=regional_taxa,
-            config=config,
-            em_iterations=em_iterations,
-            dirichlet_alpha=dirichlet_alpha,
-            damage_weight=damage_weight,
-            no_deconvolve=no_deconvolve,
-            no_supplementary_report=no_supplementary_report,
-            simulation=simulation,
-            sim_nt_index=sim_nt_index,
-            sim_manifest=sim_manifest,
-            sim_min_resolution_fraction=sim_min_resolution_fraction,
-            sim_dedup_dropped_path=_first_sim_dedup_dropped_path,
-            sim_metadata_file=sim_metadata_file,
-            no_damage_plots=no_damage_plots,
-            damage_plots_top_n=damage_plots_top_n,
-            damage_plots_max_tier=damage_plots_max_tier,
-            use_mini_db=use_mini_db,
-            max_clade_seqs_per_taxon=max_clade_seqs_per_taxon,
-            max_clade_db_mb=max_clade_db_mb,
-            mini_db_timeout_min=mini_db_timeout_min,
-            max_parallel_mini_dbs=max_parallel_mini_dbs,
-            curate_refs=curate_refs,
-            min_ref_length=min_ref_length,
-            max_ref_n_fraction=max_ref_n_fraction,
-            ref_scope=ref_scope,
-            ref_mode=ref_mode,
-            nt_index_path=nt_index_path,
-            custom_ref_taxid_map=custom_ref_taxid_map,
-            dedup_similarity=dedup_similarity,
-            no_viewer=no_viewer,
-            sqlite_viewer=sqlite_viewer,
-            max_viewer_reads=max_viewer_reads,
-            lca_overrides=_sample_lca(first),
-            uniqueness_index=uniqueness_index,
-            no_uniweight=no_uniweight,
-            track_dropped_reads=track_dropped_reads,
-            yes=yes,
-            verbose=verbose,
-            stage_callback=_group_stage_cb if tracker is not None else None,
-        )
-        done_samples.add(fsid)
+            # Run full pipeline for the first sample using the unioned taxid file.
+            # from_stage='build-db' + taxid_file → skip screen → build DB + align + classify.
+            # The DB is placed at group_db_prefix (shared location). Sequential
+            # (one group at a time, no concurrency here) so a per-substep
+            # stage_callback is safe, unlike Phase 3 below.
+            first = group_samples[0]
+            fsid = first["sample_id"]
+
+            def _group_stage_cb(label: str, _gid: str = gid, _fsid: str = fsid) -> None:
+                live_display.sample_stage(_fsid, label)
+                if tracker is not None:
+                    tracker.start_step(f"Phase 2 [{_gid}]: {label}", phase_tag="Build shared DB(s)")
+
+            _first_sim_dedup_dropped_path = screened[fsid].get("preprocess_stats", {}).get("dedup_dropped_path")
+            live_display.sample_starting(_gidx, fsid)
+            _group_t0 = time.time()
+            try:
+                _group_result = _guarded(
+                    run_sample_align_classify,
+                    first, align_classify_cfg,
+                    query=screened[fsid]["query"],
+                    sample_id=fsid,
+                    outdir=first["outdir"],
+                    from_stage="build-db",
+                    taxid_file=str(taxid_file),
+                    last_db_prefix=group_db_prefix,
+                    threads=threads,
+                    last_threads=last_threads,
+                    sim_dedup_dropped_path=_first_sim_dedup_dropped_path,
+                    lca_overrides=_sample_lca(first),
+                    verbose=verbose,
+                    stage_callback=_group_stage_cb,
+                )
+            except Exception:
+                live_display.sample_failed(fsid)
+                raise
+            done_samples.add(fsid)
+            # taxa_with_reads (real post-classification count) matches
+            # run_pipeline's own sample_done convention (batch.py); falls back
+            # to the pre-classification screened-taxid union only if the
+            # pipeline result doesn't carry it (e.g. a bare {} in tests).
+            _group_taxa = (_group_result or {}).get("taxa_with_reads")
+            if _group_taxa is None:
+                _group_taxa = len(all_taxids)
+            live_display.sample_done(fsid, time.time() - _group_t0, taxa=_group_taxa)
+    finally:
+        live_display.stop()
 
     # ── Phase 3: Align + classify remaining samples ────────────────────────────
     import concurrent.futures as _cf
@@ -2290,6 +2359,12 @@ def run_batch_metagenome_pipeline(
     _tps = max(4, threads_per_sample)        # threads per sample (floor at 4)
     _n_parallel = max(1, threads // _tps)    # how many samples run at once
     _actual_tps = threads // _n_parallel     # evenly distribute (may be > _tps)
+
+    # Phase 3 aligns against an already-built shared DB (from_stage="align"),
+    # so blast_db_dir is irrelevant here -- matches the old direct call,
+    # which always hardcoded blast_db_dir=None for this exact reason (unlike
+    # Phase 2's build-db call above, which needs the real value).
+    align_classify_cfg_aligned = replace(align_classify_cfg, blast_db_dir=None)
 
     if tracker is not None and remaining:
         tracker.start_step(
@@ -2333,65 +2408,17 @@ def run_batch_metagenome_pipeline(
         if display is not None:
             display.slot_start(slot, sid, str(s.get("outdir", "")))
         try:
-            run_metagenome_pipeline(
+            run_sample_align_classify(
+                s, align_classify_cfg_aligned,
                 query=screened[sid]["query"],
                 sample_id=sid,
                 outdir=s["outdir"],
                 from_stage="align",
                 last_db_prefix=db_prefix,
-                nodes_path=nodes_path,
-                names_path=names_path,
-                blast_db_dir=None,
-                last_train_file=last_train_file,
-                last_min_score=last_min_score,
-                last_m=last_m,
-                evalue=evalue,
-                max_target_seqs=max_target_seqs,
-                max_hsps=max_hsps,
-                chunk_size=chunk_size,
-                resume=resume,
                 threads=_actual_tps,
                 last_threads=last_threads or _actual_tps,
-                taxonomy_tsv=taxonomy_tsv,
-                root_taxid=root_taxid,
-                sample_sheet=sample_sheet,
-                regional_taxa=regional_taxa,
-                config=config,
-                em_iterations=em_iterations,
-                dirichlet_alpha=dirichlet_alpha,
-                damage_weight=damage_weight,
-                no_deconvolve=no_deconvolve,
-                no_supplementary_report=no_supplementary_report,
-                simulation=simulation,
-                sim_nt_index=sim_nt_index,
-                sim_manifest=sim_manifest,
-                sim_min_resolution_fraction=sim_min_resolution_fraction,
                 sim_dedup_dropped_path=screened[sid].get("preprocess_stats", {}).get("dedup_dropped_path"),
-                sim_metadata_file=sim_metadata_file,
-                no_damage_plots=no_damage_plots,
-                damage_plots_top_n=damage_plots_top_n,
-                damage_plots_max_tier=damage_plots_max_tier,
-                use_mini_db=use_mini_db,
-                max_clade_seqs_per_taxon=max_clade_seqs_per_taxon,
-                max_clade_db_mb=max_clade_db_mb,
-                mini_db_timeout_min=mini_db_timeout_min,
-                max_parallel_mini_dbs=max_parallel_mini_dbs,
-                curate_refs=curate_refs,
-                min_ref_length=min_ref_length,
-                max_ref_n_fraction=max_ref_n_fraction,
-                ref_scope=ref_scope,
-                ref_mode=ref_mode,
-                nt_index_path=nt_index_path,
-                custom_ref_taxid_map=custom_ref_taxid_map,
-                dedup_similarity=dedup_similarity,
-                no_viewer=no_viewer,
-                sqlite_viewer=sqlite_viewer,
-                max_viewer_reads=max_viewer_reads,
                 lca_overrides=_sample_lca(s),
-                uniqueness_index=uniqueness_index,
-                no_uniweight=no_uniweight,
-                track_dropped_reads=track_dropped_reads,
-                yes=yes,
                 verbose=(verbose and _n_parallel == 1),
             )
             elapsed = time.time() - t0

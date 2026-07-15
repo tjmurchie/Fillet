@@ -862,12 +862,16 @@ class TestFromStage:
 
 class TestBatchMetagenomePipelineForwardsSimMetadataFile:
     """Simulation Mode Phase F's --simulation-metadata support: every
-    run_metagenome_pipeline(...) call site inside run_batch_metagenome_pipeline
-    must forward sim_metadata_file=sim_metadata_file, otherwise the flag
-    silently does nothing for `fillet batch-metagenome` even though the
-    parameter exists on run_batch_metagenome_pipeline's own signature --
-    same regression class as batch.py's lca_overrides/sim_metadata_file
-    forwarding checks (test_batch.py)."""
+    per-sample align+classify call site inside run_batch_metagenome_pipeline
+    must forward sim_metadata_file, otherwise the flag silently does nothing
+    for `fillet batch-metagenome` even though the parameter exists on
+    run_batch_metagenome_pipeline's own signature -- same regression class
+    as batch.py's lca_overrides/sim_metadata_file forwarding checks
+    (test_batch.py). Since pipeline/TUI unification Phase D.2, both of this
+    function's call sites go through the shared run_sample_align_classify()
+    adapter (metagenome.py) -- sim_metadata_file is now forwarded via the
+    single shared AlignClassifyConfig construction, not repeated at each
+    call site, so that's the one place a dropped/mistyped value would hide."""
 
     def test_forwards_sim_metadata_file(self):
         import ast
@@ -876,33 +880,47 @@ class TestBatchMetagenomePipelineForwardsSimMetadataFile:
 
         source = inspect.getsource(metagenome_mod.run_batch_metagenome_pipeline)
         tree = ast.parse(source)
-        # Phase 2's call is wrapped as _guarded(run_metagenome_pipeline, ...)
-        # (Benchmark Mode: flushes benchmark data before re-raising on
-        # failure) -- the keyword args live on the SAME ast.Call node either
-        # way, just with run_metagenome_pipeline passed positionally instead
-        # of being the call target, so both shapes need matching.
+
+        config_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "AlignClassifyConfig"
+        ]
+        assert len(config_calls) >= 1, (
+            "expected an AlignClassifyConfig(...) construction in "
+            "run_batch_metagenome_pipeline"
+        )
+        for call in config_calls:
+            kwargs_by_name = {kw.arg: kw.value for kw in call.keywords}
+            assert "sim_metadata_file" in kwargs_by_name, (
+                f"AlignClassifyConfig(...) at line {call.lineno} is missing sim_metadata_file"
+            )
+            value_src = ast.unparse(kwargs_by_name["sim_metadata_file"])
+            assert value_src == "sim_metadata_file", (
+                f"AlignClassifyConfig(...) at line {call.lineno} passes "
+                f"sim_metadata_file={value_src!r}, expected the real sim_metadata_file variable"
+            )
+
+        # Both per-sample call sites (Phase 2's first-sample build-db,
+        # Phase 3's per-remaining-sample align) must actually route through
+        # the shared adapter -- confirms the config isn't built but unused.
         call_sites = [
             node for node in ast.walk(tree)
             if isinstance(node, ast.Call)
             and (
-                (isinstance(node.func, ast.Name) and node.func.id == "run_metagenome_pipeline")
+                (isinstance(node.func, ast.Name) and node.func.id == "run_sample_align_classify")
                 or (
                     isinstance(node.func, ast.Name) and node.func.id == "_guarded"
                     and node.args and isinstance(node.args[0], ast.Name)
-                    and node.args[0].id == "run_metagenome_pipeline"
+                    and node.args[0].id == "run_sample_align_classify"
                 )
             )
         ]
         assert len(call_sites) >= 2, (
-            f"expected >=2 run_metagenome_pipeline call sites in "
+            f"expected >=2 run_sample_align_classify call sites in "
             f"run_batch_metagenome_pipeline, found {len(call_sites)}"
         )
-        for call in call_sites:
-            kwarg_names = {kw.arg for kw in call.keywords}
-            assert "sim_metadata_file" in kwarg_names, (
-                f"run_metagenome_pipeline call at line {call.lineno} is missing "
-                "sim_metadata_file=sim_metadata_file"
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -1322,6 +1340,11 @@ class TestBatchMetagenomePipeline:
         pipeline_mock = MagicMock(return_value={})
         monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
         monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+        # verbose=True would otherwise construct a real LiveBatchDisplay, which
+        # opens /dev/tty and (on a real interactive terminal, unlike this
+        # sandbox) actually engages the scroll-region footer for the duration
+        # of this unit test -- mock it, matching TestBatchMetagenomeLiveDisplayWiring.
+        monkeypatch.setattr("fillet.metagenome.LiveBatchDisplay", MagicMock(return_value=MagicMock()))
 
         from fillet.metagenome import run_batch_metagenome_pipeline
         run_batch_metagenome_pipeline(
@@ -1350,6 +1373,9 @@ class TestBatchMetagenomePipeline:
         pipeline_mock = MagicMock(return_value={})
         monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
         monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+        # See test_verbose_prints_when_group_db_exists's comment: verbose=True
+        # constructs a real LiveBatchDisplay unless mocked.
+        monkeypatch.setattr("fillet.metagenome.LiveBatchDisplay", MagicMock(return_value=MagicMock()))
 
         from fillet.metagenome import run_batch_metagenome_pipeline
         run_batch_metagenome_pipeline(
@@ -1362,6 +1388,256 @@ class TestBatchMetagenomePipeline:
 
         captured = capsys.readouterr()
         assert "Phase 3" in captured.out
+
+
+class TestBatchMetagenomeLiveDisplayWiring:
+    """Pipeline/TUI unification Phase D.2: run_batch_metagenome_pipeline now
+    constructs one LiveBatchDisplay for its sequential Phase 1/2 work
+    (mirroring run_pipeline's own construction in batch.py), stopping it
+    before Phase 3's (unchanged) BatchSamplesDisplay/plain-print handling
+    takes over. These tests mock LiveBatchDisplay itself so they verify the
+    calling contract (set_phase/sample_starting/sample_done/sample_failed/
+    stop, and the stop-before-handoff ordering) without touching a real
+    terminal.
+    """
+
+    def _nodes(self, tmp_path: Path) -> str:
+        p = tmp_path / "nodes.dmp"
+        p.write_text(
+            "1\t|\t1\t|\tno rank\t|\n"
+            "9999\t|\t55153\t|\tspecies\t|\n",
+            encoding="utf-8",
+        )
+        return str(p)
+
+    def _sample(self, tmp_path: Path, sid: str, gid: str = "g1") -> dict:
+        outdir = tmp_path / sid
+        outdir.mkdir(parents=True, exist_ok=True)
+        fasta = outdir / "preprocessing" / f"{sid}.dedup.fasta"
+        fasta.parent.mkdir(parents=True, exist_ok=True)
+        fasta.write_text(f">{sid}_r1\nACGT\n", encoding="utf-8")
+        return {
+            "sample_id": sid,
+            "outdir": str(outdir),
+            "group_id": gid,
+            "query": str(fasta),
+        }
+
+    def _screening_result(self, fasta_path: str, taxids: set) -> dict:
+        return {"query": fasta_path, "raw_taxids": taxids, "preprocess_stats": {}}
+
+    def _mock_display_class(self, monkeypatch):
+        """Patches fillet.metagenome.LiveBatchDisplay with a MagicMock class
+        and returns the single instance it will produce (side_effect=lambda
+        so every call to the class returns the SAME mock, matching the real
+        code's one-instance-per-run construction)."""
+        instance = MagicMock(name="live_display_instance")
+        cls_mock = MagicMock(return_value=instance)
+        monkeypatch.setattr("fillet.metagenome.LiveBatchDisplay", cls_mock)
+        return cls_mock, instance
+
+    def test_phases_and_samples_fire_for_two_samples_one_group(
+        self, tmp_path, monkeypatch
+    ):
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+        s2 = self._sample(tmp_path, "s2", "g1")
+
+        screen_mock = MagicMock(side_effect=[
+            self._screening_result(s1["query"], {"9999"}),
+            self._screening_result(s2["query"], {"55153"}),
+        ])
+        pipeline_mock = MagicMock(return_value={})
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+        _cls, instance = self._mock_display_class(monkeypatch)
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        run_batch_metagenome_pipeline(
+            samples=[s1, s2],
+            shared_db_outdir=str(tmp_path / "shared_dbs"),
+            nodes_path=nodes,
+            blast_db_dir="/fake/blast",
+            verbose=False,
+        )
+
+        instance.start.assert_called_once()
+        phase_calls = [c.args[:2] for c in instance.set_phase.call_args_list]
+        assert (1, 3) in phase_calls
+        assert (2, 3) in phase_calls
+        # Phase 1: both samples screened (neither has an existing report on disk).
+        started_ids = [c.args[1] for c in instance.sample_starting.call_args_list]
+        assert started_ids.count("s1") == 2  # once in Phase 1 (screen), once in Phase 2 (build-db)
+        assert started_ids.count("s2") == 1  # Phase 1 only -- s2 is aligned in Phase 3, untracked by this display
+        assert instance.sample_done.call_count == 3
+        instance.sample_failed.assert_not_called()
+        instance.stop.assert_called_once()
+
+    def test_phase2_sample_done_reports_real_taxa_with_reads(
+        self, tmp_path, monkeypatch
+    ):
+        """Phase 2's sample_done(fsid, ..., taxa=...) must reflect the actual
+        post-classification taxa_with_reads count from run_metagenome_pipeline's
+        own return value (matching run_pipeline's identical convention in
+        batch.py), not the pre-classification screened-taxid union -- an
+        adversarial-review finding from this feature's own verification pass."""
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+
+        # 3 screened taxids reach Phase 2, but only 1 survives classification.
+        screen_mock = MagicMock(return_value=self._screening_result(s1["query"], {"9999", "55153", "48086"}))
+        pipeline_mock = MagicMock(return_value={"taxa_with_reads": 1})
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+        _cls, instance = self._mock_display_class(monkeypatch)
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        run_batch_metagenome_pipeline(
+            samples=[s1],
+            shared_db_outdir=str(tmp_path / "shared_dbs"),
+            nodes_path=nodes,
+            blast_db_dir="/fake/blast",
+            verbose=False,
+        )
+
+        # call [0] is Phase 1's screening sample_done (taxa=3 screened taxids);
+        # call [1] is Phase 2's build-db sample_done, the one under test.
+        done_call = instance.sample_done.call_args_list[1]
+        assert done_call.kwargs.get("taxa") == 1
+
+    def test_reused_screening_report_skips_sample_starting_and_done(
+        self, tmp_path, monkeypatch
+    ):
+        """A sample with an existing screening report + FASTA on disk is
+        loaded instantly (no in-progress period this run) -- mirrors
+        run_pipeline's own resumed-and-skipped samples, which likewise never
+        call sample_starting/sample_done. See the "reusing existing
+        screening report" branch in run_batch_metagenome_pipeline."""
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+
+        report_dir = Path(s1["outdir"]) / "screening"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "s1.krakenuniq.report.txt").write_text("fake report\n", encoding="utf-8")
+
+        monkeypatch.setattr(
+            "fillet.krakenutils.parse_krakenuniq_report",
+            MagicMock(return_value={"9999"}),
+        )
+        pipeline_mock = MagicMock(return_value={})
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+        _cls, instance = self._mock_display_class(monkeypatch)
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        run_batch_metagenome_pipeline(
+            samples=[s1],
+            shared_db_outdir=str(tmp_path / "shared_dbs"),
+            nodes_path=nodes,
+            blast_db_dir="/fake/blast",
+            verbose=False,
+        )
+
+        # Only Phase 2's build-db call touches the display for s1 -- Phase 1's
+        # report-reuse path is instant and untracked.
+        started_ids = [c.args[1] for c in instance.sample_starting.call_args_list]
+        assert started_ids == ["s1"]
+        instance.stop.assert_called_once()
+
+    def test_phase1_failure_calls_sample_failed_then_stops_and_raises(
+        self, tmp_path, monkeypatch
+    ):
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+
+        screen_mock = MagicMock(side_effect=RuntimeError("simulated screening failure"))
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        _cls, instance = self._mock_display_class(monkeypatch)
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        with pytest.raises(RuntimeError, match="simulated screening failure"):
+            run_batch_metagenome_pipeline(
+                samples=[s1],
+                shared_db_outdir=str(tmp_path / "shared_dbs"),
+                nodes_path=nodes,
+                blast_db_dir="/fake/blast",
+                verbose=False,
+            )
+
+        instance.sample_failed.assert_called_once_with("s1")
+        instance.stop.assert_called_once()
+
+    def test_phase2_failure_calls_sample_failed_then_stops_and_raises(
+        self, tmp_path, monkeypatch
+    ):
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+
+        screen_mock = MagicMock(return_value=self._screening_result(s1["query"], {"9999"}))
+        pipeline_mock = MagicMock(side_effect=RuntimeError("simulated build-db failure"))
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+        _cls, instance = self._mock_display_class(monkeypatch)
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        with pytest.raises(RuntimeError, match="simulated build-db failure"):
+            run_batch_metagenome_pipeline(
+                samples=[s1],
+                shared_db_outdir=str(tmp_path / "shared_dbs"),
+                nodes_path=nodes,
+                blast_db_dir="/fake/blast",
+                verbose=False,
+            )
+
+        instance.sample_failed.assert_called_once_with("s1")
+        instance.stop.assert_called_once()
+
+    def test_stopped_before_batch_samples_display_starts(
+        self, tmp_path, monkeypatch
+    ):
+        """The clean hand-off (Phase D.2's investigation point 7): LiveBatchDisplay
+        must fully stop() before BatchSamplesDisplay is constructed/started for
+        Phase 3's concurrent work, never the reverse or concurrently."""
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+        s2 = self._sample(tmp_path, "s2", "g1")
+        s3 = self._sample(tmp_path, "s3", "g1")
+
+        screen_mock = MagicMock(side_effect=[
+            self._screening_result(s1["query"], {"9999"}),
+            self._screening_result(s2["query"], {"55153"}),
+            self._screening_result(s3["query"], {"48086"}),
+        ])
+        pipeline_mock = MagicMock(return_value={})
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+        _cls, live_instance = self._mock_display_class(monkeypatch)
+
+        events: list = []
+        live_instance.stop.side_effect = lambda: events.append("live_display.stop")
+
+        batch_samples_instance = MagicMock(name="batch_samples_display_instance")
+        batch_samples_instance.start.side_effect = lambda: events.append("batch_samples_display.start")
+        batch_samples_cls = MagicMock(
+            side_effect=lambda *a, **kw: events.append("BatchSamplesDisplay()") or batch_samples_instance
+        )
+        monkeypatch.setattr("fillet.metagenome.BatchSamplesDisplay", batch_samples_cls)
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        run_batch_metagenome_pipeline(
+            samples=[s1, s2, s3],
+            shared_db_outdir=str(tmp_path / "shared_dbs"),
+            nodes_path=nodes,
+            blast_db_dir="/fake/blast",
+            verbose=True,
+            # threads=8 / threads_per_sample=4 -> _n_parallel=2, forcing the
+            # concurrent Phase 3 branch that constructs BatchSamplesDisplay.
+            threads=8,
+            threads_per_sample=4,
+        )
+
+        assert "live_display.stop" in events
+        assert "BatchSamplesDisplay()" in events
+        assert events.index("live_display.stop") < events.index("BatchSamplesDisplay()")
 
 
 class TestBatchMetagenomeBenchmarkMode:
@@ -2648,6 +2924,9 @@ class TestBatchReuseExistingReport:
         monkeypatch.setattr("fillet.metagenome.run_screening_phase", MagicMock())
         monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline",
                             MagicMock(return_value={}))
+        # See TestBatchMetagenomeLiveDisplayWiring: verbose=True constructs a
+        # real LiveBatchDisplay (opens /dev/tty) unless mocked.
+        monkeypatch.setattr("fillet.metagenome.LiveBatchDisplay", MagicMock(return_value=MagicMock()))
 
         from fillet.metagenome import run_batch_metagenome_pipeline
         run_batch_metagenome_pipeline(
