@@ -93,7 +93,9 @@ _BOAT_DRIFT_OMEGA = 0.38  # rad/sec — period ≈ 16 s
 # Sea creatures: (emoji, visual_cols, spawn_weight, min_speed, max_speed, ansi_color)
 _CREATURE_TYPES: List[Tuple[str, int, float, float, float, int]] = [
     ("🐟", 2, 5.0, 1.0, 3.0,  39),   # common fish — blue
-    ("🐠", 2, 2.0, 1.5, 3.5, 214),   # tropical fish — orange
+    ("🐠", 2, 2.0, 1.5, 3.5,  39),   # tropical fish — blue too (Tyler, 2026-07-15: keep
+                                     # fish=blue/sharks=white/horrors=peachy-orange as one
+                                     # clear, consistent 3-colour visual code)
     ("🐬", 2, 0.6, 2.5, 5.0, 111),   # dolphin — steel blue
     ("🦈", 2, 0.06, 4.0, 6.5, 250),  # shark — very rare, fast
     ("🐙", 2, 0.04, 0.3, 1.0, 225),  # octopus — extremely rare, slow. Was 135
