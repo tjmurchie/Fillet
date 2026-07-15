@@ -798,8 +798,17 @@ def _build_shared_db(
         print(f"     ✓  Shared LAST DB ready: {shared_db_prefix}", flush=True)
 
     return {
-        "taxids_expanded": n_expanded,
-        "n_sequences": n_nt_seqs + n_custom_seqs,
+        # On the _lastdb_already_built fast path, n_expanded/n_nt_seqs are never
+        # reassigned from their 0 initializer (the extraction/curation that would
+        # compute real values is exactly what's being skipped) -- returning 0
+        # here would render as a misleading literal "0" (not "unknown") in the
+        # per-sample stats TSV/JSON downstream, since callers guard on isinstance
+        # int, not on truthiness. Report None on that path instead, matching the
+        # OLD full-skip-of-this-whole-function dict (which never had these keys
+        # at all) -- an independent verification pass caught this as a real
+        # reporting regression before it reached production (2026-07-15).
+        "taxids_expanded": n_expanded if not _lastdb_already_built else None,
+        "n_sequences": (n_nt_seqs + n_custom_seqs) if not _lastdb_already_built else None,
         "shared_db_prefix": str(shared_db_prefix),
     }
 

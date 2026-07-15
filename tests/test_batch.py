@@ -1841,6 +1841,42 @@ class TestBuildSharedDbResumeStillChecksUniqWeight:
         mock_filter.assert_not_called()
         mock_curate.assert_not_called()
 
+    def test_resume_reports_none_not_zero_for_taxid_and_sequence_counts(self, tmp_path):
+        """Independent-verification finding (2026-07-15): the resume fast path
+        never recomputes taxids_expanded/n_sequences (that's exactly the
+        extraction work being skipped), but was returning the 0 initializer
+        literally -- rendering as a misleading "0" (not "unknown") in the
+        per-sample stats TSV/JSON downstream, since callers guard on
+        isinstance int, not truthiness. Must report None instead, matching
+        what the OLD full-skip-of-this-function caller used to return."""
+        from fillet.batch import _build_shared_db
+
+        prefix = self._make_existing_db(tmp_path)
+        with patch("fillet.builddb.extract_sequences_tier_sorted"), \
+             patch("fillet.builddb.build_last_db"), \
+             patch("fillet.builddb.filter_reference_sequences"), \
+             patch("fillet.builddb.curate_extracted_fasta"), \
+             patch("fillet.builddb.build_uniqueness_index"), \
+             patch("fillet.builddb.extract_uniweight_scope", return_value=(1, 1, 100)), \
+             patch("fillet.builddb.load_uniqueness_index") as mock_load, \
+             patch("fillet.builddb.read_uniqueness_meta",
+                   return_value={"variant": "order_diversity", "diversity_rank": "order", "n_rows": 1}):
+            mock_load.return_value = MagicMock()
+            (tmp_path / "shared" / "batch_shared.uniqueness.db").write_bytes(b"")
+            result = _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=None,
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=False,
+                no_uniweight=True,
+            )
+
+        assert result["taxids_expanded"] is None
+        assert result["n_sequences"] is None
+
     def test_resume_still_builds_missing_uniqweight_index(self, tmp_path):
         from fillet.batch import _build_shared_db
 
