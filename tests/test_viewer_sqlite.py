@@ -793,6 +793,22 @@ class TestSimulationSummaryFiltersAndAggregation:
         assert len(reads) == 1
         assert reads[0]["read_id"] == "r2"
 
+    def test_simulation_sample_ids_lists_distinct_samples(self, tmp_path):
+        """Independent-verification finding (2026-07-15): cmd_supplementary_report's
+        unscoped simulation_summary() aggregates across every sample in the .fillet
+        file with no sample_id column in the output -- this helper lets a caller
+        detect that situation (>1 distinct sample) to warn, rather than silently
+        blending them the same way the main report's per-sample rows never do."""
+        db = self._db_with_two_samples(tmp_path)
+        assert sorted(db.simulation_sample_ids()) == ["S1", "S2"]
+
+    def test_simulation_sample_ids_empty_when_no_simulation_data(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "no_sim.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])
+        db = ViewerDB(db_path)
+        assert db.simulation_sample_ids() == []
+
 
 class TestWriteSimulationResultsToDb:
     def test_retrofits_into_existing_db_created_without_simulation_tables_populated(self, tmp_path):

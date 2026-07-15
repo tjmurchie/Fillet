@@ -988,6 +988,14 @@ class ViewerDB:
         row = self.con.execute("SELECT 1 FROM simulation_summary LIMIT 1").fetchone()
         return row is not None
 
+    def simulation_sample_ids(self) -> List[str]:
+        """Distinct sample_ids present in simulation_summary -- [] if this
+        .fillet has no simulation data. Used to detect when an unscoped
+        simulation_summary()/score aggregates across more than one sample."""
+        if not self._has_table("simulation_summary"):
+            return []
+        return [r[0] for r in self.con.execute("SELECT DISTINCT sample_id FROM simulation_summary")]
+
     def simulation_metadata(self) -> Dict[str, str]:
         """Phase F: optional descriptive context for a simulated run (damage/
         fragment-length params, age, free-form notes -- see simulation.py's

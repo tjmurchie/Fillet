@@ -359,6 +359,69 @@ class TestSupplementaryReportIntegration:
         assert cmd_supplementary_report(args) == 0
         assert not db.with_suffix(".supplementary_report_simulation.tsv").exists()
 
+    def test_recall_formatted_consistently_regenerated_vs_fresh(self, tmp_path):
+        """Independent-verification finding (2026-07-15): ViewerDB.simulation_summary()
+        (the regeneration path this command uses) returns raw floats -- must render
+        with the same f"{x:.6g}" formatting a fresh --simulation run's
+        taxon_summaries_to_rows() already uses, not full double precision. Uses a
+        value (11/30) whose raw Python float repr ("0.36666666666666664") does NOT
+        coincidentally match its 6-sig-fig form ("0.366667"), so this actually
+        discriminates pre-fix from post-fix (unlike "nice" values like 0.95).
+        Updates `divergence` (not `recall`, which simulation_summary() always
+        recomputes from n_simulated/n_unclassified/n_TN rather than reading the
+        stored column -- divergence/mean_tas are weighted averages of the stored
+        per-row value instead, which for this single-sample fixture reduces to
+        the stored value itself)."""
+        db = tmp_path / "Libraries" / "Sample1.fillet"
+        self._make_fillet_with_simulation(db)
+        import sqlite3
+        con = sqlite3.connect(str(db))
+        con.execute("UPDATE simulation_summary SET divergence=? WHERE taxid='9'", (11 / 30,))
+        con.commit()
+        con.close()
+        args = argparse.Namespace(db=str(db), output=None, write_xlsx=False)
+        from fillet.cli import cmd_supplementary_report
+        assert cmd_supplementary_report(args) == 0
+        sim_out = db.with_suffix(".supplementary_report_simulation.tsv")
+        lines = sim_out.read_text().splitlines()
+        header = lines[0].split("\t")
+        data = dict(zip(header, lines[1].split("\t")))
+        assert data["divergence"] == "0.366667"
+
+    def test_multi_sample_simulation_summary_warns_about_aggregation(self, tmp_path, capsys):
+        """Independent-verification finding (2026-07-15): a merged/multi-sample
+        .fillet file's Simulation Summary section is aggregated across ALL
+        samples with no sample_id column (ViewerDB.simulation_summary() with no
+        sample_id arg), unlike the main report sheet which keeps one row per
+        (sample_id, taxid) -- a real inconsistency between the two sections of
+        the same output that could mislead a paper-writing user. Not redesigned
+        (that's the same pre-existing convention fillet score-simulation itself
+        uses on an unscoped multi-sample .fillet file) -- just made visible."""
+        db = tmp_path / "Libraries" / "Merged.fillet"
+        self._make_fillet_with_simulation(db)
+        import sqlite3
+        con = sqlite3.connect(str(db))
+        con.execute(
+            "INSERT INTO simulation_summary(taxid, sample_id, name, n_simulated) "
+            "VALUES ('9', 'S2', 'Bison bison', 50)"
+        )
+        con.commit()
+        con.close()
+        args = argparse.Namespace(db=str(db), output=None, write_xlsx=False)
+        from fillet.cli import cmd_supplementary_report
+        assert cmd_supplementary_report(args) == 0
+        err = capsys.readouterr().err
+        assert "aggregated across 2 samples" in err
+
+    def test_single_sample_simulation_summary_no_warning(self, tmp_path, capsys):
+        db = tmp_path / "Libraries" / "Sample1.fillet"
+        self._make_fillet_with_simulation(db)
+        args = argparse.Namespace(db=str(db), output=None, write_xlsx=False)
+        from fillet.cli import cmd_supplementary_report
+        assert cmd_supplementary_report(args) == 0
+        err = capsys.readouterr().err
+        assert "aggregated across" not in err
+
 
 class TestPlotClimateFileMutualExclusion:
     """Audit finding (2026-07-15, cli.py Tier 3 follow-up): `--climate-file`

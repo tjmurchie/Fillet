@@ -3620,6 +3620,16 @@ def cmd_supplementary_report(args: argparse.Namespace) -> int:
     try:
         if db.has_simulation_data():
             sim_rows = simulation_summary_dict_to_rows(db.simulation_summary())
+            sim_sample_ids = db.simulation_sample_ids()
+            if len(sim_sample_ids) > 1:
+                print(
+                    f"[Fillet] Note: Simulation Summary is aggregated across "
+                    f"{len(sim_sample_ids)} samples in {db_path} (no per-sample "
+                    f"scoring split, unlike the main report's per-sample rows) "
+                    f"-- rerun with `fillet score-simulation --sample <id>` "
+                    f"against a single sample for a per-sample breakdown.",
+                    file=sys.stderr,
+                )
     finally:
         db.close()
 

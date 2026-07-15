@@ -198,6 +198,30 @@ class TestSimulationSummaryDictToRows:
     def test_empty_dict_gives_empty_list(self):
         assert simulation_summary_dict_to_rows({}) == []
 
+    def test_recall_divergence_mean_tas_formatted_to_match_fresh_run_rows(self):
+        """Independent-verification finding (2026-07-15): ViewerDB.simulation_summary()
+        returns raw SQLite floats for these 3 fields, but taxon_summaries_to_rows()
+        (the fresh-run path) formats them as f"{x:.6g}" strings -- the module's own
+        docstring claims rows from either source are interchangeable, which was false
+        before this fix (a value like 0.36666666666666664 would render at full
+        double precision from a regenerated .fillet file but as "0.366667" from a
+        fresh run)."""
+        sim_summary = {
+            "9": {"name": "A", "n_simulated": 3, "recall": 11 / 30,
+                  "divergence": 1 / 3, "mean_tas": 0.9533333333333334},
+        }
+        rows = simulation_summary_dict_to_rows(sim_summary)
+        assert rows[0]["recall"] == f"{11 / 30:.6g}"
+        assert rows[0]["divergence"] == f"{1 / 3:.6g}"
+        assert rows[0]["mean_tas"] == "0.953333"
+
+    def test_non_numeric_recall_left_untouched(self):
+        """Already-formatted strings (e.g. a caller pre-formatting itself)
+        must not be reprocessed or raise."""
+        sim_summary = {"9": {"name": "A", "recall": "0.95"}}
+        rows = simulation_summary_dict_to_rows(sim_summary)
+        assert rows[0]["recall"] == "0.95"
+
 
 class TestWriteSupplementaryReportSimulationSection:
     """write_supplementary_report()'s optional simulation_rows param -- folding

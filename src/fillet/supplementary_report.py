@@ -114,11 +114,21 @@ def simulation_summary_dict_to_rows(
     dicts matching SIMULATION_SUMMARY_FIELDS (taxid promoted to a real column).
     Use this when regenerating a report from an existing .fillet file; a fresh
     --simulation run already has row-shaped data from taxon_summaries_to_rows()
-    and doesn't need this conversion."""
+    and doesn't need this conversion.
+
+    recall/divergence/mean_tas are formatted with the same ``f"{x:.6g}"`` this
+    module's own SIMULATION_SUMMARY_FIELDS docstring promises for
+    taxon_summaries_to_rows() -- ViewerDB.simulation_summary() returns raw
+    SQLite floats, which would otherwise render at full double precision
+    instead of matching a fresh run's formatting.
+    """
     rows: List[Dict[str, object]] = []
     for taxid, fields in sim_summary.items():
         row = {"taxid": taxid}
         row.update(fields)
+        for f in ("recall", "divergence", "mean_tas"):
+            if f in row and isinstance(row[f], (int, float)):
+                row[f] = f"{row[f]:.6g}"
         rows.append(row)
     return rows
 
