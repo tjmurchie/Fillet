@@ -2234,6 +2234,18 @@ def cmd_classify(args: argparse.Namespace) -> int:
     write_read2tax(outdir, assignments)
     write_krona_like(outdir, assignments, tax)
 
+    # --simulation: grade this run's own calls against ART/gargammel ground truth
+    # (opt-in, off by default -- see 'fillet score-simulation' for the standalone
+    # post-hoc form of the same scoring). sim_rows_for_db feeds write_viewer_sqlite()
+    # below (Phase D persistence) so results are queryable by the GUI without
+    # re-parsing the sidecar TSVs -- None when scoring didn't run at all. Runs
+    # BEFORE the supplementary-report block below so its per-taxon rows are
+    # available in time to fold into that report's own optional simulation
+    # section/sheet (Phase B follow-up, deferred at the time it shipped).
+    sim_rows_for_db = None
+    if getattr(args, "simulation", False):
+        sim_rows_for_db = _run_inline_simulation_scoring(args, assignments, tax, outdir)
+
     # Publication-ready per-taxon supplementary table (default on; see cmd_supplementary_report
     # for the standalone command that regenerates this from an existing .fillet file).
     if not getattr(args, "no_supplementary_report", False):
@@ -2242,19 +2254,14 @@ def cmd_classify(args: argparse.Namespace) -> int:
         )
         read_stats = aggregate_read_stats_by_taxon(assignments)
         supp_rows = build_supplementary_rows(summaries, read_stats)
+        _sim_taxon_rows_for_report = sim_rows_for_db[1] if sim_rows_for_db else None
         if supp_rows:
-            supp_written = write_supplementary_report(supp_rows, outdir / args.prefix)
+            supp_written = write_supplementary_report(
+                supp_rows, outdir / args.prefix,
+                simulation_rows=_sim_taxon_rows_for_report,
+            )
             for _fmt, _path in supp_written.items():
                 print(f"[Fillet] Wrote: {_path} ({_fmt})")
-
-    # --simulation: grade this run's own calls against ART/gargammel ground truth
-    # (opt-in, off by default -- see 'fillet score-simulation' for the standalone
-    # post-hoc form of the same scoring). sim_rows_for_db feeds write_viewer_sqlite()
-    # below (Phase D persistence) so results are queryable by the GUI without
-    # re-parsing the sidecar TSVs -- None when scoring didn't run at all.
-    sim_rows_for_db = None
-    if getattr(args, "simulation", False):
-        sim_rows_for_db = _run_inline_simulation_scoring(args, assignments, tax, outdir)
 
     # Auto-generated mapDamage-style smile+FLD plots for the top authenticated taxa
     # (default on; see docs/PAPER_DRAFT.md-style A51 mapDamage_DamageFLD_Plots.R for
@@ -3570,6 +3577,7 @@ def cmd_supplementary_report(args: argparse.Namespace) -> int:
     from .supplementary_report import (
         build_supplementary_rows, write_supplementary_report,
         load_summaries_from_fillet_db, load_read_stats_from_fillet_db,
+        simulation_summary_dict_to_rows,
     )
 
     db_path = Path(args.db)
@@ -3583,8 +3591,24 @@ def cmd_supplementary_report(args: argparse.Namespace) -> int:
     if not rows:
         print(f"Warning: no classified taxa found in {db_path}.", file=sys.stderr)
 
+    # Fold in a Simulation Mode summary section/sheet if this .fillet file has
+    # any (--simulation run, or scored after the fact via `fillet
+    # score-simulation` against it) -- absent entirely for a non-simulation
+    # run, matching write_supplementary_report()'s own "omit, don't write
+    # empty" convention.
+    sim_rows = None
+    from .viewer_sqlite import ViewerDB
+    db = ViewerDB(db_path)
+    try:
+        if db.has_simulation_data():
+            sim_rows = simulation_summary_dict_to_rows(db.simulation_summary())
+    finally:
+        db.close()
+
     out_prefix = Path(args.output) if getattr(args, "output", None) else db_path.with_suffix("")
-    written = write_supplementary_report(rows, out_prefix, write_xlsx=args.write_xlsx)
+    written = write_supplementary_report(
+        rows, out_prefix, write_xlsx=args.write_xlsx, simulation_rows=sim_rows,
+    )
     for fmt, path in written.items():
         print(f"[Fillet] Wrote: {path} ({fmt})")
     return 0

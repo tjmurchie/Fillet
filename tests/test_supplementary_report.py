@@ -9,12 +9,14 @@ from fillet.taxonomy import Taxonomy
 from fillet.viewer_sqlite import write_viewer_sqlite
 from fillet.supplementary_report import (
     SUPPLEMENTARY_REPORT_FIELDS,
+    SIMULATION_SUMMARY_FIELDS,
     FIELD_NOTES,
     aggregate_read_stats_by_taxon,
     build_supplementary_rows,
     write_supplementary_report,
     load_read_stats_from_fillet_db,
     load_summaries_from_fillet_db,
+    simulation_summary_dict_to_rows,
 )
 
 
@@ -164,6 +166,109 @@ class TestWriteSupplementaryReport:
         ws = wb["Supplementary Report"]
         header = [c.value for c in ws[1]]
         assert header == list(SUPPLEMENTARY_REPORT_FIELDS)
+
+
+class TestSimulationSummaryDictToRows:
+    """simulation_summary_dict_to_rows() flattens ViewerDB.simulation_summary()'s
+    {taxid: {...}} shape (taxid as the dict KEY, not a field) into row dicts
+    with taxid promoted to a real column, matching taxon_summaries_to_rows()'s
+    existing shape from a fresh --simulation run."""
+
+    def test_taxid_promoted_to_a_real_column(self):
+        sim_summary = {
+            "9": {"name": "Bison bison", "n_simulated": 100, "n_TP_exact": 90,
+                  "n_near_TP": 5, "n_pTP": 0, "n_FP_moderate": 3, "n_FP_severe": 2,
+                  "n_unclassified": 0, "n_TN": 0, "recall": 0.95,
+                  "divergence": 0.1, "mean_tas": 0.92},
+        }
+        rows = simulation_summary_dict_to_rows(sim_summary)
+        assert len(rows) == 1
+        assert rows[0]["taxid"] == "9"
+        assert rows[0]["name"] == "Bison bison"
+        assert rows[0]["n_TP_exact"] == 90
+
+    def test_multiple_taxa_produce_multiple_rows(self):
+        sim_summary = {
+            "9": {"name": "A", "n_simulated": 10},
+            "10": {"name": "B", "n_simulated": 20},
+        }
+        rows = simulation_summary_dict_to_rows(sim_summary)
+        assert {r["taxid"] for r in rows} == {"9", "10"}
+
+    def test_empty_dict_gives_empty_list(self):
+        assert simulation_summary_dict_to_rows({}) == []
+
+
+class TestWriteSupplementaryReportSimulationSection:
+    """write_supplementary_report()'s optional simulation_rows param -- folding
+    a Simulation Mode summary section/sheet into the report (Phase B follow-up,
+    deferred when Simulation Mode Phase B shipped, see
+    feature_simulation_and_benchmark_mode.md)."""
+
+    def _sim_row(self, taxid="9"):
+        return {
+            "taxid": taxid, "name": "Bison bison", "n_simulated": 100,
+            "n_TP_exact": 90, "n_near_TP": 5, "n_pTP": 0, "n_FP_moderate": 3,
+            "n_FP_severe": 2, "n_unclassified": 0, "n_TN": 0,
+            "recall": 0.95, "divergence": 0.1, "mean_tas": 0.92,
+        }
+
+    def test_no_simulation_tsv_written_when_simulation_rows_omitted(self, tmp_path):
+        """A non-simulation run must not get an empty simulation file at all --
+        matches this project's "absence means not run" convention."""
+        summaries = [_summary("9")]
+        rows = build_supplementary_rows(summaries)
+        written = write_supplementary_report(rows, tmp_path / "MySample", write_xlsx=False)
+        assert "simulation_tsv" not in written
+        assert not (tmp_path / "MySample.supplementary_report_simulation.tsv").exists()
+
+    def test_no_simulation_tsv_written_when_simulation_rows_empty_list(self, tmp_path):
+        summaries = [_summary("9")]
+        rows = build_supplementary_rows(summaries)
+        written = write_supplementary_report(
+            rows, tmp_path / "MySample", write_xlsx=False, simulation_rows=[],
+        )
+        assert "simulation_tsv" not in written
+
+    def test_simulation_tsv_written_with_correct_fields_and_data(self, tmp_path):
+        summaries = [_summary("9")]
+        rows = build_supplementary_rows(summaries)
+        written = write_supplementary_report(
+            rows, tmp_path / "MySample", write_xlsx=False,
+            simulation_rows=[self._sim_row()],
+        )
+        assert "simulation_tsv" in written
+        sim_path = Path(written["simulation_tsv"])
+        assert sim_path.exists()
+        lines = sim_path.read_text().splitlines()
+        assert lines[0].split("\t") == list(SIMULATION_SUMMARY_FIELDS)
+        data = dict(zip(lines[0].split("\t"), lines[1].split("\t")))
+        assert data["name"] == "Bison bison"
+        assert data["n_TP_exact"] == "90"
+
+    def test_xlsx_gets_simulation_summary_sheet_when_rows_given(self, tmp_path):
+        openpyxl = pytest.importorskip("openpyxl")
+        summaries = [_summary("9")]
+        rows = build_supplementary_rows(summaries)
+        written = write_supplementary_report(
+            rows, tmp_path / "MySample", write_xlsx=True,
+            simulation_rows=[self._sim_row()],
+        )
+        wb = openpyxl.load_workbook(str(Path(written["xlsx"])))
+        assert "Simulation Summary" in wb.sheetnames
+        ws = wb["Simulation Summary"]
+        header = [c.value for c in ws[1]]
+        assert header == list(SIMULATION_SUMMARY_FIELDS)
+        data_row = [c.value for c in ws[2]]
+        assert data_row[header.index("name")] == "Bison bison"
+
+    def test_xlsx_has_no_simulation_sheet_when_rows_omitted(self, tmp_path):
+        openpyxl = pytest.importorskip("openpyxl")
+        summaries = [_summary("9")]
+        rows = build_supplementary_rows(summaries)
+        written = write_supplementary_report(rows, tmp_path / "MySample", write_xlsx=True)
+        wb = openpyxl.load_workbook(str(Path(written["xlsx"])))
+        assert "Simulation Summary" not in wb.sheetnames
 
 
 def _make_tax() -> Taxonomy:

@@ -92,6 +92,36 @@ FIELD_NOTES: Dict[str, str] = {
     "n_reads_with_hit_stats": "Number of directly-assigned reads that contributed to the pident/bitscore/evalue aggregates above (may be less than direct_hard_reads if any reads lack retained alignment detail).",
 }
 
+# Per-true-taxon Simulation Mode rollup (see simulation.py's TaxonSimSummary) --
+# folded into the supplementary report as an optional second section/sheet when
+# --simulation ground truth is available, rather than a fully separate report,
+# so a single publication-ready output carries both the real classification
+# evidence AND (for simulated benchmark runs) the ground-truth grading in one
+# place. Field order matches taxon_summaries_to_rows()'s existing TSV output
+# (cli.py's _run_inline_simulation_scoring / `fillet score-simulation`) exactly,
+# so rows built from either source are interchangeable.
+SIMULATION_SUMMARY_FIELDS: Tuple[str, ...] = (
+    "taxid", "name", "n_simulated", "n_TP_exact", "n_near_TP", "n_pTP",
+    "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN",
+    "recall", "divergence", "mean_tas",
+)
+
+
+def simulation_summary_dict_to_rows(
+    sim_summary: Dict[str, Dict[str, object]],
+) -> List[Dict[str, object]]:
+    """Flatten ViewerDB.simulation_summary()'s {taxid: {...}} shape into row
+    dicts matching SIMULATION_SUMMARY_FIELDS (taxid promoted to a real column).
+    Use this when regenerating a report from an existing .fillet file; a fresh
+    --simulation run already has row-shaped data from taxon_summaries_to_rows()
+    and doesn't need this conversion."""
+    rows: List[Dict[str, object]] = []
+    for taxid, fields in sim_summary.items():
+        row = {"taxid": taxid}
+        row.update(fields)
+        rows.append(row)
+    return rows
+
 
 def aggregate_read_stats_by_taxon(
     assignments: Iterable[ReadAssignment],
@@ -162,9 +192,19 @@ def write_supplementary_report(
     rows: List[Dict[str, object]],
     out_prefix: str | Path,
     write_xlsx: bool = True,
+    simulation_rows: Optional[List[Dict[str, object]]] = None,
 ) -> Dict[str, str]:
     """Write the supplementary report to TSV (always) and XLSX (if requested and
     openpyxl is installed). Returns a dict of format -> path actually written.
+
+    ``simulation_rows`` (Phase B follow-up: folding a Simulation Mode summary
+    into this report, deferred at the time -- see SIMULATION_SUMMARY_FIELDS)
+    is optional; when given and non-empty, a companion
+    ``*.supplementary_report_simulation.tsv`` is written, and (if an XLSX is
+    also written) a second "Simulation Summary" sheet is added to the same
+    workbook. Omitted entirely for a non-simulation run -- no empty file/sheet
+    is written, matching this project's "absence means not run, not run-with-
+    nothing-found" convention for optional Simulation Mode outputs.
     """
     out_prefix = Path(out_prefix)
     out_prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -180,8 +220,17 @@ def write_supplementary_report(
             writer.writerow(row)
     written["tsv"] = str(tsv_path)
 
+    if simulation_rows:
+        sim_tsv_path = out_prefix.with_suffix(".supplementary_report_simulation.tsv") if out_prefix.suffix else Path(str(out_prefix) + ".supplementary_report_simulation.tsv")
+        with sim_tsv_path.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, delimiter="\t", fieldnames=list(SIMULATION_SUMMARY_FIELDS), extrasaction="ignore")
+            writer.writeheader()
+            for row in simulation_rows:
+                writer.writerow(row)
+        written["simulation_tsv"] = str(sim_tsv_path)
+
     if write_xlsx:
-        xlsx_path = _write_xlsx(rows, tsv_path.with_suffix(".xlsx"))
+        xlsx_path = _write_xlsx(rows, tsv_path.with_suffix(".xlsx"), simulation_rows=simulation_rows)
         if xlsx_path:
             written["xlsx"] = str(xlsx_path)
 
@@ -270,7 +319,11 @@ def load_summaries_from_fillet_db(db_path: str | Path) -> List[TaxonSummary]:
         con.close()
 
 
-def _write_xlsx(rows: List[Dict[str, object]], path: Path) -> Optional[Path]:
+def _write_xlsx(
+    rows: List[Dict[str, object]],
+    path: Path,
+    simulation_rows: Optional[List[Dict[str, object]]] = None,
+) -> Optional[Path]:
     """Best-effort XLSX writer. Returns None (does not raise) if openpyxl is
     not installed, so callers can treat XLSX as a nice-to-have."""
     try:
@@ -293,6 +346,16 @@ def _write_xlsx(rows: List[Dict[str, object]], path: Path) -> Optional[Path]:
 
     for row in rows:
         ws.append([row.get(f, "") for f in SUPPLEMENTARY_REPORT_FIELDS])
+
+    if simulation_rows:
+        sim_ws = wb.create_sheet("Simulation Summary")
+        sim_ws.append(list(SIMULATION_SUMMARY_FIELDS))
+        for cell in sim_ws[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center")
+        for row in simulation_rows:
+            sim_ws.append([row.get(f, "") for f in SIMULATION_SUMMARY_FIELDS])
 
     # A second sheet documenting the field notes, so the workbook is
     # self-explanatory without needing this module's docstring.
