@@ -1988,11 +1988,20 @@ def print_batch_summary(
         fate_by_sample = {r.sample_id: r for r in read_fate_from_outdir(outdir_p)}
         rank_by_sample: Dict[str, Dict[str, int]] = {}
         reason_by_sample: Dict[str, Dict[str, int]] = {}
-        for s in samples:
+        for _idx, s in enumerate(samples, start=1):
             lib_id = s["library_id"]
             tsv_path = outdir_p / f"{lib_id}.read_assignments.tsv"
             if not tsv_path.exists():
                 continue
+            # print_batch_summary() runs AFTER LiveBatchDisplay.stop() (the live
+            # footer is already torn down by this point), and each of these two
+            # calls streams the sample's full read_assignments.tsv -- one row per
+            # READ, not per taxon, so a large sample (millions of reads) can take
+            # real minutes with zero visible output otherwise. Confirmed live in
+            # production (Phase 10, Yukon resume, 2026-07-15): looked identical to
+            # a genuine hang from the outside (no footer, no log line) even though
+            # the process was actively burning CPU the whole time.
+            print(f"  Computing read-fate summary [{_idx}/{len(samples)}]  {lib_id} ...", flush=True)
             try:
                 rank_by_sample[lib_id] = rank_distribution_from_tsv(tsv_path)
             except Exception:

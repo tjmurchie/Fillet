@@ -98,3 +98,30 @@ def test_custom_config_thresholds_used_for_reason_breakdown(tmp_path, capsys):
     assert not_align == "0"
     assert low_bitscore == "0"
     assert other == "1"
+
+
+def test_per_sample_progress_printed_during_read_fate_computation(tmp_path, capsys):
+    """print_batch_summary() runs AFTER LiveBatchDisplay.stop() -- the live
+    wave-footer is already torn down by this point -- and each sample's
+    read_assignments.tsv can have millions of rows (one per READ, not per
+    taxon), so this step can take real minutes with zero visible output
+    otherwise. Confirmed live in production (Phase 10, Yukon resume,
+    2026-07-15): looked identical to a genuine hang from the outside (no
+    footer, no log line) even though the process was actively working the
+    whole time. Must print per-sample progress so this is distinguishable
+    from a real hang."""
+    _write_assignments(tmp_path / "a.read_assignments.tsv", [
+        {"status": "assigned", "assigned_rank": "species", "n_hits_raw": 5},
+    ])
+    _write_assignments(tmp_path / "b.read_assignments.tsv", [
+        {"status": "assigned", "assigned_rank": "genus", "n_hits_raw": 5},
+    ])
+    samples = [{"library_id": "a"}, {"library_id": "b"}]
+
+    print_batch_summary(
+        outdir=tmp_path, samples=samples, elapsed_sec=1.0, n_ok=2, n_failed=0,
+    )
+    out = capsys.readouterr().out
+
+    assert "[1/2]" in out and "a ..." in out
+    assert "[2/2]" in out and "b ..." in out
