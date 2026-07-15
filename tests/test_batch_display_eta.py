@@ -517,13 +517,22 @@ class TestCpuStrScanTimeout:
         monkeypatch.setattr(bd, "_scan_child_pids", _hanging_scan)
         monkeypatch.setattr(bd, "_CPU_SCAN_TIMEOUT_SEC", 0.2)
 
-        t0 = time.monotonic()
-        s = _cpu_str({})
-        elapsed = time.monotonic() - t0
+        try:
+            t0 = time.monotonic()
+            s = _cpu_str({})
+            elapsed = time.monotonic() - t0
 
-        assert s.startswith("CPU ")            # falls back gracefully, no crash
-        assert elapsed < 2.0                    # bounded, not an indefinite hang
-        never_returns.set()                     # let the leaked worker exit cleanly
+            assert s.startswith("CPU ")            # falls back gracefully, no crash
+            assert elapsed < 2.0                    # bounded, not an indefinite hang
+        finally:
+            # Independent-audit finding (2026-07-15): this MUST run even if an
+            # assertion above fails, not just on the happy path -- concurrent.
+            # futures registers an atexit hook that unconditionally joins every
+            # worker thread ever created by any ThreadPoolExecutor with no
+            # timeout, so leaving this event unset on a failed assertion would
+            # hang the entire pytest process at interpreter shutdown, not just
+            # fail this one test.
+            never_returns.set()
 
     def test_hung_scan_reuses_one_worker_not_one_per_tick(self, monkeypatch):
         """A permanently-stuck scan must not spawn a new background thread on
@@ -544,12 +553,15 @@ class TestCpuStrScanTimeout:
         monkeypatch.setattr(bd, "_scan_child_pids", _hanging_scan)
         monkeypatch.setattr(bd, "_CPU_SCAN_TIMEOUT_SEC", 0.05)
 
-        cache = {}
-        for _ in range(5):
-            _cpu_str(cache)
+        try:
+            cache = {}
+            for _ in range(5):
+                _cpu_str(cache)
 
-        assert call_count["n"] == 1   # only the first tick submitted a scan
-        never_returns.set()
+            assert call_count["n"] == 1   # only the first tick submitted a scan
+        finally:
+            # See the sibling test above -- must run even on assertion failure.
+            never_returns.set()
 
     def test_recovers_once_the_hung_scan_finally_completes(self, monkeypatch):
         import threading
@@ -582,4 +594,21 @@ class TestCpuStrScanTimeout:
 
         _cpu_str(cache)          # this call should now observe the real result
         assert bd._cpu_scan_last_pids == {real_pid, fake_child_pid}
+
+    def test_scan_raising_an_exception_falls_back_gracefully_not_blank(self, monkeypatch):
+        """Independent-audit finding (2026-07-15): a scan that RAISES (rather
+        than hangs) wasn't caught by the timeout's except clause, so it fell
+        through to _cpu_str()'s own outer `except Exception: return ""` --
+        blanking the CPU line for that tick entirely instead of degrading to
+        the last-known pid set the way a timeout does."""
+        import fillet.batch_display as bd
+
+        def _raising_scan(root_pid):
+            raise RuntimeError("simulated psutil failure")
+
+        monkeypatch.setattr(bd, "_scan_child_pids", _raising_scan)
+        monkeypatch.setattr(bd, "_CPU_SCAN_TIMEOUT_SEC", 1.0)
+
+        s = _cpu_str({})
+        assert s.startswith("CPU "), "must degrade gracefully, not return a blank string"
 

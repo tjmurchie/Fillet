@@ -1162,6 +1162,14 @@ def _cpu_str(proc_cache: Dict[int, Any]) -> str:
             _cpu_scan_last_pids = live_pids
         except concurrent.futures.TimeoutError:
             live_pids = _cpu_scan_last_pids or {root_pid}
+        except Exception:
+            # An exception here (anything _scan_child_pids doesn't already
+            # catch itself) would otherwise propagate to this function's own
+            # outer try/except and blank the CPU line entirely for this tick
+            # -- fall back the same way a timeout does instead, so a scan
+            # failure degrades to "last known" rather than "nothing" (found
+            # by independent audit, 2026-07-15).
+            live_pids = _cpu_scan_last_pids or {root_pid}
         for pid in list(proc_cache):
             if pid not in live_pids:
                 del proc_cache[pid]
