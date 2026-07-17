@@ -250,6 +250,17 @@ def write_simulation_results_to_db(
             CREATE INDEX IF NOT EXISTS idx_simsummary_sample ON simulation_summary(sample_id);
             """
         )
+        # Add new columns to older DBs that may lack them (idempotent) -- CREATE
+        # TABLE IF NOT EXISTS above is a no-op against an existing table, so a
+        # .fillet file predating a schema bump (e.g. n_TP_conservative, v4->v5,
+        # commit 8a3a10b) would otherwise fail the INSERT below with "no column
+        # named n_TP_conservative" -- same migration idiom already used for the
+        # deconvolution table.
+        for _col, _typedef in [("n_TP_conservative", "INTEGER DEFAULT 0")]:
+            try:
+                cur.execute(f"ALTER TABLE simulation_summary ADD COLUMN {_col} {_typedef}")
+            except Exception:
+                pass  # column already exists
         _write_simulation_tables(cur, sample_id, read_rows, taxon_rows)
         con.commit()
     finally:

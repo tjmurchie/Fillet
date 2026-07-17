@@ -948,6 +948,45 @@ class TestWriteSimulationResultsToDb:
         db = ViewerDB(db_path)
         assert db.has_simulation_data() is True
 
+    def test_migrates_a_v4_schema_simulation_summary_missing_tp_conservative(self, tmp_path):
+        """Real-world case hit while retroactively re-scoring Phase 10's
+        earliest Yukon .fillet files (2026-07-16): their simulation_summary
+        table was created by the SCHEMA_VERSION-4 code (predating the
+        n_TP_conservative column added in commit 8a3a10b, v4->v5). Unlike
+        `deconvolution`'s table (which has an explicit ALTER TABLE ADD COLUMN
+        migration loop right after its CREATE TABLE IF NOT EXISTS),
+        simulation_summary had none -- CREATE TABLE IF NOT EXISTS is a no-op
+        against an existing table, so the INSERT below raised
+        "table simulation_summary has no column named n_TP_conservative" and
+        silently skipped persisting (caught by cmd_score_simulation's
+        try/except, printed as a warning, but the .fillet DB never actually
+        got the corrected data -- only the sidecar TSVs did)."""
+        import sqlite3
+        db_path = tmp_path / "old_v4.sqlite"
+        con = sqlite3.connect(str(db_path))
+        con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.execute(
+            """CREATE TABLE simulation_summary(
+                taxid TEXT, sample_id TEXT, name TEXT,
+                n_simulated INTEGER DEFAULT 0, n_TP_exact INTEGER DEFAULT 0,
+                n_near_TP INTEGER DEFAULT 0, n_pTP INTEGER DEFAULT 0,
+                n_FP_moderate INTEGER DEFAULT 0, n_FP_severe INTEGER DEFAULT 0,
+                n_unclassified INTEGER DEFAULT 0, n_TN INTEGER DEFAULT 0,
+                recall REAL DEFAULT 0, divergence REAL DEFAULT 0, mean_tas REAL DEFAULT 0,
+                PRIMARY KEY(taxid, sample_id)
+            )"""
+        )
+        con.commit()
+        con.close()
+
+        write_simulation_results_to_db(
+            db_path, "S1", [_sim_read_row("r1", "2", "2")],
+            [_sim_taxon_row("2", n_TP_conservative=3)],
+        )
+        db = ViewerDB(db_path)
+        assert db.has_simulation_data() is True
+        assert db.simulation_summary()["2"]["n_TP_conservative"] == 3
+
 
 # ── Phase E: --simulation grading attached to payload() tree nodes ──────────
 
