@@ -49,6 +49,19 @@ _COLUMNS = [
 ]
 _FLOAT_KEYS = {"recall", "divergence", "mean_tas"}
 
+# Header tooltips for columns whose plain-English name invites a misreading.
+# "Recall" here only measures whether a read got ANY confident call at all --
+# a row can show recall=1.0 with every single call dead wrong (see Mean TAS/
+# Divergence for whether the calls were actually correct).
+_COLUMN_TOOLTIPS = {
+    "Recall": (
+        "Fraction of this taxon's eligible reads that received ANY classification "
+        "call, rather than going unclassified. Does NOT mean the calls were correct "
+        "-- a taxon can show Recall = 1.0 while every call is FP severe. "
+        "See Divergence / Mean TAS for correctness."
+    ),
+}
+
 
 class _LoadWorker(QThread):
     finished = Signal(dict, dict, str)  # {taxid: row-dict}, metadata dict, error message
@@ -138,6 +151,12 @@ class SimulationBreakdownPanel(QWidget):
         self._table = QTableWidget()
         self._table.setColumnCount(len(_COLUMNS))
         self._table.setHorizontalHeaderLabels([c[0] for c in _COLUMNS])
+        for col, (header, _, _) in enumerate(_COLUMNS):
+            tip = _COLUMN_TOOLTIPS.get(header)
+            if tip:
+                item = self._table.horizontalHeaderItem(col)
+                if item is not None:
+                    item.setToolTip(tip)
         self._table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self._table.horizontalHeader().setStretchLastSection(True)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -340,6 +359,10 @@ class SimulationSummaryPanel(QWidget):
             + _row("Mean divergence", f"{mean_div:.3f}")
             + _row("Mean TAS", f"{mean_tas:.3f}")
             + "</table>"
+            + '<div style="color:#5a7090; font-size:7pt; margin-top:4px;">'
+            'Recall = fraction of reads classified at all, not fraction called '
+            'correctly (a taxon can score Recall=1.0 while every call is wrong). '
+            'Mean TAS is the correctness metric.</div>'
         )
         if metadata:
             from fillet.simulation import simulation_metadata_to_rows

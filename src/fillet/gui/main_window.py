@@ -720,7 +720,9 @@ class TaxonDetailPanel(QWidget):
             "from the read header's embedded accession) is this taxon, per fillet score-simulation.",
         "Recall":
             "Fraction of this taxon's eligible simulated reads (excluding correctly-recognized "
-            "PCR duplicates) that received any classification call at all, rather than going unclassified.",
+            "PCR duplicates) that received any classification call at all, rather than going unclassified. "
+            "Does NOT mean those calls were correct -- a taxon can show Recall = 1.0 while every call is "
+            "FP severe. See Divergence / Mean TAS for whether the calls were actually right.",
         "Divergence":
             "Mean taxonomic-lineage distance between each simulated read's call and its true source "
             "taxon. 0 = every call was an exact species match.",

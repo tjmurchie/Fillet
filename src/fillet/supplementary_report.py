@@ -92,6 +92,19 @@ FIELD_NOTES: Dict[str, str] = {
     "n_reads_with_hit_stats": "Number of directly-assigned reads that contributed to the pident/bitscore/evalue aggregates above (may be less than direct_hard_reads if any reads lack retained alignment detail).",
 }
 
+# Column-header notes specific to the optional Simulation Summary sheet/file
+# (SIMULATION_SUMMARY_FIELDS), kept separate from FIELD_NOTES above since these
+# fields never appear in the main per-read supplementary table.
+SIMULATION_FIELD_NOTES: Dict[str, str] = {
+    "recall": (
+        "Fraction of this taxon's ELIGIBLE simulated reads that received ANY "
+        "classification call at all, rather than going unclassified -- does NOT "
+        "mean those calls were correct. A taxon can show recall = 1.0 while every "
+        "call is FP severe. See divergence/mean_tas for whether the calls were "
+        "actually right."
+    ),
+}
+
 # Per-true-taxon Simulation Mode rollup (see simulation.py's TaxonSimSummary) --
 # folded into the supplementary report as an optional second section/sheet when
 # --simulation ground truth is available, rather than a fully separate report,
@@ -375,6 +388,9 @@ def _write_xlsx(
         cell.font = Font(bold=True)
     for field, note in FIELD_NOTES.items():
         notes_ws.append([field, note])
+    if simulation_rows:
+        for field, note in SIMULATION_FIELD_NOTES.items():
+            notes_ws.append([field, note])
     notes_ws.column_dimensions["A"].width = 24
     notes_ws.column_dimensions["B"].width = 100
 
