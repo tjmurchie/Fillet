@@ -1591,6 +1591,14 @@ def run_metagenome_pipeline(
         no_uniweight=no_uniweight,
         last_db_prefix=str(last_db_prefix) if last_db_prefix else None,
         barcode_index_path=str(_barcode_index_path) if _barcode_index_path else None,
+        # stage_callback is only ever supplied by fillet batch's run_pipeline
+        # (via _bench_stage_cb), which means a LiveBatchDisplay footer is
+        # already rendering per-sample read-count/rate progress for this exact
+        # classification stage. Tell cmd_classify's _progress_groups() so it
+        # doesn't ALSO flood stderr with the same information every 50k reads
+        # -- redundant noise that also races the footer's direct-tty writes
+        # (see LiveBatchDisplay._draw_footer's resize-notice comment).
+        live_display_active=(stage_callback is not None),
     )
     # Inject per-sample fossil support so cmd_classify can skip file-based loading.
     if fossil_taxa_override is not None:

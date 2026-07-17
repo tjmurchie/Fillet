@@ -1370,6 +1370,94 @@ class TestFooterResizeDebounce:
             )
 
 
+class TestResizeNoticePrintOrdering:
+    """Live-reported recurrence (screenshot, 2026-07-16): the "[tui] terminal
+    resized: ..." note appeared with a malformed size string (a stray
+    fragment -- e.g. a fraction like "0/2" -- spliced into what should have
+    been a plain integer row count). Root cause: `self._tty_out` is always a
+    dedicated `open("/dev/tty", ...)` fd (see __init__), a DIFFERENT file
+    descriptor from `sys.stdout`/`print()` regardless of whether --log-file
+    is active. The OS gives no ordering guarantee between writes on two
+    independent fds to the same terminal, so printing the notice via
+    `print()` FIRST and then immediately following it with a whole burst of
+    raw ANSI geometry writes on the OTHER channel (self._tty_out) let the two
+    visually interleave on screen.
+
+    Fix: flush self._tty_out (pushing every geometry byte out) and only THEN
+    print the notice, once the new region is fully settled rather than
+    mid-transition. This narrows (it can't fully eliminate, since the two
+    channels are still independent) the splice window. Verified here by
+    routing both channels through one shared, order-preserving event list."""
+
+    def _make_disp(self, monkeypatch):
+        from fillet.batch_display import LiveBatchDisplay
+        import fillet.batch_display as bd
+
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        events: list = []
+
+        class FakeTTY:
+            def write(self, s):
+                events.append(("tty_write", s))
+
+            def flush(self):
+                events.append(("tty_flush", None))
+
+        disp._tty_out = FakeTTY()
+
+        def fake_print(msg, **kwargs):
+            events.append(("print", msg))
+
+        monkeypatch.setattr(bd, "print", fake_print, raising=False)
+        return disp, events
+
+    def test_notice_fires_after_tty_flush_not_before_the_geometry_writes(self, monkeypatch):
+        disp, events = self._make_disp(monkeypatch)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()  # establish initial geometry: scroll_bottom = 32
+
+        # Confirm a resize (debounced across _RESIZE_CONFIRM_TICKS identical ticks).
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (206, 57))
+        disp._draw_footer()
+        disp._draw_footer()
+        events.clear()
+        disp._draw_footer()
+        assert disp._scroll_bottom == 57 - 8  # confirmed
+
+        print_events = [i for i, e in enumerate(events) if e[0] == "print"]
+        assert len(print_events) == 1, f"expected exactly one resize notice, got {events!r}"
+        print_idx = print_events[0]
+
+        # The notice must be the LAST thing to fire in this tick's resize
+        # handling -- i.e. every tty_out write (the geometry reset burst) and
+        # its flush must already have happened by the time the notice prints,
+        # not interleaved before/among them.
+        assert events[print_idx - 1][0] == "tty_flush", (
+            f"notice must be printed immediately after an explicit tty_out flush, "
+            f"not raced against still-buffered geometry writes: {events!r}"
+        )
+        tty_writes_after = [e for e in events[print_idx + 1:] if e[0] == "tty_write"]
+        # Only the (unrelated) normal per-tick footer-line redraw may follow.
+        assert not any(w == "\033[r" for _, w in tty_writes_after), (
+            "no further resize-geometry writes should follow the notice"
+        )
+
+    def test_notice_text_has_correct_plain_integer_geometry(self, monkeypatch):
+        disp, events = self._make_disp(monkeypatch)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (206, 57))
+        disp._draw_footer()
+        disp._draw_footer()
+        events.clear()
+        disp._draw_footer()
+
+        notice = next(msg for kind, msg in events if kind == "print")
+        assert notice == "  [tui] terminal resized: 100x40 -> 206x57"
+
+
 class TestSetupScrollRegionParksCursorAtBottom:
     """_setup_scroll_region() runs once, AFTER the (unrestricted, full-screen-height)
     startup banner has already scrolled the terminal -- the visible rows at that point

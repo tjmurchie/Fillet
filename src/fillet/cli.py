@@ -1767,6 +1767,13 @@ Example run:
     bt_clf.add_argument("--no-merge", dest="merge_at_end", action="store_false", default=True,
                         help="Skip merging all SQLite outputs at the end.")
     bt_clf.add_argument(
+        "--comparison-name", dest="comparison_name", default=None, metavar="NAME",
+        help="Base name for the batch-level comparison file(s) written to Comparisons/ "
+             "(default: the output directory's own name, e.g. --outdir /results/Yukon "
+             "writes Comparisons/Yukon.fltcomp instead of the generic Comparisons/batch.fltcomp). "
+             "The merged-replicates comparison, if any, is named '{NAME}.merged.fltcomp'.",
+    )
+    bt_clf.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
         help="SQLite order-diversity uniqueness index built by "
              "`tools/build_uniweight_index.py` (or auto-built alongside the LAST DB as "
@@ -1807,10 +1814,25 @@ def _progress_groups(
     groups: Iterable[Tuple[str, list]],
     sid: str,
     verbose: bool,
-    interval: int = 10_000,
+    interval: int = 50_000,
+    live_display_active: bool = False,
 ) -> Generator[Tuple[str, list], None, None]:
-    """Wrap a read-group iterator and print periodic progress to stderr."""
-    if not verbose:
+    """Wrap a read-group iterator and print periodic progress to stderr.
+
+    *live_display_active* signals that a `LiveBatchDisplay` footer (the
+    scroll-region TUI used by `fillet batch`) is already driving a per-sample
+    read-count/rate readout for this exact classification stage -- see
+    `batch_display.py`'s "Stage" row. In that case this print is pure
+    redundant noise (and, worse, an unsynchronized write to stdout/stderr
+    racing the footer's own direct-to-tty ANSI redraws -- see
+    `LiveBatchDisplay._draw_footer`'s resize-notice comment for the same
+    cross-channel race), so it's suppressed entirely rather than merely
+    coarsened. When no live TUI is active (plain `--verbose`, e.g. piped to
+    a log file or `--log-file`), the interval is coarsened from the old
+    10,000 to 50,000 reads -- still useful for a long unattended run without
+    flooding scrollback for every sample.
+    """
+    if not verbose or live_display_active:
         yield from groups
         return
     t0 = time.monotonic()
@@ -2145,7 +2167,10 @@ def cmd_classify(args: argparse.Namespace) -> int:
             hits = iter_last_maf_hits(path, acc2taxid=acc2taxid, query_lengths=qlens, sample_id=sid)
         else:
             hits = iter_blast_hits(path, columns=args.columns, acc2taxid=acc2taxid, query_lengths=qlens, sample_id=sid)
-        groups = _progress_groups(group_hits_by_read(hits), sid, args.verbose)
+        groups = _progress_groups(
+            group_hits_by_read(hits), sid, args.verbose,
+            live_display_active=getattr(args, "live_display_active", False),
+        )
         sample_assignments = clf.classify_groups_with_em(
             groups, sample_id=sid, sequences=seqs, em_iterations=em_iterations
         )
@@ -2818,6 +2843,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         preprocess_tool=getattr(args, "preprocess_tool", "auto"),
         resume=getattr(args, "resume", True),
         merge_at_end=getattr(args, "merge_at_end", True),
+        comparison_name=getattr(args, "comparison_name", None),
         stop_on_error=getattr(args, "stop_on_error", False),
         use_shared_db=getattr(args, "use_shared_db", True),
         fossil_table=getattr(args, "fossil_table", None),

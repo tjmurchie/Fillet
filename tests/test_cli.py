@@ -14,7 +14,7 @@ import argparse
 
 import pytest
 
-from fillet.cli import build_parser, _resolve_uniweight_for_classify
+from fillet.cli import build_parser, _resolve_uniweight_for_classify, _progress_groups
 
 
 def _parse(argv):
@@ -263,3 +263,64 @@ class TestResolveUniweightForClassify:
         assert uq_con is not None
         assert uq_path == str(index_path)
         uq_con.close()
+
+
+class TestProgressGroups:
+    """_progress_groups() prints periodic stderr progress during classification.
+
+    Under `fillet batch`, cmd_classify is invoked in-process for every library
+    while a LiveBatchDisplay footer is already rendering its own per-sample
+    read-count/rate readout for this exact stage -- this print used to fire
+    regardless, flooding scrollback and racing the footer's own direct-to-tty
+    writes. It must now be suppressed whenever `live_display_active=True`,
+    stay silent when verbose is off (unchanged prior behavior), and otherwise
+    print at the (coarsened) interval.
+    """
+
+    def _drain(self, n_items, **kwargs):
+        groups = [(f"read{i}", []) for i in range(n_items)]
+        return list(_progress_groups(iter(groups), "sampleA", **kwargs))
+
+    def test_yields_all_items_unchanged(self, capsys):
+        out = self._drain(5, verbose=True, interval=2)
+        assert [g[0] for g in out] == [f"read{i}" for i in range(5)]
+
+    def test_not_verbose_prints_nothing(self, capsys):
+        self._drain(200_000, verbose=False)
+        captured = capsys.readouterr()
+        assert captured.err == ""
+
+    def test_live_display_active_suppresses_all_output(self, capsys):
+        # Even with verbose=True and a small interval, an active live TUI
+        # footer means this print is pure redundant/racy noise -- suppress
+        # entirely rather than just coarsening it.
+        self._drain(100_000, verbose=True, interval=10, live_display_active=True)
+        captured = capsys.readouterr()
+        assert captured.err == ""
+
+    def test_live_display_inactive_prints_at_interval(self, capsys):
+        self._drain(25, verbose=True, interval=10, live_display_active=False)
+        captured = capsys.readouterr()
+        lines = [l for l in captured.err.splitlines() if l]
+        assert len(lines) == 2  # fires at n=10 and n=20, not at the final n=25
+        assert "sampleA" in lines[0]
+        assert "10 reads" in lines[0]
+        assert "20 reads" in lines[1]
+
+    def test_default_interval_is_coarsened_to_50000(self, capsys):
+        # Regression guard: the old default (10_000) flooded scrollback with
+        # dozens of lines per library on a real (hundreds-of-thousands-of-
+        # reads) sample; the new default should print far less often.
+        self._drain(60_000, verbose=True)
+        captured = capsys.readouterr()
+        lines = [l for l in captured.err.splitlines() if l]
+        assert len(lines) == 1
+        assert "50,000 reads" in lines[0]
+
+    def test_live_display_active_default_is_false(self, capsys):
+        # Plain `fillet classify` (no batch/metagenome wrapper) never sets
+        # live_display_active -- must default to the old (non-suppressed)
+        # behavior so standalone --verbose runs are unaffected.
+        self._drain(10, verbose=True, interval=5)
+        captured = capsys.readouterr()
+        assert len([l for l in captured.err.splitlines() if l]) == 2

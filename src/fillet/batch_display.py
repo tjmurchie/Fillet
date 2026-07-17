@@ -2900,13 +2900,6 @@ class LiveBatchDisplay:
         if scroll_bottom != self._scroll_bottom or w != self._last_w:
             old_bottom = self._scroll_bottom
             old_w = self._last_w
-            # Confirmed resizes have proven hard to fully diagnose (multiple live
-            # reports of leftover footer content even after fixes verified against
-            # controlled reproductions) -- this note goes through the same stdout/
-            # log-file path as ordinary log lines (not the direct tty write below),
-            # so a future recurrence has an actual record of when/how often this
-            # fired instead of only a mystery snapshot in the scrollback.
-            print(f"  [tui] terminal resized: {old_w}x{old_bottom + FOOTER_HEIGHT} -> {w}x{rows}", flush=True)
             self._scroll_bottom = scroll_bottom
             self._last_w = w
             self._last_lines = []
@@ -2938,6 +2931,35 @@ class LiveBatchDisplay:
                 self._tty_out.write(f"\033[{row};1H\033[2K")
             self._tty_out.write(f"\033[1;{scroll_bottom}r")
             self._tty_out.write(f"\033[{scroll_bottom};1H")
+            # Flush + THEN print the diagnostic note -- not the other way around.
+            # self._tty_out and sys.stdout/print are two independent file
+            # descriptors onto the same physical terminal (self._tty_out is a
+            # dedicated `open("/dev/tty", ...)`, opened regardless of whether
+            # --log-file is active -- see __init__), so the OS gives no
+            # ordering guarantee between writes issued on one channel vs. the
+            # other. Previously this note printed FIRST, immediately followed
+            # by this entire burst of raw ANSI geometry writes on the OTHER
+            # channel above -- if those buffered tty_out bytes reached the
+            # terminal before the print's own (separately-scheduled) stdout
+            # write did, or vice versa mid-write, the two could visually
+            # splice together on screen (live-reported: a malformed size
+            # string with a stray row/column fragment from the footer's own
+            # concurrent redraw spliced into it). Flushing self._tty_out here
+            # ensures every geometry byte above has actually left the process
+            # before the note is written at all, and firing the note only
+            # once the NEW region is fully settled (rather than mid-transition)
+            # means it's no longer sitting in territory this same block is
+            # about to scroll/clear. This narrows, but per the two-fd
+            # structure above can't fully eliminate, the splice risk -- so the
+            # note still goes through the same stdout/log-file path as
+            # ordinary log lines (not the direct tty write above) for an
+            # actual record of when/how often a resize fires, deliberately
+            # kept even though print()-based verbose progress noise
+            # elsewhere (e.g. cli.py's _progress_groups) is suppressed
+            # outright while a live TUI is active -- this one is rare
+            # (fires only on a confirmed resize) and diagnostically useful.
+            self._tty_out.flush()
+            print(f"  [tui] terminal resized: {old_w}x{old_bottom + FOOTER_HEIGHT} -> {w}x{rows}", flush=True)
 
         lines = self._build_footer_lines(w, final=final)
 

@@ -3089,3 +3089,30 @@ class TestBatchBookkeepingSuppressionForStandaloneRuns:
         assert (outdir / "batch_progress.json").exists()
         assert (outdir / "batch_stats.tsv").exists()
         assert (outdir / "batch_run_log.txt").exists()
+
+
+class TestComparisonBaseName:
+    """_comparison_base_name(): the Comparisons/*.fltcomp base filename --
+    defaults to the output directory's own name (not the previous hardcoded,
+    meaningless "batch" every batch run produced identically), with an
+    explicit --comparison-name override and safe-filename sanitization."""
+
+    def test_defaults_to_outdir_name(self):
+        from fillet.batch import _comparison_base_name
+        assert _comparison_base_name(None, "/results/Yukon") == "Yukon"
+
+    def test_explicit_comparison_name_overrides_outdir(self):
+        from fillet.batch import _comparison_base_name
+        assert _comparison_base_name("Yukon-Garg-Batch", "/results/Yukon") == "Yukon-Garg-Batch"
+
+    def test_sanitizes_unsafe_characters(self):
+        from fillet.batch import _comparison_base_name
+        assert _comparison_base_name("Yukon Garg Batch!", "/results/Yukon") == "Yukon_Garg_Batch"
+
+    def test_trailing_slash_outdir_still_resolves_to_real_name(self):
+        from fillet.batch import _comparison_base_name
+        assert _comparison_base_name(None, "/results/Yukon/") == "Yukon"
+
+    def test_falls_back_to_batch_when_nothing_usable_survives(self):
+        from fillet.batch import _comparison_base_name
+        assert _comparison_base_name("!!!", "/") == "batch"

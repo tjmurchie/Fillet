@@ -959,6 +959,13 @@ def run_pipeline(
     # False to skip writing them (real multi-sample batches keep True).
     batch_bookkeeping: bool = True,
     merge_at_end: bool = True,
+    # Base name for the batch-level comparison file(s) in Comparisons/ (default:
+    # None, which falls back to outdir's own directory name -- e.g. an outdir of
+    # ".../Yukon" writes "Comparisons/Yukon.fltcomp" instead of the generic
+    # "Comparisons/batch.fltcomp"). Sanitized to a safe filename fragment. Only
+    # meaningful when merge_at_end produces 2+ merged samples; harmless no-op
+    # for a single-sample `fillet metagenome` caller otherwise.
+    comparison_name: Optional[str] = None,
     verbose: bool = True,
     stop_on_error: bool = False,
     # Auto-confirm the interactive chunk-rank-options menu (and any other
@@ -1988,6 +1995,13 @@ def run_pipeline(
                     print(f"  !  Merged group '{group_name}' failed: {exc}", file=sys.stderr)
 
     # ── Batch-level comparison (.fltcomp) ────────────────────────────────────
+    # Base filename for both comparison files below: an explicit --comparison-name
+    # if given, else the output directory's own name (e.g. outdir=".../Yukon"
+    # -> "Yukon.fltcomp") rather than the previous hardcoded, meaningless "batch"
+    # -- multiple batch runs no longer all produce an identically-named
+    # Comparisons/batch.fltcomp that's indistinguishable out of context.
+    comp_base = _comparison_base_name(comparison_name, outdir)
+
     merged_sqlite = None
     if merge_at_end and n_complete > 0:
         sqlite_paths = []
@@ -1998,7 +2012,7 @@ def run_pipeline(
 
         if len(sqlite_paths) >= 2:
             from .viewer_sqlite import merge_viewer_dbs
-            merged_sqlite = outdir / "Comparisons" / f"batch{FLTCOMP_EXT}"
+            merged_sqlite = outdir / "Comparisons" / f"{comp_base}{FLTCOMP_EXT}"
             merged_sqlite.parent.mkdir(parents=True, exist_ok=True)
             if verbose:
                 print()
@@ -2025,7 +2039,7 @@ def run_pipeline(
         # Also produce a merged-replicates comparison if any .fltmerge were created
         if fltmerge_paths and len(fltmerge_paths) >= 2:
             from .viewer_sqlite import merge_viewer_dbs
-            merges_comp = outdir / "Comparisons" / f"batch.merged{FLTCOMP_EXT}"
+            merges_comp = outdir / "Comparisons" / f"{comp_base}.merged{FLTCOMP_EXT}"
             merge_viewer_dbs(fltmerge_paths, merges_comp)
             try:
                 import sqlite3 as _sqlite3
@@ -2106,6 +2120,19 @@ def run_pipeline(
         "benchmark_summary_csv": _bench_paths["benchmark_summary_csv"],
         "benchmark_context_json": _bench_paths["benchmark_context_json"],
     }
+
+
+def _comparison_base_name(comparison_name: Optional[str], outdir: str | Path) -> str:
+    """Base filename (no extension) for a batch's Comparisons/ .fltcomp
+    file(s): an explicit *comparison_name* if given, else the output
+    directory's own name -- e.g. outdir=".../Yukon" -> "Yukon", instead of the
+    previous hardcoded, meaningless "batch" that every batch run produced
+    identically regardless of project. Sanitized to a safe filename fragment
+    (falls back to "batch" if nothing usable survives sanitization, e.g. an
+    outdir with no name component or a comparison_name of only punctuation)."""
+    base = comparison_name or Path(outdir).name or "batch"
+    base = _re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("_")
+    return base or "batch"
 
 
 def run_batch_pipeline(
@@ -2193,6 +2220,11 @@ def run_batch_pipeline(
     # False to skip writing them (real multi-sample batches keep True).
     batch_bookkeeping: bool = True,
     merge_at_end: bool = True,
+    # Base name for the batch-level comparison file(s) in Comparisons/ (default:
+    # None, which falls back to outdir's own directory name -- e.g. an outdir of
+    # ".../Yukon" writes "Comparisons/Yukon.fltcomp" instead of the generic
+    # "Comparisons/batch.fltcomp"). Sanitized to a safe filename fragment.
+    comparison_name: Optional[str] = None,
     verbose: bool = True,
     stop_on_error: bool = False,
     # Auto-confirm the interactive chunk-rank-options menu (and any other
@@ -2294,6 +2326,7 @@ def run_batch_pipeline(
         resume=resume,
         batch_bookkeeping=batch_bookkeeping,
         merge_at_end=merge_at_end,
+        comparison_name=comparison_name,
         verbose=verbose,
         stop_on_error=stop_on_error,
         yes=yes,
