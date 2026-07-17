@@ -39,7 +39,19 @@ class Hit:
     raw: Optional[List[str]] = None
     # Per-alignment uniqueness weight (set by LcaScorer when a uniqueness index is loaded).
     # 1.0 = fully unique k-mers (no downweighting); ~0.001 = conserved locus shared by many taxa.
+    # This is always the ORDER-rank score (unchanged meaning/values from before genus-rank
+    # scoring existed) -- authenticity_spokes.py's mean_hit_uniqueness spoke depends on this
+    # staying exactly as it was. See genus_uniqueness_weight for the finer-grained signal.
     uniqueness_weight: float = 1.0
+    # Per-alignment GENUS-rank uniqueness weight (set by RelicLCAClassifier when a dual-rank
+    # UniqWeight index -- score_order/score_genus schema -- is loaded; stays at the neutral
+    # default 1.0 for a legacy single-rank index, so it never changes scoring behavior unless
+    # a genus-rank index is actually present). Genus rank is always <= order rank for the same
+    # window (genus groups are a strict refinement of order groups), so this is the mechanism
+    # that catches "magnet reference" conflations an order-rank-only index is too coarse to see
+    # (e.g. a whole mitogenome's cytb/12S/16S region shared across several genera within the
+    # SAME order -- order-rank alone dilutes this to a much less discriminating score).
+    genus_uniqueness_weight: float = 1.0
     # Per-alignment barcode-locus weight (set by RelicLCAClassifier when a BarcodeIndex is loaded).
     # 1.0 = not a barcode locus; barcode_locus_weight (e.g. 0.05) = known barcode marker.
     barcode_weight: float = 1.0
@@ -906,3 +918,115 @@ class BarcodeIndex:
         if tsv.exists():
             return cls.load(tsv)
         return None
+
+
+def _interval_overlap(lo1: int, hi1: int, lo2: int, hi2: int) -> int:
+    """Length of overlap between two 0-based, inclusive integer intervals (0 if none)."""
+    ov_lo = max(lo1, lo2)
+    ov_hi = min(hi1, hi2)
+    return ov_hi - ov_lo + 1 if ov_hi >= ov_lo else 0
+
+
+class ConservedRunIndex:
+    """Per-accession conserved-run intervals for whole-genome (non-barcode-
+    classified) references — the "magnet reference" fix.
+
+    Built at UniqWeight-index build time (``build_uniqueness_index()`` in
+    builddb.py, dual-rank mode) as a ``conserved_runs`` table living in the
+    SAME SQLite file as the uniqueness scores: contiguous stretches of a
+    reference where the genus-rank uniqueness score is below a conservation
+    threshold (e.g. the cytb/16S/COI region of a mitogenome, shared across many
+    genera, versus the rest of the genome, which is typically not so shared).
+
+    Reads from an already-open uniqueness-index connection (no separate file/
+    discovery step needed) — gracefully degrades to "no runs known" when the
+    table does not exist (a legacy single-rank index, or no index loaded at
+    all), rather than raising.
+
+    A hit whose reference accession has NO whole-accession ``BarcodeIndex``
+    classification (i.e. it is a "complete genome"-titled whole mitogenome,
+    invisible to the title-based barcode classifier) can still be assigned a
+    per-hit locus identity by intersecting its subject-coordinate interval
+    against this accession's conserved runs — either an anonymous
+    ``cons:<accession>:<run_id>`` id, or (once Mechanism B's alignment-based
+    gene naming has populated the ``gene_name`` column) the real gene name
+    (e.g. ``"cytb"``), which additionally lets ``_size_scaled_barcode_weight``
+    apply the correct full-length scaling for that gene instead of the generic
+    default. Coordinates are computed independently per reference accession —
+    a run's ``(start, end)`` is never reused across different accessions/species.
+    """
+
+    def __init__(self, con) -> None:
+        self._con = con
+        self._cache: Dict[str, List[Tuple[int, int, int, str]]] = {}
+        self._available = con is not None and self._probe()
+
+    def _probe(self) -> bool:
+        try:
+            self._con.execute("SELECT 1 FROM conserved_runs LIMIT 1")
+            return True
+        except Exception:
+            return False
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    def runs_for(self, accession: str) -> List[Tuple[int, int, int, str]]:
+        """Return ``[(run_id, start, end, gene_name_or_empty), ...]`` for *accession*.
+
+        Coordinates are 0-based, inclusive bp (matching the segmentation
+        convention in ``builddb._segment_conserved_runs``). Empty list if the
+        index is unavailable or the accession has no conserved runs.
+        """
+        if not self._available:
+            return []
+        if accession in self._cache:
+            return self._cache[accession]
+        rows = self._con.execute(
+            "SELECT run_id, start, end, gene_name FROM conserved_runs WHERE accession=?",
+            (accession,),
+        ).fetchall()
+        runs = [(int(r[0]), int(r[1]), int(r[2]), r[3] or "") for r in rows]
+        self._cache[accession] = runs
+        return runs
+
+    def locus_for_hit(self, accession: str, sstart: int, send: int) -> Tuple[str, int]:
+        """Return ``(locus_id, ref_length)`` for a hit's subject interval.
+
+        *sstart*/*send* are 1-based BLAST/LAST subject coordinates (as carried
+        on ``Hit.sstart``/``Hit.send`` — may be in either order for a minus-
+        strand alignment). Picks the conserved run with the LARGEST overlap
+        (ties broken by lowest run_id) when the hit spans more than one run or
+        extends beyond a run into non-conserved sequence — a hit that is mostly
+        governed by one conserved locus is still evidence for that locus.
+        Returns ``("", 0)`` if the hit overlaps no conserved run at all (i.e.
+        it lands on non-conserved, genome-specific sequence — the caller should
+        treat this the same as "not a barcode locus").
+
+        ``ref_length`` is the matched run's own bp span (used as a stand-in for
+        "how much of the full locus this reference spans" when the run has no
+        real gene name — see ``_size_scaled_barcode_weight`` in relic_lca.py,
+        which falls back to ``_LOCUS_FULL_LENGTH_DEFAULT`` for any locus string
+        it doesn't recognize, so an anonymous ``cons:...`` id is scaled
+        sensibly without any special-casing needed here).
+        """
+        runs = self.runs_for(accession)
+        if not runs or sstart is None or send is None:
+            return "", 0
+        lo, hi = (sstart - 1, send - 1) if sstart <= send else (send - 1, sstart - 1)
+        best_run_id = None
+        best_gene = ""
+        best_overlap = 0
+        best_span = 0
+        for run_id, start, end, gene_name in runs:
+            overlap = _interval_overlap(lo, hi, start, end)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_run_id = run_id
+                best_gene = gene_name
+                best_span = end - start + 1
+        if best_run_id is None:
+            return "", 0
+        locus_id = best_gene if best_gene else f"cons:{accession}:{best_run_id}"
+        return locus_id, best_span

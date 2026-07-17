@@ -66,7 +66,7 @@ _SK_VIRUSES      = "10239"
 _LOCUS_FULL_LENGTH: Dict[str, int] = {
     "rbcL": 1400, "matK": 1500, "trnL": 700, "trnH": 500, "trnS": 400,
     "psbA": 1050, "psbB": 1500, "rpoB": 1200, "rpoC": 1500, "atpB": 1500,
-    "16S_rRNA": 1500, "18S_rRNA": 1800, "28S_rRNA": 3000, "23S_rRNA": 2900,
+    "12S_rRNA": 950, "16S_rRNA": 1500, "18S_rRNA": 1800, "28S_rRNA": 3000, "23S_rRNA": 2900,
     "ITS": 700, "COI": 650, "cytb": 1140,
 }
 _LOCUS_FULL_LENGTH_DEFAULT = 1000
@@ -515,6 +515,7 @@ class RelicLCAClassifier:
         reference_metadata: Optional[Dict[str, Dict[str, str]]] = None,
         uniqueness_index=None,
         barcode_index=None,
+        conserved_run_index=None,
     ):
         self.taxonomy = taxonomy
         self.cfg = config
@@ -522,6 +523,29 @@ class RelicLCAClassifier:
         self.reference_metadata = reference_metadata or {}
         self._uniqueness_index = uniqueness_index
         self._barcode_index = barcode_index
+        # Conserved-run index (per-hit locus identity for whole-genome references
+        # via genus-rank UniqWeight conserved-region coordinates -- the "magnet
+        # reference" fix). Reuses the SAME connection as uniqueness_index (the
+        # conserved_runs table lives in the uniqueness .db) rather than requiring
+        # a separate discovery/CLI path -- every existing call site that already
+        # passes uniqueness_index gets this capability automatically. Gracefully
+        # degrades to "no runs known" (available=False) for a legacy single-rank
+        # index, or when uniqueness_index is None, or when an explicit override
+        # is passed in directly (e.g. for tests).
+        if conserved_run_index is not None:
+            self._conserved_run_index = conserved_run_index
+        elif uniqueness_index is not None:
+            from .io import ConservedRunIndex
+            self._conserved_run_index = ConservedRunIndex(uniqueness_index)
+        else:
+            self._conserved_run_index = None
+        # Detected once (not per-hit) so _apply_uniqueness_weights can skip the
+        # genus-rank lookup entirely for a legacy/single-rank index.
+        if uniqueness_index is not None:
+            from .builddb import uniqueness_index_has_genus_rank
+            self._uniqueness_has_genus_rank = uniqueness_index_has_genus_rank(uniqueness_index)
+        else:
+            self._uniqueness_has_genus_rank = False
         self._cache_config()
 
     def _cache_config(self) -> None:
@@ -855,10 +879,19 @@ class RelicLCAClassifier:
         return corrected_matches / aln_len * 100.0
 
     def _apply_uniqueness_weights(self, hits: List[Hit]) -> None:
-        """Set h.uniqueness_weight for each hit using the loaded uniqueness index.
+        """Set h.uniqueness_weight (and, when available, h.genus_uniqueness_weight)
+        for each hit using the loaded uniqueness index.
 
         No-op when no index is loaded (weights remain 1.0).  Uses the per-50bp-window
         mean uniqueness for the [sstart, send] interval of each hit.
+
+        ``h.uniqueness_weight`` is ALWAYS the order-rank score, computed exactly as
+        before genus-rank scoring existed — this is load-bearing for
+        authenticity_spokes.py's mean_hit_uniqueness spoke, which must not change
+        meaning or values. ``h.genus_uniqueness_weight`` is a SEPARATE, additive
+        signal (only populated when a dual-rank index is loaded; stays at the
+        neutral default 1.0 otherwise) that _base_score folds in alongside it — see
+        _base_score for why genus rank is not simply multiplied on top of order rank.
         """
         if self._uniqueness_index is None:
             return
@@ -868,10 +901,16 @@ class RelicLCAClassifier:
                 # The index is keyed by the bare accession; subject_id carries the
                 # "|taxid:NNN" header suffix, which must be stripped or the lookup
                 # misses and every hit defaults to 1.0 (the pre-fix silent failure).
+                acc = _bare_accession(h.subject_id)
                 h.uniqueness_weight = lookup_uniqueness(
-                    self._uniqueness_index, _bare_accession(h.subject_id),
-                    h.sstart, h.send,
+                    self._uniqueness_index, acc, h.sstart, h.send,
                 )
+                # getattr-guarded: some tests construct via __new__() and only ever set
+                # _uniqueness_index directly, bypassing __init__ (and this cached flag).
+                if getattr(self, "_uniqueness_has_genus_rank", False):
+                    h.genus_uniqueness_weight = lookup_uniqueness(
+                        self._uniqueness_index, acc, h.sstart, h.send, rank="genus",
+                    )
 
     def _size_scaled_barcode_weight(self, locus: str, ref_length: int) -> float:
         """Interpolate barcode weight between the fragment floor and full-length ceiling.
@@ -896,25 +935,52 @@ class RelicLCAClassifier:
     ) -> None:
         """Set h.barcode_weight / h.locus_type for hits that match a known barcode locus.
 
-        No-op when no BarcodeIndex is loaded (weights remain 1.0). Extracts the bare
-        accession from ``h.subject_id`` (strips ``|taxid:...`` suffix) and checks
-        against the index. Weight is scaled by how much of the full locus the
-        reference spans (see _size_scaled_barcode_weight); if ``locus_diversity``
-        shows this hit's taxon already has independent support from multiple
-        distinct locus types (from a prior EM pass), the downweight is fully
-        relaxed — corroborating evidence from independent conserved markers is no
-        longer single-locus-stacking FP risk.
+        No-op when neither a BarcodeIndex nor a ConservedRunIndex is loaded (weights
+        remain 1.0). Extracts the bare accession from ``h.subject_id`` (strips
+        ``|taxid:...`` suffix) and checks against the (whole-accession) BarcodeIndex
+        first; if that accession is not a standalone barcode-classified sequence
+        (e.g. it's a "complete genome"-titled whole mitogenome, invisible to the
+        title-based classifier), falls back to intersecting the hit's own subject
+        coordinates against that accession's conserved runs (from the genus-rank
+        UniqWeight pass — see ConservedRunIndex) — this is what lets a read that
+        stacks on the cytb/16S/COI region INSIDE a whole mitogenome still be
+        recognized as single-conserved-locus evidence, without broadly down-
+        weighting mitogenomes that get hit on non-conserved, genome-specific
+        regions (those keep locus_type="" / barcode_weight=1.0, same as today).
+
+        Weight is scaled by how much of the full locus the reference spans (see
+        _size_scaled_barcode_weight); if ``locus_diversity`` shows this hit's taxon
+        already has independent support from multiple distinct locus types (from a
+        prior EM pass), the downweight is fully relaxed — corroborating evidence
+        from independent conserved markers is no longer single-locus-stacking FP
+        risk. This requires NO changes here beyond populating locus_type/weight for
+        the new conserved-run case — the relaxation logic itself is unchanged.
         """
-        if self._barcode_index is None:
+        if self._barcode_index is None and not (
+            self._conserved_run_index is not None and self._conserved_run_index.available
+        ):
             return
         min_types = self._barcode_multi_locus_min_types
         for h in hits:
             acc = _bare_accession(h.subject_id)
-            locus = self._barcode_index.locus_type(acc)
+            locus = ""
+            ref_length = 0
+            if self._barcode_index is not None:
+                locus = self._barcode_index.locus_type(acc)
+                if locus:
+                    ref_length = self._barcode_index.locus_length(acc)
+            if (
+                not locus
+                and self._conserved_run_index is not None
+                and self._conserved_run_index.available
+                and h.sstart is not None
+                and h.send is not None
+            ):
+                locus, ref_length = self._conserved_run_index.locus_for_hit(acc, h.sstart, h.send)
             if not locus:
                 continue
             h.locus_type = locus
-            weight = self._size_scaled_barcode_weight(locus, self._barcode_index.locus_length(acc))
+            weight = self._size_scaled_barcode_weight(locus, ref_length)
             if locus_diversity is not None and sample_id:
                 types = locus_diversity.get((sample_id, h.taxid))
                 if types and len(types) >= min_types:
@@ -970,7 +1036,20 @@ class RelicLCAClassifier:
         return self._hit_diversity_alpha * max(0, n - self._hit_diversity_min_classes)
 
     def _base_score(self, h: Hit, max_bits: float, em_support: Optional[Dict[Tuple[str, str], float]] = None, sample_id: str = "", anc_cache: Optional[Dict[str, List[str]]] = None, is_ancient: bool = False) -> float:
-        bits_factor = clamp((h.bitscore * h.uniqueness_weight * h.barcode_weight) / max(max_bits, 1.0))
+        # Genus rank is a strict refinement of order rank (every genus-level group
+        # maps to exactly one order-level group, so a k-mer's genus-group count is
+        # always >= its order-group count -> genus_uniqueness_weight <= uniqueness_weight
+        # whenever both are populated from the same reference set). Taking min() rather
+        # than multiplying both in means: (a) when no genus-rank index is loaded,
+        # genus_uniqueness_weight stays at its neutral default 1.0 and min() reduces to
+        # uniqueness_weight alone -- IDENTICAL to the pre-genus-rank formula (no
+        # regression); (b) when a genus-rank index IS loaded, the effective uniqueness
+        # term becomes the (mathematically dominant) genus score, catching "magnet
+        # reference" conflations order rank is too coarse to see, WITHOUT compounding
+        # order's already-applied penalty on top of it (which would double-suppress the
+        # original cross-order fish-locus case this mechanism must not make worse).
+        uq_factor = min(h.uniqueness_weight, h.genus_uniqueness_weight)
+        bits_factor = clamp((h.bitscore * uq_factor * h.barcode_weight) / max(max_bits, 1.0))
         qcov = h.query_coverage
         qcov_factor = 1.0 if qcov is None else clamp(qcov)
         pident = self._damage_corrected_pident(h) if is_ancient else h.pident

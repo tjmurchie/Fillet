@@ -420,6 +420,62 @@ class TestExpandTaxids:
         assert result == {"99999"}
 
 
+def _nodes_with_artificial_subtree(tmp_path: Path) -> str:
+    """A real biological branch alongside the NCBI "artificial sequences"
+    subtree (root -> 81077 "artificial sequences" -> 111786 "eukaryotic
+    synthetic constructs" -> 111789 "eukaryotic synthetic construct"), so
+    tests can confirm the exclusion only touches the synthetic branch.
+    """
+    return _nodes_dmp(tmp_path, [
+        ("1", "1", "no rank"),          # root
+        # Real biological lineage, unrelated to the synthetic branch.
+        ("2", "1", "superkingdom"),
+        ("3", "2", "phylum"),
+        ("7", "3", "genus"),
+        ("8", "7", "species"),
+        # NCBI's "artificial sequences" subtree.
+        ("81077", "1", "clade"),        # artificial sequences
+        ("111786", "81077", "clade"),   # eukaryotic synthetic constructs
+        ("111789", "111786", "species"),  # eukaryotic synthetic construct
+    ])
+
+
+class TestExpandTaxidsExcludesArtificialSequences:
+    """Regression tests: expand_taxids() must never return taxid 81077
+    ("artificial sequences") or any of its descendants -- these are lab
+    constructs (cloning vectors, synthetic genes, etc.), categorically never
+    a legitimate ancient-DNA reference. See ARTIFICIAL_SEQUENCES_ROOT_TAXID.
+    """
+
+    def test_root_expansion_excludes_artificial_subtree(self, tmp_path):
+        from fillet.builddb import expand_taxids
+        nodes = _nodes_with_artificial_subtree(tmp_path)
+        result = expand_taxids(["1"], nodes)
+        # Real biological lineage is still fully present.
+        assert {"1", "2", "3", "7", "8"} <= result
+        # Synthetic-construct subtree is entirely absent.
+        assert "81077" not in result
+        assert "111786" not in result
+        assert "111789" not in result
+
+    def test_direct_seed_of_synthetic_taxid_is_excluded(self, tmp_path):
+        """Directly seeding the FP taxid itself (e.g. a screening hit that
+        resolved to a synthetic-construct taxid) must also be excluded, not
+        just broad ancestor expansions."""
+        from fillet.builddb import expand_taxids
+        nodes = _nodes_with_artificial_subtree(tmp_path)
+        result = expand_taxids(["111789"], nodes)
+        assert result == set()
+
+    def test_normal_biological_taxid_unaffected(self, tmp_path):
+        """A normal biological seed's descendants are not touched by the
+        artificial-sequences exclusion."""
+        from fillet.builddb import expand_taxids
+        nodes = _nodes_with_artificial_subtree(tmp_path)
+        result = expand_taxids(["7"], nodes)
+        assert result == {"7", "8"}
+
+
 # ---------------------------------------------------------------------------
 # ChunkSpec.to_dict / from_dict
 # ---------------------------------------------------------------------------

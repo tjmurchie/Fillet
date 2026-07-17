@@ -200,6 +200,38 @@ def filter_seeds_by_rank(
     return kept, n_dropped
 
 
+# NCBI taxid 81077 = "artificial sequences" (root -> "other entries" -> "other
+# sequences" -> "artificial sequences" -> e.g. "eukaryotic synthetic constructs"
+# 111786 -> "eukaryotic synthetic construct" 111789). Every accession filed
+# under this subtree is a lab construct -- cloning vectors, humanized genes,
+# telomere episomes, Alu-repeat clones -- and can never legitimately match a
+# real ancient-DNA sample. Excluding it is zero-risk to true positives.
+# expand_taxids() is the single BFS entry point for every reference-taxid
+# expansion path (build_subset_db, build_clade_mini_db, and the metagenome.py/
+# batch.py screening/chunked-DB paths that call it directly), so excluding
+# this subtree here covers all of them consistently.
+ARTIFICIAL_SEQUENCES_ROOT_TAXID = "81077"
+
+
+def _bfs_descendants(seed_taxids: Iterable[str], children: Dict[str, List[str]]) -> Set[str]:
+    """BFS over an already-loaded {parent: [children]} map (inclusive of seeds).
+
+    Shared tree-walk used by both expand_taxids()'s main expansion and its
+    artificial-sequence exclusion, so both walk the same tree the same way.
+    """
+    visited: Set[str] = set()
+    queue: deque[str] = deque(str(t).strip() for t in seed_taxids)
+    while queue:
+        taxid = queue.popleft()
+        if taxid in visited:
+            continue
+        visited.add(taxid)
+        for child in children.get(taxid, []):
+            if child not in visited:
+                queue.append(child)
+    return visited
+
+
 def expand_taxids(seed_taxids: Iterable[str], nodes_path: str) -> Set[str]:
     """BFS from seed taxids to include all descendants (inclusive).
 
@@ -214,21 +246,18 @@ def expand_taxids(seed_taxids: Iterable[str], nodes_path: str) -> Set[str]:
     -------
     Set[str]
         All taxids in the subtree rooted at each seed taxid, including the
-        seeds themselves.
+        seeds themselves, EXCLUDING taxid 81077 ("artificial sequences") and
+        all of its descendants -- these are lab constructs, never a
+        legitimate biological reference, regardless of whether they were
+        pulled in via a broad ancestor seed or seeded directly (e.g. a
+        KrakenUniq screening hit that itself resolved to a synthetic-
+        construct taxid).
     """
     children = load_taxonomy_children(nodes_path)
     seeds = [str(t).strip() for t in seed_taxids]
-    visited: Set[str] = set()
-    queue: deque[str] = deque(seeds)
-    while queue:
-        taxid = queue.popleft()
-        if taxid in visited:
-            continue
-        visited.add(taxid)
-        for child in children.get(taxid, []):
-            if child not in visited:
-                queue.append(child)
-    return visited
+    expanded = _bfs_descendants(seeds, children)
+    excluded = _bfs_descendants([ARTIFICIAL_SEQUENCES_ROOT_TAXID], children)
+    return expanded - excluded
 
 
 # ---------------------------------------------------------------------------
@@ -3876,18 +3905,33 @@ def subsample_fasta_by_taxon(
 def _rank_ancestor_resolver(nodes_path: str | Path, diversity_rank: str):
     """Return a memoized ``int_taxid -> int_rank_ancestor`` function.
 
-    Maps a leaf taxid to its ancestor at *diversity_rank* (e.g. "order"). If the
-    lineage has no node at that exact rank, falls back to the nearest ancestor at
-    a rank at-or-above order (class/phylum/kingdom/superkingdom); if none exists,
-    falls back to the taxid itself (conservative: treats it as its own group, so
-    it is never wrongly merged with unrelated taxa).
+    Maps a leaf taxid to its ancestor at *diversity_rank* (e.g. "order", or the
+    finer "genus" used by the genus-rank UniqWeight pass). If the lineage has no
+    node at that exact rank, falls back to the nearest ancestor at any rank
+    AT OR COARSER than *diversity_rank* (using the numeric ``_RANK_LEVEL``
+    ladder — e.g. a genus-rank request with no genus node falls back to family,
+    then order, etc., never skipping straight past family to order); if the
+    lineage runs out entirely, falls back to the taxid itself (conservative:
+    treats it as its own group, so it is never wrongly merged with unrelated
+    taxa).
+
+    Generalizes the previous order-only implementation: the old hardcoded
+    "order or higher" fallback set is exactly ``{r for r, lvl in _RANK_LEVEL.items()
+    if lvl >= _RANK_LEVEL["order"]}``, so behavior for ``diversity_rank="order"``
+    is unchanged. A genus-rank request (``_RANK_LEVEL["genus"] == 7``) now
+    correctly stops at the first rank with level >= 7 (subgenus is level 6,
+    genus/tribe/family/... are >= 7 — actually subgenus < genus < family), so a
+    taxon with only a family-rank node in its lineage (no genus node at all,
+    which happens for some NCBI environmental/unclassified nodes) floors at
+    family rather than being walked all the way up to order as the previous
+    order-only implementation would have done for ANY non-order rank request.
     """
     ranks, parents = load_taxonomy_ranks_and_parents(str(nodes_path))
-    _order_or_higher = {
-        "order", "superorder", "infraclass", "subclass", "class", "superclass",
-        "subphylum", "phylum", "superphylum", "subkingdom", "kingdom",
-        "superkingdom", "domain", "realm",
-    }
+    target_level = _RANK_LEVEL.get(diversity_rank)
+    if target_level is None:
+        raise ValueError(
+            f"Unknown diversity_rank {diversity_rank!r}. Choose from: {sorted(_RANK_LEVEL)}"
+        )
     cache: Dict[int, int] = {}
 
     def resolve(taxid_int: int) -> int:
@@ -3898,7 +3942,8 @@ def _rank_ancestor_resolver(nodes_path: str | Path, diversity_rank: str):
         hops = 0
         while node and hops < 200:
             r = ranks.get(node)
-            if r == diversity_rank or r in _order_or_higher:
+            lvl = _RANK_LEVEL.get(r, -1) if r else -1
+            if lvl >= target_level:
                 result = int(node)
                 break
             nxt = parents.get(node)
@@ -3912,16 +3957,256 @@ def _rank_ancestor_resolver(nodes_path: str | Path, diversity_rank: str):
     return resolve
 
 
+# Rank-aware Pass-1 memory multiplier for build_uniqueness_index()'s OOM-safe
+# sharding estimate (``est_peak = _MULT * fasta_bytes``). A finer diversity rank
+# has vastly more distinct groups globally (order ~1,400 NCBI orders; genus
+# ~100k+ NCBI genera), so a conserved k-mer shared across many congeneric-but-
+# distinct-genus references accumulates a LARGER per-k-mer group-set at genus
+# rank than the same k-mer would at order rank (many species collapse to one
+# shared order, but not to one shared genus). The per-shard transient Pass-1
+# map (kmer -> set-of-groups) therefore needs a bigger safety multiplier the
+# finer the rank — chosen conservatively (erring high) rather than risking OOM;
+# unrecognized ranks fall back to the taxid-count multiplier (17), the most
+# conservative bound available (finer than any named rank here).
+_RANK_MULT_TABLE: Dict[str, int] = {
+    "species": 30, "subspecies": 30, "species subgroup": 28, "species group": 26,
+    "subgenus": 22, "genus": 20, "section": 20, "subsection": 20,
+    "subtribe": 15, "tribe": 15, "subfamily": 12, "family": 8,
+    "superfamily": 6, "parvorder": 6, "infraorder": 5, "suborder": 5,
+    "order": 4, "superorder": 4, "infraclass": 3, "subclass": 3,
+    "class": 3, "superclass": 3, "subphylum": 2, "phylum": 2,
+    "superphylum": 2, "subkingdom": 2, "kingdom": 2, "superkingdom": 2,
+    "domain": 2, "realm": 2,
+}
+_RANK_MULT_TAXID_COUNT = 17
+_RANK_MULT_DEFAULT_DIVERSITY = 4  # historical default, calibrated for "order"
+
+
+def _mult_for_rank(diversity_rank: Optional[str], diversity_mode: bool) -> int:
+    """Return the Pass-1 RAM-estimate multiplier for a given diversity rank.
+
+    ``diversity_mode=False`` (legacy taxid-count mode) always uses the largest,
+    most conservative multiplier (17) regardless of rank. See ``_RANK_MULT_TABLE``
+    for the reasoning behind the diversity-mode values.
+    """
+    if not diversity_mode:
+        return _RANK_MULT_TAXID_COUNT
+    return _RANK_MULT_TABLE.get(diversity_rank or "", _RANK_MULT_DEFAULT_DIVERSITY)
+
+
+def _uq_extract_taxid_int(header: str) -> int:
+    for part in header.split("|"):
+        if part.startswith("taxid:"):
+            m = re.match(r"\d+", part[6:])
+            if m:
+                return int(m.group())
+    return 0
+
+
+def _uq_single_rank_pass(
+    fasta_path: Path,
+    group_of,
+    k: int,
+    window_size: int,
+    min_store_score: float,
+    max_ram_gb: Optional[float],
+    mult: int,
+    verbose: bool,
+    rank_label: str,
+    log: "logging.Logger",
+) -> Tuple[Dict[Tuple[str, int], float], int, Dict[str, int]]:
+    """Run one full (OOM-safe sharded) Pass-1 + Pass-2 build for a single grouping
+    function *group_of*, returning ``(row_dict, n_seqs, seq_lengths)``.
+
+    This is the core of ``build_uniqueness_index`` extracted so genus-rank and
+    order-rank passes can be run SEQUENTIALLY (never concurrently) — each pass's
+    Pass-1 ``kmer -> set-of-groups`` map is fully built, reduced to counts, and
+    freed before the next pass starts, so peak memory is bounded by whichever
+    single pass is largest, not by the sum of both. ``mult`` is the rank-specific
+    Pass-1 RAM-estimate multiplier (see ``_mult_for_rank``).
+    """
+    import zlib
+    import math
+
+    fasta_bytes = fasta_path.stat().st_size if fasta_path.exists() else 0
+    n_shards = 1
+    if max_ram_gb and max_ram_gb > 0 and fasta_bytes > 0:
+        budget_bytes = max_ram_gb * (1024 ** 3)
+        est_peak = mult * fasta_bytes
+        n_shards = max(1, int(math.ceil(est_peak / budget_bytes)))
+
+    if verbose:
+        log.info("UniqWeight index: scanning %s (k=%d, window=%d, mode=%s, mult=%d, shards=%d)",
+                 fasta_path.name, k, window_size, rank_label, mult, n_shards)
+        if n_shards > 1:
+            log.info("UniqWeight: memory-bounded build — %d shard-passes to fit ~%.0f GB budget "
+                     "(est peak %.0f GB unsharded)", n_shards,
+                     max_ram_gb, (mult * fasta_bytes) / 1024 ** 3)
+
+    # ── Pass 1 (sharded): build kmer -> n_distinct_groups count map ────────────
+    kmer_count: Dict[bytes, int] = {}
+    n_seqs = 0
+
+    for shard in range(n_shards):
+        kmer_groups: Dict[bytes, Set[int]] = defaultdict(set)
+
+        def _flush(taxid_int, chunks):
+            nonlocal n_seqs
+            seq = "".join(chunks).upper().encode("ascii")
+            seq_len = len(seq)
+            if shard == 0:
+                n_seqs += 1
+            group = group_of(taxid_int)
+            for i in range(seq_len - k + 1):
+                km = seq[i: i + k]
+                if 78 in km:  # 78 = ord('N')
+                    continue
+                if n_shards > 1 and (zlib.crc32(km) % n_shards) != shard:
+                    continue
+                kmer_groups[km].add(group)
+
+        with open(fasta_path) as fh:
+            _have = False
+            cur_taxid_int = 0
+            cur_chunks: List[str] = []
+            for line in fh:
+                line = line.rstrip()
+                if line.startswith(">"):
+                    if _have:
+                        _flush(cur_taxid_int, cur_chunks)
+                        cur_chunks = []
+                    cur_taxid_int = _uq_extract_taxid_int(line[1:])
+                    _have = True
+                else:
+                    cur_chunks.append(line)
+            if _have:
+                _flush(cur_taxid_int, cur_chunks)
+
+        # Reduce this shard's sets to integer counts, then free the sets.
+        for km, groups in kmer_groups.items():
+            kmer_count[km] = len(groups)
+        del kmer_groups
+
+    if verbose:
+        log.info("UniqWeight: %d sequences, %d distinct k-mers (%s)", n_seqs, len(kmer_count), rank_label)
+
+    # ── Pass 2: per-window uniqueness scores ──────────────────────────────────
+    row_dict: Dict[Tuple[str, int], float] = {}
+    seq_lengths: Dict[str, int] = {}
+
+    def _score_windows(acc, chunks):
+        seq = "".join(chunks).upper().encode("ascii")
+        slen = len(seq)
+        seq_lengths[acc] = slen
+        n_wins = (slen + window_size - 1) // window_size
+        for wi in range(n_wins):
+            wstart = wi * window_size
+            wend = min(wstart + window_size, slen)
+            km_start = max(0, wstart - k + 1)
+            km_end = min(slen - k + 1, wend)
+            scores = []
+            for i in range(km_start, km_end):
+                km = seq[i: i + k]
+                if 78 in km:  # ord('N')
+                    continue
+                n_tax = kmer_count.get(km, 0)
+                scores.append(1.0 / n_tax if n_tax else 1.0)
+            if not scores:
+                continue
+            mean_score = sum(scores) / len(scores)
+            if mean_score < min_store_score:
+                key = (acc, wi)
+                if key not in row_dict or mean_score < row_dict[key]:
+                    row_dict[key] = mean_score
+
+    with open(fasta_path) as fh:
+        cur_acc = None
+        cur_chunks: List[str] = []
+        for line in fh:
+            line = line.rstrip()
+            if line.startswith(">"):
+                if cur_acc is not None:
+                    _score_windows(cur_acc, cur_chunks)
+                    cur_chunks = []
+                parts = line[1:].split("|")
+                cur_acc = parts[0]
+            else:
+                cur_chunks.append(line)
+        if cur_acc is not None:
+            _score_windows(cur_acc, cur_chunks)
+
+    return row_dict, n_seqs, seq_lengths
+
+
+# Default conserved-region threshold for genus-rank run segmentation: a window
+# is "conserved" (part of a candidate barcode-style run) when its genus-rank
+# uniqueness score is < 0.5, i.e. the underlying k-mers are shared, on average,
+# by 2+ distinct genera. This is deliberately looser than min_store_score (0.99)
+# — it is not about "is this window stored at all" (any score below 0.99 is
+# stored) but "is this window conserved ENOUGH across genera to be barcode-gene-
+# like conserved-locus territory" rather than merely slightly-shared sequence
+# between 2 very close congeners (which would still often score just under
+# 0.99 but well above 0.5, and should NOT be flagged as a conserved run).
+DEFAULT_CONSERVED_RUN_THRESHOLD = 0.5
+
+
+def _segment_conserved_runs(
+    scores_by_window: Dict[Tuple[str, int], float],
+    window_size: int = 50,
+    threshold: float = DEFAULT_CONSERVED_RUN_THRESHOLD,
+    seq_lengths: Optional[Dict[str, int]] = None,
+) -> Dict[str, List[Tuple[int, int, int]]]:
+    """Segment per-accession conserved (genus-rank-shared) windows into contiguous runs.
+
+    *scores_by_window* maps ``(accession, window50) -> score`` (as produced by
+    ``_uq_single_rank_pass`` for the fine/genus-rank pass — unstored windows are
+    implicitly 1.0 and never conserved, so they need no explicit entry here).
+    Returns ``{accession: [(run_id, start_bp, end_bp), ...]}`` with 0-based,
+    inclusive bp coordinates, run_id assigned 0, 1, 2, ... in reference-
+    coordinate order per accession. *seq_lengths* (accession -> sequence length),
+    if given, clips the last run's end coordinate to the true sequence length
+    (the final window of a sequence is often shorter than *window_size*).
+    """
+    by_acc: Dict[str, List[int]] = defaultdict(list)
+    for (acc, wi), score in scores_by_window.items():
+        if score < threshold:
+            by_acc[acc].append(wi)
+
+    runs: Dict[str, List[Tuple[int, int, int]]] = {}
+    for acc, wis in by_acc.items():
+        wis.sort()
+        acc_runs: List[Tuple[int, int, int]] = []
+        run_id = 0
+        run_start = wis[0]
+        prev = wis[0]
+        for wi in wis[1:]:
+            if wi == prev + 1:
+                prev = wi
+                continue
+            acc_runs.append((run_id, run_start * window_size, (prev + 1) * window_size - 1))
+            run_id += 1
+            run_start = wi
+            prev = wi
+        acc_runs.append((run_id, run_start * window_size, (prev + 1) * window_size - 1))
+        if seq_lengths is not None and acc in seq_lengths:
+            slen = seq_lengths[acc]
+            acc_runs = [(rid, s, min(e, slen - 1)) for rid, s, e in acc_runs]
+        runs[acc] = acc_runs
+    return runs
+
+
 def build_uniqueness_index(
     fasta_path: Path,
     output_path: Path,
     nodes_path: Optional[str | Path] = None,
     diversity_rank: Optional[str] = None,
+    fine_rank: Optional[str] = None,
     k: int = 21,
     window_size: int = 50,
     min_store_score: float = 0.99,
     max_ram_gb: Optional[float] = None,
     verbose: bool = True,
+    conserved_run_threshold: float = DEFAULT_CONSERVED_RUN_THRESHOLD,
 ) -> int:
     """Build a per-position uniqueness index from a reference FASTA.
 
@@ -3945,7 +4230,9 @@ def build_uniqueness_index(
     Windows with score >= *min_store_score* (essentially 1.0) are not stored —
     they are assumed to be 1.0 at query time.
 
-    The resulting SQLite database at *output_path* has one table::
+    **Single-rank mode** (*fine_rank* not given — the historical/default
+    behavior) writes the ORIGINAL one-column schema, unchanged, for full
+    backward compatibility with existing indexes/tests/tooling::
 
         CREATE TABLE uniqueness (
             accession TEXT NOT NULL,
@@ -3953,6 +4240,31 @@ def build_uniqueness_index(
             score     REAL NOT NULL,
             PRIMARY KEY (accession, window50)
         );
+
+    **Dual-rank mode** (*fine_rank* given, e.g. ``diversity_rank="order",
+    fine_rank="genus"`` — the "magnet reference" fix): runs the coarse
+    (*diversity_rank*) and fine (*fine_rank*) passes SEQUENTIALLY, each with its
+    own independently-sharded OOM-safe build (never both held in memory at
+    once — see ``_uq_single_rank_pass``), then merges them into a two-column
+    schema::
+
+        CREATE TABLE uniqueness (
+            accession   TEXT NOT NULL,
+            window50    INTEGER NOT NULL,
+            score_order REAL,   -- coarse-rank score (NULL = unstored = 1.0)
+            score_genus REAL,   -- fine-rank score   (NULL = unstored = 1.0)
+            PRIMARY KEY (accession, window50)
+        );
+
+    (Column names are always ``score_order``/``score_genus`` regardless of the
+    actual rank names passed, for simplicity — the ``meta`` table records the
+    real rank names used.) A row is stored if EITHER column would be < 1.0.
+    Also writes a ``conserved_runs(accession, run_id, start, end)`` table from
+    the FINE-rank pass: contiguous stretches of genus-rank-conserved windows
+    (score_genus < *conserved_run_threshold*), used by the classifier to assign
+    a per-hit locus identity to whole-genome (non-barcode-classified)
+    references so the existing multi-locus-corroboration relaxation can engage
+    for them too (see ``_apply_barcode_weights`` in relic_lca.py).
 
     Returns the number of (accession, window) rows written.
 
@@ -3966,179 +4278,119 @@ def build_uniqueness_index(
     **fits available memory by trading time (more passes) for RAM — it never
     skips and never silently subsamples.**  The order-diversity variant is far
     lighter than taxid-count (group sets are bounded by the ~1400 NCBI orders,
-    not by millions of taxids).  Callers should still scope the input FASTA
-    (see ``extract_uniweight_scope``) to keep the distinct-k-mer key count — the
-    one term sharding cannot shrink — within reach.
+    not by millions of taxids); the genus-rank pass uses a larger multiplier
+    (see ``_mult_for_rank``) since genus groups are far more numerous, so it
+    shards more aggressively for the same RAM budget — trading more time, never
+    more memory, for the finer resolution. In dual-rank mode the two passes run
+    ONE AT A TIME (the order pass's Pass-1 map is fully freed before the genus
+    pass's Pass-1 map is built), so peak memory is bounded by the LARGER of the
+    two passes, not their sum. Callers should still scope the input FASTA (see
+    ``extract_uniweight_scope``) to keep the distinct-k-mer key count — the one
+    term sharding cannot shrink — within reach.
     """
     import sqlite3
-    import zlib
-    import math
 
     fasta_path = Path(fasta_path)
     output_path = Path(output_path)
-
-    # Diversity mode: map each taxid to its rank-ancestor (e.g. order) so the
-    # uniqueness denominator counts distinct high-rank taxa, not raw taxids.
-    _diversity_mode = bool(nodes_path and diversity_rank)
-    if _diversity_mode:
-        _group_of = _rank_ancestor_resolver(nodes_path, diversity_rank)
-    else:
-        _group_of = lambda t: t  # taxid-count mode: group == raw taxid
-
     log = logging.getLogger(__name__)
 
-    # Choose shard count from the memory budget so we never OOM.  Estimate the
-    # transient Pass-1 set-map peak as MULT × FASTA bytes (diversity sets are
-    # tiny → small MULT; taxid sets are large → big MULT), then split into enough
-    # hash-shards that one shard's share fits the budget.
-    fasta_bytes = fasta_path.stat().st_size if fasta_path.exists() else 0
-    _MULT = 4 if _diversity_mode else 17
-    n_shards = 1
-    if max_ram_gb and max_ram_gb > 0 and fasta_bytes > 0:
-        budget_bytes = max_ram_gb * (1024 ** 3)
-        est_peak = _MULT * fasta_bytes
-        n_shards = max(1, int(math.ceil(est_peak / budget_bytes)))
+    _diversity_mode = bool(nodes_path and diversity_rank)
+    _dual_rank_mode = bool(_diversity_mode and fine_rank)
 
-    if verbose:
-        _mode = f"diversity:{diversity_rank}" if _diversity_mode else "taxid-count"
-        log.info("UniqWeight index: scanning %s (k=%d, window=%d, mode=%s, shards=%d)",
-                 fasta_path.name, k, window_size, _mode, n_shards)
-        if n_shards > 1:
-            log.info("UniqWeight: memory-bounded build — %d shard-passes to fit ~%.0f GB budget "
-                     "(est peak %.0f GB unsharded)", n_shards,
-                     max_ram_gb, (_MULT * fasta_bytes) / 1024 ** 3)
+    if _diversity_mode:
+        _group_of_coarse = _rank_ancestor_resolver(nodes_path, diversity_rank)
+    else:
+        _group_of_coarse = lambda t: t  # taxid-count mode: group == raw taxid
 
-    def _extract_taxid_int(header: str) -> int:
-        for part in header.split("|"):
-            if part.startswith("taxid:"):
-                m = re.match(r"\d+", part[6:])
-                if m:
-                    return int(m.group())
-        return 0
+    coarse_mult = _mult_for_rank(diversity_rank, _diversity_mode)
+    coarse_label = f"diversity:{diversity_rank}" if _diversity_mode else "taxid-count"
+    row_order, n_seqs, seq_lengths = _uq_single_rank_pass(
+        fasta_path, _group_of_coarse, k, window_size, min_store_score,
+        max_ram_gb, coarse_mult, verbose, coarse_label, log,
+    )
 
-    # ── Pass 1 (sharded): build kmer -> n_distinct_groups count map ────────────
-    # Groups = taxids (taxid-count mode) or their rank-ancestors (diversity mode).
-    kmer_count: Dict[bytes, int] = {}
-    n_seqs = 0
+    row_genus: Dict[Tuple[str, int], float] = {}
+    if _dual_rank_mode:
+        _group_of_fine = _rank_ancestor_resolver(nodes_path, fine_rank)
+        fine_mult = _mult_for_rank(fine_rank, True)
+        row_genus, _n_seqs_fine, seq_lengths_fine = _uq_single_rank_pass(
+            fasta_path, _group_of_fine, k, window_size, min_store_score,
+            max_ram_gb, fine_mult, verbose, f"diversity:{fine_rank}", log,
+        )
+        # Prefer the fine pass's seq_lengths where available (same FASTA, so
+        # identical in practice; this is just belt-and-suspenders).
+        seq_lengths.update(seq_lengths_fine)
 
-    for shard in range(n_shards):
-        kmer_groups: Dict[bytes, Set[int]] = defaultdict(set)
-        cur_taxid_int = 0
-        cur_chunks: List[str] = []
-
-        def _flush(taxid_int, chunks):
-            nonlocal n_seqs
-            seq = "".join(chunks).upper().encode("ascii")
-            seq_len = len(seq)
-            if shard == 0:
-                n_seqs += 1
-            group = _group_of(taxid_int)
-            for i in range(seq_len - k + 1):
-                km = seq[i: i + k]
-                if 78 in km:  # 78 = ord('N')
-                    continue
-                if n_shards > 1 and (zlib.crc32(km) % n_shards) != shard:
-                    continue
-                kmer_groups[km].add(group)
-
-        with open(fasta_path) as fh:
-            _have = False
-            for line in fh:
-                line = line.rstrip()
-                if line.startswith(">"):
-                    if _have:
-                        _flush(cur_taxid_int, cur_chunks)
-                        cur_chunks = []
-                    cur_taxid_int = _extract_taxid_int(line[1:])
-                    _have = True
-                else:
-                    cur_chunks.append(line)
-            if _have:
-                _flush(cur_taxid_int, cur_chunks)
-
-        # Reduce this shard's sets to integer counts, then free the sets.
-        for km, groups in kmer_groups.items():
-            kmer_count[km] = len(groups)
-        del kmer_groups
-
-    if verbose:
-        log.info("UniqWeight: %d sequences, %d distinct k-mers", n_seqs, len(kmer_count))
-
-    # ── Pass 2: per-window uniqueness scores ──────────────────────────────────
-    # Re-read sequences from file to avoid holding all in memory.
-    # Use a dict keyed by (acc, wi) to deduplicate duplicate accessions: keep the
-    # minimum (most conserved) score so a conserved duplicate is never hidden.
-    row_dict: Dict[Tuple[str, int], float] = {}
-    cur_acc = cur_taxid_int = None
-    cur_chunks = []
-
-    def _score_windows(acc, taxid_int, chunks):
-        seq = "".join(chunks).upper().encode("ascii")
-        slen = len(seq)
-        n_wins = (slen + window_size - 1) // window_size
-        for wi in range(n_wins):
-            wstart = wi * window_size
-            wend = min(wstart + window_size, slen)
-            # k-mers that overlap this window span positions wstart-k+1 .. wend-1
-            km_start = max(0, wstart - k + 1)
-            km_end = min(slen - k + 1, wend)
-            scores = []
-            for i in range(km_start, km_end):
-                km = seq[i: i + k]
-                if 78 in km:  # ord('N')
-                    continue
-                n_tax = kmer_count.get(km, 0)
-                scores.append(1.0 / n_tax if n_tax else 1.0)
-            if not scores:
-                continue
-            mean_score = sum(scores) / len(scores)
-            if mean_score < min_store_score:
-                key = (acc, wi)
-                if key not in row_dict or mean_score < row_dict[key]:
-                    row_dict[key] = mean_score
-
-    with open(fasta_path) as fh:
-        for line in fh:
-            line = line.rstrip()
-            if line.startswith(">"):
-                if cur_acc is not None:
-                    _score_windows(cur_acc, cur_taxid_int, cur_chunks)
-                    cur_chunks = []
-                parts = line[1:].split("|")
-                cur_acc = parts[0]
-                cur_taxid_int = _extract_taxid_int(line[1:])
-            else:
-                cur_chunks.append(line)
-        if cur_acc is not None:
-            _score_windows(cur_acc, cur_taxid_int, cur_chunks)
-
-    rows = [(acc, wi, score) for (acc, wi), score in row_dict.items()]
-
-    if verbose:
-        log.info("UniqWeight: %d non-unique windows to store", len(rows))
-
-    # ── Write SQLite ──────────────────────────────────────────────────────────
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
         output_path.unlink()
     con = sqlite3.connect(str(output_path))
-    con.execute(
-        "CREATE TABLE uniqueness "
-        "(accession TEXT NOT NULL, window50 INTEGER NOT NULL, score REAL NOT NULL, "
-        "PRIMARY KEY (accession, window50))"
-    )
-    con.execute("CREATE INDEX idx_acc ON uniqueness(accession)")
-    con.executemany("INSERT INTO uniqueness VALUES (?,?,?)", rows)
+
+    if _dual_rank_mode:
+        con.execute(
+            "CREATE TABLE uniqueness "
+            "(accession TEXT NOT NULL, window50 INTEGER NOT NULL, "
+            "score_order REAL, score_genus REAL, "
+            "PRIMARY KEY (accession, window50))"
+        )
+        con.execute("CREATE INDEX idx_acc ON uniqueness(accession)")
+        all_keys = set(row_order) | set(row_genus)
+        rows = [
+            (acc, wi, row_order.get((acc, wi)), row_genus.get((acc, wi)))
+            for (acc, wi) in all_keys
+        ]
+        con.executemany("INSERT INTO uniqueness VALUES (?,?,?,?)", rows)
+
+        con.execute(
+            "CREATE TABLE conserved_runs "
+            "(accession TEXT NOT NULL, run_id INTEGER NOT NULL, "
+            "start INTEGER NOT NULL, end INTEGER NOT NULL, "
+            "gene_name TEXT, "
+            "PRIMARY KEY (accession, run_id))"
+        )
+        run_map = _segment_conserved_runs(
+            row_genus, window_size=window_size, threshold=conserved_run_threshold,
+            seq_lengths=seq_lengths,
+        )
+        run_rows = [
+            (acc, run_id, start, end, None)
+            for acc, acc_runs in run_map.items()
+            for (run_id, start, end) in acc_runs
+        ]
+        if run_rows:
+            con.executemany("INSERT INTO conserved_runs VALUES (?,?,?,?,?)", run_rows)
+        if verbose:
+            log.info("UniqWeight: %d conserved runs across %d accessions",
+                     len(run_rows), len(run_map))
+    else:
+        con.execute(
+            "CREATE TABLE uniqueness "
+            "(accession TEXT NOT NULL, window50 INTEGER NOT NULL, score REAL NOT NULL, "
+            "PRIMARY KEY (accession, window50))"
+        )
+        con.execute("CREATE INDEX idx_acc ON uniqueness(accession)")
+        rows = [(acc, wi, score) for (acc, wi), score in row_order.items()]
+        con.executemany("INSERT INTO uniqueness VALUES (?,?,?)", rows)
+
+    if verbose:
+        log.info("UniqWeight: %d non-unique windows to store", len(rows))
+
     # Provenance table so the classifier can verify which variant/params built this
     # index and never again confuse a legacy taxid-count index with a redesigned one.
     con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    if _dual_rank_mode:
+        variant = f"{diversity_rank}_{fine_rank}_diversity"
+    else:
+        variant = "order_diversity" if _diversity_mode else "taxid_count"
     _meta = {
-        "variant": "order_diversity" if _diversity_mode else "taxid_count",
+        "variant": variant,
         "diversity_rank": diversity_rank or "",
+        "diversity_rank_fine": fine_rank or "",
         "k": str(k),
         "window": str(window_size),
         "n_sequences": str(n_seqs),
         "n_rows": str(len(rows)),
+        "conserved_run_threshold": str(conserved_run_threshold) if _dual_rank_mode else "",
     }
     con.executemany("INSERT INTO meta VALUES (?,?)", list(_meta.items()))
     con.commit()
@@ -4188,10 +4440,20 @@ def load_uniqueness_index(index_path: Path) -> Optional["sqlite3.Connection"]:
         con = sqlite3.connect(uri, uri=True)
         # Probe with a parameterised query to force an actual B-tree read and
         # confirm the schema has the expected uniqueness table + columns.
-        con.execute(
-            "SELECT score FROM uniqueness WHERE accession=? AND window50=?",
-            ("__probe__", -1),
-        )
+        # Two schemas are valid: the legacy single-column ``score`` (order-only
+        # or taxid-count builds) and the dual-rank ``score_order``/``score_genus``
+        # schema (order+genus builds, see build_uniqueness_index docstring).
+        try:
+            con.execute(
+                "SELECT score FROM uniqueness WHERE accession=? AND window50=?",
+                ("__probe__", -1),
+            )
+        except sqlite3.OperationalError:
+            con.execute(
+                "SELECT score_order, score_genus FROM uniqueness "
+                "WHERE accession=? AND window50=?",
+                ("__probe__", -1),
+            )
         return con
     except Exception as exc:
         logging.getLogger(__name__).warning(
@@ -4214,6 +4476,24 @@ def read_uniqueness_meta(con: "sqlite3.Connection") -> Dict[str, str]:
         return {str(k): str(v) for k, v in con.execute("SELECT key, value FROM meta").fetchall()}
     except Exception:
         return {}
+
+
+def uniqueness_index_has_genus_rank(con: "sqlite3.Connection") -> bool:
+    """Return True iff *con* is a dual-rank (score_order/score_genus) UniqWeight index.
+
+    Used once at classifier setup (not per-hit) to decide whether it's worth
+    issuing genus-rank ``lookup_uniqueness(..., rank="genus")`` calls at all —
+    a legacy single-``score``-column index has no genus data, so skipping the
+    (harmless but wasteful) per-hit lookup-and-fallback avoids needless overhead
+    on the common case of an older or single-rank index.
+    """
+    if con is None:
+        return False
+    try:
+        con.execute("SELECT score_genus FROM uniqueness LIMIT 1")
+        return True
+    except Exception:
+        return False
 
 
 def extract_uniweight_scope(
@@ -4277,26 +4557,52 @@ def lookup_uniqueness(
     send: int,
     window_size: int = 50,
     default: float = 1.0,
+    rank: str = "order",
 ) -> float:
     """Return mean uniqueness score for windows of *accession* covered by [sstart, send].
 
     Missing windows (not stored in the index) are assumed to have score 1.0 (fully unique).
     Returns *default* if *con* is None or no rows match.
+
+    *rank* selects which column to read when the index has the dual-rank
+    (``score_order``/``score_genus``) schema — ``"order"`` (the default,
+    unchanged behavior for every existing caller, e.g. the authenticity-spoke
+    ``mean_hit_uniqueness`` computation) or ``"genus"``. Transparently falls
+    back to the legacy single-``score``-column schema for ``rank="order"`` (a
+    legacy index has no genus-rank data at all, so ``rank="genus"`` against a
+    legacy index returns *default* for every window — there is nothing to read).
     """
+    import sqlite3
+
     if con is None:
         return default
+    if rank not in ("order", "genus"):
+        raise ValueError(f"rank must be 'order' or 'genus', got {rank!r}")
     win_lo = sstart // window_size
     win_hi = send // window_size
-    rows = con.execute(
-        "SELECT score FROM uniqueness WHERE accession=? AND window50 BETWEEN ? AND ?",
-        (accession, win_lo, win_hi),
-    ).fetchall()
+    col = "score_order" if rank == "order" else "score_genus"
+    try:
+        rows = con.execute(
+            f"SELECT {col} FROM uniqueness WHERE accession=? AND window50 BETWEEN ? AND ?",
+            (accession, win_lo, win_hi),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        # Legacy single-column schema — only the (order-equivalent) "score"
+        # column exists at all.
+        if rank != "order":
+            return default
+        rows = con.execute(
+            "SELECT score FROM uniqueness WHERE accession=? AND window50 BETWEEN ? AND ?",
+            (accession, win_lo, win_hi),
+        ).fetchall()
     if not rows:
         return default
     covered = win_hi - win_lo + 1
-    stored_sum = sum(r[0] for r in rows)
-    # Unstored windows default to 1.0
-    return (stored_sum + (covered - len(rows))) / covered
+    # NULL entries (the other rank's pass didn't store this window) count as 1.0,
+    # same as a window absent from the result set entirely.
+    stored = [r[0] for r in rows if r[0] is not None]
+    n_missing_or_null = covered - len(stored)
+    return (sum(stored) + n_missing_or_null) / covered
 
 
 def build_chunked_db(
@@ -4734,6 +5040,12 @@ _BARCODE_PATTERNS: List[Tuple[_re.Pattern, str]] = [
     (_re.compile(r'\brpoB\b', _re.I), 'rpoB'),
     (_re.compile(r'\brpoC\b', _re.I), 'rpoC'),
     (_re.compile(r'\batpB\b', _re.I), 'atpB'),
+    # 12S rRNA: a primary animal mitochondrial barcode locus (alongside 16S/cytb/
+    # COI) that was previously missing from this list entirely — a real gap for
+    # the whole-mitogenome "magnet reference" fix, since 12S is one of the loci
+    # conserved-run detection (build_uniqueness_index's genus-rank pass) and
+    # Mechanism B's exemplar-based gene naming specifically target.
+    (_rrna_pattern('12'), '12S_rRNA'),
     (_rrna_pattern('16'), '16S_rRNA'),
     (_rrna_pattern('18'), '18S_rRNA'),
     (_rrna_pattern('28'), '28S_rRNA'),
