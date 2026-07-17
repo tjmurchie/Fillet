@@ -31,7 +31,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .io import open_text
 from .taxonomy import AmbiguousNameError, Taxonomy
@@ -75,11 +75,172 @@ class SimCategory(str, Enum):
 # TP/ancestor grouping logic when they add the "Simulation" colour-by mode.
 TP_LIKE_CATEGORIES = frozenset({SimCategory.TP_EXACT, SimCategory.TP_CONSERVATIVE, SimCategory.PTP})
 
-_NEAR_TP_RANKS = frozenset({"genus"})
-_MODERATE_RANKS = frozenset({"family", "order", "class"})
-# Everything else (phylum/kingdom/domain/superkingdom/"no rank", or no shared
-# rank at all) is FP_SEVERE — matches fp_deep_investigation.py's existing
-# NEAR-genus < NEAR-family/order/class < FP-distant severity ordering.
+_NEAR_TP_RANKS = frozenset({"genus", "subgenus", "species group", "species subgroup"})
+# Ranks between genus and class in NCBI's actual taxonomy -- not just the 3
+# classic Linnean names. A sister-branch call whose LCA lands on one of these
+# (e.g. two sloth genera sharing suborder Folivora, or two bovid/cervid genera
+# sharing subfamily/infraorder ranks) is a comparably close relationship to a
+# family/order-rank LCA and was previously mis-bucketed all the way down to
+# FP_SEVERE purely because its LCA's rank string wasn't one of the 3 exact
+# names checked -- confirmed via a live audit of Phase 10 data: Mylodon
+# darwinii vs Bradypus (LCA=Folivora, rank=suborder) scored continuous
+# recall=0.89/tas=0.81 (a clearly "moderate" result) yet was bucketed
+# FP_SEVERE, the worst category, purely from this gap. See
+# project_fp_categorization_revision.md / the 2026-07-16 Phase 10 FP audit.
+_MODERATE_RANKS = frozenset({
+    "family", "order", "class",
+    "subfamily", "superfamily", "tribe", "subtribe",
+    "suborder", "infraorder", "superorder", "parvorder",
+    "subclass", "infraclass", "superclass", "cohort", "subcohort",
+})
+# Everything else (phylum/kingdom/domain/superkingdom/unranked "clade"/"no
+# rank", or no shared rank at all) is FP_SEVERE.
+
+
+# ── Known taxonomic-equivalence groups ──────────────────────────────────────
+# Some pairs of NCBI taxa should NOT be graded by raw lineage distance at all,
+# even though today's _NEAR_TP_RANKS/_MODERATE_RANKS rules above are the right
+# default for everything else. Two distinct kinds of case populate the table
+# below -- both are checked through the SAME mechanism (one lookup, one code
+# path in categorize_call()), but every entry must carry an explicit
+# ``reason_category`` tag so the two concepts are never conflated in code,
+# config, or reporting:
+#
+# - REASON_TAXONOMIC_INSTABILITY: real, ongoing disagreement in the current
+#   literature about whether two named NCBI taxa are the same organism -- an
+#   unmerged genus split, a formal NCBI "incertae sedis" quarantine
+#   placement, etc. NCBI's graph may not even place the two nodes near each
+#   other (different genera/families), but that distance reflects a stale or
+#   unresolved NAMING problem, not a real classifier mistake.
+# - REASON_ACCEPTED_SISTER_SPECIES: both taxa are ordinary, stable,
+#   unambiguous NCBI nodes -- no synonym flag, no incertae-sedis placement,
+#   nothing wrong with the taxonomy itself. They just look alike enough at
+#   the sequence level (shared conserved loci, incomplete lineage sorting,
+#   recent divergence) that cross-calls between them are expected and
+#   shouldn't be punished at full severity. Do NOT relabel an entry of this
+#   kind as REASON_TAXONOMIC_INSTABILITY just because it lives in the same
+#   table -- the two are factually different situations.
+#
+# This lives as a plain in-code tuple (matching the _NEAR_TP_RANKS/
+# _MODERATE_RANKS pattern above and the codebase's stdlib-only philosophy)
+# rather than an external TSV/JSON: the list is short, each entry needs a
+# researched, citable justification that belongs in a code comment right next
+# to the data (not a bare row in a spreadsheet), and it's edited by
+# developers doing taxonomy research, not by non-developer curators -- there
+# is no concrete reason yet to pay the extra indirection of a file format,
+# loader, and schema. Revisit as a data file only if this list grows into the
+# dozens/hundreds or needs to be edited by someone without repo access.
+REASON_TAXONOMIC_INSTABILITY = "taxonomic_instability"
+REASON_ACCEPTED_SISTER_SPECIES = "accepted_sister_species_similarity"
+_REASON_CATEGORIES = frozenset({REASON_TAXONOMIC_INSTABILITY, REASON_ACCEPTED_SISTER_SPECIES})
+
+
+@dataclass(frozen=True)
+class TaxonomicEquivalence:
+    """One group of taxa whose cross-calls are graded by ``relaxed_category``
+    instead of raw NCBI-lineage rank distance.
+
+    ``members`` should list whichever rank actually carries the ambiguity
+    (a genus taxid for a genus-level split, a species taxid for a species-
+    complex/incertae-sedis case, etc.) -- matching in ``categorize_call()``
+    walks each side's FULL ancestor lineage, so a call landing on a
+    descendant (e.g. a named strain under a listed genus) still matches even
+    though its own taxid isn't listed here.
+
+    A cross-call between two DIFFERENT members of the same group is graded
+    as ``relaxed_category`` outright, replacing whatever the raw rank-distance
+    rule would have produced (which may be FP_severe, since taxonomic-
+    instability pairs often don't share a low-rank LCA at all).
+    """
+
+    members: FrozenSet[str]
+    reason_category: str
+    reason: str
+    relaxed_category: SimCategory
+
+    def __post_init__(self) -> None:
+        if self.reason_category not in _REASON_CATEGORIES:
+            raise ValueError(
+                f"unknown reason_category {self.reason_category!r}; must be one of "
+                f"{sorted(_REASON_CATEGORIES)}"
+            )
+        if len(self.members) < 2:
+            raise ValueError("a TaxonomicEquivalence needs at least 2 members to be meaningful")
+
+
+TAXONOMIC_EQUIVALENCES: Tuple[TaxonomicEquivalence, ...] = (
+    TaxonomicEquivalence(
+        members=frozenset({"77021", "244599"}),  # genus Cylindrospermopsis / genus Raphidiopsis
+        reason_category=REASON_TAXONOMIC_INSTABILITY,
+        reason=(
+            "genus reclassification, not yet reflected in NCBI merge -- many "
+            "former Cylindrospermopsis raciborskii strains have been "
+            "reclassified to Raphidiopsis in current cyanobacteria literature, "
+            "but NCBI taxonomy has not merged the two genus nodes (both "
+            "independently valid `scientific name` entries in names.dmp, "
+            "neither flagged as a synonym of the other; confirmed via nodes.dmp "
+            "both are rank=genus siblings under family Aphanizomenonaceae, "
+            "taxid 1892259)."
+        ),
+        relaxed_category=SimCategory.NEAR_TP,
+    ),
+    TaxonomicEquivalence(
+        members=frozenset({"1542494", "9796", "1114792"}),  # E. lambei / E. caballus / E. ferus
+        reason_category=REASON_TAXONOMIC_INSTABILITY,
+        reason=(
+            "NCBI incertae sedis placement -- unresolved species complex. "
+            "Confirmed via nodes.dmp: Equus lambei's (taxid 1542494) parent is "
+            "taxid 1225529, named `Equus incertae sedis` (rank \"no rank\") -- a "
+            "formal NCBI quarantine placement for genuinely unresolved "
+            "taxonomic status -- whereas E. caballus (9796) and E. ferus "
+            "(1114792) attach directly to genus Equus (9789) as ordinary "
+            "species. Ancient/subfossil equid sequences are commonly deposited "
+            "in NT under the modern species name (caballus) rather than lambei "
+            "even when they may represent lambei-like populations."
+        ),
+        relaxed_category=SimCategory.NEAR_TP,
+    ),
+    TaxonomicEquivalence(
+        members=frozenset({"9999", "37591"}),  # Urocitellus parryii / U. richardsonii
+        reason_category=REASON_ACCEPTED_SISTER_SPECIES,
+        reason=(
+            "accepted sister-species similarity (see "
+            "feedback_urocitellus_richardsonii.md), NOT a taxonomic-instability "
+            "case -- confirmed both are ordinary, stable species nodes sharing "
+            "genus parent Urocitellus (taxid 1141645), with no synonym or "
+            "incertae-sedis flag anywhere in NCBI taxonomy. Cross-hits between "
+            "the two are expected, accepted, real biological sister-species "
+            "similarity, not a naming/classification problem -- do not "
+            "conflate with the REASON_TAXONOMIC_INSTABILITY entries above."
+        ),
+        relaxed_category=SimCategory.NEAR_TP,
+    ),
+)
+
+
+def _match_taxonomic_equivalence(
+    true_taxid: str,
+    called_taxid: str,
+    true_lineage: Set[str],
+    called_lineage: Set[str],
+) -> Optional[TaxonomicEquivalence]:
+    """Return the first equivalence group covering *true_taxid* vs *called_taxid*.
+
+    Matches via each side's full ancestor lineage (not just the bare taxid),
+    so a call landing on a descendant of a listed member (e.g. a species
+    under a listed genus) still matches. Only fires when the two sides land
+    on DIFFERENT members of the same group -- a call landing on the true
+    taxon itself, or on its own descendant/ancestor within the same member,
+    is already handled correctly upstream and doesn't need relaxing.
+    """
+    if true_taxid == called_taxid:
+        return None
+    for equivalence in TAXONOMIC_EQUIVALENCES:
+        true_hit = equivalence.members & true_lineage
+        called_hit = equivalence.members & called_lineage
+        if true_hit and called_hit and true_hit != called_hit:
+            return equivalence
+    return None
 
 
 # ── Read-header ground-truth parsing ────────────────────────────────────────
@@ -522,6 +683,16 @@ def categorize_call(
     divergence = (len(called_lin) - shared_n) / max(len(called_lin), 1)
     tas = recall - divergence
 
+    # Known taxonomic-instability / accepted-sister-species pairs (see
+    # TAXONOMIC_EQUIVALENCES above) are graded outright by their configured
+    # relaxed_category, BEFORE any of the ordinary ancestor/rank-distance
+    # bucketing below runs -- some of these pairs don't even share a
+    # low-rank LCA (e.g. an unmerged genus split), so letting the raw
+    # lineage-distance logic see them first would misgrade them every time.
+    equivalence = _match_taxonomic_equivalence(true_taxid, called_taxid, true_set, called_set)
+    if equivalence is not None:
+        return equivalence.relaxed_category, recall, divergence, tas
+
     if called_taxid == true_taxid:
         return SimCategory.TP_EXACT, recall, divergence, tas
 
@@ -550,7 +721,16 @@ def categorize_call(
     # the nearest common ancestor is.
     lca_taxid = taxonomy.lca([true_taxid, called_taxid])
     lca_rank = taxonomy.rank(lca_taxid) if lca_taxid else "no rank"
-    if lca_rank in _NEAR_TP_RANKS:
+    if lca_rank == "species":
+        # true_taxid and called_taxid are two different subspecies/varieties/
+        # strains of the SAME species (e.g. Alnus alnobetula subsp.
+        # maximowiczii vs subsp. alnobetula) -- confirmed via a live Phase 10
+        # audit to previously fall all the way to FP_SEVERE despite scoring
+        # recall=0.95/tas=0.91 continuously, since "species" wasn't in either
+        # rank set. Graded NEAR_TP: the organism's species was identified
+        # correctly, only the infraspecific rank disagrees.
+        category = SimCategory.NEAR_TP
+    elif lca_rank in _NEAR_TP_RANKS:
         category = SimCategory.NEAR_TP
     elif lca_rank in _MODERATE_RANKS:
         category = SimCategory.FP_MODERATE

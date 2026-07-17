@@ -11,6 +11,9 @@ import pytest
 
 from fillet.simulation import (
     SIMULATION_METADATA_FIELDS,
+    REASON_ACCEPTED_SISTER_SPECIES,
+    REASON_TAXONOMIC_INSTABILITY,
+    TAXONOMIC_EQUIVALENCES,
     GroundTruthManifest,
     SimCategory,
     TP_LIKE_CATEGORIES,
@@ -82,6 +85,29 @@ def taxonomy() -> Taxonomy:
         "100021": Taxon("100021", "1001", "species", "Species S4"),
         "100030": Taxon("100030", "101", "species", "Species S5"),
         "100040": Taxon("100040", "11", "species", "Species S6"),
+        # Second below-species descendant of S1 (sibling of strain 100002) --
+        # for the "two infraspecific taxa of the same species" NEAR_TP case.
+        "100004": Taxon("100004", "100001", "subspecies", "Subspecies of S1"),
+        # Subfamily branch: family A1a3 -> ONE subfamily -> two sister genera ->
+        # two species, for a sister-branch LCA landing on a subfamily rank
+        # (both species share the same subfamily, differing only in genus).
+        "10002":   Taxon("10002", "1000", "family", "Family A1a3"),
+        "100050":  Taxon("100050", "10002", "subfamily", "Subfamily F1"),
+        "1000500": Taxon("1000500", "100050", "genus", "Genus GF1"),
+        "1000501": Taxon("1000501", "100050", "genus", "Genus GF2"),
+        "10005000": Taxon("10005000", "1000500", "species", "Species SF1"),
+        "10005010": Taxon("10005010", "1000501", "species", "Species SF2"),
+        # Suborder branch: class A1 -> suborder -> two orders -> family/genus/
+        # species, for a sister-branch LCA landing on a suborder rank.
+        "1002":    Taxon("1002", "100", "suborder", "Suborder O1"),
+        "10020":   Taxon("10020", "1002", "order", "Order A1c"),
+        "10021":   Taxon("10021", "1002", "order", "Order A1d"),
+        "100200":  Taxon("100200", "10020", "family", "Family A1c1"),
+        "100210":  Taxon("100210", "10021", "family", "Family A1d1"),
+        "1002000": Taxon("1002000", "100200", "genus", "Genus GO1"),
+        "1002100": Taxon("1002100", "100210", "genus", "Genus GO2"),
+        "1002001": Taxon("1002001", "1002000", "species", "Species SO1"),
+        "1002101": Taxon("1002101", "1002100", "species", "Species SO2"),
     }
     return Taxonomy(taxa)
 
@@ -553,6 +579,35 @@ class TestCategorizeCall:
         cat, recall, div, tas = categorize_call(TRUE, "100021", taxonomy)
         assert cat == SimCategory.FP_MODERATE
 
+    def test_two_infraspecific_taxa_of_same_species_is_near_tp(self, taxonomy):
+        """2026-07-16 (Phase 10 FP audit): true and called are two different
+        below-species taxa of the SAME species (e.g. two subspecies) -- their
+        LCA is the shared species node itself. Previously fell through to
+        FP_SEVERE (rank "species" wasn't in either rank set) despite scoring
+        recall=0.95/tas=0.91 continuously in the real Alnus alnobetula case
+        this reproduces. Confirmed live against the real Alnus alnobetula
+        subsp. maximowiczii vs subsp. alnobetula pair before this fix."""
+        cat, recall, div, tas = categorize_call("100002", "100004", taxonomy)
+        assert cat == SimCategory.NEAR_TP
+        assert div > 0.0  # a real wrong branch was added, unlike an ancestor call
+
+    def test_sister_genus_same_subfamily_is_fp_moderate(self, taxonomy):
+        # true=SF1 (genus GF1), called=SF2 (genus GF2) -- both share Subfamily
+        # F1 as their nearest common ancestor. Confirms the expanded
+        # _MODERATE_RANKS catches subfamily-rank LCAs, not just the 3 classic
+        # Linnean names (family/order/class).
+        cat, recall, div, tas = categorize_call("10005000", "10005010", taxonomy)
+        assert cat == SimCategory.FP_MODERATE
+
+    def test_sister_suborder_same_class_is_fp_moderate(self, taxonomy):
+        # true=SO1 (order A1c), called=SO2 (order A1d) -- LCA is Suborder O1.
+        # Confirmed live against the real Mylodon darwinii vs Bradypus pair
+        # (LCA=Folivora, rank=suborder), which previously scored FP_SEVERE
+        # despite recall=0.89/tas=0.81 continuously -- this is exactly the
+        # ~40% of Patagonia's FP_severe rate traced to this rank-vocabulary gap.
+        cat, recall, div, tas = categorize_call("1002001", "1002101", taxonomy)
+        assert cat == SimCategory.FP_MODERATE
+
     def test_different_class_same_phylum_is_fp_severe(self, taxonomy):
         # true=S1 (class A1), called=S5 (class A2) -- LCA is Phylum A
         cat, recall, div, tas = categorize_call(TRUE, "100030", taxonomy)
@@ -586,6 +641,150 @@ class TestCategorizeCall:
         }
         assert SimCategory.NEAR_TP not in TP_LIKE_CATEGORIES
         assert SimCategory.FP_MODERATE not in TP_LIKE_CATEGORIES
+
+
+# ── Known taxonomic-equivalence groups ──────────────────────────────────────
+#
+# A second, real-taxid mini taxonomy mirroring the actual NCBI nodes.dmp/
+# names.dmp structure for the 3 confirmed cases -- unlike the synthetic
+# TestCategorizeCall fixture above (fictitious taxids), TAXONOMIC_EQUIVALENCES
+# hardcodes real NCBI taxids, so these regression tests need real ones too.
+# Structure (confirmed live against
+# /path/to/data/Working/databases/ncbi-nt-aDNA/taxdb/2026-06-11/ this session):
+#
+#   1892259 (family Aphanizomenonaceae)
+#     |-- 77021   (genus Cylindrospermopsis)
+#     |-- 244599  (genus Raphidiopsis)
+#
+#   9789 (genus Equus)
+#     |-- 9796      (species Equus caballus)
+#     |-- 1114792   (species Equus ferus)
+#   1225529 (Equus incertae sedis, "no rank", parent genus 9789)
+#     |-- 1542494   (species Equus lambei)
+#
+#   1141645 (genus Urocitellus)
+#     |-- 9999    (species Urocitellus parryii)
+#     |-- 37591   (species Urocitellus richardsonii)
+#
+# Plus one deliberately UNRELATED pair (two sister genera in a different
+# family, not listed in TAXONOMIC_EQUIVALENCES at all) to confirm the new
+# mechanism doesn't over-relax calls it was never told about.
+@pytest.fixture
+def real_taxid_taxonomy() -> Taxonomy:
+    taxa = {
+        "1": Taxon("1", "1", "no rank", "root"),
+        # Cylindrospermopsis / Raphidiopsis (genus reclassification case)
+        "1892259": Taxon("1892259", "1", "family", "Aphanizomenonaceae"),
+        "77021":   Taxon("77021", "1892259", "genus", "Cylindrospermopsis"),
+        "244599":  Taxon("244599", "1892259", "genus", "Raphidiopsis"),
+        "77022":   Taxon("77022", "77021", "species", "Cylindrospermopsis raciborskii"),
+        "244600":  Taxon("244600", "244599", "species", "Raphidiopsis curvispora"),
+        # Equus lambei / caballus / ferus (incertae sedis case)
+        "9789":      Taxon("9789", "1", "genus", "Equus"),
+        "9796":      Taxon("9796", "9789", "species", "Equus caballus"),
+        "1114792":   Taxon("1114792", "9789", "species", "Equus ferus"),
+        "1225529":   Taxon("1225529", "9789", "no rank", "Equus incertae sedis"),
+        "1542494":   Taxon("1542494", "1225529", "species", "Equus lambei"),
+        # Urocitellus parryii / richardsonii (accepted sister-species case)
+        "1141645": Taxon("1141645", "1", "genus", "Urocitellus"),
+        "9999":    Taxon("9999", "1141645", "species", "Urocitellus parryii"),
+        "37591":   Taxon("37591", "1141645", "species", "Urocitellus richardsonii"),
+        # Unrelated pair -- NOT in TAXONOMIC_EQUIVALENCES -- two ordinary
+        # sister genera in an unrelated family, used to confirm the new
+        # mechanism doesn't fire on pairs it wasn't told about.
+        "5555": Taxon("5555", "1", "family", "Unrelated Family"),
+        "5556": Taxon("5556", "5555", "genus", "Unrelated Genus A"),
+        "5557": Taxon("5557", "5555", "genus", "Unrelated Genus B"),
+        "5558": Taxon("5558", "5556", "species", "Unrelated Species A"),
+        "5559": Taxon("5559", "5557", "species", "Unrelated Species B"),
+    }
+    return Taxonomy(taxa)
+
+
+class TestTaxonomicEquivalences:
+    def test_cylindrospermopsis_vs_raphidiopsis_genus_cross_call_is_near_tp(self, real_taxid_taxonomy):
+        """Confirmed real case: many former C. raciborskii strains have been
+        reclassified to Raphidiopsis in current literature, but NCBI has not
+        merged the two genus nodes -- a call landing on the sister genus's
+        species (LCA=family Aphanizomenonaceae) must be graded NEAR_TP per the
+        equivalence entry, not whatever the raw family-rank LCA rule would
+        have produced on its own."""
+        cat, *_ = categorize_call("77022", "244600", real_taxid_taxonomy)
+        assert cat == SimCategory.NEAR_TP
+        # And the reverse direction (true/called swapped) matches too.
+        cat_rev, *_ = categorize_call("244600", "77022", real_taxid_taxonomy)
+        assert cat_rev == SimCategory.NEAR_TP
+
+    def test_cylindrospermopsis_genus_taxid_itself_also_matches(self, real_taxid_taxonomy):
+        """A call landing directly on the genus taxid (not one of its species)
+        must also match -- matching walks the full ancestor lineage of both
+        sides, not just an exact species-level pair."""
+        cat, *_ = categorize_call("77022", "244599", real_taxid_taxonomy)
+        assert cat == SimCategory.NEAR_TP
+
+    def test_equus_lambei_vs_caballus_is_near_tp(self, real_taxid_taxonomy):
+        """Confirmed real case: Equus lambei sits under the formal NCBI
+        quarantine node 'Equus incertae sedis' (1225529) while caballus/ferus
+        attach directly to genus Equus -- ancient equid sequences are commonly
+        deposited under the modern species name. Should not be scored as a
+        hard mismatch just because lambei's lineage detours through the
+        incertae-sedis node."""
+        cat, *_ = categorize_call("1542494", "9796", real_taxid_taxonomy)
+        assert cat == SimCategory.NEAR_TP
+
+    def test_equus_lambei_vs_ferus_is_near_tp(self, real_taxid_taxonomy):
+        cat, *_ = categorize_call("1542494", "1114792", real_taxid_taxonomy)
+        assert cat == SimCategory.NEAR_TP
+
+    def test_urocitellus_parryii_vs_richardsonii_is_near_tp(self, real_taxid_taxonomy):
+        cat, *_ = categorize_call("9999", "37591", real_taxid_taxonomy)
+        assert cat == SimCategory.NEAR_TP
+        cat_rev, *_ = categorize_call("37591", "9999", real_taxid_taxonomy)
+        assert cat_rev == SimCategory.NEAR_TP
+
+    def test_urocitellus_reason_tag_is_sister_species_not_instability(self):
+        """IMPORTANT NUANCE: unlike the Cylindrospermopsis/Raphidiopsis and
+        Equus entries (real, ongoing taxonomic-naming disagreements),
+        Urocitellus parryii/richardsonii are BOTH stable, ordinary species
+        nodes with no synonym or incertae-sedis flag anywhere in NCBI
+        taxonomy -- ordinary accepted sister-species similarity, not a
+        taxonomic-instability case. Its reason_category must carry the
+        distinct REASON_ACCEPTED_SISTER_SPECIES tag, never
+        REASON_TAXONOMIC_INSTABILITY, so the two concepts are never conflated
+        in code or reporting."""
+        urocitellus = next(
+            eq for eq in TAXONOMIC_EQUIVALENCES if {"9999", "37591"} <= eq.members
+        )
+        assert urocitellus.reason_category == REASON_ACCEPTED_SISTER_SPECIES
+        assert urocitellus.reason_category != REASON_TAXONOMIC_INSTABILITY
+
+        cylindrospermopsis = next(
+            eq for eq in TAXONOMIC_EQUIVALENCES if {"77021", "244599"} <= eq.members
+        )
+        equus = next(
+            eq for eq in TAXONOMIC_EQUIVALENCES if {"9796", "1542494"} <= eq.members
+        )
+        assert cylindrospermopsis.reason_category == REASON_TAXONOMIC_INSTABILITY
+        assert equus.reason_category == REASON_TAXONOMIC_INSTABILITY
+
+    def test_unrelated_sister_genus_pair_not_affected(self, real_taxid_taxonomy):
+        """An unrelated sister-genus pair (not listed in
+        TAXONOMIC_EQUIVALENCES at all) must still fall through to the
+        ordinary rank-distance rule (LCA=family -> FP_MODERATE) -- confirms
+        the new mechanism doesn't over-relax pairs it was never told about."""
+        cat, *_ = categorize_call("5558", "5559", real_taxid_taxonomy)
+        assert cat == SimCategory.FP_MODERATE
+
+    def test_exact_match_within_an_equivalence_group_is_still_tp_exact(self, real_taxid_taxonomy):
+        """A call that's an exact match (or ancestor/descendant of the SAME
+        member) must not be affected by the equivalence table at all -- it's
+        already a correct outcome via the ordinary logic."""
+        cat, *_ = categorize_call("77022", "77022", real_taxid_taxonomy)
+        assert cat == SimCategory.TP_EXACT
+        # called is the genus ancestor of the SAME member as true -- ordinary
+        # ancestor-call grading (NEAR_TP via genus rank), not equivalence-driven.
+        cat2, *_ = categorize_call("77022", "77021", real_taxid_taxonomy)
+        assert cat2 == SimCategory.NEAR_TP
 
 
 # ── load_called_taxids_from_read_assignments ────────────────────────────────
