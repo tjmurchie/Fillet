@@ -40,10 +40,25 @@ class PipelineDisplay:
     """Multi-stage pipeline display: banners, spinners, per-chunk progress bars."""
 
     def __init__(self, n_stages: int, title: str = "Fillet Pipeline", subtitle: str = "",
-                 runtime_path: Optional[str | Path] = None, animate: bool = True):
+                 runtime_path: Optional[str | Path] = None, animate: bool = True,
+                 live_display_active: bool = False):
         self.n_stages = n_stages
         self.title = title
         self.subtitle = subtitle
+        # *live_display_active* is the SAME signal cmd_classify/_progress_groups
+        # already use (see cli.py's `classify_args.live_display_active` and its
+        # docstring) to mean "a LiveBatchDisplay footer (fillet batch's
+        # scroll-region TUI) is already showing this library's phase/stage
+        # progress" -- when true, this class's own boxed banner + "STAGE N/M"
+        # headers/checkmarks are pure duplicated noise (they repeat in full for
+        # every library in a batch and flood the scrollback the footer is
+        # specifically there to avoid), so they're suppressed entirely rather
+        # than reformatted -- batch.py's own per-library "┌─ [idx/n] lib_id"
+        # header and its "└─ ✓ ... reads assigned · taxa · ..." completion line
+        # already cover the same ground more concisely. Standalone callers
+        # (`fillet metagenome`, no batch/no stage_callback) are unaffected --
+        # this is False by default and this is the only output they get.
+        self._condensed = live_display_active
         self._stage_t: float = 0.0
         self._pipeline_t: float = time.time()
         self._runtime_path: Optional[Path] = Path(runtime_path) if runtime_path else None
@@ -65,6 +80,8 @@ class PipelineDisplay:
             self._animator = None
 
     def banner(self) -> None:
+        if self._condensed:
+            return
         from . import __version__
         ver = f"v{__version__}"
         inner = WIDTH - 4
@@ -84,8 +101,9 @@ class PipelineDisplay:
         key = f"stage_{n}"
         self._runtime[key] = {"name": name, "start": self._stage_t, "status": "running"}
         self._write_runtime()
-        print(f"  STAGE {n}/{self.n_stages}  ──  {name}")
-        print("  " + "─" * (WIDTH - 4), flush=True)
+        if not self._condensed:
+            print(f"  STAGE {n}/{self.n_stages}  ──  {name}")
+            print("  " + "─" * (WIDTH - 4), flush=True)
         try:
             if self._animator is not None:
                 self._animator.start(n)
@@ -106,12 +124,13 @@ class PipelineDisplay:
             self._runtime[key]["elapsed"] = elapsed
             self._runtime[key]["status"] = "complete"
         self._write_runtime()
-        print(f"  ✓  [{hms(elapsed)}]  STAGE {n}/{self.n_stages}  ──  {name}")
-        if lines:
-            for ln in lines:
-                if ln:
-                    print(f"     {ln}")
-        print(flush=True)
+        if not self._condensed:
+            print(f"  ✓  [{hms(elapsed)}]  STAGE {n}/{self.n_stages}  ──  {name}")
+            if lines:
+                for ln in lines:
+                    if ln:
+                        print(f"     {ln}")
+            print(flush=True)
 
     def stage_failed(self, n: int, name: str, error: str) -> None:
         """Record stage failure in runtime log. Call before re-raising exceptions."""
@@ -145,6 +164,8 @@ class PipelineDisplay:
             self.stage_done(n, name)
 
     def info(self, msg: str) -> None:
+        if self._condensed:
+            return
         print(f"  {msg}", flush=True)
 
     def bar(self, done: int, total: int, prefix: str = "", suffix: str = "") -> None:
@@ -221,6 +242,12 @@ class PipelineDisplay:
         self._runtime["status"] = "complete"
         self._runtime["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         self._write_runtime()
+        if self._condensed:
+            # batch.py's own per-library completion line ("└─ ✓ lib_id [elapsed]
+            # N reads assigned · N taxa · ...") already covers this same ground,
+            # printed once per library right after this call returns -- see
+            # run_batch_pipeline's per-sample loop.
+            return
         print()
         print("  " + "━" * (WIDTH - 4))
         print(f"  Pipeline complete  [{hms(total)}]"

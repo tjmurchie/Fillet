@@ -748,7 +748,8 @@ def run_metagenome_pipeline(
 
     disp = PipelineDisplay(n_stages=n_stages, title="Fillet Metagenomics Pipeline",
                            subtitle=subtitle, runtime_path=runtime_log,
-                           animate=(stage_callback is None))
+                           animate=(stage_callback is None),
+                           live_display_active=(stage_callback is not None))
 
     if verbose:
         disp.banner()
@@ -1468,6 +1469,7 @@ def run_metagenome_pipeline(
             resume=resume,
             keep_chunk_mafs=keep_chunk_mafs,
             verbose=verbose,
+            live_display_active=(stage_callback is not None),
         )
 
         if verbose:
@@ -1520,6 +1522,7 @@ def run_metagenome_pipeline(
             resume=resume,
             last_output_format="maf",
             verbose=verbose,
+            live_display_active=(stage_callback is not None),
         )
 
         result["align_chunks"] = align_result.chunks_total

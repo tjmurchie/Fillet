@@ -161,6 +161,15 @@ def run_chunked_alignment(
     last_min_score: Optional[int] = None,  # -e: minimum gapped alignment score (None = LAST auto)
     last_m: Optional[int] = None,  # -m: max initial matches per query position (None = LAST default=10); increase for small DBs
     verbose: bool = True,
+    # Same signal as cli.py's classify_args.live_display_active / metagenome.py's
+    # PipelineDisplay(live_display_active=...): a LiveBatchDisplay footer is
+    # already rendering this library's align-stage progress, so the startup
+    # banner, the raw full-path lastal command line (repeated once per chunk),
+    # and the per-chunk "running chunk N/M"/"already done" announcements are
+    # pure duplicated noise here -- suppressed even though verbose=True.  The
+    # "finished chunk N/M ... | pct | elapsed | ETA" line is deliberately KEPT
+    # regardless -- it's the one line here the footer doesn't already show.
+    live_display_active: bool = False,
 ) -> AlignResult:
     """Run BLAST or LAST in restartable chunks with progress/ETA.
 
@@ -215,7 +224,7 @@ def run_chunked_alignment(
     if total_records == 0:
         raise RuntimeError(f'No FASTA records found in {query}')
     chunks_total = math.ceil(total_records / max(1, chunk_size))
-    if verbose:
+    if verbose and not live_display_active:
         print(f"[Fillet align] {aligner.upper()} restartable alignment")
         print(f"[Fillet align] Query: {query}")
         print(f"[Fillet align] Records: {total_records:,} | chunk size: {chunk_size:,} | chunks: {chunks_total:,}")
@@ -239,13 +248,13 @@ def run_chunked_alignment(
         if resume and done_flag.exists() and chunk_out.exists():
             resumed += 1
             chunks_done += 1
-            if verbose:
+            if verbose and not live_display_active:
                 pct = 100 * chunks_done / chunks_total
                 print(f"[Fillet align] chunk {idx}/{chunks_total} already done ({pct:.1f}%)")
             continue
         write_fasta_chunk(records, chunk_fa)
         chunk_start = time.time()
-        if verbose:
+        if verbose and not live_display_active:
             print(f"[Fillet align] running chunk {idx}/{chunks_total} ({len(records):,} reads)...")
 
         if aligner == 'blast':
@@ -274,7 +283,7 @@ def run_chunked_alignment(
             from ._proc import child_preexec as _child_preexec
             if last_output_format == 'maf':
                 # Keep raw MAF (preserves aligned sequences for damage detection)
-                if verbose:
+                if verbose and not live_display_active:
                     print('[Fillet align] Running:', ' '.join(last_cmd), '(MAF output)')
                 with maf_tmp.open('w', encoding='utf-8') as maf:
                     subprocess.check_call(last_cmd, stdout=maf, preexec_fn=_child_preexec)
@@ -282,7 +291,7 @@ def run_chunked_alignment(
             else:
                 # Convert MAF → blasttab and cap at max_target_seqs
                 tab_tmp = Path(str(chunk_out) + '.tmp')
-                if verbose:
+                if verbose and not live_display_active:
                     print('[Fillet align] Running:', ' '.join(last_cmd), '| maf-convert blasttab')
                 with maf_tmp.open('w', encoding='utf-8') as maf:
                     subprocess.check_call(last_cmd, stdout=maf, preexec_fn=_child_preexec)
@@ -312,7 +321,7 @@ def run_chunked_alignment(
             print(f"[Fillet align] finished chunk {idx}/{chunks_total} in {format_hms(dur)} | {pct:.1f}% | elapsed {format_hms(elapsed)} | ETA {format_hms(eta)}")
 
     _combine_chunks(chunk_outputs, output)
-    if verbose:
+    if verbose and not live_display_active:
         print(f"[Fillet align] combined {len(chunk_outputs)} chunk outputs -> {output}")
         print(f"[Fillet align] done chunks: {chunks_done}/{chunks_total}; reused from resume: {resumed}")
     return AlignResult(output=output, chunks_total=chunks_total, chunks_done=chunks_done, resumed_chunks=resumed)

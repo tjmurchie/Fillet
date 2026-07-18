@@ -2063,6 +2063,17 @@ def cmd_classify(args: argparse.Namespace) -> int:
         tracker.start_step("Read inputs + classify")
     benchmark_output = getattr(args, "benchmark_output", None)
     verbose = getattr(args, "verbose", False)
+    # Same signal _progress_groups() already uses (see its docstring): a
+    # LiveBatchDisplay footer (fillet batch's scroll-region TUI) is already
+    # showing this library's phase/progress, so the per-input "[Fillet] ..."
+    # info lines and the per-output-file "[Fillet] Wrote: ..." lines below are
+    # pure duplicated noise that floods scrollback once per library in a
+    # batch. Condensed rather than removed -- collected into _written_files
+    # and reported as one summary line near the end of this function instead.
+    # Standalone `fillet classify` runs never set this, so their output is
+    # unaffected.
+    live_display_active = getattr(args, "live_display_active", False)
+    _written_files: List[str] = []
 
     cfg = load_config(args.config)
     cfg = apply_mode_profile(cfg, getattr(args, "mode", "auto"))
@@ -2082,7 +2093,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         fossil_taxa = read_support_table(getattr(args, "fossil_table", None))
     sample_depths = _read_depth_file(getattr(args, "depth_file", None))
     uq_con, uq_path = _resolve_uniweight_for_classify(args, sys.argv)
-    if uq_con is not None and getattr(args, "verbose", False):
+    if uq_con is not None and getattr(args, "verbose", False) and not live_display_active:
         from .builddb import read_uniqueness_meta
         _uq_meta = read_uniqueness_meta(uq_con)
         print(
@@ -2137,7 +2148,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         if _bc_path:
             from .io import BarcodeIndex
             _bc_index = BarcodeIndex.load(Path(_bc_path))
-            if getattr(args, "verbose", False):
+            if getattr(args, "verbose", False) and not live_display_active:
                 print(f"[Fillet] Barcode index: {_bc_path}", file=sys.stderr)
         clf = RelicLCAClassifier(
             tax, cfg, regional_taxa=regional,
@@ -2158,7 +2169,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
     em_iterations = int(getattr(args, "em_iterations", 1))
     assignments: List[ReadAssignment] = []
     for path, sid, fasta in zip(inputs, sample_ids, fastas):
-        if args.verbose:
+        if args.verbose and not live_display_active:
             print(f"[Fillet] Reading {path} as sample {sid}", file=sys.stderr)
         qlens = read_fasta_lengths(fasta) if fasta else {}
         seqs = read_fasta_records(fasta) if fasta else {}
@@ -2169,13 +2180,13 @@ def cmd_classify(args: argparse.Namespace) -> int:
             hits = iter_blast_hits(path, columns=args.columns, acc2taxid=acc2taxid, query_lengths=qlens, sample_id=sid)
         groups = _progress_groups(
             group_hits_by_read(hits), sid, args.verbose,
-            live_display_active=getattr(args, "live_display_active", False),
+            live_display_active=live_display_active,
         )
         sample_assignments = clf.classify_groups_with_em(
             groups, sample_id=sid, sequences=seqs, em_iterations=em_iterations
         )
         assignments.extend(sample_assignments)
-        if args.verbose:
+        if args.verbose and not live_display_active:
             n_assigned = sum(1 for a in sample_assignments if a.assigned_taxid != "0")
             n_em = sum(1 for a in sample_assignments if a.em_refined)
             n_dmg = sum(1 for a in sample_assignments if a.damage_score > 0)
@@ -2257,7 +2268,9 @@ def cmd_classify(args: argparse.Namespace) -> int:
             deconv_path = outdir / f"{args.prefix}.deconvolution.tsv"
             deconv_fields = list(deconv_rows[0].keys()) if deconv_rows else []
             write_tsv(deconv_path, deconv_rows, deconv_fields)
-            print(f"[Fillet] Wrote: {deconv_path} ({len(deconv_results)} clade(s))")
+            _written_files.append(str(deconv_path))
+            if not live_display_active:
+                print(f"[Fillet] Wrote: {deconv_path} ({len(deconv_results)} clade(s))")
 
     if tracker is not None:
         tracker.start_step("Write reports")
@@ -2309,7 +2322,9 @@ def cmd_classify(args: argparse.Namespace) -> int:
                 simulation_rows=_sim_taxon_rows_for_report,
             )
             for _fmt, _path in supp_written.items():
-                print(f"[Fillet] Wrote: {_path} ({_fmt})")
+                _written_files.append(str(_path))
+                if not live_display_active:
+                    print(f"[Fillet] Wrote: {_path} ({_fmt})")
 
     # Auto-generated mapDamage-style smile+FLD plots for the top authenticated taxa
     # (default on; see docs/PAPER_DRAFT.md-style A51 mapDamage_DamageFLD_Plots.R for
@@ -2326,7 +2341,9 @@ def cmd_classify(args: argparse.Namespace) -> int:
         )
         for _fmt, _paths in dmg_written.items():
             for _path in _paths:
-                print(f"[Fillet] Wrote: {_path} ({_fmt})")
+                _written_files.append(str(_path))
+                if not live_display_active:
+                    print(f"[Fillet] Wrote: {_path} ({_fmt})")
 
     if not args.no_viewer:
         payload = build_viewer_payload(tax, assignments, summaries, max_reads=args.max_viewer_reads)
@@ -2347,13 +2364,25 @@ def cmd_classify(args: argparse.Namespace) -> int:
                             simulation_taxon_rows=_sim_taxon_rows,
                             simulation_metadata=_sim_metadata)
 
-    print(f"[Fillet] Wrote: {assign_path}")
-    print(f"[Fillet] Wrote: {summary_path}")
+    _written_files.append(str(assign_path))
+    _written_files.append(str(summary_path))
     if not args.no_viewer:
-        print(f"[Fillet] Wrote: {outdir / (args.prefix + '.viewer.html')}")
+        _written_files.append(str(outdir / (args.prefix + '.viewer.html')))
     if getattr(args, "sqlite_viewer", True):
-        print(f"[Fillet] Wrote: {outdir / (args.prefix + '.fillet')}")
-        print(f"[Fillet] Serve large viewer with: fillet serve-viewer --db {outdir / (args.prefix + '.fillet')} --port 8765")
+        _written_files.append(str(outdir / (args.prefix + '.fillet')))
+
+    if live_display_active:
+        # Condensed to one line -- fillet batch's own print_batch_summary()
+        # already lists the per-library .fillet DB (with size) plus the
+        # comparison DB / stats TSV / run log paths under its own "Output
+        # files" section once, at the end of the whole batch; repeating every
+        # individual path here for every library was pure duplication.
+        print(f"[Fillet] Wrote {len(_written_files)} output file(s) to {outdir}")
+    else:
+        for _wf in _written_files:
+            print(f"[Fillet] Wrote: {_wf}")
+        if getattr(args, "sqlite_viewer", True):
+            print(f"[Fillet] Serve large viewer with: fillet serve-viewer --db {outdir / (args.prefix + '.fillet')} --port 8765")
     if tracker is not None:
         finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
     return 0
