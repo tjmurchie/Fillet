@@ -555,18 +555,27 @@ class TestMinigame:
         assert st.game_fish == 1                              # only the first throw spent a fish
 
     def test_thrown_fish_lures_a_shark_away(self):
+        """2026-07-16: lure resolution is now an animated chase-and-dive (Feature 2),
+        not an instant vanish -- give it enough simulated time (a real chase + a
+        straight-down dive off the bottom of the panel) to actually finish, and
+        confirm it visibly entered the chase phase along the way rather than just
+        teleporting from "present" to "gone" between two frames."""
         st = self._quiet()
         bc = self._enter_game(st)
         st.game_fish = 1
         # a shark to the right; throw lures it away before it reaches the boat
         st.creatures.append(_creature("🦈", x=float(bc + 5), y=2.5, color=250))
         st.game_key("throw")
-        for t in range(6):
+        saw_chasing = False
+        for t in range(60):
             bd._wave_grid(80, 0.1 + t * 0.1, n_rows=5)
-        assert not any(c.char == "🦈" for c in st.creatures)  # shark lured off
+            saw_chasing = saw_chasing or any(c.char == "🦈" and c.chasing_bait for c in st.creatures)
+        assert saw_chasing                                    # actually animated the chase, not instant
+        assert not any(c.char == "🦈" for c in st.creatures)  # shark lured off (dove out, finished)
         assert st.game_lured == 1 and not st.crashed_until    # and the boat survived
 
     def test_thrown_fish_lures_a_horror_away(self):
+        """2026-07-16: same animated chase-and-dive as the shark case above."""
         st = self._quiet()
         bc = self._enter_game(st)
         st.game_fish = 1
@@ -574,8 +583,11 @@ class TestMinigame:
         st.monsters.append(bd._WaveCreature(char, cols, color, float(bc + 5), 4.0, 4.0,
                                             0.0, 0.0, 0.0, 0.0))
         st.game_key("throw")
-        for t in range(6):
+        saw_chasing = False
+        for t in range(60):
             bd._wave_grid(80, 0.1 + t * 0.1, n_rows=5)
+            saw_chasing = saw_chasing or any(m.chasing_bait for m in st.monsters)
+        assert saw_chasing
         assert not st.monsters and st.game_lured == 1
 
     def test_wrecked_boat_does_not_catch(self):
@@ -870,6 +882,268 @@ class TestMinigame:
         assert row_vals == {0, 1}                          # both glyphs used → texture preserved
 
 
+class TestRespawnTimerFeature1:
+    """2026-07-16: the wreck/respawn countdown was raised from 5.0s to 10.0s so
+    there's actually enough time to read the flashing death banner + session
+    stats before it clears."""
+
+    def _quiet(self):
+        st = _reset_anim()
+        st.initialized = True
+        st.last_tick = 0.0
+        for a in ("last_spawn", "last_bird_spawn", "last_cloud_spawn", "last_monster_spawn"):
+            setattr(st, a, 1e9)
+        return st
+
+    def _enter_game(self, st):
+        st.game_key("right")
+        bd._wave_grid(80, 0.0, n_rows=5)
+        return int(st.boat_manual)
+
+    def test_crash_duration_is_ten_seconds(self):
+        assert bd._GAME_CRASH_S == 10.0
+
+    def test_death_banner_countdown_spans_the_full_ten_seconds(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.crashed_until > 0
+        st.last_elapsed = 0.1
+        assert "respawning in 10s" in st.game_hud()
+        st.last_elapsed = 0.1 + bd._GAME_CRASH_S - 0.5    # near the very end of the countdown
+        assert "respawning in 1s" in st.game_hud()
+        # And it actually respawns once the full (longer) window elapses.
+        bd._wave_grid(80, 0.1 + bd._GAME_CRASH_S + 0.5, n_rows=5)
+        assert not st.game_on
+
+    def test_death_flash_still_alternates_sensibly_over_the_longer_window(self):
+        """_DEATH_FLASH_HZ toggles twice per Hz-second; over a 10s window that's
+        many toggles -- still a clean, evenly-alternating flash between exactly
+        the 2 configured colours, not stuck or corrupted by the longer duration."""
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.crashed_until > 0
+        seen = set()
+        for i in range(40):
+            st.last_elapsed = 0.1 + i * (0.5 / bd._DEATH_FLASH_HZ)
+            seen.add(st.game_hud_color())
+        assert seen == set(bd._DEATH_FLASH_COLORS)
+
+
+class TestLureChaseAndDiveSafety:
+    """Feature 2 (2026-07-16): the thrown-fish lure now resolves as an animated
+    chase -> catch -> dive-out (see `_bait_candidates`/`_advance_lure`) instead of
+    an instant vanish. The single most safety-critical property: a shark/horror
+    in the `chasing_bait` OR `diving` state must NEVER be able to wreck the boat
+    or bite the hook, even if its chase/dive path geometrically crosses the
+    boat's own cell -- narratively it's preoccupied with the decoy, not hunting
+    the player."""
+
+    def _quiet(self):
+        st = _reset_anim()
+        st.initialized = True
+        st.last_tick = 0.0
+        for a in ("last_spawn", "last_bird_spawn", "last_cloud_spawn", "last_monster_spawn"):
+            setattr(st, a, 1e9)
+        return st
+
+    def _enter_game(self, st):
+        st.game_key("right")
+        bd._wave_grid(80, 0.0, n_rows=5)
+        return int(st.boat_manual)
+
+    def test_chasing_shark_directly_overlapping_boat_does_not_wreck(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        sh = _creature("🦈", x=float(bc), y=2.5, color=250)   # exactly on the hull
+        sh.chasing_bait = True
+        sh.lure_bait = bd._WaveCreature("🐟", 2, 220, float(bc), 2.5, 2.5, 0.0, 0.0, 0.0, 0.0)
+        st.creatures = [sh]
+        bd._game_collisions(st, 1.0, bc, boat_row=2)
+        assert not st.crashed_until
+
+    def test_diving_shark_directly_overlapping_boat_does_not_wreck(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        sh = _creature("🦈", x=float(bc), y=2.5, color=250)
+        sh.diving = True
+        sh.dive_speed = bd._LURE_DIVE_SPEED
+        st.creatures = [sh]
+        bd._game_collisions(st, 1.0, bc, boat_row=2)
+        assert not st.crashed_until
+
+    def test_chasing_horror_directly_overlapping_boat_does_not_wreck(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        char, cols, color = bd._MONSTER_TYPES[0]
+        m = bd._WaveCreature(char, cols, color, float(bc), 2.0, 2.0, 0.0, 0.0, 0.0, 0.0)
+        m.chasing_bait = True
+        st.monsters = [m]
+        bd._game_collisions(st, 1.0, bc, boat_row=2)
+        assert not st.crashed_until
+
+    def test_diving_horror_directly_overlapping_boat_does_not_wreck(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        char, cols, color = bd._MONSTER_TYPES[0]
+        m = bd._WaveCreature(char, cols, color, float(bc), 2.0, 2.0, 0.0, 0.0, 0.0, 0.0)
+        m.diving = True
+        m.dive_speed = bd._LURE_DIVE_SPEED
+        st.monsters = [m]
+        bd._game_collisions(st, 1.0, bc, boat_row=2)
+        assert not st.crashed_until
+
+    def test_ordinary_shark_at_the_same_position_still_wrecks(self):
+        """Sanity check on the tests above: a NORMAL (non-lured) shark at the
+        exact same position DOES wreck the boat -- the immunity only applies
+        while chasing_bait/diving, it isn't a blanket collision-check bug."""
+        st = self._quiet(); bc = self._enter_game(st)
+        st.creatures = [_creature("🦈", x=float(bc), y=2.5, color=250)]
+        bd._game_collisions(st, 1.0, bc, boat_row=2)
+        assert st.crashed_until
+
+    def test_chasing_shark_does_not_bite_the_hook(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        st.game_key("down")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        boat_row = min(int(_surf_at(bc, 0.1)), 3)
+        hook_row = boat_row + st.line_len
+        sh = _creature("🦈", x=float(bc + 1), y=float(hook_row), color=250)
+        sh.chasing_bait = True
+        sh.lure_bait = bd._WaveCreature("🐟", 2, 220, float(bc + 1), float(hook_row),
+                                        float(hook_row), 0.0, 0.0, 0.0, 0.0)
+        st.creatures.append(sh)
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert not st.crashed_until
+
+    def test_diving_horror_does_not_bite_the_hook(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        st.game_key("down")
+        bd._wave_grid(80, 0.1, n_rows=5)
+        boat_row = min(int(_surf_at(bc, 0.1)), 3)
+        hook_row = boat_row + st.line_len
+        char, cols, color = bd._MONSTER_TYPES[0]
+        m = bd._WaveCreature(char, cols, color, float(bc + 1), float(hook_row),
+                             float(hook_row), 0.0, 0.0, 0.0, 0.0)
+        m.diving = True
+        m.dive_speed = bd._LURE_DIVE_SPEED
+        st.monsters.append(m)
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert not st.crashed_until
+
+    def test_finished_dive_removes_both_the_chaser_and_its_attached_bait(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        sh = _creature("🦈", x=float(bc), y=2.5, color=250)
+        bait = bd._WaveCreature("🐟", 2, 220, float(bc), 2.5, 2.5, 0.0, 0.0, 0.0, 0.0)
+        sh.diving = True
+        sh.dive_speed = bd._LURE_DIVE_SPEED
+        sh.lure_bait = bait
+        bait.chased_by = sh
+        bait.bait_kind = "shark"
+        st.creatures = [sh]
+        st.bait = [bait]
+        for t in range(60):
+            bd._wave_grid(80, 0.1 + t * 0.1, n_rows=5)
+        assert not st.creatures and not st.bait
+        assert st.game_lured == 1
+
+
+class TestDolphinMechanic:
+    """Feature 3 (2026-07-16): dolphins are a distinct, NON-lethal nuisance --
+    they linger near the boat while fishing, occasionally snack on nearby
+    ambient fish, and can steal a thrown decoy fish (reusing the same
+    chase-and-dive mechanic as Feature 2) before a real shark/horror gets to
+    it -- which is itself an indirect danger to the player."""
+
+    def _quiet(self):
+        st = _reset_anim()
+        st.initialized = True
+        st.last_tick = 0.0
+        for a in ("last_spawn", "last_bird_spawn", "last_cloud_spawn", "last_monster_spawn"):
+            setattr(st, a, 1e9)
+        return st
+
+    def _enter_game(self, st):
+        st.game_key("right")
+        bd._wave_grid(80, 0.0, n_rows=5)
+        return int(st.boat_manual)
+
+    def test_dolphin_does_not_wreck_the_boat_on_contact(self):
+        st = self._quiet(); bc = self._enter_game(st)
+        st.creatures = [_creature("🐬", x=float(bc), y=2.5, color=111)]
+        bd._game_collisions(st, 1.0, bc, boat_row=2)
+        assert not st.crashed_until
+
+    def test_shark_still_wrecks_the_boat_even_with_an_unrelated_dolphin_nearby(self):
+        """A dolphin's presence doesn't grant blanket immunity to a genuinely
+        dangerous, unrelated shark at the same position."""
+        st = self._quiet(); bc = self._enter_game(st)
+        st.creatures = [
+            _creature("🐬", x=float(bc + 3), y=2.5, color=111),
+            _creature("🦈", x=float(bc), y=2.5, color=250),
+        ]
+        bd._game_collisions(st, 1.0, bc, boat_row=2)
+        assert st.crashed_until and st.death_cause == "shark"
+
+    def test_dolphin_steals_thrown_fish_before_a_more_distant_shark(self):
+        """Race/priority: when both a dolphin and a shark are candidates for the
+        same thrown bait, the CLOSER one claims it -- the dolphin here is right
+        next to the throw while the shark is much further away, so the dolphin
+        must win the race and the shark must be left undistracted."""
+        st = self._quiet(); bc = self._enter_game(st)
+        st.game_fish = 1
+        st.creatures.append(_creature("🐬", x=float(bc + 2), y=2.5, color=111))
+        st.creatures.append(_creature("🦈", x=float(bc + 8), y=2.5, color=250))
+        st.game_key("throw")
+        for t in range(60):
+            bd._wave_grid(80, 0.1 + t * 0.1, n_rows=5)
+        assert not any(c.char == "🐬" for c in st.creatures)   # dolphin dove off with the decoy
+        assert st.session_dolphin_thefts == 1
+        assert st.game_lured == 0                                # shark was NOT distracted
+        assert any(c.char == "🦈" for c in st.creatures)         # ... and is still around
+
+    def test_throwing_at_a_lone_dolphin_sends_it_away(self):
+        """No shark/horror around -- throwing at a lingering dolphin should
+        still send it away via the same lure mechanic."""
+        st = self._quiet(); bc = self._enter_game(st)
+        st.game_fish = 1
+        st.creatures.append(_creature("🐬", x=float(bc + 2), y=2.5, color=111))
+        st.game_key("throw")
+        for t in range(60):
+            bd._wave_grid(80, 0.1 + t * 0.1, n_rows=5)
+        assert not any(c.char == "🐬" for c in st.creatures)
+        assert st.session_dolphin_thefts == 1
+        assert st.game_dolphin_thefts == 1
+
+    def test_dolphin_lingers_near_the_boat_while_fishing(self):
+        """While actively fishing, a dolphin drifting away from the boat should
+        be nudged back toward it instead of just sailing off like an ordinary
+        ambient creature would."""
+        st = self._quiet(); bc = self._enter_game(st)
+        dol = _creature("🐬", x=float(bc + 20), y=2.5, color=111)
+        dol.vx = 3.0                       # drifting away, as an ordinary creature would
+        st.creatures = [dol]
+        dist0 = abs(dol.x - bc)
+        for t in range(30):
+            bd._wave_grid(80, 0.1 + t * 0.1, n_rows=5)
+        dist1 = abs(dol.x - bc)
+        assert dist1 < dist0
+
+    def test_dolphin_occasionally_eats_a_nearby_ambient_fish(self):
+        """Cosmetic nuisance behaviour: a dolphin lingering next to ambient fish
+        eventually despawns one of them (probabilistic -- seeded for a
+        deterministic, non-flaky assertion)."""
+        bd._random.seed(0)
+        st = self._quiet(); bc = self._enter_game(st)
+        st.creatures = [_creature("🐬", x=float(bc), y=2.5, color=111)]
+        for i in range(3):
+            st.creatures.append(_creature("🐟", x=float(bc + i), y=2.5, color=39))
+        n0 = sum(1 for c in st.creatures if c.char == "🐟")
+        for t in range(200):                       # generous window for a small per-frame chance
+            bd._wave_grid(80, 0.1 + t * 0.1, n_rows=5)
+        n1 = sum(1 for c in st.creatures if c.char == "🐟")
+        assert n1 < n0
+
+
 def _water_colors(phase, width=80, elapsed=3.0):
     """Water (background) ANSI-256 colours painted for a given phase, boat excluded."""
     import re
@@ -878,6 +1152,189 @@ def _water_colors(phase, width=80, elapsed=3.0):
     cols = {int(m) for r in rows for m in re.findall(r"38;5;(\d+)m", r)}
     cols.discard(231)                          # 231 = white boat hull, not water
     return cols
+
+
+class TestSessionCumulativeStats:
+    """Session-cumulative minigame stats (session_total_fish/session_shark_deaths/
+    session_horror_deaths/session_best_survival[_cause]) must survive across every
+    respawn this run -- unlike game_fish/game_shark_hits/game_horror_hits, which
+    _game_begin() legitimately zeroes at the start of each new life."""
+
+    def _quiet(self):
+        st = _reset_anim()
+        st.initialized = True
+        st.last_tick = 0.0
+        for a in ("last_spawn", "last_bird_spawn", "last_cloud_spawn", "last_monster_spawn"):
+            setattr(st, a, 1e9)
+        return st
+
+    def _enter_game(self, st):
+        st.game_key("right")
+        bd._wave_grid(80, 0.0, n_rows=5)
+        return int(st.boat_manual)
+
+    def test_fresh_state_has_zeroed_session_stats(self):
+        st = _reset_anim()
+        assert st.session_total_fish == 0
+        assert st.session_shark_deaths == 0
+        assert st.session_horror_deaths == 0
+        assert st.session_best_survival == 0.0
+        assert st.session_best_survival_cause == ""
+
+    def test_shark_deaths_accumulate_across_several_respawns(self):
+        st = self._quiet()
+        for _ in range(3):
+            bc = self._enter_game(st)
+            st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+            bd._wave_grid(80, 0.1, n_rows=5)
+            assert st.crashed_until > 0
+            # Respawn: jump past the crash timer, then arrow-key back in (this is
+            # exactly the _game_begin() call the bug report says wrongly wiped the
+            # per-life counters on every respawn -- session totals must not follow).
+            bd._wave_grid(80, 0.1 + bd._GAME_CRASH_S + 0.5, n_rows=5)
+            assert not st.game_on
+        assert st.session_shark_deaths == 3
+        assert st.session_horror_deaths == 0
+        # The per-life counter, by contrast, IS reset by the next _game_begin() and
+        # reflects only the most recent (post-respawn) life, not the running total.
+        assert st.game_shark_hits <= 1
+
+    def test_horror_deaths_accumulate_across_several_respawns(self):
+        st = self._quiet()
+        char, cols, color = bd._MONSTER_TYPES[0]
+        for _ in range(2):
+            bc = self._enter_game(st)
+            st.monsters.append(bd._WaveCreature(char, cols, color, float(bc), 4.0, 4.0,
+                                                0.0, 0.0, 0.0, 0.0))
+            bd._wave_grid(80, 0.1, n_rows=5)
+            assert st.crashed_until > 0
+            bd._wave_grid(80, 0.1 + bd._GAME_CRASH_S + 0.5, n_rows=5)
+        assert st.session_horror_deaths == 2
+        assert st.session_shark_deaths == 0
+
+    def test_mixed_deaths_accumulate_independently(self):
+        st = self._quiet()
+        char, cols, color = bd._MONSTER_TYPES[0]
+        # Life 1: shark.
+        bc = self._enter_game(st)
+        st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        bd._wave_grid(80, 0.1 + bd._GAME_CRASH_S + 0.5, n_rows=5)
+        st.creatures = []            # the dead shark doesn't vanish on its own -- clear it so
+        st.monsters = []             # life 2 isn't ALSO wrecked by the same leftover shark
+        # Life 2: horror.
+        bc = self._enter_game(st)
+        st.monsters.append(bd._WaveCreature(char, cols, color, float(bc), 4.0, 4.0,
+                                            0.0, 0.0, 0.0, 0.0))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        bd._wave_grid(80, 0.1 + bd._GAME_CRASH_S + 0.5, n_rows=5)
+        assert st.session_shark_deaths == 1
+        assert st.session_horror_deaths == 1
+
+    def test_fish_caught_accumulate_across_respawns(self):
+        st = self._quiet()
+        for _ in range(2):
+            bc = self._enter_game(st)
+            st.game_key("down")
+            bd._wave_grid(80, 0.1, n_rows=5)
+            boat_row = min(int(_surf_at(bc, 0.1)), 3)
+            hook_row = boat_row + st.line_len
+            st.creatures.append(_creature("🐟", x=float(bc + 1), y=float(hook_row)))
+            bd._wave_grid(80, 0.1, n_rows=5)
+            # End this life by quitting (no death) so the next iteration can re-enter.
+            st.game_key("quit")
+            bd._wave_grid(80, 0.2, n_rows=5)
+        assert st.session_total_fish == 2
+
+    def test_best_survival_picks_the_max_and_records_its_cause(self):
+        # NOTE: _enter_game() always arms the life at elapsed=0.0 (it hardcodes that
+        # in its own _wave_grid call), so each life's timeline restarts at 0 rather
+        # than accumulating real wall-clock time across respawns. To exercise a
+        # "longer" life without walking the wave-phase clock forward by several real
+        # seconds (which would also shift the boat/creature collision geometry
+        # unpredictably), backdate game_t0 directly -- only the elapsed-vs-game_t0
+        # delta at the moment of death matters for survival-duration bookkeeping.
+        st = self._quiet()
+        char, cols, color = bd._MONSTER_TYPES[0]
+
+        # Life 1: shark, short life (0.1s).
+        bc = self._enter_game(st)
+        st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.crashed_until > 0 and st.death_cause == "shark"
+        assert st.session_best_survival == 0.1
+        assert st.session_best_survival_cause == "shark"
+        bd._wave_grid(80, 0.1 + bd._GAME_CRASH_S + 0.5, n_rows=5)
+        st.creatures = []
+        st.monsters = []
+
+        # Life 2: horror, backdated to a 5.1s life -- must become the new best.
+        bc2 = self._enter_game(st)
+        st.game_t0 -= 5.0
+        st.monsters.append(bd._WaveCreature(char, cols, color, float(bc2), 4.0, 4.0,
+                                            0.0, 0.0, 0.0, 0.0))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.crashed_until > 0 and st.death_cause == "horror"
+        assert st.session_best_survival == 5.1
+        assert st.session_best_survival_cause == "horror"
+        bd._wave_grid(80, 0.1 + bd._GAME_CRASH_S + 0.5, n_rows=5)
+        st.creatures = []
+        st.monsters = []
+
+        # Life 3: shark, but shorter (0.05s) than the recorded horror best -- must
+        # NOT overwrite it.
+        bc3 = self._enter_game(st)
+        st.creatures.append(_creature("🦈", x=float(bc3), y=2.5, color=250))
+        bd._wave_grid(80, 0.05, n_rows=5)
+        assert st.crashed_until > 0 and st.death_cause == "shark"
+        assert st.session_best_survival == 5.1                 # unchanged, still the horror life
+        assert st.session_best_survival_cause == "horror"
+
+    def test_quit_while_alive_is_eligible_for_best_survival_tagged_quit(self):
+        st = self._quiet()
+        self._enter_game(st)
+        bd._wave_grid(80, 3.0, n_rows=5)            # alive 3s, no death
+        st.game_key("quit")
+        bd._wave_grid(80, 3.1, n_rows=5)
+        assert not st.game_on
+        assert st.session_best_survival == 3.1
+        assert st.session_best_survival_cause == "quit"
+        assert st.session_shark_deaths == 0 and st.session_horror_deaths == 0
+
+    def test_quit_during_respawn_countdown_does_not_double_record(self):
+        """Quitting mid-death-countdown (already wrecked) must not re-record the life
+        a second time under cause="quit" -- the crash itself already recorded it."""
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        assert st.crashed_until > 0
+        assert st.session_best_survival_cause == "shark"
+        best_before = st.session_best_survival
+        st.game_key("quit")                          # quit while still in the crash countdown
+        bd._wave_grid(80, 0.15, n_rows=5)
+        assert not st.game_on
+        assert st.session_best_survival == best_before
+        assert st.session_best_survival_cause == "shark"   # not overwritten to "quit"
+        assert st.session_shark_deaths == 1                # not double-counted
+
+    def test_game_hud_surfaces_session_best_survival_while_playing(self):
+        st = self._quiet()
+        self._enter_game(st)
+        st.session_best_survival = 42.0
+        st.session_best_survival_cause = "shark"
+        hud = st.game_hud()
+        assert "best:42s" in hud
+
+    def test_game_hud_death_banner_surfaces_session_totals(self):
+        st = self._quiet()
+        bc = self._enter_game(st)
+        st.creatures.append(_creature("🦈", x=float(bc), y=2.5, color=250))
+        bd._wave_grid(80, 0.1, n_rows=5)
+        hud = st.game_hud()
+        assert "session sharks:1" in hud
+        assert "horrors:0" in hud
+        assert "best:" in hud
 
 
 class TestDeepLurker:
@@ -1180,6 +1637,12 @@ class TestFooterResizeScrollsRatherThanErases:
         return disp, writes
 
     def test_resize_grow_scrolls_via_newlines_not_erase(self, tmp_path, monkeypatch):
+        # Isolate from the wall-clock settle requirement (_RESIZE_SETTLE_SEC) added
+        # alongside the tick-count debounce -- this test's own purpose is the tick-count
+        # mechanics/row-clearing/print-ordering, exercised here with no real elapsed time
+        # between synchronous _draw_footer() calls; the settle-time behavior itself is
+        # covered separately by TestFooterResizeSettleTime.
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
         from fillet.batch_display import FOOTER_HEIGHT
 
         disp, writes = self._make_disp(tmp_path)
@@ -1224,6 +1687,12 @@ class TestFooterResizeScrollsRatherThanErases:
         assert all(w == "\n" for w in writes[park_idx + 1:park_idx + 1 + FOOTER_HEIGHT])
 
     def test_resize_shrink_scrolls_via_newlines_not_erase(self, tmp_path, monkeypatch):
+        # Isolate from the wall-clock settle requirement (_RESIZE_SETTLE_SEC) added
+        # alongside the tick-count debounce -- this test's own purpose is the tick-count
+        # mechanics/row-clearing/print-ordering, exercised here with no real elapsed time
+        # between synchronous _draw_footer() calls; the settle-time behavior itself is
+        # covered separately by TestFooterResizeSettleTime.
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
         from fillet.batch_display import FOOTER_HEIGHT
 
         disp, writes = self._make_disp(tmp_path)
@@ -1335,6 +1804,12 @@ class TestFooterResizeDebounce:
         )
 
     def test_sustained_resize_confirms_on_third_tick(self, tmp_path, monkeypatch):
+        # Isolate from the wall-clock settle requirement (_RESIZE_SETTLE_SEC) added
+        # alongside the tick-count debounce -- this test's own purpose is the tick-count
+        # mechanics/row-clearing/print-ordering, exercised here with no real elapsed time
+        # between synchronous _draw_footer() calls; the settle-time behavior itself is
+        # covered separately by TestFooterResizeSettleTime.
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
         disp, writes = self._make_disp(tmp_path)
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
         disp._draw_footer()
@@ -1368,6 +1843,144 @@ class TestFooterResizeDebounce:
             assert disp._scroll_bottom == 32, (
                 f"non-repeating sizes must never confirm, even after {len(sizes)} ticks"
             )
+
+
+class TestFooterResizeSettleTime:
+    """Live-reported recurrence (solo resize test, 2026-07-17): the project lead
+    resized his terminal twice in one session -- the FIRST resize was clean, but
+    the SECOND left footer glyphs stuck in the plain scrolling region even though
+    the tick-count debounce (_RESIZE_CONFIRM_TICKS) had "confirmed" it. Tick count
+    alone bounds how many _draw_footer() *calls* agree, not how much real
+    wall-clock time has passed -- and _draw_footer() also fires directly from
+    event-driven call sites (sample_starting/sample_done/...), which can occur in
+    a rapid burst milliseconds apart. A resize can be "confirmed" by tick count
+    before the terminal/multiplexer (`screen` does its own internal reflow) has
+    actually finished repainting itself to match the new size, so writes issued
+    against the just-read geometry land against a moving target. Fix: require
+    _RESIZE_SETTLE_SEC of real elapsed time since the candidate size was first
+    sighted, IN ADDITION to _RESIZE_CONFIRM_TICKS, before acting on it."""
+
+    def _make_disp(self, tmp_path):
+        from fillet.batch_display import LiveBatchDisplay
+
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        writes: list = []
+        disp._tty_out = type("FakeTTY", (), {
+            "write": lambda self, s: writes.append(s),
+            "flush": lambda self: None,
+        })()
+        return disp, writes
+
+    def test_tick_count_alone_does_not_confirm_before_settle_time_elapses(self, tmp_path, monkeypatch):
+        import fillet.batch_display as bd
+
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 5.0)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+
+        fake_now = [1000.0]
+        monkeypatch.setattr(bd.time, "monotonic", lambda: fake_now[0])
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
+        # 3 ticks (>= _RESIZE_CONFIRM_TICKS), but with NO elapsed wall-clock time
+        # between them -- must not confirm despite satisfying the tick count.
+        for _ in range(5):
+            disp._draw_footer()
+            assert disp._scroll_bottom == 32, (
+                "must not confirm a resize on tick count alone before "
+                "_RESIZE_SETTLE_SEC of real time has passed"
+            )
+
+    def test_confirms_once_both_tick_count_and_settle_time_are_satisfied(self, tmp_path, monkeypatch):
+        import fillet.batch_display as bd
+
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 1.0)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+
+        fake_now = [2000.0]
+        monkeypatch.setattr(bd.time, "monotonic", lambda: fake_now[0])
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
+        disp._draw_footer()   # 1st sighting
+        assert disp._scroll_bottom == 32
+        fake_now[0] += 0.1
+        disp._draw_footer()   # 2nd sighting, tick count satisfied but not settle time
+        assert disp._scroll_bottom == 32, (
+            "tick count reaching _RESIZE_CONFIRM_TICKS must not be enough on its own"
+        )
+        fake_now[0] += 2.0     # now past _RESIZE_SETTLE_SEC as well
+        disp._draw_footer()
+        assert disp._scroll_bottom == 52, (
+            "once BOTH the tick count and the settle time are satisfied, the "
+            "resize must be confirmed"
+        )
+
+    def test_a_new_candidate_size_resets_the_settle_clock(self, tmp_path, monkeypatch):
+        """Flapping between two different candidate sizes must not let an old
+        candidate's elapsed time carry over to a different new size."""
+        import fillet.batch_display as bd
+
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 1.0)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+
+        fake_now = [3000.0]
+        monkeypatch.setattr(bd.time, "monotonic", lambda: fake_now[0])
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
+        disp._draw_footer()
+        fake_now[0] += 2.0  # plenty of settle time for THIS candidate, had it stuck around
+
+        # A different candidate size appears -- must restart both the tick count
+        # and the settle clock, not inherit the 2.0s already elapsed above (which
+        # was for a DIFFERENT candidate, (100, 60), not this one).
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 70))
+        disp._draw_footer()   # 1st sighting of (100, 70) -- resets the clock
+        disp._draw_footer()   # 2nd sighting, still no elapsed time added
+        assert disp._scroll_bottom == 32, (
+            "must not confirm a brand-new candidate size just because a "
+            "DIFFERENT candidate's settle clock had already expired earlier"
+        )
+
+    def test_confirmed_resize_forces_a_full_row_clear_not_an_incremental_patch(self, tmp_path, monkeypatch):
+        """Per the project lead's explicit request: don't incrementally patch/
+        reflow the existing footer in place on a confirmed resize -- make it
+        fully disappear and redraw fresh. Every row of the NEW footer frame
+        must get an unconditional bare '\\033[2K' clear immediately before its
+        real content is written, not just a content-level rewrite that trusts
+        ljust(w) padding to already be safe."""
+        import fillet.batch_display as bd
+        from fillet.batch_display import FOOTER_HEIGHT
+
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (40, 40))  # narrow: no wave panel
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (40, 60))
+        disp._draw_footer()
+        disp._draw_footer()
+        writes.clear()
+        disp._draw_footer()  # confirmed on this tick
+        assert disp._scroll_bottom == 52
+
+        bare_clears = {
+            int(w.split(";")[0][2:]) for w in writes
+            if w.count("\033") == 2 and w.endswith("\033[2K")
+        }
+        new_footer_rows = set(range(53, 53 + FOOTER_HEIGHT))
+        assert new_footer_rows.issubset(bare_clears), (
+            f"every row of the freshly-confirmed footer frame must get an "
+            f"explicit bare clear before its content is (re)written, not an "
+            f"incremental patch: expected {sorted(new_footer_rows)} subset of "
+            f"{sorted(bare_clears)}"
+        )
 
 
 class TestResizeNoticePrintOrdering:
@@ -1413,6 +2026,12 @@ class TestResizeNoticePrintOrdering:
         return disp, events
 
     def test_notice_fires_after_tty_flush_not_before_the_geometry_writes(self, monkeypatch):
+        # Isolate from the wall-clock settle requirement (_RESIZE_SETTLE_SEC) added
+        # alongside the tick-count debounce -- this test's own purpose is the tick-count
+        # mechanics/row-clearing/print-ordering, exercised here with no real elapsed time
+        # between synchronous _draw_footer() calls; the settle-time behavior itself is
+        # covered separately by TestFooterResizeSettleTime.
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
         disp, events = self._make_disp(monkeypatch)
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
         disp._draw_footer()  # establish initial geometry: scroll_bottom = 32
@@ -1444,6 +2063,12 @@ class TestResizeNoticePrintOrdering:
         )
 
     def test_notice_text_has_correct_plain_integer_geometry(self, monkeypatch):
+        # Isolate from the wall-clock settle requirement (_RESIZE_SETTLE_SEC) added
+        # alongside the tick-count debounce -- this test's own purpose is the tick-count
+        # mechanics/row-clearing/print-ordering, exercised here with no real elapsed time
+        # between synchronous _draw_footer() calls; the settle-time behavior itself is
+        # covered separately by TestFooterResizeSettleTime.
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
         disp, events = self._make_disp(monkeypatch)
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
         disp._draw_footer()
@@ -1694,3 +2319,196 @@ class TestTerminalSizeRejectsTinyReadings:
         disp._terminal_size()
 
         assert disp._had_real_size is False
+
+
+class TestStopTeardownLeavesNoStaleFooterContent:
+    """Live-reported recurrence (screenshot, 2026-07-16/17): several lines in a
+    completed batch's terminal output showed TWO unrelated fragments glued
+    together mid-word with no space/newline, e.g.
+    "Stats:    .../batch_stats.tsvcomplete  [00:08:52]" -- a static print()
+    from print_batch_summary()/run_batch_pipeline() (which never erases-to-EOL)
+    landing on a terminal row that still held trailing characters from the
+    LIVE footer's last-rendered frame, because that row's OLD content was
+    WIDER/TALLER than what stop()'s teardown re-wrote there.
+
+    Root cause: stop() used to (a) trust self._scroll_bottom -- the last
+    CONFIRMED geometry from _draw_footer()'s own resize debounce, which can
+    lag the terminal's actual current size by several redraw ticks -- to
+    compute where to park the cursor for its single scroll-triggering "\\n",
+    and (b) rely entirely on that "\\n" happening to trigger a real scroll,
+    with no explicit per-row erase of its own (unlike _draw_footer()'s
+    confirmed-resize path, which already needs exactly this kind of
+    belt-and-suspenders clearing -- see TestFooterResizeScrollsRatherThanErases
+    above). Fix: force a full (non-differential) redraw + explicit erase-to-
+    EOL on every row for the final draw, then re-measure the terminal FRESH
+    (bypassing the debounce) and explicitly \\033[2K every row the footer
+    could have touched -- covering both a larger stale OLD frame and a
+    geometry read that drifted since the last confirmed tick."""
+
+    def _make_disp(self, n_samples=2):
+        disp = bd.LiveBatchDisplay(n_samples=n_samples, global_total=n_samples, verbose=True)
+        disp._is_tty = True
+        writes: list = []
+
+        class FakeTTY:
+            def write(self, s):
+                writes.append(s)
+
+            def flush(self):
+                pass
+
+        disp._tty_out = FakeTTY()
+        disp._owns_tty = False  # don't try to .close() the fake
+        disp._thread = None      # no real bg thread in these unit tests
+        return disp, writes
+
+    def _bare_clears(self, writes):
+        """Row numbers that got an unconditional '\\033[{row};1H\\033[2K' write
+        with nothing else appended (the force-full/defensive-clear signature,
+        as opposed to a clear immediately followed by real row content)."""
+        return {
+            int(w.split(";")[0][2:]) for w in writes
+            if w.count("\033") == 2 and w.endswith("\033[2K")
+        }
+
+    def test_force_full_clears_every_row_even_when_content_is_unchanged(self, monkeypatch):
+        disp, writes = self._make_disp()
+        # Narrower than _WAVE_W + 20 so the animated (time-varying) wave panel
+        # is excluded from the footer content -- otherwise every row would
+        # legitimately differ tick-to-tick regardless of this fix, making the
+        # "unchanged content" premise below untestable.
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (40, 40))
+
+        # Establish geometry + an initial full frame.
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+        assert disp._last_lines  # a frame was cached
+
+        # The final, force_full draw must explicitly clear every one of the
+        # FOOTER_HEIGHT rows, regardless of whether the differential cache
+        # would otherwise consider that row's content unchanged.
+        writes.clear()
+        disp.stop()
+        bare = self._bare_clears(writes)
+        expected_rows = set(range(33, 33 + bd.FOOTER_HEIGHT))
+        assert expected_rows.issubset(bare), (
+            f"stop() must unconditionally erase every footer row it could have "
+            f"touched, even when the differential cache thinks content is "
+            f"unchanged: expected at least {sorted(expected_rows)}, got {sorted(bare)}"
+        )
+
+    def test_stop_clears_down_to_the_actual_current_bottom_after_an_unconfirmed_grow(self, monkeypatch):
+        """A resize that happened but was never confirmed live (only ever
+        sighted once or twice -- fewer than _RESIZE_CONFIRM_TICKS) leaves
+        self._scroll_bottom stale. stop() must still reach every row down to
+        the terminal's ACTUAL current size, not just the stale tracked one."""
+        disp, writes = self._make_disp()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 32
+
+        # Terminal grew to 60 rows, but this is the FIRST time stop() (or any
+        # further _draw_footer tick) sees it -- far short of confirming a live
+        # resize. self._scroll_bottom is still 32 at this point.
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
+        writes.clear()
+        disp.stop()
+
+        bare = self._bare_clears(writes)
+        assert max(bare) >= 60, (
+            f"stop() must clear all the way down to the terminal's real current "
+            f"last row (60), not stop at the stale scroll_bottom+FOOTER_HEIGHT "
+            f"(40): cleared rows went up to {max(bare) if bare else None}"
+        )
+
+    def test_stop_clears_the_old_larger_footprint_after_an_unconfirmed_shrink(self, monkeypatch):
+        """Symmetric case: terminal shrank but the shrink was never confirmed
+        live either. The stale (larger) footer footprint from before the
+        shrink is exactly where old, wider content could still be sitting --
+        stop() must clear at least that far even though the terminal is now
+        smaller."""
+        disp, writes = self._make_disp()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 52
+
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        writes.clear()
+        disp.stop()
+
+        bare = self._bare_clears(writes)
+        assert max(bare) >= 60, (
+            f"stop() must still clear the OLD (larger, pre-shrink) footer "
+            f"footprint up to row 60 -- that's exactly where stale wider "
+            f"content from before the shrink could be sitting: cleared rows "
+            f"went up to {max(bare) if bare else None}"
+        )
+
+    def test_stop_erases_to_end_of_screen_after_parking_the_cursor(self, monkeypatch):
+        disp, writes = self._make_disp()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+
+        writes.clear()
+        disp.stop()
+
+        assert "\033[r" in writes, "must reset the scroll region to full-screen"
+        park_and_erase = "\033[40;1H\033[J\n"
+        assert park_and_erase in writes, (
+            f"must park at the real last row and erase-to-end-of-screen from "
+            f"there as a final, geometry-independent safety net before the "
+            f"trailing newline scroll: {writes!r}"
+        )
+        assert "\033[?25h" in writes, "must restore the cursor"
+
+    def test_stop_join_uses_a_generous_timeout(self, monkeypatch):
+        disp, _writes = self._make_disp()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+
+        class FakeThread:
+            def __init__(self):
+                self.joined_with = None
+
+            def join(self, timeout=None):
+                self.joined_with = timeout
+
+            def is_alive(self):
+                return False
+
+        disp._thread = FakeThread()
+        disp.stop()
+
+        assert disp._thread.joined_with is not None and disp._thread.joined_with >= 5, (
+            f"join timeout must be a generous margin (>= 5s) above the redraw "
+            f"loop's own ~0.5s tick interval, not the original 3s: "
+            f"{disp._thread.joined_with!r}"
+        )
+
+    def test_stop_warns_if_the_redraw_thread_never_actually_stopped(self, monkeypatch):
+        disp, _writes = self._make_disp()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+
+        class StuckThread:
+            def join(self, timeout=None):
+                pass  # simulates a join() that timed out without the thread exiting
+
+            def is_alive(self):
+                return True
+
+        disp._thread = StuckThread()
+
+        warnings: list = []
+        monkeypatch.setattr(
+            bd.sys, "stderr",
+            type("FakeStderr", (), {"write": lambda self, s: warnings.append(s), "flush": lambda self: None})(),
+        )
+
+        disp.stop()
+
+        joined_text = "".join(warnings)
+        assert "did not stop" in joined_text, (
+            "stop() must surface a visible warning when the redraw thread is "
+            "still alive after the join timeout, since that's exactly the "
+            "precondition for a stale-footer/static-print race -- silently "
+            f"proceeding would hide it: {warnings!r}"
+        )

@@ -45,6 +45,19 @@ FOOTER_HEIGHT = 8  # lines: top sep + 5 wave-augmented rows (label/bars/res/chec
 # change (e.g. multi-attach flapping), which 2 consecutive ticks wasn't always
 # enough to filter out.
 _RESIZE_CONFIRM_TICKS = 3
+# Minimum WALL-CLOCK time (seconds) a candidate new size must have been pending
+# before it's acted on, IN ADDITION TO _RESIZE_CONFIRM_TICKS -- a tick count
+# alone doesn't bound real elapsed time, since _draw_footer() also fires
+# directly from event-driven call sites (sample_starting/sample_done/...) that
+# can occur in a rapid burst, not just from the ~2s-interval bg thread. Gives
+# the terminal/multiplexer (`screen` reflows its own internal buffer on
+# resize, which can measurably lag the SIGWINCH/ioctl-visible size change)
+# a moment to actually finish repainting itself before this code starts
+# issuing absolute-cursor writes against the new geometry -- live-reported
+# (solo resize test, 2026-07-17): a SECOND resize in one session left footer
+# glyphs stuck in the plain scrolling region even though the tick-count
+# debounce alone had "confirmed" it.
+_RESIZE_SETTLE_SEC = 1.0
 # Below this row count, a terminal-size reading is treated as untrustworthy for
 # establishing footer geometry, even when the OS query itself succeeds -- see
 # _terminal_size()'s docstring. Covers `screen`'s own small pre-attach default
@@ -158,7 +171,9 @@ _GAME_HORROR_RISE_ACCEL = 0.8   # per-sec easing of the horror's OWN depth towar
                                 # hunting (and back toward the sea floor once out of range) -- without
                                 # this it stays pinned to the very bottom, where an adjacent-CELL crash
                                 # check (see _game_collisions) could never actually reach the boat.
-_GAME_CRASH_S          = 5.0    # a wrecked boat sits this long (with a countdown), then respawns
+_GAME_CRASH_S          = 10.0   # a wrecked boat sits this long (with a countdown), then respawns --
+                                # raised from 5.0 (2026-07-16): give enough time to actually read
+                                # the flashing death banner + session stats before it clears.
 _GAME_THROW_COOLDOWN_S = 2.0    # min seconds between fish throws
 _GAME_THROW_UP         = 2.6    # initial lob velocity (rows/s) applied UPWARD, so bait arcs
 _GAME_THROW_HSPEED     = 7.0    # horizontal throw speed (cols/s), toward the nearest threat
@@ -170,6 +185,36 @@ _GAME_DEATH_MSG        = {"shark":  "SHARK ATTACK!",
                           "horror": "CONSUMED BY AN ELDRITCH HORROR!"}
 _HOOKABLE_FISH         = frozenset({"🐟", "🐠"})   # what the hook can actually land
 _HOOKABLE_DANGER       = frozenset({"🦈"})          # hooking one of these wrecks the boat instead
+
+# ── Thrown-fish lure: real chase-and-dive instead of instant resolution ────────
+# A predator (shark/horror) OR a dolphin can "claim" an unclaimed thrown bait once
+# it's close enough to notice it, then visibly chases it down, "catches" it (the
+# decoy rides just above it, still flashing red), and dives straight down off the
+# bottom of the screen. While chasing/diving, that creature is narratively out of
+# the hunt -- collision/hook-bite checks against the boat must skip it entirely
+# for the whole chase-to-exit duration (see the `chasing_bait`/`diving` flags on
+# `_WaveCreature`, and the guards in `_game_collisions` + the hook-bite checks in
+# `_wave_grid`). Dolphins reuse the exact same mechanic for a THEFT rather than a
+# kill-threat being diverted (Feature 3): they compete with the player's own
+# throw, so a dolphin can steal the bait before the real predator reaches it.
+_DOLPHIN_CHAR         = "🐬"     # the dolphin's sprite char, shared with _CREATURE_TYPES/_JUMP_CHANCE
+_LURE_TRIGGER_RADIUS  = 9.0      # cols: a predator/dolphin this close to an unclaimed bait notices it
+_LURE_CATCH_DIST      = 1.5      # cols: how close a chaser must close to actually seize the bait
+_LURE_CHASE_SPEED     = 8.0      # cols/s -- capped pursuit speed while closing on a claimed bait
+_LURE_DIVE_SPEED      = 6.0      # rows/s -- straight-down exit speed once the decoy is caught
+_LURE_ATTACH_DY       = -0.6     # rows: the caught decoy rides just above its carrier during the dive
+
+# ── Dolphins: a distinct nuisance, not a kill-threat (Feature 3) ───────────────
+# While the player is actively fishing, a dolphin lingers near the boat instead of
+# just drifting past like an ordinary ambient creature, and occasionally "eats" a
+# nearby ambient fish (a cosmetic nuisance, approximated probabilistically rather
+# than an exact per-fish collision check). Dolphins never wreck the boat -- see
+# `_game_collisions`, which only ever considers `_PREDATORS` and `state.monsters`.
+_DOLPHIN_LINGER_RADIUS = 10.0    # cols: how close a dolphin tries to stay to the boat while lingering
+_DOLPHIN_LINGER_ACCEL  = 1.0     # per-sec easing toward the linger-target velocity
+_DOLPHIN_EAT_RADIUS    = 4.0     # cols: a lingering dolphin can snack on ambient fish this close
+_DOLPHIN_EAT_CHANCE    = 0.02    # per-frame chance it actually does, per nearby fish (keeps this a
+                                 # rare, cosmetic nuisance, not an instant vacuum)
 
 # The minigame HUD replaces the footer's normal RAM/CPU row (row 5) with plain,
 # uncoloured text -- easy to miss that the footer changed mode at all, and the
@@ -241,6 +286,8 @@ class _WaveCreature:
         "y_phase", "y_amp", "y_freq",
         "jumping", "jump_vy",
         "diving", "dive_speed",
+        "chasing_bait", "lure_bait",
+        "chased_by", "bait_kind",
     )
 
     def __init__(
@@ -262,8 +309,21 @@ class _WaveCreature:
         self.y_freq  = float(y_freq)
         self.jumping   = False
         self.jump_vy   = 0.0     # rows/sec during jump arc (negative = upward)
-        self.diving    = False
-        self.dive_speed = 0.0
+        self.diving    = False   # CHASER side: caught the bait, now diving straight down to exit
+        self.dive_speed = 0.0    # CHASER side: rows/sec while diving
+
+        # Lure-chase state (Feature 2/3). CHASER fields (a predator or dolphin that
+        # may claim a thrown bait): `chasing_bait` is True while closing in on
+        # `lure_bait` (before it's actually caught); `diving` (above) takes over once
+        # caught. BAIT fields (the thrown fish itself): `chased_by` is the specific
+        # creature that claimed it (None = still free-flying/unclaimed), and
+        # `bait_kind` records whether that claim is a real predator being lured away
+        # ("shark"/"horror") or a dolphin theft ("dolphin") -- resolved once the
+        # chaser finishes its dive, to credit the right counter.
+        self.chasing_bait = False
+        self.lure_bait: Optional["_WaveCreature"] = None
+        self.chased_by: Optional["_WaveCreature"] = None
+        self.bait_kind = ""
 
 
 class _WaveAnimState:
@@ -297,11 +357,25 @@ class _WaveAnimState:
         self.bait: List[_WaveCreature] = []  # thrown fish (dead-bait projectiles)
         self.throw_ready_at = 0.0          # elapsed when a throw is available again
         self.game_lured = 0                # predators lured away with thrown fish
+        self.game_dolphin_thefts = 0       # fish stolen by a dolphin this life (Feature 3)
         self.last_dir = 1                  # last steer direction (+1 right / -1 left) → throw arc
         self.game_spawn_n = 0              # creature spawns since the game began (early = fish)
         self._game_dx = 0                  # queued horizontal moves from the input layer
         self._game_throw = False           # queued request to throw a fish
         self._game_quit = False            # queued request to leave game mode
+
+        # Session-cumulative minigame stats: total across EVERY life played this whole
+        # `fillet batch` process, never reset by a respawn. Unlike game_fish/game_shark_hits/
+        # game_horror_hits above (which _game_begin() zeroes at the start of each new life,
+        # for the live per-life HUD), these are only ever set here at process start and then
+        # only incremented/updated by the actual scoring/death logic -- _game_begin() and
+        # _game_end() must never touch them.
+        self.session_total_fish = 0            # fish landed across every life this run
+        self.session_shark_deaths = 0          # total shark deaths across every life this run
+        self.session_horror_deaths = 0         # total horror deaths across every life this run
+        self.session_best_survival = 0.0       # longest single-life survival (seconds) this run
+        self.session_best_survival_cause = ""  # "shark" / "horror" / "quit" for that best life
+        self.session_dolphin_thefts = 0        # total fish stolen by dolphins across every life this run
 
         # Fishing line: 0 = raised/stowed; N = hook sits N rows below the boat.
         # Only the hook's own cell (the line's tip) can land a fish or bite something
@@ -327,7 +401,19 @@ class _WaveAnimState:
             self._game_quit = True
 
     def game_hud(self) -> str:
-        """One-line HUD (emoji-free so it never disturbs the wave-panel alignment)."""
+        """One-line HUD (emoji-free so it never disturbs the wave-panel alignment).
+
+        Both branches below also surface the SESSION-cumulative best-survival time
+        (never reset by a respawn) alongside the per-life counters. Deliberately no
+        emoji here even though the plain-text figures grew: this row is padded via
+        _with_wave()'s `left[:left_w].ljust(left_w)`, which counts raw Python
+        characters, not terminal display columns -- a double-width emoji character
+        would silently throw that fixed-width math off by one column per glyph and
+        desync this row from the wave panel appended right after it. The fuller
+        session recap (session shark/horror totals, with icons) lives in the
+        end-of-run print_batch_summary() instead, which is plain sequential
+        print()s with no such fixed-width column budget to protect.
+        """
         if not (self.game_on or self.crashed_until):
             return ""
         if self.crashed_until:                 # death banner + respawn countdown
@@ -335,12 +421,16 @@ class _WaveAnimState:
             msg = _GAME_DEATH_MSG.get(self.death_cause, "WRECKED!")
             return (f"  >>> {msg}   respawning in {secs}s ...   "
                     f"fish:{self.game_fish}  sharks:{self.game_shark_hits}  "
-                    f"horrors:{self.game_horror_hits}")
+                    f"horrors:{self.game_horror_hits}"
+                    f"  |  session sharks:{self.session_shark_deaths}"
+                    f" horrors:{self.session_horror_deaths}"
+                    f"  best:{self.session_best_survival:.0f}s")
         alive = max(0.0, self.last_elapsed - self.game_t0)
         cd = "" if (self.last_elapsed >= self.throw_ready_at and self.game_fish > 0) else "  (reloading)"
         # Counters first so they are never clipped by the wave panel; controls hint last.
         return (f"  MINIGAME  fish:{self.game_fish}  alive:{alive:.0f}s  "
                 f"sharks:{self.game_shark_hits}  horrors:{self.game_horror_hits}{cd}"
+                f"  best:{self.session_best_survival:.0f}s"
                 f"   ↓/↑=line  space=throw  q=quit")
 
     def game_hud_color(self) -> Optional[int]:
@@ -371,6 +461,7 @@ def _game_begin(state: "_WaveAnimState", elapsed: float, auto_col: int) -> None:
     state.game_shark_hits = 0
     state.game_horror_hits = 0
     state.game_lured = 0
+    state.game_dolphin_thefts = 0
     state.crashed_until = 0.0
     state.death_cause = ""
     state.bait = []
@@ -389,6 +480,28 @@ def _game_end(state: "_WaveAnimState") -> None:
     state.line_len = 0
 
 
+def _game_record_life_end(state: "_WaveAnimState", elapsed: float, cause: str) -> None:
+    """Update the SESSION-cumulative stats when a life ends -- a shark/horror kill or a
+    voluntary quit while still alive. Called once per life-ending event, from each of the
+    three places a life can end: the two crash sites (_game_collisions' overlap check, and
+    _wave_grid's hook-based shark/horror bite) and _game_step's quit-while-alive branch.
+
+    Deliberately NOT called from (or folded into) _game_begin()/_game_end() -- those reset
+    only the PER-LIFE counters (game_fish/game_shark_hits/game_horror_hits) that the live
+    in-play HUD needs zeroed at the start of each new life. This function instead updates
+    the separate session_* fields that must accumulate across every life this whole
+    `fillet batch` process, so a respawn (or a fresh quit-and-resume) never wipes them.
+    """
+    if cause == "shark":
+        state.session_shark_deaths += 1
+    elif cause == "horror":
+        state.session_horror_deaths += 1
+    survival = max(0.0, elapsed - state.game_t0)
+    if survival > state.session_best_survival:
+        state.session_best_survival = survival
+        state.session_best_survival_cause = cause
+
+
 def _game_throw_fish(state: "_WaveAnimState", elapsed: float, boat_col: int, boat_row: int) -> None:
     """Throw a fish (costs 1 caught fish; on cooldown) toward the nearest threat as bait."""
     if (not state.game_on or state.crashed_until
@@ -396,7 +509,10 @@ def _game_throw_fish(state: "_WaveAnimState", elapsed: float, boat_col: int, boa
         return
     state.game_fish -= 1                                   # can't go below 0 (guarded above)
     state.throw_ready_at = elapsed + _GAME_THROW_COOLDOWN_S
-    threats = [c.x for c in state.creatures if c.char in _PREDATORS]
+    # Aim toward the nearest thing that could plausibly claim the bait -- a real
+    # threat (shark/horror) OR a dolphin (Feature 3: throwing at a lingering
+    # dolphin with no shark/horror around should still send it away).
+    threats = [c.x for c in state.creatures if c.char in _PREDATORS or c.char == _DOLPHIN_CHAR]
     threats += [m.x for m in state.monsters]
     direction = 1
     if threats:
@@ -422,6 +538,15 @@ def _game_step(state: "_WaveAnimState", elapsed: float, width: int, auto_col: in
     state._game_dx = 0
     if state._game_quit:
         state._game_quit = False
+        if state.game_on and not state.crashed_until:
+            # Quitting mid-life (not mid-death-countdown) still ends a real life the
+            # player survived all the way to -- eligible for the session best-survival
+            # record just like a shark/horror kill, tagged "quit" so the eventual
+            # recap can say "your longest life ended because you quit, not because
+            # you died." (A quit during the post-crash respawn countdown does NOT
+            # re-record anything here -- that life's stats were already captured by
+            # the crash itself.)
+            _game_record_life_end(state, elapsed, "quit")
         _game_end(state)
     # Respawn: a wreck returns the animation to normal after its timer.
     if state.crashed_until and elapsed >= state.crashed_until:
@@ -492,6 +617,11 @@ def _game_collisions(state: "_WaveAnimState", elapsed: float, boat_col: int, boa
     a predator/horror many rows away (e.g. a horror looming at the sea floor while the
     boat rides the surface) could previously wreck the boat purely from column alignment,
     reading to the player as "caught from several spaces away."
+
+    A predator/horror currently chasing or diving with a thrown-fish decoy (see the
+    lure mechanic near `_bait_candidates`/`_advance_lure`) is EXCLUDED from this check
+    entirely, even if its chase/dive path happens to cross the boat's own cell -- it's
+    narratively preoccupied with the decoy, not hunting the player.
     """
     if not state.game_on or state.crashed_until:
         return
@@ -508,8 +638,10 @@ def _game_collisions(state: "_WaveAnimState", elapsed: float, boat_col: int, boa
         return (b0 - e1) <= 1 and vx > 0          # to the LEFT, ≤1 away AND moving right, into the boat
 
     shark = any(_strikes(c.x, c.cols, c.vx, c.y)
-                for c in state.creatures if c.char in _PREDATORS)
-    horror = any(_strikes(m.x, m.cols, m.vx, m.y) for m in state.monsters)
+                for c in state.creatures
+                if c.char in _PREDATORS and not (c.chasing_bait or c.diving))
+    horror = any(_strikes(m.x, m.cols, m.vx, m.y)
+                 for m in state.monsters if not (m.chasing_bait or m.diving))
     if shark or horror:
         state.crashed_until = elapsed + _GAME_CRASH_S
         if horror:                                     # horror takes precedence for the banner
@@ -518,6 +650,77 @@ def _game_collisions(state: "_WaveAnimState", elapsed: float, boat_col: int, boa
         elif shark:
             state.game_shark_hits += 1
             state.death_cause = "shark"
+        _game_record_life_end(state, elapsed, state.death_cause)
+
+
+def _dolphin_linger(c: "_WaveCreature", boat_col: int, dt: float) -> None:
+    """While the player is actively fishing, a dolphin gently orbits near the boat
+    instead of just drifting past like an ordinary ambient creature (Feature 3):
+    it eases toward the boat once it strays more than `_DOLPHIN_LINGER_RADIUS`
+    away, and loiters with a gentle back-and-forth once it's close.  Purely a
+    horizontal-velocity nudge -- the caller still applies `c.x += c.vx * dt` and
+    the usual vertical bob afterward."""
+    dx = boat_col - c.x
+    if abs(dx) > _DOLPHIN_LINGER_RADIUS:
+        target_vx = math.copysign(2.0, dx)      # swim back toward the boat's neighbourhood
+    else:
+        target_vx = 1.0 if int(c.y_phase) % 2 == 0 else -1.0   # loiter: gentle back-and-forth
+    c.vx += (target_vx - c.vx) * min(1.0, _DOLPHIN_LINGER_ACCEL * dt)
+
+
+def _bait_candidates(state: "_WaveAnimState") -> List[Tuple[str, "_WaveCreature"]]:
+    """('shark' | 'horror' | 'dolphin', creature) for every predator, horror, or
+    dolphin that isn't already busy chasing/carrying another bait -- the pool of
+    things that can newly claim an unclaimed thrown fish this frame."""
+    out: List[Tuple[str, "_WaveCreature"]] = []
+    for c in state.creatures:
+        if c.chasing_bait or c.diving:
+            continue
+        if c.char in _PREDATORS:
+            out.append(("shark", c))
+        elif c.char == _DOLPHIN_CHAR:
+            out.append(("dolphin", c))
+    for m in state.monsters:
+        if m.chasing_bait or m.diving:
+            continue
+        out.append(("horror", m))
+    return out
+
+
+def _advance_lure(entity: "_WaveCreature", dt: float, n_rows: int) -> None:
+    """Advance one frame of a chaser's lure-chase or dive-out (Feature 2/3).
+
+    Chase phase (`chasing_bait`): steer toward the claimed bait's live position at
+    a capped speed; once within `_LURE_CATCH_DIST` it "catches" the decoy and
+    switches to the dive phase.  Dive phase (`diving`): drop straight down at
+    `_LURE_DIVE_SPEED`, dragging the decoy along just above it (still flashing
+    red, per its own render treatment) until it exits off the bottom of the
+    screen -- the caller is responsible for noticing `entity.y > n_rows + 1` and
+    removing both the chaser and its bait.
+    """
+    bait = entity.lure_bait
+    if entity.chasing_bait:
+        if bait is None:
+            entity.chasing_bait = False        # defensive: nothing to chase after all
+            return
+        dx, dy = bait.x - entity.x, bait.y - entity.y
+        dist = math.hypot(dx, dy)
+        if dist <= _LURE_CATCH_DIST:
+            entity.chasing_bait = False
+            entity.diving = True
+            entity.dive_speed = _LURE_DIVE_SPEED
+            entity.vx = 0.0
+            entity.vy = entity.dive_speed
+        else:
+            entity.vx = _LURE_CHASE_SPEED * dx / dist
+            entity.x += entity.vx * dt
+            entity.y += (_LURE_CHASE_SPEED * dy / dist) * dt
+        return
+    if entity.diving:
+        entity.y += entity.dive_speed * dt
+        if bait is not None:
+            bait.x = entity.x                   # decoy rides along with its carrier,
+            bait.y = entity.y + _LURE_ATTACH_DY  # just above it, all the way out
 
 
 def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
@@ -605,6 +808,16 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     # ── Update creatures ──────────────────────────────────────────────────────
     live: List[_WaveCreature] = []
     for c in state.creatures:
+        if c.chasing_bait or c.diving:
+            # Mid lure-chase or dive-out (Feature 2/3): its position is driven
+            # entirely by _advance_lure() below, not the normal swim/bob logic --
+            # and it must never be culled by the ordinary off-screen-x check
+            # below either, since a dive exits via the BOTTOM of the panel, not
+            # an edge. It's removed explicitly once the dive finishes.
+            live.append(c)
+            continue
+        if state.game_on and c.char == _DOLPHIN_CHAR:
+            _dolphin_linger(c, boat_col, dt)
         c.x       += c.vx * dt
         c.y_phase += c.y_freq * dt
 
@@ -662,13 +875,23 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     # The boat only lands FISH (🐟/🐠) it passes over — dolphins, octopuses and even
     # sharks slip beneath the hull untouched.  Sharks still hunt any prey they overlap.
     boat0, boat1 = float(boat_col), float(boat_col + 2)
-    shark_spans = [(c.x, c.x + c.cols) for c in state.creatures if c.char in _PREDATORS]
+    shark_spans = [(c.x, c.x + c.cols) for c in state.creatures
+                   if c.char in _PREDATORS and not (c.chasing_bait or c.diving)]
+    # Lingering dolphins are a nuisance, not a killer (Feature 3): occasionally
+    # snack on nearby ambient fish -- a probabilistic approximation (not an exact
+    # per-fish collision check) so it reads as "dolphins keep picking off fish"
+    # rather than an instant vacuum around every dolphin on screen.
+    dolphin_xs = [c.x for c in state.creatures
+                  if c.char == _DOLPHIN_CHAR and not (c.chasing_bait or c.diving)]
 
     boat_landed = False        # land at most one fish per frame (ambient mode only)
     survivors: List[_WaveCreature] = []
     for c in state.creatures:
         if c.char in _PREDATORS:
             survivors.append(c)
+            continue
+        if c.chasing_bait or c.diving:
+            survivors.append(c)            # mid lure-chase/theft -- untouched by ambient eating
             continue
         cx0, cx1 = c.x, c.x + c.cols
         if (not state.game_on and not boat_landed and not state.crashed_until
@@ -685,6 +908,10 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
             continue                          # a fish the boat lands (one per frame)
         if any(px0 < cx1 and px1 > cx0 for px0, px1 in shark_spans):
             continue                          # eaten by a shark (fish or dolphin)
+        if (c.char in _BIRD_PREY and dolphin_xs
+                and any(abs(dx - c.x) <= _DOLPHIN_EAT_RADIUS for dx in dolphin_xs)
+                and _random.random() < _DOLPHIN_EAT_CHANCE):
+            continue                          # snacked on by a lingering dolphin
         survivors.append(c)                   # everything else swims on past the boat
     state.creatures = survivors
 
@@ -703,6 +930,12 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     # ── Update the deep lurker (drifts its patch; stalks the boat once it strays near) ──
     live_monsters: List[_WaveCreature] = []
     for m in state.monsters:
+        if m.chasing_bait or m.diving:
+            # Mid lure-chase or dive-out (Feature 2): driven by _advance_lure()
+            # below, not the normal hunt/rise logic -- and never culled by the
+            # ordinary off-screen-x check here (a dive exits via the bottom).
+            live_monsters.append(m)
+            continue
         hunting = False
         if state.game_on and not state.crashed_until:
             dxb = boat_col - m.x
@@ -725,36 +958,81 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
             live_monsters.append(m)
     state.monsters = live_monsters
 
-    # Minigame: thrown-fish bait flies out and lures a shark/horror away (resolved BEFORE
-    # the crash check, so a last-second throw can save you), then the crash check runs.
+    # Minigame: thrown-fish bait -- real chase-and-dive lure mechanic (Feature 2/3).
+    # An unclaimed bait flies its normal ballistic arc; the CLOSEST unclaimed shark,
+    # horror, or dolphin within `_LURE_TRIGGER_RADIUS` claims it (a dolphin can beat
+    # a real predator to the bait -- see `_bait_candidates`, checked closest-first).
+    # Once claimed, the chaser visibly closes in on the bait (`_advance_lure`'s chase
+    # phase) rather than resolving instantly, then "catches" it and dives straight
+    # down off the bottom of the screen with the still-flashing decoy attached. This
+    # is resolved BEFORE the crash check below, so a last-second throw can still save
+    # you (predator claims + starts chasing = no longer a boat threat this frame).
     if state.bait:
         live_bait: List[_WaveCreature] = []
         for bf in state.bait:
+            if bf.chased_by is not None:
+                # Already claimed: its position is driven entirely by the chaser's
+                # own _advance_lure() call below (chase-steer, then attached during
+                # the dive) -- just keep it around until that chaser is done with it.
+                live_bait.append(bf)
+                continue
             bf.vy += _GAME_GRAVITY * dt               # gravity arcs the lob back down
             bf.x  += bf.vx * dt
             bf.y  += bf.vy * dt
-            bx0, bx1 = bf.x, bf.x + bf.cols
-            lured = False
-            kept: List[_WaveCreature] = []
-            for c in state.creatures:
-                if not lured and c.char in _PREDATORS and c.x < bx1 and c.x + c.cols > bx0:
-                    lured = True                      # shark diverts to the bait and leaves
-                    continue
-                kept.append(c)
-            state.creatures = kept
-            if not lured and state.monsters:
-                kept_m: List[_WaveCreature] = []
-                for m in state.monsters:
-                    if not lured and m.x < bx1 and m.x + m.cols > bx0:
-                        lured = True                  # horror lured back to the deep
-                        continue
-                    kept_m.append(m)
-                state.monsters = kept_m
-            if lured:
-                state.game_lured += 1
-            elif -(bf.cols + 4) < bf.x < width + 4 and bf.y < n_rows + 1:
-                live_bait.append(bf)                  # still arcing; culled once it sinks away
+            best_kind, best_c, best_d = None, None, None
+            for kind, cand in _bait_candidates(state):
+                d = math.hypot(cand.x - bf.x, cand.y - bf.y)
+                if d <= _LURE_TRIGGER_RADIUS and (best_d is None or d < best_d):
+                    best_kind, best_c, best_d = kind, cand, d
+            if best_c is not None:
+                best_c.chasing_bait = True
+                best_c.lure_bait = bf
+                bf.chased_by = best_c
+                bf.bait_kind = best_kind
+                bf.vx = 0.0                           # claimed: no longer a free ballistic arc
+                bf.vy = 0.0
+                live_bait.append(bf)
+                continue
+            if -(bf.cols + 4) < bf.x < width + 4 and bf.y < n_rows + 1:
+                live_bait.append(bf)                  # still arcing, unclaimed; culled once it sinks
         state.bait = live_bait
+
+    # Advance every in-progress chase/dive (shared by the predator-lure and
+    # dolphin-theft mechanics) and settle any that just finished exiting off the
+    # bottom of the screen -- crediting the right counter (a real predator lured
+    # away vs. a dolphin theft) and removing the chaser + its attached bait.
+    if any(c.chasing_bait or c.diving for c in state.creatures):
+        finished: List[_WaveCreature] = []
+        for c in state.creatures:
+            if c.chasing_bait or c.diving:
+                _advance_lure(c, dt, n_rows)
+                if c.diving and c.y > n_rows + 1:
+                    finished.append(c)
+        if finished:
+            for c in finished:
+                bait = c.lure_bait
+                if bait is not None and bait in state.bait:
+                    state.bait.remove(bait)
+                if bait is not None and bait.bait_kind == "dolphin":
+                    state.game_dolphin_thefts += 1
+                    state.session_dolphin_thefts += 1
+                else:
+                    state.game_lured += 1
+            state.creatures = [c for c in state.creatures if c not in finished]
+    if any(m.chasing_bait or m.diving for m in state.monsters):
+        finished_m: List[_WaveCreature] = []
+        for m in state.monsters:
+            if m.chasing_bait or m.diving:
+                _advance_lure(m, dt, n_rows)
+                if m.diving and m.y > n_rows + 1:
+                    finished_m.append(m)
+        if finished_m:
+            for m in finished_m:
+                bait = m.lure_bait
+                if bait is not None and bait in state.bait:
+                    state.bait.remove(bait)
+                state.game_lured += 1          # a horror is never a dolphin theft -- always a real lure
+            state.monsters = [m for m in state.monsters if m not in finished_m]
 
     # Minigame: the fishing line. ↓/↑ (queued as _game_line_dy) reel it down/up by one
     # row per press; only the HOOK's own cell (the line's tip, one row past boat_row +
@@ -778,13 +1056,18 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
             if hooked_fish is not None:
                 state.creatures.remove(hooked_fish)
                 state.game_fish += 1
+                state.session_total_fish += 1
                 state.catch_marks.append((hooked_fish.x, hook_row, elapsed + _CATCH_FLASH_S))
                 text, color = _SCORE_FLASH_CATCH
                 state.score_flashes.append((text, color, elapsed + _SCORE_FLASH_S))
             else:
-                hooked_shark = any(c.char in _HOOKABLE_DANGER and _at_hook(c.x, c.cols, c.y)
+                # A shark/horror mid lure-chase or dive-out (Feature 2) is preoccupied
+                # with the decoy, not hunting -- it can't bite the hook either.
+                hooked_shark = any(c.char in _HOOKABLE_DANGER and not (c.chasing_bait or c.diving)
+                                   and _at_hook(c.x, c.cols, c.y)
                                    for c in state.creatures)
-                hooked_horror = any(_at_hook(m.x, m.cols, m.y) for m in state.monsters)
+                hooked_horror = any(not (m.chasing_bait or m.diving) and _at_hook(m.x, m.cols, m.y)
+                                     for m in state.monsters)
                 if hooked_shark or hooked_horror:
                     state.crashed_until = elapsed + _GAME_CRASH_S
                     state.line_len = 0
@@ -794,6 +1077,7 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
                     else:
                         state.game_shark_hits += 1
                         state.death_cause = "shark"
+                    _game_record_life_end(state, elapsed, state.death_cause)
     else:
         state.line_len = 0
         state._game_line_dy = 0
@@ -2344,6 +2628,32 @@ def print_batch_summary(
     print(f"        File → Export publication figure  (in the GUI)")
     print(f"        Or: fillet plot <library.fillet> --format pdf")
 
+    # ── Hidden wave-footer minigame recap ───────────────────────────────────────
+    # Only shown if the player actually played this run (never touched the arrow
+    # keys → every session_* stat stays at its zeroed __init__ default) -- no point
+    # cluttering the report for the common case of nobody finding/using the game.
+    if (_wave_anim.session_total_fish > 0 or _wave_anim.session_shark_deaths > 0
+            or _wave_anim.session_horror_deaths > 0 or _wave_anim.session_dolphin_thefts > 0):
+        print()
+        print("  Wave-footer minigame")
+        print("  " + sep_l[2:])
+        # Icon legend so the sprites in the live footer actually mean something --
+        # the horror icon here (🦑) is the same glyph _MONSTER_TYPES[0] renders on
+        # screen, not an invented one (the abyssal octopus 🐙 is the rarer variant).
+        print("  Legend:  🐟 fish   🦈 shark   🦑 eldritch horror   🐬 dolphin (fish thief)")
+        cause_label = {
+            "shark": "shark attack",
+            "horror": "eldritch horror",
+            "quit": "quit (no death)",
+        }.get(_wave_anim.session_best_survival_cause,
+              _wave_anim.session_best_survival_cause or "n/a")
+        print(f"  🐟 Fish caught (total):        {_wave_anim.session_total_fish}")
+        print(f"  🦈 Shark deaths (total):       {_wave_anim.session_shark_deaths}")
+        print(f"  🦑 Eldritch horror deaths:     {_wave_anim.session_horror_deaths}")
+        print(f"  🐬 Dolphin thefts (fish stolen): {_wave_anim.session_dolphin_thefts}")
+        print(f"  ⛵ Longest life this run:      "
+              f"{_wave_anim.session_best_survival:.0f}s  ({cause_label})")
+
     print()
     print(sep_d)
     print(flush=True)
@@ -2420,6 +2730,23 @@ class LiveBatchDisplay:
         # spurious flicker doesn't.
         self._pending_size: Optional[Tuple[int, int]] = None
         self._pending_count: int = 0
+        # Wall-clock timestamp (time.monotonic()) of the first tick that sighted
+        # the CURRENT self._pending_size candidate. _RESIZE_CONFIRM_TICKS alone
+        # only guarantees N consecutive _draw_footer() *calls* agree -- it says
+        # nothing about elapsed real time, and _draw_footer() is also invoked
+        # directly (not just from the ~2s-interval bg thread) from event-driven
+        # call sites (sample_starting/sample_done/set_phase/...), which can fire
+        # in a rapid burst milliseconds apart. Live-reported (solo resize test,
+        # 2026-07-17): a SECOND resize in the same session left footer glyphs
+        # stuck in the plain scrolling region even though the first resize was
+        # clean -- consistent with acting on a just-read new size before the
+        # terminal/multiplexer (`screen` in particular does its own internal
+        # reflow) had actually finished repainting itself to match it, so our
+        # own absolute-cursor writes landed against geometry that was about to
+        # be stomped on by the terminal's own delayed catch-up repaint. Requiring
+        # a minimum elapsed time (_RESIZE_SETTLE_SEC), in addition to the tick
+        # count, before ever acting on a resize gives that repaint time to finish.
+        self._pending_size_first_seen: float = 0.0
         # True once _terminal_size() has obtained an actual tty/stdout reading at
         # least once THIS call; see _terminal_size()'s docstring. Defaults True so
         # tests that monkeypatch _terminal_size() wholesale (bypassing the real
@@ -2504,16 +2831,61 @@ class LiveBatchDisplay:
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread:
-            self._thread.join(timeout=3)
+            # 3s was the original timeout; bumped to 5s as cheap insurance (the
+            # bg thread polls _stop_event every 0.05-0.2s per _bg_thread, so it
+            # should always exit almost immediately -- but if this timeout is
+            # ever hit under load/lock contention, a redraw could theoretically
+            # still be mid-write when the teardown below runs). Surfacing it
+            # rather than silently proceeding, since a hung redraw thread here
+            # is exactly the pre-condition for the static-print splicing this
+            # method's teardown sequence below is hardened against.
+            self._thread.join(timeout=5)
+            if self._thread.is_alive():
+                print("  [tui] warning: footer redraw thread did not stop within "
+                      "5s of the batch finishing -- tearing down anyway, but "
+                      "stale footer content may briefly overlap the final summary",
+                      file=sys.stderr, flush=True)
         self._restore_input()
         if self._is_tty:
-            # Final footer draw then restore full scroll region + cursor
             with self._lock:
-                self._draw_footer(final=True)
-            self._tty_out.write("\033[r")           # reset scroll region
-            self._tty_out.write(f"\033[{self._scroll_bottom + FOOTER_HEIGHT};1H\n")
-            self._tty_out.write("\033[?25h")        # restore cursor
-            self._tty_out.flush()
+                # force_full=True: unconditionally re-clear-and-rewrite every
+                # footer row rather than trusting the differential-update cache
+                # (see _draw_footer's own comment) -- this is the ONE draw whose
+                # output has to be trustworthy regardless of whatever geometry/
+                # width assumptions held during the live run, since the very
+                # next thing that happens once this method returns is plain,
+                # unsynchronized print() calls (print_batch_summary et al.) that
+                # never erase-to-EOL and assume a blank terminal below them.
+                self._draw_footer(final=True, force_full=True)
+                # Re-measure the terminal FRESH rather than trusting
+                # self._scroll_bottom, which is only updated once a resize has
+                # been confirmed across _RESIZE_CONFIRM_TICKS consecutive ticks
+                # (see _draw_footer's debounce) and so can lag the terminal's
+                # actual current size by several redraw intervals. Computing the
+                # final cursor row from a stale value risks landing somewhere
+                # that isn't really the last row, in which case the "\n" below
+                # would just move the cursor down normally instead of scrolling
+                # the footer's own rows out of the way.
+                _w, _rows = self._terminal_size()
+                _last_row = max(_rows, self._scroll_bottom + FOOTER_HEIGHT) if self._had_real_size \
+                    else (self._scroll_bottom + FOOTER_HEIGHT)
+                self._tty_out.write("\033[r")           # reset scroll region to full screen
+                # Belt-and-suspenders: explicitly erase every row this footer
+                # could ever have occupied, one row at a time, regardless of
+                # whether the scroll triggered by the trailing "\n" below lands
+                # exactly where expected -- this doesn't depend on correctly
+                # modeling scroll-region/resize timing at all, unlike the "\n"
+                # scroll trick alone (which is all this teardown used to do).
+                for _row in range(self._scroll_bottom + 1, _last_row + 1):
+                    self._tty_out.write(f"\033[{_row};1H\033[2K")
+                # Park at the final row, erase anything at/after it too (covers
+                # a terminal that grew since self._scroll_bottom was last
+                # confirmed, so _last_row's own row wasn't included in the
+                # per-row loop above), then advance one line and restore the
+                # cursor.
+                self._tty_out.write(f"\033[{_last_row};1H\033[J\n")
+                self._tty_out.write("\033[?25h")        # restore cursor
+                self._tty_out.flush()
         elif self._verbose:
             self._print_fallback()
         # Close /dev/tty if we opened it
@@ -2842,7 +3214,7 @@ class LiveBatchDisplay:
 
     # ── Footer rendering ──────────────────────────────────────────────────────
 
-    def _draw_footer(self, final: bool = False) -> None:
+    def _draw_footer(self, final: bool = False, force_full: bool = False) -> None:
         if not self._is_tty:
             return
         w, rows = self._terminal_size()
@@ -2858,19 +3230,24 @@ class LiveBatchDisplay:
         scroll_bottom = max(10, rows - FOOTER_HEIGHT)
 
         # Debounce: a change from the current geometry must be seen on
-        # _RESIZE_CONFIRM_TICKS consecutive ticks before it's acted on (see
-        # _pending_size's docstring in __init__). Not the first-ever call
-        # (self._scroll_bottom == 0) -- that one must always establish geometry
-        # immediately.
+        # _RESIZE_CONFIRM_TICKS consecutive ticks, AND have been pending for at
+        # least _RESIZE_SETTLE_SEC of real wall-clock time, before it's acted on
+        # (see _pending_size's / _pending_size_first_seen's docstrings in
+        # __init__ and _RESIZE_SETTLE_SEC's docstring above). Not the
+        # first-ever call (self._scroll_bottom == 0) -- that one must always
+        # establish geometry immediately.
         is_first_call = self._scroll_bottom == 0
         size_changed = scroll_bottom != self._scroll_bottom or w != self._last_w
         if size_changed and not is_first_call:
+            now_mono = time.monotonic()
             if self._pending_size == (w, rows):
                 self._pending_count += 1
             else:
                 self._pending_size = (w, rows)
                 self._pending_count = 1
-            if self._pending_count >= _RESIZE_CONFIRM_TICKS:
+                self._pending_size_first_seen = now_mono
+            _settled = (now_mono - self._pending_size_first_seen) >= _RESIZE_SETTLE_SEC
+            if self._pending_count >= _RESIZE_CONFIRM_TICKS and _settled:
                 self._pending_size = None
                 self._pending_count = 0
                 # confirmed -- act on it below
@@ -2897,7 +3274,16 @@ class LiveBatchDisplay:
         # plain newlines. That's a genuine scroll, not an erase -- whatever was on
         # screen, footer or real log, moves safely into scrollback, and the freed rows
         # are guaranteed blank without ever having to identify what used to be there.
-        if scroll_bottom != self._scroll_bottom or w != self._last_w:
+        # Captured before self._scroll_bottom/_last_w are overwritten below --
+        # used to force a full clear-then-redraw of every footer row further
+        # down, rather than trusting the differential cache (which _last_lines
+        # = [] already biases toward a full rewrite of CONTENT, but not an
+        # explicit erase-to-EOL of each row first -- see force_full's own
+        # docstring on the per-row loop below for why that extra guarantee
+        # matters specifically on a just-confirmed resize, not only at
+        # stop()'s teardown).
+        just_resized = scroll_bottom != self._scroll_bottom or w != self._last_w
+        if just_resized:
             old_bottom = self._scroll_bottom
             old_w = self._last_w
             self._scroll_bottom = scroll_bottom
@@ -2968,11 +3354,28 @@ class LiveBatchDisplay:
         # before writing, since their raw string length includes escape sequences and
         # can't be padded to terminal width with ljust().  Plain lines use padded
         # overwrite to avoid the erase flash.
+        #
+        # force_full=True (used by stop()'s final teardown draw, and forced on
+        # here for a just-confirmed resize) bypasses the differential cache
+        # entirely AND explicitly erases-to-end-of-line before writing every
+        # row, even plain ones whose ljust(w) padding would normally be trusted
+        # to cover stale content on its own -- that trust only holds if `w`
+        # here is identical to whatever width was in effect when the OLD
+        # content on that row was written. A just-confirmed resize is exactly
+        # the case where that can't be assumed: the terminal/multiplexer may
+        # still be finishing its own internal reflow (see _RESIZE_SETTLE_SEC's
+        # docstring), so "make the footer fully disappear, then redraw fresh"
+        # -- an explicit erase on every row, not an incremental patch relying
+        # on content happening to differ -- is the requested, defensible
+        # behavior rather than trusting the scroll+clear above alone.
+        force_full = force_full or just_resized
         for i, line in enumerate(lines):
             has_ansi = "\033[" in line
-            changed = (i >= len(self._last_lines) or self._last_lines[i] != line)
+            changed = force_full or (i >= len(self._last_lines) or self._last_lines[i] != line)
             if changed or has_ansi:
                 row = scroll_bottom + 1 + i
+                if force_full and not has_ansi:
+                    self._tty_out.write(f"\033[{row};1H\033[2K")
                 if has_ansi:
                     self._tty_out.write(f"\033[{row};1H\033[2K{line}\033[0m")
                 else:
