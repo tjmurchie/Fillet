@@ -47,6 +47,28 @@ _RANK_LEVEL: Dict[str, int] = {
     "phylum": 23, "kingdom": 26, "superkingdom": 27,
 }
 
+# Rank-group tiers for the per-read hit-diversity rank-promotion mechanism
+# (RelicLCAClassifier._compute_diversity_boosts / _walk_tree). Mirrors the
+# family/order rank-vocabulary groups used elsewhere in this module
+# (summarize_assignments's local _FAM_RANKS/_ORD_RANKS) so "family" and
+# "order" tiers correctly absorb subfamily/suborder/etc rather than treating
+# them as unranked and falling through to a coarser tier.
+_HIT_DIVERSITY_GENUS_RANKS: List[str] = ["genus"]
+_HIT_DIVERSITY_FAMILY_RANKS: List[str] = ["family", "superfamily"]
+_HIT_DIVERSITY_ORDER_RANKS: List[str] = ["order", "suborder", "infraorder", "superorder"]
+_HIT_DIVERSITY_CLASS_RANKS: List[str] = ["class"]
+
+# Numeric _RANK_LEVEL cutoff for each tier (the coarsest level within the
+# tier's own rank group) -- used by _walk_tree to decide whether a given
+# descent step is "at this tier or finer" and should therefore receive that
+# tier's boost.  Ranks not present in _RANK_LEVEL (e.g. suborder, superfamily)
+# don't contribute a cutoff value directly; _effective_rank_level() resolves
+# them to the nearest coarser ancestor rank that IS in _RANK_LEVEL before
+# comparing against these cutoffs.
+_HIT_DIVERSITY_GENUS_LEVEL_CUTOFF = max(_RANK_LEVEL.get(r, -1) for r in _HIT_DIVERSITY_GENUS_RANKS)
+_HIT_DIVERSITY_FAMILY_LEVEL_CUTOFF = max(_RANK_LEVEL.get(r, -1) for r in _HIT_DIVERSITY_FAMILY_RANKS)
+_HIT_DIVERSITY_ORDER_LEVEL_CUTOFF = max(_RANK_LEVEL.get(r, -1) for r in _HIT_DIVERSITY_ORDER_RANKS)
+
 # NCBI superkingdom / kingdom anchor taxids for per-taxon filter dispatch.
 # These match the same constants in builddb.py — kept separate to avoid a
 # circular import between the two modules.
@@ -160,7 +182,16 @@ class ReadAssignment:
     # True when the best-scoring hit for this read is a known barcode locus (rbcL, matK, etc.).
     is_barcode_dominant: bool = False
     # Barcode locus type of the best-scoring hit (e.g. "rbcL"), or "" if not a barcode locus.
+    # May also be a real gene name resolved from a whole-genome reference's named
+    # gene-locus interval (e.g. "cytb") rather than only a standalone barcode-locus
+    # accession -- see GeneLocusIndex.locus_for_hit() in io.py.
     locus_type: str = ""
+    # The best-scoring hit's barcode_weight (Hit.barcode_weight -- the same downweight factor
+    # actually used in scoring, AFTER any multi-locus-corroboration relaxation), carried through
+    # purely for reporting (supplementary_report.py's per-taxon "supporting loci" breakdown).
+    # Reporting-only: nothing reads this field for scoring, so its addition cannot perturb any
+    # existing classification behavior.
+    best_barcode_weight: float = 1.0
 
 
 @dataclass
@@ -290,6 +321,13 @@ class TaxonSummary:
     # Near 0 → reads align to diverse genomic regions (genuine TP signature).
     # Near 1 → reads almost exclusively hit conserved barcode markers (cross-family FP risk).
     barcode_fraction: float = 0.0
+    # Per-taxon "supporting loci" breakdown, JSON-encoded: {label: {"reads": N, "mean_weight": W}},
+    # scoped to direct reads (same convention as barcode_fraction/direct_conflicted_fraction above).
+    # ``label`` is the real gene name when known (e.g. "cytb", "16S_rRNA", "rbcL"), or
+    # "genomic" for hits with no locus classification at all.
+    # ``mean_weight`` is the mean best_barcode_weight (post-relaxation) of direct reads in that
+    # bucket -- purely descriptive; nothing in scoring reads this field back.
+    locus_breakdown_json: str = "{}"
     # Weighted mean uniqueness of hits classified to this taxon (posterior-weighted across reads).
     # Near 0 → assignments dominated by conserved-locus hits (FP risk, likely plant cp gene FP).
     # Near 1 → reads aligning to unique genomic regions (genuine TP signature).
@@ -359,6 +397,27 @@ def _safe_int(x: object, default: int = 0) -> int:
         return int(float(x))
     except Exception:
         return default
+
+
+def _locus_report_label(locus_type: str) -> str:
+    """Map a raw ``ReadAssignment.locus_type``/``Hit.locus_type`` string to the
+    display label used by the supplementary report's "supporting loci"
+    breakdown (see ``TaxonSummary.locus_breakdown_json``).
+
+    - ``""`` (no locus classification at all) -> "genomic"
+    - ``"cons:ACCESSION:run_id"`` -> "unnamed conserved region": legacy label
+      for a since-reverted anonymous-conserved-run id. No current code path
+      produces this locus_type anymore, but the branch is kept (harmlessly
+      dead) in case an old on-disk index/report still carries one.
+    - anything else (a real locus name, whether from BarcodeIndex's
+      whole-accession classification or GeneLocusIndex's alignment-based
+      naming, e.g. "cytb", "16S_rRNA", "rbcL") -> returned unchanged
+    """
+    if not locus_type:
+        return "genomic"
+    if locus_type.startswith("cons:"):
+        return "unnamed conserved region"
+    return locus_type
 
 
 def _bare_accession(subject_id: str) -> str:
@@ -515,7 +574,7 @@ class RelicLCAClassifier:
         reference_metadata: Optional[Dict[str, Dict[str, str]]] = None,
         uniqueness_index=None,
         barcode_index=None,
-        conserved_run_index=None,
+        gene_locus_index=None,
     ):
         self.taxonomy = taxonomy
         self.cfg = config
@@ -523,29 +582,11 @@ class RelicLCAClassifier:
         self.reference_metadata = reference_metadata or {}
         self._uniqueness_index = uniqueness_index
         self._barcode_index = barcode_index
-        # Conserved-run index (per-hit locus identity for whole-genome references
-        # via genus-rank UniqWeight conserved-region coordinates -- the "magnet
-        # reference" fix). Reuses the SAME connection as uniqueness_index (the
-        # conserved_runs table lives in the uniqueness .db) rather than requiring
-        # a separate discovery/CLI path -- every existing call site that already
-        # passes uniqueness_index gets this capability automatically. Gracefully
-        # degrades to "no runs known" (available=False) for a legacy single-rank
-        # index, or when uniqueness_index is None, or when an explicit override
-        # is passed in directly (e.g. for tests).
-        if conserved_run_index is not None:
-            self._conserved_run_index = conserved_run_index
-        elif uniqueness_index is not None:
-            from .io import ConservedRunIndex
-            self._conserved_run_index = ConservedRunIndex(uniqueness_index)
-        else:
-            self._conserved_run_index = None
-        # Detected once (not per-hit) so _apply_uniqueness_weights can skip the
-        # genus-rank lookup entirely for a legacy/single-rank index.
-        if uniqueness_index is not None:
-            from .builddb import uniqueness_index_has_genus_rank
-            self._uniqueness_has_genus_rank = uniqueness_index_has_genus_rank(uniqueness_index)
-        else:
-            self._uniqueness_has_genus_rank = False
+        # Gene-locus index (per-hit locus identity for whole-genome references,
+        # resolved via sequence-homology alignment against barcode-classified
+        # exemplars -- see GeneLocusIndex in io.py). None when no
+        # ``<prefix>.gene_loci.tsv`` sidecar was discovered/passed in.
+        self._gene_locus_index = gene_locus_index
         self._cache_config()
 
     def _cache_config(self) -> None:
@@ -677,6 +718,16 @@ class RelicLCAClassifier:
         # Hit-diversity boost: raise walk-tree thresholds when candidates span many classes.
         self._hit_diversity_alpha       = float(w.get("hit_diversity_alpha", 0.10))
         self._hit_diversity_min_classes = int(w.get("hit_diversity_min_classes", 1))
+        # Per-read rank-promotion generalization of the mechanism above: same formula,
+        # but keyed on the read's OWN candidate hits' genus/family/order-rank ancestor
+        # spread (anc_map, recomputed fresh for every read) rather than class. All three
+        # default to 0.0 (inert) -- see [weights] in default_config.toml for rationale.
+        self._hit_diversity_alpha_genus   = float(w.get("hit_diversity_alpha_genus", 0.0))
+        self._hit_diversity_min_genera    = int(w.get("hit_diversity_min_genera", 1))
+        self._hit_diversity_alpha_family  = float(w.get("hit_diversity_alpha_family", 0.0))
+        self._hit_diversity_min_families  = int(w.get("hit_diversity_min_families", 1))
+        self._hit_diversity_alpha_order   = float(w.get("hit_diversity_alpha_order", 0.0))
+        self._hit_diversity_min_orders    = int(w.get("hit_diversity_min_orders", 1))
         v = self.cfg.get("viewer", {})
         self._max_detail_hits           = int(v.get("max_alignment_hits_per_read", 80))
         d = self.cfg.get("damage", {})
@@ -879,19 +930,10 @@ class RelicLCAClassifier:
         return corrected_matches / aln_len * 100.0
 
     def _apply_uniqueness_weights(self, hits: List[Hit]) -> None:
-        """Set h.uniqueness_weight (and, when available, h.genus_uniqueness_weight)
-        for each hit using the loaded uniqueness index.
+        """Set h.uniqueness_weight for each hit using the loaded uniqueness index.
 
         No-op when no index is loaded (weights remain 1.0).  Uses the per-50bp-window
         mean uniqueness for the [sstart, send] interval of each hit.
-
-        ``h.uniqueness_weight`` is ALWAYS the order-rank score, computed exactly as
-        before genus-rank scoring existed — this is load-bearing for
-        authenticity_spokes.py's mean_hit_uniqueness spoke, which must not change
-        meaning or values. ``h.genus_uniqueness_weight`` is a SEPARATE, additive
-        signal (only populated when a dual-rank index is loaded; stays at the
-        neutral default 1.0 otherwise) that _base_score folds in alongside it — see
-        _base_score for why genus rank is not simply multiplied on top of order rank.
         """
         if self._uniqueness_index is None:
             return
@@ -901,16 +943,10 @@ class RelicLCAClassifier:
                 # The index is keyed by the bare accession; subject_id carries the
                 # "|taxid:NNN" header suffix, which must be stripped or the lookup
                 # misses and every hit defaults to 1.0 (the pre-fix silent failure).
-                acc = _bare_accession(h.subject_id)
                 h.uniqueness_weight = lookup_uniqueness(
-                    self._uniqueness_index, acc, h.sstart, h.send,
+                    self._uniqueness_index, _bare_accession(h.subject_id),
+                    h.sstart, h.send,
                 )
-                # getattr-guarded: some tests construct via __new__() and only ever set
-                # _uniqueness_index directly, bypassing __init__ (and this cached flag).
-                if getattr(self, "_uniqueness_has_genus_rank", False):
-                    h.genus_uniqueness_weight = lookup_uniqueness(
-                        self._uniqueness_index, acc, h.sstart, h.send, rank="genus",
-                    )
 
     def _size_scaled_barcode_weight(self, locus: str, ref_length: int) -> float:
         """Interpolate barcode weight between the fragment floor and full-length ceiling.
@@ -935,17 +971,17 @@ class RelicLCAClassifier:
     ) -> None:
         """Set h.barcode_weight / h.locus_type for hits that match a known barcode locus.
 
-        No-op when neither a BarcodeIndex nor a ConservedRunIndex is loaded (weights
-        remain 1.0). Extracts the bare accession from ``h.subject_id`` (strips
-        ``|taxid:...`` suffix) and checks against the (whole-accession) BarcodeIndex
-        first; if that accession is not a standalone barcode-classified sequence
-        (e.g. it's a "complete genome"-titled whole mitogenome, invisible to the
-        title-based classifier), falls back to intersecting the hit's own subject
-        coordinates against that accession's conserved runs (from the genus-rank
-        UniqWeight pass — see ConservedRunIndex) — this is what lets a read that
-        stacks on the cytb/16S/COI region INSIDE a whole mitogenome still be
-        recognized as single-conserved-locus evidence, without broadly down-
-        weighting mitogenomes that get hit on non-conserved, genome-specific
+        No-op when no BarcodeIndex is loaded (weights remain 1.0). Extracts the bare
+        accession from ``h.subject_id`` (strips ``|taxid:...`` suffix) and checks
+        against the (whole-accession) BarcodeIndex first; if that accession is not a
+        standalone barcode-classified sequence (e.g. it's a "complete genome"-titled
+        whole mitogenome, invisible to the title-based classifier) and a
+        GeneLocusIndex is loaded, falls back to intersecting the hit's own subject
+        coordinates against that accession's named gene-locus intervals (resolved via
+        sequence-homology alignment -- see GeneLocusIndex in io.py) — this is what
+        lets a read that stacks on the cytb/16S/COI region INSIDE a whole mitogenome
+        still be recognized as single-conserved-locus evidence, without broadly
+        down-weighting mitogenomes that get hit on non-conserved, genome-specific
         regions (those keep locus_type="" / barcode_weight=1.0, same as today).
 
         Weight is scaled by how much of the full locus the reference spans (see
@@ -953,11 +989,10 @@ class RelicLCAClassifier:
         already has independent support from multiple distinct locus types (from a
         prior EM pass), the downweight is fully relaxed — corroborating evidence
         from independent conserved markers is no longer single-locus-stacking FP
-        risk. This requires NO changes here beyond populating locus_type/weight for
-        the new conserved-run case — the relaxation logic itself is unchanged.
+        risk.
         """
         if self._barcode_index is None and not (
-            self._conserved_run_index is not None and self._conserved_run_index.available
+            self._gene_locus_index is not None and self._gene_locus_index.available
         ):
             return
         min_types = self._barcode_multi_locus_min_types
@@ -971,12 +1006,18 @@ class RelicLCAClassifier:
                     ref_length = self._barcode_index.locus_length(acc)
             if (
                 not locus
-                and self._conserved_run_index is not None
-                and self._conserved_run_index.available
+                and self._gene_locus_index is not None
+                and self._gene_locus_index.available
                 and h.sstart is not None
                 and h.send is not None
             ):
-                locus, ref_length = self._conserved_run_index.locus_for_hit(acc, h.sstart, h.send)
+                # GeneLocusIndex has no accession-level "reference length" concept
+                # (it names a homology-matched region inside a whole-genome
+                # reference, not a standalone barcode accession) -- ref_length stays
+                # 0 (unknown), which _size_scaled_barcode_weight treats as the
+                # conservative floor weight, same as an old-format barcode index
+                # without length data.
+                locus = self._gene_locus_index.locus_for_hit(acc, h.sstart, h.send)
             if not locus:
                 continue
             h.locus_type = locus
@@ -1017,38 +1058,102 @@ class RelicLCAClassifier:
             return h.bitscore
         return h.bitscore + n_damage * self._damage_bitscore_correction
 
-    def _compute_diversity_boost(self, anc_map: Dict[str, List[str]]) -> float:
-        """Return a threshold boost proportional to the phylogenetic spread of candidate hits.
+    def _diversity_tier_boost(self, anc_map: Dict[str, List[str]], alpha: float, min_count: int, ranks: List[str]) -> float:
+        """Shared formula for one hit-diversity tier: alpha × max(0, n_distinct − min_count),
+        where n_distinct is the number of distinct *ranks*-ancestors among anc_map's unique
+        candidate taxids (anc_map is keyed by the read's own real candidate hits, recomputed
+        fresh per read/EM-pass -- not a precomputed database property)."""
+        if alpha <= 0 or not anc_map:
+            return 0.0
+        distinct: Set[str] = set()
+        for taxid in anc_map:
+            anc = self.taxonomy.ranked_ancestor(taxid, ranks)
+            if anc:
+                distinct.add(anc)
+        return alpha * max(0, len(distinct) - min_count)
+
+    def _compute_diversity_boosts(self, anc_map: Dict[str, List[str]]) -> Dict[str, float]:
+        """Return a per-rank-tier threshold boost proportional to the phylogenetic spread of
+        a read's own candidate hits.
 
         Conserved-region reads produce hits across many distantly related organisms (fungi,
         fish, mammals).  Boosting the walk-tree thresholds in proportion to the number of
-        distinct classes prevents over-specific assignment when evidence is phylogenetically
-        ambiguous.  Boost = alpha × max(0, n_distinct_classes − min_classes).
+        distinct ancestors at a given rank tier prevents over-specific assignment when
+        evidence is phylogenetically ambiguous.  Boost = alpha × max(0, n_distinct − min_count),
+        computed independently for four tiers: genus, family, order, class.
+
+        The "class" tier is the original mechanism (alpha=hit_diversity_alpha, default 0.10)
+        and is byte-identical to the pre-existing `_compute_diversity_boost` when the newer
+        genus/family/order tiers are left at their default alpha=0.0 (inert until tuned --
+        see [weights] in default_config.toml). The family/order tiers use the same rank-group
+        vocabulary as summarize_assignments' local _FAM_RANKS/_ORD_RANKS (subfamily/suborder/
+        etc absorbed into their parent tier) so a read's real per-read competing evidence --
+        not a static database-density proxy -- drives the boost.
         """
-        if self._hit_diversity_alpha <= 0 or not anc_map:
-            return 0.0
-        classes: Set[str] = set()
-        for taxid in anc_map:
-            cls = self.taxonomy.ranked_ancestor(taxid, ["class"])
-            if cls:
-                classes.add(cls)
-        n = len(classes)
-        return self._hit_diversity_alpha * max(0, n - self._hit_diversity_min_classes)
+        return {
+            "genus": self._diversity_tier_boost(
+                anc_map, self._hit_diversity_alpha_genus, self._hit_diversity_min_genera,
+                _HIT_DIVERSITY_GENUS_RANKS,
+            ),
+            "family": self._diversity_tier_boost(
+                anc_map, self._hit_diversity_alpha_family, self._hit_diversity_min_families,
+                _HIT_DIVERSITY_FAMILY_RANKS,
+            ),
+            "order": self._diversity_tier_boost(
+                anc_map, self._hit_diversity_alpha_order, self._hit_diversity_min_orders,
+                _HIT_DIVERSITY_ORDER_RANKS,
+            ),
+            "class": self._diversity_tier_boost(
+                anc_map, self._hit_diversity_alpha, self._hit_diversity_min_classes,
+                _HIT_DIVERSITY_CLASS_RANKS,
+            ),
+        }
+
+    def _effective_rank_level(self, taxid: str) -> int:
+        """Resolve *taxid* to a numeric _RANK_LEVEL, walking up through unranked/clade
+        ancestors (mirrors the LCA-level walk used for cross-clade suppression in
+        _score_hits) so ranks not present in _RANK_LEVEL (e.g. tribe, subgenus) resolve
+        to their nearest named ancestor rank rather than being treated as level -1."""
+        cur = taxid
+        for _ in range(20):
+            lvl = _RANK_LEVEL.get(self.taxonomy.rank(cur), -1)
+            if lvl >= 0:
+                return lvl
+            p = self.taxonomy.parent(cur)
+            if not p or p == cur:
+                return 99
+            cur = p
+        return 99
+
+    def _diversity_boost_for_rank(self, taxid: str, diversity_boosts: Dict[str, float]) -> float:
+        """Sum the per-tier diversity boosts that apply when the walk is considering
+        descent into *taxid*.
+
+        The class-tier boost (the original single-scalar mechanism) applies at every
+        step, unchanged -- this is the backward-compatibility anchor: with genus/family/
+        order boosts at 0.0, this reduces exactly to the old `+ diversity_boost` behavior.
+        The newer genus/family/order tiers apply only when *taxid*'s effective rank is at
+        that tier or finer, e.g. the order-tier boost also suppresses descent into family/
+        genus/species-rank nodes (order-level ambiguity implies everything finer than
+        order is at least as uncertain) -- not uniformly at every rank the way a single
+        flat scalar would.
+        """
+        total = diversity_boosts.get("class", 0.0)
+        order_b = diversity_boosts.get("order", 0.0)
+        family_b = diversity_boosts.get("family", 0.0)
+        genus_b = diversity_boosts.get("genus", 0.0)
+        if order_b or family_b or genus_b:
+            level = self._effective_rank_level(taxid)
+            if order_b and level <= _HIT_DIVERSITY_ORDER_LEVEL_CUTOFF:
+                total += order_b
+            if family_b and level <= _HIT_DIVERSITY_FAMILY_LEVEL_CUTOFF:
+                total += family_b
+            if genus_b and level <= _HIT_DIVERSITY_GENUS_LEVEL_CUTOFF:
+                total += genus_b
+        return total
 
     def _base_score(self, h: Hit, max_bits: float, em_support: Optional[Dict[Tuple[str, str], float]] = None, sample_id: str = "", anc_cache: Optional[Dict[str, List[str]]] = None, is_ancient: bool = False) -> float:
-        # Genus rank is a strict refinement of order rank (every genus-level group
-        # maps to exactly one order-level group, so a k-mer's genus-group count is
-        # always >= its order-group count -> genus_uniqueness_weight <= uniqueness_weight
-        # whenever both are populated from the same reference set). Taking min() rather
-        # than multiplying both in means: (a) when no genus-rank index is loaded,
-        # genus_uniqueness_weight stays at its neutral default 1.0 and min() reduces to
-        # uniqueness_weight alone -- IDENTICAL to the pre-genus-rank formula (no
-        # regression); (b) when a genus-rank index IS loaded, the effective uniqueness
-        # term becomes the (mathematically dominant) genus score, catching "magnet
-        # reference" conflations order rank is too coarse to see, WITHOUT compounding
-        # order's already-applied penalty on top of it (which would double-suppress the
-        # original cross-order fish-locus case this mechanism must not make worse).
-        uq_factor = min(h.uniqueness_weight, h.genus_uniqueness_weight)
+        uq_factor = h.uniqueness_weight
         bits_factor = clamp((h.bitscore * uq_factor * h.barcode_weight) / max(max_bits, 1.0))
         qcov = h.query_coverage
         qcov_factor = 1.0 if qcov is None else clamp(qcov)
@@ -1266,8 +1371,9 @@ class RelicLCAClassifier:
     def _threshold_for_rank(self, rank: str) -> float:
         return self._rank_thresholds.get(rank.replace(" ", "_"), self._min_node_posterior)
 
-    def _walk_tree(self, node_support: Dict[str, float], total: float, diversity_boost: float = 0.0) -> Tuple[str, float, str, float, str]:
+    def _walk_tree(self, node_support: Dict[str, float], total: float, diversity_boosts: Optional[Dict[str, float]] = None) -> Tuple[str, float, str, float, str]:
         margin_min = self._min_posterior_margin
+        diversity_boosts = diversity_boosts or {}
         root = self.taxonomy.root_taxid if self.taxonomy.root_taxid in self.taxonomy.taxa else next(iter(self.taxonomy.taxa))
         cur = root
         reason_bits: List[str] = []
@@ -1281,7 +1387,7 @@ class RelicLCAClassifier:
             second = ranked[1] if len(ranked) > 1 else ""
             second_post = node_support.get(second, 0.0) / total if second and total else 0.0
             margin = best_post - second_post
-            thresh = self._threshold_for_rank(self.taxonomy.rank(best)) + diversity_boost
+            thresh = self._threshold_for_rank(self.taxonomy.rank(best)) + self._diversity_boost_for_rank(best, diversity_boosts)
             if best_post >= thresh and margin >= margin_min:
                 cur = best
                 reason_bits.append(f"descended to {self.taxonomy.name(cur)} ({best_post:.3f}; margin {margin:.3f})")
@@ -1533,8 +1639,8 @@ class RelicLCAClassifier:
         candidates.sort(key=lambda h: h.bitscore, reverse=True)
         scores, anc_map = self._score_hits(candidates, em_support=em_support, sample_id=sample_id, is_ancient=is_ancient)
         node_support, total = self._node_support(candidates, scores, anc_map=anc_map)
-        diversity_boost = self._compute_diversity_boost(anc_map)
-        assigned, post, sec, sec_post, reason = self._walk_tree(node_support, total, diversity_boost=diversity_boost)
+        diversity_boosts = self._compute_diversity_boosts(anc_map)
+        assigned, post, sec, sec_post, reason = self._walk_tree(node_support, total, diversity_boosts=diversity_boosts)
         leaf_probs: Dict[str, float] = {}
         for i, h in enumerate(candidates):
             key = self._entropy_pool_key(h.taxid) if self._entropy_pool_by_species else h.taxid
@@ -1626,6 +1732,7 @@ class RelicLCAClassifier:
             mean_hit_uniqueness=mean_uq,
             is_barcode_dominant=_is_bc,
             locus_type=best.locus_type,
+            best_barcode_weight=best.barcode_weight,
         )
 
     def classify_groups(
@@ -2277,6 +2384,9 @@ def summarize_assignments(
     cum_ga_max: Dict[Tuple[str, str], float] = {}
     # Count of direct reads where the best hit was a barcode locus (for barcode_fraction).
     direct_barcode: Dict[Tuple[str, str], int] = {}
+    # Per-(sample,taxid) supporting-loci breakdown: label -> [n_reads, sum_weight] (for
+    # locus_breakdown_json). Same "direct reads" scope as direct_barcode/direct_conf above.
+    direct_locus: Dict[Tuple[str, str], Dict[str, List[float]]] = {}
     # Per-read read_len for directly-assigned reads (for fragment-length summary stats).
     direct_read_lens: Dict[Tuple[str, str], List[int]] = {}
     coverage: Dict[Tuple[str, str], Dict[str, List[Tuple[int, int, Optional[int]]]]] = {}
@@ -2291,6 +2401,10 @@ def summarize_assignments(
             direct_conf[dkey] = direct_conf.get(dkey, 0) + 1
         if a.is_barcode_dominant:
             direct_barcode[dkey] = direct_barcode.get(dkey, 0) + 1
+        _label = _locus_report_label(a.locus_type)
+        _bucket = direct_locus.setdefault(dkey, {}).setdefault(_label, [0.0, 0.0])
+        _bucket[0] += 1
+        _bucket[1] += a.best_barcode_weight
         if a.read_len is not None:
             direct_read_lens.setdefault(dkey, []).append(int(a.read_len))
         has_coords = a.best_subject_id and a.best_sstart is not None and a.best_send is not None
@@ -2399,6 +2513,13 @@ def summarize_assignments(
             barcode_fraction=(
                 direct_barcode.get(key, 0) / direct_hard[key]
                 if direct_hard.get(key, 0) > 0 else 0.0
+            ),
+            locus_breakdown_json=json.dumps(
+                {
+                    label: {"reads": int(cnt), "mean_weight": round(wsum / cnt, 4) if cnt else 0.0}
+                    for label, (cnt, wsum) in direct_locus.get(key, {}).items()
+                },
+                sort_keys=True,
             ),
             **_fragment_length_stats(direct_read_lens.get(key, [])),
         )

@@ -123,6 +123,28 @@ def _auto_discover_barcode_index(
                     return candidate
     return None
 
+
+def _auto_discover_gene_loci_index(
+    blast_db_dir: Optional[str | Path] = None,
+    last_db_prefix: Optional[str | Path] = None,
+) -> Optional[Path]:
+    """Return a pre-built gene-loci TSV if one is discoverable, else None.
+
+    ``write_gene_loci_from_db()`` (builddb.py) writes the TSV alongside the LAST
+    DB prefix (e.g. ``<last_db_prefix>.gene_loci.tsv``), not in the NT BLAST DB
+    directory — mirrors ``_auto_discover_barcode_index``'s search order exactly.
+    """
+    if last_db_prefix:
+        candidate = Path(str(last_db_prefix) + ".gene_loci.tsv")
+        if candidate.exists():
+            return candidate
+    if blast_db_dir:
+        for search_dir in (Path(blast_db_dir), Path(blast_db_dir).parent):
+            for candidate in sorted(search_dir.glob("*.gene_loci.tsv")):
+                if candidate.exists():
+                    return candidate
+    return None
+
 # Standard sub-directory names under a batch/sample outdir
 _DIR_LIBRARIES = "Libraries"
 _DIR_RUNDATA   = "RunData"
@@ -479,6 +501,7 @@ def run_metagenome_pipeline(
     blast_db_dir: Optional[str | Path] = None,
     last_db_prefix: Optional[str | Path] = None,
     skip_build_if_exists: bool = True,
+    skip_db_healthcheck: bool = False,
     custom_ref_fastas: Optional[List[str | Path]] = None,
     max_seed_rank: str = "family",
     max_seqs_per_taxon: Optional[int] = None,
@@ -1025,6 +1048,15 @@ def run_metagenome_pipeline(
     else:
         if not blast_db_dir and not custom_ref_fastas:
             raise ValueError("--blast-db-dir or --custom-ref-fasta is required to build the LAST database")
+
+        # Pre-flight BLAST DB integrity check -- refuses to build a reference
+        # database from a corrupted NT snapshot (confirmed real defect: some
+        # NCBI volumes have blastdbcmd silently return wrong records). Cached
+        # (see db_healthcheck_preflight's own docstring), so this is a no-op
+        # on repeat runs against the same, already-verified DB directory.
+        if blast_db_dir:
+            from .builddb import db_healthcheck_preflight
+            db_healthcheck_preflight(blast_db_dir, skip=skip_db_healthcheck, verbose=verbose)
 
         build_log = _dirs.build_log
         fasta_path = last_db_prefix.parent / (last_db_prefix.name + ".combined.fa")
@@ -1890,6 +1922,7 @@ class AlignClassifyConfig:
     min_kraken_reads: int = 5
     min_kraken_unique_kmers: int = 50
     max_kraken_dup_rate: Optional[float] = None
+    skip_db_healthcheck: bool = False
 
 
 def run_sample_align_classify(
@@ -2034,6 +2067,7 @@ def run_batch_metagenome_pipeline(
     threads_per_sample: int = 16,
     benchmark: bool = False,
     benchmark_output: Optional[str | Path] = None,
+    skip_db_healthcheck: bool = False,
 ) -> None:
     """Run the metagenomics pipeline for multiple samples sharing one LAST DB per group.
 
@@ -2178,6 +2212,7 @@ def run_batch_metagenome_pipeline(
         chunk_timeout_sec=chunk_timeout_sec,
         keep_chunk_mafs=keep_chunk_mafs,
         min_ref_length=min_ref_length,
+        skip_db_healthcheck=skip_db_healthcheck,
     )
 
     # Wave-footer TUI (pipeline/TUI unification Phase D.2) for Phase 1/2's

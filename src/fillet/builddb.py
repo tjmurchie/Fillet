@@ -23,6 +23,7 @@ Typical usage::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -1646,6 +1647,544 @@ def _metadata_pass(
     return dict(index)
 
 
+# ---------------------------------------------------------------------------
+# BLAST DB integrity health-check
+# ---------------------------------------------------------------------------
+#
+# Confirmed real-world defect: some NCBI NT snapshot volumes are internally
+# corrupted such that `blastdbcmd -entry <accession>` silently returns a
+# completely wrong, unrelated sequence for a substantial fraction of
+# accessions -- exit code 0, no error, a real-looking but entirely wrong
+# record. Root cause is external to Fillet (an NCBI download/formatting
+# defect in specific volumes), but Fillet had no way to detect it: sequence
+# extraction just writes blastdbcmd's output verbatim with zero validation.
+# This section provides a reusable, standalone check (`check_blast_db_integrity`,
+# surfaced as `fillet check-db`) plus a cached pre-flight wrapper
+# (`db_healthcheck_preflight`) that `run_pipeline`/`run_metagenome_pipeline`
+# call before committing to an expensive DB build.
+
+_HEALTHCHECK_CACHE_FILENAME = ".fillet_db_healthcheck.json"
+_HEALTHCHECK_CACHE_MAX_AGE_DAYS_DEFAULT = 7.0
+
+
+def _blast_db_dir_fingerprint(blast_db_dir: Path) -> Dict[str, Any]:
+    """Cheap fingerprint of a BLAST DB directory's contents.
+
+    Used to invalidate the health-check cache when the underlying database
+    is genuinely replaced (e.g. a corrupted snapshot swapped for a fixed
+    one) even if that happens within the cache's normal time-based validity
+    window. Deliberately cheap (non-recursive top-level stat only) so it's
+    safe to call on every pipeline invocation -- no content hashing of
+    multi-hundred-GB volume files.
+
+    Excludes the health-check cache marker file itself -- otherwise every
+    write of the cache would change the very fingerprint it's keyed on,
+    self-invalidating on the next call.
+    """
+    newest_mtime = 0.0
+    n_files = 0
+    try:
+        for p in Path(blast_db_dir).iterdir():
+            if p.name == _HEALTHCHECK_CACHE_FILENAME:
+                continue
+            if p.is_file():
+                n_files += 1
+                try:
+                    mtime = p.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime > newest_mtime:
+                    newest_mtime = mtime
+    except OSError:
+        pass
+    return {"newest_mtime": newest_mtime, "n_files": n_files}
+
+
+def _sample_accessions_from_index(
+    accession_index_path: str | Path,
+    sample_size: int,
+    rng_seed: Optional[int] = None,
+) -> List[str]:
+    """Randomly sample up to *sample_size* accessions from a
+    ``nt_accession_index.tsv.gz`` file (built by
+    :func:`build_nt_accession_index`) using reservoir sampling so the whole
+    (potentially 100M+ row) file is never materialised in memory.
+    """
+    import gzip
+    import random
+
+    rng = random.Random(rng_seed)
+    reservoir: List[str] = []
+    n_seen = 0
+    with gzip.open(accession_index_path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            acc = line.split("\t", 1)[0].strip()
+            if not acc:
+                continue
+            n_seen += 1
+            if len(reservoir) < sample_size:
+                reservoir.append(acc)
+            else:
+                j = rng.randint(0, n_seen - 1)
+                if j < sample_size:
+                    reservoir[j] = acc
+    return reservoir
+
+
+# blastdbcmd's ISAM lookup can hang indefinitely on a heavily corrupted or
+# lock-contended volume (confirmed this session: the related `blastdbcheck`
+# tool hangs with no output at all unless given explicit sampling flags) --
+# without a timeout, a single stuck call would turn this "quick pre-flight
+# gate" into an indefinite hang, defeating its purpose. A timeout is treated
+# the same as "no record returned" (missing, not mismatched) rather than a
+# hard error: a slow/loaded NAS producing an occasional timeout is not itself
+# evidence of corruption, so it must not manufacture a false FAIL verdict --
+# but it is logged distinctly so a pattern of timeouts is still visible.
+_BLASTDBCMD_BATCH_TIMEOUT_SEC = 300
+_BLASTDBCMD_SINGLE_TIMEOUT_SEC = 60
+
+
+def _blastdbcmd_entry_batch_pairs(
+    blastdbcmd: str,
+    db_name: str,
+    accessions: List[str],
+    env: Dict[str, str],
+    outfmt: str = "%a|%T",
+    timeout: float = _BLASTDBCMD_BATCH_TIMEOUT_SEC,
+) -> List[Tuple[str, str]]:
+    """Run one ``-entry_batch`` call and return every ``(accession, taxid)``
+    pair blastdbcmd returned. Order is NOT guaranteed to match *accessions*.
+
+    Returns an empty list (as if nothing came back) if the call times out --
+    callers already treat "requested but not in the returned set" as
+    something to re-verify individually, so a timed-out batch is handled by
+    the same fallback path as a partially-empty one.
+    """
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as fh:
+        entry_file = fh.name
+        for acc in accessions:
+            fh.write(acc + "\n")
+    try:
+        try:
+            result = subprocess.run(
+                [blastdbcmd, "-db", db_name, "-entry_batch", entry_file, "-outfmt", outfmt],
+                env=env, capture_output=True, text=True, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            log.warning(
+                "_blastdbcmd_entry_batch_pairs: blastdbcmd -entry_batch timed out "
+                "after %ss on a batch of %d accessions against db=%s -- treating as "
+                "no records returned (will be re-verified individually).",
+                timeout, len(accessions), db_name,
+            )
+            return []
+        pairs: List[Tuple[str, str]] = []
+        for line in result.stdout.splitlines():
+            parts = line.split("|", 1)
+            if len(parts) == 2:
+                pairs.append((parts[0].strip(), parts[1].strip()))
+        return pairs
+    finally:
+        try:
+            os.unlink(entry_file)
+        except OSError:
+            pass
+
+
+def _blastdbcmd_single_entry_pair(
+    blastdbcmd: str,
+    db_name: str,
+    accession: str,
+    env: Dict[str, str],
+    outfmt: str = "%a|%T",
+    timeout: float = _BLASTDBCMD_SINGLE_TIMEOUT_SEC,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Run a single unambiguous ``-entry <accession>`` call (no batching, no
+    ordering ambiguity) and return the ``(accession, taxid)`` blastdbcmd
+    actually returned, or ``(None, None)`` if nothing came back (including on
+    timeout -- logged distinctly, but treated as "missing" rather than
+    "mismatched" so a slow/loaded NAS can't manufacture a false corruption
+    verdict).
+    """
+    try:
+        result = subprocess.run(
+            [blastdbcmd, "-db", db_name, "-entry", accession, "-outfmt", outfmt],
+            env=env, capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        log.warning(
+            "_blastdbcmd_single_entry_pair: blastdbcmd -entry %s timed out after "
+            "%ss against db=%s -- treating as no record returned.",
+            accession, timeout, db_name,
+        )
+        return None, None
+    stdout = result.stdout.strip()
+    if not stdout:
+        return None, None
+    parts = stdout.splitlines()[0].split("|", 1)
+    if len(parts) != 2:
+        return None, None
+    return parts[0].strip(), parts[1].strip()
+
+
+def check_blast_db_integrity(
+    blast_db_dir: str | Path,
+    *,
+    sample_size: int = 200,
+    mismatch_threshold: float = 0.02,
+    accession_index_path: Optional[str | Path] = None,
+    db_name: str = "nt",
+    batch_size: int = 50,
+    rng_seed: Optional[int] = None,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Sample accessions from a BLAST DB's own accession index and confirm
+    ``blastdbcmd -entry`` returns the SAME accession/record it was asked
+    for -- the standalone, reusable core of ``fillet check-db``.
+
+    Detects the confirmed real-world failure mode where a corrupted NCBI NT
+    snapshot volume causes ``blastdbcmd`` to silently return a completely
+    unrelated, wrong record (exit 0, no error) for a requested accession.
+
+    Sampled accessions are checked in batches via ``-entry_batch`` for
+    efficiency (matching input order is NOT assumed -- validated by set
+    membership, same as :func:`_fetch_sequences_by_accession`). Any batch
+    with an unresolved discrepancy (an accession requested but not confirmed
+    present in that batch's returned set) is re-verified accession-by-
+    accession with unambiguous single ``-entry`` calls, both to get a
+    precise diagnosis (this handles ``-entry_batch``'s non-guaranteed output
+    order correctly -- a "missing" accession may just have been returned
+    later than expected, not actually mismatched) and to produce a clean,
+    directly comparable requested-vs-returned illustrative example. This
+    only re-verifies within already-flagged batches, so cost stays bounded
+    even in a heavily corrupted database.
+
+    Does not raise or exit -- returns a plain result dict for the caller
+    (CLI command or pipeline pre-flight) to act on:
+
+    ``blast_db_dir``, ``n_sampled``, ``n_mismatched``, ``n_missing``,
+    ``mismatch_rate``, ``passed``, ``threshold``, ``examples``, ``error``.
+
+    ``passed`` is True whenever the check could not be meaningfully run
+    (e.g. no accession index found, blastdbcmd missing) -- an inconclusive
+    check should not itself block a pipeline; ``error`` explains why in that
+    case and is always logged, never silently swallowed.
+    """
+    import shutil
+
+    blast_db_dir = Path(blast_db_dir)
+    result: Dict[str, Any] = {
+        "blast_db_dir": str(blast_db_dir),
+        "n_sampled": 0,
+        "n_mismatched": 0,
+        "n_missing": 0,
+        "mismatch_rate": 0.0,
+        "passed": True,
+        "threshold": mismatch_threshold,
+        "examples": [],
+        "error": None,
+    }
+
+    if accession_index_path is None:
+        _candidate = blast_db_dir / "nt_accession_index.tsv.gz"
+        if _candidate.exists():
+            accession_index_path = _candidate
+    if accession_index_path is None or not Path(accession_index_path).exists():
+        result["error"] = (
+            "No nt_accession_index.tsv.gz found (checked "
+            f"{blast_db_dir / 'nt_accession_index.tsv.gz'}) -- cannot sample "
+            "accessions to verify. Build one with `fillet build-nt-index "
+            "--blast-db-dir ...` to enable this check."
+        )
+        if verbose:
+            log.warning("check_blast_db_integrity: %s", result["error"])
+        return result
+
+    accessions = _sample_accessions_from_index(accession_index_path, sample_size, rng_seed)
+    if not accessions:
+        result["error"] = f"Accession index {accession_index_path} contained no accessions."
+        if verbose:
+            log.warning("check_blast_db_integrity: %s", result["error"])
+        return result
+
+    blastdbcmd = shutil.which("blastdbcmd")
+    if blastdbcmd is None:
+        result["error"] = "blastdbcmd not found in PATH -- cannot verify DB integrity."
+        if verbose:
+            log.warning("check_blast_db_integrity: %s", result["error"])
+        return result
+
+    result["n_sampled"] = len(accessions)
+    env = os.environ.copy()
+    env["BLASTDB"] = str(blast_db_dir)
+
+    if verbose:
+        log.info(
+            "check_blast_db_integrity: sampling %d accessions from %s ...",
+            len(accessions), blast_db_dir,
+        )
+
+    n_wrong = 0
+    n_missing = 0
+    examples: List[Dict[str, Any]] = []
+    for i in range(0, len(accessions), batch_size):
+        chunk = accessions[i:i + batch_size]
+        chunk_set = set(chunk)
+        pairs = _blastdbcmd_entry_batch_pairs(blastdbcmd, db_name, chunk, env)
+        returned_in_set = {acc for acc, _ in pairs if acc in chunk_set}
+        missing = chunk_set - returned_in_set
+        if not missing:
+            continue
+        # Re-verify each unresolved accession individually -- unambiguous,
+        # and distinguishes "just returned out of order" (fine) from
+        # "genuinely wrong record" (corruption) from "genuinely absent".
+        for acc in sorted(missing):
+            r_acc, r_taxid = _blastdbcmd_single_entry_pair(blastdbcmd, db_name, acc, env)
+            if r_acc is None:
+                n_missing += 1
+                if verbose:
+                    log.info(
+                        "check_blast_db_integrity: accession %s requested but "
+                        "blastdbcmd returned no record at all (may be legitimately "
+                        "absent, or accession-index/DB drift) -- not counted as a "
+                        "corruption mismatch.", acc,
+                    )
+            elif r_acc != acc:
+                n_wrong += 1
+                if len(examples) < 5:
+                    examples.append({
+                        "requested_accession": acc,
+                        "returned_accession": r_acc,
+                        "returned_taxid": r_taxid,
+                    })
+                log.warning(
+                    "check_blast_db_integrity: MISMATCH -- requested accession %s "
+                    "but blastdbcmd -entry returned accession %s (taxid %s) instead. "
+                    "This indicates a corrupted/defective BLAST database volume, not "
+                    "a Fillet bug.", acc, r_acc, r_taxid,
+                )
+            # else: r_acc == acc -- an -entry_batch ordering fluke, not an error.
+
+    result["n_mismatched"] = n_wrong
+    result["n_missing"] = n_missing
+    result["mismatch_rate"] = n_wrong / result["n_sampled"] if result["n_sampled"] else 0.0
+    result["examples"] = examples
+    result["passed"] = result["mismatch_rate"] <= mismatch_threshold
+    return result
+
+
+def format_db_healthcheck_report(result: Dict[str, Any]) -> str:
+    """Render a :func:`check_blast_db_integrity` result dict as a short,
+    human-readable report for CLI/log output.
+    """
+    lines: List[str] = []
+    lines.append(f"BLAST DB integrity check: {result.get('blast_db_dir', '?')}")
+    if result.get("error"):
+        lines.append(f"  SKIPPED: {result['error']}")
+        return "\n".join(lines)
+
+    n_sampled = result.get("n_sampled", 0)
+    n_mismatched = result.get("n_mismatched", 0)
+    n_missing = result.get("n_missing", 0)
+    rate = result.get("mismatch_rate", 0.0)
+    threshold = result.get("threshold", 0.02)
+    lines.append(f"  Sampled:     {n_sampled}")
+    lines.append(f"  Mismatched:  {n_mismatched} ({rate * 100:.2f}%) -- wrong record returned by blastdbcmd")
+    lines.append(f"  Missing:     {n_missing} -- no record returned at all (may be legitimate)")
+    lines.append(f"  Threshold:   {threshold * 100:.2f}%")
+
+    if result.get("examples"):
+        lines.append("  Example mismatch(es):")
+        for ex in result["examples"]:
+            lines.append(
+                f"    requested={ex.get('requested_accession')}  "
+                f"got=accession:{ex.get('returned_accession')},taxid:{ex.get('returned_taxid')}"
+            )
+
+    if result.get("passed", True):
+        lines.append(
+            f"  PASS -- mismatch rate {rate * 100:.2f}% is within the "
+            f"{threshold * 100:.2f}% threshold."
+        )
+    else:
+        lines.append(
+            f"  FAIL -- {n_mismatched} of {n_sampled} sampled accessions "
+            f"({rate * 100:.2f}%) returned a WRONG record from blastdbcmd -- this "
+            "indicates a corrupted/defective BLAST database, not a Fillet bug. Do "
+            "not trust classification results from this database until the "
+            "underlying NT snapshot is re-downloaded/re-formatted or replaced."
+        )
+    return "\n".join(lines)
+
+
+def _fallback_healthcheck_cache_path(blast_db_dir: Path) -> Path:
+    """A Fillet-owned cache location for when *blast_db_dir* itself isn't
+    writable -- a very common real-world layout for shared reference
+    databases (owned by a service account, mounted read-only to regular
+    users, etc.). Keyed on the resolved absolute path so different DB
+    directories never collide, without needing to write anything inside
+    them.
+    """
+    digest = hashlib.sha256(str(Path(blast_db_dir).resolve()).encode("utf-8")).hexdigest()[:16]
+    cache_dir = Path.home() / ".cache" / "fillet" / "db_healthcheck"
+    return cache_dir / f"{digest}.json"
+
+
+def _load_healthcheck_cache(cache_path: Path, blast_db_dir: Path) -> Optional[Dict[str, Any]]:
+    """Load the cache from *cache_path* (inside the DB directory) if present,
+    else fall back to the Fillet-owned location -- so a cache written there
+    (because the DB directory wasn't writable) is still found on the next
+    run without re-paying the sampling cost.
+    """
+    for path in (cache_path, _fallback_healthcheck_cache_path(blast_db_dir)):
+        if not path.exists():
+            continue
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _save_healthcheck_cache(cache_path: Path, blast_db_dir: Path, result: Dict[str, Any]) -> None:
+    """Write the cache alongside the DB (preferred -- visible to anyone
+    inspecting the DB directory) and fall back to a Fillet-owned cache
+    location under the user's home directory if that's not writable (a
+    common real-world layout: reference databases owned by a service
+    account or mounted read-only to regular pipeline users). Never raises --
+    a failure to cache only costs a re-run of the sampling check next time,
+    never pipeline correctness.
+    """
+    payload = json.dumps(result, indent=2, default=str)
+    try:
+        cache_path.write_text(payload, encoding="utf-8")
+        return
+    except OSError:
+        pass
+    try:
+        fallback_path = _fallback_healthcheck_cache_path(blast_db_dir)
+        fallback_path.parent.mkdir(parents=True, exist_ok=True)
+        fallback_path.write_text(payload, encoding="utf-8")
+    except OSError:
+        pass
+
+
+class BlastDbIntegrityError(RuntimeError):
+    """Raised when a BLAST DB health-check fails and a pipeline should abort
+    before starting an expensive DB build against a corrupted source."""
+
+
+def db_healthcheck_preflight(
+    blast_db_dir: Optional[str | Path],
+    *,
+    skip: bool = False,
+    sample_size: int = 200,
+    mismatch_threshold: float = 0.02,
+    accession_index_path: Optional[str | Path] = None,
+    db_name: str = "nt",
+    cache_max_age_days: float = _HEALTHCHECK_CACHE_MAX_AGE_DAYS_DEFAULT,
+    verbose: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Cached pre-flight BLAST DB integrity check for pipeline startup.
+
+    Shared by ``fillet check-db`` (via :func:`check_blast_db_integrity`
+    directly) and by ``run_pipeline``/``run_metagenome_pipeline``, which call
+    this wrapper right before committing to an expensive multi-hour DB build
+    from *blast_db_dir* -- the actual protective value of this whole
+    feature: refuse to silently build a reference database (and everything
+    downstream of it) from a corrupted source.
+
+    Caching
+    -------
+    A marker file ``<blast_db_dir>/.fillet_db_healthcheck.json`` records the
+    last result, a timestamp, and a cheap directory fingerprint (newest file
+    mtime + file count). A cached PASS is reused (no redundant blastdbcmd
+    calls) when all of the following hold: the cache is younger than
+    *cache_max_age_days* (default 7 -- long enough that a normal batch run
+    or a resumed multi-day job doesn't re-pay the sampling cost, short
+    enough that a stale assumption doesn't linger indefinitely), the
+    directory fingerprint is unchanged (so a genuinely replaced/repaired DB
+    snapshot invalidates the cache immediately regardless of age), and the
+    requested *sample_size*/*mismatch_threshold* match what was cached (so a
+    laxer historical check is never silently reused for a stricter request).
+    A cached FAIL is also reused as a fail (still fast, still refuses to
+    proceed) under the same freshness/fingerprint conditions.
+
+    Returns the result dict, or ``None`` if skipped (``skip=True`` or no
+    *blast_db_dir*/directory doesn't exist). Raises
+    :class:`BlastDbIntegrityError` if the check runs (fresh or cached) and
+    fails -- callers should let this propagate to abort the pipeline before
+    any expensive DB-build work begins.
+    """
+    if skip or not blast_db_dir:
+        return None
+    blast_db_dir = Path(blast_db_dir)
+    if not blast_db_dir.exists():
+        return None
+
+    cache_path = blast_db_dir / _HEALTHCHECK_CACHE_FILENAME
+    fingerprint = _blast_db_dir_fingerprint(blast_db_dir)
+
+    cached = _load_healthcheck_cache(cache_path, blast_db_dir)
+    if cached is not None:
+        age_days = (time.time() - cached.get("timestamp", 0)) / 86400.0
+        same_fingerprint = cached.get("fingerprint") == fingerprint
+        same_params = (
+            cached.get("sample_size") == sample_size
+            and cached.get("threshold") == mismatch_threshold
+        )
+        if 0 <= age_days <= cache_max_age_days and same_fingerprint and same_params:
+            if verbose:
+                log.info(
+                    "DB health-check: reusing cached result from %s (%.1f d old, %s).",
+                    cache_path, age_days, "PASS" if cached.get("passed") else "FAIL",
+                )
+            if not cached.get("passed", True):
+                raise BlastDbIntegrityError(_healthcheck_failure_message(cached, blast_db_dir))
+            return cached
+
+    if verbose:
+        log.info(
+            "DB health-check: sampling %d accessions from %s to verify BLAST DB "
+            "integrity before building a reference database (skip with "
+            "--skip-db-healthcheck) ...", sample_size, blast_db_dir,
+        )
+    result = check_blast_db_integrity(
+        blast_db_dir, sample_size=sample_size, mismatch_threshold=mismatch_threshold,
+        accession_index_path=accession_index_path, db_name=db_name, verbose=verbose,
+    )
+    result["sample_size"] = sample_size
+    result["timestamp"] = time.time()
+    result["fingerprint"] = fingerprint
+    _save_healthcheck_cache(cache_path, blast_db_dir, result)
+
+    if verbose:
+        log.info("%s", format_db_healthcheck_report(result))
+
+    if not result.get("passed", True):
+        raise BlastDbIntegrityError(_healthcheck_failure_message(result, blast_db_dir))
+    return result
+
+
+def _healthcheck_failure_message(result: Dict[str, Any], blast_db_dir: Path) -> str:
+    n_sampled = result.get("n_sampled", "?")
+    n_mismatched = result.get("n_mismatched", "?")
+    rate = result.get("mismatch_rate", 0.0) or 0.0
+    return (
+        f"BLAST database integrity check FAILED for {blast_db_dir}: {n_mismatched} of "
+        f"{n_sampled} sampled accessions ({rate * 100:.1f}%) returned a WRONG record "
+        "from blastdbcmd. This indicates a corrupted/defective BLAST database (a "
+        "confirmed NCBI NT snapshot formatting defect affecting some volumes), not a "
+        "Fillet bug. Refusing to build a reference database from this source. Run "
+        f"`fillet check-db --blast-db-dir {blast_db_dir}` for full details, or pass "
+        "--skip-db-healthcheck to override (NOT recommended without first "
+        "understanding why this failed)."
+    )
+
+
+_FETCH_ACC_RE = re.compile(r"^>([^| \t]+)")
+
+
 def _fetch_sequences_by_accession(
     accessions: List[str],
     blast_db_dir: str | Path,
@@ -1653,6 +2192,7 @@ def _fetch_sequences_by_accession(
     env: Optional[Dict[str, str]] = None,
     verbose: bool = True,
     batch_size: int = 200,
+    mismatch_report: Optional[Dict[str, Any]] = None,
 ) -> int:
     """Fetch sequences for a specific accession list using blastdbcmd -entry_batch.
 
@@ -1661,11 +2201,35 @@ def _fetch_sequences_by_accession(
 
     Large lists are chunked into batches of *batch_size* to avoid NFS mmap
     failures when blastdbcmd memory-maps the .nsq volume files for huge queries.
+
+    Validation (defensive against corrupted BLAST DB volumes)
+    -----------------------------------------------------------
+    A confirmed real-world failure mode: some NCBI NT snapshot volumes are
+    internally corrupted such that ``blastdbcmd -entry_batch`` silently
+    returns a completely wrong, unrelated record for a requested accession
+    (exit code 0, no error -- a real-looking but entirely wrong sequence).
+    ``-entry_batch`` also does not guarantee its output order matches the
+    input order, so records are validated by SET MEMBERSHIP against the
+    accessions requested in that specific batch, not by position: any
+    returned record whose accession is not one of the ones requested in this
+    batch is logged as an anomaly and EXCLUDED from the output FASTA (never
+    written). Separately, any requested accession with no returned record at
+    all is logged at a lower severity -- it may be a genuinely absent
+    accession (legitimate) or the same class of DB drift, but on its own
+    (without an accompanying unexpected record) it isn't the sharp corruption
+    signature that the "wrong record" case is.
+
+    *mismatch_report*, if given a dict, is populated with
+    ``{"n_written", "n_mismatched", "n_missing", "examples"}`` at the end of
+    the call for callers that want the aggregate counts programmatically (in
+    addition to the warnings logged unconditionally below).
     """
     import shutil
 
     if not accessions:
         output_fasta.write_text("")
+        if mismatch_report is not None:
+            mismatch_report.update(n_written=0, n_mismatched=0, n_missing=0, examples=[])
         return 0
 
     blastdbcmd = shutil.which("blastdbcmd")
@@ -1681,9 +2245,13 @@ def _fetch_sequences_by_accession(
         log.info("Fetching %d selected sequences …", len(accessions))
 
     total_written = 0
+    total_mismatched = 0
+    total_missing = 0
+    mismatch_examples: List[Dict[str, Any]] = []
     with open(output_fasta, "w") as out_fh:
         for chunk_start in range(0, len(accessions), batch_size):
             chunk = accessions[chunk_start: chunk_start + batch_size]
+            requested_set = set(chunk)
             with tempfile.NamedTemporaryFile(
                 mode="w", suffix=".txt", delete=False
             ) as fh:
@@ -1702,18 +2270,71 @@ def _fetch_sequences_by_accession(
                     "-outfmt", ">%a|taxid:%T\n%s",
                     "-out", chunk_fasta,
                 ]
-                result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                try:
+                    result = subprocess.run(
+                        cmd, env=env, capture_output=True, text=True,
+                        timeout=_BLASTDBCMD_BATCH_TIMEOUT_SEC,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError(
+                        f"blastdbcmd sequence fetch timed out after "
+                        f"{_BLASTDBCMD_BATCH_TIMEOUT_SEC}s on batch "
+                        f"{chunk_start}–{chunk_start+len(chunk)-1} against {blast_db_dir} "
+                        "-- this may indicate a corrupted/lock-contended BLAST DB volume. "
+                        f"Run `fillet check-db --blast-db-dir {blast_db_dir}` to investigate."
+                    ) from exc
                 if result.returncode not in (0, 1):
                     raise RuntimeError(
                         f"blastdbcmd sequence fetch failed (exit {result.returncode})"
                         f" on batch {chunk_start}–{chunk_start+len(chunk)-1}:\n"
                         f"{result.stderr}"
                     )
+                returned_accessions: Set[str] = set()
+                skip_current_record = False
                 with open(chunk_fasta, encoding="utf-8", errors="replace") as cfh:
                     for line in cfh:
-                        out_fh.write(line)
                         if line.startswith(">"):
-                            total_written += 1
+                            m = _FETCH_ACC_RE.match(line)
+                            hdr_acc = m.group(1) if m else None
+                            if hdr_acc is not None:
+                                returned_accessions.add(hdr_acc)
+                            if hdr_acc is None or hdr_acc not in requested_set:
+                                skip_current_record = True
+                                total_mismatched += 1
+                                if len(mismatch_examples) < 5:
+                                    mismatch_examples.append({
+                                        "batch_range": f"{chunk_start}-{chunk_start + len(chunk) - 1}",
+                                        "unexpected_accession": hdr_acc,
+                                    })
+                                log.warning(
+                                    "_fetch_sequences_by_accession: blastdbcmd returned "
+                                    "accession %r which is NOT among the %d accessions "
+                                    "requested for batch %d–%d -- excluding this record "
+                                    "from the reference FASTA. This is the signature of a "
+                                    "corrupted/defective BLAST database volume, not a "
+                                    "Fillet bug. Run `fillet check-db --blast-db-dir %s` "
+                                    "to investigate.",
+                                    hdr_acc, len(chunk), chunk_start,
+                                    chunk_start + len(chunk) - 1, blast_db_dir,
+                                )
+                            else:
+                                skip_current_record = False
+                                out_fh.write(line)
+                                total_written += 1
+                        else:
+                            if not skip_current_record:
+                                out_fh.write(line)
+                missing = requested_set - returned_accessions
+                if missing:
+                    total_missing += len(missing)
+                    log.info(
+                        "_fetch_sequences_by_accession: %d/%d requested accessions in "
+                        "batch %d–%d had no record at all in blastdbcmd's output "
+                        "(may be legitimately absent from this BLAST DB, or accession-"
+                        "index/DB drift) -- e.g. %s",
+                        len(missing), len(chunk), chunk_start,
+                        chunk_start + len(chunk) - 1, sorted(missing)[:3],
+                    )
             finally:
                 try:
                     os.unlink(acc_file)
@@ -1724,6 +2345,22 @@ def _fetch_sequences_by_accession(
                         os.unlink(chunk_fasta)
                     except OSError:
                         pass
+
+    if mismatch_report is not None:
+        mismatch_report.update(
+            n_written=total_written, n_mismatched=total_mismatched,
+            n_missing=total_missing, examples=mismatch_examples,
+        )
+    if total_mismatched:
+        log.warning(
+            "_fetch_sequences_by_accession: %d total record(s) across this call "
+            "returned WRONG/unrequested accessions from blastdbcmd -entry_batch and "
+            "were excluded from the output FASTA. This strongly suggests a corrupted "
+            "BLAST database volume (a confirmed external NCBI snapshot formatting "
+            "defect, not a Fillet bug). Run `fillet check-db --blast-db-dir %s` to "
+            "investigate before trusting downstream classification results.",
+            total_mismatched, blast_db_dir,
+        )
 
     return total_written
 
@@ -3957,43 +4594,6 @@ def _rank_ancestor_resolver(nodes_path: str | Path, diversity_rank: str):
     return resolve
 
 
-# Rank-aware Pass-1 memory multiplier for build_uniqueness_index()'s OOM-safe
-# sharding estimate (``est_peak = _MULT * fasta_bytes``). A finer diversity rank
-# has vastly more distinct groups globally (order ~1,400 NCBI orders; genus
-# ~100k+ NCBI genera), so a conserved k-mer shared across many congeneric-but-
-# distinct-genus references accumulates a LARGER per-k-mer group-set at genus
-# rank than the same k-mer would at order rank (many species collapse to one
-# shared order, but not to one shared genus). The per-shard transient Pass-1
-# map (kmer -> set-of-groups) therefore needs a bigger safety multiplier the
-# finer the rank — chosen conservatively (erring high) rather than risking OOM;
-# unrecognized ranks fall back to the taxid-count multiplier (17), the most
-# conservative bound available (finer than any named rank here).
-_RANK_MULT_TABLE: Dict[str, int] = {
-    "species": 30, "subspecies": 30, "species subgroup": 28, "species group": 26,
-    "subgenus": 22, "genus": 20, "section": 20, "subsection": 20,
-    "subtribe": 15, "tribe": 15, "subfamily": 12, "family": 8,
-    "superfamily": 6, "parvorder": 6, "infraorder": 5, "suborder": 5,
-    "order": 4, "superorder": 4, "infraclass": 3, "subclass": 3,
-    "class": 3, "superclass": 3, "subphylum": 2, "phylum": 2,
-    "superphylum": 2, "subkingdom": 2, "kingdom": 2, "superkingdom": 2,
-    "domain": 2, "realm": 2,
-}
-_RANK_MULT_TAXID_COUNT = 17
-_RANK_MULT_DEFAULT_DIVERSITY = 4  # historical default, calibrated for "order"
-
-
-def _mult_for_rank(diversity_rank: Optional[str], diversity_mode: bool) -> int:
-    """Return the Pass-1 RAM-estimate multiplier for a given diversity rank.
-
-    ``diversity_mode=False`` (legacy taxid-count mode) always uses the largest,
-    most conservative multiplier (17) regardless of rank. See ``_RANK_MULT_TABLE``
-    for the reasoning behind the diversity-mode values.
-    """
-    if not diversity_mode:
-        return _RANK_MULT_TAXID_COUNT
-    return _RANK_MULT_TABLE.get(diversity_rank or "", _RANK_MULT_DEFAULT_DIVERSITY)
-
-
 def _uq_extract_taxid_int(header: str) -> int:
     for part in header.split("|"):
         if part.startswith("taxid:"):
@@ -4018,12 +4618,10 @@ def _uq_single_rank_pass(
     """Run one full (OOM-safe sharded) Pass-1 + Pass-2 build for a single grouping
     function *group_of*, returning ``(row_dict, n_seqs, seq_lengths)``.
 
-    This is the core of ``build_uniqueness_index`` extracted so genus-rank and
-    order-rank passes can be run SEQUENTIALLY (never concurrently) — each pass's
-    Pass-1 ``kmer -> set-of-groups`` map is fully built, reduced to counts, and
-    freed before the next pass starts, so peak memory is bounded by whichever
-    single pass is largest, not by the sum of both. ``mult`` is the rank-specific
-    Pass-1 RAM-estimate multiplier (see ``_mult_for_rank``).
+    This is the core of ``build_uniqueness_index``'s single-rank build.  ``mult``
+    is the Pass-1 RAM-estimate multiplier: 4 for taxonomic-diversity mode (group
+    sets are bounded by the ~1400 NCBI orders), 17 for legacy taxid-count mode
+    (group sets are bounded by millions of taxids).
     """
     import zlib
     import math
@@ -4138,75 +4736,16 @@ def _uq_single_rank_pass(
     return row_dict, n_seqs, seq_lengths
 
 
-# Default conserved-region threshold for genus-rank run segmentation: a window
-# is "conserved" (part of a candidate barcode-style run) when its genus-rank
-# uniqueness score is < 0.5, i.e. the underlying k-mers are shared, on average,
-# by 2+ distinct genera. This is deliberately looser than min_store_score (0.99)
-# — it is not about "is this window stored at all" (any score below 0.99 is
-# stored) but "is this window conserved ENOUGH across genera to be barcode-gene-
-# like conserved-locus territory" rather than merely slightly-shared sequence
-# between 2 very close congeners (which would still often score just under
-# 0.99 but well above 0.5, and should NOT be flagged as a conserved run).
-DEFAULT_CONSERVED_RUN_THRESHOLD = 0.5
-
-
-def _segment_conserved_runs(
-    scores_by_window: Dict[Tuple[str, int], float],
-    window_size: int = 50,
-    threshold: float = DEFAULT_CONSERVED_RUN_THRESHOLD,
-    seq_lengths: Optional[Dict[str, int]] = None,
-) -> Dict[str, List[Tuple[int, int, int]]]:
-    """Segment per-accession conserved (genus-rank-shared) windows into contiguous runs.
-
-    *scores_by_window* maps ``(accession, window50) -> score`` (as produced by
-    ``_uq_single_rank_pass`` for the fine/genus-rank pass — unstored windows are
-    implicitly 1.0 and never conserved, so they need no explicit entry here).
-    Returns ``{accession: [(run_id, start_bp, end_bp), ...]}`` with 0-based,
-    inclusive bp coordinates, run_id assigned 0, 1, 2, ... in reference-
-    coordinate order per accession. *seq_lengths* (accession -> sequence length),
-    if given, clips the last run's end coordinate to the true sequence length
-    (the final window of a sequence is often shorter than *window_size*).
-    """
-    by_acc: Dict[str, List[int]] = defaultdict(list)
-    for (acc, wi), score in scores_by_window.items():
-        if score < threshold:
-            by_acc[acc].append(wi)
-
-    runs: Dict[str, List[Tuple[int, int, int]]] = {}
-    for acc, wis in by_acc.items():
-        wis.sort()
-        acc_runs: List[Tuple[int, int, int]] = []
-        run_id = 0
-        run_start = wis[0]
-        prev = wis[0]
-        for wi in wis[1:]:
-            if wi == prev + 1:
-                prev = wi
-                continue
-            acc_runs.append((run_id, run_start * window_size, (prev + 1) * window_size - 1))
-            run_id += 1
-            run_start = wi
-            prev = wi
-        acc_runs.append((run_id, run_start * window_size, (prev + 1) * window_size - 1))
-        if seq_lengths is not None and acc in seq_lengths:
-            slen = seq_lengths[acc]
-            acc_runs = [(rid, s, min(e, slen - 1)) for rid, s, e in acc_runs]
-        runs[acc] = acc_runs
-    return runs
-
-
 def build_uniqueness_index(
     fasta_path: Path,
     output_path: Path,
     nodes_path: Optional[str | Path] = None,
     diversity_rank: Optional[str] = None,
-    fine_rank: Optional[str] = None,
     k: int = 21,
     window_size: int = 50,
     min_store_score: float = 0.99,
     max_ram_gb: Optional[float] = None,
     verbose: bool = True,
-    conserved_run_threshold: float = DEFAULT_CONSERVED_RUN_THRESHOLD,
 ) -> int:
     """Build a per-position uniqueness index from a reference FASTA.
 
@@ -4230,9 +4769,7 @@ def build_uniqueness_index(
     Windows with score >= *min_store_score* (essentially 1.0) are not stored —
     they are assumed to be 1.0 at query time.
 
-    **Single-rank mode** (*fine_rank* not given — the historical/default
-    behavior) writes the ORIGINAL one-column schema, unchanged, for full
-    backward compatibility with existing indexes/tests/tooling::
+    The resulting SQLite database at *output_path* has one table::
 
         CREATE TABLE uniqueness (
             accession TEXT NOT NULL,
@@ -4240,31 +4777,6 @@ def build_uniqueness_index(
             score     REAL NOT NULL,
             PRIMARY KEY (accession, window50)
         );
-
-    **Dual-rank mode** (*fine_rank* given, e.g. ``diversity_rank="order",
-    fine_rank="genus"`` — the "magnet reference" fix): runs the coarse
-    (*diversity_rank*) and fine (*fine_rank*) passes SEQUENTIALLY, each with its
-    own independently-sharded OOM-safe build (never both held in memory at
-    once — see ``_uq_single_rank_pass``), then merges them into a two-column
-    schema::
-
-        CREATE TABLE uniqueness (
-            accession   TEXT NOT NULL,
-            window50    INTEGER NOT NULL,
-            score_order REAL,   -- coarse-rank score (NULL = unstored = 1.0)
-            score_genus REAL,   -- fine-rank score   (NULL = unstored = 1.0)
-            PRIMARY KEY (accession, window50)
-        );
-
-    (Column names are always ``score_order``/``score_genus`` regardless of the
-    actual rank names passed, for simplicity — the ``meta`` table records the
-    real rank names used.) A row is stored if EITHER column would be < 1.0.
-    Also writes a ``conserved_runs(accession, run_id, start, end)`` table from
-    the FINE-rank pass: contiguous stretches of genus-rank-conserved windows
-    (score_genus < *conserved_run_threshold*), used by the classifier to assign
-    a per-hit locus identity to whole-genome (non-barcode-classified)
-    references so the existing multi-locus-corroboration relaxation can engage
-    for them too (see ``_apply_barcode_weights`` in relic_lca.py).
 
     Returns the number of (accession, window) rows written.
 
@@ -4278,13 +4790,7 @@ def build_uniqueness_index(
     **fits available memory by trading time (more passes) for RAM — it never
     skips and never silently subsamples.**  The order-diversity variant is far
     lighter than taxid-count (group sets are bounded by the ~1400 NCBI orders,
-    not by millions of taxids); the genus-rank pass uses a larger multiplier
-    (see ``_mult_for_rank``) since genus groups are far more numerous, so it
-    shards more aggressively for the same RAM budget — trading more time, never
-    more memory, for the finer resolution. In dual-rank mode the two passes run
-    ONE AT A TIME (the order pass's Pass-1 map is fully freed before the genus
-    pass's Pass-1 map is built), so peak memory is bounded by the LARGER of the
-    two passes, not their sum. Callers should still scope the input FASTA (see
+    not by millions of taxids). Callers should still scope the input FASTA (see
     ``extract_uniweight_scope``) to keep the distinct-k-mer key count — the one
     term sharding cannot shrink — within reach.
     """
@@ -4295,82 +4801,32 @@ def build_uniqueness_index(
     log = logging.getLogger(__name__)
 
     _diversity_mode = bool(nodes_path and diversity_rank)
-    _dual_rank_mode = bool(_diversity_mode and fine_rank)
 
     if _diversity_mode:
-        _group_of_coarse = _rank_ancestor_resolver(nodes_path, diversity_rank)
+        _group_of = _rank_ancestor_resolver(nodes_path, diversity_rank)
     else:
-        _group_of_coarse = lambda t: t  # taxid-count mode: group == raw taxid
+        _group_of = lambda t: t  # taxid-count mode: group == raw taxid
 
-    coarse_mult = _mult_for_rank(diversity_rank, _diversity_mode)
-    coarse_label = f"diversity:{diversity_rank}" if _diversity_mode else "taxid-count"
-    row_order, n_seqs, seq_lengths = _uq_single_rank_pass(
-        fasta_path, _group_of_coarse, k, window_size, min_store_score,
-        max_ram_gb, coarse_mult, verbose, coarse_label, log,
+    mult = 4 if _diversity_mode else 17
+    label = f"diversity:{diversity_rank}" if _diversity_mode else "taxid-count"
+    row_dict, n_seqs, seq_lengths = _uq_single_rank_pass(
+        fasta_path, _group_of, k, window_size, min_store_score,
+        max_ram_gb, mult, verbose, label, log,
     )
-
-    row_genus: Dict[Tuple[str, int], float] = {}
-    if _dual_rank_mode:
-        _group_of_fine = _rank_ancestor_resolver(nodes_path, fine_rank)
-        fine_mult = _mult_for_rank(fine_rank, True)
-        row_genus, _n_seqs_fine, seq_lengths_fine = _uq_single_rank_pass(
-            fasta_path, _group_of_fine, k, window_size, min_store_score,
-            max_ram_gb, fine_mult, verbose, f"diversity:{fine_rank}", log,
-        )
-        # Prefer the fine pass's seq_lengths where available (same FASTA, so
-        # identical in practice; this is just belt-and-suspenders).
-        seq_lengths.update(seq_lengths_fine)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
         output_path.unlink()
     con = sqlite3.connect(str(output_path))
 
-    if _dual_rank_mode:
-        con.execute(
-            "CREATE TABLE uniqueness "
-            "(accession TEXT NOT NULL, window50 INTEGER NOT NULL, "
-            "score_order REAL, score_genus REAL, "
-            "PRIMARY KEY (accession, window50))"
-        )
-        con.execute("CREATE INDEX idx_acc ON uniqueness(accession)")
-        all_keys = set(row_order) | set(row_genus)
-        rows = [
-            (acc, wi, row_order.get((acc, wi)), row_genus.get((acc, wi)))
-            for (acc, wi) in all_keys
-        ]
-        con.executemany("INSERT INTO uniqueness VALUES (?,?,?,?)", rows)
-
-        con.execute(
-            "CREATE TABLE conserved_runs "
-            "(accession TEXT NOT NULL, run_id INTEGER NOT NULL, "
-            "start INTEGER NOT NULL, end INTEGER NOT NULL, "
-            "gene_name TEXT, "
-            "PRIMARY KEY (accession, run_id))"
-        )
-        run_map = _segment_conserved_runs(
-            row_genus, window_size=window_size, threshold=conserved_run_threshold,
-            seq_lengths=seq_lengths,
-        )
-        run_rows = [
-            (acc, run_id, start, end, None)
-            for acc, acc_runs in run_map.items()
-            for (run_id, start, end) in acc_runs
-        ]
-        if run_rows:
-            con.executemany("INSERT INTO conserved_runs VALUES (?,?,?,?,?)", run_rows)
-        if verbose:
-            log.info("UniqWeight: %d conserved runs across %d accessions",
-                     len(run_rows), len(run_map))
-    else:
-        con.execute(
-            "CREATE TABLE uniqueness "
-            "(accession TEXT NOT NULL, window50 INTEGER NOT NULL, score REAL NOT NULL, "
-            "PRIMARY KEY (accession, window50))"
-        )
-        con.execute("CREATE INDEX idx_acc ON uniqueness(accession)")
-        rows = [(acc, wi, score) for (acc, wi), score in row_order.items()]
-        con.executemany("INSERT INTO uniqueness VALUES (?,?,?)", rows)
+    con.execute(
+        "CREATE TABLE uniqueness "
+        "(accession TEXT NOT NULL, window50 INTEGER NOT NULL, score REAL NOT NULL, "
+        "PRIMARY KEY (accession, window50))"
+    )
+    con.execute("CREATE INDEX idx_acc ON uniqueness(accession)")
+    rows = [(acc, wi, score) for (acc, wi), score in row_dict.items()]
+    con.executemany("INSERT INTO uniqueness VALUES (?,?,?)", rows)
 
     if verbose:
         log.info("UniqWeight: %d non-unique windows to store", len(rows))
@@ -4378,19 +4834,14 @@ def build_uniqueness_index(
     # Provenance table so the classifier can verify which variant/params built this
     # index and never again confuse a legacy taxid-count index with a redesigned one.
     con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-    if _dual_rank_mode:
-        variant = f"{diversity_rank}_{fine_rank}_diversity"
-    else:
-        variant = "order_diversity" if _diversity_mode else "taxid_count"
+    variant = "order_diversity" if _diversity_mode else "taxid_count"
     _meta = {
         "variant": variant,
         "diversity_rank": diversity_rank or "",
-        "diversity_rank_fine": fine_rank or "",
         "k": str(k),
         "window": str(window_size),
         "n_sequences": str(n_seqs),
         "n_rows": str(len(rows)),
-        "conserved_run_threshold": str(conserved_run_threshold) if _dual_rank_mode else "",
     }
     con.executemany("INSERT INTO meta VALUES (?,?)", list(_meta.items()))
     con.commit()
@@ -4440,20 +4891,10 @@ def load_uniqueness_index(index_path: Path) -> Optional["sqlite3.Connection"]:
         con = sqlite3.connect(uri, uri=True)
         # Probe with a parameterised query to force an actual B-tree read and
         # confirm the schema has the expected uniqueness table + columns.
-        # Two schemas are valid: the legacy single-column ``score`` (order-only
-        # or taxid-count builds) and the dual-rank ``score_order``/``score_genus``
-        # schema (order+genus builds, see build_uniqueness_index docstring).
-        try:
-            con.execute(
-                "SELECT score FROM uniqueness WHERE accession=? AND window50=?",
-                ("__probe__", -1),
-            )
-        except sqlite3.OperationalError:
-            con.execute(
-                "SELECT score_order, score_genus FROM uniqueness "
-                "WHERE accession=? AND window50=?",
-                ("__probe__", -1),
-            )
+        con.execute(
+            "SELECT score FROM uniqueness WHERE accession=? AND window50=?",
+            ("__probe__", -1),
+        )
         return con
     except Exception as exc:
         logging.getLogger(__name__).warning(
@@ -4476,24 +4917,6 @@ def read_uniqueness_meta(con: "sqlite3.Connection") -> Dict[str, str]:
         return {str(k): str(v) for k, v in con.execute("SELECT key, value FROM meta").fetchall()}
     except Exception:
         return {}
-
-
-def uniqueness_index_has_genus_rank(con: "sqlite3.Connection") -> bool:
-    """Return True iff *con* is a dual-rank (score_order/score_genus) UniqWeight index.
-
-    Used once at classifier setup (not per-hit) to decide whether it's worth
-    issuing genus-rank ``lookup_uniqueness(..., rank="genus")`` calls at all —
-    a legacy single-``score``-column index has no genus data, so skipping the
-    (harmless but wasteful) per-hit lookup-and-fallback avoids needless overhead
-    on the common case of an older or single-rank index.
-    """
-    if con is None:
-        return False
-    try:
-        con.execute("SELECT score_genus FROM uniqueness LIMIT 1")
-        return True
-    except Exception:
-        return False
 
 
 def extract_uniweight_scope(
@@ -4557,52 +4980,26 @@ def lookup_uniqueness(
     send: int,
     window_size: int = 50,
     default: float = 1.0,
-    rank: str = "order",
 ) -> float:
     """Return mean uniqueness score for windows of *accession* covered by [sstart, send].
 
     Missing windows (not stored in the index) are assumed to have score 1.0 (fully unique).
     Returns *default* if *con* is None or no rows match.
-
-    *rank* selects which column to read when the index has the dual-rank
-    (``score_order``/``score_genus``) schema — ``"order"`` (the default,
-    unchanged behavior for every existing caller, e.g. the authenticity-spoke
-    ``mean_hit_uniqueness`` computation) or ``"genus"``. Transparently falls
-    back to the legacy single-``score``-column schema for ``rank="order"`` (a
-    legacy index has no genus-rank data at all, so ``rank="genus"`` against a
-    legacy index returns *default* for every window — there is nothing to read).
     """
-    import sqlite3
-
     if con is None:
         return default
-    if rank not in ("order", "genus"):
-        raise ValueError(f"rank must be 'order' or 'genus', got {rank!r}")
     win_lo = sstart // window_size
     win_hi = send // window_size
-    col = "score_order" if rank == "order" else "score_genus"
-    try:
-        rows = con.execute(
-            f"SELECT {col} FROM uniqueness WHERE accession=? AND window50 BETWEEN ? AND ?",
-            (accession, win_lo, win_hi),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        # Legacy single-column schema — only the (order-equivalent) "score"
-        # column exists at all.
-        if rank != "order":
-            return default
-        rows = con.execute(
-            "SELECT score FROM uniqueness WHERE accession=? AND window50 BETWEEN ? AND ?",
-            (accession, win_lo, win_hi),
-        ).fetchall()
+    rows = con.execute(
+        "SELECT score FROM uniqueness WHERE accession=? AND window50 BETWEEN ? AND ?",
+        (accession, win_lo, win_hi),
+    ).fetchall()
     if not rows:
         return default
     covered = win_hi - win_lo + 1
-    # NULL entries (the other rank's pass didn't store this window) count as 1.0,
-    # same as a window absent from the result set entirely.
-    stored = [r[0] for r in rows if r[0] is not None]
-    n_missing_or_null = covered - len(stored)
-    return (sum(stored) + n_missing_or_null) / covered
+    stored_sum = sum(r[0] for r in rows)
+    # Unstored windows default to 1.0
+    return (stored_sum + (covered - len(rows))) / covered
 
 
 def build_chunked_db(
@@ -4724,6 +5121,14 @@ def align_chunked(
     resume: bool = True,
     keep_chunk_mafs: bool = True,
     verbose: bool = True,
+    # Same "a LiveBatchDisplay footer is already showing this" signal used by
+    # metagenome.py/align.py/cli.py (see align.py's run_chunked_alignment
+    # docstring) -- suppresses the per-chunk "Aligning chunk N/M" announcement
+    # lines below, which otherwise repeat once per chunk per library and flood
+    # the scrollback the footer exists to avoid. The one-time "Aligning
+    # against N chunk DB(s)" summary line is kept either way (fires once per
+    # library, not per chunk).
+    live_display_active: bool = False,
 ) -> List[Path]:
     """Align query FASTA against each chunk DB; return list of chunk MAF paths.
 
@@ -4773,7 +5178,7 @@ def align_chunked(
 
     if parallel_chunks <= 1:
         for i, chunk in enumerate(active_chunks, 1):
-            if verbose:
+            if verbose and not live_display_active:
                 print(f"  Aligning chunk {i}/{len(active_chunks)}: {chunk.chunk_id}", flush=True)
             maf_path = _align_one(chunk)
             chunk_maf_paths.append(maf_path)
@@ -4794,7 +5199,7 @@ def align_chunked(
                     raise
                 chunk_maf_paths_by_idx[i] = maf_path
                 done_count += 1
-                if verbose:
+                if verbose and not live_display_active:
                     print(f"  [{done_count}/{len(active_chunks)}] {chunk.chunk_id} aligned", flush=True)
             # Return in deterministic order
             chunk_maf_paths = [chunk_maf_paths_by_idx[i] for i in sorted(chunk_maf_paths_by_idx)]
@@ -5041,10 +5446,9 @@ _BARCODE_PATTERNS: List[Tuple[_re.Pattern, str]] = [
     (_re.compile(r'\brpoC\b', _re.I), 'rpoC'),
     (_re.compile(r'\batpB\b', _re.I), 'atpB'),
     # 12S rRNA: a primary animal mitochondrial barcode locus (alongside 16S/cytb/
-    # COI) that was previously missing from this list entirely — a real gap for
-    # the whole-mitogenome "magnet reference" fix, since 12S is one of the loci
-    # conserved-run detection (build_uniqueness_index's genus-rank pass) and
-    # Mechanism B's exemplar-based gene naming specifically target.
+    # COI) that was previously missing from this list entirely -- a real gap for
+    # whole-mitogenome locus identification, since 12S is one of the loci the
+    # gene-locus-naming exemplar alignment (write_gene_loci_from_db) targets.
     (_rrna_pattern('12'), '12S_rRNA'),
     (_rrna_pattern('16'), '16S_rRNA'),
     (_rrna_pattern('18'), '18S_rRNA'),
@@ -5096,6 +5500,7 @@ def build_barcode_index(
     blast_db_dir: str | Path,
     output_tsv: Path,
     verbose: bool = False,
+    mismatch_report: Optional[Dict[str, Any]] = None,
 ) -> int:
     """Build a barcode-locus annotation TSV for all sequences in *fasta_path*.
 
@@ -5122,6 +5527,12 @@ def build_barcode_index(
         Destination path for the TSV.
     verbose:
         Print progress.
+    mismatch_report:
+        Optional dict, populated in place with
+        ``{"n_mismatched", "n_missing", "examples"}`` -- see the module-level
+        note on ``_fetch_sequences_by_accession`` for what these mean. Purely
+        additive/optional; a summary is always logged regardless of whether
+        this is passed.
 
     Returns
     -------
@@ -5168,8 +5579,19 @@ def build_barcode_index(
     if verbose:
         print(f"     Building barcode index for {len(accessions):,} sequences ...", flush=True)
 
-    # Query blastdbcmd for titles
+    # Query blastdbcmd for titles. Validated the same way as
+    # _fetch_sequences_by_accession(): blastdbcmd -entry_batch's output order
+    # is not guaranteed to match input order, and some corrupted NCBI NT
+    # snapshot volumes silently return a title/record for a completely
+    # different, unrequested accession (exit 0, no error). Any returned line
+    # whose accession is not in the requested set is dropped (never stored in
+    # *titles*, so it can never taint that accession's barcode classification)
+    # and logged as an anomaly; requested accessions with no returned line at
+    # all are logged at lower severity (may be legitimately absent).
+    requested_set = set(accessions)
     titles: Dict[str, str] = {}
+    n_mismatched = 0
+    mismatch_examples: List[Dict[str, Any]] = []
     with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as fh:
         entry_file = fh.name
         for acc in accessions:
@@ -5178,19 +5600,68 @@ def build_barcode_index(
     env = os.environ.copy()
     env["BLASTDB"] = blast_db_dir
     try:
-        result = subprocess.run(
-            [blastdbcmd, "-db", "nt", "-entry_batch", entry_file, "-outfmt", "%a\t%t"],
-            env=env, capture_output=True, text=True,
-        )
+        try:
+            result = subprocess.run(
+                [blastdbcmd, "-db", "nt", "-entry_batch", entry_file, "-outfmt", "%a\t%t"],
+                env=env, capture_output=True, text=True,
+                timeout=_BLASTDBCMD_BATCH_TIMEOUT_SEC,
+            )
+        except subprocess.TimeoutExpired:
+            log.warning(
+                "build_barcode_index: blastdbcmd -entry_batch timed out after %ss on "
+                "%d accessions against %s -- this batch's titles will be treated as "
+                "empty/unclassified rather than hanging the build indefinitely. This "
+                "may indicate a corrupted/lock-contended BLAST DB volume; run "
+                "`fillet check-db --blast-db-dir %s` to investigate.",
+                _BLASTDBCMD_BATCH_TIMEOUT_SEC, len(accessions), blast_db_dir, blast_db_dir,
+            )
+            result = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
         for line in result.stdout.splitlines():
             parts = line.split("\t", 1)
-            if len(parts) == 2:
-                titles[parts[0].strip()] = parts[1].strip()
+            if len(parts) != 2:
+                continue
+            acc, title = parts[0].strip(), parts[1].strip()
+            if acc not in requested_set:
+                n_mismatched += 1
+                if len(mismatch_examples) < 5:
+                    mismatch_examples.append({"unexpected_accession": acc, "title": title})
+                log.warning(
+                    "build_barcode_index: blastdbcmd returned accession %r which is "
+                    "NOT among the %d requested accessions -- excluding it from the "
+                    "barcode index. This is the signature of a corrupted/defective "
+                    "BLAST database volume, not a Fillet bug. Run `fillet check-db "
+                    "--blast-db-dir %s` to investigate.",
+                    acc, len(requested_set), blast_db_dir,
+                )
+                continue
+            titles[acc] = title
     finally:
         try:
             os.unlink(entry_file)
         except OSError:
             pass
+
+    missing_accs = requested_set - titles.keys()
+    if missing_accs:
+        log.info(
+            "build_barcode_index: %d/%d requested accessions had no title record at "
+            "all from blastdbcmd (may be legitimately absent, or accession-index/DB "
+            "drift) -- e.g. %s",
+            len(missing_accs), len(requested_set), sorted(missing_accs)[:3],
+        )
+    if n_mismatched:
+        log.warning(
+            "build_barcode_index: %d total record(s) returned WRONG/unrequested "
+            "accessions from blastdbcmd -entry_batch and were excluded. This strongly "
+            "suggests a corrupted BLAST database volume. Run `fillet check-db "
+            "--blast-db-dir %s` to investigate before trusting downstream results.",
+            n_mismatched, blast_db_dir,
+        )
+    if mismatch_report is not None:
+        mismatch_report.update(
+            n_mismatched=n_mismatched, n_missing=len(missing_accs),
+            examples=mismatch_examples,
+        )
 
     # Write TSV
     n_barcode = 0
@@ -5207,3 +5678,442 @@ def build_barcode_index(
         print(f"     Barcode index: {n_barcode:,}/{len(accessions):,} barcode sequences → {output_tsv.name}", flush=True)
 
     return n_barcode
+
+
+# ---------------------------------------------------------------------------
+# Gene-locus naming: real gene names for whole-genome (non-barcode-classified)
+# references, via sequence-homology alignment
+# ---------------------------------------------------------------------------
+#
+# Whole-genome references (e.g. a "complete genome"-titled mitogenome) are
+# invisible to the title-based barcode classifier (build_barcode_index()), so a
+# read that lands on their cytb/16S/COI region gets no per-hit locus identity at
+# all -- it looks like ordinary whole-genome evidence even though it is really
+# single-conserved-locus evidence. This section closes that gap by aligning a
+# small set of REAL, already-in-NT barcode-gene exemplar sequences (picked from
+# accessions build_barcode_index() already classified as a standalone barcode
+# locus) against the reference FASTA using the same lastal binary/invocation
+# pattern align.py uses for read alignment, then persists the resulting named
+# intervals to a flat sidecar TSV (``<prefix>.gene_loci.tsv``) next to the
+# existing ``<prefix>.barcode_index.tsv``.
+#
+# This gene-identity-via-homology approach is independent of how many congener
+# reference genomes happen to be in NT (unlike the reverted genus-rank/
+# conserved-run density proxy it originally fed into) -- it only ever asserts a
+# locus identity where a real, specific alignment says so. Nothing here changes
+# any score/weight directly -- it only fills in a label that GeneLocusIndex
+# (io.py) resolves back to a per-hit locus at classification time (see
+# ``_apply_barcode_weights`` in relic_lca.py).
+
+# Animal-relevant loci for this first pass (see _BARCODE_PATTERNS for the full set
+# recognized by _classify_barcode_locus() -- plant loci like rbcL/matK are deliberately
+# out of scope for pass 1, per the task this mechanism was scoped to).
+DEFAULT_GENE_NAMING_LOCI: Tuple[str, ...] = ("cytb", "COI", "16S_rRNA", "12S_rRNA")
+
+# Exemplar accessions are picked from a range covering short PCR-amplicon fragments
+# up to a near-full-length single gene -- long enough to align unambiguously, short
+# enough to stay a single, well-characterized barcode-gene submission (not a multi-
+# gene operon or a mislabeled larger fragment).
+DEFAULT_GENE_EXEMPLAR_MIN_LEN = 200
+DEFAULT_GENE_EXEMPLAR_MAX_LEN = 1500
+
+
+def select_barcode_exemplar_accessions(
+    barcode_tsv_path: Path,
+    loci: Iterable[str] = DEFAULT_GENE_NAMING_LOCI,
+    max_per_locus: int = 2,
+    min_len: int = DEFAULT_GENE_EXEMPLAR_MIN_LEN,
+    max_len: int = DEFAULT_GENE_EXEMPLAR_MAX_LEN,
+) -> Dict[str, List[str]]:
+    """Pick a small number of exemplar accessions per locus from an existing
+    ``*.barcode_index.tsv`` (as written by :func:`build_barcode_index`).
+
+    Only rows with ``is_barcode == "1"`` and ``locus_type`` in *loci* are
+    considered, restricted to a length window that favors a reasonably complete
+    but still single-gene-sized reference (see module-level defaults). Within
+    each locus, candidates are sorted by length descending (preferring a more
+    complete exemplar for better alignment coverage) and the first
+    *max_per_locus* are kept.
+
+    Returns ``{locus_type: [accession, ...]}`` — a locus with no qualifying
+    candidate in the TSV is simply absent from the result (not an error; the
+    caller degrades gracefully to "no naming possible for this locus").
+    """
+    barcode_tsv_path = Path(barcode_tsv_path)
+    wanted = set(loci)
+    candidates: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
+    if not barcode_tsv_path.exists():
+        return {}
+    with open(barcode_tsv_path, "r", encoding="utf-8") as fh:
+        header = fh.readline()
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 4:
+                continue
+            acc, is_bc, locus, length_s = parts[0], parts[1], parts[2], parts[3]
+            if is_bc != "1" or locus not in wanted:
+                continue
+            try:
+                length = int(length_s)
+            except ValueError:
+                continue
+            if not (min_len <= length <= max_len):
+                continue
+            candidates[locus].append((length, acc))
+
+    out: Dict[str, List[str]] = {}
+    for locus, entries in candidates.items():
+        entries.sort(key=lambda t: (-t[0], t[1]))  # longest first, accession as tiebreak
+        picked = [acc for _len, acc in entries[:max_per_locus]]
+        if picked:
+            out[locus] = picked
+    return out
+
+
+def build_gene_exemplar_fasta(
+    barcode_tsv_path: Path,
+    blast_db_dir: str | Path,
+    output_fasta: Path,
+    loci: Iterable[str] = DEFAULT_GENE_NAMING_LOCI,
+    max_per_locus: int = 2,
+    min_len: int = DEFAULT_GENE_EXEMPLAR_MIN_LEN,
+    max_len: int = DEFAULT_GENE_EXEMPLAR_MAX_LEN,
+    verbose: bool = True,
+) -> Dict[str, List[str]]:
+    """Fetch real exemplar sequences for each locus in *loci* and write them to
+    *output_fasta* with headers ``>{locus}::{accession}`` (no ``|taxid:`` suffix
+    -- this FASTA is used as a lastal QUERY, not a reference DB, so it does not
+    need taxid resolution; the ``locus::`` prefix is how the alignment step
+    recovers which gene an exemplar represents from the MAF query name).
+
+    Sequences are fetched via :func:`_fetch_sequences_by_accession` (the same
+    ``blastdbcmd -entry_batch`` helper used elsewhere in this module) -- no
+    network access, no efetch/GenBank calls; only accessions already resolvable
+    in the local NT BLAST database are used.
+
+    Returns the ``{locus_type: [accession, ...]}`` selection (see
+    :func:`select_barcode_exemplar_accessions`); empty dict (and an empty
+    *output_fasta*) if no barcode TSV / no qualifying accessions were found.
+    """
+    output_fasta = Path(output_fasta)
+    selection = select_barcode_exemplar_accessions(
+        barcode_tsv_path, loci=loci, max_per_locus=max_per_locus,
+        min_len=min_len, max_len=max_len,
+    )
+    if not selection:
+        output_fasta.parent.mkdir(parents=True, exist_ok=True)
+        output_fasta.write_text("", encoding="utf-8")
+        if verbose:
+            log.info("Gene naming: no qualifying barcode exemplars found — skipping.")
+        return {}
+
+    acc_to_locus: Dict[str, str] = {}
+    all_accessions: List[str] = []
+    for locus, accs in selection.items():
+        for acc in accs:
+            acc_to_locus[acc] = locus
+            all_accessions.append(acc)
+
+    tmp_fasta = output_fasta.with_suffix(output_fasta.suffix + ".raw.tmp")
+    try:
+        _fetch_sequences_by_accession(all_accessions, blast_db_dir, tmp_fasta, verbose=verbose)
+        output_fasta.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp_fasta, "r", encoding="utf-8", errors="replace") as fin, \
+             open(output_fasta, "w", encoding="utf-8") as fout:
+            for line in fin:
+                if line.startswith(">"):
+                    header = line[1:].strip()
+                    bare_acc = header.split("|taxid:", 1)[0] if "|taxid:" in header else header
+                    locus = acc_to_locus.get(bare_acc, "")
+                    fout.write(f">{locus}::{bare_acc}\n" if locus else f">unknown::{bare_acc}\n")
+                else:
+                    fout.write(line)
+    finally:
+        try:
+            tmp_fasta.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if verbose:
+        n = sum(len(v) for v in selection.values())
+        log.info("Gene naming: %d exemplar sequences fetched across %d loci → %s",
+                  n, len(selection), output_fasta.name)
+    return selection
+
+
+def align_gene_exemplars(
+    gene_fasta: Path,
+    last_db_prefix: str | Path,
+    output_maf: Path,
+    threads: int = 4,
+    last_train_file: Optional[str | Path] = None,
+    verbose: bool = True,
+) -> int:
+    """Align the small gene-exemplar FASTA against an existing LAST database.
+
+    Reuses the exact ``lastal`` binary-discovery + invocation pattern
+    ``align.py``'s ``run_chunked_alignment()`` uses for read alignment (same
+    binary lookup, same ``-P``/``-p`` flags), just with the gene exemplars as
+    the query and the already-built shared LAST DB (containing both barcode-
+    classified and whole-genome references) as the target -- i.e. exactly the
+    reverse of "reads vs DB" only in which side is small.
+
+    Returns the number of alignment blocks written (0 if the exemplar FASTA is
+    empty/missing -- a graceful no-op, not an error).
+    """
+    import shutil
+
+    gene_fasta = Path(gene_fasta)
+    output_maf = Path(output_maf)
+    output_maf.parent.mkdir(parents=True, exist_ok=True)
+
+    if not gene_fasta.exists() or gene_fasta.stat().st_size == 0:
+        output_maf.write_text("", encoding="utf-8")
+        if verbose:
+            log.info("Gene naming: exemplar FASTA empty — skipping alignment.")
+        return 0
+
+    lastal_bin = shutil.which("lastal") or str(Path.home() / "miniforge3/bin/lastal")
+    if not Path(lastal_bin).exists():
+        raise RuntimeError("lastal not found in PATH")
+
+    cmd = [lastal_bin, "-P", str(threads)]
+    if last_train_file:
+        cmd.extend(["-p", str(last_train_file)])
+    cmd.extend([str(last_db_prefix), str(gene_fasta)])
+
+    if verbose:
+        log.info("Gene naming: running %s", " ".join(cmd))
+
+    from ._proc import child_preexec as _child_preexec
+    with output_maf.open("w", encoding="utf-8") as maf:
+        subprocess.check_call(cmd, stdout=maf, preexec_fn=_child_preexec)
+
+    n_blocks = 0
+    with open(output_maf, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("a "):
+                n_blocks += 1
+    if verbose:
+        log.info("Gene naming: %d alignment blocks written → %s", n_blocks, output_maf.name)
+    return n_blocks
+
+
+def _parse_gene_alignment_maf(maf_path: Path) -> Dict[str, List[Tuple[int, int, str]]]:
+    """Parse a gene-exemplar-vs-reference MAF into named intervals per reference
+    accession.
+
+    Reuses ``io._parse_maf_s_line``/``io._maf_coords_to_blast`` -- the SAME
+    coordinate-conversion helpers ``iter_last_maf_hits`` uses for real read
+    alignments -- so the resulting intervals are directly comparable to
+    ``Hit.sstart``/``Hit.send`` and to the ``gene_loci.tsv`` sidecar's own
+    ``start``/``end`` columns.
+
+    LAST always writes the database (reference) sequence first, the query
+    (gene exemplar) second (see ``iter_last_maf_hits`` docstring). The
+    reference accession is recovered from the subject name's ``|taxid:...``
+    suffix (stripped, same as ``relic_lca._bare_accession``); the gene name is
+    recovered from the query name's ``locus::accession`` prefix written by
+    :func:`build_gene_exemplar_fasta`.
+
+    Returns ``{accession: [(start0, end0, gene_name), ...]}`` with 0-based,
+    inclusive bp coordinates (NOT the 1-based BLAST convention ``Hit.sstart``/
+    ``Hit.send`` use; the conversion to 0-based happens here, once, so the
+    gene-loci writer can persist these directly with no further adjustment).
+    """
+    from .io import _parse_maf_s_line, _maf_coords_to_blast
+
+    maf_path = Path(maf_path)
+    out: Dict[str, List[Tuple[int, int, str]]] = defaultdict(list)
+    if not maf_path.exists() or maf_path.stat().st_size == 0:
+        return dict(out)
+
+    a_line: Optional[str] = None
+    s_lines: List[str] = []
+
+    def _flush():
+        nonlocal a_line, s_lines
+        if a_line is not None and len(s_lines) >= 2:
+            try:
+                s_name, s_start, s_size, s_strand, s_src_size, _s_text = _parse_maf_s_line(s_lines[0])
+                q_name, _q_start, _q_size, _q_strand, _q_src_size, _q_text = _parse_maf_s_line(s_lines[1])
+            except (ValueError, IndexError):
+                a_line, s_lines = None, []
+                return
+            accession = s_name.split("|taxid:", 1)[0] if "|taxid:" in s_name else s_name
+            gene_name = q_name.split("::", 1)[0] if "::" in q_name else q_name
+            start_1b, end_1b = _maf_coords_to_blast(s_start, s_size, s_strand, s_src_size)
+            out[accession].append((start_1b - 1, end_1b - 1, gene_name))
+        a_line, s_lines = None, []
+
+    with open(maf_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("a "):
+                _flush()
+                a_line = line
+            elif line.startswith("s "):
+                s_lines.append(line)
+        _flush()
+
+    return dict(out)
+
+
+_GENE_LOCI_TSV_HEADER = "accession\tstart\tend\tgene_name\n"
+
+
+def _write_gene_loci_tsv(
+    output_tsv: Path,
+    named_intervals: Dict[str, List[Tuple[int, int, str]]],
+    barcode_accessions: Optional[Set[str]] = None,
+    verbose: bool = True,
+) -> int:
+    """Persist gene-exemplar-alignment-derived named intervals (as produced by
+    :func:`_parse_gene_alignment_maf`) to a flat ``accession\\tstart\\tend\\t
+    gene_name`` TSV at *output_tsv*.
+
+    *barcode_accessions*, if given, is a set of accessions already classified
+    as a standalone barcode locus by :func:`build_barcode_index` (``is_barcode
+    == 1``) -- these are skipped entirely (their locus identity already comes
+    from ``BarcodeIndex`` directly in ``relic_lca._apply_barcode_weights``,
+    which checks ``BarcodeIndex`` first and only falls back to
+    ``GeneLocusIndex`` when it finds nothing there; writing their intervals too
+    would be harmless but pointless, so they are skipped to keep this step's
+    I/O proportional to what actually gets used).
+
+    Overlap resolution (which named interval "wins" for a given hit) is NOT
+    done here -- every named interval is written as-is, and
+    ``GeneLocusIndex.locus_for_hit()`` (io.py) picks the largest-overlapping
+    one at query time. This lets a single accession carry intervals for
+    several distinct genes (e.g. both cytb and 16S rRNA regions of the same
+    mitogenome) without this writer needing to know anything about hit
+    coordinates.
+
+    Returns the number of rows written (0 if *named_intervals* is empty --
+    a documented no-op, not an error).
+    """
+    output_tsv = Path(output_tsv)
+    barcode_accessions = barcode_accessions or set()
+
+    rows: List[Tuple[str, int, int, str]] = []
+    for accession, intervals in named_intervals.items():
+        if accession in barcode_accessions:
+            continue
+        for start, end, gene_name in intervals:
+            if gene_name:
+                rows.append((accession, start, end, gene_name))
+
+    output_tsv.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_tsv, "w", encoding="utf-8") as fh:
+        fh.write(_GENE_LOCI_TSV_HEADER)
+        for accession, start, end, gene_name in rows:
+            fh.write(f"{accession}\t{start}\t{end}\t{gene_name}\n")
+
+    if verbose:
+        log.info("Gene naming: %d gene-locus intervals written -> %s", len(rows), output_tsv.name)
+    return len(rows)
+
+
+def _load_barcode_accessions(barcode_tsv_path: Optional[Path]) -> Set[str]:
+    """Return the set of accessions with ``is_barcode == 1`` from a
+    ``*.barcode_index.tsv`` file. Empty set if the path is None/missing."""
+    if not barcode_tsv_path:
+        return set()
+    barcode_tsv_path = Path(barcode_tsv_path)
+    if not barcode_tsv_path.exists():
+        return set()
+    out: Set[str] = set()
+    with open(barcode_tsv_path, "r", encoding="utf-8") as fh:
+        fh.readline()  # header
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) >= 2 and parts[1] == "1":
+                out.add(parts[0])
+    return out
+
+
+def write_gene_loci_from_db(
+    shared_db_prefix: Path,
+    blast_db_dir: str | Path,
+    gene_loci_tsv_path: Optional[Path] = None,
+    barcode_tsv_path: Optional[Path] = None,
+    last_train_file: Optional[str | Path] = None,
+    threads: int = 4,
+    loci: Iterable[str] = DEFAULT_GENE_NAMING_LOCI,
+    max_per_locus: int = 2,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Best-effort, fully-gated orchestration: builds exemplar sequences,
+    aligns them against the shared LAST DB, and writes any real gene-name
+    matches to a flat ``<prefix>.gene_loci.tsv`` sidecar.
+
+    Intended to be called as an OPTIONAL follow-up step right after
+    ``build_barcode_index()`` in the same build orchestration (e.g. batch.py's
+    ``_build_shared_db``) -- never raises; any missing prerequisite (no
+    barcode TSV / no qualifying exemplars / no lastal binary) degrades to a
+    no-op with a status string explaining why, so a caller can log it without
+    needing its own try/except.
+
+    Gated ONLY on the barcode TSV existing -- there is no uniqueness-index or
+    UniqWeight dependency at all (unlike the reverted genus-rank/conserved-run
+    mechanism this once fed into).
+
+    Returns a dict: ``{"status": "ok"|"skipped"|"error", "reason": str,
+    "n_exemplars": int, "n_runs_named": int, "loci": {...}}``.
+    """
+    shared_db_prefix = Path(shared_db_prefix)
+    if gene_loci_tsv_path is None:
+        gene_loci_tsv_path = shared_db_prefix.parent / (shared_db_prefix.name + ".gene_loci.tsv")
+    else:
+        gene_loci_tsv_path = Path(gene_loci_tsv_path)
+    if barcode_tsv_path is None:
+        barcode_tsv_path = shared_db_prefix.parent / (shared_db_prefix.name + ".barcode_index.tsv")
+    else:
+        barcode_tsv_path = Path(barcode_tsv_path)
+
+    result: Dict[str, Any] = {
+        "status": "skipped", "reason": "", "n_exemplars": 0, "n_runs_named": 0, "loci": {},
+    }
+
+    if not barcode_tsv_path.exists():
+        result["reason"] = f"no barcode index at {barcode_tsv_path}"
+        return result
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="fillet_gene_naming_") as tmpdir:
+            tmpdir = Path(tmpdir)
+            gene_fasta = tmpdir / "gene_exemplars.fa"
+            gene_maf = tmpdir / "gene_exemplars.maf"
+
+            selection = build_gene_exemplar_fasta(
+                barcode_tsv_path, blast_db_dir, gene_fasta,
+                loci=loci, max_per_locus=max_per_locus, verbose=verbose,
+            )
+            if not selection:
+                result["reason"] = "no qualifying barcode exemplar accessions found"
+                return result
+            result["loci"] = {k: list(v) for k, v in selection.items()}
+            result["n_exemplars"] = sum(len(v) for v in selection.values())
+
+            align_gene_exemplars(
+                gene_fasta, shared_db_prefix, gene_maf,
+                threads=threads, last_train_file=last_train_file, verbose=verbose,
+            )
+            named_intervals = _parse_gene_alignment_maf(gene_maf)
+            barcode_accessions = _load_barcode_accessions(barcode_tsv_path)
+            n_named = _write_gene_loci_tsv(
+                gene_loci_tsv_path, named_intervals, barcode_accessions=barcode_accessions, verbose=verbose,
+            )
+            result["status"] = "ok"
+            result["n_runs_named"] = n_named
+            return result
+    except Exception as exc:
+        # Purely additive labeling layer -- never let a naming failure break a
+        # DB build that has already succeeded at the (scoring-relevant)
+        # barcode/UniqWeight indexes themselves.
+        log.warning("Gene naming failed — gene loci remain unwritten: %s", exc)
+        result["status"] = "error"
+        result["reason"] = str(exc)
+        return result

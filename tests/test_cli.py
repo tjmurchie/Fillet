@@ -324,3 +324,110 @@ class TestProgressGroups:
         self._drain(10, verbose=True, interval=5)
         captured = capsys.readouterr()
         assert len([l for l in captured.err.splitlines() if l]) == 2
+
+
+class TestCheckDbCommand:
+    """`fillet check-db` -- standalone BLAST DB integrity diagnostic CLI."""
+
+    def test_parses_required_and_optional_args(self):
+        args = _parse([
+            "check-db", "--blast-db-dir", "/data/nt",
+            "--sample-size", "50", "--mismatch-threshold", "0.05", "--seed", "7",
+        ])
+        assert args.cmd == "check-db"
+        assert args.blast_db_dir == "/data/nt"
+        assert args.sample_size == 50
+        assert args.mismatch_threshold == 0.05
+        assert args.seed == 7
+
+    def test_defaults(self):
+        args = _parse(["check-db", "--blast-db-dir", "/data/nt"])
+        assert args.sample_size == 200
+        assert args.mismatch_threshold == 0.02
+        assert args.db_name == "nt"
+        assert args.seed is None
+        assert args.accession_index_path is None
+
+    def test_passing_result_returns_exit_0(self, capsys):
+        from fillet.cli import cmd_check_db
+        from unittest.mock import patch
+
+        args = _parse(["check-db", "--blast-db-dir", "/data/nt"])
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.return_value = {
+                "blast_db_dir": "/data/nt", "n_sampled": 200, "n_mismatched": 0,
+                "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+                "threshold": 0.02, "examples": [], "error": None,
+            }
+            rc = cmd_check_db(args)
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "PASS" in out
+
+    def test_failing_result_returns_exit_1_with_example(self, capsys):
+        from fillet.cli import cmd_check_db
+        from unittest.mock import patch
+
+        args = _parse(["check-db", "--blast-db-dir", "/data/nt"])
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.return_value = {
+                "blast_db_dir": "/data/nt", "n_sampled": 200, "n_mismatched": 60,
+                "n_missing": 2, "mismatch_rate": 0.3, "passed": False,
+                "threshold": 0.02,
+                "examples": [{"requested_accession": "MK123456.1",
+                              "returned_accession": "XY999999.1", "returned_taxid": "9999"}],
+                "error": None,
+            }
+            rc = cmd_check_db(args)
+        assert rc == 1
+        out = capsys.readouterr().out
+        assert "FAIL" in out
+        assert "MK123456.1" in out
+        assert "XY999999.1" in out
+
+    def test_inconclusive_result_returns_exit_2(self, capsys):
+        from fillet.cli import cmd_check_db
+        from unittest.mock import patch
+
+        args = _parse(["check-db", "--blast-db-dir", "/data/nt"])
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.return_value = {
+                "blast_db_dir": "/data/nt", "n_sampled": 0, "n_mismatched": 0,
+                "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+                "threshold": 0.02, "examples": [],
+                "error": "No nt_accession_index.tsv.gz found",
+            }
+            rc = cmd_check_db(args)
+        assert rc == 2
+
+
+class TestSkipDbHealthcheckFlag:
+    """--skip-db-healthcheck must be exposed on both fillet batch and
+    fillet metagenome (default off -- the check runs by default)."""
+
+    def test_batch_flag_defaults_false(self):
+        args = _parse([
+            "batch", "--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp",
+        ])
+        assert args.skip_db_healthcheck is False
+
+    def test_batch_flag_can_be_set(self):
+        args = _parse([
+            "batch", "--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp",
+            "--skip-db-healthcheck",
+        ])
+        assert args.skip_db_healthcheck is True
+
+    def test_metagenome_flag_defaults_false(self):
+        args = _parse([
+            "metagenome", "--query", "q.fa", "--sample-id", "s1", "--outdir", "/out",
+            "--nodes", "n.dmp",
+        ])
+        assert args.skip_db_healthcheck is False
+
+    def test_metagenome_flag_can_be_set(self):
+        args = _parse([
+            "metagenome", "--query", "q.fa", "--sample-id", "s1", "--outdir", "/out",
+            "--nodes", "n.dmp", "--skip-db-healthcheck",
+        ])
+        assert args.skip_db_healthcheck is True

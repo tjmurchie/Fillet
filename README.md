@@ -135,6 +135,16 @@ Full dependency details: [docs/INSTALLATION.md](docs/INSTALLATION.md)
 
 [1] Mirabello & Oskolkov 2022 KrakenUniq NT database: https://doi.org/10.17044/scilifelab.20205504.v2
 
+**Verify your NT BLAST database before trusting it.** Some NCBI NT snapshot volumes have a
+confirmed formatting defect where `blastdbcmd -entry <accession>` silently returns a completely
+wrong, unrelated sequence (exit 0, no error) for a fraction of accessions — an external NCBI
+download/formatting issue, not a Fillet bug, but one that can silently poison a reference database
+built from an affected snapshot. Run `fillet check-db --blast-db-dir <dir>` any time you deploy a
+new NT snapshot; `fillet batch`/`fillet metagenome` also run this automatically (cached) before
+building a reference database and refuse to proceed if it fails. See
+[FILLET_MANUAL.md §6.8](FILLET_MANUAL.md#68-reference-database-integrity-validation) for the full
+background.
+
 ---
 
 ## CLI Reference
@@ -151,6 +161,8 @@ fillet versions           Print software versions for methods-section reproducib
 fillet export-unassigned  Export unclassified reads as TSV from a .fillet file
 fillet migrate-output     Migrate pre-v0.9 output directory layout to v0.9 structure
 fillet update-taxonomy    Rebuild NT accession index from a new NCBI NT release
+fillet build-nt-index     Build nt_accession_index.tsv.gz for a BLAST DB directory
+fillet check-db           Verify BLAST DB accession integrity (detects corrupted NT volumes)
 ```
 
 ### Key `fillet metagenome` / `fillet batch` options
@@ -172,6 +184,7 @@ sample's classification pass.
 | `--last-min-score` | LAST automatic | Minimum LAST alignment score. Recommended for ancient DNA: 150–180. |
 | `--min-composite-authenticity` | **0.20** | Post-classification filter: remove taxa with composite authenticity < X. Applied by default on every CLI command (`classify`, `metagenome`, `batch`, `batch-metagenome`). Override with `--min-composite-authenticity 0` to disable. |
 | `--from-stage` | (stage 0) | Resume from `screen`, `build-db`, `align`, or `classify`. |
+| `--skip-db-healthcheck` | off | Skip the automatic `fillet check-db` pre-flight integrity check before building a reference database. Not recommended — only useful if the DB was already verified through other means. |
 | `--em-iterations` | 1 | EM refinement iterations. Use 0 for streaming mode (files > 1 GB). |
 | `--threads-per-sample` | 16 | (batch only) Minimum threads per sample; controls how many samples run in parallel. See [Parallelisation](#parallelisation). |
 

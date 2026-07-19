@@ -1420,7 +1420,7 @@ def test_diversity_boost_zero_when_single_class():
         Hit("r1", "sq2", "8", 195.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91),
     ]
     anc_map = {h.taxid: tax.ancestors(h.taxid, include_self=True) for h in hits}
-    boost = clf._compute_diversity_boost(anc_map)
+    boost = clf._compute_diversity_boosts(anc_map)["class"]
     assert boost == 0.0, f"Expected 0.0 boost for single-class hits, got {boost}"
 
 
@@ -1439,7 +1439,7 @@ def test_diversity_boost_positive_when_multiple_classes():
         Hit("r1", "fi1", "13", 195.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91), # Actinopterygii
     ]
     anc_map = {h.taxid: tax.ancestors(h.taxid, include_self=True) for h in hits}
-    boost = clf._compute_diversity_boost(anc_map)
+    boost = clf._compute_diversity_boosts(anc_map)["class"]
     assert boost > 0.0, f"Expected positive boost for multi-class hits, got {boost}"
     assert boost == pytest.approx(0.10, abs=1e-6), f"Expected alpha=0.10 for 2 classes, got {boost}"
 
@@ -1487,8 +1487,299 @@ def test_diversity_boost_disabled_when_alpha_zero():
         Hit("r1", "fi1", "13", 195.0, 1e-20, 95.0, 50, 1, 50, 55, 0.91),
     ]
     anc_map = {h.taxid: tax.ancestors(h.taxid, include_self=True) for h in hits}
-    boost = clf._compute_diversity_boost(anc_map)
+    boost = clf._compute_diversity_boosts(anc_map)["class"]
     assert boost == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Part 3: per-read rank-promotion generalization (genus/family/order tiers)
+# ---------------------------------------------------------------------------
+
+def _build_multi_genus_taxonomy():
+    """Richer taxonomy for exercising the genus/family/order diversity tiers:
+
+    root (1)
+      Eukaryota (2, superkingdom)
+        Metazoa (3, kingdom)
+          Chordata (4, phylum)
+            Mammalia (5, class)
+              Rodentia (6, order)
+                Sciuridae (7, family)
+                  Urocitellus (8, genus) -> U. parryii (9, species)
+                  Marmota (10, genus)    -> M. monax (11, species)
+                Cricetidae (12, family)
+                  Peromyscus (13, genus) -> P. maniculatus (14, species)
+              Carnivora (15, order)
+                Canidae (16, family)
+                  Canis (17, genus)      -> C. lupus (18, species)
+            Actinopterygii (19, class)
+              Salmoniformes (20, order)
+                Salmonidae (21, family)  -> Salmo salar (22, species; no genus rank)
+    """
+    from fillet.taxonomy import Taxonomy, Taxon
+    taxa = {
+        "1":  Taxon("1",  "1",  "root",         "Life"),
+        "2":  Taxon("2",  "1",  "superkingdom", "Eukaryota"),
+        "3":  Taxon("3",  "2",  "kingdom",      "Metazoa"),
+        "4":  Taxon("4",  "3",  "phylum",       "Chordata"),
+        "5":  Taxon("5",  "4",  "class",        "Mammalia"),
+        "6":  Taxon("6",  "5",  "order",        "Rodentia"),
+        "7":  Taxon("7",  "6",  "family",       "Sciuridae"),
+        "8":  Taxon("8",  "7",  "genus",        "Urocitellus"),
+        "9":  Taxon("9",  "8",  "species",      "Urocitellus parryii"),
+        "10": Taxon("10", "7",  "genus",        "Marmota"),
+        "11": Taxon("11", "10", "species",      "Marmota monax"),
+        "12": Taxon("12", "6",  "family",       "Cricetidae"),
+        "13": Taxon("13", "12", "genus",        "Peromyscus"),
+        "14": Taxon("14", "13", "species",      "Peromyscus maniculatus"),
+        "15": Taxon("15", "5",  "order",        "Carnivora"),
+        "16": Taxon("16", "15", "family",       "Canidae"),
+        "17": Taxon("17", "16", "genus",        "Canis"),
+        "18": Taxon("18", "17", "species",      "Canis lupus"),
+        "19": Taxon("19", "4",  "class",        "Actinopterygii"),
+        "20": Taxon("20", "19", "order",        "Salmoniformes"),
+        "21": Taxon("21", "20", "family",       "Salmonidae"),
+        "22": Taxon("22", "21", "species",      "Salmo salar"),
+    }
+    return Taxonomy(taxa, root_taxid="1")
+
+
+def _make_multi_genus_hit(taxid, bitscore, read_id="r1", idx=0):
+    from fillet.io import Hit
+    return Hit(read_id=read_id, subject_id=f"acc_{taxid}_{idx}", taxid=taxid,
+               bitscore=bitscore, evalue=1e-20, pident=95.0, aln_len=50,
+               qstart=1, qend=50, qlen=55, qcov=0.91)
+
+
+def test_compute_diversity_boosts_genus_tier_isolated():
+    """Two genera (Urocitellus, Marmota) under one family: genus tier fires,
+    family/order/class tiers stay at zero (only 1 distinct family/order/class)."""
+    from fillet.config import load_config
+    tax = _build_multi_genus_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("weights", {})["hit_diversity_alpha_genus"] = 0.15
+    cfg["weights"]["hit_diversity_min_genera"] = 1
+    clf = SmartLCAClassifier(tax, cfg)
+
+    anc_map = {
+        "9": tax.ancestors("9", include_self=True),   # Urocitellus parryii
+        "11": tax.ancestors("11", include_self=True),  # Marmota monax
+    }
+    boosts = clf._compute_diversity_boosts(anc_map)
+    assert boosts["genus"] == pytest.approx(0.15, abs=1e-6), boosts
+    assert boosts["family"] == 0.0, boosts
+    assert boosts["order"] == 0.0, boosts
+    assert boosts["class"] == 0.0, boosts
+
+
+def test_compute_diversity_boosts_family_tier_isolated():
+    """Sciuridae + Cricetidae (2 families, same order Rodentia): family tier
+    fires, order/class tiers stay at zero (only 1 distinct order/class)."""
+    from fillet.config import load_config
+    tax = _build_multi_genus_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("weights", {})["hit_diversity_alpha_family"] = 0.20
+    cfg["weights"]["hit_diversity_min_families"] = 1
+    clf = SmartLCAClassifier(tax, cfg)
+
+    anc_map = {
+        "9": tax.ancestors("9", include_self=True),   # Sciuridae
+        "14": tax.ancestors("14", include_self=True),  # Cricetidae
+    }
+    boosts = clf._compute_diversity_boosts(anc_map)
+    assert boosts["family"] == pytest.approx(0.20, abs=1e-6), boosts
+    assert boosts["order"] == 0.0, boosts
+    assert boosts["class"] == 0.0, boosts
+
+
+def test_compute_diversity_boosts_order_tier_isolated():
+    """Rodentia + Carnivora (2 orders, same class Mammalia): order tier fires,
+    class tier stays at zero (only 1 distinct class)."""
+    from fillet.config import load_config
+    tax = _build_multi_genus_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("weights", {})["hit_diversity_alpha_order"] = 0.25
+    cfg["weights"]["hit_diversity_min_orders"] = 1
+    clf = SmartLCAClassifier(tax, cfg)
+
+    anc_map = {
+        "9": tax.ancestors("9", include_self=True),   # Rodentia
+        "18": tax.ancestors("18", include_self=True),  # Carnivora
+    }
+    boosts = clf._compute_diversity_boosts(anc_map)
+    assert boosts["order"] == pytest.approx(0.25, abs=1e-6), boosts
+    assert boosts["class"] == 0.0, boosts
+
+
+def test_compute_diversity_boosts_shipped_defaults_genus_inert_family_order_tuned():
+    """Genus tier stays inert at its shipped default (alpha=0.0) -- confirmed
+    via live A/B testing (2026-07-17) to be pure cost with zero FP benefit.
+    Family/order tiers ship with the best-tested tuned alpha (0.10 each,
+    calibrated against real Patagonia/Yukon benchmarks) and so are nonzero
+    whenever candidate hits genuinely span multiple families/orders. Class
+    tier (pre-existing, alpha=0.10) is unaffected by any of this."""
+    from fillet.config import load_config
+    tax = _build_multi_genus_taxonomy()
+    cfg = load_config(None)  # untouched defaults
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Maximum possible spread: 4 distinct genera (Urocitellus, Marmota,
+    # Peromyscus, Canis; Salmo salar has no genus rank), 4 families
+    # (Sciuridae, Cricetidae, Canidae, Salmonidae), 3 orders (Rodentia,
+    # Carnivora, Salmoniformes), 2 classes (Mammalia, Actinopterygii).
+    anc_map = {
+        "9": tax.ancestors("9", include_self=True),
+        "11": tax.ancestors("11", include_self=True),
+        "14": tax.ancestors("14", include_self=True),
+        "18": tax.ancestors("18", include_self=True),
+        "22": tax.ancestors("22", include_self=True),
+    }
+    boosts = clf._compute_diversity_boosts(anc_map)
+    # Genus: alpha=0.0 -> always inert regardless of spread.
+    assert boosts["genus"] == 0.0, boosts
+    # Family: 4 distinct families, alpha=0.10, min=1 -> 0.10 * (4-1) = 0.30
+    assert boosts["family"] == pytest.approx(0.30, abs=1e-6), boosts
+    # Order: 3 distinct orders, alpha=0.10, min=1 -> 0.10 * (3-1) = 0.20
+    assert boosts["order"] == pytest.approx(0.20, abs=1e-6), boosts
+    # Class tier: 2 distinct classes (Mammalia, Actinopterygii), default alpha=0.10, min=1
+    assert boosts["class"] == pytest.approx(0.10, abs=1e-6), boosts
+
+
+def test_walk_tree_genus_boost_blocks_only_genus_or_finer():
+    """A synthetic single-path walk (root -> ... -> genus -> species) with full
+    support at every level: a genus-tier boost large enough to fail the genus
+    threshold should stop the walk AT the family node (one level above genus),
+    without affecting any coarser step (order/class/etc all still descend)."""
+    from fillet.config import load_config
+    tax = _build_multi_genus_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    chain = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]  # root..genus..species
+    node_support = {t: 1.0 for t in chain}
+    total = 1.0
+
+    # No boost: full descent to species.
+    assigned, post, sec, sec_post, reason = clf._walk_tree(node_support, total, diversity_boosts={})
+    assert assigned == "9", reason
+
+    # Genus-tier boost of 0.40 pushes the genus-rank threshold (0.65) to 1.05,
+    # unreachable by best_post=1.0 -- walk must stop at family (7), one level
+    # above the blocked genus node (8), never at family's ancestors.
+    assigned, post, sec, sec_post, reason = clf._walk_tree(
+        node_support, total, diversity_boosts={"genus": 0.40, "family": 0.0, "order": 0.0, "class": 0.0},
+    )
+    assert assigned == "7", reason  # Sciuridae (family) -- descent into genus (8) blocked
+
+
+def test_walk_tree_family_boost_blocks_only_family_or_finer():
+    """A family-tier boost blocks descent into the family-rank node specifically,
+    stopping one level up at order -- not at order's own ancestors."""
+    from fillet.config import load_config
+    tax = _build_multi_genus_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    chain = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    node_support = {t: 1.0 for t in chain}
+    total = 1.0
+
+    assigned, post, sec, sec_post, reason = clf._walk_tree(
+        node_support, total, diversity_boosts={"family": 0.40},
+    )
+    assert assigned == "6", reason  # Rodentia (order) -- descent into family (7) blocked
+
+
+def test_walk_tree_order_boost_blocks_only_order_or_finer():
+    """An order-tier boost blocks descent into the order-rank node specifically
+    (order carries an elevated 0.85 threshold override), stopping at class --
+    the class-rank step itself is untouched since order-tier boosts only
+    apply at order-or-finer ranks."""
+    from fillet.config import load_config
+    tax = _build_multi_genus_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    chain = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    node_support = {t: 1.0 for t in chain}
+    total = 1.0
+
+    assigned, post, sec, sec_post, reason = clf._walk_tree(
+        node_support, total, diversity_boosts={"order": 0.40},
+    )
+    assert assigned == "5", reason  # Mammalia (class) -- descent into order (6) blocked
+
+
+def test_walk_tree_class_tier_applies_uniformly_backward_compat():
+    """The pre-existing class-tier boost applies at EVERY step (unchanged
+    behavior) -- unlike the newer tiers, it is not restricted to class-or-
+    finer ranks, since a class-level ambiguity should suppress descent to
+    every finer rank too (this is the exact pre-existing single-scalar
+    behavior, now expressed via diversity_boosts["class"])."""
+    from fillet.config import load_config
+    tax = _build_multi_genus_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    chain = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    node_support = {t: 1.0 for t in chain}
+    total = 1.0
+
+    # A small class-tier boost (0.05) still permits full descent (0.65+0.05=0.70 <= 1.0
+    # at every un-overridden rank, and 0.85+0.05=0.90 <= 1.0 at the order-rank override).
+    assigned, _, _, _, reason = clf._walk_tree(node_support, total, diversity_boosts={"class": 0.05})
+    assert assigned == "9", reason
+
+    # Stacking an order-tier boost on top is additive: at the order-rank step the
+    # combined boost (0.05 class + 0.15 order = 0.20) pushes the 0.85 threshold to
+    # 1.05, unreachable -- walk stops at Mammalia (class), one level above order.
+    assigned, _, _, _, reason = clf._walk_tree(
+        node_support, total, diversity_boosts={"class": 0.05, "order": 0.15},
+    )
+    assert assigned == "5", reason
+
+
+def test_diversity_promotion_end_to_end_genus_ambiguous_read_pulled_to_family():
+    """A read whose real candidate hits span two genera within one family
+    (Urocitellus vs Marmota, both Sciuridae) gets pulled up to family rank
+    rather than committed to one specific wrong genus/species, when the
+    genus-tier boost is enabled."""
+    from fillet.config import load_config
+    tax = _build_multi_genus_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("weights", {})["hit_diversity_alpha_genus"] = 0.40
+    cfg["weights"]["hit_diversity_min_genera"] = 1
+    clf = SmartLCAClassifier(tax, cfg)
+
+    hits = [
+        _make_multi_genus_hit("9", 200.0, idx=0),   # Urocitellus parryii
+        _make_multi_genus_hit("11", 199.0, idx=1),  # Marmota monax
+    ]
+    a = clf.classify_read("r1", hits, sample_id="s1")
+    assert a.assigned_taxid == "7", (
+        f"Genus-ambiguous read (2 genera, 1 family) should be pulled up to family "
+        f"(Sciuridae, taxid 7); got {a.assigned_name} ({a.assigned_taxid})"
+    )
+
+
+def test_diversity_promotion_end_to_end_unambiguous_read_unaffected():
+    """A read whose candidates are all one genus is completely unaffected by
+    the genus-tier boost -- it still resolves to species as normal."""
+    from fillet.config import load_config
+    tax = _build_multi_genus_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("weights", {})["hit_diversity_alpha_genus"] = 0.40
+    cfg["weights"]["hit_diversity_min_genera"] = 1
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Single hit, unambiguous: Urocitellus parryii only.
+    hits = [_make_multi_genus_hit("9", 200.0, idx=0)]
+    a = clf.classify_read("r1", hits, sample_id="s1")
+    assert a.assigned_taxid == "9", (
+        f"Unambiguous single-genus read should resolve to species as normal "
+        f"(genus boost must not fire with no genus diversity); got "
+        f"{a.assigned_name} ({a.assigned_taxid})"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -5128,6 +5419,91 @@ class TestBarcodeIndexLengthLoad:
         assert idx.locus_length("nope") == 0
 
 
+class TestGeneLocusIndex:
+    """GeneLocusIndex (io.py) -- loads a flat ``<prefix>.gene_loci.tsv`` sidecar
+    and resolves per-hit gene identity via largest-overlap interval matching."""
+
+    def test_full_overlap_resolves_gene_name(self, tmp_path):
+        from fillet.io import GeneLocusIndex
+        tsv = tmp_path / "x.gene_loci.tsv"
+        tsv.write_text("accession\tstart\tend\tgene_name\nACC1\t100\t200\tcytb\n")
+        idx = GeneLocusIndex.load(tsv)
+        assert idx.available
+        assert idx.locus_for_hit("ACC1", 101, 200) == "cytb"  # 1-based hit fully inside [100,200]
+
+    def test_partial_overlap_resolves_gene_name(self, tmp_path):
+        from fillet.io import GeneLocusIndex
+        tsv = tmp_path / "x.gene_loci.tsv"
+        tsv.write_text("accession\tstart\tend\tgene_name\nACC1\t100\t200\tcytb\n")
+        idx = GeneLocusIndex.load(tsv)
+        # Hit spans [150, 300] (1-based) -- only partially overlaps the [100,200] interval.
+        assert idx.locus_for_hit("ACC1", 151, 300) == "cytb"
+
+    def test_no_overlap_returns_empty_string(self, tmp_path):
+        from fillet.io import GeneLocusIndex
+        tsv = tmp_path / "x.gene_loci.tsv"
+        tsv.write_text("accession\tstart\tend\tgene_name\nACC1\t100\t200\tcytb\n")
+        idx = GeneLocusIndex.load(tsv)
+        assert idx.locus_for_hit("ACC1", 5000, 5100) == ""
+
+    def test_unknown_accession_returns_empty_string(self, tmp_path):
+        from fillet.io import GeneLocusIndex
+        tsv = tmp_path / "x.gene_loci.tsv"
+        tsv.write_text("accession\tstart\tend\tgene_name\nACC1\t100\t200\tcytb\n")
+        idx = GeneLocusIndex.load(tsv)
+        assert idx.locus_for_hit("NOPE", 101, 200) == ""
+
+    def test_multiple_candidate_intervals_largest_overlap_wins(self, tmp_path):
+        from fillet.io import GeneLocusIndex
+        tsv = tmp_path / "x.gene_loci.tsv"
+        tsv.write_text(
+            "accession\tstart\tend\tgene_name\n"
+            "ACC1\t0\t305\tcytb\n"
+            "ACC1\t310\t400\tCOI\n"
+        )
+        idx = GeneLocusIndex.load(tsv)
+        # Hit spans [300,320] (0-based-inclusive interval semantics via 1-based
+        # coordinates 301-320): cytb overlap = [300,305] = 6bp; COI overlap =
+        # [310,320] = 11bp -> COI must win.
+        assert idx.locus_for_hit("ACC1", 301, 320) == "COI"
+
+    def test_minus_strand_coordinates_normalized(self, tmp_path):
+        """sstart > send (minus-strand hit) must still resolve correctly."""
+        from fillet.io import GeneLocusIndex
+        tsv = tmp_path / "x.gene_loci.tsv"
+        tsv.write_text("accession\tstart\tend\tgene_name\nACC1\t100\t200\tcytb\n")
+        idx = GeneLocusIndex.load(tsv)
+        assert idx.locus_for_hit("ACC1", 200, 101) == "cytb"
+
+    def test_missing_tsv_loads_as_empty_unavailable_index(self, tmp_path):
+        from fillet.io import GeneLocusIndex
+        idx = GeneLocusIndex.load(tmp_path / "missing.gene_loci.tsv")
+        assert not idx.available
+        assert idx.locus_for_hit("ACC1", 1, 100) == ""
+
+    def test_empty_tsv_loads_as_empty_unavailable_index(self, tmp_path):
+        from fillet.io import GeneLocusIndex
+        tsv = tmp_path / "x.gene_loci.tsv"
+        tsv.write_text("accession\tstart\tend\tgene_name\n")
+        idx = GeneLocusIndex.load(tsv)
+        assert not idx.available
+
+    def test_discover_finds_sidecar_alongside_prefix(self, tmp_path):
+        from fillet.io import GeneLocusIndex
+        prefix = tmp_path / "shared_last"
+        (tmp_path / "shared_last.gene_loci.tsv").write_text(
+            "accession\tstart\tend\tgene_name\nACC1\t0\t50\tcytb\n"
+        )
+        idx = GeneLocusIndex.discover(prefix)
+        assert idx is not None
+        assert idx.locus_for_hit("ACC1", 1, 50) == "cytb"
+
+    def test_discover_returns_none_when_no_sidecar(self, tmp_path):
+        from fillet.io import GeneLocusIndex
+        prefix = tmp_path / "shared_last"
+        assert GeneLocusIndex.discover(prefix) is None
+
+
 class TestUniquenessWeightAccessionKey:
     """Regression for the Phase-9 inert-UniqWeight bug.
 
@@ -5386,3 +5762,184 @@ class TestBestEvalueRetention:
         clf = self._clf()
         a = clf.classify_read("r1", [], sample_id="s1")
         assert a.best_evalue == 0.0
+
+
+# ── GeneLocusIndex: real gene names for whole-genome references, via ────────
+# ── sequence-homology alignment (scoring regression guards) ────────────────
+
+class TestGeneLocusIndexScoring:
+    """GeneLocusIndex is a purely additive locus-identity layer for whole-
+    genome (non-barcode-classified) references. Critical regression guards:
+
+    (1) A hit whose accession has NO GeneLocusIndex entry at all must be
+        byte-identical to pre-GeneLocusIndex (i.e. pre-Mechanism-A) behavior --
+        this confirms the revert is a true revert for the common case.
+    (2) A hit overlapping a named interval gets that gene's label and a weight
+        within the configured floor/ceiling bounds.
+    (3) Naming one accession/interval must never leak into an unrelated
+        accession's lookup.
+    """
+
+    def test_no_gene_locus_index_at_all_matches_pre_mechanism_behavior(self):
+        """Regression guard: with no BarcodeIndex and no GeneLocusIndex loaded
+        (the state before either mechanism existed), a hit keeps
+        locus_type="" / barcode_weight=1.0 / uniqueness_weight=1.0, and
+        _base_score's uq_factor is exactly h.uniqueness_weight (no genus-rank
+        min() folding -- that field no longer exists on Hit at all)."""
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+        hit = _make_bc_hit("7", "ACC1")
+        hit.sstart, hit.send = 101, 200
+        clf._apply_barcode_weights([hit])
+        assert hit.locus_type == ""
+        assert hit.barcode_weight == 1.0
+        assert hit.uniqueness_weight == 1.0
+        assert not hasattr(hit, "genus_uniqueness_weight")
+
+        # uq_factor is exactly h.uniqueness_weight: halving it exactly halves
+        # the resulting bits_factor contribution (no folding with any other term).
+        hit.uniqueness_weight = 1.0
+        score_full = clf._base_score(hit, max_bits=200.0)
+        hit.uniqueness_weight = 0.5
+        score_half = clf._base_score(hit, max_bits=200.0)
+        assert score_half == pytest.approx(score_full * 0.5, rel=1e-6)
+
+    def test_named_interval_locus_and_weight_within_bounds(self, tmp_path):
+        from fillet.io import GeneLocusIndex
+
+        tsv = tmp_path / "shared_last.gene_loci.tsv"
+        tsv.write_text(
+            "accession\tstart\tend\tgene_name\n"
+            "ACC1\t100\t200\tcytb\n"
+        )
+        idx = GeneLocusIndex.load(tsv)
+        assert idx.available
+
+        tax = _make_small_taxonomy()
+        weights_cfg = {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5}}
+        clf = SmartLCAClassifier(tax, weights_cfg, gene_locus_index=idx)
+        hit = _make_bc_hit("7", "ACC1")
+        hit.sstart, hit.send = 101, 200
+        clf._apply_barcode_weights([hit])
+
+        assert hit.locus_type == "cytb"
+        assert 0.05 <= hit.barcode_weight <= 0.5
+
+    def test_no_overlap_leaves_hit_untouched(self, tmp_path):
+        """A hit whose coordinates overlap no named interval at all keeps
+        locus_type="" / barcode_weight=1.0, regardless of other named
+        intervals present in the same index."""
+        from fillet.io import GeneLocusIndex
+
+        tsv = tmp_path / "shared_last.gene_loci.tsv"
+        tsv.write_text(
+            "accession\tstart\tend\tgene_name\n"
+            "ACC1\t100\t200\tcytb\n"
+        )
+        idx = GeneLocusIndex.load(tsv)
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(tax, {}, gene_locus_index=idx)
+        hit = _make_bc_hit("7", "ACC1")
+        hit.sstart, hit.send = 5000, 5100  # nowhere near the named interval
+        clf._apply_barcode_weights([hit])
+        assert hit.locus_type == ""
+        assert hit.barcode_weight == 1.0
+
+    def test_naming_does_not_leak_across_accessions(self, tmp_path):
+        from fillet.io import GeneLocusIndex
+
+        tsv = tmp_path / "shared_last.gene_loci.tsv"
+        tsv.write_text(
+            "accession\tstart\tend\tgene_name\n"
+            "ACC1\t0\t50\tcytb\n"
+        )
+        idx = GeneLocusIndex.load(tsv)
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(tax, {}, gene_locus_index=idx)
+        hit = _make_bc_hit("7", "ACC2")  # different accession, same coordinates
+        hit.sstart, hit.send = 1, 50
+        clf._apply_barcode_weights([hit])
+        assert hit.locus_type == ""
+        assert hit.barcode_weight == 1.0
+
+    def test_barcode_index_takes_priority_over_gene_locus_index(self):
+        """When an accession is already a standalone BarcodeIndex-classified
+        barcode locus, GeneLocusIndex is never consulted for it."""
+        from fillet.io import BarcodeIndex, GeneLocusIndex
+
+        tax = _make_small_taxonomy()
+        bc_index = BarcodeIndex({"acc_short": ("rbcL", 130)})
+        gl_index = GeneLocusIndex({"acc_short": [(0, 79, "cytb")]})
+        clf = SmartLCAClassifier(
+            tax, {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5}},
+            barcode_index=bc_index, gene_locus_index=gl_index,
+        )
+        hit = _make_bc_hit("7", "acc_short")
+        hit.sstart, hit.send = 1, 80
+        clf._apply_barcode_weights([hit])
+        assert hit.locus_type == "rbcL"
+
+
+class TestReadAssignmentLocusReportFields:
+    """ReadAssignment.best_barcode_weight / TaxonSummary.locus_breakdown_json --
+    reporting-only additions for the supplementary report's "supporting loci"
+    breakdown. Purely additive: nothing in scoring reads these fields back."""
+
+    def test_best_barcode_weight_defaults_to_one(self):
+        from fillet.relic_lca import ReadAssignment
+        ra = ReadAssignment(
+            read_id="r1", sample_id="s1", assigned_taxid="7", assigned_name="x",
+            assigned_rank="species", posterior=1.0, entropy=0.0, status="assigned",
+            reason="", n_hits_raw=1, n_hits_used=1, best_hit_taxid="7",
+            best_hit_name="x", best_bitscore=100.0, best_pident=99.0, best_qcov=1.0,
+        )
+        assert ra.best_barcode_weight == 1.0
+
+    def test_classify_read_carries_barcode_weight_onto_assignment(self):
+        from fillet.io import BarcodeIndex
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"weights": {"barcode_locus_weight": 0.05, "barcode_locus_weight_full": 0.5}},
+            barcode_index=BarcodeIndex({"acc_short": ("rbcL", 130)}),
+        )
+        from fillet.io import Hit
+        hit = Hit(read_id="r1", subject_id="acc_short", taxid="7",
+                  bitscore=200.0, evalue=1e-10, pident=95.0, aln_len=80,
+                  qstart=1, qend=80, qlen=80, qcov=1.0)
+        a = clf.classify_read("r1", [hit], sample_id="s1")
+        assert a.locus_type == "rbcL"
+        # Size-scaled between floor (0.05) and full (0.5) for a 130bp rbcL fragment.
+        assert 0.05 <= a.best_barcode_weight < 0.5
+        assert a.best_barcode_weight == pytest.approx(hit.barcode_weight)
+
+    def test_locus_breakdown_json_groups_by_label(self):
+        import json
+        from fillet.relic_lca import summarize_assignments, ReadAssignment
+
+        def _mk(rid, locus_type, weight):
+            return ReadAssignment(
+                read_id=rid, sample_id="s1", assigned_taxid="7", assigned_name="Taxon7",
+                assigned_rank="species", posterior=1.0, entropy=0.0, status="assigned",
+                reason="", n_hits_raw=1, n_hits_used=1, best_hit_taxid="7",
+                best_hit_name="Taxon7", best_bitscore=100.0, best_pident=99.0, best_qcov=1.0,
+                locus_type=locus_type, best_barcode_weight=weight,
+            )
+
+        tax = _make_small_taxonomy()
+        assignments = [
+            _mk("r1", "", 1.0),                     # genomic
+            _mk("r2", "", 1.0),                     # genomic
+            _mk("r3", "cons:ACC1:0", 0.3),           # unnamed conserved region
+            _mk("r4", "cytb", 0.2),                  # real gene name
+        ]
+        cfg = {"summary": {"min_direct_reads_for_output": 1, "min_cumulative_reads_for_confident_call": 1}}
+        rows = summarize_assignments(tax, assignments, config=cfg)
+        row = next(r for r in rows if r.sample_id == "s1" and r.taxid == "7")
+        breakdown = json.loads(row.locus_breakdown_json)
+
+        assert breakdown["genomic"]["reads"] == 2
+        assert breakdown["genomic"]["mean_weight"] == pytest.approx(1.0)
+        assert breakdown["unnamed conserved region"]["reads"] == 1
+        assert breakdown["unnamed conserved region"]["mean_weight"] == pytest.approx(0.3)
+        assert breakdown["cytb"]["reads"] == 1
+        assert breakdown["cytb"]["mean_weight"] == pytest.approx(0.2)

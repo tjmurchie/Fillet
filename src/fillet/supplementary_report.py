@@ -69,6 +69,7 @@ _SUMMARY_FIELDS = (
     # Contamination / ecology / uniqueness
     "blank_fraction", "eco_support", "pal_support", "fos_support", "fos_evidence_text",
     "mean_hit_uniqueness", "barcode_fraction", "direct_conflicted_fraction",
+    "locus_breakdown_json",
     "flags",
 )
 
@@ -90,6 +91,14 @@ FIELD_NOTES: Dict[str, str] = {
     "mean_bitscore": "Mean LAST/BLAST bitscore of directly-assigned reads' best alignment.",
     "mean_evalue": "Mean e-value of directly-assigned reads' best alignment (arithmetic mean, not -log10; e-values span many orders of magnitude and skew heavily -- consider reporting the geometric mean or median separately if summarizing for a table caption).",
     "n_reads_with_hit_stats": "Number of directly-assigned reads that contributed to the pident/bitscore/evalue aggregates above (may be less than direct_hard_reads if any reads lack retained alignment detail).",
+    "locus_breakdown_json": (
+        "Per-taxon supporting-loci breakdown (JSON): {locus_label: {reads, mean_weight}} for "
+        "directly-assigned reads. locus_label is a real gene name (e.g. 'cytb', '16S_rRNA', "
+        "'rbcL') when known, 'unnamed conserved region' for an anonymous UniqWeight conserved "
+        "run with no gene-name match yet, or 'genomic' for hits with no locus classification. "
+        "mean_weight is the mean post-relaxation barcode/locus downweight factor (1.0 = full "
+        "weight, e.g. 0.05-0.5 = single-locus-stacking downweight) applied to reads in that bucket."
+    ),
 }
 
 # Column-header notes specific to the optional Simulation Summary sheet/file

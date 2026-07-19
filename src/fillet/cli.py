@@ -732,6 +732,14 @@ Example:
                              "Point multiple samples at the same prefix to reuse a shared DB.")
     met_db.add_argument("--skip-build-db", action="store_true",
                         help="Skip DB build if LAST DB already exists at --last-db-prefix.")
+    met_db.add_argument("--skip-db-healthcheck", dest="skip_db_healthcheck", action="store_true",
+                        default=False,
+                        help="Skip the automatic BLAST DB integrity pre-flight check (default: check runs). "
+                             "The check samples accessions from --blast-db-dir's nt_accession_index.tsv.gz "
+                             "and confirms blastdbcmd returns the correct record for each -- detects "
+                             "corrupted NCBI NT snapshot volumes before they silently poison the reference "
+                             "database. Cached, so repeat runs against the same DB are fast. See "
+                             "'fillet check-db --help' for the standalone diagnostic.")
     met_db.add_argument("--max-seed-rank", default="family", metavar="RANK",
                         help="Maximum taxonomic rank allowed as a seed for DB expansion (default: family). "
                              "Seeds above this rank (order, class, phylum, …) are dropped before BFS expansion "
@@ -1618,6 +1626,40 @@ Examples:
     bni.add_argument("--output", "-o", default=None, dest="output", metavar="FILE",
                      help="Output path for the index (default: {blast_db_dir}/nt_accession_index.tsv.gz).")
 
+    # ── check-db ─────────────────────────────────────────────────────────────
+    cdb = sub.add_parser(
+        "check-db",
+        help="Validate a BLAST database's accession integrity (detects corrupted NCBI NT snapshot volumes).",
+        description=(
+            "Randomly samples accessions from the database's own accession index "
+            "(nt_accession_index.tsv.gz, built by 'fillet build-nt-index') and confirms "
+            "'blastdbcmd -entry' returns the SAME accession/record that was requested.\n\n"
+            "Background: some NCBI NT snapshot volumes have a confirmed formatting defect "
+            "where 'blastdbcmd -entry <accession>' silently returns a completely wrong, "
+            "unrelated sequence for a fraction of accessions -- exit code 0, no error, a "
+            "real-looking but entirely wrong record. This is an external NCBI download/"
+            "formatting defect, not a Fillet bug -- but Fillet's extraction code writes "
+            "blastdbcmd's output verbatim with no validation, so a corrupted volume can "
+            "silently poison a reference database and propagate through a multi-hour "
+            "pipeline run undetected. This command is the standalone diagnostic; "
+            "'fillet batch'/'fillet metagenome' also run it automatically before building "
+            "a reference database (cached; see --skip-db-healthcheck on those commands)."
+        ),
+    )
+    cdb.add_argument("--blast-db-dir", required=True, dest="blast_db_dir", metavar="DIR",
+                     help="Directory containing the BLAST+ database volumes.")
+    cdb.add_argument("--accession-index", dest="accession_index_path", default=None, metavar="FILE",
+                     help="Path to nt_accession_index.tsv.gz (default: auto-discovered as "
+                          "<blast-db-dir>/nt_accession_index.tsv.gz).")
+    cdb.add_argument("--sample-size", type=int, default=200, dest="sample_size", metavar="N",
+                     help="Number of accessions to randomly sample and verify (default: 200).")
+    cdb.add_argument("--mismatch-threshold", type=float, default=0.02, dest="mismatch_threshold", metavar="X",
+                     help="Fail if the sampled mismatch rate exceeds this fraction (default: 0.02 = 2%%).")
+    cdb.add_argument("--db-name", default="nt", dest="db_name", metavar="NAME",
+                     help="BLAST DB name passed to 'blastdbcmd -db' (default: nt).")
+    cdb.add_argument("--seed", type=int, default=None, dest="seed", metavar="N",
+                     help="Random seed for reproducible sampling (default: unseeded).")
+
     # ── batch ──────────────────────────────────────────────────────────────────
     bt = sub.add_parser(
         "batch",
@@ -1697,6 +1739,14 @@ Example run:
     bt_db.add_argument("--last-db-prefix-base", metavar="DIR",
                        help="Base directory for per-sample LAST DBs. Default: OUTDIR/shared_last_db/")
     bt_db.add_argument("--skip-build-db", action="store_true")
+    bt_db.add_argument("--skip-db-healthcheck", dest="skip_db_healthcheck", action="store_true",
+                       default=False,
+                       help="Skip the automatic BLAST DB integrity pre-flight check (default: check runs). "
+                            "The check samples accessions from --blast-db-dir's nt_accession_index.tsv.gz "
+                            "and confirms blastdbcmd returns the correct record for each -- detects "
+                            "corrupted NCBI NT snapshot volumes before they silently poison the reference "
+                            "database. Cached, so repeat runs against the same DB are fast. See "
+                            "'fillet check-db --help' for the standalone diagnostic.")
     bt_db.add_argument("--max-seed-rank", default="family", metavar="RANK",
                        help="Maximum rank allowed as a DB expansion seed (default: family). "
                             "Seeds above this rank are dropped before BFS expansion.")
@@ -2150,10 +2200,24 @@ def cmd_classify(args: argparse.Namespace) -> int:
             _bc_index = BarcodeIndex.load(Path(_bc_path))
             if getattr(args, "verbose", False) and not live_display_active:
                 print(f"[Fillet] Barcode index: {_bc_path}", file=sys.stderr)
+        # Auto-discover gene-loci index alongside the barcode index (same
+        # discovery order — blast_db_dir / last_db_prefix — as BarcodeIndex above).
+        from .metagenome import _auto_discover_gene_loci_index
+        _gl_tsv = _auto_discover_gene_loci_index(
+            getattr(args, "blast_db_dir", None),
+            getattr(args, "last_db_prefix", None),
+        )
+        _gl_index = None
+        if _gl_tsv:
+            from .io import GeneLocusIndex
+            _gl_index = GeneLocusIndex.load(_gl_tsv)
+            if getattr(args, "verbose", False) and not live_display_active:
+                print(f"[Fillet] Gene-loci index: {_gl_tsv}", file=sys.stderr)
         clf = RelicLCAClassifier(
             tax, cfg, regional_taxa=regional,
             uniqueness_index=uq_con,
             barcode_index=_bc_index,
+            gene_locus_index=_gl_index,
         )
 
     inputs = list(args.input)
@@ -2831,6 +2895,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         blast_db_dir=getattr(args, "blast_db_dir", None),
         last_db_prefix_base=getattr(args, "last_db_prefix_base", None),
         skip_build_if_exists=bool(getattr(args, "skip_build_db", False)) or bool(getattr(args, "resume", False)),
+        skip_db_healthcheck=bool(getattr(args, "skip_db_healthcheck", False)),
         custom_ref_fastas=getattr(args, "custom_ref_fasta", None) or [],
         max_seed_rank=getattr(args, "max_seed_rank", "family"),
         max_seqs_per_taxon=getattr(args, "max_seqs_per_taxon", None) or None,
@@ -2993,6 +3058,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         blast_db_dir=getattr(args, "blast_db_dir", None),
         custom_ref_fastas=getattr(args, "custom_ref_fasta", None) or [],
         skip_build_if_exists=bool(getattr(args, "skip_build_db", False)),
+        skip_db_healthcheck=bool(getattr(args, "skip_db_healthcheck", False)),
         max_seed_rank=getattr(args, "max_seed_rank", "family"),
         last_train_file=getattr(args, "last_train_file", None),
         last_min_score=getattr(args, "last_min_score", None),
@@ -3944,6 +4010,32 @@ def cmd_export_unassigned(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check_db(args: argparse.Namespace) -> int:
+    """Validate a BLAST database's accession integrity (fillet check-db).
+
+    Standalone diagnostic wrapping :func:`fillet.builddb.check_blast_db_integrity`
+    -- see that function and the 'check-db' subparser help for background on
+    the corrupted-NCBI-NT-volume defect this detects.
+    """
+    from .builddb import check_blast_db_integrity, format_db_healthcheck_report
+
+    result = check_blast_db_integrity(
+        args.blast_db_dir,
+        sample_size=args.sample_size,
+        mismatch_threshold=args.mismatch_threshold,
+        accession_index_path=getattr(args, "accession_index_path", None),
+        db_name=getattr(args, "db_name", "nt"),
+        rng_seed=getattr(args, "seed", None),
+        verbose=True,
+    )
+    print(format_db_healthcheck_report(result))
+    if result.get("error"):
+        # Inconclusive (no index, no blastdbcmd, ...) rather than a confirmed
+        # failure -- don't report success, but don't claim corruption either.
+        return 2
+    return 0 if result.get("passed", True) else 1
+
+
 def cmd_versions(args: argparse.Namespace) -> int:
     """Print software version table."""
     from .versions import collect_versions, versions_as_tsv, versions_methods_paragraph
@@ -4420,6 +4512,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"NT accession index written: {out}", file=__import__("sys").stderr)
         return 0
+    if args.cmd == "check-db":
+        return cmd_check_db(args)
     if args.cmd == "assembly-candidates":
         return cmd_assembly_candidates(args)
     if args.cmd == "read-fate":

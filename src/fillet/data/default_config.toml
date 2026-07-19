@@ -53,6 +53,37 @@ em_support = 0.30
 hit_diversity_alpha = 0.10
 hit_diversity_min_classes = 1
 
+# Genus/family/order-rank generalizations of the class-rank mechanism above.
+# Same formula per tier (alpha × max(0, n_distinct_<tier> - min_<tier>)), but
+# driven by the read's OWN candidate hits at classification time (recomputed
+# fresh per read, per EM pass) rather than a precomputed database property.
+# This distinction matters: an earlier attempt at "detect conserved/ambiguous
+# loci and downweight them" was implemented as a static, database-density-
+# dependent property (how many congener reference genomes happen to be in
+# NT) and was found to regress real classification accuracy -- it punished
+# genuine diagnostic signal in richly-referenced, closely-related taxa
+# precisely because more references made the region look "conserved" by that
+# metric even when the read itself had no real competing evidence. This
+# per-read version only fires when a read's actual candidate hits genuinely
+# span multiple genera/families/orders, so a well-referenced taxon with no
+# real competing hits at classification time is untouched.
+# Calibrated 2026-07-17 against real Patagonia + Yukon (garg_varlen) benchmarks,
+# independently reconfirmed from raw simulation_summary.tsv output (not agent
+# self-reports): genus tier is inert-to-harmful (Panthera onca genus-tier-only:
+# TP_exact 1505->1383 with FP_moderate/FP_severe byte-identical to baseline --
+# pure cost, no benefit) and stays at 0. family+order=0.10/0.10 is the best-
+# tested tradeoff -- Patagonia mean_tas +0.0038, Yukon -0.0021 (no clean
+# two-ecosystem win by aggregate TAS, but captures 93-97% of the reachable
+# FP-reduction benefit vs. family-only). Note this mechanism, however tuned,
+# does NOT meaningfully move the class-or-coarser ("truly wrong") FP rate --
+# that residual is a reference-completeness problem, not a scoring problem.
+hit_diversity_alpha_genus = 0.0
+hit_diversity_min_genera = 1
+hit_diversity_alpha_family = 0.10
+hit_diversity_min_families = 1
+hit_diversity_alpha_order = 0.10
+hit_diversity_min_orders = 1
+
 [assignment]
 # Base RELIC-LCA targets. These are not brittle MEGAN-style gates; they guide how
 # far down the tree Fillet descends before returning a stable ancestor.

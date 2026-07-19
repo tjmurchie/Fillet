@@ -400,6 +400,7 @@ def _build_shared_db(
     no_uniweight: bool = False,
     ref_mode: str = "full",
     skip_build_if_exists: bool = True,
+    skip_db_healthcheck: bool = False,
     substage_cb=None,  # optional callable(label: str) to update TUI footer substage
 ) -> Dict[str, Any]:
     """Expand taxids from all samples, run kingdom-aware tiered extraction once, build shared lastdb.
@@ -458,6 +459,20 @@ def _build_shared_db(
                 print("  ── Building shared LAST database ──────────────────────────────")
                 print(f"     Seed taxids (union): {len(all_raw_taxids):,}")
                 print(f"     Output prefix:       {shared_db_prefix}", flush=True)
+
+            # Pre-flight BLAST DB integrity check -- refuses to build a
+            # reference database from a corrupted NT snapshot (confirmed real
+            # defect: some NCBI volumes have blastdbcmd silently return wrong
+            # records for a fraction of accessions). Cached per blast_db_dir
+            # (see db_healthcheck_preflight's own docstring), so this is a
+            # fast no-op on repeat batch runs against the same, already-
+            # verified DB directory. Runs before the (slow) taxonomy
+            # expansion below, not after, so a failure aborts as early as
+            # possible.
+            if blast_db_dir:
+                from .builddb import db_healthcheck_preflight
+                db_healthcheck_preflight(blast_db_dir, skip=skip_db_healthcheck, verbose=verbose)
+
             filtered_seeds, n_rank_dropped = filter_seeds_by_rank(
                 all_raw_taxids, str(nodes_path), max_seed_rank
             )
@@ -816,6 +831,30 @@ def _build_shared_db(
                 substage_cb("Building barcode index ...", [str(_bc_tsv)])
             _build_barcode_index(fasta_path, blast_db_dir, _bc_tsv, verbose=verbose)
 
+        # Gene-locus naming: best-effort real gene names (cytb, 16S_rRNA, COI, etc.)
+        # for whole-genome (non-barcode-classified) references, via sequence-
+        # homology alignment against barcode-classified exemplars already in this
+        # DB -- purely additive labeling layer (see builddb.py's
+        # write_gene_loci_from_db() docstring). Never raises and never changes any
+        # score/weight directly; degrades to a documented no-op "status" when a
+        # prerequisite is missing (e.g. no qualifying exemplar accessions for this
+        # DB's taxa). Gated only on the barcode TSV existing -- no UniqWeight/
+        # uniqueness-index dependency at all.
+        _gene_loci_tsv = shared_db_prefix.parent / (shared_db_prefix.name + ".gene_loci.tsv")
+        if not _gene_loci_tsv.exists():
+            from .builddb import write_gene_loci_from_db as _write_gene_loci_from_db
+            if substage_cb:
+                substage_cb("Naming gene loci ...", [str(_gene_loci_tsv)])
+            _gene_naming_result = _write_gene_loci_from_db(
+                shared_db_prefix, blast_db_dir, gene_loci_tsv_path=_gene_loci_tsv,
+                threads=min(threads, 8), verbose=verbose,
+            )
+            if verbose and _gene_naming_result.get("status") == "ok" and _gene_naming_result.get("n_runs_named"):
+                print(
+                    f"     Gene naming: {_gene_naming_result['n_runs_named']:,} gene-locus intervals "
+                    f"named from {_gene_naming_result['n_exemplars']} exemplar sequences", flush=True,
+                )
+
     if verbose:
         print(f"     ✓  Shared LAST DB ready: {shared_db_prefix}", flush=True)
 
@@ -889,6 +928,7 @@ def run_pipeline(
     blast_db_dir: Optional[str | Path] = None,
     last_db_prefix_base: Optional[str | Path] = None,
     skip_build_if_exists: bool = True,
+    skip_db_healthcheck: bool = False,
     custom_ref_fastas: Optional[List[str | Path]] = None,
     use_shared_db: bool = True,
     max_seed_rank: str = "family",
@@ -1287,6 +1327,7 @@ def run_pipeline(
         parallel_chunks=parallel_chunks,
         chunk_timeout_sec=chunk_timeout_sec,
         keep_chunk_mafs=keep_chunk_mafs,
+        skip_db_healthcheck=skip_db_healthcheck,
         mode=mode,
         preprocess_tool=preprocess_tool,
         min_length=min_length,
@@ -1533,6 +1574,7 @@ def run_pipeline(
             no_uniweight=no_uniweight,
             ref_mode=ref_mode,
             skip_build_if_exists=skip_build_if_exists,
+            skip_db_healthcheck=skip_db_healthcheck,
             substage_cb=functools.partial(_bench_substage_cb, display, tracker),
         )
 
@@ -2150,6 +2192,7 @@ def run_batch_pipeline(
     blast_db_dir: Optional[str | Path] = None,
     last_db_prefix_base: Optional[str | Path] = None,
     skip_build_if_exists: bool = True,
+    skip_db_healthcheck: bool = False,
     custom_ref_fastas: Optional[List[str | Path]] = None,
     use_shared_db: bool = True,
     max_seed_rank: str = "family",
@@ -2264,6 +2307,7 @@ def run_batch_pipeline(
         blast_db_dir=blast_db_dir,
         last_db_prefix_base=last_db_prefix_base,
         skip_build_if_exists=skip_build_if_exists,
+        skip_db_healthcheck=skip_db_healthcheck,
         custom_ref_fastas=custom_ref_fastas,
         use_shared_db=use_shared_db,
         max_seed_rank=max_seed_rank,

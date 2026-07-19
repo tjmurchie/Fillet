@@ -49,7 +49,8 @@
    - 6.5 The NUMTs Problem: Nuclear Mitochondrial Pseudogenes
    - 6.6 Chunked Database Architecture
    - 6.7 UniqWeight: The Uniqueness Index
-   - 6.8 Key Parameters
+   - 6.8 Reference Database Integrity Validation
+   - 6.9 Key Parameters
 
 7. [Stage 3 — Alignment with LAST](#7-stage-3-alignment)
    - 7.1 What LAST Is and How It Works
@@ -656,7 +657,70 @@ Alignments to highly unique reference regions carry more weight; alignments to c
 
 **Current status — redesigned around order-diversity weighting, enabled by default.** UniqWeight has since been redesigned so that per-window uniqueness is weighted by how many distinct taxonomic orders share that window, rather than treating all sharing sequences as equally uninformative (a window shared by 60 species within one genus is far less ambiguous than a window shared by species spread across 60 different orders). This order-diversity-weighted version is numerically validated to work and is now the default for `fillet batch` and `fillet metagenome` (index auto-built alongside the shared/per-sample LAST DB) with no flag needed; pass `--no-uniqweight` to disable. Specific FP-reduction figures for the redesigned version are tracked in the project benchmark notes rather than in this manual.
 
-### 6.8 Key Parameters for Stage 2
+### 6.8 Reference Database Integrity Validation
+
+**Why this exists.** In July 2026, an investigation into an unexplained false-positive pattern
+(an extinct benchmark focal species with no apparent adequate reference, despite public accession
+records showing several complete mitogenomes for it) traced back to something more fundamental
+than a missing reference: the local NCBI "nt" BLAST database itself was silently returning the
+**wrong sequence** for a substantial fraction of accession lookups. `blastdbcmd -entry <accession>`
+does not fail or report "not found" when this happens — it returns exit code 0 with a real-looking
+but entirely unrelated record (a different organism, different taxid, different sequence), with no
+error anywhere in the chain. Confirmed via BLAST+'s own `blastdbcheck` diagnostic and independently
+reproduced against Fillet's exact reference-fetching code path: this was traced to a genuine defect
+in a subset of the database's own volumes (not a Fillet bug — Fillet's fetching code does no
+positional/column matching at all, it writes `blastdbcmd`'s output verbatim, so there is no code
+path where a parsing bug could produce this), most likely originating from how a paused,
+multi-session NCBI database download was resumed and re-indexed. The practical consequence: any
+reference-database build performed against an affected volume range can silently include
+mislabeled sequences, with no warning, for as long as the defect goes undetected — and it can
+recur, since the same signature (a fast "catch-up" download session following a multi-day pause)
+was found responsible for corruption in two independently-downloaded database snapshots at
+different dates.
+
+**What Fillet does about it.**
+
+1. **Per-call accession validation during database construction.** `_fetch_sequences_by_accession()`
+   and `build_barcode_index()` (both in `builddb.py`) now check that every sequence `blastdbcmd`
+   returns actually belongs to one of the accessions that was requested in that batch, rather than
+   trusting the result unconditionally. A mismatched or unexpectedly-missing record is logged and
+   excluded from the reference database instead of being silently written in as valid reference
+   content, and a summary count of any such mismatches is reported at the end of the build.
+2. **A standalone diagnostic command, `fillet check-db`.** Runs a quick, targeted round-trip test
+   against a BLAST database directory: it samples a batch of accessions from the database's own
+   accession index, looks each one up, and reports what fraction come back as a genuine mismatch.
+   Use this any time a new database snapshot is deployed, or if classification results look
+   suspicious in a way that doesn't fit a known biological explanation:
+   ```bash
+   fillet check-db --blast-db-dir /path/to/blastdb
+   ```
+   Requires `nt_accession_index.tsv.gz` to already exist alongside the BLAST DB (build it once with
+   `fillet build-nt-index --blast-db-dir /path/to/blastdb`, ~2-4 hours on a full NT-sized database)
+   — without it, `check-db` reports the check as inconclusive rather than failing, since there is
+   nothing to sample accessions from. Tune with `--sample-size` (default 200), `--mismatch-threshold`
+   (default 2%), and `--seed` for a reproducible sample.
+3. **An automatic pre-flight check** at the start of `fillet batch`/`fillet metagenome`, so a
+   corrupted database is caught in seconds — before an expensive, multi-hour reference-build and
+   alignment run silently proceeds against it. The result is cached per database directory (a
+   `.fillet_db_healthcheck.json` marker, invalidated after 7 days or if the directory's contents
+   change) so it is not re-run on every single invocation; pass `--skip-db-healthcheck` to bypass it
+   entirely (e.g., if a database has already been verified through other means). If the database
+   directory itself isn't writable by the user running Fillet — a common real-world layout for
+   shared reference databases owned by a service account — the cache transparently falls back to a
+   location under the user's own home directory (`~/.cache/fillet/db_healthcheck/`) rather than
+   silently failing to cache at all. Every `blastdbcmd` call this feature makes is timeout-guarded,
+   so a stuck or lock-contended lookup degrades to "no record returned" rather than hanging the
+   pre-flight check (and therefore the whole pipeline invocation) indefinitely.
+
+**How to tell this apart from a genuine database gap (Section 15.3).** A genuine gap (a taxon that
+truly has no adequate reference anywhere in NCBI NT) and this kind of corruption can look identical
+from the classification output alone — both present as a taxon's reads landing on the "wrong"
+(but plausible-looking) relative. The distinguishing check is whether the accession(s) you'd expect
+to see for the true taxon actually exist in the database's own accession index — if they do exist
+in the index but the taxon is still missing from the built reference set or the calls still look
+wrong, run `fillet check-db` before concluding it's an unfixable biological gap.
+
+### 6.9 Key Parameters for Stage 2
 
 | Parameter | Default | Explanation |
 |---|---|---|
@@ -2034,6 +2098,8 @@ As described in Section 6.5, NUMTs can produce cross-species false positives. Th
 ### 15.3 Database Gaps
 
 Organisms not represented in NCBI NT cannot be detected by Fillet. For ancient samples containing DNA from extinct taxa (e.g., mammoths), the detection depends on how well-represented close living relatives are. A woolly mammoth read will align to Asian elephant (*Elephas maximus*) and African elephant (*Loxodonta africana*) references and be assigned to genus *Mammuthus* if mammoth sequences are present in NT, or to *Elephantidae* family if only living elephant relatives are available.
+
+**Do not assume every "surprising ancestor call" is a gap like this.** A real investigation traced what initially looked like exactly this pattern — an extinct focal taxon's reads landing on a relative instead of its own species — back to something different: the local NT BLAST database silently returning the wrong sequence for a fraction of accession lookups, even though adequate references for the taxon existed and were present in NT (see Section 6.8). A genuine gap and this kind of corruption look identical from the classification output alone; the only way to tell them apart is to check whether the expected accessions exist in the database's own index and, if so, run `fillet check-db` before concluding the reference simply isn't there.
 
 ### 15.4 Very Short Reads (< 30 bp)
 

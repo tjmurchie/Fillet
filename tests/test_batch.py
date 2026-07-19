@@ -2062,6 +2062,171 @@ class TestBuildSharedDbResumeStillChecksUniqWeight:
         mock_build_last_db.assert_called_once()
 
 
+class TestBuildSharedDbCallsHealthcheckPreflight:
+    """_build_shared_db() must run the BLAST DB integrity pre-flight check
+    (db_healthcheck_preflight) before committing to the expensive extraction/
+    curation/lastdb-build work -- the actual protective value of the whole
+    check-db feature: refuse to silently build a reference database from a
+    corrupted NT snapshot."""
+
+    def _nodes(self, tmp_path):
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        return nodes
+
+    def _make_existing_db(self, tmp_path):
+        shared_dir = tmp_path / "shared"
+        shared_dir.mkdir()
+        prefix = shared_dir / "batch_shared"
+        (shared_dir / "batch_shared.suf").write_bytes(b"fake-lastdb-suffix-array")
+        (shared_dir / "batch_shared.combined.fa").write_text(
+            ">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n"
+        )
+        return prefix
+
+    def _fresh_build_mocks(self, extra=()):
+        """The mock set that lets _build_shared_db's fresh (non-resume)
+        extraction branch run to completion (modeled on
+        TestBuildSharedDbResumeStillChecksUniqWeight's
+        test_force_rebuild_ignores_existing_db_when_skip_build_if_exists_false)."""
+        def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None, **kwargs):
+            Path(output_fasta).write_text(">NC_002.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        return [
+            patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract),
+            patch("fillet.builddb.build_last_db"),
+            patch("fillet.builddb.filter_reference_sequences",
+                  return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}),
+            patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}),
+            patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)),
+            patch("fillet.builddb.expand_taxids", return_value={"1"}),
+        ] + list(extra)
+
+    def _apply(self, patchers):
+        for p in patchers:
+            p.start()
+        return patchers
+
+    def _stop(self, patchers):
+        for p in patchers:
+            p.stop()
+
+    def test_healthcheck_called_before_extraction_on_fresh_build(self, tmp_path):
+        from fillet.batch import _build_shared_db
+
+        prefix = tmp_path / "shared" / "batch_shared"
+        prefix.parent.mkdir(parents=True)
+        mock_hc = MagicMock(return_value=None)
+        patchers = self._fresh_build_mocks(
+            extra=[patch("fillet.builddb.db_healthcheck_preflight", mock_hc)]
+        )
+        self._apply(patchers)
+        try:
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir="/fake/blastdb",
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=2,
+                verbose=False,
+                no_uniweight=True,
+                skip_db_healthcheck=False,
+            )
+        finally:
+            self._stop(patchers)
+
+        mock_hc.assert_called_once()
+        call_args, call_kwargs = mock_hc.call_args
+        assert call_args[0] == "/fake/blastdb"
+        assert call_kwargs.get("skip") is False
+
+    def test_skip_db_healthcheck_flag_forwarded(self, tmp_path):
+        from fillet.batch import _build_shared_db
+
+        prefix = tmp_path / "shared" / "batch_shared"
+        prefix.parent.mkdir(parents=True)
+        mock_hc = MagicMock(return_value=None)
+        patchers = self._fresh_build_mocks(
+            extra=[patch("fillet.builddb.db_healthcheck_preflight", mock_hc)]
+        )
+        self._apply(patchers)
+        try:
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir="/fake/blastdb",
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=2,
+                verbose=False,
+                no_uniweight=True,
+                skip_db_healthcheck=True,
+            )
+        finally:
+            self._stop(patchers)
+
+        mock_hc.assert_called_once()
+        _, call_kwargs = mock_hc.call_args
+        assert call_kwargs.get("skip") is True
+
+    def test_healthcheck_failure_aborts_before_any_extraction(self, tmp_path):
+        """A failing health-check must propagate out of _build_shared_db and
+        prevent any extraction/lastdb-build work from starting."""
+        from fillet.batch import _build_shared_db
+        from fillet.builddb import BlastDbIntegrityError
+
+        prefix = tmp_path / "shared" / "batch_shared"
+        prefix.parent.mkdir(parents=True)
+        mock_hc = MagicMock(side_effect=BlastDbIntegrityError("simulated corruption"))
+        patchers = self._fresh_build_mocks(
+            extra=[patch("fillet.builddb.db_healthcheck_preflight", mock_hc)]
+        )
+        self._apply(patchers)
+        try:
+            with pytest.raises(BlastDbIntegrityError):
+                _build_shared_db(
+                    all_raw_taxids={"1"},
+                    nodes_path=self._nodes(tmp_path),
+                    blast_db_dir="/fake/blastdb",
+                    custom_ref_fastas=None,
+                    shared_db_prefix=prefix,
+                    threads=2,
+                    verbose=False,
+                    no_uniweight=True,
+                )
+        finally:
+            self._stop(patchers)
+
+    def test_resume_path_does_not_call_healthcheck(self, tmp_path):
+        """A resumed build that reuses the already-on-disk LAST DB doesn't
+        fetch anything new from blast_db_dir, so it doesn't need to re-verify
+        it -- matches _build_shared_db's existing resume fast path."""
+        from fillet.batch import _build_shared_db
+
+        prefix = self._make_existing_db(tmp_path)
+        mock_hc = MagicMock(return_value=None)
+        with patch("fillet.builddb.extract_sequences_tier_sorted") as mock_extract, \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db, \
+             patch("fillet.builddb.db_healthcheck_preflight", mock_hc):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir="/fake/blastdb",
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=False,
+                no_uniweight=True,
+                skip_build_if_exists=True,
+            )
+        mock_hc.assert_not_called()
+        mock_extract.assert_not_called()
+        mock_build_last_db.assert_not_called()
+
+
 class TestRunPipelinePhase2AlwaysCallsBuildSharedDb:
     """run_pipeline's Phase 2 must always call _build_shared_db() (never skip
     it entirely) so _build_shared_db's own internal resume-vs-rebuild logic

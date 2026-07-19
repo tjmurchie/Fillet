@@ -3146,6 +3146,77 @@ class TestMemoryPreflightInPipeline:
         )
 
 
+class TestRunMetagenomePipelineCallsHealthcheckPreflight:
+    """run_metagenome_pipeline's own Stage 2 DB-build path (used standalone,
+    and internally by run_batch_metagenome_pipeline's group-DB build) must
+    run the BLAST DB integrity pre-flight check before committing to
+    expensive extraction/lastdb-build work -- refuses to silently build a
+    reference database from a corrupted NT snapshot."""
+
+    def test_healthcheck_called_when_building_db(self, tmp_path, pipeline_kwargs, monkeypatch):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+        mock_hc = MagicMock(return_value=None)
+        monkeypatch.setattr("fillet.builddb.db_healthcheck_preflight", mock_hc)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**pipeline_kwargs)
+
+        mock_hc.assert_called_once()
+        call_args, call_kwargs = mock_hc.call_args
+        assert call_args[0] == "/fake/blast_db"
+        assert call_kwargs.get("skip") is False
+
+    def test_skip_db_healthcheck_flag_forwarded(self, tmp_path, pipeline_kwargs, monkeypatch):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+        mock_hc = MagicMock(return_value=None)
+        monkeypatch.setattr("fillet.builddb.db_healthcheck_preflight", mock_hc)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**{**pipeline_kwargs, "skip_db_healthcheck": True})
+
+        mock_hc.assert_called_once()
+        _, call_kwargs = mock_hc.call_args
+        assert call_kwargs.get("skip") is True
+
+    def test_healthcheck_failure_aborts_before_extraction(self, tmp_path, pipeline_kwargs, monkeypatch):
+        from fillet.builddb import BlastDbIntegrityError
+
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+        monkeypatch.setattr(
+            "fillet.builddb.db_healthcheck_preflight",
+            MagicMock(side_effect=BlastDbIntegrityError("simulated corruption")),
+        )
+
+        from fillet.metagenome import run_metagenome_pipeline
+        with pytest.raises(BlastDbIntegrityError):
+            run_metagenome_pipeline(**pipeline_kwargs)
+
+        mocks["extract_blast"].assert_not_called()
+        mocks["build_last"].assert_not_called()
+
+    def test_not_called_when_last_db_already_exists(self, tmp_path, pipeline_kwargs, monkeypatch):
+        """skip_build_if_exists + an already-built LAST DB doesn't fetch
+        anything new from blast_db_dir, so it doesn't need to re-verify it."""
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+        mock_hc = MagicMock(return_value=None)
+        monkeypatch.setattr("fillet.builddb.db_healthcheck_preflight", mock_hc)
+
+        from fillet.metagenome import _SampleDirs
+        dirs = _SampleDirs(Path(pipeline_kwargs["outdir"]), pipeline_kwargs["sample_id"])
+        dirs.makedirs()
+        dirs.last_db_prefix.parent.mkdir(parents=True, exist_ok=True)
+        Path(str(dirs.last_db_prefix) + ".suf").write_bytes(b"fake-lastdb-suffix-array")
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**{**pipeline_kwargs, "skip_build_if_exists": True})
+
+        mock_hc.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # Auto-suggest max_seqs_per_taxon verbose print (line 742)
 # ---------------------------------------------------------------------------

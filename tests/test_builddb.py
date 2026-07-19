@@ -6161,3 +6161,963 @@ class TestUniquenessOrderDiversity:
         assert n_in == 2 and n_out == 1
         text = out.read_text()
         assert ">short|taxid:1" in text and ">long|taxid:2" not in text
+
+
+# ---------------------------------------------------------------------------
+# Gene-locus naming: real gene names for whole-genome references, via
+# sequence-homology alignment
+# ---------------------------------------------------------------------------
+
+class TestSelectBarcodeExemplarAccessions:
+    """select_barcode_exemplar_accessions() picks a small, length-windowed,
+    longest-first set of real barcode-classified accessions per locus."""
+
+    def _write_tsv(self, tmp_path, rows):
+        p = tmp_path / "x.barcode_index.tsv"
+        with open(p, "w") as fh:
+            fh.write("accession\tis_barcode\tlocus_type\tlength\n")
+            for acc, is_bc, locus, length in rows:
+                fh.write(f"{acc}\t{is_bc}\t{locus}\t{length}\n")
+        return p
+
+    def test_picks_longest_first_up_to_max_per_locus(self, tmp_path):
+        tsv = self._write_tsv(tmp_path, [
+            ("A1", "1", "cytb", "1000"),
+            ("A2", "1", "cytb", "1400"),
+            ("A3", "1", "cytb", "300"),
+            ("A4", "1", "COI", "650"),
+            ("A5", "0", "cytb", "1500"),   # not a barcode -> excluded
+            ("A6", "1", "cytb", "50"),     # below min_len -> excluded
+            ("A7", "1", "cytb", "5000"),   # above max_len -> excluded
+        ])
+        from fillet.builddb import select_barcode_exemplar_accessions
+        sel = select_barcode_exemplar_accessions(tsv, loci=("cytb", "COI"), max_per_locus=2)
+        assert sel["cytb"] == ["A2", "A1"]  # longest first, capped at max_per_locus=2
+        assert sel["COI"] == ["A4"]
+
+    def test_locus_not_in_wanted_set_is_ignored(self, tmp_path):
+        tsv = self._write_tsv(tmp_path, [("A1", "1", "rbcL", "600")])
+        from fillet.builddb import select_barcode_exemplar_accessions
+        sel = select_barcode_exemplar_accessions(tsv, loci=("cytb",))
+        assert sel == {}
+
+    def test_missing_tsv_returns_empty(self, tmp_path):
+        from fillet.builddb import select_barcode_exemplar_accessions
+        sel = select_barcode_exemplar_accessions(tmp_path / "missing.tsv")
+        assert sel == {}
+
+
+class TestBuildGeneExemplarFasta:
+    """build_gene_exemplar_fasta() fetches (mocked blastdbcmd) and re-headers
+    exemplar sequences as ``>{locus}::{accession}`` for use as a lastal query."""
+
+    def test_headers_rewritten_with_locus_prefix(self, tmp_path):
+        from fillet import builddb
+
+        tsv = tmp_path / "x.barcode_index.tsv"
+        tsv.write_text(
+            "accession\tis_barcode\tlocus_type\tlength\n"
+            "ACC1\t1\tcytb\t1200\n"
+            "ACC2\t1\tCOI\t700\n"
+        )
+
+        def fake_fetch(accessions, blast_db_dir, output_fasta, verbose=True):
+            with open(output_fasta, "w") as fh:
+                for acc in accessions:
+                    fh.write(f">{acc}|taxid:999\nACGTACGTACGT\n")
+            return len(accessions)
+
+        out_fa = tmp_path / "exemplars.fa"
+        with patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            sel = builddb.build_gene_exemplar_fasta(
+                tsv, "/fake/db", out_fa, loci=("cytb", "COI"), verbose=False,
+            )
+
+        assert sel == {"cytb": ["ACC1"], "COI": ["ACC2"]}
+        text = out_fa.read_text()
+        assert ">cytb::ACC1" in text
+        assert ">COI::ACC2" in text
+        assert "|taxid:" not in text  # query FASTA needs no taxid resolution
+
+    def test_no_qualifying_accessions_writes_empty_fasta(self, tmp_path):
+        from fillet import builddb
+        tsv = tmp_path / "x.barcode_index.tsv"
+        tsv.write_text("accession\tis_barcode\tlocus_type\tlength\n")
+        out_fa = tmp_path / "exemplars.fa"
+        sel = builddb.build_gene_exemplar_fasta(tsv, "/fake/db", out_fa, verbose=False)
+        assert sel == {}
+        assert out_fa.read_text() == ""
+
+
+class TestParseGeneAlignmentMaf:
+    """_parse_gene_alignment_maf() must reuse io.py's own MAF coordinate-conversion
+    helpers so intervals land in a consistent 0-based convention, matching the
+    gene_loci.tsv sidecar's own start/end columns."""
+
+    def _write_maf(self, tmp_path):
+        p = tmp_path / "exemplars.maf"
+        p.write_text(
+            "a score=100\n"
+            "s ACC1|taxid:42 100 50 + 1000 " + "A" * 50 + "\n"
+            "s cytb::EX1 0 50 + 50 " + "A" * 50 + "\n"
+            "\n"
+            "a score=90\n"
+            "s ACC1|taxid:42 200 30 - 1000 " + "A" * 30 + "\n"
+            "s COI::EX2 0 30 + 30 " + "A" * 30 + "\n"
+            "\n"
+            "a score=80\n"
+            "s ACC2|taxid:7 10 20 + 500 " + "A" * 20 + "\n"
+            "s cytb::EX1 0 20 + 20 " + "A" * 20 + "\n"
+        )
+        return p
+
+    def test_extracts_named_intervals_per_accession(self, tmp_path):
+        from fillet.builddb import _parse_gene_alignment_maf
+        maf = self._write_maf(tmp_path)
+        result = _parse_gene_alignment_maf(maf)
+        # Forward strand: start_1b=start+1, end_1b=start+size -> 0-based (start_1b-1, end_1b-1).
+        assert result["ACC1"] == [(100, 149, "cytb"), (770, 799, "COI")]
+        assert result["ACC2"] == [(10, 29, "cytb")]
+
+    def test_missing_file_returns_empty(self, tmp_path):
+        from fillet.builddb import _parse_gene_alignment_maf
+        result = _parse_gene_alignment_maf(tmp_path / "missing.maf")
+        assert result == {}
+
+    def test_empty_file_returns_empty(self, tmp_path):
+        from fillet.builddb import _parse_gene_alignment_maf
+        maf = tmp_path / "empty.maf"
+        maf.write_text("")
+        result = _parse_gene_alignment_maf(maf)
+        assert result == {}
+
+
+class TestWriteGeneLociTsv:
+    """_write_gene_loci_tsv() -- persists gene-exemplar-alignment-derived named
+    intervals to a flat TSV. Critical regression guard: every named interval is
+    written as-is (overlap resolution happens at GeneLocusIndex query time, not
+    here), barcode-classified accessions are skipped, and missing/empty input
+    never raises."""
+
+    def _read_tsv(self, path):
+        rows = []
+        with open(path) as fh:
+            header = fh.readline()
+            for line in fh:
+                acc, start, end, gene_name = line.rstrip("\n").split("\t")
+                rows.append((acc, int(start), int(end), gene_name))
+        return rows
+
+    def test_named_intervals_written_as_is(self, tmp_path):
+        from fillet.builddb import _write_gene_loci_tsv
+        out = tmp_path / "shared_last.gene_loci.tsv"
+        named = {"ACC1": [(100, 200, "cytb")]}
+        n = _write_gene_loci_tsv(out, named, verbose=False)
+        assert n == 1
+        assert self._read_tsv(out) == [("ACC1", 100, 200, "cytb")]
+
+    def test_multiple_intervals_same_accession_all_written(self, tmp_path):
+        """Both a cytb region and a COI region on the same accession are kept
+        -- overlap resolution among them happens at GeneLocusIndex lookup
+        time, not at write time."""
+        from fillet.builddb import _write_gene_loci_tsv
+        out = tmp_path / "shared_last.gene_loci.tsv"
+        named = {"ACC1": [(0, 305, "cytb"), (310, 400, "COI")]}
+        n = _write_gene_loci_tsv(out, named, verbose=False)
+        assert n == 2
+        rows = self._read_tsv(out)
+        assert ("ACC1", 0, 305, "cytb") in rows
+        assert ("ACC1", 310, 400, "COI") in rows
+
+    def test_barcode_classified_accession_is_skipped(self, tmp_path):
+        """Accessions already classified as a standalone barcode locus (is_barcode=1)
+        are skipped entirely -- their locus identity already comes from BarcodeIndex."""
+        from fillet.builddb import _write_gene_loci_tsv
+        out = tmp_path / "shared_last.gene_loci.tsv"
+        named = {"ACC2": [(0, 100, "cytb")]}
+        n = _write_gene_loci_tsv(out, named, barcode_accessions={"ACC2"}, verbose=False)
+        assert n == 0
+        assert self._read_tsv(out) == []
+
+    def test_empty_named_intervals_writes_header_only(self, tmp_path):
+        from fillet.builddb import _write_gene_loci_tsv
+        out = tmp_path / "shared_last.gene_loci.tsv"
+        n = _write_gene_loci_tsv(out, {}, verbose=False)
+        assert n == 0
+        assert out.exists()
+        assert self._read_tsv(out) == []
+
+    def test_unnamed_interval_gene_name_empty_is_skipped(self, tmp_path):
+        from fillet.builddb import _write_gene_loci_tsv
+        out = tmp_path / "shared_last.gene_loci.tsv"
+        named = {"ACC1": [(0, 100, "")]}
+        n = _write_gene_loci_tsv(out, named, verbose=False)
+        assert n == 0
+
+
+class TestWriteGeneLociFromDb:
+    """write_gene_loci_from_db() -- the best-effort orchestration entry point.
+    Every prerequisite gap must degrade to a documented no-op, never raise."""
+
+    def test_missing_barcode_tsv_is_skipped(self, tmp_path):
+        from fillet.builddb import write_gene_loci_from_db
+        prefix = tmp_path / "shared_last"
+        result = write_gene_loci_from_db(prefix, "/fake/db", verbose=False)
+        assert result["status"] == "skipped"
+        assert "barcode" in result["reason"].lower()
+        assert result["n_runs_named"] == 0
+
+    def test_no_qualifying_exemplars_is_skipped(self, tmp_path):
+        from fillet.builddb import write_gene_loci_from_db
+        prefix = tmp_path / "shared_last"
+        (tmp_path / "shared_last.barcode_index.tsv").write_text(
+            "accession\tis_barcode\tlocus_type\tlength\n"
+        )
+        result = write_gene_loci_from_db(prefix, "/fake/db", verbose=False)
+        assert result["status"] == "skipped"
+        assert result["n_exemplars"] == 0
+
+    def test_end_to_end_with_mocked_fetch_and_alignment(self, tmp_path):
+        """Full orchestration wiring: exemplar fasta built (mocked blastdbcmd fetch),
+        aligned (mocked lastal call writes a synthetic MAF directly, so no real
+        lastal/blastdbcmd binary is needed), parsed, and written to the flat TSV
+        -- confirms write_gene_loci_from_db actually wires all the pieces
+        together end to end, with NO uniqueness-index/conserved_runs dependency."""
+        from fillet import builddb
+
+        prefix = tmp_path / "shared_last"
+        bc_tsv = tmp_path / "shared_last.barcode_index.tsv"
+        bc_tsv.write_text(
+            "accession\tis_barcode\tlocus_type\tlength\n"
+            "EXEMPLAR1\t1\tcytb\t1140\n"
+        )
+
+        def fake_fetch(accessions, blast_db_dir, output_fasta, verbose=True):
+            with open(output_fasta, "w") as fh:
+                for acc in accessions:
+                    fh.write(f">{acc}|taxid:1\nACGT\n")
+            return len(accessions)
+
+        def fake_align(gene_fasta, last_db_prefix, output_maf, threads=4,
+                        last_train_file=None, verbose=True):
+            Path(output_maf).write_text(
+                "a score=100\n"
+                "s MITO1|taxid:42 100 50 + 1000 " + "A" * 50 + "\n"
+                "s cytb::EXEMPLAR1 0 50 + 50 " + "A" * 50 + "\n"
+            )
+            return 1
+
+        with patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch), \
+             patch("fillet.builddb.align_gene_exemplars", side_effect=fake_align):
+            result = builddb.write_gene_loci_from_db(prefix, "/fake/db", verbose=False)
+
+        assert result["status"] == "ok"
+        assert result["n_runs_named"] == 1
+        assert result["loci"] == {"cytb": ["EXEMPLAR1"]}
+
+        gene_loci_tsv = tmp_path / "shared_last.gene_loci.tsv"
+        assert gene_loci_tsv.exists()
+        with open(gene_loci_tsv) as fh:
+            fh.readline()  # header
+            rows = [line.rstrip("\n").split("\t") for line in fh]
+        assert rows == [["MITO1", "100", "149", "cytb"]]
+
+    def test_exception_during_orchestration_is_caught_not_raised(self, tmp_path):
+        """A failure partway through (e.g. alignment raising) degrades to a
+        documented error status rather than propagating -- this is a purely
+        additive labeling layer and must never break a DB build that has
+        already succeeded at the barcode/UniqWeight indexes themselves."""
+        from fillet import builddb
+
+        prefix = tmp_path / "shared_last"
+        bc_tsv = tmp_path / "shared_last.barcode_index.tsv"
+        bc_tsv.write_text(
+            "accession\tis_barcode\tlocus_type\tlength\n"
+            "EXEMPLAR1\t1\tcytb\t1140\n"
+        )
+
+        def fake_fetch(accessions, blast_db_dir, output_fasta, verbose=True):
+            with open(output_fasta, "w") as fh:
+                for acc in accessions:
+                    fh.write(f">{acc}|taxid:1\nACGT\n")
+            return len(accessions)
+
+        def fake_align(*args, **kwargs):
+            raise RuntimeError("simulated lastal failure")
+
+        with patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch), \
+             patch("fillet.builddb.align_gene_exemplars", side_effect=fake_align):
+            result = builddb.write_gene_loci_from_db(prefix, "/fake/db", verbose=False)
+
+        assert result["status"] == "error"
+        assert "simulated lastal failure" in result["reason"]
+
+
+def _lastal_available() -> bool:
+    import shutil
+    if shutil.which("lastal") and shutil.which("lastdb"):
+        return True
+    for name in ("lastal", "lastdb"):
+        if not (Path.home() / "miniforge3/bin" / name).exists():
+            return False
+    return True
+
+
+@pytest.mark.skipif(not _lastal_available(), reason="lastal/lastdb binary not available")
+class TestGeneLociLiveLastalSmoke:
+    """End-to-end smoke test with the REAL lastdb/lastal binaries (no mocking) --
+    a synthetic "mitogenome" with a known embedded gene sequence, aligned
+    against a real exemplar of that gene, confirming the full pipeline
+    (align_gene_exemplars -> _parse_gene_alignment_maf -> _write_gene_loci_tsv
+    -> GeneLocusIndex.locus_for_hit) correctly identifies and resolves the
+    gene's coordinates."""
+
+    # A distinctive, non-repetitive 200bp block standing in for a real cytb
+    # fragment -- deterministic (not random) so the test is reproducible.
+    _CYTB_BLOCK = ("ACGTTGGCATCGGATCCGTAAGCTTGCATGCCTGCAGGTCGACTCTAGAGGATCCCCGG"
+                   "GTACCGAGCTCGAATTCACTGGCCGTCGTTTTACAACGTCGTGACTGGGAAAACCCTGG"
+                   "CGTTACCCAACTTAATCGCCTTGCAGCACATCCCCCTTTCGCCAGCTGGCGTAATAGCG"
+                   "AAGAGGCCCGCACCGATCGCCCTTCCCAACAGTTGCGCAGCCTGAATG")
+    assert len(_CYTB_BLOCK) == 225
+
+    def _flanking(self, n, seed_char):
+        # Simple non-repetitive filler so lastal has unambiguous flanks (not
+        # part of the gene, must not itself resemble the exemplar).
+        bases = "ACGT"
+        return "".join(bases[(i * 7 + ord(seed_char) + i * i) % 4] for i in range(n))
+
+    def test_embedded_gene_identified_and_resolved(self, tmp_path):
+        from fillet.builddb import (
+            build_last_db, align_gene_exemplars, _parse_gene_alignment_maf,
+            _write_gene_loci_tsv,
+        )
+        from fillet.io import GeneLocusIndex
+
+        upstream = self._flanking(300, "u")
+        downstream = self._flanking(300, "d")
+        mito_seq = upstream + self._CYTB_BLOCK + downstream
+        gene_start_0b = len(upstream)  # 0-based start of the embedded block
+
+        ref_fasta = tmp_path / "ref.fa"
+        ref_fasta.write_text(f">MITO1|taxid:42\n{mito_seq}\n")
+
+        last_db_prefix = tmp_path / "shared_last"
+        build_last_db(ref_fasta, last_db_prefix, threads=2, verbose=False)
+
+        gene_fasta = tmp_path / "gene_exemplars.fa"
+        gene_fasta.write_text(f">cytb::EXEMPLAR1\n{self._CYTB_BLOCK}\n")
+
+        gene_maf = tmp_path / "gene_exemplars.maf"
+        n_blocks = align_gene_exemplars(gene_fasta, last_db_prefix, gene_maf, threads=2, verbose=False)
+        assert n_blocks >= 1, "real lastal must find the embedded exact-match block"
+
+        named_intervals = _parse_gene_alignment_maf(gene_maf)
+        assert "MITO1" in named_intervals
+        starts = [start for start, end, gene_name in named_intervals["MITO1"] if gene_name == "cytb"]
+        assert starts, "cytb must be named for MITO1"
+        # The alignment should land at (or very near) the true embedded position.
+        assert min(abs(s - gene_start_0b) for s in starts) <= 5
+
+        gene_loci_tsv = tmp_path / "shared_last.gene_loci.tsv"
+        n_written = _write_gene_loci_tsv(gene_loci_tsv, named_intervals, verbose=False)
+        assert n_written >= 1
+
+        idx = GeneLocusIndex.load(gene_loci_tsv)
+        assert idx.available
+
+        # A hit landing inside the embedded gene region resolves to "cytb"
+        # (1-based BLAST-style coordinates, matching Hit.sstart/Hit.send).
+        hit_start_1b = gene_start_0b + 1
+        hit_end_1b = gene_start_0b + len(self._CYTB_BLOCK)
+        assert idx.locus_for_hit("MITO1", hit_start_1b + 10, hit_end_1b - 10) == "cytb"
+
+        # A hit entirely inside the upstream flank (far from the gene) resolves
+        # to no locus at all.
+        assert idx.locus_for_hit("MITO1", 1, 50) == ""
+
+
+# ---------------------------------------------------------------------------
+# BLAST DB integrity validation / health-check
+# ---------------------------------------------------------------------------
+#
+# Confirmed real-world defect: some NCBI NT snapshot volumes are internally
+# corrupted such that blastdbcmd -entry_batch silently returns a completely
+# wrong, unrelated record for a requested accession (exit 0, no error). These
+# tests cover the three layers added to defend against it: per-call
+# validation in _fetch_sequences_by_accession/build_barcode_index, the
+# standalone check_blast_db_integrity()/fillet check-db diagnostic, and the
+# cached db_healthcheck_preflight() pipeline gate.
+
+class TestFetchSequencesByAccessionValidation:
+    """_fetch_sequences_by_accession must validate blastdbcmd's -entry_batch
+    output by SET MEMBERSHIP (not position -- -entry_batch's output order is
+    not guaranteed to match input order), excluding any returned record whose
+    accession isn't one of the ones requested in that batch, and counting/
+    logging both "wrong record" and "no record at all" anomalies."""
+
+    def _fake_run_factory(self, simulated_db):
+        """Build a subprocess.run replacement that mimics blastdbcmd -entry_batch:
+        reads the requested accessions from the -entry_batch file, writes a
+        FASTA to the -out path using *simulated_db* ({requested_acc: (returned_acc,
+        taxid, seq)} -- a missing key means blastdbcmd returns nothing for it).
+        """
+        def fake_run(cmd, **kwargs):
+            acc_file = cmd[cmd.index("-entry_batch") + 1]
+            out_file = cmd[cmd.index("-out") + 1]
+            requested = [ln.strip() for ln in Path(acc_file).read_text().splitlines() if ln.strip()]
+            lines = []
+            for acc in requested:
+                entry = simulated_db.get(acc)
+                if entry is None:
+                    continue  # simulates "no record at all"
+                out_acc, taxid, seq = entry
+                lines.append(f">{out_acc}|taxid:{taxid}")
+                lines.append(seq)
+            Path(out_file).write_text(("\n".join(lines) + "\n") if lines else "")
+            result = MagicMock()
+            result.returncode = 0
+            result.stderr = ""
+            return result
+        return fake_run
+
+    def test_clean_batch_all_match_zero_mismatches(self, tmp_path, caplog):
+        """A fully healthy batch must write every sequence and log zero
+        mismatch warnings (no false positives)."""
+        from fillet.builddb import _fetch_sequences_by_accession
+
+        simulated_db = {
+            "ACC1": ("ACC1", "100", "ACGTACGTAC"),
+            "ACC2": ("ACC2", "200", "TTTTGGGGCC"),
+            "ACC3": ("ACC3", "300", "AAAACCCCGG"),
+        }
+        out_fasta = tmp_path / "out.fa"
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_run_factory(simulated_db)), \
+             caplog.at_level("WARNING"):
+            n_written = _fetch_sequences_by_accession(
+                list(simulated_db.keys()), str(tmp_path), out_fasta, verbose=False,
+            )
+        assert n_written == 3
+        content = out_fasta.read_text()
+        assert ">ACC1|taxid:100" in content
+        assert ">ACC2|taxid:200" in content
+        assert ">ACC3|taxid:300" in content
+        assert not any("mismatch" in r.message.lower() or "MISMATCH" in r.message
+                       for r in caplog.records), "clean batch must not warn"
+
+    def test_wrong_record_excluded_and_counted(self, tmp_path, caplog):
+        """A corrupted volume returning ACC_WRONG instead of ACC2 must be
+        excluded from the output FASTA and counted/logged, without dropping
+        the other, correctly-returned records."""
+        from fillet.builddb import _fetch_sequences_by_accession
+
+        simulated_db = {
+            "ACC1": ("ACC1", "100", "ACGTACGTAC"),
+            # ACC2 was requested but blastdbcmd returns an unrelated accession.
+            "ACC2": ("ACC_WRONG", "999", "GGGGGGGGGG"),
+            "ACC3": ("ACC3", "300", "AAAACCCCGG"),
+        }
+        out_fasta = tmp_path / "out.fa"
+        report: dict = {}
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_run_factory(simulated_db)), \
+             caplog.at_level("WARNING"):
+            n_written = _fetch_sequences_by_accession(
+                list(simulated_db.keys()), str(tmp_path), out_fasta, verbose=False,
+                mismatch_report=report,
+            )
+        content = out_fasta.read_text()
+        assert ">ACC1|taxid:100" in content
+        assert ">ACC3|taxid:300" in content
+        assert "ACC_WRONG" not in content, "wrong/unrequested record must be excluded from output"
+        assert n_written == 2
+        assert report["n_mismatched"] == 1
+        assert any("MISMATCH" in r.message or "mismatch" in r.message.lower() or "unrequested" in r.message
+                   for r in caplog.records), "a mismatch must be logged"
+
+    def test_missing_accession_logged_but_not_counted_as_mismatch(self, tmp_path):
+        """An accession genuinely absent from blastdbcmd's output (no
+        substituted wrong record) is a different, lower-severity failure mode
+        and must not inflate n_mismatched."""
+        from fillet.builddb import _fetch_sequences_by_accession
+
+        simulated_db = {
+            "ACC1": ("ACC1", "100", "ACGTACGTAC"),
+            # ACC2 intentionally omitted -- simulates "no record at all".
+        }
+        out_fasta = tmp_path / "out.fa"
+        report: dict = {}
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_run_factory(simulated_db)):
+            n_written = _fetch_sequences_by_accession(
+                ["ACC1", "ACC2"], str(tmp_path), out_fasta, verbose=False,
+                mismatch_report=report,
+            )
+        assert n_written == 1
+        assert report["n_mismatched"] == 0
+        assert report["n_missing"] == 1
+
+    def test_mismatch_report_dict_is_optional(self, tmp_path):
+        """Callers that don't pass mismatch_report must see no behavior change
+        (backward compatible with every existing caller/mock)."""
+        from fillet.builddb import _fetch_sequences_by_accession
+
+        simulated_db = {"ACC1": ("ACC1", "1", "ACGT")}
+        out_fasta = tmp_path / "out.fa"
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_run_factory(simulated_db)):
+            n_written = _fetch_sequences_by_accession(
+                ["ACC1"], str(tmp_path), out_fasta, verbose=False,
+            )
+        assert n_written == 1
+
+
+class TestBuildBarcodeIndexAccessionValidation:
+    """build_barcode_index() has the same class of vulnerability as
+    _fetch_sequences_by_accession (its own -entry_batch call over the whole
+    FASTA's accessions) and must be validated the same way: exclude/flag any
+    returned title line whose accession wasn't requested."""
+
+    def _run(self, tmp_path, entries, stdout_lines):
+        from fillet.builddb import build_barcode_index
+
+        fasta = tmp_path / "combined.fa"
+        with open(fasta, "w") as fh:
+            for acc, seq in entries:
+                fh.write(f">{acc}|taxid:999\n{seq}\n")
+
+        mock_proc = MagicMock()
+        mock_proc.stdout = "\n".join(stdout_lines)
+        out_tsv = tmp_path / "index.barcode_index.tsv"
+        report: dict = {}
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", return_value=mock_proc):
+            n = build_barcode_index(fasta, str(tmp_path), out_tsv, verbose=False,
+                                     mismatch_report=report)
+        rows = {}
+        with open(out_tsv) as fh:
+            header = fh.readline().strip().split("\t")
+            for line in fh:
+                parts = line.rstrip("\n").split("\t")
+                rows[parts[0]] = dict(zip(header, parts))
+        return n, rows, report
+
+    def test_clean_response_zero_mismatches(self, tmp_path):
+        n, rows, report = self._run(
+            tmp_path,
+            entries=[("ACC1", "ACGT" * 50), ("ACC2", "ACGT" * 50)],
+            stdout_lines=["ACC1\tSome sp. rbcL gene", "ACC2\tSome sp. complete genome"],
+        )
+        assert report["n_mismatched"] == 0
+        assert rows["ACC1"]["locus_type"] == "rbcL"
+
+    def test_unrequested_accession_excluded_and_counted(self, tmp_path):
+        """blastdbcmd returning a title for an accession that was never in
+        this FASTA/request must not be used for ANY requested accession's
+        classification, and must be counted as a mismatch."""
+        # Long enough (>= _SHORT_UNCLASSIFIED_MAX_LEN) that a missing title
+        # doesn't fall into the short_unclassified fallback -- isolates this
+        # test to the accession-validation behavior, not that unrelated
+        # length-based heuristic.
+        n, rows, report = self._run(
+            tmp_path,
+            entries=[("ACC1", "ACGT" * 600)],
+            # "ACC_WRONG" was never requested -- corrupted-volume signature.
+            stdout_lines=["ACC_WRONG\tSome unrelated sp. rbcL gene"],
+        )
+        assert report["n_mismatched"] == 1
+        # ACC1 got no title at all (the only returned line was excluded), so
+        # it must fall back to unclassified, not be poisoned by the wrong title.
+        assert rows["ACC1"]["locus_type"] == ""
+        assert rows["ACC1"]["is_barcode"] == "0"
+
+
+class TestCheckBlastDbIntegrity:
+    """check_blast_db_integrity() -- the core of `fillet check-db` -- samples
+    accessions from a DB's own accession index and confirms blastdbcmd
+    returns the accession that was actually requested."""
+
+    def _write_index(self, tmp_path, accessions, taxid="1"):
+        import gzip
+        index_path = tmp_path / "nt_accession_index.tsv.gz"
+        with gzip.open(index_path, "wt", encoding="utf-8") as fh:
+            for acc in accessions:
+                fh.write(f"{acc}\t{taxid}\t100\tSome title\n")
+        return index_path
+
+    def _fake_subprocess_factory(self, simulated_db):
+        """simulated_db: {requested_acc: returned_acc_or_None}. Handles both
+        -entry_batch (file of accessions, pipe-delimited "acc|taxid" lines
+        out) and single -entry <acc> calls (one line out)."""
+        def fake_run(cmd, **kwargs):
+            result = MagicMock()
+            result.returncode = 0
+            result.stderr = ""
+            if "-entry_batch" in cmd:
+                acc_file = cmd[cmd.index("-entry_batch") + 1]
+                requested = [ln.strip() for ln in Path(acc_file).read_text().splitlines() if ln.strip()]
+                lines = []
+                for acc in requested:
+                    returned = simulated_db.get(acc, acc)
+                    if returned is None:
+                        continue
+                    lines.append(f"{returned}|1")
+                result.stdout = "\n".join(lines)
+            elif "-entry" in cmd:
+                acc = cmd[cmd.index("-entry") + 1]
+                returned = simulated_db.get(acc, acc)
+                result.stdout = f"{returned}|1" if returned is not None else ""
+            else:
+                result.stdout = ""
+            return result
+        return fake_run
+
+    def test_clean_db_zero_percent_mismatch_passes(self, tmp_path):
+        from fillet.builddb import check_blast_db_integrity
+
+        accessions = [f"ACC{i}" for i in range(20)]
+        index_path = self._write_index(tmp_path, accessions)
+        simulated_db = {acc: acc for acc in accessions}  # everything matches
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_subprocess_factory(simulated_db)):
+            result = check_blast_db_integrity(
+                tmp_path, sample_size=20, mismatch_threshold=0.02,
+                accession_index_path=index_path, batch_size=5, verbose=False,
+            )
+        assert result["n_sampled"] == 20
+        assert result["n_mismatched"] == 0
+        assert result["mismatch_rate"] == 0.0
+        assert result["passed"] is True
+
+    def test_fully_corrupted_db_100_percent_mismatch_fails(self, tmp_path):
+        from fillet.builddb import check_blast_db_integrity
+
+        accessions = [f"ACC{i}" for i in range(10)]
+        index_path = self._write_index(tmp_path, accessions)
+        # Every requested accession comes back as some other, wrong accession.
+        simulated_db = {acc: f"WRONG_{acc}" for acc in accessions}
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_subprocess_factory(simulated_db)):
+            result = check_blast_db_integrity(
+                tmp_path, sample_size=10, mismatch_threshold=0.02,
+                accession_index_path=index_path, batch_size=5, verbose=False,
+            )
+        assert result["n_sampled"] == 10
+        assert result["n_mismatched"] == 10
+        assert result["mismatch_rate"] == 1.0
+        assert result["passed"] is False
+        assert result["examples"], "a failing check must include illustrative examples"
+        ex = result["examples"][0]
+        assert ex["requested_accession"] in accessions
+        assert ex["returned_accession"] == f"WRONG_{ex['requested_accession']}"
+
+    def test_partial_corruption_above_threshold_fails(self, tmp_path):
+        from fillet.builddb import check_blast_db_integrity
+
+        accessions = [f"ACC{i}" for i in range(20)]
+        index_path = self._write_index(tmp_path, accessions)
+        # 4/20 = 20% mismatch -- above a 2% threshold.
+        simulated_db = {acc: acc for acc in accessions}
+        for acc in accessions[:4]:
+            simulated_db[acc] = f"WRONG_{acc}"
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_subprocess_factory(simulated_db)):
+            result = check_blast_db_integrity(
+                tmp_path, sample_size=20, mismatch_threshold=0.02,
+                accession_index_path=index_path, batch_size=5, verbose=False,
+            )
+        assert result["n_mismatched"] == 4
+        assert abs(result["mismatch_rate"] - 0.2) < 1e-9
+        assert result["passed"] is False
+
+    def test_partial_corruption_below_threshold_passes(self, tmp_path):
+        from fillet.builddb import check_blast_db_integrity
+
+        accessions = [f"ACC{i}" for i in range(100)]
+        index_path = self._write_index(tmp_path, accessions)
+        # 1/100 = 1% mismatch -- below a 2% threshold.
+        simulated_db = {acc: acc for acc in accessions}
+        simulated_db[accessions[0]] = "WRONG_ONE"
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_subprocess_factory(simulated_db)):
+            result = check_blast_db_integrity(
+                tmp_path, sample_size=100, mismatch_threshold=0.02,
+                accession_index_path=index_path, batch_size=10, verbose=False,
+            )
+        assert result["n_mismatched"] == 1
+        assert abs(result["mismatch_rate"] - 0.01) < 1e-9
+        assert result["passed"] is True
+
+    def test_missing_accession_not_counted_as_mismatch(self, tmp_path):
+        """A requested accession legitimately absent (blastdbcmd returns
+        nothing for it, both in the batch AND on individual re-verification)
+        must not count toward the mismatch rate."""
+        from fillet.builddb import check_blast_db_integrity
+
+        accessions = [f"ACC{i}" for i in range(10)]
+        index_path = self._write_index(tmp_path, accessions)
+        simulated_db = {acc: acc for acc in accessions}
+        simulated_db[accessions[0]] = None  # genuinely absent
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_subprocess_factory(simulated_db)):
+            result = check_blast_db_integrity(
+                tmp_path, sample_size=10, mismatch_threshold=0.02,
+                accession_index_path=index_path, batch_size=5, verbose=False,
+            )
+        assert result["n_mismatched"] == 0
+        assert result["n_missing"] == 1
+        assert result["passed"] is True
+
+    def test_no_accession_index_found_is_inconclusive_not_a_hard_fail(self, tmp_path):
+        from fillet.builddb import check_blast_db_integrity
+
+        result = check_blast_db_integrity(tmp_path, sample_size=20, verbose=False)
+        assert result["n_sampled"] == 0
+        assert result["error"] is not None
+        assert result["passed"] is True, "an inconclusive check must not itself block a pipeline"
+
+    def test_blastdbcmd_hang_times_out_and_counts_as_missing_not_mismatched(self, tmp_path):
+        """blastdbcmd's ISAM lookup can hang indefinitely on a heavily
+        corrupted or lock-contended volume (confirmed for the related
+        blastdbcheck tool this session). A hang must not turn this
+        pre-flight gate into an indefinite hang itself, and a single slow/
+        loaded-NAS timeout must not manufacture a false corruption verdict
+        by itself -- it's counted as "missing", the same bucket as a
+        legitimately absent accession."""
+        import subprocess as subprocess_mod
+        from fillet.builddb import check_blast_db_integrity
+
+        accessions = [f"ACC{i}" for i in range(10)]
+        index_path = self._write_index(tmp_path, accessions)
+        # Every call (batch AND individual re-verify) hangs and times out.
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=subprocess_mod.TimeoutExpired(cmd="blastdbcmd", timeout=1)):
+            result = check_blast_db_integrity(
+                tmp_path, sample_size=10, mismatch_threshold=0.02,
+                accession_index_path=index_path, batch_size=5, verbose=False,
+            )
+        assert result["n_mismatched"] == 0, "a timeout must never be counted as a wrong-record mismatch"
+        assert result["n_missing"] == 10
+        assert result["passed"] is True, "timeouts alone must not fail the health check"
+
+    def test_one_timeout_among_otherwise_clean_batch_still_passes(self, tmp_path):
+        """A single stuck accession look-up (real-world: transient NAS
+        slowness) inside an otherwise-healthy batch must not tank the whole
+        verdict -- only genuine wrong-record mismatches count against the
+        threshold."""
+        import subprocess as subprocess_mod
+        from fillet.builddb import check_blast_db_integrity
+
+        accessions = [f"ACC{i}" for i in range(10)]
+        index_path = self._write_index(tmp_path, accessions)
+        simulated_db = {acc: acc for acc in accessions}
+        fake_run = self._fake_subprocess_factory(simulated_db)
+
+        def flaky_run(cmd, **kwargs):
+            if "-entry" in cmd and "-entry_batch" not in cmd and cmd[cmd.index("-entry") + 1] == "ACC3":
+                raise subprocess_mod.TimeoutExpired(cmd="blastdbcmd", timeout=1)
+            return fake_run(cmd, **kwargs)
+
+        # Force ACC3 to be "missing" from its batch so it goes through the
+        # individual re-verify path, where the timeout is injected.
+        simulated_db["ACC3"] = None
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=flaky_run):
+            result = check_blast_db_integrity(
+                tmp_path, sample_size=10, mismatch_threshold=0.02,
+                accession_index_path=index_path, batch_size=5, verbose=False,
+            )
+        assert result["n_mismatched"] == 0
+        assert result["n_missing"] == 1
+        assert result["passed"] is True
+
+    def test_blastdbcmd_missing_is_inconclusive_not_a_hard_fail(self, tmp_path):
+        from fillet.builddb import check_blast_db_integrity
+
+        accessions = [f"ACC{i}" for i in range(5)]
+        index_path = self._write_index(tmp_path, accessions)
+        with patch("shutil.which", return_value=None):
+            result = check_blast_db_integrity(
+                tmp_path, sample_size=5, accession_index_path=index_path, verbose=False,
+            )
+        assert result["error"] is not None
+        assert result["passed"] is True
+
+
+class TestDbHealthcheckPreflightCaching:
+    """db_healthcheck_preflight() must cache a healthy result and avoid
+    redundant blastdbcmd sampling on repeat calls against the same,
+    unchanged BLAST DB directory, while correctly invalidating that cache
+    when the directory changes or enough time has passed."""
+
+    def test_fresh_pass_is_cached_and_reused_without_resampling(self, tmp_path):
+        from fillet.builddb import db_healthcheck_preflight
+
+        (tmp_path / "nt.nin").write_bytes(b"fake volume file")
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.return_value = {
+                "blast_db_dir": str(tmp_path), "n_sampled": 20, "n_mismatched": 0,
+                "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+                "threshold": 0.02, "examples": [], "error": None,
+            }
+            result1 = db_healthcheck_preflight(tmp_path, sample_size=20, mismatch_threshold=0.02, verbose=False)
+            assert mock_check.call_count == 1
+            assert result1["passed"] is True
+
+            result2 = db_healthcheck_preflight(tmp_path, sample_size=20, mismatch_threshold=0.02, verbose=False)
+            assert mock_check.call_count == 1, "second call must reuse the cache, not re-sample"
+            assert result2["passed"] is True
+
+        cache_path = tmp_path / ".fillet_db_healthcheck.json"
+        assert cache_path.exists()
+
+    def test_cached_failure_raises_without_resampling(self, tmp_path):
+        from fillet.builddb import db_healthcheck_preflight, BlastDbIntegrityError
+
+        (tmp_path / "nt.nin").write_bytes(b"fake volume file")
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.return_value = {
+                "blast_db_dir": str(tmp_path), "n_sampled": 20, "n_mismatched": 10,
+                "n_missing": 0, "mismatch_rate": 0.5, "passed": False,
+                "threshold": 0.02, "examples": [], "error": None,
+            }
+            with pytest.raises(BlastDbIntegrityError):
+                db_healthcheck_preflight(tmp_path, sample_size=20, mismatch_threshold=0.02, verbose=False)
+            assert mock_check.call_count == 1
+
+            # A second call must reuse the cached FAILURE (still fast, still
+            # refuses to proceed) rather than silently passing.
+            with pytest.raises(BlastDbIntegrityError):
+                db_healthcheck_preflight(tmp_path, sample_size=20, mismatch_threshold=0.02, verbose=False)
+            assert mock_check.call_count == 1
+
+    def test_readonly_db_dir_falls_back_to_user_cache_and_still_reuses_it(self, tmp_path, monkeypatch):
+        """Real-world layout confirmed in production (2026-07-18): reference
+        DB directories are frequently owned by a service account with no
+        write access for the user actually running Fillet (e.g. a shared
+        NAS-hosted NCBI NT snapshot, `nobody:nobody` owned, `other:---`).
+        Writing the cache marker file inside such a directory silently fails
+        every time, meaning the cache would NEVER persist and every single
+        pipeline invocation would re-pay the full sampling cost -- entirely
+        defeating the caching feature on exactly the kind of infrastructure
+        it needs to work on. The cache must fall back to a Fillet-owned
+        location and still be found (and reused) on the next call."""
+        from fillet.builddb import db_healthcheck_preflight
+
+        fake_home = tmp_path / "fake_home"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+        db_dir = tmp_path / "readonly_db"
+        db_dir.mkdir()
+        (db_dir / "nt.nin").write_bytes(b"fake volume file")
+        db_dir.chmod(0o555)  # read+execute only -- no write bit for anyone
+        try:
+            with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+                mock_check.return_value = {
+                    "blast_db_dir": str(db_dir), "n_sampled": 20, "n_mismatched": 0,
+                    "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+                    "threshold": 0.02, "examples": [], "error": None,
+                }
+                result1 = db_healthcheck_preflight(db_dir, sample_size=20, mismatch_threshold=0.02, verbose=False)
+                assert result1["passed"] is True
+                assert mock_check.call_count == 1
+
+                in_dir_cache = db_dir / ".fillet_db_healthcheck.json"
+                assert not in_dir_cache.exists(), "the in-directory cache must not exist -- the dir is read-only"
+
+                fallback_cache_dir = fake_home / ".cache" / "fillet" / "db_healthcheck"
+                assert fallback_cache_dir.exists(), "the fallback cache location must have been created"
+                assert list(fallback_cache_dir.glob("*.json")), "a fallback cache file must have been written"
+
+                # The critical behavior: a second call must find and reuse
+                # the fallback cache, not silently re-sample every time.
+                result2 = db_healthcheck_preflight(db_dir, sample_size=20, mismatch_threshold=0.02, verbose=False)
+                assert result2["passed"] is True
+                assert mock_check.call_count == 1, "second call must reuse the fallback cache, not re-sample"
+        finally:
+            db_dir.chmod(0o755)  # restore so pytest's tmp_path cleanup can remove it
+
+    def test_stale_cache_triggers_fresh_check(self, tmp_path):
+        from fillet.builddb import db_healthcheck_preflight
+
+        (tmp_path / "nt.nin").write_bytes(b"fake volume file")
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.return_value = {
+                "blast_db_dir": str(tmp_path), "n_sampled": 20, "n_mismatched": 0,
+                "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+                "threshold": 0.02, "examples": [], "error": None,
+            }
+            db_healthcheck_preflight(tmp_path, sample_size=20, mismatch_threshold=0.02, verbose=False)
+            assert mock_check.call_count == 1
+
+            # Force the cache to look old by rewriting its timestamp directly.
+            cache_path = tmp_path / ".fillet_db_healthcheck.json"
+            import json as _json
+            cache = _json.loads(cache_path.read_text())
+            cache["timestamp"] -= 30 * 86400  # 30 days ago
+            cache_path.write_text(_json.dumps(cache))
+
+            db_healthcheck_preflight(
+                tmp_path, sample_size=20, mismatch_threshold=0.02,
+                cache_max_age_days=7.0, verbose=False,
+            )
+            assert mock_check.call_count == 2, "a stale cache must trigger a fresh check"
+
+    def test_directory_fingerprint_change_invalidates_cache(self, tmp_path):
+        """A genuinely replaced/repaired DB snapshot must invalidate the
+        cache even within its normal time-based validity window."""
+        from fillet.builddb import db_healthcheck_preflight
+
+        (tmp_path / "nt.nin").write_bytes(b"fake volume file")
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.return_value = {
+                "blast_db_dir": str(tmp_path), "n_sampled": 20, "n_mismatched": 0,
+                "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+                "threshold": 0.02, "examples": [], "error": None,
+            }
+            db_healthcheck_preflight(tmp_path, sample_size=20, mismatch_threshold=0.02, verbose=False)
+            assert mock_check.call_count == 1
+
+            # Simulate the DB directory being replaced: add a new volume file.
+            import time as _time
+            new_file = tmp_path / "nt.nsq"
+            new_file.write_bytes(b"a brand new volume")
+            _os_utime = new_file.stat().st_mtime + 3600
+            import os as _os
+            _os.utime(new_file, (_os_utime, _os_utime))
+
+            db_healthcheck_preflight(tmp_path, sample_size=20, mismatch_threshold=0.02, verbose=False)
+            assert mock_check.call_count == 2, "a changed directory fingerprint must invalidate the cache"
+
+    def test_different_sample_size_does_not_reuse_a_laxer_cached_result(self, tmp_path):
+        from fillet.builddb import db_healthcheck_preflight
+
+        (tmp_path / "nt.nin").write_bytes(b"fake volume file")
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.return_value = {
+                "blast_db_dir": str(tmp_path), "n_sampled": 20, "n_mismatched": 0,
+                "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+                "threshold": 0.02, "examples": [], "error": None,
+            }
+            db_healthcheck_preflight(tmp_path, sample_size=20, mismatch_threshold=0.02, verbose=False)
+            assert mock_check.call_count == 1
+
+            db_healthcheck_preflight(tmp_path, sample_size=500, mismatch_threshold=0.02, verbose=False)
+            assert mock_check.call_count == 2, "a stricter/different sample_size must not reuse the old cache"
+
+    def test_skip_true_returns_none_without_calling_check(self, tmp_path):
+        from fillet.builddb import db_healthcheck_preflight
+
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            result = db_healthcheck_preflight(tmp_path, skip=True, verbose=False)
+            mock_check.assert_not_called()
+            assert result is None
+
+    def test_no_blast_db_dir_returns_none(self):
+        from fillet.builddb import db_healthcheck_preflight
+
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            result = db_healthcheck_preflight(None, verbose=False)
+            mock_check.assert_not_called()
+            assert result is None
