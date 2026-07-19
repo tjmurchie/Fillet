@@ -39,6 +39,7 @@ def test_minigame_section_present_and_reports_deaths_and_best_survival(tmp_path,
     st.session_horror_deaths = 1
     st.session_best_survival = 42.0
     st.session_best_survival_cause = "horror"
+    st.session_best_catch = 3
     bd._wave_anim = st
     samples = [{"library_id": "a"}]
 
@@ -49,6 +50,7 @@ def test_minigame_section_present_and_reports_deaths_and_best_survival(tmp_path,
     assert "Shark deaths (total):       2" in out
     assert "Eldritch horror deaths:     1" in out
     assert "42s" in out and "eldritch horror" in out
+    assert "Best single-life catch:     3" in out
 
 
 def test_minigame_section_present_when_only_a_quit_life_was_recorded(tmp_path, capsys):

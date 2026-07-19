@@ -1180,6 +1180,7 @@ class TestSessionCumulativeStats:
         assert st.session_horror_deaths == 0
         assert st.session_best_survival == 0.0
         assert st.session_best_survival_cause == ""
+        assert st.session_best_catch == 0
 
     def test_shark_deaths_accumulate_across_several_respawns(self):
         st = self._quiet()
@@ -1323,8 +1324,10 @@ class TestSessionCumulativeStats:
         self._enter_game(st)
         st.session_best_survival = 42.0
         st.session_best_survival_cause = "shark"
+        st.session_best_catch = 7
         hud = st.game_hud()
         assert "best:42s" in hud
+        assert "best catch:7" in hud
 
     def test_game_hud_death_banner_surfaces_session_totals(self):
         st = self._quiet()
@@ -1335,6 +1338,41 @@ class TestSessionCumulativeStats:
         assert "session sharks:1" in hud
         assert "horrors:0" in hud
         assert "best:" in hud
+        assert "best catch:" in hud
+
+    def test_best_catch_picks_the_max_across_lives_and_survives_respawn(self):
+        """session_best_catch is the most fish landed in any SINGLE life this run --
+        must track the max across lives, never get reset by a respawn (unlike the
+        per-life game_fish counter), and must not shrink if a later life catches
+        fewer fish than the recorded best."""
+        st = self._quiet()
+
+        def _catch_n_fish(n):
+            bc = self._enter_game(st)
+            st.game_key("down")
+            bd._wave_grid(80, 0.1, n_rows=5)
+            boat_row = min(int(_surf_at(bc, 0.1)), 3)
+            hook_row = boat_row + st.line_len
+            for _ in range(n):
+                st.creatures.append(_creature("🐟", x=float(bc + 1), y=float(hook_row)))
+                bd._wave_grid(80, 0.1, n_rows=5)
+            st.game_key("quit")
+            bd._wave_grid(80, 0.2, n_rows=5)
+
+        # Life 1: catch 2 fish -> best becomes 2.
+        _catch_n_fish(2)
+        assert st.session_best_catch == 2
+
+        # Life 2: catch 5 fish -> new best. The per-life counter was reset to 0 by
+        # this life's _game_begin() (called inside _catch_n_fish -> _enter_game)
+        # before any fish were caught, proving session_best_catch is independent
+        # of the per-life counter's own reset.
+        _catch_n_fish(5)
+        assert st.session_best_catch == 5
+
+        # Life 3: catch only 1 fish -> must NOT overwrite the recorded best of 5.
+        _catch_n_fish(1)
+        assert st.session_best_catch == 5
 
 
 class TestDeepLurker:

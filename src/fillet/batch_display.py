@@ -375,6 +375,7 @@ class _WaveAnimState:
         self.session_horror_deaths = 0         # total horror deaths across every life this run
         self.session_best_survival = 0.0       # longest single-life survival (seconds) this run
         self.session_best_survival_cause = ""  # "shark" / "horror" / "quit" for that best life
+        self.session_best_catch = 0            # most fish landed in a single life this run
         self.session_dolphin_thefts = 0        # total fish stolen by dolphins across every life this run
 
         # Fishing line: 0 = raised/stowed; N = hook sits N rows below the boat.
@@ -404,7 +405,8 @@ class _WaveAnimState:
         """One-line HUD (emoji-free so it never disturbs the wave-panel alignment).
 
         Both branches below also surface the SESSION-cumulative best-survival time
-        (never reset by a respawn) alongside the per-life counters. Deliberately no
+        and best single-life catch count (neither ever reset by a respawn) alongside
+        the per-life counters. Deliberately no
         emoji here even though the plain-text figures grew: this row is padded via
         _with_wave()'s `left[:left_w].ljust(left_w)`, which counts raw Python
         characters, not terminal display columns -- a double-width emoji character
@@ -424,13 +426,15 @@ class _WaveAnimState:
                     f"horrors:{self.game_horror_hits}"
                     f"  |  session sharks:{self.session_shark_deaths}"
                     f" horrors:{self.session_horror_deaths}"
-                    f"  best:{self.session_best_survival:.0f}s")
+                    f"  best:{self.session_best_survival:.0f}s"
+                    f"  best catch:{self.session_best_catch}")
         alive = max(0.0, self.last_elapsed - self.game_t0)
         cd = "" if (self.last_elapsed >= self.throw_ready_at and self.game_fish > 0) else "  (reloading)"
         # Counters first so they are never clipped by the wave panel; controls hint last.
         return (f"  MINIGAME  fish:{self.game_fish}  alive:{alive:.0f}s  "
                 f"sharks:{self.game_shark_hits}  horrors:{self.game_horror_hits}{cd}"
                 f"  best:{self.session_best_survival:.0f}s"
+                f"  best catch:{self.session_best_catch}"
                 f"   ↓/↑=line  space=throw  q=quit")
 
     def game_hud_color(self) -> Optional[int]:
@@ -500,6 +504,11 @@ def _game_record_life_end(state: "_WaveAnimState", elapsed: float, cause: str) -
     if survival > state.session_best_survival:
         state.session_best_survival = survival
         state.session_best_survival_cause = cause
+    # state.game_fish still holds the life that just ended -- _game_end() (called
+    # right after this) doesn't touch it, and _game_begin() only zeroes it at the
+    # START of the *next* life, so this is exactly this life's final catch count.
+    if state.game_fish > state.session_best_catch:
+        state.session_best_catch = state.game_fish
 
 
 def _game_throw_fish(state: "_WaveAnimState", elapsed: float, boat_col: int, boat_row: int) -> None:
@@ -2653,6 +2662,7 @@ def print_batch_summary(
         print(f"  🐬 Dolphin thefts (fish stolen): {_wave_anim.session_dolphin_thefts}")
         print(f"  ⛵ Longest life this run:      "
               f"{_wave_anim.session_best_survival:.0f}s  ({cause_label})")
+        print(f"  🏆 Best single-life catch:     {_wave_anim.session_best_catch}")
 
     print()
     print(sep_d)
