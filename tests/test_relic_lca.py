@@ -1710,6 +1710,40 @@ def test_walk_tree_order_boost_blocks_only_order_or_finer():
     assert assigned == "5", reason  # Mammalia (class) -- descent into order (6) blocked
 
 
+def test_order_tier_boost_does_not_fire_at_a_superorder_ranked_node():
+    """Regression test (2026-07-19): _HIT_DIVERSITY_ORDER_LEVEL_CUTOFF must be
+    anchored on "order"'s own level (16), not the coarser "superorder" level
+    (17) that _RANK_LEVEL happens to independently define. Before the fix,
+    max() over _HIT_DIVERSITY_ORDER_RANKS (["order","suborder","infraorder",
+    "superorder"]) picked up superorder's coarser level, so the order-tier
+    boost incorrectly ALSO applied when the walk considered a node ranked
+    exactly "superorder" -- one rank coarser than the tier's own docstring
+    ("suppresses descent into family/genus/species-rank nodes") ever claimed.
+    "suborder"/"infraorder" have no independent _RANK_LEVEL entry so they
+    never triggered this asymmetry; only "superorder" does."""
+    from fillet.config import load_config
+    from fillet.taxonomy import Taxonomy, Taxon
+
+    tax = Taxonomy({
+        "1": Taxon("1", "1", "root", "Life"),
+        "2": Taxon("2", "1", "superkingdom", "Eukaryota"),
+        "3": Taxon("3", "2", "kingdom", "Metazoa"),
+        "4": Taxon("4", "3", "phylum", "Chordata"),
+        "5": Taxon("5", "4", "class", "Mammalia"),
+        "6": Taxon("6", "5", "superorder", "Euarchontoglires"),
+        "7": Taxon("7", "6", "order", "Rodentia"),
+    })
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    boosts = {"order": 0.40, "family": 0.0, "genus": 0.0, "class": 0.0}
+    # The superorder-ranked node itself: order-tier boost must NOT apply here
+    # (superorder is coarser than order, so it's outside "order-or-finer").
+    assert clf._diversity_boost_for_rank("6", boosts) == 0.0
+    # The order-ranked child: order-tier boost DOES apply here.
+    assert clf._diversity_boost_for_rank("7", boosts) == pytest.approx(0.40, abs=1e-6)
+
+
 def test_walk_tree_class_tier_applies_uniformly_backward_compat():
     """The pre-existing class-tier boost applies at EVERY step (unchanged
     behavior) -- unlike the newer tiers, it is not restricted to class-or-

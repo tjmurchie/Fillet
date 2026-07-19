@@ -58,16 +58,36 @@ _HIT_DIVERSITY_FAMILY_RANKS: List[str] = ["family", "superfamily"]
 _HIT_DIVERSITY_ORDER_RANKS: List[str] = ["order", "suborder", "infraorder", "superorder"]
 _HIT_DIVERSITY_CLASS_RANKS: List[str] = ["class"]
 
-# Numeric _RANK_LEVEL cutoff for each tier (the coarsest level within the
-# tier's own rank group) -- used by _walk_tree to decide whether a given
-# descent step is "at this tier or finer" and should therefore receive that
-# tier's boost.  Ranks not present in _RANK_LEVEL (e.g. suborder, superfamily)
-# don't contribute a cutoff value directly; _effective_rank_level() resolves
-# them to the nearest coarser ancestor rank that IS in _RANK_LEVEL before
-# comparing against these cutoffs.
-_HIT_DIVERSITY_GENUS_LEVEL_CUTOFF = max(_RANK_LEVEL.get(r, -1) for r in _HIT_DIVERSITY_GENUS_RANKS)
-_HIT_DIVERSITY_FAMILY_LEVEL_CUTOFF = max(_RANK_LEVEL.get(r, -1) for r in _HIT_DIVERSITY_FAMILY_RANKS)
-_HIT_DIVERSITY_ORDER_LEVEL_CUTOFF = max(_RANK_LEVEL.get(r, -1) for r in _HIT_DIVERSITY_ORDER_RANKS)
+# Numeric _RANK_LEVEL cutoff for each tier (the FINEST level among the tier's
+# own rank-group members that actually have a defined numeric level) -- used
+# by _walk_tree to decide whether a given descent step is "at this tier or
+# finer" and should therefore receive that tier's boost. Ranks not present in
+# _RANK_LEVEL (e.g. suborder, infraorder, superfamily) don't contribute a
+# cutoff value directly; _effective_rank_level() resolves them to the nearest
+# coarser ancestor rank that IS in _RANK_LEVEL before comparing against these
+# cutoffs.
+#
+# Deliberately the MIN (not max) of the group's *defined* levels: this list
+# doubles as the rank-group passed to ranked_ancestor() for counting distinct
+# ancestors (a nominal/set-membership use, where lumping order/suborder/
+# infraorder/superorder together is correct), but here it also derives a
+# NUMERIC threshold, where the two uses are not interchangeable. _RANK_LEVEL
+# happens to independently define "superorder": 17 (one level COARSER than
+# "order": 16) while "suborder"/"infraorder" are left undefined -- taking
+# max() over the raw group therefore silently extended the order-tier cutoff
+# to superorder's coarser level, applying the order-tier boost one rank
+# higher than the tier's own name/docstring ("suppresses descent into family/
+# genus/species-rank nodes") ever claimed. Confirmed and fixed 2026-07-19.
+# (family/genus/class tiers were unaffected -- "superfamily" has no
+# independent _RANK_LEVEL entry, so max()/min() agreed for them already.)
+def _tier_level_cutoff(ranks: List[str]) -> int:
+    defined = [_RANK_LEVEL[r] for r in ranks if r in _RANK_LEVEL]
+    return min(defined) if defined else -1
+
+
+_HIT_DIVERSITY_GENUS_LEVEL_CUTOFF = _tier_level_cutoff(_HIT_DIVERSITY_GENUS_RANKS)
+_HIT_DIVERSITY_FAMILY_LEVEL_CUTOFF = _tier_level_cutoff(_HIT_DIVERSITY_FAMILY_RANKS)
+_HIT_DIVERSITY_ORDER_LEVEL_CUTOFF = _tier_level_cutoff(_HIT_DIVERSITY_ORDER_RANKS)
 
 # NCBI superkingdom / kingdom anchor taxids for per-taxon filter dispatch.
 # These match the same constants in builddb.py — kept separate to avoid a
