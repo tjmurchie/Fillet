@@ -1845,17 +1845,32 @@ def print_batch_header(
     print("  " + sep_l[2:])
     _kv("Preprocessor", "fastp  (auto-detected)")
     _kv("Min read length", f"{min_length} bp", raw=min_length, default=24)
-    _kv_bool("Adapter trimming", adapter_check, default=True,
-             yes="yes  (auto-detect)", no="no  (disabled)")
-    _kv_bool("PE read merging", True, default=True,
-             yes="yes  (unmerged reads kept)", no="n/a  (single-end only)")
+    # fastp's primary adapter trim always runs unconditionally with a fixed
+    # Illumina adapter sequence (preprocessing.py's run_fastp) -- adapter_check
+    # does NOT gate that. What it actually gates is a SEPARATE, secondary
+    # Hamming-1 adapter-remnant filter applied to the post-trim FASTA
+    # (preprocessing.py: `if adapter_check: filter_adapters_fasta(...)`) --
+    # matching cli.py's own --no-adapter-check help text. Confirmed 2026-07-21;
+    # the previous "auto-detect ... disabled" wording implied this flag turns
+    # primary trimming on/off, which it never has.
+    _kv_bool("Adapter trimming (primary)", True, default=True,
+             yes="yes  (fastp, fixed Illumina adapter sequence, always runs)")
+    _kv_bool("Adapter-remnant filter (secondary)", adapter_check, default=True,
+             yes="yes  (extra Hamming-1 pass on the post-trim FASTA)",
+             no="no  (disabled via --no-adapter-check)")
+    _any_paired = any(s.get("r2_path") for s in samples)
+    _pe_merge_yes = "yes  (unmerged reads kept)" if _any_paired else "n/a  (all samples single-end)"
+    _kv_bool("PE read merging", _any_paired, default=True,
+             yes=_pe_merge_yes, no=_pe_merge_yes)
     _kv_bool("PCR deduplication", dedup, default=True,
              yes="yes", no="no  (disabled)")
     print()
     _kv("Screener", "KrakenUniq  (auto-detected)")
     _kv("Min unique k-mers", f"{min_kraken_unique_kmers}",
         raw=min_kraken_unique_kmers, default=50,
-        note="reads below threshold excluded")
+        note="a TAXON's entire read set is excluded if its report line's "
+             "cumulative unique k-mer count falls below this -- not a "
+             "per-read filter")
     _kv("Min screened reads", f"{min_kraken_reads}",
         raw=min_kraken_reads, default=5,
         note="taxon min to pass to DB build")
@@ -1877,18 +1892,30 @@ def print_batch_header(
     _kv("Min ref sequence length", f"{min_ref_length} bp",
         raw=min_ref_length, default=300,
         note="short highly-conserved refs removed below this threshold")
-    _kv("XR_/XM_ filter", "enabled  (predicted/alternative-splice refs excluded)")
+    # KNOWN GAP (2026-07-21 audit, not yet fixed in code -- flagging honestly
+    # rather than overclaiming): curate_extracted_fasta(filter_xr=True) -- the
+    # step that actually strips XR_/XM_ predicted sequences -- is only called
+    # in the non-chunked extraction path (metagenome.py). _build_one_chunk()
+    # (builddb.py), used whenever chunked_db=True (the default), never calls
+    # it, so predicted transcripts can leak into a chunked shared/batch DB
+    # build uncapped. Separately, a taxon whose kingdom lookup resolves to
+    # "unknown" also bypasses the per-kingdom predicted_cap=0 override entirely
+    # (falls back to the ref_mode's own predicted_cap, e.g. 5 for "full").
+    _kv("XR_/XM_ filter", "predicted_cap=0 per-kingdom (see table below)"
+        + ("  ⚠ NOT yet enforced in the chunked-DB path (default) -- see code comment" if chunked_db else "  (enforced -- non-chunked path)"))
     _kv_bool("Chunked alignment DB", chunked_db, default=True,
-             yes="yes  (large DBs split at family rank for parallel alignment)",
+             yes="yes  (split rank auto-selected from RAM/chunk-count heuristic; "
+                 "override with --chunked-db-rank)",
              no="no  (single-volume DB)")
     print()
-    print(f"  Reference tier caps  (per-kingdom, --ref-mode {ref_mode}; Tier 1 = organelles/barcodes, Tier 2 = chromosomes)")
+    print(f"  Reference tier caps  (per-kingdom, --ref-mode {ref_mode}; Tier 1 = organelle, Tier 2 = chromosomes, Tier 4 = barcode)")
     print(f"  {'─' * 24}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}")
     print(f"  {'Kingdom':<24}  {'Organelle':>8}  {'Chr/Geno':>8}  {'Barcode':>8}  {'GenBank':>8}  {'Predict':>8}")
     print(f"  {'─' * 24}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}")
     from .builddb import get_kingdom_ref_config, _REF_MODES
     _base_cfg = _REF_MODES.get(ref_mode, _REF_MODES["full"])
     _cap = lambda n: "—" if n == 0 else str(n)
+    _diversity_kingdoms = []  # any kingdom below whose config actually engages diversity selection
     for kname, kingdom_key in [
         ("Bacteria/Archaea",  "bacteria"),
         ("Eukaryota (anim.)", "animals"),
@@ -1898,9 +1925,29 @@ def print_batch_header(
         ("Virus",             "viruses"),
     ]:
         _kc = get_kingdom_ref_config(kingdom_key, _base_cfg)
-        print(f"  {kname:<24}  {_cap(_kc.organelle_cap):>8}  {_cap(_kc.nuclear_chrom_cap):>8}  "
+        # Plants carry a SEPARATE plastid_cap subcap (mito + chloroplast budgeted
+        # independently) -- every other kingdom leaves plastid_cap at its -1
+        # sentinel (falls back to organelle_cap), so only plants needs the
+        # "+N cp" annotation to avoid understating their true organelle-tier budget.
+        _organelle_display = _cap(_kc.organelle_cap)
+        if _kc.plastid_cap >= 0:
+            _organelle_display = f"{_cap(_kc.organelle_cap)}+{_kc.plastid_cap}cp"
+        print(f"  {kname:<24}  {_organelle_display:>8}  {_cap(_kc.nuclear_chrom_cap):>8}  "
               f"{_cap(_kc.barcode_cap):>8}  {_cap(_kc.genbank_long_cap):>8}  {_cap(_kc.predicted_cap):>8}")
-    print(f"  (organelle diversity selection: up to 15 haplotypes per taxon for mammals/fish)")
+        if _kc.organelle_diversity_n > 0:
+            _diversity_kingdoms.append((kname, _kc.organelle_diversity_n))
+    # This table's kingdom configs come from get_kingdom_ref_config(), which today
+    # never sets organelle_diversity_n>0 for any of the 6 kingdoms above regardless
+    # of --ref-mode -- diversity selection (greedy-diverse haplotype picking, see
+    # builddb.py's mini-db-* RefModeConfig entries) is a mini-DB-only feature not
+    # reachable via this shared/batch DB build path. Report what's ACTUALLY active
+    # for this run rather than a static claim that may not apply to it.
+    if _diversity_kingdoms:
+        _div_str = ", ".join(f"{kname} (keep {n})" for kname, n in _diversity_kingdoms)
+        print(f"  Organelle diversity selection ACTIVE for: {_div_str}")
+    else:
+        print(f"  Organelle diversity selection: not engaged for this ref_mode/kingdom set "
+              f"(a mini-DB-only feature; see builddb.py mini-db-* modes)")
 
     # ── Phase 3 — Alignment & Classification ──────────────────────────────────
     print()
@@ -1908,8 +1955,13 @@ def print_batch_header(
     print("  " + sep_l[2:])
     _kv("LAST E-value cutoff", "1e-5  (high-sensitivity aDNA alignment)")
     _kv("Max target seqs", "2000  (per query read)")
+    _em_note = ("ACTIVE: streaming mode -- reads processed without materializing "
+                "the whole file in memory, for very large files"
+                if em_iterations == 0 else
+                f"{em_iterations} refinement pass{'es' if em_iterations != 1 else ''} "
+                f"over the read-taxon assignments; set to 0 for streaming mode instead")
     _kv("EM iterations", f"{em_iterations}", raw=em_iterations, default=1,
-        note="0 = streaming mode for very large files")
+        note=_em_note)
     _kv("Cross-clade penalty", "graduated  (≤family=1.0, ≤order=0.60, ≤class=0.25, ≤phylum=0.08, >phylum=0.02)")
     _kv("Genus soft-cap", "enabled  (TP + sister-FP species within 90% of genus-best bitscore)")
     _kv("Max hits per genus", "1  (collapses multi-species genera to best hit)")
@@ -1931,7 +1983,7 @@ def print_batch_header(
     _kv("Libraries", f"{n_samples}  ({n_complete} complete, {n_screened} screened, {n_pending} pending)")
     _kv("Threads", f"{threads}")
     _kv_bool("Resume mode", resume, default=True,
-             yes="yes  (skip completed stages)", no="no  (full fresh run)  ◀")
+             yes="yes  (skip completed stages)", no="no  (full fresh run)")
 
     try:
         import psutil
@@ -1997,30 +2049,79 @@ def print_lca_settings(config_path: Optional[str],
                        last_train_file: Any,
                        uniqueness_index: Any,
                        no_uniweight: bool,
-                       blast_db_dir: Any = None) -> None:
-    """Print a summary of RELIC-LCA classification settings before Phase 2."""
-    from .config import load_config
-    cfg = load_config(config_path) if config_path else {}
+                       blast_db_dir: Any = None,
+                       lca_overrides: Optional[Dict[str, Any]] = None) -> None:
+    """Print a summary of RELIC-LCA classification settings before Phase 2.
+
+    Two distinct bugs were found and fixed here in a 2026-07-21 audit, both
+    now guarded against by design rules for every row added/edited below:
+
+    1. Note text must describe the CURRENT live value's actual effect, not a
+       static description of what the field means in the abstract. A note
+       that always says e.g. "0 = disabled" regardless of whether the live
+       value is actually 0 reads as a status claim ("this is currently
+       disabled") even when it isn't. Every _row() call below branches its
+       note on the actual value for exactly this reason.
+
+    2. The "◀ non-default" marker must compare the live value against
+       Fillet's REAL effective default (`default_config()`, the same
+       packaged TOML `load_config()` always starts from) -- not a
+       hand-maintained Python literal that can silently drift out of sync.
+       Concretely: this function used to gate `cfg = load_config(config_path)`
+       behind `if config_path`, falling back to a bare `{}` when no --config
+       was passed -- but `load_config(None)` already correctly returns
+       `default_config()` (real classifier callers in cli.py call it
+       unconditionally), so the old code under-reported EVERY setting
+       whenever --config was omitted. Separately, min_bitscore=40.0/
+       min_pident=80.0 (and regional_prior=0.35) are simply Fillet's stock
+       packaged defaults from default_config.toml, not overrides -- but the
+       old hardcoded DEFAULTS/`_row(..., default=0, ...)` comparisons didn't
+       know that, so they showed a false ◀ "you changed this" marker on
+       every single run, even ones using zero custom TOML/CLI settings.
+       Confirmed live against Phase 11's Yukon config (phase10_config.toml
+       sets none of these three keys at all).
+
+    All values printed here are read live from the SAME merge chain the real
+    classifier uses (default_config() -> --config TOML -> CLI quick-override
+    flags, via cli.apply_config_overrides -- reused directly, not
+    reimplemented) — nothing here is hardcoded separately from what the
+    classifier itself will actually use, so a --config change or CLI flag
+    override is always reflected on the next run's printout, and the ◀
+    marker only fires for a REAL override.
+    """
+    from types import SimpleNamespace
+    from .config import load_config, default_config
+    from .cli import apply_config_overrides
+    from .relic_lca import describe_absolute_quality_bands
+
+    base_cfg = default_config()  # the true baseline every ◀ marker below compares against
+    cfg = load_config(config_path)  # already handles config_path=None -> default_config()
+    if lca_overrides:
+        cfg = apply_config_overrides(cfg, SimpleNamespace(**lca_overrides))
     summary_cfg = cfg.get("summary", {})
+    base_summary = base_cfg.get("summary", {})
 
     w = _tui_width()
     sep = "─" * (w - 1)  # 1 col short of full width: avoids terminal wrap-boundary ambiguity
 
-    # Default values for every key we show
-    DEFAULTS = {
-        "windows_rank_promote_threshold":                   0.0,
+    # Fallback defaults for keys default_config.toml doesn't set at all (the
+    # classifier's own hardcoded .get(key, X) fallback applies in that case --
+    # kept in sync with relic_lca.py's own literals for these specific keys).
+    _CODE_FALLBACKS = {
         "max_stack_concentration_filter":                   1.01,
         "max_stack_concentration_filter_eukaryotes":        0.93,
         "max_stack_concentration_filter_eukaryotes_max_windows": 3.0,
-        "min_direct_reads_for_output":                      5,
         "min_mean_windows_per_ref":                         0.0,
         "ses_combined_filter":                              0.0,
         "ses_combined_max_windows_per_ref":                 5.0,
         "min_composite_authenticity":                       0.0,
         "suppress_unclassified_nodes":                      False,
-        "em_iterations":                                    1,
         "min_confident_read_fraction":                      1.0,
     }
+    DEFAULTS = {k: base_summary.get(k, v) for k, v in _CODE_FALLBACKS.items()}
+    DEFAULTS["windows_rank_promote_threshold"] = base_summary.get("windows_rank_promote_threshold", 0.0)
+    DEFAULTS["min_direct_reads_for_output"] = base_summary.get("min_direct_reads_for_output", 5)
+    DEFAULTS["em_iterations"] = 1
 
     def _row(label: str, value: Any, default: Any, note: str = "") -> None:
         val_str = str(value)
@@ -2032,11 +2133,20 @@ def print_lca_settings(config_path: Optional[str],
 
     hit_cfg = cfg.get("hit_filters", {})
     weights_cfg = cfg.get("weights", {})
+    base_hit = base_cfg.get("hit_filters", {})
+    base_weights = base_cfg.get("weights", {})
 
     print()
     print(sep)
     print("  RELIC-LCA classification settings")
     print(sep)
+    print("  (This whole settings block, the phase headers, and each sample's")
+    print("  completion line are ordinary stdout and are captured in this")
+    print("  project's log file. The continuously-redrawn footer below --")
+    print("  progress bars, RAM/CPU, ETA, ASCII wave animation -- writes")
+    print("  directly to the terminal so it still renders live even when")
+    print("  stdout is piped to a log; that part is deliberately NOT in the")
+    print("  log, to avoid thousands of duplicate ANSI-redraw frames there.")
 
     # UniqWeight
     if no_uniweight:
@@ -2051,62 +2161,199 @@ def print_lca_settings(config_path: Optional[str],
 
     # ── Hit filters ───────────────────────────────────────────────────────────
     print()
-    print(f"  Hit filters  (applied to each LAST alignment before scoring)")
+    print(f"  Hit filters  (applied to each LAST alignment; a hit failing ANY of")
+    print(f"  these is dropped entirely and never reaches scoring below)")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
 
     top_frac = float(hit_cfg.get("top_bitscore_fraction", 0.80))
-    _row("top_bitscore_fraction", top_frac, 0.80,
+    _row("top_bitscore_fraction", top_frac, float(base_hit.get("top_bitscore_fraction", 0.80)),
          "only hits within this fraction of the read's best bitscore are kept")
+
     min_bs = float(hit_cfg.get("min_bitscore", 0))
-    _row("min_bitscore", min_bs, 0,
-         "hard bitscore floor — 0 = disabled (relative window does the filtering)")
+    if min_bs > 0:
+        _bs_note = (f"ACTIVE hard floor — hits scoring below {min_bs:g} are dropped "
+                     f"before scoring/weighting even runs")
+    else:
+        _bs_note = ("no hard floor at this stage — bitscore still shapes the score "
+                     "continuously via w₁ and the graduated bitscore floor below")
+    _row("min_bitscore", min_bs, float(base_hit.get("min_bitscore", 0)), _bs_note)
+
     min_pid = float(hit_cfg.get("min_pident", 0))
-    _row("min_pident (%)", min_pid, 0,
-         "hard percent-identity floor — 0 = disabled")
+    if min_pid > 0:
+        _pid_note = (f"ACTIVE hard floor — hits below {min_pid:g}% identity are dropped "
+                      f"before scoring/weighting even runs")
+    else:
+        _pid_note = ("no hard floor at this stage — identity still shapes the score "
+                      "continuously via w₃ and the graduated identity bands below")
+    _row("min_pident (%)", min_pid, float(base_hit.get("min_pident", 0)), _pid_note)
+
     min_qcov = float(hit_cfg.get("min_qcov", 0.0))
-    _row("min_query_coverage", min_qcov, 0.0,
-         "fraction of read covered by alignment — 0 = disabled")
+    if min_qcov > 0:
+        _qcov_note = (f"ACTIVE hard floor — hits covering less than {min_qcov:.0%} of "
+                       f"the read are dropped before scoring/weighting even runs")
+    else:
+        _qcov_note = ("NOT a hard floor, but NOT ignored either: every hit's coverage "
+                       "still shapes the score continuously via w₂ below AND via the "
+                       "graduated coverage bands below — a low-coverage hit is "
+                       "discounted, never simply passed through unweighted")
+    _row("min_query_coverage", min_qcov, float(base_hit.get("min_qcov", 0.0)), _qcov_note)
 
     # ── Per-read RELIC scoring weights ────────────────────────────────────────
     print()
     print(f"  Per-read RELIC score  =  bitscore^w₁ × qcov^w₂ × identity^w₃ × ...")
+    print(f"  (relative to THIS READ's own best hit — always active regardless of")
+    print(f"  the hard-floor settings above; see the graduated absolute bands below")
+    print(f"  for the complementary ABSOLUTE-quality check)")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
 
     _row("w₁  bitscore exponent",
-         float(weights_cfg.get("bitscore", 1.0)), 1.0,
+         float(weights_cfg.get("bitscore", 1.0)), float(base_weights.get("bitscore", 1.0)),
          "primary alignment quality signal")
     _row("w₂  query coverage exponent",
-         float(weights_cfg.get("query_coverage", 0.85)), 0.85,
+         float(weights_cfg.get("query_coverage", 0.85)), float(base_weights.get("query_coverage", 0.85)),
          "fraction of read covered by alignment")
     _row("w₃  identity exponent",
-         float(weights_cfg.get("identity", 0.65)), 0.65,
+         float(weights_cfg.get("identity", 0.65)), float(base_weights.get("identity", 0.65)),
          "% match between read and reference")
     _row("w₄  alignment length exponent",
-         float(weights_cfg.get("alignment_length", 0.30)), 0.30,
+         float(weights_cfg.get("alignment_length", 0.30)), float(base_weights.get("alignment_length", 0.30)),
          "longer alignments are more informative")
     _row("w₅  EM support boost",
-         float(weights_cfg.get("em_support", 0.30)), 0.30,
+         float(weights_cfg.get("em_support", 0.30)), float(base_weights.get("em_support", 0.30)),
          "reads consistent with prior EM round are up-weighted")
     _row("w₆  taxonomic coherence",
-         float(weights_cfg.get("taxonomic_coherence", 0.60)), 0.60,
+         float(weights_cfg.get("taxonomic_coherence", 0.60)), float(base_weights.get("taxonomic_coherence", 0.60)),
          "sibling hits from the same taxon reinforce each other")
     _row("w₇  isolated hit penalty",
-         float(weights_cfg.get("isolated_hit_penalty", 0.45)), 0.45,
+         float(weights_cfg.get("isolated_hit_penalty", 0.45)), float(base_weights.get("isolated_hit_penalty", 0.45)),
          "single hit with no sibling support is penalised")
     w_reg = float(weights_cfg.get("regional_prior", 0.0))
-    _row("w₈  regional prior",
-         w_reg, 0.0,
-         "ecological plausibility boost — 0 = disabled unless --regional-taxa supplied")
+    if w_reg > 0:
+        _reg_note = f"ACTIVE — applied where --regional-taxa supplies ecological data for a taxon"
+    else:
+        _reg_note = "disabled (weight=0) — supply --regional-taxa and set weights.regional_prior>0 to enable"
+    _row("w₈  regional prior", w_reg, float(base_weights.get("regional_prior", 0.0)), _reg_note)
+
+    # ── Graduated absolute-quality bands ───────────────────────────────────────
+    # These are a SEPARATE, ALWAYS-ON-BY-DEFAULT mechanism from both the hard
+    # floors and the w₁-w₈ weights above: a graduated multiplier based on each
+    # hit's ABSOLUTE identity/coverage/bitscore (not relative to the read's own
+    # best hit). This is what actually suppresses a read whose every candidate
+    # hit is mediocre in an absolute sense (e.g. a single conserved-region
+    # cross-mapping with no real reference for the true source organism) --
+    # the relative w₁-w₈ terms alone score such a read 1.0, since it IS the
+    # read's own best (only) hit. Graduated, not a hard cutoff, so a single
+    # damaged/short-alignment true-positive read is discounted, never zeroed.
+    bands = describe_absolute_quality_bands()
+    quality_enabled = bool(weights_cfg.get("absolute_quality_enabled", True))
+    print()
+    print(f"  Graduated absolute-quality bands  (independent of the hit filters and")
+    print(f"  w₁-w₈ above -- multiplies further into the same per-read score)")
+    print(f"  {'─' * 48}  {'─' * 10}  ─────")
+    if quality_enabled:
+        print(f"  {'Status':<48}  ENABLED  (default; disable via weights.absolute_quality_enabled=false)")
+    else:
+        print(f"  {'Status':<48}  DISABLED  ◀  (weights.absolute_quality_enabled=false)")
+    if quality_enabled:
+        id_desc = ", ".join(
+            f">={floor:g}%→×{factor:.2f}" if floor > 0 else f"else→×{factor:.2f}"
+            for floor, factor in bands["identity_bands"]
+        )
+        cov_desc = ", ".join(
+            f">={floor:.0%}→×{factor:.2f}" if floor > 0 else f"else→×{factor:.2f}"
+            for floor, factor in bands["coverage_bands"]
+        )
+        print(f"  {'Identity bands':<48}  {id_desc}")
+        print(f"  {'Coverage bands':<48}  {cov_desc}")
+        print(f"  {'Bitscore floor':<48}  <{bands['bitscore_floor']:g}→×{bands['bitscore_floor_factor']:.2f}, "
+              f"else→×1.00")
+        print(f"  (fixed calibration, not config-overridable -- see relic_lca.py's")
+        print(f"  RelicLCAClassifier._IDENTITY_QUALITY_BANDS docstring for the Phase 9")
+        print(f"  benchmark data these bands were tuned against)")
+
+    # ── Assignment depth + damage-aware scoring (previously never shown) ──────
+    # Audit finding 2026-07-21: these [assignment]/[damage] config.toml settings
+    # govern how far down the tree RELIC-LCA descends and whether percent-identity
+    # is corrected for aDNA deamination -- they never appeared anywhere in this
+    # TUI before, even though damage_mode alone fundamentally changes how a
+    # damaged read's identity is scored. Sourced the same way as everything
+    # above: live cfg (post default_config()+TOML+CLI-override merge) vs. the
+    # real default_config() baseline for the ◀ marker.
+    assignment_cfg = cfg.get("assignment", {})
+    base_assignment = base_cfg.get("assignment", {})
+    damage_cfg = cfg.get("damage", {})
+    base_damage = base_cfg.get("damage", {})
+    print()
+    print(f"  Assignment depth  (how far down the tree RELIC-LCA descends before")
+    print(f"  stopping at a stable ancestor rather than forcing a brittle call)")
+    print(f"  {'─' * 48}  {'─' * 10}  ─────")
+    _row("min_node_posterior", float(assignment_cfg.get("min_node_posterior", 0.65)),
+         float(base_assignment.get("min_node_posterior", 0.65)),
+         "min Bayesian posterior to accept a call at any rank")
+    _row("min_posterior_margin", float(assignment_cfg.get("min_posterior_margin", 0.10)),
+         float(base_assignment.get("min_posterior_margin", 0.10)),
+         "min gap over the runner-up taxon's posterior")
+    _row("min_posterior_species", float(assignment_cfg.get("min_posterior_species", 0.78)),
+         float(base_assignment.get("min_posterior_species", 0.78)),
+         "stricter floor specifically for species-level calls")
+    _row("min_posterior_genus", float(assignment_cfg.get("min_posterior_genus", 0.72)),
+         float(base_assignment.get("min_posterior_genus", 0.72)),
+         "stricter floor specifically for genus-level calls")
+    _row("min_posterior_family", float(assignment_cfg.get("min_posterior_family", 0.66)),
+         float(base_assignment.get("min_posterior_family", 0.66)),
+         "stricter floor specifically for family-level calls")
+    _row("max_entropy_for_species", float(assignment_cfg.get("max_entropy_for_species", 1.80)),
+         float(base_assignment.get("max_entropy_for_species", 1.80)),
+         "above this posterior entropy, a species call is demoted to genus")
+    _row("max_entropy_for_genus", float(assignment_cfg.get("max_entropy_for_genus", 2.20)),
+         float(base_assignment.get("max_entropy_for_genus", 2.20)), "same idea, genus→family")
+    _row("max_entropy_for_family", float(assignment_cfg.get("max_entropy_for_family", 3.00)),
+         float(base_assignment.get("max_entropy_for_family", 3.00)), "same idea, family→order")
+    _row("max_entropy_for_order", float(assignment_cfg.get("max_entropy_for_order", 3.50)),
+         float(base_assignment.get("max_entropy_for_order", 3.50)), "same idea, order→class")
+    max_rank_lvl = int(assignment_cfg.get("max_assignment_rank_level", 0))
+    _row("max_assignment_rank_level", max_rank_lvl,
+         int(base_assignment.get("max_assignment_rank_level", 0)),
+         f"ACTIVE hard cap — any call finer than rank level {max_rank_lvl} is demoted to unclassified"
+         if max_rank_lvl > 0 else "disabled (0) — no hard rank cap on how fine a call can be")
+    em_coh = float(assignment_cfg.get("min_em_coherence_fraction", 0.0))
+    _row("min_em_coherence_fraction", em_coh,
+         float(base_assignment.get("min_em_coherence_fraction", 0.0)),
+         "ACTIVE — isolated-contaminant assignments get lifted toward the sample's dominant taxon"
+         if em_coh > 0 else "disabled (0) — requires em_iterations>=1 to matter even when set")
+
+    print()
+    print(f"  aDNA damage-aware scoring")
+    print(f"  {'─' * 48}  {'─' * 10}  ─────")
+    dmode = str(damage_cfg.get("damage_mode", "auto"))
+    _dmode_notes = {
+        "auto": "detects antiquity from first-pass damage stats (requires em_iterations>=1)",
+        "ancient": "ALWAYS treats reads as ancient — corrects pident for expected deamination",
+        "modern": "NEVER applies damage correction — standard raw pident scoring",
+    }
+    _row("damage_mode", dmode, str(base_damage.get("damage_mode", "auto")),
+         _dmode_notes.get(dmode, ""))
+    _row("ancient_damage_threshold", float(damage_cfg.get("ancient_damage_threshold", 0.05)),
+         float(base_damage.get("ancient_damage_threshold", 0.05)),
+         "mean_damage_score above this, in \"auto\" mode, is treated as ancient")
+    _row("n_terminal_bases", int(damage_cfg.get("n_terminal_bases", 5)),
+         int(base_damage.get("n_terminal_bases", 5)),
+         "terminal bases examined for 5'-C→T / 3'-G→A substitutions")
 
     # ── Post-classification output filters (summary section) ──────────────────
     print()
     print(f"  Post-classification output filters")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
 
-    _row("windows_rank_promote_threshold",
-         float(summary_cfg.get("windows_rank_promote_threshold", 0.0)),
-         DEFAULTS["windows_rank_promote_threshold"],
-         "promotes single-window stacking to ancestor")
+    win_promote = float(summary_cfg.get("windows_rank_promote_threshold", 0.0))
+    if win_promote > 0:
+        _win_note = (f"ACTIVE — taxa averaging fewer than {win_promote:g} covered windows "
+                      f"per reference have their direct reads promoted to the nearest "
+                      f"surviving ancestor instead of being reported at this rank")
+    else:
+        _win_note = "disabled — no soft rank promotion happens (0.0 = off, not just a low threshold)"
+    _row("windows_rank_promote_threshold", win_promote,
+         DEFAULTS["windows_rank_promote_threshold"], _win_note)
     _row("max_stack_concentration_filter",
          float(summary_cfg.get("max_stack_concentration_filter", 1.01)),
          DEFAULTS["max_stack_concentration_filter"],
@@ -2123,11 +2370,13 @@ def print_lca_settings(config_path: Optional[str],
     ses_win = float(summary_cfg.get("ses_combined_max_windows_per_ref", 5.0))
     _row("ses_combined_filter",
          ses, DEFAULTS["ses_combined_filter"],
-         f"paired with ses_combined_max_windows={ses_win}" if ses > 0 else "disabled")
-    _row("min_composite_authenticity",
-         float(summary_cfg.get("min_composite_authenticity", 0.0)),
+         f"ACTIVE — paired with ses_combined_max_windows={ses_win:g}" if ses > 0
+         else "disabled (0.0 = off)")
+    min_auth = float(summary_cfg.get("min_composite_authenticity", 0.0))
+    _row("min_composite_authenticity", min_auth,
          DEFAULTS["min_composite_authenticity"],
-         "0.0 = disabled")
+         f"ACTIVE — taxa scoring below {min_auth:g} on the composite score below are suppressed"
+         if min_auth > 0 else "disabled (0.0 = off) — every taxon passes this filter regardless of score")
     _row("suppress_unclassified_nodes",
          bool(summary_cfg.get("suppress_unclassified_nodes", False)),
          DEFAULTS["suppress_unclassified_nodes"])

@@ -1617,7 +1617,7 @@ def run_pipeline(
             print_phase_header(3, 3, "Align + classify each sample", n_samples,
                                description=_PHASE2_DESC)
             print_lca_settings(config, last_train_file, uniqueness_index, no_uniweight,
-                               blast_db_dir=blast_db_dir)
+                               blast_db_dir=blast_db_dir, lca_overrides=lca_overrides)
         display.set_phase(3, 3, "Align + Classify  (lastal → RELIC-LCA)", n_samples=n_samples)
         if tracker:
             tracker.start_step("Align + Classify")
@@ -1788,7 +1788,7 @@ def run_pipeline(
                                    "KrakenUniq screen → build per-sample LAST DB → align → RELIC-LCA classify."
                                ))
             print_lca_settings(config, last_train_file, uniqueness_index, no_uniweight,
-                               blast_db_dir=blast_db_dir)
+                               blast_db_dir=blast_db_dir, lca_overrides=lca_overrides)
         display.set_phase(1, 1, f"Full pipeline  ({_prep_label} → {_screen_label} → lastal → RELIC-LCA)", n_samples=n_samples)
         if tracker:
             tracker.start_step("Full pipeline")

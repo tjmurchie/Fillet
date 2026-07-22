@@ -30,7 +30,7 @@ Calls:     taxonomy.py (tree traversal), io.py (BLAST/LAST hit parsing)
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict, replace as dc_replace
-from typing import Dict, Iterable, List, Optional, Tuple, Set
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Set
 import json
 import math
 
@@ -571,6 +571,22 @@ def _best_hit_damage(hits: List[Hit], n_term: int = 5) -> Tuple[float, float, fl
             ct, ga, dmg = compute_read_damage(h.qseq, h.sseq, strand=h.sstrand or "plus", n_term=n_term)
             return ct, ga, dmg, True
     return 0.0, 0.0, 0.0, False
+
+
+def describe_absolute_quality_bands() -> Dict[str, Any]:
+    """Single source of truth for the graduated absolute-quality-band constants,
+    for display purposes (TUI settings summary, docs) — importers should call
+    this rather than reaching into RelicLCAClassifier's leading-underscore class
+    attributes directly, so the printed values can never drift out of sync with
+    the real calibration used at classification time (see the constants'
+    definitions just inside the class below for the full calibration rationale).
+    """
+    return {
+        "identity_bands": list(RelicLCAClassifier._IDENTITY_QUALITY_BANDS),
+        "coverage_bands": list(RelicLCAClassifier._COVERAGE_QUALITY_BANDS),
+        "bitscore_floor": RelicLCAClassifier._BITSCORE_QUALITY_FLOOR,
+        "bitscore_floor_factor": RelicLCAClassifier._BITSCORE_QUALITY_FLOOR_FACTOR,
+    }
 
 
 class RelicLCAClassifier:
