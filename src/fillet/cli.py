@@ -735,11 +735,13 @@ Example:
     met_db.add_argument("--skip-db-healthcheck", dest="skip_db_healthcheck", action="store_true",
                         default=False,
                         help="Skip the automatic BLAST DB integrity pre-flight check (default: check runs). "
-                             "The check samples accessions from --blast-db-dir's nt_accession_index.tsv.gz "
-                             "and confirms blastdbcmd returns the correct record for each -- detects "
-                             "corrupted NCBI NT snapshot volumes before they silently poison the reference "
-                             "database. Cached, so repeat runs against the same DB are fast. See "
-                             "'fillet check-db --help' for the standalone diagnostic.")
+                             "By default this stratified-samples a few accessions from EVERY physical "
+                             "volume of --blast-db-dir (not just an overall flat sample) and confirms "
+                             "blastdbcmd returns the correct record for each -- detects corrupted NCBI NT "
+                             "snapshot volumes, including ones confined to a single small volume, before "
+                             "they silently poison the reference database. Cached, so repeat runs against "
+                             "the same DB are fast. See 'fillet check-db --help' for the standalone "
+                             "diagnostic.")
     met_db.add_argument("--max-seed-rank", default="family", metavar="RANK",
                         help="Maximum taxonomic rank allowed as a seed for DB expansion (default: family). "
                              "Seeds above this rank (order, class, phylum, …) are dropped before BFS expansion "
@@ -1019,6 +1021,16 @@ Example:
                       help="Minimum reference sequence length in bp; sequences shorter than this are excluded during extraction and curation (default: 300; prevents 107 bp predicted ncRNA from consuming alignment DB slots ahead of mitochondrial genomes and mRNA)")
     bmet.add_argument("--max-ref-n-fraction", type=float, default=0.5, dest="max_ref_n_fraction",
                       help="Maximum fraction of N/ambiguous bases in a reference sequence [default: 0.5]")
+    bmet.add_argument("--skip-db-healthcheck", dest="skip_db_healthcheck", action="store_true",
+                      default=False,
+                      help="Skip the automatic BLAST DB integrity pre-flight check (default: check runs). "
+                           "By default this stratified-samples a few accessions from EVERY physical "
+                           "volume of --blast-db-dir (not just an overall flat sample) and confirms "
+                           "blastdbcmd returns the correct record for each -- detects corrupted NCBI NT "
+                           "snapshot volumes, including ones confined to a single small volume, before "
+                           "they silently poison the reference database. Cached, so repeat runs against "
+                           "the same DB are fast. See 'fillet check-db --help' for the standalone "
+                           "diagnostic.")
     bmet.add_argument(
         "--ref-scope", default="all", dest="ref_scope",
         choices=["all", "organelle", "markers", "organelle+markers"],
@@ -1659,6 +1671,20 @@ Examples:
                      help="BLAST DB name passed to 'blastdbcmd -db' (default: nt).")
     cdb.add_argument("--seed", type=int, default=None, dest="seed", metavar="N",
                      help="Random seed for reproducible sampling (default: unseeded).")
+    cdb.add_argument("--per-volume-samples", type=int, default=None, dest="per_volume_samples", metavar="N",
+                     help="Stratified mode: sample N accessions from EVERY volume individually "
+                          "instead of one flat sample across the whole DB. Real corruption is "
+                          "confined to whole volumes, not spread evenly across every accession -- "
+                          "flat sampling can miss a small entirely-broken volume no matter how "
+                          "large --sample-size is, since sampling is implicitly accession-count-"
+                          "weighted. Per-volume mode checks every volume regardless of its size, "
+                          "and does NOT require --accession-index / nt_accession_index.tsv.gz to "
+                          "exist. Costs more wall-clock time (roughly proportional to volume "
+                          "count) but runs volumes in parallel. Recommend 5-10 for a thorough "
+                          "one-off check. When set, --sample-size is ignored.")
+    cdb.add_argument("--volume-workers", type=int, default=None, dest="volume_workers", metavar="N",
+                     help="Parallel workers for --per-volume-samples (default: 80%% of CPU count, "
+                          "capped at the number of volumes).")
 
     # ── batch ──────────────────────────────────────────────────────────────────
     bt = sub.add_parser(
@@ -1742,11 +1768,13 @@ Example run:
     bt_db.add_argument("--skip-db-healthcheck", dest="skip_db_healthcheck", action="store_true",
                        default=False,
                        help="Skip the automatic BLAST DB integrity pre-flight check (default: check runs). "
-                            "The check samples accessions from --blast-db-dir's nt_accession_index.tsv.gz "
-                            "and confirms blastdbcmd returns the correct record for each -- detects "
-                            "corrupted NCBI NT snapshot volumes before they silently poison the reference "
-                            "database. Cached, so repeat runs against the same DB are fast. See "
-                            "'fillet check-db --help' for the standalone diagnostic.")
+                            "By default this stratified-samples a few accessions from EVERY physical "
+                            "volume of --blast-db-dir (not just an overall flat sample) and confirms "
+                            "blastdbcmd returns the correct record for each -- detects corrupted NCBI NT "
+                            "snapshot volumes, including ones confined to a single small volume, before "
+                            "they silently poison the reference database. Cached, so repeat runs against "
+                            "the same DB are fast. See 'fillet check-db --help' for the standalone "
+                            "diagnostic.")
     bt_db.add_argument("--max-seed-rank", default="family", metavar="RANK",
                        help="Maximum rank allowed as a DB expansion seed (default: family). "
                             "Seeds above this rank are dropped before BFS expansion.")
@@ -3479,6 +3507,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         threads_per_sample=getattr(args, "threads_per_sample", 16),
         benchmark=getattr(args, "benchmark", False),
         benchmark_output=getattr(args, "benchmark_output", None),
+        skip_db_healthcheck=bool(getattr(args, "skip_db_healthcheck", False)),
     )
     return 0
 
@@ -4026,6 +4055,8 @@ def cmd_check_db(args: argparse.Namespace) -> int:
         accession_index_path=getattr(args, "accession_index_path", None),
         db_name=getattr(args, "db_name", "nt"),
         rng_seed=getattr(args, "seed", None),
+        per_volume_samples=getattr(args, "per_volume_samples", None),
+        volume_workers=getattr(args, "volume_workers", None),
         verbose=True,
     )
     print(format_db_healthcheck_report(result))

@@ -431,3 +431,39 @@ class TestSkipDbHealthcheckFlag:
             "--nodes", "n.dmp", "--skip-db-healthcheck",
         ])
         assert args.skip_db_healthcheck is True
+
+    def test_batch_metagenome_flag_defaults_false(self):
+        """Regression test (found by adversarial audit 2026-07-20):
+        batch-metagenome never got this flag, so its own mandatory DB
+        integrity pre-flight had no way to be disabled/bypassed, unlike
+        every other command that builds a shared reference DB."""
+        args = _parse([
+            "batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "/out",
+            "--nodes", "n.dmp",
+        ])
+        assert args.skip_db_healthcheck is False
+
+    def test_batch_metagenome_flag_can_be_set(self):
+        args = _parse([
+            "batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "/out",
+            "--nodes", "n.dmp", "--skip-db-healthcheck",
+        ])
+        assert args.skip_db_healthcheck is True
+
+    def test_batch_metagenome_flag_forwarded_to_pipeline(self, tmp_path):
+        """The parsed flag must actually reach run_batch_metagenome_pipeline,
+        not just parse -- cmd_batch_metagenome() previously never forwarded
+        it at all."""
+        from unittest.mock import patch
+
+        samples_tsv = tmp_path / "s.tsv"
+        samples_tsv.write_text("sample_id\toutdir\tquery\ns1\t/out/s1\tq.fa\n")
+        args = _parse([
+            "batch-metagenome", "--samples", str(samples_tsv), "--shared-db-dir", "/out",
+            "--nodes", "n.dmp", "--skip-db-healthcheck", "--yes",
+        ])
+        with patch("fillet.metagenome.run_batch_metagenome_pipeline") as mock_run:
+            from fillet import cli as cli_module
+            cli_module.cmd_batch_metagenome(args)
+        assert mock_run.call_count == 1
+        assert mock_run.call_args.kwargs["skip_db_healthcheck"] is True

@@ -6944,6 +6944,421 @@ class TestCheckBlastDbIntegrity:
         assert result["passed"] is True
 
 
+class TestListBlastDbVolumes:
+    """_list_blast_db_volumes() parses a .nal alias file's DBLIST line, or
+    falls back to treating db_name itself as a single volume."""
+
+    def test_parses_dblist_from_nal_file(self, tmp_path):
+        from fillet.builddb import _list_blast_db_volumes
+
+        (tmp_path / "nt.nal").write_text(
+            "#\n# Alias file created: Jul 27, 2025  3:41 PM\n#\n"
+            "TITLE Nucleotide collection (nt)\n"
+            "DBLIST nt.000 nt.001 nt.002 nt.003\n"
+        )
+        volumes = _list_blast_db_volumes(tmp_path, db_name="nt")
+        assert volumes == ["nt.000", "nt.001", "nt.002", "nt.003"]
+
+    def test_no_nal_file_falls_back_to_single_volume(self, tmp_path):
+        from fillet.builddb import _list_blast_db_volumes
+
+        volumes = _list_blast_db_volumes(tmp_path, db_name="nt")
+        assert volumes == ["nt"]
+
+    def test_empty_dblist_falls_back_to_single_volume(self, tmp_path):
+        from fillet.builddb import _list_blast_db_volumes
+
+        (tmp_path / "nt.nal").write_text("TITLE Empty\nDBLIST\n")
+        volumes = _list_blast_db_volumes(tmp_path, db_name="nt")
+        assert volumes == ["nt"]
+
+
+class TestSampleAccessionsFromVolume:
+    """_sample_accessions_from_volume() reservoir-samples a single volume's
+    own accessions via `blastdbcmd -db <volume> -entry all`."""
+
+    def test_samples_up_to_requested_size(self):
+        from fillet.builddb import _sample_accessions_from_volume
+
+        def fake_run(cmd, **kwargs):
+            result = MagicMock()
+            result.returncode = 0
+            result.stdout = "\n".join(f"ACC{i}" for i in range(100))
+            return result
+
+        with patch("subprocess.run", side_effect=fake_run):
+            sample = _sample_accessions_from_volume(
+                "/usr/bin/blastdbcmd", "nt.005", {}, sample_size=10, rng_seed=1,
+            )
+        assert len(sample) == 10
+        assert len(set(sample)) == 10  # no duplicates
+
+    def test_volume_smaller_than_sample_size_returns_all(self):
+        from fillet.builddb import _sample_accessions_from_volume
+
+        def fake_run(cmd, **kwargs):
+            result = MagicMock()
+            result.returncode = 0
+            result.stdout = "ACC1\nACC2\nACC3"
+            return result
+
+        with patch("subprocess.run", side_effect=fake_run):
+            sample = _sample_accessions_from_volume(
+                "/usr/bin/blastdbcmd", "nt.300", {}, sample_size=10,
+            )
+        assert sorted(sample) == ["ACC1", "ACC2", "ACC3"]
+
+    def test_timeout_returns_empty_list_not_exception(self):
+        import subprocess as subprocess_mod
+        from fillet.builddb import _sample_accessions_from_volume
+
+        with patch("subprocess.run", side_effect=subprocess_mod.TimeoutExpired(cmd="blastdbcmd", timeout=1)):
+            sample = _sample_accessions_from_volume(
+                "/usr/bin/blastdbcmd", "nt.stuck", {}, sample_size=10,
+            )
+        assert sample == []
+
+    def test_nonzero_exit_returns_empty_list_not_exception(self):
+        from fillet.builddb import _sample_accessions_from_volume
+
+        def fake_run(cmd, **kwargs):
+            result = MagicMock()
+            result.returncode = 1
+            result.stdout = ""
+            result.stderr = "BLAST Database error"
+            return result
+
+        with patch("subprocess.run", side_effect=fake_run):
+            sample = _sample_accessions_from_volume(
+                "/usr/bin/blastdbcmd", "nt.broken", {}, sample_size=10,
+            )
+        assert sample == []
+
+
+class TestSampleAccessionsPerVolume:
+    """_sample_accessions_per_volume() parallelizes per-volume sampling
+    across all volumes and never lets one bad volume take down the rest."""
+
+    def test_samples_every_volume(self):
+        from fillet.builddb import _sample_accessions_per_volume
+
+        per_volume_content = {
+            "nt.000": ["A1", "A2", "A3"],
+            "nt.001": ["B1", "B2", "B3"],
+            "nt.002": ["C1", "C2", "C3"],
+        }
+
+        def fake_run(cmd, **kwargs):
+            vol = cmd[cmd.index("-db") + 1]
+            result = MagicMock()
+            result.returncode = 0
+            result.stdout = "\n".join(per_volume_content[vol])
+            return result
+
+        with patch("subprocess.run", side_effect=fake_run):
+            per_volume = _sample_accessions_per_volume(
+                "/tmp/db", ["nt.000", "nt.001", "nt.002"], per_volume_samples=2,
+                blastdbcmd="/usr/bin/blastdbcmd", env={}, max_workers=2, verbose=False,
+            )
+        assert set(per_volume.keys()) == {"nt.000", "nt.001", "nt.002"}
+        for vol, accs in per_volume.items():
+            assert len(accs) == 2
+            assert set(accs).issubset(set(per_volume_content[vol]))
+
+    def test_one_failing_volume_does_not_block_others(self):
+        from fillet.builddb import _sample_accessions_per_volume
+
+        def fake_run(cmd, **kwargs):
+            vol = cmd[cmd.index("-db") + 1]
+            result = MagicMock()
+            if vol == "nt.001":
+                result.returncode = 1
+                result.stdout = ""
+                result.stderr = "broken volume"
+            else:
+                result.returncode = 0
+                result.stdout = "A1\nA2\nA3"
+            return result
+
+        with patch("subprocess.run", side_effect=fake_run):
+            per_volume = _sample_accessions_per_volume(
+                "/tmp/db", ["nt.000", "nt.001", "nt.002"], per_volume_samples=2,
+                blastdbcmd="/usr/bin/blastdbcmd", env={}, max_workers=2, verbose=False,
+            )
+        assert per_volume["nt.001"] == []
+        assert len(per_volume["nt.000"]) == 2
+        assert len(per_volume["nt.002"]) == 2
+
+
+class TestStableSeed:
+    """_stable_seed() must be reproducible across separate Python processes
+    -- regression test (found by adversarial audit 2026-07-20) for the
+    prior implementation's use of hash() on strings, which CPython
+    randomizes per-process by default (PYTHONHASHSEED), silently breaking
+    the documented '--seed reproduces the same sample' guarantee."""
+
+    def test_deterministic_within_process(self):
+        from fillet.builddb import _stable_seed
+
+        assert _stable_seed(42, "nt.005") == _stable_seed(42, "nt.005")
+        assert _stable_seed(42, "nt.005") != _stable_seed(42, "nt.006")
+        assert _stable_seed(42, "nt.005") != _stable_seed(43, "nt.005")
+
+    def test_reproducible_across_processes_regardless_of_hash_seed(self):
+        import os
+        import subprocess
+        import sys
+
+        code = (
+            "import sys; sys.path.insert(0, %r); "
+            "from fillet.builddb import _stable_seed; "
+            "print(_stable_seed(42, 'nt.005'))"
+        ) % str(Path(__file__).resolve().parents[1] / "src")
+        env1 = {**os.environ, "PYTHONHASHSEED": "0"}
+        env2 = {**os.environ, "PYTHONHASHSEED": "1234567"}
+        out1 = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env1)
+        out2 = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env2)
+        assert out1.returncode == 0 and out2.returncode == 0, (out1.stderr, out2.stderr)
+        assert out1.stdout.strip() == out2.stdout.strip(), (
+            "seed must not depend on PYTHONHASHSEED -- if this fails, the old "
+            "hash()-based implementation regressed back in"
+        )
+
+
+class TestCheckBlastDbIntegrityPerVolumeMode:
+    """check_blast_db_integrity(per_volume_samples=N) -- the stratified
+    sampling mode. Every volume gets checked regardless of size, and it
+    works without nt_accession_index.tsv.gz existing at all."""
+
+    def _fake_multi_volume_subprocess(self, volume_accessions, mismatches):
+        """volume_accessions: {volume: [accessions]}. mismatches: {requested_acc:
+        wrong_returned_acc} -- applied uniformly regardless of which volume/db
+        the -entry_batch or -entry call targets (matching real blastdbcmd
+        behavior: a corrupted lookup returns the same wrong answer every
+        time, confirmed empirically this session)."""
+        def fake_run(cmd, **kwargs):
+            result = MagicMock()
+            result.returncode = 0
+            result.stderr = ""
+            if "-entry_batch" in cmd:
+                acc_file = cmd[cmd.index("-entry_batch") + 1]
+                requested = [ln.strip() for ln in Path(acc_file).read_text().splitlines() if ln.strip()]
+                lines = []
+                for acc in requested:
+                    returned = mismatches.get(acc, acc)
+                    lines.append(f"{returned}|1")
+                result.stdout = "\n".join(lines)
+            elif "-entry" in cmd and "all" == cmd[cmd.index("-entry") + 1]:
+                vol = cmd[cmd.index("-db") + 1]
+                result.stdout = "\n".join(volume_accessions.get(vol, []))
+            elif "-entry" in cmd:
+                acc = cmd[cmd.index("-entry") + 1]
+                returned = mismatches.get(acc, acc)
+                result.stdout = f"{returned}|1"
+            else:
+                result.stdout = ""
+            return result
+        return fake_run
+
+    def test_no_accession_index_required_in_per_volume_mode(self, tmp_path):
+        """The whole point of per-volume mode: it works even when
+        nt_accession_index.tsv.gz has never been built."""
+        from fillet.builddb import check_blast_db_integrity
+
+        (tmp_path / "nt.nal").write_text("DBLIST nt.000 nt.001\n")
+        volume_accessions = {"nt.000": ["A1", "A2", "A3"], "nt.001": ["B1", "B2", "B3"]}
+        assert not (tmp_path / "nt_accession_index.tsv.gz").exists()
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_multi_volume_subprocess(volume_accessions, {})):
+            result = check_blast_db_integrity(
+                tmp_path, per_volume_samples=2, mismatch_threshold=0.02, verbose=False,
+            )
+        assert result["error"] is None
+        assert result["mode"] == "per_volume"
+        assert result["passed"] is True
+        assert result["n_volumes"] == 2
+
+    def test_localized_corruption_in_one_small_volume_is_caught(self, tmp_path):
+        """The scenario flat sampling is weak against: one small volume is
+        entirely corrupted, most volumes are clean. Per-volume mode samples
+        that small volume directly instead of relying on accession-count-
+        weighted luck to ever draw from it."""
+        from fillet.builddb import check_blast_db_integrity
+
+        volumes = [f"nt.{i:03d}" for i in range(10)]
+        (tmp_path / "nt.nal").write_text(f"DBLIST {' '.join(volumes)}\n")
+        # nt.005 is a tiny, entirely-corrupted volume; the rest are clean.
+        volume_accessions = {v: [f"{v}_acc{i}" for i in range(3)] for v in volumes}
+        mismatches = {acc: f"WRONG_{acc}" for acc in volume_accessions["nt.005"]}
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_multi_volume_subprocess(volume_accessions, mismatches)):
+            result = check_blast_db_integrity(
+                tmp_path, per_volume_samples=3, mismatch_threshold=0.02, verbose=False,
+            )
+        assert result["volumes_with_mismatches"] == ["nt.005"]
+        assert result["per_volume"]["nt.005"]["n_mismatched"] == 3
+        for v in volumes:
+            if v != "nt.005":
+                assert result["per_volume"][v]["n_mismatched"] == 0
+        # Per-volume mode fails as soon as ANY volume shows a mismatch --
+        # not because the diluted aggregate rate happens to cross the flat-
+        # mode threshold in this particular example.
+        assert result["passed"] is False
+
+    def test_low_rate_localized_corruption_still_fails_overall(self, tmp_path):
+        """Regression test (found by adversarial audit 2026-07-20): a single
+        fully-corrupted volume among MANY clean ones must fail the overall
+        check even when the diluted aggregate mismatch rate would sit well
+        UNDER the flat-mode threshold. This is the entire point of
+        per-volume sampling -- a percentage-of-total-samples gate defeats it
+        for any real production-sized DB (hundreds of volumes)."""
+        from fillet.builddb import check_blast_db_integrity
+
+        volumes = [f"nt.{i:03d}" for i in range(100)]
+        (tmp_path / "nt.nal").write_text(f"DBLIST {' '.join(volumes)}\n")
+        volume_accessions = {v: [f"{v}_acc{i}" for i in range(3)] for v in volumes}
+        # Only nt.050 is corrupted: 3 mismatched of 300 total sampled = 1%,
+        # comfortably under the 2% flat-mode-style threshold.
+        mismatches = {acc: f"WRONG_{acc}" for acc in volume_accessions["nt.050"]}
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_multi_volume_subprocess(volume_accessions, mismatches)):
+            result = check_blast_db_integrity(
+                tmp_path, per_volume_samples=3, mismatch_threshold=0.02, verbose=False,
+            )
+        assert result["mismatch_rate"] < 0.02, "sanity check: aggregate rate really is under threshold"
+        assert result["volumes_with_mismatches"] == ["nt.050"]
+        assert result["passed"] is False, (
+            "a single corrupted volume must fail the check even though the diluted "
+            "aggregate rate is under the flat-mode threshold"
+        )
+
+    def test_unsampled_volume_fails_rather_than_silently_passing(self, tmp_path):
+        """Regression test (found by adversarial audit 2026-07-20): a volume
+        whose listing itself fails (blastdbcmd error/timeout) must not be
+        silently treated as clean just because it contributed zero
+        mismatches -- it was never actually verified."""
+        from fillet.builddb import check_blast_db_integrity
+
+        volumes = ["nt.000", "nt.001", "nt.002"]
+        (tmp_path / "nt.nal").write_text(f"DBLIST {' '.join(volumes)}\n")
+
+        def fake_run(cmd, **kwargs):
+            result = MagicMock()
+            result.stderr = ""
+            if "-entry" in cmd and "all" == cmd[cmd.index("-entry") + 1]:
+                vol = cmd[cmd.index("-db") + 1]
+                if vol == "nt.001":
+                    result.returncode = 1
+                    result.stdout = ""
+                else:
+                    result.returncode = 0
+                    result.stdout = "\n".join(f"{vol}_acc{i}" for i in range(3))
+            elif "-entry_batch" in cmd:
+                result.returncode = 0
+                acc_file = cmd[cmd.index("-entry_batch") + 1]
+                requested = [ln.strip() for ln in Path(acc_file).read_text().splitlines() if ln.strip()]
+                result.stdout = "\n".join(f"{acc}|1" for acc in requested)
+            else:
+                result.returncode = 0
+                result.stdout = ""
+            return result
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=fake_run):
+            result = check_blast_db_integrity(
+                tmp_path, per_volume_samples=3, mismatch_threshold=0.02, verbose=False,
+            )
+        assert result["volumes_unsampled"] == ["nt.001"]
+        assert result["volumes_with_mismatches"] == []
+        assert result["n_mismatched"] == 0
+        assert result["passed"] is False, (
+            "an unsampled (unverified) volume must not be silently treated as clean"
+        )
+
+    def test_all_volumes_clean_passes(self, tmp_path):
+        from fillet.builddb import check_blast_db_integrity
+
+        volumes = ["nt.000", "nt.001", "nt.002"]
+        (tmp_path / "nt.nal").write_text(f"DBLIST {' '.join(volumes)}\n")
+        volume_accessions = {v: [f"{v}_acc{i}" for i in range(5)] for v in volumes}
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_multi_volume_subprocess(volume_accessions, {})):
+            result = check_blast_db_integrity(
+                tmp_path, per_volume_samples=5, mismatch_threshold=0.02, verbose=False,
+            )
+        assert result["passed"] is True
+        assert result["volumes_with_mismatches"] == []
+        assert result["n_mismatched"] == 0
+
+    def test_single_volume_db_with_no_nal_file(self, tmp_path):
+        """A single-volume DB (no .nal alias) must still work in per-volume
+        mode -- _list_blast_db_volumes falls back to [db_name]."""
+        from fillet.builddb import check_blast_db_integrity
+
+        volume_accessions = {"nt": [f"acc{i}" for i in range(5)]}
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=self._fake_multi_volume_subprocess(volume_accessions, {})):
+            result = check_blast_db_integrity(
+                tmp_path, per_volume_samples=5, mismatch_threshold=0.02, verbose=False,
+            )
+        assert result["n_volumes"] == 1
+        assert result["passed"] is True
+
+
+class TestFormatDbHealthcheckReportPerVolume:
+    """format_db_healthcheck_report() must surface the per-volume breakdown
+    when present -- the direct answer to 'which volumes are actually bad'."""
+
+    def test_renders_volumes_with_mismatches(self):
+        from fillet.builddb import format_db_healthcheck_report
+
+        result = {
+            "blast_db_dir": "/fake/db",
+            "mode": "per_volume",
+            "n_volumes": 5,
+            "n_sampled": 25,
+            "n_mismatched": 3,
+            "n_missing": 0,
+            "mismatch_rate": 0.12,
+            "threshold": 0.02,
+            "passed": False,
+            "examples": [],
+            "per_volume": {},
+            "volumes_with_mismatches": ["nt.002", "nt.004"],
+            "error": None,
+        }
+        report = format_db_healthcheck_report(result)
+        assert "per-volume" in report.lower()
+        assert "nt.002" in report and "nt.004" in report
+        assert "2 of 5" in report
+
+    def test_renders_zero_volumes_with_mismatches_cleanly(self):
+        from fillet.builddb import format_db_healthcheck_report
+
+        result = {
+            "blast_db_dir": "/fake/db",
+            "mode": "per_volume",
+            "n_volumes": 5,
+            "n_sampled": 25,
+            "n_mismatched": 0,
+            "n_missing": 0,
+            "mismatch_rate": 0.0,
+            "threshold": 0.02,
+            "passed": True,
+            "examples": [],
+            "per_volume": {},
+            "volumes_with_mismatches": [],
+            "error": None,
+        }
+        report = format_db_healthcheck_report(result)
+        assert "0 of 5" in report
+
+
 class TestDbHealthcheckPreflightCaching:
     """db_healthcheck_preflight() must cache a healthy result and avoid
     redundant blastdbcmd sampling on repeat calls against the same,
@@ -7121,3 +7536,134 @@ class TestDbHealthcheckPreflightCaching:
             result = db_healthcheck_preflight(None, verbose=False)
             mock_check.assert_not_called()
             assert result is None
+
+
+class TestDbHealthcheckPreflightPerVolumeDefault:
+    """The automatic pipeline pre-flight now defaults to stratified
+    per-volume sampling (a real timed run against the production
+    2026-06-11 NT snapshot took ~7.5 min, trivial next to the multi-day
+    pipeline runs it guards) rather than flat-only sampling."""
+
+    def test_default_call_passes_per_volume_samples_to_check(self, tmp_path):
+        from fillet.builddb import db_healthcheck_preflight, _PREFLIGHT_PER_VOLUME_SAMPLES_DEFAULT
+
+        (tmp_path / "nt.nin").write_bytes(b"fake volume file")
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.return_value = {
+                "blast_db_dir": str(tmp_path), "mode": "per_volume", "n_sampled": 20,
+                "n_mismatched": 0, "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+                "threshold": 0.02, "examples": [], "error": None,
+            }
+            db_healthcheck_preflight(tmp_path, verbose=False)
+            assert mock_check.call_count == 1
+            _, kwargs = mock_check.call_args
+            assert kwargs["per_volume_samples"] == _PREFLIGHT_PER_VOLUME_SAMPLES_DEFAULT
+
+    def test_per_volume_samples_none_disables_it_explicitly(self, tmp_path):
+        from fillet.builddb import db_healthcheck_preflight
+
+        (tmp_path / "nt.nin").write_bytes(b"fake volume file")
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.return_value = {
+                "blast_db_dir": str(tmp_path), "mode": "flat", "n_sampled": 20,
+                "n_mismatched": 0, "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+                "threshold": 0.02, "examples": [], "error": None,
+            }
+            db_healthcheck_preflight(tmp_path, per_volume_samples=None, verbose=False)
+            assert mock_check.call_count == 1
+            _, kwargs = mock_check.call_args
+            assert kwargs["per_volume_samples"] is None
+
+    def test_per_volume_error_falls_back_to_flat_check(self, tmp_path):
+        """If per-volume sampling can't run (e.g. blast_db_dir isn't a
+        multi-volume DB with a .nal alias file), the pre-flight must fall
+        back to a flat check rather than treating the inapplicable mode as
+        an inconclusive pass."""
+        from fillet.builddb import db_healthcheck_preflight
+
+        (tmp_path / "nt.nin").write_bytes(b"fake volume file")
+        flat_result = {
+            "blast_db_dir": str(tmp_path), "mode": "flat", "n_sampled": 20,
+            "n_mismatched": 0, "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+            "threshold": 0.02, "examples": [], "error": None,
+        }
+        per_volume_error_result = {
+            "blast_db_dir": str(tmp_path), "mode": "per_volume", "n_sampled": 0,
+            "n_mismatched": 0, "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+            "threshold": 0.02, "examples": [], "error": "Could not determine volume list.",
+        }
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.side_effect = [per_volume_error_result, flat_result]
+            result = db_healthcheck_preflight(tmp_path, verbose=False)
+            assert mock_check.call_count == 2
+            first_kwargs = mock_check.call_args_list[0][1]
+            second_kwargs = mock_check.call_args_list[1][1]
+            assert first_kwargs["per_volume_samples"]
+            assert "per_volume_samples" not in second_kwargs or not second_kwargs["per_volume_samples"]
+            assert result["passed"] is True
+
+    def test_flat_fallback_result_is_not_cached_as_a_genuine_per_volume_pass(self, tmp_path):
+        """Regression test (found by adversarial audit 2026-07-21): a
+        flat-mode fallback (triggered by a per-volume failure, e.g. a
+        transient NAS-load timeout listing volumes) must NOT be cached
+        tagged with the originally-requested per_volume_samples value --
+        doing so would make a LATER call with the same request match this
+        cache entry's params and silently reuse the weaker flat-mode result
+        forever (within the cache's validity window) instead of retrying
+        per-volume sampling, defeating the entire point of the feature the
+        very first time it hits a transient hiccup."""
+        from fillet.builddb import db_healthcheck_preflight
+
+        (tmp_path / "nt.nin").write_bytes(b"fake volume file")
+        flat_result = {
+            "blast_db_dir": str(tmp_path), "mode": "flat", "n_sampled": 20,
+            "n_mismatched": 0, "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+            "threshold": 0.02, "examples": [], "error": None,
+        }
+        per_volume_error_result = {
+            "blast_db_dir": str(tmp_path), "mode": "per_volume", "n_sampled": 0,
+            "n_mismatched": 0, "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+            "threshold": 0.02, "examples": [], "error": "transient NAS timeout listing volumes.",
+        }
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.side_effect = [per_volume_error_result, flat_result]
+            db_healthcheck_preflight(tmp_path, per_volume_samples=3, verbose=False)
+            assert mock_check.call_count == 2
+
+            cache_path = tmp_path / ".fillet_db_healthcheck.json"
+            import json as _json
+            cached = _json.loads(cache_path.read_text())
+            assert cached["per_volume_samples"] is None, (
+                "a flat-mode fallback must not be cached as if per_volume_samples=3 "
+                "genuinely ran -- that would make the next call's params-match check "
+                "silently reuse this weaker result instead of retrying per-volume mode"
+            )
+
+            # The critical behavior: a SECOND call with the same per_volume_samples=3
+            # request must NOT hit the cache (params mismatch: cached None != requested
+            # 3) -- it must retry per-volume mode fresh, not silently reuse the fallback.
+            mock_check.side_effect = [per_volume_error_result, flat_result]
+            db_healthcheck_preflight(tmp_path, per_volume_samples=3, verbose=False)
+            assert mock_check.call_count == 4, (
+                "a cached flat-mode-fallback result must not be reused for a later "
+                "per-volume request -- it must retry, not silently short-circuit"
+            )
+
+    def test_cache_keys_on_per_volume_samples_value(self, tmp_path):
+        """A cached result from a different per_volume_samples setting must
+        not be silently reused, matching the existing sample_size/threshold
+        cache-invalidation guarantee."""
+        from fillet.builddb import db_healthcheck_preflight
+
+        (tmp_path / "nt.nin").write_bytes(b"fake volume file")
+        with patch("fillet.builddb.check_blast_db_integrity") as mock_check:
+            mock_check.return_value = {
+                "blast_db_dir": str(tmp_path), "mode": "per_volume", "n_sampled": 20,
+                "n_mismatched": 0, "n_missing": 0, "mismatch_rate": 0.0, "passed": True,
+                "threshold": 0.02, "examples": [], "error": None,
+            }
+            db_healthcheck_preflight(tmp_path, per_volume_samples=3, verbose=False)
+            assert mock_check.call_count == 1
+
+            db_healthcheck_preflight(tmp_path, per_volume_samples=10, verbose=False)
+            assert mock_check.call_count == 2, "a different per_volume_samples must not reuse the old cache"

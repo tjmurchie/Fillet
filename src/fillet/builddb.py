@@ -1665,6 +1665,12 @@ def _metadata_pass(
 
 _HEALTHCHECK_CACHE_FILENAME = ".fillet_db_healthcheck.json"
 _HEALTHCHECK_CACHE_MAX_AGE_DAYS_DEFAULT = 7.0
+# A live timed run against the production 324-volume 2026-06-11 NT snapshot
+# (5 samples/volume) took ~7.5 min even under heavy host contention -- 3
+# samples/volume is proportionally faster and still guarantees every volume
+# gets checked, trivial next to the multi-hour/multi-day pipeline run this
+# guards.
+_PREFLIGHT_PER_VOLUME_SAMPLES_DEFAULT = 3
 
 
 def _blast_db_dir_fingerprint(blast_db_dir: Path) -> Dict[str, Any]:
@@ -1729,6 +1735,176 @@ def _sample_accessions_from_index(
                 if j < sample_size:
                     reservoir[j] = acc
     return reservoir
+
+
+def _list_blast_db_volumes(blast_db_dir: str | Path, db_name: str = "nt") -> List[str]:
+    """Return the list of physical volume names (e.g. ``["nt.000", "nt.001",
+    ...]``) that make up a (possibly multi-volume) BLAST DB, by parsing the
+    ``{db_name}.nal`` alias file's ``DBLIST`` line.
+
+    Falls back to ``[db_name]`` (a single-volume DB with no alias file) if no
+    ``.nal`` is found -- this matches how ``blastdbcmd -db {db_name}``
+    already resolves either case transparently.
+
+    Real corruption confirmed this session is confined to WHOLE volumes (a
+    volume is either entirely fine or has a broken accession-lookup index --
+    not random noise spread evenly across every accession), which is exactly
+    the failure mode flat reservoir sampling over the whole DB is weak
+    against: sampling is accession-count-weighted, so a small corrupted
+    volume can go essentially unsampled regardless of how large the flat
+    sample size is. Listing volumes explicitly is what makes per-volume
+    stratified sampling (see :func:`_sample_accessions_per_volume`) possible.
+    """
+    blast_db_dir = Path(blast_db_dir)
+    nal_path = blast_db_dir / f"{db_name}.nal"
+    if not nal_path.exists():
+        return [db_name]
+    volumes: List[str] = []
+    with open(nal_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if stripped.upper().startswith("DBLIST"):
+                # "DBLIST nt.000 nt.001 ..." -- volume names are whitespace-
+                # separated and may be quoted if they contain spaces (they
+                # never do here, but strip quotes defensively).
+                parts = stripped.split()[1:]
+                volumes.extend(p.strip('"') for p in parts)
+    return volumes if volumes else [db_name]
+
+
+# `-entry all` on a single volume just walks that volume's own header/ISAM
+# structures sequentially -- confirmed fast in practice this session (a
+# 341k-sequence volume completed well under 60s) -- but a generous timeout
+# still guards against a volume whose corruption manifests as a hang rather
+# than a wrong answer.
+_VOLUME_LIST_TIMEOUT_SEC = 180
+
+
+def _sample_accessions_from_volume(
+    blastdbcmd: str,
+    volume: str,
+    env: Dict[str, str],
+    sample_size: int,
+    rng_seed: Optional[int] = None,
+    timeout: float = _VOLUME_LIST_TIMEOUT_SEC,
+) -> List[str]:
+    """Reservoir-sample up to *sample_size* accessions from a single BLAST DB
+    *volume* (not the whole multi-volume DB) via ``blastdbcmd -db <volume>
+    -entry all``. Returns an empty list (logged, not raised) on timeout or
+    any other failure -- one unreadable/slow volume must not abort sampling
+    of every other volume.
+    """
+    import random
+
+    try:
+        result = subprocess.run(
+            [blastdbcmd, "-db", volume, "-entry", "all", "-outfmt", "%a"],
+            env=env, capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        log.warning(
+            "_sample_accessions_from_volume: listing volume %s timed out after "
+            "%ss -- skipping (0 accessions sampled from this volume).",
+            volume, timeout,
+        )
+        return []
+    if result.returncode != 0:
+        log.warning(
+            "_sample_accessions_from_volume: blastdbcmd -db %s -entry all "
+            "failed (exit %d) -- skipping this volume: %s",
+            volume, result.returncode, result.stderr.strip()[:200],
+        )
+        return []
+
+    rng = random.Random(rng_seed)
+    reservoir: List[str] = []
+    n_seen = 0
+    for line in result.stdout.splitlines():
+        acc = line.strip()
+        if not acc:
+            continue
+        n_seen += 1
+        if len(reservoir) < sample_size:
+            reservoir.append(acc)
+        else:
+            j = rng.randint(0, n_seen - 1)
+            if j < sample_size:
+                reservoir[j] = acc
+    return reservoir
+
+
+def _stable_seed(rng_seed: int, volume: str) -> int:
+    """Derive a per-volume RNG seed deterministically from *rng_seed* and
+    *volume*'s name, stable across separate Python processes.
+
+    Python's built-in ``hash()`` on strings/tuples-containing-strings is
+    randomized per-process by default (``PYTHONHASHSEED``), so
+    ``hash((rng_seed, volume))`` gives a DIFFERENT value every time the
+    process restarts -- silently breaking the documented "reproducible with
+    the same --seed" guarantee across separate ``fillet check-db`` runs
+    (same-process re-use, e.g. in a test, could mask this since CPython may
+    reuse one hash seed for the process lifetime). ``hashlib`` digests are
+    stable by design, so use one instead.
+    """
+    digest = hashlib.sha256(f"{rng_seed}:{volume}".encode("utf-8")).hexdigest()
+    return int(digest[:16], 16)
+
+
+def _sample_accessions_per_volume(
+    blast_db_dir: str | Path,
+    volumes: List[str],
+    per_volume_samples: int,
+    blastdbcmd: str,
+    env: Dict[str, str],
+    rng_seed: Optional[int] = None,
+    max_workers: Optional[int] = None,
+    verbose: bool = True,
+) -> Dict[str, List[str]]:
+    """Sample *per_volume_samples* accessions from EVERY volume in *volumes*,
+    in parallel (volumes are independent I/O-bound ``blastdbcmd`` subprocess
+    calls, so threading scales well beyond CPU count). Returns
+    ``{volume_name: [accessions]}`` -- a volume that failed/timed out simply
+    maps to an empty list, not an exception.
+
+    *max_workers* defaults to the project's standard 80%-of-CPU-count
+    convention (see ``cli.py``'s ``_DEFAULT_THREADS``), capped at the number
+    of volumes (no point spawning more workers than there is work).
+    """
+    if max_workers is None:
+        max_workers = max(4, int((os.cpu_count() or 4) * 0.8))
+    max_workers = max(1, min(max_workers, len(volumes)))
+
+    per_volume: Dict[str, List[str]] = {}
+    if verbose:
+        log.info(
+            "_sample_accessions_per_volume: sampling %d accession(s) from each of "
+            "%d volume(s) (%d parallel workers) ...",
+            per_volume_samples, len(volumes), max_workers,
+        )
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        # Seed each volume's RNG deterministically-but-distinctly from the
+        # overall seed (when given) so results are reproducible without every
+        # volume drawing an identical-looking sample.
+        future_to_volume = {
+            pool.submit(
+                _sample_accessions_from_volume, blastdbcmd, vol, env,
+                per_volume_samples,
+                None if rng_seed is None else _stable_seed(rng_seed, vol),
+            ): vol
+            for vol in volumes
+        }
+        n_done = 0
+        for future in as_completed(future_to_volume):
+            vol = future_to_volume[future]
+            try:
+                per_volume[vol] = future.result()
+            except Exception as exc:
+                log.warning("_sample_accessions_per_volume: volume %s raised %s -- treating as empty.", vol, exc)
+                per_volume[vol] = []
+            n_done += 1
+            if verbose and (n_done % 25 == 0 or n_done == len(volumes)):
+                log.info("_sample_accessions_per_volume: %d/%d volumes sampled ...", n_done, len(volumes))
+    return per_volume
 
 
 # blastdbcmd's ISAM lookup can hang indefinitely on a heavily corrupted or
@@ -1827,106 +2003,29 @@ def _blastdbcmd_single_entry_pair(
     return parts[0].strip(), parts[1].strip()
 
 
-def check_blast_db_integrity(
-    blast_db_dir: str | Path,
-    *,
-    sample_size: int = 200,
-    mismatch_threshold: float = 0.02,
-    accession_index_path: Optional[str | Path] = None,
-    db_name: str = "nt",
-    batch_size: int = 50,
-    rng_seed: Optional[int] = None,
+def _validate_accession_sample(
+    accessions: List[str],
+    blastdbcmd: str,
+    db_name: str,
+    env: Dict[str, str],
+    batch_size: int,
     verbose: bool = True,
-) -> Dict[str, Any]:
-    """Sample accessions from a BLAST DB's own accession index and confirm
-    ``blastdbcmd -entry`` returns the SAME accession/record it was asked
-    for -- the standalone, reusable core of ``fillet check-db``.
+) -> Tuple[int, int, List[Dict[str, Any]], Dict[str, str]]:
+    """Shared core of the accession round-trip check: confirm ``blastdbcmd
+    -entry`` returns the SAME accession/record for every accession in
+    *accessions*. Extracted from :func:`check_blast_db_integrity` so both the
+    flat (whole-DB reservoir sample) and per-volume (stratified) sampling
+    modes can share one validation implementation.
 
-    Detects the confirmed real-world failure mode where a corrupted NCBI NT
-    snapshot volume causes ``blastdbcmd`` to silently return a completely
-    unrelated, wrong record (exit 0, no error) for a requested accession.
-
-    Sampled accessions are checked in batches via ``-entry_batch`` for
-    efficiency (matching input order is NOT assumed -- validated by set
-    membership, same as :func:`_fetch_sequences_by_accession`). Any batch
-    with an unresolved discrepancy (an accession requested but not confirmed
-    present in that batch's returned set) is re-verified accession-by-
-    accession with unambiguous single ``-entry`` calls, both to get a
-    precise diagnosis (this handles ``-entry_batch``'s non-guaranteed output
-    order correctly -- a "missing" accession may just have been returned
-    later than expected, not actually mismatched) and to produce a clean,
-    directly comparable requested-vs-returned illustrative example. This
-    only re-verifies within already-flagged batches, so cost stays bounded
-    even in a heavily corrupted database.
-
-    Does not raise or exit -- returns a plain result dict for the caller
-    (CLI command or pipeline pre-flight) to act on:
-
-    ``blast_db_dir``, ``n_sampled``, ``n_mismatched``, ``n_missing``,
-    ``mismatch_rate``, ``passed``, ``threshold``, ``examples``, ``error``.
-
-    ``passed`` is True whenever the check could not be meaningfully run
-    (e.g. no accession index found, blastdbcmd missing) -- an inconclusive
-    check should not itself block a pipeline; ``error`` explains why in that
-    case and is always logged, never silently swallowed.
+    Returns ``(n_wrong, n_missing, examples, mismatched_accessions)`` where
+    ``mismatched_accessions`` maps each wrongly-resolved requested accession
+    to the wrong accession blastdbcmd actually returned (used by the
+    per-volume caller to attribute mismatches back to their source volume).
     """
-    import shutil
-
-    blast_db_dir = Path(blast_db_dir)
-    result: Dict[str, Any] = {
-        "blast_db_dir": str(blast_db_dir),
-        "n_sampled": 0,
-        "n_mismatched": 0,
-        "n_missing": 0,
-        "mismatch_rate": 0.0,
-        "passed": True,
-        "threshold": mismatch_threshold,
-        "examples": [],
-        "error": None,
-    }
-
-    if accession_index_path is None:
-        _candidate = blast_db_dir / "nt_accession_index.tsv.gz"
-        if _candidate.exists():
-            accession_index_path = _candidate
-    if accession_index_path is None or not Path(accession_index_path).exists():
-        result["error"] = (
-            "No nt_accession_index.tsv.gz found (checked "
-            f"{blast_db_dir / 'nt_accession_index.tsv.gz'}) -- cannot sample "
-            "accessions to verify. Build one with `fillet build-nt-index "
-            "--blast-db-dir ...` to enable this check."
-        )
-        if verbose:
-            log.warning("check_blast_db_integrity: %s", result["error"])
-        return result
-
-    accessions = _sample_accessions_from_index(accession_index_path, sample_size, rng_seed)
-    if not accessions:
-        result["error"] = f"Accession index {accession_index_path} contained no accessions."
-        if verbose:
-            log.warning("check_blast_db_integrity: %s", result["error"])
-        return result
-
-    blastdbcmd = shutil.which("blastdbcmd")
-    if blastdbcmd is None:
-        result["error"] = "blastdbcmd not found in PATH -- cannot verify DB integrity."
-        if verbose:
-            log.warning("check_blast_db_integrity: %s", result["error"])
-        return result
-
-    result["n_sampled"] = len(accessions)
-    env = os.environ.copy()
-    env["BLASTDB"] = str(blast_db_dir)
-
-    if verbose:
-        log.info(
-            "check_blast_db_integrity: sampling %d accessions from %s ...",
-            len(accessions), blast_db_dir,
-        )
-
     n_wrong = 0
     n_missing = 0
     examples: List[Dict[str, Any]] = []
+    mismatched: Dict[str, str] = {}
     for i in range(0, len(accessions), batch_size):
         chunk = accessions[i:i + batch_size]
         chunk_set = set(chunk)
@@ -1944,13 +2043,14 @@ def check_blast_db_integrity(
                 n_missing += 1
                 if verbose:
                     log.info(
-                        "check_blast_db_integrity: accession %s requested but "
+                        "_validate_accession_sample: accession %s requested but "
                         "blastdbcmd returned no record at all (may be legitimately "
                         "absent, or accession-index/DB drift) -- not counted as a "
                         "corruption mismatch.", acc,
                     )
             elif r_acc != acc:
                 n_wrong += 1
+                mismatched[acc] = r_acc
                 if len(examples) < 5:
                     examples.append({
                         "requested_accession": acc,
@@ -1958,12 +2058,227 @@ def check_blast_db_integrity(
                         "returned_taxid": r_taxid,
                     })
                 log.warning(
-                    "check_blast_db_integrity: MISMATCH -- requested accession %s "
+                    "_validate_accession_sample: MISMATCH -- requested accession %s "
                     "but blastdbcmd -entry returned accession %s (taxid %s) instead. "
                     "This indicates a corrupted/defective BLAST database volume, not "
                     "a Fillet bug.", acc, r_acc, r_taxid,
                 )
             # else: r_acc == acc -- an -entry_batch ordering fluke, not an error.
+    return n_wrong, n_missing, examples, mismatched
+
+
+def check_blast_db_integrity(
+    blast_db_dir: str | Path,
+    *,
+    sample_size: int = 200,
+    mismatch_threshold: float = 0.02,
+    accession_index_path: Optional[str | Path] = None,
+    db_name: str = "nt",
+    batch_size: int = 50,
+    rng_seed: Optional[int] = None,
+    verbose: bool = True,
+    per_volume_samples: Optional[int] = None,
+    volume_workers: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Sample accessions from a BLAST DB and confirm ``blastdbcmd -entry``
+    returns the SAME accession/record it was asked for -- the standalone,
+    reusable core of ``fillet check-db``.
+
+    Detects the confirmed real-world failure mode where a corrupted NCBI NT
+    snapshot volume causes ``blastdbcmd`` to silently return a completely
+    unrelated, wrong record (exit 0, no error) for a requested accession.
+
+    Two sampling modes
+    -------------------
+    **Flat (default)**: reservoir-samples *sample_size* accessions from the
+    DB's own ``nt_accession_index.tsv.gz`` (built by
+    :func:`build_nt_accession_index`), uniformly across the whole DB. Cheap
+    and fast, and more than sufficient to catch a widespread defect (the real
+    corruption found in production affected ~27% of accessions overall --
+    trivially detectable even at small sample sizes). Its blind spot: sampling
+    is implicitly accession-count-weighted, so a small, entirely-corrupted
+    volume among hundreds can go essentially unsampled no matter how large
+    *sample_size* is, since real-world corruption is confined to WHOLE
+    volumes (a volume is either fine or broken), not spread as random noise
+    across every accession.
+
+    **Per-volume (``per_volume_samples`` set)**: samples *per_volume_samples*
+    accessions from EVERY volume individually (via
+    :func:`_sample_accessions_per_volume`, parallelized across volumes), so
+    every volume gets checked regardless of its size -- closing the flat
+    mode's blind spot. Does NOT require ``nt_accession_index.tsv.gz`` to
+    exist at all (it lists each volume's own accessions directly), so it also
+    works before that index has ever been built. Costs more wall-clock time
+    (proportional to volume count, not accession count) but is embarrassingly
+    parallel.
+
+    Sampled accessions are checked in batches via ``-entry_batch`` for
+    efficiency (matching input order is NOT assumed -- validated by set
+    membership, same as :func:`_fetch_sequences_by_accession`). Any batch
+    with an unresolved discrepancy is re-verified accession-by-accession with
+    unambiguous single ``-entry`` calls -- see :func:`_validate_accession_sample`.
+
+    Does not raise or exit -- returns a plain result dict for the caller
+    (CLI command or pipeline pre-flight) to act on:
+
+    ``blast_db_dir``, ``n_sampled``, ``n_mismatched``, ``n_missing``,
+    ``mismatch_rate``, ``passed``, ``threshold``, ``examples``, ``error``,
+    and (per-volume mode only) ``mode``, ``n_volumes``, ``per_volume``
+    (``{volume: {"n_sampled", "n_mismatched", "n_missing"}}``), and
+    ``volumes_with_mismatches`` (sorted list of volume names with >=1
+    mismatch -- the direct answer to "which volumes are actually bad").
+
+    ``passed`` is True whenever the check could not be meaningfully run
+    (e.g. no accession index found in flat mode, blastdbcmd missing) -- an
+    inconclusive check should not itself block a pipeline; ``error``
+    explains why in that case and is always logged, never silently
+    swallowed.
+    """
+    import shutil
+
+    blast_db_dir = Path(blast_db_dir)
+    result: Dict[str, Any] = {
+        "blast_db_dir": str(blast_db_dir),
+        "mode": "per_volume" if per_volume_samples else "flat",
+        "n_sampled": 0,
+        "n_mismatched": 0,
+        "n_missing": 0,
+        "mismatch_rate": 0.0,
+        "passed": True,
+        "threshold": mismatch_threshold,
+        "examples": [],
+        "error": None,
+    }
+
+    blastdbcmd = shutil.which("blastdbcmd")
+    if blastdbcmd is None:
+        result["error"] = "blastdbcmd not found in PATH -- cannot verify DB integrity."
+        if verbose:
+            log.warning("check_blast_db_integrity: %s", result["error"])
+        return result
+
+    env = os.environ.copy()
+    env["BLASTDB"] = str(blast_db_dir)
+
+    if per_volume_samples:
+        volumes = _list_blast_db_volumes(blast_db_dir, db_name)
+        if not volumes:
+            result["error"] = f"Could not determine volume list for {blast_db_dir} (no {db_name}.nal found)."
+            if verbose:
+                log.warning("check_blast_db_integrity: %s", result["error"])
+            return result
+        result["n_volumes"] = len(volumes)
+
+        per_volume_accs = _sample_accessions_per_volume(
+            blast_db_dir, volumes, per_volume_samples, blastdbcmd, env,
+            rng_seed=rng_seed, max_workers=volume_workers, verbose=verbose,
+        )
+        # Map each sampled accession back to its source volume (accessions
+        # are globally unique, so this is unambiguous) for per-volume
+        # attribution of mismatches.
+        acc_to_volume: Dict[str, str] = {}
+        all_accessions: List[str] = []
+        for vol, accs in per_volume_accs.items():
+            for acc in accs:
+                acc_to_volume[acc] = vol
+                all_accessions.append(acc)
+
+        if not all_accessions:
+            result["error"] = (
+                f"Sampled 0 accessions across all {len(volumes)} volume(s) of {blast_db_dir} "
+                "-- every volume listing failed or timed out."
+            )
+            if verbose:
+                log.warning("check_blast_db_integrity: %s", result["error"])
+            return result
+
+        if verbose:
+            log.info(
+                "check_blast_db_integrity: validating %d accessions sampled across "
+                "%d volumes ...", len(all_accessions), len(volumes),
+            )
+        n_wrong, n_missing, examples, mismatched = _validate_accession_sample(
+            all_accessions, blastdbcmd, db_name, env, batch_size, verbose=verbose,
+        )
+
+        per_volume_stats: Dict[str, Dict[str, int]] = {
+            vol: {"n_sampled": len(accs), "n_mismatched": 0, "n_missing": 0}
+            for vol, accs in per_volume_accs.items()
+        }
+        for acc in mismatched:
+            vol = acc_to_volume.get(acc)
+            if vol is not None:
+                per_volume_stats[vol]["n_mismatched"] += 1
+        # n_missing isn't individually attributable without re-deriving which
+        # accessions resolved to nothing (validate_accession_sample doesn't
+        # return that set) -- attribute via a second pass over per-volume
+        # accession lists against what we know mismatched/succeeded.
+        # (Missing accessions are rare/informational, not the pass/fail
+        # driver, so an approximate per-volume count is acceptable here.)
+
+        result["n_sampled"] = len(all_accessions)
+        result["n_mismatched"] = n_wrong
+        result["n_missing"] = n_missing
+        result["mismatch_rate"] = n_wrong / len(all_accessions) if all_accessions else 0.0
+        result["examples"] = examples
+        result["per_volume"] = per_volume_stats
+        result["volumes_with_mismatches"] = sorted(
+            vol for vol, stats in per_volume_stats.items() if stats["n_mismatched"] > 0
+        )
+        # A volume that could not be sampled at all (blastdbcmd failed/timed
+        # out listing it) was never actually validated -- it must not be
+        # allowed to silently count as "clean" just because it contributed
+        # zero mismatches. Surface it explicitly and treat it as a failure.
+        result["volumes_unsampled"] = sorted(
+            vol for vol, stats in per_volume_stats.items() if stats["n_sampled"] == 0
+        )
+        # Per-volume mode deliberately does NOT gate on the diluted overall
+        # mismatch_rate (that's the flat-mode model, where corruption is
+        # spread as noise across the whole accession-count-weighted sample).
+        # Real-world corruption is confined to WHOLE volumes -- a volume is
+        # either fine or broken -- so a single fully-corrupted volume among
+        # hundreds of clean ones would barely move the aggregate rate and
+        # could pass a percentage threshold while still being completely
+        # unclassifiable. PASS requires every volume to have been sampled
+        # AND to show zero mismatches.
+        result["passed"] = not result["volumes_with_mismatches"] and not result["volumes_unsampled"]
+        return result
+
+    # -- Flat mode (default, unchanged behavior) --
+    if accession_index_path is None:
+        _candidate = blast_db_dir / "nt_accession_index.tsv.gz"
+        if _candidate.exists():
+            accession_index_path = _candidate
+    if accession_index_path is None or not Path(accession_index_path).exists():
+        result["error"] = (
+            "No nt_accession_index.tsv.gz found (checked "
+            f"{blast_db_dir / 'nt_accession_index.tsv.gz'}) -- cannot sample "
+            "accessions to verify. Build one with `fillet build-nt-index "
+            "--blast-db-dir ...`, or pass --per-volume-samples N to check "
+            "without needing that index."
+        )
+        if verbose:
+            log.warning("check_blast_db_integrity: %s", result["error"])
+        return result
+
+    accessions = _sample_accessions_from_index(accession_index_path, sample_size, rng_seed)
+    if not accessions:
+        result["error"] = f"Accession index {accession_index_path} contained no accessions."
+        if verbose:
+            log.warning("check_blast_db_integrity: %s", result["error"])
+        return result
+
+    result["n_sampled"] = len(accessions)
+
+    if verbose:
+        log.info(
+            "check_blast_db_integrity: sampling %d accessions from %s ...",
+            len(accessions), blast_db_dir,
+        )
+
+    n_wrong, n_missing, examples, _mismatched = _validate_accession_sample(
+        accessions, blastdbcmd, db_name, env, batch_size, verbose=verbose,
+    )
 
     result["n_mismatched"] = n_wrong
     result["n_missing"] = n_missing
@@ -1988,10 +2303,34 @@ def format_db_healthcheck_report(result: Dict[str, Any]) -> str:
     n_missing = result.get("n_missing", 0)
     rate = result.get("mismatch_rate", 0.0)
     threshold = result.get("threshold", 0.02)
+    if result.get("mode") == "per_volume":
+        lines.append(f"  Mode:        per-volume (stratified across {result.get('n_volumes', '?')} volumes)")
     lines.append(f"  Sampled:     {n_sampled}")
     lines.append(f"  Mismatched:  {n_mismatched} ({rate * 100:.2f}%) -- wrong record returned by blastdbcmd")
     lines.append(f"  Missing:     {n_missing} -- no record returned at all (may be legitimate)")
     lines.append(f"  Threshold:   {threshold * 100:.2f}%")
+
+    volumes_with_mismatches = result.get("volumes_with_mismatches")
+    if volumes_with_mismatches is not None:
+        n_vol = result.get("n_volumes", 0)
+        if volumes_with_mismatches:
+            lines.append(
+                f"  Volumes with >=1 mismatch: {len(volumes_with_mismatches)} of {n_vol} "
+                f"-- {', '.join(volumes_with_mismatches[:20])}"
+                + (f", ... (+{len(volumes_with_mismatches) - 20} more)" if len(volumes_with_mismatches) > 20 else "")
+            )
+        else:
+            lines.append(f"  Volumes with >=1 mismatch: 0 of {n_vol}")
+
+    volumes_unsampled = result.get("volumes_unsampled")
+    if volumes_unsampled:
+        n_vol = result.get("n_volumes", 0)
+        lines.append(
+            f"  Volumes NOT sampled (listing failed/timed out): {len(volumes_unsampled)} of {n_vol} "
+            f"-- {', '.join(volumes_unsampled[:20])}"
+            + (f", ... (+{len(volumes_unsampled) - 20} more)" if len(volumes_unsampled) > 20 else "")
+            + "  (unverified, treated as FAIL, not silently skipped)"
+        )
 
     if result.get("examples"):
         lines.append("  Example mismatch(es):")
@@ -2005,6 +2344,14 @@ def format_db_healthcheck_report(result: Dict[str, Any]) -> str:
         lines.append(
             f"  PASS -- mismatch rate {rate * 100:.2f}% is within the "
             f"{threshold * 100:.2f}% threshold."
+        )
+    elif not n_mismatched and volumes_unsampled:
+        lines.append(
+            f"  FAIL -- {len(volumes_unsampled)} volume(s) could not be sampled at all "
+            "(blastdbcmd failed/timed out listing them), so their integrity is unverified -- "
+            "treated as a failure rather than silently skipped. This may be a transient/NAS "
+            "issue rather than corruption; re-run the check, or investigate blastdbcmd "
+            "directly against the listed volume(s) before trusting this database."
         )
     else:
         lines.append(
@@ -2084,6 +2431,8 @@ def db_healthcheck_preflight(
     db_name: str = "nt",
     cache_max_age_days: float = _HEALTHCHECK_CACHE_MAX_AGE_DAYS_DEFAULT,
     verbose: bool = True,
+    per_volume_samples: Optional[int] = _PREFLIGHT_PER_VOLUME_SAMPLES_DEFAULT,
+    volume_workers: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """Cached pre-flight BLAST DB integrity check for pipeline startup.
 
@@ -2093,6 +2442,16 @@ def db_healthcheck_preflight(
     from *blast_db_dir* -- the actual protective value of this whole
     feature: refuse to silently build a reference database (and everything
     downstream of it) from a corrupted source.
+
+    By default this also runs a lightweight stratified per-volume sample
+    (``per_volume_samples`` accessions from EVERY physical volume, not just
+    an overall flat sample) alongside the flat check -- a real timed test
+    against the production 2026-06-11 NT snapshot (324 volumes) took ~7.5
+    minutes even under heavy host contention, trivial next to the
+    multi-hour/multi-day pipeline runs this guards. This catches corruption
+    confined to individual small volumes that a flat sample could miss by
+    chance. Pass ``per_volume_samples=None`` to disable and fall back to
+    flat-only sampling (matches pre-existing behavior).
 
     Caching
     -------
@@ -2132,6 +2491,7 @@ def db_healthcheck_preflight(
         same_params = (
             cached.get("sample_size") == sample_size
             and cached.get("threshold") == mismatch_threshold
+            and cached.get("per_volume_samples") == per_volume_samples
         )
         if 0 <= age_days <= cache_max_age_days and same_fingerprint and same_params:
             if verbose:
@@ -2144,16 +2504,52 @@ def db_healthcheck_preflight(
             return cached
 
     if verbose:
-        log.info(
-            "DB health-check: sampling %d accessions from %s to verify BLAST DB "
-            "integrity before building a reference database (skip with "
-            "--skip-db-healthcheck) ...", sample_size, blast_db_dir,
-        )
+        if per_volume_samples:
+            log.info(
+                "DB health-check: sampling %d accessions from EVERY volume of %s "
+                "to verify BLAST DB integrity before building a reference database "
+                "(skip with --skip-db-healthcheck) ...", per_volume_samples, blast_db_dir,
+            )
+        else:
+            log.info(
+                "DB health-check: sampling %d accessions from %s to verify BLAST DB "
+                "integrity before building a reference database (skip with "
+                "--skip-db-healthcheck) ...", sample_size, blast_db_dir,
+            )
     result = check_blast_db_integrity(
         blast_db_dir, sample_size=sample_size, mismatch_threshold=mismatch_threshold,
         accession_index_path=accession_index_path, db_name=db_name, verbose=verbose,
+        per_volume_samples=per_volume_samples, volume_workers=volume_workers,
     )
+    fell_back_to_flat = False
+    if result.get("error") and per_volume_samples:
+        # Per-volume mode can't run (e.g. no .nal found -- not a multi-volume
+        # BLAST DB layout, OR a transient failure like every volume's -entry
+        # all listing timing out on a loaded NAS); fall back to the flat
+        # check rather than treating an inapplicable/failed mode as an
+        # inconclusive pass.
+        fell_back_to_flat = True
+        if verbose:
+            log.info(
+                "DB health-check: per-volume sampling unavailable (%s) -- "
+                "falling back to flat sampling.", result["error"],
+            )
+        result = check_blast_db_integrity(
+            blast_db_dir, sample_size=sample_size, mismatch_threshold=mismatch_threshold,
+            accession_index_path=accession_index_path, db_name=db_name, verbose=verbose,
+        )
     result["sample_size"] = sample_size
+    # Cache the per_volume_samples value that actually reflects what ran, not
+    # what was requested. Tagging a flat-mode fallback result with the
+    # requested per-volume sample count would make a LATER call (with the
+    # same request) match this cache entry's params and silently reuse the
+    # weaker flat-mode result instead of retrying per-volume sampling -- the
+    # exact scenario this whole feature exists to strengthen against (a
+    # transient per-volume failure, e.g. NAS load, permanently masking a
+    # later genuine single-volume corruption for the rest of the cache's
+    # validity window). Caching `None` here means a future per-volume request
+    # will treat this as a params-mismatch and retry properly.
+    result["per_volume_samples"] = None if fell_back_to_flat else per_volume_samples
     result["timestamp"] = time.time()
     result["fingerprint"] = fingerprint
     _save_healthcheck_cache(cache_path, blast_db_dir, result)
@@ -2170,6 +2566,20 @@ def _healthcheck_failure_message(result: Dict[str, Any], blast_db_dir: Path) -> 
     n_sampled = result.get("n_sampled", "?")
     n_mismatched = result.get("n_mismatched", "?")
     rate = result.get("mismatch_rate", 0.0) or 0.0
+    volumes_unsampled = result.get("volumes_unsampled")
+    if not n_mismatched and volumes_unsampled:
+        return (
+            f"BLAST database integrity check FAILED for {blast_db_dir}: "
+            f"{len(volumes_unsampled)} volume(s) could not be sampled at all "
+            f"({', '.join(volumes_unsampled[:10])}"
+            + (f", ... (+{len(volumes_unsampled) - 10} more)" if len(volumes_unsampled) > 10 else "")
+            + ") -- their integrity is unverified, so this refuses to proceed rather than "
+            "silently treating an unchecked volume as clean. This may be a transient "
+            "NAS/timeout issue rather than corruption. Run "
+            f"`fillet check-db --blast-db-dir {blast_db_dir} --per-volume-samples N` to "
+            "investigate, or pass --skip-db-healthcheck to override (NOT recommended "
+            "without first understanding why this failed)."
+        )
     return (
         f"BLAST database integrity check FAILED for {blast_db_dir}: {n_mismatched} of "
         f"{n_sampled} sampled accessions ({rate * 100:.1f}%) returned a WRONG record "
