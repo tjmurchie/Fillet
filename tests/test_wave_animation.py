@@ -2021,6 +2021,114 @@ class TestFooterResizeSettleTime:
         )
 
 
+class TestFooterOscillationScrollRegionDefense:
+    """Live-reported (2026-07): after switching monitors back-to-back a few times in
+    quick succession, footer fragments ended up baked into `screen`'s scrollback
+    history. Root cause: every resize resets the terminal's DECSTBM scroll region,
+    and the ONLY place the code re-established it was the debounced confirm path --
+    which never runs during a rapid oscillation, because no single size is held long
+    enough to confirm (_RESIZE_CONFIRM_TICKS + _RESIZE_SETTLE_SEC). With no region in
+    force, ordinary log output scrolls the FULL physical screen and drags footer
+    content into scrollback.
+
+    Fix: a passive, geometry-preserving scroll-region defense keyed on
+    _RESIZE_PROTECT_TICKS (consecutive ticks the physical size disagrees with the
+    committed geometry, regardless of whether the disagreeing size is identical). It
+    re-asserts a scroll region clamped to the smallest height seen during the flap,
+    without ever moving the committed geometry, repainting the footer, or emitting
+    the bare "\\033[r" unrestrict of the full resize-clear path -- so it must still
+    IGNORE a single flaky/transient read (which reverts after one tick) exactly as
+    before, while defending scrollback against a genuine sustained oscillation."""
+
+    def _make_disp(self, tmp_path):
+        from fillet.batch_display import LiveBatchDisplay
+
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        writes: list = []
+        disp._tty_out = type("FakeTTY", (), {
+            "write": lambda self, s: writes.append(s),
+            "flush": lambda self: None,
+        })()
+        return disp, writes
+
+    def test_sustained_oscillation_asserts_protective_scroll_region(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 45))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 37  # 45 - FOOTER_HEIGHT(8)
+
+        writes.clear()
+        # A rapid monitor flap: sizes that never repeat identically (so the debounce
+        # can never confirm any of them) but deviate from the committed 45 on every
+        # tick -- a genuine sustained oscillation, not a one-off read.
+        for h in [30, 40, 28, 44, 33, 41, 26, 43]:
+            monkeypatch.setattr(disp, "_terminal_size", lambda h=h: (100, h))
+            disp._draw_footer()
+
+        # Committed geometry must be untouched -- nothing was ever confirmed.
+        assert disp._scroll_bottom == 37, "an unconfirmed oscillation must never move committed geometry"
+
+        region_sets = [w for w in writes if w.startswith("\033[1;") and w.endswith("r")]
+        assert region_sets, f"expected a defensive scroll region during the oscillation: {writes!r}"
+        bottoms = sorted({int(w[len("\033[1;"):-1]) for w in region_sets})
+        # Every defensive boundary must fit inside the smallest screen it could be
+        # facing and never exceed the committed footer top; the tightest one clamps
+        # to the smallest height seen (26 rows -> 26 - 8 = 18).
+        assert all(10 <= b <= 37 for b in bottoms), f"defensive region out of bounds: {bottoms}"
+        assert min(bottoms) == 18, (
+            f"defensive region must clamp down to the smallest height seen (26-8=18): {bottoms}"
+        )
+        # Must never fall through to the full resize-clear path's bare unrestrict.
+        assert not any(w == "\033[r" for w in writes), (
+            f"the passive defense must never emit the bare resize-clear unrestrict: {writes!r}"
+        )
+
+    def test_single_deviating_read_does_not_churn_the_scroll_region(self, tmp_path, monkeypatch):
+        """A single deviating tick is indistinguishable from a flaky ioctl read and
+        must be ignored -- no scroll-region churn at all (the invariant
+        test_one_off_bad_read_is_ignored protects, restated for the new defense)."""
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 45))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 37
+
+        writes.clear()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 30))
+        disp._draw_footer()  # exactly ONE deviating read
+        assert disp._scroll_bottom == 37
+        assert not any(w.startswith("\033[1;") and w.endswith("r") for w in writes), (
+            f"a single deviating tick must not assert any scroll region: {writes!r}"
+        )
+        assert not any(w == "\033[r" for w in writes)
+
+    def test_revert_to_committed_reasserts_the_committed_region(self, tmp_path, monkeypatch):
+        """When the physical size bounces back to exactly the committed geometry, the
+        resize back to it still reset the terminal's region on the way. The ordinary
+        redraw never re-establishes it, so the committed region must be re-asserted
+        (idempotent, and never the bare resize-clear unrestrict)."""
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 45))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 37
+
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 30))
+        disp._draw_footer()  # a resize the terminal made (and is about to undo)
+
+        writes.clear()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 45))
+        disp._draw_footer()  # physical size bounces back to committed
+        assert disp._scroll_bottom == 37
+        assert "\033[1;37r" in writes, (
+            f"reverting to committed still dropped the terminal region; the committed "
+            f"region must be re-asserted: {writes!r}"
+        )
+        assert not any(w == "\033[r" for w in writes)
+
+
 class TestResizeNoticePrintOrdering:
     """Live-reported recurrence (screenshot, 2026-07-16): the "[tui] terminal
     resized: ..." note appeared with a malformed size string (a stray

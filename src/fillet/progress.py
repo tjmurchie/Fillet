@@ -75,7 +75,20 @@ class PipelineDisplay:
         else:
             self._prior_elapsed = 0.0
         try:
-            self._animator = _ANIMATOR_CLASS() if (animate and _ANIMATOR_CLASS is not None) else None
+            # live_display_active=True means a LiveBatchDisplay footer is
+            # already writing directly to the terminal (its own /dev/tty
+            # handle) -- this animator would be a second, independent writer
+            # to the same terminal with no ordering guarantee between them,
+            # exactly the kind of race this project has repeatedly had to
+            # harden batch_display.py against. Enforce the "no animator
+            # under a live footer" invariant here, in one place, rather than
+            # relying on every future call site remembering to also pass
+            # animate=False in lockstep with live_display_active=True.
+            self._animator = (
+                _ANIMATOR_CLASS()
+                if (animate and not live_display_active and _ANIMATOR_CLASS is not None)
+                else None
+            )
         except Exception:
             self._animator = None
 

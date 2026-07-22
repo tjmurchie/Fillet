@@ -1048,6 +1048,29 @@ def test_pipeline_display_banner_prints(capsys):
     assert "Test Pipeline" in out
 
 
+def test_pipeline_display_live_display_active_disables_animator_even_if_animate_true():
+    """Regression test (found by adversarial audit 2026-07-20):
+    live_display_active=True must suppress the ASCII-art StageAnimator
+    thread regardless of what `animate` is passed as -- previously the two
+    params were entirely independent, and only happened to behave correctly
+    because the single real call site (metagenome.py) passed them in
+    lockstep. A live LiveBatchDisplay footer writes to the terminal via its
+    own /dev/tty handle; a second animator thread writing ANSI frames to
+    sys.stdout at the same time would race it with no ordering guarantee."""
+    from fillet.progress import PipelineDisplay
+    pd = PipelineDisplay(n_stages=2, title="T", animate=True, live_display_active=True)
+    assert pd._animator is None
+
+
+def test_pipeline_display_animator_still_created_when_not_live_display_active():
+    """Confirm the fix didn't just disable the animator unconditionally --
+    it stays available for the standalone (non-batch-footer) case."""
+    from fillet.progress import PipelineDisplay, _ANIMATOR_CLASS
+    pd = PipelineDisplay(n_stages=2, title="T", animate=True, live_display_active=False)
+    if _ANIMATOR_CLASS is not None:
+        assert pd._animator is not None
+
+
 def test_pipeline_display_stage_start_prints(capsys):
     from fillet.progress import PipelineDisplay
     pd = PipelineDisplay(n_stages=2, title="T")

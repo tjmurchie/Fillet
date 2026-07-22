@@ -58,6 +58,21 @@ _RESIZE_CONFIRM_TICKS = 3
 # glyphs stuck in the plain scrolling region even though the tick-count
 # debounce alone had "confirmed" it.
 _RESIZE_SETTLE_SEC = 1.0
+# Consecutive ticks the raw physical terminal size may disagree with our committed
+# geometry before we treat it as a genuine, SUSTAINED resize/oscillation (as
+# opposed to a one-off bad read) and defensively re-assert a scroll region to keep
+# ordinary log output confined. A single deviating tick flanked by the committed
+# size is the classic transient/flaky ioctl read and must stay ignored (see
+# test_one_off_bad_read_is_ignored); two-or-more deviating ticks in a row -- even
+# if the deviating SIZE differs every tick, i.e. a true monitor-switch oscillation
+# that never holds one size long enough for _RESIZE_CONFIRM_TICKS to confirm -- is
+# a real physical resize whose terminal-dropped scroll region must be defended, or
+# unconfined log output scrolls footer content into scrollback (the "ghost footer"
+# defect). This is deliberately DECOUPLED from _RESIZE_CONFIRM_TICKS: confirming a
+# new committed geometry (and repainting the footer there) still requires the full
+# tick-count + settle-time debounce; this shorter threshold only governs the
+# passive, geometry-preserving scroll-region defense, which never moves the footer.
+_RESIZE_PROTECT_TICKS = 2
 # Below this row count, a terminal-size reading is treated as untrustworthy for
 # establishing footer geometry, even when the OS query itself succeeds -- see
 # _terminal_size()'s docstring. Covers `screen`'s own small pre-attach default
@@ -2757,6 +2772,23 @@ class LiveBatchDisplay:
         # a minimum elapsed time (_RESIZE_SETTLE_SEC), in addition to the tick
         # count, before ever acting on a resize gives that repaint time to finish.
         self._pending_size_first_seen: float = 0.0
+        # Scroll-region defense against rapid resize oscillation (see
+        # _RESIZE_PROTECT_TICKS). A resize resets the terminal's DECSTBM scroll
+        # margins (xterm/screen -- and the pyte emulator in the repro harness -- all
+        # drop the region on resize); the debounced confirm path re-establishes it,
+        # but during an oscillation that never confirms, the region would otherwise
+        # stay dropped for the whole flap and log output would scroll the full
+        # screen, dragging footer content into scrollback. _last_raw_size is the
+        # previous tick's RAW physical reading (used to notice a resize even when
+        # the debounce is masking it); _unstable_ticks counts consecutive ticks the
+        # physical size disagrees with committed geometry (regardless of whether the
+        # disagreeing size is identical each tick, unlike _pending_count);
+        # _min_unstable_rows is the smallest physical height seen during the current
+        # instability run, so the defensive region can be clamped to fit every size
+        # the terminal is bouncing between.
+        self._last_raw_size: Optional[Tuple[int, int]] = None
+        self._unstable_ticks: int = 0
+        self._min_unstable_rows: int = 0
         # True once _terminal_size() has obtained an actual tty/stdout reading at
         # least once THIS call; see _terminal_size()'s docstring. Defaults True so
         # tests that monkeypatch _terminal_size() wholesale (bypassing the real
@@ -3222,6 +3254,36 @@ class LiveBatchDisplay:
         self._tty_out.write(f"\033[{self._scroll_bottom};1H")
         self._tty_out.flush()
 
+    def _assert_protective_region(self, rows: int) -> None:
+        """Defend scrollback during a sustained resize oscillation.
+
+        Called from _draw_footer()'s pending window when the physical size has been
+        unstable for >= _RESIZE_PROTECT_TICKS consecutive ticks -- a genuine, rapid
+        monitor-switch flap that never holds one size long enough for the debounce
+        to confirm. Each such resize reset the terminal's DECSTBM scroll region, so
+        without a region in force ordinary log output scrolls the full screen and can
+        drag footer content into scrollback. Re-assert a region whose bottom margin
+        is clamped to the SMALLEST height seen during the current instability run
+        (self._min_unstable_rows): that boundary is valid on every size the terminal
+        is bouncing between (it is <= the current height by construction), and it
+        sits at or above the committed footer's top, so whichever size the terminal
+        is momentarily at, the footer zone below the margin is never scrolled.
+
+        Deliberately does NOT touch self._scroll_bottom / self._last_w (the committed
+        geometry) or repaint the footer -- it is a passive, idempotent guard that
+        only confines log output. It never emits the bare "\\033[r" unrestrict that
+        marks the full resize-clear path, so it introduces no scroll-region churn of
+        the kind a single flaky read is required to avoid.
+        """
+        committed_bottom = self._scroll_bottom or (rows - FOOTER_HEIGHT)
+        min_rows = self._min_unstable_rows or rows
+        protect_bottom = min(committed_bottom, min_rows - FOOTER_HEIGHT)
+        # Never exceed the current physical screen, and keep a sane floor.
+        protect_bottom = max(10, min(protect_bottom, rows - FOOTER_HEIGHT))
+        self._tty_out.write(f"\033[1;{protect_bottom}r")
+        self._tty_out.write(f"\033[{protect_bottom};1H")
+        self._tty_out.flush()
+
     # ── Footer rendering ──────────────────────────────────────────────────────
 
     def _draw_footer(self, final: bool = False, force_full: bool = False) -> None:
@@ -3239,6 +3301,14 @@ class LiveBatchDisplay:
 
         scroll_bottom = max(10, rows - FOOTER_HEIGHT)
 
+        # A physical resize this tick (raw reading differs from the previous tick's
+        # raw reading) means the terminal has just reset its DECSTBM scroll region.
+        # We track this independently of the debounce so the scroll-region defense
+        # below can react to a resize even while the debounce is still masking the
+        # geometry change from the footer-paint path.
+        raw_changed = self._last_raw_size is not None and (w, rows) != self._last_raw_size
+        self._last_raw_size = (w, rows)
+
         # Debounce: a change from the current geometry must be seen on
         # _RESIZE_CONFIRM_TICKS consecutive ticks, AND have been pending for at
         # least _RESIZE_SETTLE_SEC of real wall-clock time, before it's acted on
@@ -3250,6 +3320,15 @@ class LiveBatchDisplay:
         size_changed = scroll_bottom != self._scroll_bottom or w != self._last_w
         if size_changed and not is_first_call:
             now_mono = time.monotonic()
+            # Instability tracking, independent of pending-size IDENTITY: counts
+            # consecutive ticks the physical size disagrees with committed geometry
+            # even when the disagreeing size DIFFERS every tick (a true oscillation,
+            # which _pending_count -- keyed to one exact size -- resets to 1 on each
+            # tick and so can never surface). Feeds the scroll-region defense below.
+            self._unstable_ticks += 1
+            self._min_unstable_rows = (
+                rows if self._min_unstable_rows == 0 else min(self._min_unstable_rows, rows)
+            )
             if self._pending_size == (w, rows):
                 self._pending_count += 1
             else:
@@ -3267,6 +3346,8 @@ class LiveBatchDisplay:
         else:
             self._pending_size = None
             self._pending_count = 0
+            self._unstable_ticks = 0
+            self._min_unstable_rows = 0
 
         # On first call or terminal resize: re-establish scroll region and force full redraw.
         #
@@ -3293,6 +3374,64 @@ class LiveBatchDisplay:
         # matters specifically on a just-confirmed resize, not only at
         # stop()'s teardown).
         just_resized = scroll_bottom != self._scroll_bottom or w != self._last_w
+
+        # Anti-ghosting guard: `size_changed` (above) already tells us the RAW
+        # physical terminal this tick disagrees with our last-committed geometry;
+        # `just_resized` tells us whether the debounce is confirming/applying that
+        # change THIS tick. If the physical size changed but the debounce is still
+        # pending (size_changed True, just_resized False -- the debounce fallback a
+        # few lines up quietly reset the local w/scroll_bottom back to the stale
+        # committed values), painting the footer at those stale absolute rows is
+        # unsafe: the physical screen right now is a DIFFERENT size than the one
+        # those row numbers were computed for. If it's physically SHORTER, the
+        # write lands clamped onto the real last row, corrupting live log content
+        # that a subsequent "\n" then scrolls permanently into scrollback -- the
+        # "footer glyphs baked into the log" defect Tyler reported after switching
+        # monitors back-to-back. If it's physically TALLER, the footer paints into
+        # rows that sit ABOVE the (still stale, too-low) DECSTBM boundary but BELOW
+        # what the terminal/multiplexer will treat as log-writable territory once a
+        # resize eventually confirms (to this or a later size) or the screen
+        # re-shrinks -- confirmed via a repro harness (pyte-driven scroll-region
+        # emulation) to bake the same stray footer rows into scrollback several
+        # ticks later, even though the paint itself was in-bounds at the moment it
+        # happened. Skipping the paint entirely for the whole pending window (a
+        # briefly-frozen footer frame) is harmless; either failure mode above is
+        # not. Once the debounce confirms (just_resized True) or the physical size
+        # reverts to the last-committed one (size_changed False), painting resumes.
+        #
+        # Skipping the PAINT, however, is not on its own enough to keep scrollback
+        # clean during a sustained oscillation. The resize that got us here already
+        # reset the terminal's DECSTBM scroll region (see _RESIZE_PROTECT_TICKS), and
+        # the debounced confirm path -- the only place that re-establishes it -- may
+        # never run for the entire flap. With no region in force, ordinary log
+        # output scrolls the FULL physical screen and can drag footer content that
+        # is still resident on screen (from a paint at an earlier, valid geometry)
+        # up into scrollback -- the exact residual "ghost footer" leak that survived
+        # the paint-skip guard alone (repro Scenario C). So once instability is
+        # SUSTAINED (>= _RESIZE_PROTECT_TICKS consecutive deviating ticks -- enough
+        # to rule out a single flaky ioctl read, which reverts after one tick and is
+        # still ignored here), re-assert a defensive scroll region clamped to fit
+        # every size the terminal is bouncing between, keeping log output confined.
+        # This never moves the committed geometry (self._scroll_bottom) or repaints
+        # the footer; it only defends scrollback until a size finally settles and
+        # the normal confirm path takes over.
+        if size_changed and not is_first_call and not just_resized:
+            if self._unstable_ticks >= _RESIZE_PROTECT_TICKS:
+                self._assert_protective_region(rows)
+            return
+
+        # A revert-to-committed resize (physical size bounced back to exactly the
+        # committed geometry, so size_changed is False and we're not on the
+        # just_resized re-establish path) still reset the terminal's scroll region on
+        # the way back. The ordinary differential redraw below never re-establishes
+        # it, so without this the region would stay dropped and the next log line
+        # would scroll the full screen. Re-assert the committed region (a no-op write
+        # when it's genuinely already in place, e.g. after a one-off bad READ where
+        # the terminal never physically resized at all).
+        if raw_changed and not just_resized and not is_first_call:
+            self._tty_out.write(f"\033[1;{scroll_bottom}r")
+            self._tty_out.write(f"\033[{scroll_bottom};1H")
+
         if just_resized:
             old_bottom = self._scroll_bottom
             old_w = self._last_w
