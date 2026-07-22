@@ -1371,7 +1371,26 @@ def run_pipeline(
             sample_outdir = outdir / "RunData" / dir_name
             cur_status = progress.status(lib_id)
 
-            if resume and cur_status in ("screened", "complete"):
+            # "running" is included here alongside "screened"/"complete": Phase 3
+            # (below) unconditionally overwrites a sample's status to "running" the
+            # moment it starts align+classify (see progress.set_status(lib_id,
+            # "running", ...) in the Phase 3 loop), clobbering the "screened" marker
+            # this same Phase 1 loop set moments earlier -- even though set_status
+            # merges kwargs rather than replacing the record, so screened_at/
+            # preprocessed_query/taxids_file/preprocess_stats all survive that
+            # overwrite intact. Before this fix, a process killed mid-Phase-3 (e.g.
+            # mid-alignment) left status="running" on disk, and a resumed run's
+            # Phase 1 loop didn't recognize that as "already screened", silently
+            # redoing preprocessing + KrakenUniq screening from scratch for that
+            # sample despite fully valid cached data sitting right there in the same
+            # progress record (confirmed live: Phase 11's Yukon restart redid ~2h of
+            # preprocessing+screening for its largest sample this way). The file-
+            # existence check two lines below (Path(cached_taxids_file).exists())
+            # is the real safety net -- if a "running" record's cache is somehow
+            # missing/stale, it still falls through to "Fall through to re-run
+            # screening if cache is stale" below, so widening this tuple cannot
+            # cause a "running" sample with genuinely absent cache to be misused.
+            if resume and cur_status in ("screened", "running", "complete"):
                 # Already screened — reload cached taxids and query path
                 cached_query = progress.get_field(lib_id, "preprocessed_query")
                 cached_taxids_file = progress.get_field(lib_id, "taxids_file")

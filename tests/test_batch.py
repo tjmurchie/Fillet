@@ -2913,6 +2913,84 @@ class TestRunPipelineNoResumeStillScreensPreviouslyCompleteSamples:
         )
 
 
+class TestRunPipelineResumeReusesScreeningWhenStatusIsRunning:
+    """Live-diagnosed bug (2026-07-21, Phase 11 Yukon restart): Phase 3's own
+    `progress.set_status(lib_id, "running", ...)` call overwrites a sample's
+    status the moment align+classify starts, clobbering the "screened" marker
+    Phase 1 set moments earlier (set_status merges kwargs, so screened_at/
+    preprocessed_query/taxids_file/preprocess_stats all survive, but the
+    status *key* itself flips to "running"). A process killed mid-Phase-3
+    (e.g. mid-alignment) therefore leaves status="running" on disk even
+    though screening genuinely completed -- and a resumed run's Phase 1
+    loop, which only recognized ("screened", "complete"), silently redid
+    preprocessing + KrakenUniq screening from scratch for that sample despite
+    fully valid cached data sitting in the same progress record. Confirmed
+    live: a Yukon Phase 11 restart redid ~2h of preprocessing+screening for
+    its largest sample this way. Fix: Phase 1's resume gate now also accepts
+    "running", relying on the pre-existing file-existence check
+    (Path(cached_taxids_file).exists()) as the safety net for any "running"
+    record whose cache turns out to be stale/absent."""
+
+    def test_resume_reuses_screening_when_status_is_running_with_valid_cache(self, tmp_path):
+        import fillet.batch as batch_mod
+        from fillet.batch import BatchProgress
+
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        taxids_file = tmp_path / "lib1.screen_taxids.txt"
+        taxids_file.write_text("9606\n", encoding="utf-8")
+        query_file = tmp_path / "lib1.dedup.fasta"
+        query_file.write_text(">r1\nACGT\n", encoding="utf-8")
+
+        # Simulate exactly what Phase 3 leaves behind when killed mid-align/classify:
+        # status flipped to "running", but the screening-phase fields (written by
+        # Phase 1 just before Phase 3 began) are all still present and valid.
+        progress = BatchProgress(outdir / "batch_progress.json")
+        progress.set_status(
+            "lib1", "screened",
+            preprocessed_query=str(query_file),
+            taxids_file=str(taxids_file),
+            preprocess_stats={"raw_reads": 100},
+            screener_unclassified_fraction=0.1,
+            screened_at="2026-07-18T15:29:52",
+        )
+        progress.set_status("lib1", "running", started_at="2026-07-21T07:17:11")
+
+        screen_called = {"value": False}
+
+        def fake_screen(**kwargs):
+            screen_called["value"] = True
+            return {"query": str(query_file), "raw_taxids": {"9606"},
+                    "preprocess_stats": {}, "screener_unclassified_fraction": None}
+
+        def fake_classify(**kwargs):
+            return {"library_id": kwargs.get("sample_id")}
+
+        sample = {"library_id": "lib1", "r1_path": str(tmp_path / "r1.fastq.gz")}
+
+        with patch.object(batch_mod, "run_screening_phase", fake_screen), \
+             patch.object(batch_mod, "run_metagenome_pipeline", fake_classify), \
+             patch.object(batch_mod, "_build_shared_db", return_value={"shared_db_prefix": str(tmp_path / "db")}):
+            try:
+                batch_mod.run_pipeline(
+                    [sample],
+                    outdir=str(outdir),
+                    nodes_path=str(tmp_path / "nodes.dmp"),
+                    blast_db_dir=str(tmp_path / "blastdb"),
+                    use_shared_db=True,
+                    resume=True,
+                    verbose=False,
+                )
+            except Exception:
+                pass  # only care whether Phase 1 re-screened or reused the cache
+
+        assert not screen_called["value"], (
+            "resume=True must reuse cached screening for a sample left "
+            "status='running' by an interrupted Phase 3, not re-screen it "
+            "from scratch when valid cached taxids/query files still exist on disk"
+        )
+
+
 class TestRunPipelinePerSampleStageOverrides:
     """Phase B, Task 4: a sample dict's own from_stage/maf_path/last_db_prefix/
     skip_build_db override run_pipeline's engine-computed defaults in the
