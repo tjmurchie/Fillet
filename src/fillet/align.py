@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, List, Optional
+from typing import Any, Iterator, List, Optional
 import gzip
 import math
 import os
@@ -35,6 +35,22 @@ class AlignResult:
     chunks_total: int
     chunks_done: int
     resumed_chunks: int
+
+
+def _is_milestone_chunk(idx: int, total: int) -> bool:
+    """True for the sparse subset of chunk indices worth a scrolling
+    "finished chunk" print: the first, the last, and each ~quarter-boundary
+    (e.g. for a 20-chunk alignment: 1, 5, 10, 15, 20). Below 9 chunks there's
+    no meaningful flooding risk, so every chunk still gets a line -- the
+    reduction only kicks in where it actually matters (a run with dozens of
+    chunks, e.g. hundreds of samples each with many chunks, would otherwise
+    flood the log with one line per chunk regardless of anyone watching)."""
+    if total <= 8 or idx in (1, total):
+        return True
+    for frac in (0.25, 0.50, 0.75):
+        if idx == round(total * frac):
+            return True
+    return False
 
 
 def _open_text(path: str | Path):
@@ -166,10 +182,20 @@ def run_chunked_alignment(
     # already rendering this library's align-stage progress, so the startup
     # banner, the raw full-path lastal command line (repeated once per chunk),
     # and the per-chunk "running chunk N/M"/"already done" announcements are
-    # pure duplicated noise here -- suppressed even though verbose=True.  The
-    # "finished chunk N/M ... | pct | elapsed | ETA" line is deliberately KEPT
-    # regardless -- it's the one line here the footer doesn't already show.
+    # pure duplicated noise here -- suppressed even though verbose=True.
     live_display_active: bool = False,
+    # 2026-07-21: chunk-level detail (elapsed/pct/ETA) now goes to the LIVE
+    # FOOTER on every chunk via this callback (LiveBatchDisplay.sample_stage,
+    # the same hook batch.py's _bench_stage_cb already wires up) rather than
+    # only to the scrolling "finished chunk" print below -- a 200-sample batch
+    # with many chunks each would otherwise flood the log with one line per
+    # chunk. The scrolling print itself is now sparse (see
+    # _is_milestone_chunk): first, last, and ~quarter-boundaries only, so a
+    # plain (non-footer) log/terminal still gets periodic checkpoints without
+    # per-chunk spam. stage_callback's own footer update is silent in live-TTY
+    # mode (LiveBatchDisplay.sample_stage only prints when NOT a real tty), so
+    # calling it every chunk costs nothing extra there.
+    stage_callback: Optional[Any] = None,
 ) -> AlignResult:
     """Run BLAST or LAST in restartable chunks with progress/ETA.
 
@@ -315,9 +341,18 @@ def run_chunked_alignment(
         avg = elapsed / max(1, chunks_done - resumed if chunks_done != resumed else chunks_done)
         remaining = chunks_total - chunks_done
         eta = avg * remaining
-        if verbose:
-            dur = time.time() - chunk_start
-            pct = 100 * chunks_done / chunks_total
+        dur = time.time() - chunk_start
+        pct = 100 * chunks_done / chunks_total
+        if stage_callback:
+            # Every chunk, not just milestones -- this is silent in live-TTY mode
+            # (LiveBatchDisplay.sample_stage only prints in the non-tty fallback),
+            # so the footer's "Active" line always reflects the CURRENT chunk even
+            # though the scrolling print below is now sparse.
+            stage_callback(
+                f"aligning (lastal): chunk {idx}/{chunks_total} ({pct:.0f}%, "
+                f"elapsed {format_hms(elapsed)}, ETA {format_hms(eta)})"
+            )
+        if verbose and _is_milestone_chunk(idx, chunks_total):
             print(f"[Fillet align] finished chunk {idx}/{chunks_total} in {format_hms(dur)} | {pct:.1f}% | elapsed {format_hms(elapsed)} | ETA {format_hms(eta)}")
 
     _combine_chunks(chunk_outputs, output)

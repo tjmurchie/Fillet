@@ -2658,3 +2658,57 @@ class TestStopTeardownLeavesNoStaleFooterContent:
             "precondition for a stale-footer/static-print race -- silently "
             f"proceeding would hide it: {warnings!r}"
         )
+
+
+class TestAtomicPrintPreventsFooterRedrawInterleaving:
+    """2026-07-21 finding: _draw_footer()'s resize-recovery path (a confirmed
+    resize scrolls FOOTER_HEIGHT blank lines into scrollback, deliberately
+    never erasing by row number -- see its own docstring) writes via
+    self._tty_out, a SEPARATE file descriptor from the plain print()/
+    sys.stdout calls scattered through batch.py's main loop, with no OS-level
+    ordering guarantee between the two. If that scroll-push fires on the
+    background redraw thread in between two sequential print() calls for one
+    logical block (e.g. batch.py's per-sample "Output:/Site:/..." header),
+    the pushed blank lines land physically between them -- looking like
+    content went missing even though nothing was actually erased. `_bg_thread`
+    already holds `self._lock` before calling `_draw_footer()`; `atomic_print`
+    reuses that SAME lock so a caller's print block can never be interleaved
+    by it."""
+
+    def test_atomic_print_blocks_until_released(self):
+        import threading
+        import time as _time
+        from fillet.batch_display import LiveBatchDisplay
+
+        disp = LiveBatchDisplay(n_samples=1, global_total=1, verbose=False)
+        acquired_order = []
+
+        with disp.atomic_print():
+            acquired_order.append("caller-holds-lock")
+
+            def try_acquire():
+                # Simulates _bg_thread's `with self._lock: ... _draw_footer()`
+                # -- must block until the caller's atomic_print() block exits.
+                with disp._lock:
+                    acquired_order.append("background-thread-acquired")
+
+            t = threading.Thread(target=try_acquire)
+            t.start()
+            _time.sleep(0.05)  # give the thread a chance to try (and be blocked)
+            assert acquired_order == ["caller-holds-lock"], (
+                "the background thread must NOT acquire the lock while "
+                "atomic_print()'s block is still executing"
+            )
+        t.join(timeout=2)
+        assert acquired_order == ["caller-holds-lock", "background-thread-acquired"]
+
+    def test_atomic_print_reentrant_use_does_not_deadlock(self):
+        """Sanity: using atomic_print() sequentially (not nested) works fine --
+        this is how batch.py actually uses it, once per per-sample header."""
+        from fillet.batch_display import LiveBatchDisplay
+
+        disp = LiveBatchDisplay(n_samples=1, global_total=1, verbose=False)
+        with disp.atomic_print():
+            pass
+        with disp.atomic_print():
+            pass  # must not hang or raise

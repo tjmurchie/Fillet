@@ -1555,6 +1555,7 @@ def run_metagenome_pipeline(
             last_output_format="maf",
             verbose=verbose,
             live_display_active=(stage_callback is not None),
+            stage_callback=stage_callback,
         )
 
         result["align_chunks"] = align_result.chunks_total

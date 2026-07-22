@@ -23,6 +23,7 @@ Footer layout (8 lines):
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import random as _random
@@ -3282,6 +3283,38 @@ class LiveBatchDisplay:
             self._db_rate_bps = inst if self._db_rate_bps == 0 else 0.5 * self._db_rate_bps + 0.5 * inst
         self._db_rate_t = now
         self._db_rate_bytes = cur
+
+    @contextlib.contextmanager
+    def atomic_print(self):
+        """Hold the SAME lock the background footer-redraw thread acquires
+        before every `_draw_footer()` call (see `_bg_thread`'s `with
+        self._lock:`) for the duration of a caller-supplied block of related
+        print() calls (e.g. a per-sample "Output:/Site:/..." header).
+
+        2026-07-21 finding: `_draw_footer()`'s resize-recovery path (a
+        confirmed resize genuinely scrolls FOOTER_HEIGHT blank lines to keep
+        old footer/log content safely in scrollback -- see its own docstring
+        for why it deliberately never erases by row number) writes via
+        self._tty_out, a SEPARATE file descriptor from the plain print()/
+        sys.stdout calls scattered through batch.py's main loop, with no OS-
+        level ordering guarantee between the two. If that scroll-push fires
+        on the background thread in between two of a caller's sequential
+        print() calls for one logical block, the pushed blank lines land
+        physically between them -- visually indistinguishable from "content
+        went missing" even though nothing was actually erased (confirmed via
+        code inspection: the real information IS still printed by the
+        following print() calls, just with blank lines spliced in before
+        them by the race). Wrapping a print block in this context manager
+        prevents that specific interleaving for that block, by holding the
+        exact lock _draw_footer() needs before it can run at all.
+
+        Usage:
+            with display.atomic_print():
+                print(f"  Output: {outdir}")
+                print(f"  Site:   {site}")
+        """
+        with self._lock:
+            yield
 
     def sample_starting(self, idx: int, lib_id: str) -> None:
         with self._lock:

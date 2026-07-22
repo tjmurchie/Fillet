@@ -1654,19 +1654,27 @@ def run_pipeline(
             display.sample_starting(idx, lib_id)
 
             if verbose:
-                print(f"\n  ┌─ [{idx}/{n_samples}]  {lib_id}")
-                print(f"  │   Output: {sample_outdir}")
-                # Show site/age/type from metadata if available
-                meta_parts = []
-                if sample.get("site_name"):
-                    meta_parts.append(sample["site_name"])
-                if sample.get("country"):
-                    meta_parts.append(sample["country"])
-                if sample.get("age_BP"):
-                    meta_parts.append(f"{int(float(sample['age_BP'])):,} BP")
-                if meta_parts:
-                    print(f"  │   Site:   {', '.join(meta_parts)}")
-                print("  │", flush=True)
+                # atomic_print: holds the same lock the background footer-redraw
+                # thread needs before it can run _draw_footer() (including a
+                # resize's scroll-push) -- without it, that push can land its
+                # blank lines physically between two of these print() calls,
+                # looking like the info between them (e.g. Site:) went missing
+                # even though nothing was actually erased. See atomic_print's
+                # own docstring for the full 2026-07-21 finding.
+                with display.atomic_print():
+                    print(f"\n  ┌─ [{idx}/{n_samples}]  {lib_id}")
+                    print(f"  │   Output: {sample_outdir}")
+                    # Show site/age/type from metadata if available
+                    meta_parts = []
+                    if sample.get("site_name"):
+                        meta_parts.append(sample["site_name"])
+                    if sample.get("country"):
+                        meta_parts.append(sample["country"])
+                    if sample.get("age_BP"):
+                        meta_parts.append(f"{int(float(sample['age_BP'])):,} BP")
+                    if meta_parts:
+                        print(f"  │   Site:   {', '.join(meta_parts)}")
+                    print("  │", flush=True)
 
             progress.set_status(lib_id, "running", started_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
             stats.start(lib_id)
@@ -1822,19 +1830,23 @@ def run_pipeline(
 
             display.sample_starting(idx, lib_id)
             if verbose:
-                print()
-                print(f"  ┌─ [{idx}/{n_samples}]  {lib_id}")
-                print(f"  │   Output: {sample_outdir}")
-                meta_parts = []
-                if sample.get("site_name"):
-                    meta_parts.append(sample["site_name"])
-                if sample.get("country"):
-                    meta_parts.append(sample["country"])
-                if sample.get("age_BP"):
-                    meta_parts.append(f"{int(float(sample['age_BP'])):,} BP")
-                if meta_parts:
-                    print(f"  │   Site:   {', '.join(meta_parts)}")
-                print("  │", flush=True)
+                # atomic_print: see the shared-DB path above for the full
+                # 2026-07-21 finding this guards against (a footer resize's
+                # scroll-push racing these print() calls on a separate fd).
+                with display.atomic_print():
+                    print()
+                    print(f"  ┌─ [{idx}/{n_samples}]  {lib_id}")
+                    print(f"  │   Output: {sample_outdir}")
+                    meta_parts = []
+                    if sample.get("site_name"):
+                        meta_parts.append(sample["site_name"])
+                    if sample.get("country"):
+                        meta_parts.append(sample["country"])
+                    if sample.get("age_BP"):
+                        meta_parts.append(f"{int(float(sample['age_BP'])):,} BP")
+                    if meta_parts:
+                        print(f"  │   Site:   {', '.join(meta_parts)}")
+                    print("  │", flush=True)
 
             progress.set_status(lib_id, "running", outdir=str(sample_outdir),
                                 started_at=time.strftime("%Y-%m-%dT%H:%M:%S"))

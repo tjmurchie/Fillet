@@ -13,6 +13,7 @@ from fillet.align import (
     _open_text,
     _run,
     _combine_chunks,
+    _is_milestone_chunk,
     _query_fingerprint,
     count_fasta_records,
     iter_fasta_chunks,
@@ -173,6 +174,73 @@ def test_run_chunked_blast_basic(tmp_path):
             )
     assert result.chunks_done == 1
     assert out.exists()
+
+
+# ── _is_milestone_chunk (2026-07-21: sparse scrolling-print reduction) ───────
+
+class TestIsMilestoneChunk:
+    def test_small_chunk_counts_print_every_chunk(self):
+        """8 or fewer chunks -- no flooding risk, so every chunk is a milestone."""
+        for total in (1, 2, 5, 8):
+            for idx in range(1, total + 1):
+                assert _is_milestone_chunk(idx, total), f"idx={idx} total={total}"
+
+    def test_twenty_chunks_matches_tylers_example(self):
+        """Tyler's own example: 5/20, 10/20, 15/20, 20/20 -- plus chunk 1."""
+        milestones = [i for i in range(1, 21) if _is_milestone_chunk(i, 20)]
+        assert milestones == [1, 5, 10, 15, 20]
+
+    def test_large_chunk_count_is_sparse(self):
+        """A 200-chunk run (e.g. hundreds of samples) must not print every chunk."""
+        milestones = [i for i in range(1, 201) if _is_milestone_chunk(i, 200)]
+        assert len(milestones) <= 6
+        assert milestones[0] == 1
+        assert milestones[-1] == 200
+
+    def test_first_and_last_always_milestones(self):
+        for total in (9, 17, 33, 137):
+            assert _is_milestone_chunk(1, total)
+            assert _is_milestone_chunk(total, total)
+
+
+# ── run_chunked_alignment — chunk-level footer callback + sparse print ───────
+
+def test_stage_callback_fires_every_chunk_scrolling_print_is_sparse(tmp_path, capsys):
+    """2026-07-21 fix: chunk-level detail (elapsed/pct/ETA) goes to the footer
+    via stage_callback on EVERY chunk, while the scrolling "finished chunk"
+    print is now sparse (milestones only) -- confirms both halves of the fix
+    together: a 12-chunk run calls stage_callback 12 times but only prints
+    the scrolling line for milestone chunks (1, 3, 6, 9, 12)."""
+    q = tmp_path / "q.fa"
+    q.write_text("".join(f">r{i}\nACGTACGT\n" for i in range(12)))
+    out = tmp_path / "results.tsv"
+
+    def fake_check_call(cmd, **kwargs):
+        tmp = Path(cmd[cmd.index("-out") + 1])
+        tmp.write_text("r\tref\t99\t8\t0\t0\t1\t8\t1\t8\t1e-5\t20\t1\tSome taxon\n", encoding="utf-8")
+
+    callback_calls = []
+    with patch("fillet.align.shutil.which", return_value="/usr/bin/blastn"):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            result = run_chunked_alignment(
+                aligner="blast", query=q, output=out, workdir=tmp_path,
+                blast_db="/db/nt", verbose=True, chunk_size=1,
+                stage_callback=callback_calls.append,
+            )
+
+    assert result.chunks_done == 12
+    assert len(callback_calls) == 12, "stage_callback must fire on every chunk for the live footer"
+    assert "chunk 1/12" in callback_calls[0]
+    assert "chunk 12/12" in callback_calls[-1]
+    assert "%" in callback_calls[0] and "ETA" in callback_calls[0]
+
+    out_text = capsys.readouterr().out
+    printed_chunks = [
+        line for line in out_text.splitlines() if line.startswith("[Fillet align] finished chunk")
+    ]
+    assert len(printed_chunks) == 5, f"expected milestones only (1,3,6,9,12), got: {printed_chunks}"
+    assert "finished chunk 1/12" in printed_chunks[0]
+    assert "finished chunk 12/12" in printed_chunks[-1]
 
 
 # ── run_chunked_alignment — LAST MAF path ────────────────────────────────────
