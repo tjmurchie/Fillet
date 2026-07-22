@@ -4810,6 +4810,31 @@ def _build_one_chunk(
             index_path=nt_index_path,
             taxon_kingdoms=taxon_kingdoms,
         )
+        # XR_/XM_ safety net (2026-07-21 audit finding, closed): select_accessions_by_tier's
+        # per-kingdom predicted_cap=0 already excludes XR_/XM_ predicted transcripts for
+        # every NAMED kingdom -- but a taxon whose kingdom lookup resolves to "unknown"
+        # (get_kingdom_ref_config falls back to the raw ref_mode's own predicted_cap,
+        # nonzero for e.g. "full") or a build where taxon_kingdoms is None/incomplete
+        # (extract_sequences_tier_sorted then uses the raw ref_mode config for EVERY
+        # taxon) could still let predicted transcripts into a chunk -- and unlike the
+        # non-chunked path (metagenome.py), this chunked path never called
+        # curate_extracted_fasta(filter_xr=True) at all. Reuse that same, already-tested
+        # removal logic here rather than reimplementing it -- min_length=0/
+        # max_n_fraction=1.0/deduplicate=False keep this call XR/XM-removal-only so it
+        # doesn't duplicate/conflict with filter_reference_sequences and
+        # _dedup_fasta_by_similarity immediately below.
+        if n_seqs > 0:
+            _xr_stats = curate_extracted_fasta(
+                chunk.fasta_path, min_length=0, max_n_fraction=1.0,
+                deduplicate=False, filter_xr=True, verbose=False,
+            )
+            n_seqs = _xr_stats["n_out"]
+            if verbose and _xr_stats.get("n_removed_xr", 0) > 0:
+                log.info(
+                    "Chunk %s: removed %d predicted (XR_/XM_) sequence(s) that "
+                    "bypassed the per-kingdom tier cap.",
+                    chunk.chunk_id, _xr_stats["n_removed_xr"],
+                )
         # Phase C quality filters: N-content, adapter contamination, low-complexity.
         # Applied after extraction (streaming, low-memory safe for large chunks).
         if n_seqs > 0:

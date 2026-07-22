@@ -2136,6 +2136,86 @@ class TestDarkTaxidPipeline:
         assert "chunk_1" in content
         assert "chunk_2" in content
 
+
+class TestChunkedBuildStripsPredictedTranscripts:
+    """2026-07-21 audit finding, closed: select_accessions_by_tier's per-kingdom
+    predicted_cap=0 excludes XR_/XM_ for every NAMED kingdom, but a taxon whose
+    kingdom lookup resolves to "unknown" (falls back to the raw ref_mode's own
+    predicted_cap, nonzero for e.g. "full") -- or a build where taxon_kingdoms
+    is None/incomplete -- could still let predicted transcripts into a chunk.
+    Unlike the non-chunked path (metagenome.py), _build_one_chunk never called
+    curate_extracted_fasta(filter_xr=True) at all. This tests the fix: a
+    safety-net XR/XM removal pass now always runs on the chunk's extracted
+    FASTA regardless of how a predicted sequence got in."""
+
+    def _chunk(self, tmp_path, chunk_id="chunk_xr"):
+        from fillet.builddb import ChunkSpec
+        db_prefix = tmp_path / "chunks" / chunk_id / chunk_id
+        fasta_path = tmp_path / "chunks" / chunk_id / f"{chunk_id}.fa"
+        fasta_path.parent.mkdir(parents=True, exist_ok=True)
+        return ChunkSpec(chunk_id=chunk_id, root_taxid="1", taxids={"9999"},
+                          db_prefix=db_prefix, fasta_path=fasta_path), fasta_path
+
+    def test_leaked_xr_sequence_is_stripped_from_chunk_fasta(self, tmp_path):
+        """Simulates a predicted transcript that bypassed the per-kingdom tier
+        cap (e.g. via an "unknown" kingdom fallback) landing in the chunk's
+        extracted FASTA -- confirms the new safety net removes it while
+        keeping the legitimate sequence."""
+        chunk, fasta_path = self._chunk(tmp_path)
+        fasta_path.write_text(
+            ">XM_026400221.1|taxid:9999\nACGTACGTACGT\n"
+            ">NC_059785.1|taxid:9999\nACGTACGTACGTACGTACGTACGT\n",
+            encoding="utf-8",
+        )
+        with patch("fillet.builddb.extract_sequences_tier_sorted",
+                   return_value=(2, {})), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_out": 2, "n_removed": 0}), \
+             patch("fillet.builddb.build_last_db"):
+            result = _build_one_chunk(
+                chunk, blast_db_dir=str(tmp_path), threads_per_chunk=1,
+                verbose=False, ref_mode="full", dedup_similarity=1.0,
+            )
+        content = fasta_path.read_text(encoding="utf-8")
+        assert "XM_026400221.1" not in content, "leaked predicted transcript must be stripped"
+        assert "NC_059785.1" in content, "legitimate sequence must survive the safety net"
+        assert result["status"] == "built"
+
+    def test_no_predicted_sequences_leaves_chunk_untouched(self, tmp_path):
+        """The safety net must not remove legitimate non-predicted sequences
+        when nothing leaked through."""
+        chunk, fasta_path = self._chunk(tmp_path, chunk_id="chunk_clean")
+        fasta_path.write_text(
+            ">NC_059785.1|taxid:9999\nACGTACGTACGTACGTACGTACGT\n",
+            encoding="utf-8",
+        )
+        with patch("fillet.builddb.extract_sequences_tier_sorted",
+                   return_value=(1, {})), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_out": 1, "n_removed": 0}), \
+             patch("fillet.builddb.build_last_db"):
+            _build_one_chunk(
+                chunk, blast_db_dir=str(tmp_path), threads_per_chunk=1,
+                verbose=False, ref_mode="full", dedup_similarity=1.0,
+            )
+        content = fasta_path.read_text(encoding="utf-8")
+        assert "NC_059785.1" in content
+
+    def test_safety_net_skipped_when_extraction_yields_zero_sequences(self, tmp_path):
+        """No wasted work / no crash when the chunk is already empty."""
+        chunk, fasta_path = self._chunk(tmp_path, chunk_id="chunk_empty")
+        fasta_path.write_text("", encoding="utf-8")
+        with patch("fillet.builddb.extract_sequences_tier_sorted",
+                   return_value=(0, {})), \
+             patch("fillet.builddb.curate_extracted_fasta") as mock_curate, \
+             patch("fillet.builddb.build_last_db"):
+            result = _build_one_chunk(
+                chunk, blast_db_dir=str(tmp_path), threads_per_chunk=1,
+                verbose=False, ref_mode="full", dedup_similarity=1.0,
+            )
+        mock_curate.assert_not_called()
+        assert result["status"] == "empty"
+
     def test_build_one_chunk_returns_dark_taxids(self, tmp_path):
         """_build_one_chunk with mocked extract_sequences_tier_sorted includes dark_taxids."""
         # Create a minimal chunk with a temp db_prefix

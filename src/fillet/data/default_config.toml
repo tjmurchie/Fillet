@@ -89,7 +89,6 @@ hit_diversity_min_orders = 1
 # far down the tree Fillet descends before returning a stable ancestor.
 min_node_posterior = 0.65
 min_posterior_margin = 0.10
-min_best_hit_support = 0.03
 max_entropy_for_species = 1.80
 max_entropy_for_genus = 2.20
 max_entropy_for_family = 3.00

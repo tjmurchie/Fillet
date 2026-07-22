@@ -76,6 +76,44 @@ class TestBuildCmdIsValidMetagenomeInvocation:
         assert args.blast_db_dir == "/tmp/nt_blast_dir"
 
 
+class TestMinBitscoreAndMinNodePosteriorAreEmitted:
+    """2026-07-21 audit finding, fixed: the 'Min bitscore' and 'Min node
+    posterior' spin boxes on the RELIC-LCA Settings tab were built and
+    pre-filled with real default values, but _build_cmd() never read
+    .value() from either -- a user editing those two fields had their edit
+    silently discarded, with no error and no indication the flag was never
+    emitted. Confirmed via the same build_parser().parse_args() validation
+    style as the rest of this file."""
+
+    def test_min_bitscore_default_value_is_emitted(self):
+        dlg = _configured_dialog()
+        cmd = dlg._build_cmd()
+        assert "--min-bitscore" in cmd
+        args = build_parser().parse_args(cmd[1:])
+        assert args.min_bitscore == pytest.approx(40.0)
+
+    def test_min_bitscore_edited_value_is_emitted(self):
+        dlg = _configured_dialog()
+        dlg._min_bitscore.setValue(55.0)
+        cmd = dlg._build_cmd()
+        args = build_parser().parse_args(cmd[1:])
+        assert args.min_bitscore == pytest.approx(55.0)
+
+    def test_min_node_posterior_default_value_is_emitted(self):
+        dlg = _configured_dialog()
+        cmd = dlg._build_cmd()
+        assert "--min-node-posterior" in cmd
+        args = build_parser().parse_args(cmd[1:])
+        assert args.min_node_posterior == pytest.approx(0.65)
+
+    def test_min_node_posterior_edited_value_is_emitted(self):
+        dlg = _configured_dialog()
+        dlg._min_posterior.setValue(0.80)
+        cmd = dlg._build_cmd()
+        args = build_parser().parse_args(cmd[1:])
+        assert args.min_node_posterior == pytest.approx(0.80)
+
+
 class TestMultiFileInputValidation:
     def test_multiple_inputs_produce_empty_command_not_a_broken_one(self):
         dlg = _configured_dialog(input_text="/tmp/a.fastq\n/tmp/b.fastq")

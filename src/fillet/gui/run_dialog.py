@@ -537,11 +537,13 @@ class RunAnalysisDialog(QDialog):
         if not self._dedup_check.isChecked():
             cmd += ["--no-dedup"]
         cmd += ["--threads", str(self._threads.value())]
+        cmd += ["--min-bitscore", str(self._min_bitscore.value())]
         cmd += ["--top-bitscore-fraction", str(self._top_bs_frac.value())]
         cmd += ["--min-aln-len", str(self._min_aln_len.value())]
         cmd += ["--min-pident", str(self._min_pident.value())]
         cmd += ["--em-iterations", str(self._em_iterations.value())]
         cmd += ["--damage-mode", self._damage_mode.currentData()]
+        cmd += ["--min-node-posterior", str(self._min_posterior.value())]
         return cmd
 
     def _show_command(self) -> None:
