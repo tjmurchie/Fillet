@@ -33,8 +33,8 @@ dependencies = []
 [project.optional-dependencies]
 xlsx = ["openpyxl>=3.1"]
 gui = ["qtpy>=2.4", "PyQt6>=6.4", "scikit-learn>=1.3", "scipy>=1.11", "numpy>=1.24", "matplotlib>=3.7"]
-test = ["pytest>=7"]
-dev = ["pytest>=7", "openpyxl>=3.1"]
+test = ["pytest>=7", "pyte>=0.8"]
+dev = ["pytest>=7", "openpyxl>=3.1", "pyte>=0.8"]
 
 [project.scripts]
 fillet = "fillet.cli:main"

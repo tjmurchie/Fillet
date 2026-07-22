@@ -60,20 +60,36 @@ _RESIZE_CONFIRM_TICKS = 3
 # debounce alone had "confirmed" it.
 _RESIZE_SETTLE_SEC = 1.0
 # Consecutive ticks the raw physical terminal size may disagree with our committed
-# geometry before we treat it as a genuine, SUSTAINED resize/oscillation (as
-# opposed to a one-off bad read) and defensively re-assert a scroll region to keep
-# ordinary log output confined. A single deviating tick flanked by the committed
-# size is the classic transient/flaky ioctl read and must stay ignored (see
-# test_one_off_bad_read_is_ignored); two-or-more deviating ticks in a row -- even
-# if the deviating SIZE differs every tick, i.e. a true monitor-switch oscillation
-# that never holds one size long enough for _RESIZE_CONFIRM_TICKS to confirm -- is
-# a real physical resize whose terminal-dropped scroll region must be defended, or
-# unconfined log output scrolls footer content into scrollback (the "ghost footer"
-# defect). This is deliberately DECOUPLED from _RESIZE_CONFIRM_TICKS: confirming a
-# new committed geometry (and repainting the footer there) still requires the full
-# tick-count + settle-time debounce; this shorter threshold only governs the
-# passive, geometry-preserving scroll-region defense, which never moves the footer.
-_RESIZE_PROTECT_TICKS = 2
+# geometry before we defensively re-assert a scroll region to keep ordinary log
+# output confined.
+#
+# Previously 2: the reasoning was that a single deviating tick "flanked by the
+# committed size" is a transient/flaky ioctl read that must stay ignored (see
+# test_one_off_bad_read_is_ignored, which governs the COMMITTED-geometry debounce,
+# not this one). That reasoning does not hold for the scroll-region defense: by
+# the time _draw_footer() ever sees size_changed True, _terminal_size() has
+# already filtered out actual read failures via _had_real_size (see its
+# docstring) -- what remains is always a REAL size the terminal itself just
+# reported, and real terminals (confirmed live and via the pyte repro harness)
+# drop their DECSTBM scroll region THE INSTANT they physically resize, whether or
+# not that new size ends up holding for a second tick. A one-tick blip that
+# reverts immediately still genuinely dropped the region for that one tick --
+# there is nothing "flaky" about it to wait out. Leaving 1 full tick of every
+# single resize undefended (live-reported 2026-07-22: rapid monitor-switch bursts
+# reproduced via a pyte-driven harness -- scenario_D_log_order.py under
+# /tmp/fillet_tui_repro/ -- showed LOG lines landing physically out of order in
+# scrollback/screen whenever a log line was emitted during that exact undefended
+# first tick, because the newline scrolled the full, unconfined physical screen
+# instead of the confined log region) is the root cause this constant now closes.
+# _assert_protective_region() is passive and idempotent -- it never touches
+# committed geometry, never repaints the footer, and clamps to whatever size(s)
+# have actually been seen -- so firing it on tick 1 as well costs nothing even in
+# the case where the deviation really was a one-off blip that reverts next tick.
+# This remains deliberately DECOUPLED from _RESIZE_CONFIRM_TICKS: confirming a new
+# committed geometry (and repainting the footer there) still requires the full
+# tick-count + settle-time debounce; this threshold only governs the passive
+# scroll-region defense.
+_RESIZE_PROTECT_TICKS = 1
 # Below this row count, a terminal-size reading is treated as untrustworthy for
 # establishing footer geometry, even when the OS query itself succeeds -- see
 # _terminal_size()'s docstring. Covers `screen`'s own small pre-attach default
@@ -2958,9 +2974,33 @@ class LiveBatchDisplay:
         # to an external `tee` command (which makes isatty() return False on the
         # pipe end, breaking scroll-region mode).  Falls back to the real stdout
         # if /dev/tty cannot be opened (CI, batch job, true non-TTY run).
+        #
+        # buffering=64KiB (rather than the default) is deliberate: Python opens a
+        # TTY path in text mode with line_buffering=True by default (confirmed via
+        # a real pty -- a plain `open(path, "w")` flushes on every embedded "\n",
+        # independent of any explicit .flush() call). A confirmed resize's
+        # just_resized handling in _draw_footer() writes a burst of escape
+        # sequences that includes a `for _ in range(FOOTER_HEIGHT): write("\n")`
+        # loop -- under line buffering, each of those newlines is its own flush,
+        # i.e. its own write() syscall, splitting one logical "frame" into many
+        # separate writes to the SAME physical terminal that ordinary log output
+        # (this process's own stdout, and any subprocess's inherited stdout) is
+        # ALSO concurrently writing to via a different fd, with no OS-level
+        # ordering guarantee between the two (the two-fd race already
+        # acknowledged, narrowly, in the diagnostic-note-ordering comment further
+        # down). Every one of those extra flush points is an extra window for a
+        # concurrent log line to land physically interleaved mid-burst -- live-
+        # reported (2026-07-22, quick monitor-switch reattaches) as an orphaned
+        # progress-bar fragment, detached from its own label, baked into the
+        # scrolled-back log with gaps around it. Forcing a real block buffer
+        # means the whole burst accumulates in userspace and reaches the kernel
+        # in as few writes as this method's own explicit .flush() calls allow
+        # (already present at every point content must actually become visible),
+        # not on every embedded newline -- narrowing, though per the two-fd
+        # structure not fully eliminating, that window.
         _dev_tty = None
         try:
-            _dev_tty = open("/dev/tty", "w")  # noqa: WPS515
+            _dev_tty = open("/dev/tty", "w", buffering=1 << 16)  # noqa: WPS515
         except OSError:
             pass
 
@@ -3036,9 +3076,28 @@ class LiveBatchDisplay:
         # _min_unstable_rows is the smallest physical height seen during the current
         # instability run, so the defensive region can be clamped to fit every size
         # the terminal is bouncing between.
+        #
+        # _last_protect_bottom tracks the bottom margin the LAST protective assert
+        # actually used (0 = none asserted yet this instability run). A sustained
+        # oscillation that dips to a small size and later grows back tall again
+        # keeps _min_unstable_rows clamped to the smallest dip (by design -- the
+        # terminal could revisit that size at any tick), which means the protective
+        # bottom margin can shrink from one assert to the next even while nothing
+        # has repainted the rows that fall out of the newly-smaller region. Left
+        # alone, whatever was last physically written to those now-excluded rows
+        # (an earlier log line, or the frozen footer's last-good frame) just sits
+        # there stale -- and since a raster top-to-bottom read of the screen sees
+        # the smaller region's freshly-scrolled content ABOVE those stale leftover
+        # rows, it looks exactly like log lines rendering out of chronological
+        # order (confirmed via the pyte repro harness's scenario_D_log_order.py:
+        # LOG lines from ticks after a shrink appeared, in screen/history order,
+        # before older LOG lines physically stuck below the new margin). Recorded
+        # so _assert_protective_region() can blank precisely the newly-excluded
+        # band on a further shrink, rather than leaving it stale.
         self._last_raw_size: Optional[Tuple[int, int]] = None
         self._unstable_ticks: int = 0
         self._min_unstable_rows: int = 0
+        self._last_protect_bottom: int = 0
         # True once _terminal_size() has obtained an actual tty/stdout reading at
         # least once THIS call; see _terminal_size()'s docstring. Defaults True so
         # tests that monkeypatch _terminal_size() wholesale (bypassing the real
@@ -3556,6 +3615,20 @@ class LiveBatchDisplay:
         only confines log output. It never emits the bare "\\033[r" unrestrict that
         marks the full resize-clear path, so it introduces no scroll-region churn of
         the kind a single flaky read is required to avoid.
+
+        One exception to "never repaints anything": if this call's bottom margin is
+        SMALLER than the last protective assert's (self._last_protect_bottom) -- a
+        sustained flap that dipped further than it had before -- the band of rows
+        between the new, smaller bottom and the old one is blanked. Those rows just
+        fell out of the confined region; whatever was last physically written there
+        (an earlier log line still mid-scroll-away, or the footer's frozen last-good
+        frame) would otherwise sit there stale while a fresh, smaller region scrolls
+        NEW content above it -- which reads, top-to-bottom, as later content
+        appearing before older content still stuck below (confirmed via the pyte
+        repro harness: scenario_D_log_order.py's LOG-sequence check). Blanking is
+        limited to exactly that newly-excluded band, not the whole footer zone, so a
+        flap that keeps re-confirming the SAME protective bottom causes no repeated
+        churn here.
         """
         committed_bottom = self._scroll_bottom or (rows - FOOTER_HEIGHT)
         min_rows = self._min_unstable_rows or rows
@@ -3563,6 +3636,11 @@ class LiveBatchDisplay:
         # Never exceed the current physical screen, and keep a sane floor.
         protect_bottom = max(10, min(protect_bottom, rows - FOOTER_HEIGHT))
         self._tty_out.write(f"\033[1;{protect_bottom}r")
+        old_bound = self._last_protect_bottom or committed_bottom
+        if protect_bottom < old_bound:
+            for row in range(protect_bottom + 1, old_bound + 1):
+                self._tty_out.write(f"\033[{row};1H\033[2K")
+        self._last_protect_bottom = protect_bottom
         self._tty_out.write(f"\033[{protect_bottom};1H")
         self._tty_out.flush()
 
@@ -3630,6 +3708,7 @@ class LiveBatchDisplay:
             self._pending_count = 0
             self._unstable_ticks = 0
             self._min_unstable_rows = 0
+            self._last_protect_bottom = 0
 
         # On first call or terminal resize: re-establish scroll region and force full redraw.
         #
@@ -3720,7 +3799,50 @@ class LiveBatchDisplay:
             self._scroll_bottom = scroll_bottom
             self._last_w = w
             self._last_lines = []
+            # A confirmed resize fully re-establishes geometry from scratch below
+            # (drop region, scroll everything into history, blank the new footer
+            # rows) -- any protective-region bookkeeping from the oscillation that
+            # led up to this confirm no longer applies to the new committed state.
+            self._last_protect_bottom = 0
             self._tty_out.write("\033[r")
+            # Column-width counterpart to the row-clearing below: \033[2K only
+            # erases "the entire line" as WIDE as the terminal itself currently
+            # believes a line to be. The wave panel's row-construction (_wave_grid)
+            # advances its own column bookkeeping by each glyph's *assumed* width
+            # (2 for the astral-plane fish/bird/boat emoji -- see `obj_w`/`c.cols`
+            # above) so the row it hands back is exactly _WAVE_W columns by
+            # Fillet's own accounting. But _WAVE_DISABLED's docstring already
+            # documents that GNU screen, across many still-common versions, can
+            # render these SAME glyphs as 1 column wide instead of 2 -- so a row
+            # built to Fillet's width assumption can render narrower than that on
+            # an affected terminal/multiplexer, AND can desync that terminal's own
+            # notion of "how wide is this line" (used to interpret \033[2K) after
+            # enough ticks of drift. (Checked whether `pyte` reproduces this
+            # directly: it does not -- pyte's Screen.draw() is itself wcwidth-aware
+            # and advances the cursor by 2 columns for these glyphs exactly as
+            # Fillet assumes, so a single-buffer, standards-compliant emulator
+            # can't stand in for the specific incomplete-UTF-8-handling bug
+            # `_WAVE_DISABLED` documents for GNU screen; that bug is a property of
+            # the external multiplexer, not something reproducible here.) Either
+            # failure means \033[2K can fall short of the terminal's real right edge,
+            # leaving an OLDER (wider) frame's glyphs sitting past wherever that
+            # erase actually reached -- live-reported as stale bird/fish/wave
+            # decoration surviving past the new, narrower width after a shrink.
+            # A literal run of space CHARACTERS, sized to the wider of the old/new
+            # committed width and written with autowrap disabled (so an over-wide
+            # run can't spill onto the next row if the terminal is already the
+            # narrower size), physically overwrites that territory regardless of
+            # how the terminal's own erase semantics or column bookkeeping
+            # interpreted the resize -- the same "don't trust modeling what
+            # `screen` did internally" guarantee the row-clearing below already
+            # relies on, extended from rows to columns. Emitted as writes separate
+            # from each bare "\033[2K" (rather than appended to the same string) so
+            # the clear step's own signature -- asserted on by the resize-debounce
+            # tests -- is unchanged.
+            hard_blank_w = max(old_w, w)
+            hard_blank = " " * hard_blank_w
+            if hard_blank_w > 0:
+                self._tty_out.write("\033[?7l")
             # The scroll below preserves EVERYTHING currently on screen into real
             # scrollback -- including the OLD footer's own last-rendered frame
             # (progress bars, wave glyphs, RAM/CPU line), which would then look like
@@ -3733,6 +3855,8 @@ class LiveBatchDisplay:
             if old_bottom > 0:
                 for row in range(old_bottom + 1, old_bottom + FOOTER_HEIGHT + 1):
                     self._tty_out.write(f"\033[{row};1H\033[2K")
+                    if hard_blank_w > 0:
+                        self._tty_out.write(hard_blank)
             self._tty_out.write(f"\033[{rows};1H")
             for _ in range(FOOTER_HEIGHT):
                 self._tty_out.write("\n")
@@ -3746,6 +3870,10 @@ class LiveBatchDisplay:
             # on modeling what `screen` did internally.
             for row in range(scroll_bottom + 1, rows + 1):
                 self._tty_out.write(f"\033[{row};1H\033[2K")
+                if hard_blank_w > 0:
+                    self._tty_out.write(hard_blank)
+            if hard_blank_w > 0:
+                self._tty_out.write("\033[?7h")
             self._tty_out.write(f"\033[1;{scroll_bottom}r")
             self._tty_out.write(f"\033[{scroll_bottom};1H")
             # Flush + THEN print the diagnostic note -- not the other way around.

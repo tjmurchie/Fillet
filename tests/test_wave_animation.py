@@ -2,7 +2,12 @@
 their food-web interactions (bird snatches surface fish; breaching shark/dolphin
 snatches the low bird).  Birds fly in the top sky row and never touch the water."""
 
+import os
+import pty
 import re
+import select
+
+import pytest
 
 import fillet.batch_display as bd
 
@@ -2021,7 +2026,382 @@ class TestFooterResizeSettleTime:
         )
 
 
-class TestFooterOscillationScrollRegionDefense:
+class TestFooterResizeColumnHardBlank:
+    """Live-reported (Phase 11 / Patagonia run, 2026-07-22): a resize that only
+    changes WIDTH (206x58 -> 174x58, height unchanged -- "[tui] terminal resized:
+    206x58 -> 174x58") left stale wave-panel glyphs from the wider pre-resize
+    frame visible past the new, narrower width, on the same footer rows (Phase,
+    Stage bar, Total bar, RAM/CPU line). This happened on a process running code
+    that already includes the row-based ghosting fix (commit b2baa77) and the
+    full-row-clear-on-confirm behavior covered above
+    (test_confirmed_resize_forces_a_full_row_clear_not_an_incremental_patch) --
+    a DIFFERENT, column-scoped gap: every erase in the just_resized block is a
+    bare `\033[2K`, which only erases "the entire line" as WIDE as the terminal
+    itself currently believes a line to be. `_WAVE_DISABLED`'s docstring already
+    documents that GNU screen, across many still-common versions, can misjudge
+    these exact astral-plane fish/bird/boat emoji as 1 column wide instead of
+    the 2 Fillet's own layout math assumes (`col += obj_w` in _wave_grid) --
+    which can desync the terminal's own notion of a line's width after enough
+    ticks of drift, so a bare `\033[2K` is not a reliable guarantee of reaching
+    the real right edge. (Checked whether pyte reproduces this directly: it does
+    not -- pyte's Screen.draw() is itself wcwidth-aware and advances the cursor
+    by 2 columns for these glyphs exactly as Fillet assumes, so it doesn't have
+    the specific incomplete-UTF-8-handling bug `_WAVE_DISABLED` documents for
+    GNU screen; that bug is a property of the external multiplexer, not
+    reproducible in a standards-compliant single-buffer emulator.)
+
+    Fix: physically overwrite every footer row with literal space characters
+    spanning the wider of the old/new committed width, with autowrap disabled
+    (so an over-wide run can't spill onto the next row if the terminal is
+    already the narrower size) -- the same "don't trust modeling what `screen`
+    did internally" guarantee the row-clearing already relies on, extended
+    from rows to columns."""
+
+    def _make_disp(self, tmp_path):
+        from fillet.batch_display import LiveBatchDisplay
+
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        writes: list = []
+        disp._tty_out = type("FakeTTY", (), {
+            "write": lambda self, s: writes.append(s),
+            "flush": lambda self: None,
+        })()
+        return disp, writes
+
+    def test_width_only_shrink_hard_blanks_every_footer_row_to_the_old_width(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
+        from fillet.batch_display import FOOTER_HEIGHT
+
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (206, 58))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 50   # 58 - FOOTER_HEIGHT(8)
+        assert disp._last_w == 206
+
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (174, 58))
+        disp._draw_footer()   # 1st sighting -- debounced, no paint
+        disp._draw_footer()   # 2nd sighting -- debounced, no paint
+        writes.clear()
+        disp._draw_footer()   # 3rd sighting -- confirmed this tick
+        assert disp._scroll_bottom == 50, "height is unchanged by a width-only resize"
+        assert disp._last_w == 174
+
+        hard_blank = " " * 206   # max(old_w=206, new_w=174)
+        hard_blanks = [w for w in writes if w == hard_blank]
+        # The old-footer-rows loop and the new-footer-rows loop cover the SAME
+        # physical rows on a width-only resize (height unchanged, so
+        # old_bottom == scroll_bottom) -- both loops fire once per footer row.
+        assert len(hard_blanks) == FOOTER_HEIGHT * 2, (
+            f"expected {FOOTER_HEIGHT * 2} literal 206-column hard-blank writes "
+            f"(one per footer row, per loop): got {len(hard_blanks)} -- stale "
+            f"content past the new width has no guaranteed physical overwrite: "
+            f"{writes!r}"
+        )
+        assert "\033[?7l" in writes, "autowrap must be disabled before the over-wide hard-blank writes"
+        assert "\033[?7h" in writes, "autowrap must be restored after the hard-blank writes"
+        blank_indices = [i for i, w in enumerate(writes) if w == hard_blank]
+        lo = writes.index("\033[?7l")
+        hi = writes.index("\033[?7h")
+        assert lo < min(blank_indices), "autowrap must be disabled before the first hard-blank write"
+        assert max(blank_indices) < hi, "autowrap must still be disabled for the last hard-blank write"
+
+    def test_grow_resize_also_hard_blanks_using_the_new_wider_width(self, tmp_path, monkeypatch):
+        """A grow (old_w < w) has no OLD wider content to hide, but the hard-blank
+        must still size itself to the (now-larger) new width rather than skip
+        itself or use a stale width -- covers the max(old_w, w) branch where
+        w, not old_w, is the wider side."""
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
+        from fillet.batch_display import FOOTER_HEIGHT
+
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (150, 40))
+        disp._draw_footer()
+        disp._draw_footer()
+        writes.clear()
+        disp._draw_footer()
+        assert disp._last_w == 150
+
+        hard_blank = " " * 150   # max(old_w=100, new_w=150) == 150
+        hard_blanks = [w for w in writes if w == hard_blank]
+        assert len(hard_blanks) == FOOTER_HEIGHT * 2
+
+    def test_no_resize_never_emits_hard_blank_or_touches_autowrap(self, tmp_path, monkeypatch):
+        """Steady-state ticks (no resize at all) must not pay the hard-blank
+        cost or touch autowrap -- both are scoped to the just_resized branch."""
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+
+        writes.clear()
+        disp._draw_footer()   # identical size again -- steady state, not a resize
+        assert not any(w == "\033[?7l" for w in writes)
+        assert not any(w == "\033[?7h" for w in writes)
+
+
+class TestFooterResizeWriteAtomicity:
+    """Live-reported (2026-07-22, throwaway `tui_resize_test` run, quick monitor
+    reattaches -- width AND height changing together (174x58 -> 206x57), then
+    height alone shortly after (206x57 -> 206x58)): an orphaned progress-bar
+    fragment, disconnected from its own footer label, ended up baked into the
+    scrolled-back log region with gaps around it, on code that already includes
+    the column hard-blank fix above -- a distinct, more serious gap (real
+    footer CONTENT leaking, not just decoration).
+
+    Root cause: Python opens a TTY path in text mode with line_buffering=True
+    by default (confirmed via a real pty: a plain `open(path, "w")` flushes on
+    every embedded "\\n", independent of any explicit .flush() call) -- and
+    `__init__` opened `/dev/tty` with no `buffering=` override at all. A
+    confirmed resize's just_resized handling in _draw_footer() writes a burst
+    of escape sequences including `for _ in range(FOOTER_HEIGHT): write("\\n")`
+    -- under line buffering, each of those newlines is its own flush, i.e. its
+    own write() syscall to the SAME physical terminal that ordinary log output
+    (this process's stdout, and any subprocess's inherited stdout) is ALSO
+    concurrently writing to via a different fd, with no OS-level ordering
+    guarantee between the two. Every extra flush point is an extra window for
+    a concurrent log line to land physically interleaved mid-burst. Fix: open
+    with an explicit block buffer (buffering=1<<16) so the whole burst
+    accumulates in userspace and reaches the kernel only at this method's own
+    explicit .flush() calls (already present at every point content must
+    actually become visible), not on every embedded newline.
+
+    These tests drive a REAL pty pair, not the FakeTTY list-capture the other
+    resize tests in this file use -- a plain list of captured strings has no
+    concept of buffered-vs-flushed at all and can't distinguish this bug from
+    its fix."""
+
+    def _drain(self, master_fd):
+        chunks = []
+        while True:
+            r, _, _ = select.select([master_fd], [], [], 0.0)
+            if not r:
+                break
+            try:
+                chunks.append(os.read(master_fd, 65536))
+            except OSError:
+                break
+        return b"".join(chunks)
+
+    def test_constructor_does_not_open_dev_tty_line_buffered(self, tmp_path, monkeypatch):
+        """Exercises the REAL, unmodified __init__ (redirects only the "/dev/tty"
+        path to a real pty slave) rather than reimplementing the open() call --
+        a true regression test of the shipped constructor, not a restatement of
+        the fix's own chosen buffer size."""
+        from fillet.batch_display import LiveBatchDisplay
+
+        master_fd, slave_fd = pty.openpty()
+        slave_path = os.ttyname(slave_fd)
+        os.close(slave_fd)   # LiveBatchDisplay's own __init__ re-opens this path
+
+        real_open = open
+
+        def _fake_open(path, mode="r", *a, **kw):
+            if path == "/dev/tty":
+                return real_open(slave_path, mode, *a, **kw)
+            return real_open(path, mode, *a, **kw)
+
+        monkeypatch.setattr(bd, "open", _fake_open, raising=False)
+
+        disp = LiveBatchDisplay(n_samples=1, global_total=1, verbose=True)
+        try:
+            assert disp._owns_tty, "must have opened the redirected /dev/tty, not fallen back to stdout"
+            assert disp._tty_out.line_buffering is False, (
+                "must NOT be line-buffered -- a confirmed resize's own newline "
+                "push would otherwise leak bytes to the real terminal one "
+                "newline at a time, opening a window for concurrent log output "
+                "(this process's stdout, or a subprocess's inherited stdout) "
+                "to interleave mid-burst"
+            )
+        finally:
+            disp._tty_out.close()
+            os.close(master_fd)
+
+    def test_confirmed_resize_burst_does_not_leak_bytes_before_its_own_flush(self, tmp_path, monkeypatch):
+        """The concrete downstream property the buffering fix exists for: with
+        the code's own explicit .flush() calls suppressed (so any bytes that
+        DO reach the real terminal must have done so purely via the
+        underlying stream auto-flushing, not because of a controlled flush
+        point), a confirmed resize's write burst must not leak anything until
+        the suppressed flush is finally allowed to run."""
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
+        from fillet.batch_display import LiveBatchDisplay
+
+        master_fd, slave_fd = pty.openpty()
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        disp._tty_out = os.fdopen(slave_fd, "w", buffering=1 << 16)   # the fix's own buffering
+        try:
+            monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+            disp._draw_footer()
+            self._drain(master_fd)
+
+            # Suppress flush from BEFORE the pending debounce ticks start, not just
+            # before the confirming tick -- _assert_protective_region() legitimately
+            # calls .flush() of its own accord once _RESIZE_PROTECT_TICKS is reached
+            # (a real, separate, correct code path, unrelated to this fix), and that
+            # would otherwise flush the small amount buffered up to that point,
+            # making the "nothing leaks before flush" assertion pass trivially/by
+            # accident rather than actually exercising the confirmed-resize burst.
+            real_flush = disp._tty_out.flush
+            monkeypatch.setattr(disp._tty_out, "flush", lambda: None)
+
+            monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
+            disp._draw_footer()   # 1st sighting -- debounced, no paint
+            disp._draw_footer()   # 2nd sighting -- debounced, no paint (protective-region flush suppressed)
+            disp._draw_footer()   # 3rd sighting -- confirmed resize, full write burst
+            leaked = self._drain(master_fd)
+            assert leaked == b"", (
+                f"a block-buffered /dev/tty must not leak any bytes to the real "
+                f"terminal before an explicit flush -- got {leaked!r}"
+            )
+
+            real_flush()
+            settled = self._drain(master_fd)
+            assert settled != b"", "the buffered burst must still reach the terminal once flushed"
+        finally:
+            os.close(master_fd)
+
+    def test_default_line_buffered_tty_leaks_bytes_despite_suppressed_flush(self, tmp_path, monkeypatch):
+        """Characterizes the PRE-FIX behavior directly (Python's own default for
+        a tty path, not this codebase's logic) so it keeps failing -- i.e. this
+        test keeps DEMONSTRATING the leak -- if that default ever silently
+        changes upstream, which would mean the fix's buffering= override is no
+        longer doing anything."""
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
+        from fillet.batch_display import LiveBatchDisplay
+
+        master_fd, slave_fd = pty.openpty()
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        disp._tty_out = os.fdopen(slave_fd, "w")   # pre-fix default: line-buffered for a tty
+        try:
+            monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+            disp._draw_footer()
+            self._drain(master_fd)
+
+            monkeypatch.setattr(disp._tty_out, "flush", lambda: None)
+            monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 60))
+            disp._draw_footer()
+            disp._draw_footer()
+            disp._draw_footer()   # confirmed resize, full write burst
+            leaked = self._drain(master_fd)
+            assert leaked != b"", (
+                "expected the default line-buffered tty to leak bytes via its "
+                "own auto-flush-on-newline behavior, independent of the "
+                "(suppressed) explicit flush -- if this stops leaking, Python's "
+                "own tty-open default has changed and the fix's buffering= "
+                "override may no longer be necessary (but should stay, as a "
+                "harmless, explicit guarantee rather than an implicit default)"
+            )
+        finally:
+            os.close(master_fd)
+
+
+class TestFooterMultiResizeSequenceRowMath:
+    """Directly replays the literal reported sequence (2026-07-22, `tui_resize_test`
+    throwaway run): 174x58 -> 206x57 (width AND height changing together) -> 206x58
+    (height alone, in quick succession) -- through a DECSTBM-margin-aware terminal
+    emulator (`pyte`), to check the confirmed-resize block's ROW/COLUMN targeting
+    arithmetic itself (as opposed to the write-atomicity/buffering mechanism covered
+    above) for a genuine bug specific to this back-to-back width+height-then-height
+    pattern.
+
+    `pyte.Screen` models DECSTBM scroll margins (`set_margins`/`self.margins`), used
+    here to check that ordinary "log" writes and the footer's own writes land in
+    non-overlapping row ranges throughout the sequence -- something the FakeTTY
+    list-capture the other tests in this file use cannot check at all (it never
+    renders anything, just records the literal strings written). `pyte.Screen.resize()`
+    does NOT itself reset scroll margins on a dimension change (checked directly:
+    unlike a real terminal/`screen`, pyte leaves `self.margins` untouched across
+    `resize()`) -- so each simulated physical resize below explicitly also resets
+    pyte's margins, standing in for the real terminal/multiplexer's own well-
+    documented behavior of dropping DECSTBM on resize (see _RESIZE_PROTECT_TICKS'
+    and _RESIZE_SETTLE_SEC's docstrings elsewhere in this file)."""
+
+    def _resize_pyte(self, screen, w, h):
+        screen.resize(h, w)
+        screen.set_margins()  # model the real terminal's own margin-drop-on-resize
+
+    def test_width_and_height_together_then_height_alone_keeps_log_and_footer_separated(self, monkeypatch):
+        pyte = pytest.importorskip("pyte")
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
+        from fillet.batch_display import LiveBatchDisplay, FOOTER_HEIGHT
+
+        screen = pyte.Screen(174, 58)
+        stream = pyte.Stream(screen)
+
+        class ForwardingTTY:
+            def write(self, s):
+                stream.feed(s)
+
+            def flush(self):
+                pass
+
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp._is_tty = True
+        disp._tty_out = ForwardingTTY()
+
+        # Initial establishment at 174x58.
+        self._resize_pyte(screen, 174, 58)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (174, 58))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 50
+
+        stream.feed("Extracting tier-sorted references (this is the slow step) ...\r\n")
+
+        # Confirmed resize #1: width UP + height DOWN together (174x58 -> 206x57).
+        self._resize_pyte(screen, 206, 57)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (206, 57))
+        disp._draw_footer()   # 1st sighting
+        disp._draw_footer()   # 2nd sighting
+        disp._draw_footer()   # 3rd sighting -- confirmed
+        assert disp._scroll_bottom == 49
+        assert disp._last_w == 206
+
+        stream.feed("Building shared LAST database ...\r\n")
+
+        # Confirmed resize #2, in quick succession: height alone (206x57 -> 206x58).
+        self._resize_pyte(screen, 206, 58)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (206, 58))
+        disp._draw_footer()
+        disp._draw_footer()
+        disp._draw_footer()
+        assert disp._scroll_bottom == 50
+        assert disp._last_w == 206
+
+        log_region = range(1, disp._scroll_bottom + 1)              # rows 1-50
+        footer_region = range(disp._scroll_bottom + 1, 58 + 1)      # rows 51-58
+
+        display = screen.display
+        log_rows_with_footer_glyphs = []
+        for row_1indexed in footer_region:
+            text = display[row_1indexed - 1]
+            if "Extracting tier-sorted" in text or "Building shared LAST" in text:
+                log_rows_with_footer_glyphs.append(row_1indexed)
+        assert not log_rows_with_footer_glyphs, (
+            f"log lines must never end up inside the final footer's own rows: "
+            f"{log_rows_with_footer_glyphs}"
+        )
+
+        footer_glyphs_in_log = []
+        for row_1indexed in log_region:
+            text = display[row_1indexed - 1]
+            if "Stage" in text or "DB Build" in text or "Completed:" in text or "─" * 20 in text:
+                footer_glyphs_in_log.append(row_1indexed)
+        assert not footer_glyphs_in_log, (
+            f"footer content (labels or the separator bars) must never end up "
+            f"inside the final committed log region: {footer_glyphs_in_log}"
+        )
+
+        # The footer's own separator/label rows must actually be present exactly
+        # once each, in the footer's own final rows -- not missing, not duplicated
+        # elsewhere on screen.
+        footer_text = "\n".join(display[r - 1] for r in footer_region)
+        assert footer_text.count("Completed:") == 1
+        assert "Initializing" in footer_text or "Stage" in footer_text
     """Live-reported (2026-07): after switching monitors back-to-back a few times in
     quick succession, footer fragments ended up baked into `screen`'s scrollback
     history. Root cause: every resize resets the terminal's DECSTBM scroll region,
@@ -2085,10 +2465,72 @@ class TestFooterOscillationScrollRegionDefense:
             f"the passive defense must never emit the bare resize-clear unrestrict: {writes!r}"
         )
 
-    def test_single_deviating_read_does_not_churn_the_scroll_region(self, tmp_path, monkeypatch):
-        """A single deviating tick is indistinguishable from a flaky ioctl read and
-        must be ignored -- no scroll-region churn at all (the invariant
-        test_one_off_bad_read_is_ignored protects, restated for the new defense)."""
+    def test_protective_region_shrink_blanks_the_newly_excluded_band(self, tmp_path, monkeypatch):
+        """Live-reproduced via the pyte harness (scenario_D_log_order.py, random-
+        fuzz stress run): during a sustained oscillation, _min_unstable_rows only
+        shrinks (by design -- the terminal could revisit a small size at any tick),
+        so the protective bottom can shrink from one assert to the next even while
+        the terminal has since grown back tall. Whatever was last physically
+        written to the rows that fall out of the new, smaller region (an earlier
+        log line still mid-scroll-away) then sits there stale, ABOVE nothing and
+        below the new margin -- and a raster top-to-bottom read sees fresh content
+        from the smaller region before that stale leftover, which looks exactly
+        like log lines rendering out of chronological order. Fix: when a
+        protective assert shrinks the bottom margin further than the last one
+        asserted, blank exactly the newly-excluded band."""
+        monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
+        disp, writes = self._make_disp(tmp_path)
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 45))
+        disp._draw_footer()
+        assert disp._scroll_bottom == 37
+
+        # First deviating tick: protective bottom clamps to 40-8=32.
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 40))
+        disp._draw_footer()
+        assert disp._last_protect_bottom == 32
+
+        # A further dip: protective bottom must shrink again (28-8=20), and the
+        # newly-excluded band (21..32, what the previous assert had protected)
+        # must get an explicit bare clear so no stale content lingers there.
+        writes.clear()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 28))
+        disp._draw_footer()
+        assert disp._last_protect_bottom == 20
+        cleared_rows = {
+            int(w.split(";")[0][2:]) for w in writes
+            if w.count("\033") == 2 and w.endswith("\033[2K")
+        }
+        assert set(range(21, 33)).issubset(cleared_rows), (
+            f"the band newly excluded by the shrink (21-32) must be blanked: {sorted(cleared_rows)}"
+        )
+
+        # Growing back tall (still not the committed size, so still oscillating)
+        # must NOT touch anything -- the region only needs to shrink to stay
+        # safe, and re-widening asserts no new bottom worth clearing.
+        writes.clear()
+        monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 55))
+        disp._draw_footer()
+        assert disp._last_protect_bottom == 20, "min_unstable_rows must stay clamped to the smallest dip seen"
+        assert not any(
+            w.count("\033") == 2 and w.endswith("\033[2K") for w in writes
+        ), f"re-widening while still oscillating must not blank anything new: {writes!r}"
+
+    def test_single_deviating_read_asserts_protective_region_immediately(self, tmp_path, monkeypatch):
+        """Revised 2026-07-22 (_RESIZE_PROTECT_TICKS lowered from 2 to 1): a single
+        deviating tick is NOT a "flaky read" the way an unconfirmed COMMITTED-
+        geometry candidate is (that debounce is separate -- see
+        test_one_off_bad_read_is_ignored / _RESIZE_CONFIRM_TICKS). By the time
+        _draw_footer() ever observes size_changed True, _terminal_size() has
+        already filtered out actual read failures via _had_real_size -- what's
+        left is always a size the terminal really just reported, and a real
+        terminal drops its DECSTBM region THE INSTANT it physically resizes,
+        whether or not that size holds for a second tick. Waiting for a second
+        deviating tick before defending scrollback left every single resize's
+        first tick undefended -- live-reproduced via a pyte-driven harness
+        (scenario_D_log_order.py under /tmp/fillet_tui_repro/) as LOG lines
+        landing physically out of order whenever ordinary log output was
+        emitted during exactly that gap. The protective assert is passive/
+        idempotent regardless, so firing it a tick earlier costs nothing."""
         monkeypatch.setattr(bd, "_RESIZE_SETTLE_SEC", 0.0)
         disp, writes = self._make_disp(tmp_path)
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 45))
@@ -2098,11 +2540,14 @@ class TestFooterOscillationScrollRegionDefense:
         writes.clear()
         monkeypatch.setattr(disp, "_terminal_size", lambda: (100, 30))
         disp._draw_footer()  # exactly ONE deviating read
-        assert disp._scroll_bottom == 37
-        assert not any(w.startswith("\033[1;") and w.endswith("r") for w in writes), (
-            f"a single deviating tick must not assert any scroll region: {writes!r}"
+        assert disp._scroll_bottom == 37, "committed geometry must still be untouched"
+        assert "\033[1;22r" in writes, (
+            f"a single deviating tick must immediately assert a protective region "
+            f"(clamped to this tick's 30-row screen: 30-8=22): {writes!r}"
         )
-        assert not any(w == "\033[r" for w in writes)
+        assert not any(w == "\033[r" for w in writes), (
+            "the passive defense must never emit the bare full resize-clear unrestrict"
+        )
 
     def test_revert_to_committed_reasserts_the_committed_region(self, tmp_path, monkeypatch):
         """When the physical size bounces back to exactly the committed geometry, the
