@@ -971,6 +971,20 @@ class RefModeConfig:
     organelle_max_length: int = 0
     plastid_max_length: int = 0
     barcode_max_length: int = 0
+    # Upper length ceiling for Tier-5 "gbl" (long GenBank, non-predicted)
+    # sequences.  0 = no limit.  Tier 5 is the fallback bucket for anything
+    # not recognized as organelle/nuclear-chromosome/mRNA/barcode -- it has
+    # historically had NO length ceiling at all, which matters because a
+    # full nuclear chromosome that fails Tier 2's accession-prefix allowlist
+    # (e.g. an as-yet-unrecognized submission convention) falls straight
+    # through to this unbounded tier instead of being rejected, directly
+    # defeating kingdoms that set nuclear_chrom_cap=0 specifically to
+    # hard-exclude nuclear chromosomes (animals/plants/fungi/protists).  Set
+    # this for those kingdoms as a defense-in-depth safety net -- bacteria/
+    # archaea/viruses legitimately allow nuclear_chrom_cap>0 with their own
+    # nuclear_chrom_max_length ceiling on the intended Tier-2 channel, so
+    # they leave this at 0 (no additional Tier-5 ceiling needed).
+    genbank_long_max_length: int = 0
     # When > 0, diversity-select this many mt genomes per taxon after extraction.
     # organelle_cap becomes the fetch pool; organelle_diversity_n is the keep target.
     # Silently clamped to organelle_cap when larger.
@@ -1009,6 +1023,16 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
     # organelle_cap is the fetch pool; organelle_diversity_n is the keep target after
     # greedy diversity selection — spreads across haplotypes rather than taking the
     # first N by RefSeq priority.
+    # genbank_long_max_length=5 Mb: same 2026-07 RefKing-audit defense-in-depth
+    # rationale as the per-kingdom configs below -- Tier 5 "gbl" is the
+    # fallback bucket for anything an accession-prefix check doesn't
+    # recognize, and had no length ceiling at all before this fix. Mini-DBs'
+    # nuclear_chrom_cap here is small but intentionally NONZERO (unlike the
+    # per-kingdom animal/plant configs, which hard-exclude nuclear
+    # chromosomes entirely) -- this ceiling doesn't change that intent, it
+    # only stops a chromosome-scale sequence from occupying the WRONG
+    # (uncapped-by-design) tier if some future accession convention slips
+    # past the Tier-2 prefix allowlist the same way OY/OZ/etc once did.
     "mini-db": RefModeConfig(
         name="mini-db",
         organelle_cap=20,           # fetch pool (was 5)
@@ -1018,8 +1042,11 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         barcode_cap=8,
         genbank_long_cap=3,
         predicted_cap=0,
+        genbank_long_max_length=5_000_000,
     ),
     # Prokaryote / virus mini-DB: no organelles; complete genomes + barcodes (16S/ITS).
+    # nuclear_chrom_max_length=15 Mb mirrors kingdom-bacteria's own ceiling
+    # (accepts complete bac/arch genomes up to ~10 Mb with safety margin).
     "mini-db-prok": RefModeConfig(
         name="mini-db-prok",
         organelle_cap=0,
@@ -1028,6 +1055,7 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         barcode_cap=10,
         genbank_long_cap=5,
         predicted_cap=0,
+        nuclear_chrom_max_length=15_000_000,
     ),
     # Mixed-domain mini-DB: moderate organelle + balanced tiers for ambiguous clades.
     "mini-db-mixed": RefModeConfig(
@@ -1039,6 +1067,7 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         barcode_cap=8,
         genbank_long_cap=4,
         predicted_cap=0,
+        genbank_long_max_length=5_000_000,
     ),
     # Sediment aDNA mini-DB for eukaryotes (mammals, birds, fish, etc.).
     # For short reads (30–80 bp), nuclear chromosomes are too conserved to discriminate
@@ -1056,6 +1085,12 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         genbank_long_cap=5,
         predicted_cap=0,
         organelle_max_length=30_000,  # cap individual mt genomes at 30 kb (animal mt ≤20 kb)
+        # nuclear_chrom_cap=0 hard-excludes nuclear chromosomes here, same
+        # intent as the per-kingdom animal/plant configs -- this Tier-5
+        # ceiling is the same defense-in-depth against that intent being
+        # defeated via the uncapped "gbl" fallback tier (2026-07 RefKing
+        # audit finding).
+        genbank_long_max_length=5_000_000,
     ),
     # Mixed metagenomics: organelles + complete prokaryote genomes + barcode markers.
     # nuclear_chrom_max_length=15 Mb admits complete bacterial/archaeal genomes (≤10 Mb)
@@ -1192,7 +1227,6 @@ _SCAFFOLD_EXCLUDE_KW: frozenset = frozenset([
     "unverified",
 ])
 _BARCODE_KW: frozenset = frozenset([
-    "cox1", "co1", "coi ",
     "cytochrome oxidase subunit 1", "cytochrome c oxidase subunit i",
     "cytochrome c oxidase subunit 1",
     "16s rrna", "16s ribosomal", "16s rdna", "16s rna",
@@ -1200,24 +1234,45 @@ _BARCODE_KW: frozenset = frozenset([
     "28s rrna", "28s ribosomal",
     "rbcl", "rbc-l", "ribulose", "matk", "maturase k",
     "internal transcribed spacer", " its1 ", " its2 ", " its ",
-    "cytb ", "cytochrome b",
+    "cytb ",
     "12s rrna", "12s ribosomal", "12s rdna",
     "nd2 ", "nadh dehydrogenase subunit 2",
     "trnl ", "trna-leu", "trna leu",
     "d-loop", "control region",
 ])
 
-# Supplementary word-boundary regexes for the two barcode markers whose common
+# Supplementary word-boundary regexes for barcode markers whose common
 # real-world title phrasing this literal, manually-space-padded frozenset
-# above misses entirely:
+# above misses entirely, or whose bare-substring form (formerly in
+# _BARCODE_KW) matched unrelated gene names/symbols:
 #   - COI: "cytochrome oxidase subunit I" (no "c", roman numeral) -- standard
 #     BOLD/GenBank insect-barcode phrasing -- isn't covered by _BARCODE_KW's
 #     "...subunit 1" (arabic, no c) or "...c oxidase subunit i" (with c,
-#     roman) entries.
+#     roman) entries. Also replaces the former bare "co1"/"cox1"/"coi "
+#     _BARCODE_KW entries entirely -- those matched as plain substrings
+#     inside unrelated gene SYMBOLS (e.g. "co1" inside "Fyco1", inside
+#     "...N-acetyltransferase 1 (Esco1)") -- 2026-07 RefKing audit finding.
 #   - ITS: hyphenated/compact deposit-style titles like
 #     "ITS1-5.8S-ITS2 region" have no space on one or both sides of "its1"/
 #     "its2", so _BARCODE_KW's " its1 "/" its2 " (both sides space-padded)
 #     never match.
+#   - cytb/cytochrome b: replaces the former bare "cytochrome b" _BARCODE_KW
+#     entry, which matched unrelated nuclear paralogs by substring alone --
+#     "cytochrome b5", "cytochrome b561", "cytochrome b-c1 complex subunit N"
+#     (all real RefSeq gene names in well-annotated animal genomes). Word-
+#     boundary anchoring alone handles the digit-suffixed cases (b5/b561 have
+#     no boundary between "b" and the digit); the explicit `(?!-)` handles
+#     "b-c1". A same-clause negative lookahead excludes " reductase"/
+#     " oxidoreductase"/" synthase"/" dehydrogenase"/" complex" specifically,
+#     since these are real, distinct nuclear enzyme names sharing the same
+#     "cytochrome b" prefix as the real mitochondrial MT-CYB barcode gene --
+#     word-boundary anchoring cannot distinguish them (both are followed by
+#     whitespace then an ordinary word). The complementary, more robust fix
+#     for this exact class of false match is excluding XM_/XR_-prefixed
+#     accessions from Tier 4 entirely (see classify_sequence_tier()) -- these
+#     paralog names come from predicted transcripts, never real barcode
+#     vouchers, so that exclusion catches any future unseen paralog name this
+#     keyword-level lookahead list doesn't anticipate.
 # These exact patterns already exist and are proven correct elsewhere in this
 # file (_BARCODE_PATTERNS, used by _classify_barcode_locus() for barcode-
 # weight downweighting) -- reused here rather than hand-rolled, matching the
@@ -1228,6 +1283,10 @@ _TIER_BARCODE_COI_RE = re.compile(
     re.IGNORECASE,
 )
 _TIER_BARCODE_ITS_RE = re.compile(r'\bITS[12]?\b', re.IGNORECASE)
+_TIER_BARCODE_CYTB_RE = re.compile(
+    r'\bcytochrome\s+b\b(?!-)(?!\s*(?:reductase|oxidoreductase|synthase|dehydrogenase|complex))',
+    re.IGNORECASE,
+)
 
 _NC_PREFIX = re.compile(r'^NC_\d', re.IGNORECASE)
 _XMR_PREFIX = re.compile(r'^X[MR]_', re.IGNORECASE)
@@ -1241,6 +1300,24 @@ _AC_PREFIX = re.compile(r'^AC_\d', re.IGNORECASE)
 # nuclear_chrom_cap (Tier 2) is documented as covering "complete bac/arch
 # genomes" generally, not RefSeq-mirrored ones specifically.
 _CP_AE_PREFIX = re.compile(r'^(?:CP|AE)\d', re.IGNORECASE)
+# Modern ENA/EBI/DDBJ chromosome-assembly accession prefixes (e.g. Darwin
+# Tree of Life-style submissions: "OY726459.1 ... genome assembly,
+# chromosome: 1"). 2026-07 RefKing audit finding: these titles say
+# "chromosome" just as explicitly as an NC_/AC_ RefSeq entry, but the prefix
+# wasn't recognized here, so the sequence fell through to Tier 5 "gbl" --
+# which has NO length ceiling -- letting full nuclear chromosomes leak into
+# animal/plant kingdom builds whose whole design intent is to hard-exclude
+# nuclear chromosomes entirely (nuclear_chrom_cap=0 for those kingdoms).
+# Confirmed on two independent real production builds: Yukon (663 sequences
+# >5 Mbp, 42.7 Gb) with OY/OZ/OX/OW/LR; a second, independent audit against
+# Patagonia's build found the SAME leakage under 6 additional prefixes
+# (AP/OU/HG/LS/OV/LT) not covered by the first pass -- e.g. real Panthera
+# onca (jaguar) nuclear chromosomes OZ236011.1/OZ236012.1 sitting in what
+# should be an organelle-only animal reference. Still gated by the same
+# _NUCLEAR_COMPLETE_KW keyword check as every other Tier-2 prefix, so a
+# same-prefix accession without an explicit chromosome/complete-genome title
+# is unaffected.
+_ENA_CHROM_PREFIX = re.compile(r'^(?:OY|OZ|OX|OW|LR|AP|OU|HG|LS|OV|LT)\d', re.IGNORECASE)
 
 
 def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int, str]:
@@ -1308,7 +1385,7 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     # generally, not RefSeq-mirrored ones specifically).
     if (
         (_NC_PREFIX.match(acc) or _AC_PREFIX.match(acc) or _NZCP_PREFIX.match(acc)
-         or _CP_AE_PREFIX.match(acc))
+         or _CP_AE_PREFIX.match(acc) or _ENA_CHROM_PREFIX.match(acc))
         and any(kw in tl for kw in _NUCLEAR_COMPLETE_KW)
     ):
         return (2, "nuclear")
@@ -1324,10 +1401,24 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     # mRNA to include) -- no warning, no dark-taxid flag, just a quietly
     # degraded reference set for the exact marker (16S/ITS) those kingdom
     # configs are built around.
-    if (
+    #
+    # Predicted transcripts (XM_/XR_) are excluded here regardless of keyword
+    # match: real barcode-marker vouchers are essentially never submitted as
+    # RefSeq computational gene predictions, whereas a well-annotated genome's
+    # XM_ transcripts routinely contain a barcode gene's name as a SUBSTRING
+    # of an unrelated paralog/gene symbol (e.g. "Fyco1", "cytochrome b
+    # reductase"). These impostors are typically longer than real barcode
+    # vouchers and win select_accessions_by_tier()'s per-subtype length
+    # tie-break, displacing real candidates, only to be stripped anyway by
+    # curate_extracted_fasta(filter_xr=True) downstream -- wasting the slot
+    # entirely instead of yielding a real marker. Excluding XM_/XR_ here (at
+    # the source) is more robust than trying to out-pattern-match every
+    # possible false-positive gene name/symbol.
+    if not _XMR_PREFIX.match(acc) and (
         any(kw in tl for kw in _BARCODE_KW)
         or _TIER_BARCODE_COI_RE.search(title)
         or _TIER_BARCODE_ITS_RE.search(title)
+        or _TIER_BARCODE_CYTB_RE.search(title)
     ):
         return (4, "barcode")
 
@@ -1415,6 +1506,8 @@ def select_accessions_by_tier(
             return config.organelle_max_length
         if subtype == "barcode":
             return config.barcode_max_length
+        if subtype == "gbl":
+            return config.genbank_long_max_length
         return 0
 
     _nuclear_max = config.nuclear_chrom_max_length  # 0 = no limit
@@ -2010,12 +2103,19 @@ def _validate_accession_sample(
     env: Dict[str, str],
     batch_size: int,
     verbose: bool = True,
+    max_examples: int = 5,
 ) -> Tuple[int, int, List[Dict[str, Any]], Dict[str, str]]:
     """Shared core of the accession round-trip check: confirm ``blastdbcmd
     -entry`` returns the SAME accession/record for every accession in
     *accessions*. Extracted from :func:`check_blast_db_integrity` so both the
     flat (whole-DB reservoir sample) and per-volume (stratified) sampling
     modes can share one validation implementation.
+
+    ``max_examples`` caps how many mismatch examples are retained in the
+    returned list (default 5, matching the original CLI-report-sized
+    behavior). ``mismatched_accessions`` (the full map, not capped) is
+    unaffected -- callers that need every mismatch, not just a handful of
+    display examples, should use that instead.
 
     Returns ``(n_wrong, n_missing, examples, mismatched_accessions)`` where
     ``mismatched_accessions`` maps each wrongly-resolved requested accession
@@ -2051,7 +2151,7 @@ def _validate_accession_sample(
             elif r_acc != acc:
                 n_wrong += 1
                 mismatched[acc] = r_acc
-                if len(examples) < 5:
+                if len(examples) < max_examples:
                     examples.append({
                         "requested_accession": acc,
                         "returned_accession": r_acc,
@@ -2079,6 +2179,7 @@ def check_blast_db_integrity(
     verbose: bool = True,
     per_volume_samples: Optional[int] = None,
     volume_workers: Optional[int] = None,
+    max_examples: int = 5,
 ) -> Dict[str, Any]:
     """Sample accessions from a BLAST DB and confirm ``blastdbcmd -entry``
     returns the SAME accession/record it was asked for -- the standalone,
@@ -2133,6 +2234,14 @@ def check_blast_db_integrity(
     inconclusive check should not itself block a pipeline; ``error``
     explains why in that case and is always logged, never silently
     swallowed.
+
+    ``max_examples`` caps how many mismatch examples are kept in the
+    returned ``examples`` list (default 5, sized for a short CLI report). A
+    caller building a detailed report of its own (e.g. a bug-report
+    generator wanting a full table of mismatches, not just a handful) can
+    pass a much larger value -- this has no effect on sampling/validation
+    cost, only on how many already-detected mismatches are retained for
+    display.
     """
     import shutil
 
@@ -2199,6 +2308,7 @@ def check_blast_db_integrity(
             )
         n_wrong, n_missing, examples, mismatched = _validate_accession_sample(
             all_accessions, blastdbcmd, db_name, env, batch_size, verbose=verbose,
+            max_examples=max_examples,
         )
 
         per_volume_stats: Dict[str, Dict[str, int]] = {
@@ -2278,6 +2388,7 @@ def check_blast_db_integrity(
 
     n_wrong, n_missing, examples, _mismatched = _validate_accession_sample(
         accessions, blastdbcmd, db_name, env, batch_size, verbose=verbose,
+        max_examples=max_examples,
     )
 
     result["n_mismatched"] = n_wrong
@@ -4461,6 +4572,11 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             genbank_long_cap=2,
             predicted_cap=0,
             organelle_max_length=20_000,
+            # Defense-in-depth for nuclear_chrom_cap=0's intent: a full
+            # nuclear chromosome that slips past Tier 2 (unrecognized
+            # accession prefix) must not be admitted via Tier 5 "gbl"
+            # instead, which historically had no ceiling at all.
+            genbank_long_max_length=5_000_000,
         )
     if kingdom == "plants":
         # Chloroplast + mt genomes; nuclear chromosomes HARD-EXCLUDED.
@@ -4481,6 +4597,12 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             predicted_cap=0,
             organelle_max_length=2_000_000,
             plastid_max_length=200_000,
+            # Same defense-in-depth as animals above (nuclear_chrom_cap=0's
+            # intent). Set above plant mt's own 2 Mb ceiling since a real
+            # plant mt genome is already caught as Tier 1 "mito" long before
+            # ever reaching Tier 5 "gbl" -- this only matters for whatever
+            # slips past every earlier tier.
+            genbank_long_max_length=5_000_000,
         )
     if kingdom == "fungi":
         # ITS-primary; nuclear chromosomes excluded; higher barcode cap for ITS diversity
@@ -4495,6 +4617,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             genbank_long_cap=3,       # LSU where barcode keyword may miss
             predicted_cap=0,
             organelle_max_length=200_000,
+            genbank_long_max_length=5_000_000,
         )
     if kingdom == "eukaryota":
         # Other eukaryotes / protists: 18S-primary
@@ -4506,6 +4629,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             barcode_cap=8,            # 18S rRNA, 28S, ITS
             genbank_long_cap=3,
             predicted_cap=0,
+            genbank_long_max_length=5_000_000,
         )
     if kingdom == "viruses":
         return RefModeConfig(

@@ -1495,6 +1495,101 @@ class TestClassifySequenceTier:
         assert tier == 5
         assert sub == "gbl"
 
+    def test_ena_chromosome_prefix_is_tier2_not_tier5(self):
+        """2026-07 RefKing audit Finding 1: modern ENA/EBI chromosome-assembly
+        accessions (Darwin Tree of Life-style submissions) use prefixes
+        (OY/OZ/OX/OW/LR) the original Tier-2 allowlist didn't recognize, so a
+        full nuclear chromosome fell through to Tier 5 "gbl" -- which has no
+        length ceiling -- letting it leak into animal/plant kingdom builds
+        that hard-exclude nuclear chromosomes by design (nuclear_chrom_cap=0).
+        Confirmed on real production data: 663 sequences >5 Mbp, 336 taxa,
+        42.7 Gb mistiered this way."""
+        for prefix in ("OY726459.1", "OZ034801.1", "OX359233.1", "OW984325.1", "LR990015.1"):
+            tier, sub = classify_sequence_tier(
+                prefix, 42_000_000, "Betula pendula genome assembly, chromosome: 1",
+            )
+            assert (tier, sub) == (2, "nuclear"), prefix
+
+    def test_ena_chromosome_prefix_still_requires_complete_keyword(self):
+        """Regression guard mirroring test_cp_prefix_without_complete_keyword_
+        not_promoted_to_tier2: the ENA chromosome prefix alone is not
+        sufficient without an explicit chromosome/complete-genome-style
+        title."""
+        tier, sub = classify_sequence_tier("OY726459.1", 5000, "Betula pendula unplaced fragment")
+        assert tier == 5
+        assert sub == "gbl"
+
+    def test_second_independent_audit_ena_prefixes_are_tier2(self):
+        """An independent audit against a second real production build
+        (Patagonia) found the SAME leakage under 6 more prefixes
+        (AP/OU/HG/LS/OV/LT) not covered by the first pass -- confirmed with
+        real accessions, including Patagonia's own ground-truth taxon
+        Panthera onca's actual built-in nuclear chromosomes."""
+        real_examples = [
+            ("OZ236011.1", 93_348_542, "Panthera onca genome assembly, chromosome: D3"),
+            ("AP038850.1", 96_252_112, "Solanum cheesmaniae LA0166 DNA, chromosome 1, nearly complete sequence"),
+            ("OU343078.1", 99_365_844, "Cervus elaphus genome assembly, chromosome: 1"),
+            ("HG994384.1", 93_479_712, "Canis lupus genome assembly, chromosome: 3"),
+        ]
+        for acc, length, title in real_examples:
+            tier, sub = classify_sequence_tier(acc, length, title)
+            assert (tier, sub) == (2, "nuclear"), acc
+
+    def test_multigene_cluster_with_no_chromosome_keyword_stays_gbl(self):
+        """Real Patagonia audit edge case: a large (>5 Mbp) multi-gene
+        cluster submission that never uses "chromosome"/"complete genome" in
+        its title can never be caught by the prefix-allowlist fix no matter
+        how it's extended -- only the Tier-5 length ceiling
+        (genbank_long_max_length) can catch cases like this, which is
+        exactly why that ceiling is a NECESSARY complement to the prefix fix,
+        not a redundant belt-and-suspenders addition."""
+        tier, sub = classify_sequence_tier(
+            "MG560141.1", 6_535_908,
+            "Triticum aestivum gamma gliadin-B1, gamma gliadin-B2, delta gliadin-B1, "
+            "gamma gliadin-B4, gamma gliadin-B6, omega gliadin-B3, omega gliadin-B6, "
+            "LMW-B2, and LMW-B3 genes, complete cds",
+        )
+        assert tier == 5
+        assert sub == "gbl"
+        config = get_kingdom_ref_config("plants", _REF_MODES["full"])
+        rec = SequenceMetadata(
+            accession="MG560141.1", taxid="9999", length=6_535_908,
+            title="wheat gliadin gene cluster", tier=tier, subtype=sub,
+        )
+        assert select_accessions_by_tier([rec], config) == []
+
+    def test_gbl_length_ceiling_rejects_leaked_nuclear_chromosome_for_animals(self):
+        """2026-07 RefKing audit Finding 1's defense-in-depth safety net:
+        even a sequence that reaches Tier 5 "gbl" unrecognized by any
+        earlier tier must not be admitted into an animal-kingdom build if
+        it's chromosome-scale -- genbank_long_max_length rejects it the same
+        way organelle_max_length already guards mito/plastid."""
+        config = get_kingdom_ref_config("animals", _REF_MODES["full"])
+        # An unrecognized-prefix "gbl" sequence at chromosome scale (>5 Mb).
+        rec_huge = SequenceMetadata(
+            accession="ZZ999999.1", taxid="9999", length=42_000_000,
+            title="Canis lupus unusual accession, complete sequence",
+            tier=5, subtype="gbl",
+        )
+        # A normal, legitimately-small gbl sequence should still be admitted.
+        rec_small = SequenceMetadata(
+            accession="AB123456.1", taxid="9999", length=2000,
+            title="Canis lupus some gene, partial cds",
+            tier=5, subtype="gbl",
+        )
+        selected = select_accessions_by_tier([rec_huge, rec_small], config)
+        assert "ZZ999999.1" not in selected
+        assert "AB123456.1" in selected
+
+    def test_gbl_length_ceiling_not_applied_to_bacteria(self):
+        """Bacteria/archaea legitimately need headroom up to ~15 Mb via
+        nuclear_chrom_cap's own nuclear_chrom_max_length -- the Tier-5
+        defense-in-depth ceiling is deliberately NOT set for this kingdom
+        (nuclear_chrom_cap>0 is the intended primary channel there, unlike
+        animals/plants/fungi/protists which hard-exclude Tier 2 entirely)."""
+        config = get_kingdom_ref_config("bacteria", _REF_MODES["full"])
+        assert config.genbank_long_max_length == 0
+
     def test_nm_transcript_tier3(self):
         tier, sub = classify_sequence_tier("NM_001234", 2800, "Homo sapiens BRCA1 mRNA, complete cds")
         assert tier == 3
@@ -1611,6 +1706,90 @@ class TestClassifySequenceTier:
         tier, sub = classify_sequence_tier("EF123456", 900, "Vulpes vulpes 12S rRNA gene, partial sequence")
         assert tier == 4
         assert sub == "barcode"
+
+    def test_cytochrome_b_barcode_still_matches_real_voucher_title(self):
+        """Regression guard for the anchoring fix in Finding 2: a real
+        mitochondrial cytb barcode voucher title (bare "cytochrome b", no
+        "cytb" abbreviation) must still classify as tier 4 barcode."""
+        tier, sub = classify_sequence_tier(
+            "MN123456.1", 1140, "Urocitellus parryii voucher UAM12345 cytochrome b gene, partial cds",
+        )
+        assert tier == 4
+        assert sub == "barcode"
+
+    def test_fyco1_gene_symbol_not_mistiered_as_co1_barcode(self):
+        """2026-07 RefKing audit Finding 2: the bare, un-anchored "co1"
+        substring formerly in _BARCODE_KW matched inside unrelated gene
+        SYMBOLS like Fyco1 -- confirmed via a real production NT title. Must
+        NOT classify as tier 4 barcode; falls through to tier 6 "pred" since
+        it's XM_-prefixed."""
+        tier, sub = classify_sequence_tier(
+            "XM_026390082.1", 3400,
+            "PREDICTED: Urocitellus parryii FYVE and coiled-coil domain containing 1 (Fyco1), mRNA",
+        )
+        assert tier != 4
+        assert tier == 6
+        assert sub == "pred"
+
+    def test_esco1_gene_symbol_not_mistiered_as_co1_barcode(self):
+        """Same bug class as Fyco1 above -- confirmed via a real production
+        NT title (Esco1)."""
+        tier, sub = classify_sequence_tier(
+            "XM_026388035.1", 2900,
+            "PREDICTED: Urocitellus parryii establishment of sister chromatid cohesion "
+            "N-acetyltransferase 1 (Esco1), mRNA",
+        )
+        assert tier != 4
+        assert tier == 6
+        assert sub == "pred"
+
+    def test_cytochrome_b_reductase_paralog_not_mistiered_as_barcode(self):
+        """2026-07 RefKing audit Finding 2: the bare "cytochrome b" keyword
+        formerly matched unrelated nuclear paralogs like "cytochrome b
+        reductase" -- confirmed via a real production NT title. Excluded
+        both by the XM_/XR_ Tier-4 exclusion AND the anchored
+        _TIER_BARCODE_CYTB_RE's negative lookahead."""
+        tier, sub = classify_sequence_tier(
+            "XM_026389575.1", 1800,
+            "PREDICTED: Urocitellus parryii cytochrome b reductase 1, mRNA",
+        )
+        assert tier != 4
+        assert tier == 6
+        assert sub == "pred"
+
+    def test_cytochrome_b5_and_b561_paralogs_not_barcode_even_if_not_xmr(self):
+        """The anchored _TIER_BARCODE_CYTB_RE regex alone (independent of the
+        XM_/XR_ exclusion) must reject digit-suffixed paralog names -- word
+        boundary anchoring means "b5"/"b561" have no boundary right after
+        "b" (digits are word characters), so these never match even on a
+        plain GenBank (non-predicted) accession."""
+        tier, sub = classify_sequence_tier("AB123456.1", 1800, "Homo sapiens cytochrome b5 mRNA, complete cds")
+        assert tier != 4
+        tier, sub = classify_sequence_tier("AB123457.1", 1800, "Homo sapiens cytochrome b561 family member, mRNA")
+        assert tier != 4
+
+    def test_cytochrome_b_c1_complex_paralog_not_barcode(self):
+        """_TIER_BARCODE_CYTB_RE's explicit (?!-) lookahead rejects
+        "cytochrome b-c1 complex subunit N" -- a real nuclear paralog name
+        where the hyphen right after "b" would otherwise satisfy a plain
+        \\b word-boundary check."""
+        tier, sub = classify_sequence_tier(
+            "AB123458.1", 1800, "Homo sapiens cytochrome b-c1 complex subunit 8, mRNA",
+        )
+        assert tier != 4
+
+    def test_predicted_transcript_never_qualifies_for_tier4_regardless_of_keyword(self):
+        """The structural fix (Finding 2's 'more direct' recommendation):
+        ANY XM_/XR_-prefixed accession is excluded from Tier 4 barcode
+        eligibility, even one whose title happens to contain an otherwise-
+        legitimate barcode keyword -- real barcode-marker vouchers are
+        essentially never submitted as RefSeq computational predictions."""
+        tier, sub = classify_sequence_tier(
+            "XM_999999.1", 900, "PREDICTED: Some species 16S rRNA-like pseudogene, mRNA",
+        )
+        assert tier != 4
+        assert tier == 6
+        assert sub == "pred"
 
 
 # ---------------------------------------------------------------------------
@@ -5221,6 +5400,57 @@ class TestOrganelleDiversitySelection:
         mini = _REF_MODES["mini-db"]
         assert mini.organelle_diversity_n == 8
         assert mini.organelle_cap == 20
+
+
+class TestMiniDbTierLeakageDefenseInDepth:
+    """2026-07 RefKing audit, deconvolution scope: build_clade_mini_db() (and
+    the underlying extract_sequences_tier_sorted()) never pass taxon_kingdoms
+    through, so mini-DB builds always use ONE FLAT _REF_MODES config for
+    every taxon regardless of kingdom -- the per-kingdom genbank_long_max_length
+    ceiling added to get_kingdom_ref_config()'s animal/plant/fungi/protist
+    configs does NOT propagate to mini-DB builds at all. Confirms the same
+    Tier-5 "gbl" ceiling was added directly to the mini-db-* _REF_MODES
+    entries themselves."""
+
+    def test_mini_db_configs_have_genbank_long_max_length(self):
+        for mode in ("mini-db", "mini-db-mixed", "mini-db-euk-sedadna"):
+            config = _REF_MODES[mode]
+            assert config.genbank_long_max_length == 5_000_000, mode
+
+    def test_mini_db_prok_has_nuclear_chrom_max_length(self):
+        """Mirrors kingdom-bacteria's own nuclear_chrom_max_length=15 Mb --
+        mini-db-prok has the same nuclear_chrom_cap>0 design intent as the
+        bacteria kingdom config (accept complete genomes, reject eukaryote-
+        chromosome-scale outliers)."""
+        config = _REF_MODES["mini-db-prok"]
+        assert config.nuclear_chrom_max_length == 15_000_000
+
+    def test_mini_db_euk_sedadna_rejects_chromosome_scale_gbl(self):
+        """mini-db-euk-sedadna hard-excludes nuclear chromosomes
+        (nuclear_chrom_cap=0) -- same intent as the per-kingdom animal/plant
+        configs -- so a chromosome-scale sequence that lands in Tier 5 "gbl"
+        (unrecognized accession prefix) must still be rejected via the
+        length ceiling, not silently admitted."""
+        config = _REF_MODES["mini-db-euk-sedadna"]
+        huge_gbl = SequenceMetadata(
+            accession="ZZ000002.1", taxid="9999", length=30_000_000,
+            title="Some species unusual accession, complete sequence",
+            tier=5, subtype="gbl",
+        )
+        selected = select_accessions_by_tier([huge_gbl], config)
+        assert selected == []
+
+    def test_mini_db_still_admits_normal_sized_gbl(self):
+        """Regression guard: the new ceiling must not reject ordinary,
+        legitimately-small "gbl" sequences mini-DB builds already relied on."""
+        config = _REF_MODES["mini-db"]
+        small_gbl = SequenceMetadata(
+            accession="AB000002.1", taxid="9999", length=1800,
+            title="Some species gene fragment, partial cds",
+            tier=5, subtype="gbl",
+        )
+        selected = select_accessions_by_tier([small_gbl], config)
+        assert selected == ["AB000002.1"]
 
 
 class TestBuildCladeMiniDb:
