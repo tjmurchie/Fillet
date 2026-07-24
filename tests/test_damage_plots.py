@@ -95,6 +95,36 @@ class TestSelectTopTaxa:
         assert DEFAULT_TOP_N == 20
 
 
+class TestSelectTopTaxaSpeciesOnly:
+    """2026-07 finding: select_top_taxa had no rank filter at all, so a
+    genus/family/clade-rank row (e.g. "Eukaryota") that happened to have a
+    high cumulative_hard_reads count could get its own damage-plot page.
+    species_only filtering (assembly_readiness.SPECIES_OR_BELOW_RANKS) must
+    apply to the top-N pass itself, not just the assembly-candidate top-up,
+    and works without needing a `taxonomy` argument at all (TaxonSummary
+    already carries its own `.rank`)."""
+
+    def test_higher_rank_rows_excluded_even_without_taxonomy(self):
+        summaries = [
+            _summary("10", "TestFamily", tier=1, cum_hard=999),
+            _summary("100", "TestGenus", tier=1, cum_hard=500),
+            _summary("1000", "TestSpecies", tier=1, cum_hard=1),
+        ]
+        summaries[0].rank = "family"
+        summaries[1].rank = "genus"
+        top = select_top_taxa(summaries, top_n=5)
+        assert [s.name for s in top] == ["TestSpecies"]
+
+    def test_subspecies_and_strain_are_kept(self):
+        summaries = [
+            _summary("1000", "TestSpecies", tier=1, cum_hard=10),
+            _summary("1001", "TestSubspecies", tier=1, cum_hard=5),
+        ]
+        summaries[1].rank = "subspecies"
+        top = select_top_taxa(summaries, top_n=5)
+        assert {s.name for s in top} == {"TestSpecies", "TestSubspecies"}
+
+
 class TestSelectTopTaxaAssemblyCandidates:
     """select_top_taxa(taxonomy=...) tops up the read-count selection with any
     Tier A/B assembly-readiness candidate, even outside the top-N/max_tier cut
@@ -514,3 +544,175 @@ class TestGenerateDamagePlotsAssemblyNote:
             assignments, [summary], tmp_path, prefix="MySample", taxonomy=tax,
         )
         assert "pdf" in written
+
+
+class TestKingdomForTaxid:
+    """_kingdom_for_taxid mirrors gui/top_taxa_panel.py's taxid-driven
+    kingdom tracking (nearest ancestor wins) without importing that
+    qtpy-dependent module -- damage_plots.py is deliberately Qt-independent."""
+
+    def _taxonomy(self):
+        from fillet.taxonomy import Taxonomy, Taxon
+        return Taxonomy(taxa={
+            "1": Taxon(taxid="1", parent="1", rank="root", name="root"),
+            "2": Taxon(taxid="2", parent="1", rank="superkingdom", name="Bacteria"),
+            "2759": Taxon(taxid="2759", parent="1", rank="superkingdom", name="Eukaryota"),
+            "33208": Taxon(taxid="33208", parent="2759", rank="kingdom", name="Metazoa"),
+            "33090": Taxon(taxid="33090", parent="2759", rank="kingdom", name="Viridiplantae"),
+            "9": Taxon(taxid="9", parent="33208", rank="species", name="Bison bison"),
+            "60": Taxon(taxid="60", parent="33090", rank="species", name="TestPlant"),
+            "70": Taxon(taxid="70", parent="2", rank="species", name="TestBacterium"),
+            "80": Taxon(taxid="80", parent="2759", rank="species", name="TestProtist"),
+        })
+
+    def test_animal_maps_to_animals_not_eukaryota(self):
+        from fillet.damage_plots import _kingdom_for_taxid
+        assert _kingdom_for_taxid("9", self._taxonomy()) == "Animals"
+
+    def test_plant_maps_to_plants(self):
+        from fillet.damage_plots import _kingdom_for_taxid
+        assert _kingdom_for_taxid("60", self._taxonomy()) == "Plants"
+
+    def test_bacterium_maps_to_bacteria(self):
+        from fillet.damage_plots import _kingdom_for_taxid
+        assert _kingdom_for_taxid("70", self._taxonomy()) == "Bacteria"
+
+    def test_generic_eukaryote_falls_back_to_eukaryota(self):
+        from fillet.damage_plots import _kingdom_for_taxid
+        assert _kingdom_for_taxid("80", self._taxonomy()) == "Eukaryota"
+
+    def test_unknown_taxid_falls_back_to_other(self):
+        from fillet.damage_plots import _kingdom_for_taxid
+        assert _kingdom_for_taxid("999999", self._taxonomy()) == "Other"
+
+
+class TestGroupRowsByKingdomPhylum:
+    def _taxonomy(self):
+        from fillet.taxonomy import Taxonomy, Taxon
+        return Taxonomy(taxa={
+            "1": Taxon(taxid="1", parent="1", rank="root", name="root"),
+            "2": Taxon(taxid="2", parent="1", rank="superkingdom", name="Bacteria"),
+            "2759": Taxon(taxid="2759", parent="1", rank="superkingdom", name="Eukaryota"),
+            "33208": Taxon(taxid="33208", parent="2759", rank="kingdom", name="Metazoa"),
+            "33090": Taxon(taxid="33090", parent="2759", rank="kingdom", name="Viridiplantae"),
+            "7711": Taxon(taxid="7711", parent="33208", rank="phylum", name="Chordata"),
+            "6656": Taxon(taxid="6656", parent="33208", rank="phylum", name="Arthropoda"),
+            "3193": Taxon(taxid="3193", parent="33090", rank="phylum", name="Streptophyta"),
+            "9": Taxon(taxid="9", parent="7711", rank="species", name="Bison bison"),
+            "50": Taxon(taxid="50", parent="6656", rank="species", name="TestInsect"),
+            "60": Taxon(taxid="60", parent="3193", rank="species", name="TestPlant"),
+            "70": Taxon(taxid="70", parent="2", rank="species", name="TestBacterium"),
+        })
+
+    def _row(self, taxid, name):
+        s = _summary(taxid, name, tier=1, cum_hard=1)
+        return (s, {})
+
+    def test_kingdoms_ordered_bacteria_then_animals_then_plants(self):
+        from fillet.damage_plots import _group_rows_by_kingdom_phylum
+        rows = [self._row("60", "TestPlant"), self._row("9", "Bison bison"),
+                self._row("70", "TestBacterium")]
+        groups = _group_rows_by_kingdom_phylum(rows, self._taxonomy())
+        kingdoms = [k for k, _p, _r in groups]
+        assert kingdoms.index("Bacteria") < kingdoms.index("Animals") < kingdoms.index("Plants")
+
+    def test_single_phylum_kingdom_gets_no_phylum_divider(self):
+        from fillet.damage_plots import _group_rows_by_kingdom_phylum
+        rows = [self._row("60", "TestPlant")]
+        groups = _group_rows_by_kingdom_phylum(rows, self._taxonomy())
+        assert groups == [("Plants", None, [rows[0]])]
+
+    def test_multi_phylum_kingdom_gets_one_group_per_phylum(self):
+        from fillet.damage_plots import _group_rows_by_kingdom_phylum
+        rows = [self._row("9", "Bison bison"), self._row("50", "TestInsect")]
+        groups = _group_rows_by_kingdom_phylum(rows, self._taxonomy())
+        animal_groups = [(k, p, r) for k, p, r in groups if k == "Animals"]
+        assert {p for _, p, _ in animal_groups} == {"Chordata", "Arthropoda"}
+        assert all(len(r) == 1 for _, _, r in animal_groups)
+
+    def test_taxon_with_no_phylum_ancestor_gets_unassigned_bucket(self):
+        from fillet.damage_plots import _group_rows_by_kingdom_phylum
+        rows = [self._row("70", "TestBacterium")]
+        groups = _group_rows_by_kingdom_phylum(rows, self._taxonomy())
+        # Bacteria has no phylum-rank ancestor in this fixture -- a single
+        # "(unassigned phylum)" bucket is still just one phylum -> no divider.
+        assert groups == [("Bacteria", None, [rows[0]])]
+
+
+class TestGenerateDamagePlotsKingdomDividers:
+    def _taxonomy(self):
+        from fillet.taxonomy import Taxonomy, Taxon
+        return Taxonomy(taxa={
+            "1": Taxon(taxid="1", parent="1", rank="root", name="root"),
+            "2": Taxon(taxid="2", parent="1", rank="superkingdom", name="Bacteria"),
+            "2759": Taxon(taxid="2759", parent="1", rank="superkingdom", name="Eukaryota"),
+            "33208": Taxon(taxid="33208", parent="2759", rank="kingdom", name="Metazoa"),
+            "7711": Taxon(taxid="7711", parent="33208", rank="phylum", name="Chordata"),
+            "9": Taxon(taxid="9", parent="7711", rank="species", name="Bison bison"),
+            "70": Taxon(taxid="70", parent="2", rank="species", name="TestBacterium"),
+        })
+
+    def test_divider_pages_inserted_between_kingdoms(self, tmp_path, monkeypatch):
+        import fillet.damage_plots as dp
+
+        divider_calls = []
+        real_divider = dp._render_section_divider_page
+
+        def _spy_divider(kingdom=None, phylum=None):
+            divider_calls.append((kingdom, phylum))
+            return real_divider(kingdom=kingdom, phylum=phylum)
+
+        monkeypatch.setattr(dp, "_render_section_divider_page", _spy_divider)
+
+        summaries = [
+            _summary("9", "Bison bison", tier=1, cum_hard=10),
+            _summary("70", "TestBacterium", tier=1, cum_hard=5),
+        ]
+        assignments = [
+            _ra("9", read_id="r1", read_len=40),
+            _ra("70", read_id="r2", read_len=40),
+        ]
+        written = dp.generate_damage_plots(
+            assignments, summaries, tmp_path, prefix="MySample", taxonomy=self._taxonomy(),
+        )
+        assert "pdf" in written
+        # Bacteria comes before Animals in _KINGDOM_ORDER -- both must appear
+        # as their own kingdom divider, Bacteria first.
+        kingdom_dividers = [k for k, p in divider_calls if k]
+        assert kingdom_dividers.index("Bacteria") < kingdom_dividers.index("Animals")
+
+    def test_no_dividers_when_taxonomy_omitted(self, tmp_path, monkeypatch):
+        """Pre-existing behaviour (no taxonomy -> flat, unlabelled pagination)
+        must be unchanged."""
+        import fillet.damage_plots as dp
+
+        divider_calls = []
+        monkeypatch.setattr(
+            dp, "_render_section_divider_page",
+            lambda kingdom=None, phylum=None: divider_calls.append((kingdom, phylum)),
+        )
+        summaries = [_summary("9", "Bison bison", tier=1, cum_hard=10)]
+        assignments = [_ra("9", read_id="r1", read_len=40)]
+        written = dp.generate_damage_plots(assignments, summaries, tmp_path, prefix="MySample")
+        assert "pdf" in written
+        assert divider_calls == []
+
+    def test_single_kingdom_still_gets_a_divider_page(self, tmp_path, monkeypatch):
+        """Even a single-kingdom run gets one labelled divider when a
+        taxonomy is supplied -- consistency beats saving one page."""
+        import fillet.damage_plots as dp
+
+        divider_calls = []
+        real_divider = dp._render_section_divider_page
+
+        def _spy_divider(kingdom=None, phylum=None):
+            divider_calls.append((kingdom, phylum))
+            return real_divider(kingdom=kingdom, phylum=phylum)
+
+        monkeypatch.setattr(dp, "_render_section_divider_page", _spy_divider)
+        summaries = [_summary("9", "Bison bison", tier=1, cum_hard=10)]
+        assignments = [_ra("9", read_id="r1", read_len=40)]
+        dp.generate_damage_plots(
+            assignments, summaries, tmp_path, prefix="MySample", taxonomy=self._taxonomy(),
+        )
+        assert divider_calls == [("Animals", None)]

@@ -105,6 +105,10 @@ class AuthenticationPanel(QWidget):
         self._terminus_ct: Optional[float] = None
         self._terminus_ga: Optional[float] = None
         self._terminus_ct_is_pos1: bool = False
+        # Per-sample live pos-1 C→T rates from DmgWorker ({sample_id: rate}),
+        # keyed by sample so the right scatter can plot each sample's own value
+        # instead of broadcasting one taxon-wide scalar to every point.
+        self._terminus_ct_by_sample: Dict[str, float] = {}
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -119,6 +123,15 @@ class AuthenticationPanel(QWidget):
         hdr.addWidget(self._title_lbl)
         self._tier_badge = QLabel("")
         self._tier_badge.setStyleSheet("font-weight: bold; font-size: 9pt; padding: 1px 8px;")
+        self._tier_badge.setToolTip(
+            "Authentication tier summary:\n"
+            "  T1 Excellent — posterior ≥ 0.90 + strong aDNA damage\n"
+            "  T2 Strong    — posterior ≥ 0.80 + detectable damage\n"
+            "  T3 Moderate  — posterior ≥ 0.65, low or borderline damage\n"
+            "  T4 Weak      — posterior 0.50–0.65, minimal evidence\n"
+            "  T5 Uncertain — posterior < 0.50, likely noise\n"
+            "  T0 Rejected  — below minimum thresholds"
+        )
         self._tier_badge.hide()
         hdr.addWidget(self._tier_badge)
         hdr.addStretch()
@@ -193,6 +206,14 @@ class AuthenticationPanel(QWidget):
         self._canvas.setPalette(pal)
         self._canvas.setAutoFillBackground(True)
         self._canvas.setStyleSheet("background: #0d1220;")
+        self._canvas.setToolTip(
+            "Left — Classification Evidence: posterior probability (y) vs reads (x, log "
+            "scale), point size = breadth. Zones: Strong ≥0.80, Moderate ≥0.50, Weak below.\n\n"
+            "Right — Authentication: breadth of coverage (x) vs terminal C→T damage rate "
+            "(y). Zones: top-right = Authentic (damaged + well covered), top-left = "
+            "Damaged/poor coverage, bottom-right = Modern/contaminant?, bottom-left = "
+            "Insufficient evidence. Each point is one sample; size ∝ read count."
+        )
         self._canvas_layout.addWidget(self._canvas, 1)
 
     def _font_bigger(self) -> None:
@@ -226,9 +247,16 @@ class AuthenticationPanel(QWidget):
             if w:
                 w.deleteLater()
 
-    def update_terminus_ct(self, ct_pos1: float, ga_pos1: float) -> None:
-        """Update scatter with DmgWorker pos-1 C→T (more precise than pre-computed 5-pos-avg)."""
-        self._terminus_ct = ct_pos1
+    def update_terminus_ct(self, per_sample_ct: Dict[str, float], ga_pos1: float) -> None:
+        """Update scatter with DmgWorker pos-1 C→T (more precise than pre-computed 5-pos-avg).
+
+        per_sample_ct: {sample_id: ct_pos1_rate}. Each scatter point uses its OWN
+        sample's rate (looked up in _draw_scatter) rather than a single taxon-wide
+        value, so a low-signal sample can no longer drag every other sample's dot
+        down with it.
+        """
+        self._terminus_ct_by_sample = dict(per_sample_ct or {})
+        self._terminus_ct = max(self._terminus_ct_by_sample.values()) if self._terminus_ct_by_sample else None
         self._terminus_ga = ga_pos1
         self._terminus_ct_is_pos1 = True
         self._redraw_scatter()
@@ -243,6 +271,7 @@ class AuthenticationPanel(QWidget):
         self._terminus_ct = tc if tc > 0 else None
         self._terminus_ga = tg if tg > 0 else None
         self._terminus_ct_is_pos1 = False   # 5-pos-average from pre-computed metrics
+        self._terminus_ct_by_sample = {}    # cleared until a live DmgWorker update arrives
         self._node = node
         self._init_canvas()
         m = node.get("metrics") or {}
@@ -398,7 +427,8 @@ class AuthenticationPanel(QWidget):
             d = float(sm.get("mean_damage_score") or 0)
             p = float(sm.get("mean_posterior") or sm.get("posterior_probability") or 0)
             b = float(sm.get("best_reference_breadth") or sm.get("breadth_of_coverage") or 0)
-            pts.append((sid, r, d, p, b))
+            tc5p = float(sm.get("terminus_ct_5p") or 0)
+            pts.append((sid, r, d, p, b, tc5p))
 
         if not pts:
             ax = self._fig.add_subplot(111)
@@ -422,7 +452,7 @@ class AuthenticationPanel(QWidget):
             ax.yaxis.label.set_color(_TEXT)
             ax.title.set_color(_TEXT)
 
-        sids, reads, damages, posteriors, breadths = zip(*pts)
+        sids, reads, damages, posteriors, breadths, tc5ps = zip(*pts)
 
         # ── Left: Classification Evidence — posterior vs reads ──────────────────
         # Color = posterior (matching right scatter, zone lines, and bottom legend); Size = breadth
@@ -465,29 +495,38 @@ class AuthenticationPanel(QWidget):
                  fontsize=int(5 * fs), color="#a0b8d0", ha="right", va="bottom")
 
         # ── Right: Authentication — damage vs breadth ───────────────────────────
-        # Y-axis priority (best available):
-        #   1. DmgWorker pos-1 CT (self._terminus_ct_is_pos1=True): mapDamage-style
-        #   2. Pre-computed terminus_ct_5p from metrics (is_pos1=False): 5-pos average
+        # Y-axis priority (best available), evaluated PER SAMPLE so one sample's
+        # low-signal read subset can't drag every other sample's point down with
+        # it (previously a single taxon-wide scalar was broadcast to all points):
+        #   1. DmgWorker pos-1 CT for that sample (_terminus_ct_by_sample): mapDamage-style
+        #   2. That sample's own pre-computed terminus_ct_5p (5-pos average)
         #   3. mean_damage_score fallback for old files
-        use_terminus = self._terminus_ct is not None
-        if use_terminus and self._terminus_ct_is_pos1:
-            ys2 = [self._terminus_ct] * len(breadths)
+        live_by_sample = self._terminus_ct_by_sample or {}
+        if live_by_sample:
+            ys2 = [
+                live_by_sample[sid] if sid in live_by_sample
+                else (tc5ps[i] if tc5ps[i] > 0 else (self._terminus_ct or 0.0))
+                for i, sid in enumerate(sids)
+            ]
             dmg_ylabel = "Terminal C→T (5′ pos.1)"
             thr_low  = (0.05, "#c8a010", ":")   # 5% pos-1 — weak
             thr_mid  = (0.10, "#e08028", "--")  # 10% — moderate aDNA
             thr_high = (0.20, "#50b840", "--")  # 20% — strong aDNA
-        elif use_terminus:
-            ys2 = [self._terminus_ct] * len(breadths)
+            use_terminus, use_pos1 = True, True
+        elif any(tc5ps):
+            ys2 = list(tc5ps)
             dmg_ylabel = "Terminal C→T (5-pos avg)"
             thr_low  = (0.02, "#c8a010", ":")   # 2% 5-pos-avg (≈3% pos-1)
             thr_mid  = (0.05, "#e08028", "--")  # 5% (≈8% pos-1)
             thr_high = (0.10, "#50b840", "--")  # 10% (≈15% pos-1)
+            use_terminus, use_pos1 = True, False
         else:
             ys2 = list(damages)
             dmg_ylabel = "Mean dmg score"
             thr_low  = (0.008, "#c8a010", ":")
             thr_mid  = (0.02,  "#e08028", "--")
             thr_high = (0.04,  "#50b840", "--")
+            use_terminus, use_pos1 = False, False
 
         # Right scatter: color by zone (breadth × damage position), not by posterior
         colors2 = [_zone_color_right(b, d, thr_low[0], thr_high[0])
@@ -502,7 +541,7 @@ class AuthenticationPanel(QWidget):
                          fontsize=int(5.5 * fs), color="#c0d4e8", alpha=0.9)
         ax2.set_xlabel("Breadth of coverage", fontsize=int(7 * fs))
         ax2.set_ylabel(dmg_ylabel, fontsize=int(7 * fs))
-        if use_terminus and self._terminus_ct_is_pos1:
+        if use_terminus and use_pos1:
             title_suffix = " (pos-1 C→T)"
         elif use_terminus:
             title_suffix = " (terminus C→T)"

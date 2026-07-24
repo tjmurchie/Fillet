@@ -207,6 +207,86 @@ def _setup_batch_dirs(outdir: Path) -> None:
         d.mkdir(parents=True, exist_ok=True)
 
 
+def write_output_readme(outdir: str | Path) -> Path:
+    """Write a plain-text index of a batch/metagenome run's output layout.
+
+    Introspects which of the standard Libraries/RunData/Analyses/Metadata/
+    Comparisons/Merged-Replicates directories -- plus the batch-root summary
+    files (batch_progress.json/batch_stats.tsv/pipeline_runtime.json) -- are
+    actually present under *outdir* and writes a short README.txt describing
+    what's where. A single `fillet metagenome` run only ever populates a
+    subset of these (no Comparisons/, no batch_progress.json, ...), so this
+    only lists sections that actually exist rather than the full v0.9
+    convention regardless of what this particular run produced.
+    """
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    lines: List[str] = [f"Fillet output layout for: {outdir}", ""]
+
+    lib_dir = outdir / _DIR_LIBRARIES
+    if lib_dir.is_dir() and any(lib_dir.iterdir()):
+        lines.append(f"{_DIR_LIBRARIES}/")
+        lines.append("    Self-contained per-library SQLite viewer databases (.fillet),")
+        lines.append("    plus any merged-replicate pre-LCA databases (.fltmerge).")
+        for p in sorted(lib_dir.glob("*" + FILLET_EXT)) + sorted(lib_dir.glob("*" + FLTMERGE_EXT)):
+            lines.append(f"        {p}")
+        lines.append("")
+
+    comps_dir = outdir / _DIR_COMPS
+    if comps_dir.is_dir() and any(comps_dir.iterdir()):
+        lines.append(f"{_DIR_COMPS}/")
+        lines.append("    Multi-sample comparison database(s) (.fltcomp).")
+        for p in sorted(comps_dir.glob("*" + FLTCOMP_EXT)):
+            lines.append(f"        {p}")
+        lines.append("")
+
+    run_dir = outdir / _DIR_RUNDATA
+    if run_dir.is_dir() and any(run_dir.iterdir()):
+        lines.append(f"{_DIR_RUNDATA}/")
+        lines.append("    Per-sample intermediate working files (screening, alignment,")
+        lines.append("    subset DB) -- safe to delete/archive once the .fillet is built.")
+        for p in sorted(d for d in run_dir.iterdir() if d.is_dir()):
+            lines.append(f"        {p}/")
+        lines.append("")
+
+    analyses_dir = outdir / _DIR_ANALYSES
+    if analyses_dir.is_dir() and any(analyses_dir.iterdir()):
+        lines.append(f"{_DIR_ANALYSES}/")
+        lines.append("    Per-sample downstream analysis outputs: damage/FLD plots,")
+        lines.append("    the supplementary report, and simulation/deconvolution TSVs.")
+        for p in sorted(d for d in analyses_dir.iterdir() if d.is_dir()):
+            lines.append(f"        {p}/")
+        lines.append("")
+
+    metadata_dir = outdir / _DIR_METADATA
+    if metadata_dir.is_dir() and any(metadata_dir.iterdir()):
+        lines.append(f"{_DIR_METADATA}/")
+        lines.append("    Batch metadata spreadsheets and plausibility support tables.")
+        lines.append("")
+
+    merged_dir = outdir / _DIR_MERGED
+    if merged_dir.is_dir() and any(merged_dir.iterdir()):
+        lines.append(f"{_DIR_MERGED}/")
+        lines.append("    Merged-replicate working files (pre-LCA MAF merges).")
+        lines.append("")
+
+    batch_root_files = [
+        ("batch_progress.json", "Per-library run status (see 'fillet batch-status')."),
+        ("batch_stats.tsv", "Per-library summary spreadsheet."),
+        ("pipeline_runtime.json", "Machine-readable stage timing and read counts."),
+    ]
+    present_root = [(name, desc) for name, desc in batch_root_files if (outdir / name).exists()]
+    if present_root:
+        lines.append("Batch-root summary files:")
+        for name, desc in present_root:
+            lines.append(f"    {outdir / name}  -- {desc}")
+        lines.append("")
+
+    readme_path = outdir / "README.txt"
+    readme_path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+    return readme_path
+
+
 def _find_existing(new_path: Path, *legacy_paths: Path) -> Path:
     """Return new_path if it exists, else the first legacy path that exists, else new_path."""
     if new_path.exists():
@@ -613,6 +693,12 @@ def run_metagenome_pipeline(
     outdir.mkdir(parents=True, exist_ok=True)
     _dirs = _SampleDirs(outdir, sample_id)
     _dirs.makedirs()
+    # Analyses/ (unlike lib_dir/metadata_dir) is shared across every sample in
+    # a batch, so per-sample downstream outputs (damage plots, supplementary
+    # report, sim/deconv TSVs) get their own subdirectory underneath it --
+    # see cmd_classify's analyses_outdir handling in cli.py.
+    _sample_analyses_dir = _dirs.analyses_dir / sample_id
+    _sample_analyses_dir.mkdir(parents=True, exist_ok=True)
 
     # --simulation needs the per-read dedup-dropped list (see preprocess_reads()'s
     # track_dropped_reads) to count PCR duplicates as true negatives rather than
@@ -1595,6 +1681,11 @@ def run_metagenome_pipeline(
         reroute_taxids=[],
         config=config,
         outdir=str(outdir),
+        # Per-sample downstream analysis outputs (damage plots, supplementary
+        # report, sim/deconv TSVs) land here instead of the bare outdir --
+        # read_assignments/taxon_summary/viewer/.fillet stay put (see
+        # cmd_classify's analyses_outdir handling in cli.py).
+        analyses_outdir=str(_sample_analyses_dir),
         prefix=sample_id,
         max_viewer_reads=max_viewer_reads,
         no_viewer=no_viewer,

@@ -49,18 +49,76 @@ _COLUMNS = [
 ]
 _FLOAT_KEYS = {"recall", "divergence", "mean_tas"}
 
-# Header tooltips for columns whose plain-English name invites a misreading.
-# "Recall" here only measures whether a read got ANY confident call at all --
-# a row can show recall=1.0 with every single call dead wrong (see Mean TAS/
+# Header tooltips for every column -- "Recall" in particular invites a
+# misreading (it only measures whether a read got ANY confident call at all --
+# a row can show recall=1.0 with every single call dead wrong; see Mean TAS/
 # Divergence for whether the calls were actually correct).
 _COLUMN_TOOLTIPS = {
+    "Taxon": "The TRUE (simulated ground-truth) taxon name -- not necessarily "
+             "what RELIC-LCA actually called reads as.",
+    "Simulated": "Total reads simulated for this true taxon across all samples.",
+    "TP exact": "Reads correctly classified to the exact true species.",
+    "TP conserv.": "Reads correctly classified, but conservatively stopped at "
+                   "the parent species (true taxon is below species rank).",
+    "pTP": "Partial true positive: a correct but coarser ancestor call "
+           "(e.g. correct genus/family, not species).",
+    "Near TP": "Right genus, wrong species -- a plausible but incorrect "
+               "sister-species call.",
+    "TN": "True negatives: PCR-duplicate reads correctly recognized as "
+          "duplicates and excluded, not scored as a classification call.",
+    "FP moderate": "False positives that are off-lineage but stay within the "
+                   "same order/class as the true taxon.",
+    "FP severe": "False positives that are genuinely wrong -- a different "
+                 "phylum/kingdom from the true taxon.",
+    "Unclassified": "Reads that never received any confident call at all "
+                     "(false negatives).",
     "Recall": (
         "Fraction of this taxon's eligible reads that received ANY classification "
         "call, rather than going unclassified. Does NOT mean the calls were correct "
         "-- a taxon can show Recall = 1.0 while every call is FP severe. "
         "See Divergence / Mean TAS for correctness."
     ),
+    "Divergence": "Read-count-weighted mean taxonomic distance between this "
+                  "taxon's true lineage and its LCA call (0 = exact match, "
+                  "higher = a more taxonomically distant wrong call).",
+    "Mean TAS": "Taxonomic Accuracy Score: mean of (lineage recall − lineage "
+                "divergence) per read for this taxon. Unlike Recall, an "
+                "incorrect call actively lowers this score -- the correctness metric.",
 }
+
+
+def aggregate_simulation_summary(summary: Dict[str, Dict[str, object]]) -> Dict[str, float]:
+    """Run-level rollup across every simulated taxon: total read counts plus
+    n_simulated-weighted recall/divergence/mean_tas. Shared by
+    SimulationSummaryPanel's dock text and the Simulation Explorer's
+    Scorecard (Item 7 Stage A) so both report identical numbers from one
+    formula, not two hand-copied ones that could silently drift apart."""
+    n_taxa = len(summary)
+    total_sim = sum(int(d.get("n_simulated") or 0) for d in summary.values())
+    total_TN = sum(int(d.get("n_TN") or 0) for d in summary.values())
+    total_fp = sum(
+        int(d.get("n_FP_moderate") or 0) + int(d.get("n_FP_severe") or 0)
+        for d in summary.values()
+    )
+    total_unclass = sum(int(d.get("n_unclassified") or 0) for d in summary.values())
+    eligible = total_sim - total_TN
+    overall_recall = (eligible - total_unclass) / eligible if eligible > 0 else 0.0
+    # Per-taxon recall/divergence/mean_tas are already counted-aggregated across
+    # samples (ViewerDB.simulation_summary()); weight by n_simulated to roll them
+    # up across taxa the same way, rather than a naive per-taxon average.
+    tas_weighted = sum(
+        float(d.get("mean_tas") or 0) * int(d.get("n_simulated") or 0) for d in summary.values()
+    )
+    div_weighted = sum(
+        float(d.get("divergence") or 0) * int(d.get("n_simulated") or 0) for d in summary.values()
+    )
+    mean_tas = tas_weighted / total_sim if total_sim > 0 else 0.0
+    mean_div = div_weighted / total_sim if total_sim > 0 else 0.0
+    return {
+        "n_taxa": n_taxa, "total_sim": total_sim, "total_TN": total_TN, "total_fp": total_fp,
+        "total_unclass": total_unclass, "overall_recall": overall_recall,
+        "mean_tas": mean_tas, "mean_div": mean_div,
+    }
 
 
 class _LoadWorker(QThread):
@@ -84,6 +142,18 @@ class _LoadWorker(QThread):
 
 class SimulationBreakdownPanel(QWidget):
     """"Simulation" analysis tab: per-true-taxon severity-category breakdown."""
+
+    # See AssemblyPanel's identical pair -- lets MainWindow drive the shared
+    # status-bar loading indicator alongside this panel's own inline label.
+    load_started = Signal()
+    load_finished = Signal()
+    # Emitted when a row is clicked (taxid) -- lets the Simulation Explorer
+    # window (Item 7 Stage A) reuse this table as its "Per-Taxon" tab and
+    # cross-link row selection to the main tree.
+    taxon_selected = Signal(str)
+    # Emitted when "Open Explorer" is clicked -- MainWindow owns the actual
+    # SimulationExplorerWindow instance, this panel just requests it opens.
+    explorer_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -142,6 +212,16 @@ class SimulationBreakdownPanel(QWidget):
         self._export_btn.setFixedWidth(80)
         self._export_btn.clicked.connect(self._export_tsv)
         filter_row.addWidget(self._export_btn)
+
+        self._explorer_btn = QPushButton("Open Explorer")
+        self._explorer_btn.setFixedWidth(100)
+        self._explorer_btn.setToolTip(
+            "Open the Simulation Explorer -- run-level scorecard figures "
+            "(recall/divergence, TAS distribution, read fate) plus this same "
+            "per-taxon table, cross-linked to the main tree."
+        )
+        self._explorer_btn.clicked.connect(self.explorer_requested.emit)
+        filter_row.addWidget(self._explorer_btn)
         lay.addLayout(filter_row)
 
         self._status_lbl = QLabel("")
@@ -167,6 +247,7 @@ class SimulationBreakdownPanel(QWidget):
         self._table.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         for col, (_, _, width) in enumerate(_COLUMNS):
             self._table.setColumnWidth(col, width)
+        self._table.cellClicked.connect(self._on_cell_clicked)
         lay.addWidget(self._table)
 
         self._placeholder = QLabel(
@@ -190,6 +271,7 @@ class SimulationBreakdownPanel(QWidget):
 
         self._status_lbl.setText("Loading…")
         self._refresh_btn.setEnabled(False)
+        self.load_started.emit()
         QApplication.processEvents()
 
         self._worker = _LoadWorker(self._db_path, sample_id)
@@ -198,6 +280,7 @@ class SimulationBreakdownPanel(QWidget):
 
     def _on_loaded(self, summary: dict, metadata: dict, error: str) -> None:
         self._refresh_btn.setEnabled(True)
+        self.load_finished.emit()
         if error:
             self._status_lbl.setText(f"Error: {error}")
             return
@@ -231,6 +314,7 @@ class SimulationBreakdownPanel(QWidget):
                 if key == "name":
                     item = QTableWidgetItem(str(val or taxid))
                     item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                    item.setData(Qt.UserRole + 1, taxid)
                 elif key in _FLOAT_KEYS:
                     fval = float(val or 0)
                     item = _NumericItem(f"{fval:.3f}")
@@ -244,6 +328,15 @@ class SimulationBreakdownPanel(QWidget):
                 self._table.setItem(row, col, item)
 
         self._table.setSortingEnabled(True)
+
+    def _on_cell_clicked(self, row: int, _col: int) -> None:
+        name_col = [i for i, (_, key, _) in enumerate(_COLUMNS) if key == "name"][0]
+        item = self._table.item(row, name_col)
+        if item is None:
+            return
+        taxid = item.data(Qt.UserRole + 1)
+        if taxid:
+            self.taxon_selected.emit(str(taxid))
 
     # ── Export ────────────────────────────────────────────────────────────────
 
@@ -284,6 +377,16 @@ class SimulationSummaryPanel(QWidget):
     aggregated across every simulated taxon in the loaded run. Mirrors
     ColorLegendPanel's structure (title label + read-only QTextEdit)."""
 
+    # See AssemblyPanel's identical pair -- lets MainWindow drive the shared
+    # status-bar loading indicator. This dock previously showed NO interim
+    # state at all while its worker ran -- "No simulation data in this run"
+    # (the empty-result text) would flash briefly even on files that DO have
+    # simulation data, just not loaded yet (2026-07-23).
+    load_started = Signal()
+    load_finished = Signal()
+    # See SimulationBreakdownPanel's identical signal.
+    explorer_requested = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._db_path: str = ""
@@ -291,9 +394,20 @@ class SimulationSummaryPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
+        hdr = QHBoxLayout()
         lbl = QLabel("Simulation Summary")
         lbl.setStyleSheet("font-weight: bold; font-size: 9pt;")
-        layout.addWidget(lbl)
+        hdr.addWidget(lbl)
+        hdr.addStretch()
+        self._explorer_btn = QPushButton("Explorer…")
+        self._explorer_btn.setFixedHeight(20)
+        self._explorer_btn.setToolTip(
+            "Open the Simulation Explorer -- scorecard figures, per-taxon "
+            "table, and (later) FP forensics, cross-linked to the main tree."
+        )
+        self._explorer_btn.clicked.connect(self.explorer_requested.emit)
+        hdr.addWidget(self._explorer_btn)
+        layout.addLayout(hdr)
         self._text = QTextEdit()
         self._text.setReadOnly(True)
         self._text.setMinimumWidth(160)
@@ -307,12 +421,15 @@ class SimulationSummaryPanel(QWidget):
             return
         if self._worker and self._worker.isRunning():
             return
+        self._text.setHtml('<div style="color:#7890a0; font-style:italic;">Loading…</div>')
+        self.load_started.emit()
         self._worker = _LoadWorker(db_path, None)  # sample_id=None: always the whole-run aggregate
-        self._worker.finished.connect(
-            lambda summary, metadata, error: self._render(
-                summary if not error else {}, metadata if not error else {}
-            )
-        )
+
+        def _on_loaded(summary, metadata, error):
+            self.load_finished.emit()
+            self._render(summary if not error else {}, metadata if not error else {})
+
+        self._worker.finished.connect(_on_loaded)
         self._worker.start()
 
     def _render(self, summary: Dict[str, Dict[str, object]],
@@ -320,44 +437,48 @@ class SimulationSummaryPanel(QWidget):
         if not summary:
             self._text.setHtml('<div style="color:#7890a0;">No simulation data in this run.</div>')
             return
-        n_taxa = len(summary)
-        total_sim = sum(int(d.get("n_simulated") or 0) for d in summary.values())
-        total_TN = sum(int(d.get("n_TN") or 0) for d in summary.values())
-        total_fp = sum(
-            int(d.get("n_FP_moderate") or 0) + int(d.get("n_FP_severe") or 0)
-            for d in summary.values()
+        agg = aggregate_simulation_summary(summary)
+        n_taxa, total_sim, total_TN, total_fp, total_unclass = (
+            agg["n_taxa"], agg["total_sim"], agg["total_TN"], agg["total_fp"], agg["total_unclass"],
         )
-        total_unclass = sum(int(d.get("n_unclassified") or 0) for d in summary.values())
-        eligible = total_sim - total_TN
-        overall_recall = (eligible - total_unclass) / eligible if eligible > 0 else 0.0
-        # Per-taxon recall/divergence/mean_tas are already counted-aggregated across
-        # samples (ViewerDB.simulation_summary()); weight by n_simulated to roll them
-        # up across taxa the same way, rather than a naive per-taxon average.
-        tas_weighted = sum(
-            float(d.get("mean_tas") or 0) * int(d.get("n_simulated") or 0) for d in summary.values()
-        )
-        div_weighted = sum(
-            float(d.get("divergence") or 0) * int(d.get("n_simulated") or 0) for d in summary.values()
-        )
-        mean_tas = tas_weighted / total_sim if total_sim > 0 else 0.0
-        mean_div = div_weighted / total_sim if total_sim > 0 else 0.0
+        overall_recall, mean_tas, mean_div = agg["overall_recall"], agg["mean_tas"], agg["mean_div"]
 
-        def _row(label: str, value: str) -> str:
+        def _row(label: str, value: str, tip: str = "") -> str:
+            tip_attr = f' title="{_html.escape(tip)}"' if tip else ""
             return (
-                f'<tr><td style="color:#7890a0; padding-right:8px;">{label}</td>'
-                f'<td style="color:#e6edf3; text-align:right; font-family:Consolas,monospace;">'
+                f'<tr><td style="color:#7890a0; padding-right:8px;"{tip_attr}>{label}</td>'
+                f'<td style="color:#e6edf3; text-align:right; font-family:Consolas,monospace;"{tip_attr}>'
                 f'{value}</td></tr>'
             )
 
         html = (
             '<table style="font-size:9pt;">'
-            + _row("Simulated taxa", f"{n_taxa:,}")
-            + _row("Simulated reads", f"{total_sim:,}")
-            + _row("TN (dedup)", f"{total_TN:,}")
-            + _row("FP (moderate+severe)", f"{total_fp:,}")
-            + _row("Overall recall", f"{overall_recall:.3f}")
-            + _row("Mean divergence", f"{mean_div:.3f}")
-            + _row("Mean TAS", f"{mean_tas:.3f}")
+            + _row("Simulated taxa", f"{n_taxa:,}",
+                   "Number of distinct true (ground-truth) taxa simulated in this run.")
+            + _row("Simulated reads", f"{total_sim:,}",
+                   "Total reads simulated across every ground-truth taxon "
+                   "(sum of n_simulated across all taxa).")
+            + _row("TN (dedup)", f"{total_TN:,}",
+                   "True negatives: PCR-duplicate reads correctly recognized as "
+                   "duplicates and excluded, not counted against recall/TAS.")
+            + _row("FP (moderate+severe)", f"{total_fp:,}",
+                   "False-positive reads: calls landing on the wrong lineage.\n"
+                   "Moderate = off-lineage but same order/class.\n"
+                   "Severe = genuinely wrong -- different phylum/kingdom.")
+            + _row("Overall recall", f"{overall_recall:.3f}",
+                   "Fraction of eligible reads (excludes TN) that received ANY "
+                   "call at all, right or wrong. A taxon can score recall=1.0 "
+                   "while every single call is incorrect -- see Mean TAS for "
+                   "whether calls were actually correct.")
+            + _row("Mean divergence", f"{mean_div:.3f}",
+                   "Read-count-weighted mean taxonomic distance between each "
+                   "read's true taxon and its LCA call (0 = exact match; higher "
+                   "= a more taxonomically distant wrong call).")
+            + _row("Mean TAS", f"{mean_tas:.3f}",
+                   "Taxonomic Accuracy Score: read-count-weighted mean of "
+                   "(lineage recall − lineage divergence) per read. Unlike "
+                   "Overall recall, an incorrect call actively lowers TAS -- "
+                   "this is the correctness metric.")
             + "</table>"
             + '<div style="color:#5a7090; font-size:7pt; margin-top:4px;">'
             'Recall = fraction of reads classified at all, not fraction called '

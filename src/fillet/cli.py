@@ -2123,6 +2123,15 @@ def _run_inline_simulation_scoring(
 def cmd_classify(args: argparse.Namespace) -> int:
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
+    # Per-sample downstream analysis outputs (damage plots, supplementary
+    # report, sim/deconv TSVs) land under Analyses/<sample>/ when the caller
+    # sets analyses_outdir (metagenome.py's run_metagenome_pipeline, for
+    # every batch/metagenome run); a bare `fillet classify` invocation has no
+    # such directory and keeps writing these flat into outdir, same as
+    # before. read_assignments/taxon_summary/filter_removals, the viewer
+    # json/html, and the .fillet itself are unaffected either way.
+    analyses_outdir = Path(getattr(args, "analyses_outdir", None) or outdir)
+    analyses_outdir.mkdir(parents=True, exist_ok=True)
 
     # Benchmark Mode Phase E (stretch): coarse per-phase tracking for a
     # direct `fillet classify` run. Internal callers (run_metagenome_pipeline's
@@ -2357,7 +2366,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         )
         if deconv_results:
             deconv_rows = deconvolution_to_rows(deconv_results)
-            deconv_path = outdir / f"{args.prefix}.deconvolution.tsv"
+            deconv_path = analyses_outdir / f"{args.prefix}.deconvolution.tsv"
             deconv_fields = list(deconv_rows[0].keys()) if deconv_rows else []
             write_tsv(deconv_path, deconv_rows, deconv_fields)
             _written_files.append(str(deconv_path))
@@ -2397,7 +2406,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
     # section/sheet (Phase B follow-up, deferred at the time it shipped).
     sim_rows_for_db = None
     if getattr(args, "simulation", False):
-        sim_rows_for_db = _run_inline_simulation_scoring(args, assignments, tax, outdir)
+        sim_rows_for_db = _run_inline_simulation_scoring(args, assignments, tax, analyses_outdir)
 
     # Publication-ready per-taxon supplementary table (default on; see cmd_supplementary_report
     # for the standalone command that regenerates this from an existing .fillet file).
@@ -2410,7 +2419,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         _sim_taxon_rows_for_report = sim_rows_for_db[1] if sim_rows_for_db else None
         if supp_rows:
             supp_written = write_supplementary_report(
-                supp_rows, outdir / args.prefix,
+                supp_rows, analyses_outdir / args.prefix,
                 simulation_rows=_sim_taxon_rows_for_report,
             )
             for _fmt, _path in supp_written.items():
@@ -2424,7 +2433,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
     if not getattr(args, "no_damage_plots", False):
         from .damage_plots import generate_damage_plots
         dmg_written = generate_damage_plots(
-            assignments, summaries, outdir,
+            assignments, summaries, analyses_outdir,
             prefix=args.prefix,
             top_n=getattr(args, "damage_plots_top_n", 20),
             max_tier=getattr(args, "damage_plots_max_tier", 3),
@@ -2976,6 +2985,11 @@ def cmd_batch(args: argparse.Namespace) -> int:
         benchmark_output=getattr(args, "benchmark_output", None),
         verbose=True,
     )
+    from .metagenome import write_output_readme
+    try:
+        write_output_readme(args.outdir)
+    except OSError:
+        pass  # purely descriptive index file -- never block a real run over it
     return 0
 
 
@@ -3152,6 +3166,11 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         benchmark=getattr(args, "benchmark", False),
         benchmark_output=getattr(args, "benchmark_output", None),
     )
+    from .metagenome import write_output_readme
+    try:
+        write_output_readme(args.outdir)
+    except OSError:
+        pass  # purely descriptive index file -- never block a real run over it
     return 0
 
 
@@ -3509,6 +3528,16 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         benchmark_output=getattr(args, "benchmark_output", None),
         skip_db_healthcheck=bool(getattr(args, "skip_db_healthcheck", False)),
     )
+    # Each sample sheet row can point at its own outdir (shared_db_outdir is
+    # only the group DB location) -- write one README per distinct outdir
+    # actually used, rather than assuming a single batch root like
+    # cmd_batch/cmd_metagenome can.
+    from .metagenome import write_output_readme
+    for _outdir in {s["outdir"] for s in samples if s.get("outdir")}:
+        try:
+            write_output_readme(_outdir)
+        except OSError:
+            pass  # purely descriptive index file -- never block a real run over it
     return 0
 
 
@@ -3924,7 +3953,7 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
     if is_fillet_db and args.sample:
         from .viewer_sqlite import write_simulation_results_to_db
         try:
-            write_simulation_results_to_db(input_path, args.sample, read_rows, taxon_rows)
+            write_simulation_results_to_db(input_path, args.sample, read_rows, taxon_rows, taxonomy=taxonomy)
             print(f"[Fillet] Persisted simulation results into {input_path} (sample={args.sample!r})")
         except Exception as e:
             print(f"[Fillet] WARNING: could not persist simulation results into "

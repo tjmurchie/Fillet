@@ -63,12 +63,14 @@ __all__ = [
     "SiblingAlternative",
     "CompetitiveGroup",
     "get_assembly_candidates",
+    "get_lineage_assembly_stats",
     "assess_candidates_from_summaries",
     "format_candidates_table",
     "TIER_DESCRIPTIONS",
     "GENOME_TYPE_SIZES",
     "CORRECTION_FACTORS",
     "DEFAULT_THRESHOLDS",
+    "SPECIES_OR_BELOW_RANKS",
 ]
 
 # ── Constants ──────────────────────────────────────────────────────────────────
@@ -198,6 +200,13 @@ class AssemblyCandidate:
 
 # ── Public API ─────────────────────────────────────────────────────────────────
 
+# Ranks at or below species -- used by get_assembly_candidates(species_only=True)
+# to exclude genus/family/order/clade-level rows (e.g. "lamiids") that only
+# ever showed up because `summary` stores an independent row for every rank
+# an LCA call landed on, not because they're genuine assembly candidates.
+SPECIES_OR_BELOW_RANKS = {"species", "subspecies", "strain", "varietas", "forma"}
+
+
 def get_assembly_candidates(
     db_path: str | Path,
     sample_id: Optional[str] = None,
@@ -206,6 +215,7 @@ def get_assembly_candidates(
     genome_type_filter: Optional[str] = None,
     thresholds: Optional[Dict] = None,
     accession_index_path: Optional[str | Path] = None,
+    species_only: bool = False,
 ) -> List[AssemblyCandidate]:
     """Compute assembly readiness for all taxa in a .fillet database.
 
@@ -218,6 +228,9 @@ def get_assembly_candidates(
     genome_type_filter  : One of "mito", "chloroplast", "bacteria", "nuclear".
     thresholds          : Override DEFAULT_THRESHOLDS (nested dict, same structure).
     accession_index_path: Path to nt_accession_index.tsv.gz for precise genome sizes.
+    species_only        : Exclude genus/family/order/clade-level rows (e.g. "lamiids") --
+                          `summary` has one row per rank an LCA call ever landed on, so
+                          without this filter non-species candidates leak into the list.
 
     Returns list of AssemblyCandidate sorted by (tier, -direct_reads).
     """
@@ -272,6 +285,8 @@ def get_assembly_candidates(
             )
             if cand is None:
                 continue
+            if species_only and cand.taxon_rank not in SPECIES_OR_BELOW_RANKS:
+                continue
             if kingdom_filter and cand.kingdom != kingdom_filter:
                 continue
             if genome_type_filter and cand.genome_type != genome_type_filter:
@@ -292,6 +307,72 @@ def get_assembly_candidates(
 
         return candidates
 
+    finally:
+        con.close()
+
+
+def get_lineage_assembly_stats(
+    db_path: str | Path,
+    taxid: str,
+    sample_id: Optional[str] = None,
+    thresholds: Optional[Dict] = None,
+    accession_index_path: Optional[str | Path] = None,
+) -> Dict[str, Optional[AssemblyCandidate]]:
+    """Genus/family-level read+coverage stats for a species-level candidate's
+    expandable sub-rows in the GUI.
+
+    `summary` already stores an independent metrics row at EVERY rank an LCA
+    call ever landed on (species, genus, family, ...) -- that's exactly why
+    non-species rows used to leak into get_assembly_candidates() before
+    species_only filtering. This reuses those same rows to answer "what does
+    this species' genus/family ancestor look like as its own candidate",
+    without any new aggregation: just walk to the ancestor taxid and look up
+    its own summary row, if one exists (an ancestor with NO reads directly
+    assigned to it -- e.g. it was never itself an LCA call -- returns None).
+
+    Returns {"genus": AssemblyCandidate | None, "family": AssemblyCandidate | None}.
+    """
+    db_path = Path(db_path)
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database not found: {db_path}")
+
+    thr = _merge_thresholds(thresholds)
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        if sample_id is None:
+            row = con.execute("SELECT DISTINCT sample_id FROM summary LIMIT 1").fetchone()
+            sample_id = row[0] if row else None
+        if sample_id is None:
+            return {"genus": None, "family": None}
+
+        ref_mode = _get_ref_mode(con)
+        taxon_map = _load_taxon_map(con)
+        acc_sizes = _load_accession_sizes(accession_index_path) if accession_index_path else {}
+        primary_accs = _load_primary_accessions(con, sample_id)
+
+        result: Dict[str, Optional[AssemblyCandidate]] = {"genus": None, "family": None}
+        ancestor_taxids = {
+            "genus": _get_genus_taxid(taxid, taxon_map),
+            "family": _get_family_taxid(taxid, taxon_map),
+        }
+        for level, atid in ancestor_taxids.items():
+            if not atid or atid == taxid:
+                continue
+            row = con.execute(
+                "SELECT metrics_json FROM summary WHERE taxid=? AND sample_id=?",
+                (atid, sample_id),
+            ).fetchone()
+            if row is None:
+                continue
+            metrics = json.loads(row["metrics_json"])
+            cand = _assess_taxon(
+                taxid=atid, metrics=metrics, taxon_map=taxon_map, sample_id=sample_id,
+                ref_mode=ref_mode, thr=thr, acc_sizes=acc_sizes,
+                primary_acc=primary_accs.get(atid),
+            )
+            result[level] = cand
+        return result
     finally:
         con.close()
 
@@ -336,6 +417,7 @@ def assess_candidates_from_summaries(
     ref_mode: str = "",
     thresholds: Optional[Dict] = None,
     assignments: Optional[List] = None,
+    species_only: bool = False,
 ) -> List[AssemblyCandidate]:
     """In-process equivalent of get_assembly_candidates() that works directly
     off a pipeline run's live TaxonSummary objects, without requiring a
@@ -346,6 +428,12 @@ def assess_candidates_from_summaries(
     median_frag_len, ...) are identical to the metrics_json keys _assess_taxon()
     reads from the SQLite path, so dataclasses.asdict(summary) is a drop-in
     `metrics` dict for that same function -- no duplicated tiering logic.
+
+    species_only mirrors get_assembly_candidates(species_only=...): `summaries`
+    carries one independent row per rank an LCA call ever landed on (species,
+    genus, family, ...), so without this filter non-species rows (e.g. a
+    genus/family-level LCA collapse) leak into the candidate list exactly as
+    they did for the SQLite-backed path before that filter existed.
     """
     import dataclasses
 
@@ -366,8 +454,11 @@ def assess_candidates_from_summaries(
             acc_sizes={},
             primary_acc=primary_accs.get(s.taxid),
         )
-        if cand is not None:
-            candidates.append(cand)
+        if cand is None:
+            continue
+        if species_only and cand.taxon_rank not in SPECIES_OR_BELOW_RANKS:
+            continue
+        candidates.append(cand)
 
     _detect_competitive(candidates, taxon_map)
 
@@ -824,6 +915,24 @@ def _get_genus_taxid(taxid: str, taxon_map: Dict) -> Optional[str]:
             break
         name, rank, parent = entry
         if rank == "genus":
+            return current
+        current = parent
+    return None
+
+
+def _get_family_taxid(taxid: str, taxon_map: Dict) -> Optional[str]:
+    """Return the family-level ancestor taxid, or None. Mirrors _get_genus_taxid
+    one rank higher -- used to build genus/family-level lineage stats for a
+    species candidate's expandable sub-rows in the GUI."""
+    visited: set = set()
+    current = taxid
+    while current and current not in visited:
+        visited.add(current)
+        entry = taxon_map.get(current)
+        if entry is None:
+            break
+        name, rank, parent = entry
+        if rank == "family":
             return current
         current = parent
     return None

@@ -18,7 +18,7 @@ from fillet.relic_lca import ReadAssignment  # noqa: E402
 from fillet.taxonomy import Taxonomy  # noqa: E402
 from fillet.viewer_sqlite import write_viewer_sqlite  # noqa: E402
 from fillet.gui.simulation_panel import (  # noqa: E402
-    SimulationBreakdownPanel, SimulationSummaryPanel, _LoadWorker, _COLUMNS,
+    SimulationBreakdownPanel, SimulationSummaryPanel, _LoadWorker, _COLUMNS, _COLUMN_TOOLTIPS,
 )
 
 
@@ -83,6 +83,14 @@ class TestColumnsCoverAllCategories:
             "n_FP_moderate", "n_FP_severe", "n_unclassified",
         ):
             assert expected in keys
+
+    def test_every_column_has_a_header_tooltip(self):
+        """2026-07-23: only "Recall" had a tooltip -- every other column
+        (TP exact, pTP, FP severe, etc.) had none at all, despite several of
+        them being easy to misread without an explanation."""
+        headers = {header for header, _, _ in _COLUMNS}
+        missing = headers - set(_COLUMN_TOOLTIPS)
+        assert not missing, f"Columns missing a header tooltip: {missing}"
 
 
 class TestLoadWorkerQueriesViewerDB:
@@ -232,3 +240,69 @@ class TestSummaryPanelRendersMetadata:
         assert "&lt;b&gt;bold&lt;/b&gt;" in captured_html[0]
         assert "<b>bold</b>" not in captured_html[0]
         assert "<script>" not in captured_html[0]
+
+
+class TestSummaryPanelMetricTooltips:
+    """2026-07-23: the Simulation Summary dock had no per-metric explanations
+    at all (only a single static caveat line below the table) -- a user had
+    no way to learn what e.g. "Mean divergence" or "TN (dedup)" means or how
+    it's calculated without leaving the GUI. Qt's rich-text engine surfaces
+    an HTML `title` attribute as a real hover tooltip (QTextCharFormat.toolTip()),
+    so embedding one per metric is a genuine, working tooltip, not decoration."""
+
+    def _render_html(self, panel, summary):
+        captured = []
+        panel._text.setHtml = captured.append
+        panel._render(summary)
+        return captured[0]
+
+    def test_every_summary_metric_has_a_title_attribute(self):
+        panel = SimulationSummaryPanel()
+        html = self._render_html(panel, {"2": _sim_taxon_row("2")})
+        for label in ("Simulated taxa", "Simulated reads", "TN (dedup)",
+                      "FP (moderate+severe)", "Overall recall", "Mean divergence", "Mean TAS"):
+            idx = html.index(f">{label}<")
+            # The <td ... title="...">LABEL< snippet must have a real, non-empty tooltip.
+            preceding = html[:idx]
+            assert 'title="' in preceding[-400:], f"no title attribute found near {label!r}"
+
+    def test_tooltip_text_is_substantive_not_a_stub(self):
+        panel = SimulationSummaryPanel()
+        html = self._render_html(panel, {"2": _sim_taxon_row("2")})
+        assert "PCR-duplicate" in html  # TN tooltip
+        assert "taxonomic distance" in html  # divergence tooltip
+
+
+class TestLoadingSignals:
+    """2026-07-23: neither tab showed any indication a background load was in
+    progress (SimulationSummaryPanel showed NO interim state at all -- see
+    test below). load_started/load_finished let MainWindow drive the shared
+    status-bar loading indicator alongside each panel's own label."""
+
+    def test_breakdown_refresh_emits_load_started(self, tmp_path):
+        panel = SimulationBreakdownPanel()
+        panel._db_path = str(tmp_path / "nonexistent.fillet")
+        started = []
+        panel.load_started.connect(lambda: started.append(1))
+        panel._refresh()
+        assert started == [1]
+        assert panel._status_lbl.text() == "Loading…"
+        panel._worker.wait(2000)
+        QApplication.processEvents()
+
+    def test_breakdown_on_loaded_emits_load_finished(self):
+        panel = SimulationBreakdownPanel()
+        finished = []
+        panel.load_finished.connect(lambda: finished.append(1))
+        panel._on_loaded({}, {}, "some error")
+        assert finished == [1]
+
+    def test_summary_panel_set_db_path_emits_load_started_and_shows_loading_text(self, tmp_path):
+        panel = SimulationSummaryPanel()
+        started = []
+        panel.load_started.connect(lambda: started.append(1))
+        panel.set_db_path(str(tmp_path / "nonexistent.fillet"))
+        assert started == [1]
+        assert "Loading" in panel._text.toPlainText()
+        panel._worker.wait(2000)
+        QApplication.processEvents()

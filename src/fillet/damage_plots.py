@@ -51,6 +51,7 @@ import json
 
 from .relic_lca import ReadAssignment, TaxonSummary, compute_damage_pattern
 from .authenticity_spokes import SPOKE_NAMES, metrics_to_values, relic_score_from_metrics, zone_for
+from .assembly_readiness import SPECIES_OR_BELOW_RANKS
 
 COL_CT = "#C0392B"   # 5' C->T (red)
 COL_GA = "#2980B9"   # 3' G->A (blue)
@@ -112,10 +113,20 @@ def select_top_taxa(
     most useful (little/no terminal deamination there corroborates the flag).
     Tier 0 is only ever excluded via the hard-coded `s.taxid != "0"` check
     below (the virtual unclassified bucket, not a real taxon).
+
+    `summaries` carries one independent row per rank an LCA call ever landed
+    on (species, genus, family, ...) -- both the top-N pass and the
+    assembly-candidate top-up are restricted to species-or-below rows
+    (assembly_readiness.SPECIES_OR_BELOW_RANKS), mirroring
+    get_assembly_candidates(species_only=True)/assess_candidates_from_summaries
+    (species_only=True), so a rank like "Eukaryota" never gets its own
+    damage-plot page.
     """
     candidates = [
         s for s in summaries
-        if s.taxid != "0" and 1 <= getattr(s, "authenticity_tier", 5) <= max_tier
+        if s.taxid != "0"
+        and 1 <= getattr(s, "authenticity_tier", 5) <= max_tier
+        and (getattr(s, "rank", "") or "").lower() in SPECIES_OR_BELOW_RANKS
     ]
     candidates.sort(key=lambda s: s.cumulative_hard_reads, reverse=True)
     selected = candidates[:top_n]
@@ -126,6 +137,7 @@ def select_top_taxa(
         selected_taxids = {s.taxid for s in selected}
         assembly_cands = assess_candidates_from_summaries(
             summaries, taxonomy, ref_mode=ref_mode, assignments=assignments,
+            species_only=True,
         )
         extra_taxids = {
             c.taxon_id for c in assembly_cands
@@ -748,6 +760,102 @@ def render_damage_fld_page(
     return fig
 
 
+# Superkingdom / sub-kingdom taxids used to group the PDF into per-kingdom
+# sections -- same taxid/name/order mapping as gui/top_taxa_panel.py's
+# _KINGDOMS. Duplicated here (not imported) since this module is
+# deliberately Qt-independent (matplotlib only, see module docstring), and
+# top_taxa_panel.py imports qtpy at module scope.
+_KINGDOM_TAXIDS: List[Tuple[str, str]] = [
+    ("Bacteria",  "2"),
+    ("Animals",   "33208"),  # Metazoa
+    ("Plants",    "33090"),  # Viridiplantae
+    ("Fungi",     "4751"),
+    ("Eukaryota", "2759"),   # other eukaryotes (protists etc.)
+    ("Archaea",   "2157"),
+    ("Viruses",   "10239"),
+]
+_KINGDOM_TAXID_MAP: Dict[str, str] = {taxid: kname for kname, taxid in _KINGDOM_TAXIDS}
+_KINGDOM_ORDER: List[str] = [k for k, _ in _KINGDOM_TAXIDS] + ["Other"]
+
+
+def _kingdom_for_taxid(taxid: str, taxonomy) -> str:
+    """Nearest-ancestor kingdom/sub-kingdom label for a taxid, mirroring
+    top_taxa_panel.py's taxid-driven kingdom tracking (Metazoa/Viridiplantae/
+    Fungi override the parent Eukaryota assignment) -- walked from the taxon
+    up to the root (nearest match wins) rather than a tree-descent override,
+    since this module only has a flat TaxonSummary list, not a nested
+    payload tree to descend."""
+    for anc in reversed(taxonomy.lineage(taxid)):
+        kname = _KINGDOM_TAXID_MAP.get(anc)
+        if kname:
+            return kname
+    return "Other"
+
+
+def _group_rows_by_kingdom_phylum(
+    rows_data: List[Tuple[TaxonSummary, Dict[str, object]]], taxonomy,
+) -> List[Tuple[str, Optional[str], List[Tuple[TaxonSummary, Dict[str, object]]]]]:
+    """Group already-selected (summary, data) rows into ordered
+    (kingdom, phylum, rows) buckets for the PDF's section-header dividers.
+
+    Kingdom order follows _KINGDOM_ORDER (Bacteria, Animals, Plants, Fungi,
+    Eukaryota, Archaea, Viruses, then "Other"); phylum order is first-seen
+    within each kingdom. `phylum` is None (no phylum divider) whenever a
+    kingdom's selected taxa all share one phylum (or have none) -- a divider
+    is only useful when there's an actual split to call out.
+    """
+    by_kingdom: Dict[str, List[Tuple[TaxonSummary, Dict[str, object], str]]] = {
+        k: [] for k in _KINGDOM_ORDER
+    }
+    for summary, data in rows_data:
+        kingdom = _kingdom_for_taxid(summary.taxid, taxonomy)
+        phylum_taxid = taxonomy.ranked_ancestor(summary.taxid, ["phylum"])
+        phylum_name = taxonomy.name(phylum_taxid) if phylum_taxid else "(unassigned phylum)"
+        by_kingdom.setdefault(kingdom, []).append((summary, data, phylum_name))
+
+    groups: List[Tuple[str, Optional[str], List[Tuple[TaxonSummary, Dict[str, object]]]]] = []
+    for kingdom in _KINGDOM_ORDER:
+        entries = by_kingdom.get(kingdom) or []
+        if not entries:
+            continue
+        distinct_phyla = {p for _, _, p in entries}
+        if len(distinct_phyla) <= 1:
+            groups.append((kingdom, None, [(s, d) for s, d, _ in entries]))
+            continue
+        seen_phyla: List[str] = []
+        by_phylum: Dict[str, List[Tuple[TaxonSummary, Dict[str, object]]]] = {}
+        for s, d, p in entries:
+            if p not in by_phylum:
+                by_phylum[p] = []
+                seen_phyla.append(p)
+            by_phylum[p].append((s, d))
+        for p in seen_phyla:
+            groups.append((kingdom, p, by_phylum[p]))
+    return groups
+
+
+def _render_section_divider_page(kingdom: Optional[str] = None, phylum: Optional[str] = None) -> "Any":
+    """A plain full-page section-header divider between kingdom (or
+    kingdom/phylum) groups in the damage-plots PDF -- lets a reader jump
+    straight to (e.g.) the "Animals" section without reading every page
+    title. Not counted in the data pages' own "page X/Y" numbering."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig = plt.figure(figsize=(8.5, 3.0))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.axis("off")
+    if kingdom:
+        ax.text(0.5, 0.62 if phylum else 0.5, kingdom, ha="center", va="center",
+                fontsize=26, fontweight="bold")
+    if phylum:
+        ax.text(0.5, 0.30 if kingdom else 0.5, phylum, ha="center", va="center",
+                fontsize=18, fontweight="bold" if not kingdom else "normal",
+                color="#444444" if kingdom else "black")
+    return fig
+
+
 def generate_damage_plots(
     assignments: List[ReadAssignment],
     summaries: List[TaxonSummary],
@@ -815,22 +923,54 @@ def generate_damage_plots(
     matplotlib.use("Agg")
     from matplotlib.backends.backend_pdf import PdfPages
 
-    n_pages = (len(rows_data) + rows_per_page - 1) // rows_per_page
+    # Kingdom-grouped (optionally phylum-grouped one level deeper) section
+    # dividers, when a taxonomy is available -- without one, taxa are simply
+    # paginated in selection order as a single unlabelled group (pre-existing
+    # behaviour). Dividers are their own PDF pages, interleaved with the
+    # fixed-size data pages, and are NOT counted in "page X/Y" numbering.
+    if taxonomy is not None:
+        groups = _group_rows_by_kingdom_phylum(rows_data, taxonomy)
+    else:
+        groups = [(None, None, rows_data)]
+
+    page_plan: List[Tuple[str, object]] = []
+    for kingdom, phylum, group_rows in groups:
+        if kingdom is not None:
+            page_plan.append(("kingdom_divider", kingdom))
+        if phylum is not None:
+            page_plan.append(("phylum_divider", phylum))
+        for pg_start in range(0, len(group_rows), rows_per_page):
+            page_plan.append(("data", group_rows[pg_start:pg_start + rows_per_page]))
+
+    n_pages = sum(1 for kind, _ in page_plan if kind == "data")
     png_paths: List[str] = []
+    data_page_i = 0
+    import matplotlib.pyplot as plt
     with PdfPages(str(pdf_path)) as pdf:
-        for pg in range(n_pages):
-            page_rows = rows_data[pg * rows_per_page:(pg + 1) * rows_per_page]
+        for kind, payload in page_plan:
+            if kind == "kingdom_divider":
+                fig = _render_section_divider_page(kingdom=payload)
+                pdf.savefig(fig)
+                plt.close(fig)
+                continue
+            if kind == "phylum_divider":
+                fig = _render_section_divider_page(phylum=payload)
+                pdf.savefig(fig)
+                plt.close(fig)
+                continue
+
+            data_page_i += 1
+            page_rows = payload
             page_title = (
-                f"{prefix} — top authenticated taxa ({pg + 1}/{n_pages})"
+                f"{prefix} — top authenticated taxa ({data_page_i}/{n_pages})"
                 if n_pages > 1 else f"{prefix} — top authenticated taxa"
             )
             fig = render_damage_fld_page(page_rows, page_title, damage_ymax=damage_ymax)
             pdf.savefig(fig)
             if write_png:
-                png_path = outdir / f"{prefix}_damage_plots_page{pg + 1:02d}.png"
+                png_path = outdir / f"{prefix}_damage_plots_page{data_page_i:02d}.png"
                 fig.savefig(str(png_path), dpi=200)
                 png_paths.append(str(png_path))
-            import matplotlib.pyplot as plt
             plt.close(fig)
 
     return {"pdf": [str(pdf_path)], "png": png_paths}

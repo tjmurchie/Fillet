@@ -84,6 +84,11 @@ class _LayoutNode:
         self.x: float = 0.0   # set by layout pass (leaf units)
         self.y: float = 0.0   # set by layout pass (px)
         self.collapsed: bool = False
+        # Per-node override so a user can force one specific node's label to
+        # show regardless of the active label-visibility mode (2026-07-24) --
+        # survives _relayout() (which reuses this same node object, not a
+        # rebuilt tree) but intentionally resets on a genuinely new data load.
+        self.force_show_label: bool = False
         self.reads: int = int((data.get("metrics") or {}).get("hard_reads") or 0)
         self.taxid: str = str(data.get("taxid") or "")
         self.name: str = data.get("name") or data.get("taxid") or "?"
@@ -870,7 +875,7 @@ class _NodeItem(QGraphicsEllipseItem):
             badge_r = max(4.0, r * 0.42)
             bx = r - badge_r * 0.5
             by = r - badge_r * 0.5
-            painter.setBrush(QBrush(QColor("#7b5ea7")))  # muted purple
+            painter.setBrush(QBrush(QColor(_FOSSIL_BADGE_COLOR)))
             painter.setPen(QPen(QColor("#0d1117"), 0.8))
             painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
             font = QFont("Segoe UI", max(4, int(badge_r * 0.85)))
@@ -889,7 +894,7 @@ class _NodeItem(QGraphicsEllipseItem):
             badge_r = max(4.0, r * 0.42)
             bx = r - badge_r * 0.5
             by = -r + badge_r * 0.5
-            painter.setBrush(QBrush(QColor("#26a69a")))  # teal-green
+            painter.setBrush(QBrush(QColor(_ECO_BADGE_COLOR)))
             painter.setPen(QPen(QColor("#0d1117"), 0.8))
             painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
             font = QFont("Segoe UI", max(4, int(badge_r * 0.85)))
@@ -905,7 +910,7 @@ class _NodeItem(QGraphicsEllipseItem):
             badge_r = max(4.0, r * 0.42)
             bx = -r + badge_r * 0.5
             by = -r - badge_r * 0.5
-            painter.setBrush(QBrush(QColor("#00b4d8")))  # teal
+            painter.setBrush(QBrush(QColor(_DECONV_BADGE_COLOR)))
             painter.setPen(QPen(QColor("#0d1117"), 0.8))
             painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
             font = QFont("Segoe UI", max(5, int(badge_r * 1.0)), QFont.Bold)
@@ -928,7 +933,7 @@ class _NodeItem(QGraphicsEllipseItem):
             badge_r = max(4.0, r * 0.42)
             bx = 0.0
             by = r + badge_r * 0.5
-            painter.setBrush(QBrush(QColor("#e69f00")))  # amber
+            painter.setBrush(QBrush(QColor(_CONFLICTED_BADGE_COLOR)))
             painter.setPen(QPen(QColor("#0d1117"), 0.8))
             painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
             font = QFont("Segoe UI", max(5, int(badge_r * 1.1)), QFont.Bold)
@@ -1075,6 +1080,12 @@ _REVIEW_LABELS = {
     "rejected":    "✗",
     "contaminant": "C",
 }
+# Named so the Legend panel (main_window.ColorLegendPanel) can source its
+# "Node badges" section from these instead of duplicating hex literals.
+_FOSSIL_BADGE_COLOR = "#7b5ea7"       # muted purple
+_ECO_BADGE_COLOR = "#26a69a"          # teal-green
+_DECONV_BADGE_COLOR = "#00b4d8"       # teal
+_CONFLICTED_BADGE_COLOR = "#e69f00"   # amber
 
 
 class TaxonGraphicsTree(QGraphicsView):
@@ -1655,6 +1666,8 @@ class TaxonGraphicsTree(QGraphicsView):
         """Return True if this node should display a name label."""
         if node.is_virtual_node:
             return True  # always label virtual nodes
+        if node.force_show_label:
+            return True  # per-node "Show label" override, regardless of mode
         vis = self._label_visibility
         if vis == "all":
             return not (node.reads == 0 and bool(node.children))
@@ -2345,6 +2358,20 @@ class TaxonGraphicsTree(QGraphicsView):
                     menu.addAction(act_collapse_sub)
                 menu.addSeparator()
 
+            act_show_label = QAction("Show label", self)
+            act_show_label.setCheckable(True)
+            act_show_label.setChecked(node.force_show_label)
+            act_show_label.setToolTip(
+                "Force this node's name label to always show, regardless of the "
+                "active label-visibility mode (useful for a low-importance node "
+                "hidden by the current density setting)."
+            )
+            act_show_label.triggered.connect(
+                lambda checked, n=node: self._toggle_force_label(n, checked)
+            )
+            menu.addAction(act_show_label)
+            menu.addSeparator()
+
             act_extract = QAction(f"Extract reads for '{node.name}'…", self)
             act_extract.triggered.connect(lambda: self._emit_extract([node.taxid]))
             menu.addAction(act_extract)
@@ -2752,6 +2779,10 @@ class TaxonGraphicsTree(QGraphicsView):
 
     def _toggle_and_relayout(self, node: "_LayoutNode", collapsed: bool) -> None:
         node.collapsed = collapsed
+        self._relayout()
+
+    def _toggle_force_label(self, node: "_LayoutNode", force: bool) -> None:
+        node.force_show_label = force
         self._relayout()
 
     def _expand_subtree(self, node: "_LayoutNode") -> None:

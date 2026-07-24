@@ -24,7 +24,7 @@ import pytest
 qtpy = pytest.importorskip("qtpy")
 from qtpy.QtWidgets import QApplication  # noqa: E402
 
-from fillet.gui.read_fate_panel import ReadFatePanel, _FATE_COLORS  # noqa: E402
+from fillet.gui.read_fate_panel import ReadFatePanel, _FATE_COLORS, _COLUMNS, _COLUMN_TOOLTIPS  # noqa: E402
 from fillet.read_fate import ReadFateReport, ReadFateLine  # noqa: E402
 
 
@@ -92,3 +92,43 @@ class TestFateColorsMatchRealFateStrings:
         for stale in ("em_demoted", "lca_broad", "rank_capped", "no_hit",
                       "screened_out", "preprocessed_out", "unknown"):
             assert stale not in _FATE_COLORS
+
+
+class TestHeaderTooltips:
+    """2026-07-23: this panel had ZERO tooltips anywhere."""
+
+    def test_every_column_has_a_header_tooltip(self):
+        headers = {header for header, _, _ in _COLUMNS}
+        missing = headers - set(_COLUMN_TOOLTIPS)
+        assert not missing, f"Columns missing a header tooltip: {missing}"
+
+    def test_summary_labels_have_tooltips(self):
+        panel = ReadFatePanel()
+        assert panel._lbl_input.toolTip() != ""
+        assert panel._lbl_assigned.toolTip() != ""
+        assert panel._lbl_novel.toolTip() != ""
+        assert panel._lbl_unclassified.toolTip() != ""
+
+
+class TestLoadingSignals:
+    """2026-07-23: this tab could sit blank for minutes with no indication a
+    load was happening. load_started/load_finished let MainWindow drive the
+    shared status-bar loading indicator alongside the panel's own label."""
+
+    def test_refresh_emits_load_started_before_starting_the_worker(self, tmp_path):
+        panel = ReadFatePanel()
+        panel._db_path = str(tmp_path / "nonexistent.fillet")
+        started = []
+        panel.load_started.connect(lambda: started.append(1))
+        panel._refresh()
+        assert started == [1]
+        assert panel._status_lbl.text() == "Loading…"
+        panel._worker.wait(2000)
+        QApplication.processEvents()
+
+    def test_on_loaded_emits_load_finished(self):
+        panel = ReadFatePanel()
+        finished = []
+        panel.load_finished.connect(lambda: finished.append(1))
+        panel._on_loaded([], "some error")
+        assert finished == [1]

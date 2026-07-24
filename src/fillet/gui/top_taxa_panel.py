@@ -1,19 +1,22 @@
-"""TopTaxaPanel — kingdom-grouped top-taxa list for the right detail dock.
+"""TopTaxaPanel — kingdom-grouped top-taxa drill-down for the right detail dock.
 
-Shows up to 10 taxa per kingdom (family-level or below), cross-linked with
-the tree view.  Populated from the in-memory tree payload whenever a DB is
-loaded or the selection changes.
+Shows an expandable family -> genus -> species tree per kingdom, cross-linked
+with the tree view. Populated from the in-memory tree payload whenever a DB is
+loaded or the selection changes; a species-level row's own genus/family
+assembly-readiness lineage stats (assembly_readiness.get_lineage_assembly_stats)
+are fetched lazily on first expand, mirroring gui/assembly_panel.py's
+identical species-row expand mechanic one tier deeper.
 """
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 try:
     from qtpy.QtWidgets import (
         QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame,
-        QLineEdit, QSizePolicy, QPushButton, QTableWidget, QTableWidgetItem,
-        QHeaderView, QAbstractItemView, QApplication,
+        QLineEdit, QSizePolicy, QPushButton, QComboBox,
+        QTreeWidget, QTreeWidgetItem, QHeaderView, QAbstractItemView, QApplication,
     )
     from qtpy.QtGui import QColor, QFont, QBrush, QCursor
     from qtpy.QtCore import Qt, Signal, QTimer
@@ -21,14 +24,6 @@ except ImportError:
     raise
 
 # ── taxonomy helpers ──────────────────────────────────────────────────────────
-
-# NCBI ranks considered "family or below"
-_FAMILY_AND_BELOW = {
-    "family", "subfamily", "tribe", "subtribe",
-    "genus", "subgenus", "species group", "species subgroup",
-    "species", "subspecies", "varietas", "forma",
-    "strain", "biotype", "serotype", "serogroup", "morph",
-}
 
 # Superkingdom / sub-kingdom taxids (order = display order)
 _KINGDOMS: List[Tuple[str, str, str]] = [
@@ -43,6 +38,21 @@ _KINGDOMS: List[Tuple[str, str, str]] = [
     ("Other",            "",      "#7890a0"),  # catch-all
 ]
 
+# The rank-cutoff tree ladder: each entry is (display label, matching ranks).
+# A taxon's tier is the first entry (walking family -> genus -> species) whose
+# rank set contains its own rank -- the DFS in _collect_tier_children() stops
+# descending the moment it finds a match, so deeper structure (e.g. a genus
+# nested under a family via an intervening subfamily/tribe node) is resolved
+# lazily on expand rather than eagerly walked up front.
+_RANK_TIERS: List[Tuple[str, Set[str]]] = [
+    ("Family", {"family"}),
+    ("Genus", {"genus", "subgenus"}),
+    ("Species", {
+        "species group", "species subgroup", "species", "subspecies",
+        "varietas", "forma", "strain", "biotype", "serotype", "serogroup", "morph",
+    }),
+]
+
 _TIER_COLORS: Dict[int, str] = {
     1: "#1a9850", 2: "#3498e0", 3: "#c8a010", 4: "#e08028", 5: "#e03838", 0: "#555555",
 }
@@ -54,17 +64,27 @@ _C_TEXT  = "#e6edf3"
 _C_DIM   = "#7890a0"
 _C_BDR   = "#2c3a4a"
 _MAX_PER_KINGDOM = 10
+_MAX_CHILDREN = 15  # per expanded parent -- keeps a single expand from dumping hundreds of rows
+
+_COL_HEADERS = ["Name", "Rank", "Reads", "T"]
+_COL_TOOLTIPS = [
+    "Taxon name -- click a row to show it in the tree; expand to drill down.",
+    "Taxonomic rank (species, genus, family, etc.).",
+    "Clade read count (hard_reads: this taxon plus all descendants).",
+    "Authenticity tier badge (Tier 1 highest -- Tier 0 rejected/flagged).",
+]
 
 
 # ── panel ─────────────────────────────────────────────────────────────────────
 
 class TopTaxaPanel(QWidget):
-    """Kingdom-organised top-taxa panel.
+    """Kingdom-organised, rank-drilldown top-taxa panel.
 
     Signals
     -------
     navigate_requested(taxid: str)
-        Emitted when the user clicks "Show in tree" for a row.
+        Emitted when the user clicks a row (family/genus/species, or a
+        genus/family assembly-stat sub-row) to show it in the tree.
     """
 
     navigate_requested = Signal(str)
@@ -74,7 +94,10 @@ class TopTaxaPanel(QWidget):
         self._tree_data: Optional[dict]  = None
         self._samples:   List[str]       = []
         self._filter_text: str           = ""
-        self._all_rows: Dict[str, List[dict]] = {}   # kingdom → sorted rows
+        self._db_path: str               = ""
+        self._rank_cutoff_idx: int       = 0  # index into _RANK_TIERS -- default "Family"
+        self._all_rows: Dict[str, List[dict]] = {}   # kingdom → sorted top-level rows
+        self._taxid_node_map: Dict[str, dict] = {}   # taxid → raw tree node (for lazy structural expand)
         self._build_ui()
 
     # ── public API ─────────────────────────────────────────────────────────
@@ -82,13 +105,23 @@ class TopTaxaPanel(QWidget):
     def load_tree(self, tree: Optional[dict], samples: List[str]) -> None:
         self._tree_data = tree
         self._samples   = samples or []
+        self._taxid_node_map = {}
+        if tree:
+            _index_nodes_by_taxid(tree, self._taxid_node_map)
         self._rebuild_rows()
         self._refresh_display()
+
+    def set_db_path(self, db_path: str) -> None:
+        """Enables the species-tier expand's genus/family assembly-readiness
+        lookup (get_lineage_assembly_stats) -- structural family/genus/species
+        nesting itself only needs the in-memory tree, not the DB."""
+        self._db_path = db_path or ""
 
     def clear(self) -> None:
         self._tree_data = None
         self._samples   = []
         self._all_rows  = {}
+        self._taxid_node_map = {}
         self._refresh_display()
 
     # ── UI construction ─────────────────────────────────────────────────────
@@ -99,12 +132,24 @@ class TopTaxaPanel(QWidget):
         outer.setContentsMargins(4, 4, 4, 4)
         outer.setSpacing(4)
 
-        # Search bar
+        # Rank-cutoff combo + search bar. No standalone "Filter:" label -- the
+        # combo's own current value ("Family"/"Genus"/"Species") already says
+        # what it controls, same label-collapsing pattern used for Assembly
+        # Candidates' Sample/Kingdom/Genome-type combos.
         search_row = QHBoxLayout()
         search_row.setSpacing(4)
-        lbl = QLabel("Filter:")
-        lbl.setStyleSheet(f"color: {_C_DIM}; font-size: 8pt;")
-        lbl.setFixedWidth(38)
+        self._rank_combo = QComboBox()
+        for label, _ranks in _RANK_TIERS:
+            self._rank_combo.addItem(label)
+        self._rank_combo.setCurrentIndex(self._rank_cutoff_idx)
+        self._rank_combo.setToolTip(
+            "Highest rank shown as a top-level row in each kingdom section -- "
+            "expand a row to drill down toward species."
+        )
+        self._rank_combo.setMinimumWidth(80)
+        self._rank_combo.currentIndexChanged.connect(self._on_rank_cutoff_changed)
+        search_row.addWidget(self._rank_combo)
+
         self._search = QLineEdit()
         self._search.setPlaceholderText("search top taxa…")
         self._search.setStyleSheet(
@@ -112,7 +157,6 @@ class TopTaxaPanel(QWidget):
             "border-radius: 3px; font-size: 8pt; padding: 2px 4px;"
         )
         self._search.textChanged.connect(self._on_search)
-        search_row.addWidget(lbl)
         search_row.addWidget(self._search, 1)
         outer.addLayout(search_row)
 
@@ -132,24 +176,29 @@ class TopTaxaPanel(QWidget):
 
     # ── data building ───────────────────────────────────────────────────────
 
+    def _on_rank_cutoff_changed(self, idx: int) -> None:
+        self._rank_cutoff_idx = idx
+        self._rebuild_rows()
+        self._refresh_display()
+
     def _rebuild_rows(self) -> None:
-        """Flatten tree → per-kingdom lists of family-and-below nodes by reads."""
+        """Flatten tree -> per-kingdom lists of the CURRENT rank-cutoff tier's
+        top-level nodes (default: family). Deeper structure (genus/species)
+        is resolved lazily per-row on expand -- see _on_tree_item_expanded."""
         self._all_rows = {k[0]: [] for k in _KINGDOMS}
         if not self._tree_data:
             return
 
-        # Map taxid → display name for all named kingdoms + sub-kingdoms
         sk_map: Dict[str, str] = {k[1]: k[0] for k in _KINGDOMS if k[1]}
+        top_ranks = _RANK_TIERS[self._rank_cutoff_idx][1]
         flat: List[dict] = []
-        _flatten(self._tree_data, flat, sk_map, current_sk="Other")
+        _collect_tier_children(self._tree_data, top_ranks, sk_map, "Other", flat)
 
-        # Bucket into kingdoms
         buckets: Dict[str, List[dict]] = {k[0]: [] for k in _KINGDOMS}
         for row in flat:
             kname = row.get("_kingdom", "Other")
             buckets.setdefault(kname, []).append(row)
 
-        # Sort each bucket by reads, keep top _MAX_PER_KINGDOM
         for kname in buckets:
             sorted_rows = sorted(
                 buckets[kname],
@@ -182,16 +231,16 @@ class TopTaxaPanel(QWidget):
             # Kingdom header
             hdr = self._make_header(kname, kcolor, len(rows))
             vbox.addWidget(hdr)
-            # Rows table
-            tbl = self._make_table(rows)
-            vbox.addWidget(tbl)
+            # Drill-down tree
+            tree = self._make_tree(rows, self._rank_cutoff_idx)
+            vbox.addWidget(tree)
 
         if not has_any:
             if not self._tree_data:
                 self._show_placeholder("Load a database to see top taxa.")
             else:
                 lbl = QLabel("No taxa match the filter." if self._filter_text
-                             else "No family-level taxa found.")
+                             else "No taxa found at this rank.")
                 lbl.setStyleSheet(f"color: {_C_DIM}; font-style: italic; font-size: 9pt; padding: 8px;")
                 vbox.addWidget(lbl)
 
@@ -233,103 +282,207 @@ class TopTaxaPanel(QWidget):
         row.addWidget(count_lbl)
         return w
 
-    def _make_table(self, rows: List[dict]) -> QTableWidget:
-        tbl = QTableWidget(len(rows), 4)
-        tbl.setHorizontalHeaderLabels(["Name", "Rank", "Reads", "T"])
-        tbl.verticalHeader().setVisible(False)
-        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
-        tbl.setSelectionMode(QAbstractItemView.SingleSelection)
-        tbl.setAlternatingRowColors(True)
-        tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        tbl.setStyleSheet(
+    def _make_tree(self, rows: List[dict], tier_idx: int) -> QTreeWidget:
+        tree = QTreeWidget()
+        tree.setColumnCount(len(_COL_HEADERS))
+        tree.setHeaderLabels(_COL_HEADERS)
+        for col, tip in enumerate(_COL_TOOLTIPS):
+            tree.headerItem().setToolTip(col, tip)
+        tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tree.setSelectionBehavior(QAbstractItemView.SelectRows)
+        tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        tree.setAlternatingRowColors(True)
+        tree.setRootIsDecorated(True)
+        tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        tree.header().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        tree.setStyleSheet(
             f"font-size: 8pt; color: {_C_TEXT}; background: {_C_BG}; "
             f"alternate-background-color: {_C_HDR}; border: none;"
             f"QHeaderView::section {{ background: {_C_HDR}; color: {_C_DIM}; "
             "font-size: 7pt; border: none; padding: 2px; }}"
         )
-        tbl.setShowGrid(False)
-        tbl.setWordWrap(False)
+        tree.setUniformRowHeights(True)
 
-        max_reads = max(
-            (int((r.get("metrics") or {}).get("hard_reads") or 0) for r in rows),
-            default=1,
+        for node in rows:
+            item = QTreeWidgetItem(tree)
+            self._fill_item(item, node)
+            item.setData(0, Qt.UserRole + 1, _RANK_TIERS[tier_idx][0].lower())
+            self._add_dummy_child(item)
+
+        tree.itemExpanded.connect(lambda it, ti=tier_idx: self._on_tree_item_expanded(it, ti))
+        tree.itemClicked.connect(self._on_row_clicked)
+        tree.itemDoubleClicked.connect(self._on_row_dbl_clicked)
+        tree.setMinimumHeight(min(len(rows), _MAX_PER_KINGDOM) * 21 + 26)
+        return tree
+
+    def _add_dummy_child(self, item: QTreeWidgetItem) -> None:
+        dummy = QTreeWidgetItem(["Loading…"])
+        dummy.setData(0, Qt.UserRole + 1, "dummy")
+        item.addChild(dummy)
+
+    def _fill_item(self, item: QTreeWidgetItem, node: dict) -> None:
+        """Fill in one row's 4 columns (Name/Rank/Reads/Tier) from a raw tree
+        node -- shared by every structural tier (family/genus/species)."""
+        m    = node.get("metrics") or {}
+        name = node.get("name") or str(node.get("taxid") or "?")
+        rank = node.get("rank") or "no rank"
+        tid  = str(node.get("taxid") or "")
+        reads = int(m.get("hard_reads") or 0)
+        tier  = m.get("authenticity_tier")
+        badge = _TIER_BADGES.get(tier, "") if tier is not None else ""
+        tcol  = _TIER_COLORS.get(tier, _C_DIM) if tier is not None else _C_DIM
+
+        item.setText(0, name)
+        item.setToolTip(0, f"taxid {tid} — click to show in tree, expand to drill down")
+        item.setData(0, Qt.UserRole, tid)
+        item.setText(1, rank)
+        item.setText(2, _fmt_reads(reads))
+        item.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
+        item.setText(3, badge)
+        item.setForeground(3, QBrush(QColor(tcol)))
+        item.setTextAlignment(3, Qt.AlignCenter)
+        item.setToolTip(3, f"Tier {tier}" if tier is not None else "No tier")
+
+    # ── expand / drill-down ──────────────────────────────────────────────────
+
+    def _on_tree_item_expanded(self, item: QTreeWidgetItem, tier_idx: int) -> None:
+        if item.childCount() != 1 or item.child(0).data(0, Qt.UserRole + 1) != "dummy":
+            return  # already resolved -- collapse/re-expand must not re-fetch/re-walk
+        item.child(0).setData(0, Qt.UserRole + 1, "fetching")  # guard against re-entrancy
+
+        level = item.data(0, Qt.UserRole + 1)
+        taxid = item.data(0, Qt.UserRole)
+        if level == "species" or tier_idx >= len(_RANK_TIERS) - 1:
+            self._expand_species_assembly_stats(item, taxid)
+            return
+
+        node = self._taxid_node_map.get(str(taxid))
+        if node is None:
+            item.takeChildren()
+            item.addChild(QTreeWidgetItem(["No data"]))
+            return
+
+        next_tier_idx = tier_idx + 1
+        next_label, next_ranks = _RANK_TIERS[next_tier_idx]
+        children_rows: List[dict] = []
+        _collect_tier_children(node, next_ranks, {}, "", children_rows)
+        children_rows.sort(
+            key=lambda r: int((r.get("metrics") or {}).get("hard_reads") or 0), reverse=True,
         )
+        children_rows = children_rows[:_MAX_CHILDREN]
 
-        for ri, node in enumerate(rows):
-            m    = node.get("metrics") or {}
-            name = node.get("name") or str(node.get("taxid") or "?")
-            rank = node.get("rank") or "no rank"
-            tid  = str(node.get("taxid") or "")
-            reads = int(m.get("hard_reads") or 0)
-            tier  = m.get("authenticity_tier")
-            badge = _TIER_BADGES.get(tier, "") if tier is not None else ""
-            tcol  = _TIER_COLORS.get(tier, _C_DIM)  if tier is not None else _C_DIM
+        item.takeChildren()
+        if not children_rows:
+            item.addChild(QTreeWidgetItem([f"No {next_label.lower()}-level data"]))
+            return
+        for child_node in children_rows:
+            child_item = QTreeWidgetItem()
+            self._fill_item(child_item, child_node)
+            child_item.setData(0, Qt.UserRole + 1, next_label.lower())
+            self._add_dummy_child(child_item)
+            item.addChild(child_item)
 
-            it_name  = QTableWidgetItem(name)
-            it_name.setToolTip(f"taxid {tid} — click to show in tree")
-            it_name.setData(Qt.UserRole, tid)
-            it_rank  = QTableWidgetItem(rank)
-            it_reads = QTableWidgetItem(_fmt_reads(reads))
-            it_reads.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            it_tier  = QTableWidgetItem(badge)
-            it_tier.setForeground(QBrush(QColor(tcol)))
-            it_tier.setTextAlignment(Qt.AlignCenter)
-            it_tier.setToolTip(f"Tier {tier}" if tier is not None else "No tier")
+    def _expand_species_assembly_stats(self, item: QTreeWidgetItem, taxid: Optional[str]) -> None:
+        """Species-tier leaf: lazily fetch its genus/family assembly-readiness
+        lineage stats -- reuses assembly_readiness.get_lineage_assembly_stats()
+        exactly as gui/assembly_panel.py's own species-row expand does, one
+        tier deeper in this panel's family -> genus -> species tree."""
+        if not taxid or not self._db_path:
+            item.takeChildren()
+            item.addChild(QTreeWidgetItem(["Open a .fillet database to see assembly-readiness stats"]))
+            return
+        try:
+            from fillet.assembly_readiness import get_lineage_assembly_stats
+            stats = get_lineage_assembly_stats(self._db_path, str(taxid))
+        except Exception as exc:
+            item.takeChildren()
+            item.addChild(QTreeWidgetItem([f"Error loading assembly stats: {exc}"]))
+            return
 
-            tbl.setItem(ri, 0, it_name)
-            tbl.setItem(ri, 1, it_rank)
-            tbl.setItem(ri, 2, it_reads)
-            tbl.setItem(ri, 3, it_tier)
+        item.takeChildren()
+        from fillet.gui.assembly_panel import _TIER_COLORS as _ASM_TIER_COLORS
+        added = False
+        for level_name, cand in (("genus", stats.get("genus")), ("family", stats.get("family"))):
+            if cand is None:
+                continue
+            added = True
+            child = QTreeWidgetItem()
+            child.setText(0, f"↳ {level_name.title()}: {cand.taxon_name}")
+            child.setToolTip(
+                0, f"Assembly tier {cand.tier} · est. depth {cand.est_depth:.1f}× · "
+                   f"est. breadth {cand.est_breadth_pct:.0f}%",
+            )
+            child.setData(0, Qt.UserRole, cand.taxon_id)
+            child.setData(0, Qt.UserRole + 1, f"asm-{level_name}")
+            child.setText(1, level_name)
+            child.setText(2, _fmt_reads(int(cand.direct_reads)))
+            child.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
+            child.setText(3, cand.tier)
+            child.setForeground(3, QBrush(QColor(_ASM_TIER_COLORS.get(cand.tier, "#aaaaaa"))))
+            child.setTextAlignment(3, Qt.AlignCenter)
+            child.setToolTip(3, f"Assembly-readiness tier {cand.tier}")
+            item.addChild(child)
+        if not added:
+            item.addChild(QTreeWidgetItem(["No genus/family assembly-readiness data for this lineage"]))
 
-            tbl.setRowHeight(ri, 20)
+    # ── selection ────────────────────────────────────────────────────────────
 
-        tbl.setMinimumHeight(len(rows) * 21 + 26)
-        tbl.setMaximumHeight(len(rows) * 21 + 26)
-        tbl.itemClicked.connect(self._on_row_clicked)
-        tbl.itemDoubleClicked.connect(self._on_row_dbl_clicked)
-        return tbl
-
-    def _on_row_clicked(self, item: QTableWidgetItem) -> None:
-        tid = item.data(Qt.UserRole)
+    def _on_row_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        tid = item.data(0, Qt.UserRole)
         if tid:
             self.navigate_requested.emit(str(tid))
 
-    def _on_row_dbl_clicked(self, item: QTableWidgetItem) -> None:
-        tid = item.data(Qt.UserRole)
+    def _on_row_dbl_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        tid = item.data(0, Qt.UserRole)
         if tid:
             self.navigate_requested.emit(str(tid))
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
-def _flatten(node: dict, out: List[dict], sk_map: Dict[str, str],
-             current_sk: str) -> None:
-    """DFS over tree; collect nodes at family-and-below rank.
+def _collect_tier_children(node: dict, target_ranks: Set[str], sk_map: Dict[str, str],
+                            current_sk: str, out: List[dict]) -> None:
+    """DFS collecting the first descendant along each branch whose rank is in
+    target_ranks -- does not descend past a match (any deeper structure is
+    resolved lazily on expand, see TopTaxaPanel._on_tree_item_expanded).
 
-    Kingdom tracking is taxid-driven (not rank-driven) so that sub-kingdom
-    groups like Metazoa/Viridiplantae/Fungi override the parent Eukaryota
-    assignment as we descend.
+    Kingdom tracking is taxid-driven (not rank-driven), mirroring the
+    superkingdom/sub-kingdom override behaviour this module has always used:
+    Metazoa/Viridiplantae/Fungi override the parent Eukaryota assignment as
+    we descend. Reused for BOTH the top-level (whole-tree, sk_map populated)
+    and lazy per-node (single subtree, sk_map={}) collection passes.
     """
     if not node:
         return
     rank  = (node.get("rank") or "").lower()
     taxid = str(node.get("taxid") or "")
 
-    # Update kingdom/sub-kingdom whenever we pass through a named taxid
     if taxid in sk_map:
         current_sk = sk_map[taxid]
 
-    if rank in _FAMILY_AND_BELOW:
+    if rank in target_ranks:
         row = dict(node)
         row["_kingdom"] = current_sk
         out.append(row)
+        return
 
     for child in node.get("children") or []:
-        _flatten(child, out, sk_map, current_sk)
+        _collect_tier_children(child, target_ranks, sk_map, current_sk, out)
+
+
+def _index_nodes_by_taxid(node: dict, out: Dict[str, dict]) -> None:
+    """One-time DFS caching every tree node by taxid, so lazy expand can look
+    up a node's own subtree without re-walking from the tree root each time."""
+    if not node:
+        return
+    taxid = str(node.get("taxid") or "")
+    if taxid:
+        out[taxid] = node
+    for child in node.get("children") or []:
+        _index_nodes_by_taxid(child, out)
 
 
 def _fmt_reads(n: int) -> str:

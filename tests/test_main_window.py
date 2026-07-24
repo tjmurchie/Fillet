@@ -12,17 +12,26 @@ analysis_panel.py and tree_graphics.py this session).
 """
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
 qtpy = pytest.importorskip("qtpy")
 from qtpy.QtWidgets import QApplication  # noqa: E402
+from qtpy.QtGui import QColor  # noqa: E402
+from qtpy.QtCore import Qt  # noqa: E402
 
 from fillet.gui.main_window import (  # noqa: E402
     TaxonDetailPanel,
     TaxaDataTable,
     SampleFilterPanel,
+    ColorLegendPanel,
+    DarkTaxidPanel,
+    _DarkTaxaLoadWorker,
     _support_color,
     _open_file_with_path_bar,
+    _TerminalLogWindow,
 )
 
 
@@ -133,6 +142,122 @@ class TestDataTableTierFormat:
         table = TaxaDataTable()
         display, numeric = self._tier_cell(table, {})
         assert display == ""
+
+
+class TestDataTableRenderPerformanceFix:
+    """2026-07-24 bug (user report: "View: Data lagged before loading" --
+    confirmed on a real production file, 15.5 seconds for only 223 visible
+    rows). Root cause, found via profiling: `item.setData(Qt.UserRole + 1,
+    n)` stored the FULL node dict (including its own nested `children` --
+    the whole subtree beneath it, for any non-leaf node) on EVERY column of
+    every row (21x redundant) -- storing an arbitrary Python object via Qt's
+    setData() is >100x slower than a native str/int per call, confirmed by
+    direct microbenchmark (0.63ms vs 0.0004ms). Fixed by storing a
+    children-stripped shallow copy exactly ONCE per row (column 0 only),
+    since every reader (_on_sel, _show_context_menu,
+    _sync/_highlight_taxids_in_data) only ever needs taxid/name/rank/
+    metrics/flags, never `children`. Measured speedup on the real file:
+    15.57s -> 0.046s (~340x)."""
+
+    def _big_node(self, taxid="9999", n_children=50):
+        # A non-leaf node whose `children` subtree is nontrivial -- the
+        # exact shape that made the original bug so expensive on a real file
+        # (higher-rank nodes pool many descendants under `children`).
+        return {
+            "taxid": taxid, "name": "TestSpecies", "rank": "species",
+            "metrics": {"hard_reads": 500, "authenticity_tier": 1}, "flags": [],
+            "children": [{"taxid": str(i), "name": f"Child{i}", "rank": "species",
+                          "metrics": {}, "flags": [], "children": []} for i in range(n_children)],
+        }
+
+    def test_set_data_called_once_per_row_not_once_per_column(self, monkeypatch):
+        table = TaxaDataTable()
+        table._nodes = [self._big_node()]
+        calls = []
+        from qtpy.QtWidgets import QTableWidgetItem
+        orig_set_data = QTableWidgetItem.setData
+
+        def _spy(self_item, role, value):
+            if role == Qt.UserRole + 1:
+                calls.append(value)
+            return orig_set_data(self_item, role, value)
+
+        monkeypatch.setattr(QTableWidgetItem, "setData", _spy)
+        table._render()
+        assert len(calls) == 1, f"expected exactly 1 UserRole+1 setData call per row, got {len(calls)}"
+
+    def test_stashed_node_excludes_children_but_keeps_everything_else_needed(self):
+        table = TaxaDataTable()
+        node = self._big_node(n_children=3)
+        table._nodes = [node]
+        table._render()
+        item0 = table._table.item(0, 0)
+        stashed = item0.data(Qt.UserRole + 1)
+        assert "children" not in stashed
+        assert stashed["taxid"] == "9999"
+        assert stashed["name"] == "TestSpecies"
+        assert stashed["metrics"]["hard_reads"] == 500
+
+    def test_selecting_a_row_still_emits_the_real_node_via_on_sel(self):
+        table = TaxaDataTable()
+        table._nodes = [self._big_node()]
+        table._render()
+        captured = []
+        table.node_selected.connect(captured.append)
+        table._table.selectRow(0)  # itemSelectionChanged already fires _on_sel()
+        assert captured
+        assert captured[-1]["taxid"] == "9999"
+
+    def test_context_menu_still_resolves_the_real_node_regardless_of_clicked_column(self):
+        table = TaxaDataTable()
+        table._nodes = [self._big_node()]
+        table._render()
+        # Select a cell in a column other than 0 (context menu is triggered
+        # from wherever the user right-clicked, not necessarily column 0).
+        table._table.setCurrentCell(0, 3)
+        table._table.selectRow(0)
+        rows = table._table.selectedItems()
+        assert rows  # sanity: selection produced items across multiple columns
+        item0 = table._table.item(rows[0].row(), 0)
+        n = item0.data(Qt.UserRole + 1)
+        assert n["taxid"] == "9999"
+
+
+class TestLoadingEtaEstimate:
+    """2026-07-24 (item 6): loading operations should give an up-front ETA
+    hint where one is known, rather than only the REACTIVE eta (which only
+    appears once real progress has been reported and >5s have elapsed --
+    too late for anything that finishes in, say, 8 seconds)."""
+
+    def test_format_duration_seconds(self):
+        from fillet.gui.main_window import FilletMainWindow
+        assert FilletMainWindow._format_duration(8) == "8s"
+
+    def test_format_duration_minutes(self):
+        from fillet.gui.main_window import FilletMainWindow
+        assert FilletMainWindow._format_duration(125) == "2m05s"
+
+    def test_format_duration_hours(self):
+        from fillet.gui.main_window import FilletMainWindow
+        assert FilletMainWindow._format_duration(3900) == "1h05m"
+
+    def test_loading_start_with_estimate_shows_tilde_eta_immediately(self):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            win._loading_start("Loading…", estimated_seconds=12)
+            assert win._eta_lbl.text() == "~ETA 12s"
+        finally:
+            win.close()
+
+    def test_loading_start_without_estimate_leaves_eta_blank(self):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            win._loading_start("Loading…")
+            assert win._eta_lbl.text() == ""
+        finally:
+            win.close()
 
 
 class TestSupportColorDeadFlag:
@@ -591,3 +716,543 @@ class TestRefreshInspectorPanelsOnFilterChange:
         import fillet.gui.main_window as main_window_mod
         source = inspect.getsource(main_window_mod.FilletMainWindow._refresh_views)
         assert "_refresh_inspector_panels_if_visible()" in source
+
+
+class TestColorLegendPanelTracksActiveMode:
+    """2026-07-23 bug: switching the tree's "Color:" combo to "Simulation
+    truth" left the Legend tab still showing the unrelated Tier 1-5
+    authenticity key -- the legend never learned which colour mode was
+    active, so it couldn't explain what the tree's colours meant."""
+
+    def test_defaults_to_authenticity_tier_legend(self):
+        panel = ColorLegendPanel()
+        txt = panel._text.toPlainText()
+        assert "Authenticity badges" in txt
+        assert "Simulation truth" not in txt
+
+    def test_switching_to_simulation_mode_swaps_the_legend_content(self):
+        panel = ColorLegendPanel()
+        panel.set_color_mode("simulation")
+        txt = panel._text.toPlainText()
+        assert "Simulation truth" in txt
+        assert "Exact species match" in txt  # TP_exact label
+        assert "different phylum/kingdom" in txt  # FP_severe label
+        assert "Authenticity badges" not in txt
+
+    def test_switching_back_to_tier_restores_authenticity_legend(self):
+        panel = ColorLegendPanel()
+        panel.set_color_mode("simulation")
+        panel.set_color_mode("tier")
+        txt = panel._text.toPlainText()
+        assert "Authenticity badges" in txt
+        assert "Simulation truth" not in txt
+
+    def test_threshold_modes_get_their_own_legend(self):
+        panel = ColorLegendPanel()
+        panel.set_color_mode("damage")
+        txt = panel._text.toPlainText()
+        assert "Strong aDNA damage signal" in txt
+        assert "Authenticity badges" not in txt
+
+    def test_sample_mode_shows_no_redundant_second_section(self):
+        panel = ColorLegendPanel()
+        panel.update_legend({"S1": QColor("#3498e0")}, {})
+        panel.set_color_mode("sample")
+        txt = panel._text.toPlainText()
+        assert "Authenticity badges" not in txt
+        assert "Simulation truth" not in txt
+
+    def test_same_mode_set_twice_is_a_cheap_noop(self):
+        panel = ColorLegendPanel()
+        panel.set_color_mode("simulation")
+        first_txt = panel._text.toPlainText()
+        panel.set_color_mode("simulation")
+        assert panel._text.toPlainText() == first_txt
+
+
+class TestColorLegendPanelSwatchesActuallyRender:
+    """2026-07-23 follow-up bug (found via user report: "the Legend...
+    doesn't show any colours"): every swatch above was built as
+    `<span style="display:inline-block; width:...; height:...;
+    background:...">` inside a QTextEdit. Qt's rich-text HTML subset does
+    NOT render `background` on a sized inline span -- confirmed by
+    rendering the panel offscreen and pixel-sampling the grabbed image: the
+    swatch colour never appeared anywhere in the output, only background
+    and text colours did. The `toPlainText()`-based tests above only ever
+    checked the LABELS updated per mode, which is why this shipped -- they
+    can't detect a colour that silently failed to paint. `_swatch_td()` now
+    uses `<td bgcolor="...">`, which Qt's engine does support; these tests
+    verify swatch colours are genuinely present in the rendered pixels, not
+    just present in the HTML source string.
+    """
+
+    def _rendered_colors(self, panel) -> set:
+        # Size tall enough to fit the FULL document (not just a fixed guess)
+        # so content growth (e.g. the "Node badges" section added later)
+        # doesn't push earlier sections below the grabbed viewport and cause
+        # a false "color never rendered" failure -- grab() only captures
+        # what's currently visible, not the scrolled-off remainder.
+        panel.resize(260, 420)
+        panel.show()
+        QApplication.processEvents()
+        doc_height = int(panel._text.document().size().height()) + 60
+        panel.resize(300, max(420, doc_height))
+        QApplication.processEvents()
+        img = panel.grab().toImage()
+        colors = {img.pixelColor(x, y).name() for y in range(img.height()) for x in range(img.width())}
+        panel.hide()
+        return colors
+
+    def test_sample_swatch_color_is_actually_painted(self):
+        panel = ColorLegendPanel()
+        panel.update_legend({"S1": QColor("#3498e0")}, {"S1": "unset"})
+        assert "#3498e0" in self._rendered_colors(panel)
+
+    def test_tier_mode_swatch_colors_are_actually_painted(self):
+        panel = ColorLegendPanel()
+        panel.set_color_mode("tier")
+        # Tier mode uses coloured glyph text, not swatch cells -- sanity
+        # check a couple of its colours still show up as real pixels.
+        colors = self._rendered_colors(panel)
+        assert "#50b840" in colors or "#3498e0" in colors
+
+    def test_simulation_mode_swatch_colors_are_actually_painted(self):
+        from fillet.gui.main_window import _SIM_CATEGORY_COLORS
+        panel = ColorLegendPanel()
+        panel.set_color_mode("simulation")
+        colors = self._rendered_colors(panel)
+        for cat in ("TP_exact", "FP_severe"):
+            qc = _SIM_CATEGORY_COLORS[cat]
+            name = qc.name() if hasattr(qc, "name") else qc
+            assert name in colors, f"{cat} swatch colour {name} never rendered"
+
+    def test_threshold_mode_swatch_colors_are_actually_painted(self):
+        panel = ColorLegendPanel()
+        panel.set_color_mode("damage")
+        colors = self._rendered_colors(panel)
+        for color, _label in ColorLegendPanel._THRESHOLD_LEGENDS["damage"]:
+            assert color in colors, f"damage swatch colour {color} never rendered"
+
+    def test_no_broken_inline_block_swatch_markup_remains(self):
+        # Belt-and-suspenders: the broken pattern must not silently creep
+        # back in for a future mode/section.
+        panel = ColorLegendPanel()
+        for mode in ("tier", "simulation", "damage", "posterior", "blank", "support", "sample"):
+            panel.set_color_mode(mode)
+            html = panel._text.toHtml()
+            assert "display:inline-block" not in html, f"mode={mode} regressed to unsupported swatch markup"
+
+
+class TestColorLegendPanelNodeBadgesSection:
+    """2026-07-24 bug (user report: small colored dots on tree nodes --
+    "a little turquoise dot, a little purple dot, and a blue and black
+    dot" around Bison priscus -- weren't explained anywhere). tree_graphics
+    draws 6 distinct overlay badges (review mark, fossil/eco/deconvolution/
+    conflicted-fraction) that never appeared in the Legend at all. A static
+    "Node badges" section is now always shown (independent of Color-by
+    mode, since these badges can appear regardless of it), sourced from the
+    same color constants tree_graphics.py actually paints with so it can't
+    drift out of sync."""
+
+    def test_node_badges_section_present_regardless_of_mode(self):
+        panel = ColorLegendPanel()
+        for mode in ("tier", "simulation", "damage", "sample"):
+            panel.set_color_mode(mode)
+            txt = panel._text.toPlainText()
+            assert "Node badges" in txt, f"missing in mode={mode}"
+            assert "Fossil" in txt
+            assert "Ecological plausibility" in txt
+            assert "Deconvolved" in txt
+            assert "conflicted cross-clade" in txt
+            assert "contaminant" in txt
+
+    def test_node_badge_colors_match_tree_graphics_and_actually_render(self):
+        from fillet.gui.tree_graphics import (
+            _REVIEW_COLORS, _FOSSIL_BADGE_COLOR, _ECO_BADGE_COLOR,
+            _DECONV_BADGE_COLOR, _CONFLICTED_BADGE_COLOR,
+        )
+        panel = ColorLegendPanel()
+        panel.resize(260, 420)
+        panel.show()
+        QApplication.processEvents()
+        doc_height = int(panel._text.document().size().height()) + 60
+        panel.resize(300, max(420, doc_height))
+        QApplication.processEvents()
+        img = panel.grab().toImage()
+        colors = {img.pixelColor(x, y).name() for y in range(img.height()) for x in range(img.width())}
+        panel.hide()
+        for expected in (
+            _FOSSIL_BADGE_COLOR, _ECO_BADGE_COLOR, _DECONV_BADGE_COLOR,
+            _CONFLICTED_BADGE_COLOR, _REVIEW_COLORS["contaminant"].name(),
+        ):
+            assert expected in colors, f"{expected} never rendered"
+
+
+class TestLogDbOpenedMetadataFields:
+    """2026-07-23 bug (user report: "it says Built by: Fillet ? and the
+    created: ?"): log_db_opened() read meta.get("fillet_version") and
+    meta.get("created") -- keys the writer never populates. The real values
+    live at meta["created_at"] (a plain timestamp string) and inside
+    meta["versions_json"] (a JSON blob keyed by tool name, parsed to pull
+    out versions_json["fillet"]["version"]). Confirmed on a real production
+    file (garg_varlen.fillet): both real values were present under the
+    correct keys the whole time, just never read by this method.
+    """
+
+    def _meta(self, **overrides):
+        base = {"nodes_dmp_date": "2025-08-15"}
+        base.update(overrides)
+        return base
+
+    def _fake_db_path(self, tmp_path):
+        p = tmp_path / "x.fillet"
+        p.write_bytes(b"0" * 1024)
+        return str(p)
+
+    def test_fillet_version_parsed_from_versions_json(self, tmp_path):
+        win = _TerminalLogWindow()
+        meta = self._meta(versions_json='{"fillet": {"version": "0.9.0"}}')
+        win.log_db_opened(self._fake_db_path(tmp_path), meta, ["S1"], 100, 5, 0)
+        txt = win._text.toPlainText()
+        assert "Fillet 0.9.0" in txt
+        assert "Fillet ?" not in txt
+
+    def test_created_at_used_for_created_field(self, tmp_path):
+        win = _TerminalLogWindow()
+        meta = self._meta(created_at="2026-07-22 07:26:10")
+        win.log_db_opened(self._fake_db_path(tmp_path), meta, ["S1"], 100, 5, 0)
+        txt = win._text.toPlainText()
+        assert "2026-07-22 07:26:10" in txt
+
+    def test_missing_metadata_falls_back_to_placeholder_not_a_crash(self, tmp_path):
+        win = _TerminalLogWindow()
+        win.log_db_opened(self._fake_db_path(tmp_path), self._meta(), ["S1"], 100, 5, 0)
+        txt = win._text.toPlainText()
+        assert "Fillet ?" in txt
+        assert "?" in txt  # created field
+
+    def test_malformed_versions_json_falls_back_gracefully(self, tmp_path):
+        win = _TerminalLogWindow()
+        meta = self._meta(versions_json="not valid json")
+        win.log_db_opened(self._fake_db_path(tmp_path), meta, ["S1"], 100, 5, 0)  # must not raise
+        assert "Fillet ?" in win._text.toPlainText()
+
+    def test_versions_json_missing_fillet_key_falls_back_gracefully(self, tmp_path):
+        win = _TerminalLogWindow()
+        meta = self._meta(versions_json='{"python": {"version": "3.12.9"}}')
+        win.log_db_opened(self._fake_db_path(tmp_path), meta, ["S1"], 100, 5, 0)
+        assert "Fillet ?" in win._text.toPlainText()
+
+
+class TestInfoHtmlExtraHtmlEscaping:
+    """2026-07-24 bug (user report: startup log showed a literal
+    "<span style='color:#c8a010;'>...</span>" instead of colored text):
+    show_startup_banner() pre-wrapped the crash-count note in a raw <span>
+    and concatenated it into the plain-text argument _info_html() then
+    HTML-escaped in full, turning the caller's own tags into literal
+    "&lt;span...&gt;". _info_html() now takes an extra_html param appended
+    AFTER escaping the base text, so callers can pass pre-built HTML
+    fragments without them being escaped."""
+
+    def test_extra_html_is_not_escaped(self):
+        win = _TerminalLogWindow()
+        html = win._info_html("GUI ready", extra_html='<span style="color:#c8a010;">note</span>')
+        assert "&lt;span" not in html
+        assert '<span style="color:#c8a010;">note</span>' in html
+
+    def test_base_text_is_still_escaped(self):
+        win = _TerminalLogWindow()
+        html = win._info_html("<script>alert(1)</script>")
+        assert "&lt;script&gt;" in html
+        assert "<script>" not in html
+
+    def test_no_extra_html_defaults_to_empty(self):
+        win = _TerminalLogWindow()
+        html = win._info_html("GUI ready")
+        assert html.endswith("GUI ready</span>")
+
+    def test_startup_banner_crash_note_renders_as_real_span_not_literal_text(self, tmp_path, monkeypatch):
+        crash_dir = tmp_path / ".fillet" / "crashes"
+        crash_dir.mkdir(parents=True)
+        (crash_dir / "crash_1.txt").write_text("x")
+        (crash_dir / "crash_2.txt").write_text("x")
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        win = _TerminalLogWindow()
+        win.show_startup_banner("0.9.0", str(tmp_path / "log.txt"))
+        html = win._text.toHtml()
+        assert "&lt;span" not in html
+        assert "2 crash report(s)" in win._text.toPlainText()
+
+
+class TestSwitchViewResyncsAnalyzeTabSelection:
+    """2026-07-23 bug: the Analyze tab's taxa checklist only ever synced from
+    the tree's selection on the FIRST ("dirty") visit after a data load --
+    switching away and back showed a stale or empty checklist even with
+    several taxa actively selected in the tree. _switch_view() must re-sync
+    every time the Analyze view is entered, not just when freshly loaded."""
+
+    def _make_self(self, *, tree_data=object(), selected_taxids=None, dirty_views=None):
+        from unittest.mock import MagicMock
+        m = MagicMock()
+        m._tree_data = tree_data
+        m._tree_widget.get_selected_taxids.return_value = (
+            selected_taxids if selected_taxids is not None else []
+        )
+        m._dirty_views = dirty_views if dirty_views is not None else set()
+        m._stack.currentIndex.return_value = 6
+        m._view_mode_combo.findData.return_value = -1
+        return m
+
+    def _call(self, m, mode="analyze"):
+        import fillet.gui.main_window as main_window_mod
+        main_window_mod.FilletMainWindow._switch_view(m, mode)
+
+    def test_entering_analyze_view_seeds_selection_from_tree(self):
+        m = self._make_self(selected_taxids=["9606", "10090"])
+        self._call(m)
+        m._analysis_panel.set_selection.assert_called_once_with(["9606", "10090"])
+
+    def test_re_entering_analyze_view_resyncs_even_when_not_dirty(self):
+        # Not in _dirty_views -- a prior visit already loaded it via
+        # _load_view(), but re-entering must still pick up the tree's LATEST
+        # selection rather than leaving the checklist as it was.
+        m = self._make_self(selected_taxids=["1"], dirty_views=set())
+        self._call(m)
+        m._analysis_panel.set_selection.assert_called_once_with(["1"])
+
+    def test_no_data_loaded_does_not_call_set_selection(self):
+        m = self._make_self(tree_data=None)
+        self._call(m)
+        m._analysis_panel.set_selection.assert_not_called()
+
+    def test_switching_to_a_different_view_does_not_touch_analyze_selection(self):
+        m = self._make_self(selected_taxids=["1"])
+        self._call(m, mode="tree")
+        m._analysis_panel.set_selection.assert_not_called()
+
+
+def _write_dark_taxon_db(path, rows):
+    import sqlite3
+    con = sqlite3.connect(str(path))
+    con.execute("CREATE TABLE dark_taxon(taxid TEXT PRIMARY KEY, reason TEXT NOT NULL, chunk_id TEXT)")
+    con.executemany("INSERT INTO dark_taxon VALUES (?,?,?)", rows)
+    con.commit()
+    con.close()
+
+
+class TestDarkTaxaLoadWorker:
+    """2026-07-23 bug: DarkTaxidPanel.load_from_db() ran its SQLite query and
+    ~100K QTableWidgetItem creations SYNCHRONOUSLY on the GUI thread, freezing
+    the whole app for however long that took -- worse than the "looks broken,
+    just slow" complaint for the other lazy-loaded tabs, since nothing else
+    in the app could respond at all while it ran. _DarkTaxaLoadWorker moves
+    the query onto a QThread with its OWN sqlite connection (sharing the main
+    thread's connection object across threads is unsafe)."""
+
+    def test_run_emits_rows_from_real_db(self, tmp_path):
+        db_path = tmp_path / "v.sqlite"
+        _write_dark_taxon_db(db_path, [("100", "no_reference", "chunk1"), ("200", "no_reference", "chunk2")])
+        worker = _DarkTaxaLoadWorker(str(db_path))
+        captured = {}
+        worker.finished.connect(lambda rows, error: captured.update(rows=rows, error=error))
+        worker.run()  # synchronous call in this thread, mirrors simulation_panel's _LoadWorker tests
+        assert captured["error"] == ""
+        assert len(captured["rows"]) == 2
+        assert captured["rows"][0][0] == "100"
+
+    def test_run_emits_error_on_invalid_db(self, tmp_path):
+        bad_path = tmp_path / "not_a_db.fillet"
+        bad_path.write_text("not a sqlite file")
+        worker = _DarkTaxaLoadWorker(str(bad_path))
+        captured = {}
+        worker.finished.connect(lambda rows, error: captured.update(rows=rows, error=error))
+        worker.run()
+        assert captured["rows"] == []
+        assert captured["error"] != ""
+
+
+class TestDarkTaxidPanelAsyncLoad:
+    def test_load_from_db_path_does_not_populate_synchronously(self, tmp_path):
+        """The call must return immediately without having populated the table
+        yet -- proving the query genuinely runs off the GUI thread instead of
+        blocking on it like the old load_from_db(con) did."""
+        db_path = tmp_path / "v.sqlite"
+        _write_dark_taxon_db(db_path, [("100", "no_reference", "chunk1")])
+        panel = DarkTaxidPanel()
+        started = []
+        panel.load_started.connect(lambda: started.append(1))
+        panel.load_from_db_path(str(db_path))
+        assert started == [1]
+        assert panel._count_lbl.text() == "Loading…"
+        assert panel._table.rowCount() == 0
+        panel._worker.wait(2000)  # let the background thread finish before the test ends
+        QApplication.processEvents()
+
+    def test_on_loaded_populates_table_and_emits_finished(self):
+        panel = DarkTaxidPanel()
+        finished = []
+        panel.load_finished.connect(lambda: finished.append(1))
+        panel._on_loaded([("100", "no_reference", "chunk1"), ("200", "no_reference", "chunk2")], "")
+        assert finished == [1]
+        assert panel._table.rowCount() == 2
+        assert panel._count_lbl.text() == "2 dark taxa"
+
+    def test_on_loaded_shows_error_and_still_emits_finished(self):
+        panel = DarkTaxidPanel()
+        finished = []
+        panel.load_finished.connect(lambda: finished.append(1))
+        panel._on_loaded([], "disk read error")
+        assert finished == [1]
+        assert "disk read error" in panel._count_lbl.text()
+
+
+class TestDarkTaxaMovedFromDockToViewStack:
+    """2026-07-24 (item 14, Tyler: "the 'dark taxa' tab is not that important
+    of a tab to have so front and centre on the left panel... it could just
+    be a separate list table like data or others"): Dark Taxa used to be a
+    permanent QDockWidget tabbed alongside Bookmarks/Selection at the left
+    edge. Moved into the same _switch_view stack as List/Tree/Krona/Batch/
+    Data/Analyze instead -- no more standing dock, reachable via the View
+    menu / view-mode combo like every other view."""
+
+    def test_no_dark_taxid_dock_exists(self):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            assert not hasattr(win, "_dark_taxid_dock")
+            assert not hasattr(win, "_act_dark_taxid_dock")
+        finally:
+            win.close()
+
+    def test_dark_taxid_panel_is_a_stack_page(self):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            assert win._stack.widget(7) is win._dark_taxid_panel
+        finally:
+            win.close()
+
+    def test_switch_view_dark_taxa_selects_its_stack_page_and_menu_action(self):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            win._switch_view("dark_taxa")
+            assert win._stack.currentIndex() == 7
+            assert win._act_dark_taxa_view.isChecked() is True
+            assert win._act_tree.isChecked() is False
+        finally:
+            win.close()
+
+    def test_switch_view_calls_load_view_when_dark_taxa_is_dirty(self, monkeypatch):
+        # _dirty_views only gets populated at DB-open time (empty on a fresh
+        # window) -- set it directly to test _switch_view's lazy-load
+        # dispatch for "dark_taxa" without needing a full DB-open round trip.
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            win._dirty_views = {"dark_taxa"}
+            calls = []
+            monkeypatch.setattr(win, "_load_view", lambda mode: calls.append(mode))
+            win._switch_view("dark_taxa")
+            assert calls == ["dark_taxa"]
+        finally:
+            win.close()
+
+    def test_load_view_dark_taxa_calls_load_from_db_path(self, monkeypatch, tmp_path):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            win._tree_data = {"taxid": "1", "name": "root", "children": [], "metrics": {}, "flags": []}
+            win._dirty_views = {"dark_taxa"}
+            db_path = tmp_path / "v.fillet"
+            db_path.touch()
+            fake_db = SimpleNamespace(path=str(db_path))
+            win._db = fake_db
+            calls = []
+            monkeypatch.setattr(win._dark_taxid_panel, "load_from_db_path", lambda p: calls.append(p))
+            win._load_view("dark_taxa")
+            assert calls == [str(db_path)]
+        finally:
+            win.close()
+
+
+class TestSimulationExplorerGateAndOpen:
+    """Item 7 Stage A wiring: the 'Simulation Explorer…' action must be
+    enabled only for files with real --simulation ground-truth data, and
+    opening it must create the window lazily (once) and cross-link taxon
+    clicks back to the main tree."""
+
+    def _make_self(self, *, db=None):
+        from unittest.mock import MagicMock
+        m = MagicMock()
+        m._db = db
+        return m
+
+    def test_gate_disables_action_when_no_db(self):
+        import fillet.gui.main_window as main_window_mod
+        m = self._make_self(db=None)
+        main_window_mod.FilletMainWindow._update_simulation_explorer_state(m)
+        m._act_sim_explorer.setEnabled.assert_called_once_with(False)
+
+    def test_gate_enables_action_when_db_has_simulation_data(self):
+        import fillet.gui.main_window as main_window_mod
+        from unittest.mock import MagicMock
+        db = MagicMock()
+        db.has_simulation_data.return_value = True
+        m = self._make_self(db=db)
+        main_window_mod.FilletMainWindow._update_simulation_explorer_state(m)
+        m._act_sim_explorer.setEnabled.assert_called_once_with(True)
+
+    def test_gate_disables_action_when_db_has_no_simulation_data(self):
+        import fillet.gui.main_window as main_window_mod
+        from unittest.mock import MagicMock
+        db = MagicMock()
+        db.has_simulation_data.return_value = False
+        m = self._make_self(db=db)
+        main_window_mod.FilletMainWindow._update_simulation_explorer_state(m)
+        m._act_sim_explorer.setEnabled.assert_called_once_with(False)
+
+    def test_open_does_nothing_without_simulation_data(self, monkeypatch):
+        import fillet.gui.main_window as main_window_mod
+        from unittest.mock import MagicMock
+        fake_cls = MagicMock()
+        monkeypatch.setattr("fillet.gui.simulation_explorer.SimulationExplorerWindow", fake_cls)
+        m = self._make_self(db=None)
+        main_window_mod.FilletMainWindow._open_simulation_explorer(m)
+        fake_cls.assert_not_called()  # returns early, never even imports/constructs the window
+
+    def test_open_creates_window_once_and_reuses_it(self, monkeypatch):
+        import fillet.gui.main_window as main_window_mod
+        from unittest.mock import MagicMock
+
+        db = MagicMock()
+        db.has_simulation_data.return_value = True
+        m = MagicMock()
+        m._db = db
+        m._db_path = "/tmp/fake.fillet"
+        m._sim_explorer_window = None  # not created yet -- getattr(self, "_sim_explorer_window", None) sees this
+
+        created_windows = []
+
+        class _FakeWindow:
+            def __init__(self, parent=None):
+                self.taxon_selected = MagicMock()
+                self.set_db = MagicMock()
+                self.show = MagicMock()
+                self.raise_ = MagicMock()
+                self.activateWindow = MagicMock()
+                created_windows.append(self)
+
+        monkeypatch.setattr(
+            "fillet.gui.simulation_explorer.SimulationExplorerWindow", _FakeWindow
+        )
+
+        main_window_mod.FilletMainWindow._open_simulation_explorer(m)
+        assert len(created_windows) == 1
+        created_windows[0].set_db.assert_called_once_with(db, "/tmp/fake.fillet")
+        created_windows[0].show.assert_called_once()
+
+        # Second open: must reuse the same window (now stored on m), not create another.
+        main_window_mod.FilletMainWindow._open_simulation_explorer(m)
+        assert len(created_windows) == 1
+        assert created_windows[0].set_db.call_count == 2

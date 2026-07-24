@@ -61,6 +61,20 @@ _COLUMNS = [
     ("Note",           260, Qt.AlignLeft),
 ]
 
+_COLUMN_TOOLTIPS: Dict[str, str] = {
+    "Stage": "Which pipeline stage this row belongs to: preprocessing, screening, "
+             "or classification (RELIC-LCA).",
+    "Fate": "The exact internal fate code this read count was tallied under "
+            "(matches read_fate.py's per-line fate strings).",
+    "Label": "Human-readable description of this fate.",
+    "Reads": "Number of reads that ended up with this fate at this stage.",
+    "% of input": "This row's read count as a percentage of the TOTAL reads "
+                  "that entered the pipeline (before any preprocessing).",
+    "% of stage": "This row's read count as a percentage of the reads that "
+                  "reached THIS stage (after upstream drops), not the original input.",
+    "Note": "Any additional context for this fate (e.g. why reads were dropped).",
+}
+
 
 # ── Background loader ─────────────────────────────────────────────────────────
 class _LoadWorker(QThread):
@@ -83,6 +97,11 @@ class _LoadWorker(QThread):
 # ── Panel ─────────────────────────────────────────────────────────────────────
 class ReadFatePanel(QWidget):
     """Read Fate tab: funnel view of where every read went through the pipeline."""
+
+    # See AssemblyPanel's identical pair -- lets MainWindow drive the shared
+    # status-bar loading indicator alongside this panel's own inline label.
+    load_started = Signal()
+    load_finished = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -127,10 +146,13 @@ class ReadFatePanel(QWidget):
         self._sample_combo = QComboBox()
         self._sample_combo.addItem("All samples")
         self._sample_combo.setMinimumWidth(180)
+        self._sample_combo.setToolTip("Restrict the read-fate breakdown to one sample, "
+                                       "or sum across all samples in this file.")
         filter_row.addWidget(self._sample_combo)
 
         self._refresh_btn = QPushButton("Refresh")
         self._refresh_btn.setFixedWidth(70)
+        self._refresh_btn.setToolTip("Reload read-fate accounting from the database.")
         self._refresh_btn.clicked.connect(self._refresh)
         filter_row.addWidget(self._refresh_btn)
 
@@ -138,6 +160,7 @@ class ReadFatePanel(QWidget):
 
         self._export_btn = QPushButton("Export TSV")
         self._export_btn.setFixedWidth(80)
+        self._export_btn.setToolTip("Save the full read-fate table (all stages/fates/rows) as TSV.")
         self._export_btn.clicked.connect(self._export_tsv)
         filter_row.addWidget(self._export_btn)
 
@@ -153,15 +176,22 @@ class ReadFatePanel(QWidget):
         lbl_font = QFont("monospace", 10)
         self._lbl_input = QLabel("Input: —")
         self._lbl_input.setFont(lbl_font)
+        self._lbl_input.setToolTip("Total reads that entered the pipeline, before any "
+                                    "preprocessing/adapter/quality/dedup drops.")
         self._lbl_assigned = QLabel("Assigned: —")
         self._lbl_assigned.setFont(lbl_font)
         self._lbl_assigned.setStyleSheet(f"color: {_FATE_COLORS['assigned']}; font-weight: bold;")
+        self._lbl_assigned.setToolTip("Reads that RELIC-LCA successfully assigned to a taxon.")
         self._lbl_novel = QLabel("Novel: —")
         self._lbl_novel.setFont(lbl_font)
         self._lbl_novel.setStyleSheet(f"color: {_FATE_COLORS['novel']}; font-weight: bold;")
+        self._lbl_novel.setToolTip("Reads that aligned to a reference but could not be "
+                                    "confidently classified to any taxon (novel/divergent sequence).")
         self._lbl_unclassified = QLabel("Unclassified: —")
         self._lbl_unclassified.setFont(lbl_font)
         self._lbl_unclassified.setStyleSheet("color: #95a5a6;")
+        self._lbl_unclassified.setToolTip("Reads with no confident classification at all -- "
+                                           "no hits, EM-demoted, LCA too broad, or rank-capped.")
 
         for lbl in (self._lbl_input, self._lbl_assigned, self._lbl_novel, self._lbl_unclassified):
             summary_lay.addWidget(lbl)
@@ -176,6 +206,12 @@ class ReadFatePanel(QWidget):
         self._table = QTableWidget()
         self._table.setColumnCount(len(_COLUMNS))
         self._table.setHorizontalHeaderLabels([c[0] for c in _COLUMNS])
+        for col, (header, _, _) in enumerate(_COLUMNS):
+            tip = _COLUMN_TOOLTIPS.get(header)
+            if tip:
+                item = self._table.horizontalHeaderItem(col)
+                if item is not None:
+                    item.setToolTip(tip)
         self._table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self._table.horizontalHeader().setStretchLastSection(True)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -220,6 +256,7 @@ class ReadFatePanel(QWidget):
 
         self._status_lbl.setText("Loading…")
         self._refresh_btn.setEnabled(False)
+        self.load_started.emit()
 
         self._worker = _LoadWorker(self._db_path, sample_id)
         self._worker.finished.connect(self._on_loaded)
@@ -227,6 +264,7 @@ class ReadFatePanel(QWidget):
 
     def _on_loaded(self, reports: list, error: str) -> None:
         self._refresh_btn.setEnabled(True)
+        self.load_finished.emit()
         if error:
             self._status_lbl.setText(f"Error: {error}")
             return

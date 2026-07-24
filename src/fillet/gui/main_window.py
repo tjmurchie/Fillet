@@ -2501,6 +2501,32 @@ class BookmarkPanel(QWidget):
 
 # ─── Dark Taxid panel ────────────────────────────────────────────────────────
 
+class _DarkTaxaLoadWorker(QThread):
+    """Loads the dark_taxon table off the UI thread. Opens its OWN sqlite
+    connection from *db_path* rather than sharing the main thread's
+    ViewerDB.con -- sqlite3 connections are not safe to use from a thread
+    other than the one that created them."""
+    finished = Signal(list, str)  # rows, error message
+
+    def __init__(self, db_path: str):
+        super().__init__()
+        self._db_path = db_path
+
+    def run(self) -> None:
+        try:
+            import sqlite3
+            con = sqlite3.connect(self._db_path)
+            try:
+                rows = list(con.execute(
+                    "SELECT taxid, reason, chunk_id FROM dark_taxon ORDER BY taxid"
+                ))
+            finally:
+                con.close()
+            self.finished.emit(rows, "")
+        except Exception as exc:
+            self.finished.emit([], str(exc))
+
+
 class DarkTaxidPanel(QWidget):
     """Shows taxids that had no reference sequences in the DB during this run.
 
@@ -2509,9 +2535,18 @@ class DarkTaxidPanel(QWidget):
     sequence is added for these organisms.
     """
 
+    # Emitted right before/after the background load so MainWindow can drive
+    # the shared status-bar loading indicator (2026-07-23: this table could
+    # take minutes to populate with 100K+ rows and gave no indication a load
+    # was even happening -- previously ALSO ran synchronously on the GUI
+    # thread, freezing the whole app for that whole time).
+    load_started = Signal()
+    load_finished = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._rows: List[dict] = []
+        self._worker: Optional[_DarkTaxaLoadWorker] = None
 
         lbl = QLabel("Dark Taxa — no reference sequences in DB")
         lbl.setStyleSheet("font-weight: bold; color: #aaaaaa;")
@@ -2540,15 +2575,21 @@ class DarkTaxidPanel(QWidget):
         lay.addWidget(hint)
         lay.addWidget(self._count_lbl)
 
-    def load_from_db(self, con) -> None:
-        """Load dark taxa from an open viewer SQLite connection."""
-        self._rows = []
-        try:
-            rows = list(con.execute(
-                "SELECT taxid, reason, chunk_id FROM dark_taxon ORDER BY taxid"
-            ))
-        except Exception:
-            rows = []
+    def load_from_db_path(self, db_path: str) -> None:
+        """Load dark taxa asynchronously from *db_path* (a .fillet SQLite file)."""
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._count_lbl.setText("Loading…")
+        self.load_started.emit()
+        self._worker = _DarkTaxaLoadWorker(db_path)
+        self._worker.finished.connect(self._on_loaded)
+        self._worker.start()
+
+    def _on_loaded(self, rows: list, error: str) -> None:
+        self.load_finished.emit()
+        if error:
+            self._count_lbl.setText(f"Error loading dark taxa: {error}")
+            return
         self._table.setRowCount(len(rows))
         for i, row in enumerate(rows):
             for j, val in enumerate(row):
@@ -2693,11 +2734,25 @@ class ColorLegendPanel(QWidget):
         self._text.setReadOnly(True)
         self._text.setMinimumWidth(160)
         layout.addWidget(self._text)
+        self._sample_colors: Dict[str, QColor] = {}
+        self._sample_types: Dict[str, str] = {}
+        self._color_mode: str = "tier"
         self._render({}, {})
 
     def update_legend(self, sample_colors: Dict[str, QColor],
                       sample_types: Dict[str, str] = None) -> None:
-        self._render(sample_colors, sample_types or {})
+        self._sample_colors = sample_colors
+        self._sample_types = sample_types or {}
+        self._render(self._sample_colors, self._sample_types)
+
+    def set_color_mode(self, mode: str) -> None:
+        """Called whenever the tree's "Color:" combo changes so the legend
+        always shows what the CURRENT colouring means, instead of always
+        showing the authenticity-tier key regardless of the active mode."""
+        if mode == self._color_mode:
+            return
+        self._color_mode = mode
+        self._render(self._sample_colors, self._sample_types)
 
     # Authenticity tier shapes and colours (unified with relic_lca.py badges)
     _AUTH_TIERS = [
@@ -2708,6 +2763,61 @@ class ColorLegendPanel(QWidget):
         (5, "○", "#7890a0", "Tier 5 — Minimal evidence"),
         (0, "✕", "#e03838", "Tier 0 — Not authenticated / flagged"),
     ]
+
+    # Simulation-truth categories (colours from _SIM_CATEGORY_COLORS, best-to-worst)
+    _SIM_LEGEND = [
+        ("TP_exact", "Exact species match"),
+        ("TP_conservative", "Correct, stopped at parent species"),
+        ("pTP", "Correct ancestor call (coarser than species)"),
+        ("near_TP", "Right genus, wrong species"),
+        ("FP_moderate", "Off-lineage, same order/class"),
+        ("FP_severe", "Wrong — different phylum/kingdom"),
+        ("TN", "Correctly-recognized PCR duplicate"),
+        ("unclassified", "No call reached this read"),
+    ]
+
+    # Threshold-based legends for the remaining "Color:" combo modes -- kept in
+    # sync with tree_graphics.py's _metric_color() branch for each mode.
+    _THRESHOLD_LEGENDS = {
+        "damage": [
+            ("#50b840", "Strong aDNA damage signal"),
+            ("#c8a010", "Moderate damage signal"),
+            ("#e08028", "Weak damage signal"),
+            ("#e03838", "Minimal or no damage detected"),
+        ],
+        "posterior": [
+            ("#50b840", "Mean posterior ≥ 0.90"),
+            ("#c8a010", "Mean posterior ≥ 0.70"),
+            ("#e08028", "Mean posterior ≥ 0.40"),
+            ("#e03838", "Mean posterior < 0.40"),
+        ],
+        "blank": [
+            ("#50b840", "0% blank/negative-control fraction"),
+            ("#c8a010", "Blank fraction > 0%"),
+            ("#e08028", "Blank fraction ≥ 10%"),
+            ("#e03838", "Blank fraction ≥ 30%"),
+        ],
+        "support": [
+            ("#50b840", "≥ 100 reads, no conflict flags"),
+            ("#c8a010", "10–99 reads"),
+            ("#e08028", "< 10 reads, or conflicted/incongruent reads present"),
+            ("#e03838", "Low-read-support flag present"),
+        ],
+    }
+
+    @staticmethod
+    def _swatch_td(color: str, size: int = 12) -> str:
+        """A solid-colour legend swatch cell.
+
+        Qt's rich-text HTML subset (used by QTextEdit.setHtml) does not
+        render `background` on a `<span style="display:inline-block;
+        width:...; height:...">` -- confirmed by pixel-sampling a rendered
+        QTextEdit, the span's background colour never appears anywhere in
+        the output, silently leaving every legend swatch blank. A `<td
+        bgcolor="...">` cell IS supported and paints correctly, so every
+        swatch below is built from a table cell, not an inline span.
+        """
+        return f'<td width="{size}" bgcolor="{color}">&nbsp;</td><td width="6"></td>'
 
     def _render(self, sample_colors: Dict[str, QColor],
                 sample_types: Dict[str, str]) -> None:
@@ -2730,10 +2840,7 @@ class ColorLegendPanel(QWidget):
             sq = color.name()
             sample_rows.append(
                 f'<tr>'
-                f'<td style="width:14px; padding-right:4px;">'
-                f'<span style="display:inline-block; width:12px; height:12px; '
-                f'background:{sq}; border-radius:2px; vertical-align:middle;"></span>'
-                f'</td>'
+                f'{self._swatch_td(sq)}'
                 f'<td style="color:{FG}; white-space:nowrap;">{sid}{badge_html}</td>'
                 f'</tr>'
             )
@@ -2756,15 +2863,62 @@ class ColorLegendPanel(QWidget):
                 f'</tr>'
             )
 
-        auth_rows = []
-        for _tier, shape, color, label in self._AUTH_TIERS:
-            auth_rows.append(
-                f'<tr>'
-                f'<td style="padding-right:8px; font-size:11pt; color:{color}; '
-                f'text-align:center; vertical-align:middle;">{shape}</td>'
-                f'<td style="color:{FG}; font-size:8pt; white-space:nowrap;">{label}</td>'
-                f'</tr>'
+        # Second section reflects whichever "Color:" mode is currently active,
+        # instead of always showing the authenticity-tier key regardless of
+        # mode (2026-07-23 bug: selecting "Simulation truth" left the legend
+        # showing the unrelated Tier 1-5 key with no indication of what the
+        # tree's TP/FP/FN colours meant).
+        mode = self._color_mode
+        if mode == "simulation":
+            mode_title = "Simulation truth"
+            mode_note = "(TP/FP/FN/TN category vs. ground truth, rolled up to the displayed node)"
+            mode_rows = []
+            for cat, label in self._SIM_LEGEND:
+                color = _SIM_CATEGORY_COLORS.get(cat, "#7890a0")
+                color = color.name() if hasattr(color, "name") else color
+                mode_rows.append(
+                    f'<tr>{self._swatch_td(color)}'
+                    f'<td style="color:{FG}; font-size:8pt; white-space:nowrap;">{label}</td>'
+                    f'</tr>'
+                )
+            mode_rows.append(
+                f'<tr>{self._swatch_td("#2c3a4a")}'
+                f'<td style="color:{DIM}; font-size:8pt; white-space:nowrap;">'
+                f'Not a simulated taxon</td></tr>'
             )
+        elif mode == "sample":
+            mode_title = None  # the "Samples" section above already covers this mode fully
+            mode_note = ""
+            mode_rows = []
+        elif mode in self._THRESHOLD_LEGENDS:
+            mode_title = {
+                "damage": "Damage", "posterior": "Posterior", "blank": "Blank control",
+                "support": "Support",
+            }.get(mode, mode.title())
+            mode_note = ""
+            mode_rows = []
+            for color, label in self._THRESHOLD_LEGENDS[mode]:
+                mode_rows.append(
+                    f'<tr>{self._swatch_td(color)}'
+                    f'<td style="color:{FG}; font-size:8pt; white-space:nowrap;">{label}</td>'
+                    f'</tr>'
+                )
+            mode_rows.append(
+                f'<tr>{self._swatch_td("#2c3a4a")}'
+                f'<td style="color:{DIM}; font-size:8pt; white-space:nowrap;">No reads</td></tr>'
+            )
+        else:  # "tier" (default) and any unrecognised mode fall back to the tier key
+            mode_title = "Authenticity badges"
+            mode_note = "(shown on tree nodes; based on aDNA damage + read support)"
+            mode_rows = []
+            for _tier, shape, color, label in self._AUTH_TIERS:
+                mode_rows.append(
+                    f'<tr>'
+                    f'<td style="padding-right:8px; font-size:11pt; color:{color}; '
+                    f'text-align:center; vertical-align:middle;">{shape}</td>'
+                    f'<td style="color:{FG}; font-size:8pt; white-space:nowrap;">{label}</td>'
+                    f'</tr>'
+                )
 
         html = (
             f'<html><body style="background:{BG}; color:{FG}; '
@@ -2786,13 +2940,42 @@ class ColorLegendPanel(QWidget):
         if not sample_rows:
             html += f'<p style="color:{DIM}; font-style:italic;">No database loaded.</p>'
 
-        html += (
-            f'<p style="color:{DIM}; margin:10px 0 4px 0; font-weight:bold;">'
-            f'Authenticity badges</p>'
-            f'<p style="color:{DIM}; font-size:7pt; margin:0 0 4px 0;">'
-            f'(shown on tree nodes; based on aDNA damage + read support)</p>'
-            f'<table cellpadding="2" cellspacing="0">{"".join(auth_rows)}</table>'
+        # Lazy import: tree_graphics.py imports FROM main_window.py at module
+        # level, so a top-level import here would be circular.
+        from .tree_graphics import (
+            _REVIEW_COLORS, _REVIEW_LABELS, _FOSSIL_BADGE_COLOR, _ECO_BADGE_COLOR,
+            _DECONV_BADGE_COLOR, _CONFLICTED_BADGE_COLOR,
         )
+        node_badges = [
+            (_REVIEW_COLORS[key].name(), f"Review: {key} ({_REVIEW_LABELS[key]})")
+            for key in ("reviewed", "uncertain", "rejected", "contaminant")
+        ] + [
+            (_FOSSIL_BADGE_COLOR, "Fossil/palaeo occurrence support"),
+            (_ECO_BADGE_COLOR, "Ecological plausibility support (GBIF/regional taxa)"),
+            (_DECONV_BADGE_COLOR, 'Deconvolved node ("D")'),
+            (_CONFLICTED_BADGE_COLOR, "≥50% conflicted cross-clade reads (\"~\")"),
+        ]
+        badge_rows = "".join(
+            f'<tr>{self._swatch_td(color)}<td style="color:{FG}; font-size:8pt;">{label}</td></tr>'
+            for color, label in node_badges
+        )
+        html += (
+            f'<p style="color:{DIM}; margin:10px 0 4px 0; font-weight:bold;">Node badges</p>'
+            f'<p style="color:{DIM}; font-size:7pt; margin:0 0 4px 0;">'
+            f'(small overlay icons shown on tree nodes regardless of Color-by mode)</p>'
+            f'<table cellpadding="2" cellspacing="0">{badge_rows}</table>'
+        )
+
+        if mode_title:
+            note_html = (
+                f'<p style="color:{DIM}; font-size:7pt; margin:0 0 4px 0;">{mode_note}</p>'
+                if mode_note else ""
+            )
+            html += (
+                f'<p style="color:{DIM}; margin:10px 0 4px 0; font-weight:bold;">{mode_title}</p>'
+                f'{note_html}'
+                f'<table cellpadding="2" cellspacing="0">{"".join(mode_rows)}</table>'
+            )
 
         html += '</body></html>'
         self._text.setHtml(html)
@@ -3403,6 +3586,18 @@ class TaxaDataTable(QWidget):
             flags = n.get("flags") or []
             color = _support_color(flags, int(m.get("hard_reads") or 0))
             vals = self._extract_row(n, m, flags)
+            # Every reader of this row's stashed node (_on_sel,
+            # _show_context_menu, _sync/_highlight_taxids_in_data) only ever
+            # reads taxid/name/rank/metrics/flags -- never `children`. But
+            # `n` still carries its own `children` key pointing at the ENTIRE
+            # nested subtree beneath it (payload() never strips this), so for
+            # a higher-rank node that pooled many descendants, storing `n`
+            # as-is via Qt's setData() means marshalling that whole subtree
+            # through a QVariant -- measured at ~1s combined for a real
+            # production file's 223 visible rows, on top of the ~15s the
+            # once-per-column redundancy (fixed above) already cost. Strip
+            # `children` before stashing so this is a cheap shallow dict.
+            n_stashed = {k: v for k, v in n.items() if k != "children"}
             for col, (val_str, num_val) in enumerate(vals):
                 if self._COLS[col][2] in ("int", "float2", "float3", "float4", "float6"):
                     item = _NumericItem(val_str)
@@ -3411,7 +3606,18 @@ class TaxaDataTable(QWidget):
                     item = QTableWidgetItem(val_str)
                 item.setForeground(QBrush(color))
                 item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
-                item.setData(Qt.UserRole + 1, n)
+                if col == 0:
+                    # Storing the full node dict via Qt's setData() is >100x
+                    # slower than a native str/int (each call marshals the
+                    # arbitrary Python object through a QVariant) -- doing it
+                    # on all 21 columns of every row measured at 15+ seconds
+                    # for a real production file with only 223 visible rows
+                    # (2026-07-24 finding: this, not I/O, was the entire
+                    # "View: Data lags" freeze). Store it once per row, on
+                    # column 0 only; every reader below already fetches (or
+                    # now fetches) column 0's item specifically rather than
+                    # trusting an arbitrary selected/clicked column.
+                    item.setData(Qt.UserRole + 1, n_stashed)
                 self._table.setItem(row, col, item)
         self._table.setSortingEnabled(True)
         self._apply_column_colors()
@@ -3467,7 +3673,10 @@ class TaxaDataTable(QWidget):
     def _on_sel(self) -> None:
         rows = self._table.selectedItems()
         if rows:
-            n = rows[0].data(Qt.UserRole + 1)
+            # Node data lives only on column 0 now (see _render()) -- fetch
+            # it explicitly rather than trusting selectedItems()[0]'s column.
+            item0 = self._table.item(rows[0].row(), 0)
+            n = item0.data(Qt.UserRole + 1) if item0 else None
             if n:
                 self.node_selected.emit(n)
 
@@ -3615,7 +3824,8 @@ class TaxaDataTable(QWidget):
         rows = self._table.selectedItems()
         if not rows:
             return
-        n = rows[0].data(Qt.UserRole + 1)
+        item0 = self._table.item(rows[0].row(), 0)
+        n = item0.data(Qt.UserRole + 1) if item0 else None
         if not n:
             return
         taxid = str(n.get("taxid") or "")
@@ -4310,8 +4520,11 @@ class _TerminalLogWindow(QWidget):
             self._kv("  Platform", platform.platform()),
             self._divider(),
             self._info_html(
-                "GUI ready — File → Open to load a database"
-                + (f"  <span style='color:#c8a010;'>{_html.escape(crash_note)}</span>" if crash_note else "")
+                "GUI ready — File → Open to load a database",
+                extra_html=(
+                    f'  <span style="color:#c8a010;">{_html.escape(crash_note)}</span>'
+                    if crash_note else ""
+                ),
             ),
         ]
         for h in lines:
@@ -4340,8 +4553,16 @@ class _TerminalLogWindow(QWidget):
         size_str = f"{size_mb:.1f} MB" if size_mb < 1024 else f"{size_mb/1024:.2f} GB"
         short_path = str(path).replace(str(Path.home()), "~")
         tax_date = meta.get("nodes_dmp_date") or meta.get("taxonomy_date") or "unknown"
-        fillet_ver = meta.get("fillet_version") or "?"
-        created = meta.get("created") or "?"
+        # The writer never stored flat "fillet_version"/"created" keys -- the
+        # real values live under "versions_json" (a JSON blob keyed by tool
+        # name) and "created_at" respectively, so reading the wrong key names
+        # here always fell back to "?" regardless of the file's real metadata.
+        fillet_ver = "?"
+        try:
+            fillet_ver = json.loads(meta.get("versions_json") or "{}").get("fillet", {}).get("version") or "?"
+        except (TypeError, ValueError, AttributeError):
+            pass
+        created = meta.get("created_at") or meta.get("created") or "?"
 
         sample_preview = ", ".join(samples[:5])
         if len(samples) > 5:
@@ -4407,10 +4628,13 @@ class _TerminalLogWindow(QWidget):
     def _banner_html(self, text: str) -> str:
         return f'<span style="color:{self._C_BANNER};"><b>{_html.escape(text)}</b></span>'
 
-    def _info_html(self, text: str) -> str:
+    def _info_html(self, text: str, extra_html: str = "") -> str:
+        """extra_html is appended AFTER escaping `text` -- pass pre-built HTML
+        fragments (e.g. a colored span) here rather than concatenating raw
+        HTML into `text` itself, which would get escaped into literal tags."""
         return (
             f'<span style="color:#3d5a6a;">[INFO]</span> '
-            f'<span style="color:#d0dde8;">{_html.escape(text)}</span>'
+            f'<span style="color:#d0dde8;">{_html.escape(text)}</span>{extra_html}'
         )
 
     @staticmethod
@@ -5502,16 +5726,23 @@ class FilletMainWindow(QMainWindow):
         self._act_analyze_view = QAction("&Analyze", self)
         self._act_analyze_view.setCheckable(True)
         self._act_analyze_view.setShortcut(QKeySequence("Ctrl+Shift+A"))
+        # Dark Taxa moved from a permanent left-dock tab into this same
+        # view-switcher group (2026-07-24) -- it isn't important enough to
+        # occupy standing front-page real estate, per Tyler's own framing.
+        self._act_dark_taxa_view = QAction("Dar&k Taxa", self)
+        self._act_dark_taxa_view.setCheckable(True)
         self._act_list.triggered.connect(lambda: self._switch_view("list"))
         self._act_tree.triggered.connect(lambda: self._switch_view("tree"))
         self._act_krona.triggered.connect(lambda: self._switch_view("krona"))
         self._act_data.triggered.connect(lambda: self._switch_view("data"))
         self._act_analyze_view.triggered.connect(lambda: self._switch_view("analyze"))
+        self._act_dark_taxa_view.triggered.connect(lambda: self._switch_view("dark_taxa"))
         vm.addAction(self._act_list)
         vm.addAction(self._act_tree)
         vm.addAction(self._act_krona)
         vm.addAction(self._act_data)
         vm.addAction(self._act_analyze_view)
+        vm.addAction(self._act_dark_taxa_view)
         vm.addSeparator()
         self._act_inspect_dock = QAction("&Inspector panels", self)
         self._act_inspect_dock.setCheckable(True)
@@ -5552,14 +5783,6 @@ class FilletMainWindow(QMainWindow):
             lambda checked: self._bookmarks_dock.setVisible(checked)
         )
         vm.addAction(self._act_bookmarks_dock)
-
-        self._act_dark_taxid_dock = QAction("&Dark Taxa", self)
-        self._act_dark_taxid_dock.setCheckable(True)
-        self._act_dark_taxid_dock.setChecked(False)
-        self._act_dark_taxid_dock.triggered.connect(
-            lambda checked: self._dark_taxid_dock.setVisible(checked)
-        )
-        vm.addAction(self._act_dark_taxid_dock)
 
         self._act_sample_dock = QAction("&Samples panel", self)
         self._act_sample_dock.setCheckable(True)
@@ -5670,6 +5893,18 @@ class FilletMainWindow(QMainWindow):
         )
         act_deconvolve.triggered.connect(self._open_deconvolve_dialog)
         am.addAction(act_deconvolve)
+
+        am.addSeparator()
+
+        self._act_sim_explorer = QAction("Simulation &Explorer…", self)
+        self._act_sim_explorer.setToolTip(
+            "Open the Simulation Explorer: run-level scorecard figures (recall/divergence, "
+            "TAS category breakdown, per-sample TAS) plus a per-taxon table, cross-linked to "
+            "the main tree. Only available for files with --simulation ground-truth data."
+        )
+        self._act_sim_explorer.setEnabled(False)
+        self._act_sim_explorer.triggered.connect(self._open_simulation_explorer)
+        am.addAction(self._act_sim_explorer)
 
         am.addSeparator()
 
@@ -5847,6 +6082,7 @@ class FilletMainWindow(QMainWindow):
             ("⊞ Data",    "data"),
             ("Analyze",   "analyze"),
             ("◫ Batch",   "batch"),
+            ("Dark Taxa", "dark_taxa"),
         ]:
             self._view_mode_combo.addItem(label, mode)
         self._view_mode_combo.setFixedHeight(26)
@@ -5858,7 +6094,8 @@ class FilletMainWindow(QMainWindow):
             "Krona — radial sunburst chart\n"
             "Data — full metrics spreadsheet\n"
             "Analyze — interactive charts & statistics\n"
-            "Batch — batch pipeline monitor"
+            "Batch — batch pipeline monitor\n"
+            "Dark Taxa — screened-but-unclassified taxa"
         )
         self._view_mode_combo.currentIndexChanged.connect(
             lambda i: self._switch_view(self._view_mode_combo.currentData())
@@ -6225,7 +6462,22 @@ class FilletMainWindow(QMainWindow):
 
         from .analysis_panel import AnalysisPanel
         self._analysis_panel = AnalysisPanel()
+        self._analysis_panel.load_started.connect(lambda: self._loading_start("Loading…"))
+        self._analysis_panel.load_finished.connect(lambda: self._loading_done())
+        if getattr(self._analysis_panel, "_simulation_panel", None) is not None:
+            self._analysis_panel._simulation_panel.explorer_requested.connect(
+                self._open_simulation_explorer
+            )
         self._stack.addWidget(self._analysis_panel)  # 6
+
+        # Dark Taxa used to be a permanent left-dock tab (front-and-center
+        # real estate for a panel Tyler said "isn't that important... doesn't
+        # need to take up key front page space", 2026-07-24) -- moved into
+        # the same view-switcher stack as List/Tree/Krona/Batch/Data/Analyze
+        # instead. Created here (not in _build_docks(), which now runs after
+        # this method) so it can be added to the stack immediately.
+        self._dark_taxid_panel = DarkTaxidPanel()
+        self._stack.addWidget(self._dark_taxid_panel)  # 7
 
         self._stack.setCurrentIndex(3)  # start on welcome screen
 
@@ -6270,6 +6522,9 @@ class FilletMainWindow(QMainWindow):
 
         from .assembly_panel import AssemblyPanel
         self._assembly_panel = AssemblyPanel()
+        self._assembly_panel.load_started.connect(lambda: self._loading_start("Loading assembly candidates…"))
+        self._assembly_panel.load_finished.connect(lambda: self._loading_done())
+        self._assembly_panel.taxon_selected.connect(self._show_taxid_in_tree)
 
         self._detail_tabs = QTabWidget()
         self._detail_tabs.setTabPosition(QTabWidget.North)
@@ -6365,6 +6620,9 @@ class FilletMainWindow(QMainWindow):
         self._sim_summary_dock.setObjectName("dock_simulation_summary")
         self._sim_summary_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
         self._sim_summary_panel = SimulationSummaryPanel()
+        self._sim_summary_panel.load_started.connect(lambda: self._loading_start("Loading simulation summary…"))
+        self._sim_summary_panel.load_finished.connect(lambda: self._loading_done())
+        self._sim_summary_panel.explorer_requested.connect(self._open_simulation_explorer)
         self._sim_summary_dock.setWidget(self._sim_summary_panel)
         self.addDockWidget(Qt.LeftDockWidgetArea, self._sim_summary_dock)
         self.tabifyDockWidget(self._metadata_dock, self._sim_summary_dock)
@@ -6390,16 +6648,11 @@ class FilletMainWindow(QMainWindow):
         self._bookmarks_dock.setVisible(False)
         self._bookmarks_dock.visibilityChanged.connect(self._act_bookmarks_dock.setChecked)
 
-        self._dark_taxid_dock = QDockWidget("Dark Taxa", self)
-        self._dark_taxid_dock.setObjectName("dock_dark_taxid")
-        self._dark_taxid_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
-        self._dark_taxid_panel = DarkTaxidPanel()
-        self._dark_taxid_dock.setWidget(self._dark_taxid_panel)
-        self.addDockWidget(Qt.LeftDockWidgetArea, self._dark_taxid_dock)
-        self.tabifyDockWidget(self._bookmarks_dock, self._dark_taxid_dock)
-        self._dark_taxid_dock.setVisible(False)
-        self._dark_taxid_dock.visibilityChanged.connect(self._act_dark_taxid_dock.setChecked)
-        self._dark_taxid_dock.visibilityChanged.connect(self._on_dark_taxid_dock_visibility)
+        # Dark Taxa is a view-stack page now (see _build_central()), not a
+        # dock -- only the loading-indicator wiring belongs here, on the
+        # already-created panel instance.
+        self._dark_taxid_panel.load_started.connect(lambda: self._loading_start("Loading dark taxa…"))
+        self._dark_taxid_panel.load_finished.connect(lambda: self._loading_done())
 
         # Selection panel dock
         self._sel_panel_dock = QDockWidget("Selection", self)
@@ -6412,7 +6665,7 @@ class FilletMainWindow(QMainWindow):
         self._sel_panel.load_requested.connect(self._load_named_selection)
         self._sel_panel_dock.setWidget(self._sel_panel)
         self.addDockWidget(Qt.LeftDockWidgetArea, self._sel_panel_dock)
-        self.tabifyDockWidget(self._dark_taxid_dock, self._sel_panel_dock)
+        self.tabifyDockWidget(self._bookmarks_dock, self._sel_panel_dock)
         self._sel_panel_dock.setVisible(False)
         self._sel_panel_dock.visibilityChanged.connect(self._act_sel_panel.setChecked)
 
@@ -6514,20 +6767,44 @@ class FilletMainWindow(QMainWindow):
         import time as _t
         self.__time_module = _t
 
+    @staticmethod
+    def _format_duration(seconds: float) -> str:
+        """Human-readable "Xh0Ym"/"XmYYs"/"Xs" duration string (no "ETA" prefix
+        -- callers add their own prefix, e.g. "ETA " for a live/measured
+        estimate vs "~ETA " for an up-front guess)."""
+        seconds = max(0, int(seconds))
+        if seconds > 3600:
+            h = seconds // 3600
+            m = (seconds % 3600) // 60
+            return f"{h}h{m:02d}m"
+        if seconds > 60:
+            m = seconds // 60
+            s = seconds % 60
+            return f"{m}m{s:02d}s"
+        return f"{seconds}s"
+
     def _loading_start(self, label: str = "Loading…",
-                       panels: "Optional[set]" = None) -> None:
+                       panels: "Optional[set]" = None,
+                       estimated_seconds: Optional[float] = None) -> None:
         """Begin a loading operation.
 
         panels: set of panel names ("aln", "cov", "dmg") that will be loaded.
         Pass None for non-panel loads (DB open, merge).  The bar stays
         indeterminate until the first real progress event arrives.
+        estimated_seconds: optional up-front estimate (e.g. a rough function
+        of row/read count already known before starting), shown immediately
+        as "~ETA Xs" so a slow operation gives the user a heads-up right away
+        instead of waiting for _loading_update()'s reactive ETA (which only
+        appears once real progress has been reported AND >5s have elapsed --
+        too late to warn about a load that finishes in, say, 8 seconds).
+        Purely informational -- never blocks, no popup to dismiss.
         """
         import time as _t
         self._load_start_time = _t.time()
         self._load_pulse_state = 0
         self._load_base_label = label.rstrip("…").rstrip(".")
         self._loading_lbl.setText(label)
-        self._eta_lbl.setText("")
+        self._eta_lbl.setText(f"~ETA {self._format_duration(estimated_seconds)}" if estimated_seconds else "")
         # Reset panel tracking
         self._panel_progress.clear()
         self._panels_expected = set(panels) if panels else set()
@@ -6558,16 +6835,7 @@ class FilletMainWindow(QMainWindow):
                 if elapsed > 5.0 and value > 0:
                     rate = elapsed / value
                     remaining = (cur_max - value) * rate
-                    if remaining > 3600:
-                        h = int(remaining) // 3600
-                        m = (int(remaining) % 3600) // 60
-                        self._eta_lbl.setText(f"ETA {h}h{m:02d}m")
-                    elif remaining > 60:
-                        m = int(remaining) // 60
-                        s = int(remaining) % 60
-                        self._eta_lbl.setText(f"ETA {m}m{s:02d}s")
-                    else:
-                        self._eta_lbl.setText(f"ETA {int(remaining)}s")
+                    self._eta_lbl.setText(f"ETA {self._format_duration(remaining)}")
                 elif elapsed <= 5.0:
                     self._eta_lbl.setText("")
 
@@ -6640,8 +6908,10 @@ class FilletMainWindow(QMainWindow):
             name = self._last_selected_node.get("name") or ""
             self._detail_panel.update_spider_terminus_ct(m, name, ct_max)
 
-        # Update auth panel right scatter Y-axis with terminus C→T
-        self._auth_panel.update_terminus_ct(ct_max, ga_max)
+        # Update auth panel right scatter Y-axis with terminus C→T. Pass the full
+        # per-sample dict (not just its max) so each point can use its OWN sample's
+        # rate instead of one taxon-wide value being broadcast to every point.
+        self._auth_panel.update_terminus_ct(per_sample_ct, ga_max)
 
     def _on_panel_progress(self, name: str, current: int, total: int) -> None:
         """Receive per-panel progress and update the shared progress bar.
@@ -7089,18 +7359,13 @@ class FilletMainWindow(QMainWindow):
         self._switch_view("list")
         self._top_table.select_first()
 
-    def _on_dark_taxid_dock_visibility(self, visible: bool) -> None:
-        """Lazy-load dark taxa panel when the dock is first shown — avoids blocking the
-        main thread with 100K+ QTableWidgetItem creations at file-open time."""
-        if visible and getattr(self, "_dark_taxa_needs_load", False) and self._db is not None:
-            self._dark_taxa_needs_load = False
-            self._dark_taxid_panel.load_from_db(self._db.con)
 
     def _on_detail_tab_changed(self, index: int) -> None:
         """Lazy-load Top Taxa and Assembly panels on first visit."""
         if index == 1 and getattr(self, "_top_taxa_needs_load", False) and self._tree_data is not None:
             self._top_taxa_needs_load = False
             self._top_taxa_panel.load_tree(self._tree_data, self._samples)
+            self._top_taxa_panel.set_db_path(getattr(self, "_db_path", ""))
         elif index == 2 and getattr(self, "_assembly_needs_load", False) and getattr(self, "_db_path", ""):
             self._assembly_needs_load = False
             self._assembly_panel.set_data(self._tree_data, self._samples, self._sample_colors)
@@ -7303,7 +7568,10 @@ class FilletMainWindow(QMainWindow):
 
             self._loading_done()
 
-            n_reads = int((self._tree_data or {}).get("metrics", {}).get("hard_reads") or 0)
+            try:
+                n_reads = self._db.total_reads()
+            except Exception:
+                n_reads = 0
             # Reuse _n_taxa from the expand decision above (avoids a second COUNT query).
             n_taxa = _n_taxa
             try:
@@ -7341,7 +7609,6 @@ class FilletMainWindow(QMainWindow):
             if hasattr(self, "_sel_panel"):
                 self._sel_panel.set_db_hash(db_hash)
             self._rebuild_saved_selections_menu()
-            self._dark_taxa_needs_load = True  # loaded lazily when the dock is first shown
             self._populate_comparison_combos()
             self._cmp_btn.setChecked(False)
             self._cmp_btn.setText("Compare")
@@ -7388,14 +7655,19 @@ class FilletMainWindow(QMainWindow):
         )
         # Re-apply color mode and clade/rank filters — load_tree resets the scene
         # but does not know about the toolbar combo state.
+        self._update_simulation_color_mode_gate()
+        self._update_simulation_explorer_state()
         self._tree_widget.set_color_by(self._color_by_combo.currentData())
+        self._legend_panel.set_color_mode(self._color_by_combo.currentData())
         self._apply_tree_filters()
-        # Mark list/krona/data/analyze dirty — built lazily when the user first visits.
-        # For large multi-sample comparison files this avoids 20–60 s of upfront work.
-        self._dirty_views = {"list", "krona", "data", "analyze"}
+        # Mark list/krona/data/analyze/dark_taxa dirty — built lazily when the
+        # user first visits. For large multi-sample comparison files this
+        # avoids 20–60 s of upfront work (dark_taxa joined this lazy-load
+        # group 2026-07-24 when it moved off its own dock-visibility trigger).
+        self._dirty_views = {"list", "krona", "data", "analyze", "dark_taxa"}
         # If a non-tree view is already on screen (e.g. filter changed while in list),
         # reload it immediately so the visible content stays in sync.
-        _idx_to_mode = {0: "list", 2: "krona", 5: "data", 6: "analyze"}
+        _idx_to_mode = {0: "list", 2: "krona", 5: "data", 6: "analyze", 7: "dark_taxa"}
         _curr = _idx_to_mode.get(self._stack.currentIndex())
         if _curr in self._dirty_views:
             self._load_view(_curr)
@@ -7443,7 +7715,18 @@ class FilletMainWindow(QMainWindow):
             self._krona_panel.load_tree(self._tree_data, self._samples,
                                         selected_samples=selected, support_filter=support)
         elif mode == "data":
+            # 2026-07-24: this view used to genuinely freeze the GUI thread
+            # for several seconds on a real production file (root cause was
+            # a Qt setData() misuse in TaxaDataTable._render(), now fixed --
+            # see that method's comments). Still wrapped in the loading API
+            # for consistency with every other panel and as a safety net
+            # against a future file large enough to make this slow again.
+            self._loading_start("Loading data table…")
             self._data_table.load(self._tree_data, self._samples)
+            self._loading_done()
+        elif mode == "dark_taxa":
+            if self._db is not None:
+                self._dark_taxid_panel.load_from_db_path(self._db.path)
         elif mode == "analyze":
             self._analysis_panel.set_db_path(self._db_path)
             self._analysis_panel.set_data(self._tree_data, self._samples, effective,
@@ -7452,7 +7735,8 @@ class FilletMainWindow(QMainWindow):
 
     def _switch_view(self, mode: str) -> None:
         _gui_log.info("Switching to view: %s", mode)
-        idx = {"list": 0, "tree": 1, "krona": 2, "batch": 4, "data": 5, "analyze": 6}.get(mode, 1)
+        idx = {"list": 0, "tree": 1, "krona": 2, "batch": 4, "data": 5, "analyze": 6,
+               "dark_taxa": 7}.get(mode, 1)
         self._stack.setCurrentIndex(idx)
         for btn, m in [
             (self._btn_list,    "list"),
@@ -7477,11 +7761,19 @@ class FilletMainWindow(QMainWindow):
             (self._act_data,         "data"),
             (self._act_analyze_view, "analyze"),
             (self._act_analyze,      "analyze"),
+            (self._act_dark_taxa_view, "dark_taxa"),
         ]:
             act.setChecked(m == mode)
         # Lazy-load view on first visit if it was deferred during the last data load.
         if mode in getattr(self, "_dirty_views", set()):
             self._load_view(mode)
+        # Re-sync the Analyze tab's taxa checklist from the tree's CURRENT
+        # selection every time this view is entered -- not just on first/dirty
+        # load, which previously left the checklist showing "nothing selected"
+        # (or a stale prior selection) even when several taxa were checked in
+        # the tree (2026-07-23).
+        if mode == "analyze" and self._tree_data is not None:
+            self._analysis_panel.set_selection(self._tree_widget.get_selected_taxids())
 
     def _apply_tree_filters(self) -> None:
         """Apply rank + clade filters together (rank first, then clade on top)."""
@@ -7689,6 +7981,7 @@ class FilletMainWindow(QMainWindow):
             self._detail_panel.set_sample_colors(effective)
             self._metadata_panel.populate(self._samples, self._db_hash)
             self._top_taxa_panel.load_tree(self._tree_data, self._samples)
+            self._top_taxa_panel.set_db_path(self._merged_sources[0])
             self._assembly_needs_load = True    # merged DB — reload assembly on next tab visit
             self._populate_comparison_combos()
             os.unlink(tmp_path)
@@ -7786,7 +8079,10 @@ class FilletMainWindow(QMainWindow):
             self._switch_view("tree")
 
         src_names = " + ".join(Path(p).name for p in self._merged_sources)
-        n_reads = int((self._tree_data or {}).get("metrics", {}).get("hard_reads") or 0)
+        try:
+            n_reads = self._db.total_reads()
+        except Exception:
+            n_reads = 0
         self.setWindowTitle(f"Fillet — {src_names}")
         self._status_label.setText(
             f"{len(self._merged_sources)} databases merged  ·  "
@@ -8279,9 +8575,69 @@ class FilletMainWindow(QMainWindow):
         norm = self._norm_combo.currentData()
         self._top_table.set_norm_mode(norm)
 
+    def _update_simulation_color_mode_gate(self) -> None:
+        """Disable the "Simulation truth" colour-by entry when the loaded file
+        has no --simulation ground-truth data, so an all-grey tree (no node
+        ever gets a simulation_category) isn't mistaken for a rendering bug
+        (2026-07-23 finding: nothing previously told the user ground truth was
+        never loaded/joined for this file)."""
+        combo = getattr(self, "_color_by_combo", None)
+        if combo is None:
+            return
+        idx = combo.findData("simulation")
+        if idx < 0:
+            return
+        has_sim = bool(self._db is not None and self._db.has_simulation_data())
+        model = combo.model()
+        item = model.item(idx) if hasattr(model, "item") else None
+        if item is not None:
+            item.setEnabled(has_sim)
+        combo.setItemData(
+            idx,
+            "" if has_sim else
+            "No simulation ground-truth data in this file — grading requires "
+            "a --simulation run or `fillet score-simulation`.",
+            Qt.ToolTipRole,
+        )
+
+    def _update_simulation_explorer_state(self) -> None:
+        """Enable/disable the "Simulation Explorer…" menu action to match
+        whether the loaded file actually has --simulation ground-truth data,
+        and refresh the Explorer window's data if it's already open (e.g.
+        after opening a different file while the Explorer stayed open)."""
+        has_sim = bool(self._db is not None and self._db.has_simulation_data())
+        act = getattr(self, "_act_sim_explorer", None)
+        if act is not None:
+            act.setEnabled(has_sim)
+        win = getattr(self, "_sim_explorer_window", None)
+        if win is not None and win.isVisible():
+            if has_sim:
+                win.set_db(self._db, self._db_path)
+            else:
+                win.hide()
+
+    def _open_simulation_explorer(self) -> None:
+        """Open (or bring to front) the Simulation Explorer window (Item 7
+        Stage A). Created lazily on first use, like other secondary windows
+        in this app (_TerminalLogWindow), and kept alive/hidden rather than
+        destroyed so re-opening doesn't lose any per-session state."""
+        if self._db is None or not self._db.has_simulation_data():
+            return
+        win = getattr(self, "_sim_explorer_window", None)
+        if win is None:
+            from .simulation_explorer import SimulationExplorerWindow
+            win = SimulationExplorerWindow(self)
+            win.taxon_selected.connect(self._show_taxid_in_tree)
+            self._sim_explorer_window = win
+        win.set_db(self._db, self._db_path)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
     def _on_color_by_changed(self, _index: int = 0) -> None:
         mode = self._color_by_combo.currentData()
         self._tree_widget.set_color_by(mode)
+        self._legend_panel.set_color_mode(mode)
 
     def _on_branch_style_changed(self, checked: bool = False) -> None:
         style = "rounded" if checked else "square"
@@ -9460,15 +9816,15 @@ tr:hover{{background:#131a28}}
         if state:
             # version=3 matches two-toolbar no-break layout; older states are ignored
             self.restoreState(state, 3)
-        # Restore dock visibilities independently — restoreState can silently hide them
-        detail_visible = self._settings.value("docks/detailVisible", True, type=bool)
-        self._detail_dock.setVisible(detail_visible)
-        self._act_detail_dock.setChecked(detail_visible)
+        # Taxon Details always starts open regardless of how the last session left
+        # it — restoreState can silently hide it, and it's important enough that
+        # a stale "closed" preference shouldn't persist across launches.
+        self._detail_dock.setVisible(True)
+        self._act_detail_dock.setChecked(True)
 
     def closeEvent(self, event) -> None:
         self._settings.setValue("mainWindow/geometry", self.saveGeometry())
         self._settings.setValue("mainWindow/state", self.saveState(3))
-        self._settings.setValue("docks/detailVisible", self._detail_dock.isVisible())
         self._save_toolbar_settings()
         self.log_window.force_close()
         super().closeEvent(event)

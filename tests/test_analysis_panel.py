@@ -22,6 +22,11 @@ from fillet.gui.analysis_panel import (  # noqa: E402
     AnalysisPanel,
     _node_tier,
     _TIER_COLORS,
+    _TaxaSelector,
+    _CHART_NAMES,
+    _build_r_script,
+    _build_export_rows,
+    _R_CHART_BODIES,
 )
 
 
@@ -70,15 +75,23 @@ class TestTaxaColorFor:
 class TestReproducibleScriptTierColors:
     """The exported reproducible-code ZIP's embedded tier-color dict must
     match the live _TIER_COLORS exactly, not a stale hand-copied version
-    (previously: tier 5 wrongly red, tier 0 missing, a phantom tier 6)."""
+    (previously: tier 5 wrongly red, tier 0 missing, a phantom tier 6).
 
-    def test_reproducible_script_dict_matches_canonical(self):
-        import inspect
-        import fillet.gui.analysis_panel as mod
-        src = inspect.getsource(mod)
-        assert "tier_colors_repr = repr(dict(_TIER_COLORS))" in src
-        # Confirm the old stale literal is gone.
-        assert '"#e03838", 6: "#9e9e9e"' not in src
+    2026-07-23: the export format changed from a Python script (hardcoded to
+    a stacked bar regardless of chart) to a real per-chart-type R/ggplot2
+    script -- _export_reproducible() now calls _build_r_script(...,
+    dict(_TIER_COLORS)) directly rather than embedding a repr()'d literal, so
+    this test asserts on the R script's actual tier_colors vector instead of
+    a Python source string."""
+
+    def test_r_script_tier_colors_match_canonical(self):
+        from fillet.gui.analysis_panel import _build_r_script, _TIER_COLORS
+        script = _build_r_script("Stacked Bar", {}, ["S1"], dict(_TIER_COLORS))
+        for tier, color in _TIER_COLORS.items():
+            assert f'`{tier}`="{color}"' in script
+        # Confirm the old stale literal (tier 6, tier 5 wrongly red) is gone.
+        assert "`6`=" not in script
+        assert '`5`="#e03838"' not in script
 
 
 class TestRenderTierSummaryExcludesMissingTierData:
@@ -99,3 +112,243 @@ class TestRenderTierSummaryExcludesMissingTierData:
         ax = panel._fig.axes[0]
         tier0_bar_height = ax.patches[0].get_height()
         assert tier0_bar_height == 1
+
+
+def _taxa_nodes(*taxids):
+    return [{"taxid": t, "name": f"Taxon{t}", "metrics": {}} for t in taxids]
+
+
+class TestTaxaSelectorStartsEmpty:
+    """2026-07-23 bug: entering the Analyze tab sometimes left every taxon
+    checked, and picking a chart type then tried to render all of them at
+    once, lagging the app massively. Populating the list must never default
+    to "everything checked" -- only an explicit tree selection should check
+    anything."""
+
+    def test_populate_leaves_everything_unchecked(self):
+        sel = _TaxaSelector()
+        sel.populate(_taxa_nodes("1", "2", "3"))
+        assert sel._checked_set() == set()
+
+    def test_get_active_nodes_empty_when_nothing_checked_in_auto_mode(self):
+        sel = _TaxaSelector()
+        sel.populate(_taxa_nodes("1", "2", "3"))
+        assert sel.get_active_nodes() == []
+
+    def test_tree_selection_checks_exactly_those_taxa(self):
+        sel = _TaxaSelector()
+        sel.populate(_taxa_nodes("1", "2", "3"))
+        sel.set_auto_taxids(["2"])
+        assert sel._checked_set() == {"2"}
+        active = sel.get_active_nodes()
+        assert [n["taxid"] for n in active] == ["2"]
+
+    def test_clearing_tree_selection_unchecks_everything_again(self):
+        sel = _TaxaSelector()
+        sel.populate(_taxa_nodes("1", "2", "3"))
+        sel.set_auto_taxids(["2"])
+        sel.set_auto_taxids([])
+        assert sel._checked_set() == set()
+        assert sel.get_active_nodes() == []
+
+    def test_reset_order_preserves_current_checked_state(self):
+        sel = _TaxaSelector()
+        sel.populate(_taxa_nodes("1", "2", "3"))
+        sel.set_auto_taxids(["1", "3"])
+        sel._reset_order()
+        assert sel._checked_set() == {"1", "3"}
+
+
+class TestAnalysisPanelForwardsLoadingSignals:
+    """2026-07-23: AssemblyPanel/ReadFatePanel/SimulationBreakdownPanel each
+    have their own load_started/load_finished, but they're child tabs inside
+    AnalysisPanel -- MainWindow only holds a reference to AnalysisPanel
+    itself, so it must re-emit whichever child tab is loading."""
+
+    def test_assembly_child_load_started_forwarded(self):
+        panel = AnalysisPanel()
+        if panel._assembly_panel is None:
+            pytest.skip("AssemblyPanel unavailable in this environment")
+        seen = []
+        panel.load_started.connect(lambda: seen.append("assembly"))
+        panel._assembly_panel.load_started.emit()
+        assert seen == ["assembly"]
+
+    def test_read_fate_child_load_finished_forwarded(self):
+        panel = AnalysisPanel()
+        if panel._read_fate_panel is None:
+            pytest.skip("ReadFatePanel unavailable in this environment")
+        seen = []
+        panel.load_finished.connect(lambda: seen.append("read_fate"))
+        panel._read_fate_panel.load_finished.emit()
+        assert seen == ["read_fate"]
+
+    def test_simulation_child_load_started_forwarded(self):
+        panel = AnalysisPanel()
+        if panel._simulation_panel is None:
+            pytest.skip("SimulationBreakdownPanel unavailable in this environment")
+        seen = []
+        panel.load_started.connect(lambda: seen.append("simulation"))
+        panel._simulation_panel.load_started.emit()
+        assert seen == ["simulation"]
+
+
+class TestBuildExportRowsIncludesPerSampleDamage:
+    """2026-07-23: the exported CSV only ever carried ONE taxon-level
+    aggregate damage value, not each sample's own damage -- Sample Damage's R
+    export needs per-sample values to be faithful (see dmg_<sid> columns)."""
+
+    def test_dmg_columns_present_per_sample(self):
+        node = {
+            "taxid": "1", "name": "TestTaxon", "rank": "species",
+            "metrics": {
+                "authenticity_tier": 2, "hard_reads": 100,
+                "by_sample": {
+                    "S1": {"hard_reads": 60, "mean_damage_score": 0.10},
+                    "S2": {"hard_reads": 40, "mean_damage_score": 0.20},
+                },
+            },
+        }
+        header, rows = _build_export_rows([node], ["S1", "S2"])
+        assert "dmg_S1" in header and "dmg_S2" in header
+        dmg_s1 = rows[0][header.index("dmg_S1")]
+        dmg_s2 = rows[0][header.index("dmg_S2")]
+        assert dmg_s1 == pytest.approx(0.10)
+        assert dmg_s2 == pytest.approx(0.20)
+        assert dmg_s1 != dmg_s2  # genuinely per-sample, not the same aggregate repeated
+
+
+class TestBuildRScriptEveryChartHasARealBody:
+    """2026-07-23 bug: _export_reproducible() always emitted a Python script
+    hardcoded to a horizontal stacked bar regardless of self._current_chart,
+    mislabelled with the real chart's name for every OTHER chart type. Every
+    entry in _CHART_NAMES must have its own dedicated R body, not silently
+    fall back to Stacked Bar's."""
+
+    def test_every_chart_name_has_its_own_r_body(self):
+        missing = [c for c in _CHART_NAMES if c not in _R_CHART_BODIES]
+        assert not missing, f"Chart types with no dedicated R body (fall back to Stacked Bar): {missing}"
+
+    def test_script_for_each_chart_contains_a_distinctive_marker(self):
+        # A crude but effective way to confirm each chart's script is genuinely
+        # DIFFERENT content, not all silently sharing the fallback body.
+        markers = {
+            "Heatmap": "Read-count heatmap",
+            "Stacked Bar": "stacked bar",
+            "Bubble Plot": "Bubble plot",
+            "Bar Chart": "Read counts per taxon",
+            "Pie Chart": "coord_polar",
+            "Rank Abundance": "Rank-abundance",
+            "PCoA": "cmdscale",
+            "PCA": "svd(Xs)",
+            "Alpha Diversity": "Alpha diversity",
+            "Rarefaction Curves": "Rarefaction curves",
+            "Sample Correlation": "correlation",
+            "Scatter Plot": "Scatter:",
+            "Box / Violin": "distribution per sample",
+            "Damage vs Reads": "authenticity fingerprint",
+            "Damage vs Breadth": "breadth of coverage",
+            "Tier Summary": "tier counts",
+            "Sample Damage": "Per-sample CT-damage",
+        }
+        assert set(markers) == set(_CHART_NAMES)
+        for chart, marker in markers.items():
+            script = _build_r_script(chart, {}, ["S1", "S2"], dict(_TIER_COLORS))
+            assert marker in script, f"{chart!r} script missing expected marker {marker!r}"
+
+    def test_stacked_bar_body_used_only_for_itself(self):
+        stacked_body = _R_CHART_BODIES["Stacked Bar"]
+        for chart, body in _R_CHART_BODIES.items():
+            if chart == "Stacked Bar":
+                continue
+            assert body != stacked_body, f"{chart!r} silently shares Stacked Bar's R body"
+
+
+import shutil
+import subprocess
+
+_HAS_RSCRIPT = shutil.which("Rscript") is not None
+
+
+@pytest.mark.skipif(not _HAS_RSCRIPT, reason="Rscript not available in this environment")
+class TestRScriptsActuallyRunInR:
+    """The strongest possible check: actually execute every generated R
+    script with a real Rscript interpreter against synthetic data and confirm
+    a plot.png is produced with no error -- not just that the Python string
+    template looks plausible."""
+
+    def _run_chart(self, tmp_path, chart, opts=None):
+        node_a = {
+            "taxid": "1", "name": "TaxonA", "rank": "species",
+            "metrics": {
+                "authenticity_tier": 2, "hard_reads": 500,
+                "mean_damage_score": 0.12, "breadth_of_coverage": 0.85,
+                "posterior_probability": 0.95,
+                "by_sample": {
+                    "S1": {"hard_reads": 200, "mean_damage_score": 0.10},
+                    "S2": {"hard_reads": 150, "mean_damage_score": 0.13},
+                    "S3": {"hard_reads": 150, "mean_damage_score": 0.14},
+                },
+            },
+        }
+        node_b = {
+            "taxid": "2", "name": "TaxonB", "rank": "species",
+            "metrics": {
+                "authenticity_tier": 1, "hard_reads": 300,
+                "mean_damage_score": 0.18, "breadth_of_coverage": 0.60,
+                "posterior_probability": 0.80,
+                "by_sample": {
+                    "S1": {"hard_reads": 100, "mean_damage_score": 0.20},
+                    "S2": {"hard_reads": 100, "mean_damage_score": 0.16},
+                    "S3": {"hard_reads": 100, "mean_damage_score": 0.17},
+                },
+            },
+        }
+        samples = ["S1", "S2", "S3"]
+        header, rows = _build_export_rows([node_a, node_b], samples)
+        import csv
+        data_csv = tmp_path / "data.csv"
+        with open(data_csv, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(header)
+            w.writerows(rows)
+
+        script = _build_r_script(chart, opts or {}, samples, dict(_TIER_COLORS))
+        script_path = tmp_path / "plot.R"
+        script_path.write_text(script, encoding="utf-8")
+
+        result = subprocess.run(
+            ["Rscript", str(script_path)], cwd=str(tmp_path),
+            capture_output=True, text=True, timeout=60,
+        )
+        return result
+
+    @pytest.mark.parametrize("chart", _CHART_NAMES)
+    def test_chart_script_runs_without_error(self, tmp_path, chart):
+        result = self._run_chart(tmp_path, chart)
+        assert result.returncode == 0, (
+            f"{chart!r} R script failed:\nSTDOUT: {result.stdout}\nSTDERR: {result.stderr}"
+        )
+        assert "Error" not in result.stderr, f"{chart!r} R script stderr: {result.stderr}"
+
+    def test_pcoa_with_too_few_samples_exits_cleanly_not_a_crash(self, tmp_path):
+        node = {
+            "taxid": "1", "name": "TaxonA", "rank": "species",
+            "metrics": {"authenticity_tier": 2, "hard_reads": 100,
+                        "by_sample": {"S1": {"hard_reads": 100, "mean_damage_score": 0.1}}},
+        }
+        header, rows = _build_export_rows([node], ["S1"])
+        import csv
+        with open(tmp_path / "data.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(header)
+            w.writerows(rows)
+        script = _build_r_script("PCoA", {}, ["S1"], dict(_TIER_COLORS))
+        (tmp_path / "plot.R").write_text(script, encoding="utf-8")
+        result = subprocess.run(
+            ["Rscript", str(tmp_path / "plot.R")], cwd=str(tmp_path),
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0
+        assert "requires >= 3 samples" in result.stdout
+        assert not (tmp_path / "plot.png").exists()

@@ -326,3 +326,54 @@ class TestEcoSupportBadge:
         item._paint_impl(painter)
         texts = [c.args[-1] for c in painter.drawText.call_args_list]
         assert "\U0001F30D" not in texts
+
+
+class TestForceShowLabelOverride:
+    """2026-07-24: dense trees show many overlapping/unreadable intermediate
+    labels -- collision-avoidance (above/below/left/right) and importance-
+    gated visibility modes ("all"/"direct"/"direct_major") already existed,
+    but there was no way to force ONE specific low-importance node's label
+    to show regardless of the active mode. force_show_label (default False)
+    is checked before the mode-dependent logic in _should_show_label()."""
+
+    def _tree_with_node(self, direct_reads=0, rank="order"):
+        tree = TaxonGraphicsTree()
+        data = {
+            "taxid": "9", "name": "Test", "rank": rank, "flags": [],
+            "metrics": {"direct_hard_reads": direct_reads, "by_sample": {}}, "children": [],
+        }
+        node = _LayoutNode(data, depth=0, parent=None)
+        return tree, node
+
+    def test_default_is_false_and_follows_normal_visibility_rules(self):
+        tree, node = self._tree_with_node(direct_reads=0, rank="species")  # not a major rank
+        tree.set_label_visibility("direct")
+        assert node.force_show_label is False
+        assert tree._should_show_label(node) is False  # no direct reads, mode="direct"
+
+    def test_force_show_label_overrides_direct_mode(self):
+        tree, node = self._tree_with_node(direct_reads=0, rank="species")
+        tree.set_label_visibility("direct")
+        node.force_show_label = True
+        assert tree._should_show_label(node) is True
+
+    def test_force_show_label_overrides_direct_major_mode_for_a_minor_rank(self):
+        tree, node = self._tree_with_node(direct_reads=0, rank="species")
+        tree.set_label_visibility("direct_major")  # species isn't in _MAJOR_RANKS
+        assert tree._should_show_label(node) is False
+        node.force_show_label = True
+        assert tree._should_show_label(node) is True
+
+    def test_toggle_force_label_sets_the_flag(self):
+        tree, node = self._tree_with_node()
+        assert node.force_show_label is False
+        tree._toggle_force_label(node, True)
+        assert node.force_show_label is True
+        tree._toggle_force_label(node, False)
+        assert node.force_show_label is False
+
+    def test_toggle_force_label_does_not_crash_with_no_root(self):
+        tree, node = self._tree_with_node()
+        assert tree._root is None
+        tree._toggle_force_label(node, True)  # _relayout() must no-op safely
+        assert node.force_show_label is True

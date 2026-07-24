@@ -198,6 +198,7 @@ def write_simulation_results_to_db(
     sample_id: str,
     read_rows: List[Dict],
     taxon_rows: List[Dict],
+    taxonomy: Optional[Taxonomy] = None,
 ) -> None:
     """Retrofit --simulation results into an EXISTING .fillet database (raw
     SQLite only -- zip-container .fillet files aren't writable in place; the
@@ -209,10 +210,32 @@ def write_simulation_results_to_db(
     Creates the two tables if they don't exist yet (an older .fillet file
     predating this feature) rather than assuming write_viewer_sqlite() already
     made them.
+
+    *taxonomy*, if supplied, backfills the `taxon` table with the lineage of
+    every TRUE/simulated taxid in *taxon_rows* that isn't already present --
+    the same gap write_viewer_sqlite() closes for a fresh --simulation run.
+    Without it, a true taxon whose reads were LCA-called at a higher-rank
+    ancestor (never at the true taxid itself) has no lineage in the taxon
+    table, so ViewerDB.payload() can't roll its simulation category up onto
+    the displayed ancestor node -- it stays grey under "Simulation truth"
+    colouring. Omit only for backward-compatible callers that can't supply one.
     """
     con = sqlite3.connect(str(db_path))
     try:
         cur = con.cursor()
+        if taxonomy is not None:
+            cur.execute("CREATE TABLE IF NOT EXISTS taxon("
+                        "taxid TEXT PRIMARY KEY, parent_taxid TEXT, name TEXT, rank TEXT)")
+            lineage_rows = []
+            for row in taxon_rows:
+                tid = str(row.get("taxid") or "")
+                if tid and taxonomy.exists(tid):
+                    for atid in taxonomy.ancestors(tid, include_self=True):
+                        lineage_rows.append(
+                            (atid, taxonomy.parent(atid), taxonomy.name(atid), taxonomy.rank(atid))
+                        )
+            if lineage_rows:
+                cur.executemany("INSERT OR IGNORE INTO taxon VALUES(?,?,?,?)", lineage_rows)
         cur.executescript(
             """
             CREATE TABLE IF NOT EXISTS simulation_truth(
@@ -490,6 +513,15 @@ def write_viewer_sqlite(
     for a in assignments:
         if a.assigned_taxid != "0":
             supported.update(taxonomy.ancestors(a.assigned_taxid, include_self=True))
+    # Simulation ground-truth taxa can be TRUE/simulated species that LCA never
+    # actually calls reads to directly (e.g. genus soft-cap pulls every read up
+    # to a genus node) -- their own lineage must still be in the taxon table so
+    # ViewerDB.payload() can roll each true taxon's simulation category up onto
+    # whichever CALLED ancestor node is actually displayed in the tree.
+    for row in (simulation_taxon_rows or []):
+        tid = str(row.get("taxid") or "")
+        if tid and taxonomy.exists(tid):
+            supported.update(taxonomy.ancestors(tid, include_self=True))
 
     tax_rows = []
     for t in supported:
@@ -1111,28 +1143,328 @@ class ViewerDB:
             d["mean_tas"] = tas_weighted[taxid] / n if n > 0 else 0.0
         return agg
 
+    def _simulation_reads_where(
+        self, taxid: Optional[str], sample_id: Optional[str],
+        called_taxid: Optional[str], category: Optional[str],
+        categories: Optional[Iterable[str]] = None,
+    ) -> Tuple[str, list]:
+        """Column names are qualified with the `st.` alias -- simulation_reads()
+        joins in `read_assignment`, which also has its own `sample_id` column,
+        so an unqualified `sample_id=?` would be ambiguous once that join is
+        present. `_simulation_reads_where` is shared by simulation_reads() and
+        simulation_reads_count(), so both callers alias simulation_truth as
+        `st` even where no join is needed, for one consistent clause."""
+        where, params = [], []
+        if taxid is not None:
+            where.append("st.true_taxid=?")
+            params.append(taxid)
+        if called_taxid is not None:
+            where.append("st.called_taxid=?")
+            params.append(called_taxid)
+        if sample_id is not None:
+            where.append("st.sample_id=?")
+            params.append(sample_id)
+        if category is not None:
+            where.append("st.category=?")
+            params.append(category)
+        elif categories is not None:
+            cats = list(categories)
+            if cats:
+                where.append(f"st.category IN ({','.join('?' for _ in cats)})")
+                params.extend(cats)
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        return clause, params
+
+    # payload_json fields (see write_viewer_sqlite()'s read_assignment payload
+    # construction) surfaced as per-read alignment metrics in simulation_reads().
+    # best_aln_len/best_qstart/best_qend exist on the ReadAssignment dataclass
+    # but are NOT persisted into payload_json, so they are deliberately left
+    # out here rather than always resolving to a misleading None.
+    _SIMULATION_READ_METRIC_FIELDS = (
+        "best_bitscore", "best_pident", "best_evalue", "best_qcov",
+        "best_subject_id", "best_sstart", "best_send", "best_slen",
+    )
+
     def simulation_reads(
-        self, taxid: Optional[str] = None, sample_id: Optional[str] = None, limit: int = 10000,
+        self, taxid: Optional[str] = None, sample_id: Optional[str] = None,
+        called_taxid: Optional[str] = None, category: Optional[str] = None,
+        categories: Optional[Iterable[str]] = None,
+        limit: int = 10000, offset: int = 0,
     ) -> List[Dict[str, object]]:
         """Per-read simulation grading rows, optionally filtered to one true
-        taxid and/or sample. [] if this .fillet has no simulation data.
+        taxid, one called taxid, one category (or a set of *categories*,
+        e.g. both FP_moderate and FP_severe together for the FP Explorer's
+        read drill-down), and/or one sample. [] if this .fillet has no
+        simulation data. *category* takes precedence over *categories* if
+        both are given.
+
+        *limit*/*offset* paginate through high-volume taxa (a single taxon's
+        FP reads can exceed the old hardcoded limit=10000 -- Item 7 Stage B
+        callers should page through with simulation_reads_count() to know
+        the true total rather than silently truncating at 10000).
+
+        Each row is enriched with the resolved `true_name`/`called_name`
+        (LEFT JOIN taxon, same pattern as fp_confusion_summary()) and, when a
+        matching `read_assignment` row exists for the same (sample_id,
+        read_id), the per-read alignment metrics in
+        `_SIMULATION_READ_METRIC_FIELDS` pulled out of its payload_json --
+        the FP Explorer's read drill-down otherwise had no way to show WHY a
+        read was mis-assigned (bitscore/identity/coverage of the hit that
+        actually won), only which taxa were involved.
         """
         if not self._has_table("simulation_truth"):
             return []
-        where, params = [], []
-        if taxid is not None:
-            where.append("true_taxid=?")
-            params.append(taxid)
-        if sample_id is not None:
-            where.append("sample_id=?")
-            params.append(sample_id)
-        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        clause, params = self._simulation_reads_where(taxid, sample_id, called_taxid, category, categories)
+        has_reads = self._has_table("read_assignment")
+        read_assignment_join = (
+            "LEFT JOIN read_assignment ra ON ra.sample_id = st.sample_id AND ra.read_id = st.read_id"
+            if has_reads else ""
+        )
+        ra_select = ", ra.payload_json AS _ra_payload_json" if has_reads else ""
         rows = self.con.execute(
-            f"SELECT read_id, sample_id, true_taxid, called_taxid, category, "
-            f"lineage_recall, lineage_divergence, tas FROM simulation_truth {clause} LIMIT ?",
-            (*params, limit),
+            f"""
+            SELECT st.read_id, st.sample_id, st.true_taxid, st.called_taxid, st.category,
+                   st.lineage_recall, st.lineage_divergence, st.tas,
+                   t_true.name AS true_name, t_called.name AS called_name{ra_select}
+            FROM simulation_truth st
+            LEFT JOIN taxon t_true ON t_true.taxid = st.true_taxid
+            LEFT JOIN taxon t_called ON t_called.taxid = st.called_taxid
+            {read_assignment_join}
+            {clause}
+            LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
+        ).fetchall()
+
+        results = []
+        for r in rows:
+            d = dict(r)
+            payload_json = d.pop("_ra_payload_json", None)
+            for field in self._SIMULATION_READ_METRIC_FIELDS:
+                d.setdefault(field, None)
+            if payload_json:
+                try:
+                    payload = json.loads(payload_json)
+                except (TypeError, ValueError):
+                    payload = {}
+                for field in self._SIMULATION_READ_METRIC_FIELDS:
+                    d[field] = payload.get(field)
+            results.append(d)
+        return results
+
+    def simulation_reads_count(
+        self, taxid: Optional[str] = None, sample_id: Optional[str] = None,
+        called_taxid: Optional[str] = None, category: Optional[str] = None,
+        categories: Optional[Iterable[str]] = None,
+    ) -> int:
+        """Total matching row count for the same filters simulation_reads()
+        accepts -- lets a paginated read-drill-down UI show "N of TOTAL"
+        instead of guessing from a possibly-truncated page."""
+        if not self._has_table("simulation_truth"):
+            return 0
+        clause, params = self._simulation_reads_where(taxid, sample_id, called_taxid, category, categories)
+        row = self.con.execute(
+            f"SELECT COUNT(*) FROM simulation_truth st {clause}", params
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def fp_confusion_summary(
+        self, sample_id: Optional[str] = None,
+        categories: Tuple[str, ...] = ("FP_moderate", "FP_severe"),
+    ) -> List[Dict[str, object]]:
+        """Confusion-matrix rows: for every (true_taxid, called_taxid, category)
+        combination with at least one matching read, the read count plus
+        both taxa's resolved names. GUI-side aggregation over the EXISTING
+        simulation_truth table (Item 7 Stage B's FP Explorer) -- no new
+        scoring, just a different grouping of already-categorized reads than
+        simulation_summary()'s per-true-taxon rollup uses.
+        """
+        if not self._has_table("simulation_truth"):
+            return []
+        cat_placeholders = ",".join("?" for _ in categories)
+        where = [f"st.category IN ({cat_placeholders})"]
+        params: list = list(categories)
+        if sample_id is not None:
+            where.append("st.sample_id=?")
+            params.append(sample_id)
+        clause = "WHERE " + " AND ".join(where)
+        rows = self.con.execute(
+            f"""
+            SELECT st.true_taxid, st.called_taxid, st.category, COUNT(*) as n,
+                   t_true.name as true_name, t_called.name as called_name
+            FROM simulation_truth st
+            LEFT JOIN taxon t_true ON t_true.taxid = st.true_taxid
+            LEFT JOIN taxon t_called ON t_called.taxid = st.called_taxid
+            {clause}
+            GROUP BY st.true_taxid, st.called_taxid, st.category
+            """,
+            params,
         ).fetchall()
         return [dict(r) for r in rows]
+
+    # Fields pulled from TaxonSummary.metrics_json for the Origin-vs-Called
+    # cross comparison (Item 7 Stage C) -- "identity" substitutes for
+    # "bitscore" from the original spec: best_bitscore is a per-READ
+    # ReadAssignment field, never rolled up into TaxonSummary/metrics_json,
+    # whereas mean_pident IS a real per-taxon aggregate and is the practical
+    # available proxy for "how good were this taxon's hits".
+    # Reducer per field mirrors payload()'s own cross-sample aggregation
+    # policy (same "worst case" convention: max for signals where higher is
+    # more informative/concerning, min for identity/coverage where the
+    # weakest sample is the more conservative summary) so these numbers
+    # agree with what the Taxon Details panel shows elsewhere in the GUI.
+    _TAXON_METRICS_FIELDS: Dict[str, str] = {
+        "hard_reads": "sum", "best_reference_breadth": "max", "mean_damage_score": "max",
+        "terminus_ct_5p": "max", "mean_pident": "min", "median_frag_len": "max",
+        "mean_hit_uniqueness": "min", "barcode_fraction": "max", "stack_concentration": "max",
+        "unique_references": "max", "composite_authenticity": "max",
+    }
+
+    def total_reads(self, sample_id: Optional[str] = None) -> int:
+        """Total classified reads across this run (or one sample), summing
+        `direct_hard_reads` over every `summary` row.
+
+        Each read's "direct" attribution point in the tree is unique (its
+        own LCA taxid), so this never double-counts the way summing the
+        cumulative `hard_reads` field would (that field is rolled up the
+        whole ancestor chain by design). Deliberately NOT read from the
+        root taxid's own summary row/payload()["tree"]["metrics"] --
+        whether the literal root taxid ever gets its own summary row is a
+        writer-path detail (some writers emit a root rollup row, `fillet
+        batch`'s current writer does not), so relying on it silently shows
+        "0 reads" for files where it happens to be absent even though the
+        run genuinely classified hundreds of thousands of reads.
+        """
+        rows = self.con.execute(
+            "SELECT metrics_json FROM summary" + (" WHERE sample_id=?" if sample_id is not None else ""),
+            (sample_id,) if sample_id is not None else (),
+        ).fetchall()
+        total = 0
+        for r in rows:
+            m = json.loads(r["metrics_json"])
+            total += int(m.get("direct_hard_reads") or 0)
+        return total
+
+    def taxon_metrics(self, taxid: str, sample_id: Optional[str] = None) -> Optional[Dict[str, object]]:
+        """Cross-sample aggregate metrics for ONE taxid (Item 7 Stage C's
+        Origin-vs-Called comparison) -- a lean, targeted alternative to
+        building the full payload() tree just to look up one taxon. None if
+        this taxid never appears in `summary` (e.g. never had any reads).
+        """
+        rows = self.con.execute(
+            "SELECT sample_id, metrics_json FROM summary WHERE taxid=?"
+            + (" AND sample_id=?" if sample_id is not None else ""),
+            (taxid, sample_id) if sample_id is not None else (taxid,),
+        ).fetchall()
+        if not rows:
+            return None
+        agg: Dict[str, object] = {"taxid": taxid}
+        for field, reducer in self._TAXON_METRICS_FIELDS.items():
+            values = []
+            for r in rows:
+                m = json.loads(r["metrics_json"])
+                v = m.get(field)
+                if v is not None:
+                    values.append(float(v))
+            if not values:
+                agg[field] = 0.0
+            elif reducer == "sum":
+                agg[field] = sum(values)
+            elif reducer == "min":
+                agg[field] = min(values)
+            else:
+                agg[field] = max(values)
+        name_row = self.con.execute("SELECT name FROM taxon WHERE taxid=?", (taxid,)).fetchone()
+        agg["name"] = name_row["name"] if name_row else taxid
+        return agg
+
+    def _taxon_parent_rank_map(self) -> Dict[str, Tuple[Optional[str], Optional[str]]]:
+        """Lazily-built, cached taxid -> (parent_taxid, rank) map for the
+        whole `taxon` table (loaded once per ViewerDB instance -- it's a
+        static/read-only file within a GUI session). Backs
+        lca_rank_between()/lca_ranks_bulk() so a lineage walk never issues a
+        SQL round-trip per hop: a per-pair query was measured at ~14ms
+        against a real production file over NAS storage, and the Severity
+        Breakdown panel calls this once per confusion pair (thousands of
+        pairs on real files, e.g. 7,341 for garg_varlen.fillet) -- run
+        synchronously on the GUI thread that added up to 100+ seconds of a
+        dead-looking freeze with no dialog ever appearing (set_db() ran to
+        completion before the window's own show() call). The in-memory
+        version does the same walk in microseconds regardless of pair count.
+        """
+        cache = getattr(self, "_taxon_pr_cache", None)
+        if cache is None:
+            cache = {
+                str(r["taxid"]): (
+                    str(r["parent_taxid"]) if r["parent_taxid"] is not None else None,
+                    r["rank"],
+                )
+                for r in self.con.execute("SELECT taxid, parent_taxid, rank FROM taxon")
+            }
+            self._taxon_pr_cache = cache
+        return cache
+
+    def _lineage_chain(self, tid: str, parent_map: Dict[str, Tuple[Optional[str], Optional[str]]]) -> List[str]:
+        chain, seen, cur = [], set(), tid
+        while cur and cur not in seen:
+            seen.add(cur)
+            entry = parent_map.get(cur)
+            if entry is None:
+                break
+            chain.append(cur)
+            parent = entry[0]
+            if not parent or parent == cur:
+                break
+            cur = parent
+        return chain
+
+    def lca_rank_between(self, taxid_a: str, taxid_b: str) -> Optional[str]:
+        """Rank of the lowest common ancestor of two taxids, walking the
+        `taxon` table's parent_taxid chain (already loaded for this .fillet
+        file -- no separate nodes.dmp/live Taxonomy object needed). Used by
+        Item 7 Stage C's severity breakdown to classify an FP call's
+        taxonomic distance (family/order/class/phylum/no shared rank) without
+        recomputing simulation.py's categorize_call() from scratch. None if
+        either taxid is missing from the taxon table or they share no
+        recorded ancestor.
+        """
+        parent_map = self._taxon_parent_rank_map()
+        lin_a = self._lineage_chain(taxid_a, parent_map)
+        if not lin_a:
+            return None
+        set_a = set(lin_a)
+        lin_b = self._lineage_chain(taxid_b, parent_map)
+        lca_taxid = next((t for t in lin_b if t in set_a), None)
+        if lca_taxid is None:
+            return None
+        entry = parent_map.get(lca_taxid)
+        return entry[1] if entry else None
+
+    def lca_ranks_bulk(self, pairs: Iterable[Tuple[str, str]]) -> Dict[Tuple[str, str], Optional[str]]:
+        """Batch form of lca_rank_between() -- computes the LCA rank for
+        every (taxid_a, taxid_b) pair from ONE cached in-memory taxon map
+        instead of one query per hop per pair. Preferred over calling
+        lca_rank_between() in a loop when scoring hundreds/thousands of
+        pairs at once (e.g. the Severity Breakdown panel's full confusion
+        table), even though lca_rank_between() itself is also cache-backed
+        now and would be nearly as fast called repeatedly.
+        """
+        parent_map = self._taxon_parent_rank_map()
+        result: Dict[Tuple[str, str], Optional[str]] = {}
+        for a, b in pairs:
+            lin_a = self._lineage_chain(a, parent_map)
+            if not lin_a:
+                result[(a, b)] = None
+                continue
+            set_a = set(lin_a)
+            lin_b = self._lineage_chain(b, parent_map)
+            lca_taxid = next((t for t in lin_b if t in set_a), None)
+            if lca_taxid is None:
+                result[(a, b)] = None
+                continue
+            entry = parent_map.get(lca_taxid)
+            result[(a, b)] = entry[1] if entry else None
+        return result
 
     def taxonomy_age_warning(self, warn_after_days: int = 180) -> Optional[str]:
         """Return a warning string if the stored taxonomy is older than warn_after_days, else None."""
@@ -1328,6 +1660,18 @@ class ViewerDB:
         # (best-to-worst), which only matters in the pathological all-zero case
         # (guarded against below -- a taxon with n_simulated=0 gets no category
         # at all, never a fabricated "TP_exact" from an empty tie).
+        #
+        # simulation_summary() is keyed by the TRUE/simulated taxid, but LCA
+        # (genus soft-cap etc.) frequently assigns reads to a higher-rank CALLED
+        # ancestor instead -- e.g. ground truth is species "Urocitellus parryii"
+        # but every displayed tree node is genus "Urocitellus" or higher. Without
+        # rolling the category up the lineage, the displayed node never receives
+        # a category, `node.simulation_category` stays None, and "Simulation
+        # truth" colouring renders it grey even though the run has valid
+        # ground-truth data (2026-07-23 bug). Roll counts up each true taxon's
+        # own ancestor chain and re-derive the dominant category / recall /
+        # divergence / mean_tas at EVERY ancestor level, so whichever rank a
+        # taxon actually gets displayed at, it carries a real category.
         if self.has_simulation_data():
             _SIM_CATEGORY_FIELDS = [
                 ("TP_exact", "n_TP_exact"), ("TP_conservative", "n_TP_conservative"),
@@ -1335,22 +1679,106 @@ class ViewerDB:
                 ("TN", "n_TN"), ("FP_moderate", "n_FP_moderate"), ("FP_severe", "n_FP_severe"),
                 ("unclassified", "n_unclassified"),
             ]
+            _SIM_COUNT_FIELDS = [f for _, f in _SIM_CATEGORY_FIELDS]
+
+            def _lineage(tid: str) -> List[str]:
+                chain = []
+                seen = set()
+                cur = tid
+                while cur and cur not in seen and cur in taxa:
+                    seen.add(cur)
+                    chain.append(cur)
+                    parent = taxa[cur].get("parent_taxid")
+                    if not parent or parent == cur:
+                        break
+                    cur = parent
+                return chain
+
+            # near_TP/FP_moderate/FP_severe are graded relative to the TRUE
+            # SPECIES (categorize_call() in simulation.py) -- e.g. near_TP
+            # means the true-vs-called LCA lands at genus rank. Rolled up
+            # verbatim onto a coarser displayed ancestor (e.g. collapsing
+            # Bison priscus into its true ancestor Bovinae), that species-level
+            # label is stale: if the ancestor's own rank is AT OR COARSER than
+            # the rank the category's LCA implies, the ancestor genuinely
+            # contains both the true species and whatever it was wrongly
+            # called as, so the read resolves as a correct ancestral call
+            # (pTP) from THAT node's point of view, not a miss. The true
+            # species' own genus-rank ancestor IS the LCA(true, called) for a
+            # near_TP read by construction (near_TP means true and called
+            # share a genus), so we don't need the called taxon at all --
+            # only where genus/family-order-class-tier ranks first occur in
+            # the true taxon's own lineage chain (2026-07-24 fix; previously
+            # this rollup let a phylum-rank ancestor like "Chordata" or a
+            # subfamily like "Bovinae" show as near_TP/FP_moderate even
+            # though every such read is trivially resolved at that rank).
+            from .simulation import _NEAR_TP_RANKS, _MODERATE_RANKS
+
+            ancestor_totals: Dict[str, Dict[str, float]] = {}
             for tid, sd in self.simulation_summary().items():
-                if sd.get("n_simulated", 0) <= 0:
+                n_sim = sd.get("n_simulated", 0)
+                if n_sim <= 0:
                     continue
-                m = by_tax.setdefault(tid, _blank_metrics())
+                # _lineage(tid) already guarantees every element is `in taxa`
+                # -- but its `or [tid]` fallback (when tid itself isn't in
+                # taxa, e.g. a dangling true-taxid with no matching node in
+                # this file's taxonomy skeleton) reintroduces an unknown
+                # taxid, so index lookups below must not assume membership.
+                lineage = _lineage(tid) or [tid]
+                idx_genus = next(
+                    (i for i, t in enumerate(lineage) if taxa.get(t, {}).get("rank") in _NEAR_TP_RANKS), None
+                )
+                idx_moderate = next(
+                    (i for i, t in enumerate(lineage) if taxa.get(t, {}).get("rank") in _MODERATE_RANKS), None
+                )
+                for i, atid in enumerate(lineage):
+                    at = ancestor_totals.setdefault(atid, {})
+                    for f in _SIM_COUNT_FIELDS:
+                        n = sd.get(f, 0)
+                        if not n:
+                            continue
+                        resolved_f = f
+                        if f == "n_near_TP" and idx_genus is not None and i >= idx_genus:
+                            resolved_f = "n_pTP"
+                        elif f == "n_FP_moderate" and idx_moderate is not None and i >= idx_moderate:
+                            resolved_f = "n_pTP"
+                        elif f == "n_FP_severe" and i == len(lineage) - 1:
+                            # FP_severe has no single named rank tier the way
+                            # near_TP/FP_moderate do (it's "everything coarser
+                            # than family/order/class", which could resolve
+                            # anywhere from the next unranked clade up to a
+                            # different kingdom entirely) -- without the
+                            # called taxon we can't pin down exactly which
+                            # ancestor index actually contains it. Only the
+                            # literal tree root is GUARANTEED to contain every
+                            # taxon, so redirecting there is conservative
+                            # (never a false "resolved" claim); anywhere else
+                            # in between deliberately keeps the FP_severe
+                            # label rather than risk showing pTP too early.
+                            resolved_f = "n_pTP"
+                        at[resolved_f] = at.get(resolved_f, 0) + n
+                    at["n_simulated"] = at.get("n_simulated", 0) + n_sim
+                    at["_tas_weighted"] = at.get("_tas_weighted", 0.0) + sd.get("mean_tas", 0.0) * n_sim
+                    at["_div_weighted"] = at.get("_div_weighted", 0.0) + sd.get("divergence", 0.0) * n_sim
+
+            for atid, at in ancestor_totals.items():
+                m = by_tax.setdefault(atid, _blank_metrics())
                 dominant_category, dominant_count = None, 0
                 for cat, field in _SIM_CATEGORY_FIELDS:
-                    n = sd.get(field, 0)
+                    n = at.get(field, 0)
                     if n > dominant_count:
                         dominant_category, dominant_count = cat, n
+                n_sim = at.get("n_simulated", 0)
+                eligible = n_sim - at.get("n_TN", 0)
                 m["simulation_category"] = dominant_category
-                m["simulation_n_simulated"] = sd.get("n_simulated", 0)
-                m["simulation_recall"] = sd.get("recall", 0.0)
-                m["simulation_divergence"] = sd.get("divergence", 0.0)
-                m["simulation_mean_tas"] = sd.get("mean_tas", 0.0)
+                m["simulation_n_simulated"] = n_sim
+                m["simulation_recall"] = (
+                    (eligible - at.get("n_unclassified", 0)) / eligible if eligible > 0 else 0.0
+                )
+                m["simulation_divergence"] = at["_div_weighted"] / n_sim if n_sim > 0 else 0.0
+                m["simulation_mean_tas"] = at["_tas_weighted"] / n_sim if n_sim > 0 else 0.0
                 for cat, field in _SIM_CATEGORY_FIELDS:
-                    m[f"simulation_{field}"] = sd.get(field, 0)
+                    m[f"simulation_{field}"] = at.get(field, 0)
 
         # Fetch deconvolution sensitivity per clade taxid for badge rendering
         _deconv_sens: Dict[str, str] = {}

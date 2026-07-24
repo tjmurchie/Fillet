@@ -1061,6 +1061,250 @@ class TestSimulationDataInPayload:
         node = _find_node(db.payload()["tree"], "2")
         assert "simulation_category" not in node["metrics"]
 
+    def test_category_rolls_up_to_called_ancestor_node(self, tmp_path):
+        """2026-07-23 bug: simulation_summary() is keyed by the TRUE/simulated
+        taxid, but LCA (e.g. genus soft-cap) often assigns reads to a higher-
+        rank CALLED ancestor -- ground truth species "100" but every read is
+        actually displayed on genus node "10". Without rolling the category up
+        the lineage, the displayed genus node never got a simulation_category
+        and rendered grey under "Simulation truth" colouring even though valid
+        ground truth existed for one of its descendants.
+        """
+        lines_nodes = (
+            "1\t|\t1\t|\tno rank\t|\n"
+            "10\t|\t1\t|\tgenus\t|\n"
+            "100\t|\t10\t|\tspecies\t|\n"
+        )
+        lines_names = (
+            "1\t|\tall\t|\t\t|\tscientific name\t|\n"
+            "10\t|\tTestGenus\t|\t\t|\tscientific name\t|\n"
+            "100\t|\tTestGenus species\t|\t\t|\tscientific name\t|\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            nodes = Path(d) / "nodes.dmp"
+            names = Path(d) / "names.dmp"
+            nodes.write_text(lines_nodes)
+            names.write_text(lines_names)
+            tax = Taxonomy.from_paths(nodes=str(nodes), names=str(names))
+
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            # Reads are LCA-called at genus "10" (never at species "100" directly).
+            db_path, tax, [_assignment("10")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "100", "10")],
+            # Ground truth is keyed by the TRUE species taxid "100".
+            simulation_taxon_rows=[_sim_taxon_row(
+                "100", n_simulated=10, n_TP_exact=0, n_TP_conservative=8, n_unclassified=2,
+                recall=0.8, mean_tas=0.8,
+            )],
+        )
+        db = ViewerDB(db_path)
+        genus_node = _find_node(db.payload()["tree"], "10")
+        assert genus_node is not None
+        m = genus_node["metrics"]
+        assert m["simulation_category"] == "TP_conservative"
+        assert m["simulation_n_simulated"] == 10
+        assert m["simulation_recall"] == pytest.approx(0.8)
+        assert m["simulation_mean_tas"] == pytest.approx(0.8)
+
+    def test_category_rollup_combines_multiple_true_taxa_at_shared_ancestor(self, tmp_path):
+        """Two distinct true species both LCA-called at the same genus node --
+        the rolled-up category must reflect the SUM across both, not just
+        whichever true taxon happened to be processed last."""
+        lines_nodes = (
+            "1\t|\t1\t|\tno rank\t|\n"
+            "10\t|\t1\t|\tgenus\t|\n"
+            "100\t|\t10\t|\tspecies\t|\n"
+            "101\t|\t10\t|\tspecies\t|\n"
+        )
+        lines_names = (
+            "1\t|\tall\t|\t\t|\tscientific name\t|\n"
+            "10\t|\tTestGenus\t|\t\t|\tscientific name\t|\n"
+            "100\t|\tTestGenus species A\t|\t\t|\tscientific name\t|\n"
+            "101\t|\tTestGenus species B\t|\t\t|\tscientific name\t|\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            nodes = Path(d) / "nodes.dmp"
+            names = Path(d) / "names.dmp"
+            nodes.write_text(lines_nodes)
+            names.write_text(lines_names)
+            tax = Taxonomy.from_paths(nodes=str(nodes), names=str(names))
+
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("10")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[
+                _sim_read_row("r1", "100", "10"), _sim_read_row("r2", "101", "10"),
+            ],
+            simulation_taxon_rows=[
+                _sim_taxon_row("100", n_simulated=3, n_TP_exact=3, n_unclassified=0, recall=1.0, mean_tas=1.0),
+                _sim_taxon_row("101", n_simulated=10, n_TP_exact=0, n_FP_severe=9, n_unclassified=1,
+                                recall=0.9, mean_tas=0.1),
+            ],
+        )
+        db = ViewerDB(db_path)
+        genus_node = _find_node(db.payload()["tree"], "10")
+        assert genus_node is not None
+        m = genus_node["metrics"]
+        # FP_severe(9) beats TP_exact(3) as the summed dominant category.
+        assert m["simulation_category"] == "FP_severe"
+        assert m["simulation_n_simulated"] == 13
+        assert m["simulation_n_TP_exact"] == 3
+        assert m["simulation_n_FP_severe"] == 9
+
+
+class TestSimulationRollupRebucketsBySpeciesAnchoredRankTier:
+    """2026-07-24 bug (user report: collapsing Bison priscus into its true
+    ancestor Bovinae showed "off-lineage"/FP_moderate, and a phylum-rank
+    ancestor like Chordata showed near_TP/"right genus wrong species") --
+    near_TP/FP_moderate/FP_severe are graded relative to the TRUE SPECIES
+    (simulation.py's categorize_call()), so rolling them up verbatim onto a
+    coarser ancestor is stale: if that ancestor's own rank is at-or-coarser
+    than the rank tier the category implies, the ancestor genuinely contains
+    both the true species and whatever it was wrongly called as, so the read
+    resolves as a correct ancestral call (pTP) from that node's point of
+    view, not a miss."""
+
+    def _tax_genus_species(self) -> Taxonomy:
+        lines_nodes = (
+            "1\t|\t1\t|\tno rank\t|\n"
+            "10\t|\t1\t|\tgenus\t|\n"
+            "100\t|\t10\t|\tspecies\t|\n"
+        )
+        lines_names = (
+            "1\t|\tall\t|\t\t|\tscientific name\t|\n"
+            "10\t|\tTestGenus\t|\t\t|\tscientific name\t|\n"
+            "100\t|\tTestGenus species\t|\t\t|\tscientific name\t|\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            nodes = Path(d) / "nodes.dmp"
+            names = Path(d) / "names.dmp"
+            nodes.write_text(lines_nodes)
+            names.write_text(lines_names)
+            return Taxonomy.from_paths(nodes=str(nodes), names=str(names))
+
+    def test_near_tp_becomes_ptp_at_genus_ancestor_but_stays_near_tp_at_species(self, tmp_path):
+        tax = self._tax_genus_species()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("100")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "100", "100", category="near_TP")],
+            simulation_taxon_rows=[_sim_taxon_row(
+                "100", n_simulated=8, n_TP_exact=0, n_near_TP=8, n_unclassified=0,
+            )],
+        )
+        db = ViewerDB(db_path)
+        species_node = _find_node(db.payload()["tree"], "100")
+        genus_node = _find_node(db.payload()["tree"], "10")
+        assert species_node["metrics"]["simulation_category"] == "near_TP"
+        assert species_node["metrics"]["simulation_n_near_TP"] == 8
+        # Rolled up onto the genus ancestor, this is a correct ancestral call.
+        assert genus_node["metrics"]["simulation_category"] == "pTP"
+        assert genus_node["metrics"]["simulation_n_pTP"] == 8
+        assert genus_node["metrics"]["simulation_n_near_TP"] == 0
+
+    def _tax_class_family_genus_species(self) -> Taxonomy:
+        lines_nodes = (
+            "1\t|\t1\t|\tno rank\t|\n"
+            "500\t|\t1\t|\tclass\t|\n"
+            "50\t|\t500\t|\tfamily\t|\n"
+            "10\t|\t50\t|\tgenus\t|\n"
+            "100\t|\t10\t|\tspecies\t|\n"
+        )
+        lines_names = "".join(
+            f"{tid}\t|\tTaxon{tid}\t|\t\t|\tscientific name\t|\n"
+            for tid in ("1", "500", "50", "10", "100")
+        )
+        with tempfile.TemporaryDirectory() as d:
+            nodes = Path(d) / "nodes.dmp"
+            names = Path(d) / "names.dmp"
+            nodes.write_text(lines_nodes)
+            names.write_text(lines_names)
+            return Taxonomy.from_paths(nodes=str(nodes), names=str(names))
+
+    def test_fp_moderate_becomes_ptp_at_family_ancestor_but_stays_at_genus(self, tmp_path):
+        tax = self._tax_class_family_genus_species()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("100")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "100", "100", category="FP_moderate")],
+            simulation_taxon_rows=[_sim_taxon_row(
+                "100", n_simulated=6, n_TP_exact=0, n_FP_moderate=6, n_unclassified=0,
+            )],
+        )
+        db = ViewerDB(db_path)
+        genus_node = _find_node(db.payload()["tree"], "10")
+        family_node = _find_node(db.payload()["tree"], "50")
+        assert genus_node["metrics"]["simulation_category"] == "FP_moderate"
+        assert genus_node["metrics"]["simulation_n_FP_moderate"] == 6
+        assert family_node["metrics"]["simulation_category"] == "pTP"
+        assert family_node["metrics"]["simulation_n_pTP"] == 6
+        assert family_node["metrics"]["simulation_n_FP_moderate"] == 0
+
+    def test_fp_severe_only_resolves_at_the_literal_tree_root(self, tmp_path):
+        tax = self._tax_class_family_genus_species()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("100")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "100", "100", category="FP_severe")],
+            simulation_taxon_rows=[_sim_taxon_row(
+                "100", n_simulated=5, n_TP_exact=0, n_FP_severe=5, n_unclassified=0,
+            )],
+        )
+        db = ViewerDB(db_path)
+        # Stays FP_severe all the way up through class -- only the actual
+        # root ("1") is guaranteed to contain whatever the read was called as.
+        for tid in ("100", "10", "50", "500"):
+            node = _find_node(db.payload()["tree"], tid)
+            assert node["metrics"]["simulation_category"] == "FP_severe", tid
+            assert node["metrics"]["simulation_n_FP_severe"] == 5, tid
+        root_node = _find_node(db.payload()["tree"], "1")
+        assert root_node["metrics"]["simulation_category"] == "pTP"
+        assert root_node["metrics"]["simulation_n_pTP"] == 5
+        assert root_node["metrics"]["simulation_n_FP_severe"] == 0
+
+    def test_dangling_true_taxid_not_in_taxon_table_does_not_crash(self, tmp_path):
+        """Real-world edge case hit against production data: a true taxid in
+        simulation_summary() with no matching row in the `taxon` table at all
+        (e.g. a pruned/dangling taxid). _lineage(tid)'s `or [tid]` fallback
+        reintroduces this unknown taxid into the walk -- rank lookups must
+        tolerate it rather than KeyError."""
+        tax = _make_tax()  # only defines taxids "1" and "2"
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "999999", "999999", category="near_TP")],
+            simulation_taxon_rows=[_sim_taxon_row(
+                "999999", n_simulated=3, n_TP_exact=0, n_near_TP=3, n_unclassified=0,
+            )],
+        )
+        db = ViewerDB(db_path)
+        payload = db.payload()  # must not raise
+        assert payload is not None
+
+    def test_tn_and_unclassified_pass_through_unchanged_at_every_level(self, tmp_path):
+        tax = self._tax_class_family_genus_species()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("100")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "100", "100", category="TN")],
+            simulation_taxon_rows=[_sim_taxon_row(
+                "100", n_simulated=10, n_TP_exact=0, n_TN=4, n_unclassified=6,
+            )],
+        )
+        db = ViewerDB(db_path)
+        for tid in ("100", "10", "50", "500", "1"):
+            node = _find_node(db.payload()["tree"], tid)
+            assert node["metrics"]["simulation_n_TN"] == 4, tid
+            assert node["metrics"]["simulation_n_unclassified"] == 6, tid
+
 
 class TestSimulationMetadataPersistence:
     """Phase F: --simulation-metadata's descriptive context (damage/fragment-
@@ -1124,3 +1368,521 @@ class TestSimulationMetadataPersistence:
         con.close()
         db = ViewerDB(db_path)
         assert db.simulation_metadata() == {}
+
+
+# ── Item 7 Stage B: FP Explorer core (paginated reads, confusion matrix) ────
+
+class TestSimulationReadsPaginationAndFilters:
+    """simulation_reads()'s hardcoded limit=10000 silently truncated a
+    high-FP taxon's read list with no way to know more existed or to see
+    the rest -- added offset/limit pagination, a companion count method, and
+    called_taxid/category filters for the FP Explorer's read drill-down."""
+
+    def _db(self, tmp_path, n_reads=25):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        read_rows = [
+            _sim_read_row(f"r{i}", "2", "3" if i % 2 == 0 else "4",
+                          category="FP_severe" if i % 2 == 0 else "FP_moderate")
+            for i in range(n_reads)
+        ]
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=read_rows,
+            simulation_taxon_rows=[_sim_taxon_row("2", n_simulated=n_reads)],
+        )
+        return ViewerDB(db_path)
+
+    def test_limit_truncates_but_count_reports_the_true_total(self, tmp_path):
+        db = self._db(tmp_path, n_reads=25)
+        page = db.simulation_reads(taxid="2", limit=10)
+        total = db.simulation_reads_count(taxid="2")
+        assert len(page) == 10
+        assert total == 25
+
+    def test_offset_pages_through_all_reads_without_gaps_or_dupes(self, tmp_path):
+        db = self._db(tmp_path, n_reads=25)
+        seen = set()
+        offset = 0
+        while True:
+            page = db.simulation_reads(taxid="2", limit=10, offset=offset)
+            if not page:
+                break
+            seen.update(r["read_id"] for r in page)
+            offset += len(page)
+        assert len(seen) == 25
+
+    def test_called_taxid_filter(self, tmp_path):
+        db = self._db(tmp_path, n_reads=10)
+        rows = db.simulation_reads(taxid="2", called_taxid="3", limit=100)
+        assert rows
+        assert all(r["called_taxid"] == "3" for r in rows)
+
+    def test_category_filter(self, tmp_path):
+        db = self._db(tmp_path, n_reads=10)
+        rows = db.simulation_reads(taxid="2", category="FP_severe", limit=100)
+        assert rows
+        assert all(r["category"] == "FP_severe" for r in rows)
+
+    def test_categories_plural_filter_matches_both(self, tmp_path):
+        # FP Explorer's read drill-down wants FP_moderate AND FP_severe
+        # together, not just one exact category.
+        db = self._db(tmp_path, n_reads=10)
+        rows = db.simulation_reads(taxid="2", categories=("FP_moderate", "FP_severe"), limit=100)
+        assert len(rows) == 10
+        assert {r["category"] for r in rows} == {"FP_moderate", "FP_severe"}
+        n = db.simulation_reads_count(taxid="2", categories=("FP_moderate", "FP_severe"))
+        assert n == 10
+
+    def test_singular_category_takes_precedence_over_categories(self, tmp_path):
+        db = self._db(tmp_path, n_reads=10)
+        rows = db.simulation_reads(
+            taxid="2", category="FP_severe", categories=("FP_moderate", "FP_severe"), limit=100,
+        )
+        assert all(r["category"] == "FP_severe" for r in rows)
+
+    def test_count_respects_same_filters_as_reads(self, tmp_path):
+        db = self._db(tmp_path, n_reads=10)
+        n_severe = db.simulation_reads_count(taxid="2", category="FP_severe")
+        n_moderate = db.simulation_reads_count(taxid="2", category="FP_moderate")
+        assert n_severe + n_moderate == 10
+        assert n_severe == len(db.simulation_reads(taxid="2", category="FP_severe", limit=1000))
+
+
+def _make_tax_multi() -> Taxonomy:
+    """Like _make_tax() but with real taxids 2/3/4 (not just 2) so
+    fp_confusion_summary()'s name-resolution JOIN has something to resolve
+    for both true AND called taxids in a 3-species confusion scenario."""
+    lines_nodes = (
+        "1\t|\t1\t|\tno rank\t|\n"
+        "2\t|\t1\t|\tspecies\t|\n"
+        "3\t|\t1\t|\tspecies\t|\n"
+        "4\t|\t1\t|\tspecies\t|\n"
+    )
+    lines_names = (
+        "1\t|\tall\t|\t\t|\tscientific name\t|\n"
+        "2\t|\tTestSpeciesA\t|\t\t|\tscientific name\t|\n"
+        "3\t|\tTestSpeciesB\t|\t\t|\tscientific name\t|\n"
+        "4\t|\tTestSpeciesC\t|\t\t|\tscientific name\t|\n"
+    )
+    with tempfile.TemporaryDirectory() as d:
+        nodes = Path(d) / "nodes.dmp"
+        names = Path(d) / "names.dmp"
+        nodes.write_text(lines_nodes)
+        names.write_text(lines_names)
+        return Taxonomy.from_paths(nodes=str(nodes), names=str(names))
+
+
+class TestFpConfusionSummary:
+    """The confusion-matrix aggregation FP Explorer's magnet list and
+    called-as bar chart are built from -- groups simulation_truth by
+    (true_taxid, called_taxid, category) instead of simulation_summary()'s
+    per-true-taxon rollup, and resolves both taxa's names via the taxon
+    table so the GUI doesn't need a second lookup pass."""
+
+    def _db_two_origins_one_magnet(self, tmp_path):
+        # Species "2" and "3" both get FP-called as species "4" (a "magnet").
+        tax = _make_tax_multi()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("4")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=(
+                [_sim_read_row(f"a{i}", "2", "4", category="FP_severe") for i in range(5)]
+                + [_sim_read_row(f"b{i}", "3", "4", category="FP_moderate") for i in range(3)]
+            ),
+            simulation_taxon_rows=[
+                _sim_taxon_row("2", n_simulated=5, n_FP_severe=5, n_unclassified=0),
+                _sim_taxon_row("3", n_simulated=3, n_FP_moderate=3, n_unclassified=0),
+            ],
+        )
+        return ViewerDB(db_path)
+
+    def test_groups_by_true_called_category(self, tmp_path):
+        db = self._db_two_origins_one_magnet(tmp_path)
+        rows = db.fp_confusion_summary()
+        by_key = {(r["true_taxid"], r["called_taxid"], r["category"]): r["n"] for r in rows}
+        assert by_key[("2", "4", "FP_severe")] == 5
+        assert by_key[("3", "4", "FP_moderate")] == 3
+
+    def test_resolves_both_taxon_names(self, tmp_path):
+        db = self._db_two_origins_one_magnet(tmp_path)
+        rows = db.fp_confusion_summary()
+        names = {(r["true_name"], r["called_name"]) for r in rows}
+        assert ("TestSpecies", "TestSpecies") not in names  # sanity: not a placeholder default
+        assert all(r["true_name"] and r["called_name"] for r in rows)
+
+    def test_default_categories_are_fp_moderate_and_severe_only(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[
+                _sim_read_row("r1", "2", "2", category="TP_exact"),
+                _sim_read_row("r2", "2", "3", category="FP_severe"),
+            ],
+            simulation_taxon_rows=[_sim_taxon_row("2", n_simulated=2)],
+        )
+        db = ViewerDB(db_path)
+        rows = db.fp_confusion_summary()
+        categories = {r["category"] for r in rows}
+        assert categories == {"FP_severe"}  # TP_exact excluded by default
+
+    def test_custom_categories_param(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "2", "2", category="TN")],
+            simulation_taxon_rows=[_sim_taxon_row("2", n_simulated=1, n_TN=1)],
+        )
+        db = ViewerDB(db_path)
+        rows = db.fp_confusion_summary(categories=("TN",))
+        assert len(rows) == 1
+        assert rows[0]["category"] == "TN"
+
+    def test_no_simulation_data_returns_empty_list(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])
+        db = ViewerDB(db_path)
+        assert db.fp_confusion_summary() == []
+
+
+class TestSimulationReadsNameAndMetricsJoin:
+    """FP Explorer's read drill-down (simulation_explorer.py) previously only
+    had raw true_taxid/called_taxid and no per-read alignment evidence --
+    simulation_reads() now resolves both taxa's names (same LEFT JOIN taxon
+    pattern as fp_confusion_summary()) and, where a matching read_assignment
+    row exists for the same (sample_id, read_id), surfaces the per-read
+    metrics from its payload_json (best_bitscore/pident/evalue/qcov/etc)."""
+
+    def _db_with_matched_read(self, tmp_path):
+        # Species "2" (true) miscalled as species "3" ("called") for read "r1".
+        tax = _make_tax_multi()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("3", read_id="r1")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "2", "3", category="FP_severe")],
+            simulation_taxon_rows=[_sim_taxon_row("2")],
+        )
+        return ViewerDB(db_path)
+
+    def test_true_and_called_names_resolved(self, tmp_path):
+        db = self._db_with_matched_read(tmp_path)
+        reads = db.simulation_reads()
+        assert len(reads) == 1
+        assert reads[0]["true_name"] == "TestSpeciesA"
+        assert reads[0]["called_name"] == "TestSpeciesB"
+
+    def test_per_read_alignment_metrics_pulled_from_matching_read_assignment(self, tmp_path):
+        db = self._db_with_matched_read(tmp_path)
+        reads = db.simulation_reads()
+        r = reads[0]
+        # Values set by the shared _assignment() test helper.
+        assert r["best_bitscore"] == pytest.approx(300.0)
+        assert r["best_pident"] == pytest.approx(95.0)
+        assert r["best_qcov"] == pytest.approx(0.9)
+        assert r["best_subject_id"] == "acc1"
+
+    def test_no_matching_read_assignment_leaves_metrics_none_not_crash(self, tmp_path):
+        # simulation_truth references read "r_orphan", but no read_assignment
+        # row exists for it (e.g. a read dropped after simulation grading) --
+        # must not raise and must not fabricate metrics.
+        tax = _make_tax_multi()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("3", read_id="r1")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r_orphan", "2", "3", category="FP_severe")],
+            simulation_taxon_rows=[_sim_taxon_row("2")],
+        )
+        db = ViewerDB(db_path)
+        reads = db.simulation_reads()
+        assert len(reads) == 1
+        assert reads[0]["read_id"] == "r_orphan"
+        assert reads[0]["best_bitscore"] is None
+        assert reads[0]["best_subject_id"] is None
+
+    def test_sample_id_filter_still_works_after_join(self, tmp_path):
+        # Regression guard: _simulation_reads_where's sample_id=? condition
+        # must stay unambiguous now that read_assignment (which also has its
+        # own sample_id column) is joined in.
+        tax = _make_tax_multi()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("3", read_id="r1", sid="S1")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "2", "3", category="FP_severe")],
+            simulation_taxon_rows=[_sim_taxon_row("2")],
+        )
+        write_simulation_results_to_db(
+            db_path, "S2",
+            [_sim_read_row("r2", "2", "3", category="FP_severe")],
+            [_sim_taxon_row("2")],
+        )
+        db = ViewerDB(db_path)
+        reads = db.simulation_reads(sample_id="S2")
+        assert len(reads) == 1
+        assert reads[0]["read_id"] == "r2"
+        assert db.simulation_reads_count(sample_id="S2") == 1
+
+
+def _taxon_summary(taxid, sid="S1", **overrides):
+    kwargs = dict(
+        taxid=taxid, name=f"Taxon{taxid}", rank="species", sample_id=sid,
+        direct_hard_reads=100, cumulative_hard_reads=100,
+        best_reference_breadth=0.5, mean_damage_score=0.05, terminus_ct_5p=0.1,
+        mean_pident=95.0, median_frag_len=50.0, mean_hit_uniqueness=1.0,
+        barcode_fraction=0.0, stack_concentration=0.1, unique_references=3,
+        composite_authenticity=0.7,
+    )
+    kwargs.update(overrides)
+    return TaxonSummary(**kwargs)
+
+
+class TestTaxonMetrics:
+    """Item 7 Stage C: a lean per-taxid metrics lookup for the Origin-vs-Called
+    comparison, without building the full payload() tree."""
+
+    def test_returns_none_for_unknown_taxid(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [_taxon_summary("2")])
+        db = ViewerDB(db_path)
+        assert db.taxon_metrics("999") is None
+
+    def test_single_sample_values_pass_through(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [
+                _taxon_summary("2", best_reference_breadth=0.85, mean_pident=97.5,
+                                unique_references=5, direct_hard_reads=200, cumulative_hard_reads=200),
+            ],
+        )
+        db = ViewerDB(db_path)
+        m = db.taxon_metrics("2")
+        assert m is not None
+        assert m["hard_reads"] == 200
+        assert m["best_reference_breadth"] == pytest.approx(0.85)
+        assert m["mean_pident"] == pytest.approx(97.5)
+        assert m["unique_references"] == 5
+        assert m["name"] == "TestSpecies"
+
+    def test_cross_sample_reducers_match_payload_convention(self, tmp_path):
+        # breadth/damage use max-across-samples ("best observed"); identity
+        # uses min-across-samples ("weakest observed") -- same convention
+        # payload() itself already uses for these exact fields.
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax,
+            [_assignment("2", sid="S1"), _assignment("2", sid="S2")],
+            [
+                _taxon_summary("2", sid="S1", best_reference_breadth=0.4, mean_pident=99.0,
+                                direct_hard_reads=50, cumulative_hard_reads=50),
+                _taxon_summary("2", sid="S2", best_reference_breadth=0.9, mean_pident=88.0,
+                                direct_hard_reads=30, cumulative_hard_reads=30),
+            ],
+        )
+        db = ViewerDB(db_path)
+        m = db.taxon_metrics("2")
+        assert m["best_reference_breadth"] == pytest.approx(0.9)  # max
+        assert m["mean_pident"] == pytest.approx(88.0)  # min
+        assert m["hard_reads"] == 80  # sum
+
+    def test_sample_id_filter_scopes_to_one_sample(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax,
+            [_assignment("2", sid="S1"), _assignment("2", sid="S2")],
+            [
+                _taxon_summary("2", sid="S1", mean_pident=99.0, direct_hard_reads=50, cumulative_hard_reads=50),
+                _taxon_summary("2", sid="S2", mean_pident=88.0, direct_hard_reads=30, cumulative_hard_reads=30),
+            ],
+        )
+        db = ViewerDB(db_path)
+        m = db.taxon_metrics("2", sample_id="S1")
+        assert m["mean_pident"] == pytest.approx(99.0)
+        assert m["hard_reads"] == 50
+
+
+class TestLcaRankBetween:
+    """Item 7 Stage C's severity breakdown: how taxonomically distant is an
+    FP call from its true origin, using only the taxon table already stored
+    in this .fillet file (no live nodes.dmp/Taxonomy object needed)."""
+
+    def _tax_with_ranks(self) -> Taxonomy:
+        lines_nodes = (
+            "1\t|\t1\t|\tno rank\t|\n"
+            "10\t|\t1\t|\tphylum\t|\n"
+            "20\t|\t10\t|\tclass\t|\n"
+            "30\t|\t20\t|\torder\t|\n"
+            "31\t|\t20\t|\torder\t|\n"
+            "40\t|\t30\t|\tfamily\t|\n"
+            "50\t|\t40\t|\tgenus\t|\n"
+            "60\t|\t50\t|\tspecies\t|\n"
+            "61\t|\t50\t|\tspecies\t|\n"
+        )
+        lines_names = "".join(
+            f"{tid}\t|\tTaxon{tid}\t|\t\t|\tscientific name\t|\n"
+            for tid in ("1", "10", "20", "30", "31", "40", "50", "60", "61")
+        )
+        with tempfile.TemporaryDirectory() as d:
+            nodes = Path(d) / "nodes.dmp"
+            names = Path(d) / "names.dmp"
+            nodes.write_text(lines_nodes)
+            names.write_text(lines_names)
+            return Taxonomy.from_paths(nodes=str(nodes), names=str(names))
+
+    def _db(self, tmp_path):
+        tax = self._tax_with_ranks()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("60"), _assignment("61"), _assignment("31")], [])
+        return ViewerDB(db_path)
+
+    def test_same_genus_siblings_share_genus_rank(self, tmp_path):
+        db = self._db(tmp_path)
+        assert db.lca_rank_between("60", "61") == "genus"
+
+    def test_different_orders_share_class_rank(self, tmp_path):
+        db = self._db(tmp_path)
+        assert db.lca_rank_between("60", "31") == "class"
+
+    def test_identical_taxid_returns_its_own_rank(self, tmp_path):
+        db = self._db(tmp_path)
+        assert db.lca_rank_between("60", "60") == "species"
+
+    def test_unknown_taxid_returns_none(self, tmp_path):
+        db = self._db(tmp_path)
+        assert db.lca_rank_between("60", "9999999") is None
+
+    def test_repeated_calls_reuse_the_cached_parent_map(self, tmp_path):
+        # Root cause of a real production freeze: lca_rank_between() used to
+        # issue a fresh SQL query per lineage hop per call, which measured
+        # ~14ms/pair against a real file over NAS storage and added up to
+        # 100+ seconds across a real file's ~7,341 confusion pairs -- all on
+        # the GUI thread, so the window never even appeared. The cache must
+        # be built at most once per ViewerDB instance.
+        db = self._db(tmp_path)
+        assert not hasattr(db, "_taxon_pr_cache")
+        db.lca_rank_between("60", "61")
+        cache_after_first_call = db._taxon_pr_cache
+        assert cache_after_first_call is not None
+        db.lca_rank_between("60", "31")
+        assert db._taxon_pr_cache is cache_after_first_call  # same object, not rebuilt
+
+
+class TestLcaRanksBulk:
+    """Item 7 Stage C follow-up fix: batch LCA resolution for the Severity
+    Breakdown panel so it no longer calls lca_rank_between() once per
+    confusion pair (which, pre-cache, was the actual cause of the GUI
+    freeze reported after clicking "Explorer…" on a real production file)."""
+
+    def _tax_with_ranks(self) -> Taxonomy:
+        lines_nodes = (
+            "1\t|\t1\t|\tno rank\t|\n"
+            "10\t|\t1\t|\tphylum\t|\n"
+            "20\t|\t10\t|\tclass\t|\n"
+            "30\t|\t20\t|\torder\t|\n"
+            "31\t|\t20\t|\torder\t|\n"
+            "40\t|\t30\t|\tfamily\t|\n"
+            "50\t|\t40\t|\tgenus\t|\n"
+            "60\t|\t50\t|\tspecies\t|\n"
+            "61\t|\t50\t|\tspecies\t|\n"
+        )
+        lines_names = "".join(
+            f"{tid}\t|\tTaxon{tid}\t|\t\t|\tscientific name\t|\n"
+            for tid in ("1", "10", "20", "30", "31", "40", "50", "60", "61")
+        )
+        with tempfile.TemporaryDirectory() as d:
+            nodes = Path(d) / "nodes.dmp"
+            names = Path(d) / "names.dmp"
+            nodes.write_text(lines_nodes)
+            names.write_text(lines_names)
+            return Taxonomy.from_paths(nodes=str(nodes), names=str(names))
+
+    def _db(self, tmp_path):
+        tax = self._tax_with_ranks()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("60"), _assignment("61"), _assignment("31")], [])
+        return ViewerDB(db_path)
+
+    def test_matches_lca_rank_between_for_every_pair(self, tmp_path):
+        db = self._db(tmp_path)
+        pairs = [("60", "61"), ("60", "31"), ("60", "60"), ("60", "9999999")]
+        bulk = db.lca_ranks_bulk(pairs)
+        for a, b in pairs:
+            assert bulk[(a, b)] == db.lca_rank_between(a, b)
+
+    def test_empty_pairs_returns_empty_dict(self, tmp_path):
+        db = self._db(tmp_path)
+        assert db.lca_ranks_bulk([]) == {}
+
+    def test_duplicate_pairs_both_keyed_correctly(self, tmp_path):
+        db = self._db(tmp_path)
+        bulk = db.lca_ranks_bulk([("60", "61"), ("60", "61"), ("60", "31")])
+        assert bulk[("60", "61")] == "genus"
+        assert bulk[("60", "31")] == "class"
+
+
+class TestTotalReads:
+    """total_reads(): a writer-independent "how many reads were classified
+    in this run" figure, summing direct_hard_reads across every `summary`
+    row instead of reading the literal root taxid's own summary row (which
+    a real production file, garg_varlen.fillet, never had -- causing the
+    GUI's status bar/log to show "0 reads" despite ~830k real classified
+    reads on file)."""
+
+    def test_sums_direct_hard_reads_across_taxa(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")],
+            [
+                _taxon_summary("2", direct_hard_reads=100, cumulative_hard_reads=100),
+                _taxon_summary("3", direct_hard_reads=50, cumulative_hard_reads=150),
+            ],
+        )
+        db = ViewerDB(db_path)
+        assert db.total_reads() == 150  # NOT the cumulative-rollup sum (250)
+
+    def test_root_taxid_having_no_summary_row_does_not_zero_the_total(self, tmp_path):
+        # Reproduces the exact real-world case: no summary row at all for
+        # the literal root taxid, but plenty of reads on real taxa.
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")],
+            [_taxon_summary("2", direct_hard_reads=791072, cumulative_hard_reads=791072)],
+        )
+        db = ViewerDB(db_path)
+        assert db.total_reads() == 791072
+
+    def test_empty_summary_table_returns_zero(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])
+        db = ViewerDB(db_path)
+        assert db.total_reads() == 0
+
+    def test_sample_id_filter_scopes_to_one_sample(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2", sid="S1"), _assignment("2", sid="S2")],
+            [
+                _taxon_summary("2", sid="S1", direct_hard_reads=100, cumulative_hard_reads=100),
+                _taxon_summary("2", sid="S2", direct_hard_reads=200, cumulative_hard_reads=200),
+            ],
+        )
+        db = ViewerDB(db_path)
+        assert db.total_reads(sample_id="S1") == 100
+        assert db.total_reads(sample_id="S2") == 200
+        assert db.total_reads() == 300

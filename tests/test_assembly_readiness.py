@@ -14,9 +14,16 @@ same bug, sorting tier-D candidates FIRST instead of last.
 """
 from __future__ import annotations
 
+import json
+import sqlite3
+
 import pytest
 
-from fillet.assembly_readiness import _passes_min_tier, _assess_taxon, DEFAULT_THRESHOLDS
+from fillet.assembly_readiness import (
+    _passes_min_tier, _assess_taxon, DEFAULT_THRESHOLDS,
+    _get_genus_taxid, _get_family_taxid,
+    get_assembly_candidates, get_lineage_assembly_stats,
+)
 
 
 class TestPassesMinTier:
@@ -273,3 +280,183 @@ class TestLoadPrimaryAccessions:
         from fillet.assembly_readiness import _load_primary_accessions
         con = self._db(tmp_path, [])
         assert _load_primary_accessions(con, "s1") == {}
+
+
+def _metrics(direct_reads, windows=10, stk=0.1):
+    return json.dumps({
+        "direct_weighted_reads": direct_reads, "n_covered_windows": windows,
+        "stack_concentration": stk,
+    })
+
+
+def _write_lineage_db(path, rows):
+    """rows: list of (taxid, name, rank, parent_taxid, direct_reads_or_None).
+    A None read count means this taxid gets NO summary row (never itself an
+    LCA call target) -- only a taxon table entry."""
+    con = sqlite3.connect(str(path))
+    con.execute("CREATE TABLE taxon(taxid TEXT, name TEXT, rank TEXT, parent_taxid TEXT)")
+    con.execute("CREATE TABLE summary(taxid TEXT, sample_id TEXT, metrics_json TEXT)")
+    con.execute("CREATE TABLE pipeline_params(param_key TEXT, param_value TEXT)")
+    con.execute("CREATE TABLE read_assignment(read_key TEXT PRIMARY KEY, read_id TEXT, "
+                "sample_id TEXT, assigned_taxid TEXT, payload_json TEXT NOT NULL)")
+    con.execute("INSERT INTO pipeline_params VALUES ('ref_mode', 'organelles-nuclear')")
+    for taxid, name, rank, parent, reads in rows:
+        con.execute("INSERT INTO taxon VALUES (?,?,?,?)", (taxid, name, rank, parent))
+        if reads is not None:
+            con.execute("INSERT INTO summary VALUES (?,?,?)", (taxid, "s1", _metrics(reads)))
+    con.commit()
+    con.close()
+
+
+class TestGetFamilyTaxid:
+    def _taxon_map(self):
+        return {
+            "1": ("root", "no rank", "1"),
+            "10": ("TestFamily", "family", "1"),
+            "100": ("TestGenus", "genus", "10"),
+            "1000": ("TestSpecies", "species", "100"),
+        }
+
+    def test_walks_up_to_family(self):
+        assert _get_family_taxid("1000", self._taxon_map()) == "10"
+
+    def test_returns_none_when_no_family_ancestor_exists(self):
+        tm = {"1": ("root", "no rank", "1"), "5": ("Orphan", "species", "1")}
+        assert _get_family_taxid("5", tm) is None
+
+    def test_genus_and_family_helpers_agree_on_the_same_lineage(self):
+        tm = self._taxon_map()
+        assert _get_genus_taxid("1000", tm) == "100"
+        assert _get_family_taxid("1000", tm) == "10"
+
+
+class TestSpeciesOnlyFilter:
+    """2026-07-23 bug: Assembly Candidates listed genus/family/order/clade-level
+    rows (e.g. plant clade "lamiids") mixed in with genuine species candidates,
+    because `summary` stores an independent row at EVERY rank an LCA call ever
+    landed on. species_only=True must exclude anything above species rank."""
+
+    def test_species_only_excludes_higher_ranks(self, tmp_path):
+        db_path = tmp_path / "v.fillet"
+        _write_lineage_db(db_path, [
+            ("1", "root", "no rank", "1", None),
+            ("10", "TestFamily", "family", "1", 300),   # LCA-called at family too
+            ("100", "TestGenus", "genus", "10", 200),   # LCA-called at genus too
+            ("1000", "TestSpecies", "species", "100", 500),
+        ])
+        all_cands = get_assembly_candidates(db_path, min_tier="D")
+        species_cands = get_assembly_candidates(db_path, min_tier="D", species_only=True)
+        assert {c.taxon_id for c in all_cands} == {"10", "100", "1000"}
+        assert {c.taxon_id for c in species_cands} == {"1000"}
+
+    def test_species_only_keeps_subspecies(self, tmp_path):
+        db_path = tmp_path / "v.fillet"
+        _write_lineage_db(db_path, [
+            ("1", "root", "no rank", "1", None),
+            ("100", "TestGenus", "genus", "1", 200),
+            ("1000", "TestSpecies", "species", "100", 500),
+            ("1001", "TestSubspecies", "subspecies", "1000", 300),
+        ])
+        species_cands = get_assembly_candidates(db_path, min_tier="D", species_only=True)
+        assert {c.taxon_id for c in species_cands} == {"1000", "1001"}
+
+
+class TestGetLineageAssemblyStats:
+    """Expandable species -> genus/family sub-row data: genus/family stats
+    already exist as independent `summary` rows (same mechanism species_only
+    filters OUT of the main list) -- this just looks them up for a given
+    species taxid, with no new aggregation."""
+
+    def test_returns_genus_and_family_stats_when_both_have_summary_rows(self, tmp_path):
+        db_path = tmp_path / "v.fillet"
+        _write_lineage_db(db_path, [
+            ("1", "root", "no rank", "1", None),
+            ("10", "TestFamily", "family", "1", 300),
+            ("100", "TestGenus", "genus", "10", 200),
+            ("1000", "TestSpecies", "species", "100", 500),
+        ])
+        stats = get_lineage_assembly_stats(db_path, "1000", sample_id="s1")
+        assert stats["genus"] is not None
+        assert stats["genus"].taxon_id == "100"
+        assert stats["genus"].direct_reads == 200
+        assert stats["family"] is not None
+        assert stats["family"].taxon_id == "10"
+        assert stats["family"].direct_reads == 300
+
+    def test_ancestor_with_no_summary_row_returns_none_not_a_crash(self, tmp_path):
+        db_path = tmp_path / "v.fillet"
+        _write_lineage_db(db_path, [
+            ("1", "root", "no rank", "1", None),
+            ("10", "TestFamily", "family", "1", None),   # never itself an LCA call
+            ("100", "TestGenus", "genus", "10", None),   # never itself an LCA call
+            ("1000", "TestSpecies", "species", "100", 500),
+        ])
+        stats = get_lineage_assembly_stats(db_path, "1000", sample_id="s1")
+        assert stats["genus"] is None
+        assert stats["family"] is None
+
+    def test_no_family_ancestor_in_lineage_returns_none_for_family_only(self, tmp_path):
+        db_path = tmp_path / "v.fillet"
+        _write_lineage_db(db_path, [
+            ("1", "root", "no rank", "1", None),
+            ("100", "TestGenus", "genus", "1", 200),   # no family rank in this lineage at all
+            ("1000", "TestSpecies", "species", "100", 500),
+        ])
+        stats = get_lineage_assembly_stats(db_path, "1000", sample_id="s1")
+        assert stats["genus"] is not None
+        assert stats["family"] is None
+
+
+class TestAssessCandidatesFromSummariesSpeciesOnly:
+    """assess_candidates_from_summaries() is the in-process (pre-.fillet)
+    equivalent of get_assembly_candidates() used by damage_plots.py -- it
+    needed the same species_only gate for the same reason: `summaries`
+    carries one independent row per rank an LCA call ever landed on."""
+
+    def _taxonomy(self):
+        from fillet.taxonomy import Taxonomy, Taxon
+        return Taxonomy(taxa={
+            "1": Taxon(taxid="1", parent="1", rank="root", name="root"),
+            "10": Taxon(taxid="10", parent="1", rank="family", name="TestFamily"),
+            "100": Taxon(taxid="100", parent="10", rank="genus", name="TestGenus"),
+            "1000": Taxon(taxid="1000", parent="100", rank="species", name="TestSpecies"),
+            "1001": Taxon(taxid="1001", parent="1000", rank="subspecies", name="TestSubspecies"),
+        })
+
+    def _summary(self, taxid, name, rank, direct_reads):
+        from fillet.relic_lca import TaxonSummary
+        return TaxonSummary(
+            taxid=taxid, name=name, rank=rank, sample_id="s1",
+            direct_hard_reads=direct_reads, cumulative_hard_reads=direct_reads,
+            direct_weighted_reads=float(direct_reads), authenticity_tier=1,
+            n_covered_windows=10, stack_concentration=0.1,
+        )
+
+    def test_species_only_false_includes_every_rank(self):
+        from fillet.assembly_readiness import assess_candidates_from_summaries
+        summaries = [
+            self._summary("10", "TestFamily", "family", 300),
+            self._summary("100", "TestGenus", "genus", 200),
+            self._summary("1000", "TestSpecies", "species", 500),
+        ]
+        cands = assess_candidates_from_summaries(summaries, self._taxonomy())
+        assert {c.taxon_id for c in cands} == {"10", "100", "1000"}
+
+    def test_species_only_true_excludes_higher_ranks(self):
+        from fillet.assembly_readiness import assess_candidates_from_summaries
+        summaries = [
+            self._summary("10", "TestFamily", "family", 300),
+            self._summary("100", "TestGenus", "genus", 200),
+            self._summary("1000", "TestSpecies", "species", 500),
+        ]
+        cands = assess_candidates_from_summaries(summaries, self._taxonomy(), species_only=True)
+        assert {c.taxon_id for c in cands} == {"1000"}
+
+    def test_species_only_true_keeps_subspecies(self):
+        from fillet.assembly_readiness import assess_candidates_from_summaries
+        summaries = [
+            self._summary("1000", "TestSpecies", "species", 500),
+            self._summary("1001", "TestSubspecies", "subspecies", 300),
+        ]
+        cands = assess_candidates_from_summaries(summaries, self._taxonomy(), species_only=True)
+        assert {c.taxon_id for c in cands} == {"1000", "1001"}

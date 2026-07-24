@@ -909,8 +909,52 @@ class AlignmentViewerPanel(QWidget):
             f"{html}</body></html>"
         )
 
+    def find_by_id(self, read_id: str) -> bool:
+        """Search already-loaded reads (or, failing that, the DB directly) for
+        an exact/partial read_id match and display it -- the non-interactive
+        core of _find_read_by_id()'s search, factored out so a caller that
+        already knows which read it wants (e.g. simulation_explorer's FP
+        Explorer, jumping to a specific FP read) can reuse it without popping
+        the "Find read by ID" input dialog. Returns True if a read was found
+        and shown, False otherwise (no dialog is ever shown by this method).
+        """
+        query = (read_id or "").strip().lower()
+        if not query:
+            return False
+        # First search among already-loaded reads
+        for r in self._reads:
+            if query in (r.get("read_id") or "").lower():
+                self._show_read_in_view(r)
+                return True
+        # Fall back: query DB directly via SQL
+        if self._db is None:
+            return False
+        try:
+            rows = self._db.con.execute(
+                "SELECT payload_json FROM read_assignment WHERE read_id LIKE ? LIMIT 50",
+                (f"%{read_id.strip()}%",),
+            ).fetchall()
+        except Exception:
+            return False
+        if not rows:
+            return False
+        import json as _json
+        found = [_json.loads(r[0]) for r in rows]
+        # If multiple matches, show all in table; always focus the first one
+        # so a jump-to-read caller always lands somewhere.
+        if len(found) == 1:
+            self._reads = found
+            self._filtered = found
+            self._populate_table()
+        else:
+            self._reads = found
+            self._apply_filter("")
+            self._count_label.setText(f"{len(found)} reads matching '{read_id}'")
+        self._show_read_in_view(found[0])
+        return True
+
     def _find_read_by_id(self) -> None:
-        """Prompt for a read ID, search the DB, and display the matching read."""
+        """Prompt for a read ID, then delegate to find_by_id()."""
         from qtpy.QtWidgets import QInputDialog, QMessageBox
         if self._db is None:
             QMessageBox.information(self, "No data", "Open a taxon in the alignment viewer first.")
@@ -920,36 +964,8 @@ class AlignmentViewerPanel(QWidget):
         )
         if not ok or not read_id.strip():
             return
-        query = read_id.strip().lower()
-        # First search among already-loaded reads
-        for r in self._reads:
-            if query in (r.get("read_id") or "").lower():
-                self._show_read_in_view(r)
-                return
-        # Fall back: query DB directly via SQL
-        try:
-            rows = self._db.con.execute(
-                "SELECT payload_json FROM read_assignment WHERE read_id LIKE ? LIMIT 50",
-                (f"%{read_id.strip()}%",),
-            ).fetchall()
-        except Exception as exc:
-            QMessageBox.warning(self, "Search error", str(exc))
-            return
-        if not rows:
+        if not self.find_by_id(read_id):
             QMessageBox.information(self, "Not found", f"No reads matching '{read_id}' found in database.")
-            return
-        import json as _json
-        found = [_json.loads(r[0]) for r in rows]
-        # If multiple matches, show all in table; highlight first
-        if len(found) == 1:
-            self._reads = found
-            self._filtered = found
-            self._populate_table()
-            self._show_read_in_view(found[0])
-        else:
-            self._reads = found
-            self._apply_filter("")
-            self._count_label.setText(f"{len(found)} reads matching '{read_id}'")
 
     def _show_read_in_view(self, read: dict) -> None:
         """Select and display a single read in the alignment view."""

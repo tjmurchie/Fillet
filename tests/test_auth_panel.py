@@ -49,3 +49,85 @@ class TestTierBadgeVisibility:
         panel = AuthenticationPanel()
         panel.load_node(_node(tier=None))
         assert panel._tier_badge.isHidden() is True
+
+
+class TestPanelLevelTooltips:
+    """2026-07-23: only 4 setToolTip calls existed in this file (font
+    buttons + the Details tab's per-metric rows built via a shared _kv/_row
+    helper) -- the tier badge and the two scatter charts themselves (a single
+    matplotlib canvas, not addressable per-point) had no tooltip at all."""
+
+    def test_tier_badge_has_a_tooltip(self):
+        panel = AuthenticationPanel()
+        assert panel._tier_badge.toolTip() != ""
+
+    def test_canvas_has_a_tooltip_explaining_both_scatters(self):
+        panel = AuthenticationPanel()
+        panel.load_node(_node(tier=2))
+        tip = panel._canvas.toolTip()
+        assert "Classification Evidence" in tip
+        assert "Authentication" in tip
+        assert "Modern/contaminant" in tip
+
+
+def _multi_sample_node(by_sample, taxid="1", name="TestTaxon"):
+    metrics = {"by_sample": by_sample}
+    return {"taxid": taxid, "name": name, "metrics": metrics}
+
+
+class TestAuthScatterPerSampleTerminusCT:
+    """2026-07-23 audit finding: a damaged, well-covered taxon (Tier 2, real 5'
+    C->T damage curve) was plotted in the "Modern/contaminant?" zone of the
+    right-hand Authentication scatter. Root cause: _draw_scatter() broadcast a
+    single taxon-wide terminus C->T value to every sample's point instead of
+    using each sample's own rate -- one low-signal sample's value silently
+    overwrote every other sample's real damage signal.
+    """
+
+    def test_precomputed_5pos_avg_uses_each_samples_own_value(self):
+        # No live DmgWorker update -- falls back to each sample's own
+        # pre-computed terminus_ct_5p, not one taxon-wide aggregate.
+        by_sample = {
+            "low_signal": {"hard_reads": 10, "best_reference_breadth": 0.9,
+                            "mean_posterior": 0.9, "terminus_ct_5p": 0.01},
+            "high_damage": {"hard_reads": 500, "best_reference_breadth": 0.92,
+                             "mean_posterior": 0.98, "terminus_ct_5p": 0.18},
+        }
+        panel = AuthenticationPanel()
+        panel.load_node(_multi_sample_node(by_sample))
+        ax2 = panel._fig.axes[1]
+        ys = [pt[1] for pt in ax2.collections[0].get_offsets()]
+        assert ys == pytest.approx([0.01, 0.18])
+
+    def test_live_terminus_uses_each_samples_own_value_not_broadcast(self):
+        by_sample = {
+            "low_signal": {"hard_reads": 10, "best_reference_breadth": 0.9,
+                            "mean_posterior": 0.9, "terminus_ct_5p": 0.01},
+            "high_damage": {"hard_reads": 500, "best_reference_breadth": 0.92,
+                             "mean_posterior": 0.98, "terminus_ct_5p": 0.18},
+        }
+        panel = AuthenticationPanel()
+        panel.load_node(_multi_sample_node(by_sample))
+        # Live DmgWorker pos-1 rates differ per sample -- the bug broadcast
+        # max(values())==0.18 (or whichever arrived last) to BOTH points.
+        panel.update_terminus_ct({"low_signal": 0.005, "high_damage": 0.18}, 0.0)
+        ax2 = panel._fig.axes[1]
+        ys = [pt[1] for pt in ax2.collections[0].get_offsets()]
+        assert ys == pytest.approx([0.005, 0.18])
+        assert ys[0] != ys[1]
+
+    def test_live_terminus_falls_back_to_per_sample_precomputed_when_missing(self):
+        # A sample not covered by the live DmgWorker dict falls back to its OWN
+        # pre-computed terminus_ct_5p, not the other sample's live value.
+        by_sample = {
+            "no_live_data": {"hard_reads": 200, "best_reference_breadth": 0.85,
+                              "mean_posterior": 0.95, "terminus_ct_5p": 0.15},
+            "has_live_data": {"hard_reads": 500, "best_reference_breadth": 0.92,
+                               "mean_posterior": 0.98, "terminus_ct_5p": 0.18},
+        }
+        panel = AuthenticationPanel()
+        panel.load_node(_multi_sample_node(by_sample))
+        panel.update_terminus_ct({"has_live_data": 0.19}, 0.0)
+        ax2 = panel._fig.axes[1]
+        ys = [pt[1] for pt in ax2.collections[0].get_offsets()]
+        assert ys == pytest.approx([0.15, 0.19])

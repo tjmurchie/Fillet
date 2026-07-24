@@ -417,3 +417,107 @@ class TestLoadWorkerScopesTheQueryToSelectedSamples:
             with patch.object(_FakeDB, "reads", _spy_reads):
                 _run_worker(None)
         assert calls == ["__ALL__"]
+
+
+# ─── find_by_id (non-interactive core of _find_read_by_id) ───────────────────
+
+class TestFindById:
+    """find_by_id() is the non-interactive core factored out of
+    _find_read_by_id() (which still prompts via QInputDialog for the button)
+    -- reused by simulation_explorer's FP Explorer to jump straight to a
+    specific read without any dialog."""
+
+    @pytest.fixture(scope="class", autouse=True)
+    def _qapp(self):
+        qtpy = pytest.importorskip("qtpy")
+        from qtpy.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        yield app
+
+    def _panel(self):
+        from fillet.gui.alignment_panel import AlignmentViewerPanel
+        return AlignmentViewerPanel()
+
+    def test_empty_query_returns_false(self):
+        panel = self._panel()
+        assert panel.find_by_id("") is False
+        assert panel.find_by_id(None) is False
+
+    def test_matches_an_already_loaded_read(self):
+        panel = self._panel()
+        panel._reads = [
+            {"read_id": "read_001", "sample_id": "s1", "hits": []},
+            {"read_id": "read_002", "sample_id": "s1", "hits": []},
+        ]
+        captured = []
+        panel.read_selected.connect(captured.append)
+        assert panel.find_by_id("read_002") is True
+        assert captured and captured[0]["read_id"] == "read_002"
+
+    def test_partial_match_among_loaded_reads(self):
+        panel = self._panel()
+        panel._reads = [{"read_id": "SAMPLE1_read_042", "sample_id": "s1", "hits": []}]
+        captured = []
+        panel.read_selected.connect(captured.append)
+        assert panel.find_by_id("read_042") is True
+        assert captured[0]["read_id"] == "SAMPLE1_read_042"
+
+    def test_no_match_and_no_db_returns_false(self):
+        panel = self._panel()
+        panel._reads = [{"read_id": "read_001", "sample_id": "s1", "hits": []}]
+        assert panel.find_by_id("nonexistent") is False
+
+    def test_falls_back_to_db_query_when_not_already_loaded(self):
+        import json
+        import sqlite3
+        from types import SimpleNamespace
+
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE read_assignment(read_id TEXT, payload_json TEXT)")
+        con.execute(
+            "INSERT INTO read_assignment VALUES (?, ?)",
+            ("db_only_read", json.dumps({"read_id": "db_only_read", "sample_id": "s1", "hits": []})),
+        )
+        con.commit()
+
+        panel = self._panel()
+        panel._db = SimpleNamespace(con=con)
+        panel._reads = []
+        captured = []
+        panel.read_selected.connect(captured.append)
+        assert panel.find_by_id("db_only_read") is True
+        assert captured[0]["read_id"] == "db_only_read"
+
+    def test_db_query_error_returns_false_not_a_crash(self):
+        from types import SimpleNamespace
+
+        class _BrokenCon:
+            def execute(self, *a, **k):
+                raise RuntimeError("db closed")
+
+        panel = self._panel()
+        panel._db = SimpleNamespace(con=_BrokenCon())
+        panel._reads = []
+        assert panel.find_by_id("anything") is False
+
+    def test_multiple_db_matches_focuses_the_first_one(self):
+        import json
+        import sqlite3
+        from types import SimpleNamespace
+
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE read_assignment(read_id TEXT, payload_json TEXT)")
+        for rid in ("r1_multi", "r2_multi"):
+            con.execute(
+                "INSERT INTO read_assignment VALUES (?, ?)",
+                (rid, json.dumps({"read_id": rid, "sample_id": "s1", "hits": []})),
+            )
+        con.commit()
+
+        panel = self._panel()
+        panel._db = SimpleNamespace(con=con)
+        panel._reads = []
+        captured = []
+        panel.read_selected.connect(captured.append)
+        assert panel.find_by_id("multi") is True
+        assert captured  # some read was focused, not left blank

@@ -3886,3 +3886,108 @@ class TestPhase3NowRespectsAdapterCheckFlag:
             "-- this was silently ignored for run_pipeline's Phase 3 before "
             "the AlignClassifyConfig refactor made adapter_check reach it at all"
         )
+
+
+class TestAnalysesOutdirRouting:
+    """run_metagenome_pipeline must point cmd_classify at Analyses/<sample>/
+    (via classify_args.analyses_outdir) instead of leaving damage plots/
+    supplementary report/sim+deconv TSVs flat in the bare outdir -- see
+    cli.py's cmd_classify handling of the same attribute."""
+
+    def test_classify_args_gets_per_sample_analyses_outdir(
+        self, tmp_path, pipeline_kwargs, monkeypatch,
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**pipeline_kwargs)
+
+        classify_args = mocks["classify"].call_args[0][0]
+        expected = Path(pipeline_kwargs["outdir"]) / "Analyses" / pipeline_kwargs["sample_id"]
+        assert Path(classify_args.analyses_outdir) == expected
+
+    def test_analyses_outdir_is_created_up_front(
+        self, tmp_path, pipeline_kwargs, monkeypatch,
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**pipeline_kwargs)
+
+        expected = Path(pipeline_kwargs["outdir"]) / "Analyses" / pipeline_kwargs["sample_id"]
+        assert expected.is_dir()
+
+    def test_two_samples_get_distinct_analyses_subdirs(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch,
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        outdir = tmp_path / "shared_out"
+        common = dict(
+            query=str(fasta_query), outdir=str(outdir), nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db", kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model", max_seqs_per_taxon=100,
+            chunked_db=False, verbose=False, yes=True,
+        )
+        run_metagenome_pipeline(sample_id="sampleA", **common)
+        run_metagenome_pipeline(sample_id="sampleB", **common)
+
+        calls = mocks["classify"].call_args_list
+        analyses_dirs = {Path(c[0][0].analyses_outdir) for c in calls}
+        assert analyses_dirs == {outdir / "Analyses" / "sampleA", outdir / "Analyses" / "sampleB"}
+
+
+class TestWriteOutputReadme:
+    """write_output_readme() introspects the actual v0.9 directory layout
+    under an outdir and writes a plain-text index -- a single `fillet
+    metagenome` run only ever populates a subset of Libraries/RunData/
+    Analyses/Metadata/Comparisons/Merged-Replicates, so only sections that
+    actually exist should be listed."""
+
+    def test_creates_readme_and_returns_its_path(self, tmp_path):
+        from fillet.metagenome import write_output_readme
+
+        path = write_output_readme(tmp_path)
+        assert path == tmp_path / "README.txt"
+        assert path.exists()
+
+    def test_lists_only_directories_that_actually_have_content(self, tmp_path):
+        from fillet.metagenome import write_output_readme, _DIR_LIBRARIES, _DIR_ANALYSES
+
+        (tmp_path / _DIR_LIBRARIES).mkdir()
+        (tmp_path / _DIR_LIBRARIES / "sample1.fillet").write_text("x")
+        # RunData/ and Metadata/ deliberately left empty/absent.
+
+        text = write_output_readme(tmp_path).read_text()
+        assert _DIR_LIBRARIES in text
+        assert "sample1.fillet" in text
+        assert _DIR_ANALYSES not in text  # never created -> not mentioned
+
+    def test_lists_analyses_subdirectories(self, tmp_path):
+        from fillet.metagenome import write_output_readme, _DIR_ANALYSES
+
+        (tmp_path / _DIR_ANALYSES / "sample1").mkdir(parents=True)
+        (tmp_path / _DIR_ANALYSES / "sample1" / "sample1_damage_plots.pdf").write_text("x")
+
+        text = write_output_readme(tmp_path).read_text()
+        assert _DIR_ANALYSES in text
+        assert "sample1" in text
+
+    def test_lists_batch_root_summary_files_when_present(self, tmp_path):
+        from fillet.metagenome import write_output_readme
+
+        (tmp_path / "batch_progress.json").write_text("{}")
+        text = write_output_readme(tmp_path).read_text()
+        assert "batch_progress.json" in text
+
+    def test_creates_outdir_if_missing(self, tmp_path):
+        from fillet.metagenome import write_output_readme
+
+        target = tmp_path / "does_not_exist_yet"
+        path = write_output_readme(target)
+        assert path.exists()
+        assert target.is_dir()

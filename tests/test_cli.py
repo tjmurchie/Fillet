@@ -467,3 +467,86 @@ class TestSkipDbHealthcheckFlag:
             cli_module.cmd_batch_metagenome(args)
         assert mock_run.call_count == 1
         assert mock_run.call_args.kwargs["skip_db_healthcheck"] is True
+
+
+class TestAnalysesOutdirRouting:
+    """cmd_classify previously wrote damage plots/supplementary report/sim
+    and deconvolution TSVs flat into `outdir`, ignoring the v0.9
+    Analyses/<sample>/ directory metagenome.py's _SampleDirs already defines
+    (README.md documents Analyses/ as exactly where these belong). A bare
+    `fillet classify` invocation (no analyses_outdir attribute at all) must
+    keep writing flat into outdir, unchanged -- only pipeline-driven runs
+    (which set analyses_outdir) get the new routing."""
+
+    def _minimal_args(self, tmp_path, outdir, **extra):
+        from fillet.cli import build_parser
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text(
+            "1\t|\t1\t|\tno rank\t|\n"
+            "9606\t|\t1\t|\tspecies\t|\n"
+        )
+        names = tmp_path / "names.dmp"
+        names.write_text(
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n"
+            "9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n"
+        )
+        acc2taxid = tmp_path / "acc2taxid.tsv"
+        acc2taxid.write_text("ACC1\t9606\n")
+        blast_hits = tmp_path / "hits.tsv"
+        blast_hits.write_text(
+            "read1\tACC1\t100.0\t50\t0\t0\t1\t50\t1\t50\t1e-30\t95.0\n"
+        )
+        parser = build_parser()
+        args = parser.parse_args([
+            "classify", "--input", str(blast_hits), "--outdir", str(outdir),
+            "--nodes", str(nodes), "--names", str(names),
+            "--acc2taxid", str(acc2taxid),
+            "--no-viewer", "--no-deconvolve",
+            "--em-iterations", "0",
+            # A single-hit/single-read taxon is dropped from the output
+            # entirely by the default min_direct_reads_for_output=5 and
+            # min_composite_authenticity=0.20 CLI floors -- bypass both so
+            # the supplementary report actually has a row to write.
+            "--min-composite-authenticity", "0", "--min-direct-reads", "1",
+        ])
+        for k, v in extra.items():
+            setattr(args, k, v)
+        return args
+
+    def test_no_analyses_outdir_keeps_flat_outdir_layout(self, tmp_path):
+        """Bare `fillet classify` (no analyses_outdir set) must behave
+        exactly as before this change -- everything flat in outdir."""
+        import fillet.cli as cli_mod
+
+        outdir = tmp_path / "out"
+        args = self._minimal_args(tmp_path, outdir)
+        rc = cli_mod.cmd_classify(args)
+        assert rc == 0
+        assert (outdir / "fillet.supplementary_report.tsv").exists()
+        assert not (outdir / "Analyses").exists()
+
+    def test_analyses_outdir_routes_supplementary_report(self, tmp_path):
+        import fillet.cli as cli_mod
+
+        outdir = tmp_path / "out"
+        analyses_dir = outdir / "Analyses" / "fillet"
+        args = self._minimal_args(tmp_path, outdir, analyses_outdir=str(analyses_dir))
+        rc = cli_mod.cmd_classify(args)
+        assert rc == 0
+        assert (analyses_dir / "fillet.supplementary_report.tsv").exists()
+        assert not (outdir / "fillet.supplementary_report.tsv").exists()
+
+    def test_analyses_outdir_does_not_move_read_assignments_or_taxon_summary(self, tmp_path):
+        """Only the downstream analysis outputs move -- the core per-read/
+        per-taxon TSVs and the .fillet stay at the bare outdir (see
+        metagenome.py's own post-hoc rename of .fillet into Libraries/)."""
+        import fillet.cli as cli_mod
+
+        outdir = tmp_path / "out"
+        analyses_dir = outdir / "Analyses" / "fillet"
+        args = self._minimal_args(tmp_path, outdir, analyses_outdir=str(analyses_dir))
+        rc = cli_mod.cmd_classify(args)
+        assert rc == 0
+        assert (outdir / "fillet.read_assignments.tsv").exists()
+        assert (outdir / "fillet.taxon_summary.tsv").exists()
