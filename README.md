@@ -140,10 +140,14 @@ confirmed formatting defect where `blastdbcmd -entry <accession>` silently retur
 wrong, unrelated sequence (exit 0, no error) for a fraction of accessions — an external NCBI
 download/formatting issue, not a Fillet bug, but one that can silently poison a reference database
 built from an affected snapshot. Run `fillet check-db --blast-db-dir <dir>` any time you deploy a
-new NT snapshot; `fillet batch`/`fillet metagenome` also run this automatically (cached) before
-building a reference database and refuse to proceed if it fails. See
-[FILLET_MANUAL.md §6.8](FILLET_MANUAL.md#68-reference-database-integrity-validation) for the full
-background.
+new NT snapshot; `fillet batch`/`fillet metagenome` also run this automatically (cached, on by
+default — a quick 3-accessions/volume sample; disable with `--skip-db-healthcheck`) before
+building a reference database and refuse to proceed if it fails. A standalone, dependency-free
+version of the same per-volume check — no Fillet install required — lives at
+`tools/check_blastdb_integrity_standalone.py`, for handing to a collaborator, a database provider,
+or running on a bare compute node; see
+[FILLET_MANUAL.md §6.8](FILLET_MANUAL.md#68-reference-database-integrity-validation) for when to
+reach for which, and the full background.
 
 ---
 

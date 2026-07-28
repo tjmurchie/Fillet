@@ -686,22 +686,37 @@ different dates.
    trusting the result unconditionally. A mismatched or unexpectedly-missing record is logged and
    excluded from the reference database instead of being silently written in as valid reference
    content, and a summary count of any such mismatches is reported at the end of the build.
-2. **A standalone diagnostic command, `fillet check-db`.** Runs a quick, targeted round-trip test
-   against a BLAST database directory: it samples a batch of accessions from the database's own
-   accession index, looks each one up, and reports what fraction come back as a genuine mismatch.
-   Use this any time a new database snapshot is deployed, or if classification results look
-   suspicious in a way that doesn't fit a known biological explanation:
+2. **A standalone diagnostic command, `fillet check-db`.** Two sampling modes:
+   - **Flat mode** (default): samples a batch of accessions from the database's own accession
+     index, looks each one up, and reports what fraction come back as a genuine mismatch. Requires
+     `nt_accession_index.tsv.gz` to already exist alongside the BLAST DB (build it once with
+     `fillet build-nt-index --blast-db-dir /path/to/blastdb`, ~2-4 hours on a full NT-sized
+     database) — without it, `check-db` reports the check as inconclusive rather than failing,
+     since there is nothing to sample accessions from. Tune with `--sample-size` (default 200),
+     `--mismatch-threshold` (default 2%), and `--seed` for a reproducible sample.
+   - **Per-volume (stratified) mode** (`--per-volume-samples N`): samples N accessions from
+     **every** physical volume of the BLAST DB individually, rather than one flat sample across
+     the whole database. This is the mode that actually found the real corruption reported to
+     NCBI (see the bug-report package under `Fillet_Development/NCBI-NT-BugReport_*/`): the defect
+     is confined to whole volumes, not spread evenly across every accession, and small volumes are
+     easy for a flat sample to miss entirely by chance (sampling is implicitly accession-count-
+     weighted). Does **not** require `nt_accession_index.tsv.gz`. Costs more wall-clock time
+     (roughly proportional to volume count, parallelized across `--volume-workers`) — recommend
+     5-10 samples/volume for a routine check, 100 for a thorough one-off audit of a newly deployed
+     snapshot. When `--per-volume-samples` is set, `--sample-size` is ignored.
    ```bash
-   fillet check-db --blast-db-dir /path/to/blastdb
+   fillet check-db --blast-db-dir /path/to/blastdb                        # flat mode
+   fillet check-db --blast-db-dir /path/to/blastdb --per-volume-samples 100  # stratified, thorough
    ```
-   Requires `nt_accession_index.tsv.gz` to already exist alongside the BLAST DB (build it once with
-   `fillet build-nt-index --blast-db-dir /path/to/blastdb`, ~2-4 hours on a full NT-sized database)
-   — without it, `check-db` reports the check as inconclusive rather than failing, since there is
-   nothing to sample accessions from. Tune with `--sample-size` (default 200), `--mismatch-threshold`
-   (default 2%), and `--seed` for a reproducible sample.
+   Use either any time a new database snapshot is deployed, or if classification results look
+   suspicious in a way that doesn't fit a known biological explanation.
 3. **An automatic pre-flight check** at the start of `fillet batch`/`fillet metagenome`, so a
    corrupted database is caught in seconds — before an expensive, multi-hour reference-build and
-   alignment run silently proceeds against it. The result is cached per database directory (a
+   alignment run silently proceeds against it. **On by default** — no flag needed to enable it —
+   and runs the same stratified per-volume mode as `check-db --per-volume-samples` above, but with
+   a quick default of 3 accessions/volume (a full thorough audit is not needed on every pipeline
+   run, only when standing up or replacing a database), shown in the run's console output as its
+   own "Verifying reference DB integrity" line. The result is cached per database directory (a
    `.fillet_db_healthcheck.json` marker, invalidated after 7 days or if the directory's contents
    change) so it is not re-run on every single invocation; pass `--skip-db-healthcheck` to bypass it
    entirely (e.g., if a database has already been verified through other means). If the database
@@ -711,6 +726,19 @@ different dates.
    silently failing to cache at all. Every `blastdbcmd` call this feature makes is timeout-guarded,
    so a stuck or lock-contended lookup degrades to "no record returned" rather than hanging the
    pre-flight check (and therefore the whole pipeline invocation) indefinitely.
+4. **A standalone, dependency-free script**, `tools/check_blastdb_integrity_standalone.py`. Same
+   stratified per-volume algorithm as `fillet check-db --per-volume-samples`, but a single
+   self-contained file (stdlib only, no Fillet import, no install required) — copy it anywhere a
+   full Fillet install isn't available or wanted: a bare compute node, a collaborator's machine, or
+   as an attachment when reporting a suspected corruption to a database provider (this is literally
+   what was sent to NCBI as part of the bug report that motivated this whole feature). Produces the
+   same per-volume markdown report plus raw JSON results:
+   ```bash
+   python3 tools/check_blastdb_integrity_standalone.py /path/to/blastdb --per-volume-samples 100
+   ```
+   Prefer `fillet check-db` when Fillet is already installed (it integrates with the pipeline's
+   result cache); reach for the standalone script specifically when you need a copy-anywhere,
+   zero-dependency tool.
 
 **How to tell this apart from a genuine database gap (Section 15.3).** A genuine gap (a taxon that
 truly has no adequate reference anywhere in NCBI NT) and this kind of corruption can look identical

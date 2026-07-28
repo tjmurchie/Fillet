@@ -6,6 +6,17 @@ All notable changes to Fillet are documented here.
 
 ### Added
 
+**DB integrity check: standalone script + visible pipeline stage (2026-07-28)**
+- Added `tools/check_blastdb_integrity_standalone.py`: a dependency-free (stdlib-only, no Fillet
+  import) copy of the stratified per-volume BLAST DB integrity checker — the exact script sent to
+  NCBI as part of the accession-corruption bug report. Use when a full Fillet install isn't
+  available or wanted (a bare compute node, a collaborator's machine, or handing it to a database
+  provider). `fillet check-db --per-volume-samples N` remains the preferred option when Fillet is
+  already installed. See `FILLET_MANUAL.md` §6.8 and `README.md`'s integrity-check callout.
+- `fillet batch`/`fillet metagenome`'s automatic pre-flight DB integrity check now prints its own
+  visible "Verifying reference DB integrity" line (with a pass/skip summary) instead of being
+  folded silently into the "Building shared LAST database" banner.
+
 **BLAST database integrity validation (2026-07-18)**
 - New `fillet check-db --blast-db-dir <dir>` command: samples accessions from a BLAST DB's own `nt_accession_index.tsv.gz` and confirms `blastdbcmd -entry` returns the SAME accession/record it was asked for. Detects a confirmed real-world defect where some NCBI NT snapshot volumes silently return a completely wrong, unrelated sequence for a fraction of accession lookups (exit 0, no error) — an external NCBI download/formatting issue, not a Fillet bug, but one that can silently poison a reference database built from an affected snapshot. Found and confirmed in two independent local NT snapshots (2026-06-11: 143/324 volumes affected; 2026-03-31: 72/305), both following an identical "fast catch-up download session after a multi-day pause" signature.
 - `fillet batch`/`fillet metagenome` now run this check automatically (cached per DB directory, keyed on a directory fingerprint + check parameters, default 7-day freshness window) before committing to an expensive reference-database build, and abort with `BlastDbIntegrityError` if it fails. Disable with `--skip-db-healthcheck`. The cache falls back to a Fillet-owned location under the user's home directory when the DB directory itself isn't writable (a common real-world layout for shared reference databases owned by a service account) — confirmed live against production infrastructure that the in-directory cache silently never persists without this fallback.

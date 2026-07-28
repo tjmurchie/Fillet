@@ -471,7 +471,17 @@ def _build_shared_db(
             # possible.
             if blast_db_dir:
                 from .builddb import db_healthcheck_preflight
-                db_healthcheck_preflight(blast_db_dir, skip=skip_db_healthcheck, verbose=verbose)
+                if verbose:
+                    print("  ── Verifying reference DB integrity ────────────────────────────")
+                _healthcheck_t0 = time.time()
+                _healthcheck_result = db_healthcheck_preflight(
+                    blast_db_dir, skip=skip_db_healthcheck, verbose=verbose
+                )
+                if verbose:
+                    if skip_db_healthcheck:
+                        print("     Skipped (--skip-db-healthcheck).", flush=True)
+                    elif _healthcheck_result is not None:
+                        print(f"     ✓ Passed in {time.time() - _healthcheck_t0:.1f}s.", flush=True)
 
             filtered_seeds, n_rank_dropped = filter_seeds_by_rank(
                 all_raw_taxids, str(nodes_path), max_seed_rank

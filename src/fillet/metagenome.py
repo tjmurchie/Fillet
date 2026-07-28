@@ -1142,7 +1142,17 @@ def run_metagenome_pipeline(
         # on repeat runs against the same, already-verified DB directory.
         if blast_db_dir:
             from .builddb import db_healthcheck_preflight
-            db_healthcheck_preflight(blast_db_dir, skip=skip_db_healthcheck, verbose=verbose)
+            if verbose:
+                disp.info("── Verifying reference DB integrity ──")
+            _healthcheck_t0 = time.time()
+            _healthcheck_result = db_healthcheck_preflight(
+                blast_db_dir, skip=skip_db_healthcheck, verbose=verbose
+            )
+            if verbose:
+                if skip_db_healthcheck:
+                    disp.info("Skipped (--skip-db-healthcheck).")
+                elif _healthcheck_result is not None:
+                    disp.info(f"✓ Passed in {time.time() - _healthcheck_t0:.1f}s.")
 
         build_log = _dirs.build_log
         fasta_path = last_db_prefix.parent / (last_db_prefix.name + ".combined.fa")
