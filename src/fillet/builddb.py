@@ -1221,6 +1221,54 @@ _NUCLEAR_COMPLETE_KW: frozenset = frozenset([
 # DNA containing partial 12S rRNA gene"). Confirmed via an adversarial
 # re-review against real production NT titles.
 _ORGANELLE_COMPLETE_KW: frozenset = frozenset(["complete genome", "complete sequence"])
+
+# 2026-08-02 RefKing fix: a real, large-scale gap found while investigating why
+# Megaloceros giganteus (extinct Irish elk) had zero usable references in a real
+# built database despite 20 genuinely near-complete (16,130-16,347 bp) mitochondrial
+# genomes existing in NT (e.g. MW802543.1-MW802561.1, MW802577.1) -- all titled
+# "mitochondrion, partial genome" by their submitters (a common GenBank convention
+# even for 99%+-complete genomes, e.g. one ambiguous base or an unresolved
+# control-region repeat count), so none qualified for the exact-keyword Tier 1 check
+# above, and all fell to Tier 5 "gbl" -- a tier completely closed for animals/plants
+# (genbank_long_cap=0, see get_kingdom_ref_config(), itself a deliberate earlier
+# RefKing fix) with no other channel to enter the database at all.
+#
+# Confirmed NOT Megaloceros-specific: 18,221 records database-wide are titled
+# "mitochondrion, partial genome", of which 14,668 (80%) are >=14,000 bp (genuinely
+# near-complete); 3,030 "chloroplast, partial genome"-style plant records, 1,536 of
+# them >=100,000 bp. Calibrated against records ALREADY correctly classified Tier 1
+# via the exact "complete genome" keyword: median length 16,568 bp (mitochondrial,
+# n=163,594), 155,512 bp (plastid, n=64,255) -- these are the "typical complete
+# length" references the thresholds below are a fraction of, not guessed numbers.
+_MITO_TYPICAL_COMPLETE_LENGTH = 16_568
+_PLASTID_TYPICAL_COMPLETE_LENGTH = 155_512
+# Tyler's own framing for how much of a genome counts as "near-complete enough to
+# use" -- 80% lines up independently with the calibration data above (only 1.9% of
+# genuine "complete genome"-titled mitochondrial records fall below 14,000 bp, and
+# 0.80 * 16,568 = 13,254, just below that natural floor).
+_ORGANELLE_PARTIAL_COMPLETENESS_FRACTION = 0.80
+_MITO_NEAR_COMPLETE_MIN_LENGTH = int(_MITO_TYPICAL_COMPLETE_LENGTH * _ORGANELLE_PARTIAL_COMPLETENESS_FRACTION)
+_PLASTID_NEAR_COMPLETE_MIN_LENGTH = int(_PLASTID_TYPICAL_COMPLETE_LENGTH * _ORGANELLE_PARTIAL_COMPLETENESS_FRACTION)
+# Excludes real NUMT/chimera titles (e.g. "Homo sapiens chromosome 17 sequence
+# containing mitochondrial genome insertion", AF227907.1, 14,722 bp -- long enough to
+# clear the length floor above, so keyword exclusion is the only thing stopping it)
+# from the new near-complete promotion path below. Deliberately narrower than
+# _NUCLEAR_COMPLETE_KW's "chromosome" -- confirmed via a direct check against all
+# 15,789 real near-complete "partial genome" mitochondrial records that "chromosome"
+# alone is NOT a safe exclusion keyword here: one real near-complete record
+# (MH410146.1, "Vincetoxicum auriculatum chromosome 1 mitochondrion, partial
+# genome") is a legitimate multipartite PLANT mitogenome piece, not a chimera --
+# plant mitochondrial genomes routinely consist of multiple "chromosomes"/molecules
+# by real biology, and excluding on "chromosome" would wrongly lose it. Zero of the
+# 15,789 real candidates contain "insertion"/"numt", confirming this narrower set is
+# both sufficient (still excludes the real NUMT regression case) and non-lossy.
+_NUMT_CHIMERA_EXCLUDE_KW: frozenset = frozenset(["insertion", "numt"])
+# Subtypes for a near-complete-but-not-literally-"complete"-titled organelle genome
+# -- same Tier 1 as "mito"/"plastid" (see classify_sequence_tier()), sharing their
+# cap budget, but sorted to lose to a true "complete"/RefSeq entry when both exist
+# for the same taxon (see select_accessions_by_tier()'s sort key).
+_PARTIAL_ORGANELLE_SUBTYPES: frozenset = frozenset(["mito_partial", "plastid_partial"])
+
 _SCAFFOLD_EXCLUDE_KW: frozenset = frozenset([
     "unplaced genomic scaffold", "unlocalized scaffold",
     "whole genome shotgun sequence", "wgs contig", "genomic scaffold",
@@ -1330,6 +1378,11 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     ======  =======  ==========================================================
     1       mito     Mitochondrial / organelle genome (NC_* + organelle keyword)
     1       plastid  Chloroplast / plastid genome
+    1       mito_partial     Near-complete (>=80% of typical length) mitochondrial
+                              genome titled "partial genome" -- see
+                              _MITO_NEAR_COMPLETE_MIN_LENGTH. Shares Tier 1/organelle_cap
+                              with "mito" but sorts after it (select_accessions_by_tier).
+    1       plastid_partial  Same, for chloroplast/plastid genomes.
     2       nuclear  RefSeq complete chromosome or complete bacterial genome
     3       mrna     RefSeq curated transcript (NM_*/NR_*)
     4       barcode  Barcoding marker gene (COI, ITS, 16S, rbcL, matK, …)
@@ -1374,6 +1427,25 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     ):
         subtype = "plastid" if ("chloroplast" in tl or "plastid" in tl or "plastome" in tl) else "mito"
         return (1, subtype)
+
+    # Tier 1 (near-complete, 2026-08-02 RefKing fix): a non-RefSeq organelle
+    # sequence that fails the exact "complete genome"/"complete sequence" check
+    # above -- often because the submitter titled it "partial genome" even
+    # though it's functionally a complete/near-complete genome (a common,
+    # benign GenBank convention; NOT the same as a genuinely short/fragmentary
+    # sequence) -- still qualifies if it's long enough to be real organelle-
+    # genome-scale AND its title doesn't describe a NUMT/chimera (see
+    # _NUMT_CHIMERA_EXCLUDE_KW's own comment for why "chromosome" alone isn't
+    # a safe exclusion signal here -- multipartite plant mitogenomes routinely
+    # use it legitimately). Deliberately checked only after the exact-keyword
+    # path above fails, so a real "complete genome" entry is never displaced
+    # from the plain "mito"/"plastid" subtype it already correctly gets.
+    if any(kw in tl for kw in _ORGANELLE_KW) and not any(kw in tl for kw in _NUMT_CHIMERA_EXCLUDE_KW):
+        if "chloroplast" in tl or "plastid" in tl or "plastome" in tl:
+            if length >= _PLASTID_NEAR_COMPLETE_MIN_LENGTH:
+                return (1, "plastid_partial")
+        elif length >= _MITO_NEAR_COMPLETE_MIN_LENGTH:
+            return (1, "mito_partial")
 
     # Tier 2: RefSeq complete chromosomes / complete bacterial+archaeal genomes.
     # NC_*/AC_* chromosomes and NZ_CP* plasmids/chromosomes (RefSeq); plain
@@ -1488,21 +1560,35 @@ def select_accessions_by_tier(
         "gbs":     0,     # short GenBank excluded from all modes
         "skip":    0,     # scaffold/unverified — never written
     }
+    # 2026-08-02 RefKing fix: "mito_partial"/"plastid_partial" (a near-complete
+    # organelle genome titled "partial genome" -- see classify_sequence_tier()) must
+    # share the SAME cap budget as "mito"/"plastid", not get an independent one --
+    # otherwise a taxon could select up to organelle_cap "mito" AND ANOTHER
+    # organelle_cap "mito_partial" references, doubling the intended per-taxon
+    # organelle budget. _cap_key() maps both variants onto one shared counting key
+    # (rec.subtype itself stays "mito_partial"/"plastid_partial" for
+    # subtype_out/downstream reporting -- only the CAP/counts lookup is grouped).
+    _CAP_GROUP: Dict[str, str] = {"mito_partial": "mito", "plastid_partial": "plastid"}
+
+    def _cap_key(subtype: str) -> str:
+        return _CAP_GROUP.get(subtype, subtype)
 
     def _min_len(subtype: str) -> int:
-        if subtype in ("mito", "plastid", "nuclear"):
-            return 0       # always large; no floor needed
+        if subtype in ("mito", "plastid", "nuclear", "mito_partial", "plastid_partial"):
+            return 0       # always large; no floor needed (classify_sequence_tier
+                            # already enforces a near-complete-length floor for the
+                            # *_partial subtypes before they're ever tagged this way)
         if subtype == "barcode":
             return config.min_length_barcode
         return config.min_length_genbank
 
     def _max_len(subtype: str) -> int:
         """Upper length ceiling for a subtype; 0 = no limit."""
-        if subtype == "plastid":
+        if subtype in ("plastid", "plastid_partial"):
             # plastid_max_length takes precedence; fall back to organelle_max_length
             m = config.plastid_max_length if config.plastid_max_length > 0 else config.organelle_max_length
             return m
-        if subtype == "mito":
+        if subtype in ("mito", "mito_partial"):
             return config.organelle_max_length
         if subtype == "barcode":
             return config.barcode_max_length
@@ -1512,18 +1598,22 @@ def select_accessions_by_tier(
 
     _nuclear_max = config.nuclear_chrom_max_length  # 0 = no limit
 
-    # Sort: tier ascending (1=best), priority descending (RefSeq before GenBank),
-    # length descending (longest first within same tier+priority).
+    # Sort: tier ascending (1=best), true-complete organelle subtypes before their
+    # near-complete "_partial" counterparts (2026-08-02 RefKing fix -- a real
+    # "complete genome"/RefSeq entry is always preferred over a "partial genome"-
+    # titled one when both exist for the same taxon), priority descending (RefSeq
+    # before GenBank), length descending (longest first within same tier+priority).
     sorted_records = sorted(
         records,
-        key=lambda r: (r.tier, -_accession_priority(r.accession), -r.length),
+        key=lambda r: (r.tier, r.subtype in _PARTIAL_ORGANELLE_SUBTYPES, -_accession_priority(r.accession), -r.length),
     )
 
     counts: Dict[str, int] = defaultdict(int)
     selected: List[str] = []
 
     for rec in sorted_records:
-        cap = _subcap.get(rec.subtype, 0)
+        cap_key = _cap_key(rec.subtype)
+        cap = _subcap.get(cap_key, 0)
         if cap == 0:
             continue
         if rec.length < _min_len(rec.subtype):
@@ -1533,9 +1623,9 @@ def select_accessions_by_tier(
         _type_max = _max_len(rec.subtype)
         if _type_max > 0 and rec.length > _type_max:
             continue
-        if counts[rec.subtype] >= cap:
+        if counts[cap_key] >= cap:
             continue
-        counts[rec.subtype] += 1
+        counts[cap_key] += 1
         selected.append(rec.accession)
         if subtype_out is not None:
             subtype_out[rec.accession] = rec.subtype
@@ -6237,6 +6327,146 @@ def build_barcode_index(
         print(f"     Barcode index: {n_barcode:,}/{len(accessions):,} barcode sequences → {output_tsv.name}", flush=True)
 
     return n_barcode
+
+
+def write_organelle_ref_index(
+    fasta_path: Path,
+    blast_db_dir: str | Path,
+    output_tsv: Path,
+    verbose: bool = False,
+) -> int:
+    """Build the organelle-reference sidecar TSV (``<prefix>.organelle_refs.tsv``)
+    for all sequences in *fasta_path* that RefKing's own tiering already
+    classifies as Tier-1 mitochondrial/plastid genomes (``classify_sequence_tier()``).
+
+    This is deliberately the SAME Tier-1 "mito"/"plastid" classification
+    RefKing already computes for reference-selection purposes -- reused here,
+    not re-derived -- so building this sidecar cannot disagree with what
+    RefKing itself decided was an organelle genome. Mirrors
+    ``build_barcode_index()``'s structure exactly (read accessions+lengths
+    from the FASTA, one ``blastdbcmd -entry_batch`` call for titles), see that
+    function's docstring for the accession/title mismatch-handling details
+    (identical here).
+
+    Written schema: ``accession\\tsubtype\\tlength`` (subtype is "mito",
+    "plastid", "mito_partial", or "plastid_partial" -- the last two are a
+    near-complete organelle genome titled "partial genome" rather than
+    "complete genome"/"complete sequence", see classify_sequence_tier()'s
+    2026-08-02 RefKing fix; non-organelle sequences are simply absent from
+    the file, same convention as ``BarcodeIndex``'s ``is_barcode==0`` rows
+    being excluded from meaningful lookups).
+
+    Consumed by ``io.OrganelleRefIndex`` / ``organelle_locus.py`` -- see
+    project memory ``project_refking_mito_locus_naming_gap`` for why this
+    exists (a whole organelle genome is one non-recombining molecule; hits
+    landing anywhere on it are much weaker independent corroborating evidence
+    than the same breadth across independent nuclear loci, but the existing
+    breadth/gini stack metrics have no way to know a given reference IS an
+    organelle genome at all).
+
+    Returns the number of organelle sequences found.
+    """
+    import shutil
+    import tempfile
+
+    fasta_path = Path(fasta_path)
+    output_tsv = Path(output_tsv)
+    blast_db_dir = str(blast_db_dir)
+
+    accessions: List[str] = []
+    lengths: Dict[str, int] = {}
+    _cur_acc: Optional[str] = None
+    _cur_len = 0
+    with open(fasta_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                if _cur_acc is not None:
+                    lengths[_cur_acc] = _cur_len
+                header = line[1:].strip()
+                _cur_acc = header.split("|taxid:", 1)[0] if "|taxid:" in header else header
+                accessions.append(_cur_acc)
+                _cur_len = 0
+            else:
+                _cur_len += len(line.strip())
+        if _cur_acc is not None:
+            lengths[_cur_acc] = _cur_len
+
+    if not accessions:
+        output_tsv.write_text("accession\tsubtype\tlength\n", encoding="utf-8")
+        return 0
+
+    blastdbcmd = shutil.which("blastdbcmd")
+    if blastdbcmd is None:
+        log.warning("blastdbcmd not found — organelle-ref index not built.")
+        output_tsv.write_text("accession\tsubtype\tlength\n", encoding="utf-8")
+        return 0
+
+    if verbose:
+        print(f"     Building organelle-ref index for {len(accessions):,} sequences ...", flush=True)
+
+    requested_set = set(accessions)
+    titles: Dict[str, str] = {}
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as fh:
+        entry_file = fh.name
+        for acc in accessions:
+            fh.write(acc + "\n")
+
+    env = os.environ.copy()
+    env["BLASTDB"] = blast_db_dir
+    try:
+        try:
+            result = subprocess.run(
+                [blastdbcmd, "-db", "nt", "-entry_batch", entry_file, "-outfmt", "%a\t%t"],
+                env=env, capture_output=True, text=True,
+                timeout=_BLASTDBCMD_BATCH_TIMEOUT_SEC,
+            )
+        except subprocess.TimeoutExpired:
+            log.warning(
+                "write_organelle_ref_index: blastdbcmd -entry_batch timed out after "
+                "%ss on %d accessions against %s -- this batch's titles will be "
+                "treated as empty/unclassified rather than hanging the build "
+                "indefinitely.",
+                _BLASTDBCMD_BATCH_TIMEOUT_SEC, len(accessions), blast_db_dir,
+            )
+            result = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+        for line in result.stdout.splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) != 2:
+                continue
+            acc, title = parts[0].strip(), parts[1].strip()
+            if acc not in requested_set:
+                # Same corrupted-volume signature build_barcode_index() guards
+                # against -- exclude rather than risk mis-tagging an accession.
+                continue
+            titles[acc] = title
+    finally:
+        try:
+            os.unlink(entry_file)
+        except OSError:
+            pass
+
+    n_organelle = 0
+    with open(output_tsv, "w", encoding="utf-8") as out:
+        out.write("accession\tsubtype\tlength\n")
+        for acc in accessions:
+            title = titles.get(acc, "")
+            length = lengths.get(acc, 0)
+            tier, subtype = classify_sequence_tier(acc, length, title)
+            # 2026-08-02 RefKing fix: a near-complete organelle genome titled
+            # "partial genome" ("mito_partial"/"plastid_partial") is still a real
+            # whole-organelle-molecule reference for this sidecar's purposes --
+            # confirmed no downstream consumer (compute_organelle_coverage_stats())
+            # does an exact "mito"/"plastid" string match on .subtype(), only
+            # .is_organelle()/.reference_length() (presence + length), so including
+            # the new subtypes here is safe and correct, not just permissive.
+            if tier == 1 and subtype in ("mito", "plastid", "mito_partial", "plastid_partial"):
+                n_organelle += 1
+                out.write(f"{acc}\t{subtype}\t{length}\n")
+
+    if verbose:
+        print(f"     Organelle-ref index: {n_organelle:,}/{len(accessions):,} organelle sequences → {output_tsv.name}", flush=True)
+
+    return n_organelle
 
 
 # ---------------------------------------------------------------------------

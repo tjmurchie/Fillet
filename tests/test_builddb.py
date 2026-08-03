@@ -1792,6 +1792,82 @@ class TestClassifySequenceTier:
         assert sub == "pred"
 
 
+class TestClassifySequenceTierNearCompletePartialGenome:
+    """2026-08-02 RefKing fix: a near-complete organelle genome titled "partial
+    genome" (a common, benign GenBank submission convention -- one ambiguous
+    base or an unresolved control-region repeat count, NOT the same as a
+    genuinely short/fragmentary sequence) must still be usable, not silently
+    excluded. Found via a real investigation: Megaloceros giganteus (extinct
+    Irish elk) had 20 real near-complete (16,130-16,347bp) mitochondrial
+    genomes in NT, all titled "partial genome", all previously excluded --
+    confirmed database-wide (14,668 similarly-affected mitochondrial records,
+    1,536 plastid) via the NT accession index, not a one-off."""
+
+    def test_real_megaloceros_partial_genome_promoted_to_mito_partial(self):
+        """The exact real-world case that motivated this fix (MW802543.1)."""
+        tier, sub = classify_sequence_tier(
+            "MW802543.1", 16158, "Megaloceros giganteus mitochondrion, partial genome",
+        )
+        assert tier == 1
+        assert sub == "mito_partial"
+
+    def test_plant_multipartite_mitochondrion_with_chromosome_wording_still_promoted(self):
+        """Real production title (MH410146.1) -- confirms "chromosome" is
+        deliberately NOT an exclusion keyword here (unlike _NUCLEAR_COMPLETE_KW's
+        use of it elsewhere): plant mitochondrial genomes are routinely
+        multipartite (several "chromosomes"/molecules) by real biology, and a
+        title describing one piece this way is not a NUMT/chimera."""
+        tier, sub = classify_sequence_tier(
+            "MH410146.1", 614836, "Vincetoxicum auriculatum chromosome 1 mitochondrion, partial genome",
+        )
+        assert tier == 1
+        assert sub == "mito_partial"
+
+    def test_near_complete_plastid_partial_genome_promoted(self):
+        tier, sub = classify_sequence_tier(
+            "OQ111111.1", 130_000, "Some species chloroplast, partial genome",
+        )
+        assert tier == 1
+        assert sub == "plastid_partial"
+
+    def test_numt_insertion_wording_still_excluded_even_above_length_floor(self):
+        """The real regression-guard case (AF227907.1) generalized: ANY title
+        containing "insertion" alongside an organelle keyword must not be
+        promoted via the new near-complete path, regardless of length."""
+        tier, sub = classify_sequence_tier(
+            "AF227907.1", 14722,
+            "Homo sapiens chromosome 17 sequence containing mitochondrial genome insertion",
+        )
+        assert tier != 1
+        assert sub not in ("mito_partial", "plastid_partial")
+
+    def test_numt_wording_generalizes_beyond_the_one_hardcoded_case(self):
+        tier, sub = classify_sequence_tier(
+            "ZZ999999.1", 16200, "Some species chromosome sequence containing mitochondrial insertion",
+        )
+        assert tier != 1
+        assert sub not in ("mito_partial", "plastid_partial")
+
+    def test_just_under_the_length_floor_not_promoted(self):
+        """Confirms the threshold is a real floor, not accidentally a no-op --
+        just below _MITO_NEAR_COMPLETE_MIN_LENGTH (13,254bp)."""
+        tier, sub = classify_sequence_tier(
+            "OQ222222.1", 12_000, "Some species mitochondrion, partial genome",
+        )
+        assert tier != 1
+        assert sub not in ("mito_partial", "plastid_partial")
+
+    def test_true_complete_genome_still_gets_plain_mito_not_mito_partial(self):
+        """Regression guard: the exact-keyword path must still win for a real
+        "complete genome" title -- the new near-complete path is only reached
+        when that check has already failed."""
+        tier, sub = classify_sequence_tier(
+            "AB999999.1", 16400, "Some species mitochondrion, complete genome",
+        )
+        assert tier == 1
+        assert sub == "mito"
+
+
 # ---------------------------------------------------------------------------
 # select_accessions_by_tier
 # ---------------------------------------------------------------------------
@@ -1851,6 +1927,44 @@ class TestSelectAccessionsByTier:
         ]
         selected = select_accessions_by_tier(records, config)
         assert len(selected) == 3
+
+    def test_mito_partial_shares_organelle_cap_with_mito_not_a_separate_budget(self):
+        """2026-08-02 RefKing fix: "mito"/"mito_partial" must share ONE combined
+        cap (organelle_cap=3 here), not get independent budgets -- otherwise a
+        taxon with e.g. 3 "complete genome" + 3 "partial genome" mitogenomes
+        would wrongly select 6 references instead of the intended 3."""
+        config = _REF_MODES["full"]  # organelle_cap=3
+        records = (
+            [self._make_rec(f"NC_{i:06d}", 16400, "Species mitochondrion, complete genome") for i in range(3)]
+            + [self._make_rec(f"MW{i:06d}.1", 16200, "Species mitochondrion, partial genome") for i in range(3)]
+        )
+        selected = select_accessions_by_tier(records, config)
+        assert len(selected) == 3
+
+    def test_true_complete_mito_selected_before_partial_when_cap_limited(self):
+        """When both a real "complete genome" entry and a "partial genome"
+        near-complete entry exist for the same taxon and the cap only allows
+        one, the true-complete one must win the slot."""
+        config = _REF_MODES["full"]  # organelle_cap=3
+        records = [
+            self._make_rec("MW999999.1", 16300, "Species mitochondrion, partial genome"),
+            self._make_rec("NC_555555", 16400, "Species mitochondrion, complete genome"),
+        ]
+        selected = select_accessions_by_tier(records, config, total_cap=1)
+        assert selected == ["NC_555555"]
+
+    def test_partial_only_taxon_still_gets_a_real_reference(self):
+        """The actual bug being fixed: a taxon (like the real Megaloceros
+        giganteus case) with ONLY "partial genome"-titled near-complete
+        mitogenomes -- no true "complete genome"/RefSeq entry exists at all --
+        must still get a usable reference, not zero."""
+        config = _REF_MODES["full"]
+        records = [
+            self._make_rec("MW802543.1", 16158, "Megaloceros giganteus mitochondrion, partial genome"),
+            self._make_rec("AM182644.1", 1140, "Megaloceros giganteus mitochondrial cytb gene for cytochrome b"),
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert "MW802543.1" in selected
 
     def test_scaffold_never_selected(self):
         """Scaffold sequences (tier 8) are excluded from all modes."""
