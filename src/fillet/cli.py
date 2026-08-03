@@ -32,7 +32,7 @@ from .io import (
 from .relic_lca import RelicLCAClassifier, ReadAssignment, TaxonSummary, assignments_to_rows, summaries_to_rows, summarize_assignments, compute_read_damage
 from .taxonomy import Taxonomy
 from .viewer import build_viewer_payload, write_viewer_html, write_viewer_json
-from .viewer_sqlite import write_viewer_sqlite, serve_viewer
+from .viewer_sqlite import write_viewer_sqlite, serve_viewer, write_plausibility_audit
 from .report import write_metamerge_tables, write_megan_wide, write_holi_compat, write_read2tax, write_krona_like
 
 
@@ -366,6 +366,23 @@ def build_parser() -> argparse.ArgumentParser:
             "'mixed': multi-kingdom DB — noise-node suppression only. "
             "'auto' (default): no profile, use TOML config and explicit CLI flags only."
         ),
+    )
+    c.add_argument(
+        "--blast-db-dir", dest="blast_db_dir", default=None, metavar="DIR",
+        help="BLAST DB directory used to auto-discover sidecar indices (UniqWeight/barcode/"
+             "gene-loci/organelle-ref) alongside --last-db-prefix. Not used to build a "
+             "reference DB here -- classify reads already-aligned input via --input.",
+    )
+    c.add_argument(
+        "--last-db-prefix", dest="last_db_prefix", default=None, metavar="PREFIX",
+        help="Shared LAST DB prefix (e.g. .../shared_last_db/batch_shared) used to "
+             "auto-discover sidecar indices (UniqWeight <prefix>.uniqueness.db, "
+             "<prefix>.barcode_index.tsv, gene-loci, organelle-ref) the same way "
+             "'fillet batch'/'fillet metagenome' do -- previously referenced in this command's "
+             "own --uniqueness-index help text but never actually wired in, so only UniqWeight "
+             "(via the separate --uniqueness-index flag) was ever reachable here; barcode/"
+             "gene-loci/organelle-ref auto-discovery for a standalone classify run required "
+             "this flag to exist at all.",
     )
     c.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
@@ -1578,9 +1595,36 @@ Examples:
             "expanded based on sample age to account for past biogeographic range shifts."
         ),
     )
+    plaus_origin = plaus.add_mutually_exclusive_group(required=True)
+    plaus_origin.add_argument(
+        "--point", metavar="lat,lon",
+        help="Sample origin as a single WGS84 coordinate pair (e.g. 64.06,-139.43 for "
+             "Dawson City, Yukon) -- the common case: one GPS point from the field, not a "
+             "hand-computed bounding box. Combine with --precision (or --radius-km for exact "
+             "control) to say how well that point is actually known; Fillet builds the "
+             "native-tier bounding box around it automatically. See FILLET_MANUAL.md's "
+             "'Ecological plausibility' section for a full walkthrough.",
+    )
+    plaus_origin.add_argument(
+        "--bbox", metavar="minLon,minLat,maxLon,maxLat",
+        help="WGS84 bounding box for the site (e.g. -130,48,-120,55 for Vancouver Island) -- "
+             "the advanced/precise alternative to --point, for when you already know the "
+             "exact search extent you want (e.g. reproducing a specific published study area).",
+    )
     plaus.add_argument(
-        "--bbox", required=True, metavar="minLon,minLat,maxLon,maxLat",
-        help="WGS84 bounding box for the site (e.g. -130,48,-120,55 for Vancouver Island).",
+        "--precision", default="site",
+        choices=["precise", "site", "local", "region"],
+        help="How well is --point actually known? Sets the native-tier search radius: "
+             "precise=5km (an exact GPS-logged sample/excavation point), site=25km (default -- "
+             "the general locality/cave/site area), local=100km (roughly know the valley or "
+             "drainage), region=300km (only know the general area, e.g. 'somewhere in the "
+             "Klondike'). Ignored when --bbox is used instead of --point. Overridden by "
+             "--radius-km if both are given.",
+    )
+    plaus.add_argument(
+        "--radius-km", type=float, default=None, dest="radius_km", metavar="KM",
+        help="Exact native-tier search radius around --point, in kilometers -- overrides "
+             "--precision's preset when given. Ignored when --bbox is used instead of --point.",
     )
     plaus.add_argument(
         "--age-years", type=float, default=0.0, dest="age_years", metavar="YEARS",
@@ -1611,9 +1655,41 @@ Examples:
         help="Skip palaeo (Neotoma/PBDB) queries.",
     )
     plaus.add_argument(
+        "--no-builtin-db", action="store_true", default=False, dest="no_builtin_db",
+        help="Skip Fillet's bundled offline palaeo database entirely -- restores the "
+             "pre-Phase-C behavior of writing an empty TSV when FlyGuide/network is "
+             "unreachable, instead of falling back to it. Rarely needed; mainly for "
+             "reproducing results from before this fallback existed.",
+    )
+    plaus.add_argument(
+        "--builtin-db-path", default=None, dest="builtin_db_path", metavar="FILE",
+        help="Path to the bundled palaeo database SQLite file (default: FILLET_PALAEO_DB "
+             "env var, then Fillet's packaged copy if one is installed).",
+    )
+    plaus.add_argument(
         "--plausible-weight", type=float, default=1.25, dest="plausible_weight", metavar="W",
-        help="Weight assigned to taxa confirmed in GBIF/palaeo (default 1.25).  "
-             "Used with --regional-prior-weight in classify.",
+        help="Weight assigned to taxa confirmed at Tier 1, the native/age-scaled bbox "
+             "(default 1.25).  Used with --regional-prior-weight in classify.",
+    )
+    plaus.add_argument(
+        "--tier2-scale", type=float, default=2.5, dest="tier2_scale_multiplier", metavar="X",
+        help="Tier 2 (regional buffer) bbox size as a multiplier on top of the "
+             "age-based scale (default 2.5).",
+    )
+    plaus.add_argument(
+        "--tier3-scale", type=float, default=7.0, dest="tier3_scale_multiplier", metavar="X",
+        help="Tier 3 (continental) bbox size as a multiplier on top of the "
+             "age-based scale (default 7.0).",
+    )
+    plaus.add_argument(
+        "--tier2-weight", type=float, default=0.875, dest="tier2_weight", metavar="W",
+        help="Weight for taxa found only at Tier 2 -- plausible, found nearby "
+             "but outside the native window (default 0.875).",
+    )
+    plaus.add_argument(
+        "--tier3-weight", type=float, default=0.55, dest="tier3_weight", metavar="W",
+        help="Weight for taxa found only at Tier 3 -- plausible at a broad "
+             "geographic scale, real caution warranted (default 0.55).",
     )
     plaus.add_argument(
         "--cache-dir", default=None, dest="cache_dir", metavar="DIR",
@@ -2170,6 +2246,24 @@ def cmd_classify(args: argparse.Namespace) -> int:
     sample_sheet = read_sample_sheet(args.sample_sheet)
     sample_roles = _sample_roles(sample_sheet)
     regional = read_regional_taxa(args.regional_taxa)
+    # Auto-discover Phase 5's coverage-density companion file alongside
+    # --regional-taxa, same naming convention generate_plausibility() writes
+    # it under (<plausibility_tsv_stem>.coverage_density.tsv). Absent for any
+    # hand-curated plausibility.tsv (every real Phase 10/11 dataset to date)
+    # or one generated before this phase -- read_coverage_density() returns
+    # {} in that case, which summarize_assignments() treats as "Phase 5 off,
+    # keep eco_checked kingdom-only" (see its coverage_density docstring).
+    _coverage_density: Dict[str, Dict[str, float]] = {}
+    if args.regional_taxa:
+        from .plausibility import _coverage_density_path, read_coverage_density
+        _coverage_density = read_coverage_density(_coverage_density_path(args.regional_taxa))
+        if _coverage_density and getattr(args, "verbose", False) and not live_display_active:
+            print(
+                f"[Fillet] Coverage-density safeguard active: "
+                f"{len(_coverage_density)} taxa_group(s) from "
+                f"{_coverage_density_path(args.regional_taxa)}",
+                file=sys.stderr,
+            )
     contaminants = read_contaminants(getattr(args, "contaminants_file", None))
     palynology_taxa = read_support_table(getattr(args, "palynology_table", None))
     # Per-sample override (injected by batch for site/age-resolved fossil support)
@@ -2192,6 +2286,11 @@ def cmd_classify(args: argparse.Namespace) -> int:
         )
     dirichlet_alpha = float(getattr(args, "dirichlet_alpha", 0.0))
     damage_weight = float(getattr(args, "damage_weight", 0.0))
+    # Default so the Bayesian-classifier branch below (which has no organelle-ref
+    # discovery of its own -- this metric is reporting-only, independent of which
+    # classifier variant ran) still has a defined value to pass to
+    # summarize_assignments() further down.
+    _or_index = None
     if dirichlet_alpha > 0.0 or damage_weight > 0.0:
         from .relic_lca_bayes import BayesianRelicLCAClassifier
         clf = BayesianRelicLCAClassifier(
@@ -2250,6 +2349,21 @@ def cmd_classify(args: argparse.Namespace) -> int:
             _gl_index = GeneLocusIndex.load(_gl_tsv)
             if getattr(args, "verbose", False) and not live_display_active:
                 print(f"[Fillet] Gene-loci index: {_gl_tsv}", file=sys.stderr)
+        # Auto-discover organelle-ref index (same discovery order as barcode/gene-loci
+        # above). Reporting-only metric (organelle_locus_clusters/organelle_locus_weight
+        # on TaxonSummary) -- not consumed by RelicLCAClassifier itself, only threaded
+        # into summarize_assignments() below.
+        from .metagenome import _auto_discover_organelle_ref_index
+        _or_tsv = _auto_discover_organelle_ref_index(
+            getattr(args, "blast_db_dir", None),
+            getattr(args, "last_db_prefix", None),
+        )
+        _or_index = None
+        if _or_tsv:
+            from .io import OrganelleRefIndex
+            _or_index = OrganelleRefIndex.load(_or_tsv)
+            if getattr(args, "verbose", False) and not live_display_active:
+                print(f"[Fillet] Organelle-ref index: {_or_tsv}", file=sys.stderr)
         clf = RelicLCAClassifier(
             tax, cfg, regional_taxa=regional,
             uniqueness_index=uq_con,
@@ -2326,6 +2440,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         tracker.start_step("Summarize + deconvolve")
 
     _filter_removal_log: dict = {}
+    _plausibility_audit_log: list = []
     summaries = summarize_assignments(
         tax, assignments,
         sample_roles=sample_roles,
@@ -2338,6 +2453,9 @@ def cmd_classify(args: argparse.Namespace) -> int:
         fossil_taxa_by_sample=_fossil_taxa_by_sample,
         fos_evidence_by_sample=_fos_evidence_by_sample,
         filter_removal_log=_filter_removal_log,
+        organelle_index=_or_index,
+        plausibility_audit_log=_plausibility_audit_log,
+        coverage_density=_coverage_density,
     )
     if dirichlet_alpha > 0.0 or damage_weight > 0.0:
         from .relic_lca_bayes import annotate_dirichlet_ci, estimate_taxon_damage_rates
@@ -2389,6 +2507,14 @@ def cmd_classify(args: argparse.Namespace) -> int:
             [{"sample_id": sid, "taxid": tid, "filter_name": fname}
              for (sid, tid), fname in _filter_removal_log.items()],
             ["sample_id", "taxid", "filter_name"],
+        )
+    if _plausibility_audit_log:
+        plausibility_audit_path = outdir / f"{args.prefix}.plausibility_audit.tsv"
+        write_tsv(
+            plausibility_audit_path,
+            _plausibility_audit_log,
+            ["sample_id", "taxid", "name", "plausibility_category", "weight",
+             "composite_before", "composite_after", "suppressed"],
         )
     write_metamerge_tables(outdir, summaries)
     write_megan_wide(outdir, summaries)
@@ -2464,6 +2590,8 @@ def cmd_classify(args: argparse.Namespace) -> int:
                             simulation_read_rows=_sim_read_rows,
                             simulation_taxon_rows=_sim_taxon_rows,
                             simulation_metadata=_sim_metadata)
+        if _plausibility_audit_log:
+            write_plausibility_audit(sqlite_path, _plausibility_audit_log)
 
     _written_files.append(str(assign_path))
     _written_files.append(str(summary_path))
@@ -3764,16 +3892,38 @@ def cmd_plausibility(args: argparse.Namespace) -> int:
     import logging
     if args.verbose:
         logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-    try:
-        parts = [float(x) for x in args.bbox.split(",")]
-        if len(parts) != 4:
-            raise ValueError
-        bbox = (parts[0], parts[1], parts[2], parts[3])
-    except ValueError:
-        print("Error: --bbox must be minLon,minLat,maxLon,maxLat (four numbers).",
-              file=sys.stderr)
-        return 1
-    from .plausibility import PlausibilityConfig, generate_plausibility
+    from .plausibility import POINT_PRECISION_RADIUS_KM, PlausibilityConfig, generate_plausibility, point_to_bbox
+
+    if args.point:
+        try:
+            lat_s, lon_s = args.point.split(",")
+            lat, lon = float(lat_s), float(lon_s)
+        except ValueError:
+            print("Error: --point must be lat,lon (two numbers, e.g. 64.06,-139.43).",
+                  file=sys.stderr)
+            return 1
+        radius_km = args.radius_km if args.radius_km is not None else POINT_PRECISION_RADIUS_KM[args.precision]
+        try:
+            bbox = point_to_bbox(lat, lon, radius_km)
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+        if args.verbose:
+            print(
+                f"[fillet plausibility] --point {lat},{lon} + {radius_km}km radius "
+                f"-> native-tier bbox {bbox}",
+                file=sys.stderr,
+            )
+    else:
+        try:
+            parts = [float(x) for x in args.bbox.split(",")]
+            if len(parts) != 4:
+                raise ValueError
+            bbox = (parts[0], parts[1], parts[2], parts[3])
+        except ValueError:
+            print("Error: --bbox must be minLon,minLat,maxLon,maxLat (four numbers).",
+                  file=sys.stderr)
+            return 1
     cfg = PlausibilityConfig(
         bbox=bbox,
         age_years=args.age_years,
@@ -3783,6 +3933,12 @@ def cmd_plausibility(args: argparse.Namespace) -> int:
         include_palaeo=not args.no_palaeo,
         cache_dir=args.cache_dir,
         plausible_weight=args.plausible_weight,
+        tier2_scale_multiplier=args.tier2_scale_multiplier,
+        tier3_scale_multiplier=args.tier3_scale_multiplier,
+        tier2_weight=args.tier2_weight,
+        tier3_weight=args.tier3_weight,
+        include_builtin_db=not args.no_builtin_db,
+        builtin_db_path=args.builtin_db_path,
     )
     weights = generate_plausibility(cfg, output_path=args.output, verbose=args.verbose)
     print(f"[fillet plausibility] {len(weights)} taxa written → {args.output}")
@@ -4524,9 +4680,41 @@ def cmd_decompress(args: argparse.Namespace) -> int:
     return 0
 
 
+# Flags whose value is commonly a negative-leading compound (e.g. a southern/
+# western-hemisphere coordinate pair like "-41.5,-72.3") that argparse's own
+# negative-number heuristic doesn't recognize (it only matches a bare negative
+# number, not a comma-separated one) -- without this, argparse treats the
+# leading "-" as a new option and errors "expected one argument". Confirmed via
+# adversarial review (2026-08-02) that even FILLET_MANUAL.md's own literal
+# --bbox example ("-130,48,-120,55") fails as written in the natural
+# space-separated form; only the undiscoverable "--bbox=-130,48,-120,55" form
+# worked. Fixed generally here rather than per-flag so any future flag with the
+# same shape doesn't need its own workaround.
+_NEGATIVE_VALUE_FLAGS = ("--point", "--bbox")
+
+
+def _normalize_negative_valued_args(argv: List[str]) -> List[str]:
+    """Rewrite space-separated '--point -41.5,-72.3' into '--point=-41.5,-72.3'
+    so argparse doesn't mistake the leading '-' for a new option. A no-op for
+    the already-working '--point=...' form (single token, doesn't match)."""
+    out: List[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in _NEGATIVE_VALUE_FLAGS and i + 1 < len(argv) and argv[i + 1].startswith("-"):
+            out.append(f"{tok}={argv[i + 1]}")
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    if argv is None:
+        argv = sys.argv[1:]
+    args = parser.parse_args(_normalize_negative_valued_args(list(argv)))
     if args.cmd == "classify":
         return cmd_classify(args)
     if args.cmd == "view":

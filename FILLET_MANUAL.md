@@ -1849,26 +1849,99 @@ Results update the `.fillet` database in place. The GUI shows per-species Bayes 
 
 ### 13.2 `fillet plausibility` — Ecological prior generation
 
-Queries GBIF (global occurrence records) and Neotoma/PBDB palaeontological databases (via FlyGuide) to build a weighted list of taxa plausible for a site's geographic region and time period. The TSV output is then passed to `fillet metagenome --regional-taxa` to apply a Bayesian regional prior during RELIC-LCA classification.
+Builds a weighted list of taxa plausible for a site's geographic region and time period, from three data sources: GBIF (global modern occurrence records) and Neotoma/PBDB (palaeontological databases), both queried live via a sibling tool called FlyGuide when it's available and the network is reachable, plus Fillet's own **bundled offline Quaternary palaeo database** (~2.6 million years ago to present) as an automatic fallback that works even with no network access at all. The TSV output is then passed to `fillet classify`/`fillet batch`/`fillet metagenome --regional-taxa` to apply a soft ecological/regional prior during RELIC-LCA classification.
 
-**How the prior works**: Confirmed taxa receive a per-taxon weight (default 1.25× above neutral). This slightly favours them over implausible alternatives when alignment evidence is ambiguous. It is a soft nudge — not a hard filter — and does not remove any taxa from output. Taxa with `eco_support = TRUE` receive a green leaf badge in the GUI.
+**What this is for**: real reference databases have real biases — a species with excellent, complete reference genomes can out-score a true, less-well-referenced relative purely on alignment quality, not biology, and a database can be much better sampled in one part of the world than another. Ecological plausibility scoring gives Fillet an independent line of evidence — "has this organism actually ever been recorded near this site, at roughly this age?" — to catch exactly this kind of case (the canonical examples: an Irish elk called in Mexico when the true source is a different, local cervid; a *Bos* call that's really *Bison*). **It is a soft nudge, never a hard filter** — no taxon is ever removed from output because of this scoring alone, and a genuinely novel finding (a real range extension, or a species turning up somewhere it's never been recorded before) can still win if the rest of the evidence (damage pattern, reference breadth, read support) is strong enough. Confirmed taxa get a green leaf badge in the GUI; taxa caught by the (experimental, off-by-default) implausibility gates get a red-globe badge and a full record in the **Plausibility Audit** tab (§13.2.5) explaining exactly why.
+
+#### 13.2.1 Step 1 — Tell Fillet where the sample came from
+
+You have two ways to specify a sample's origin. **Use `--point` unless you have a specific reason not to** — it's the common case (one GPS coordinate from the field), and it's what makes this practical for routine use rather than something only worth doing for a handful of flagship samples.
+
+**Option A — `--point` (recommended): a single coordinate, with a precision setting**
 
 ```bash
 fillet plausibility \
-    --bbox      -130,48,-120,55 \     # WGS84: minLon,minLat,maxLon,maxLat
-    --age-years 14000 \               # sample age in years BP
+    --point     64.06,-139.43 \       # WGS84: lat,lon (Dawson City, Yukon, in this example)
+    --precision site \                 # how well is this point actually known? see table below
+    --age-years 14000 \                # sample age in years BP
     --taxa      animals plants fungi \
     --out       plausibility/site_taxa.tsv
-
-# Apply in classification:
-fillet metagenome ... \
-    --regional-taxa plausibility/site_taxa.tsv \
-    --regional-prior-weight 1.0
 ```
 
-**Geographic search scaling**: The bbox is automatically expanded proportionally to sample age, accounting for past biogeographic range shifts (a 15 ka sample searches a broader area than a 500 BP sample).
+`--precision` sets how large a search area Fillet builds around your point — this is exactly the "different scales of precision" question that comes up in practice: some samples have an exact GPS-logged excavation coordinate, others are only known to belong to a general site, valley, or region.
 
-**Manual TSV creation**: If FlyGuide is not available, the TSV can be created manually. Required columns are `name` (NCBI scientific name) and `weight` (1.25 for confirmed, 0.75 for unlikely, 1.0 for neutral). See `examples/plausibility_taxa.tsv` for a template.
+| `--precision` | Radius | Use when... |
+|---|---|---|
+| `precise` | 5 km | You have an exact GPS-logged sample/excavation point (e.g. from a handheld GPS unit or a site datum). |
+| `site` (default) | 25 km | You know the general locality — the cave, outcrop, or site area, but not the exact meter-level coordinate. |
+| `local` | 100 km | You roughly know the valley, drainage, or local landscape the sample came from, not a specific site. |
+| `region` | 300 km | You only know the general area (e.g. "somewhere in the Klondike goldfields region"). |
+
+If none of the presets fit, use `--radius-km` for exact control (e.g. `--radius-km 40`) — it overrides `--precision` when both are given.
+
+**Option B — `--bbox` (advanced): an exact bounding box**
+
+For reproducing a specific published study area, or any case where you already know the exact search extent you want, `--bbox` still works exactly as before and takes precedence if you'd rather specify it directly:
+
+```bash
+fillet plausibility --bbox -130,48,-120,55 --age-years 14000 --out plausibility/site_taxa.tsv
+    # WGS84: minLon,minLat,maxLon,maxLat
+```
+
+`--point` and `--bbox` are mutually exclusive — pick one. Whichever you use becomes the **native tier** (Tier 1, §13.2.3) search area; everything downstream (age-based scaling, the 3-tier system) works identically either way. `--point`/`--precision` is purely a convenience layer that computes a bounding box for you, so you never have to hand-compute `minLon,minLat,maxLon,maxLat` yourself.
+
+#### 13.2.2 Step 2 — Sample age and geographic scaling
+
+`--age-years` (years before present) does two things: it selects which palaeo time period to query (Holocene / late Pleistocene / Pleistocene / Pliocene / etc.), and it automatically widens the search area proportionally — a 15,000-year-old sample searches a broader area than a 500-year-old one, since a species' range at depth in time is less precisely constrained by modern occurrence data. `--age-years 0` (the default) treats the sample as modern.
+
+#### 13.2.3 The three geographic tiers
+
+Rather than a single yes/no per taxon, every confirmed species gets one of three weights depending on how far from your site it was actually confirmed:
+
+| Tier | What it means | Default weight |
+|---|---|---|
+| **Native** (Tier 1) | Confirmed within your `--point`/`--precision` or `--bbox` area itself | 1.25 (`--plausible-weight`) |
+| **Nearby** (Tier 2) | Not confirmed natively, but found in a wider regional buffer around it | 0.875 (`--tier2-weight`) |
+| **Broad** (Tier 3) | Only confirmed at a continental scale | 0.55 (`--tier3-weight`) |
+| *(not found in any tier)* | No confirmation at any scale — stays neutral (weight 1.0), NOT treated as "confirmed implausible" | — |
+
+A taxon found in more than one tier always keeps its best (native-tier) weight. This is why "found just over the border" and "found on the other side of the world" read differently — a real distinction that a flat yes/no table can't make. **Known limitation**: this is a coarse, bbox-based approximation, not true point-distance decay — a taxon found 5 km outside the native tier gets the same nearby-tier weight as one found near the nearby tier's own far edge, hundreds of km away. See §13.2.6 for the coverage-density safeguard that helps with the closely related "was this species actually looked for here" question.
+
+#### 13.2.4 Applying the result
+
+```bash
+fillet classify ... \
+    --regional-taxa plausibility/site_taxa.tsv \
+    --regional-prior-weight 1.0
+    # (same flag on `fillet batch` / `fillet metagenome` / `fillet batch-metagenome`)
+```
+
+`--regional-prior-weight` is the exponent applied to each hit's tier weight during scoring (`score *= weight ** regional_prior_weight`) — higher values make the geographic prior count for more, `0` disables it entirely without needing to drop `--regional-taxa`. The packaged default (`regional_prior = 0.5` in Fillet's bundled config) already applies this at a validated strength even if you don't pass `--regional-prior-weight` explicitly.
+
+#### 13.2.5 The offline fallback, and what happens with no network access
+
+If FlyGuide can't be found, or the network is unreachable, `fillet plausibility` no longer just gives up and writes an empty table — it automatically falls back to Fillet's bundled offline Quaternary database (built from PBDB, PHYLACINE, and other openly-licensed palaeo-occurrence sources — see the built-in-palaeo-database project notes for the full source list and licensing). This is genuinely a **fallback, not a replacement**: whenever a live query DOES succeed, its result always wins over the built-in database for the same taxon — the built-in data only fills in taxa the live query didn't find (or couldn't run at all). No coverage guarantee: the built-in database is necessarily less current and less complete than a live query, and some real, well-documented taxa may only be covered by one source and not the other (confirmed in practice during development — e.g. some individual extinct species turn up in PBDB's occurrence records but not in PHYLACINE's range-map dataset, or vice versa, since each source has different taxonomic scope). Use `--no-builtin-db` to disable this fallback entirely (restores the old "empty TSV if FlyGuide is unreachable" behavior) and `--builtin-db-path` to point at a specific database file if you're not using the packaged default.
+
+Every taxon in the output TSV records which source(s) confirmed it (`plausibility_source` column) — `gbif`, `palaeo`, or `builtin_db:<source name>` — so you can always tell whether a given confirmation came from a live query or the offline fallback.
+
+**Packaging status, as of this writing**: the mechanism above is fully built and tested, but the database file itself is not yet bundled inside the installed `fillet` package — `_default_builtin_db_path()` looks for it at `<fillet install dir>/data/palaeo_db/builtin_palaeo.sqlite`, and a missing file there is expected until that packaging step ships. Until then, point Fillet at a copy you've built yourself with `tools/build_palaeo_db.py` (see that script's own `--help` for the currently-supported sources — PHYLACINE, PBDB, FosSahul, Neotoma, USGS Packrat Midden, MEGA14C) via either the `FILLET_PALAEO_DB` environment variable or `--builtin-db-path` on the command line. Without one of those, `--no-builtin-db`'s pre-fallback behavior (an empty TSV when FlyGuide/network is unreachable) is effectively what you'll see anyway, since there's nothing at the default path to fall back to.
+
+**A subtlety worth knowing, now resolved**: for a focal taxon with a weak or absent reference genome, regional-prior weighting can shift a share of its reads onto whichever living relative currently scores best in alignment, and that isn't always the geographically-closest one. Fillet used to let a family/order-rank entry in the built-in database (e.g. a fossil identified only to "Cervidae") generalize its weight to every living descendant globally rather than just the genus/species actually native to your region — that's fixed (ancestor-based matching is now capped at genus rank). Investigating a real case that looked like it needed a whole new reference-bias-correction feature (an extinct deer's reads landing on an unrelated living relative) turned up something more specific and more fixable: `builddb.py`'s reference-selection tiering (§6.3) was silently excluding real, near-complete organelle genomes whose GenBank submitters titled them "partial genome" rather than "complete genome" — a real, database-wide gap (thousands of records affected), not an inherent reference-availability limit. Fixing that tiering bug (the `mito_partial`/`plastid_partial` tier, §6.3) resolved the great majority of the effect in the real case that surfaced it — confirmed via a live before/after test: the correct exact-species call rate rose roughly 8-fold and the wrong-species call rate dropped roughly 25-fold. **If a call still looks like it's landing on the wrong close relative after checking §6.3's tiering**, a hand-curated `--regional-taxa` table built at species level remains the safest option, since it can't accidentally over-generalize a coarse-rank entry the way the automated table's rank-breadth issue once could.
+
+**Descendant-name matching**: a species-rank call is checked against `--regional-taxa` using its own name and every ancestor's name, but ALSO every descendant subspecies' name (species/subspecies rank only, to keep this cheap) — so a table that only lists a specific subspecies (e.g. a curator only had confidence down to `Alnus alnobetula subsp. maximowiczii`, not the bare species) still correctly confirms the parent species-rank call. Without this, a species-rank call sitting one level above the only listed subspecies would wrongly read as unconfirmed.
+
+#### 13.2.6 Advanced: the coverage-density safeguard and the audit trail
+
+Two further pieces work together with the tiering above, both worth knowing about if you're using this as a routine, default step (see §13.2.7):
+
+- **Coverage-density safeguard**: absence from every tier is treated as "no evidence either way," not as "confirmed implausible" — but a chronically undersampled taxonomic group (e.g. marine invertebrates, insects in a given region) makes even a genuinely present species look absent by chance. Fillet computes a per-group sampling-density signal from the same query data (reusing occurrence counts it already fetched) so a too-thin group behaves like "not enough information," not "implausible," even before this reaches the (separate, off-by-default) implausibility gates.
+- **Plausibility Audit** (GUI Analysis tab, and `<prefix>.plausibility_audit.tsv`): a full record of every taxon that tripped one of the two experimental implausibility gates (`organelle_gap_flag`, `eco_implausibility_flag` — both off by default, enable with `enable_organelle_gap_filter`/`enable_eco_implausibility_filter` in your config), including cases where the gate fired but the taxon still survived to reported output. This is the place to look if a call seems ecologically odd and you want to see exactly why — or to spot a genuinely interesting, ecologically/temporally unusual finding worth a second look (a real range extension or a genuinely novel discovery reads as "flagged, but not suppressed," never silently dropped).
+
+#### 13.2.7 Should you run this by default?
+
+**Recommended: yes, for any site where you know at least an approximate origin.** Since `--point`/`--precision` removes the need to hand-compute a bounding box, and the built-in offline database means it works even with no network access, there's little practical cost to running `fillet plausibility` as a routine first step before classification, rather than reserving it for flagship samples only. It never removes a taxon from your output on its own — worst case, a run with no useful data for your site/region just leaves every taxon at neutral weight, identical to not running it at all. The main exception: if you deliberately want a "blind" classification uninfluenced by external ecological priors (e.g. for a specific novel-discovery-focused analysis, or to reproduce results from before this feature existed), skip `--regional-taxa` entirely — nothing else in the pipeline requires it.
+
+**Manual TSV creation**: If you'd rather not run any query at all, the TSV can be created by hand. Required columns are `name` (NCBI scientific name) and `weight` (1.25 for confirmed, 0.75 for unlikely, 1.0 for neutral). See `examples/plausibility_taxa.tsv` for a template.
 
 ---
 

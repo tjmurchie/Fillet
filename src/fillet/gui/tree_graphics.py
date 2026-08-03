@@ -153,6 +153,36 @@ class _LayoutNode:
             _by_s = m.get("by_sample") or {}
             _eco = any(bool((sm or {}).get("eco_support")) for sm in _by_s.values())
         self.eco_support: bool = _eco
+        # Graduated plausibility-gate flags (Phase 4 of the graduated-plausibility
+        # plan) -- whether either gate flagged this taxon, and the worst (lowest,
+        # most severe) weight seen across samples, so the eco badge can show a
+        # graduated warning state instead of only the binary eco_support presence
+        # badge above. Both gates default off (enable_organelle_gap_filter/
+        # enable_eco_implausibility_filter), so this flag can fire even when
+        # composite_authenticity was never actually multiplied -- it reflects
+        # what WOULD be penalized, matching plausibility_audit's own semantics.
+        _eco_impl_flag = bool(m.get("eco_implausibility_flag"))
+        _org_gap_flag = bool(m.get("organelle_gap_flag"))
+        _eco_impl_weight = float(m.get("eco_implausibility_weight") if m.get("eco_implausibility_weight") is not None else 1.0)
+        _org_gap_weight = float(m.get("organelle_gap_weight") if m.get("organelle_gap_weight") is not None else 1.0)
+        if not (_eco_impl_flag or _org_gap_flag):
+            _by_s = m.get("by_sample") or {}
+            for sm in _by_s.values():
+                sm = sm or {}
+                if bool(sm.get("eco_implausibility_flag")):
+                    _eco_impl_flag = True
+                    _eco_impl_weight = min(_eco_impl_weight, float(sm.get("eco_implausibility_weight") or 1.0))
+                if bool(sm.get("organelle_gap_flag")):
+                    _org_gap_flag = True
+                    _org_gap_weight = min(_org_gap_weight, float(sm.get("organelle_gap_weight") or 1.0))
+        self.eco_implausibility_flag: bool = _eco_impl_flag
+        self.organelle_gap_flag: bool = _org_gap_flag
+        # The single worst (lowest) weight across whichever gate(s) fired, used to
+        # scale the badge's warning intensity -- 1.0 (no-op) when neither fires.
+        self.eco_gate_weight: float = min(
+            _eco_impl_weight if _eco_impl_flag else 1.0,
+            _org_gap_weight if _org_gap_flag else 1.0,
+        )
         # Virtual (synthetic) node flags — set for the unclassified/excluded branch
         self.is_virtual_node: bool = bool(data.get("is_virtual_node"))
         self.virtual_category: str = str(data.get("virtual_category") or "")
@@ -604,6 +634,10 @@ class _NodeItem(QGraphicsEllipseItem):
         self._deconv_sensitivity: Optional[str] = layout_node.deconvolution_sensitivity
         self._conflicted_fraction: float = layout_node.direct_conflicted_fraction
         self._eco_support: bool = layout_node.eco_support
+        self._eco_gate_flagged: bool = (
+            layout_node.eco_implausibility_flag or layout_node.organelle_gap_flag
+        )
+        self._eco_gate_weight: float = layout_node.eco_gate_weight
         self._ltr_layout = ltr_layout
         self._is_virtual_node: bool = layout_node.is_virtual_node
         if self._is_virtual_node:
@@ -886,10 +920,18 @@ class _NodeItem(QGraphicsEllipseItem):
                 Qt.AlignCenter, "\U0001F9B4"  # 🦴
             )
 
-        # Ecological plausibility badge (top-right of node) — shown when eco_support=True
-        # (taxon confirmed present in the GBIF/palaeo regional-taxa list). The data was
-        # already computed and copied onto this item (self._eco_support) but had no
-        # visual representation anywhere in the GUI until this badge.
+        # Ecological plausibility badge (top-right of node) — teal globe when
+        # eco_support=True (taxon confirmed present in the GBIF/palaeo regional-taxa
+        # list), or a red globe when eco_implausibility_flag/organelle_gap_flag
+        # fired instead (Phase 4 of the graduated-plausibility plan -- these two
+        # states are mutually exclusive: the flag only fires when eco_support is
+        # confidently False, see eco_implausibility_weight's own docstring). Red
+        # intensity is scaled by eco_gate_weight -- closer to 0 (more severe
+        # penalty) draws more saturated/opaque, closer to 1.0 (near no-op, e.g.
+        # the gate fired but the enable_* flag is off so nothing was actually
+        # multiplied) draws lighter, matching plausibility_audit's own "flagged
+        # but not necessarily suppressed" semantics -- this badge is a visual
+        # pointer to check the Plausibility Audit tab, not a verdict on its own.
         if self._eco_support:
             badge_r = max(4.0, r * 0.42)
             bx = r - badge_r * 0.5
@@ -900,6 +942,22 @@ class _NodeItem(QGraphicsEllipseItem):
             font = QFont("Segoe UI", max(4, int(badge_r * 0.85)))
             painter.setFont(font)
             painter.setPen(QPen(QColor("#d5fff5")))
+            painter.drawText(
+                QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
+                Qt.AlignCenter, "\U0001F30D"  # 🌍
+            )
+        elif self._eco_gate_flagged:
+            badge_r = max(4.0, r * 0.42)
+            bx = r - badge_r * 0.5
+            by = -r + badge_r * 0.5
+            severity = max(0.0, min(1.0, 1.0 - self._eco_gate_weight))  # 0=no-op .. 1=most severe
+            flag_color = QColor(_ECO_FLAG_BADGE_COLOR).lighter(int(160 - 60 * severity))
+            painter.setBrush(QBrush(flag_color))
+            painter.setPen(QPen(QColor("#0d1117"), 0.8))
+            painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
+            font = QFont("Segoe UI", max(4, int(badge_r * 0.85)))
+            painter.setFont(font)
+            painter.setPen(QPen(QColor("#fff5f0")))
             painter.drawText(
                 QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
                 Qt.AlignCenter, "\U0001F30D"  # 🌍
@@ -1084,6 +1142,7 @@ _REVIEW_LABELS = {
 # "Node badges" section from these instead of duplicating hex literals.
 _FOSSIL_BADGE_COLOR = "#7b5ea7"       # muted purple
 _ECO_BADGE_COLOR = "#26a69a"          # teal-green
+_ECO_FLAG_BADGE_COLOR = "#e74c3c"     # red -- eco_implausibility_flag/organelle_gap_flag fired
 _DECONV_BADGE_COLOR = "#00b4d8"       # teal
 _CONFLICTED_BADGE_COLOR = "#e69f00"   # amber
 

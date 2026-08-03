@@ -3766,6 +3766,225 @@ def test_regional_prior_returns_one_for_non_matching_taxid():
     assert clf._regional_prior(h) == 1.0
 
 
+def test_regional_prior_still_reads_implausible_category_rows():
+    """2026-07-30: io.read_regional_taxa() deliberately KEEPS implausible_*-
+    category rows in its returned dict (a fix that had briefly excluded them
+    entirely was corrected same-day) -- _regional_prior() must still be able
+    to read a decoy congener's deliberately low weight and apply it as a
+    downweight, exactly the mechanism the curator's low weight value is
+    there for. This is INDEPENDENT of eco_support's boolean computation,
+    which is where the implausible_* category check now correctly lives
+    instead (see _eco_support_from_regional test below)."""
+    from fillet.io import Hit
+    tax = _make_3level_taxonomy()
+    cfg = load_config(None)
+    regional = {"9": {"weight": "0.35", "plausibility_category": "implausible_decoy_congener"}}
+    clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+    h = Hit(read_id="r1", subject_id="ref1", taxid="9",
+            bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+    assert clf._regional_prior(h) == pytest.approx(0.35)
+
+
+def _make_cervid_taxonomy():
+    """Mirrors the real WEurope Megaloceros/Rucervus/Cervus case (2026-08-02
+    live validation finding): a family-rank regional_taxa entry ("Cervidae")
+    must not boost every living descendant genus/species globally, only
+    genus-and-finer relatives."""
+    from fillet.taxonomy import Taxon, Taxonomy
+    taxa = {
+        "1":     Taxon("1",     "1",     "no rank",  "root"),
+        "2":     Taxon("2",     "1",     "class",    "Mammalia"),
+        "3":     Taxon("3",     "2",     "order",    "Artiodactyla"),
+        "4":     Taxon("4",     "3",     "family",   "Cervidae"),
+        "5":     Taxon("5",     "4",     "genus",    "Cervus"),
+        "6":     Taxon("6",     "4",     "genus",    "Rucervus"),
+        "7":     Taxon("7",     "5",     "species",  "Cervus elaphus"),
+        "8":     Taxon("8",     "6",     "species",  "Rucervus eldii"),
+    }
+    return Taxonomy(taxa)
+
+
+class TestRegionalPriorRankCap:
+    """2026-08-02: ancestor-based _regional_prior matching capped at genus
+    rank -- fixes a real, measured effect found via live WEurope validation
+    (a family-rank PBDB/GBIF fossil entry like "Cervidae" boosting an
+    unrelated Southeast Asian deer, Rucervus eldii, exactly as much as the
+    genuinely-European Cervus elaphus)."""
+
+    def test_family_rank_entry_does_not_boost_unrelated_genus_species(self):
+        from fillet.io import Hit
+        tax = _make_cervid_taxonomy()
+        cfg = load_config(None)
+        regional = {"Cervidae": {"weight": "1.25"}}
+        clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+        h = Hit(read_id="r1", subject_id="ref1", taxid="8",  # Rucervus eldii
+                bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+        assert clf._regional_prior(h) == 1.0
+
+    def test_genus_rank_entry_still_boosts_its_own_species(self):
+        from fillet.io import Hit
+        tax = _make_cervid_taxonomy()
+        cfg = load_config(None)
+        regional = {"Cervus": {"weight": "1.25"}}
+        clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+        h = Hit(read_id="r1", subject_id="ref1", taxid="7",  # Cervus elaphus
+                bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+        assert clf._regional_prior(h) == pytest.approx(1.25)
+
+    def test_species_rank_entry_still_matches_itself(self):
+        from fillet.io import Hit
+        tax = _make_cervid_taxonomy()
+        cfg = load_config(None)
+        regional = {"Cervus elaphus": {"weight": "1.25"}}
+        clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+        h = Hit(read_id="r1", subject_id="ref1", taxid="7",
+                bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+        assert clf._regional_prior(h) == pytest.approx(1.25)
+
+    def test_self_match_at_family_rank_still_works(self):
+        """A hit whose OWN taxid IS the family-rank entry (e.g. the LCA call
+        itself only resolved to "Cervidae") is a self match, not an
+        over-generalization, and must still apply the weight."""
+        from fillet.io import Hit
+        tax = _make_cervid_taxonomy()
+        cfg = load_config(None)
+        regional = {"Cervidae": {"weight": "1.25"}}
+        clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+        h = Hit(read_id="r1", subject_id="ref1", taxid="4",  # Cervidae itself
+                bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+        assert clf._regional_prior(h) == pytest.approx(1.25)
+
+    def test_order_rank_entry_does_not_boost_any_descendant(self):
+        from fillet.io import Hit
+        tax = _make_cervid_taxonomy()
+        cfg = load_config(None)
+        regional = {"Artiodactyla": {"weight": "1.25"}}
+        clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+        h = Hit(read_id="r1", subject_id="ref1", taxid="7",  # Cervus elaphus
+                bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+        assert clf._regional_prior(h) == 1.0
+
+    def test_genus_missing_from_lineage_falls_back_to_nearest_coarser_group(self):
+        """Regression guard: _make_3level_taxonomy's species sit directly
+        under family (no true genus rank in that lineage) -- _genus_ancestor()
+        already documents falling back to the nearest coarser group in this
+        case, and _regional_prior() must still honor a match on that group."""
+        from fillet.io import Hit
+        tax = _make_3level_taxonomy()
+        cfg = load_config(None)
+        regional = {"Bovidae": {"weight": "1.5"}}  # family, but no genus exists below it
+        clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+        h = Hit(read_id="r1", subject_id="ref1", taxid="9",  # Bison bison
+                bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+        assert clf._regional_prior(h) == pytest.approx(1.5)
+
+
+class TestEcoSupportFromRegional:
+    """_eco_support_from_regional() -- the shared helper both eco_support
+    computation sites use. Confirms real production behavior on the exact
+    row shape a curated plausibility.tsv produces (2026-07-30 fix)."""
+
+    def test_no_regional_taxa_is_false(self):
+        from fillet.relic_lca import _eco_support_from_regional
+        assert _eco_support_from_regional({"9", "Bison bison"}, {}) is False
+        assert _eco_support_from_regional({"9", "Bison bison"}, None) is False
+
+    def test_genuine_presence_row_is_true(self):
+        from fillet.relic_lca import _eco_support_from_regional
+        regional = {"Bison priscus": {"plausibility_category": "extant_in_region"}}
+        assert _eco_support_from_regional({"Bison priscus"}, regional) is True
+
+    def test_implausible_category_row_is_false(self):
+        """The exact real-world case: Macropus fuliginosus/Eucalyptus
+        globulus/Mammuthus primigenius are all listed with category
+        "implausible_decoy_congener"/"implausible_cross_realm_yukon" in real
+        Phase 10/11 plausibility.tsv files -- matching one of these rows must
+        NOT set eco_support=True just because the name is a dict key."""
+        from fillet.relic_lca import _eco_support_from_regional
+        regional = {"Macropus fuliginosus": {"plausibility_category": "implausible_decoy_congener"}}
+        assert _eco_support_from_regional({"Macropus fuliginosus"}, regional) is False
+
+    def test_no_category_column_defaults_to_presence(self):
+        """A minimal regional_taxa row with no plausibility_category column
+        at all (e.g. a hand-built test fixture or a simpler user-supplied
+        table) must default to confirming presence -- only an EXPLICIT
+        "implausible" category should ever suppress it."""
+        from fillet.relic_lca import _eco_support_from_regional
+        regional = {"9": {"weight": "1.5"}}
+        assert _eco_support_from_regional({"9"}, regional) is True
+
+
+def _make_species_with_subspecies_taxonomy():
+    """A: root -> family -> genus -> species (2 subspecies children).
+    Mirrors the real Alnus alnobetula / Alnus alnobetula subsp. maximowiczii
+    shape confirmed live 2026-07-30 (95.7% of Alnus alnobetula's real Yukon
+    reads are genuinely the subspecies, which alone is in the real
+    plausibility.tsv)."""
+    from fillet.taxonomy import Taxon, Taxonomy
+    taxa = {
+        "1":   Taxon("1",   "1",   "no rank", "root"),
+        "2":   Taxon("2",   "1",   "family",  "Betulaceae"),
+        "3":   Taxon("3",   "2",   "genus",   "Alnus"),
+        "4":   Taxon("4",   "3",   "species", "Alnus alnobetula"),
+        "5":   Taxon("5",   "4",   "subspecies", "Alnus alnobetula subsp. maximowiczii"),
+        "6":   Taxon("6",   "4",   "subspecies", "Alnus alnobetula subsp. alnobetula"),
+    }
+    return Taxonomy(taxa)
+
+
+class TestEcoMatchKeys:
+    """_eco_match_keys() -- the descendant-name fix (2026-07-30). Scoped to
+    species rank only, since taxonomy.descendants() is a full recursive walk
+    and a genus/family-rank taxon could have hundreds of descendants."""
+
+    def test_species_rank_adds_descendant_names(self):
+        from fillet.relic_lca import _eco_match_keys
+        tax = _make_species_with_subspecies_taxonomy()
+        base = {"4", "Alnus alnobetula"}  # what the old ancestors+self-only set looked like
+        result = _eco_match_keys("4", tax, base)
+        assert "Alnus alnobetula subsp. maximowiczii" in result
+        assert "Alnus alnobetula subsp. alnobetula" in result
+        assert base <= result  # base set is preserved, only additive
+
+    def test_real_alnus_case_end_to_end(self):
+        """The exact real production case: a plausibility.tsv listing ONLY
+        the subspecies must now confirm eco_support for the species-rank
+        call sitting one level above it."""
+        from fillet.relic_lca import _eco_match_keys, _eco_support_from_regional
+        tax = _make_species_with_subspecies_taxonomy()
+        regional = {"Alnus alnobetula subsp. maximowiczii": {"plausibility_category": "extant_in_region"}}
+        base = {"4", "Alnus alnobetula"}
+        assert _eco_support_from_regional(base, regional) is False  # old behavior: wrongly False
+        assert _eco_support_from_regional(_eco_match_keys("4", tax, base), regional) is True  # fixed
+
+    def test_non_species_rank_is_unchanged(self):
+        """A genus-rank taxon must NOT walk its (potentially huge) descendant
+        tree -- out of scope, since only species/subspecies-rank calls are
+        ever gated on eco_support to begin with."""
+        from fillet.relic_lca import _eco_match_keys
+        tax = _make_species_with_subspecies_taxonomy()
+        base = {"3", "Alnus"}
+        result = _eco_match_keys("3", tax, base)
+        assert result == base  # no descendant names added for a genus-rank taxon
+
+    def test_subspecies_rank_is_also_unchanged(self):
+        """Scoped to exactly rank == "species" -- a subspecies-rank taxon
+        (already at the bottom of this tree) gets no descendant expansion
+        either, matching the plan's precise scoping."""
+        from fillet.relic_lca import _eco_match_keys
+        tax = _make_species_with_subspecies_taxonomy()
+        base = {"5", "Alnus alnobetula subsp. maximowiczii"}
+        result = _eco_match_keys("5", tax, base)
+        assert result == base
+
+    def test_species_with_no_descendants_is_noop(self):
+        from fillet.relic_lca import _eco_match_keys
+        tax = _make_3level_taxonomy()  # "9" = Bison bison, species, no children
+        base = {"9", "Bison bison"}
+        result = _eco_match_keys("9", tax, base)
+        assert result == base
+
+
 # ---------------------------------------------------------------------------
 # RelicLCAClassifier._database_prior
 # ---------------------------------------------------------------------------
@@ -5279,6 +5498,254 @@ def test_min_direct_reads_default_is_five():
     assert "9" not in taxids, "4-read Bison should be filtered by default min_direct_reads=5"
 
 
+# ---------------------------------------------------------------------------
+# organelle_locus_clusters/organelle_read_fraction/organelle_locus_weight
+# (organelle-locus-diversity metric integration via summarize_assignments)
+# ---------------------------------------------------------------------------
+
+class TestSummarizeAssignmentsOrganelleFields:
+    """organelle_read_fraction/organelle_coverage_ratio/organelle_locus_weight
+    -- see organelle_locus.py's module docstring for the Dasycercus cristicauda
+    (FP magnet, low coverage_ratio) vs. Vombatus ursinus (true positive, high
+    coverage_ratio) real-data validation this design is built from."""
+
+    def test_no_organelle_index_defaults_to_noop(self):
+        """Omitting organelle_index (existing callers) must not change behavior at all."""
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        reads = [_ra_direct(f"d{i}", "13", "Dolphin", sstart=i * 500) for i in range(7)]
+        rows = summarize_assignments(tax, reads, config={"summary": {"min_direct_reads_for_output": 1}})
+        dolphin = next(r for r in rows if r.taxid == "13" and r.sample_id == "s1")
+        assert dolphin.organelle_read_fraction == 0.0
+        assert dolphin.organelle_coverage_ratio == 1.0
+        assert dolphin.organelle_locus_weight == 1.0
+
+    def test_non_organelle_reference_stays_noop_even_with_index(self):
+        """An index is supplied, but this taxon's reference isn't in it -- no-op."""
+        from fillet.io import OrganelleRefIndex
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        reads = [_ra_direct(f"d{i}", "13", "Dolphin", sstart=i * 500) for i in range(7)]
+        idx = OrganelleRefIndex({"SOME_OTHER_ACC": ("mito", 16000)})
+        rows = summarize_assignments(
+            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}}, organelle_index=idx,
+        )
+        dolphin = next(r for r in rows if r.taxid == "13" and r.sample_id == "s1")
+        assert dolphin.organelle_coverage_ratio == 1.0
+        assert dolphin.organelle_locus_weight == 1.0
+
+    def test_concentrated_reads_on_organelle_ref_flagged_low_weight(self):
+        """Many reads piled into ONE narrow region of a mitogenome reference --
+        far fewer distinct occupied bins than that many reads would produce
+        under uniform random placement -- the Dasycercus cristicauda signature
+        this metric was built to catch."""
+        from fillet.io import OrganelleRefIndex
+        from fillet.relic_lca import ReadAssignment
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+
+        def _ra_organelle(read_id, sstart, slen):
+            return ReadAssignment(
+                read_id=read_id, sample_id="s1",
+                assigned_taxid="13", assigned_name="Dolphin", assigned_rank="species",
+                posterior=0.9, entropy=0.0, status="assigned", reason="",
+                n_hits_raw=1, n_hits_used=1,
+                best_hit_taxid="13", best_hit_name="Dolphin",
+                best_bitscore=200.0, best_pident=99.0, best_qcov=None,
+                best_subject_id="ACC1", best_sstart=sstart, best_send=sstart + 49, best_slen=slen,
+            )
+
+        # 50 reads, all landing at the exact same start position (1 occupied
+        # bin) on a 5000bp reference (100 bins) -- uniform placement of 50
+        # reads across 100 bins would be expected to occupy ~39 distinct bins.
+        reads = [_ra_organelle(f"d{i}", 1000, 5000) for i in range(50)]
+        idx = OrganelleRefIndex({"ACC1": ("mito", 5000)})
+        rows = summarize_assignments(
+            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}}, organelle_index=idx,
+        )
+        dolphin = next(r for r in rows if r.taxid == "13" and r.sample_id == "s1")
+        assert dolphin.organelle_read_fraction == 1.0
+        assert dolphin.organelle_coverage_ratio < 0.1
+        assert dolphin.organelle_locus_weight == 0.05  # floored
+
+    def test_broadly_spread_reads_on_organelle_ref_get_high_weight(self):
+        """Reads spread across distinct bins roughly matching (or exceeding)
+        what uniform random placement of this many reads would achieve --
+        the Vombatus ursinus true-positive signature -- should score high."""
+        from fillet.io import OrganelleRefIndex
+        from fillet.relic_lca import ReadAssignment
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+
+        def _ra_organelle(read_id, sstart, slen):
+            return ReadAssignment(
+                read_id=read_id, sample_id="s1",
+                assigned_taxid="13", assigned_name="Dolphin", assigned_rank="species",
+                posterior=0.9, entropy=0.0, status="assigned", reason="",
+                n_hits_raw=1, n_hits_used=1,
+                best_hit_taxid="13", best_hit_name="Dolphin",
+                best_bitscore=200.0, best_pident=99.0, best_qcov=None,
+                best_subject_id="ACC1", best_sstart=sstart, best_send=sstart + 49, best_slen=slen,
+            )
+
+        # 100 reads, each in its own distinct 50bp bin, across a 5000bp (100-bin) reference.
+        reads = [_ra_organelle(f"d{i}", i * 50, 5000) for i in range(100)]
+        idx = OrganelleRefIndex({"ACC1": ("mito", 5000)})
+        rows = summarize_assignments(
+            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}}, organelle_index=idx,
+        )
+        dolphin = next(r for r in rows if r.taxid == "13" and r.sample_id == "s1")
+        assert dolphin.organelle_coverage_ratio > 0.9
+        assert dolphin.organelle_locus_weight > 0.9
+
+
+class TestSummarizeAssignmentsOrganelleGapFilter:
+    """organelle_gap_weight/organelle_gap_flag + the enable_organelle_gap_filter
+    config-gated composite_authenticity multiplier -- the multi-signal-gated
+    redesign, see project memory 'project_refking_mito_locus_naming_gap'."""
+
+    def _dasycercus_like_reads(self):
+        from fillet.io import OrganelleRefIndex
+        from fillet.relic_lca import ReadAssignment
+
+        def _ra_organelle(read_id, sstart, slen):
+            return ReadAssignment(
+                read_id=read_id, sample_id="s1",
+                assigned_taxid="13", assigned_name="Dolphin", assigned_rank="species",
+                posterior=0.9, entropy=0.0, status="assigned", reason="",
+                n_hits_raw=1, n_hits_used=1,
+                best_hit_taxid="13", best_hit_name="Dolphin",
+                best_bitscore=200.0, best_pident=99.0, best_qcov=None,
+                best_subject_id="ACC1", best_sstart=sstart, best_send=sstart + 49, best_slen=slen,
+            )
+        # Same concentrated-coverage signature as
+        # test_concentrated_reads_on_organelle_ref_flagged_low_weight above --
+        # species rank, 1 reference, no barcode reads -- should trip all 4 gates.
+        reads = [_ra_organelle(f"d{i}", 1000, 5000) for i in range(50)]
+        idx = OrganelleRefIndex({"ACC1": ("mito", 5000)})
+        return reads, idx
+
+    def test_gap_flag_fires_but_disabled_by_default(self):
+        """organelle_gap_flag/organelle_gap_weight populate correctly, but
+        composite_authenticity is UNCHANGED unless enable_organelle_gap_filter
+        is explicitly set -- default-off, matching every other experimental
+        gate in this project (UniWeight, entropy pullup, etc.)."""
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        reads, idx = self._dasycercus_like_reads()
+        rows_off = summarize_assignments(
+            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}}, organelle_index=idx,
+        )
+        dolphin_off = next(r for r in rows_off if r.taxid == "13" and r.sample_id == "s1")
+        assert dolphin_off.organelle_gap_flag is True
+        assert dolphin_off.organelle_gap_weight < 0.3
+
+        rows_baseline = summarize_assignments(
+            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}},
+        )
+        dolphin_baseline = next(r for r in rows_baseline if r.taxid == "13" and r.sample_id == "s1")
+        assert dolphin_off.composite_authenticity == pytest.approx(dolphin_baseline.composite_authenticity)
+
+    def test_enabling_filter_reduces_composite_authenticity_when_gate_fires(self):
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        reads, idx = self._dasycercus_like_reads()
+        cfg_off = {"summary": {"min_direct_reads_for_output": 1}}
+        cfg_on = {"summary": {"min_direct_reads_for_output": 1, "enable_organelle_gap_filter": True}}
+        rows_off = summarize_assignments(tax, reads, config=cfg_off, organelle_index=idx)
+        rows_on = summarize_assignments(tax, reads, config=cfg_on, organelle_index=idx)
+        dolphin_off = next(r for r in rows_off if r.taxid == "13" and r.sample_id == "s1")
+        dolphin_on = next(r for r in rows_on if r.taxid == "13" and r.sample_id == "s1")
+        assert dolphin_on.composite_authenticity < dolphin_off.composite_authenticity
+        assert dolphin_on.composite_authenticity == pytest.approx(
+            dolphin_off.composite_authenticity * dolphin_off.organelle_gap_weight
+        )
+
+    def test_enabling_filter_is_noop_when_gate_does_not_fire(self):
+        """Filter enabled, but no organelle_index supplied at all -- gap_flag
+        stays False, composite_authenticity must be untouched."""
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        reads = [_ra_direct(f"d{i}", "13", "Dolphin", sstart=i * 500) for i in range(7)]
+        cfg_off = {"summary": {"min_direct_reads_for_output": 1}}
+        cfg_on = {"summary": {"min_direct_reads_for_output": 1, "enable_organelle_gap_filter": True}}
+        rows_off = summarize_assignments(tax, reads, config=cfg_off)
+        rows_on = summarize_assignments(tax, reads, config=cfg_on)
+        dolphin_off = next(r for r in rows_off if r.taxid == "13" and r.sample_id == "s1")
+        dolphin_on = next(r for r in rows_on if r.taxid == "13" and r.sample_id == "s1")
+        assert dolphin_on.organelle_gap_flag is False
+        assert dolphin_on.composite_authenticity == pytest.approx(dolphin_off.composite_authenticity)
+
+
+class TestPlausibilityAuditLog:
+    """plausibility_audit_log (Phase 4 of the graduated-plausibility plan): a full
+    record of every taxon whose organelle_gap_flag/eco_implausibility_flag fired,
+    regardless of whether the corresponding enable_* filter is on or whether the
+    taxon survives later hard filters -- the "record of what was penalized" the
+    user asked for, since both gates default off and would otherwise leave no
+    trace at all of a flagged-but-unpenalized taxon."""
+
+    def _dasycercus_like_reads(self):
+        return TestSummarizeAssignmentsOrganelleGapFilter._dasycercus_like_reads(self)
+
+    def test_audit_log_populated_when_gate_fires_even_if_disabled(self):
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        reads, idx = self._dasycercus_like_reads()
+        audit_log = []
+        summarize_assignments(
+            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}},
+            organelle_index=idx, plausibility_audit_log=audit_log,
+        )
+        entry = next(e for e in audit_log if e["taxid"] == "13" and e["sample_id"] == "s1")
+        assert entry["plausibility_category"] == "organelle_gap_flag"
+        assert entry["composite_before"] == pytest.approx(entry["composite_after"])
+        assert entry["suppressed"] is False
+
+    def test_audit_log_empty_when_gate_does_not_fire(self):
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        reads = [_ra_direct(f"d{i}", "13", "Dolphin", sstart=i * 500) for i in range(7)]
+        audit_log = []
+        summarize_assignments(
+            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}},
+            plausibility_audit_log=audit_log,
+        )
+        assert audit_log == []
+
+    def test_audit_log_composite_before_after_differ_when_enabled(self):
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        reads, idx = self._dasycercus_like_reads()
+        audit_log = []
+        cfg_on = {"summary": {"min_direct_reads_for_output": 1, "enable_organelle_gap_filter": True}}
+        summarize_assignments(
+            tax, reads, config=cfg_on, organelle_index=idx, plausibility_audit_log=audit_log,
+        )
+        entry = next(e for e in audit_log if e["taxid"] == "13" and e["sample_id"] == "s1")
+        assert entry["composite_after"] < entry["composite_before"]
+        assert entry["composite_after"] == pytest.approx(entry["composite_before"] * entry["weight"])
+
+    def test_audit_log_marks_suppressed_when_taxon_filtered_out(self):
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        reads, idx = self._dasycercus_like_reads()
+        audit_log = []
+        # A high min_composite_authenticity floor combined with the gate firing
+        # should push this taxon below the floor and remove it from output.
+        cfg = {
+            "summary": {
+                "min_direct_reads_for_output": 1,
+                "enable_organelle_gap_filter": True,
+                "min_composite_authenticity": 0.99,
+            },
+        }
+        rows = summarize_assignments(
+            tax, reads, config=cfg, organelle_index=idx, plausibility_audit_log=audit_log,
+        )
+        assert not any(r.taxid == "13" and r.sample_id == "s1" for r in rows)
+        entry = next(e for e in audit_log if e["taxid"] == "13" and e["sample_id"] == "s1")
+        assert entry["suppressed"] is True
+
+    def test_audit_log_none_by_default_is_a_noop(self):
+        """Not passing plausibility_audit_log at all must not raise or change behavior."""
+        tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+        reads, idx = self._dasycercus_like_reads()
+        rows = summarize_assignments(
+            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}}, organelle_index=idx,
+        )
+        assert any(r.taxid == "13" for r in rows)
+
+
 def test_min_direct_reads_one_disables_filter():
     """Setting min_direct_reads_for_output=1 lets through any taxon with ≥1 direct read."""
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
@@ -5451,6 +5918,45 @@ class TestBarcodeIndexLengthLoad:
         from fillet.io import BarcodeIndex
         idx = BarcodeIndex({})
         assert idx.locus_length("nope") == 0
+
+
+class TestOrganelleRefIndex:
+    """OrganelleRefIndex (io.py) -- loads the <prefix>.organelle_refs.tsv
+    sidecar written by builddb.write_organelle_ref_index(). Mirrors
+    BarcodeIndex's own load/discover contract."""
+
+    def test_load_parses_subtype_and_length(self, tmp_path):
+        from fillet.io import OrganelleRefIndex
+        tsv = tmp_path / "idx.tsv"
+        tsv.write_text("accession\tsubtype\tlength\nNC_057634.1\tmito\t17085\nNC_012345.1\tplastid\t120000\n")
+        idx = OrganelleRefIndex.load(tsv)
+        assert idx.is_organelle("NC_057634.1")
+        assert idx.subtype("NC_057634.1") == "mito"
+        assert idx.reference_length("NC_057634.1") == 17085
+        assert idx.subtype("NC_012345.1") == "plastid"
+        assert not idx.is_organelle("XM_999999.1")
+
+    def test_unknown_accession_defaults(self):
+        from fillet.io import OrganelleRefIndex
+        idx = OrganelleRefIndex({})
+        assert not idx.is_organelle("nope")
+        assert idx.subtype("nope") == ""
+        assert idx.reference_length("nope") == 0
+
+    def test_discover_finds_sidecar_alongside_prefix(self, tmp_path):
+        from fillet.io import OrganelleRefIndex
+        prefix = tmp_path / "batch_shared"
+        (tmp_path / "batch_shared.organelle_refs.tsv").write_text(
+            "accession\tsubtype\tlength\nNC_1.1\tmito\t16500\n"
+        )
+        idx = OrganelleRefIndex.discover(prefix)
+        assert idx is not None
+        assert idx.is_organelle("NC_1.1")
+
+    def test_discover_returns_none_when_missing(self, tmp_path):
+        from fillet.io import OrganelleRefIndex
+        idx = OrganelleRefIndex.discover(tmp_path / "batch_shared")
+        assert idx is None
 
 
 class TestGeneLocusIndex:
@@ -5977,3 +6483,203 @@ class TestReadAssignmentLocusReportFields:
         assert breakdown["unnamed conserved region"]["mean_weight"] == pytest.approx(0.3)
         assert breakdown["cytb"]["reads"] == 1
         assert breakdown["cytb"]["mean_weight"] == pytest.approx(0.2)
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 of the graduated-plausibility plan: taxonomic-group sampling-density
+# safeguard (_taxon_eco_group / _eco_coverage_sufficient / coverage_density
+# threading through summarize_assignments()'s eco_checked computation).
+# ---------------------------------------------------------------------------
+
+def _make_finer_group_taxonomy():
+    """Real NCBI anchor taxids down to a mammal/bird/fish/reptile/insect/
+    amphibian species, plus one animal with no finer-group anchor at all.
+    examples/synthetic/taxonomy.tsv (used elsewhere in this file) assigns its
+    own row-number taxids to everything, so it can't exercise real anchor-ID
+    matching -- this mirrors _make_kingdom_taxonomy_with_viruses()'s pattern
+    instead."""
+    from fillet.taxonomy import Taxon, Taxonomy
+    taxa = {
+        "1":     Taxon("1",     "1",     "no rank",      "root"),
+        "2759":  Taxon("2759",  "1",     "superkingdom", "Eukaryota"),
+        "33208": Taxon("33208", "2759",  "kingdom",      "Metazoa"),
+        "40674": Taxon("40674", "33208", "class",        "Mammalia"),
+        "8782":  Taxon("8782",  "33208", "class",        "Aves"),
+        "7898":  Taxon("7898",  "33208", "class",        "Actinopterygii"),
+        "8457":  Taxon("8457",  "33208", "class",        "Sauropsida"),
+        "50557": Taxon("50557", "33208", "order",        "Insecta"),
+        "8292":  Taxon("8292",  "33208", "class",        "Amphibia"),
+        "900":   Taxon("900",   "40674", "species",      "FakeMammal sp."),
+        "901":   Taxon("901",   "8782",  "species",      "FakeBird sp."),
+        "902":   Taxon("902",   "7898",  "species",      "FakeFish sp."),
+        "903":   Taxon("903",   "8457",  "species",      "FakeReptile sp."),
+        "904":   Taxon("904",   "50557", "species",      "FakeInsect sp."),
+        "905":   Taxon("905",   "8292",  "species",      "FakeAmphibian sp."),
+        "906":   Taxon("906",   "33208", "species",      "FakeOtherAnimal sp."),
+    }
+    return Taxonomy(taxa)
+
+
+class TestTaxonEcoGroup:
+    def test_mammal_returns_mammals(self):
+        from fillet.relic_lca import _taxon_eco_group
+        tax = _make_finer_group_taxonomy()
+        assert _taxon_eco_group("900", tax) == "mammals"
+
+    def test_bird_returns_birds(self):
+        from fillet.relic_lca import _taxon_eco_group
+        tax = _make_finer_group_taxonomy()
+        assert _taxon_eco_group("901", tax) == "birds"
+
+    def test_fish_returns_fish(self):
+        from fillet.relic_lca import _taxon_eco_group
+        tax = _make_finer_group_taxonomy()
+        assert _taxon_eco_group("902", tax) == "fish"
+
+    def test_non_avian_reptile_returns_reptiles_not_birds(self):
+        """Sauropsida includes birds taxonomically -- confirms Aves is
+        checked first so a real non-avian reptile isn't mis-bucketed as
+        'birds' just because Sauropsida is the closest NCBI-real anchor
+        available for 'reptiles'."""
+        from fillet.relic_lca import _taxon_eco_group
+        tax = _make_finer_group_taxonomy()
+        assert _taxon_eco_group("903", tax) == "reptiles"
+
+    def test_insect_returns_insects(self):
+        from fillet.relic_lca import _taxon_eco_group
+        tax = _make_finer_group_taxonomy()
+        assert _taxon_eco_group("904", tax) == "insects"
+
+    def test_amphibian_returns_amphibians(self):
+        from fillet.relic_lca import _taxon_eco_group
+        tax = _make_finer_group_taxonomy()
+        assert _taxon_eco_group("905", tax) == "amphibians"
+
+    def test_other_animal_falls_back_to_kingdom(self):
+        """No finer-group anchor matches (e.g. another invertebrate phylum)
+        -- falls back to _taxon_kingdom()'s broad 'animals'."""
+        from fillet.relic_lca import _taxon_eco_group
+        tax = _make_finer_group_taxonomy()
+        assert _taxon_eco_group("906", tax) == "animals"
+
+
+class TestEcoCoverageSufficient:
+    """Thresholds calibrated 2026-07-31 against a real live GBIF query
+    (central Yukon/Klondike bbox, native/tier-1 scale) -- see
+    relic_lca.py's _ECO_COVERAGE_MIN_SPECIES/_ECO_COVERAGE_MIN_OCCURRENCES
+    comment for the full real (n_species, total_occurrence_count) numbers
+    this was calibrated against."""
+
+    def test_empty_coverage_density_is_insufficient(self):
+        from fillet.relic_lca import _eco_coverage_sufficient
+        assert _eco_coverage_sufficient("mammals", {}) is False
+        assert _eco_coverage_sufficient("mammals", None) is False
+
+    def test_group_never_queried_is_insufficient(self):
+        from fillet.relic_lca import _eco_coverage_sufficient
+        density = {"birds": {"n_species": 209.0, "total_occurrence_count": 42763.0}}
+        assert _eco_coverage_sufficient("fish", density) is False
+
+    def test_dense_group_is_sufficient(self):
+        from fillet.relic_lca import _eco_coverage_sufficient
+        density = {"mammals": {"n_species": 61.0, "total_occurrence_count": 2594.0}}
+        assert _eco_coverage_sufficient("mammals", density) is True
+
+    def test_thin_group_is_insufficient(self):
+        """Real Yukon calibration: amphibians (1 species, 25 occurrences)
+        cleared neither bar."""
+        from fillet.relic_lca import _eco_coverage_sufficient
+        density = {"amphibians": {"n_species": 1.0, "total_occurrence_count": 25.0}}
+        assert _eco_coverage_sufficient("amphibians", density) is False
+
+    def test_zero_occurrences_is_insufficient(self):
+        """Real Yukon calibration: fish/reptiles returned (0, 0) -- genuine
+        high-latitude biological scarcity as much as a sampling gap, but the
+        safe outcome (treat as unchecked) is the same either way."""
+        from fillet.relic_lca import _eco_coverage_sufficient
+        density = {"fish": {"n_species": 0.0, "total_occurrence_count": 0.0}}
+        assert _eco_coverage_sufficient("fish", density) is False
+
+    def test_falls_back_to_coarser_group_present_in_density(self):
+        """A run scoped to taxa_groups=["vertebrates"] (one broad query)
+        still carries real density information for a fish taxid, filed
+        under the coarser key."""
+        from fillet.relic_lca import _eco_coverage_sufficient
+        density = {"vertebrates": {"n_species": 400.0, "total_occurrence_count": 90000.0}}
+        assert _eco_coverage_sufficient("fish", density) is True
+
+    def test_many_species_but_few_occurrences_can_still_fail(self):
+        """Requiring BOTH bars catches a species-rich-but-shallow group --
+        e.g. an insect count inflated by natural diversity but barely
+        sampled per-species (the real, non-obvious risk this project's own
+        Yukon calibration run flagged for insects, even though insects
+        happened to clear both bars there)."""
+        from fillet.relic_lca import _eco_coverage_sufficient
+        density = {"insects": {"n_species": 500.0, "total_occurrence_count": 100.0}}
+        assert _eco_coverage_sufficient("insects", density) is False
+
+
+class TestSummarizeAssignmentsCoverageDensity:
+    """coverage_density (Phase 5): extends eco_checked from a blunt
+    kingdom-only boolean into a real per-group sufficiency signal, so
+    eco_implausibility_flag can't fire off an absence from a chronically
+    undersampled group."""
+
+    def _mammal_reads_and_taxonomy(self):
+        tax = _make_finer_group_taxonomy()
+        reads = [_ra_direct(f"m{i}", "900", "FakeMammal sp.", sstart=i * 500) for i in range(5)]
+        return tax, reads
+
+    def test_baseline_flag_fires_without_coverage_density(self):
+        """Regression guard: omitting coverage_density entirely must behave
+        exactly as before Phase 5 -- kingdom-only eco_checked."""
+        tax, reads = self._mammal_reads_and_taxonomy()
+        regional = {"SomeOtherTaxon": {"plausibility_category": "extant_in_region"}}
+        cfg = {"summary": {"min_direct_reads_for_output": 1, "min_cumulative_reads_for_confident_call": 1}}
+        rows = summarize_assignments(tax, reads, config=cfg, regional_taxa=regional)
+        row = next(r for r in rows if r.taxid == "900")
+        assert row.eco_implausibility_flag is True
+
+    def test_flag_suppressed_when_group_coverage_too_thin(self):
+        """mammals density below the calibrated threshold -> eco_checked
+        becomes False -> the gate can't fire, even though eco_support is
+        still False for this taxon."""
+        tax, reads = self._mammal_reads_and_taxonomy()
+        regional = {"SomeOtherTaxon": {"plausibility_category": "extant_in_region"}}
+        cfg = {"summary": {"min_direct_reads_for_output": 1, "min_cumulative_reads_for_confident_call": 1}}
+        thin_density = {"mammals": {"n_species": 1.0, "total_occurrence_count": 25.0}}
+        rows = summarize_assignments(
+            tax, reads, config=cfg, regional_taxa=regional, coverage_density=thin_density,
+        )
+        row = next(r for r in rows if r.taxid == "900")
+        assert row.eco_implausibility_flag is False
+
+    def test_flag_still_fires_when_group_coverage_is_dense(self):
+        """A dense coverage_density entry for mammals must NOT change
+        anything -- the gate should still fire exactly as the kingdom-only
+        baseline does."""
+        tax, reads = self._mammal_reads_and_taxonomy()
+        regional = {"SomeOtherTaxon": {"plausibility_category": "extant_in_region"}}
+        cfg = {"summary": {"min_direct_reads_for_output": 1, "min_cumulative_reads_for_confident_call": 1}}
+        dense_density = {"mammals": {"n_species": 61.0, "total_occurrence_count": 2594.0}}
+        rows = summarize_assignments(
+            tax, reads, config=cfg, regional_taxa=regional, coverage_density=dense_density,
+        )
+        row = next(r for r in rows if r.taxid == "900")
+        assert row.eco_implausibility_flag is True
+
+    def test_group_never_queried_in_density_dict_also_suppresses(self):
+        """coverage_density supplied (a real Phase 5 companion file exists)
+        but this taxon's group was never actually queried by that
+        generate_plausibility() run (e.g. taxa_groups=["birds"] only) --
+        must be treated as insufficient, not permissive: an unqueried group
+        carries even less information than a queried-but-thin one."""
+        tax, reads = self._mammal_reads_and_taxonomy()
+        regional = {"SomeOtherTaxon": {"plausibility_category": "extant_in_region"}}
+        cfg = {"summary": {"min_direct_reads_for_output": 1, "min_cumulative_reads_for_confident_call": 1}}
+        birds_only_density = {"birds": {"n_species": 209.0, "total_occurrence_count": 42763.0}}
+        rows = summarize_assignments(
+            tax, reads, config=cfg, regional_taxa=regional, coverage_density=birds_only_density,
+        )
+        row = next(r for r in rows if r.taxid == "900")
+        assert row.eco_implausibility_flag is False

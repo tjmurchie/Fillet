@@ -33,7 +33,7 @@ import zipfile
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from .relic_lca import ReadAssignment, TaxonSummary, compute_damage_pattern
 from .taxonomy import Taxonomy
@@ -580,6 +580,14 @@ def write_viewer_sqlite(
             # the upstream and-expression short-circuits on an empty collection)
             "direct_conflicted_fraction": float(getattr(s, "direct_conflicted_fraction", 0.0)),
             "eco_support": bool(getattr(s, "eco_support", False)),
+            # Graduated plausibility-gate fields (Phase 4 of the graduated-plausibility
+            # plan) -- previously computed on every TaxonSummary row but never persisted
+            # here at all, so the GUI's eco badge could only ever show binary
+            # eco_support, never the graduated weight/flag from either gate.
+            "eco_implausibility_weight": getattr(s, "eco_implausibility_weight", 1.0),
+            "eco_implausibility_flag": bool(getattr(s, "eco_implausibility_flag", False)),
+            "organelle_gap_weight": getattr(s, "organelle_gap_weight", 1.0),
+            "organelle_gap_flag": bool(getattr(s, "organelle_gap_flag", False)),
             "pal_support": bool(getattr(s, "pal_support", False)),
             "fos_support": bool(getattr(s, "fos_support", False)),
             "fos_evidence_text": str(getattr(s, "fos_evidence_text", "") or ""),
@@ -2574,6 +2582,108 @@ def write_filter_removals(
             [(r["sample_id"], r["taxid"], r["filter_name"]) for r in rows],
         )
         con.commit()
+    finally:
+        con.close()
+
+
+def write_plausibility_audit(
+    db_path: str | Path,
+    rows: "List[Dict[str, Any]]",
+) -> None:
+    """Store the full ecological-plausibility audit trail (Phase 4 of the
+    graduated-plausibility plan): one row per taxon whose organelle_gap_flag/
+    eco_implausibility_flag fired, as produced by
+    relic_lca.summarize_assignments()'s plausibility_audit_log parameter --
+    regardless of whether the corresponding enable_* gate actually multiplied
+    composite_authenticity, and regardless of whether the taxon survives any
+    later hard filter.
+
+    rows: list of {"sample_id", "taxid", "name", "plausibility_category",
+    "weight", "composite_before", "composite_after", "suppressed"}.
+
+    Distinct from filter_removals (which only represents hard removals, one
+    filter_name per taxon) -- a flagged-but-surviving, merely-downweighted
+    taxon logs nothing there today. This table is the "full record of what
+    was penalized" so a user can inspect it even when the taxon still
+    appears in reported output.
+    """
+    if not rows:
+        return
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS plausibility_audit("
+            "sample_id TEXT NOT NULL, taxid TEXT NOT NULL, name TEXT, "
+            "plausibility_category TEXT, weight REAL, "
+            "composite_before REAL, composite_after REAL, suppressed INTEGER, "
+            "PRIMARY KEY(sample_id, taxid))"
+        )
+        con.executemany(
+            "INSERT OR REPLACE INTO plausibility_audit("
+            "sample_id, taxid, name, plausibility_category, weight, "
+            "composite_before, composite_after, suppressed) VALUES(?,?,?,?,?,?,?,?)",
+            [
+                (
+                    r["sample_id"], r["taxid"], r.get("name", ""),
+                    r.get("plausibility_category", ""), r.get("weight"),
+                    r.get("composite_before"), r.get("composite_after"),
+                    1 if r.get("suppressed") else 0,
+                )
+                for r in rows
+            ],
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def read_plausibility_audit(
+    db_path: str | Path,
+    sample_id: Optional[str] = None,
+) -> "List[Dict[str, Any]]":
+    """Read the plausibility_audit table written by write_plausibility_audit().
+
+    Returns a list of {"sample_id", "taxid", "name", "plausibility_category",
+    "weight", "composite_before", "composite_after", "suppressed"} dicts
+    (suppressed as a real bool, not the raw SQLite 0/1). Returns an empty list
+    if the table doesn't exist (older .fillet files, or a run where neither
+    gap-flag ever fired) -- not an error, matching read_fate_from_sqlite's
+    graceful-degradation style for optional/newer tables.
+    """
+    db_path = Path(db_path)
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database not found: {db_path}")
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        exists = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plausibility_audit'"
+        ).fetchone()
+        if not exists:
+            return []
+        query = (
+            "SELECT sample_id, taxid, name, plausibility_category, weight, "
+            "composite_before, composite_after, suppressed FROM plausibility_audit"
+        )
+        params: tuple = ()
+        if sample_id:
+            query += " WHERE sample_id = ?"
+            params = (sample_id,)
+        query += " ORDER BY sample_id, composite_before ASC"
+        rows = con.execute(query, params).fetchall()
+        return [
+            {
+                "sample_id": r["sample_id"],
+                "taxid": r["taxid"],
+                "name": r["name"],
+                "plausibility_category": r["plausibility_category"],
+                "weight": r["weight"],
+                "composite_before": r["composite_before"],
+                "composite_after": r["composite_after"],
+                "suppressed": bool(r["suppressed"]),
+            }
+            for r in rows
+        ]
     finally:
         con.close()
 

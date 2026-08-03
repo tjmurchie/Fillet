@@ -75,6 +75,60 @@ def _multi_sample_node(by_sample, taxid="1", name="TestTaxon"):
     return {"taxid": taxid, "name": name, "metrics": metrics}
 
 
+def _row_value(panel, label: str) -> str:
+    """Find a _kv() row by its label text and return the value label's text --
+    _row()/_kv() add a plain QWidget(QHBoxLayout(label_lbl, value_lbl)) per row
+    to panel._metrics_layout with no other addressable reference."""
+    lay = panel._metrics_layout
+    for i in range(lay.count()):
+        w = lay.itemAt(i).widget()
+        if w is None or w.layout() is None:
+            continue
+        row_lay = w.layout()
+        if row_lay.count() < 2:
+            continue
+        lbl_widget = row_lay.itemAt(0).widget()
+        if lbl_widget is not None and lbl_widget.text() == f"{label}:":
+            return row_lay.itemAt(1).widget().text()
+    raise AssertionError(f"No row found with label {label!r}")
+
+
+class TestEcologicalRowGradedState:
+    """Phase 4 of the graduated-plausibility plan: the 'Ecological' row used to
+    be a plain binary checkmark/dash. It now shows a 3rd state (a warning) when
+    eco_implausibility_flag/organelle_gap_flag fired, since those cases are
+    otherwise indistinguishable from 'no ecological data at all'."""
+
+    def _node_with_metrics(self, metrics):
+        return {"taxid": "1", "name": "TestTaxon", "metrics": {**metrics, "by_sample": {}}}
+
+    def test_eco_support_true_shows_checkmark(self):
+        panel = AuthenticationPanel()
+        panel.load_node(self._node_with_metrics({"eco_support": True}))
+        assert _row_value(panel, "Ecological") == "✓"
+
+    def test_no_data_shows_dash(self):
+        panel = AuthenticationPanel()
+        panel.load_node(self._node_with_metrics({}))
+        assert _row_value(panel, "Ecological") == "—"
+
+    def test_eco_implausibility_flag_shows_warning(self):
+        panel = AuthenticationPanel()
+        panel.load_node(self._node_with_metrics({
+            "eco_support": False, "eco_implausibility_flag": True,
+            "eco_implausibility_weight": 0.5,
+        }))
+        assert _row_value(panel, "Ecological") == "⚠"
+
+    def test_organelle_gap_flag_shows_warning(self):
+        panel = AuthenticationPanel()
+        panel.load_node(self._node_with_metrics({
+            "eco_support": False, "organelle_gap_flag": True,
+            "organelle_gap_weight": 0.19,
+        }))
+        assert _row_value(panel, "Ecological") == "⚠"
+
+
 class TestAuthScatterPerSampleTerminusCT:
     """2026-07-23 audit finding: a damaged, well-covered taxon (Tier 2, real 5'
     C->T damage curve) was plotted in the "Modern/contaminant?" zone of the

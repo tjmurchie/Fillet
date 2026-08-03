@@ -192,6 +192,15 @@ class TestAnalysisPanelForwardsLoadingSignals:
         panel._simulation_panel.load_started.emit()
         assert seen == ["simulation"]
 
+    def test_plausibility_audit_child_load_finished_forwarded(self):
+        panel = AnalysisPanel()
+        if panel._plausibility_audit_panel is None:
+            pytest.skip("PlausibilityAuditPanel unavailable in this environment")
+        seen = []
+        panel.load_finished.connect(lambda: seen.append("plausibility_audit"))
+        panel._plausibility_audit_panel.load_finished.emit()
+        assert seen == ["plausibility_audit"]
+
 
 class TestBuildExportRowsIncludesPerSampleDamage:
     """2026-07-23: the exported CSV only ever carried ONE taxon-level

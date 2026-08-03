@@ -373,9 +373,22 @@ class AuthenticationPanel(QWidget):
              "Fraction of reads in blank/negative controls (higher = potential contamination)")
 
         _hdr("Multi-Proxy Support")
-        _row("Ecological",
-             "✓" if m.get("eco_support") else "—",
-             "Regional species list supports presence of this taxon (FlyGuide/Spinner)")
+        _eco_impl_flag = bool(m.get("eco_implausibility_flag"))
+        _org_gap_flag = bool(m.get("organelle_gap_flag"))
+        if m.get("eco_support"):
+            _eco_val, _eco_tip = "✓", "Regional species list supports presence of this taxon (FlyGuide/Spinner)"
+        elif _eco_impl_flag or _org_gap_flag:
+            _eco_w = m.get("eco_implausibility_weight") if _eco_impl_flag else m.get("organelle_gap_weight")
+            _gate_name = "eco_implausibility_flag" if _eco_impl_flag else "organelle_gap_flag"
+            _eco_val = "⚠"
+            _eco_tip = (
+                f"Flagged by {_gate_name} (weight={float(_eco_w):.3f} if applied) -- not necessarily "
+                "suppressed, since both plausibility gates default off. See the Plausibility Audit tab "
+                "for the full record."
+            )
+        else:
+            _eco_val, _eco_tip = "—", "Regional species list supports presence of this taxon (FlyGuide/Spinner)"
+        _row("Ecological", _eco_val, _eco_tip)
         _row("Palynological",
              "✓" if m.get("pal_support") else "—",
              "Pollen/spore record from same site supports this taxon")

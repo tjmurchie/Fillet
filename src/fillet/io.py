@@ -13,6 +13,20 @@ def open_text(path: str | Path):
     return gzip.open(path, "rt", encoding="utf-8", errors="replace") if path.endswith(".gz") else open(path, "r", encoding="utf-8", errors="replace")
 
 
+def _bare_accession(subject_id: str) -> str:
+    """Return the bare accession from a hit's subject id.
+
+    LAST/BLAST subject names carry the ``>accession|taxid:NNN`` header suffix
+    written when the reference DB is built. ``BarcodeIndex``, ``OrganelleRefIndex``,
+    and the uniqueness index are all keyed by the bare accession, so the suffix
+    MUST be stripped before any exact-match lookup against them — otherwise every
+    lookup misses and the associated weight silently falls back to its 1.0
+    default. Lives here (not in relic_lca.py or organelle_locus.py) so every
+    caller across modules shares one definition and can't drift apart.
+    """
+    return subject_id.split("|taxid:", 1)[0] if "|taxid:" in subject_id else subject_id
+
+
 @dataclass
 class Hit:
     read_id: str
@@ -680,6 +694,25 @@ def read_regional_taxa(path: str | Path | None) -> Dict[str, Dict[str, str]]:
 
     Columns: taxid or scientific_name/name, status/presence, habitat, weight, notes.
     Keys are duplicated by taxid and scientific name so either can match.
+
+    IMPORTANT: rows whose ``plausibility_category`` starts with "implausible"
+    (e.g. "implausible_decoy_congener", a curator's deliberate flag for a known
+    confusor/decoy taxon) are KEPT here, not filtered out -- this dict has two
+    independent consumers with OPPOSITE needs for exactly these rows:
+    - RelicLCAClassifier._regional_prior() (relic_lca.py) reads each matched
+      row's numeric ``weight`` directly and applies it as a continuous per-hit
+      score multiplier (``score *= weight ** w_regional``) -- an implausible
+      row's deliberately LOW weight (e.g. 0.30-0.40) IS the intended downweight
+      signal here, so it must stay in this dict for that mechanism to work.
+    - summarize_assignments()'s boolean ``eco_support`` flag (relic_lca.py)
+      must NOT treat an implausible_* row as evidence of regional presence --
+      that check belongs at eco_support's own computation site (it inspects
+      the matched row's plausibility_category itself), not here. A 2026-07-30
+      fix mistakenly filtered these rows out of this function entirely, which
+      silently broke _regional_prior()'s downweighting for every decoy
+      congener (confirmed: Macropus fuliginosus/Eucalyptus globulus/Mammuthus
+      primigenius in Australia-megafauna-45kya/Metadata/plausibility.tsv) --
+      corrected same-day once found.
     """
     if not path:
         return {}
@@ -904,6 +937,63 @@ class BarcodeIndex:
     def discover(cls, shared_db_prefix: Path) -> Optional["BarcodeIndex"]:
         """Auto-discover the barcode index alongside a LAST DB prefix."""
         tsv = shared_db_prefix.parent / (shared_db_prefix.name + ".barcode_index.tsv")
+        if tsv.exists():
+            return cls.load(tsv)
+        return None
+
+
+class OrganelleRefIndex:
+    """Maps reference accessions to organelle subtype (mito/plastid) and length.
+
+    Built at DB build time by ``write_organelle_ref_index()`` in ``builddb.py``,
+    mirroring ``BarcodeIndex`` exactly but for the RefKing Tier-1 organelle
+    classification (``classify_sequence_tier()``) rather than the narrower
+    named-barcode-marker classification. Used by ``organelle_locus.py`` to
+    identify which of a taxon's supporting reference accessions are whole
+    mitochondrial/plastid genomes, so their hit coordinates can be checked for
+    genuine multi-locus diversity rather than assumed independent just because
+    they cover a lot of the reference's raw length.
+    """
+
+    def __init__(self, organelle_map: Dict[str, Tuple[str, int]]):
+        # accession → (subtype, reference_length); only organelle-tier sequences are in the dict.
+        self._organelle: Dict[str, Tuple[str, int]] = organelle_map
+
+    def is_organelle(self, accession: str) -> bool:
+        return accession in self._organelle
+
+    def subtype(self, accession: str) -> str:
+        return self._organelle.get(accession, ("", 0))[0]
+
+    def reference_length(self, accession: str) -> int:
+        return self._organelle.get(accession, ("", 0))[1]
+
+    @classmethod
+    def load(cls, tsv_path: Path) -> "OrganelleRefIndex":
+        organelle: Dict[str, Tuple[str, int]] = {}
+        with open(tsv_path, "r", encoding="utf-8") as fh:
+            header = fh.readline()
+            for line in fh:
+                if not line.strip():
+                    continue
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 3:
+                    continue
+                acc, subtype = parts[0], parts[1]
+                length = 0
+                if len(parts) >= 3:
+                    try:
+                        length = int(parts[2])
+                    except ValueError:
+                        length = 0
+                if subtype:
+                    organelle[acc] = (subtype, length)
+        return cls(organelle)
+
+    @classmethod
+    def discover(cls, shared_db_prefix: Path) -> Optional["OrganelleRefIndex"]:
+        """Auto-discover the organelle-ref index alongside a LAST DB prefix."""
+        tsv = shared_db_prefix.parent / (shared_db_prefix.name + ".organelle_refs.tsv")
         if tsv.exists():
             return cls.load(tsv)
         return None

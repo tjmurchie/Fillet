@@ -3,18 +3,42 @@
 Queries FlyGuide (GBIF live + palaeo sources) to build a taxon plausibility TSV
 compatible with Fillet's ``--regional-taxa`` / ``read_regional_taxa()`` system.
 
-The generated TSV assigns plausibility weights per taxon:
-  - Known present (GBIF extant observation or fossil record in region+period): 1.25
-  - Not in the GBIF/palaeo lists: omitted → relic_lca returns 1.0 (neutral) by default
+The generated TSV assigns plausibility weights per taxon via THREE concentric
+geographic tiers, not one — a taxon found just outside the site's native region
+reads as "found nearby, mildly discounted" rather than being indistinguishable
+from "found on the other side of the world" (previously both cases simply fell
+out of the table and read as fully neutral):
+
+  - Tier 1 (native, today's age-scaled bbox):                weight 1.25
+  - Tier 2 (regional buffer, native × tier2_scale_multiplier): weight 0.875
+  - Tier 3 (continental, native × tier3_scale_multiplier):     weight 0.55
+  - Not found in any tier: omitted → relic_lca returns 1.0 (neutral) by default
+
+A taxon found in more than one tier keeps its BEST (smallest/native) tier's
+weight, never the weaker one.
+
+LIMITATION (real, not glossed over): this is a coarse, bbox-based
+approximation, not true point-distance decay — a taxon found 5 km outside
+Tier 1's box gets the same Tier 2 weight as one found at Tier 2's own far
+edge, hundreds of km away. True point-distance scoring would need
+FlyGuide's ``gbif_query.py`` to expose individual occurrence coordinates,
+which it currently doesn't (only aggregated species-level presence/count
+per query) — a possible future cross-repo project, not attempted here. Nor
+does this distinguish "confirmed absent" from "never sampled here" — a
+real, undersampled species in a poorly-GBIF-covered region reads the same
+as a genuinely implausible one at every tier.
 
 ``eco_support`` in TaxonSummary is True when the taxon (or an ancestor) appears in
-the regional_taxa dict, so GUI/CLI can flag unconfirmed taxa with a ``?`` badge.
+the regional_taxa dict at ANY tier, so GUI/CLI can flag unconfirmed taxa with a
+``?`` badge; the graduated weight itself only affects the separate continuous
+per-hit ``_regional_prior()`` multiplier in relic_lca.py.
 
 Geographic scope is automatically expanded based on sample age:
   Holocene  (<12 ka)   → 1× bbox
   Pleistocene (12–2600 ka) → 2× bbox
   Pliocene  (2.6–5.3 Ma)  → 3× bbox
   Cenozoic  (>5.3 Ma)     → 5× bbox
+(Tiers 2/3 multiply further on top of this age-based scale.)
 
 Usage:
   from fillet.plausibility import generate_plausibility, PlausibilityConfig
@@ -76,19 +100,106 @@ def expand_bbox(
 ) -> Tuple[float, float, float, float]:
     """Expand *bbox* by *scale* around its centre.
 
-    ``bbox`` is (min_lon, min_lat, max_lon, max_lat).  The result is clamped to
-    ±180° longitude and ±90° latitude.
+    ``bbox`` is (min_lon, min_lat, max_lon, max_lat). Latitude is clamped to ±90°.
+
+    Longitude correctly handles the antimeridian-wraparound convention used elsewhere in
+    this module (``min_lon > max_lon`` signals a box that crosses ±180°, e.g. a real
+    Beringia/western-Alaska-to-eastern-Siberia site -- see ``_lon_center()``'s docstring;
+    also produced by ``point_to_bbox()`` for a --point site close enough to the dateline).
+    A naive ``(min_lon + max_lon) / 2`` center and a plain ``max(-180, ...)``/
+    ``min(180, ...)`` clamp both silently corrupt a wraparound box (confirmed directly,
+    2026-08-02: the fix was needed after point_to_bbox() started producing real
+    wraparound boxes and this function's un-fixed clamping discarded half of them) --
+    this uses ``_lon_center()`` for the true midpoint and re-derives the wraparound
+    convention on the OUTPUT box too, since expanding a box that already straddles the
+    dateline (or expanding one far enough that it newly does) both need the same handling.
     """
     min_lon, min_lat, max_lon, max_lat = bbox
-    cx = (min_lon + max_lon) / 2.0
+    cx = _lon_center(min_lon, max_lon)
     cy = (min_lat + max_lat) / 2.0
-    half_lon = (max_lon - min_lon) / 2.0 * scale
+    lon_width = (180.0 - min_lon) + (max_lon + 180.0) if min_lon > max_lon else (max_lon - min_lon)
+    half_lon = lon_width / 2.0 * scale
     half_lat = (max_lat - min_lat) / 2.0 * scale
-    new_min_lon = max(-180.0, cx - half_lon)
-    new_max_lon = min(180.0, cx + half_lon)
     new_min_lat = max(-90.0, cy - half_lat)
     new_max_lat = min(90.0, cy + half_lat)
+    if half_lon >= 180.0:
+        return (-180.0, new_min_lat, 180.0, new_max_lat)
+    raw_min_lon = cx - half_lon
+    raw_max_lon = cx + half_lon
+    if raw_min_lon < -180.0 or raw_max_lon > 180.0:
+        new_min_lon = raw_min_lon + 360.0 if raw_min_lon < -180.0 else raw_min_lon
+        new_max_lon = raw_max_lon - 360.0 if raw_max_lon > 180.0 else raw_max_lon
+    else:
+        new_min_lon = raw_min_lon
+        new_max_lon = raw_max_lon
     return (new_min_lon, new_min_lat, new_max_lon, new_max_lat)
+
+
+# Named precision presets for --point's search radius (km) -- how well is the sample
+# origin actually known, from an exact GPS-logged point to only a general area. See
+# FILLET_MANUAL.md's "Ecological plausibility" section for the full explanation of when
+# to use which.
+POINT_PRECISION_RADIUS_KM: Dict[str, float] = {
+    "precise": 5.0,
+    "site": 25.0,
+    "local": 100.0,
+    "region": 300.0,
+}
+
+_KM_PER_DEGREE_LAT = 111.32  # WGS84 mean; good enough at this bbox-approximation precision
+
+
+def point_to_bbox(
+    lat: float, lon: float, radius_km: float,
+) -> Tuple[float, float, float, float]:
+    """Convert a single WGS84 point + a radius (km) into a (min_lon, min_lat, max_lon,
+    max_lat) bbox centred on that point -- the native-tier search box for --point/
+    --precision input, before any of generate_plausibility()'s own age-based/3-tier
+    scaling is applied on top (this function only handles the "convenience" step of
+    turning one coordinate into a box; every downstream scaling behaves identically to a
+    hand-specified --bbox).
+
+    Longitude degrees shrink toward the poles (a degree of longitude at 60°N covers half
+    the ground distance it does at the equator) -- accounted for via cos(lat), so the
+    resulting box is a real *radius_km* in both directions, not a plain degree-offset
+    square that would be needlessly wide at high latitude or too narrow near the equator.
+
+    Antimeridian handling (real, not a corner case for this project -- Beringia/Yukon
+    sites can sit close enough to the dateline for a "region"-precision 300km radius to
+    cross it): a naive ``max(-180, ...)``/``min(180, ...)`` clamp would silently drop the
+    wrapped-around half of the box (confirmed directly: a lon=179.5 point with a 300km
+    radius clamped to a box that does NOT cover lon=-179.7, only ~30km away in real
+    distance). Instead, when the box would cross +-180 deg, this returns it in the SAME
+    ``min_lon > max_lon`` wraparound convention already established elsewhere in this
+    module (see ``_lon_center()``'s "beringia": (150, 55, -140, 75) example) -- callers
+    that don't already handle that convention (a plain ``min_lon <= lon <= max_lon``
+    check) will need updating; ``_query_builtin_db()``'s tier-matching handles it.
+    """
+    if not (-90.0 <= lat <= 90.0):
+        raise ValueError(f"lat must be in [-90, 90], got {lat}")
+    if not (-180.0 <= lon <= 180.0):
+        raise ValueError(f"lon must be in [-180, 180], got {lon}")
+    if radius_km <= 0:
+        raise ValueError(f"radius_km must be positive, got {radius_km}")
+    lat_delta = radius_km / _KM_PER_DEGREE_LAT
+    cos_lat = max(math.cos(math.radians(lat)), 1e-6)  # avoid a divide-by-zero at the poles
+    lon_delta = radius_km / (_KM_PER_DEGREE_LAT * cos_lat)
+    min_lat = max(-90.0, lat - lat_delta)
+    max_lat = min(90.0, lat + lat_delta)
+    if lon_delta >= 180.0:
+        # Near a pole, cos(lat) shrinks toward 0 and lon_delta can balloon past a full
+        # circle of longitude -- the box genuinely covers every longitude, not just a
+        # wrapped-around pair of ranges.
+        return (-180.0, min_lat, 180.0, max_lat)
+    raw_min_lon = lon - lon_delta
+    raw_max_lon = lon + lon_delta
+    if raw_min_lon < -180.0 or raw_max_lon > 180.0:
+        # Crosses the antimeridian -- wrap into the min_lon > max_lon convention instead
+        # of clamping (which would silently discard the wrapped-around half of the box).
+        min_lon = raw_min_lon + 360.0 if raw_min_lon < -180.0 else raw_min_lon
+        max_lon = raw_max_lon - 360.0 if raw_max_lon > 180.0 else raw_max_lon
+        return (min_lon, min_lat, max_lon, max_lat)
+    return (raw_min_lon, min_lat, raw_max_lon, max_lat)
 
 
 def _bbox_to_region_name(bbox: Tuple[float, float, float, float]) -> str:
@@ -129,6 +240,44 @@ def _bbox_to_region_name(bbox: Tuple[float, float, float, float]) -> str:
             best_dist = dist
             best_name = name
     return best_name
+
+
+_REGION_PARENT: Dict[str, str] = {
+    "beringia": "holarctic",
+    "greenland": "north_america",
+    "north_america": "holarctic",
+    "south_america": "global",
+    "europe": "eurasia",
+    "middle_east": "eurasia",
+    "eurasia": "holarctic",
+    "east_africa": "africa",
+    "africa": "global",
+    "east_asia": "asia",
+    "south_asia": "asia",
+    "southeast_asia": "asia",
+    "central_asia": "asia",
+    "asia": "eurasia",
+    "australia": "global",
+    "new_zealand": "global",
+    "holarctic": "global",
+    "global": "global",
+}
+
+
+def _broaden_region(name: str) -> str:
+    """One step up ``_REGION_PARENT``'s hierarchy ("global" broadens to itself).
+
+    Used for Tier 2/3 palaeo queries: ``_bbox_to_region_name`` picks the
+    closest named region by its CENTER, which growing a bbox symmetrically
+    around that same center never moves — re-running it against a wider
+    tier's bbox would otherwise always resolve to the identical region and
+    give zero gradation for the palaeo side (unlike GBIF's bbox-based query,
+    where a wider bbox genuinely returns more occurrences on its own). This
+    explicitly broadens to a bigger named container region instead, one
+    level per tier, using the same named-region vocabulary already defined
+    above.
+    """
+    return _REGION_PARENT.get(name, "global")
 
 
 def _lon_center(min_lon: float, max_lon: float) -> float:
@@ -178,12 +327,41 @@ class PlausibilityConfig:
     cache_dir:
         Directory for GBIF/palaeo caching.  Defaults to ``~/.cache/fillet/plausibility``.
     plausible_weight:
-        Weight assigned to taxa confirmed in GBIF or palaeo data.  Default 1.25
-        (modest positive prior).  Applies via ``--regional-prior-weight``.
+        Weight assigned to taxa confirmed at Tier 1 (native, age-scaled bbox).
+        Default 1.25 (modest positive prior), unchanged from pre-Phase-2
+        behaviour.  Applies via ``--regional-prior-weight``.
+    tier2_scale_multiplier:
+        Additional multiplier (on top of the age-based scale) for Tier 2's
+        "regional buffer" bbox.  Default 2.5.
+    tier3_scale_multiplier:
+        Additional multiplier (on top of the age-based scale) for Tier 3's
+        "continental" bbox.  Default 7.0.
+    tier2_weight:
+        Weight for taxa found in Tier 2 but not Tier 1 — plausible, found
+        nearby but outside the tight native window.  Default 0.875.
+    tier3_weight:
+        Weight for taxa found in Tier 3 but not Tiers 1/2 — plausible at a
+        broad geographic scale, real caution warranted.  Default 0.55.
     default_weight:
         Weight for taxa NOT found in GBIF or palaeo data but explicitly listed
         in an implausible category.  Not currently used (unlisted taxa return 1.0
         from relic_lca), but reserved for future implausible-list support.
+    include_builtin_db:
+        Query Fillet's bundled offline Quaternary palaeo database (Part 1 of
+        ``~/.claude/plans/built-in-palaeo-database.md``) as an additional source.
+        Used as (1) an automatic fallback whenever FlyGuide/live network queries
+        fail or ``flyguide_dir`` can't be found, and (2) an always-on supplement
+        merged with live results at the same geographic tier (``setdefault`` --
+        live-query results always win when both a live and a built-in record
+        exist for the same taxon, since the built-in DB is the fallback, not the
+        primary source). True by default -- this is the literal "always have
+        that fallback" requirement the plan was built around.
+    builtin_db_path:
+        Path to the bundled palaeo database SQLite file. Defaults to looking up
+        ``FILLET_PALAEO_DB`` environment variable, then a packaged
+        ``src/fillet/data/palaeo_db/builtin_palaeo.sqlite`` location. Missing
+        file is a silent no-op (``read_builtin_palaeo_db`` returns ``[]``) --
+        see that function's docstring.
     """
     bbox: Tuple[float, float, float, float] = (-180.0, -90.0, 180.0, 90.0)
     age_years: float = 0.0
@@ -193,12 +371,127 @@ class PlausibilityConfig:
     include_gbif: bool = True
     cache_dir: Optional[str] = None
     plausible_weight: float = 1.25
+    tier2_scale_multiplier: float = 2.5
+    tier3_scale_multiplier: float = 7.0
+    tier2_weight: float = 0.875
+    tier3_weight: float = 0.55
     default_weight: float = 1.0
+    include_builtin_db: bool = True
+    builtin_db_path: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
 # FlyGuide subprocess calls
 # ---------------------------------------------------------------------------
+
+def _default_builtin_db_path() -> Path:
+    """Packaged location for the bundled palaeo database -- same pattern as
+    ``default_config.toml``'s packaged location in ``config.py``. A missing file
+    here is expected and normal until Phase G (packaging) actually ships one."""
+    return Path(__file__).resolve().parent / "data" / "palaeo_db" / "builtin_palaeo.sqlite"
+
+
+def _find_builtin_db_path(cfg: PlausibilityConfig) -> Path:
+    if cfg.builtin_db_path:
+        return Path(cfg.builtin_db_path)
+    env_path = os.environ.get("FILLET_PALAEO_DB")
+    if env_path:
+        return Path(env_path)
+    return _default_builtin_db_path()
+
+
+def _query_builtin_db(
+    cfg: "PlausibilityConfig",
+    tier_bboxes: List[Tuple[float, float, float, float]],
+    tier_weights: Tuple[float, float, float],
+    tier_gbif_categories: Tuple[str, str, str],
+    tier_region_names: List[str],
+    period_label: str,
+    all_taxa: Dict[str, Dict[str, str]],
+) -> None:
+    """Query the bundled offline palaeo database and merge results into *all_taxa*,
+    IN PLACE, using the same best-tier-wins pattern the live GBIF/palaeo loops above use
+    -- a taxon already confirmed by a live query keeps that result; the built-in DB only
+    fills gaps live queries didn't cover (or couldn't run at all, e.g. no network/
+    FlyGuide access).
+
+    IMPORTANT: this function's own records can independently confirm the SAME taxon at
+    DIFFERENT tiers (e.g. the same species present in both PHYLACINE and PBDB, one
+    matching only the broad tier and the other matching native) -- a real, common case
+    given the built-in DB merges 6 independent sources. A naive per-record
+    ``all_taxa.setdefault()`` (as this function did before a 2026-08-02 adversarial-
+    review fix) is order-dependent: whichever record happens to come first in
+    ``read_builtin_palaeo_db()``'s result order wins, regardless of which is actually
+    the best tier -- confirmed via direct repro to silently flip a real taxon's weight
+    (0.55 vs 1.25) purely based on SQLite row order, with no test coverage at all for
+    the multiple-records-same-taxon case. Fixed by first finding each taxon's own BEST
+    tier across ALL of its built-in-DB records, then merging exactly once per taxon --
+    order-independent by construction, and still never overriding a live-query result
+    (the final merge still uses ``setdefault`` against the ``all_taxa`` dict the live
+    queries already populated).
+
+    Matches a record's presence-extent bbox (``lat_min``/``lat_max``/``lon_min``/
+    ``lon_max``, when the source provides it) against each tier's bbox via OVERLAP, not
+    point-containment -- a single representative centroid (e.g. one point for all of
+    Canada) can fall well outside a small query bbox even though the species' real range
+    clearly overlaps it (confirmed in practice against PHYLACINE's extraction). Falls
+    back to point-containment against ``lat``/``lon`` alone when no extent is given (a
+    future literature-table source, e.g. Sandom et al. 2014, may only ever have one
+    representative point per country). A record with neither extent nor point (a pure
+    ``species_region_list`` entry with only a country/continent name) isn't
+    geographically matchable here at all yet -- name-based region matching is a known,
+    documented gap, not silently mishandled.
+    """
+    from .palaeo_db import read_builtin_palaeo_db
+
+    db_path = _find_builtin_db_path(cfg)
+    records = read_builtin_palaeo_db(db_path)
+    if not records:
+        return
+
+    def _tier_for_bbox(
+        r_lat_min: float, r_lat_max: float, r_lon_min: float, r_lon_max: float,
+    ) -> Optional[int]:
+        for tier_i, (min_lon, min_lat, max_lon, max_lat) in enumerate(tier_bboxes):
+            if not (r_lat_min <= max_lat and r_lat_max >= min_lat):
+                continue
+            if min_lon > max_lon:
+                # Antimeridian-wrapping tier bbox (see _lon_center()'s docstring) --
+                # a real record's lon range (always normally-ordered) overlaps it if it
+                # overlaps either of the two real segments the wraparound represents.
+                lon_overlap = r_lon_min <= 180.0 and r_lon_max >= min_lon or r_lon_min <= max_lon and r_lon_max >= -180.0
+            else:
+                lon_overlap = r_lon_min <= max_lon and r_lon_max >= min_lon
+            if lon_overlap:
+                return tier_i
+        return None
+
+    best_by_taxon: Dict[str, Tuple[int, Dict[str, str]]] = {}
+    for rec in records:
+        if rec.lat_min is not None and rec.lat_max is not None and rec.lon_min is not None and rec.lon_max is not None:
+            tier_i = _tier_for_bbox(rec.lat_min, rec.lat_max, rec.lon_min, rec.lon_max)
+        elif rec.lat is not None and rec.lon is not None:
+            tier_i = _tier_for_bbox(rec.lat, rec.lat, rec.lon, rec.lon)
+        else:
+            continue
+        if tier_i is None:
+            continue
+        prev = best_by_taxon.get(rec.taxon_name)
+        if prev is not None and prev[0] <= tier_i:
+            continue  # already have an equal-or-better tier for this taxon from another record
+        row = {
+            "species": rec.taxon_name,
+            "plausibility_source": f"builtin_db:{rec.source}",
+            "plausibility_category": tier_gbif_categories[tier_i],
+            "weight": str(tier_weights[tier_i]),
+            "region": tier_region_names[tier_i],
+            "period": period_label,
+        }
+        best_by_taxon[rec.taxon_name] = (tier_i, row)
+
+    for name, (_tier_i, row) in best_by_taxon.items():
+        all_taxa.setdefault(name, row)
+
 
 def _find_flyguide_dir(cfg: PlausibilityConfig) -> Optional[Path]:
     if cfg.flyguide_dir:
@@ -231,6 +524,68 @@ _GBIF_GROUP_ALIASES: Dict[str, str] = {
     "vertebrates": "vertebrata",
 }
 
+# Finer-than-kingdom groups relic_lca.py's _eco_coverage_sufficient() actually
+# discriminates on (mirrors _ECO_GROUP_DETECT_ORDER there exactly). Confirmed
+# via adversarial review (2026-08-02) that under the CLI's own default
+# (--taxa animals plants, also FILLET_MANUAL.md's own recommended example)
+# group_density only ever gets an "animals" entry -- every finer group's
+# lookup falls back to that single kingdom-wide bucket via
+# _ECO_GROUP_FALLBACK_CHAIN, which (being a whole-kingdom query) clears the
+# calibrated species/occurrence bar in virtually any region with terrestrial
+# life at all. That silently defeats the coverage-density safeguard's entire
+# purpose for exactly the case it exists to catch (a genuinely thin group,
+# e.g. fish/reptiles/amphibians in a Yukon-like region, wrongly reading as
+# "well covered" because mammals+birds+everything-else in Animalia together
+# clear the bar). Fixed below: whenever "animals" is queried, also issue
+# density-ONLY queries (not added to all_taxa/the output TSV -- animals
+# already covers all of them, re-adding would just be redundant) for each of
+# these finer groups not already explicitly requested, at tier 1 only.
+_ECO_DENSITY_BREAKDOWN_GROUPS: Tuple[str, ...] = (
+    "mammals", "birds", "fish", "amphibians", "insects", "reptiles",
+)
+
+
+_GBIF_OUTPUT_FIELDS = [
+    "species", "genus", "kingdom", "phylum", "scientificName", "taxonRank",
+    "source", "source_database", "ncbi_search_name", "canonical_binomial",
+    "gbif_occurrence_count", "gbif_taxon_name", "region", "country",
+    "continent", "basis_of_record", "name_cleaning_status",
+]
+
+
+def _merge_gbif_csvs(paths: List[Path], out_csv: Path) -> None:
+    """Merge 2+ gbif_query.py output CSVs into one, keyed by species name.
+
+    Used only for antimeridian-wraparound bboxes (see _run_gbif_query), where the
+    single query is split into two disjoint-longitude halves -- a species present
+    in both halves has genuinely distinct occurrence sets, so occurrence counts
+    are summed rather than one half's row simply overwriting the other's."""
+    merged: Dict[str, Dict[str, str]] = {}
+    for path in paths:
+        if not path.exists():
+            continue
+        with open(path, newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                species = row.get("species", "")
+                if not species:
+                    continue
+                existing = merged.get(species)
+                if existing is None:
+                    merged[species] = dict(row)
+                else:
+                    try:
+                        existing["gbif_occurrence_count"] = str(
+                            int(existing.get("gbif_occurrence_count", 0) or 0)
+                            + int(row.get("gbif_occurrence_count", 0) or 0)
+                        )
+                    except ValueError:
+                        pass
+    with open(out_csv, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=_GBIF_OUTPUT_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for species in sorted(merged):
+            writer.writerow(merged[species])
+
 
 def _run_gbif_query(
     fg_dir: Path,
@@ -239,8 +594,35 @@ def _run_gbif_query(
     out_csv: Path,
     cache_dir: Optional[str],
 ) -> bool:
-    """Call gbif_query.py; return True on success."""
+    """Call gbif_query.py; return True on success.
+
+    *bbox* may use the antimeridian-wraparound convention (min_lon > max_lon,
+    see point_to_bbox/expand_bbox) for a site near the dateline (e.g. Beringia).
+    gbif_query.py itself has no wraparound awareness -- it passes bbox straight
+    through to GBIF's decimalLongitude API parameter as a plain "min,max" range,
+    which silently matches ZERO records when min > max (not an error, just an
+    empty result) -- confirmed live via a real adversarial-review repro
+    (2026-08-02) against a real Beringia-style point. Fixed by splitting a
+    wraparound bbox into two ordinary (non-wrapping) queries -- [min_lon, 180]
+    and [-180, max_lon] -- and merging their results, rather than teaching
+    gbif_query.py (a separate TackleBox/FlyGuide script) about this convention."""
     gbif_taxon = _GBIF_GROUP_ALIASES.get(taxon.lower(), taxon)
+
+    if bbox[0] > bbox[2]:
+        # Wraparound: query both halves separately, merge results.
+        min_lon, min_lat, max_lon, max_lat = bbox
+        half_a = (min_lon, min_lat, 180.0, max_lat)
+        half_b = (-180.0, min_lat, max_lon, max_lat)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path_a = Path(tmpdir) / "half_a.csv"
+            path_b = Path(tmpdir) / "half_b.csv"
+            ok_a = _run_gbif_query(fg_dir, taxon, half_a, path_a, cache_dir)
+            ok_b = _run_gbif_query(fg_dir, taxon, half_b, path_b, cache_dir)
+            if not ok_a and not ok_b:
+                return False
+            _merge_gbif_csvs([path_a, path_b], out_csv)
+            return out_csv.exists()
+
     bbox_str = f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}"
     cmd = [
         sys.executable,
@@ -276,7 +658,24 @@ def _run_palaeo_query(
     out_prefix: Path,
     cache_dir: Optional[str],
 ) -> bool:
-    """Call flyguide_palaeo_sources.py; return True on success."""
+    """Call flyguide_palaeo_sources.py; return True if it produced a usable
+    merged output, even when its own exit code is non-zero.
+
+    flyguide_palaeo_sources.py queries MULTIPLE independent palaeo sources
+    (Neotoma, PBDB) and merges whichever succeed -- one source failing is
+    handled internally as a WARNING, not fatal. Confirmed live during Phase 2
+    tier validation: a Tier 3 ("broad", continental-scale) query against the
+    "global" region had Neotoma's own API return HTTP 500 for the resulting
+    huge bbox polygon (a genuine Neotoma-side scale limitation, not a
+    FlyGuide or Fillet bug -- confirmed via the underlying NeotomaError
+    traceback), while PBDB alone still returned 2,799 real taxa in the merged
+    CSV. flyguide_palaeo_sources.py's own exit code of 1 only signals "not
+    every source succeeded" -- treating any non-zero exit as total failure
+    (the original behavior here) silently discarded that perfectly good
+    partial result, at exactly the tier (broad/continental) most likely to
+    hit this kind of backend scale limit in the first place. Now checks for a
+    real, non-empty merged output file before giving up.
+    """
     cmd = [
         sys.executable,
         str(fg_dir / "flyguide_palaeo_sources.py"),
@@ -290,11 +689,20 @@ def _run_palaeo_query(
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=600
         )
-        if result.returncode != 0:
-            log.warning("flyguide_palaeo_sources.py exited %d: %s",
-                        result.returncode, result.stderr[:500])
-            return False
-        return True
+        if result.returncode == 0:
+            return True
+        candidates = sorted(out_prefix.parent.glob(f"{out_prefix.name}*merged*.csv"))
+        if candidates and candidates[0].stat().st_size > 0:
+            log.info(
+                "flyguide_palaeo_sources.py exited %d but produced a real merged "
+                "output (%s) -- at least one palaeo source succeeded; using the "
+                "partial result instead of discarding it.",
+                result.returncode, candidates[0],
+            )
+            return True
+        log.warning("flyguide_palaeo_sources.py exited %d: %s",
+                    result.returncode, result.stderr[:500])
+        return False
     except subprocess.TimeoutExpired:
         log.warning("flyguide_palaeo_sources.py timed out")
         return False
@@ -306,6 +714,35 @@ def _run_palaeo_query(
 # ---------------------------------------------------------------------------
 # CSV parsing
 # ---------------------------------------------------------------------------
+
+def _count_gbif_species_and_occurrences(path: Path) -> Dict[str, float]:
+    """Real distinct-species count + summed gbif_occurrence_count straight from
+    a gbif_query.py output CSV -- deliberately NOT via _load_gbif_csv(), whose
+    returned dict also adds a genus-keyed duplicate entry for any genus not
+    already claimed by another species in the same file (so the matching
+    logic below can also confirm a bare genus-rank plausibility entry). That
+    duplication is desirable for name-matching but would silently double-
+    count both n_species and total_occurrence_count here for any file where
+    most genera have exactly one species -- confirmed by a real test case
+    (2 species, 2 distinct genera -> _load_gbif_csv() dict has 4 entries).
+    """
+    n_species = 0.0
+    total_occ = 0.0
+    if not path.exists():
+        return {"n_species": 0.0, "total_occurrence_count": 0.0}
+    with open(path, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            name = (row.get("species") or row.get("scientific_name") or "").strip()
+            if not name:
+                continue
+            n_species += 1.0
+            try:
+                total_occ += float(row.get("gbif_occurrence_count") or 0)
+            except (TypeError, ValueError):
+                pass
+    return {"n_species": n_species, "total_occurrence_count": total_occ}
+
 
 def _load_gbif_csv(path: Path) -> Dict[str, Dict[str, str]]:
     """Load a gbif_query.py output CSV → {scientific_name: row_dict}."""
@@ -335,6 +772,11 @@ def generate_plausibility(
 ) -> Dict[str, float]:
     """Generate a plausibility TSV from FlyGuide data.
 
+    Queries three concentric geographic tiers (native / regional buffer /
+    continental — see module docstring) rather than one. A taxon found in
+    more than one tier keeps its best (smallest/native) tier's weight, via
+    ``setdefault`` and tier-ascending query order below.
+
     Returns a ``{scientific_name: weight}`` dict (also written to *output_path*
     as a TSV compatible with ``read_regional_taxa()``).
 
@@ -345,74 +787,161 @@ def generate_plausibility(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     scale, period, period_label = _age_params(cfg.age_years)
-    expanded_bbox = expand_bbox(cfg.bbox, scale)
-    region_name = _bbox_to_region_name(expanded_bbox)
+
+    # Tier 1 (native) is exactly today's pre-Phase-2 bbox/scale -- a taxon
+    # confirmed here sees no change in weight at all.
+    tier_scales = (scale, scale * cfg.tier2_scale_multiplier, scale * cfg.tier3_scale_multiplier)
+    tier_weights = (cfg.plausible_weight, cfg.tier2_weight, cfg.tier3_weight)
+    tier_bboxes = [expand_bbox(cfg.bbox, s) for s in tier_scales]
+    tier_gbif_categories = ("extant_in_region", "extant_nearby_region", "extant_broad_region")
+    tier_palaeo_suffixes = ("", "_nearby", "_broad")
+
+    # Palaeo tiers broaden the NAMED region instead of the bbox -- see
+    # _broaden_region()'s docstring for why bbox-widening alone doesn't work
+    # for the center-based _bbox_to_region_name() lookup.
+    tier_region_names = [_bbox_to_region_name(tier_bboxes[0])]
+    tier_region_names.append(_broaden_region(tier_region_names[0]))
+    tier_region_names.append(_broaden_region(tier_region_names[1]))
+    region_name = tier_region_names[0]
 
     if verbose:
         log.info(
-            "Plausibility: age=%.0f yr, scale=%.1f×, period=%s, region=%s, "
-            "bbox=(%.1f,%.1f)→(%.1f,%.1f)",
-            cfg.age_years, scale, period, region_name,
-            expanded_bbox[0], expanded_bbox[1], expanded_bbox[2], expanded_bbox[3],
+            "Plausibility: age=%.0f yr, period=%s, tiers: native=%.1f× (%s), "
+            "nearby=%.1f× (%s), broad=%.1f× (%s)",
+            cfg.age_years, period,
+            tier_scales[0], tier_region_names[0],
+            tier_scales[1], tier_region_names[1],
+            tier_scales[2], tier_region_names[2],
         )
 
     fg_dir = _find_flyguide_dir(cfg)
     if fg_dir is None:
+        # Part 1 of the built-in-palaeo-database plan: this used to write an empty TSV
+        # and return here unconditionally -- the "no fallback if FlyGuide/network is
+        # unavailable" gap the plan was built to close. Now falls through to the
+        # include_builtin_db query below instead of returning early; only actually
+        # writes an empty TSV if that also finds nothing (or is disabled).
         log.warning(
             "FlyGuide not found — set FLYGUIDE_DIR or pass flyguide_dir=. "
-            "Writing empty plausibility TSV."
+            "Falling back to the bundled offline palaeo database only "
+            "(pass include_builtin_db=False to restore the old empty-TSV behavior)."
         )
-        _write_tsv(output_path, {})
-        return {}
 
     cache_dir = cfg.cache_dir or str(Path.home() / ".cache" / "fillet" / "plausibility")
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
 
     taxa_groups = cfg.taxa_groups or ["animals", "plants"]
     all_taxa: Dict[str, Dict[str, str]] = {}
+    # Phase 5 (taxonomic-group sampling-density safeguard): per-group coverage
+    # density at the NATIVE (tier 1) scale -- "how much does GBIF actually know
+    # about this kind of organism in this specific site's region," reusing the
+    # gbif_occurrence_count field gbif_query.py already returns per species
+    # (confirmed present, just never read downstream before this). Computed at
+    # tier 1 only (not the broader tiers) since that's the geographic scope
+    # the density question is actually about -- a thin native-tier query is
+    # the real "this group is undersampled HERE" signal; a thin broad-tier
+    # query is just expected (broad tiers exist to catch rare matches, not to
+    # be dense). See relic_lca.py's _eco_coverage_sufficient() for how this
+    # feeds into eco_checked.
+    group_density: Dict[str, Dict[str, float]] = {}
 
-    with tempfile.TemporaryDirectory(prefix="fillet_plaus_") as tmpdir:
-        tmp = Path(tmpdir)
+    if fg_dir is not None:
+        with tempfile.TemporaryDirectory(prefix="fillet_plaus_") as tmpdir:
+            tmp = Path(tmpdir)
 
-        # GBIF queries
-        if cfg.include_gbif:
-            for group in taxa_groups:
-                out_csv = tmp / f"gbif_{group}.csv"
-                ok = _run_gbif_query(fg_dir, group, expanded_bbox, out_csv, cache_dir)
-                if ok:
-                    rows = _load_gbif_csv(out_csv)
-                    for name, row in rows.items():
-                        row["plausibility_source"] = "gbif"
-                        row["plausibility_category"] = "extant_in_region"
-                        all_taxa.setdefault(name, row)
+            # GBIF queries -- one per tier per group, native tier first so
+            # setdefault() below always lets the BEST (smallest) tier a taxon
+            # appears in win over a later, weaker tier.
+            if cfg.include_gbif:
+                seen_bboxes: List[Tuple[float, float, float, float]] = []
+                for tier_i, bbox_t in enumerate(tier_bboxes):
+                    if bbox_t in seen_bboxes:
+                        # Clamping at ±180/±90 can make a wider tier's bbox
+                        # identical to a narrower one (e.g. a near-global site);
+                        # skip the redundant query -- setdefault means it could
+                        # never win over the already-recorded narrower tier anyway.
+                        continue
+                    seen_bboxes.append(bbox_t)
+                    weight_t = tier_weights[tier_i]
+                    cat_t = tier_gbif_categories[tier_i]
+                    for group in taxa_groups:
+                        out_csv = tmp / f"gbif_{group}_t{tier_i}.csv"
+                        ok = _run_gbif_query(fg_dir, group, bbox_t, out_csv, cache_dir)
+                        if ok:
+                            rows = _load_gbif_csv(out_csv)
+                            if tier_i == 0:
+                                group_density[group] = _count_gbif_species_and_occurrences(out_csv)
+                            for name, row in rows.items():
+                                row["plausibility_source"] = "gbif"
+                                row["plausibility_category"] = cat_t
+                                row["weight"] = str(weight_t)
+                                row["region"] = tier_region_names[tier_i]
+                                row["period"] = period_label
+                                all_taxa.setdefault(name, row)
 
-        # Palaeo queries (if sample has meaningful age)
-        if cfg.include_palaeo and cfg.age_years > 500:
-            for group in taxa_groups:
-                palaeo_group = _to_palaeo_group(group)
-                if palaeo_group is None:
-                    continue
-                prefix = tmp / f"palaeo_{group}_{period}"
-                ok = _run_palaeo_query(fg_dir, region_name, period, palaeo_group, prefix, cache_dir)
-                if ok:
-                    # flyguide_palaeo_sources writes <prefix>_merged.csv
-                    merged = Path(f"{prefix}_merged.csv")
-                    if not merged.exists():
-                        # Try alternative naming
-                        candidates = list(tmp.glob(f"palaeo_{group}_{period}*.csv"))
-                        merged = candidates[0] if candidates else merged
-                    rows = _load_gbif_csv(merged)
-                    for name, row in rows.items():
-                        row["plausibility_source"] = "palaeo"
-                        row["plausibility_category"] = f"fossil_{period}"
-                        all_taxa.setdefault(name, row)
+                # See _ECO_DENSITY_BREAKDOWN_GROUPS's comment: "animals" alone
+                # can't populate the finer per-group density entries
+                # _eco_coverage_sufficient() actually looks up. Density-only
+                # (never added to all_taxa/the output TSV) and tier-1 only, to
+                # match the existing native-tier-only density computation above.
+                taxa_groups_lower = {g.lower() for g in taxa_groups}
+                if "animals" in taxa_groups_lower:
+                    for fine_group in _ECO_DENSITY_BREAKDOWN_GROUPS:
+                        if fine_group in taxa_groups_lower or fine_group in group_density:
+                            continue
+                        out_csv = tmp / f"gbif_density_{fine_group}_t0.csv"
+                        ok = _run_gbif_query(fg_dir, fine_group, tier_bboxes[0], out_csv, cache_dir)
+                        if ok:
+                            group_density[fine_group] = _count_gbif_species_and_occurrences(out_csv)
 
-    weights = {name: cfg.plausible_weight for name in all_taxa}
+            # Palaeo queries (if sample has meaningful age) -- same tier/setdefault
+            # pattern, broadening the named region per tier instead of the bbox.
+            if cfg.include_palaeo and cfg.age_years > 500:
+                seen_regions: List[str] = []
+                for tier_i, region_t in enumerate(tier_region_names):
+                    if region_t in seen_regions:
+                        continue
+                    seen_regions.append(region_t)
+                    weight_t = tier_weights[tier_i]
+                    cat_suffix = tier_palaeo_suffixes[tier_i]
+                    for group in taxa_groups:
+                        palaeo_group = _to_palaeo_group(group)
+                        if palaeo_group is None:
+                            continue
+                        prefix = tmp / f"palaeo_{group}_{period}_t{tier_i}"
+                        ok = _run_palaeo_query(fg_dir, region_t, period, palaeo_group, prefix, cache_dir)
+                        if ok:
+                            # flyguide_palaeo_sources writes <prefix>_merged.csv
+                            merged = Path(f"{prefix}_merged.csv")
+                            if not merged.exists():
+                                # Try alternative naming
+                                candidates = list(tmp.glob(f"palaeo_{group}_{period}_t{tier_i}*.csv"))
+                                merged = candidates[0] if candidates else merged
+                            rows = _load_gbif_csv(merged)
+                            for name, row in rows.items():
+                                row["plausibility_source"] = "palaeo"
+                                row["plausibility_category"] = f"fossil_{period}{cat_suffix}"
+                                row["weight"] = str(weight_t)
+                                row["region"] = region_t
+                                row["period"] = period_label
+                                all_taxa.setdefault(name, row)
+
+    if cfg.include_builtin_db:
+        _query_builtin_db(
+            cfg, tier_bboxes, tier_weights, tier_gbif_categories, tier_region_names,
+            period_label, all_taxa,
+        )
+
+    weights = {name: float(row.get("weight", cfg.plausible_weight)) for name, row in all_taxa.items()}
     _write_tsv(output_path, all_taxa, cfg.plausible_weight, period_label, region_name)
+    _write_coverage_density(_coverage_density_path(output_path), group_density)
 
+    n_native = sum(1 for w in weights.values() if w == cfg.plausible_weight)
+    n_nearby = sum(1 for w in weights.values() if w == cfg.tier2_weight)
+    n_broad = sum(1 for w in weights.values() if w == cfg.tier3_weight)
     log.info(
-        "Plausibility: %d taxa confirmed from GBIF/palaeo → %s",
-        len(weights), output_path,
+        "Plausibility: %d taxa confirmed from GBIF/palaeo (native=%d, nearby=%d, broad=%d) → %s",
+        len(weights), n_native, n_nearby, n_broad, output_path,
     )
     return weights
 
@@ -469,6 +998,55 @@ def _write_tsv(
                 row.get("plausibility_category", ""),
                 row.get("kingdom", ""),
                 row.get("phylum", ""),
-                region_name,
-                period_label,
+                row.get("region", region_name),
+                row.get("period", period_label),
             ])
+
+
+def _coverage_density_path(plausibility_tsv_path: str | Path) -> Path:
+    """Companion file path for a given plausibility.tsv output path -- Phase 5's
+    per-taxonomic-group coverage-density scores. A small companion file (not a
+    header block in the main TSV) so read_regional_taxa()/the main TSV format
+    stay completely unchanged for anything not aware of Phase 5."""
+    p = Path(plausibility_tsv_path)
+    return p.with_name(p.stem + ".coverage_density.tsv")
+
+
+def _write_coverage_density(path: Path, group_density: Dict[str, Dict[str, float]]) -> None:
+    if not group_density:
+        return
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh, delimiter="\t")
+        writer.writerow(["taxa_group", "n_species", "total_occurrence_count"])
+        for group, d in sorted(group_density.items()):
+            writer.writerow([group, d["n_species"], d["total_occurrence_count"]])
+
+
+def read_coverage_density(path: str | Path) -> Dict[str, Dict[str, float]]:
+    """Read a coverage-density companion file written by generate_plausibility().
+
+    Returns {} if the file doesn't exist (older plausibility.tsv generated
+    before Phase 5, or a run with no --regional-taxa at all) -- callers must
+    treat an empty/missing result as "no density data available", NOT as
+    "every group is insufficiently covered". See
+    relic_lca._eco_coverage_sufficient()'s docstring for why the absence of
+    density data must default to permissive, not restrictive.
+    """
+    path = Path(path)
+    if not path.exists():
+        return {}
+    out: Dict[str, Dict[str, float]] = {}
+    with open(path, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            group = row.get("taxa_group")
+            if not group:
+                continue
+            try:
+                out[group] = {
+                    "n_species": float(row.get("n_species") or 0),
+                    "total_occurrence_count": float(row.get("total_occurrence_count") or 0),
+                }
+            except (TypeError, ValueError):
+                continue
+    return out

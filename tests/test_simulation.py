@@ -108,6 +108,28 @@ def taxonomy() -> Taxonomy:
         "1002100": Taxon("1002100", "100210", "genus", "Genus GO2"),
         "1002001": Taxon("1002001", "1002000", "species", "Species SO1"),
         "1002101": Taxon("1002101", "1002100", "species", "Species SO2"),
+        # Unranked "clade" branch: class A1 -> 6 filler "clade"-rank nodes
+        # (mimicking a real NCBI lineage's many unranked intermediate nodes,
+        # so the shared prefix dominates recall the way a real deep taxonomy
+        # does) -> one more "clade" split node -> two orders -> family/genus/
+        # species. Gives a sister-branch LCA with rank "clade" and a real,
+        # calculable tas (0.429) comfortably above _UNRANKED_MODERATE_TAS_FLOOR
+        # (0.20), to test the new tas-gated unranked-clade rescue.
+        "f1": Taxon("f1", "100", "clade", "Filler1"),
+        "f2": Taxon("f2", "f1", "clade", "Filler2"),
+        "f3": Taxon("f3", "f2", "clade", "Filler3"),
+        "f4": Taxon("f4", "f3", "clade", "Filler4"),
+        "f5": Taxon("f5", "f4", "clade", "Filler5"),
+        "f6": Taxon("f6", "f5", "clade", "Filler6"),
+        "2002":    Taxon("2002", "f6", "clade", "Clade X1"),
+        "20020":   Taxon("20020", "2002", "order", "Order A1e"),
+        "20021":   Taxon("20021", "2002", "order", "Order A1f"),
+        "200200":  Taxon("200200", "20020", "family", "Family A1e1"),
+        "200210":  Taxon("200210", "20021", "family", "Family A1f1"),
+        "2002000": Taxon("2002000", "200200", "genus", "Genus GX1"),
+        "2002100": Taxon("2002100", "200210", "genus", "Genus GX2"),
+        "2002001": Taxon("2002001", "2002000", "species", "Species SX1"),
+        "2002101": Taxon("2002101", "2002100", "species", "Species SX2"),
     }
     return Taxonomy(taxa)
 
@@ -607,6 +629,38 @@ class TestCategorizeCall:
         # ~40% of Patagonia's FP_severe rate traced to this rank-vocabulary gap.
         cat, recall, div, tas = categorize_call("1002001", "1002101", taxonomy)
         assert cat == SimCategory.FP_MODERATE
+
+    def test_unranked_clade_lca_with_high_tas_is_fp_moderate(self, taxonomy):
+        """2026-07-30 audit: an unranked NCBI "clade"/"no rank" LCA node was
+        previously ALWAYS graded FP_SEVERE regardless of how close the split
+        actually is -- no fixed-name allowlist addition can fix this, since
+        the same "clade" string covers everything from a several-order
+        botanical subclade to a near-kingdom-scale split. Confirmed live
+        against real Phase 11 data: unranked-LCA sister-branch reads had a
+        HIGHER median tas (0.562) than the currently-accepted "class" tier
+        itself (0.200) -- proof the two were miscalibrated relative to each
+        other. This fixture's "Clade X1" branch has a long shared "clade"-rank
+        prefix (mimicking a real deep NCBI lineage's many unranked
+        intermediate nodes) before the two orders diverge, giving tas=0.429
+        -- comfortably above _UNRANKED_MODERATE_TAS_FLOOR (0.20) -- so it must
+        grade FP_MODERATE despite its LCA rank being "clade", not a name in
+        _MODERATE_RANKS."""
+        cat, recall, div, tas = categorize_call("2002001", "2002101", taxonomy)
+        assert tas >= 0.20
+        assert cat == SimCategory.FP_MODERATE
+
+    def test_unranked_clade_lca_with_low_tas_stays_fp_severe(self, taxonomy):
+        """The unranked-clade rescue is tas-gated, not a blanket promotion --
+        a genuinely broad/distant unranked split (root itself has rank "no
+        rank" in this fixture, mirroring real near-kingdom-scale clades like
+        "Eutheria"/"Mesangiospermae") must stay FP_SEVERE. This is the same
+        true=S1/called=S6 pair as test_different_phylum_is_fp_severe, whose
+        LCA is root ("no rank") -- confirms the tas floor doesn't accidentally
+        rescue the genuinely-distant case just because its rank is unranked
+        too."""
+        cat, recall, div, tas = categorize_call(TRUE, "100040", taxonomy)
+        assert tas < 0.20
+        assert cat == SimCategory.FP_SEVERE
 
     def test_different_class_same_phylum_is_fp_severe(self, taxonomy):
         # true=S1 (class A1), called=S5 (class A2) -- LCA is Phylum A

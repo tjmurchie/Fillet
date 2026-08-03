@@ -2944,7 +2944,7 @@ class ColorLegendPanel(QWidget):
         # level, so a top-level import here would be circular.
         from .tree_graphics import (
             _REVIEW_COLORS, _REVIEW_LABELS, _FOSSIL_BADGE_COLOR, _ECO_BADGE_COLOR,
-            _DECONV_BADGE_COLOR, _CONFLICTED_BADGE_COLOR,
+            _ECO_FLAG_BADGE_COLOR, _DECONV_BADGE_COLOR, _CONFLICTED_BADGE_COLOR,
         )
         node_badges = [
             (_REVIEW_COLORS[key].name(), f"Review: {key} ({_REVIEW_LABELS[key]})")
@@ -2952,6 +2952,7 @@ class ColorLegendPanel(QWidget):
         ] + [
             (_FOSSIL_BADGE_COLOR, "Fossil/palaeo occurrence support"),
             (_ECO_BADGE_COLOR, "Ecological plausibility support (GBIF/regional taxa)"),
+            (_ECO_FLAG_BADGE_COLOR, "Ecological-implausibility/organelle-gap flagged (see Plausibility Audit tab)"),
             (_DECONV_BADGE_COLOR, 'Deconvolved node ("D")'),
             (_CONFLICTED_BADGE_COLOR, "≥50% conflicted cross-clade reads (\"~\")"),
         ]

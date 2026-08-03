@@ -1296,6 +1296,8 @@ class AnalysisPanel(QWidget):
             self._assembly_panel.set_data(tree_data, samples, sample_colors, active_samples)
         if getattr(self, "_read_fate_panel", None) is not None:
             self._read_fate_panel.set_data(tree_data, samples, sample_colors, active_samples)
+        if getattr(self, "_plausibility_audit_panel", None) is not None:
+            self._plausibility_audit_panel.set_data(tree_data, samples, sample_colors, active_samples)
         if getattr(self, "_simulation_panel", None) is not None:
             self._simulation_panel.set_data(tree_data, samples, sample_colors, active_samples)
 
@@ -1305,6 +1307,8 @@ class AnalysisPanel(QWidget):
             self._assembly_panel.set_db_path(db_path)
         if getattr(self, "_read_fate_panel", None) is not None:
             self._read_fate_panel.set_db_path(db_path)
+        if getattr(self, "_plausibility_audit_panel", None) is not None:
+            self._plausibility_audit_panel.set_db_path(db_path)
         if getattr(self, "_community_panel", None) is not None:
             self._community_panel.set_db_path(db_path)
         if getattr(self, "_simulation_panel", None) is not None:
@@ -1658,6 +1662,20 @@ class AnalysisPanel(QWidget):
             _ph.setAlignment(Qt.AlignCenter)
             self._read_fate_panel = None
             self._main_tabs.addTab(_ph, "Read Fate")
+
+        # ── Plausibility Audit tab ────────────────────────────────────────────
+        try:
+            from .plausibility_audit_panel import PlausibilityAuditPanel
+            self._plausibility_audit_panel = PlausibilityAuditPanel()
+            self._plausibility_audit_panel.load_started.connect(self.load_started)
+            self._plausibility_audit_panel.load_finished.connect(self.load_finished)
+            self._main_tabs.addTab(self._plausibility_audit_panel, "Plausibility Audit")
+        except Exception as _pe:
+            from qtpy.QtWidgets import QLabel as _QL
+            _ph = _QL(f"Plausibility Audit unavailable:\n{_pe}")
+            _ph.setAlignment(Qt.AlignCenter)
+            self._plausibility_audit_panel = None
+            self._main_tabs.addTab(_ph, "Plausibility Audit")
 
         # ── Simulation tab ────────────────────────────────────────────────────
         try:

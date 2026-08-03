@@ -390,22 +390,33 @@ high spoke = low contamination risk) as **Blank ctrl**.
 
 ### Stage 11 — Ecological plausibility prior (optional)
 
-`fillet plausibility` queries GBIF occurrence records and palaeontological range databases
-to assess whether each detected taxon is ecologically plausible given the site coordinates,
-sediment age, and taxonomic group:
+`fillet plausibility` queries GBIF (modern occurrence records) and Neotoma/PBDB
+(palaeontological range databases) — plus a bundled offline Quaternary database as an
+automatic fallback when the network/FlyGuide isn't reachable — to assess whether each
+detected taxon is ecologically plausible given the site's location, sediment age, and
+taxonomic group. The common case is a single GPS coordinate with a precision setting:
 
 ```bash
 fillet plausibility \
-    --bbox  "minLon,minLat,maxLon,maxLat" \
+    --point     64.06,-139.43 \   # WGS84 lat,lon
+    --precision site \             # precise=5km / site=25km / local=100km / region=300km
     --age-years 15000 \
-    --taxa  mammals plants fungi
+    --taxa      mammals plants fungi \
+    --out       plausibility.tsv
+    # --bbox "minLon,minLat,maxLon,maxLat" also works directly if you already know the exact search extent
 ```
 
-Plausible taxa receive `eco_support = True` and a prior weight boost in classification.
-The output TSV can be passed to `fillet classify --regional-taxa` to incorporate the prior
-into the EM abundance estimates. In the GUI, plausible taxa show a green leaf badge.
-Unconfirmed taxa are shown identically to confirmed-implausible ones — the prior is a soft
-nudge, not a hard filter, and there is currently no separate "implausible" badge.
+Rather than a flat yes/no, every taxon gets one of three graduated weights depending on how
+far from the site it was actually confirmed — native (1.25), nearby-regional-buffer
+(0.875), or continental-broad (0.55) — with unconfirmed taxa staying neutral (1.0), never
+treated as "confirmed implausible." The output TSV is passed to `fillet classify
+--regional-taxa` (same flag on `batch`/`metagenome`/`batch-metagenome`) to apply this as a
+soft prior during RELIC-LCA scoring — it never removes a taxon from output on its own. In
+the GUI, plausible taxa show a green leaf badge; taxa caught by the two experimental,
+off-by-default implausibility gates show a red-globe badge with a full explanation in the
+**Plausibility Audit** tab (nothing is ever silently dropped). See `FILLET_MANUAL.md`
+§13.2 for the full walkthrough, including the coverage-density safeguard for chronically
+undersampled taxonomic groups and how to build/use a hand-curated regional-taxa table.
 
 ### Stage 12 — Composite authenticity score and authentication tiers
 

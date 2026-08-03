@@ -145,6 +145,28 @@ def _auto_discover_gene_loci_index(
                     return candidate
     return None
 
+
+def _auto_discover_organelle_ref_index(
+    blast_db_dir: Optional[str | Path] = None,
+    last_db_prefix: Optional[str | Path] = None,
+) -> Optional[Path]:
+    """Return a pre-built organelle-ref TSV if one is discoverable, else None.
+
+    ``write_organelle_ref_index()`` (builddb.py) writes the TSV alongside the
+    LAST DB prefix (e.g. ``<last_db_prefix>.organelle_refs.tsv``) — mirrors
+    ``_auto_discover_barcode_index``'s search order exactly.
+    """
+    if last_db_prefix:
+        candidate = Path(str(last_db_prefix) + ".organelle_refs.tsv")
+        if candidate.exists():
+            return candidate
+    if blast_db_dir:
+        for search_dir in (Path(blast_db_dir), Path(blast_db_dir).parent):
+            for candidate in sorted(search_dir.glob("*.organelle_refs.tsv")):
+                if candidate.exists():
+                    return candidate
+    return None
+
 # Standard sub-directory names under a batch/sample outdir
 _DIR_LIBRARIES = "Libraries"
 _DIR_RUNDATA   = "RunData"
@@ -1153,6 +1175,17 @@ def run_metagenome_pipeline(
                     disp.info("Skipped (--skip-db-healthcheck).")
                 elif _healthcheck_result is not None:
                     disp.info(f"✓ Passed in {time.time() - _healthcheck_t0:.1f}s.")
+                    _hc_n_vol = _healthcheck_result.get("n_volumes")
+                    _hc_pv_samples = _healthcheck_result.get("per_volume_samples")
+                    _hc_n_sampled = _healthcheck_result.get("n_sampled", 0)
+                    _hc_n_mismatched = _healthcheck_result.get("n_mismatched", 0)
+                    if _hc_n_vol and _hc_pv_samples:
+                        disp.info(f"Verified via per-volume sampling: {_hc_pv_samples}/volume "
+                                  f"across {_hc_n_vol} volumes ({_hc_n_sampled:,} accessions checked), "
+                                  f"{_hc_n_mismatched} accession mismatch(es).")
+                    else:
+                        disp.info(f"Verified via flat sampling: {_hc_n_sampled:,} accessions "
+                                  f"checked, {_hc_n_mismatched} accession mismatch(es).")
 
         build_log = _dirs.build_log
         fasta_path = last_db_prefix.parent / (last_db_prefix.name + ".combined.fa")

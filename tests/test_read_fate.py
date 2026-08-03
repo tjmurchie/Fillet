@@ -488,6 +488,108 @@ def test_write_filter_removals_upsert_replaces(db_path):
 
 
 # ──────────────────────────────────────────────────────────────
+# viewer_sqlite: write_plausibility_audit
+# ──────────────────────────────────────────────────────────────
+
+def test_write_plausibility_audit_creates_table_and_rows(db_path):
+    from fillet.viewer_sqlite import write_plausibility_audit
+    write_plausibility_audit(db_path, [
+        {"sample_id": "S1", "taxid": "9904", "name": "Bos gaurus",
+         "plausibility_category": "eco_implausibility_flag", "weight": 0.5,
+         "composite_before": 0.49, "composite_after": 0.245, "suppressed": True},
+        {"sample_id": "S1", "taxid": "13", "name": "Dolphin",
+         "plausibility_category": "organelle_gap_flag", "weight": 0.19,
+         "composite_before": 0.6, "composite_after": 0.6, "suppressed": False},
+    ])
+    con = sqlite3.connect(db_path)
+    rows = con.execute(
+        "SELECT sample_id, taxid, name, plausibility_category, weight, "
+        "composite_before, composite_after, suppressed "
+        "FROM plausibility_audit ORDER BY taxid"
+    ).fetchall()
+    con.close()
+    assert rows == [
+        ("S1", "13", "Dolphin", "organelle_gap_flag", 0.19, 0.6, 0.6, 0),
+        ("S1", "9904", "Bos gaurus", "eco_implausibility_flag", 0.5, 0.49, 0.245, 1),
+    ]
+
+def test_write_plausibility_audit_empty_list_is_noop(db_path):
+    from fillet.viewer_sqlite import write_plausibility_audit
+    write_plausibility_audit(db_path, [])  # must not raise or create the table
+    con = sqlite3.connect(db_path)
+    exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plausibility_audit'"
+    ).fetchone()
+    con.close()
+    assert exists is None
+
+def test_write_plausibility_audit_upsert_replaces(db_path):
+    from fillet.viewer_sqlite import write_plausibility_audit
+    write_plausibility_audit(db_path, [{
+        "sample_id": "S1", "taxid": "9904", "name": "Bos gaurus",
+        "plausibility_category": "eco_implausibility_flag", "weight": 0.5,
+        "composite_before": 0.49, "composite_after": 0.49, "suppressed": False,
+    }])
+    write_plausibility_audit(db_path, [{
+        "sample_id": "S1", "taxid": "9904", "name": "Bos gaurus",
+        "plausibility_category": "eco_implausibility_flag", "weight": 0.5,
+        "composite_before": 0.49, "composite_after": 0.245, "suppressed": True,
+    }])
+    con = sqlite3.connect(db_path)
+    rows = con.execute(
+        "SELECT composite_after, suppressed FROM plausibility_audit WHERE taxid='9904'"
+    ).fetchall()
+    con.close()
+    assert rows == [(0.245, 1)]
+
+
+# ──────────────────────────────────────────────────────────────
+# viewer_sqlite: read_plausibility_audit
+# ──────────────────────────────────────────────────────────────
+
+def test_read_plausibility_audit_round_trips(db_path):
+    from fillet.viewer_sqlite import write_plausibility_audit, read_plausibility_audit
+    write_plausibility_audit(db_path, [
+        {"sample_id": "S1", "taxid": "9904", "name": "Bos gaurus",
+         "plausibility_category": "eco_implausibility_flag", "weight": 0.5,
+         "composite_before": 0.49, "composite_after": 0.245, "suppressed": True},
+        {"sample_id": "S1", "taxid": "13", "name": "Dolphin",
+         "plausibility_category": "organelle_gap_flag", "weight": 0.19,
+         "composite_before": 0.6, "composite_after": 0.6, "suppressed": False},
+    ])
+    rows = read_plausibility_audit(db_path)
+    assert len(rows) == 2
+    bos = next(r for r in rows if r["taxid"] == "9904")
+    assert bos["suppressed"] is True
+    assert bos["weight"] == 0.5
+    dolphin = next(r for r in rows if r["taxid"] == "13")
+    assert dolphin["suppressed"] is False
+
+def test_read_plausibility_audit_filters_by_sample(db_path):
+    from fillet.viewer_sqlite import write_plausibility_audit, read_plausibility_audit
+    write_plausibility_audit(db_path, [
+        {"sample_id": "S1", "taxid": "9904", "name": "Bos gaurus",
+         "plausibility_category": "eco_implausibility_flag", "weight": 0.5,
+         "composite_before": 0.49, "composite_after": 0.245, "suppressed": True},
+        {"sample_id": "S2", "taxid": "13", "name": "Dolphin",
+         "plausibility_category": "organelle_gap_flag", "weight": 0.19,
+         "composite_before": 0.6, "composite_after": 0.6, "suppressed": False},
+    ])
+    rows = read_plausibility_audit(db_path, sample_id="S1")
+    assert len(rows) == 1
+    assert rows[0]["taxid"] == "9904"
+
+def test_read_plausibility_audit_missing_table_returns_empty(db_path):
+    from fillet.viewer_sqlite import read_plausibility_audit
+    assert read_plausibility_audit(db_path) == []
+
+def test_read_plausibility_audit_missing_db_raises(tmp_path):
+    from fillet.viewer_sqlite import read_plausibility_audit
+    with pytest.raises(FileNotFoundError):
+        read_plausibility_audit(str(tmp_path / "ghost.fillet"))
+
+
+# ──────────────────────────────────────────────────────────────
 # read_fate: fate_counts_from_assignments
 # ──────────────────────────────────────────────────────────────
 

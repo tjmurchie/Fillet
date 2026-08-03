@@ -93,8 +93,24 @@ _MODERATE_RANKS = frozenset({
     "suborder", "infraorder", "superorder", "parvorder",
     "subclass", "infraclass", "superclass", "cohort", "subcohort",
 })
-# Everything else (phylum/kingdom/domain/superkingdom/unranked "clade"/"no
-# rank", or no shared rank at all) is FP_SEVERE.
+# Everything else (phylum/kingdom/domain/superkingdom, or no shared rank at
+# all) is FP_SEVERE. Unranked "clade"/"no rank" LCAs are handled separately
+# in categorize_call() via _UNRANKED_MODERATE_TAS_FLOOR below -- no single
+# rank-name-allowlist addition can cover them, since the SAME "clade" string
+# spans everything from a several-order botanical subclade ("fabids") to a
+# near-kingdom-scale split ("Eutheria"/"Mesangiospermae").
+
+# Calibration anchor for unranked "clade"/"no rank" LCA calls in
+# categorize_call(): the median tas of real sister-branch calls whose LCA is
+# the current broadest-accepted _MODERATE_RANKS tier ("class"), from a live
+# audit against Patagonia + Australia Phase 11 simulation data (n=2,249).
+# An unranked-LCA call scoring at or above this is graded no more harshly
+# than a currently-accepted class-rank call scoring the same -- confirmed via
+# that same audit that unranked-LCA reads had a HIGHER median tas (0.562,
+# n=31,214+362) than the "class" tier itself (0.200), proof the two were
+# miscalibrated relative to each other, not merely under-covered by a
+# missing rank name. 2026-07-30 finding.
+_UNRANKED_MODERATE_TAS_FLOOR = 0.20
 
 
 # ── Known taxonomic-equivalence groups ──────────────────────────────────────
@@ -733,6 +749,29 @@ def categorize_call(
     elif lca_rank in _NEAR_TP_RANKS:
         category = SimCategory.NEAR_TP
     elif lca_rank in _MODERATE_RANKS:
+        category = SimCategory.FP_MODERATE
+    elif lca_rank in ("clade", "no rank") and tas >= _UNRANKED_MODERATE_TAS_FLOOR:
+        # NCBI's unranked "clade"/"no rank" nodes span WILDLY different real
+        # taxonomic distances -- a live audit (2026-07-30) found reads whose
+        # LCA lands on "fabids" (a rosid subclade spanning several orders,
+        # comparable in scope to a superorder) scoring as well as reads whose
+        # LCA is a genuine near-kingdom-scale split ("Eutheria"/
+        # "Mesangiospermae"), lumped identically into FP_SEVERE purely
+        # because neither has a classic Linnean rank NAME -- no fixed-name
+        # allowlist addition can fix this without ALSO wrongly promoting the
+        # vast clades, since the same "clade" string covers both. Confirmed
+        # via real Phase 11 data (Patagonia+Australia, n=31,214+362 unranked
+        # sister-branch FP_severe reads): unranked-LCA reads had HIGHER
+        # median tas (0.562) than the already-accepted "class" moderate tier
+        # (0.200) -- proof the two were miscalibrated relative to each other,
+        # not merely under-covered. Rather than add more rank-name strings
+        # (which don't distinguish "fabids" from "Eutheria" -- both are
+        # unranked), this uses the ALREADY-COMPUTED per-read tas directly,
+        # calibrated to "class"'s own median/mean (0.20/0.23) as the floor:
+        # an unranked-LCA call is graded no more harshly than a
+        # currently-accepted class-rank call scoring the same. Below the
+        # floor (e.g. "Bacteria"/"cellular organisms"-level splits, mean
+        # tas -0.31 to -0.67) stays FP_SEVERE, unchanged.
         category = SimCategory.FP_MODERATE
     else:
         category = SimCategory.FP_SEVERE

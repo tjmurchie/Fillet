@@ -6,6 +6,16 @@ All notable changes to Fillet are documented here.
 
 ### Added
 
+**Graduated ecological plausibility + built-in offline palaeo database + point/precision input (2026-08-03)**
+- `fillet plausibility` now accepts `--point lat,lon --precision {precise,site,local,region}` (or `--radius-km` for exact control) as the primary way to specify a sample's origin, converting to a search bounding box automatically — no more hand-computing `minLon,minLat,maxLon,maxLat`. `--bbox` still works directly for reproducing a specific published study area.
+- Plausibility scoring is now graduated across three concentric geographic tiers (native / regional-buffer / continental-broad, default weights 1.25 / 0.875 / 0.55) instead of a flat yes/no — a taxon found just outside the tight native window no longer reads identically to one found on the other side of the world. A taxon confirmed in multiple tiers keeps its best.
+- Species/subspecies-rank calls are now also matched against descendant taxon names in a curated `--regional-taxa` table (e.g. a table listing only a specific subspecies still confirms the parent species-rank call).
+- A new bundled offline Quaternary (~2.6 Ma-present) palaeo-occurrence database (6 sources — PHYLACINE, PBDB, FosSahul, Neotoma, USGS Packrat Midden, MEGA14C, ~200k records) now serves as an automatic fallback whenever live GBIF/FlyGuide queries are unavailable, and supplements live results the rest of the time (a live query always wins over the built-in database for the same taxon; `--no-builtin-db` disables it, `--builtin-db-path`/`FILLET_PALAEO_DB` point at a specific copy). Not yet bundled inside the pip-installed package itself — see `FILLET_MANUAL.md` §13.2.5 for current packaging status and how to build your own copy with `tools/build_palaeo_db.py`.
+- New taxonomic-group coverage-density safeguard: a chronically undersampled group in a given region (e.g. fish/reptiles at high latitude) now reads as "not enough information," not "confirmed absent," before either of the two experimental implausibility gates can act on it.
+- New Plausibility Audit GUI tab + `<prefix>.plausibility_audit.tsv` export: a full record of every taxon flagged by `enable_organelle_gap_filter`/`enable_eco_implausibility_filter` (both off by default), including cases where the taxon was flagged but still survived to reported output — nothing is ever silently dropped.
+- The packaged default `regional_prior` scoring exponent was raised from 0.35 to 0.5 after live validation showed a consistent, real improvement across multiple independent test regions.
+- See `FILLET_MANUAL.md` §13.2 for the full walkthrough and `README.md`'s Stage 11 summary.
+
 **DB integrity check: standalone script + visible pipeline stage (2026-07-28)**
 - Added `tools/check_blastdb_integrity_standalone.py`: a dependency-free (stdlib-only, no Fillet
   import) copy of the stratified per-volume BLAST DB integrity checker — the exact script sent to
@@ -30,6 +40,14 @@ All notable changes to Fillet are documented here.
 - `select_top_taxa()`/`generate_damage_plots()` now also include any taxon with Tier A/B genome-assembly readiness (see `assembly_readiness.py` fixes below), even outside the top-N-by-reads/max-tier cut — a taxon with enough coverage to be assembly-viable is worth a damage/coverage plot regardless of read-count rank. New `assess_candidates_from_summaries()` in `assembly_readiness.py` computes this in-process, directly off a run's live `TaxonSummary` objects, since the `.fillet` SQLite file the DB-path assembly-readiness function normally reads from doesn't exist yet at the point damage plots are generated in the same run.
 
 ### Fixed
+
+**RefKing Tier-1 silently excludes near-complete organelle genomes titled "partial genome" (2026-08-02)**
+- `classify_sequence_tier()` only promoted a non-RefSeq organelle sequence to Tier 1 if its title contained the exact phrase "complete genome"/"complete sequence" — a genuinely near-complete mitochondrial or plastid genome titled "partial genome" (a common, benign GenBank submission convention: one ambiguous base, or an unresolved control-region repeat count, is enough for a submitter to say "partial") fell through to Tier 5, which is completely closed for animals/plants (`genbank_long_cap = 0`, a separate, earlier, still-correct fix), so it was silently excluded from the reference database entirely with no fallback channel. Confirmed database-wide via the real NT accession index, not a one-off: ~14,668 mitochondrial and ~1,536 plastid records affected.
+- Fixed with two new Tier-1 subtypes, `mito_partial`/`plastid_partial` (see `FILLET_MANUAL.md` §6.3 for the updated tiering table and the new length thresholds) — sharing cap budget with, but always losing selection priority to, a true "complete"-titled/RefSeq entry for the same taxon when one exists.
+- Live validation against a real simulated dataset (a taxon with no true "complete genome"-titled reference in NT, only near-complete "partial genome"-titled ones): the correct exact-species call rate rose from 1.8% to 14.6% (8x), and the wrong-species call rate dropped from 5.0% to 0.2% (25x reduction).
+
+**`_regional_prior()` ancestor-matching capped at genus rank (2026-08-02)**
+- A family/order-rank `--regional-taxa` entry (e.g. a fossil identified only to family level, common in palaeontological databases) could generalize its scoring weight to every living descendant genus/species globally during classification, not just the ones actually native to the sample's region. Ancestor-based matching for the continuous per-hit `regional_prior` scoring multiplier is now capped at genus rank; a taxon's own name/taxid still matches at any rank (an exact self-match is never over-generalization).
 
 **Assembly-readiness panel: 5 bugs causing "nothing useful populating, rankings don't make sense" (2026-07-11)**
 - `_assess_taxon()`'s estimated breadth% used a 1 kb window-size constant, but `n_covered_windows` (`relic_lca.py`) counts distinct **50 bp** bins — a ~20× overestimation that could misclassify near-empty coverage as a high assembly tier.

@@ -34,7 +34,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Set
 import json
 import math
 
-from .io import Hit
+from .io import Hit, _bare_accession
 from .taxonomy import Taxonomy
 
 # Rank levels for cross-clade detection.  Mirrors builddb._RANK_LEVEL (subset).
@@ -100,6 +100,19 @@ _SK_VIRIDIPLANTAE = "33090"  # Plants
 _SK_FUNGI        = "4751"
 _SK_VIRUSES      = "10239"
 
+# Finer-than-kingdom anchors, used only for Phase 5's per-group coverage-density
+# safeguard (_taxon_eco_group() below) -- matches plausibility.py's
+# _GBIF_GROUP_ALIASES vocabulary so a coverage_density dict (keyed by whatever
+# taxa_groups a generate_plausibility() run actually queried) can be looked up
+# directly, without a separate name-mapping table.
+_SK_MAMMALIA       = "40674"
+_SK_AVES           = "8782"
+_SK_ACTINOPTERYGII = "7898"   # ray-finned fish -- matches _GBIF_GROUP_ALIASES["fish"]
+_SK_AMPHIBIA       = "8292"
+_SK_INSECTA        = "50557"
+_SK_SAUROPSIDA     = "8457"   # reptiles+birds; checked AFTER aves below so this
+                              # branch only ever matches non-avian reptiles
+
 # Expected full-length (bp) for each barcode locus type, used to scale the barcode
 # downweight: a reference that spans the whole gene/region carries more taxonomic
 # signal than a short PCR-amplicon-sized fragment of the same locus, so it should be
@@ -149,6 +162,166 @@ def _taxon_kingdom(taxid: str, taxonomy: "Taxonomy") -> str:
         if anchor in ancestor_set:
             return kingdom
     return "unknown"
+
+
+# Detection order most-specific-first; mirrors plausibility.py's taxa_groups
+# vocabulary (mammals/birds/fish/amphibians/insects/reptiles).
+_ECO_GROUP_DETECT_ORDER: List[Tuple[str, str]] = [
+    ("mammals",    _SK_MAMMALIA),
+    ("birds",      _SK_AVES),
+    ("fish",       _SK_ACTINOPTERYGII),
+    ("amphibians", _SK_AMPHIBIA),
+    ("insects",    _SK_INSECTA),
+    ("reptiles",   _SK_SAUROPSIDA),
+]
+
+# When looking up a taxon's own finest group in a coverage_density dict, also
+# try progressively coarser groups actually present in that dict -- a run
+# scoped to taxa_groups=["vertebrates"] (one broad query) or ["animals"]
+# still carries real density information for a "fish" taxid, just filed under
+# a coarser key. The absolute density thresholds apply the same way at any
+# level: they measure "how much does GBIF/palaeo know about this general kind
+# of organism here," not a per-taxon-count expectation tied to group size.
+_ECO_GROUP_FALLBACK_CHAIN: Dict[str, Tuple[str, ...]] = {
+    "mammals":    ("mammals", "vertebrates", "animals"),
+    "birds":      ("birds", "vertebrates", "animals"),
+    "fish":       ("fish", "vertebrates", "animals"),
+    "amphibians": ("amphibians", "vertebrates", "animals"),
+    "reptiles":   ("reptiles", "vertebrates", "animals"),
+    "insects":    ("insects", "animals"),
+    "animals":    ("animals",),
+    "plants":     ("plants",),
+    "fungi":      ("fungi",),
+}
+
+# Below this, a group's GBIF/palaeo coverage in a run's region is too thin to
+# trust an absence from regional_taxa as real evidence -- see
+# _eco_coverage_sufficient()'s docstring. Calibrated 2026-07-31 against a live
+# native-scale (tier-1) GBIF query for a central Yukon/Klondike bbox (the real
+# Phase 3 flagship region) across mammals/birds/fish/insects/amphibians/
+# reptiles. First pass double-counted every species whose genus wasn't shared
+# with another species in the same result (a real bug in how this comment's
+# numbers were first computed, found and fixed the same day via a dedicated
+# unit test -- see _count_gbif_species_and_occurrences() in plausibility.py);
+# corrected real (n_species, total_occurrence_count) pairs: birds
+# (209, 42763), mammals (61, 2594), insects (763, 10610) vs. amphibians
+# (1, 25), fish (0, 0), reptiles (0, 0). Both thresholds must clear for a
+# group to count as sufficient (requiring BOTH catches two distinct failure
+# shapes: a species-poor-but-deep fauna alone isn't enough, and neither is a
+# species-rich-but-shallow one). Set well below mammals' corrected numbers
+# (deliberate safety margin -- mammals/birds are exactly the groups this
+# project's real ground truth has repeatedly used eco_support/eco_checked for,
+# Bison priscus and Mammuthus primigenius, and must not tip into "insufficient"
+# just because a different real bbox/query returns a somewhat smaller number
+# than this one calibration run happened to). insects clearing both bars too
+# was a real, non-obvious finding (species count is inflated by natural insect
+# diversity, but total occurrence count is comparable to mammals') worth
+# keeping in mind if insects are ever added as a live regional_taxa group.
+# amphibians/fish/reptiles fail both -- fish/reptiles at (0, 0) reflects
+# genuine high-latitude biological scarcity as much as a GBIF sampling gap,
+# but the safe, conservative behavior (treat as unchecked) is correct either
+# way. See project_graduated_plausibility_plan.md's Phase 5 section for the
+# full calibration run and reasoning.
+_ECO_COVERAGE_MIN_SPECIES = 30.0
+_ECO_COVERAGE_MIN_OCCURRENCES = 1500.0
+
+
+def _taxon_eco_group(taxid: str, taxonomy: "Taxonomy") -> str:
+    """Finer-than-kingdom ecological group for *taxid* (mammals/birds/fish/
+    amphibians/insects/reptiles), falling back to the broad kingdom
+    ("animals"/"plants"/"fungi"/...) when no finer group matches -- e.g.
+    other invertebrates, which have no dedicated GBIF alias today.
+    """
+    ancestor_set = set(taxonomy.ancestors(taxid))
+    for group, anchor in _ECO_GROUP_DETECT_ORDER:
+        if anchor in ancestor_set:
+            return group
+    return _taxon_kingdom(taxid, taxonomy)
+
+
+def _eco_coverage_sufficient(
+    group: str,
+    coverage_density: Optional[Dict[str, Dict[str, float]]],
+) -> bool:
+    """True iff *group* (or a coarser fallback already present in
+    *coverage_density*) has dense-enough GBIF/palaeo coverage in this run's
+    region to trust an absence from regional_taxa as real evidence rather
+    than a sampling gap.
+
+    *coverage_density* is generate_plausibility()'s per-taxa_group companion
+    output (``plausibility.read_coverage_density()``), keyed by whichever
+    ``taxa_groups`` that run actually queried -- NOT necessarily by
+    ``_taxon_eco_group()``'s full vocabulary. A taxon whose own group (and
+    every coarser fallback) was never queried at all (e.g. a run scoped to
+    ``taxa_groups=["mammals","birds"]``, the real setting for every real
+    Phase 10/11 dataset to date, encountering a fish or insect taxid) has NO
+    entry here at any level in its fallback chain -- deliberately treated as
+    insufficient (False), not permissive: a group that was never even
+    queried carries even less information than one queried-but-thin.
+
+    When *coverage_density* is None/empty (no Phase 5 companion file at all
+    -- every run before this phase, or a plausibility.tsv that predates it),
+    callers must NOT reach this function at all and instead keep today's
+    kingdom-only ``eco_checked`` -- that backward-compatible dispatch lives
+    in the ``eco_checked`` computation itself, not here.
+    """
+    if not coverage_density:
+        return False
+    for candidate in _ECO_GROUP_FALLBACK_CHAIN.get(group, (group,)):
+        d = coverage_density.get(candidate)
+        if d is not None:
+            return (
+                d.get("n_species", 0.0) >= _ECO_COVERAGE_MIN_SPECIES
+                and d.get("total_occurrence_count", 0.0) >= _ECO_COVERAGE_MIN_OCCURRENCES
+            )
+    return False
+
+
+def _eco_match_keys(taxid: str, taxonomy: "Taxonomy", base: "Set[str]") -> "Set[str]":
+    """*base* (an already-built ancestors+self taxid/name set) plus, ONLY for
+    species-rank taxa, that taxon's descendant names too.
+
+    Descendant names matter because a species-rank call sitting one level
+    above a confirmed-plausible subspecies would otherwise never match a
+    plausibility.tsv entry that lists only the more specific descendant --
+    confirmed live via a real 5-dataset A/B test (2026-07-30): 95.7% of
+    *Alnus alnobetula*'s reads are genuinely *subsp. maximowiczii*, which
+    alone is in the real Yukon plausibility.tsv, so the species-rank call
+    wrongly read as ecologically implausible.
+
+    Scoped to species rank only (not genus/family/etc): ``taxonomy.
+    descendants()`` is a full recursive walk, and a genus/family-rank taxon
+    can have hundreds of descendant species -- needlessly expensive, and out
+    of scope anyway, since only species/subspecies-rank calls are ever gated
+    on eco_support to begin with.
+
+    Deliberately NOT folded into the shared ``anc_and_self`` set at this
+    function's call site in ``summarize_assignments`` -- that set is also
+    used for ``pal_support``/``fos_support``, which this fix was never
+    confirmed against; keeping this separate avoids silently changing their
+    behavior alongside an eco_support-specific, evidence-backed fix."""
+    if taxonomy.rank(taxid) != "species":
+        return base
+    return base | {taxonomy.name(d) for d in taxonomy.descendants(taxid)}
+
+
+def _eco_support_from_regional(anc_and_self: "Set[str]", regional_taxa: Optional[Dict[str, Dict[str, str]]]) -> bool:
+    """True iff at least one of *anc_and_self*'s keys matches a regional_taxa
+    row that genuinely confirms presence (not a curator's deliberate
+    "implausible_*"-category decoy/confusor flag, e.g. "implausible_decoy_
+    congener"). io.read_regional_taxa() deliberately KEEPS implausible_*
+    rows in its returned dict (RelicLCAClassifier._regional_prior() needs
+    their low numeric weight for its own continuous per-hit downweight) --
+    this function is where the boolean eco_support flag must instead inspect
+    each matched row's own plausibility_category before treating it as
+    confirmed presence. 2026-07-30."""
+    if not regional_taxa:
+        return False
+    for k in anc_and_self & set(regional_taxa.keys()):
+        category = (regional_taxa[k].get("plausibility_category") or regional_taxa[k].get("category") or "")
+        if not category.strip().lower().startswith("implausible"):
+            return True
+    return False
 
 
 @dataclass
@@ -390,6 +563,67 @@ class TaxonSummary:
     # can plot a cutoff-survival curve without re-touching alignment data. Same
     # JSON-in-a-flat-column convention as child_distribution above.
     length_cutoff_survival: str = "{}"
+    # Organelle coverage-deficit metric (see organelle_locus.py / project memory
+    # "project_refking_mito_locus_naming_gap") -- REPORTING ONLY, not folded
+    # into composite_authenticity or any live weighting yet. Computed only
+    # when an OrganelleRefIndex is supplied to summarize_assignments(); all 3
+    # fields default to their "no organelle evidence / no index available"
+    # no-op values otherwise, so this is always safe to leave unpopulated.
+    #
+    # organelle_read_fraction: fraction of this taxon's direct evidence reads
+    # whose best hit landed on an organelle-tier (mito/plastid) reference at
+    # all (0 when the taxon has no organelle-reference support, in which case
+    # the other two fields are not meaningful).
+    organelle_read_fraction: float = 0.0
+    # organelle_coverage_ratio: observed vs. expected occupied-50bp-bin ratio
+    # (organelle_locus.compute_organelle_coverage_stats) -- how this taxon's
+    # organelle-reference coverage compares to what a UNIFORM RANDOM sample of
+    # its own read count would produce. Near 1.0 = consistent with a genuine
+    # (if shallow) sample of the whole molecule; well below 1.0 = coverage is
+    # concentrated onto far fewer distinct positions than chance predicts (the
+    # Dasycercus cristicauda signature: high read count, but reads piled onto
+    # only a couple of narrow conserved motifs on one thin mitogenome
+    # reference, not spread across it the way a true positive's reads are).
+    # 1.0 when the taxon has no organelle-reference support at all.
+    organelle_coverage_ratio: float = 1.0
+    # organelle_locus_weight: candidate (NOT applied) trust weight in [floor, 1]
+    # from organelle_locus.organelle_locus_weight() -- 1.0 means "no organelle
+    # evidence, no adjustment"; low values flag the coverage-deficit signature above.
+    # WARNING: this raw-ratio weight was found (2026-07-27) to correlate with
+    # read depth more than TP/FP status -- see organelle_gap_weight/
+    # organelle_gap_flag below for the validated redesign. Kept for diagnostic
+    # comparison only.
+    organelle_locus_weight: float = 1.0
+    # organelle_min_accession_ratio: the WORST per-accession ratio across this
+    # taxon's organelle references (vs. organelle_coverage_ratio's read-count-
+    # weighted average, which can hide one patchy accession behind a dominant
+    # well-covered one). Diagnostic only.
+    organelle_min_accession_ratio: float = 1.0
+    # organelle_gap_weight / organelle_gap_flag: the multi-signal-gated
+    # redesign (organelle_locus.organelle_gap_weight) -- requires rank
+    # (species/subspecies only), thin reference support, low barcode
+    # recognition, AND low coverage_ratio to ALL agree before applying any
+    # downweight, addressing organelle_locus_weight's depth confound.
+    # Empirically validated against real ground-truth read categorizations
+    # across Yukon/Patagonia/Australia (see project memory
+    # "project_refking_mito_locus_naming_gap"): catches known real FPs with
+    # zero false suppression of any real call in that data. STILL REPORTING
+    # ONLY -- not folded into composite_authenticity or any live filter.
+    organelle_gap_weight: float = 1.0
+    organelle_gap_flag: bool = False
+    # eco_implausibility_weight / eco_implausibility_flag: a direct
+    # ecological-implausibility downweight, independent of reference
+    # thinness/coverage entirely (organelle_locus.eco_implausibility_weight).
+    # Motivating case: Bos gaurus absorbing Bison priscus reads in real Yukon
+    # aDNA data (real hybridization/introgression history -- no reference-
+    # count or coverage signal can separate them; organelle_gap_weight above
+    # never even fires for this pair since Bos gaurus's best-hit references
+    # are mostly partial-genome deposits, Tier 5 not Tier 1). Kingdom-gated
+    # (only fires for kingdoms plausibility.py actually checks -- see
+    # ECO_SUPPORT_CHECKED_KINGDOMS) so it can't fire for a taxon whose
+    # eco_support is False purely from lack of data coverage. 2026-07-30.
+    eco_implausibility_weight: float = 1.0
+    eco_implausibility_flag: bool = False
 
 
 def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -438,19 +672,6 @@ def _locus_report_label(locus_type: str) -> str:
     if locus_type.startswith("cons:"):
         return "unnamed conserved region"
     return locus_type
-
-
-def _bare_accession(subject_id: str) -> str:
-    """Return the bare accession from a hit's subject id.
-
-    LAST/BLAST subject names carry the ``>accession|taxid:NNN`` header suffix
-    written when the reference DB is built.  The barcode and uniqueness indexes
-    are both keyed by the bare accession, so the suffix MUST be stripped before
-    any exact-match lookup — otherwise every lookup misses and the weight falls
-    back to its 1.0 default.  Used by both ``_apply_barcode_weights`` and
-    ``_apply_uniqueness_weights`` so the two paths can never drift apart again.
-    """
-    return subject_id.split("|taxid:", 1)[0] if "|taxid:" in subject_id else subject_id
 
 
 def compute_damage_pattern(
@@ -910,10 +1131,33 @@ class RelicLCAClassifier:
         return self.taxonomy.exists(h.taxid)
 
     def _regional_prior(self, h: Hit) -> float:
+        """Continuous per-hit score multiplier from *regional_taxa* (see module
+        docstring / plausibility.py).
+
+        Ancestor-based matching is capped at genus rank -- a family/order-rank
+        regional_taxa entry (e.g. a PBDB fossil identified only to "Cervidae",
+        weight 1.25) must not generalize its weight to every living descendant
+        species globally, only to genus-and-finer relatives. Confirmed as a
+        real, measurable effect via live WEurope validation (2026-08-02): an
+        uncapped match let *Cervidae*=1.25 boost *Rucervus eldii* (an unrelated
+        Southeast Asian deer) exactly as much as *Cervus elaphus* (a genuinely
+        European one), pulling some *Megaloceros giganteus* (extinct, no
+        direct reference genome) reads from a safe ancestral pTP call onto the
+        wrong specific living relative as regional_prior_weight increased. The
+        taxon's OWN taxid/name always match regardless of its own rank
+        (self-match is never over-generalization); only ancestors coarser
+        than genus are excluded. regional_taxa may be keyed by either raw
+        taxid or scientific name (both are checked, matching pre-existing
+        behavior)."""
         if not self.regional_taxa:
             return 1.0
-        keys = set(self.taxonomy.ancestors(h.taxid, include_self=True))
-        keys.add(self.taxonomy.name(h.taxid))
+        keys = {h.taxid, self.taxonomy.name(h.taxid)}
+        genus_taxid = self._genus_ancestor(h.taxid)
+        ancs = self.taxonomy.ancestors(h.taxid, include_self=True)  # root → leaf order
+        if genus_taxid in ancs:
+            capped = ancs[ancs.index(genus_taxid):]
+            keys.update(capped)
+            keys.update(self.taxonomy.name(a) for a in capped)
         for k in keys:
             if k in self.regional_taxa:
                 row = self.regional_taxa[k]
@@ -2364,14 +2608,58 @@ def summarize_assignments(
     fossil_taxa_by_sample: Optional[Dict[str, "set[str]"]] = None,
     fos_evidence_by_sample: Optional[Dict[str, "list[str]"]] = None,
     filter_removal_log: Optional[Dict[Tuple[str, str], str]] = None,
+    organelle_index: Optional["object"] = None,
+    plausibility_audit_log: Optional[List[Dict[str, Any]]] = None,
+    coverage_density: Optional[Dict[str, Dict[str, float]]] = None,
 ) -> List[TaxonSummary]:
     """Aggregate per-read assignments into per-taxon summary rows.
+
+    organelle_index: optional ``io.OrganelleRefIndex`` (auto-discovered
+    alongside a shared LAST DB, same pattern as ``barcode_index``/
+    ``gene_locus_index``). When supplied, populates the reporting-only
+    ``organelle_read_fraction``/``organelle_coverage_ratio``/
+    ``organelle_locus_weight`` fields (see ``organelle_locus.py`` and project
+    memory ``project_refking_mito_locus_naming_gap``). Left at their
+    documented no-op defaults when omitted -- purely additive, no effect on
+    any other field or on classification itself.
 
     filter_removal_log: optional output dict, populated in place. Maps
     (sample_id, taxid) -> filter_name for every taxon row removed by one of
     the hard taxon-level filters below, so callers (read_fate.py) can attribute
     reads that fed a since-deleted taxon back to the filter responsible,
     instead of those reads silently vanishing from any fate accounting.
+
+    plausibility_audit_log: optional output list, populated in place with one
+    dict per row whose ``organelle_gap_flag``/``eco_implausibility_flag``
+    fired -- regardless of whether ``enable_organelle_gap_filter``/
+    ``enable_eco_implausibility_filter`` are actually on, and regardless of
+    whether the row survives the later ``min_composite_authenticity`` floor.
+    This is the full audit trail Phase 4 of the graduated-plausibility plan
+    asks for: "what was flagged/penalized" must stay visible even when the
+    gate that would act on it is off (the common case, both gates default
+    off) or when the taxon gets removed entirely. Each dict has keys
+    ``sample_id, taxid, name, plausibility_category, weight, composite_before,
+    composite_after, suppressed``; ``composite_before`` is the base
+    composite_authenticity before any gap/implausibility multiplier,
+    ``composite_after`` is the real final value used for output (identical to
+    ``composite_before`` when the relevant enable flag is off), and
+    ``suppressed`` reflects whether the row was ultimately removed by any
+    later hard filter (set after all filters below have run).
+
+    coverage_density: optional, ``plausibility.read_coverage_density()``'s
+    output -- per-taxa_group GBIF/palaeo occurrence density at native (tier-1)
+    scale for the current run's region (Phase 5 of the graduated-plausibility
+    plan). When supplied, ``eco_checked`` (below) additionally requires the
+    taxon's own group -- via ``_taxon_eco_group()`` -- to be well-covered
+    (``_eco_coverage_sufficient()``), not just its kingdom to be one of
+    ``ECO_SUPPORT_CHECKED_KINGDOMS``. This closes the gap where a marine fish
+    and a well-studied terrestrial mammal both read as equally "checked"
+    today, even though GBIF's real coverage for the two can differ by orders
+    of magnitude -- an absence for the thin group is a non-signal, not
+    evidence of implausibility. Omitted/empty (the default -- every run
+    before this phase, or any run against a plausibility.tsv generated before
+    it) leaves ``eco_checked`` exactly as it was before Phase 5:
+    kingdom-only.
     """
     sample_roles = sample_roles or {}
     config = config or {}
@@ -2496,6 +2784,63 @@ def summarize_assignments(
         n_refs, best_breadth, mean_breadth, max_stack, best_span, top_locus_frac, ev_reads, \
             cov_gini, max_50bp_bin, total_ref_len, n_cov_win, max_pref_ses = \
             _interval_stats(coverage.get(key, {}))
+        _organelle_ratio = 1.0
+        _organelle_read_frac = 0.0
+        _organelle_weight = 1.0
+        _organelle_min_ratio = 1.0
+        _organelle_gap_weight = 1.0
+        _organelle_gap_flag = False
+        _eco_implausibility_weight = 1.0
+        _eco_implausibility_flag = False
+        _barcode_fraction = (
+            direct_barcode.get(key, 0) / direct_hard[key]
+            if direct_hard.get(key, 0) > 0 else 0.0
+        )
+        # Computed whenever regional_taxa is supplied, regardless of whether
+        # organelle_index is also present -- eco_implausibility_weight below
+        # needs this independent of organelle-specific evidence (its whole
+        # point is to catch cases organelle_gap_weight structurally can't
+        # reach, e.g. a taxon whose best-hit references are all partial-
+        # genome deposits). Duplicates the fuller eco_support pass further
+        # below (which also needs direct_hard_reads/composite_authenticity to
+        # exist first) -- see that pass's comment for the ancestor-NAME fix
+        # this shares (2026-07-30: only ancestor taxids + the row's own name
+        # were checked before, never ancestor names, so a genus-only
+        # plausibility entry could never rescue a species-level descendant).
+        _eco_support_early = False
+        if regional_taxa:
+            _anc_ids_early = taxonomy.ancestors(taxid, include_self=True)
+            _anc_and_self_early = set(_anc_ids_early) | {taxonomy.name(a) for a in _anc_ids_early} | {taxonomy.name(taxid)}
+            _eco_match_early = _eco_match_keys(taxid, taxonomy, _anc_and_self_early)
+            _eco_support_early = _eco_support_from_regional(_eco_match_early, regional_taxa)
+            from .organelle_locus import eco_implausibility_weight as _eco_impl, ECO_SUPPORT_CHECKED_KINGDOMS
+            _eco_checked = _taxon_kingdom(taxid, taxonomy) in ECO_SUPPORT_CHECKED_KINGDOMS
+            if _eco_checked and coverage_density:
+                # Phase 5: a checked kingdom isn't enough on its own -- the
+                # taxon's own finer group must also have dense-enough
+                # GBIF/palaeo coverage in this region, or an absence from
+                # regional_taxa is a sampling gap, not real evidence.
+                _eco_checked = _eco_coverage_sufficient(
+                    _taxon_eco_group(taxid, taxonomy), coverage_density,
+                )
+            _eco_implausibility_weight, _eco_implausibility_flag = _eco_impl(
+                taxonomy.rank(taxid), eco_support=_eco_support_early, eco_checked=_eco_checked,
+            )
+        if organelle_index is not None:
+            from .organelle_locus import (
+                compute_organelle_coverage_stats,
+                organelle_locus_weight as _oweight,
+                organelle_gap_weight as _ogap,
+            )
+            _organelle_stats = compute_organelle_coverage_stats(coverage.get(key, {}), organelle_index)
+            _organelle_ratio = _organelle_stats.coverage_ratio
+            _organelle_read_frac = _organelle_stats.organelle_read_fraction
+            _organelle_weight = _oweight(_organelle_stats)
+            _organelle_min_ratio = _organelle_stats.min_accession_ratio
+            _organelle_gap_weight, _organelle_gap_flag = _ogap(
+                _organelle_stats, taxonomy.rank(taxid), n_refs, _barcode_fraction,
+                eco_support=_eco_support_early,
+            )
         mean_dmg = cum_dmg_sum.get(key, 0.0) / dmg_cnt if dmg_cnt > 0 else 0.0
         max_dmg = cum_dmg_max.get(key, 0.0)
         term_ct = cum_ct_sum.get(key, 0.0) / dmg_cnt if dmg_cnt > 0 else 0.0
@@ -2546,10 +2891,7 @@ def summarize_assignments(
             mean_qcov=mean_qcov,
             mean_entropy=mean_entropy,
             mean_hit_uniqueness=cum_uq_sum.get(key, post_sum) / post_sum if post_sum > 0 else 1.0,
-            barcode_fraction=(
-                direct_barcode.get(key, 0) / direct_hard[key]
-                if direct_hard.get(key, 0) > 0 else 0.0
-            ),
+            barcode_fraction=_barcode_fraction,
             locus_breakdown_json=json.dumps(
                 {
                     label: {"reads": int(cnt), "mean_weight": round(wsum / cnt, 4) if cnt else 0.0}
@@ -2558,6 +2900,14 @@ def summarize_assignments(
                 sort_keys=True,
             ),
             **_fragment_length_stats(direct_read_lens.get(key, [])),
+            organelle_read_fraction=_organelle_read_frac,
+            organelle_coverage_ratio=_organelle_ratio,
+            organelle_locus_weight=_organelle_weight,
+            organelle_min_accession_ratio=_organelle_min_ratio,
+            organelle_gap_weight=_organelle_gap_weight,
+            organelle_gap_flag=_organelle_gap_flag,
+            eco_implausibility_weight=_eco_implausibility_weight,
+            eco_implausibility_flag=_eco_implausibility_flag,
         )
 
     summary_cfg = config.get("summary", {}) if config else {}
@@ -2573,10 +2923,64 @@ def summarize_assignments(
     # For short-reference kingdoms (fungi/ITS, protist/18S) the damage signal is unreliable
     # with few reads on a ~1 kb reference — down-weight damage and up-weight breadth instead.
     _composite_dmg_w_fungi = float(summary_cfg.get("composite_damage_weight_fungi", 1.0))
-    for (_, _tid), row in rows.items():
+    # enable_organelle_gap_filter: EXPERIMENTAL, default off -- multiplies
+    # composite_authenticity by organelle_gap_weight (see organelle_locus.py /
+    # project memory "project_refking_mito_locus_naming_gap"). Only affects a
+    # row when organelle_gap_flag actually fired (all 4 signals agreed);
+    # otherwise organelle_gap_weight is 1.0 and this is a no-op. Kept behind
+    # this flag for a clean, reversible A/B against the current baseline
+    # rather than silently changing composite_authenticity for everyone.
+    _enable_organelle_gap = bool(summary_cfg.get("enable_organelle_gap_filter", False))
+    if _enable_organelle_gap and not regional_taxa:
+        import warnings
+        warnings.warn(
+            "enable_organelle_gap_filter is on but no regional_taxa (ecological "
+            "plausibility) data was supplied, so eco_support is False for every "
+            "taxon and the gate falls back to its original 4-signal design "
+            "(rank/reference-count/barcode/coverage-ratio only). That design was "
+            "found to wrongly suppress real ground-truth calls in taxonomically "
+            "diverse (eukaryote-heavy) communities -- run 'fillet plausibility' "
+            "to generate a regional-taxa table and pass it as --regional-taxa "
+            "before relying on this filter. See organelle_locus.py's "
+            "organelle_gap_weight() docstring for details.",
+            stacklevel=2,
+        )
+    # enable_eco_implausibility_filter: EXPERIMENTAL, default off -- same
+    # reversible-A/B posture as enable_organelle_gap_filter above. Multiplies
+    # composite_authenticity by eco_implausibility_weight, independent of
+    # organelle-specific evidence (see TaxonSummary.eco_implausibility_weight
+    # and organelle_locus.eco_implausibility_weight's docstring). Only
+    # affects a row when eco_implausibility_flag actually fired (species-rank,
+    # eco_support confidently False, kingdom is one plausibility.py actually
+    # checks); otherwise the weight is 1.0 and this is a no-op.
+    _enable_eco_implausibility = bool(summary_cfg.get("enable_eco_implausibility_filter", False))
+    _audit_pending: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for (_sid, _tid), row in rows.items():
         _kdom = _row_kingdoms.get(_tid, "unknown")
         _dmg_w = _composite_dmg_w_fungi if _kdom in _SHORT_REF_KINGDOMS else 1.0
         row.composite_authenticity = _composite_authenticity(row, damage_weight=_dmg_w)
+        _composite_before = row.composite_authenticity
+        if _enable_organelle_gap and row.organelle_gap_flag:
+            row.composite_authenticity *= row.organelle_gap_weight
+        if _enable_eco_implausibility and row.eco_implausibility_flag:
+            row.composite_authenticity *= row.eco_implausibility_weight
+        if plausibility_audit_log is not None and (row.organelle_gap_flag or row.eco_implausibility_flag):
+            _category = (
+                "organelle_gap_flag" if row.organelle_gap_flag else "eco_implausibility_flag"
+            )
+            _weight = (
+                row.organelle_gap_weight if row.organelle_gap_flag else row.eco_implausibility_weight
+            )
+            _audit_pending[(_sid, _tid)] = {
+                "sample_id": _sid,
+                "taxid": _tid,
+                "name": row.name,
+                "plausibility_category": _category,
+                "weight": _weight,
+                "composite_before": _composite_before,
+                "composite_after": row.composite_authenticity,
+                "suppressed": False,
+            }
 
     negative_samples = {s for s, role in sample_roles.items() if str(role).lower() in {"negative", "neg", "blank", "control_negative", "extraction_blank", "library_blank"}}
     neg_by_tax: Dict[str, float] = {}
@@ -3046,8 +3450,18 @@ def summarize_assignments(
     for row in rows.values():
         if row.sample_id in negative_samples:
             continue
-        # Check eco/pal/fos support by taxid, name, or ancestors
-        anc_and_self = set(taxonomy.ancestors(row.taxid, include_self=True)) | {row.name}
+        # Check eco/pal/fos support by taxid, name, or ancestors. regional_taxa/
+        # palynology_taxa/fossil_taxa are keyed by NAME when the source table has no
+        # taxid column (true for every hand-curated plausibility.tsv to date), so the
+        # match set must include ancestor NAMES, not just ancestor taxids -- a
+        # genus-only plausibility entry (e.g. "Callitris") previously could never
+        # rescue a species-level descendant call ("Callitris rhomboidea") because only
+        # the row's own name was added, never its ancestors' names. Confirmed live
+        # against Australia-megafauna-45kya/Metadata/plausibility.tsv, which lists
+        # "Callitris"/"Xanthorrhoea" genus rows only -- both real ground-truth species
+        # calls were silently un-rescuable before this fix.
+        _anc_ids = taxonomy.ancestors(row.taxid, include_self=True)
+        anc_and_self = set(_anc_ids) | {taxonomy.name(a) for a in _anc_ids} | {row.name}
         # bool(X and ...) not "X and bool(...)": when regional_taxa/palynology_taxa/
         # fossil_taxa is falsy (the common case -- e.g. an empty set/dict when that
         # data source wasn't supplied to this run), a bare "X and bool(...)" short-
@@ -3058,7 +3472,7 @@ def summarize_assignments(
         # set() to Excel") and silently wrote the literal string "set()" into
         # taxon_summary.tsv's pal_support column for any run without a palynology
         # table (i.e. nearly every real run to date).
-        row.eco_support = bool(regional_taxa and (anc_and_self & set(regional_taxa.keys())))
+        row.eco_support = _eco_support_from_regional(_eco_match_keys(row.taxid, taxonomy, anc_and_self), regional_taxa)
         row.pal_support = bool(palynology_taxa and (anc_and_self & palynology_taxa))
         # Per-sample (site/age-resolved) fossil support takes priority over the batch-wide set
         _sample_fos = fossil_taxa_by_sample.get(row.sample_id) if fossil_taxa_by_sample else None
@@ -3150,6 +3564,11 @@ def summarize_assignments(
         row.top_child_name = top_name
         row.top_child_fraction = round(top_w / denom, 4)
         row.child_distribution = json.dumps(dist)
+
+    if plausibility_audit_log is not None:
+        for key, entry in _audit_pending.items():
+            entry["suppressed"] = key not in rows
+            plausibility_audit_log.append(entry)
 
     return sorted(rows.values(), key=lambda r: (r.sample_id, -r.cumulative_weighted_reads, r.name))
 

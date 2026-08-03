@@ -482,6 +482,17 @@ def _build_shared_db(
                         print("     Skipped (--skip-db-healthcheck).", flush=True)
                     elif _healthcheck_result is not None:
                         print(f"     ✓ Passed in {time.time() - _healthcheck_t0:.1f}s.", flush=True)
+                        _hc_n_vol = _healthcheck_result.get("n_volumes")
+                        _hc_pv_samples = _healthcheck_result.get("per_volume_samples")
+                        _hc_n_sampled = _healthcheck_result.get("n_sampled", 0)
+                        _hc_n_mismatched = _healthcheck_result.get("n_mismatched", 0)
+                        if _hc_n_vol and _hc_pv_samples:
+                            print(f"     Verified via per-volume sampling: {_hc_pv_samples}/volume "
+                                  f"across {_hc_n_vol} volumes ({_hc_n_sampled:,} accessions checked), "
+                                  f"{_hc_n_mismatched} accession mismatch(es).", flush=True)
+                        else:
+                            print(f"     Verified via flat sampling: {_hc_n_sampled:,} accessions "
+                                  f"checked, {_hc_n_mismatched} accession mismatch(es).", flush=True)
 
             filtered_seeds, n_rank_dropped = filter_seeds_by_rank(
                 all_raw_taxids, str(nodes_path), max_seed_rank
@@ -864,6 +875,21 @@ def _build_shared_db(
                     f"     Gene naming: {_gene_naming_result['n_runs_named']:,} gene-locus intervals "
                     f"named from {_gene_naming_result['n_exemplars']} exemplar sequences", flush=True,
                 )
+
+        # Organelle-reference index: flags which accessions RefKing's own tiering
+        # already classifies as whole mitochondrial/plastid genomes, so the
+        # organelle-locus-diversity metric (organelle_locus.py) can tell whether a
+        # taxon's evidence on such a reference spans multiple genuinely separate
+        # regions or is confined to a narrow conserved hotspot -- purely additive
+        # reporting-only sidecar, same as barcode_index/gene_loci above (never
+        # changes classification/scoring; see project memory
+        # "project_refking_mito_locus_naming_gap").
+        _organelle_tsv = shared_db_prefix.parent / (shared_db_prefix.name + ".organelle_refs.tsv")
+        if not _organelle_tsv.exists():
+            from .builddb import write_organelle_ref_index as _write_organelle_ref_index
+            if substage_cb:
+                substage_cb("Building organelle-ref index ...", [str(_organelle_tsv)])
+            _write_organelle_ref_index(fasta_path, blast_db_dir, _organelle_tsv, verbose=verbose)
 
     if verbose:
         print(f"     ✓  Shared LAST DB ready: {shared_db_prefix}", flush=True)

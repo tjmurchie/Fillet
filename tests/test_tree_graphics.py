@@ -328,6 +328,86 @@ class TestEcoSupportBadge:
         assert "\U0001F30D" not in texts
 
 
+class TestEcoGateFlagBadge:
+    """Phase 4 of the graduated-plausibility plan: extend the eco badge to also
+    draw (in a different color) when eco_implausibility_flag/organelle_gap_flag
+    fired -- these are mutually exclusive with eco_support=True (the flag only
+    fires when eco_support is confidently False), so this is a 3-state badge:
+    green (eco_support), red (gate flagged), or absent (neither)."""
+
+    def _node_item(self, metrics):
+        data = {
+            "taxid": "9", "name": "Test", "rank": "species", "flags": [],
+            "metrics": {**metrics, "by_sample": metrics.get("by_sample", {})}, "children": [],
+        }
+        layout_node = _LayoutNode(data, depth=0, parent=None)
+        return _NodeItem(layout_node, radius=10.0, color=QColor("#888888"), sample_colors={})
+
+    def test_layout_node_copies_gate_flags_and_weight(self):
+        layout_node = _LayoutNode({
+            "taxid": "9", "name": "Test", "rank": "species", "flags": [],
+            "metrics": {
+                "eco_implausibility_flag": True, "eco_implausibility_weight": 0.5,
+                "organelle_gap_flag": False, "organelle_gap_weight": 1.0,
+                "by_sample": {},
+            }, "children": [],
+        }, depth=0, parent=None)
+        assert layout_node.eco_implausibility_flag is True
+        assert layout_node.organelle_gap_flag is False
+        assert layout_node.eco_gate_weight == pytest.approx(0.5)
+
+    def test_layout_node_gate_weight_defaults_to_noop_when_not_flagged(self):
+        layout_node = _LayoutNode({
+            "taxid": "9", "name": "Test", "rank": "species", "flags": [],
+            "metrics": {"by_sample": {}}, "children": [],
+        }, depth=0, parent=None)
+        assert layout_node.eco_implausibility_flag is False
+        assert layout_node.organelle_gap_flag is False
+        assert layout_node.eco_gate_weight == pytest.approx(1.0)
+
+    def test_layout_node_gate_flag_falls_back_across_samples(self):
+        layout_node = _LayoutNode({
+            "taxid": "9", "name": "Test", "rank": "species", "flags": [],
+            "metrics": {
+                "by_sample": {
+                    "S1": {"eco_implausibility_flag": False},
+                    "S2": {"eco_implausibility_flag": True, "eco_implausibility_weight": 0.4},
+                },
+            }, "children": [],
+        }, depth=0, parent=None)
+        assert layout_node.eco_implausibility_flag is True
+        assert layout_node.eco_gate_weight == pytest.approx(0.4)
+
+    def test_gate_flagged_draws_globe_badge_when_eco_support_false(self):
+        item = self._node_item({
+            "eco_support": False, "eco_implausibility_flag": True,
+            "eco_implausibility_weight": 0.5,
+        })
+        painter = MagicMock()
+        item._paint_impl(painter)
+        texts = [c.args[-1] for c in painter.drawText.call_args_list]
+        assert "\U0001F30D" in texts
+
+    def test_eco_support_true_takes_precedence_over_gate_flag(self):
+        """Shouldn't happen in practice (mutually exclusive upstream), but the
+        badge logic itself must not draw the globe twice if both are somehow set."""
+        item = self._node_item({
+            "eco_support": True, "eco_implausibility_flag": True,
+            "eco_implausibility_weight": 0.5,
+        })
+        painter = MagicMock()
+        item._paint_impl(painter)
+        texts = [c.args[-1] for c in painter.drawText.call_args_list]
+        assert texts.count("\U0001F30D") == 1
+
+    def test_neither_flag_draws_no_globe_badge(self):
+        item = self._node_item({"eco_support": False})
+        painter = MagicMock()
+        item._paint_impl(painter)
+        texts = [c.args[-1] for c in painter.drawText.call_args_list]
+        assert "\U0001F30D" not in texts
+
+
 class TestForceShowLabelOverride:
     """2026-07-24: dense trees show many overlapping/unreadable intermediate
     labels -- collision-avoidance (above/below/left/right) and importance-
