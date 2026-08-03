@@ -2090,7 +2090,7 @@ def print_lca_settings(config_path: Optional[str],
        `default_config()` (real classifier callers in cli.py call it
        unconditionally), so the old code under-reported EVERY setting
        whenever --config was omitted. Separately, min_bitscore=40.0/
-       min_pident=80.0 (and regional_prior=0.35) are simply Fillet's stock
+       min_pident=80.0 (and regional_prior=0.5) are simply Fillet's stock
        packaged defaults from default_config.toml, not overrides -- but the
        old hardcoded DEFAULTS/`_row(..., default=0, ...)` comparisons didn't
        know that, so they showed a false ◀ "you changed this" marker on
@@ -3905,6 +3905,26 @@ class LiveBatchDisplay:
             # (fires only on a confirmed resize) and diagnostically useful.
             self._tty_out.flush()
             print(f"  [tui] terminal resized: {old_w}x{old_bottom + FOOTER_HEIGHT} -> {w}x{rows}", flush=True)
+            if old_bottom == 0:
+                # First-ever establishment is exactly the "attaching to an
+                # already-running detached `screen` session" moment -- whatever
+                # scrollback survives the resize above depends on the terminal/
+                # multiplexer's own reflow, not anything guaranteed from this side.
+                # A short, current-state recap here means whoever just attached
+                # always sees something concrete about where the run actually is,
+                # independent of scrollback behaviour.
+                recap_bits = []
+                if self._phase_n:
+                    recap_bits.append(f"Phase {self._phase_n}/{self._phase_total}: {self._phase_label}")
+                if self._active_lib_id:
+                    stage_part = f" ({self._active_stage})" if self._active_stage else ""
+                    recap_bits.append(f"active: {self._active_lib_id}{stage_part}")
+                if self._total_reads:
+                    recap_bits.append(f"{self._total_reads:,} reads")
+                if self._total_taxa:
+                    recap_bits.append(f"{self._total_taxa:,} taxa")
+                recap = "  |  ".join(recap_bits) if recap_bits else "starting up"
+                print(f"  [tui] attached -- current status: {recap}", flush=True)
 
         lines = self._build_footer_lines(w, final=final)
 

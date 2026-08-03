@@ -6,7 +6,8 @@ non-default/overridden" marker, but those literals had silently drifted from
 Fillet's REAL packaged default (`fillet.config.default_config()`, which
 `load_config()` always merges in first -- even when no --config is passed).
 Confirmed live: `default_config.toml` sets min_bitscore=40.0/min_pident=80.0/
-regional_prior=0.35, but the old code compared against hardcoded 0/0/0.0,
+regional_prior=0.5 (0.35 prior to the 2026-07-31 Phase 3 exponent revalidation), but the
+old code compared against hardcoded 0/0/0.0,
 so a totally vanilla run with zero customization showed false "you changed
 this" markers on all three. Separately, `min_composite_authenticity` has a
 THIRD layer -- `cli.py`'s `_QUICK_LCA_CLI_DEFAULTS` silently defaults it to
@@ -48,8 +49,8 @@ class TestNoFalseOverrideMarkerOnStockDefaults:
         from fillet.batch_display import print_lca_settings
         out = _capture(print_lca_settings, None, None, None, False)
         line = next(l for l in out.splitlines() if "regional prior" in l)
-        assert "0.35" in line
-        assert "◀" not in line, f"regional_prior=0.35 is the real packaged default, not an override: {line!r}"
+        assert "0.5" in line
+        assert "◀" not in line, f"regional_prior=0.5 is the real packaged default, not an override: {line!r}"
 
     def test_genuine_config_override_still_shows_the_marker(self, tmp_path):
         """The fix must not blanket-suppress the ◀ marker -- a REAL override
