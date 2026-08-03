@@ -1341,6 +1341,19 @@ _XMR_PREFIX = re.compile(r'^X[MR]_', re.IGNORECASE)
 _NMR_PREFIX = re.compile(r'^N[MR]_', re.IGNORECASE)
 _NZCP_PREFIX = re.compile(r'^NZ_CP', re.IGNORECASE)
 _AC_PREFIX = re.compile(r'^AC_\d', re.IGNORECASE)
+# RefSeqGene: NCBI's curated single-gene-locus reference sequences (gene +
+# flanking region). These are literal excerpts of a nuclear chromosome --
+# exactly the content nuclear_chrom_cap=0 (animals/plants/fungi/protists) is
+# meant to hard-exclude -- but the prefix isn't "chromosome-scale" so it fell
+# through every Tier-2 check to Tier 5 "gbl" instead, which has no
+# content/gene-identity discriminant at all. Multi-Mb immune-locus RefSeqGene
+# entries (Igh/Igκ/TRA-TRD clusters, which span many V/D/J segments) are the
+# most consequential case: confirmed live in production, e.g. NG_005838.1
+# ("Mus musculus immunoglobulin heavy chain complex (Igh) on chromosome 12",
+# 2.76 Mb) and NG_011881.2 (human RBFOX1 RefSeqGene, 2.48 Mb) both sitting in
+# the built Patagonia reference DB despite nuclear_chrom_cap=0 for animals.
+# 2026-07-30 RefKing audit finding.
+_NG_PREFIX = re.compile(r'^NG_\d', re.IGNORECASE)
 # Plain (non-RefSeq) GenBank complete-genome accession prefixes: "CP" (current
 # convention for complete, non-eukaryotic genomes/chromosomes/plasmids) and
 # "AE" (older, pre-"CP" complete-genome convention). Not every complete
@@ -1460,6 +1473,22 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
          or _CP_AE_PREFIX.match(acc) or _ENA_CHROM_PREFIX.match(acc))
         and any(kw in tl for kw in _NUCLEAR_COMPLETE_KW)
     ):
+        return (2, "nuclear")
+
+    # Tier 2 (continued): RefSeqGene (NG_*) is unconditionally a nuclear-locus
+    # excerpt by NCBI convention -- no keyword match required, unlike the
+    # prefixes above. Large-insert genomic clones (BAC/PAC/cosmid, typically
+    # 80-200 kb+) are a second, prefix-agnostic case: real barcode/marker
+    # sequences never reach this length, so any non-organelle "clone"-titled
+    # sequence this long is a nuclear genomic fragment, not a marker -- e.g.
+    # AC244798.3 ("Choloepus hoffmanni ... clone CH281-616I20, complete
+    # sequence", 124 kb) confirmed in Patagonia's production DB. Both were
+    # previously falling through to Tier 5 "gbl", which has no content check
+    # at all, directly defeating nuclear_chrom_cap=0's intent for animals/
+    # plants/fungi/protists. 2026-07-30 RefKing audit finding.
+    if _NG_PREFIX.match(acc):
+        return (2, "nuclear")
+    if "clone" in tl and length >= 20_000 and not any(kw in tl for kw in _ORGANELLE_KW):
         return (2, "nuclear")
 
     # Tier 4: Barcoding marker genes (any accession, identified by title keywords).
@@ -1962,6 +1991,55 @@ def _list_blast_db_volumes(blast_db_dir: str | Path, db_name: str = "nt") -> Lis
 # than a wrong answer.
 _VOLUME_LIST_TIMEOUT_SEC = 180
 
+# Deliberately NOT scaled with CPU count (see _sample_accessions_per_volume's
+# docstring for the reasoning this replaces). Confirmed live, 2026-07-30: on
+# a 128-core host, the CPU-scaled default (~102 workers) launches ~100
+# simultaneous full-volume `blastdbcmd -entry all` scans against ONE shared
+# NFS-mounted NAS -- reproduced the exact real-world failure at full scale
+# (345 volumes): nt.001/nt.002 (and, in earlier runs, nt.000) consistently
+# timed out at 102 workers, across three independent physical NT snapshots on
+# three separate real production runs, while isolated single-process
+# `blastdbcmd` calls against the SAME volumes always completed in 5-11s. At
+# max_workers=12 against the identical real 345-volume DB, zero volumes
+# timed out. The bottleneck here is shared network-storage I/O bandwidth /
+# NFS server-side connection handling, not local CPU -- a fundamentally
+# different scaling regime than the CPU-bound "80% of core count" convention
+# used elsewhere in this codebase (see cli.py's _DEFAULT_THREADS), which is
+# why this needs its own, much lower, constant rather than reusing that one.
+#
+# This value is a reasonable default for a typical shared-NAS/NFS setup, NOT
+# a universal constant -- different systems have very different tolerances
+# (a fast local SSD-backed BLAST DB copy could safely go much higher; a
+# heavily-contended or rate-limited network share might need to go lower).
+# Overridable per-system without any code/CLI-plumbing change via the
+# FILLET_VOLUME_CHECK_WORKERS environment variable (see
+# _resolve_volume_check_max_workers() below) -- `fillet check-db` also
+# already exposes an explicit --volume-workers flag for one-off overrides.
+_VOLUME_CHECK_MAX_WORKERS_DEFAULT = 12
+_VOLUME_CHECK_MAX_WORKERS_ENV = "FILLET_VOLUME_CHECK_WORKERS"
+
+
+def _resolve_volume_check_max_workers(explicit: Optional[int]) -> int:
+    """Resolve the effective max_workers for per-volume DB-integrity
+    sampling: an explicit caller-supplied value wins, then the
+    FILLET_VOLUME_CHECK_WORKERS env var (per-system tuning with zero code/
+    CLI changes), then the hardcoded default. Invalid/non-positive env
+    values are ignored (logged, not raised) rather than breaking the check."""
+    if explicit is not None:
+        return explicit
+    raw = os.environ.get(_VOLUME_CHECK_MAX_WORKERS_ENV)
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+            log.warning("%s=%r must be a positive integer -- ignoring, using default %d",
+                        _VOLUME_CHECK_MAX_WORKERS_ENV, raw, _VOLUME_CHECK_MAX_WORKERS_DEFAULT)
+        except ValueError:
+            log.warning("%s=%r is not a valid integer -- ignoring, using default %d",
+                        _VOLUME_CHECK_MAX_WORKERS_ENV, raw, _VOLUME_CHECK_MAX_WORKERS_DEFAULT)
+    return _VOLUME_CHECK_MAX_WORKERS_DEFAULT
+
 
 def _sample_accessions_from_volume(
     blastdbcmd: str,
@@ -2044,17 +2122,26 @@ def _sample_accessions_per_volume(
     verbose: bool = True,
 ) -> Dict[str, List[str]]:
     """Sample *per_volume_samples* accessions from EVERY volume in *volumes*,
-    in parallel (volumes are independent I/O-bound ``blastdbcmd`` subprocess
-    calls, so threading scales well beyond CPU count). Returns
-    ``{volume_name: [accessions]}`` -- a volume that failed/timed out simply
-    maps to an empty list, not an exception.
+    in parallel. Returns ``{volume_name: [accessions]}`` -- a volume that
+    failed/timed out simply maps to an empty list, not an exception.
 
-    *max_workers* defaults to the project's standard 80%-of-CPU-count
-    convention (see ``cli.py``'s ``_DEFAULT_THREADS``), capped at the number
-    of volumes (no point spawning more workers than there is work).
+    *max_workers* defaults to ``_VOLUME_CHECK_MAX_WORKERS_DEFAULT`` (12),
+    capped at the number of volumes -- deliberately NOT scaled with CPU
+    count. Each worker launches a full ``blastdbcmd -entry all`` scan of its
+    own multi-GB volume against a SHARED, typically network-mounted (NFS)
+    BLAST DB directory -- the bottleneck is that shared storage's I/O
+    bandwidth / connection handling, not local CPU, so more cores does not
+    mean more safe concurrency here (the opposite of the CPU-bound "80% of
+    core count" convention used elsewhere in this codebase, e.g. cli.py's
+    _DEFAULT_THREADS). Confirmed live, 2026-07-30: on a 128-core host, the
+    old CPU-scaled default (~102 workers) reproducibly timed out 1-3 volumes
+    per run (nt.000/001/002) across three independent real NT snapshots and
+    three separate production pipeline failures, while max_workers=12
+    against the identical real 345-volume DB completed with zero timeouts.
+    See _VOLUME_CHECK_MAX_WORKERS_DEFAULT's own comment for the full
+    real-scale before/after measurement.
     """
-    if max_workers is None:
-        max_workers = max(4, int((os.cpu_count() or 4) * 0.8))
+    max_workers = _resolve_volume_check_max_workers(max_workers)
     max_workers = max(1, min(max_workers, len(volumes)))
 
     per_volume: Dict[str, List[str]] = {}
@@ -4659,13 +4746,25 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             nuclear_chrom_cap=0,
             refseq_transcript_cap=0,
             barcode_cap=5,            # CO1, cytb, 12S, 18S, 28S
-            genbank_long_cap=2,
+            # genbank_long_cap=0 (was 2): Tier 5 "gbl" has no content/gene-
+            # identity discriminant at all (any non-predicted, non-scaffold
+            # accession >=1000bp), and unlike fungi/protists below has no
+            # documented legitimate fallback use for animals -- it was the
+            # only non-organelle/non-barcode channel left open in this
+            # config, directly contradicting nuclear_chrom_cap=0's rationale.
+            # Confirmed live: 100 gbl-tier animal sequences across 52 taxa in
+            # Patagonia's production DB alone (RefSeqGene immune loci,
+            # BAC-clone inserts), corroborated in 2 more Phase 11 builds.
+            # 2026-07-30 RefKing audit finding.
+            genbank_long_cap=0,
             predicted_cap=0,
             organelle_max_length=20_000,
             # Defense-in-depth for nuclear_chrom_cap=0's intent: a full
             # nuclear chromosome that slips past Tier 2 (unrecognized
             # accession prefix) must not be admitted via Tier 5 "gbl"
-            # instead, which historically had no ceiling at all.
+            # instead, which historically had no ceiling at all. Kept as a
+            # second safety net even with genbank_long_cap=0 above, in case
+            # a future config change re-opens this tier.
             genbank_long_max_length=5_000_000,
         )
     if kingdom == "plants":
@@ -4683,7 +4782,12 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             nuclear_chrom_cap=0,      # HARD EXCLUDE nuclear chromosomes
             refseq_transcript_cap=0,
             barcode_cap=5,            # rbcL, matK, trnH-psbA, ITS1/ITS2
-            genbank_long_cap=2,
+            # genbank_long_cap=0 (was 2): same rationale as kingdom-animals
+            # above -- no documented legitimate fallback use for plants, and
+            # this is exactly the channel the Triticodae/Triticeae FP fix
+            # (nuclear_chrom_cap=0) was meant to close. 2026-07-30 RefKing
+            # audit finding.
+            genbank_long_cap=0,
             predicted_cap=0,
             organelle_max_length=2_000_000,
             plastid_max_length=200_000,

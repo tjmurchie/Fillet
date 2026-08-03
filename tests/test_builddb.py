@@ -7,6 +7,7 @@ and the corrected RAM estimation functions.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1563,15 +1564,20 @@ class TestClassifySequenceTier:
         even a sequence that reaches Tier 5 "gbl" unrecognized by any
         earlier tier must not be admitted into an animal-kingdom build if
         it's chromosome-scale -- genbank_long_max_length rejects it the same
-        way organelle_max_length already guards mito/plastid."""
-        config = get_kingdom_ref_config("animals", _REF_MODES["full"])
+        way organelle_max_length already guards mito/plastid. Reopens the
+        cap here to isolate the length-ceiling check in particular:
+        genbank_long_cap is 0 for animals now (see
+        test_genbank_long_cap_zero_for_animals_and_plants below), which
+        alone would already reject both records regardless of length."""
+        config = replace(get_kingdom_ref_config("animals", _REF_MODES["full"]), genbank_long_cap=2)
         # An unrecognized-prefix "gbl" sequence at chromosome scale (>5 Mb).
         rec_huge = SequenceMetadata(
             accession="ZZ999999.1", taxid="9999", length=42_000_000,
             title="Canis lupus unusual accession, complete sequence",
             tier=5, subtype="gbl",
         )
-        # A normal, legitimately-small gbl sequence should still be admitted.
+        # A normal, legitimately-small gbl sequence should still be admitted
+        # once the cap is reopened, provided it's under the length ceiling.
         rec_small = SequenceMetadata(
             accession="AB123456.1", taxid="9999", length=2000,
             title="Canis lupus some gene, partial cds",
@@ -1580,6 +1586,65 @@ class TestClassifySequenceTier:
         selected = select_accessions_by_tier([rec_huge, rec_small], config)
         assert "ZZ999999.1" not in selected
         assert "AB123456.1" in selected
+
+    def test_genbank_long_cap_zero_for_animals_and_plants(self):
+        """2026-07-30 RefKing audit: genbank_long_cap ("gbl", Tier 5) was the
+        only non-organelle/non-barcode channel still open for animals/plants
+        -- every other channel (nuclear_chrom_cap, refseq_transcript_cap) is
+        already 0 for exactly the same "conserved nuclear loci cause
+        cross-order FPs" reason. Tier 5 has no content/gene-identity check at
+        all, and was confirmed live admitting exactly this excluded content
+        class (RefSeqGene loci, BAC clones) under accession prefixes Tier 2
+        doesn't recognize -- e.g. 100 animal-kingdom gbl-tier sequences
+        across 52 taxa in one real production build. Fungi/protists keep a
+        nonzero cap: their gbl usage has a documented legitimate fallback
+        role (catching LSU/28S sequences the barcode keyword misses)."""
+        base = _REF_MODES["full"]
+        assert get_kingdom_ref_config("animals", base).genbank_long_cap == 0
+        assert get_kingdom_ref_config("plants", base).genbank_long_cap == 0
+        assert get_kingdom_ref_config("fungi", base).genbank_long_cap > 0
+        assert get_kingdom_ref_config("eukaryota", base).genbank_long_cap > 0
+
+    def test_refseqgene_ng_prefix_classified_as_nuclear_not_gbl(self):
+        """RefSeqGene (NG_*) accessions are curated single-gene-locus excerpts
+        of a nuclear chromosome by NCBI convention -- literal nuclear content,
+        not a marker -- but their prefix isn't "chromosome-scale" so they fell
+        through every Tier-2 check to Tier 5 "gbl" (no content check at all)
+        instead of competing for nuclear_chrom_cap=0. Confirmed live:
+        NG_005838.1 (Mus musculus Igh immune locus, 2.76 Mb) and NG_011881.2
+        (human RBFOX1 RefSeqGene, 2.48 Mb) both sitting in a real production
+        animal-kingdom reference DB. This must classify as tier 2 "nuclear"
+        regardless of kingdom, so nuclear_chrom_cap=0 correctly excludes it."""
+        tier, subtype = classify_sequence_tier(
+            "NG_005838.1", 2_763_358,
+            "Mus musculus immunoglobulin heavy chain complex (Igh) on chromosome 12",
+        )
+        assert (tier, subtype) == (2, "nuclear")
+        config = get_kingdom_ref_config("animals", _REF_MODES["full"])
+        rec = SequenceMetadata(accession="NG_005838.1", taxid="10090", length=2_763_358,
+                                title="Mus musculus immunoglobulin heavy chain complex (Igh) on chromosome 12",
+                                tier=tier, subtype=subtype)
+        assert select_accessions_by_tier([rec], config) == []
+
+    def test_large_genomic_clone_classified_as_nuclear_not_gbl(self):
+        """Large-insert genomic clones (BAC/PAC/cosmid, typically 80-200+ kb)
+        slip past every Tier-2 accession-prefix check the same way RefSeqGene
+        does -- real barcode/marker sequences never reach this length, so any
+        non-organelle "clone"-titled sequence this long is nuclear genomic
+        content, not a marker. Confirmed live: AC244798.3 ("Choloepus
+        hoffmanni ... clone CH281-616I20, complete sequence", 124 kb) in a
+        real production Patagonia build."""
+        tier, subtype = classify_sequence_tier(
+            "AC244798.3", 123_821, "Choloepus hoffmanni clone CH281-616I20, complete sequence",
+        )
+        assert (tier, subtype) == (2, "nuclear")
+        # A short, real barcode "clone" submission must NOT be swept up by
+        # the length-gated clone check (length < 20_000 floor).
+        tier2, subtype2 = classify_sequence_tier(
+            "AB123456.1", 650,
+            "Canis lupus 16S ribosomal RNA gene, partial sequence; clone XYZ123",
+        )
+        assert subtype2 == "barcode"
 
     def test_gbl_length_ceiling_not_applied_to_bacteria(self):
         """Bacteria/archaea legitimately need headroom up to ~15 Mb via
@@ -6483,6 +6548,86 @@ class TestShortUnclassifiedBarcodeFallback:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# TestWriteOrganelleRefIndex — organelle-locus-diversity metric's DB-build-time
+# sidecar (accession -> mito/plastid subtype + length), reusing RefKing's own
+# Tier-1 classify_sequence_tier() rather than re-deriving organelle detection.
+# See project memory [[project_refking_mito_locus_naming_gap]].
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestWriteOrganelleRefIndex:
+    def test_mito_and_plastid_flagged_others_excluded(self, tmp_path):
+        from fillet.builddb import write_organelle_ref_index
+        from unittest.mock import MagicMock, patch
+
+        fasta = tmp_path / "combined.fa"
+        fasta.write_text(
+            ">NC_057634.1|taxid:32542\n" + "ACGT" * 4271 + "\n"   # ~17085bp mitogenome
+            ">NC_012345.1|taxid:99999\n" + "ACGT" * 30000 + "\n"  # chloroplast genome
+            ">KC619634.1|taxid:32542\n" + "ACGT" * 216 + "\n"      # short nuclear gene fragment
+        )
+        mock_proc = MagicMock()
+        mock_proc.stdout = (
+            "NC_057634.1\tDasycercus cristicauda mitochondrion, complete genome\n"
+            "NC_012345.1\tSome plant chloroplast, complete genome\n"
+            "KC619634.1\tDasycercus cristicauda ZNFX1 gene, partial cds\n"
+        )
+        out_tsv = tmp_path / "shared.organelle_refs.tsv"
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", return_value=mock_proc):
+            n = write_organelle_ref_index(fasta, str(tmp_path), out_tsv, verbose=False)
+        assert n == 2
+        rows = {}
+        with open(out_tsv) as fh:
+            fh.readline()
+            for line in fh:
+                acc, subtype, length = line.rstrip("\n").split("\t")
+                rows[acc] = (subtype, int(length))
+        assert rows["NC_057634.1"][0] == "mito"
+        assert rows["NC_057634.1"][1] == 4271 * 4
+        assert rows["NC_012345.1"][0] == "plastid"
+        assert "KC619634.1" not in rows
+
+    def test_empty_fasta_writes_header_only(self, tmp_path):
+        from fillet.builddb import write_organelle_ref_index
+        fasta = tmp_path / "empty.fa"
+        fasta.write_text("")
+        out_tsv = tmp_path / "empty.organelle_refs.tsv"
+        n = write_organelle_ref_index(fasta, str(tmp_path), out_tsv)
+        assert n == 0
+        assert out_tsv.read_text() == "accession\tsubtype\tlength\n"
+
+    def test_no_blastdbcmd_degrades_gracefully(self, tmp_path):
+        from fillet.builddb import write_organelle_ref_index
+        from unittest.mock import patch
+
+        fasta = tmp_path / "combined.fa"
+        fasta.write_text(">ACC1|taxid:1\nACGT\n")
+        out_tsv = tmp_path / "out.organelle_refs.tsv"
+        with patch("shutil.which", return_value=None):
+            n = write_organelle_ref_index(fasta, str(tmp_path), out_tsv)
+        assert n == 0
+        assert out_tsv.exists()
+
+    def test_unrequested_accession_from_corrupted_volume_excluded(self, tmp_path):
+        """Same corrupted-BLAST-volume defense as build_barcode_index(): a
+        title returned for an accession that was never requested must not be
+        trusted for any OTHER accession's classification."""
+        from fillet.builddb import write_organelle_ref_index
+        from unittest.mock import MagicMock, patch
+
+        fasta = tmp_path / "combined.fa"
+        fasta.write_text(">NC_000001.1|taxid:1\n" + "ACGT" * 4000 + "\n")
+        mock_proc = MagicMock()
+        # blastdbcmd returns a WRONG, unrequested accession -- classic corrupted-volume signature.
+        mock_proc.stdout = "NC_999999.1\tSome unrelated species mitochondrion, complete genome\n"
+        out_tsv = tmp_path / "out.organelle_refs.tsv"
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", return_value=mock_proc):
+            n = write_organelle_ref_index(fasta, str(tmp_path), out_tsv)
+        assert n == 0  # NC_000001.1 got no title at all, so no keyword match -> not organelle
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # TestUniquenessOrderDiversity — Phase 9: order-diversity variant, OOM-safe
 # sharded build, provenance meta table, and scope extraction.
 # ──────────────────────────────────────────────────────────────────────────────
@@ -7512,6 +7657,47 @@ class TestSampleAccessionsPerVolume:
         assert per_volume["nt.001"] == []
         assert len(per_volume["nt.000"]) == 2
         assert len(per_volume["nt.002"]) == 2
+
+    def test_default_max_workers_is_not_cpu_scaled(self):
+        """2026-07-30: the default max_workers used to scale with local CPU
+        count (~102 workers on a 128-core host), which reproduced a real,
+        repeated production failure -- ~100 simultaneous full-volume
+        `blastdbcmd -entry all` scans overwhelm a SHARED NFS-mounted NAS
+        (confirmed live: nt.001/nt.002 timed out at 102 workers across three
+        independent physical NT snapshots; zero timeouts at max_workers=12
+        against the identical real 345-volume DB). The default must now be a
+        small fixed constant, not derived from os.cpu_count(), regardless of
+        how many cores the host has."""
+        from fillet.builddb import _sample_accessions_per_volume, _VOLUME_CHECK_MAX_WORKERS_DEFAULT
+        import fillet.builddb as builddb_mod
+
+        captured = {}
+
+        class _RecordingExecutor:
+            def __init__(self, max_workers=None):
+                captured["max_workers"] = max_workers
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def submit(self, fn, *args):
+                class _F:
+                    def result(self_inner):
+                        return []
+                return _F()
+
+        def fake_as_completed(futures_dict):
+            return iter(futures_dict.keys())
+
+        with patch.object(builddb_mod, "ThreadPoolExecutor", _RecordingExecutor), \
+             patch.object(builddb_mod, "as_completed", fake_as_completed), \
+             patch.object(builddb_mod.os, "cpu_count", return_value=128):
+            _sample_accessions_per_volume(
+                "/tmp/db", [f"nt.{i:03d}" for i in range(50)], per_volume_samples=2,
+                blastdbcmd="/usr/bin/blastdbcmd", env={}, max_workers=None, verbose=False,
+            )
+        assert captured["max_workers"] == _VOLUME_CHECK_MAX_WORKERS_DEFAULT
+        assert captured["max_workers"] < 20  # nowhere near the old ~102-worker behavior
 
 
 class TestStableSeed:
