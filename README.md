@@ -399,7 +399,7 @@ taxonomic group. The common case is a single GPS coordinate with a precision set
 ```bash
 fillet plausibility \
     --point     64.06,-139.43 \   # WGS84 lat,lon
-    --precision site \             # precise=5km / site=25km / local=100km / region=300km
+    --precision site \             # precise=15km / site=60km / local=200km / region=600km (deliberately generous, see manual)
     --age-years 15000 \
     --taxa      mammals plants fungi \
     --out       plausibility.tsv
@@ -417,6 +417,13 @@ off-by-default implausibility gates show a red-globe badge with a full explanati
 **Plausibility Audit** tab (nothing is ever silently dropped). See `FILLET_MANUAL.md`
 §13.2 for the full walkthrough, including the coverage-density safeguard for chronically
 undersampled taxonomic groups and how to build/use a hand-curated regional-taxa table.
+
+**Batches spanning multiple regions**: `fillet batch`'s metadata sheet already has
+`latitude`/`longitude`/`age_BP` columns per sample — fill those in (plus optional
+`eco_precision`/`eco_radius_km`/`eco_taxa`) and each sample automatically gets its own
+plausibility table built and cached from its own site, rather than one shared
+`--regional-taxa` file forced across a batch that spans different regions. See
+`FILLET_MANUAL.md` §13.2.8; disable with `--no-per-sample-plausibility`.
 
 ### Stage 12 — Composite authenticity score and authentication tiers
 

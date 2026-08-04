@@ -605,6 +605,142 @@ class TestCoverageDensityCompanionFile:
         assert calls_at_tier1.count("mammals") == 1
 
 
+class TestBuildSamplePlausibility:
+    """build_sample_plausibility() -- per-sample ecological plausibility for
+    fillet batch (2026-08-03): builds (and caches) a plausibility table from
+    one sample's own lat/lon/age/precision/taxa, rather than requiring one
+    global --regional-taxa file for a whole batch that may span regions."""
+
+    def test_generates_and_writes_a_real_table(self, tmp_path, monkeypatch):
+        from fillet.plausibility import build_sample_plausibility
+
+        fg = _fake_fg_dir(tmp_path)
+
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+            _write_fake_gbif_csv(out_csv, ["Bison priscus"])
+            return True
+
+        monkeypatch.setattr("fillet.plausibility._run_gbif_query", fake_gbif)
+        out_path = build_sample_plausibility(
+            64.06, -139.43, age_years=14000, precision="site",
+            cache_dir=tmp_path / "cache", flyguide_dir=str(fg),
+            include_builtin_db=False,
+        )
+        assert out_path.exists()
+        assert "Bison priscus" in out_path.read_text()
+
+    def test_second_call_with_same_rounded_inputs_reuses_the_cached_file(self, tmp_path, monkeypatch):
+        """The actual point of this function: two samples from the same
+        site/age must not re-trigger a second live GBIF/palaeo query."""
+        from fillet.plausibility import build_sample_plausibility
+
+        fg = _fake_fg_dir(tmp_path)
+        call_count = {"n": 0}
+
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+            call_count["n"] += 1
+            _write_fake_gbif_csv(out_csv, ["Bison priscus"])
+            return True
+
+        monkeypatch.setattr("fillet.plausibility._run_gbif_query", fake_gbif)
+        p1 = build_sample_plausibility(
+            64.06, -139.43, age_years=14000, cache_dir=tmp_path / "cache",
+            flyguide_dir=str(fg), include_builtin_db=False,
+        )
+        n_after_first = call_count["n"]
+        assert n_after_first > 0
+        p2 = build_sample_plausibility(
+            64.06, -139.43, age_years=14000, cache_dir=tmp_path / "cache",
+            flyguide_dir=str(fg), include_builtin_db=False,
+        )
+        assert p1 == p2
+        assert call_count["n"] == n_after_first  # no new queries on the second call
+
+    def test_rounding_tolerance_still_counts_as_the_same_site(self, tmp_path, monkeypatch):
+        """Real-world GPS logging jitter (e.g. 64.060001 vs 64.06) must not
+        cause a spurious cache miss / redundant query."""
+        from fillet.plausibility import build_sample_plausibility
+
+        fg = _fake_fg_dir(tmp_path)
+        monkeypatch.setattr(
+            "fillet.plausibility._run_gbif_query",
+            lambda fg_dir, taxon, bbox, out_csv, cache_dir: (
+                _write_fake_gbif_csv(out_csv, []) or True
+            ),
+        )
+        p1 = build_sample_plausibility(
+            64.06, -139.43, cache_dir=tmp_path / "cache", flyguide_dir=str(fg),
+            include_builtin_db=False,
+        )
+        p2 = build_sample_plausibility(
+            64.060001, -139.430002, cache_dir=tmp_path / "cache", flyguide_dir=str(fg),
+            include_builtin_db=False,
+        )
+        assert p1 == p2
+
+    def test_different_site_gets_a_different_cache_file(self, tmp_path, monkeypatch):
+        from fillet.plausibility import build_sample_plausibility
+
+        fg = _fake_fg_dir(tmp_path)
+        monkeypatch.setattr(
+            "fillet.plausibility._run_gbif_query",
+            lambda fg_dir, taxon, bbox, out_csv, cache_dir: (
+                _write_fake_gbif_csv(out_csv, []) or True
+            ),
+        )
+        p1 = build_sample_plausibility(
+            64.06, -139.43, cache_dir=tmp_path / "cache", flyguide_dir=str(fg),
+            include_builtin_db=False,
+        )
+        p2 = build_sample_plausibility(
+            -41.5, -72.3, cache_dir=tmp_path / "cache", flyguide_dir=str(fg),
+            include_builtin_db=False,
+        )
+        assert p1 != p2
+
+    def test_radius_km_overrides_precision_in_the_cache_key(self, tmp_path, monkeypatch):
+        """Two calls at the same point with the same --precision-equivalent
+        radius (60km == the "site" preset) must produce the SAME cache file
+        -- radius_km is resolved to a concrete number before hashing, not
+        kept as a separate never-matching dimension."""
+        from fillet.plausibility import build_sample_plausibility, POINT_PRECISION_RADIUS_KM
+
+        fg = _fake_fg_dir(tmp_path)
+        monkeypatch.setattr(
+            "fillet.plausibility._run_gbif_query",
+            lambda fg_dir, taxon, bbox, out_csv, cache_dir: (
+                _write_fake_gbif_csv(out_csv, []) or True
+            ),
+        )
+        p1 = build_sample_plausibility(
+            64.06, -139.43, precision="site", cache_dir=tmp_path / "cache",
+            flyguide_dir=str(fg), include_builtin_db=False,
+        )
+        p2 = build_sample_plausibility(
+            64.06, -139.43, radius_km=POINT_PRECISION_RADIUS_KM["site"],
+            cache_dir=tmp_path / "cache", flyguide_dir=str(fg), include_builtin_db=False,
+        )
+        assert p1 == p2
+
+    def test_unrecognised_precision_string_falls_back_to_site_not_a_crash(self, tmp_path, monkeypatch):
+        """A batch metadata sheet's eco_precision column is optional/free-text
+        -- a typo shouldn't abort an otherwise-valid batch row."""
+        from fillet.plausibility import build_sample_plausibility
+
+        fg = _fake_fg_dir(tmp_path)
+        monkeypatch.setattr(
+            "fillet.plausibility._run_gbif_query",
+            lambda fg_dir, taxon, bbox, out_csv, cache_dir: (
+                _write_fake_gbif_csv(out_csv, []) or True
+            ),
+        )
+        out_path = build_sample_plausibility(
+            64.06, -139.43, precision="not-a-real-precision",
+            cache_dir=tmp_path / "cache", flyguide_dir=str(fg), include_builtin_db=False,
+        )
+        assert out_path.exists()
+
+
 class TestBuiltinDbFallback:
     """Part 1/Phase C of the built-in-palaeo-database plan: the bundled offline
     palaeo database is queried (a) automatically whenever FlyGuide/live network

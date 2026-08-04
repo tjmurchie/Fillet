@@ -80,6 +80,7 @@ from .batch_display import (
 # fillet classify's own --benchmark support (cmd_classify, cli.py) can reuse it too.
 from .benchmarking import finalize_benchmark_tracker as _finalize_benchmark_tracker
 from .io import read_fossil_table_structured, filter_fossil_taxa_for_sample
+from .plausibility import build_sample_plausibility
 from .metagenome import (
     run_metagenome_pipeline, run_screening_phase,
     AlignClassifyConfig, run_sample_align_classify,
@@ -944,6 +945,65 @@ def _bench_substage_cb(display, tracker, label: str, watch: Optional[List[str]] 
         tracker.start_step(f"DB build: {label}", phase_tag=phase_tag)
 
 
+def sample_regional_taxa_override(
+    sample: Dict[str, Any],
+    per_sample_plausibility: bool = True,
+    eco_cache_dir: Optional[str] = None,
+    verbose: bool = False,
+) -> Optional[str]:
+    """Per-sample ecological-plausibility table path for one batch row, or
+    None to fall back to the batch's global --regional-taxa (unchanged
+    behavior) -- fires only when *sample* has both latitude and longitude
+    (see batchmeta.py's schema docstring: eco_precision/eco_radius_km/
+    eco_taxa are the optional tuning columns, each defaulted if blank).
+
+    Network/query failures are logged and treated the same as "no override"
+    rather than aborting the whole batch over one sample's site -- the
+    global --regional-taxa (if any) still applies to that one sample as a
+    safe fallback. A module-level function (not a run_pipeline()-local
+    closure) specifically so it's directly unit-testable without needing to
+    drive a full run_pipeline() call.
+    """
+    if not per_sample_plausibility:
+        return None
+    lat_s, lon_s = sample.get("latitude"), sample.get("longitude")
+    if not lat_s or not lon_s:
+        return None
+    try:
+        lat, lon = float(lat_s), float(lon_s)
+    except (TypeError, ValueError):
+        print(f"  Warning: sample {sample.get('library_id')} has non-numeric "
+              f"latitude/longitude ({lat_s!r}, {lon_s!r}) -- skipping per-sample "
+              f"plausibility, falling back to the batch's global --regional-taxa.",
+              file=sys.stderr)
+        return None
+    age_bp_s = sample.get("age_BP")
+    try:
+        age_years = float(age_bp_s) if age_bp_s else 0.0
+    except (TypeError, ValueError):
+        age_years = 0.0
+    radius_km_s = sample.get("eco_radius_km")
+    try:
+        radius_km = float(radius_km_s) if radius_km_s else None
+    except (TypeError, ValueError):
+        radius_km = None
+    eco_taxa_s = sample.get("eco_taxa")
+    taxa_groups = [t.strip() for t in eco_taxa_s.split(",") if t.strip()] if eco_taxa_s else None
+    try:
+        return str(build_sample_plausibility(
+            lat, lon, age_years=age_years,
+            precision=sample.get("eco_precision") or "site",
+            radius_km=radius_km, taxa_groups=taxa_groups,
+            cache_dir=eco_cache_dir, verbose=verbose,
+        ))
+    except Exception as exc:
+        print(f"  Warning: per-sample plausibility generation failed for "
+              f"{sample.get('library_id')} ({lat}, {lon}): {exc} -- falling back "
+              f"to the batch's global --regional-taxa for this sample.",
+              file=sys.stderr)
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Main batch runner
 # ---------------------------------------------------------------------------
@@ -997,6 +1057,8 @@ def run_pipeline(
     root_taxid: str = "1",
     sample_sheet: Optional[str] = None,
     regional_taxa: Optional[str] = None,
+    per_sample_plausibility: bool = True,
+    eco_cache_dir: Optional[str] = None,
     config: Optional[str] = None,
     ref_mode: str = "full",
     mode: str = "auto",
@@ -1740,6 +1802,9 @@ def run_pipeline(
                     lca_overrides=lca_overrides,
                     fossil_taxa_override=_fos_taxa if _fos_taxa else None,
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
+                    regional_taxa_override=sample_regional_taxa_override(
+                        sample, per_sample_plausibility, eco_cache_dir, verbose,
+                    ),
                     verbose=verbose,
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Align + Classify"),
                 )
@@ -1913,6 +1978,9 @@ def run_pipeline(
                     lca_overrides=lca_overrides,
                     fossil_taxa_override=_fos_taxa if _fos_taxa else None,
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
+                    regional_taxa_override=sample_regional_taxa_override(
+                        sample, per_sample_plausibility, eco_cache_dir, verbose,
+                    ),
                     verbose=verbose,
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Full pipeline"),
                 )
@@ -2292,6 +2360,8 @@ def run_batch_pipeline(
     root_taxid: str = "1",
     sample_sheet: Optional[str] = None,
     regional_taxa: Optional[str] = None,
+    per_sample_plausibility: bool = True,
+    eco_cache_dir: Optional[str] = None,
     config: Optional[str] = None,
     ref_mode: str = "full",
     mode: str = "auto",
@@ -2405,6 +2475,8 @@ def run_batch_pipeline(
         root_taxid=root_taxid,
         sample_sheet=sample_sheet,
         regional_taxa=regional_taxa,
+        per_sample_plausibility=per_sample_plausibility,
+        eco_cache_dir=eco_cache_dir,
         config=config,
         ref_mode=ref_mode,
         mode=mode,

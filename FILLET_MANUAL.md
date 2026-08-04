@@ -1872,10 +1872,12 @@ fillet plausibility \
 
 | `--precision` | Radius | Use when... |
 |---|---|---|
-| `precise` | 5 km | You have an exact GPS-logged sample/excavation point (e.g. from a handheld GPS unit or a site datum). |
-| `site` (default) | 25 km | You know the general locality — the cave, outcrop, or site area, but not the exact meter-level coordinate. |
-| `local` | 100 km | You roughly know the valley, drainage, or local landscape the sample came from, not a specific site. |
-| `region` | 300 km | You only know the general area (e.g. "somewhere in the Klondike goldfields region"). |
+| `precise` | 15 km | You have an exact GPS-logged sample/excavation point (e.g. from a handheld GPS unit or a site datum). |
+| `site` (default) | 60 km | You know the general locality — the cave, outcrop, or site area, but not the exact meter-level coordinate. |
+| `local` | 200 km | You roughly know the valley, drainage, or local landscape the sample came from, not a specific site. |
+| `region` | 600 km | You only know the general area (e.g. "somewhere in the Klondike goldfields region"). |
+
+These are deliberately generous, even at the `precise` end — an exact excavation point still only tells you where the *sample* was found, not the true extent of the species' actual range at the time, and palaeo/occurrence databases have their own real sampling-density bias (an underrepresented area isn't the same as a genuinely absent species). A tight radius risks reading "no GBIF/palaeo records from the next valley over" as "not present," when it may just reflect where past fieldwork happened to concentrate — see §13.2.6's coverage-density safeguard for the complementary check on the *absence* side of this same concern. Still graduated, so the 3-tier system (§13.2.3) keeps discriminating "found right around here" from "found continents away."
 
 If none of the presets fit, use `--radius-km` for exact control (e.g. `--radius-km 40`) — it overrides `--precision` when both are given.
 
@@ -1942,6 +1944,33 @@ Two further pieces work together with the tiering above, both worth knowing abou
 **Recommended: yes, for any site where you know at least an approximate origin.** Since `--point`/`--precision` removes the need to hand-compute a bounding box, and the built-in offline database means it works even with no network access, there's little practical cost to running `fillet plausibility` as a routine first step before classification, rather than reserving it for flagship samples only. It never removes a taxon from your output on its own — worst case, a run with no useful data for your site/region just leaves every taxon at neutral weight, identical to not running it at all. The main exception: if you deliberately want a "blind" classification uninfluenced by external ecological priors (e.g. for a specific novel-discovery-focused analysis, or to reproduce results from before this feature existed), skip `--regional-taxa` entirely — nothing else in the pipeline requires it.
 
 **Manual TSV creation**: If you'd rather not run any query at all, the TSV can be created by hand. Required columns are `name` (NCBI scientific name) and `weight` (1.25 for confirmed, 0.75 for unlikely, 1.0 for neutral). See `examples/plausibility_taxa.tsv` for a template.
+
+#### 13.2.8 Batches spanning multiple regions: per-sample plausibility
+
+Everything above describes running `fillet plausibility` once, for one site, and passing the result to a whole batch with `--regional-taxa`. If your batch mixes samples from genuinely different sites — different excavations, different countries, even different continents — forcing one shared table onto every sample is wrong for all but one of them. `fillet batch` handles this automatically once you fill in a few columns in your existing metadata sheet — no separate tool or workflow needed.
+
+The batch metadata sheet already has `latitude`/`longitude`/`age_BP` columns (used elsewhere for site display). Whenever a row has **both** latitude and longitude filled in, `fillet batch` builds that sample's own plausibility table from its own coordinates automatically, before classification — you never have to run `fillet plausibility` by hand per site. Three more optional columns tune it per row, mirroring `fillet plausibility`'s own flags:
+
+| Column | Mirrors | Default if blank |
+|---|---|---|
+| `eco_precision` | `--precision` (`precise`/`site`/`local`/`region`) | `site` |
+| `eco_radius_km` | `--radius-km` (overrides `eco_precision` when both given) | — |
+| `eco_taxa` | `--taxa`, comma-separated (e.g. `animals,plants`) | `animals,plants` |
+
+```
+library_id  ...  latitude  longitude  age_BP  eco_precision  eco_radius_km  eco_taxa
+LIB001      ...  64.06     -139.43    14000   site                          animals,plants
+LIB002      ...  -41.5     -72.3      13000   local                        animals,plants,fungi
+LIB003      ...                                                             (no lat/lon -- falls back to --regional-taxa, if any)
+```
+
+**Caching**: generating a plausibility table is a real, network-querying operation, so Fillet caches each one under `~/.cache/fillet/plausibility/per_sample/` (override with `--eco-cache-dir`), keyed by a rounded (lat, lon, age, radius, taxa) tuple — two samples from the same excavation (even with slightly different GPS decimal precision, e.g. `64.060001` vs `64.06`) share one cached table rather than querying twice, both within one batch run and across separate runs later.
+
+**Rows with no latitude/longitude** behave exactly as before this feature existed: they use the batch's global `--regional-taxa`, if one was given, or stay at neutral weight if not. A row with a malformed latitude/longitude, or a per-sample query that fails (network hiccup, FlyGuide unavailable), degrades the same way — a warning is printed and that one sample falls back to the batch's global `--regional-taxa`, rather than aborting the whole batch.
+
+**Disabling it entirely**: pass `--no-per-sample-plausibility` to restore the old behavior (`--regional-taxa` applies uniformly to the whole batch, latitude/longitude columns stay display-only) — useful if you're deliberately reproducing results from before this feature existed, or if you'd rather build and review each site's table by hand first.
+
+`fillet batch-metagenome`'s own metadata sheet is a different, leaner format without `latitude`/`longitude` columns — this feature currently only covers `fillet batch`.
 
 ---
 

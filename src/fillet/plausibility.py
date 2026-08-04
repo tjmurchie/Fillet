@@ -54,6 +54,7 @@ Usage:
 from __future__ import annotations
 
 import csv
+import hashlib
 import logging
 import math
 import os
@@ -139,11 +140,26 @@ def expand_bbox(
 # origin actually known, from an exact GPS-logged point to only a general area. See
 # FILLET_MANUAL.md's "Ecological plausibility" section for the full explanation of when
 # to use which.
+#
+# Deliberately generous (2026-08-03, Tyler's explicit direction): palaeo/occurrence
+# databases have a real, well-documented sampling-density bias of their own (an
+# underrepresented region isn't the same as a genuinely absent species -- the exact
+# concern Phase 5's coverage-density safeguard exists to catch at the OTHER end of this
+# system) -- an overly tight radius risks reading "we don't have GBIF/palaeo records
+# from the next valley over" as "this species wasn't there," when it may simply reflect
+# where past fieldwork/sequencing effort happened to concentrate. Even an exact
+# GPS-logged excavation point still only pins down where the SAMPLE was found, not the
+# true extent of the species' actual range at the time -- some real buffer is always
+# appropriate, not just for the coarser presets. Raised from an earlier, tighter
+# 5/25/100/300 km scheme; still graduated (each tier meaningfully wider than the last)
+# so the 3-tier system (native/nearby/broad, module docstring above) keeps
+# discriminating "found right around here" from "found continents away," not a
+# blanket everything-is-plausible net.
 POINT_PRECISION_RADIUS_KM: Dict[str, float] = {
-    "precise": 5.0,
-    "site": 25.0,
-    "local": 100.0,
-    "region": 300.0,
+    "precise": 15.0,
+    "site": 60.0,
+    "local": 200.0,
+    "region": 600.0,
 }
 
 _KM_PER_DEGREE_LAT = 111.32  # WGS84 mean; good enough at this bbox-approximation precision
@@ -944,6 +960,85 @@ def generate_plausibility(
         len(weights), n_native, n_nearby, n_broad, output_path,
     )
     return weights
+
+
+def _per_sample_cache_root(cache_dir: Optional[str | Path]) -> Path:
+    """Default location for per-sample-generated plausibility tables -- a
+    subdirectory of the standard plausibility cache root, kept visually
+    distinct from generate_plausibility()'s own GBIF/palaeo query-response
+    cache (a sibling directory, populated by cfg.cache_dir separately)."""
+    if cache_dir:
+        return Path(cache_dir)
+    return Path.home() / ".cache" / "fillet" / "plausibility" / "per_sample"
+
+
+def build_sample_plausibility(
+    lat: float,
+    lon: float,
+    age_years: float = 0.0,
+    precision: str = "site",
+    radius_km: Optional[float] = None,
+    taxa_groups: Optional[List[str]] = None,
+    cache_dir: Optional[str | Path] = None,
+    flyguide_dir: Optional[str] = None,
+    include_builtin_db: bool = True,
+    builtin_db_path: Optional[str] = None,
+    verbose: bool = False,
+) -> Path:
+    """Build (or reuse a cached copy of) a plausibility table for one sample's
+    origin -- the per-sample entry point behind `fillet batch`'s automatic
+    per-sample ecological plausibility (see FILLET_MANUAL.md Section 13.2.8).
+
+    Unlike `generate_plausibility()`, which always writes to a caller-given
+    `output_path`, this function OWNS its output location: it computes a
+    deterministic cache path from the rounded (lat, lon, age_years,
+    radius_km, taxa_groups) tuple and returns the existing file unchanged if
+    one is already there -- so multiple samples sharing a site/age (a common
+    real case: a batch with several libraries from the same excavation)
+    only pay the GBIF/palaeo query cost once, both within one batch run and
+    across separate runs. Rounding (3 decimal places on lat/lon, ~110m at the
+    equator; 1 decimal place on age_years/radius_km) is deliberately coarser
+    than floating-point equality -- two samples logged as "64.06001" and
+    "64.06003" are the same site for this purpose, not a cache miss.
+
+    *precision*/*radius_km* follow `--precision`/`--radius-km`'s exact
+    semantics (radius_km overrides precision when both are given); a missing/
+    unrecognised precision string falls back to "site" rather than raising,
+    since a batch metadata sheet's `eco_precision` column is optional and a
+    typo here shouldn't abort an otherwise-valid batch row.
+    """
+    resolved_taxa = list(taxa_groups) if taxa_groups else ["animals", "plants"]
+    resolved_radius = (
+        float(radius_km) if radius_km is not None
+        else POINT_PRECISION_RADIUS_KM.get(precision, POINT_PRECISION_RADIUS_KM["site"])
+    )
+
+    cache_root = _per_sample_cache_root(cache_dir)
+    cache_root.mkdir(parents=True, exist_ok=True)
+    key = "|".join([
+        f"{round(float(lat), 3)}", f"{round(float(lon), 3)}",
+        f"{round(float(age_years), 1)}", f"{round(resolved_radius, 1)}",
+        ",".join(sorted(t.lower() for t in resolved_taxa)),
+    ])
+    key_hash = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+    out_path = cache_root / f"plaus_{key_hash}.tsv"
+
+    if out_path.exists():
+        log.info("Per-sample plausibility: reusing cached table for (%.3f, %.3f) → %s",
+                  lat, lon, out_path)
+        return out_path
+
+    bbox = point_to_bbox(float(lat), float(lon), resolved_radius)
+    cfg = PlausibilityConfig(
+        bbox=bbox,
+        age_years=float(age_years),
+        taxa_groups=resolved_taxa,
+        flyguide_dir=flyguide_dir,
+        include_builtin_db=include_builtin_db,
+        builtin_db_path=builtin_db_path,
+    )
+    generate_plausibility(cfg, output_path=out_path, verbose=verbose)
+    return out_path
 
 
 def _to_palaeo_group(gbif_group: str) -> Optional[str]:

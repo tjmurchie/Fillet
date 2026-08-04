@@ -674,6 +674,9 @@ def run_metagenome_pipeline(
     # ── Per-sample fossil support (site/age-resolved, injected by batch) ──────
     fossil_taxa_override: Optional[Set[str]] = None,
     fos_evidence_texts_override: Optional[List[str]] = None,
+    # ── Per-sample ecological plausibility (site/age-resolved, injected by
+    # batch -- see plausibility.build_sample_plausibility()) ─────────────────
+    regional_taxa_override: Optional[str | Path] = None,
     # ── Display ───────────────────────────────────────────────────────────────
     verbose: bool = True,
     stage_callback: Optional[Any] = None,
@@ -1716,7 +1719,7 @@ def run_metagenome_pipeline(
         taxonomy_tsv=taxonomy_tsv,
         root_taxid=root_taxid,
         sample_sheet=sample_sheet,
-        regional_taxa=regional_taxa,
+        regional_taxa=str(regional_taxa_override) if regional_taxa_override is not None else regional_taxa,
         contaminants_file=None,
         palynology_table=None,
         fossil_table=None,
@@ -2082,6 +2085,7 @@ def run_sample_align_classify(
     sim_dedup_dropped_path: Optional[str] = None,
     fossil_taxa_override: Optional[List[str]] = None,
     fos_evidence_texts_override: Optional[List[str]] = None,
+    regional_taxa_override: Optional[str | Path] = None,
     lca_overrides: Optional[Dict[str, Any]] = None,
     stage_callback: Optional[Callable] = None,
 ) -> Dict[str, Any]:
@@ -2101,6 +2105,15 @@ def run_sample_align_classify(
     first positional argument so callers can extend it later (e.g. reading
     a new per-sample override key) without changing every call site's
     argument order.
+
+    *regional_taxa_override*: per-sample ecological-plausibility table path
+    (see plausibility.build_sample_plausibility()), taking precedence over
+    cfg.regional_taxa's batch-wide value for this one call -- passed straight
+    through to run_metagenome_pipeline()'s own regional_taxa_override
+    parameter, mirroring fossil_taxa_override's placement exactly (unlike
+    fossil, no in-memory dunder-attribute mechanism is needed here since this
+    is just a different real file path -- generate_plausibility()'s own
+    coverage-density companion-file convention keeps working unmodified).
     """
     kwargs = {f.name: getattr(cfg, f.name) for f in fields(cfg)}
     return run_metagenome_pipeline(
@@ -2122,6 +2135,7 @@ def run_sample_align_classify(
         sim_dedup_dropped_path=sim_dedup_dropped_path,
         fossil_taxa_override=fossil_taxa_override,
         fos_evidence_texts_override=fos_evidence_texts_override,
+        regional_taxa_override=regional_taxa_override,
         lca_overrides=lca_overrides,
         stage_callback=stage_callback,
         **kwargs,

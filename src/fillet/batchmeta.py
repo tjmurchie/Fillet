@@ -41,6 +41,23 @@ Schema (column names are case-insensitive):
     region
     notes
 
+  Per-sample ecological plausibility (optional -- see FILLET_MANUAL.md Section 13.2):
+    eco_precision      — precise | site | local | region (same vocabulary as
+                         `fillet plausibility --precision`); default "site" if blank.
+                         Ignored if eco_radius_km is also given.
+    eco_radius_km      — exact search radius in km, overrides eco_precision.
+    eco_taxa           — comma-separated taxa groups (e.g. "animals,plants");
+                         default "animals,plants" if blank.
+                         When a row has both latitude and longitude, Fillet
+                         automatically builds (and caches, so samples sharing a
+                         site/age only pay the query cost once) a per-sample
+                         ecological-plausibility table from these fields and uses
+                         it for that sample's classification -- no need to run
+                         `fillet plausibility` by hand per site. A row with no
+                         latitude/longitude falls back to the batch's global
+                         --regional-taxa (if any). Disable entirely with
+                         `fillet batch --no-per-sample-plausibility`.
+
   Pipeline control:
     include            — TRUE | FALSE (FALSE rows are skipped; default TRUE)
 """
@@ -265,6 +282,16 @@ def load_batch_metadata(path: str | Path) -> List[Dict[str, Any]]:
             "group": row.get("group", "").strip() or None,
             "notes": row.get("notes", "").strip() or None,
 
+            # Per-sample ecological plausibility (optional). Only latitude/longitude
+            # (above) actually gate whether this fires -- these three are just the
+            # tuning knobs, each defaulted downstream if blank (eco_precision="site",
+            # eco_taxa="animals,plants") rather than here, so a caller inspecting the
+            # raw sample dict can still tell "not specified" (None) apart from "the
+            # default value was explicitly written in the sheet".
+            "eco_precision": row.get("eco_precision", "").strip().lower() or None,
+            "eco_radius_km": row.get("eco_radius_km", "").strip() or None,
+            "eco_taxa": row.get("eco_taxa", "").strip() or None,
+
             # Replicate merging
             "merged_sample": row.get("merged_sample", "").strip() or None,
             "sample_type": (row.get("sample_type", "").strip().lower()
@@ -401,6 +428,9 @@ _TEMPLATE_DESCRIPTIONS: Dict[str, str] = {
     "region":            "Region / province / state",
     "group":             "Analysis group label (used by MetaMerge)",
     "notes":             "Free-text notes",
+    "eco_precision":     "precise | site | local | region — how well is lat/lon known? (default site)",
+    "eco_radius_km":     "Exact search radius in km, overrides eco_precision if set",
+    "eco_taxa":          "Comma-separated taxa groups for ecological plausibility (default animals,plants)",
     "include":           "TRUE/FALSE — FALSE rows are skipped by the pipeline",
 }
 
@@ -412,6 +442,7 @@ _TEMPLATE_HEADERS = [
     "is_control", "control_type", "sample_type", "merged_sample",
     "age_BP", "age_uncertainty", "site_name", "context",
     "latitude", "longitude", "country", "region",
+    "eco_precision", "eco_radius_km", "eco_taxa",
     "group", "notes", "include",
 ]
 
@@ -439,6 +470,9 @@ _TEMPLATE_EXAMPLE: Dict[str, str] = {
     "longitude": "-3.2",
     "country": "Canada",
     "region": "BC",
+    "eco_precision": "site",
+    "eco_radius_km": "",
+    "eco_taxa": "animals,plants",
     "group": "Pleistocene",
     "notes": "Example row — delete before use",
     "include": "TRUE",

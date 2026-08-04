@@ -1615,10 +1615,13 @@ Examples:
         "--precision", default="site",
         choices=["precise", "site", "local", "region"],
         help="How well is --point actually known? Sets the native-tier search radius: "
-             "precise=5km (an exact GPS-logged sample/excavation point), site=25km (default -- "
-             "the general locality/cave/site area), local=100km (roughly know the valley or "
-             "drainage), region=300km (only know the general area, e.g. 'somewhere in the "
-             "Klondike'). Ignored when --bbox is used instead of --point. Overridden by "
+             "precise=15km (an exact GPS-logged sample/excavation point), site=60km (default -- "
+             "the general locality/cave/site area), local=200km (roughly know the valley or "
+             "drainage), region=600km (only know the general area, e.g. 'somewhere in the "
+             "Klondike'). Deliberately generous at every tier -- palaeo/occurrence databases "
+             "have their own real sampling-density bias, so a tight radius risks reading "
+             "'no records from here' as 'not present' rather than 'not well sampled here'. "
+             "Ignored when --bbox is used instead of --point. Overridden by "
              "--radius-km if both are given.",
     )
     plaus.add_argument(
@@ -1899,7 +1902,28 @@ Example run:
     bt_clf.add_argument("--root-taxid", default="1")
     bt_clf.add_argument("--sample-sheet", metavar="FILE",
                         help="Fillet sample sheet (roles/groups). Defaults to batch metadata roles.")
-    bt_clf.add_argument("--regional-taxa", metavar="FILE")
+    bt_clf.add_argument("--regional-taxa", metavar="FILE",
+                        help="Fallback regional/ecological prior table applied to any sample "
+                             "row with no latitude/longitude of its own (see --no-per-sample-"
+                             "plausibility below). Applied to every sample if per-sample "
+                             "plausibility is disabled entirely.")
+    bt_clf.add_argument(
+        "--no-per-sample-plausibility", action="store_false", dest="per_sample_plausibility",
+        default=True,
+        help="Disable automatic per-sample ecological plausibility. By default, any batch "
+             "metadata row with both latitude and longitude gets its own plausibility table "
+             "built (and cached, so samples sharing a site/age only pay the query cost once) "
+             "from those coordinates plus its age_BP/eco_precision/eco_radius_km/eco_taxa "
+             "columns -- see FILLET_MANUAL.md Section 13.2.8. Pass this flag to restore the "
+             "old behavior (a single global --regional-taxa applied to the whole batch, "
+             "latitude/longitude columns stay display-only).",
+    )
+    bt_clf.add_argument(
+        "--eco-cache-dir", dest="eco_cache_dir", default=None, metavar="DIR",
+        help="Where per-sample-generated plausibility tables are cached (default: "
+             "~/.cache/fillet/plausibility/per_sample/). Reusing an existing cache directory "
+             "across batch runs avoids re-querying GBIF/palaeo for sites already seen before.",
+    )
     bt_clf.add_argument(
         "--fossil-table", dest="fossil_table", default=None, metavar="FILE",
         help="Fossil occurrence TSV with columns taxid/taxname/evidence_type/notes. "
@@ -3081,6 +3105,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
         root_taxid=getattr(args, "root_taxid", "1"),
         sample_sheet=getattr(args, "sample_sheet", None),
         regional_taxa=getattr(args, "regional_taxa", None),
+        per_sample_plausibility=getattr(args, "per_sample_plausibility", True),
+        eco_cache_dir=getattr(args, "eco_cache_dir", None),
         config=getattr(args, "config", None),
         ref_mode=getattr(args, "ref_mode", "full"),
         mode=getattr(args, "mode", "auto"),

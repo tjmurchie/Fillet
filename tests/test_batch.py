@@ -8,7 +8,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from fillet.batch import BatchProgress, _numbered_dir, _bench_stage_cb, _bench_substage_cb
+from fillet.batch import (
+    BatchProgress, _numbered_dir, _bench_stage_cb, _bench_substage_cb,
+    sample_regional_taxa_override,
+)
 
 
 # ── _numbered_dir ────────────────────────────────────────────────────────────
@@ -411,6 +414,184 @@ class TestBatchmetaStageOverrideColumns:
         a sheet that doesn't use this column at all."""
         s = self._load_row(tmp_path, skip_build_db="")
         assert s["skip_build_db"] is None
+
+
+class TestBatchmetaEcoPlausibilityColumns:
+    """Per-sample ecological plausibility: eco_precision/eco_radius_km/eco_taxa
+    are new optional TSV columns, alongside the existing latitude/longitude/
+    age_BP fields, letting each batch row get its own ecological-plausibility
+    table built from its own site rather than one shared --regional-taxa file
+    for the whole batch."""
+
+    def _make_row(self, **kwargs):
+        base = {
+            "library_id": "L1", "sample_id": "S1", "batch_id": "",
+            "platform": "NextSeq1000", "sequencing_type": "PE",
+            "library_type": "shotgun", "r1_path": "", "r2_path": "",
+            "sample_age_type": "ancient", "material_type": "sediment",
+            "material_category": "", "is_control": "FALSE", "control_type": "",
+            "age_bp": "", "age_uncertainty": "", "site_name": "", "context": "",
+            "latitude": "", "longitude": "", "country": "", "region": "",
+            "group": "", "notes": "", "include": "TRUE",
+        }
+        base.update(kwargs)
+        return base
+
+    def _load_row(self, tmp_path, **kwargs):
+        import csv
+        row = self._make_row(**kwargs)
+        tsv = tmp_path / "meta.tsv"
+        with open(tsv, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(row.keys()), delimiter="\t")
+            w.writeheader()
+            w.writerow(row)
+        from fillet.batchmeta import load_batch_metadata
+        samples = load_batch_metadata(tsv)
+        assert len(samples) == 1
+        return samples[0]
+
+    def test_all_3_columns_absent_default_to_none(self, tmp_path):
+        s = self._load_row(tmp_path)
+        assert s["eco_precision"] is None
+        assert s["eco_radius_km"] is None
+        assert s["eco_taxa"] is None
+
+    def test_eco_precision_parsed_lowercased(self, tmp_path):
+        s = self._load_row(tmp_path, eco_precision="Site")
+        assert s["eco_precision"] == "site"
+
+    def test_eco_radius_km_and_eco_taxa_parsed(self, tmp_path):
+        s = self._load_row(tmp_path, eco_radius_km="40", eco_taxa="animals,plants,fungi")
+        assert s["eco_radius_km"] == "40"
+        assert s["eco_taxa"] == "animals,plants,fungi"
+
+    def test_latitude_and_longitude_still_parsed_alongside_eco_columns(self, tmp_path):
+        """Regression guard: the new columns must not disturb the pre-existing
+        latitude/longitude/age_BP fields they depend on."""
+        s = self._load_row(
+            tmp_path, latitude="64.06", longitude="-139.43", age_bp="14000",
+            eco_precision="local",
+        )
+        assert s["latitude"] == "64.06"
+        assert s["longitude"] == "-139.43"
+        assert s["age_BP"] == "14000"
+        assert s["eco_precision"] == "local"
+
+
+class TestSampleRegionalTaxaOverride:
+    """sample_regional_taxa_override() -- the per-sample ecological-plausibility
+    integration point called from run_pipeline()'s per-sample loop. A
+    module-level function (not a run_pipeline()-local closure) specifically
+    so it's directly testable here without driving a full batch run."""
+
+    def _sample(self, **kwargs):
+        base = {"library_id": "L1", "latitude": None, "longitude": None,
+                "age_BP": None, "eco_precision": None, "eco_radius_km": None,
+                "eco_taxa": None}
+        base.update(kwargs)
+        return base
+
+    def test_no_latitude_longitude_returns_none(self):
+        assert sample_regional_taxa_override(self._sample()) is None
+
+    def test_only_latitude_no_longitude_returns_none(self):
+        """Both must be present -- a half-filled row must not attempt a
+        query with an undefined coordinate."""
+        assert sample_regional_taxa_override(self._sample(latitude="64.06")) is None
+
+    def test_disabled_via_per_sample_plausibility_flag_returns_none_even_with_coords(self):
+        """--no-per-sample-plausibility must short-circuit before ever
+        looking at latitude/longitude, matching --no-per-sample-plausibility's
+        documented "restores the old behavior" semantics."""
+        sample = self._sample(latitude="64.06", longitude="-139.43")
+        assert sample_regional_taxa_override(sample, per_sample_plausibility=False) is None
+
+    def test_non_numeric_latitude_returns_none_not_an_exception(self):
+        """A malformed sheet value must degrade to 'no override', not crash
+        the whole batch over one bad cell."""
+        sample = self._sample(latitude="not-a-number", longitude="-139.43")
+        assert sample_regional_taxa_override(sample) is None
+
+    def test_valid_coords_calls_build_sample_plausibility_with_resolved_defaults(self, tmp_path):
+        sample = self._sample(latitude="64.06", longitude="-139.43")
+        captured = {}
+
+        def fake_build(lat, lon, age_years, precision, radius_km, taxa_groups, cache_dir, verbose):
+            captured.update(locals())
+            out = tmp_path / "out.tsv"
+            out.write_text("name\tweight\n")
+            return out
+
+        with patch("fillet.batch.build_sample_plausibility", fake_build):
+            result = sample_regional_taxa_override(sample)
+
+        assert result == str(tmp_path / "out.tsv")
+        assert captured["lat"] == 64.06
+        assert captured["lon"] == -139.43
+        assert captured["age_years"] == 0.0  # blank age_BP -> modern default
+        assert captured["precision"] == "site"  # blank eco_precision -> default
+        assert captured["radius_km"] is None
+        assert captured["taxa_groups"] is None  # blank eco_taxa -> build_sample_plausibility's own default
+
+    def test_eco_columns_threaded_through_when_present(self, tmp_path):
+        sample = self._sample(
+            latitude="-41.5", longitude="-72.3", age_BP="13000",
+            eco_precision="local", eco_radius_km="80", eco_taxa="animals, plants, fungi",
+        )
+        captured = {}
+
+        def fake_build(lat, lon, age_years, precision, radius_km, taxa_groups, cache_dir, verbose):
+            captured.update(locals())
+            out = tmp_path / "out.tsv"
+            out.write_text("name\tweight\n")
+            return out
+
+        with patch("fillet.batch.build_sample_plausibility", fake_build):
+            sample_regional_taxa_override(sample, eco_cache_dir=str(tmp_path / "cache"))
+
+        assert captured["age_years"] == 13000.0
+        assert captured["precision"] == "local"
+        assert captured["radius_km"] == 80.0
+        assert captured["taxa_groups"] == ["animals", "plants", "fungi"]
+        assert captured["cache_dir"] == str(tmp_path / "cache")
+
+    def test_build_failure_returns_none_not_an_exception(self):
+        """A network/query failure while generating a per-sample table must
+        degrade to 'no override' (falls back to the batch's global
+        --regional-taxa) rather than aborting the whole batch."""
+        sample = self._sample(latitude="64.06", longitude="-139.43")
+
+        def fake_build(*a, **k):
+            raise RuntimeError("simulated GBIF network failure")
+
+        with patch("fillet.batch.build_sample_plausibility", fake_build):
+            assert sample_regional_taxa_override(sample) is None
+
+    def test_two_samples_same_site_reuse_one_cached_path(self, tmp_path):
+        """Real (not mocked) build_sample_plausibility() call, with only the
+        underlying GBIF query mocked -- confirms the actual cache-reuse
+        mechanism two samples from the same site benefit from."""
+        import fillet.plausibility as plaus_mod
+
+        fg = tmp_path / "FlyGuide"
+        fg.mkdir()
+        (fg / "gbif_query.py").write_text("# stub")
+        (fg / "flyguide_palaeo_sources.py").write_text("# stub")
+
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+            with open(out_csv, "w") as f:
+                f.write("species,genus,kingdom,phylum\nBison priscus,Bison,Animalia,Chordata\n")
+            return True
+
+        s1 = self._sample(latitude="64.06", longitude="-139.43", eco_precision="site")
+        s2 = self._sample(latitude="64.060001", longitude="-139.430002", eco_precision="site")
+        with patch.object(plaus_mod, "_run_gbif_query", fake_gbif), \
+             patch.dict("os.environ", {"FLYGUIDE_DIR": str(fg)}):
+            p1 = sample_regional_taxa_override(s1, eco_cache_dir=str(tmp_path / "cache"))
+            p2 = sample_regional_taxa_override(s2, eco_cache_dir=str(tmp_path / "cache"))
+
+        assert p1 == p2
+        assert p1 is not None
 
 
 class TestValidateSampleOptions:
