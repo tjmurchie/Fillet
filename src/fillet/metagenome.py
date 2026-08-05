@@ -556,10 +556,10 @@ def run_screening_phase(
         if ku_dropped_path:
             result["ku_screened_out_path"] = str(ku_dropped_path)
         # Mirror run_metagenome_pipeline()'s own Stage 1 screening block (this same
-        # file, ~line 894) -- this separate, smaller helper (the one batch.py's
-        # shared-DB Phase 1 loop actually calls) never computed this, leaving
-        # batch_stats.tsv's Classified_Reads/Pct_Classified columns permanently
-        # empty for every `fillet batch` run.
+        # file, ~line 894), since this separate, smaller helper is the one
+        # batch.py's shared-DB Phase 1 loop actually calls, and
+        # batch_stats.tsv's Classified_Reads/Pct_Classified columns depend on
+        # this value being set here too.
         from .krakenutils import get_unclassified_fraction
         result["screener_unclassified_fraction"] = get_unclassified_fraction(report_path)
         if verbose:
@@ -738,11 +738,10 @@ def run_metagenome_pipeline(
     # Pass last_db_prefix (the caller-supplied one, if any) so <last_db_prefix>.
     # uniqueness.db -- the ONE reliable location in batch/shared-DB mode, where
     # blast_db_dir's own directory never holds the index (see the function's own
-    # docstring) -- is actually checked here. Previously omitted: harmless for a
-    # full default run (Stage 2's own build/reuse block, further down, recomputes
-    # this same path from last_db_prefix directly and finds it there regardless),
-    # but real for --from-stage classify (or similar) against an already-built
-    # batch shared DB, which skips that later block and depends on this call alone.
+    # docstring) -- is found even when --from-stage classify (or similar) skips
+    # Stage 2's own build/reuse block further down, which would otherwise
+    # recompute this same path from last_db_prefix directly and depend on that
+    # instead.
     if not no_uniweight and uniqueness_index is None:
         uniqueness_index = _auto_discover_uniweight_index(blast_db_dir, last_db_prefix)
         if uniqueness_index and verbose:
@@ -1161,8 +1160,8 @@ def run_metagenome_pipeline(
             raise ValueError("--blast-db-dir or --custom-ref-fasta is required to build the LAST database")
 
         # Pre-flight BLAST DB integrity check -- refuses to build a reference
-        # database from a corrupted NT snapshot (confirmed real defect: some
-        # NCBI volumes have blastdbcmd silently return wrong records). Cached
+        # database from a corrupted NT snapshot (some NCBI volumes have
+        # blastdbcmd silently return wrong records). Cached
         # (see db_healthcheck_preflight's own docstring), so this is a no-op
         # on repeat runs against the same, already-verified DB directory.
         if blast_db_dir:
@@ -1329,8 +1328,7 @@ def run_metagenome_pipeline(
                         verbose=verbose,
                         subtype_by_accession=_subtype_map_flat,
                         # 200bp matches RefModeConfig.min_length_barcode's default
-                        # (confirmed universal across every shipped ref_mode preset
-                        # -- none override it), i.e. the same floor
+                        # (no ref_mode preset overrides it), i.e. the same floor
                         # select_accessions_by_tier already used when it originally
                         # admitted these barcode sequences.
                         min_length_barcode=200,
@@ -1967,10 +1965,9 @@ class AlignClassifyConfig:
     run_batch_metagenome_pipeline's group-DB-build and Phase 3 _run_one in
     this file) -- built once per caller/run and passed by reference into
     run_sample_align_classify(), instead of each call site re-listing all 48
-    kwargs independently. That triplication was a real drift risk (the same
-    class of bug as this project's em_coherence_lift/lca_too_broad cross-file
-    categorization mismatch and the 3-file GUI sample-filter pattern), not
-    just verbose.
+    kwargs independently. That triplication was a real drift risk -- config
+    changes made at one call site silently failing to reach the others --
+    not just verbose.
 
     Deliberately excludes params that genuinely vary per sample/invocation
     (query, sample_id, outdir, last_db_prefix, threads, last_threads, verbose,
@@ -2248,9 +2245,9 @@ def run_batch_metagenome_pipeline(
     if simulation:
         track_dropped_reads = True
 
-    # Benchmark Mode Phase E (stretch): tracker owned here (mirrors
-    # run_batch_pipeline's own internal-construction convention), not by the
-    # CLI layer. Phase 3 runs samples CONCURRENTLY via ThreadPoolExecutor --
+    # Benchmark-mode tracker owned here (mirrors run_batch_pipeline's own
+    # internal-construction convention), not by the CLI layer. Phase 3 runs
+    # samples CONCURRENTLY via ThreadPoolExecutor --
     # ResourceTracker.start_step() assumes one step is open at a time, so
     # per-sample sub-steps there would race. Phase 3 is tracked as ONE coarse
     # step instead (no stage_callback threaded into its per-sample calls);
@@ -2275,9 +2272,9 @@ def run_batch_metagenome_pipeline(
         """Call fn(*a, **kw); on any exception, flush whatever benchmark data
         was already collected before letting the exception propagate --
         otherwise a failure partway through Phase 1/2 would silently discard
-        it (same bug class run_batch_pipeline's own benchmark wiring hit and
-        fixed: every exception-escape path needs its own finalize call, not
-        just the bottom of the function)."""
+        it. Every exception-escape path needs its own finalize call, not
+        just the bottom of the function (mirrors run_batch_pipeline's own
+        benchmark-wiring safeguard)."""
         try:
             return fn(*a, **kw)
         except Exception:
@@ -2290,17 +2287,16 @@ def run_batch_metagenome_pipeline(
         merged.update(s.get("_lca_overrides") or {})
         return merged
 
-    # Shared per-sample align+classify config (pipeline/TUI unification
-    # Phase D.2) -- same AlignClassifyConfig/run_sample_align_classify
-    # adapter run_pipeline's Phase 3/legacy loops already use (batch.py),
-    # collapsing this function's own 2 duplicated ~55-70-kwarg
-    # run_metagenome_pipeline(...) calls (Phase 2's first-sample build-db,
-    # Phase 3's per-remaining-sample align). Screening-only fields
+    # Shared per-sample align+classify config -- same AlignClassifyConfig/
+    # run_sample_align_classify adapter run_pipeline's Phase 3/legacy loops
+    # already use (batch.py), collapsing this function's own 2 duplicated
+    # ~55-70-kwarg run_metagenome_pipeline(...) calls (Phase 2's first-sample
+    # build-db, Phase 3's per-remaining-sample align). Screening-only fields
     # (kraken_db, screener, min_kraken_reads, min_kraken_unique_kmers,
     # max_kraken_dup_rate, preprocess_tool, min_length, dedup, adapter_check,
     # mode) are deliberately left at the dataclass's own defaults -- this
     # function has no CLI-level control over them at all (absent from its
-    # own signature above), and neither of its 2 OLD calls ever passed them
+    # own signature above), and neither of its 2 call sites passes them
     # either (screening's already done by Phase 1's own direct
     # run_screening_phase() call, unrelated to this config).
     align_classify_cfg = AlignClassifyConfig(
@@ -2364,14 +2360,13 @@ def run_batch_metagenome_pipeline(
         skip_db_healthcheck=skip_db_healthcheck,
     )
 
-    # Wave-footer TUI (pipeline/TUI unification Phase D.2) for Phase 1/2's
-    # sequential work -- mirrors run_pipeline's own construction (batch.py).
-    # Phase 3's concurrent work keeps BatchSamplesDisplay (a fixed slot-grid;
-    # LiveBatchDisplay models one active sample and has no multi-slot concept
-    # -- that's Phase E, still deferred). live_display.stop() is called
-    # unconditionally before Phase 3 begins (see the try/finally below), so
-    # the hand-off from one display to the other is always clean even if
-    # Phase 1/2 raises.
+    # Wave-footer TUI for Phase 1/2's sequential work -- mirrors run_pipeline's
+    # own construction (batch.py). Phase 3's concurrent work keeps
+    # BatchSamplesDisplay (a fixed slot-grid; LiveBatchDisplay models one
+    # active sample and has no multi-slot concept, so it isn't reused there).
+    # live_display.stop() is called unconditionally before Phase 3 begins
+    # (see the try/finally below), so the hand-off from one display to the
+    # other is always clean even if Phase 1/2 raises.
     live_display = LiveBatchDisplay(
         len(samples), global_total=len(samples) * 2, verbose=verbose,
     )

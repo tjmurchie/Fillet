@@ -1023,16 +1023,15 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
     # organelle_cap is the fetch pool; organelle_diversity_n is the keep target after
     # greedy diversity selection — spreads across haplotypes rather than taking the
     # first N by RefSeq priority.
-    # genbank_long_max_length=5 Mb: same 2026-07 RefKing-audit defense-in-depth
-    # rationale as the per-kingdom configs below -- Tier 5 "gbl" is the
-    # fallback bucket for anything an accession-prefix check doesn't
-    # recognize, and had no length ceiling at all before this fix. Mini-DBs'
-    # nuclear_chrom_cap here is small but intentionally NONZERO (unlike the
-    # per-kingdom animal/plant configs, which hard-exclude nuclear
-    # chromosomes entirely) -- this ceiling doesn't change that intent, it
-    # only stops a chromosome-scale sequence from occupying the WRONG
-    # (uncapped-by-design) tier if some future accession convention slips
-    # past the Tier-2 prefix allowlist the same way OY/OZ/etc once did.
+    # genbank_long_max_length=5 Mb: same defense-in-depth rationale as the
+    # per-kingdom configs below -- Tier 5 "gbl" is the fallback bucket for
+    # anything an accession-prefix check doesn't recognize, and has no length
+    # ceiling of its own otherwise. Mini-DBs' nuclear_chrom_cap here is small
+    # but intentionally NONZERO (unlike the per-kingdom animal/plant configs,
+    # which hard-exclude nuclear chromosomes entirely) -- this ceiling
+    # doesn't change that intent, it only stops a chromosome-scale sequence
+    # from occupying the WRONG (uncapped-by-design) tier if some accession
+    # convention slips past the Tier-2 prefix allowlist.
     "mini-db": RefModeConfig(
         name="mini-db",
         organelle_cap=20,           # fetch pool (was 5)
@@ -1088,8 +1087,7 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         # nuclear_chrom_cap=0 hard-excludes nuclear chromosomes here, same
         # intent as the per-kingdom animal/plant configs -- this Tier-5
         # ceiling is the same defense-in-depth against that intent being
-        # defeated via the uncapped "gbl" fallback tier (2026-07 RefKing
-        # audit finding).
+        # defeated via the uncapped "gbl" fallback tier.
         genbank_long_max_length=5_000_000,
     ),
     # Mixed metagenomics: organelles + complete prokaryote genomes + barcode markers.
@@ -1211,41 +1209,42 @@ _NUCLEAR_COMPLETE_KW: frozenset = frozenset([
     "chromosome", "complete genome", "complete sequence", "genomic dna",
 ])
 # Narrower subset used ONLY for the non-NC_ organelle (Tier 1) completeness
-# check below -- "chromosome" and "genomic dna" are too generic there (see
-# the commit fixing this): "chromosome" appears in NUMT titles describing a
-# NUCLEAR chromosome that merely CONTAINS a mitochondrial-genome insertion
-# (e.g. "Homo sapiens chromosome 17 sequence containing mitochondrial genome
-# insertion" -- exactly the chimera this tier's length-ceiling safety net is
-# supposed to catch, not admit), and "genomic dna" appears routinely in
-# explicitly PARTIAL organelle fragment titles (e.g. "mitochondrial genomic
-# DNA containing partial 12S rRNA gene"). Confirmed via an adversarial
-# re-review against real production NT titles.
+# check below -- "chromosome" and "genomic dna" are too generic there:
+# "chromosome" appears in NUMT titles describing a NUCLEAR chromosome that
+# merely CONTAINS a mitochondrial-genome insertion (e.g. "Homo sapiens
+# chromosome 17 sequence containing mitochondrial genome insertion" --
+# exactly the chimera this tier's length-ceiling safety net is supposed to
+# catch, not admit), and "genomic dna" appears routinely in explicitly
+# PARTIAL organelle fragment titles (e.g. "mitochondrial genomic DNA
+# containing partial 12S rRNA gene").
 _ORGANELLE_COMPLETE_KW: frozenset = frozenset(["complete genome", "complete sequence"])
 
-# 2026-08-02 RefKing fix: a real, large-scale gap found while investigating why
-# Megaloceros giganteus (extinct Irish elk) had zero usable references in a real
-# built database despite 20 genuinely near-complete (16,130-16,347 bp) mitochondrial
-# genomes existing in NT (e.g. MW802543.1-MW802561.1, MW802577.1) -- all titled
-# "mitochondrion, partial genome" by their submitters (a common GenBank convention
-# even for 99%+-complete genomes, e.g. one ambiguous base or an unresolved
-# control-region repeat count), so none qualified for the exact-keyword Tier 1 check
-# above, and all fell to Tier 5 "gbl" -- a tier completely closed for animals/plants
-# (genbank_long_cap=0, see get_kingdom_ref_config(), itself a deliberate earlier
-# RefKing fix) with no other channel to enter the database at all.
+# GenBank submitters routinely title a genuinely near-complete organelle
+# genome "partial genome" (e.g. one ambiguous base or an unresolved
+# control-region repeat count is enough to trigger this convention), so the
+# exact-keyword Tier 1 check above alone misses a large, genuinely
+# near-complete population -- e.g. genomes in the 16,130-16,347 bp range for
+# a typical ~16.5 kb vertebrate mitochondrion. Without a length-based
+# near-complete promotion path, these records fall to Tier 5 "gbl", a tier
+# completely closed for animals/plants (genbank_long_cap=0, see
+# get_kingdom_ref_config()) with no other channel to enter the database at
+# all -- silently starving reference selection for taxa whose only NT
+# mitogenomes happen to be titled this way.
 #
-# Confirmed NOT Megaloceros-specific: 18,221 records database-wide are titled
-# "mitochondrion, partial genome", of which 14,668 (80%) are >=14,000 bp (genuinely
-# near-complete); 3,030 "chloroplast, partial genome"-style plant records, 1,536 of
-# them >=100,000 bp. Calibrated against records ALREADY correctly classified Tier 1
-# via the exact "complete genome" keyword: median length 16,568 bp (mitochondrial,
-# n=163,594), 155,512 bp (plastid, n=64,255) -- these are the "typical complete
-# length" references the thresholds below are a fraction of, not guessed numbers.
+# This mistitling is not rare: a large fraction of "mitochondrion, partial
+# genome"-titled records database-wide are actually >=14,000 bp (genuinely
+# near-complete), and the same pattern holds for "chloroplast, partial
+# genome"-style plant records. Calibrated against records ALREADY correctly
+# classified Tier 1 via the exact "complete genome" keyword: median length
+# 16,568 bp (mitochondrial), 155,512 bp (plastid) -- these are the "typical
+# complete length" references the thresholds below are a fraction of, not
+# guessed numbers.
 _MITO_TYPICAL_COMPLETE_LENGTH = 16_568
 _PLASTID_TYPICAL_COMPLETE_LENGTH = 155_512
-# Tyler's own framing for how much of a genome counts as "near-complete enough to
-# use" -- 80% lines up independently with the calibration data above (only 1.9% of
-# genuine "complete genome"-titled mitochondrial records fall below 14,000 bp, and
-# 0.80 * 16,568 = 13,254, just below that natural floor).
+# How much of a genome counts as "near-complete enough to use" -- 80% lines
+# up independently with the calibration data above (only a small fraction of
+# genuine "complete genome"-titled mitochondrial records fall below
+# 14,000 bp, and 0.80 * 16,568 = 13,254, just below that natural floor).
 _ORGANELLE_PARTIAL_COMPLETENESS_FRACTION = 0.80
 _MITO_NEAR_COMPLETE_MIN_LENGTH = int(_MITO_TYPICAL_COMPLETE_LENGTH * _ORGANELLE_PARTIAL_COMPLETENESS_FRACTION)
 _PLASTID_NEAR_COMPLETE_MIN_LENGTH = int(_PLASTID_TYPICAL_COMPLETE_LENGTH * _ORGANELLE_PARTIAL_COMPLETENESS_FRACTION)
@@ -1253,15 +1252,15 @@ _PLASTID_NEAR_COMPLETE_MIN_LENGTH = int(_PLASTID_TYPICAL_COMPLETE_LENGTH * _ORGA
 # containing mitochondrial genome insertion", AF227907.1, 14,722 bp -- long enough to
 # clear the length floor above, so keyword exclusion is the only thing stopping it)
 # from the new near-complete promotion path below. Deliberately narrower than
-# _NUCLEAR_COMPLETE_KW's "chromosome" -- confirmed via a direct check against all
-# 15,789 real near-complete "partial genome" mitochondrial records that "chromosome"
-# alone is NOT a safe exclusion keyword here: one real near-complete record
-# (MH410146.1, "Vincetoxicum auriculatum chromosome 1 mitochondrion, partial
-# genome") is a legitimate multipartite PLANT mitogenome piece, not a chimera --
-# plant mitochondrial genomes routinely consist of multiple "chromosomes"/molecules
-# by real biology, and excluding on "chromosome" would wrongly lose it. Zero of the
-# 15,789 real candidates contain "insertion"/"numt", confirming this narrower set is
-# both sufficient (still excludes the real NUMT regression case) and non-lossy.
+# _NUCLEAR_COMPLETE_KW's "chromosome": among real near-complete "partial genome"
+# mitochondrial records, "chromosome" alone is NOT a safe exclusion keyword here --
+# one real near-complete record (MH410146.1, "Vincetoxicum auriculatum chromosome 1
+# mitochondrion, partial genome") is a legitimate multipartite PLANT mitogenome
+# piece, not a chimera -- plant mitochondrial genomes routinely consist of multiple
+# "chromosomes"/molecules by real biology, and excluding on "chromosome" would
+# wrongly lose it. None of the real near-complete candidates contain
+# "insertion"/"numt", confirming this narrower set is both sufficient (still
+# excludes the real NUMT regression case) and non-lossy.
 _NUMT_CHIMERA_EXCLUDE_KW: frozenset = frozenset(["insertion", "numt"])
 # Subtypes for a near-complete-but-not-literally-"complete"-titled organelle genome
 # -- same Tier 1 as "mito"/"plastid" (see classify_sequence_tier()), sharing their
@@ -1299,7 +1298,7 @@ _BARCODE_KW: frozenset = frozenset([
 #     roman) entries. Also replaces the former bare "co1"/"cox1"/"coi "
 #     _BARCODE_KW entries entirely -- those matched as plain substrings
 #     inside unrelated gene SYMBOLS (e.g. "co1" inside "Fyco1", inside
-#     "...N-acetyltransferase 1 (Esco1)") -- 2026-07 RefKing audit finding.
+#     "...N-acetyltransferase 1 (Esco1)").
 #   - ITS: hyphenated/compact deposit-style titles like
 #     "ITS1-5.8S-ITS2 region" have no space on one or both sides of "its1"/
 #     "its2", so _BARCODE_KW's " its1 "/" its2 " (both sides space-padded)
@@ -1323,9 +1322,7 @@ _BARCODE_KW: frozenset = frozenset([
 #     keyword-level lookahead list doesn't anticipate.
 # These exact patterns already exist and are proven correct elsewhere in this
 # file (_BARCODE_PATTERNS, used by _classify_barcode_locus() for barcode-
-# weight downweighting) -- reused here rather than hand-rolled, matching the
-# established fix pattern for this bug class (see the multi-taxid header
-# parsing fix, commit 34f807d).
+# weight downweighting) -- reused here rather than hand-rolled.
 _TIER_BARCODE_COI_RE = re.compile(
     r'\bCOI\b|\bCO1\b|\bcox\s*[I1]\b|cytochrome\s+c?\s*oxidase\s+subunit\s+[I1]\b',
     re.IGNORECASE,
@@ -1344,15 +1341,15 @@ _AC_PREFIX = re.compile(r'^AC_\d', re.IGNORECASE)
 # RefSeqGene: NCBI's curated single-gene-locus reference sequences (gene +
 # flanking region). These are literal excerpts of a nuclear chromosome --
 # exactly the content nuclear_chrom_cap=0 (animals/plants/fungi/protists) is
-# meant to hard-exclude -- but the prefix isn't "chromosome-scale" so it fell
-# through every Tier-2 check to Tier 5 "gbl" instead, which has no
-# content/gene-identity discriminant at all. Multi-Mb immune-locus RefSeqGene
-# entries (Igh/Igκ/TRA-TRD clusters, which span many V/D/J segments) are the
-# most consequential case: confirmed live in production, e.g. NG_005838.1
-# ("Mus musculus immunoglobulin heavy chain complex (Igh) on chromosome 12",
-# 2.76 Mb) and NG_011881.2 (human RBFOX1 RefSeqGene, 2.48 Mb) both sitting in
-# the built Patagonia reference DB despite nuclear_chrom_cap=0 for animals.
-# 2026-07-30 RefKing audit finding.
+# meant to hard-exclude -- but the prefix isn't "chromosome-scale", so without
+# this explicit check it falls through every other Tier-2 check to Tier 5
+# "gbl" instead, which has no content/gene-identity discriminant at all.
+# Multi-Mb immune-locus RefSeqGene entries (Igh/Igκ/TRA-TRD clusters, which
+# span many V/D/J segments) are the most consequential case, e.g.
+# NG_005838.1 ("Mus musculus immunoglobulin heavy chain complex (Igh) on
+# chromosome 12", 2.76 Mb) and NG_011881.2 (human RBFOX1 RefSeqGene, 2.48 Mb)
+# -- both would otherwise sit in an animal reference DB despite
+# nuclear_chrom_cap=0.
 _NG_PREFIX = re.compile(r'^NG_\d', re.IGNORECASE)
 # Plain (non-RefSeq) GenBank complete-genome accession prefixes: "CP" (current
 # convention for complete, non-eukaryotic genomes/chromosomes/plasmids) and
@@ -1363,18 +1360,14 @@ _NG_PREFIX = re.compile(r'^NG_\d', re.IGNORECASE)
 _CP_AE_PREFIX = re.compile(r'^(?:CP|AE)\d', re.IGNORECASE)
 # Modern ENA/EBI/DDBJ chromosome-assembly accession prefixes (e.g. Darwin
 # Tree of Life-style submissions: "OY726459.1 ... genome assembly,
-# chromosome: 1"). 2026-07 RefKing audit finding: these titles say
-# "chromosome" just as explicitly as an NC_/AC_ RefSeq entry, but the prefix
-# wasn't recognized here, so the sequence fell through to Tier 5 "gbl" --
-# which has NO length ceiling -- letting full nuclear chromosomes leak into
-# animal/plant kingdom builds whose whole design intent is to hard-exclude
-# nuclear chromosomes entirely (nuclear_chrom_cap=0 for those kingdoms).
-# Confirmed on two independent real production builds: Yukon (663 sequences
-# >5 Mbp, 42.7 Gb) with OY/OZ/OX/OW/LR; a second, independent audit against
-# Patagonia's build found the SAME leakage under 6 additional prefixes
-# (AP/OU/HG/LS/OV/LT) not covered by the first pass -- e.g. real Panthera
-# onca (jaguar) nuclear chromosomes OZ236011.1/OZ236012.1 sitting in what
-# should be an organelle-only animal reference. Still gated by the same
+# chromosome: 1"). These titles say "chromosome" just as explicitly as an
+# NC_/AC_ RefSeq entry, but without recognizing the prefix here the sequence
+# falls through to Tier 5 "gbl" -- which has NO length ceiling -- letting
+# full nuclear chromosomes leak into animal/plant kingdom builds whose whole
+# design intent is to hard-exclude nuclear chromosomes entirely
+# (nuclear_chrom_cap=0 for those kingdoms), e.g. real Panthera onca (jaguar)
+# nuclear chromosomes OZ236011.1/OZ236012.1 sitting in what should be an
+# organelle-only animal reference. Still gated by the same
 # _NUCLEAR_COMPLETE_KW keyword check as every other Tier-2 prefix, so a
 # same-prefix accession without an explicit chromosome/complete-genome title
 # is unaffected.
@@ -1423,25 +1416,25 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     # see that set's own comment for why "chromosome"/"genomic dna" are
     # unsafe here) -- real DDBJ/GenBank-only mitogenome accessions with no
     # RefSeq NC_ mirror (common for non-model taxa, e.g. AP009156.1/
-    # AB038556.1 titled "...mitochondrial DNA, complete genome") were
-    # previously demoted to tier 5 "gbl" purely for lacking the NC_ prefix --
-    # both competing for the wrong cap AND bypassing organelle_max_length/
+    # AB038556.1 titled "...mitochondrial DNA, complete genome") must qualify
+    # here despite lacking the NC_ prefix -- without this, such sequences
+    # would fall to tier 5 "gbl" purely for lacking that prefix, both
+    # competing for the wrong cap AND bypassing organelle_max_length/
     # plastid_max_length's NUMT/chimera safety ceiling entirely (gbl has no
-    # length ceiling). An EARLIER version of this fix used the broader
-    # _NUCLEAR_COMPLETE_KW set and was itself a confirmed regression --
-    # "chromosome"+"mitochondrial" together wrongly promoted real NUMTs
-    # (e.g. "Homo sapiens chromosome 17 sequence containing mitochondrial
-    # genome insertion") and "genomic dna"+"mitochondrial" wrongly promoted
+    # length ceiling). The narrower _ORGANELLE_COMPLETE_KW set (rather than
+    # the broader _NUCLEAR_COMPLETE_KW) is required here: "chromosome"+
+    # "mitochondrial" together would wrongly promote real NUMTs (e.g. "Homo
+    # sapiens chromosome 17 sequence containing mitochondrial genome
+    # insertion") and "genomic dna"+"mitochondrial" would wrongly promote
     # explicitly partial fragments (e.g. "mitochondrial genomic DNA
-    # containing partial 12S rRNA gene") -- both now correctly excluded,
-    # confirmed via regression tests using these exact real-world titles.
+    # containing partial 12S rRNA gene").
     if any(kw in tl for kw in _ORGANELLE_KW) and (
         _NC_PREFIX.match(acc) or any(kw in tl for kw in _ORGANELLE_COMPLETE_KW)
     ):
         subtype = "plastid" if ("chloroplast" in tl or "plastid" in tl or "plastome" in tl) else "mito"
         return (1, subtype)
 
-    # Tier 1 (near-complete, 2026-08-02 RefKing fix): a non-RefSeq organelle
+    # Tier 1 (near-complete): a non-RefSeq organelle
     # sequence that fails the exact "complete genome"/"complete sequence" check
     # above -- often because the submitter titled it "partial genome" even
     # though it's functionally a complete/near-complete genome (a common,
@@ -1482,10 +1475,9 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     # sequences never reach this length, so any non-organelle "clone"-titled
     # sequence this long is a nuclear genomic fragment, not a marker -- e.g.
     # AC244798.3 ("Choloepus hoffmanni ... clone CH281-616I20, complete
-    # sequence", 124 kb) confirmed in Patagonia's production DB. Both were
-    # previously falling through to Tier 5 "gbl", which has no content check
-    # at all, directly defeating nuclear_chrom_cap=0's intent for animals/
-    # plants/fungi/protists. 2026-07-30 RefKing audit finding.
+    # sequence", 124 kb). Without these two checks, both cases fall through
+    # to Tier 5 "gbl", which has no content check at all, directly defeating
+    # nuclear_chrom_cap=0's intent for animals/plants/fungi/protists.
     if _NG_PREFIX.match(acc):
         return (2, "nuclear")
     if "clone" in tl and length >= 20_000 and not any(kw in tl for kw in _ORGANELLE_KW):
@@ -1589,9 +1581,9 @@ def select_accessions_by_tier(
         "gbs":     0,     # short GenBank excluded from all modes
         "skip":    0,     # scaffold/unverified — never written
     }
-    # 2026-08-02 RefKing fix: "mito_partial"/"plastid_partial" (a near-complete
-    # organelle genome titled "partial genome" -- see classify_sequence_tier()) must
-    # share the SAME cap budget as "mito"/"plastid", not get an independent one --
+    # "mito_partial"/"plastid_partial" (a near-complete organelle genome titled
+    # "partial genome" -- see classify_sequence_tier()) must share the SAME cap
+    # budget as "mito"/"plastid", not get an independent one --
     # otherwise a taxon could select up to organelle_cap "mito" AND ANOTHER
     # organelle_cap "mito_partial" references, doubling the intended per-taxon
     # organelle budget. _cap_key() maps both variants onto one shared counting key
@@ -1628,10 +1620,10 @@ def select_accessions_by_tier(
     _nuclear_max = config.nuclear_chrom_max_length  # 0 = no limit
 
     # Sort: tier ascending (1=best), true-complete organelle subtypes before their
-    # near-complete "_partial" counterparts (2026-08-02 RefKing fix -- a real
-    # "complete genome"/RefSeq entry is always preferred over a "partial genome"-
-    # titled one when both exist for the same taxon), priority descending (RefSeq
-    # before GenBank), length descending (longest first within same tier+priority).
+    # near-complete "_partial" counterparts (a real "complete genome"/RefSeq entry
+    # is always preferred over a "partial genome"-titled one when both exist for
+    # the same taxon), priority descending (RefSeq before GenBank), length
+    # descending (longest first within same tier+priority).
     sorted_records = sorted(
         records,
         key=lambda r: (r.tier, r.subtype in _PARTIAL_ORGANELLE_SUBTYPES, -_accession_priority(r.accession), -r.length),
@@ -1877,11 +1869,10 @@ def _metadata_pass(
 
 _HEALTHCHECK_CACHE_FILENAME = ".fillet_db_healthcheck.json"
 _HEALTHCHECK_CACHE_MAX_AGE_DAYS_DEFAULT = 7.0
-# A live timed run against the production 324-volume 2026-06-11 NT snapshot
-# (5 samples/volume) took ~7.5 min even under heavy host contention -- 3
-# samples/volume is proportionally faster and still guarantees every volume
-# gets checked, trivial next to the multi-hour/multi-day pipeline run this
-# guards.
+# At production scale (a few hundred volumes), 5 samples/volume takes on the
+# order of minutes even under heavy host contention -- 3 samples/volume is
+# proportionally faster and still guarantees every volume gets checked,
+# trivial next to the multi-hour/multi-day pipeline run this guards.
 _PREFLIGHT_PER_VOLUME_SAMPLES_DEFAULT = 3
 
 
@@ -1958,14 +1949,14 @@ def _list_blast_db_volumes(blast_db_dir: str | Path, db_name: str = "nt") -> Lis
     ``.nal`` is found -- this matches how ``blastdbcmd -db {db_name}``
     already resolves either case transparently.
 
-    Real corruption confirmed this session is confined to WHOLE volumes (a
-    volume is either entirely fine or has a broken accession-lookup index --
-    not random noise spread evenly across every accession), which is exactly
-    the failure mode flat reservoir sampling over the whole DB is weak
-    against: sampling is accession-count-weighted, so a small corrupted
-    volume can go essentially unsampled regardless of how large the flat
-    sample size is. Listing volumes explicitly is what makes per-volume
-    stratified sampling (see :func:`_sample_accessions_per_volume`) possible.
+    Real-world NT snapshot corruption is confined to WHOLE volumes (a volume
+    is either entirely fine or has a broken accession-lookup index -- not
+    random noise spread evenly across every accession), which is exactly the
+    failure mode flat reservoir sampling over the whole DB is weak against:
+    sampling is accession-count-weighted, so a small corrupted volume can go
+    essentially unsampled regardless of how large the flat sample size is.
+    Listing volumes explicitly is what makes per-volume stratified sampling
+    (see :func:`_sample_accessions_per_volume`) possible.
     """
     blast_db_dir = Path(blast_db_dir)
     nal_path = blast_db_dir / f"{db_name}.nal"
@@ -1985,27 +1976,25 @@ def _list_blast_db_volumes(blast_db_dir: str | Path, db_name: str = "nt") -> Lis
 
 
 # `-entry all` on a single volume just walks that volume's own header/ISAM
-# structures sequentially -- confirmed fast in practice this session (a
-# 341k-sequence volume completed well under 60s) -- but a generous timeout
-# still guards against a volume whose corruption manifests as a hang rather
-# than a wrong answer.
+# structures sequentially, so it's fast in practice (a several-hundred-
+# thousand-sequence volume completes well under 60s) -- but a generous
+# timeout still guards against a volume whose corruption manifests as a hang
+# rather than a wrong answer.
 _VOLUME_LIST_TIMEOUT_SEC = 180
 
 # Deliberately NOT scaled with CPU count (see _sample_accessions_per_volume's
-# docstring for the reasoning this replaces). Confirmed live, 2026-07-30: on
-# a 128-core host, the CPU-scaled default (~102 workers) launches ~100
-# simultaneous full-volume `blastdbcmd -entry all` scans against ONE shared
-# NFS-mounted NAS -- reproduced the exact real-world failure at full scale
-# (345 volumes): nt.001/nt.002 (and, in earlier runs, nt.000) consistently
-# timed out at 102 workers, across three independent physical NT snapshots on
-# three separate real production runs, while isolated single-process
-# `blastdbcmd` calls against the SAME volumes always completed in 5-11s. At
-# max_workers=12 against the identical real 345-volume DB, zero volumes
-# timed out. The bottleneck here is shared network-storage I/O bandwidth /
-# NFS server-side connection handling, not local CPU -- a fundamentally
-# different scaling regime than the CPU-bound "80% of core count" convention
-# used elsewhere in this codebase (see cli.py's _DEFAULT_THREADS), which is
-# why this needs its own, much lower, constant rather than reusing that one.
+# docstring for the reasoning this replaces). On a high-core-count host, a
+# CPU-scaled worker count launches on the order of 100 simultaneous
+# full-volume `blastdbcmd -entry all` scans against ONE shared NFS-mounted
+# NAS -- shared volumes reliably start timing out under that much concurrent
+# load, while isolated single-process `blastdbcmd` calls against the same
+# volumes complete in seconds. A fixed max_workers=12 avoids the timeouts
+# entirely at real multi-hundred-volume scale. The bottleneck here is shared
+# network-storage I/O bandwidth / NFS server-side connection handling, not
+# local CPU -- a fundamentally different scaling regime than the CPU-bound
+# "80% of core count" convention used elsewhere in this codebase (see
+# cli.py's _DEFAULT_THREADS), which is why this needs its own, much lower,
+# constant rather than reusing that one.
 #
 # This value is a reasonable default for a typical shared-NAS/NFS setup, NOT
 # a universal constant -- different systems have very different tolerances
@@ -2133,13 +2122,10 @@ def _sample_accessions_per_volume(
     bandwidth / connection handling, not local CPU, so more cores does not
     mean more safe concurrency here (the opposite of the CPU-bound "80% of
     core count" convention used elsewhere in this codebase, e.g. cli.py's
-    _DEFAULT_THREADS). Confirmed live, 2026-07-30: on a 128-core host, the
-    old CPU-scaled default (~102 workers) reproducibly timed out 1-3 volumes
-    per run (nt.000/001/002) across three independent real NT snapshots and
-    three separate production pipeline failures, while max_workers=12
-    against the identical real 345-volume DB completed with zero timeouts.
-    See _VOLUME_CHECK_MAX_WORKERS_DEFAULT's own comment for the full
-    real-scale before/after measurement.
+    _DEFAULT_THREADS). A CPU-scaled worker count on a high-core-count host
+    reliably times out some volumes under this shared-storage bottleneck;
+    a fixed max_workers=12 does not. See _VOLUME_CHECK_MAX_WORKERS_DEFAULT's
+    own comment for the full reasoning.
     """
     max_workers = _resolve_volume_check_max_workers(max_workers)
     max_workers = max(1, min(max_workers, len(volumes)))
@@ -2178,8 +2164,8 @@ def _sample_accessions_per_volume(
 
 
 # blastdbcmd's ISAM lookup can hang indefinitely on a heavily corrupted or
-# lock-contended volume (confirmed this session: the related `blastdbcheck`
-# tool hangs with no output at all unless given explicit sampling flags) --
+# lock-contended volume (the related `blastdbcheck` tool has the same issue --
+# it hangs with no output at all unless given explicit sampling flags) --
 # without a timeout, a single stuck call would turn this "quick pre-flight
 # gate" into an indefinite hang, defeating its purpose. A timeout is treated
 # the same as "no record returned" (missing, not mismatched) rather than a
@@ -2733,13 +2719,13 @@ def db_healthcheck_preflight(
 
     By default this also runs a lightweight stratified per-volume sample
     (``per_volume_samples`` accessions from EVERY physical volume, not just
-    an overall flat sample) alongside the flat check -- a real timed test
-    against the production 2026-06-11 NT snapshot (324 volumes) took ~7.5
-    minutes even under heavy host contention, trivial next to the
-    multi-hour/multi-day pipeline runs this guards. This catches corruption
-    confined to individual small volumes that a flat sample could miss by
-    chance. Pass ``per_volume_samples=None`` to disable and fall back to
-    flat-only sampling (matches pre-existing behavior).
+    an overall flat sample) alongside the flat check -- at production scale
+    (a few hundred volumes) this takes on the order of minutes even under
+    heavy host contention, trivial next to the multi-hour/multi-day pipeline
+    runs this guards. This catches corruption confined to individual small
+    volumes that a flat sample could miss by chance. Pass
+    ``per_volume_samples=None`` to disable and fall back to flat-only
+    sampling (matches pre-existing behavior).
 
     Caching
     -------
@@ -4717,8 +4703,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
     """Return a per-kingdom :class:`RefModeConfig` for taxon-specific reference selection.
 
     Subcaps are tuned to each kingdom's biology and the reference types that
-    are available and reliable for aDNA classification (see memory file
-    ``project_reference_filtering.md`` for rationale).
+    are available and reliable for aDNA classification.
 
     Returns *base_config* unchanged when *kingdom* is ``"unknown"`` or
     unrecognised — safe fallback for edge cases (viruses-of-eukaryotes, etc.).
@@ -4746,16 +4731,13 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             nuclear_chrom_cap=0,
             refseq_transcript_cap=0,
             barcode_cap=5,            # CO1, cytb, 12S, 18S, 28S
-            # genbank_long_cap=0 (was 2): Tier 5 "gbl" has no content/gene-
-            # identity discriminant at all (any non-predicted, non-scaffold
-            # accession >=1000bp), and unlike fungi/protists below has no
-            # documented legitimate fallback use for animals -- it was the
-            # only non-organelle/non-barcode channel left open in this
-            # config, directly contradicting nuclear_chrom_cap=0's rationale.
-            # Confirmed live: 100 gbl-tier animal sequences across 52 taxa in
-            # Patagonia's production DB alone (RefSeqGene immune loci,
-            # BAC-clone inserts), corroborated in 2 more Phase 11 builds.
-            # 2026-07-30 RefKing audit finding.
+            # genbank_long_cap=0: Tier 5 "gbl" has no content/gene-identity
+            # discriminant at all (any non-predicted, non-scaffold accession
+            # >=1000bp), and unlike fungi/protists below has no legitimate
+            # fallback use for animals -- leaving it open is the only
+            # non-organelle/non-barcode channel that would otherwise
+            # contradict nuclear_chrom_cap=0's rationale (e.g. RefSeqGene
+            # immune loci and BAC-clone inserts routinely land here).
             genbank_long_cap=0,
             predicted_cap=0,
             organelle_max_length=20_000,
@@ -4782,11 +4764,11 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             nuclear_chrom_cap=0,      # HARD EXCLUDE nuclear chromosomes
             refseq_transcript_cap=0,
             barcode_cap=5,            # rbcL, matK, trnH-psbA, ITS1/ITS2
-            # genbank_long_cap=0 (was 2): same rationale as kingdom-animals
-            # above -- no documented legitimate fallback use for plants, and
-            # this is exactly the channel the Triticodae/Triticeae FP fix
-            # (nuclear_chrom_cap=0) was meant to close. 2026-07-30 RefKing
-            # audit finding.
+            # genbank_long_cap=0: same rationale as kingdom-animals above --
+            # no legitimate fallback use for plants, and this is exactly the
+            # channel that would otherwise undermine nuclear_chrom_cap=0's
+            # purpose (the Triticodae/Triticeae cross-family FP this hard
+            # exclusion is meant to close).
             genbank_long_cap=0,
             predicted_cap=0,
             organelle_max_length=2_000_000,
@@ -5128,8 +5110,8 @@ def _build_one_chunk(
             index_path=nt_index_path,
             taxon_kingdoms=taxon_kingdoms,
         )
-        # XR_/XM_ safety net (2026-07-21 audit finding, closed): select_accessions_by_tier's
-        # per-kingdom predicted_cap=0 already excludes XR_/XM_ predicted transcripts for
+        # XR_/XM_ safety net: select_accessions_by_tier's per-kingdom
+        # predicted_cap=0 already excludes XR_/XM_ predicted transcripts for
         # every NAMED kingdom -- but a taxon whose kingdom lookup resolves to "unknown"
         # (get_kingdom_ref_config falls back to the raw ref_mode's own predicted_cap,
         # nonzero for e.g. "full") or a build where taxon_kingdoms is None/incomplete
@@ -6199,9 +6181,9 @@ _BARCODE_PATTERNS: List[Tuple[_re.Pattern, str]] = [
     (_re.compile(r'\brpoC\b', _re.I), 'rpoC'),
     (_re.compile(r'\batpB\b', _re.I), 'atpB'),
     # 12S rRNA: a primary animal mitochondrial barcode locus (alongside 16S/cytb/
-    # COI) that was previously missing from this list entirely -- a real gap for
-    # whole-mitogenome locus identification, since 12S is one of the loci the
-    # gene-locus-naming exemplar alignment (write_gene_loci_from_db) targets.
+    # COI), needed for whole-mitogenome locus identification since 12S is one
+    # of the loci the gene-locus-naming exemplar alignment
+    # (write_gene_loci_from_db) targets.
     (_rrna_pattern('12'), '12S_rRNA'),
     (_rrna_pattern('16'), '16S_rRNA'),
     (_rrna_pattern('18'), '18S_rRNA'),
@@ -6455,18 +6437,17 @@ def write_organelle_ref_index(
     Written schema: ``accession\\tsubtype\\tlength`` (subtype is "mito",
     "plastid", "mito_partial", or "plastid_partial" -- the last two are a
     near-complete organelle genome titled "partial genome" rather than
-    "complete genome"/"complete sequence", see classify_sequence_tier()'s
-    2026-08-02 RefKing fix; non-organelle sequences are simply absent from
-    the file, same convention as ``BarcodeIndex``'s ``is_barcode==0`` rows
-    being excluded from meaningful lookups).
+    "complete genome"/"complete sequence", see classify_sequence_tier();
+    non-organelle sequences are simply absent from the file, same convention
+    as ``BarcodeIndex``'s ``is_barcode==0`` rows being excluded from
+    meaningful lookups).
 
-    Consumed by ``io.OrganelleRefIndex`` / ``organelle_locus.py`` -- see
-    project memory ``project_refking_mito_locus_naming_gap`` for why this
-    exists (a whole organelle genome is one non-recombining molecule; hits
-    landing anywhere on it are much weaker independent corroborating evidence
-    than the same breadth across independent nuclear loci, but the existing
+    Consumed by ``io.OrganelleRefIndex`` / ``organelle_locus.py``: a whole
+    organelle genome is one non-recombining molecule, so hits landing
+    anywhere on it are much weaker independent corroborating evidence than
+    the same breadth across independent nuclear loci -- but the existing
     breadth/gini stack metrics have no way to know a given reference IS an
-    organelle genome at all).
+    organelle genome at all without this sidecar.
 
     Returns the number of organelle sequences found.
     """
@@ -6556,13 +6537,14 @@ def write_organelle_ref_index(
             title = titles.get(acc, "")
             length = lengths.get(acc, 0)
             tier, subtype = classify_sequence_tier(acc, length, title)
-            # 2026-08-02 RefKing fix: a near-complete organelle genome titled
-            # "partial genome" ("mito_partial"/"plastid_partial") is still a real
-            # whole-organelle-molecule reference for this sidecar's purposes --
-            # confirmed no downstream consumer (compute_organelle_coverage_stats())
-            # does an exact "mito"/"plastid" string match on .subtype(), only
-            # .is_organelle()/.reference_length() (presence + length), so including
-            # the new subtypes here is safe and correct, not just permissive.
+            # A near-complete organelle genome titled "partial genome"
+            # ("mito_partial"/"plastid_partial") is still a real
+            # whole-organelle-molecule reference for this sidecar's purposes:
+            # no downstream consumer (compute_organelle_coverage_stats()) does
+            # an exact "mito"/"plastid" string match on .subtype(), only
+            # .is_organelle()/.reference_length() (presence + length), so
+            # including these subtypes here is safe and correct, not just
+            # permissive.
             if tier == 1 and subtype in ("mito", "plastid", "mito_partial", "plastid_partial"):
                 n_organelle += 1
                 out.write(f"{acc}\t{subtype}\t{length}\n")

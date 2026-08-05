@@ -380,9 +380,9 @@ def load_14c_dates(path: str | Path) -> List[RadiocarbonDate]:
                 # instead of "" -- float(None) raises TypeError, not
                 # ValueError, so it must be caught too or a single malformed
                 # row crashes the entire file load instead of just being
-                # skipped (confirmed via a direct repro: a row missing only
-                # its depth_cm value shifts every later column left by one,
-                # leaving the header's last column, hi95, as None).
+                # skipped -- e.g. a row missing only its depth_cm value shifts
+                # every later column left by one, leaving the header's last
+                # column, hi95, as None.
                 continue
             dates.append(RadiocarbonDate(
                 name=name, depth_cm=depth_cm,

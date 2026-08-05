@@ -1,6 +1,6 @@
 # Fillet v0.9 — Getting Started Guide
 
-**For**: beta testers and new users  
+**For**: new users  
 **Goal**: get you from raw FASTQ to classified results and a working GUI session  
 **Depth**: practical how-to, not theory — see [FILLET_MANUAL.md](../FILLET_MANUAL.md) for algorithm details  
 **Version**: 0.9.0

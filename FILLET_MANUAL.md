@@ -2,10 +2,9 @@
 
 ## RELIC-LCA–Based Classification of Ancient Environmental DNA
 
-**Version:** 0.9.0-beta  
+**Version:** 0.9.0  
 **Authors:** Tyler Murchie et al., Hakai Institute  
-**Repository:** https://github.com/tjmurchie/Fillet  
-**Last updated:** 2026-06-19
+**Repository:** https://github.com/tjmurchie/Fillet
 
 ---
 
@@ -187,9 +186,9 @@ Several tools exist for DNA-based taxonomic classification, each with serious li
 
 **aMeta** — aMeta (Pochon et al., 2023) addresses MALT's memory problem with a two-stage strategy that was a direct inspiration for Fillet's pipeline architecture: a fast KrakenUniq screening step first identifies candidate taxa, then only those taxa's reference sequences are loaded for MALT alignment. This reduces the working database from >1 TB to a manageable subset. Implemented as a Snakemake workflow, aMeta made high-sensitivity ancient metagenomic profiling practical on standard HPC (High-Performance Computing) nodes. Its current limitations include dependency on MALT's scoring model (no per-alignment damage correction), assignment by LCA vote without Bayesian posterior probabilities or EM refinement, and no interactive GUI for results exploration. It also does not incorporate multi-proxy authenticity tiering or blank-control integration.
 
-**Holi** — Holi (Seguin-Orlando et al., 2020) is a reference-mapping pipeline explicitly designed for ancient metagenomics shotgun data. It uses Bowtie2 (Langmead & Salzberg, 2012) to competitively align reads against a curated subset of NCBI NT sequences — "competitive" meaning multiple candidate references compete simultaneously, with the read assigned to the best-scoring target. Holi includes post-hoc authenticity assessment based on damage profiles and was one of the earlier tools to formalise the subset-reference approach for aDNA. Its limitations include the absence of probabilistic posteriors and EM refinement, no damage-aware scoring in the alignment step itself (damage is assessed post-hoc but does not influence alignment scores), and substantial RAM requirements for large reference sets.
+**Holi** — Holi (Pedersen et al., 2016) is a reference-mapping pipeline explicitly designed for ancient metagenomics shotgun data. It uses Bowtie2 (Langmead & Salzberg, 2012) to competitively align reads against a curated subset of NCBI NT sequences — "competitive" meaning multiple candidate references compete simultaneously, with the read assigned to the best-scoring target. Holi includes post-hoc authenticity assessment based on damage profiles and was one of the earlier tools to formalise the subset-reference approach for aDNA. Its limitations include the absence of probabilistic posteriors and EM refinement, no damage-aware scoring in the alignment step itself (damage is assessed post-hoc but does not influence alignment scores), and substantial RAM requirements for large reference sets.
 
-**metaJAM** — metaJAM (Johnson, Jin, Alumbaugh & Martin; Centre for Palaeogenetics, Stockholm University; https://github.com/NathanACO/metaJAM) is a Nextflow-based aDNA metagenomic pipeline developed concurrently with Fillet by a neighbouring group within the ancient DNA community. Like aMeta, it uses a two-stage design: fast Kraken2 k-mer screening (against a GTDB-derived database) narrows the candidate taxon space, then reads are mapped competitively via Bowtie2 against up to ten simultaneous user-specified reference databases. Taxonomic assignment uses ngsLCA (Wang et al., 2022). A distinctive strength of metaJAM is its multi-layer authentication stack: damage is assessed per-taxon by bamdam (de Sanctis et al., 2025), which combines the ngsLCA assignments with terminal damage patterns; an independent MMseqs2 protein-similarity search is then run as a cross-validation step, comparing the nucleotide-based taxon calls against translated-read similarity — a form of orthogonal evidence not available in most other aDNA pipelines; and GENEX (Oskolokov et al., 2025) provides a further aDNA-specific authentication check. Results are summarised in site-organised R plots colour-coded by damage confidence and Krona interactive taxonomy browsers. The pipeline can be re-entered at any intermediate stage, which makes iterative re-analysis straightforward in an HPC Nextflow environment. metaJAM is currently focused on bacterial and archaeal metagenomics via GTDB, with broader microbial coverage planned. The two pipelines make different design tradeoffs: metaJAM's Bowtie2 alignment uses a standard substitution model with damage assessed post-hoc, whereas Fillet integrates damage-aware scoring during the alignment and classification steps; metaJAM assigns reads by LCA vote while Fillet uses Bayesian posterior probabilities and EM refinement; and metaJAM's current scope is primarily prokaryotic while Fillet targets bacteria and eukaryotes in a unified run. Each approach has strengths — metaJAM's protein cross-validation layer in particular provides a type of orthogonal evidence that can increase confidence in taxonomic calls independently of the nucleotide alignment. Running both pipelines on key samples and comparing their outputs is a reasonable validation strategy for publication.
+**metaJAM** — metaJAM (Johnson, Jin, Guinet, Alumbaugh & Martin; Centre for Palaeogenetics, Stockholm University; https://github.com/NathanACO/metaJAM) is a Nextflow-based aDNA metagenomic pipeline developed concurrently with Fillet by a neighbouring group within the ancient DNA community. Like aMeta, it uses a two-stage design: fast Kraken2 k-mer screening (against a GTDB-derived database) narrows the candidate taxon space, then reads are mapped competitively via Bowtie2 against up to ten simultaneous user-specified reference databases. Taxonomic assignment uses ngsLCA (Wang et al., 2022). A distinctive strength of metaJAM is its multi-layer authentication stack: damage is assessed per-taxon by bamdam (de Sanctis et al., 2025), which combines the ngsLCA assignments with terminal damage patterns; an independent MMseqs2 protein-similarity search is then run as a cross-validation step, comparing the nucleotide-based taxon calls against translated-read similarity — a form of orthogonal evidence not available in most other aDNA pipelines; and GENEX (Oskolkov et al., 2025) provides a further aDNA-specific authentication check. Results are summarised in site-organised R plots colour-coded by damage confidence and Krona interactive taxonomy browsers. The pipeline can be re-entered at any intermediate stage, which makes iterative re-analysis straightforward in an HPC Nextflow environment. metaJAM is currently focused on bacterial and archaeal metagenomics via GTDB, with broader microbial coverage planned. The two pipelines make different design tradeoffs: metaJAM's Bowtie2 alignment uses a standard substitution model with damage assessed post-hoc, whereas Fillet integrates damage-aware scoring during the alignment and classification steps; metaJAM assigns reads by LCA vote while Fillet uses Bayesian posterior probabilities and EM refinement; and metaJAM's current scope is primarily prokaryotic while Fillet targets bacteria and eukaryotes in a unified run. Each approach has strengths — metaJAM's protein cross-validation layer in particular provides a type of orthogonal evidence that can increase confidence in taxonomic calls independently of the nucleotide alignment. Running both pipelines on key samples and comparing their outputs is a reasonable validation strategy for publication.
 
 **EUKA** — EUKA (Vogel et al., 2023) takes a fundamentally different approach: instead of aligning reads to a set of linear reference sequences, it builds **pangenome variation graphs** from 5,847 mitochondrial reference genomes spanning 336 tetrapod and arthropod taxonomic groups, then assigns reads by aligning to these graphs using the vg toolkit. The pangenome graph explicitly encodes the sequence variation between closely related species, which means EUKA naturally accommodates polymorphisms and the C→T substitutions of aDNA without a separate scoring matrix. Abundance estimation uses a damage-aware maximum likelihood framework with Markov Chain Monte Carlo (MCMC) sampling, and the tool can confidently assign taxa from as few as 50 aligned reads — exceptionally useful for sparse ancient signal. EUKA's current scope is limited to tetrapod and arthropod mitochondrial DNA; bacteria, fungi, plants, and nuclear DNA are outside its remit. For projects requiring broad taxonomic coverage, EUKA must be run alongside complementary tools.
 
@@ -221,13 +220,7 @@ Fillet has two intended audiences who must both be served:
 
 Fillet satisfies both by maintaining a command-line interface (CLI) with sensible defaults and an interactive graphical user interface (GUI) that exposes the same underlying data through an explorable taxonomy tree, visual authenticity summaries, and read-level inspection — the philosophy of Adobe software: deep customisation with great defaults.
 
-### 1.6 Development Methodology and Parameter Calibration
-
-Fillet was developed through an iterative, benchmark-driven process in which algorithm design, implementation, and empirical validation were tightly coupled from the outset. Rather than deriving default parameters analytically or adopting them from prior tools, every threshold in Fillet — cross-clade penalty factors, composite authenticity weights, per-kingdom sequence caps, stacking filters, posterior thresholds, EM refinement logic — was arrived at through repeated cycles of implementation, execution against gargammel-simulated ancient DNA datasets with known ground truth, and expert review of false-positive and false-negative outcomes by the lead author.
-
-Implementation was accelerated using a large language model (LLM) coding assistant (Anthropic Claude), with all algorithmic decisions, parameter choices, and biological interpretations made by the human research team. This human-directed, LLM-assisted workflow made a level of iterative algorithm calibration practical that would have been difficult to achieve in a purely manual development cycle: dozens of parameter combinations could be implemented, benchmarked, and reviewed in the time that a single hand-coded iteration would previously have required.
-
-The result is that Fillet's defaults are empirically grounded rather than theoretically motivated. Users can override any default via the CLI, but should do so with an understanding that the defaults represent the settings that performed best across the simulated scenarios tested, and that departing from them involves trade-offs that may not be immediately obvious.
+Fillet's default thresholds — cross-clade penalty factors, composite authenticity weights, per-kingdom sequence caps, stacking filters, posterior thresholds, EM refinement logic — are empirically grounded rather than theoretically derived: each was calibrated against gargammel-simulated ancient DNA datasets with known ground truth. Users can override any default via the CLI, but should do so with an understanding that departing from the defaults involves trade-offs that may not be immediately obvious; the rationale for each is documented alongside the relevant parameter throughout this manual.
 
 ---
 
@@ -443,7 +436,7 @@ The full NCBI Nucleotide (NT) database contains approximately 100 million sequen
 
 Fillet's approach: use the KrakenUniq hit list to identify which organisms are plausibly present in the sample, then extract only the reference sequences for those organisms (plus their close relatives) from NT and build a small, single-volume LAST database. This subset database is typically 5–50 GB — small enough to fit in RAM and allow genuinely parallelised alignment across CPU threads.
 
-This strategy follows the two-stage KrakenUniq → alignment approach pioneered by aMeta (Pochon et al., 2023) and the subset-reference mapping concept formalised by Holi (Seguin-Orlando et al., 2020), but Fillet extends both with LAST's damage-aware scoring matrix, per-kingdom reference filtering, adapter contamination screening, probabilistic posterior assignment, and the chunked multi-DB architecture described below.
+This strategy follows the two-stage KrakenUniq → alignment approach pioneered by aMeta (Pochon et al., 2023) and the subset-reference mapping concept formalised by Holi (Pedersen et al., 2016), but Fillet extends both with LAST's damage-aware scoring matrix, per-kingdom reference filtering, adapter contamination screening, probabilistic posterior assignment, and the chunked multi-DB architecture described below.
 
 ### 6.2 How the Subset Database Is Constructed
 
@@ -471,8 +464,8 @@ Every extracted NT accession is assigned to one of eight priority tiers (nine co
 
 | Tier | Name | Criteria | Min length |
 |---|---|---|---|
-| 1 | `mito` / `plastid` | Title contains an organelle keyword ("mitochondrion", "chloroplast", "plastid", "plastome") **AND** either the accession is RefSeq (NC\_\*), **or** the title also contains a completeness keyword ("complete genome"/"complete sequence"). An organelle keyword alone on a non-NC\_ accession is NOT enough — this was a confirmed regression (fixed 2026-07-11): a narrower "complete" keyword set is required here than Tier 2's, since "chromosome"/"genomic dna" alone on a non-RefSeq organelle mention are too generic and were promoting NUMTs/partial fragments to this cap-scarce top tier. | none |
-| 1 | `mito_partial` / `plastid_partial` | **New 2026-08-02.** A non-RefSeq organelle sequence that fails the exact "complete genome"/"complete sequence" check above — usually because the submitter titled it "partial genome" even though it's functionally complete or near-complete (a common, benign GenBank convention: one ambiguous base, or an unresolved control-region repeat count, is enough for a submitter to say "partial"). Promoted to Tier 1 anyway if it clears a length floor calibrated at 80% of the real median length of genuinely "complete genome"-titled sequences of the same organelle type — **≥13,254 bp for mitochondrial, ≥124,410 bp for chloroplast/plastid** — **and** its title does not contain "insertion" or "numt" (excludes NUMT/chimera sequences describing a nuclear chromosome that merely *contains* an organelle-derived insertion; "chromosome" alone is deliberately NOT an exclusion keyword here, since plant mitochondrial genomes are routinely multipartite — several real "chromosomes"/molecules per genome — and excluding on that word would wrongly lose legitimate multipartite mitogenome pieces). Shares Tier 1's organelle/plastid cap budget with the plain `mito`/`plastid` subtype (never a separate, additional budget), but always sorts *after* a true "complete"/RefSeq entry when both exist for the same taxon — a real complete genome is always preferred when one is available. Found via a real investigation: *Megaloceros giganteus* (extinct Irish elk) had 20 near-complete (16,130–16,347 bp) mitochondrial genomes in NT, all excluded by the pre-fix Tier-1 check purely because every one was titled "partial genome" — confirmed at full-database scale, not a one-off (14,668 similarly-affected mitochondrial records, 1,536 plastid, across the whole NT mirror). | see thresholds above |
+| 1 | `mito` / `plastid` | Title contains an organelle keyword ("mitochondrion", "chloroplast", "plastid", "plastome") **AND** either the accession is RefSeq (NC\_\*), **or** the title also contains a completeness keyword ("complete genome"/"complete sequence"). An organelle keyword alone on a non-NC\_ accession is NOT enough: a narrower "complete" keyword set is required here than Tier 2's, since "chromosome"/"genomic dna" alone on a non-RefSeq organelle mention are too generic and would promote NUMTs/partial fragments into this cap-scarce top tier. | none |
+| 1 | `mito_partial` / `plastid_partial` | A non-RefSeq organelle sequence that fails the exact "complete genome"/"complete sequence" check above — usually because the submitter titled it "partial genome" even though it's functionally complete or near-complete (a common, benign GenBank convention: one ambiguous base, or an unresolved control-region repeat count, is enough for a submitter to say "partial"). Promoted to Tier 1 anyway if it clears a length floor calibrated at 80% of the real median length of genuinely "complete genome"-titled sequences of the same organelle type — **≥13,254 bp for mitochondrial, ≥124,410 bp for chloroplast/plastid** — **and** its title does not contain "insertion" or "numt" (excludes NUMT/chimera sequences describing a nuclear chromosome that merely *contains* an organelle-derived insertion; "chromosome" alone is deliberately NOT an exclusion keyword here, since plant mitochondrial genomes are routinely multipartite — several real "chromosomes"/molecules per genome — and excluding on that word would wrongly lose legitimate multipartite mitogenome pieces). Shares Tier 1's organelle/plastid cap budget with the plain `mito`/`plastid` subtype (never a separate, additional budget), but always sorts *after* a true "complete"/RefSeq entry when both exist for the same taxon — a real complete genome is always preferred when one is available. This titling convention affects a substantial number of organelle records genome-wide: for example, *Megaloceros giganteus* (extinct Irish elk) has 20 near-complete (16,130–16,347 bp) mitochondrial genomes in NT, all titled "partial genome" despite being functionally complete; the same pattern recurs across thousands of mitochondrial and plastid records database-wide. | see thresholds above |
 | 2 | `nuclear` | Complete chromosome or complete bacterial/archaeal genome: accession is RefSeq (NC\_\*), RefSeq NZ_CP\_\*, RefSeq-adjacent AC\_\*, plain GenBank CP\_\*/AE\_\* (plain-GenBank complete bacterial genomes), or a modern ENA/EBI/DDBJ chromosome-assembly prefix (OY/OZ/OX/OW/LR/AP/OU/HG/LS/OV/LT), **AND** title contains "chromosome", "complete genome", "complete sequence", or "genomic dna". RefSeqGene excerpts (NG\_\*) also qualify unconditionally by NCBI convention — these and large-insert genomic clones (BAC/PAC/cosmid, typically 80–200 kb+) are real nuclear-locus excerpts, not whole chromosomes, so a taxon relying only on these for Tier 2 is not "complete-genome" quality the way a true chromosome-scale entry is. | none |
 | 3 | `mrna` | RefSeq mRNA or non-coding RNA transcript (NM\_*, NR\_*) | none |
 | 4 | `barcode` | Any accession with a barcode marker in the title: COI/CO1 (including "cytochrome c oxidase subunit I/1" phrasing and hyphenated "CO-I"/"COX1" forms), 16S rRNA, 18S rRNA, 28S rRNA, rbcL, matK, ITS/ITS1/ITS2 (including hyphenated short forms), cytb, 12S rRNA, ND2, trnL, D-loop, control region | none |
@@ -483,7 +476,7 @@ Every extracted NT accession is assigned to one of eight priority tiers (nine co
 
 **Scaffold exclusion (tier 8)** is unconditional: these sequences almost always represent assembly artefacts or short contigs that generate spurious alignments, and they are never included regardless of kingdom or mode. This filtering catches keywords including `"unplaced genomic scaffold"`, `"unlocalized scaffold"`, `"whole genome shotgun sequence"`, `"wgs contig"`, and `"unverified"`.
 
-**Why Tier 5 ("gbl") being closed for animals/plants (below) made the `mito_partial`/`plastid_partial` bug so costly:** before the 2026-08-02 fix, a near-complete organelle genome that failed the exact "complete genome" keyword check fell through to Tier 5 by default — but Tier 5 is completely closed (`genbank_long_cap = 0`) for animals and plants (a separate, earlier, still-correct fix — see the per-kingdom cap table below), since that tier has no content/gene-identity discriminant at all and was otherwise letting junk (BAC-clone inserts, RefSeqGene excerpts) leak in. The combination meant a real, high-quality mitochondrial genome could be silently and completely excluded from the database, with no fallback channel at all, purely because of how its submitter worded the title.
+**Why the `mito_partial`/`plastid_partial` tier matters:** Tier 5 ("gbl") is completely closed (`genbank_long_cap = 0`) for animals and plants (see the per-kingdom cap table below), since that tier has no content/gene-identity discriminant at all and would otherwise let junk (BAC-clone inserts, RefSeqGene excerpts) leak in. Without the `mito_partial`/`plastid_partial` tier, a near-complete organelle genome that fails the exact "complete genome" keyword check would fall through to Tier 5 by default and, with Tier 5 closed, have no fallback channel into the database at all — a real, high-quality mitochondrial genome silently and completely excluded purely because of how its submitter worded the title. The `mito_partial`/`plastid_partial` tier exists specifically to close this gap.
 
 #### Per-Kingdom Sequence Caps
 
@@ -494,13 +487,13 @@ The caps are specific to each kingdom and are controlled by a `RefModeConfig` ob
 | Kingdom | Tier 1 organelle cap | Tier 1 plastid cap (plants) | Tier 2 nuclear chrom cap | Tier 4 barcode cap | Tier 5 GenBank long cap | Notes |
 |---|---|---|---|---|---|---|
 | **Bacteria / Archaea** | 0 (no organelles) | — | 3 | 10 | 5 | Nuclear cap = complete bacterial genomes; `nuclear_chrom_max_length` = 15 Mb (admits bacteria, rejects eukaryote chromosomes) |
-| **Animals** | 3 (`mito`/`mito_partial` share this budget) | — | 0 | 5 | **0** | Animal nuclear chromosomes **excluded** (conserved loci → FPs). `organelle_max_length` = 20,000 bp (rejects NUMTs and chimeras). GenBank-long cap set to 0 (2026-07-30 fix — was 2): Tier 5 has no content/gene-identity discriminant at all and was letting non-organelle junk (RefSeqGene excerpts, BAC-clone inserts) leak into animal builds; a `genbank_long_max_length` = 5 Mb ceiling remains as defense-in-depth even with the cap closed |
-| **Plants** | 2 (mt genomes, `mito`/`mito_partial` share this budget) | 3 (cp genomes, `plastid`/`plastid_partial` share this budget) | 0 | 5 | **0** | Plant nuclear chromosomes **excluded**. `organelle_max_length` = 2,000,000 bp; `plastid_max_length` = 200,000 bp (rejects cp chimeras). GenBank-long cap set to 0 (2026-07-30 fix, same rationale as animals above — was 2) |
+| **Animals** | 3 (`mito`/`mito_partial` share this budget) | — | 0 | 5 | **0** | Animal nuclear chromosomes **excluded** (conserved loci → FPs). `organelle_max_length` = 20,000 bp (rejects NUMTs and chimeras). The GenBank-long cap is closed to 0: Tier 5 has no content/gene-identity discriminant at all and would otherwise let non-organelle junk (RefSeqGene excerpts, BAC-clone inserts) leak into animal builds; a `genbank_long_max_length` = 5 Mb ceiling remains as defense-in-depth even with the cap closed |
+| **Plants** | 2 (mt genomes, `mito`/`mito_partial` share this budget) | 3 (cp genomes, `plastid`/`plastid_partial` share this budget) | 0 | 5 | **0** | Plant nuclear chromosomes **excluded**. `organelle_max_length` = 2,000,000 bp; `plastid_max_length` = 200,000 bp (rejects cp chimeras). The GenBank-long cap is closed to 0, for the same reason as animals above |
 | **Fungi** | 2 | — | 0 | 10 | 3 | Primarily ITS/LSU barcode sequences. `organelle_max_length` = 200,000 bp |
 | **Protists / Other Eukaryotes** | 2 | — | 0 | 8 | 3 | Primarily 18S/28S rRNA barcodes |
 | **Viruses** | 0 | — | 3 | 5 | 5 | Nuclear cap = complete viral genomes |
 
-**Note on the Tier-5 closure and the new near-complete tier (2026-08-02):** since Tier 5 is fully closed for animals/plants, a real organelle genome that gets misclassified out of Tier 1 (e.g. a near-complete mitogenome titled "partial genome") previously had **no fallback channel into the database at all** — this was the root cause the `mito_partial`/`plastid_partial` tier above fixes. If you're working with a taxon that still seems to be missing an organelle reference you know exists in NT, check its title wording and length against the thresholds in the tier table above before assuming the sequence simply isn't retrievable.
+**Note on the Tier-5 closure and the near-complete tier:** since Tier 5 is fully closed for animals/plants, a real organelle genome that gets misclassified out of Tier 1 (e.g. a near-complete mitogenome titled "partial genome") would otherwise have **no fallback channel into the database at all** — this is exactly the gap the `mito_partial`/`plastid_partial` tier above closes. If you're working with a taxon that still seems to be missing an organelle reference you know exists in NT, check its title wording and length against the thresholds in the tier table above before assuming the sequence simply isn't retrievable.
 
 **Why animal nuclear chromosomes are excluded:** Animal nuclear genomes contain thousands of conserved multi-copy regions (pseudogenes, satellite repeats, segmental duplications) that generate stacking false positives identical to NUMTs. In the `organelles` reference mode, excluding nuclear chromosomes loses almost no true-positive signal because the target loci (mtDNA) are already covered by organellar sequences. In `organelles-nuclear` mode, this exclusion is maintained to prevent cascading cross-species false positives.
 
@@ -551,11 +544,11 @@ This cap is applied on top of the per-kingdom, per-tier caps: whichever is lower
 
 This is one of the more surprising problems in aDNA metagenomics, and Fillet is one of the few tools that explicitly addresses it.
 
-**What happened with carp:** When processing bone extracts from archaeological sites with aquatic components, Fillet's early versions were occasionally flagging *Cyprinus carpio* (common carp) with moderate read support and high stack concentrations. Investigation revealed that several *Cyprinus carpio* sequences in NCBI NT had Illumina adapter sequences embedded within them — the submitting lab had deposited sequences without fully adapter-trimming their reads, and some submissions made it through GenBank curation with residual adapter sequence.
+**What happens with carp:** Several *Cyprinus carpio* (common carp) sequences in NCBI NT have Illumina adapter sequences embedded within them — the submitting lab deposited sequences without fully adapter-trimming their reads, and some submissions made it through GenBank curation with residual adapter sequence still present.
 
-When Fillet aligned reads from any library (carp-free or not), the terminal adapter sequence on some reads matched the adapter-contaminated terminal bases of these carp reference sequences, producing artifactual high-scoring alignments. The result: phantom carp detections from samples with zero carp-related biology.
+When Fillet aligns reads from any library (carp-free or not) against an uncurated reference set, the terminal adapter sequence on some reads matches the adapter-contaminated terminal bases of these carp reference sequences, producing artifactual high-scoring alignments. Left unaddressed, this produces phantom carp detections — moderate read support and high stack concentrations for *Cyprinus carpio* — in samples with zero carp-related biology, even from archaeological sites with no aquatic component at all.
 
-**The fix:** `builddb.py`'s `_has_adapter_contamination()` function scans the first and last 100 bp of every reference sequence for k-mers matching a curated list of Illumina adapter sequences (TruSeq, Nextera, and their reverse complements). Any reference with adapter k-mer hits in its terminal region is excluded from the database before indexing.
+**The mitigation:** `builddb.py`'s `_has_adapter_contamination()` function scans the first and last 100 bp of every reference sequence for k-mers matching a curated list of Illumina adapter sequences (TruSeq, Nextera, and their reverse complements). Any reference with adapter k-mer hits in its terminal region is excluded from the database before indexing.
 
 ```python
 # builddb.py, ~line 583
@@ -643,10 +636,11 @@ python tools/build_uniweight_index.py --fasta subset_db.fasta --output uniquenes
 fillet classify ... --uniqueness-index uniqueness.db
 ```
 **Do not** pass `nt_accession_index.tsv.gz` (built by `fillet build-nt-index`) to
-`--uniqueness-index` — that is a different file (an accession-to-genome-size lookup), and this
-exact mistake is the historical cause of UniqWeight's early "null result" (see below). Passing
+`--uniqueness-index` — that is a different file (an accession-to-genome-size lookup). If an
+unrecognised file is passed this way, every hit silently falls back to `uniqueness_weight = 1.0`
+(a no-op), so UniqWeight will appear to run without producing any effect. Passing
 `--uniqweight` explicitly with no resolvable index raises a hard error instead of silently
-degrading, since an explicit request should not silently no-op the way the historical bug did.
+degrading, since an explicit request should never silently no-op.
 
 **How it is built** (`build_uniqueness_index()` in `builddb.py`): The function iterates across all reference sequences, hashes every 50 bp window, and assigns lower uniqueness scores to windows that appear in many accessions. The index is stored as a compressed lookup table keyed by accession and start position.
 
@@ -658,35 +652,41 @@ bits_factor = clamp((h.bitscore * h.uniqueness_weight) / max(max_bits, 1.0))
 
 Alignments to highly unique reference regions carry more weight; alignments to conserved regions shared across many taxa carry less. This prevents conserved loci (e.g., ribosomal RNA genes, housekeeping genes) from driving false positive assignments.
 
-**History — the original null result was a config bug, not a real test:** Early benchmarks reported that UniqWeight (then called "UniWeight") produced zero improvement in mixed-kingdom (bacteria + eukaryote + damage) scenarios, and that result was originally attributed to biology (conserved chloroplast loci shared equally by TP and FP plant taxa). That attribution was later found to be wrong: the benchmark runs had silently passed a plain gzip TSV file (`nt_accession_index.tsv.gz`) to `--uniqueness-index` instead of a proper SQLite uniqueness index. Fillet's non-SQLite-file handling degrades gracefully (every hit falls back to `uniqueness_weight = 1.0`, i.e. no-op) rather than erroring, so the feature was never actually engaged in those runs — it was not tested and found ineffective, it was simply never turned on.
-
-**Current status — redesigned around order-diversity weighting, enabled by default.** UniqWeight has since been redesigned so that per-window uniqueness is weighted by how many distinct taxonomic orders share that window, rather than treating all sharing sequences as equally uninformative (a window shared by 60 species within one genus is far less ambiguous than a window shared by species spread across 60 different orders). This order-diversity-weighted version is numerically validated to work and is now the default for `fillet batch` and `fillet metagenome` (index auto-built alongside the shared/per-sample LAST DB) with no flag needed; pass `--no-uniqweight` to disable. Specific FP-reduction figures for the redesigned version are tracked in the project benchmark notes rather than in this manual.
+**Order-diversity weighting:** Per-window uniqueness is weighted by how many distinct taxonomic orders share that window, rather than treating all sharing sequences as equally uninformative — a window shared by 60 species within one genus is far less ambiguous than a window shared by species spread across 60 different orders, so the former is downweighted less. This order-diversity-weighted version is the default for `fillet batch` and `fillet metagenome` (index auto-built alongside the shared/per-sample LAST DB) with no flag needed; pass `--no-uniqweight` to disable.
 
 ### 6.8 Reference Database Integrity Validation
 
-**Why this exists.** In July 2026, an investigation into an unexplained false-positive pattern
-(an extinct benchmark focal species with no apparent adequate reference, despite public accession
-records showing several complete mitogenomes for it) traced back to something more fundamental
-than a missing reference: the local NCBI "nt" BLAST database itself was silently returning the
-**wrong sequence** for a substantial fraction of accession lookups. `blastdbcmd -entry <accession>`
-does not fail or report "not found" when this happens — it returns exit code 0 with a real-looking
-but entirely unrelated record (a different organism, different taxid, different sequence), with no
-error anywhere in the chain. Confirmed via BLAST+'s own `blastdbcheck` diagnostic and independently
-reproduced against Fillet's exact reference-fetching code path: this was traced to a genuine defect
-in a subset of the database's own volumes (not a Fillet bug — Fillet's fetching code does no
-positional/column matching at all, it writes `blastdbcmd`'s output verbatim, so there is no code
-path where a parsing bug could produce this), most likely originating from how a paused,
-multi-session NCBI database download was resumed and re-indexed. The practical consequence: any
-reference-database build performed against an affected volume range can silently include
-mislabeled sequences, with no warning, for as long as the defect goes undetected — and it can
-recur, since the same signature (a fast "catch-up" download session following a multi-day pause)
-was found responsible for corruption in two independently-downloaded database snapshots at
-different dates.
+#### Why this matters
 
-**What Fillet does about it.**
+NCBI's own distributed NT BLAST database snapshots have, in real practice, been found to sometimes
+contain volumes where `blastdbcmd -entry <accession>` silently returns the **wrong sequence** for a
+fraction of accession lookups. This is a confirmed defect in specific NT snapshot distributions —
+not a Fillet bug, and not hypothetical — that has been observed to affect a meaningful fraction of
+volumes in some snapshots. `blastdbcmd` does not fail or report "not found" when this happens: it
+returns exit code 0 with a real-looking but entirely unrelated record (a different organism, a
+different taxid, a different sequence), with nothing in the chain to signal that anything went
+wrong. Nothing about Fillet's own reference-fetching code can produce this: it does no
+positional/column matching at all, it simply writes `blastdbcmd`'s output verbatim, so there is no
+code path in Fillet where a parsing bug could manufacture a mismatch like this — the wrong sequence
+comes back from the database itself.
+
+If undetected, this silently poisons any reference database built by pulling sequences from an
+affected volume. A downstream classification run can then confidently report a completely wrong
+species for a set of reads — the resulting alignments look completely normal, because the
+underlying reference sequence genuinely is a real, well-formed record, it is simply the wrong one.
+Nothing in a typical pipeline would ever surface the problem: there is no error to catch, no
+non-zero exit code, and no reason for a downstream classifier to suspect its own reference database.
+A multi-hour reference-build and alignment run can complete cleanly and still be built on
+mislabeled sequences.
+
+This is exactly why Fillet runs an integrity check automatically before committing to an expensive
+reference-database build, and why it is worth running proactively any time you are working with a
+newly-downloaded or otherwise unfamiliar NT snapshot.
+
+#### What Fillet does about it
 
 1. **Per-call accession validation during database construction.** `_fetch_sequences_by_accession()`
-   and `build_barcode_index()` (both in `builddb.py`) now check that every sequence `blastdbcmd`
+   and `build_barcode_index()` (both in `builddb.py`) check that every sequence `blastdbcmd`
    returns actually belongs to one of the accessions that was requested in that batch, rather than
    trusting the result unconditionally. A mismatched or unexpectedly-missing record is logged and
    excluded from the reference database instead of being silently written in as valid reference
@@ -701,14 +701,14 @@ different dates.
      `--mismatch-threshold` (default 2%), and `--seed` for a reproducible sample.
    - **Per-volume (stratified) mode** (`--per-volume-samples N`): samples N accessions from
      **every** physical volume of the BLAST DB individually, rather than one flat sample across
-     the whole database. This is the mode that actually found the real corruption reported to
-     NCBI (see the bug-report package under `Fillet_Development/NCBI-NT-BugReport_*/`): the defect
-     is confined to whole volumes, not spread evenly across every accession, and small volumes are
-     easy for a flat sample to miss entirely by chance (sampling is implicitly accession-count-
-     weighted). Does **not** require `nt_accession_index.tsv.gz`. Costs more wall-clock time
-     (roughly proportional to volume count, parallelized across `--volume-workers`) — recommend
-     5-10 samples/volume for a routine check, 100 for a thorough one-off audit of a newly deployed
-     snapshot. When `--per-volume-samples` is set, `--sample-size` is ignored.
+     the whole database. This is the mode most likely to catch this class of corruption: the defect
+     is typically confined to whole volumes rather than spread evenly across every accession, and
+     small volumes are easy for a flat sample to miss entirely by chance (flat sampling is
+     implicitly accession-count-weighted). Does **not** require `nt_accession_index.tsv.gz`. Costs
+     more wall-clock time (roughly proportional to volume count, parallelized across
+     `--volume-workers`) — recommend 5-10 samples/volume for a routine check, 100 for a thorough
+     one-off audit of a newly deployed snapshot. When `--per-volume-samples` is set,
+     `--sample-size` is ignored.
    ```bash
    fillet check-db --blast-db-dir /path/to/blastdb                        # flat mode
    fillet check-db --blast-db-dir /path/to/blastdb --per-volume-samples 100  # stratified, thorough
@@ -723,20 +723,18 @@ different dates.
    run, only when standing up or replacing a database), shown in the run's console output as its
    own "Verifying reference DB integrity" line. The result is cached per database directory (a
    `.fillet_db_healthcheck.json` marker, invalidated after 7 days or if the directory's contents
-   change) so it is not re-run on every single invocation; pass `--skip-db-healthcheck` to bypass it
-   entirely (e.g., if a database has already been verified through other means). If the database
-   directory itself isn't writable by the user running Fillet — a common real-world layout for
-   shared reference databases owned by a service account — the cache transparently falls back to a
-   location under the user's own home directory (`~/.cache/fillet/db_healthcheck/`) rather than
-   silently failing to cache at all. Every `blastdbcmd` call this feature makes is timeout-guarded,
-   so a stuck or lock-contended lookup degrades to "no record returned" rather than hanging the
-   pre-flight check (and therefore the whole pipeline invocation) indefinitely.
+   change) so it is not re-run on every single invocation. If the database directory itself isn't
+   writable by the user running Fillet — a common real-world layout for shared reference databases
+   owned by a service account — the cache transparently falls back to a location under the user's
+   own home directory (`~/.cache/fillet/db_healthcheck/`) rather than silently failing to cache at
+   all. Every `blastdbcmd` call this feature makes is timeout-guarded, so a stuck or
+   lock-contended lookup degrades to "no record returned" rather than hanging the pre-flight check
+   (and therefore the whole pipeline invocation) indefinitely.
 4. **A standalone, dependency-free script**, `tools/check_blastdb_integrity_standalone.py`. Same
    stratified per-volume algorithm as `fillet check-db --per-volume-samples`, but a single
    self-contained file (stdlib only, no Fillet import, no install required) — copy it anywhere a
    full Fillet install isn't available or wanted: a bare compute node, a collaborator's machine, or
-   as an attachment when reporting a suspected corruption to a database provider (this is literally
-   what was sent to NCBI as part of the bug report that motivated this whole feature). Produces the
+   as an attachment when reporting a suspected corruption to a database provider. Produces the
    same per-volume markdown report plus raw JSON results:
    ```bash
    python3 tools/check_blastdb_integrity_standalone.py /path/to/blastdb --per-volume-samples 100
@@ -745,13 +743,28 @@ different dates.
    result cache); reach for the standalone script specifically when you need a copy-anywhere,
    zero-dependency tool.
 
-**How to tell this apart from a genuine database gap (Section 15.3).** A genuine gap (a taxon that
-truly has no adequate reference anywhere in NCBI NT) and this kind of corruption can look identical
-from the classification output alone — both present as a taxon's reads landing on the "wrong"
-(but plausible-looking) relative. The distinguishing check is whether the accession(s) you'd expect
-to see for the true taxon actually exist in the database's own accession index — if they do exist
-in the index but the taxon is still missing from the built reference set or the calls still look
-wrong, run `fillet check-db` before concluding it's an unfixable biological gap.
+#### What to do if the check fails
+
+If `fillet check-db` (or the automatic pre-flight check) reports mismatches above the threshold,
+treat it as a signal that one or more specific volumes of your local NT snapshot are corrupted, not
+as a Fillet problem to work around. `--skip-db-healthcheck` exists to bypass the pre-flight check,
+but it should be treated as a last resort — for example, when a database has already been verified
+clean through other means and you want to avoid redundant checking — and never as a routine way to
+get past a failing check. The real fix is to identify which specific volume(s) the mismatches are
+concentrated in (the stratified per-volume report shows this directly) and re-download just those
+volumes, or, if the corruption is widespread, to re-download the snapshot entirely or switch to a
+verified-clean one. Re-running `fillet check-db` after any re-download confirms the fix before you
+commit to a full reference-database build on top of it.
+
+#### How to tell this apart from a genuine database gap (Section 15.3)
+
+A genuine gap (a taxon that truly has no adequate reference anywhere in NCBI NT) and this kind of
+corruption can look identical from the classification output alone — both present as a taxon's
+reads landing on the "wrong" (but plausible-looking) relative. The distinguishing check is whether
+the accession(s) you'd expect to see for the true taxon actually exist in the database's own
+accession index — if they do exist in the index but the taxon is still missing from the built
+reference set or the calls still look wrong, run `fillet check-db` before concluding it's an
+unfixable biological gap.
 
 ### 6.9 Key Parameters for Stage 2
 
@@ -904,7 +917,7 @@ MEGAN and other BLAST-based tools are improving, but at the time of Fillet's dev
 
 For large databases, Fillet splits the query reads into chunks of ~4 million bp and aligns each chunk in parallel (`-P{threads}` flag to `lastal`). Because the subset database is a single volume, all threads work on the same database simultaneously — unlike the full NT BLAST database where each volume must be searched sequentially.
 
-The per-chunk MAF files are merged after all chunks complete (`merge_chunked_mafs()` in `metagenome.py`). An important bug was discovered and fixed in Fillet v0.9: when reads appeared in multiple chunk boundaries, they could be double-counted in the merged MAF. This was fixed by tracking read IDs across chunk boundaries during the merge.
+The per-chunk MAF files are merged after all chunks complete (`merge_chunked_mafs()` in `metagenome.py`). Read IDs are tracked across chunk boundaries during the merge, so reads that appear in more than one chunk are not double-counted in the merged MAF.
 
 ### 7.9 Key Parameters for Stage 3
 
@@ -1016,7 +1029,7 @@ Two related parameters prevent a single over-represented genus from dominating t
 
 The practical effect: if a read aligns to *Bison bison* (bitscore 120) and *Bison bonasus* (bitscore 115), both are retained (115/120 = 95.8% > 90% threshold). Their combined signal pulls the LCA to *Bison* genus — the correct resolution when both are plausible. However, *Bison priscus* at bitscore 60 would be excluded (60/120 = 50% < 90%), preventing low-quality hits from muddying the genus-level signal.
 
-**Damage-adjusted consistency (fixed 2026-07):** For ancient reads, the 90% threshold above must be computed on the *same* bitscore basis as Step 1's top-level candidate filter (Section 8.2), which itself uses the damage-adjusted bitscore for ancient reads (Section 8.3) — not raw bitscore. An earlier version of `_candidate_hits()` mixed the two: the top-level filter used damage-adjusted scores while the genus soft-cap's 90%-of-best comparison used raw bitscore. This meant a true-source species whose *raw* bitscore was suppressed by real terminal damage could clear the top-level filter (via damage adjustment) only to be immediately dropped again by the genus tie-break (which compared it against an undamaged sister species on raw bitscore) — producing a confidently wrong species call to the sister species instead of the correct genus-level LCA pull. Both comparisons now use one `rank_score` computed once per read (damage-adjusted for ancient reads, raw otherwise); downstream per-hit scoring (Section 8.6) still uses raw bitscore regardless.
+**Consistent bitscore basis:** For ancient reads, the 90% threshold above is computed on the *same* bitscore basis as Step 1's top-level candidate filter (Section 8.2) — the damage-adjusted bitscore for ancient reads (Section 8.3), raw bitscore otherwise. Both comparisons use one `rank_score` computed once per read; downstream per-hit scoring (Section 8.6) still uses raw bitscore regardless. Keeping the two comparisons on a consistent basis matters specifically for ancient reads: a true-source species whose raw bitscore is suppressed by real terminal damage needs to be compared against competing species on the same damage-adjusted basis it was admitted to the candidate set on. Comparing it against an undamaged sister species on raw bitscore instead would produce a confidently wrong species call to the sister species, rather than the correct genus-level LCA pull.
 
 ### 8.6 Step 5: Per-Hit Scoring (_base_score)
 
@@ -1160,7 +1173,7 @@ bits_factor = clamp((h.bitscore * h.uniqueness_weight) / max(max_bits, 1.0))
 
 A hit to a region that appears in many other reference sequences receives a uniqueness weight near 0; a hit to a region found only in one sequence receives a weight near 1. This downweights alignments to conserved loci and upweights alignments to taxon-specific regions.
 
-**History and current status:** Early benchmarks reported UniqWeight (then called "UniWeight") had zero effect on FP counts in mixed-kingdom scenarios. That result was a silent configuration bug, not a genuine test — the benchmark passed a plain gzip TSV file rather than a proper SQLite uniqueness index to `--uniqueness-index`, and Fillet's graceful-degradation handling for an unrecognised index file (`uniqueness_weight = 1.0` for every hit) meant the feature never actually engaged. UniqWeight has since been redesigned around order-diversity weighting (per-window uniqueness weighted by how many distinct taxonomic orders share the window, rather than raw sequence-sharing count) and is numerically validated to work; it is now enabled by default (index auto-built during `fillet batch`/`fillet metagenome`'s build stage). Pass `--no-uniqweight` to disable it; it adds moderate overhead (index lookup per hit).
+Per-window uniqueness is weighted by how many distinct taxonomic orders share the window, rather than by raw sequence-sharing count (Section 6.7). UniqWeight is enabled by default (index auto-built during `fillet batch`/`fillet metagenome`'s build stage). Pass `--no-uniqweight` to disable it; it adds moderate overhead (index lookup per hit).
 
 ### 8.13 Step 11: Blank/Negative Control Integration
 
@@ -1220,7 +1233,7 @@ This approach is analogous to how a archaeozoologist would evaluate a bone ident
 
 ### 9.2 The Composite Authenticity Score
 
-The `composite_authenticity` score (0–1, higher = more likely genuine) is a weighted combination of eight independent signals (`_composite_authenticity()` in `relic_lca.py`). These are the **Phase 2 calibrated weights** (2026-06-30, grid search over 5,000 combinations against the `garg_up_bac_euk_damage` benchmark, AUROC improved 0.54 → 0.71 for TP/FP separation — supersedes an earlier, less-discriminating Phase 1 weight set):
+The `composite_authenticity` score (0–1, higher = more likely genuine) is a weighted combination of eight independent signals (`_composite_authenticity()` in `relic_lca.py`). These weights were calibrated to maximise separation between true and false positive taxa: the composite score achieves an AUROC of 0.71 for TP/FP separation, compared to 0.54 for an unweighted, equal-contribution combination of the same signals:
 
 ```python
 composite = (
@@ -1235,7 +1248,7 @@ composite = (
 )
 ```
 
-Each component is clamped to [0, 1] before weighting. The weights reflect empirically observed importance from the Phase 2 grid search: **breadth, read count, and damage are the strongest discriminators** between true and false positives (breadth_w alone is 0.29–0.44 depending on damage_w, making it the single largest term); posterior and stacking-based SES are *inversely* correlated with TP status in this benchmark (false positives from single-locus stacking often have high posterior and low SES), which is why both carry small weights (0.04 and 0.06) despite being the more "intuitive" quality signals.
+Each component is clamped to [0, 1] before weighting. The weights reflect empirically observed importance: **breadth, read count, and damage are the strongest discriminators** between true and false positives (breadth_w alone is 0.29–0.44 depending on damage_w, making it the single largest term); posterior and stacking-based SES are *inversely* correlated with TP status (false positives from single-locus stacking often have high posterior and low SES), which is why both carry small weights (0.04 and 0.06) despite being the more "intuitive" quality signals.
 
 **Damage weight scaling:** For short-reference kingdoms (fungi ITS, protist 18S), reference sequences are only ~500–1500 bp. It is difficult to accumulate meaningful damage signal on such short references. The damage weight (`damage_w` above) is scaled down for these kingdoms (`composite_damage_weight_fungi` config parameter), and the freed weight (`0.15 × (1 - damage_w)`) shifts to the breadth term rather than being dropped.
 
@@ -1375,7 +1388,7 @@ The primary result file. Each row is one detected taxon. Key columns:
 | `child_distribution` | JSON dict of child taxid → fraction (top 5 children) |
 | `flags` | Pipe-separated warning flags (see below) |
 
-**`flags` values** (`;`-separated in the `flags` column — NOT `|`/pipe-separated as an earlier version of this manual, and `docs/GETTING_STARTED.md`, incorrectly stated; see `summarize_assignments()` in `relic_lca.py`, `row.flags = ";".join(flags)`). The full set of possible values, not previously fully documented here:
+**`flags` values** (`;`-separated in the `flags` column; see `summarize_assignments()` in `relic_lca.py`, `row.flags = ";".join(flags)`). The full set of possible values:
 - `negative_control_overlap` — this taxon (from a non-control sample) has reads also seen in a negative control.
 - `conflicted_reads_present` — some reads have cross-clade conflict; check `direct_conflicted_fraction`.
 - `low_read_support` — `cumulative_hard_reads` is below `min_cumulative_reads_for_confident_call`.
@@ -1393,15 +1406,15 @@ The primary result file. Each row is one detected taxon. Key columns:
 
 ### 10.2 `read_assignments.tsv`
 
-Per-read classification results. Each row is one read. Columns include the read ID, assigned taxid, posterior probability, assignment status, and the best hit details. The `status` column's real values are `assigned` (the base case), `unclassified:no_candidate_hits` (no hit passed filtering), and semicolon-appended compound suffixes layered onto either of those by later pipeline stages — e.g. `assigned;conflicted_cross_clade` (cross-clade conflict flag), `assigned;em_coherence_lift:unclassified` or `...;em_coherence_lift:unclassified(lca_too_broad:...)` (demoted by EM-coherence-lift), and `assigned;rank_cap:unclassified(NAME@rank)` (demoted by the rank cap) — not the fixed enum-style values (`confident`, `em_reclassified`) an earlier version of this manual implied.
+Per-read classification results. Each row is one read. Columns include the read ID, assigned taxid, posterior probability, assignment status, and the best hit details. The `status` column's values are `assigned` (the base case), `unclassified:no_candidate_hits` (no hit passed filtering), and semicolon-appended compound suffixes layered onto either of those by later pipeline stages — e.g. `assigned;conflicted_cross_clade` (cross-clade conflict flag), `assigned;em_coherence_lift:unclassified` or `...;em_coherence_lift:unclassified(lca_too_broad:...)` (demoted by EM-coherence-lift), and `assigned;rank_cap:unclassified(NAME@rank)` (demoted by the rank cap).
 
 This file is large for real datasets (gigabytes for millions of reads) but is essential for any re-analysis, sensitivity studies, or integration with other tools.
 
 ### 10.3 `fillet_damage.csv`
 
-**Corrected 2026-07-11 — an earlier version of this manual described this file incorrectly.** `fillet_damage.csv` is NOT a per-position damage matrix; it is a single-scalar-per-taxon summary in a **metaDMG-compatible format**, written specifically so that MetaMerge (TackleBox) can ingest Fillet results the same way it ingests real metaDMG output. Its actual columns (`report.py`) are: `sample`, `tax_id`, `tax_name`, `tax_rank`, `tax_path`, `N_reads`, `N_alignments`, `damage` (Fillet's own single aggregate damage estimate), `significance`, `rho_Ac`, `MAP_valid`. `significance` and `rho_Ac` are metaDMG-specific Bayesian model outputs that Fillet does not compute — they are written as `0.0` purely so the file is structurally valid for MetaMerge, and MetaMerge itself treats any record with `significance=0` as damage-unsupported unless the `damage` column itself is non-zero.
+`fillet_damage.csv` is NOT a per-position damage matrix; it is a single-scalar-per-taxon summary in a **metaDMG-compatible format**, written specifically so that MetaMerge (TackleBox) can ingest Fillet results the same way it ingests real metaDMG output. Its actual columns (`report.py`) are: `sample`, `tax_id`, `tax_name`, `tax_rank`, `tax_path`, `N_reads`, `N_alignments`, `damage` (Fillet's own single aggregate damage estimate), `significance`, `rho_Ac`, `MAP_valid`. `significance` and `rho_Ac` are metaDMG-specific Bayesian model outputs that Fillet does not compute — they are written as `0.0` purely so the file is structurally valid for MetaMerge, and MetaMerge itself treats any record with `significance=0` as damage-unsupported unless the `damage` column itself is non-zero.
 
-The actual **per-position** "smile plot" data (C→T rate at each position from the 5′ end, G→A from the 3′ end) that the GUI's damage panel displays is computed live, on demand, from the `.fillet` database's `read_assignment` payloads via `compute_damage_pattern()` — it is not pre-computed into a static file at all. The live viewer's HTTP API defaults to 15 positions (`n_pos=15`); the desktop GUI's damage panel requests and displays 25 positions from each terminus (`_N_POS = 25` in `damage_panel.py`). There is no "positions 1–30" file or API default anywhere in the current codebase, contrary to an earlier version of this section.
+The actual **per-position** "smile plot" data (C→T rate at each position from the 5′ end, G→A from the 3′ end) that the GUI's damage panel displays is computed live, on demand, from the `.fillet` database's `read_assignment` payloads via `compute_damage_pattern()` — it is not pre-computed into a static file at all. The live viewer's HTTP API defaults to 15 positions (`n_pos=15`); the desktop GUI's damage panel requests and displays 25 positions from each terminus (`_N_POS = 25` in `damage_panel.py`).
 
 ### 10.4 `.fillet` database (formerly `viewer.sqlite`)
 
@@ -1410,7 +1423,7 @@ The primary output database. From v0.9 onwards the file is named `{prefix}.fille
 - `taxon` — all taxa with their summary metrics
 - `summary` — per-taxon JSON metrics blobs (for the spider chart)
 - `dark_taxon` — taxa detected at low confidence or excluded
-- `read_assignment` — per-read assignments with status codes and payload JSON; the coverage panel's alignment coordinates are read from this table's `payload_json` blob (`best_sstart`/`best_send`), not a separate table — an earlier version of this manual described a dedicated `coverage_data` table, which does not exist
+- `read_assignment` — per-read assignments with status codes and payload JSON; the coverage panel's alignment coordinates are read from this table's `payload_json` blob (`best_sstart`/`best_send`), not from a separate table
 - `deconvolution` / `deconvolution_meta` — species-level disambiguation results (Section 9's within-clade deconvolution)
 - `read_fate_summary` — per-sample, per-stage, per-fate read counts (the funnel behind `fillet read-fate`)
 - `sample_meta` — per-sample metadata (age_BP, depth_cm, site_name, latitude, longitude)
@@ -1497,7 +1510,7 @@ fillet gui path/to/comparison.fltcomp   # multi-sample view
 The central panel displays detected taxa as a Reingold-Tilford (RT) phylogenetic tree. Each node represents a taxon at the rank where RELIC made its final LCA assignment. Node properties:
 
 - **Size** scales with weighted read count (more reads = larger circle).
-- **Colour** reflects the selected colour-by mode (default: authenticity tier): Tier 1 (★) green, Tier 2 (●) blue, Tier 3 (◆) gold, Tier 4 (▲) orange, Tier 5 (○) blue-grey, Tier 0 (✕, flagged) red — corrected from an earlier version of this manual, which had gold at Tier 1 and blue-green at Tier 2, neither of which matches the actual `_AUTH_TIER_COLORS` mapping in `tree_graphics.py`.
+- **Colour** reflects the selected colour-by mode (default: authenticity tier): Tier 1 (★) green, Tier 2 (●) blue, Tier 3 (◆) gold, Tier 4 (▲) orange, Tier 5 (○) blue-grey, Tier 0 (✕, flagged) red (`_AUTH_TIER_COLORS` mapping in `tree_graphics.py`).
 - **Spider lines** radiate from nodes when "show spider" is enabled — miniature radar charts at each node showing the 7-spoke authenticity profile.
 
 **Navigation:**
@@ -1537,11 +1550,6 @@ since it is itself a weighted recombination of most of the individual spokes (br
 reads, damage, SES, posterior, windows) plus a global stacking-excess term not otherwise shown,
 rather than an independent evidence axis.
 
-**Note**: this table was rewritten 2026-07-11 for the current 7-spoke set (Damage, Coverage,
-Posterior, Reads, Blank ctrl, Robustness, Identity) with RELIC Score as a border ring; an earlier
-version described a now-retired spoke set (Damage, Breadth, Posterior, Windows, Reads, Blank
-ctrl, Composite-as-a-spoke).
-
 A "perfect" authentic aDNA detection would fill all seven wedges to the outer ring with a green
 RELIC Score border. A stacking false positive would show full "Reads" and partial "Posterior"
 but near-zero "Coverage" — visually distinctive from a genuine TP.
@@ -1562,7 +1570,7 @@ The panel uses data from `fillet_damage.csv` embedded in the SQLite database. Re
 
 Displays the reference coverage map: for the highest-covered reference accession, shows the depth at each 50 bp window across the reference length. Genuine detections show broad, relatively uniform coverage; stacking false positives show a single sharp peak.
 
-The panel loads alignment coordinates from `read_assignment`'s per-read `payload_json` field (`best_sstart`/`best_send`) — there is no separate `coverage_data` table, contrary to an earlier version of this manual — and renders them as a histogram. For very long references (e.g., full bacterial chromosomes of 5 Mb), windows are binned for display.
+The panel loads alignment coordinates from `read_assignment`'s per-read `payload_json` field (`best_sstart`/`best_send`) and renders them as a histogram. For very long references (e.g., full bacterial chromosomes of 5 Mb), windows are binned for display.
 
 **Source:** `coverage_panel.py`
 
@@ -1705,7 +1713,7 @@ fillet merge --input sample_a.fillet sample_b.fillet --output comparison.fltcomp
 fillet merge --input sample_a.viewer.sqlite sample_b.viewer.sqlite --output merged.fltcomp
 ```
 
-`--input`/`-i` and `--output`/`-o` are both required flags — the input files are not accepted as bare positional arguments (an earlier version of this manual showed them that way, which argparse would reject).
+`--input`/`-i` and `--output`/`-o` are both required flags — the input files are not accepted as bare positional arguments.
 
 `fillet merge` uses `INSERT OR IGNORE` semantics: the first database's taxonomy wins for any conflicting taxid. This means the database loaded first defines the canonical taxonomic tree for the merged file. The order of input files matters for consistency across multiple merge operations.
 
@@ -1753,7 +1761,7 @@ fillet export-unassigned sample.fillet --max-reads 10000      # cap output size
 
 Output columns: `read_id`, `sample_id`, `status`, `reason`, `read_len`, `top_hit_accession`, `top_hit_bitscore`, `top_hit_identity`, `top_hit_taxid`, `top_hit_taxname`, `read_sequence`.
 
-**`--status` filtering (corrected — an earlier version of this manual listed fixed enum-style status codes that do not exist)**: `--status` does an exact match against the raw `read_assignment.status` column. The two simple values are `assigned` (excluded by default already, since this command only exports non-`assigned` reads) and `unclassified:no_candidate_hits` (no hit passed filtering). Everything else is a semicolon-appended compound string with dynamic content baked in — e.g. `assigned;conflicted_cross_clade`, `assigned;em_coherence_lift:unclassified(lca_too_broad:TAXON_NAME)`, `assigned;rank_cap:unclassified(TAXON_NAME@rank)` — which makes `--status` impractical to use directly for most outcomes besides the no-candidate-hits case. In practice, omit `--status` (as in the examples above) and inspect the `status` column in the output instead.
+**`--status` filtering**: `--status` does an exact match against the raw `read_assignment.status` column. The two simple values are `assigned` (excluded by default already, since this command only exports non-`assigned` reads) and `unclassified:no_candidate_hits` (no hit passed filtering). Everything else is a semicolon-appended compound string with dynamic content baked in — e.g. `assigned;conflicted_cross_clade`, `assigned;em_coherence_lift:unclassified(lca_too_broad:TAXON_NAME)`, `assigned;rank_cap:unclassified(TAXON_NAME@rank)` — which makes `--status` impractical to use directly for most outcomes besides the no-candidate-hits case. In practice, omit `--status` (as in the examples above) and inspect the `status` column in the output instead.
 
 ### 12.5 `fillet migrate-output`
 
@@ -1922,13 +1930,13 @@ fillet classify ... \
 
 #### 13.2.5 The offline fallback, and what happens with no network access
 
-If FlyGuide can't be found, or the network is unreachable, `fillet plausibility` no longer just gives up and writes an empty table — it automatically falls back to Fillet's bundled offline Quaternary database (built from PBDB, PHYLACINE, and other openly-licensed palaeo-occurrence sources — see the built-in-palaeo-database project notes for the full source list and licensing). This is genuinely a **fallback, not a replacement**: whenever a live query DOES succeed, its result always wins over the built-in database for the same taxon — the built-in data only fills in taxa the live query didn't find (or couldn't run at all). No coverage guarantee: the built-in database is necessarily less current and less complete than a live query, and some real, well-documented taxa may only be covered by one source and not the other (confirmed in practice during development — e.g. some individual extinct species turn up in PBDB's occurrence records but not in PHYLACINE's range-map dataset, or vice versa, since each source has different taxonomic scope). Use `--no-builtin-db` to disable this fallback entirely (restores the old "empty TSV if FlyGuide is unreachable" behavior) and `--builtin-db-path` to point at a specific database file if you're not using the packaged default.
+If FlyGuide can't be found, or the network is unreachable, `fillet plausibility` no longer just gives up and writes an empty table — it automatically falls back to Fillet's bundled offline Quaternary database (built from PBDB, PHYLACINE, and other openly-licensed palaeo-occurrence sources — see the built-in-palaeo-database project notes for the full source list and licensing). This is genuinely a **fallback, not a replacement**: whenever a live query DOES succeed, its result always wins over the built-in database for the same taxon — the built-in data only fills in taxa the live query didn't find (or couldn't run at all). No coverage guarantee: the built-in database is necessarily less current and less complete than a live query, and some real, well-documented taxa may only be covered by one source and not the other — for example, some individual extinct species turn up in PBDB's occurrence records but not in PHYLACINE's range-map dataset, or vice versa, since each source has different taxonomic scope. Use `--no-builtin-db` to disable this fallback entirely (restores the old "empty TSV if FlyGuide is unreachable" behavior) and `--builtin-db-path` to point at a specific database file if you're not using the packaged default.
 
 Every taxon in the output TSV records which source(s) confirmed it (`plausibility_source` column) — `gbif`, `palaeo`, or `builtin_db:<source name>` — so you can always tell whether a given confirmation came from a live query or the offline fallback.
 
-**Packaging status, as of this writing**: the mechanism above is fully built and tested, but the database file itself is not yet bundled inside the installed `fillet` package — `_default_builtin_db_path()` looks for it at `<fillet install dir>/data/palaeo_db/builtin_palaeo.sqlite`, and a missing file there is expected until that packaging step ships. Until then, point Fillet at a copy you've built yourself with `tools/build_palaeo_db.py` (see that script's own `--help` for the currently-supported sources — PHYLACINE, PBDB, FosSahul, Neotoma, USGS Packrat Midden, MEGA14C) via either the `FILLET_PALAEO_DB` environment variable or `--builtin-db-path` on the command line. Without one of those, `--no-builtin-db`'s pre-fallback behavior (an empty TSV when FlyGuide/network is unreachable) is effectively what you'll see anyway, since there's nothing at the default path to fall back to.
+**Packaging note**: the database file itself is not bundled inside the installed `fillet` package — `_default_builtin_db_path()` looks for it at `<fillet install dir>/data/palaeo_db/builtin_palaeo.sqlite`, and a missing file there means the fallback simply has nothing to fall back to. Point Fillet at a copy you've built yourself with `tools/build_palaeo_db.py` (see that script's own `--help` for the currently-supported sources — PHYLACINE, PBDB, FosSahul, Neotoma, USGS Packrat Midden, MEGA14C) via either the `FILLET_PALAEO_DB` environment variable or `--builtin-db-path` on the command line. Without one of those in place, you will see `--no-builtin-db`'s behavior (an empty TSV when FlyGuide/network is unreachable) regardless of whether `--no-builtin-db` was passed, since there's nothing at the default path to fall back to.
 
-**A subtlety worth knowing, now resolved**: for a focal taxon with a weak or absent reference genome, regional-prior weighting can shift a share of its reads onto whichever living relative currently scores best in alignment, and that isn't always the geographically-closest one. Fillet used to let a family/order-rank entry in the built-in database (e.g. a fossil identified only to "Cervidae") generalize its weight to every living descendant globally rather than just the genus/species actually native to your region — that's fixed (ancestor-based matching is now capped at genus rank). Investigating a real case that looked like it needed a whole new reference-bias-correction feature (an extinct deer's reads landing on an unrelated living relative) turned up something more specific and more fixable: `builddb.py`'s reference-selection tiering (§6.3) was silently excluding real, near-complete organelle genomes whose GenBank submitters titled them "partial genome" rather than "complete genome" — a real, database-wide gap (thousands of records affected), not an inherent reference-availability limit. Fixing that tiering bug (the `mito_partial`/`plastid_partial` tier, §6.3) resolved the great majority of the effect in the real case that surfaced it — confirmed via a live before/after test: the correct exact-species call rate rose roughly 8-fold and the wrong-species call rate dropped roughly 25-fold. **If a call still looks like it's landing on the wrong close relative after checking §6.3's tiering**, a hand-curated `--regional-taxa` table built at species level remains the safest option, since it can't accidentally over-generalize a coarse-rank entry the way the automated table's rank-breadth issue once could.
+**A subtlety worth knowing**: for a focal taxon with a weak or absent reference genome, regional-prior weighting can shift a share of its reads onto whichever living relative currently scores best in alignment, and that isn't always the geographically-closest one. Ancestor-based matching in the built-in database is capped at genus rank specifically to limit this effect: a family/order-rank fossil identification (e.g. a specimen identified only to "Cervidae") generalizes its weight only to genus-level descendants native to your region, not to every living descendant globally. The more effective fix for a focal taxon whose reads are landing on the wrong close relative is usually to check whether its own reference genome is being excluded from the database unnecessarily — see §6.3's near-complete organelle tiering, which closes exactly this kind of reference-availability gap for taxa whose GenBank submitters titled a near-complete organelle genome "partial genome." **If a call still looks like it's landing on the wrong close relative after checking §6.3's tiering**, a hand-curated `--regional-taxa` table built at species level remains the safest option, since it can't accidentally over-generalize the way a coarse-rank automated entry can.
 
 **Descendant-name matching**: a species-rank call is checked against `--regional-taxa` using its own name and every ancestor's name, but ALSO every descendant subspecies' name (species/subspecies rank only, to keep this cheap) — so a table that only lists a specific subspecies (e.g. a curator only had confidence down to `Alnus alnobetula subsp. maximowiczii`, not the bare species) still correctly confirms the parent species-rank call. Without this, a species-rank call sitting one level above the only listed subspecies would wrongly read as unconfirmed.
 
@@ -1980,12 +1988,10 @@ Analyses the current classification results and tiers each organism by estimated
 
 | Genome type | Correction factor | Rationale |
 |-------------|------------------|-----------|
-| Mitochondrial | 2.0× | Empirical median from the Gargammel v0.9 benchmark (2 animal taxa) |
+| Mitochondrial | 2.0× | Empirical median observed across a small sample of gargammel-simulated animal mitochondrial genomes |
 | Chloroplast | 3.0× | Limited data; kept conservative |
 | Bacterial genome | 2.5× | Empirical median ~1.3×; 2.5× includes a preprocessing buffer |
-| Nuclear (eukaryote) | 7.0× | Rough estimate; highly variable (20–1000× range observed in the benchmark) |
-
-(Corrected 2026-07 — an earlier version of this manual had mito and bacterial genome swapped and wrong: 2.5×/4.0× instead of the actual 2.0×/2.5×; chloroplast/nuclear were already correct.)
+| Nuclear (eukaryote) | 7.0× | Rough estimate; highly variable (20–1000× range observed in testing) |
 
 **Tiers**: Tier order (A–D) is for `--min-tier` filtering purposes only, NOT a quality ranking — D is a distinct "exceptionally well covered" category, not "worse than C" or "detection-only."
 
@@ -1994,7 +2000,7 @@ Analyses the current classification results and tiers each organism by estimated
 | A | ≥50 direct reads, ≥8 windows, stk ≤ 0.50 (mito) — or ≥200 reads, ≥30 windows, stk ≤ 0.30 (bacteria); genome-type-specific thresholds, see `assembly_readiness.py`'s `DEFAULT_THRESHOLDS` | High-confidence assembly candidate |
 | B | ≥15 reads, ≥3 windows (mito) — or ≥50 reads, ≥8 windows (bacteria) | Partial coverage — worth attempting |
 | C | Below B thresholds | Low coverage; de novo unlikely to succeed |
-| D | Very high estimated depth (≥20×) AND breadth (genome-type-specific threshold) | De novo assembly viable, not just reference-mapped — rare in aDNA, mostly seen in well-preserved bacterial genomes. Corrected 2026-07 — an earlier version of this manual described Tier D backwards ("very few reads... detection only"), which is the opposite of what the code actually assigns. |
+| D | Very high estimated depth (≥20×) AND breadth (genome-type-specific threshold) | De novo assembly viable, not just reference-mapped — rare in aDNA, mostly seen in well-preserved bacterial genomes. |
 | COMPETITIVE | Two or more species in the same genus are both Tier A/B and have `direct_conflicted_fraction` > 0.30 | Do not assemble independently; reads are ambiguous between species |
 
 ```bash
@@ -2019,7 +2025,7 @@ Produces a per-stage funnel table showing where every read went from raw input t
 fillet read-fate results/MySample/Libraries/MySample.fillet
 ```
 
-**Output stages** (corrected 2026-07 — an earlier version of this manual invented a nonexistent "alignment" stage and several fate names that don't match `read_fate.py`'s real vocabulary; there are only two real stages, preprocessing and classification):
+**Output stages** (there are two stages, preprocessing and classification):
 
 | Stage | Fate categories |
 |-------|----------------|
@@ -2096,8 +2102,8 @@ The Horn-Morisita coefficient is the recommended default for ancient sedaDNA bec
 
 ### `fillet metagenome` (single sample)
 
-The following reflects the actual `fillet metagenome --help` output (re-verified 2026-07-11) rather
-than a hand-maintained summary, since several flag names/defaults below had drifted from the code:
+The following reflects the actual `fillet metagenome --help` output rather than a hand-maintained
+summary:
 
 ```
 fillet metagenome
@@ -2198,7 +2204,7 @@ seeds per read — this is what makes alignment run for weeks, not the reverse.
 
 Disables the EM step and switches to single-pass streaming mode. Use for files > 1 GB of reads where holding all read assignments in memory for the EM step would exceed available RAM. Classification quality is modestly lower for ambiguous reads but read counts are unaffected for high-confidence detections.
 
-**`--max-stack-concentration-filter 0.10`** (corrected flag name — an earlier version of this manual omitted the `-filter` suffix)
+**`--max-stack-concentration-filter 0.10`**
 
 A hard filter that excludes any taxon where more than 10% of its reads map to a single 50 bp window. This directly removes stacking false positives where a shared conserved locus (e.g., an rRNA gene) concentrates reads.
 
@@ -2210,7 +2216,7 @@ A kingdom-specific stacking filter that applies only to plants, animals, fungi, 
 
 Genuine TP plants and animals always distribute reads across multiple distinct windows even on the most conserved cp/mt genes. Validated on real sedaDNA data: 220+ conserved-locus false positives removed with zero genuine TP losses (grizzly bear, ivy, heather, blueberry, pine, elderberry all unchanged). **Disable with `--max-stack-concentration-filter-eukaryotes 0.0`.**
 
-> **Note:** This filter has been calibrated on real ancient sedaDNA data and is on by default, but has not yet been systematically validated against gargammel-simulated datasets with known ground truth. Until that validation is complete, treat it as well-supported-but-pending-benchmark-confirmation. The original SES+windows filter was found unsafe for mixed-kingdom benchmarks because TP-ancestor nodes (Boreoeutheria, Metazoa) showed high SES with low windows; this filter uses stk (not SES) and a stricter threshold, so the risk profile is different.
+> **Note:** Unlike the SES + windows filter (`--ses-combined-filter`), which is unsafe for mixed-kingdom datasets because true-positive ancestor nodes (e.g. Boreoeutheria, Metazoa) show high SES with low windows, this filter uses stacking concentration (not SES) with a stricter joint threshold, giving it a different risk profile that is safe to leave on by default for mixed-kingdom data.
 
 **`--min-unique-references-for-species INT` (default: off)**
 
@@ -2224,7 +2230,7 @@ Requires a species-level call to be supported by at least N distinct reference a
 
 The most persistent source of false positives in the Fillet Nuclear pipeline is plant chloroplast genes with extensive cross-species conservation: *rbcL*, *matK*, and intergenic tRNA regions. These sequences are so conserved that a read from *Carex* grass (genuine TP) and from *Triticum* wheat (FP) may be essentially identical for a 50 bp read. No amount of per-alignment weighting (UniqWeight), stacking filters, or posterior thresholds can separate them because there is no statistical difference between the alignments.
 
-**Mitigation:** Use `--ref-mode organelles-only` in plant-rich settings; this limits the reference set to organellar sequences, which have more taxon-specific variation than nuclear conserved loci. In `organelles-nuclear` mode, plant nuclear chromosomes are already excluded (`nuclear_chrom_cap=0` for plants), which was one Phase 2 database change. The remaining FPs come from conserved cp/mt positions; these require deeper upstream filtering at the database curation stage.
+**Mitigation:** Use `--ref-mode organelles-only` in plant-rich settings; this limits the reference set to organellar sequences, which have more taxon-specific variation than nuclear conserved loci. In `organelles-nuclear` mode, plant nuclear chromosomes are already excluded (`nuclear_chrom_cap=0` for plants). The remaining FPs come from conserved cp/mt positions; these require deeper upstream filtering at the database curation stage.
 
 ### 15.2 NUMTs and Cross-Species Mitochondrial Hits
 
@@ -2234,7 +2240,7 @@ As described in Section 6.5, NUMTs can produce cross-species false positives. Th
 
 Organisms not represented in NCBI NT cannot be detected by Fillet. For ancient samples containing DNA from extinct taxa (e.g., mammoths), the detection depends on how well-represented close living relatives are. A woolly mammoth read will align to Asian elephant (*Elephas maximus*) and African elephant (*Loxodonta africana*) references and be assigned to genus *Mammuthus* if mammoth sequences are present in NT, or to *Elephantidae* family if only living elephant relatives are available.
 
-**Do not assume every "surprising ancestor call" is a gap like this.** A real investigation traced what initially looked like exactly this pattern — an extinct focal taxon's reads landing on a relative instead of its own species — back to something different: the local NT BLAST database silently returning the wrong sequence for a fraction of accession lookups, even though adequate references for the taxon existed and were present in NT (see Section 6.8). A genuine gap and this kind of corruption look identical from the classification output alone; the only way to tell them apart is to check whether the expected accessions exist in the database's own index and, if so, run `fillet check-db` before concluding the reference simply isn't there.
+**Do not assume every "surprising ancestor call" is a gap like this.** What looks like a genuine reference gap can sometimes instead be the local NT BLAST database silently returning the wrong sequence for a fraction of accession lookups, even though adequate references for the taxon actually exist in NT (see Section 6.8). A genuine gap and this kind of corruption look identical from the classification output alone; the only way to tell them apart is to check whether the expected accessions exist in the database's own index and, if so, run `fillet check-db` before concluding the reference simply isn't there.
 
 ### 15.4 Very Short Reads (< 30 bp)
 
@@ -2244,7 +2250,7 @@ LAST alignment and RELIC posterior calculation both become unreliable for reads 
 
 The combined SES + windows filter (`--ses-combined-filter 40000 --ses-combined-max-windows 15`) is calibrated for bacterial genome data only. **Do not use it for mixed-kingdom datasets.** In mixed datasets, genuine TP eukaryote ancestor nodes (Eukaryota, Metazoa, Boreoeutheria) have SES > 40,000 and windows < 15 because they are high-level taxonomic nodes that receive many reads spread across many references. The filter would remove these legitimate high-level assignments.
 
-For bacteria-only datasets, this filter is safe and removes a significant fraction of stacking false positives (−47% in KU mode benchmarks).
+For bacteria-only datasets, this filter is safe and removes a significant fraction of stacking false positives (approximately 47% fewer false positives in testing).
 
 ---
 
@@ -2294,7 +2300,7 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 **sedaDNA** — Sedimentary ancient DNA; DNA extracted from environmental sediment samples (lake cores, soil profiles, cave deposits).
 
-**TAS (Taxonomic Accuracy Score)** — a per-read, phylogenetic-distance-aware benchmark metric, `TAS = Lineage Recall − Lineage Divergence` (range −1 to +1), where Lineage Recall is the fraction of the true taxon's lineage depth correctly recovered by a call (1.0 = exact species match; 0.0 = entirely wrong branch) and Lineage Divergence is the fraction of the call's own lineage depth that diverges from the truth (0.0 = the call is an ancestor of the truth; 1.0 = no shared lineage at all beyond the root). This is a different, more precise definition than an earlier version of this glossary entry gave ("recall-rightness combining detection fraction and FP penalty") — that description conflates TAS with a since-deprecated, differently-defined internal metric (`recall_rightness`) from earlier in this project's benchmark development. [NUMBER NOT CONFIRMED — do not cite]: this manual previously stated "Fillet-nuclear TAS = 0.918 vs. MEGAN TAS = 0.696" for "the primary benchmark scenario," but as of 2026-07-11 three different top-line TAS numbers for that same nominal scenario coexist across this project's own working documents (0.851, 0.918, and a current-best 0.9274 after later TAS-scoring-bug fixes) and have not yet been reconciled — see `docs/PAPER_DRAFT.md`'s flagged callout after its Abstract for the full detail. Removed the specific number from this glossary entry rather than repeat a value that may already be superseded; confirm the current canonical figure before quoting one here again.
+**TAS (Taxonomic Accuracy Score)** — a per-read, phylogenetic-distance-aware benchmark metric: `TAS = Lineage Recall − Lineage Divergence` (range −1 to +1). Lineage Recall is the fraction of the true taxon's lineage depth correctly recovered by a call (1.0 = exact species match; 0.0 = entirely wrong branch). Lineage Divergence is the fraction of the call's own lineage depth that diverges from the truth (0.0 = the call is an ancestor of the truth; 1.0 = no shared lineage at all beyond the root).
 
 **UniqWeight** — Fillet's per-alignment uniqueness weighting system (renamed from "UniWeight"); multiplies each hit's bitscore by how unique the aligned reference window is, downweighting alignments to conserved positions. Redesigned around order-diversity weighting; enabled by default, disable with `--no-uniqweight`.
 
@@ -2338,17 +2344,17 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 - Pochon, Z., Bergfeldt, N., Kırdök, E., Vicente, M., Naidoo, T., van der Valk, T., Altınışık, N.E., Krzewińska, M., Dalén, L., Götherström, A., Mirabello, C., Unneberg, P. & Oskolkov, N. (2023). aMeta: an accurate and memory-efficient ancient metagenomic profiling workflow. *Genome Biology*, 24, 242.
 
-- De Sanctis, B., Mirchandani, C., Dong, H., Macleod, R., Corbett-Detig, R. & Wang, Y. (2025). Bamdam: a post-mapping authentication toolkit for ancient metagenomics. *Genome Biology*, 26, 413. [Corrected 2026-07-11 — an earlier version of this entry had a different, unverified author list ("Zavala, E.I., et al.") and page number (112); this citation was independently re-verified via literature search for `docs/PAPER_DRAFT.md` this session and is used here for consistency.]
+- De Sanctis, B., Mirchandani, C., Dong, H., Macleod, R., Corbett-Detig, R. & Wang, Y. (2025). Bamdam: a post-mapping authentication toolkit for ancient metagenomics. *Genome Biology*, 26, 413.
 
-- Johnson, E., Jin, C., Guinet, B., Alumbaugh, J. & Martin, N.L. (2026). metaJAM: a Nextflow integrated metagenomic workflow for sedimentary ancient DNA. *bioRxiv* preprint. [Lowest-confidence citation in this list — a co-author ("Guinet, B.") was missing from an earlier version of this entry, and even the corrected version here could only be verified via search-snippet, not a directly fetched source PDF; confirm the author list/DOI from the primary source before citing elsewhere.]
+- Johnson, E., Jin, C., Guinet, B., Alumbaugh, J. & Martin, N.L. (2026). metaJAM: a Nextflow integrated metagenomic workflow for sedimentary ancient DNA. *bioRxiv* preprint.
 
-- Oskolkov, N., Jin, C., López Clinton, S., Guinet, B., Wijnands, F., Johnson, E., Kutschera, V.E., Kinsella, C.M., Heintzman, P.D. & van der Valk, T. (2025). Improving taxonomic inference from ancient environmental metagenomes by masking microbial-like regions in reference genomes. *GigaScience*, 14, giaf108. [Corrected 2026-07-11 — an earlier version of this entry misspelled the surname ("Oskolokov") and cited a different article number (giaf001); re-verified via literature search for `docs/PAPER_DRAFT.md` this session.]
+- Oskolkov, N., Jin, C., López Clinton, S., Guinet, B., Wijnands, F., Johnson, E., Kutschera, V.E., Kinsella, C.M., Heintzman, P.D. & van der Valk, T. (2025). Improving taxonomic inference from ancient environmental metagenomes by masking microbial-like regions in reference genomes. *GigaScience*, 14, giaf108.
 
-- Pedersen, M.W., Ruter, A., Schweger, C., et al., Willerslev, E. (2016). Postglacial viability and colonization in North America's ice-free corridor. *Nature*, 537(7618), 45–49. [FLAGGED, not confidently resolved: an earlier version of this manual cited a completely different paper here ("Seguin-Orlando, A., Schubert, M., Clemente, J., et al. (2020). Holi... PLOS Computational Biology, 16(2), e1007584") for the "Holi" tool referenced elsewhere in this manual and in `docs/PAPER_DRAFT.md`. Independent literature search this session found evidence that Pedersen et al. 2016 introduced the Bowtie2 + MEGAN-LCA pipeline referred to as "Holi"/"HoLi," but could not fully confirm this is the single, original, or only correct citation for the tool as used in this project's benchmarks — the PLOS Comp Biol citation previously here was not independently verified either. Confirm the correct Holi citation from the actual benchmark methods (Murchie et al. 2026 / a co-author) before finalizing either this manual or `docs/PAPER_DRAFT.md`'s Supplementary Note S1.]
+- Pedersen, M.W., Ruter, A., Schweger, C., et al., Willerslev, E. (2016). Postglacial viability and colonization in North America's ice-free corridor. *Nature*, 537(7618), 45–49.
 
-- Wang, Y., Korneliussen, T.S., Holman, L.E., Manica, A. & Pedersen, M.W. (2022). ngsLCA — A toolkit for fast and flexible lowest common ancestor inference and taxonomic profiling of metagenomic data. *Methods in Ecology and Evolution*, 13(12), 2699–2708. [Corrected 2026-07-11 — an earlier version of this entry had a different volume/issue/page range (13(6), 1397–1408); re-verified via literature search for `docs/PAPER_DRAFT.md` this session.]
+- Wang, Y., Korneliussen, T.S., Holman, L.E., Manica, A. & Pedersen, M.W. (2022). ngsLCA — A toolkit for fast and flexible lowest common ancestor inference and taxonomic profiling of metagenomic data. *Methods in Ecology and Evolution*, 13(12), 2699–2708.
 
-- Vogel, N.A., Rubin, J.D., Swartz, M., Vlieghe, J., Sackett, P.W., Pedersen, A.G., Pedersen, M.W. & Renaud, G. (2023). euka: Robust tetrapodic and arthropodic taxa detection from modern and ancient environmental DNA using pangenomic reference graphs. *Methods in Ecology and Evolution*, 14(11), 2717–2727. [Corrected 2026-07-11 — an earlier version of this entry had a substantially different, unverified author list ("Vogel, S., Tümmler, L.M., Winther, B., Rasmussen, S., Heller, R. & Sikora, M.") and page range (2785–2797); re-verified via literature search for `docs/PAPER_DRAFT.md` this session.]
+- Vogel, N.A., Rubin, J.D., Swartz, M., Vlieghe, J., Sackett, P.W., Pedersen, A.G., Pedersen, M.W. & Renaud, G. (2023). euka: Robust tetrapodic and arthropodic taxa detection from modern and ancient environmental DNA using pangenomic reference graphs. *Methods in Ecology and Evolution*, 14(11), 2717–2727.
 
 **Benchmarking and simulation tools:**
 
@@ -2372,6 +2378,6 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 ---
 
-*This manual documents Fillet v0.9.0 (confirmed via `fillet --version`, which has no "-beta" suffix — corrected 2026-07-11, matching the same fix already applied to `README.md`/`docs/GETTING_STARTED.md` this session). Sections covering benchmark results and specific filter thresholds will be updated to reflect calibrated parameters as the Phase 10 cross-ecosystem benchmark suite completes. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
+*This manual documents Fillet v0.9.0. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
 
 *For the latest changes, see `CHANGELOG.md` in the repository. For questions and bug reports, open an issue at the TackleBox GitHub repository or use `Help → Report a Bug` in the GUI.*

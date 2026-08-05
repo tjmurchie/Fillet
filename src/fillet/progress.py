@@ -370,16 +370,16 @@ class BatchSamplesDisplay:
             return slot["phase"]
         sample_outdir = Path(slot["outdir"])
         sid = slot["sid"]
-        # 2026-07 audit finding: this only ever checked the flat legacy path
-        # (outdir/{sid}.last.maf), which no v0.9 run has EVER written to --
-        # _SampleDirs.maf_path (metagenome.py) nests it under
-        # RunData/{sid}/alignment/. Can't import _SampleDirs here (metagenome.py
-        # imports FROM this module -- would be circular), so the v0.9 path is
-        # reconstructed directly, with the never-actually-matching flat path kept
-        # as a fallback in case anything pre-v0.9 is ever resumed. Confirmed real:
-        # this made BatchSamplesDisplay's live status grid (bmet's Phase 3 parallel
-        # align+classify) perpetually show "aligning" for every active sample,
-        # even deep into classification, right up until it finished.
+        # A v0.9+ run only ever writes the MAF to the nested path below
+        # (_SampleDirs.maf_path in metagenome.py, under RunData/{sid}/alignment/),
+        # never the flat legacy path (outdir/{sid}.last.maf). The nested path
+        # is reconstructed directly rather than imported from metagenome.py,
+        # since metagenome.py imports FROM this module and importing back
+        # would be circular. The flat legacy path is kept as a fallback for
+        # resuming anything pre-v0.9. Without checking the nested path, this
+        # status grid would show "aligning" for every active sample straight
+        # through classification, with no indication of progress until the
+        # sample finished entirely.
         for maf in (
             sample_outdir / "RunData" / sid / "alignment" / f"{sid}.last.maf",
             sample_outdir / f"{sid}.last.maf",

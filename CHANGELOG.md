@@ -126,7 +126,7 @@ All notable changes to Fillet are documented here.
 
 **GUI: Activity Log (formerly Terminal Log)**
 - Renamed from "Terminal Log" to "Activity Log" (window title: "Fillet – Activity Log"). Accessible via `View → Terminal Log` (Ctrl+Shift+L).
-- INFO / DEBUG level toggle: INFO (default) shows user-facing events only; DEBUG (beta testing) shows all internal worker messages. A green "DEBUG MODE" badge is displayed when DEBUG level is active.
+- INFO / DEBUG level toggle: INFO (default) shows user-facing events only; DEBUG shows all internal worker messages for troubleshooting. A green "DEBUG MODE" badge is displayed when DEBUG level is active.
 - "Open Log Folder" button opens `~/.fillet/logs/` in the system file manager.
 
 **GUI: loading cursor**

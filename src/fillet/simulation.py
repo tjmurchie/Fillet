@@ -13,12 +13,11 @@ e.g. ``NC_059785.1:-:10590:10641:51e-2/1``). This module:
    ``Comparisons/alpha-comparisons/taxonomic_accuracy_score.py``, generalized
    from "closest of a whole scenario's simulated taxa" to "the read's own
    single known true taxon" — see :func:`categorize_call`.
-3. Buckets every call into one of 7 severity categories (the unified scheme
-   from ``project_fp_categorization_revision.md``): TP-exact, TP-conservative
-   (true taxon is below species rank and the call correctly stops at its
-   parent species -- functionally a true positive, kept as its own bucket
-   rather than folded into TP-exact or pTP), near-TP, pTP (conservative
-   ancestor), FP-moderate, FP-severe, or unclassified.
+3. Buckets every call into one of 7 severity categories: TP-exact,
+   TP-conservative (true taxon is below species rank and the call correctly
+   stops at its parent species -- functionally a true positive, kept as its
+   own bucket rather than folded into TP-exact or pTP), near-TP, pTP
+   (conservative ancestor), FP-moderate, FP-severe, or unclassified.
 
 No Qt dependency — fully testable without a display, matching the pattern
 already used by community_engine.py.
@@ -42,9 +41,7 @@ from .taxonomy import AmbiguousNameError, Taxonomy
 class SimCategory(str, Enum):
     """Severity-graded outcome of one read's call vs. its known true source.
 
-    Ordered roughly best-to-worst; string values match the vocabulary in
-    ``project_fp_categorization_revision.md`` so output files read the same
-    as that plan's own language.
+    Ordered roughly best-to-worst.
     """
 
     TP_EXACT = "TP_exact"
@@ -53,7 +50,7 @@ class SimCategory(str, Enum):
     # functionally a true positive (the organism was correctly identified;
     # nothing below species rank is realistically resolvable from short aDNA
     # reads anyway), but kept distinct from TP_EXACT/PTP for reporting
-    # granularity (Tyler, 2026-07-15).
+    # granularity.
     TP_CONSERVATIVE = "TP_conservative"
     NEAR_TP = "near_TP"
     PTP = "pTP"
@@ -80,13 +77,11 @@ _NEAR_TP_RANKS = frozenset({"genus", "subgenus", "species group", "species subgr
 # classic Linnean names. A sister-branch call whose LCA lands on one of these
 # (e.g. two sloth genera sharing suborder Folivora, or two bovid/cervid genera
 # sharing subfamily/infraorder ranks) is a comparably close relationship to a
-# family/order-rank LCA and was previously mis-bucketed all the way down to
-# FP_SEVERE purely because its LCA's rank string wasn't one of the 3 exact
-# names checked -- confirmed via a live audit of Phase 10 data: Mylodon
-# darwinii vs Bradypus (LCA=Folivora, rank=suborder) scored continuous
-# recall=0.89/tas=0.81 (a clearly "moderate" result) yet was bucketed
-# FP_SEVERE, the worst category, purely from this gap. See
-# project_fp_categorization_revision.md / the 2026-07-16 Phase 10 FP audit.
+# family/order-rank LCA: Mylodon darwinii vs Bradypus (LCA=Folivora,
+# rank=suborder) scores continuous recall=0.89/tas=0.81 (a clearly "moderate"
+# result), so it must not be bucketed all the way down to FP_SEVERE, the worst
+# category, just because its LCA's rank string isn't one of the 3 classic
+# Linnean names.
 _MODERATE_RANKS = frozenset({
     "family", "order", "class",
     "subfamily", "superfamily", "tribe", "subtribe",
@@ -102,14 +97,12 @@ _MODERATE_RANKS = frozenset({
 
 # Calibration anchor for unranked "clade"/"no rank" LCA calls in
 # categorize_call(): the median tas of real sister-branch calls whose LCA is
-# the current broadest-accepted _MODERATE_RANKS tier ("class"), from a live
-# audit against Patagonia + Australia Phase 11 simulation data (n=2,249).
-# An unranked-LCA call scoring at or above this is graded no more harshly
-# than a currently-accepted class-rank call scoring the same -- confirmed via
-# that same audit that unranked-LCA reads had a HIGHER median tas (0.562,
-# n=31,214+362) than the "class" tier itself (0.200), proof the two were
-# miscalibrated relative to each other, not merely under-covered by a
-# missing rank name. 2026-07-30 finding.
+# the current broadest-accepted _MODERATE_RANKS tier ("class"). An
+# unranked-LCA call scoring at or above this is graded no more harshly than a
+# currently-accepted class-rank call scoring the same. Unranked-LCA reads can
+# have a HIGHER median tas (0.562) than the "class" tier itself (0.200),
+# proof the two would otherwise be miscalibrated relative to each other, not
+# merely under-covered by a missing rank name.
 _UNRANKED_MODERATE_TAS_FLOOR = 0.20
 
 
@@ -220,8 +213,7 @@ TAXONOMIC_EQUIVALENCES: Tuple[TaxonomicEquivalence, ...] = (
         members=frozenset({"9999", "37591"}),  # Urocitellus parryii / U. richardsonii
         reason_category=REASON_ACCEPTED_SISTER_SPECIES,
         reason=(
-            "accepted sister-species similarity (see "
-            "feedback_urocitellus_richardsonii.md), NOT a taxonomic-instability "
+            "accepted sister-species similarity, NOT a taxonomic-instability "
             "case -- confirmed both are ordinary, stable species nodes sharing "
             "genus parent Urocitellus (taxid 1141645), with no synonym or "
             "incertae-sedis flag anywhere in NCBI taxonomy. Cross-hits between "
@@ -740,11 +732,11 @@ def categorize_call(
     if lca_rank == "species":
         # true_taxid and called_taxid are two different subspecies/varieties/
         # strains of the SAME species (e.g. Alnus alnobetula subsp.
-        # maximowiczii vs subsp. alnobetula) -- confirmed via a live Phase 10
-        # audit to previously fall all the way to FP_SEVERE despite scoring
-        # recall=0.95/tas=0.91 continuously, since "species" wasn't in either
-        # rank set. Graded NEAR_TP: the organism's species was identified
-        # correctly, only the infraspecific rank disagrees.
+        # maximowiczii vs subsp. alnobetula) -- this must not fall all the way
+        # to FP_SEVERE despite scoring recall=0.95/tas=0.91 continuously, just
+        # because "species" wasn't in either rank set. Graded NEAR_TP: the
+        # organism's species was identified correctly, only the infraspecific
+        # rank disagrees.
         category = SimCategory.NEAR_TP
     elif lca_rank in _NEAR_TP_RANKS:
         category = SimCategory.NEAR_TP
@@ -752,26 +744,25 @@ def categorize_call(
         category = SimCategory.FP_MODERATE
     elif lca_rank in ("clade", "no rank") and tas >= _UNRANKED_MODERATE_TAS_FLOOR:
         # NCBI's unranked "clade"/"no rank" nodes span WILDLY different real
-        # taxonomic distances -- a live audit (2026-07-30) found reads whose
-        # LCA lands on "fabids" (a rosid subclade spanning several orders,
-        # comparable in scope to a superorder) scoring as well as reads whose
-        # LCA is a genuine near-kingdom-scale split ("Eutheria"/
-        # "Mesangiospermae"), lumped identically into FP_SEVERE purely
-        # because neither has a classic Linnean rank NAME -- no fixed-name
-        # allowlist addition can fix this without ALSO wrongly promoting the
-        # vast clades, since the same "clade" string covers both. Confirmed
-        # via real Phase 11 data (Patagonia+Australia, n=31,214+362 unranked
-        # sister-branch FP_severe reads): unranked-LCA reads had HIGHER
-        # median tas (0.562) than the already-accepted "class" moderate tier
-        # (0.200) -- proof the two were miscalibrated relative to each other,
-        # not merely under-covered. Rather than add more rank-name strings
-        # (which don't distinguish "fabids" from "Eutheria" -- both are
-        # unranked), this uses the ALREADY-COMPUTED per-read tas directly,
-        # calibrated to "class"'s own median/mean (0.20/0.23) as the floor:
-        # an unranked-LCA call is graded no more harshly than a
-        # currently-accepted class-rank call scoring the same. Below the
-        # floor (e.g. "Bacteria"/"cellular organisms"-level splits, mean
-        # tas -0.31 to -0.67) stays FP_SEVERE, unchanged.
+        # taxonomic distances -- reads whose LCA lands on "fabids" (a rosid
+        # subclade spanning several orders, comparable in scope to a
+        # superorder) can score as well as reads whose LCA is a genuine
+        # near-kingdom-scale split ("Eutheria"/"Mesangiospermae"), so lumping
+        # them identically into FP_SEVERE purely because neither has a
+        # classic Linnean rank NAME would be wrong -- no fixed-name allowlist
+        # addition can fix this without ALSO wrongly promoting the vast
+        # clades, since the same "clade" string covers both. Unranked-LCA
+        # reads can have a HIGHER median tas (0.562) than the already-accepted
+        # "class" moderate tier (0.200), proof the two would otherwise be
+        # miscalibrated relative to each other, not merely under-covered.
+        # Rather than add more rank-name strings (which don't distinguish
+        # "fabids" from "Eutheria" -- both are unranked), this uses the
+        # ALREADY-COMPUTED per-read tas directly, calibrated to "class"'s own
+        # median/mean (0.20/0.23) as the floor: an unranked-LCA call is graded
+        # no more harshly than a currently-accepted class-rank call scoring
+        # the same. Below the floor (e.g. "Bacteria"/"cellular
+        # organisms"-level splits, mean tas -0.31 to -0.67) stays FP_SEVERE,
+        # unchanged.
         category = SimCategory.FP_MODERATE
     else:
         category = SimCategory.FP_SEVERE
@@ -1024,7 +1015,7 @@ def taxon_summaries_to_rows(summaries: Dict[str, TaxonSimSummary]) -> List[Dict[
     return rows
 
 
-# ── Simulation-variable metadata (Phase F) ─────────────────────────────────
+# ── Simulation-variable metadata ────────────────────────────────────────────
 # Optional descriptive context for a simulated run -- damage/fragment-length
 # parameters, sequencing read length, simulated age, etc. Carried through into
 # the .fillet database and GUI as informational context alongside the scores
@@ -1032,12 +1023,13 @@ def taxon_summaries_to_rows(summaries: Dict[str, TaxonSimSummary]) -> List[Dict[
 # it has zero effect on scoring.
 
 SIMULATION_METADATA_FIELDS: Dict[str, str] = {
-    # Structured half of Phase F: keys matching gargammel's own CLI parameter
-    # names 1:1 where applicable, so values can be copied straight out of a
-    # gargammel command line. Any key NOT in this dict is still accepted,
-    # stored, and displayed verbatim by parse_simulation_metadata_file() below
-    # (the free-form half of Phase F's "support both" decision) -- it just
-    # doesn't get one of these friendly labels in reports/GUI.
+    # Structured half of this metadata scheme: keys matching gargammel's own
+    # CLI parameter names 1:1 where applicable, so values can be copied
+    # straight out of a gargammel command line. Any key NOT in this dict is
+    # still accepted, stored, and displayed verbatim by
+    # parse_simulation_metadata_file() below (the free-form half of this
+    # "support both" design) -- it just doesn't get one of these friendly
+    # labels in reports/GUI.
     "sim_tool": "Simulation tool",
     "damage_nick": "Damage: nick rate (deamSim -damage arg 1)",
     "damage_lambda": "Damage: overhang decay λ (deamSim -damage arg 2)",

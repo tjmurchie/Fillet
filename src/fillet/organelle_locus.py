@@ -1,20 +1,20 @@
 """Organelle-reference coverage-deficit metric.
 
-Motivation (found via a Phase 11 Australia FP dig, 2026-07-27): a whole
-mitochondrial/plastid genome is a single, non-recombining, maternally-inherited
-molecule -- but the existing stack metrics (``coverage_gini``, ``stack_concentration``,
-``n_covered_windows`` in relic_lca.py) all treat "breadth across this reference's
-length" the same way regardless of whether that reference is a small organelle
-genome or a multi-gigabase nuclear chromosome with thousands of independent loci.
+Motivation: a whole mitochondrial/plastid genome is a single, non-recombining,
+maternally-inherited molecule -- but the existing stack metrics
+(``coverage_gini``, ``stack_concentration``, ``n_covered_windows`` in
+relic_lca.py) all treat "breadth across this reference's length" the same way
+regardless of whether that reference is a small organelle genome or a
+multi-gigabase nuclear chromosome with thousands of independent loci.
 
 FIRST DESIGN (superseded, kept only in git history): count distinct hit-position
 CLUSTERS via coordinate gap-merging, on the theory that more separate clusters
-means more independent corroborating evidence. Validated against real Phase 11
-data (Dasycercus cristicauda FP magnet vs. Vombatus ursinus true positive, both
-in Australia) and found to be BACKWARDS: a taxon with abundant genuine coverage
-densely fills its whole reference with essentially no internal gaps, so it
-merges into ONE giant cluster; a thin false-positive magnet restricted to a
-couple of conserved motifs produces multiple small, well-separated clusters
+means more independent corroborating evidence. Found to be BACKWARDS when
+tested against a real FP magnet vs. true positive pair (Dasycercus cristicauda
+vs. Vombatus ursinus, both from Australia): a taxon with abundant genuine
+coverage densely fills its whole reference with essentially no internal gaps,
+so it merges into ONE giant cluster; a thin false-positive magnet restricted to
+a couple of conserved motifs produces multiple small, well-separated clusters
 purely because of how little of the reference it actually covers. Cluster
 *count* alone does not discriminate -- it can invert.
 
@@ -34,7 +34,7 @@ narrow, cross-taxon-conserved motifs, near-zero everywhere else on the
 molecule) rather than a genuine, if shallow, random sample of a truly present
 organelle genome.
 
-Validated on the real motivating case (Australia, Phase 11):
+Example (Australia):
   Dasycercus cristicauda (known FP magnet): 1,209 reads / 342 bins ->
     expected ~332 occupied bins, observed 63 -> ratio 0.19 (correctly LOW).
   Vombatus ursinus (true positive, its own real mitogenome): 144,139 reads /
@@ -42,9 +42,8 @@ Validated on the real motivating case (Australia, Phase 11):
 
 Deliberately a REPORTING-ONLY metric for now (added to ``TaxonSummary`` but not
 folded into ``composite_authenticity`` or any live per-read weighting) --
-see project memory ``project_refking_mito_locus_naming_gap`` for the staged
-rollout plan: validate against known TP/FP examples across all available
-regions before deciding how (or whether) to gate on it.
+pending further validation against known TP/FP examples across more regions
+before deciding how (or whether) to gate on it.
 """
 
 from __future__ import annotations
@@ -62,12 +61,11 @@ from .io import _bare_accession
 DEFAULT_BIN_WIDTH = 50
 
 # Candidate weighting parameters below are explicitly NOT tuned against real
-# data beyond the two motivating examples above -- placeholders for the fuller
-# validation pass described in project memory
-# "project_refking_mito_locus_naming_gap". floor mirrors the existing
-# single-barcode-locus downweight (barcode_weight default 0.05): even a
-# maximally-suspicious ratio (0.0) shouldn't be treated as literal zero
-# evidence, matching how a known barcode locus is downweighted, not deleted.
+# data beyond the two motivating examples above -- placeholders pending fuller
+# validation. floor mirrors the existing single-barcode-locus downweight
+# (barcode_weight default 0.05): even a maximally-suspicious ratio (0.0)
+# shouldn't be treated as literal zero evidence, matching how a known barcode
+# locus is downweighted, not deleted.
 DEFAULT_WEIGHT_FLOOR = 0.05
 
 
@@ -102,9 +100,9 @@ class OrganelleCoverageStats:
         organelle-reference accessions, as opposed to ``coverage_ratio``'s
         read-count-weighted average across them. A taxon with one dominant
         well-covered accession and one thin/patchy one can have a high
-        weighted-average ratio that hides the patchy accession entirely
-        (adversarial-review finding M4) -- surfaced here for diagnostics, not
-        currently used by any weight/gate calculation."""
+        weighted-average ratio that hides the patchy accession entirely --
+        surfaced here for diagnostics, not currently used by any weight/gate
+        calculation."""
         ratios = [o / e for (o, e, _n) in self.per_accession.values() if e > 0]
         return min(ratios) if ratios else self.coverage_ratio
 
@@ -185,21 +183,19 @@ def compute_organelle_coverage_stats(
     return stats
 
 
-# Multi-signal gate defaults, empirically chosen (not guessed) against the
-# real ground-truth read categorizations (`*.simulation_reads.tsv` from
-# `fillet score-simulation`) for all 3 available Phase 11 regions
-# (Yukon/Patagonia/Australia) -- see project memory
-# "project_refking_mito_locus_naming_gap" for the full exploration. The raw
-# coverage_ratio ALONE (see ``organelle_locus_weight`` below) was found to
-# correlate with read depth more than with TP/FP status -- e.g. Yukon's own
-# ground-truth ancestor chain (Sciuromorpha/Sciuridae, both 100% TP-derived
-# reads) scores as low as the Australia FP magnet Dasycercus cristicauda.
-# These 4 conditions, requiring ALL to agree, were the tightest combination
-# found that still catches every known real FP in this dataset (Dasycercus
-# cristicauda AND Camelus dromedarius, a Patagonia FP where the true
-# simulated camelid is Lama guanicoe/Vicugna vicugna) with ZERO false
-# suppression of any real ground-truth call across all 3 regions' full
-# simulated read sets (~1.58M ground-truth-labeled reads total):
+# Multi-signal gate defaults, chosen against real ground-truth read
+# categorizations (`*.simulation_reads.tsv` from `fillet score-simulation`)
+# across Yukon/Patagonia/Australia test regions. The raw coverage_ratio ALONE
+# (see ``organelle_locus_weight`` below) correlates with read depth more than
+# with TP/FP status -- e.g. Yukon's own ground-truth ancestor chain
+# (Sciuromorpha/Sciuridae, both 100% TP-derived reads) scores as low as the
+# Australia FP magnet Dasycercus cristicauda. These 4 conditions, requiring
+# ALL to agree, are the tightest combination that still catches every known
+# real FP in this dataset (Dasycercus cristicauda AND Camelus dromedarius, a
+# Patagonia FP where the true simulated camelid is Lama guanicoe/Vicugna
+# vicugna) with ZERO false suppression of any real ground-truth call across
+# all 3 regions' full simulated read sets (~1.58M ground-truth-labeled reads
+# total):
 #   - rank restricted to species/subspecies: an ancestor-rank LCA call
 #     (family/order/clade/etc.) is already an honest admission of
 #     uncertainty, not a specific misleading claim -- this alone protects
@@ -264,16 +260,15 @@ def organelle_gap_weight(
     *eco_support*: the SAME ``TaxonSummary.eco_support`` flag already
     computed from GBIF/palaeo regional-taxa data (``plausibility.py``) --
     True means this taxon (or an ancestor) is independently confirmed
-    present in this sample's region/period. Added 2026-07-28 after a live
-    benchmark found the original 4-signal gate (rank/references/barcode/
-    ratio) wrongly suppressed several real Yukon ground-truth detections
-    (Bison priscus, Dicrostonyx groenlandicus, Carex gibba, etc.) because
-    those 4 signals all overlap between "genuinely rare real species" and
-    "conserved-locus FP magnet" -- eco_support does NOT: checked against
-    18 real taxa across Yukon/Patagonia/Australia, every confirmed ground
-    truth taxon had eco_support=True and every confirmed FP had
+    present in this sample's region/period. The original 4-signal gate
+    (rank/references/barcode/ratio) alone wrongly suppresses several real
+    ground-truth detections (e.g. Bison priscus, Dicrostonyx groenlandicus,
+    Carex gibba) because those 4 signals all overlap between "genuinely rare
+    real species" and "conserved-locus FP magnet" -- eco_support does NOT:
+    across real taxa checked in Yukon/Patagonia/Australia, every confirmed
+    ground truth taxon has eco_support=True and every confirmed FP has
     eco_support=False, a clean separation none of the other 4 signals
-    achieved alone. Defaults to False (no regional-taxa data supplied) so
+    achieve alone. Defaults to False (no regional-taxa data supplied) so
     existing callers without a plausibility table see unchanged behavior --
     this is strictly a narrowing addition, never a way to newly flag
     something the original 4 conditions wouldn't have.
@@ -308,26 +303,25 @@ def eco_implausibility_weight(
     thinness/coverage entirely -- a separate, simpler mechanism from
     ``organelle_gap_weight`` above.
 
-    Motivating case (2026-07-30): *Bos gaurus* (gaur) absorbing *Bison
-    priscus* (steppe bison) reads in real Yukon aDNA data. These two lineages
-    have a real, documented hybridization/introgression history, so their
-    sequences are genuinely similar at many loci -- no reference-count or
-    coverage-based signal can separate them: confirmed live, Bos gaurus has
-    5 references and best_reference_breadth=0.77 in the real Yukon build,
-    which looks perfectly healthy by every existing metric
-    (composite_authenticity=0.49, direct_conflicted_fraction~0.02). Its best-
-    hit references are also mostly partial-genome GenBank deposits (Tier 5
-    "gbl", not Tier 1 organelle), so ``organelle_gap_weight`` above can't
-    even evaluate it (requires ``organelle_reads > 0``).
+    Motivating case: *Bos gaurus* (gaur) absorbing *Bison priscus* (steppe
+    bison) reads in real Yukon aDNA data. These two lineages have a real,
+    documented hybridization/introgression history, so their sequences are
+    genuinely similar at many loci -- no reference-count or coverage-based
+    signal can separate them: Bos gaurus can have 5 references and
+    best_reference_breadth=0.77, which looks perfectly healthy by every
+    existing metric (composite_authenticity=0.49,
+    direct_conflicted_fraction~0.02). Its best-hit references are also
+    mostly partial-genome GenBank deposits (Tier 5 "gbl", not Tier 1
+    organelle), so ``organelle_gap_weight`` above can't even evaluate it
+    (requires ``organelle_reads > 0``).
 
-    eco_support ALREADY correctly separates this exact pair in production
-    data -- confirmed live: Bison priscus eco_support=True (real Pleistocene
-    Beringian fauna), Bos gaurus eco_support=False (Southeast Asian species,
-    no business in Yukon) -- but eco_support was previously wired only as an
-    EXEMPTION inside organelle_gap_weight (True bypasses that gate; False
-    never itself penalizes anything). This function makes eco_support an
-    active, direct downweight input instead, decoupled from reference
-    evidence entirely.
+    eco_support correctly separates this exact pair: Bison priscus
+    eco_support=True (real Pleistocene Beringian fauna), Bos gaurus
+    eco_support=False (Southeast Asian species, no business in Yukon) --
+    but eco_support was previously wired only as an EXEMPTION inside
+    organelle_gap_weight (True bypasses that gate; False never itself
+    penalizes anything). This function makes eco_support an active, direct
+    downweight input instead, decoupled from reference evidence entirely.
 
     *eco_checked*: True only when this taxon's KINGDOM has real ecological-
     plausibility data coverage at all (see ``ECO_SUPPORT_CHECKED_KINGDOMS``
@@ -363,14 +357,11 @@ def organelle_locus_weight(
     on how its observed coverage compares to a uniform-random-placement
     expectation for its own read count.
 
-    WARNING: validated (2026-07-27 adversarial review + cross-region
-    ground-truth check) to correlate with READ DEPTH more than with TP/FP
-    status on its own -- e.g. a real ground-truth ancestor-rank call can
-    score as low as a genuine FP magnet at comparable read counts. Kept here
-    for reporting/diagnostic comparison; prefer ``organelle_gap_weight`` for
-    anything resembling a live decision. See
-    project memory "project_refking_mito_locus_naming_gap" for the full
-    writeup.
+    WARNING: correlates with READ DEPTH more than with TP/FP status on its
+    own -- e.g. a real ground-truth ancestor-rank call can score as low as a
+    genuine FP magnet at comparable read counts. Kept here for
+    reporting/diagnostic comparison; prefer ``organelle_gap_weight`` for
+    anything resembling a live decision.
 
     Returns 1.0 (no adjustment at all) when the taxon has no organelle-tier
     reference hits, so this is always safe to compute and report even before

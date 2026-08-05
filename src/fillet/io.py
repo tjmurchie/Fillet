@@ -707,12 +707,10 @@ def read_regional_taxa(path: str | Path | None) -> Dict[str, Dict[str, str]]:
     - summarize_assignments()'s boolean ``eco_support`` flag (relic_lca.py)
       must NOT treat an implausible_* row as evidence of regional presence --
       that check belongs at eco_support's own computation site (it inspects
-      the matched row's plausibility_category itself), not here. A 2026-07-30
-      fix mistakenly filtered these rows out of this function entirely, which
-      silently broke _regional_prior()'s downweighting for every decoy
-      congener (confirmed: Macropus fuliginosus/Eucalyptus globulus/Mammuthus
-      primigenius in Australia-megafauna-45kya/Metadata/plausibility.tsv) --
-      corrected same-day once found.
+      the matched row's plausibility_category itself), not here. Filtering
+      implausible_* rows out of this function would silently break
+      _regional_prior()'s downweighting for every decoy congener, since that
+      mechanism depends on these rows remaining in the returned dict.
     """
     if not path:
         return {}

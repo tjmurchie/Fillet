@@ -39,12 +39,11 @@ _REFRESH_SEC = 0.5
 _FALLBACK_SEC = 30.0
 FOOTER_HEIGHT = 8  # lines: top sep + 5 wave-augmented rows (label/bars/res/checklist) + bottom sep + blank
 # Ticks a NEW terminal size must be read identically, in a row, before it's acted
-# on as a real resize (see _draw_footer()'s debounce). Raised from 2 to 3 after a
-# live-reported recurrence of footer content leaking into the scrolling log even
-# with the 2-tick debounce + defensive double-clear in place -- suspected cause:
-# rapid, repeated resize events from something other than a clean one-shot size
-# change (e.g. multi-attach flapping), which 2 consecutive ticks wasn't always
-# enough to filter out.
+# on as a real resize (see _draw_footer()'s debounce). A 2-tick debounce is not
+# enough to filter out rapid, repeated resize events from something other than a
+# clean one-shot size change (e.g. multi-attach flapping) -- footer content can
+# leak into the scrolling log even with a defensive double-clear in place unless
+# 3 consecutive identical ticks are required.
 _RESIZE_CONFIRM_TICKS = 3
 # Minimum WALL-CLOCK time (seconds) a candidate new size must have been pending
 # before it's acted on, IN ADDITION TO _RESIZE_CONFIRM_TICKS -- a tick count
@@ -54,33 +53,31 @@ _RESIZE_CONFIRM_TICKS = 3
 # the terminal/multiplexer (`screen` reflows its own internal buffer on
 # resize, which can measurably lag the SIGWINCH/ioctl-visible size change)
 # a moment to actually finish repainting itself before this code starts
-# issuing absolute-cursor writes against the new geometry -- live-reported
-# (solo resize test, 2026-07-17): a SECOND resize in one session left footer
-# glyphs stuck in the plain scrolling region even though the tick-count
-# debounce alone had "confirmed" it.
+# issuing absolute-cursor writes against the new geometry -- a second resize
+# arriving before that repaint finishes can leave footer glyphs stuck in the
+# plain scrolling region even though the tick-count debounce alone had
+# "confirmed" it.
 _RESIZE_SETTLE_SEC = 1.0
 # Consecutive ticks the raw physical terminal size may disagree with our committed
 # geometry before we defensively re-assert a scroll region to keep ordinary log
 # output confined.
 #
-# Previously 2: the reasoning was that a single deviating tick "flanked by the
-# committed size" is a transient/flaky ioctl read that must stay ignored (see
-# test_one_off_bad_read_is_ignored, which governs the COMMITTED-geometry debounce,
-# not this one). That reasoning does not hold for the scroll-region defense: by
-# the time _draw_footer() ever sees size_changed True, _terminal_size() has
-# already filtered out actual read failures via _had_real_size (see its
-# docstring) -- what remains is always a REAL size the terminal itself just
-# reported, and real terminals (confirmed live and via the pyte repro harness)
-# drop their DECSTBM scroll region THE INSTANT they physically resize, whether or
-# not that new size ends up holding for a second tick. A one-tick blip that
-# reverts immediately still genuinely dropped the region for that one tick --
+# A single deviating tick "flanked by the committed size" could be treated as a
+# transient/flaky ioctl read to ignore (see test_one_off_bad_read_is_ignored,
+# which governs the COMMITTED-geometry debounce, not this one) -- but that
+# reasoning does not hold for the scroll-region defense: by the time
+# _draw_footer() ever sees size_changed True, _terminal_size() has already
+# filtered out actual read failures via _had_real_size (see its docstring) --
+# what remains is always a REAL size the terminal itself just reported, and real
+# terminals drop their DECSTBM scroll region THE INSTANT they physically resize,
+# whether or not that new size ends up holding for a second tick. A one-tick blip
+# that reverts immediately still genuinely dropped the region for that one tick --
 # there is nothing "flaky" about it to wait out. Leaving 1 full tick of every
-# single resize undefended (live-reported 2026-07-22: rapid monitor-switch bursts
-# reproduced via a pyte-driven harness -- scenario_D_log_order.py under
-# /tmp/fillet_tui_repro/ -- showed LOG lines landing physically out of order in
-# scrollback/screen whenever a log line was emitted during that exact undefended
-# first tick, because the newline scrolled the full, unconfined physical screen
-# instead of the confined log region) is the root cause this constant now closes.
+# single resize undefended lets rapid resize bursts (e.g. monitor-switch events)
+# cause LOG lines to land physically out of order in scrollback: a log line
+# emitted during that undefended first tick scrolls the full, unconfined
+# physical screen instead of the confined log region. This constant closes
+# that gap.
 # _assert_protective_region() is passive and idempotent -- it never touches
 # committed geometry, never repaints the footer, and clamps to whatever size(s)
 # have actually been seen -- so firing it on tick 1 as well costs nothing even in
@@ -138,17 +135,16 @@ _BOAT_DRIFT_OMEGA = 0.38  # rad/sec — period ≈ 16 s
 # Sea creatures: (emoji, visual_cols, spawn_weight, min_speed, max_speed, ansi_color)
 _CREATURE_TYPES: List[Tuple[str, int, float, float, float, int]] = [
     ("🐟", 2, 5.0, 1.0, 3.0,  39),   # common fish — blue
-    ("🐠", 2, 2.0, 1.5, 3.5,  39),   # tropical fish — blue too (Tyler, 2026-07-15: keep
+    ("🐠", 2, 2.0, 1.5, 3.5,  39),   # tropical fish — blue too (keeps
                                      # fish=blue/sharks=white/horrors=peachy-orange as one
                                      # clear, consistent 3-colour visual code)
     ("🐬", 2, 0.6, 2.5, 5.0, 111),   # dolphin — steel blue
     ("🦈", 2, 0.06, 4.0, 6.5, 250),  # shark — very rare, fast
-    ("🐙", 2, 0.04, 0.3, 1.0, 225),  # octopus — extremely rare, slow. Was 135
-                                     # (RGB 175,95,255, blue-dominant) -- live-reported
-                                     # blending with the water same as the kraken/horror
-                                     # octopus did before their own fix. 225 (RGB 255,215,255,
-                                     # near-white pale pink) is red-dominant, not blue, matching
-                                     # the "white like the shark, or lighter purple" preference.
+    ("🐙", 2, 0.04, 0.3, 1.0, 225),  # octopus — extremely rare, slow. 225 (RGB
+                                     # 255,215,255, near-white pale pink) is red-dominant,
+                                     # not blue, so it doesn't blend into the teal water the
+                                     # way a blue-dominant shade would; matches the "white
+                                     # like the shark, or lighter purple" colour preference.
 ]
 _PREDATORS = frozenset({"🦈"})
 _MAX_CREATURES   = 2
@@ -204,8 +200,8 @@ _GAME_HORROR_RISE_ACCEL = 0.8   # per-sec easing of the horror's OWN depth towar
                                 # this it stays pinned to the very bottom, where an adjacent-CELL crash
                                 # check (see _game_collisions) could never actually reach the boat.
 _GAME_CRASH_S          = 10.0   # a wrecked boat sits this long (with a countdown), then respawns --
-                                # raised from 5.0 (2026-07-16): give enough time to actually read
-                                # the flashing death banner + session stats before it clears.
+                                # gives enough time to actually read the flashing death banner +
+                                # session stats before it clears.
 _GAME_THROW_COOLDOWN_S = 2.0    # min seconds between fish throws
 _GAME_THROW_UP         = 2.6    # initial lob velocity (rows/s) applied UPWARD, so bait arcs
 _GAME_THROW_HSPEED     = 7.0    # horizontal throw speed (cols/s), toward the nearest threat
@@ -251,7 +247,7 @@ _DOLPHIN_EAT_CHANCE    = 0.02    # per-frame chance it actually does, per nearby
 # The minigame HUD replaces the footer's normal RAM/CPU row (row 5) with plain,
 # uncoloured text -- easy to miss that the footer changed mode at all, and the
 # death banner in particular sat far from the actual on-screen action with no
-# visual alarm (Tyler, 2026-07-15). game_hud_color() below picks the colour;
+# visual alarm. game_hud_color() below picks the colour;
 # _with_wave() applies it AFTER the row's fixed-width padding so the invisible
 # escape bytes never skew the column alignment with the wave panel appended
 # after this row.
@@ -472,12 +468,12 @@ class _WaveAnimState:
     def game_hud_color(self) -> Optional[int]:
         """ANSI-256 colour for game_hud()'s text, or None for the row's usual
         (uncoloured) default. While actually playing, a light blue marks this
-        row as "the game HUD now" -- previously plain text, easy to miss that
-        anything about the footer changed at all. During the death banner, the
+        row as "the game HUD now" -- plain text would otherwise be easy to
+        miss as a mode change at all. During the death banner, the
         colour alternates between the 2 _DEATH_FLASH_COLORS so it actually
         draws the eye, since this row sits below the wave panel where the real
-        action just happened and used to be no more visually alarming than
-        the ordinary RAM/CPU line it replaces."""
+        action just happened and would otherwise be no more visually alarming
+        than the ordinary RAM/CPU line it replaces."""
         if not (self.game_on or self.crashed_until):
             return None
         if self.crashed_until:
@@ -1482,9 +1478,8 @@ def _cpu_str(proc_cache: Dict[int, Any]) -> str:
 
     The subprocess-tree scan (`_scan_child_pids`) runs in a persistent
     single-worker background thread with a bounded wait (`_CPU_SCAN_TIMEOUT_SEC`)
-    rather than inline — confirmed live in production (Phase 10, 2026-07-15) that
-    a hung system-wide /proc scan on a shared box can block this call
-    indefinitely; since this whole function runs under LiveBatchDisplay's
+    rather than inline: a hung system-wide /proc scan on a shared box can block
+    this call indefinitely; since this whole function runs under LiveBatchDisplay's
     redraw lock, that hang doesn't just freeze the footer -- it holds the lock
     hostage, which then deadlocks the *pipeline itself* the next time the main
     thread needs that same lock for a phase transition. On timeout this falls
@@ -1521,8 +1516,7 @@ def _cpu_str(proc_cache: Dict[int, Any]) -> str:
             # catch itself) would otherwise propagate to this function's own
             # outer try/except and blank the CPU line entirely for this tick
             # -- fall back the same way a timeout does instead, so a scan
-            # failure degrades to "last known" rather than "nothing" (found
-            # by independent audit, 2026-07-15).
+            # failure degrades to "last known" rather than "nothing".
             live_pids = _cpu_scan_last_pids or {root_pid}
         for pid in list(proc_cache):
             if pid not in live_pids:
@@ -1609,7 +1603,7 @@ def _eta_str(phase_elapsed: float, weight_done: float, weight_total: float,
 
 # Calibration for the pre-throughput heuristic ETA (rough order-of-magnitude only —
 # real per-item throughput from _eta_seconds always takes over once available).
-# Anchored to observed Fillet Phase 8 batch wall-clock times against the full NT
+# Anchored to observed batch wall-clock times against the full NT
 # reference (~100 threads): garg_up_bac/_damage/_bac_euk/_bac_euk_damage samples
 # (~110-120 MB gzipped input each) took 29-32 min of align+classify once the shared
 # LAST DB already existed (~0.22-0.7 GB/hr observed; we use a conservative 0.12-0.6
@@ -1867,9 +1861,9 @@ def print_batch_header(
     # does NOT gate that. What it actually gates is a SEPARATE, secondary
     # Hamming-1 adapter-remnant filter applied to the post-trim FASTA
     # (preprocessing.py: `if adapter_check: filter_adapters_fasta(...)`) --
-    # matching cli.py's own --no-adapter-check help text. Confirmed 2026-07-21;
-    # the previous "auto-detect ... disabled" wording implied this flag turns
-    # primary trimming on/off, which it never has.
+    # matching cli.py's own --no-adapter-check help text. This flag never turns
+    # primary trimming on/off; "auto-detect ... disabled" wording elsewhere
+    # should not be read as implying otherwise.
     _kv_bool("Adapter trimming (primary)", True, default=True,
              yes="yes  (fastp, fixed Illumina adapter sequence, always runs)")
     _kv_bool("Adapter-remnant filter (secondary)", adapter_check, default=True,
@@ -1909,8 +1903,7 @@ def print_batch_header(
     _kv("Min ref sequence length", f"{min_ref_length} bp",
         raw=min_ref_length, default=300,
         note="short highly-conserved refs removed below this threshold")
-    # KNOWN GAP (2026-07-21 audit, not yet fixed in code -- flagging honestly
-    # rather than overclaiming): curate_extracted_fasta(filter_xr=True) -- the
+    # KNOWN LIMITATION: curate_extracted_fasta(filter_xr=True) -- the
     # step that actually strips XR_/XM_ predicted sequences -- is only called
     # in the non-chunked extraction path (metagenome.py). _build_one_chunk()
     # (builddb.py), used whenever chunked_db=True (the default), never calls
@@ -2070,8 +2063,7 @@ def print_lca_settings(config_path: Optional[str],
                        lca_overrides: Optional[Dict[str, Any]] = None) -> None:
     """Print a summary of RELIC-LCA classification settings before Phase 2.
 
-    Two distinct bugs were found and fixed here in a 2026-07-21 audit, both
-    now guarded against by design rules for every row added/edited below:
+    Every row added/edited below must follow two design rules:
 
     1. Note text must describe the CURRENT live value's actual effect, not a
        static description of what the field means in the abstract. A note
@@ -2084,19 +2076,15 @@ def print_lca_settings(config_path: Optional[str],
        Fillet's REAL effective default (`default_config()`, the same
        packaged TOML `load_config()` always starts from) -- not a
        hand-maintained Python literal that can silently drift out of sync.
-       Concretely: this function used to gate `cfg = load_config(config_path)`
-       behind `if config_path`, falling back to a bare `{}` when no --config
-       was passed -- but `load_config(None)` already correctly returns
-       `default_config()` (real classifier callers in cli.py call it
-       unconditionally), so the old code under-reported EVERY setting
-       whenever --config was omitted. Separately, min_bitscore=40.0/
-       min_pident=80.0 (and regional_prior=0.5) are simply Fillet's stock
-       packaged defaults from default_config.toml, not overrides -- but the
-       old hardcoded DEFAULTS/`_row(..., default=0, ...)` comparisons didn't
-       know that, so they showed a false ◀ "you changed this" marker on
-       every single run, even ones using zero custom TOML/CLI settings.
-       Confirmed live against Phase 11's Yukon config (phase10_config.toml
-       sets none of these three keys at all).
+       `load_config(None)` already correctly returns `default_config()` (real
+       classifier callers in cli.py call it unconditionally), so this
+       function must call `cfg = load_config(config_path)` unconditionally
+       rather than gating it behind `if config_path` -- gating it would
+       under-report every setting whenever --config is omitted. Separately,
+       min_bitscore=40.0/min_pident=80.0 (and regional_prior=0.5) are simply
+       Fillet's stock packaged defaults from default_config.toml, not
+       overrides, so the ◀ "you changed this" marker must not fire for them
+       on a run using zero custom TOML/CLI settings.
 
     All values printed here are read live from the SAME merge chain the real
     classifier uses (default_config() -> --config TOML -> CLI quick-override
@@ -2285,17 +2273,17 @@ def print_lca_settings(config_path: Optional[str],
         print(f"  {'Bitscore floor':<48}  <{bands['bitscore_floor']:g}→×{bands['bitscore_floor_factor']:.2f}, "
               f"else→×1.00")
         print(f"  (fixed calibration, not config-overridable -- see relic_lca.py's")
-        print(f"  RelicLCAClassifier._IDENTITY_QUALITY_BANDS docstring for the Phase 9")
+        print(f"  RelicLCAClassifier._IDENTITY_QUALITY_BANDS docstring for the")
         print(f"  benchmark data these bands were tuned against)")
 
-    # ── Assignment depth + damage-aware scoring (previously never shown) ──────
-    # Audit finding 2026-07-21: these [assignment]/[damage] config.toml settings
-    # govern how far down the tree RELIC-LCA descends and whether percent-identity
-    # is corrected for aDNA deamination -- they never appeared anywhere in this
-    # TUI before, even though damage_mode alone fundamentally changes how a
-    # damaged read's identity is scored. Sourced the same way as everything
-    # above: live cfg (post default_config()+TOML+CLI-override merge) vs. the
-    # real default_config() baseline for the ◀ marker.
+    # ── Assignment depth + damage-aware scoring ───────────────────────────────
+    # These [assignment]/[damage] config.toml settings govern how far down the
+    # tree RELIC-LCA descends and whether percent-identity is corrected for
+    # aDNA deamination -- damage_mode alone fundamentally changes how a damaged
+    # read's identity is scored, so both sections are surfaced here rather than
+    # omitted. Sourced the same way as everything above: live cfg (post
+    # default_config()+TOML+CLI-override merge) vs. the real default_config()
+    # baseline for the ◀ marker.
     assignment_cfg = cfg.get("assignment", {})
     base_assignment = base_cfg.get("assignment", {})
     damage_cfg = cfg.get("damage", {})
@@ -2608,10 +2596,9 @@ def print_batch_summary(
             # footer is already torn down by this point), and each of these two
             # calls streams the sample's full read_assignments.tsv -- one row per
             # READ, not per taxon, so a large sample (millions of reads) can take
-            # real minutes with zero visible output otherwise. Confirmed live in
-            # production (Phase 10, Yukon resume, 2026-07-15): looked identical to
-            # a genuine hang from the outside (no footer, no log line) even though
-            # the process was actively burning CPU the whole time.
+            # real minutes with zero visible output otherwise -- indistinguishable
+            # from a genuine hang from the outside (no footer, no log line) even
+            # though the process is actively burning CPU the whole time.
             print(f"  Computing read-fate summary [{_idx}/{len(samples)}]  {lib_id} ...", flush=True)
             try:
                 rank_by_sample[lib_id] = rank_distribution_from_tsv(tsv_path)
@@ -2976,9 +2963,9 @@ class LiveBatchDisplay:
         # if /dev/tty cannot be opened (CI, batch job, true non-TTY run).
         #
         # buffering=64KiB (rather than the default) is deliberate: Python opens a
-        # TTY path in text mode with line_buffering=True by default (confirmed via
-        # a real pty -- a plain `open(path, "w")` flushes on every embedded "\n",
-        # independent of any explicit .flush() call). A confirmed resize's
+        # TTY path in text mode with line_buffering=True by default -- a plain
+        # `open(path, "w")` flushes on every embedded "\n", independent of any
+        # explicit .flush() call. A confirmed resize's
         # just_resized handling in _draw_footer() writes a burst of escape
         # sequences that includes a `for _ in range(FOOTER_HEIGHT): write("\n")`
         # loop -- under line buffering, each of those newlines is its own flush,
@@ -2989,10 +2976,9 @@ class LiveBatchDisplay:
         # ordering guarantee between the two (the two-fd race already
         # acknowledged, narrowly, in the diagnostic-note-ordering comment further
         # down). Every one of those extra flush points is an extra window for a
-        # concurrent log line to land physically interleaved mid-burst -- live-
-        # reported (2026-07-22, quick monitor-switch reattaches) as an orphaned
-        # progress-bar fragment, detached from its own label, baked into the
-        # scrolled-back log with gaps around it. Forcing a real block buffer
+        # concurrent log line to land physically interleaved mid-burst, appearing
+        # as an orphaned progress-bar fragment, detached from its own label, baked
+        # into the scrolled-back log with gaps around it. Forcing a real block buffer
         # means the whole burst accumulates in userspace and reaches the kernel
         # in as few writes as this method's own explicit .flush() calls allow
         # (already present at every point content must actually become visible),
@@ -3051,20 +3037,20 @@ class LiveBatchDisplay:
         # nothing about elapsed real time, and _draw_footer() is also invoked
         # directly (not just from the ~2s-interval bg thread) from event-driven
         # call sites (sample_starting/sample_done/set_phase/...), which can fire
-        # in a rapid burst milliseconds apart. Live-reported (solo resize test,
-        # 2026-07-17): a SECOND resize in the same session left footer glyphs
-        # stuck in the plain scrolling region even though the first resize was
-        # clean -- consistent with acting on a just-read new size before the
-        # terminal/multiplexer (`screen` in particular does its own internal
-        # reflow) had actually finished repainting itself to match it, so our
-        # own absolute-cursor writes landed against geometry that was about to
-        # be stomped on by the terminal's own delayed catch-up repaint. Requiring
-        # a minimum elapsed time (_RESIZE_SETTLE_SEC), in addition to the tick
-        # count, before ever acting on a resize gives that repaint time to finish.
+        # in a rapid burst milliseconds apart. A second resize arriving before the
+        # terminal/multiplexer finishes repainting from the first one can leave
+        # footer glyphs stuck in the plain scrolling region even though the first
+        # resize was clean -- consistent with acting on a just-read new size before
+        # the terminal/multiplexer (`screen` in particular does its own internal
+        # reflow) has actually finished repainting itself to match it, so our own
+        # absolute-cursor writes land against geometry that is about to be stomped
+        # on by the terminal's own delayed catch-up repaint. Requiring a minimum
+        # elapsed time (_RESIZE_SETTLE_SEC), in addition to the tick count, before
+        # ever acting on a resize gives that repaint time to finish.
         self._pending_size_first_seen: float = 0.0
         # Scroll-region defense against rapid resize oscillation (see
         # _RESIZE_PROTECT_TICKS). A resize resets the terminal's DECSTBM scroll
-        # margins (xterm/screen -- and the pyte emulator in the repro harness -- all
+        # margins (xterm/screen -- and the pyte terminal emulator -- all
         # drop the region on resize); the debounced confirm path re-establishes it,
         # but during an oscillation that never confirms, the region would otherwise
         # stay dropped for the whole flap and log output would scroll the full
@@ -3089,9 +3075,8 @@ class LiveBatchDisplay:
         # there stale -- and since a raster top-to-bottom read of the screen sees
         # the smaller region's freshly-scrolled content ABOVE those stale leftover
         # rows, it looks exactly like log lines rendering out of chronological
-        # order (confirmed via the pyte repro harness's scenario_D_log_order.py:
-        # LOG lines from ticks after a shrink appeared, in screen/history order,
-        # before older LOG lines physically stuck below the new margin). Recorded
+        # order: LOG lines from ticks after a shrink appear, in screen/history
+        # order, before older LOG lines physically stuck below the new margin. Recorded
         # so _assert_protective_region() can blank precisely the newly-excluded
         # band on a further shrink, rather than leaving it stale.
         self._last_raw_size: Optional[Tuple[int, int]] = None
@@ -3350,22 +3335,21 @@ class LiveBatchDisplay:
         self._lock:`) for the duration of a caller-supplied block of related
         print() calls (e.g. a per-sample "Output:/Site:/..." header).
 
-        2026-07-21 finding: `_draw_footer()`'s resize-recovery path (a
-        confirmed resize genuinely scrolls FOOTER_HEIGHT blank lines to keep
-        old footer/log content safely in scrollback -- see its own docstring
-        for why it deliberately never erases by row number) writes via
-        self._tty_out, a SEPARATE file descriptor from the plain print()/
-        sys.stdout calls scattered through batch.py's main loop, with no OS-
-        level ordering guarantee between the two. If that scroll-push fires
-        on the background thread in between two of a caller's sequential
-        print() calls for one logical block, the pushed blank lines land
-        physically between them -- visually indistinguishable from "content
-        went missing" even though nothing was actually erased (confirmed via
-        code inspection: the real information IS still printed by the
-        following print() calls, just with blank lines spliced in before
-        them by the race). Wrapping a print block in this context manager
-        prevents that specific interleaving for that block, by holding the
-        exact lock _draw_footer() needs before it can run at all.
+        `_draw_footer()`'s resize-recovery path (a confirmed resize genuinely
+        scrolls FOOTER_HEIGHT blank lines to keep old footer/log content
+        safely in scrollback -- see its own docstring for why it deliberately
+        never erases by row number) writes via self._tty_out, a SEPARATE file
+        descriptor from the plain print()/sys.stdout calls scattered through
+        batch.py's main loop, with no OS-level ordering guarantee between the
+        two. If that scroll-push fires on the background thread in between
+        two of a caller's sequential print() calls for one logical block, the
+        pushed blank lines land physically between them -- visually
+        indistinguishable from "content went missing" even though nothing was
+        actually erased: the real information is still printed by the
+        following print() calls, just with blank lines spliced in before them
+        by the race. Wrapping a print block in this context manager prevents
+        that specific interleaving for that block, by holding the exact lock
+        _draw_footer() needs before it can run at all.
 
         Usage:
             with display.atomic_print():
@@ -3538,12 +3522,12 @@ class LiveBatchDisplay:
         below fail and this falls through to the hardcoded (100, 24) last resort,
         or (b) a probe DID succeed but returned a suspiciously tiny row count
         (< _MIN_SANE_ROWS). Case (a) happens for the entire lifetime of a `screen`
-        window that no client has ever attached to yet (confirmed live: /dev/tty
-        opens but its ioctl query raises EBADF with zero attached clients). Case
-        (b), also confirmed live: that SAME kind of unattached window can report a
-        real, successfully-read size that's just `screen`'s own small pre-attach
-        default (observed: 80x24, the classic VT100 default) rather than anything
-        a human is actually looking at. Trusting either as real geometry anchors
+        window that no client has ever attached to yet: /dev/tty opens but its
+        ioctl query raises EBADF with zero attached clients. Case (b): that SAME
+        kind of unattached window can report a real, successfully-read size
+        that's just `screen`'s own small pre-attach default (80x24, the classic
+        VT100 default) rather than anything a human is actually looking at.
+        Trusting either as real geometry anchors
         the scroll region at a tiny position -- and going from a ~16-row region to
         a much taller one in a single resize (once a real client finally attaches)
         was observed to lose entire lines of real log content outright, not just
@@ -3624,8 +3608,7 @@ class LiveBatchDisplay:
         (an earlier log line still mid-scroll-away, or the footer's frozen last-good
         frame) would otherwise sit there stale while a fresh, smaller region scrolls
         NEW content above it -- which reads, top-to-bottom, as later content
-        appearing before older content still stuck below (confirmed via the pyte
-        repro harness: scenario_D_log_order.py's LOG-sequence check). Blanking is
+        appearing before older content still stuck below. Blanking is
         limited to exactly that newly-excluded band, not the whole footer zone, so a
         flap that keeps re-confirming the SAME protective bottom causes no repeated
         churn here.
@@ -3717,9 +3700,9 @@ class LiveBatchDisplay:
         # `rows`/`scroll_bottom` math alone, which absolute rows are safe to wipe. A
         # confirmed resize is real (the debounce above already ruled out a bad
         # one-off read), but a REAL resize -- most commonly a client actually attaching
-        # through `screen` with its own terminal size, live-reported recurring even
-        # after the per-row-clear fix -- can still have genuine, wanted log content
-        # sitting in exactly the rows that math says are "old/new footer territory";
+        # through `screen` with its own terminal size -- can still have genuine,
+        # wanted log content sitting in exactly the rows that math says are
+        # "old/new footer territory";
         # erasing by row number can't tell that content apart from stale footer glyphs.
         # Instead, mirror _setup_scroll_region()'s startup technique: drop the region,
         # park at the bottom of the (real, current) full screen, and push FOOTER_HEIGHT
@@ -3747,15 +3730,14 @@ class LiveBatchDisplay:
         # those row numbers were computed for. If it's physically SHORTER, the
         # write lands clamped onto the real last row, corrupting live log content
         # that a subsequent "\n" then scrolls permanently into scrollback -- the
-        # "footer glyphs baked into the log" defect Tyler reported after switching
+        # "footer glyphs baked into the log" defect that surfaces after switching
         # monitors back-to-back. If it's physically TALLER, the footer paints into
         # rows that sit ABOVE the (still stale, too-low) DECSTBM boundary but BELOW
         # what the terminal/multiplexer will treat as log-writable territory once a
         # resize eventually confirms (to this or a later size) or the screen
-        # re-shrinks -- confirmed via a repro harness (pyte-driven scroll-region
-        # emulation) to bake the same stray footer rows into scrollback several
-        # ticks later, even though the paint itself was in-bounds at the moment it
-        # happened. Skipping the paint entirely for the whole pending window (a
+        # re-shrinks: this bakes the same stray footer rows into scrollback
+        # several ticks later, even though the paint itself was in-bounds at the
+        # moment it happened. Skipping the paint entirely for the whole pending window (a
         # briefly-frozen footer frame) is harmless; either failure mode above is
         # not. Once the debounce confirms (just_resized True) or the physical size
         # reverts to the last-committed one (size_changed False), painting resumes.
@@ -3767,8 +3749,8 @@ class LiveBatchDisplay:
         # never run for the entire flap. With no region in force, ordinary log
         # output scrolls the FULL physical screen and can drag footer content that
         # is still resident on screen (from a paint at an earlier, valid geometry)
-        # up into scrollback -- the exact residual "ghost footer" leak that survived
-        # the paint-skip guard alone (repro Scenario C). So once instability is
+        # up into scrollback -- the exact residual "ghost footer" leak that survives
+        # the paint-skip guard alone. So once instability is
         # SUSTAINED (>= _RESIZE_PROTECT_TICKS consecutive deviating ticks -- enough
         # to rule out a single flaky ioctl read, which reverts after one tick and is
         # still ignored here), re-assert a defensive scroll region clamped to fit
@@ -3817,16 +3799,16 @@ class LiveBatchDisplay:
             # built to Fillet's width assumption can render narrower than that on
             # an affected terminal/multiplexer, AND can desync that terminal's own
             # notion of "how wide is this line" (used to interpret \033[2K) after
-            # enough ticks of drift. (Checked whether `pyte` reproduces this
-            # directly: it does not -- pyte's Screen.draw() is itself wcwidth-aware
-            # and advances the cursor by 2 columns for these glyphs exactly as
-            # Fillet assumes, so a single-buffer, standards-compliant emulator
-            # can't stand in for the specific incomplete-UTF-8-handling bug
-            # `_WAVE_DISABLED` documents for GNU screen; that bug is a property of
-            # the external multiplexer, not something reproducible here.) Either
-            # failure means \033[2K can fall short of the terminal's real right edge,
-            # leaving an OLDER (wider) frame's glyphs sitting past wherever that
-            # erase actually reached -- live-reported as stale bird/fish/wave
+            # enough ticks of drift. `pyte` does not reproduce this directly --
+            # pyte's Screen.draw() is itself wcwidth-aware and advances the cursor
+            # by 2 columns for these glyphs exactly as Fillet assumes, so a
+            # single-buffer, standards-compliant emulator can't stand in for the
+            # specific incomplete-UTF-8-handling bug `_WAVE_DISABLED` documents for
+            # GNU screen; that bug is a property of the external multiplexer, not
+            # something reproducible in a standards-compliant terminal emulator.
+            # Either failure means \033[2K can fall short of the terminal's real
+            # right edge, leaving an OLDER (wider) frame's glyphs sitting past
+            # wherever that erase actually reached -- stale bird/fish/wave
             # decoration surviving past the new, narrower width after a shrink.
             # A literal run of space CHARACTERS, sized to the wider of the old/new
             # committed width and written with autowrap disabled (so an over-wide
@@ -3860,8 +3842,7 @@ class LiveBatchDisplay:
             self._tty_out.write(f"\033[{rows};1H")
             for _ in range(FOOTER_HEIGHT):
                 self._tty_out.write("\n")
-            # Belt-and-suspenders, added after the row-based clear above still let
-            # footer content leak through: `screen` itself can reflow/rewrap already-
+            # Belt-and-suspenders: `screen` itself can reflow/rewrap already-
             # committed rows during certain resizes, which happens before this tick
             # ever runs -- no ordering of clear-then-scroll on our side can fully
             # anticipate where content already landed as a result. Blanking the NEW
@@ -3882,14 +3863,11 @@ class LiveBatchDisplay:
             # dedicated `open("/dev/tty", ...)`, opened regardless of whether
             # --log-file is active -- see __init__), so the OS gives no
             # ordering guarantee between writes issued on one channel vs. the
-            # other. Previously this note printed FIRST, immediately followed
-            # by this entire burst of raw ANSI geometry writes on the OTHER
-            # channel above -- if those buffered tty_out bytes reached the
-            # terminal before the print's own (separately-scheduled) stdout
-            # write did, or vice versa mid-write, the two could visually
-            # splice together on screen (live-reported: a malformed size
-            # string with a stray row/column fragment from the footer's own
-            # concurrent redraw spliced into it). Flushing self._tty_out here
+            # other. Printing this note before, or interleaved with, this entire
+            # burst of raw ANSI geometry writes on the OTHER channel risks the
+            # two visually splicing together on screen: a malformed size string
+            # with a stray row/column fragment from the footer's own concurrent
+            # redraw spliced into it. Flushing self._tty_out here
             # ensures every geometry byte above has actually left the process
             # before the note is written at all, and firing the note only
             # once the NEW region is fully settled (rather than mid-transition)

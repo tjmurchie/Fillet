@@ -35,7 +35,7 @@ reduction would cause.
 
 _TAS = Lineage Recall − Lineage Divergence ∈ [−1, +1]. † HoLi over-classifies by 2.5×._
 
-_Benchmark note: Results from Fillet v0.9 beta testing on gargammel-simulated aDNA datasets. Simulation design and ground-truth taxa are derived from scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted independently of that study._
+_Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation design and ground-truth taxa are derived from scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted independently of that study._
 
 ---
 
@@ -427,9 +427,8 @@ plausibility table built and cached from its own site, rather than one shared
 
 ### Stage 12 — Composite authenticity score and authentication tiers
 
-All per-taxon metrics are combined into a single **composite authenticity score** ∈ [0, 1]
-(Phase 2 weights, calibrated 2026-06-30 against the `garg_up_bac_euk_damage` benchmark;
-AUROC 0.54 → 0.71 for TP/FP separation):
+All per-taxon metrics are combined into a single **composite authenticity score** ∈ [0, 1],
+calibrated against a benchmark achieving an AUROC of 0.71 for true/false-positive separation:
 
 ```
 composite = 0.04 × posterior_ok        (mean_posterior, clamped 0-1)

@@ -108,12 +108,10 @@ def expand_bbox(
     Beringia/western-Alaska-to-eastern-Siberia site -- see ``_lon_center()``'s docstring;
     also produced by ``point_to_bbox()`` for a --point site close enough to the dateline).
     A naive ``(min_lon + max_lon) / 2`` center and a plain ``max(-180, ...)``/
-    ``min(180, ...)`` clamp both silently corrupt a wraparound box (confirmed directly,
-    2026-08-02: the fix was needed after point_to_bbox() started producing real
-    wraparound boxes and this function's un-fixed clamping discarded half of them) --
-    this uses ``_lon_center()`` for the true midpoint and re-derives the wraparound
-    convention on the OUTPUT box too, since expanding a box that already straddles the
-    dateline (or expanding one far enough that it newly does) both need the same handling.
+    ``min(180, ...)`` clamp both silently corrupt a wraparound box -- this uses
+    ``_lon_center()`` for the true midpoint and re-derives the wraparound convention on
+    the OUTPUT box too, since expanding a box that already straddles the dateline (or
+    expanding one far enough that it newly does) both need the same handling.
     """
     min_lon, min_lat, max_lon, max_lat = bbox
     cx = _lon_center(min_lon, max_lon)
@@ -141,11 +139,11 @@ def expand_bbox(
 # FILLET_MANUAL.md's "Ecological plausibility" section for the full explanation of when
 # to use which.
 #
-# Deliberately generous (2026-08-03, Tyler's explicit direction): palaeo/occurrence
-# databases have a real, well-documented sampling-density bias of their own (an
-# underrepresented region isn't the same as a genuinely absent species -- the exact
-# concern Phase 5's coverage-density safeguard exists to catch at the OTHER end of this
-# system) -- an overly tight radius risks reading "we don't have GBIF/palaeo records
+# Deliberately generous: palaeo/occurrence databases have a real, well-documented
+# sampling-density bias of their own (an underrepresented region isn't the same as a
+# genuinely absent species -- the exact concern the coverage-density safeguard exists to
+# catch at the OTHER end of this system) -- an overly tight radius risks reading "we
+# don't have GBIF/palaeo records
 # from the next valley over" as "this species wasn't there," when it may simply reflect
 # where past fieldwork/sequencing effort happened to concentrate. Even an exact
 # GPS-logged excavation point still only pins down where the SAMPLE was found, not the
@@ -344,8 +342,8 @@ class PlausibilityConfig:
         Directory for GBIF/palaeo caching.  Defaults to ``~/.cache/fillet/plausibility``.
     plausible_weight:
         Weight assigned to taxa confirmed at Tier 1 (native, age-scaled bbox).
-        Default 1.25 (modest positive prior), unchanged from pre-Phase-2
-        behaviour.  Applies via ``--regional-prior-weight``.
+        Default 1.25 (modest positive prior).  Applies via
+        ``--regional-prior-weight``.
     tier2_scale_multiplier:
         Additional multiplier (on top of the age-based scale) for Tier 2's
         "regional buffer" bbox.  Default 2.5.
@@ -363,15 +361,14 @@ class PlausibilityConfig:
         in an implausible category.  Not currently used (unlisted taxa return 1.0
         from relic_lca), but reserved for future implausible-list support.
     include_builtin_db:
-        Query Fillet's bundled offline Quaternary palaeo database (Part 1 of
-        ``~/.claude/plans/built-in-palaeo-database.md``) as an additional source.
-        Used as (1) an automatic fallback whenever FlyGuide/live network queries
-        fail or ``flyguide_dir`` can't be found, and (2) an always-on supplement
-        merged with live results at the same geographic tier (``setdefault`` --
-        live-query results always win when both a live and a built-in record
-        exist for the same taxon, since the built-in DB is the fallback, not the
-        primary source). True by default -- this is the literal "always have
-        that fallback" requirement the plan was built around.
+        Query Fillet's bundled offline Quaternary palaeo database as an
+        additional source. Used as (1) an automatic fallback whenever
+        FlyGuide/live network queries fail or ``flyguide_dir`` can't be
+        found, and (2) an always-on supplement merged with live results at
+        the same geographic tier (``setdefault`` -- live-query results
+        always win when both a live and a built-in record exist for the same
+        taxon, since the built-in DB is the fallback, not the primary
+        source). True by default, so a fallback source is always available.
     builtin_db_path:
         Path to the bundled palaeo database SQLite file. Defaults to looking up
         ``FILLET_PALAEO_DB`` environment variable, then a packaged
@@ -403,7 +400,7 @@ class PlausibilityConfig:
 def _default_builtin_db_path() -> Path:
     """Packaged location for the bundled palaeo database -- same pattern as
     ``default_config.toml``'s packaged location in ``config.py``. A missing file
-    here is expected and normal until Phase G (packaging) actually ships one."""
+    here is expected and normal until a packaged build actually ships one."""
     return Path(__file__).resolve().parent / "data" / "palaeo_db" / "builtin_palaeo.sqlite"
 
 
@@ -435,13 +432,12 @@ def _query_builtin_db(
     DIFFERENT tiers (e.g. the same species present in both PHYLACINE and PBDB, one
     matching only the broad tier and the other matching native) -- a real, common case
     given the built-in DB merges 6 independent sources. A naive per-record
-    ``all_taxa.setdefault()`` (as this function did before a 2026-08-02 adversarial-
-    review fix) is order-dependent: whichever record happens to come first in
-    ``read_builtin_palaeo_db()``'s result order wins, regardless of which is actually
-    the best tier -- confirmed via direct repro to silently flip a real taxon's weight
-    (0.55 vs 1.25) purely based on SQLite row order, with no test coverage at all for
-    the multiple-records-same-taxon case. Fixed by first finding each taxon's own BEST
-    tier across ALL of its built-in-DB records, then merging exactly once per taxon --
+    ``all_taxa.setdefault()`` would be order-dependent: whichever record happens to come
+    first in ``read_builtin_palaeo_db()``'s result order wins, regardless of which is
+    actually the best tier -- silently flipping a real taxon's weight (0.55 vs 1.25)
+    purely based on SQLite row order, with no protection for the
+    multiple-records-same-taxon case. Instead, this first finds each taxon's own BEST
+    tier across ALL of its built-in-DB records, then merges exactly once per taxon --
     order-independent by construction, and still never overriding a live-query result
     (the final merge still uses ``setdefault`` against the ``all_taxa`` dict the live
     queries already populated).
@@ -541,21 +537,20 @@ _GBIF_GROUP_ALIASES: Dict[str, str] = {
 }
 
 # Finer-than-kingdom groups relic_lca.py's _eco_coverage_sufficient() actually
-# discriminates on (mirrors _ECO_GROUP_DETECT_ORDER there exactly). Confirmed
-# via adversarial review (2026-08-02) that under the CLI's own default
-# (--taxa animals plants, also FILLET_MANUAL.md's own recommended example)
-# group_density only ever gets an "animals" entry -- every finer group's
-# lookup falls back to that single kingdom-wide bucket via
+# discriminates on (mirrors _ECO_GROUP_DETECT_ORDER there exactly). Under the
+# CLI's own default (--taxa animals plants, also FILLET_MANUAL.md's own
+# recommended example), group_density only ever gets an "animals" entry --
+# every finer group's lookup falls back to that single kingdom-wide bucket via
 # _ECO_GROUP_FALLBACK_CHAIN, which (being a whole-kingdom query) clears the
 # calibrated species/occurrence bar in virtually any region with terrestrial
-# life at all. That silently defeats the coverage-density safeguard's entire
-# purpose for exactly the case it exists to catch (a genuinely thin group,
-# e.g. fish/reptiles/amphibians in a Yukon-like region, wrongly reading as
-# "well covered" because mammals+birds+everything-else in Animalia together
-# clear the bar). Fixed below: whenever "animals" is queried, also issue
-# density-ONLY queries (not added to all_taxa/the output TSV -- animals
-# already covers all of them, re-adding would just be redundant) for each of
-# these finer groups not already explicitly requested, at tier 1 only.
+# life at all. That would silently defeat the coverage-density safeguard's
+# entire purpose for exactly the case it exists to catch (a genuinely thin
+# group, e.g. fish/reptiles/amphibians in a Yukon-like region, wrongly reading
+# as "well covered" because mammals+birds+everything-else in Animalia together
+# clear the bar). Below, whenever "animals" is queried, also issue density-ONLY
+# queries (not added to all_taxa/the output TSV -- animals already covers all
+# of them, re-adding would just be redundant) for each of these finer groups
+# not already explicitly requested, at tier 1 only.
 _ECO_DENSITY_BREAKDOWN_GROUPS: Tuple[str, ...] = (
     "mammals", "birds", "fish", "amphibians", "insects", "reptiles",
 )
@@ -617,11 +612,10 @@ def _run_gbif_query(
     gbif_query.py itself has no wraparound awareness -- it passes bbox straight
     through to GBIF's decimalLongitude API parameter as a plain "min,max" range,
     which silently matches ZERO records when min > max (not an error, just an
-    empty result) -- confirmed live via a real adversarial-review repro
-    (2026-08-02) against a real Beringia-style point. Fixed by splitting a
-    wraparound bbox into two ordinary (non-wrapping) queries -- [min_lon, 180]
-    and [-180, max_lon] -- and merging their results, rather than teaching
-    gbif_query.py (a separate TackleBox/FlyGuide script) about this convention."""
+    empty result). This splits a wraparound bbox into two ordinary
+    (non-wrapping) queries -- [min_lon, 180] and [-180, max_lon] -- and merges
+    their results, rather than teaching gbif_query.py (a separate
+    TackleBox/FlyGuide script) about this convention."""
     gbif_taxon = _GBIF_GROUP_ALIASES.get(taxon.lower(), taxon)
 
     if bbox[0] > bbox[2]:
@@ -679,18 +673,17 @@ def _run_palaeo_query(
 
     flyguide_palaeo_sources.py queries MULTIPLE independent palaeo sources
     (Neotoma, PBDB) and merges whichever succeed -- one source failing is
-    handled internally as a WARNING, not fatal. Confirmed live during Phase 2
-    tier validation: a Tier 3 ("broad", continental-scale) query against the
-    "global" region had Neotoma's own API return HTTP 500 for the resulting
-    huge bbox polygon (a genuine Neotoma-side scale limitation, not a
-    FlyGuide or Fillet bug -- confirmed via the underlying NeotomaError
-    traceback), while PBDB alone still returned 2,799 real taxa in the merged
+    handled internally as a WARNING, not fatal. A Tier 3 ("broad",
+    continental-scale) query against the "global" region can hit Neotoma's
+    own API returning HTTP 500 for the resulting huge bbox polygon (a genuine
+    Neotoma-side scale limitation, not a FlyGuide or Fillet bug), while PBDB
+    alone can still return a large, usable set of real taxa in the merged
     CSV. flyguide_palaeo_sources.py's own exit code of 1 only signals "not
     every source succeeded" -- treating any non-zero exit as total failure
-    (the original behavior here) silently discarded that perfectly good
-    partial result, at exactly the tier (broad/continental) most likely to
-    hit this kind of backend scale limit in the first place. Now checks for a
-    real, non-empty merged output file before giving up.
+    would silently discard a perfectly good partial result, at exactly the
+    tier (broad/continental) most likely to hit this kind of backend scale
+    limit in the first place. This checks for a real, non-empty merged
+    output file before giving up.
     """
     cmd = [
         sys.executable,
@@ -804,8 +797,8 @@ def generate_plausibility(
 
     scale, period, period_label = _age_params(cfg.age_years)
 
-    # Tier 1 (native) is exactly today's pre-Phase-2 bbox/scale -- a taxon
-    # confirmed here sees no change in weight at all.
+    # Tier 1 (native) is exactly the original single-bbox/scale behavior --
+    # a taxon confirmed here sees no change in weight at all.
     tier_scales = (scale, scale * cfg.tier2_scale_multiplier, scale * cfg.tier3_scale_multiplier)
     tier_weights = (cfg.plausible_weight, cfg.tier2_weight, cfg.tier3_weight)
     tier_bboxes = [expand_bbox(cfg.bbox, s) for s in tier_scales]
@@ -832,11 +825,11 @@ def generate_plausibility(
 
     fg_dir = _find_flyguide_dir(cfg)
     if fg_dir is None:
-        # Part 1 of the built-in-palaeo-database plan: this used to write an empty TSV
-        # and return here unconditionally -- the "no fallback if FlyGuide/network is
-        # unavailable" gap the plan was built to close. Now falls through to the
-        # include_builtin_db query below instead of returning early; only actually
-        # writes an empty TSV if that also finds nothing (or is disabled).
+        # Falls through to the include_builtin_db query below instead of
+        # returning early with an empty TSV, so a missing FlyGuide install or
+        # network outage doesn't silently disable ecological plausibility
+        # entirely -- only actually writes an empty TSV if the built-in DB
+        # also finds nothing (or is disabled).
         log.warning(
             "FlyGuide not found — set FLYGUIDE_DIR or pass flyguide_dir=. "
             "Falling back to the bundled offline palaeo database only "
@@ -848,17 +841,16 @@ def generate_plausibility(
 
     taxa_groups = cfg.taxa_groups or ["animals", "plants"]
     all_taxa: Dict[str, Dict[str, str]] = {}
-    # Phase 5 (taxonomic-group sampling-density safeguard): per-group coverage
-    # density at the NATIVE (tier 1) scale -- "how much does GBIF actually know
-    # about this kind of organism in this specific site's region," reusing the
-    # gbif_occurrence_count field gbif_query.py already returns per species
-    # (confirmed present, just never read downstream before this). Computed at
-    # tier 1 only (not the broader tiers) since that's the geographic scope
-    # the density question is actually about -- a thin native-tier query is
-    # the real "this group is undersampled HERE" signal; a thin broad-tier
-    # query is just expected (broad tiers exist to catch rare matches, not to
-    # be dense). See relic_lca.py's _eco_coverage_sufficient() for how this
-    # feeds into eco_checked.
+    # Taxonomic-group sampling-density safeguard: per-group coverage density
+    # at the NATIVE (tier 1) scale -- "how much does GBIF actually know about
+    # this kind of organism in this specific site's region," reusing the
+    # gbif_occurrence_count field gbif_query.py already returns per species.
+    # Computed at tier 1 only (not the broader tiers) since that's the
+    # geographic scope the density question is actually about -- a thin
+    # native-tier query is the real "this group is undersampled HERE" signal;
+    # a thin broad-tier query is just expected (broad tiers exist to catch
+    # rare matches, not to be dense). See relic_lca.py's
+    # _eco_coverage_sufficient() for how this feeds into eco_checked.
     group_density: Dict[str, Dict[str, float]] = {}
 
     if fg_dir is not None:
@@ -1099,10 +1091,10 @@ def _write_tsv(
 
 
 def _coverage_density_path(plausibility_tsv_path: str | Path) -> Path:
-    """Companion file path for a given plausibility.tsv output path -- Phase 5's
+    """Companion file path for a given plausibility.tsv output path -- holds the
     per-taxonomic-group coverage-density scores. A small companion file (not a
     header block in the main TSV) so read_regional_taxa()/the main TSV format
-    stay completely unchanged for anything not aware of Phase 5."""
+    stay completely unchanged for callers that don't use coverage-density data."""
     p = Path(plausibility_tsv_path)
     return p.with_name(p.stem + ".coverage_density.tsv")
 
@@ -1120,8 +1112,8 @@ def _write_coverage_density(path: Path, group_density: Dict[str, Dict[str, float
 def read_coverage_density(path: str | Path) -> Dict[str, Dict[str, float]]:
     """Read a coverage-density companion file written by generate_plausibility().
 
-    Returns {} if the file doesn't exist (older plausibility.tsv generated
-    before Phase 5, or a run with no --regional-taxa at all) -- callers must
+    Returns {} if the file doesn't exist (an older plausibility.tsv without a
+    companion file, or a run with no --regional-taxa at all) -- callers must
     treat an empty/missing result as "no density data available", NOT as
     "every group is insufficiently covered". See
     relic_lca._eco_coverage_sufficient()'s docstring for why the absence of

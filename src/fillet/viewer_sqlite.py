@@ -39,11 +39,11 @@ from .relic_lca import ReadAssignment, TaxonSummary, compute_damage_pattern
 from .taxonomy import Taxonomy
 from .viewer import _blank_metrics, build_viewer_payload
 
-# Bumped 2026-07-15 (v4->v5): simulation_summary gained the n_TP_conservative
-# column. Written but not itself enforced as a hard gate on open -- see
-# ViewerDB.schema_version()/the defensive column-read in simulation_summary()
-# below, which is the actual fix for "opening an older .fillet file with code
-# that expects a newer column" (project_pending_decisions.md item 10).
+# v5: simulation_summary gained the n_TP_conservative column. Written but not
+# itself enforced as a hard gate on open -- see ViewerDB.schema_version()/the
+# defensive column-read in simulation_summary() below, so opening an older
+# .fillet file with code that expects a newer column degrades gracefully
+# instead of failing.
 SCHEMA_VERSION = 5
 
 
@@ -72,7 +72,7 @@ def _nodes_dmp_mtime_iso(nodes_dmp_path: Optional[str | Path]) -> Optional[str]:
 # ── zip-container helpers ─────────────────────────────────────────────────────
 # A .fillet file may be either:
 #   1. A raw SQLite file (legacy / default for v0.x)
-#   2. A zip archive containing `database.db` + `metadata.json` (Phase B, v1.0+)
+#   2. A zip archive containing `database.db` + `metadata.json` (v1.0+)
 # Magic-byte detection lets us handle both transparently.
 
 _ZIP_MAGIC = b"PK\x03\x04"
@@ -291,7 +291,7 @@ def write_simulation_results_to_db(
 
 
 def write_simulation_metadata_to_db(db_path: str | Path, metadata: Dict[str, str]) -> None:
-    """Retrofit Phase F simulation-variable metadata (damage/fragment-length
+    """Retrofit simulation-variable metadata (damage/fragment-length
     params, age, free-form notes -- see simulation.py's
     SIMULATION_METADATA_FIELDS/parse_simulation_metadata_file()) into an
     EXISTING .fillet database's meta table, the same key (`simulation_metadata_json`)
@@ -340,7 +340,7 @@ def write_viewer_sqlite(
     when a node is selected.
 
     Args:
-        zip_container: If True, write as a zip archive (.fillet Phase B format)
+        zip_container: If True, write as a zip archive (.fillet zip-container format)
             containing ``database.db`` + ``metadata.json``.  The resulting file
             is readable by ViewerDB and ``fillet decompress``.  Defaults to False
             (raw SQLite) for backward compatibility; will default to True in v1.0.
@@ -580,10 +580,9 @@ def write_viewer_sqlite(
             # the upstream and-expression short-circuits on an empty collection)
             "direct_conflicted_fraction": float(getattr(s, "direct_conflicted_fraction", 0.0)),
             "eco_support": bool(getattr(s, "eco_support", False)),
-            # Graduated plausibility-gate fields (Phase 4 of the graduated-plausibility
-            # plan) -- previously computed on every TaxonSummary row but never persisted
-            # here at all, so the GUI's eco badge could only ever show binary
-            # eco_support, never the graduated weight/flag from either gate.
+            # Graduated plausibility-gate fields -- computed on every TaxonSummary row;
+            # persisted here so the GUI's eco badge can show the graduated weight/flag
+            # from either gate, not just binary eco_support.
             "eco_implausibility_weight": getattr(s, "eco_implausibility_weight", 1.0),
             "eco_implausibility_flag": bool(getattr(s, "eco_implausibility_flag", False)),
             "organelle_gap_weight": getattr(s, "organelle_gap_weight", 1.0),
@@ -1082,7 +1081,7 @@ class ViewerDB:
         return [r[0] for r in self.con.execute("SELECT DISTINCT sample_id FROM simulation_summary")]
 
     def simulation_metadata(self) -> Dict[str, str]:
-        """Phase F: optional descriptive context for a simulated run (damage/
+        """Optional descriptive context for a simulated run (damage/
         fragment-length params, age, free-form notes -- see simulation.py's
         SIMULATION_METADATA_FIELDS/parse_simulation_metadata_file()). {} if
         no --simulation-metadata was ever supplied for this .fillet file.
@@ -1659,7 +1658,7 @@ class ViewerDB:
             for f in str(r["flags"] or "").split(";"):
                 if f:
                     flags.setdefault(tid, set()).add(f)
-        # Attach --simulation grading (Phase E) to each taxon's metrics dict, the
+        # Attach --simulation grading to each taxon's metrics dict, the
         # same way every other cross-sample aggregate field above already gets
         # attached -- tree_graphics.py's colour-by-simulation-truth mode and any
         # simulation panels read it straight off the node like everything else.
@@ -1676,7 +1675,7 @@ class ViewerDB:
         # rolling the category up the lineage, the displayed node never receives
         # a category, `node.simulation_category` stays None, and "Simulation
         # truth" colouring renders it grey even though the run has valid
-        # ground-truth data (2026-07-23 bug). Roll counts up each true taxon's
+        # ground-truth data. Roll counts up each true taxon's
         # own ancestor chain and re-derive the dominant category / recall /
         # divergence / mean_tas at EVERY ancestor level, so whichever rank a
         # taxon actually gets displayed at, it carries a real category.
@@ -1716,10 +1715,10 @@ class ViewerDB:
             # near_TP read by construction (near_TP means true and called
             # share a genus), so we don't need the called taxon at all --
             # only where genus/family-order-class-tier ranks first occur in
-            # the true taxon's own lineage chain (2026-07-24 fix; previously
-            # this rollup let a phylum-rank ancestor like "Chordata" or a
-            # subfamily like "Bovinae" show as near_TP/FP_moderate even
-            # though every such read is trivially resolved at that rank).
+            # the true taxon's own lineage chain -- letting a phylum-rank
+            # ancestor like "Chordata" or a subfamily like "Bovinae" show as
+            # near_TP/FP_moderate would be wrong, since every such read is
+            # trivially resolved at that rank.
             from .simulation import _NEAR_TP_RANKS, _MODERATE_RANKS
 
             ancestor_totals: Dict[str, Dict[str, float]] = {}
@@ -2590,9 +2589,8 @@ def write_plausibility_audit(
     db_path: str | Path,
     rows: "List[Dict[str, Any]]",
 ) -> None:
-    """Store the full ecological-plausibility audit trail (Phase 4 of the
-    graduated-plausibility plan): one row per taxon whose organelle_gap_flag/
-    eco_implausibility_flag fired, as produced by
+    """Store the full ecological-plausibility audit trail: one row per taxon
+    whose organelle_gap_flag/eco_implausibility_flag fired, as produced by
     relic_lca.summarize_assignments()'s plausibility_audit_log parameter --
     regardless of whether the corresponding enable_* gate actually multiplied
     composite_authenticity, and regardless of whether the taxon survives any

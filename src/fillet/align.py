@@ -184,17 +184,17 @@ def run_chunked_alignment(
     # and the per-chunk "running chunk N/M"/"already done" announcements are
     # pure duplicated noise here -- suppressed even though verbose=True.
     live_display_active: bool = False,
-    # 2026-07-21: chunk-level detail (elapsed/pct/ETA) now goes to the LIVE
-    # FOOTER on every chunk via this callback (LiveBatchDisplay.sample_stage,
-    # the same hook batch.py's _bench_stage_cb already wires up) rather than
-    # only to the scrolling "finished chunk" print below -- a 200-sample batch
-    # with many chunks each would otherwise flood the log with one line per
-    # chunk. The scrolling print itself is now sparse (see
-    # _is_milestone_chunk): first, last, and ~quarter-boundaries only, so a
-    # plain (non-footer) log/terminal still gets periodic checkpoints without
-    # per-chunk spam. stage_callback's own footer update is silent in live-TTY
-    # mode (LiveBatchDisplay.sample_stage only prints when NOT a real tty), so
-    # calling it every chunk costs nothing extra there.
+    # Chunk-level detail (elapsed/pct/ETA) goes to the LIVE FOOTER on every
+    # chunk via this callback (LiveBatchDisplay.sample_stage, the same hook
+    # batch.py's _bench_stage_cb wires up) rather than only to the scrolling
+    # "finished chunk" print below -- a 200-sample batch with many chunks each
+    # would otherwise flood the log with one line per chunk. The scrolling
+    # print itself stays sparse (see _is_milestone_chunk): first, last, and
+    # ~quarter-boundaries only, so a plain (non-footer) log/terminal still
+    # gets periodic checkpoints without per-chunk spam. stage_callback's own
+    # footer update is silent in live-TTY mode (LiveBatchDisplay.sample_stage
+    # only prints when NOT a real tty), so calling it every chunk costs
+    # nothing extra there.
     stage_callback: Optional[Any] = None,
 ) -> AlignResult:
     """Run BLAST or LAST in restartable chunks with progress/ETA.

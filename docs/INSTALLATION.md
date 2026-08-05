@@ -1,8 +1,6 @@
 # Fillet Installation Guide
 
-**Package**: `fillet` v0.9.0 (corrected 2026-07-11 — an earlier version of this doc said
-`tacklebox-fillet v0.7.0-alpha`, which matches neither the real package name nor the
-current version reported by `fillet --version`; see `pyproject.toml`)  
+**Package**: `fillet` v0.9.0 (see `pyproject.toml`)  
 **Python**: 3.10+ (3.11 recommended)  
 **Platforms**: 64-bit Linux, macOS (Linux strongly recommended for full tool support)
 
@@ -291,7 +289,7 @@ fillet metagenome \
 fillet gui results/sample01/Libraries/sample01.fillet
 ```
 
-(Corrected 2026-07-11 — an earlier version of this example used `--query reads.fastq.gz` for raw FASTQ input, but `--query` actually expects an already-preprocessed FASTA and skips Stage 0 entirely; raw paired FASTQ needs `--fastq-r1`/`--fastq-r2`, shown above. It also used three flags that don't exist — `--screener-db`, and a single `--taxonomy` directory flag — and pointed the GUI at a bare `viewer.sqlite` path, the pre-v0.9 legacy layout, rather than the current `Libraries/{sample_id}.fillet` path.)
+Note: `--query` expects an already-preprocessed FASTA and skips preprocessing entirely — for raw paired FASTQ input, use `--fastq-r1`/`--fastq-r2` as shown above.
 
 Key flags:
 

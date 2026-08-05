@@ -1,15 +1,14 @@
 """Built-in, offline Quaternary palaeo-organism database for Fillet.
 
-Part 1 of the built-in-palaeo-database plan (``~/.claude/plans/built-in-palaeo-database.md``):
-a permanent, bundled fallback data source for ``plausibility.py``'s ``generate_plausibility()``
+A permanent, bundled fallback data source for ``plausibility.py``'s ``generate_plausibility()``
 pipeline, so ecological-plausibility scoring works even with no network access to
 FlyGuide/GBIF/Neotoma/PBDB, and is never solely dependent on those being reachable.
 
 This module intentionally does NOT duplicate ``plausibility.py``'s live-query/tiering logic --
 it only defines the common on-disk schema (``PalaeoRecord``), the ICS chronostratigraphy
 epoch-bucket classifier, and the SQLite reader/writer for the bundled database file. Wiring
-this into ``generate_plausibility()`` as a new backend is a separate, later step (Phase C of
-the plan) once real source extracts exist.
+this into ``generate_plausibility()`` as a new backend is a separate step, done once real
+source extracts exist.
 
 Two record types are stored, reflecting a real distinction found across the source landscape:
 
@@ -18,8 +17,7 @@ Two record types are stored, reflecting a real distinction found across the sour
 - ``"species_region_list"``: coarser species x country/region presence-or-extinction status
   with a broad date range, not a point (PHYLACINE range polygons, AVOTREX, Sandom et al. 2014's
   Table S1) -- still real, citable evidence, valuable especially where no occurrence-point
-  source exists at all (e.g. most of Africa and South America, per the 2026-07-31 literature
-  survey).
+  source exists at all (e.g. most of Africa and South America).
 
 Age bracketing (ICS-ratified chronostratigraphy, ``epoch_bucket()`` below) is always computed
 as a FALLBACK alongside any finer ``age_min``/``age_max`` a source provides -- never a
@@ -68,7 +66,7 @@ def epoch_bucket(age_ybp: Optional[float]) -> Optional[str]:
     Returns ``None`` for an age outside the Quaternary (>2.58 Ma or negative/future), or when
     *age_ybp* itself is ``None`` -- callers should treat a ``None`` bucket as "unknown period",
     never as evidence of implausibility (the same permissive-on-missing-data principle used
-    throughout this project, e.g. Phase 5's coverage-density safeguard).
+    throughout this project, e.g. plausibility scoring's coverage-density safeguard).
     """
     if age_ybp is None or age_ybp < 0 or age_ybp > EARLY_PLEISTOCENE_START_YBP:
         return None
@@ -108,7 +106,7 @@ class PalaeoRecord:
     lat/lon: real coordinates, when the source has them (occurrence_point records only).
     region/subnational_region/country/continent: named geography, always populated when
         determinable -- lat/lon-derived via geoBoundaries at BUILD time for occurrence_point
-        records (see plan Phase B), or taken directly from the source for species_region_list
+        records, or taken directly from the source for species_region_list
         records (e.g. Sandom et al. 2014's TDWG-country column).
     age_min_ybp/age_max_ybp: calibrated years before present, when the source provides a real
         date or date range. Deliberately kept alongside epoch_bucket, never replaced by it.
@@ -120,15 +118,15 @@ class PalaeoRecord:
         flag) -- callers must not treat these as equally precise.
     source/source_license/source_citation: attribution metadata, required for compliance with
         every Tier-1 source's license terms (all require citing the original source, not just
-        Fillet) -- see the plan file's source table for the exact citation text per source.
+        Fillet) -- each source's exact required citation text is stored per-record here.
     lat_min/lat_max/lon_min/lon_max: optional presence-extent bounding box (e.g. a species'
         actual range footprint within one country, not just its centroid) -- when present,
         consumers should test TIER-OVERLAP against this box rather than point-containment
-        against lat/lon alone. Confirmed necessary in practice (2026-08-01): a single
-        centroid-per-country point for a large country (e.g. Canada) can fall well outside a
-        small query bbox (e.g. a tight Yukon site box) even though the species' real range
-        clearly overlaps it -- lat/lon alone is kept as a fallback representative point for
-        sources that only ever provide one (e.g. a literature table with no fine extent).
+        against lat/lon alone. A single centroid-per-country point for a large country (e.g.
+        Canada) can fall well outside a small query bbox (e.g. a tight regional site box) even
+        though the species' real range clearly overlaps it -- lat/lon alone is kept as a
+        fallback representative point for sources that only ever provide one (e.g. a
+        literature table with no fine extent).
     """
 
     taxon_name: str
@@ -189,7 +187,7 @@ CREATE INDEX IF NOT EXISTS idx_palaeo_records_continent ON palaeo_records(contin
 def write_builtin_palaeo_db(records: Iterable[PalaeoRecord], db_path: str | Path) -> int:
     """Write *records* to a fresh SQLite database at *db_path* (overwrites any existing
     file -- this always builds a complete new snapshot, never an incremental update, matching
-    the plan's "periodically re-run, not live-query" ETL design). Returns the number of rows
+    this module's periodically-rebuilt, not live-query, ETL design). Returns the number of rows
     written."""
     db_path = Path(db_path)
     if db_path.exists():

@@ -434,11 +434,10 @@ def _build_shared_db(
     # A resume/restart where the LAST DB index itself already exists (the
     # expensive multi-hour extraction/filter/curate/build_last_db work) but
     # UniqWeight's own index hadn't finished building yet (e.g. interrupted
-    # mid-build) must not silently skip UniqWeight -- confirmed as a real gap
-    # live in production (Phase 10, Patagonia project, 2026-07-15): the ONLY
-    # existing skip check was the caller's coarse _db_exists(shared_db_prefix),
-    # which treated "lastdb built" and "lastdb+UniqWeight built" as the same
-    # thing. _lastdb_already_built short-circuits straight to the UniqWeight
+    # mid-build) must not silently skip UniqWeight: the caller's coarse
+    # _db_exists(shared_db_prefix) check treats "lastdb built" and "lastdb+
+    # UniqWeight built" as the same thing. _lastdb_already_built short-circuits
+    # straight to the UniqWeight
     # section below (idempotent via its own `if not _uq_path.exists()` check)
     # using the already-on-disk fasta_path, instead of skipping this whole
     # function -- run_pipeline's own caller now always calls this function.
@@ -709,16 +708,14 @@ def _build_shared_db(
                 extract_uniweight_scope as _extract_scope,
             )
             _uq_path = shared_db_prefix.parent / (shared_db_prefix.name + ".uniqueness.db")
-            # An EXISTING file must still be validated, not just present --
-            # confirmed as a real gap live in production (Phase 10, Patagonia
-            # resume, 2026-07-15): a `.uniqueness.db` left behind by a killed
-            # mid-write build (a `.uniqueness.db-journal` sitting next to it is
-            # the tell) failed to even open ("attempt to write a readonly
-            # database"), yet the OLD bare-existence check here would have
-            # silently trusted it and skipped straight to classification --
-            # exactly the "silently classifying with UniqWeight inert" failure
-            # this project has been burned by before, just one layer deeper
-            # (an unreadable file instead of a readable-but-wrong one).
+            # An EXISTING file must still be validated, not just present: a
+            # `.uniqueness.db` left behind by a killed mid-write build (a
+            # `.uniqueness.db-journal` sitting next to it is the tell) can fail
+            # to even open ("attempt to write a readonly database"). A bare
+            # existence check would silently trust it and skip straight to
+            # classification -- silently classifying with UniqWeight inert,
+            # just one layer deeper (an unreadable file instead of a readable-
+            # but-wrong one).
             _uq_valid = False
             _uq_meta: Dict[str, Any] = {}
             if _uq_path.exists():
@@ -756,15 +753,13 @@ def _build_shared_db(
                 # The validation check above runs regardless of fasta_path (an
                 # EXISTING index doesn't need it to be re-opened and checked),
                 # but actually building/rebuilding one does -- it's the source
-                # extract_uniweight_scope() reads from. Confirmed as a real gap
-                # by independent audit (2026-07-15): this whole block used to
-                # be gated on fasta_path.exists() at the top, so a missing
-                # combined.fa (nothing in this file ever cleans it up today,
-                # but disk-space pressure is a real future possibility given
-                # how large it gets) silently skipped validating -- let alone
-                # rebuilding -- an existing-but-corrupt index entirely, with
-                # no warning at all, reopening the exact incident this fix
-                # exists to close under a different trigger.
+                # extract_uniweight_scope() reads from. This must not be gated
+                # on fasta_path.exists() at the top of the whole block: nothing
+                # in this file ever cleans up a missing combined.fa today, but
+                # disk-space pressure is a real future possibility given how
+                # large it gets, and gating here would silently skip
+                # validating -- let alone rebuilding -- an existing-but-corrupt
+                # index entirely, with no warning at all.
                 if verbose:
                     print(
                         f"     [UniqWeight] WARNING: cannot verify/build the UniqWeight "
@@ -883,8 +878,7 @@ def _build_shared_db(
         # taxon's evidence on such a reference spans multiple genuinely separate
         # regions or is confined to a narrow conserved hotspot -- purely additive
         # reporting-only sidecar, same as barcode_index/gene_loci above (never
-        # changes classification/scoring; see project memory
-        # "project_refking_mito_locus_naming_gap").
+        # changes classification/scoring).
         _organelle_tsv = shared_db_prefix.parent / (shared_db_prefix.name + ".organelle_refs.tsv")
         if not _organelle_tsv.exists():
             from .builddb import write_organelle_ref_index as _write_organelle_ref_index
@@ -902,9 +896,8 @@ def _build_shared_db(
         # here would render as a misleading literal "0" (not "unknown") in the
         # per-sample stats TSV/JSON downstream, since callers guard on isinstance
         # int, not on truthiness. Report None on that path instead, matching the
-        # OLD full-skip-of-this-whole-function dict (which never had these keys
-        # at all) -- an independent verification pass caught this as a real
-        # reporting regression before it reached production (2026-07-15).
+        # full-skip-of-this-whole-function dict (which never had these keys at
+        # all).
         "taxids_expanded": n_expanded if not _lastdb_already_built else None,
         "n_sequences": (n_nt_seqs + n_custom_seqs) if not _lastdb_already_built else None,
         "shared_db_prefix": str(shared_db_prefix),
@@ -1356,18 +1349,16 @@ def run_pipeline(
     # each per-sample align+classify call site (see AlignClassifyConfig's own
     # docstring for why this consolidation matters).
     #
-    # Deliberate behavior fix picked up by this consolidation (found by
-    # independent verification, not by design): the OLD Phase 3 (shared-DB)
-    # run_metagenome_pipeline(...) call never passed adapter_check at all, so
-    # it always ran with the function's hardcoded default (True) regardless
-    # of --no-adapter-check -- silently re-running the Hamming-1 adapter-
-    # remnant check a second time on a FASTA Phase 1 already checked (see
-    # run_metagenome_pipeline's own "apply the same adapter remnant check...
-    # for FASTQ inputs" comment -- its intent was always to mirror Phase 1's
-    # flag, not hardcode True). Now that adapter_check=adapter_check reaches
-    # Phase 3 unconditionally via this shared config, --no-adapter-check
-    # correctly skips that redundant second pass. Confirmed via a real
-    # invocation that this doesn't fire at all when the flag is off.
+    # adapter_check must be passed through explicitly here: without it, the
+    # Phase 3 (shared-DB) run_metagenome_pipeline(...) call falls back to the
+    # function's hardcoded default (True) regardless of --no-adapter-check --
+    # silently re-running the Hamming-1 adapter-remnant check a second time on
+    # a FASTA Phase 1 already checked (see run_metagenome_pipeline's own
+    # "apply the same adapter remnant check... for FASTQ inputs" comment --
+    # its intent is always to mirror Phase 1's flag, not hardcode True). With
+    # adapter_check=adapter_check reaching Phase 3 unconditionally via this
+    # shared config, --no-adapter-check correctly skips that redundant second
+    # pass.
     align_classify_cfg = AlignClassifyConfig(
         nodes_path=nodes_path,
         names_path=names_path,
@@ -1476,13 +1467,12 @@ def run_pipeline(
             # this same Phase 1 loop set moments earlier -- even though set_status
             # merges kwargs rather than replacing the record, so screened_at/
             # preprocessed_query/taxids_file/preprocess_stats all survive that
-            # overwrite intact. Before this fix, a process killed mid-Phase-3 (e.g.
-            # mid-alignment) left status="running" on disk, and a resumed run's
-            # Phase 1 loop didn't recognize that as "already screened", silently
-            # redoing preprocessing + KrakenUniq screening from scratch for that
-            # sample despite fully valid cached data sitting right there in the same
-            # progress record (confirmed live: Phase 11's Yukon restart redid ~2h of
-            # preprocessing+screening for its largest sample this way). The file-
+            # overwrite intact. Without "running" in this tuple, a process killed
+            # mid-Phase-3 (e.g. mid-alignment) leaves status="running" on disk,
+            # and a resumed run's Phase 1 loop wouldn't recognize that as
+            # "already screened", silently redoing preprocessing + KrakenUniq
+            # screening from scratch for that sample despite fully valid cached
+            # data sitting right there in the same progress record. The file-
             # existence check two lines below (Path(cached_taxids_file).exists())
             # is the real safety net -- if a "running" record's cache is somehow
             # missing/stale, it still falls through to "Fall through to re-run
@@ -1541,16 +1531,15 @@ def run_pipeline(
                     continue
                 # Fall through to re-run screening if cache is stale
 
-            # Independent-audit finding (2026-07-15, pre-existing since
-            # 2026-06-19): this check was missing the `resume` gate its
-            # sibling above (and the analogous Phase 3 check) both have, so
-            # `--no-resume` on an outdir with a leftover batch_progress.json
-            # from an earlier run silently skipped screening any sample
-            # already marked "complete" -- its taxids never reached
-            # all_raw_taxids, and it vanished from Phase 3 too (no entry in
-            # screening_cache). If every sample was previously complete,
-            # all_raw_taxids stays empty and the pipeline raises
-            # "No taxids found across any sample" immediately.
+            # This check requires the `resume` gate, matching its sibling above
+            # (and the analogous Phase 3 check): without it, `--no-resume` on an
+            # outdir with a leftover batch_progress.json from an earlier run
+            # would silently skip screening any sample already marked
+            # "complete" -- its taxids would never reach all_raw_taxids, and it
+            # would vanish from Phase 3 too (no entry in screening_cache). If
+            # every sample was previously complete, all_raw_taxids stays empty
+            # and the pipeline raises "No taxids found across any sample"
+            # immediately.
             if resume and cur_status == "complete":
                 n_complete += 1
                 if verbose:
@@ -1670,8 +1659,7 @@ def run_pipeline(
         # still checks/builds the UniqWeight index if that hadn't finished yet.
         # A coarse "skip the whole function" shortcut here would silently leave
         # UniqWeight permanently unbuilt on any resume/restart where the LAST DB
-        # happened to already exist -- confirmed as a real gap live in production
-        # (Phase 10, Patagonia project, 2026-07-15).
+        # happened to already exist.
         if not (skip_build_if_exists and _db_exists(shared_db_prefix)):
             if not blast_db_dir and not custom_ref_fastas:
                 display.stop()
@@ -1758,7 +1746,7 @@ def run_pipeline(
                 # blank lines physically between two of these print() calls,
                 # looking like the info between them (e.g. Site:) went missing
                 # even though nothing was actually erased. See atomic_print's
-                # own docstring for the full 2026-07-21 finding.
+                # own docstring for details.
                 with display.atomic_print():
                     print(f"\n  ┌─ [{idx}/{n_samples}]  {lib_id}")
                     print(f"  │   Output: {sample_outdir}")
@@ -1843,11 +1831,11 @@ def run_pipeline(
                 taxa_done = sample_result.get("taxa_with_reads", 0) or 0
                 if verbose:
                     # Phase 1's per-sample block prints raw/trimmed/merged/dedup
-                    # counts; the Phase 3 completion line previously showed only
-                    # "reads assigned / taxa" even though the pipeline already
-                    # computes reads_unassigned/pct_assigned/mean_damage_score for
-                    # batch_stats.tsv -- surface them here too instead of only in
-                    # the post-hoc TSV.
+                    # counts; the Phase 3 completion line surfaces
+                    # reads_unassigned/pct_assigned/mean_damage_score here too
+                    # (already computed for batch_stats.tsv) alongside the
+                    # "reads assigned / taxa" summary, instead of leaving them
+                    # only in the post-hoc TSV.
                     _extra = [f"{reads_done:,} reads assigned", f"{taxa_done:,} taxa"]
                     _unassigned = sample_result.get("reads_unassigned")
                     if _unassigned is not None:
@@ -1931,9 +1919,9 @@ def run_pipeline(
 
             display.sample_starting(idx, lib_id)
             if verbose:
-                # atomic_print: see the shared-DB path above for the full
-                # 2026-07-21 finding this guards against (a footer resize's
-                # scroll-push racing these print() calls on a separate fd).
+                # atomic_print: see the shared-DB path above for details on
+                # what this guards against (a footer resize's scroll-push
+                # racing these print() calls on a separate fd).
                 with display.atomic_print():
                     print()
                     print(f"  ┌─ [{idx}/{n_samples}]  {lib_id}")
@@ -2021,11 +2009,11 @@ def run_pipeline(
                 taxa_done = sample_result.get("taxa_with_reads", 0) or 0
                 if verbose:
                     # Phase 1's per-sample block prints raw/trimmed/merged/dedup
-                    # counts; the Phase 3 completion line previously showed only
-                    # "reads assigned / taxa" even though the pipeline already
-                    # computes reads_unassigned/pct_assigned/mean_damage_score for
-                    # batch_stats.tsv -- surface them here too instead of only in
-                    # the post-hoc TSV.
+                    # counts; the Phase 3 completion line surfaces
+                    # reads_unassigned/pct_assigned/mean_damage_score here too
+                    # (already computed for batch_stats.tsv) alongside the
+                    # "reads assigned / taxa" summary, instead of leaving them
+                    # only in the post-hoc TSV.
                     _extra = [f"{reads_done:,} reads assigned", f"{taxa_done:,} taxa"]
                     _unassigned = sample_result.get("reads_unassigned")
                     if _unassigned is not None:
