@@ -569,13 +569,15 @@ v0.9 output uses a structured folder layout under `{outdir}`:
 |---|---|
 | `Libraries/{prefix}.fillet` | Self-contained SQLite: taxa, reads, damage, coverage, pipeline provenance |
 | `Libraries/{merged_group}.fltmerge` | Pre-LCA merged replicate database (MAF-merged across libraries) |
-| `Comparisons/batch.fltcomp` | Multi-sample comparison database (all samples merged) |
+| `Libraries/Batched-Compare/batch.fltcomp` | Multi-sample comparison database (all samples merged) |
+| `Libraries/Merged-Replicates/` | Merged-replicate working files (pre-LCA MAF merges) |
 | `RunData/{prefix}/` | Per-sample working files: screening, alignment chunks, subset DB |
-| `Analyses/` | Downstream outputs: stratigraphic plots, deconvolution results |
+| `Analyses/{prefix}/` | Per-sample outputs: TSVs below, plus damage/FLD plots, deconvolution results |
+| `Analyses/{prefix}/{prefix}.taxon_summary.tsv` | Per-taxon TSV: reads, damage, breadth, posterior, blank fraction, composite authenticity, RPM, quality flags |
+| `Analyses/{prefix}/{prefix}.read_assignments.tsv` | Per-read TSV: assigned taxid, posterior, entropy, damage scores, EM refinement flag |
+| `Analyses/{prefix}/{prefix}.viewer.html` | Standalone HTML viewer (embedded data, no server needed) |
 | `Metadata/` | Batch metadata spreadsheets and plausibility tables |
-| `{prefix}.taxon_summary.tsv` | Per-taxon TSV: reads, damage, breadth, posterior, blank fraction, composite authenticity, RPM, quality flags |
-| `{prefix}.read_assignments.tsv` | Per-read TSV: assigned taxid, posterior, entropy, damage scores, EM refinement flag |
-| `{prefix}.viewer.html` | Standalone HTML viewer (embedded data, no server needed) |
+| `Benchmarks/` | Benchmark CSV/dashboard (`--benchmark`) + simulation/TAS cross-classifier comparison output |
 | `pipeline_runtime.json` | Machine-readable stage timing and read counts |
 
 ---
@@ -584,7 +586,7 @@ v0.9 output uses a structured folder layout under `{outdir}`:
 
 ```bash
 fillet gui path/to/Libraries/sample.fillet
-fillet gui path/to/Comparisons/batch.fltcomp   # multi-sample view
+fillet gui path/to/Libraries/Batched-Compare/batch.fltcomp   # multi-sample view
 ```
 
 **Panels:**
@@ -617,7 +619,7 @@ fillet batch \
 fillet batch-status results/
 
 # Open merged viewer for all samples
-fillet gui results/Comparisons/batch.fltcomp
+fillet gui results/Libraries/Batched-Compare/batch.fltcomp
 ```
 
 ---

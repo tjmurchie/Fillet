@@ -264,6 +264,44 @@ class TestFindClassifierTasSummary:
     def test_empty_path_returns_none(self):
         assert _find_classifier_tas_summary("") is None
 
+    def test_finds_file_under_benchmarks_sibling_dir(self, tmp_path):
+        # .fillet lives in Libraries/, Benchmarks/ is a sibling of Libraries/.
+        lib_dir = tmp_path / "Libraries"
+        lib_dir.mkdir()
+        db_path = lib_dir / "v.fillet"
+        db_path.touch()
+        bench_dir = tmp_path / "Benchmarks"
+        bench_dir.mkdir()
+        (bench_dir / "classifier_tas_summary.csv").write_text("label,method\n")
+        found = _find_classifier_tas_summary(str(db_path))
+        assert found is not None
+        assert Path(found).resolve() == (bench_dir / "classifier_tas_summary.csv").resolve()
+
+    def test_finds_file_under_benchmarks_figures_subdir(self, tmp_path):
+        lib_dir = tmp_path / "Libraries"
+        lib_dir.mkdir()
+        db_path = lib_dir / "v.fillet"
+        db_path.touch()
+        figures_dir = tmp_path / "Benchmarks" / "figures"
+        figures_dir.mkdir(parents=True)
+        (figures_dir / "classifier_tas_summary.csv").write_text("label,method\n")
+        found = _find_classifier_tas_summary(str(db_path))
+        assert found is not None
+        assert Path(found).resolve() == (figures_dir / "classifier_tas_summary.csv").resolve()
+
+    def test_still_finds_legacy_comparison_figures_dir(self, tmp_path):
+        # Pre-Benchmarks/ ad hoc convention -- must keep working for existing runs.
+        lib_dir = tmp_path / "Libraries"
+        lib_dir.mkdir()
+        db_path = lib_dir / "v.fillet"
+        db_path.touch()
+        legacy_dir = tmp_path / "comparison" / "figures"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "classifier_tas_summary.csv").write_text("label,method\n")
+        found = _find_classifier_tas_summary(str(db_path))
+        assert found is not None
+        assert Path(found).resolve() == (legacy_dir / "classifier_tas_summary.csv").resolve()
+
 
 class TestSimulationExplorerWindowIntegration:
     def test_set_db_populates_both_tabs(self, tmp_path):

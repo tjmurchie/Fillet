@@ -168,12 +168,17 @@ def _auto_discover_organelle_ref_index(
     return None
 
 # Standard sub-directory names under a batch/sample outdir
-_DIR_LIBRARIES = "Libraries"
-_DIR_RUNDATA   = "RunData"
-_DIR_ANALYSES  = "Analyses"
-_DIR_METADATA  = "Metadata"
-_DIR_COMPS     = "Comparisons"
-_DIR_MERGED    = "Merged-Replicates"
+_DIR_LIBRARIES  = "Libraries"
+_DIR_RUNDATA    = "RunData"
+_DIR_ANALYSES   = "Analyses"
+_DIR_METADATA   = "Metadata"
+# Both nested under Libraries/ -- they're library-family artifacts (combined-library
+# merges, pre-LCA replicate merges), not independent top-level concerns.
+_DIR_COMPS      = "Libraries/Batched-Compare"   # .fltcomp combined-library merges (was top-level "Comparisons")
+_DIR_MERGED     = "Libraries/Merged-Replicates"  # pre-LCA replicate-merge working files
+# Benchmark CSV/dashboard + simulation/TAS cross-classifier comparison output --
+# distinct from Batched-Compare/, which holds .fltcomp combined-library merges.
+_DIR_BENCHMARKS = "Benchmarks"
 
 
 class _SampleDirs:
@@ -225,6 +230,7 @@ def _setup_batch_dirs(outdir: Path) -> None:
         outdir / _DIR_METADATA,
         outdir / _DIR_COMPS,
         outdir / _DIR_MERGED,
+        outdir / _DIR_BENCHMARKS,
     ):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -232,14 +238,15 @@ def _setup_batch_dirs(outdir: Path) -> None:
 def write_output_readme(outdir: str | Path) -> Path:
     """Write a plain-text index of a batch/metagenome run's output layout.
 
-    Introspects which of the standard Libraries/RunData/Analyses/Metadata/
-    Comparisons/Merged-Replicates directories -- plus the batch-root summary
-    files (batch_progress.json/batch_stats.tsv/pipeline_runtime.json) -- are
-    actually present under *outdir* and writes a short README.txt describing
-    what's where. A single `fillet metagenome` run only ever populates a
-    subset of these (no Comparisons/, no batch_progress.json, ...), so this
-    only lists sections that actually exist rather than the full v0.9
-    convention regardless of what this particular run produced.
+    Introspects which of the standard Libraries/(Batched-Compare/,
+    Merged-Replicates/)/RunData/Analyses/Metadata/Benchmarks directories --
+    plus the batch-root summary files (batch_progress.json/batch_stats.tsv/
+    pipeline_runtime.json) -- are actually present under *outdir* and writes
+    a short README.txt describing what's where. A single `fillet metagenome`
+    run only ever populates a subset of these (no Batched-Compare/, no
+    batch_progress.json, ...), so this only lists sections that actually
+    exist rather than the full v0.9 convention regardless of what this
+    particular run produced.
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -252,14 +259,16 @@ def write_output_readme(outdir: str | Path) -> Path:
         lines.append("    plus any merged-replicate pre-LCA databases (.fltmerge).")
         for p in sorted(lib_dir.glob("*" + FILLET_EXT)) + sorted(lib_dir.glob("*" + FLTMERGE_EXT)):
             lines.append(f"        {p}")
-        lines.append("")
-
-    comps_dir = outdir / _DIR_COMPS
-    if comps_dir.is_dir() and any(comps_dir.iterdir()):
-        lines.append(f"{_DIR_COMPS}/")
-        lines.append("    Multi-sample comparison database(s) (.fltcomp).")
-        for p in sorted(comps_dir.glob("*" + FLTCOMP_EXT)):
-            lines.append(f"        {p}")
+        comps_dir = outdir / _DIR_COMPS
+        if comps_dir.is_dir() and any(comps_dir.iterdir()):
+            lines.append(f"    {_DIR_COMPS}/")
+            lines.append("        Multi-sample comparison database(s) (.fltcomp).")
+            for p in sorted(comps_dir.glob("*" + FLTCOMP_EXT)):
+                lines.append(f"            {p}")
+        merged_dir = outdir / _DIR_MERGED
+        if merged_dir.is_dir() and any(merged_dir.iterdir()):
+            lines.append(f"    {_DIR_MERGED}/")
+            lines.append("        Merged-replicate working files (pre-LCA MAF merges).")
         lines.append("")
 
     run_dir = outdir / _DIR_RUNDATA
@@ -274,22 +283,27 @@ def write_output_readme(outdir: str | Path) -> Path:
     analyses_dir = outdir / _DIR_ANALYSES
     if analyses_dir.is_dir() and any(analyses_dir.iterdir()):
         lines.append(f"{_DIR_ANALYSES}/")
-        lines.append("    Per-sample downstream analysis outputs: damage/FLD plots,")
-        lines.append("    the supplementary report, and simulation/deconvolution TSVs.")
+        lines.append("    Per-sample outputs: read_assignments/taxon_summary/")
+        lines.append("    filter_removals/plausibility_audit TSVs, the viewer html/json,")
+        lines.append("    damage/FLD plots, the supplementary report, and")
+        lines.append("    simulation/deconvolution TSVs.")
         for p in sorted(d for d in analyses_dir.iterdir() if d.is_dir()):
             lines.append(f"        {p}/")
+        lines.append("")
+
+    bench_dir = outdir / _DIR_BENCHMARKS
+    if bench_dir.is_dir() and any(bench_dir.iterdir()):
+        lines.append(f"{_DIR_BENCHMARKS}/")
+        lines.append("    Benchmark CSV/summary/context + the run-at-a-glance dashboard")
+        lines.append("    plot (--benchmark), and any simulation/TAS cross-classifier")
+        lines.append(f"    comparison output. Distinct from {_DIR_COMPS}/, which holds")
+        lines.append("    combined-library merge databases, not comparison analyses.")
         lines.append("")
 
     metadata_dir = outdir / _DIR_METADATA
     if metadata_dir.is_dir() and any(metadata_dir.iterdir()):
         lines.append(f"{_DIR_METADATA}/")
         lines.append("    Batch metadata spreadsheets and plausibility support tables.")
-        lines.append("")
-
-    merged_dir = outdir / _DIR_MERGED
-    if merged_dir.is_dir() and any(merged_dir.iterdir()):
-        lines.append(f"{_DIR_MERGED}/")
-        lines.append("    Merged-replicate working files (pre-LCA MAF merges).")
         lines.append("")
 
     batch_root_files = [
@@ -1840,7 +1854,7 @@ def run_metagenome_pipeline(
             pass  # non-fatal
 
     # Parse classify output for BatchStats
-    assign_path = outdir / f"{sample_id}.read_assignments.tsv"
+    assign_path = _sample_analyses_dir / f"{sample_id}.read_assignments.tsv"
     if assign_path.exists():
         import csv as _csv
         reads_assigned = reads_unassigned = reads_with_damage = 0
@@ -1870,7 +1884,7 @@ def run_metagenome_pipeline(
         from .read_fate import build_pipeline_summary
         import csv as _csv2
         _classify_counts: Dict[str, int] = {}
-        _assign_path2 = outdir / f"{sample_id}.read_assignments.tsv"
+        _assign_path2 = _sample_analyses_dir / f"{sample_id}.read_assignments.tsv"
         if _assign_path2.exists():
             from .read_fate import _status_to_fate
             with _assign_path2.open("r", encoding="utf-8") as _fh2:
@@ -1899,7 +1913,7 @@ def run_metagenome_pipeline(
             from .read_fate import fate_counts_from_assignments as _fca
             from .viewer_sqlite import write_read_fate_summary as _wrf
             import csv as _csv3
-            _assign_path3 = outdir / f"{sample_id}.read_assignments.tsv"
+            _assign_path3 = _sample_analyses_dir / f"{sample_id}.read_assignments.tsv"
             if _assign_path3.exists():
                 _fake_assignments: list = []
                 class _FakeAssign:
@@ -1924,7 +1938,7 @@ def run_metagenome_pipeline(
         try:
             import csv as _csv4
             from .viewer_sqlite import write_filter_removals as _wfr
-            _removals_path = outdir / f"{sample_id}.filter_removals.tsv"
+            _removals_path = _sample_analyses_dir / f"{sample_id}.filter_removals.tsv"
             if _removals_path.exists():
                 with _removals_path.open("r", encoding="utf-8") as _fh4:
                     _removal_rows = list(_csv4.DictReader(_fh4, delimiter="\t"))

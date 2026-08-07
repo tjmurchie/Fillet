@@ -57,7 +57,8 @@ class TestSetupBatchDirs:
     def test_creates_standard_dirs(self, tmp_path):
         from fillet.metagenome import _setup_batch_dirs
         _setup_batch_dirs(tmp_path)
-        for d in ("Libraries", "RunData", "Analyses", "Metadata", "Comparisons"):
+        for d in ("Libraries", "RunData", "Analyses", "Metadata",
+                  "Libraries/Batched-Compare", "Libraries/Merged-Replicates", "Benchmarks"):
             assert (tmp_path / d).is_dir(), f"Missing directory: {d}"
 
     def test_idempotent(self, tmp_path):
@@ -111,7 +112,8 @@ class TestMigrateOutput:
         args = argparse.Namespace(outdir=str(tmp_path), dry_run=False)
         from fillet.cli import cmd_migrate_output
         cmd_migrate_output(args)
-        for d in ("Libraries", "RunData", "Analyses", "Metadata", "Comparisons"):
+        for d in ("Libraries", "RunData", "Analyses", "Metadata",
+                  "Libraries/Batched-Compare", "Libraries/Merged-Replicates", "Benchmarks"):
             assert (tmp_path / d).is_dir()
 
     def test_migrate_moves_sample_subdir(self, tmp_path):
@@ -127,6 +129,242 @@ class TestMigrateOutput:
         from fillet.cli import cmd_migrate_output
         rc = cmd_migrate_output(args)
         assert rc == 1
+
+
+class TestMigrateOutputPerSampleFiles:
+    """Extended migrate-output coverage: the flat per-sample TSV/HTML/JSON
+    litter (read_assignments.tsv etc.) and benchmark/comparison files that
+    cmd_classify's own analyses_outdir fix does NOT retroactively move for
+    already-completed runs -- this is the tool for those."""
+
+    SUFFIXES = (
+        ".read_assignments.tsv", ".taxon_summary.tsv", ".filter_removals.tsv",
+        ".plausibility_audit.tsv", ".viewer.html", ".viewer.json",
+    )
+
+    def _make_flat_per_sample_files(self, root: Path, *samples: str) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        for sample in samples:
+            for suffix in self.SUFFIXES:
+                (root / f"{sample}{suffix}").write_text("x")
+
+    def test_dry_run_moves_nothing(self, tmp_path):
+        self._make_flat_per_sample_files(tmp_path, "garg_up")
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=True))
+        assert rc == 0
+        for suffix in self.SUFFIXES:
+            assert (tmp_path / f"garg_up{suffix}").exists()
+        assert not (tmp_path / "Analyses" / "garg_up").exists()
+
+    def test_moves_all_six_file_types_per_sample(self, tmp_path):
+        self._make_flat_per_sample_files(tmp_path, "garg_up", "garg_up_damage")
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        for sample in ("garg_up", "garg_up_damage"):
+            for suffix in self.SUFFIXES:
+                assert (tmp_path / "Analyses" / sample / f"{sample}{suffix}").exists()
+                assert not (tmp_path / f"{sample}{suffix}").exists()
+
+    def test_content_preserved_across_move(self, tmp_path):
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "garg_up.read_assignments.tsv").write_text("read_id\tassigned_taxid\nr1\t9606\n")
+        from fillet.cli import cmd_migrate_output
+        cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        moved = tmp_path / "Analyses" / "garg_up" / "garg_up.read_assignments.tsv"
+        assert moved.read_text() == "read_id\tassigned_taxid\nr1\t9606\n"
+
+    def test_sample_with_no_fillet_yet_still_migrates(self, tmp_path):
+        """The six file types are matched directly at the root by suffix,
+        not derived from an existing Libraries/*.fillet stem list -- a
+        sample doesn't need a .fillet present for its flat files to move."""
+        self._make_flat_per_sample_files(tmp_path, "orphan_sample")
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        assert (tmp_path / "Analyses" / "orphan_sample" / "orphan_sample.read_assignments.tsv").exists()
+
+
+class TestMigrateOutputBenchmarkFiles:
+    def test_moves_flat_benchmark_files_into_benchmarks_dir(self, tmp_path):
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "benchmark.csv").write_text("x")
+        (tmp_path / "benchmark_summary.csv").write_text("x")
+        (tmp_path / "benchmark_context.json").write_text("{}")
+        (tmp_path / "benchmark_benchmark_dashboard.png").write_text("x")
+        (tmp_path / "benchmark_benchmark_dashboard.pdf").write_text("x")
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        for name in ("benchmark.csv", "benchmark_summary.csv", "benchmark_context.json",
+                     "benchmark_benchmark_dashboard.png", "benchmark_benchmark_dashboard.pdf"):
+            assert (tmp_path / "Benchmarks" / name).exists()
+            assert not (tmp_path / name).exists()
+
+    def test_merges_legacy_comparison_dir_into_benchmarks(self, tmp_path):
+        """The ad hoc comparison/ (singular) convention from a manual TAS
+        benchmarking session -- a top-level file plus a figures/ subdir,
+        matching the real layout found in production Phase11 output."""
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        comparison_dir = tmp_path / "comparison"
+        (comparison_dir).mkdir()
+        (comparison_dir / "taxonomic_accuracy_score.py").write_text("# script")
+        figures_dir = comparison_dir / "figures"
+        figures_dir.mkdir()
+        (figures_dir / "classifier_tas_summary.csv").write_text("label,method\n")
+        (figures_dir / "fig1_rightness_vs_wrongness.png").write_text("x")
+
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        assert (tmp_path / "Benchmarks" / "taxonomic_accuracy_score.py").exists()
+        assert (tmp_path / "Benchmarks" / "figures" / "classifier_tas_summary.csv").exists()
+        assert (tmp_path / "Benchmarks" / "figures" / "fig1_rightness_vs_wrongness.png").exists()
+        # legacy dir removed once empty
+        assert not comparison_dir.exists()
+
+    def test_dry_run_does_not_touch_comparison_dir(self, tmp_path):
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        comparison_dir = tmp_path / "comparison"
+        comparison_dir.mkdir()
+        (comparison_dir / "classifier_tas_summary.csv").write_text("label,method\n")
+
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=True))
+        assert rc == 0
+        assert comparison_dir.exists()
+        assert (comparison_dir / "classifier_tas_summary.csv").exists()
+        assert not (tmp_path / "Benchmarks" / "classifier_tas_summary.csv").exists()
+
+    def test_no_comparison_dir_is_a_silent_noop_for_that_step(self, tmp_path):
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        assert (tmp_path / "Benchmarks").is_dir()
+
+
+class TestMigrateOutputNestsComparisonsAndMergedReplicatesUnderLibraries:
+    """Comparisons/ and Merged-Replicates/ moved from top-level to nested
+    under Libraries/ (renamed Batched-Compare/) -- migrate-output must move
+    an already-completed run's existing top-level dirs into their new home."""
+
+    def test_moves_top_level_comparisons_into_libraries_batched_compare(self, tmp_path):
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        comps_dir = tmp_path / "Comparisons"
+        comps_dir.mkdir()
+        (comps_dir / "Yukon.fltcomp").write_text("fake sqlite bytes")
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        assert (tmp_path / "Libraries" / "Batched-Compare" / "Yukon.fltcomp").read_text() == "fake sqlite bytes"
+        assert not comps_dir.exists()
+
+    def test_moves_top_level_merged_replicates_into_libraries(self, tmp_path):
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        merged_dir = tmp_path / "Merged-Replicates"
+        (merged_dir / "REP1").mkdir(parents=True)
+        (merged_dir / "REP1" / "merged.last.maf").write_text("x")
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        assert (tmp_path / "Libraries" / "Merged-Replicates" / "REP1" / "merged.last.maf").exists()
+        assert not merged_dir.exists()
+
+    def test_dry_run_does_not_move_comparisons(self, tmp_path):
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        comps_dir = tmp_path / "Comparisons"
+        comps_dir.mkdir()
+        (comps_dir / "Yukon.fltcomp").write_text("x")
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=True))
+        assert rc == 0
+        assert (comps_dir / "Yukon.fltcomp").exists()
+        assert not (tmp_path / "Libraries" / "Batched-Compare" / "Yukon.fltcomp").exists()
+
+    def test_no_top_level_comparisons_is_a_noop(self, tmp_path):
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        assert (tmp_path / "Libraries" / "Batched-Compare").is_dir()
+        assert not any((tmp_path / "Libraries" / "Batched-Compare").iterdir())
+
+    def test_already_migrated_run_is_a_noop(self, tmp_path):
+        """A run that already has the new nested layout must not error or
+        try to move Libraries/Batched-Compare into itself."""
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        already_nested = tmp_path / "Libraries" / "Batched-Compare"
+        already_nested.mkdir(parents=True)
+        (already_nested / "Yukon.fltcomp").write_text("x")
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        assert (already_nested / "Yukon.fltcomp").read_text() == "x"
+
+
+class TestMigrateOutputMergesRunDataNumberedDirs:
+    """batch.py's now-removed numbered-dir scheme ('RunData/01_sample/',
+    holding only a screen_taxids.txt resume-cache file) left every
+    already-completed run with two directories per sample -- migrate-output
+    must merge the numbered one into the real RunData/sample/ dir."""
+
+    def _make_split_rundata(self, root: Path, lib_id: str = "garg_up") -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        numbered = root / "RunData" / f"01_{lib_id}"
+        (numbered / "screening").mkdir(parents=True)
+        (numbered / "screening" / f"{lib_id}.screen_taxids.txt").write_text("9606\n")
+        real = root / "RunData" / lib_id
+        real.mkdir(parents=True)
+        (real / "pipeline_runtime.json").write_text("{}")
+        return numbered
+
+    def test_merges_numbered_dir_contents_into_real_dir(self, tmp_path):
+        self._make_split_rundata(tmp_path)
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        assert (tmp_path / "RunData" / "garg_up" / "screening" / "garg_up.screen_taxids.txt").read_text() == "9606\n"
+        assert (tmp_path / "RunData" / "garg_up" / "pipeline_runtime.json").exists()
+        assert not (tmp_path / "RunData" / "01_garg_up").exists()
+
+    def test_dry_run_does_not_merge(self, tmp_path):
+        numbered = self._make_split_rundata(tmp_path)
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=True))
+        assert rc == 0
+        assert numbered.exists()
+        assert not (tmp_path / "RunData" / "garg_up" / "screening" / "garg_up.screen_taxids.txt").exists()
+
+    def test_duplicate_file_at_destination_is_skipped_not_overwritten(self, tmp_path):
+        """A file already present at the destination is never overwritten --
+        conservative by design, even though in THIS specific case (a stale
+        resume-cache duplicate) it would likely be safe to discard. Since the
+        skipped source file is deliberately left in place, its numbered
+        parent directory is deliberately NOT removed either -- correctly
+        surfacing the leftover for the user to resolve rather than silently
+        deleting something that might not always be a true duplicate."""
+        numbered = self._make_split_rundata(tmp_path)
+        real_dup = tmp_path / "RunData" / "garg_up" / "screening" / "garg_up.screen_taxids.txt"
+        real_dup.parent.mkdir(parents=True, exist_ok=True)
+        real_dup.write_text("ALREADY THE REAL ONE\n")
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        # real destination content untouched
+        assert real_dup.read_text() == "ALREADY THE REAL ONE\n"
+        # skipped source file (and therefore its now-stale numbered parent) is left in place
+        assert numbered.exists()
+        assert (numbered / "screening" / "garg_up.screen_taxids.txt").read_text() == "9606\n"
+
+    def test_no_numbered_dirs_is_a_noop(self, tmp_path):
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "RunData" / "garg_up").mkdir(parents=True)
+        from fillet.cli import cmd_migrate_output
+        rc = cmd_migrate_output(argparse.Namespace(outdir=str(tmp_path), dry_run=False))
+        assert rc == 0
+        assert (tmp_path / "RunData" / "garg_up").is_dir()
 
 
 # ── fillet versions ──────────────────────────────────────────────────────────
@@ -1338,9 +1576,9 @@ class TestClassifyBenchmarkModePhaseE:
         ])
         rc = cli_mod.cmd_classify(args)
         assert rc == 0
-        assert (outdir / "benchmark.csv").exists()
-        assert (outdir / "benchmark_summary.csv").exists()
-        assert (outdir / "benchmark_context.json").exists()
+        assert (outdir / "Benchmarks" / "benchmark.csv").exists()
+        assert (outdir / "Benchmarks" / "benchmark_summary.csv").exists()
+        assert (outdir / "Benchmarks" / "benchmark_context.json").exists()
 
     def test_end_to_end_no_benchmark_files_when_flag_not_set(self, tmp_path):
         import fillet.cli as cli_mod
@@ -1485,9 +1723,9 @@ class TestMetagenomeBenchmarkModePhaseE:
         with patch.object(metagenome_mod, "run_metagenome_pipeline", _fake_pipeline):
             rc = cli_mod.cmd_metagenome(args)
         assert rc == 0
-        assert (outdir / "benchmark.csv").exists()
-        assert (outdir / "benchmark_summary.csv").exists()
-        assert (outdir / "benchmark_context.json").exists()
+        assert (outdir / "Benchmarks" / "benchmark.csv").exists()
+        assert (outdir / "Benchmarks" / "benchmark_summary.csv").exists()
+        assert (outdir / "Benchmarks" / "benchmark_context.json").exists()
 
     def test_end_to_end_no_benchmark_files_when_flag_not_set(self, tmp_path):
         import fillet.batch as batch_mod
@@ -1541,7 +1779,7 @@ class TestMetagenomeBenchmarkModePhaseE:
         with patch.object(metagenome_mod, "run_metagenome_pipeline", _failing_pipeline):
             with pytest.raises(RuntimeError, match="simulated pipeline failure"):
                 cli_mod.cmd_metagenome(args)
-        assert (outdir / "benchmark.csv").exists(), (
+        assert (outdir / "Benchmarks" / "benchmark.csv").exists(), (
             "benchmark output must still be written when the pipeline raises"
         )
 

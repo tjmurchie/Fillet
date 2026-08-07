@@ -1446,10 +1446,14 @@ From v0.9, `fillet metagenome` and `fillet batch` place outputs in a standardise
 
 ```
 {outdir}/
-├── Libraries/          # .fillet databases, one per library (and .fltmerge for merged replicates)
-│   ├── SAMPLE_A.fillet
+├── Libraries/          # everything library-scoped lives here
+│   ├── SAMPLE_A.fillet         # self-contained per-library SQLite database
 │   ├── SAMPLE_B.fillet
-│   └── REP_GROUP.fltmerge   # if merged_sample column used
+│   ├── Batched-Compare/        # .fltcomp multi-sample comparison files (combined libraries)
+│   │   └── batch.fltcomp
+│   └── Merged-Replicates/      # pre-LCA replicate-merge working files (.fltmerge lives
+│       └── REP_GROUP/          # directly in Libraries/ above; this holds the MAF merge
+│                                # inputs, if a merged_sample column was used)
 ├── RunData/            # per-sample working files
 │   ├── SAMPLE_A/
 │   │   ├── screening/        # KrakenUniq report
@@ -1457,13 +1461,28 @@ From v0.9, `fillet metagenome` and `fillet batch` place outputs in a standardise
 │   │   ├── alignment/        # merged MAF + chunk outputs
 │   │   └── pipeline_runtime.json
 │   └── SAMPLE_B/
-├── Analyses/           # downstream outputs: plots, deconvolution
+├── Analyses/           # per-sample outputs: read_assignments/taxon_summary/
+│   ├── SAMPLE_A/       # filter_removals/plausibility_audit TSVs, viewer html/json,
+│   │   └── ...         # damage/FLD plots, supplementary report, sim/deconv TSVs
+│   └── SAMPLE_B/
 ├── Metadata/           # batch CSV, plausibility tables
-└── Comparisons/        # .fltcomp multi-sample comparison files
-    └── batch.fltcomp
+└── Benchmarks/         # benchmark CSV/dashboard (--benchmark) + simulation/TAS
+    └── ...             # cross-classifier comparison output -- NOT library merges
 ```
 
-Pre-v0.9 runs have a flat layout (all files directly under `{outdir}/{sample_id}/`). Use `fillet migrate-output {outdir}` to restructure them in place. `--dry-run` shows what would move without doing it.
+`Libraries/Batched-Compare/` and `Benchmarks/` are easy to conflate by name but hold
+different things: `Batched-Compare/` is combined-library data (`.fltcomp` files,
+produced by `fillet batch`/`fillet merge`); `Benchmarks/` is performance/accuracy
+comparison output (resource benchmarking, simulation/TAS scoring across classifier
+methods) — never a library merge itself.
+
+Pre-v0.9 runs have a flat layout (all files directly under `{outdir}/{sample_id}/`).
+Older v0.9 runs (predating the `Libraries/Batched-Compare/`+`Libraries/Merged-Replicates/`
+nesting and the `Analyses/<sample>/`/`Benchmarks/` moves) have `Comparisons/`/
+`Merged-Replicates/` at the top level and per-sample TSV/HTML/JSON/benchmark files
+sitting flat at the root instead. Use `fillet migrate-output {outdir}` to restructure
+either into the current layout in place. `--dry-run` shows what would move without
+doing it.
 
 ### 10.7 Replicate Merging (`.fltmerge`)
 
@@ -1774,8 +1793,15 @@ fillet migrate-output /path/to/outdir --dry-run # show what would move
 
 Actions performed:
 1. Renames `*.viewer.sqlite` → `Libraries/*.fillet`
-2. Moves per-sample subdirectories into `RunData/`
-3. Creates empty `Analyses/`, `Metadata/`, `Comparisons/` folders if absent
+2. Moves per-sample subdirectories into `RunData/`, merging away any vestigial
+   numbered `RunData/01_sample/` directories into the real `RunData/sample/`
+3. Moves flat per-sample TSV/HTML/JSON outputs into `Analyses/<sample>/`
+4. Moves flat benchmark files (and any ad hoc `comparison/` figures) into `Benchmarks/`
+5. Moves a top-level `Comparisons/` or `Merged-Replicates/` into their current home
+   under `Libraries/` (renamed `Libraries/Batched-Compare/` and
+   `Libraries/Merged-Replicates/` respectively)
+6. Creates empty `Analyses/`, `Metadata/`, `Libraries/Batched-Compare/`,
+   `Libraries/Merged-Replicates/`, `Benchmarks/` folders if absent
 
 ### 12.6 Shared Database Mode
 

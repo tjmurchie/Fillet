@@ -563,7 +563,16 @@ def finalize_benchmark_tracker(tracker: Optional["ResourceTracker"], outdir: Pat
         return {"benchmark_csv": None, "benchmark_summary_csv": None, "benchmark_context_json": None}
     try:
         tracker.stop()
-        _bench_base = Path(benchmark_output) if benchmark_output else outdir / "benchmark.csv"
+        # Local import (not top-level): metagenome.py has its own lazy import of
+        # this module elsewhere, so keep this one lazy too rather than risk a
+        # future circular import if that ever becomes a top-level import.
+        from .metagenome import _DIR_BENCHMARKS
+        if benchmark_output:
+            _bench_base = Path(benchmark_output)
+        else:
+            _bench_dir = outdir / _DIR_BENCHMARKS
+            _bench_dir.mkdir(parents=True, exist_ok=True)
+            _bench_base = _bench_dir / "benchmark.csv"
         csv_path = _bench_base
         summary_path = _bench_base.with_name(_bench_base.stem + "_summary.csv")
         context_path = _bench_base.with_name(_bench_base.stem + "_context.json")
@@ -581,7 +590,7 @@ def finalize_benchmark_tracker(tracker: Optional["ResourceTracker"], outdir: Pat
         # a failed one -- same convention as --no-damage-plots' own call site.
         try:
             from .benchmark_plots import generate_benchmark_plots
-            _bench_plots = generate_benchmark_plots(tracker, outdir, prefix="benchmark")
+            _bench_plots = generate_benchmark_plots(tracker, _bench_base.parent, prefix="benchmark")
             if verbose:
                 for _fmt, _path in _bench_plots.items():
                     print(f"  Benchmark plot ({_fmt}): {_path}")

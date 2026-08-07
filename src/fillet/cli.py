@@ -163,12 +163,12 @@ def add_benchmark_args(p: argparse.ArgumentParser) -> None:
         "--benchmark", action="store_true", default=False,
         help="Track CPU/RAM/disk-I/O/wall-time per pipeline step (in-process, no "
              "external tool needed) and write a BenchMark-schema-compatible CSV "
-             "at {outdir}/benchmark.csv (override with --benchmark-output). "
+             "at {outdir}/Benchmarks/benchmark.csv (override with --benchmark-output). "
              "Opt-in only -- zero overhead when unused.",
     )
     p.add_argument(
         "--benchmark-output", dest="benchmark_output", default=None, metavar="PATH",
-        help="Path for the --benchmark CSV (default: {outdir}/benchmark.csv).",
+        help="Path for the --benchmark CSV (default: {outdir}/Benchmarks/benchmark.csv).",
     )
 
 
@@ -1240,9 +1240,16 @@ Example:
         help="Migrate a pre-v0.9 Fillet output directory to the v0.9 directory layout.",
         description=(
             "Moves *.viewer.sqlite files into Libraries/ and renames them to *.fillet. "
-            "Moves per-sample subdirectories into RunData/. Creates Analyses/, Metadata/, "
-            "Comparisons/, and Merged-Replicates/ directories. All moves are non-destructive "
-            "(originals are only removed after successful copy). Use --dry-run to preview."
+            "Moves per-sample subdirectories into RunData/, merging away the vestigial "
+            "numbered '01_sample/' scheme some older runs left behind. Moves flat "
+            "per-sample TSV/HTML/JSON outputs into Analyses/<sample>/, and flat benchmark "
+            "files (plus any ad hoc comparison/ figures) into Benchmarks/. Moves an "
+            "existing top-level Comparisons/ or Merged-Replicates/ into their new home "
+            "under Libraries/ (renamed Batched-Compare/ and Merged-Replicates/ "
+            "respectively). Creates Analyses/, Metadata/, Benchmarks/, and "
+            "Libraries/Batched-Compare/, Libraries/Merged-Replicates/ directories. All "
+            "moves are non-destructive (originals are only removed after successful "
+            "copy). Use --dry-run to preview."
         ),
     )
     mig.add_argument("outdir", metavar="OUTDIR", help="Batch or metagenome output directory to migrate.")
@@ -1772,10 +1779,10 @@ Examples:
 Run the full metagenomics pipeline (preprocess → screen → build DB → align → classify)
 on every library listed in a metadata Excel/TSV/CSV file.
 
-Each library gets a numbered output directory (01_LibraryID/, 02_LibraryID/, ...).
+Each library gets its own working directory under RunData/LibraryID/.
 Progress is checkpointed after every sample so the batch can be resumed if interrupted.
 A live stats spreadsheet (batch_stats.tsv / .xlsx) is updated after each sample.
-At the end, all Fillet databases are merged into Comparisons/batch.fltcomp.
+At the end, all Fillet databases are merged into Libraries/Batched-Compare/batch.fltcomp.
 
 Metadata file format (one row per library):
   Required columns:  library_id, r1_path, platform
@@ -1944,9 +1951,10 @@ Example run:
                         help="Skip merging all SQLite outputs at the end.")
     bt_clf.add_argument(
         "--comparison-name", dest="comparison_name", default=None, metavar="NAME",
-        help="Base name for the batch-level comparison file(s) written to Comparisons/ "
-             "(default: the output directory's own name, e.g. --outdir /results/Yukon "
-             "writes Comparisons/Yukon.fltcomp instead of the generic Comparisons/batch.fltcomp). "
+        help="Base name for the batch-level comparison file(s) written to "
+             "Libraries/Batched-Compare/ (default: the output directory's own name, e.g. "
+             "--outdir /results/Yukon writes Batched-Compare/Yukon.fltcomp instead of the "
+             "generic Batched-Compare/batch.fltcomp). "
              "The merged-replicates comparison, if any, is named '{NAME}.merged.fltcomp'.",
     )
     bt_clf.add_argument(
@@ -2221,13 +2229,15 @@ def _run_inline_simulation_scoring(
 def cmd_classify(args: argparse.Namespace) -> int:
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    # Per-sample downstream analysis outputs (damage plots, supplementary
-    # report, sim/deconv TSVs) land under Analyses/<sample>/ when the caller
-    # sets analyses_outdir (metagenome.py's run_metagenome_pipeline, for
-    # every batch/metagenome run); a bare `fillet classify` invocation has no
-    # such directory and keeps writing these flat into outdir, same as
-    # before. read_assignments/taxon_summary/filter_removals, the viewer
-    # json/html, and the .fillet itself are unaffected either way.
+    # Per-sample outputs -- read_assignments/taxon_summary/filter_removals/
+    # plausibility_audit, the viewer json/html, damage plots, supplementary
+    # report, and sim/deconv TSVs -- land under Analyses/<sample>/ when the
+    # caller sets analyses_outdir (metagenome.py's run_metagenome_pipeline,
+    # for every batch/metagenome run); a bare `fillet classify` invocation
+    # has no such directory and keeps writing all of these flat into outdir,
+    # same as before. The .fillet database is the one exception: it's always
+    # written flat here and moved into Libraries/ afterward by the caller
+    # (metagenome.py) -- see its own move-after-write comment there.
     analyses_outdir = Path(getattr(args, "analyses_outdir", None) or outdir)
     analyses_outdir.mkdir(parents=True, exist_ok=True)
 
@@ -2518,12 +2528,12 @@ def cmd_classify(args: argparse.Namespace) -> int:
 
     assignment_fields = list(assignments_to_rows(assignments[:1])[0].keys()) if assignments else list(ReadAssignment.__dataclass_fields__.keys())
     summary_fields = list(summaries_to_rows(summaries[:1])[0].keys()) if summaries else list(TaxonSummary.__dataclass_fields__.keys())
-    assign_path = outdir / f"{args.prefix}.read_assignments.tsv"
-    summary_path = outdir / f"{args.prefix}.taxon_summary.tsv"
+    assign_path = analyses_outdir / f"{args.prefix}.read_assignments.tsv"
+    summary_path = analyses_outdir / f"{args.prefix}.taxon_summary.tsv"
     write_tsv(assign_path, assignments_to_rows(assignments), assignment_fields)
     write_tsv(summary_path, summaries_to_rows(summaries), summary_fields)
     if _filter_removal_log:
-        filter_removals_path = outdir / f"{args.prefix}.filter_removals.tsv"
+        filter_removals_path = analyses_outdir / f"{args.prefix}.filter_removals.tsv"
         write_tsv(
             filter_removals_path,
             [{"sample_id": sid, "taxid": tid, "filter_name": fname}
@@ -2531,7 +2541,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
             ["sample_id", "taxid", "filter_name"],
         )
     if _plausibility_audit_log:
-        plausibility_audit_path = outdir / f"{args.prefix}.plausibility_audit.tsv"
+        plausibility_audit_path = analyses_outdir / f"{args.prefix}.plausibility_audit.tsv"
         write_tsv(
             plausibility_audit_path,
             _plausibility_audit_log,
@@ -2596,8 +2606,8 @@ def cmd_classify(args: argparse.Namespace) -> int:
 
     if not args.no_viewer:
         payload = build_viewer_payload(tax, assignments, summaries, max_reads=args.max_viewer_reads)
-        write_viewer_json(payload, outdir / f"{args.prefix}.viewer.json")
-        write_viewer_html(payload, outdir / f"{args.prefix}.viewer.html")
+        write_viewer_json(payload, analyses_outdir / f"{args.prefix}.viewer.json")
+        write_viewer_html(payload, analyses_outdir / f"{args.prefix}.viewer.html")
     if getattr(args, "sqlite_viewer", True):
         sqlite_path = outdir / f"{args.prefix}.fillet"
         _dark_tsv = outdir / "dark_taxids.tsv"
@@ -2618,7 +2628,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
     _written_files.append(str(assign_path))
     _written_files.append(str(summary_path))
     if not args.no_viewer:
-        _written_files.append(str(outdir / (args.prefix + '.viewer.html')))
+        _written_files.append(str(analyses_outdir / (args.prefix + '.viewer.html')))
     if getattr(args, "sqlite_viewer", True):
         _written_files.append(str(outdir / (args.prefix + '.fillet')))
 
@@ -4294,8 +4304,60 @@ def cmd_versions(args: argparse.Namespace) -> int:
     return 0
 
 
+def _merge_dir_into(src_dir: Path, dest_dir: Path, tag: str, dry: bool,
+                     label: str) -> tuple[int, int]:
+    """Move every FILE under *src_dir* (recursively) into the same relative
+    path under *dest_dir*, then remove *src_dir* if it ends up empty.
+
+    Skips (does not overwrite) a file whose destination already exists --
+    that's real duplicate content in every known caller of this helper
+    (a resume-cache file already regenerated at its real location, or a
+    genuinely identical file), not something to clobber silently. Returns
+    ``(moved, errors)``.
+    """
+    import shutil as _shutil
+    moved = 0
+    errors = 0
+    if not src_dir.is_dir():
+        return moved, errors
+    for old_item in sorted(src_dir.rglob("*")):
+        if old_item.is_dir():
+            continue
+        rel = old_item.relative_to(src_dir)
+        dest = dest_dir / rel
+        if dest.exists():
+            print(f"{tag}skip    {label}/{rel}  (already exists at destination)")
+            continue
+        print(f"{tag}move    {label}/{rel}  →  {dest_dir.name}/{rel}")
+        if not dry:
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                _shutil.copy2(old_item, dest)
+                old_item.unlink()
+                moved += 1
+            except Exception as exc:
+                print(f"  Error: {exc}", file=sys.stderr)
+                errors += 1
+    if not dry:
+        # Remove now-empty subdirectories bottom-up, then the root itself --
+        # only ever removes directories confirmed empty, never files (a
+        # skipped duplicate leaves its source file in place, which correctly
+        # blocks removal of whatever directory still contains it).
+        for sub in sorted(src_dir.rglob("*"), key=lambda p: -len(p.parts)):
+            if sub.is_dir() and not any(sub.iterdir()):
+                sub.rmdir()
+        if src_dir.is_dir() and not any(src_dir.iterdir()):
+            src_dir.rmdir()
+            print(f"{tag}rmdir   {label}/  (now empty)")
+        elif src_dir.is_dir():
+            print(f"  Note: {label}/ left in place -- not empty after migration "
+                  f"(some item skipped or failed to move; see above).")
+    return moved, errors
+
+
 def cmd_migrate_output(args: argparse.Namespace) -> int:
     """Migrate a pre-v0.9 output directory to the v0.9 layout."""
+    import re
     import shutil as _shutil
     outdir = Path(args.outdir)
     if not outdir.is_dir():
@@ -4310,11 +4372,11 @@ def cmd_migrate_output(args: argparse.Namespace) -> int:
     # 1. Create standard v0.9 directories
     from .metagenome import (
         _DIR_LIBRARIES, _DIR_RUNDATA, _DIR_ANALYSES,
-        _DIR_METADATA, _DIR_COMPS, _DIR_MERGED,
+        _DIR_METADATA, _DIR_COMPS, _DIR_MERGED, _DIR_BENCHMARKS,
         FILLET_EXT,
     )
     for d in (_DIR_LIBRARIES, _DIR_RUNDATA, _DIR_ANALYSES,
-              _DIR_METADATA, _DIR_COMPS, _DIR_MERGED):
+              _DIR_METADATA, _DIR_COMPS, _DIR_MERGED, _DIR_BENCHMARKS):
         dest = outdir / d
         if not dest.exists():
             print(f"{tag}mkdir  {dest}")
@@ -4352,7 +4414,7 @@ def cmd_migrate_output(args: argparse.Namespace) -> int:
     # 3. Move per-sample subdirs into RunData/ (skip the new standard dirs)
     run_dir = outdir / _DIR_RUNDATA
     skip = {_DIR_LIBRARIES, _DIR_RUNDATA, _DIR_ANALYSES,
-            _DIR_METADATA, _DIR_COMPS, _DIR_MERGED}
+            _DIR_METADATA, _DIR_COMPS, _DIR_MERGED, _DIR_BENCHMARKS}
     for sub in sorted(outdir.iterdir()):
         if not sub.is_dir() or sub.name in skip:
             continue
@@ -4368,6 +4430,86 @@ def cmd_migrate_output(args: argparse.Namespace) -> int:
             except Exception as exc:
                 print(f"  Error: {exc}", file=sys.stderr)
                 errors += 1
+
+    # 4. Move flat per-sample outputs into Analyses/<sample>/ -- cmd_classify
+    # only started routing these through analyses_outdir once the caller
+    # (fillet batch/metagenome) set one; older runs have them sitting flat
+    # at the root, one set per sample, unlike every other per-sample output.
+    analyses_dir = outdir / _DIR_ANALYSES
+    _per_sample_suffixes = (
+        ".read_assignments.tsv", ".taxon_summary.tsv", ".filter_removals.tsv",
+        ".plausibility_audit.tsv", ".viewer.html", ".viewer.json",
+    )
+    for suffix in _per_sample_suffixes:
+        for old_path in sorted(outdir.glob(f"*{suffix}")):
+            stem = old_path.name[: -len(suffix)]
+            dest = analyses_dir / stem / old_path.name
+            print(f"{tag}move    {old_path.name}  →  {_DIR_ANALYSES}/{stem}/{old_path.name}")
+            if not dry:
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    _shutil.copy2(old_path, dest)
+                    old_path.unlink()
+                    moved += 1
+                except Exception as exc:
+                    print(f"  Error: {exc}", file=sys.stderr)
+                    errors += 1
+
+    # 5. Move benchmark outputs into Benchmarks/, and merge the ad hoc
+    # "comparison/" (singular) directory's contents into it too -- a past
+    # manual TAS-benchmarking session's own convention for cross-classifier
+    # comparison output, now formalized as Benchmarks/ instead.
+    bench_dir = outdir / _DIR_BENCHMARKS
+    for pattern in ("benchmark*.csv", "benchmark*.json", "benchmark*.png", "benchmark*.pdf"):
+        for old_path in sorted(outdir.glob(pattern)):
+            dest = bench_dir / old_path.name
+            print(f"{tag}move    {old_path.name}  →  {_DIR_BENCHMARKS}/{old_path.name}")
+            if not dry:
+                try:
+                    _shutil.copy2(old_path, dest)
+                    old_path.unlink()
+                    moved += 1
+                except Exception as exc:
+                    print(f"  Error: {exc}", file=sys.stderr)
+                    errors += 1
+
+    _m, _e = _merge_dir_into(outdir / "comparison", bench_dir, tag, dry, "comparison")
+    moved += _m
+    errors += _e
+
+    # 6. Move an existing TOP-LEVEL Comparisons/ or Merged-Replicates/ (the
+    # pre-this-change location) into their new home nested under Libraries/.
+    # Both _DIR_COMPS/_DIR_MERGED are now "Libraries/Batched-Compare" /
+    # "Libraries/Merged-Replicates" -- an already-migrated run never has a
+    # bare top-level "Comparisons"/"Merged-Replicates" dir, so this is a
+    # no-op for those.
+    for old_name, dest_const, label in (
+        ("Comparisons", _DIR_COMPS, "Comparisons"),
+        ("Merged-Replicates", _DIR_MERGED, "Merged-Replicates"),
+    ):
+        old_dir = outdir / old_name
+        if old_dir.resolve() == (outdir / dest_const).resolve():
+            continue  # already the new nested path -- nothing to do
+        _m, _e = _merge_dir_into(old_dir, outdir / dest_const, tag, dry, label)
+        moved += _m
+        errors += _e
+
+    # 7. Merge RunData/'s vestigial numbered dirs ('01_sample/', holding only
+    # a screen_taxids.txt resume-cache file and maybe an error.log) into the
+    # real non-numbered RunData/sample/ dir _SampleDirs already uses -- a
+    # duplicate-directory artifact from batch.py's now-removed numbered-dir
+    # scheme, found on every real batch run made before this fix.
+    if run_dir.is_dir():
+        for sub in sorted(run_dir.iterdir()):
+            if not sub.is_dir():
+                continue
+            m = re.match(r"^\d+_(.+)$", sub.name)
+            if not m:
+                continue
+            real_lib_dir = run_dir / m.group(1)
+            _m, _e = _merge_dir_into(sub, real_lib_dir, tag, dry, f"{_DIR_RUNDATA}/{sub.name}")
+            moved += _m
+            errors += _e
 
     print()
     print(f"Migration {'preview' if dry else 'complete'}: {moved} item(s) moved, {errors} error(s).")

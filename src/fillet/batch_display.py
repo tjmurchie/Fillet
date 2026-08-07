@@ -2145,13 +2145,6 @@ def print_lca_settings(config_path: Optional[str],
     print(sep)
     print("  RELIC-LCA classification settings")
     print(sep)
-    print("  (This whole settings block, the phase headers, and each sample's")
-    print("  completion line are ordinary stdout and are captured in this")
-    print("  project's log file. The continuously-redrawn footer below --")
-    print("  progress bars, RAM/CPU, ETA, ASCII wave animation -- writes")
-    print("  directly to the terminal so it still renders live even when")
-    print("  stdout is piped to a log; that part is deliberately NOT in the")
-    print("  log, to avoid thousands of duplicate ANSI-redraw frames there.")
 
     # UniqWeight
     if no_uniweight:
@@ -2584,12 +2577,20 @@ def print_batch_summary(
             except Exception:
                 pass
 
+        # Local import (not top-level): metagenome.py imports LiveBatchDisplay from
+        # this module, so importing metagenome.py's constants back at THIS module's
+        # top level would be circular.
+        from .metagenome import _DIR_ANALYSES
+
         fate_by_sample = {r.sample_id: r for r in read_fate_from_outdir(outdir_p)}
         rank_by_sample: Dict[str, Dict[str, int]] = {}
         reason_by_sample: Dict[str, Dict[str, int]] = {}
         for _idx, s in enumerate(samples, start=1):
             lib_id = s["library_id"]
-            tsv_path = outdir_p / f"{lib_id}.read_assignments.tsv"
+            tsv_path = outdir_p / _DIR_ANALYSES / lib_id / f"{lib_id}.read_assignments.tsv"
+            if not tsv_path.exists():
+                # Pre-migration / bare `fillet classify` layout fallback.
+                tsv_path = outdir_p / f"{lib_id}.read_assignments.tsv"
             if not tsv_path.exists():
                 continue
             # print_batch_summary() runs AFTER LiveBatchDisplay.stop() (the live

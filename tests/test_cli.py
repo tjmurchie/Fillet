@@ -476,7 +476,14 @@ class TestAnalysesOutdirRouting:
     (README.md documents Analyses/ as exactly where these belong). A bare
     `fillet classify` invocation (no analyses_outdir attribute at all) must
     keep writing flat into outdir, unchanged -- only pipeline-driven runs
-    (which set analyses_outdir) get the new routing."""
+    (which set analyses_outdir) get the new routing.
+
+    read_assignments.tsv/taxon_summary.tsv/filter_removals.tsv/
+    plausibility_audit.tsv/viewer.html/viewer.json get the same routing --
+    they must land in analyses_outdir when set, same as the other per-sample
+    outputs above. Only the .fillet database is deliberately flat-then-moved
+    (see metagenome.py's own post-hoc rename into Libraries/, which this
+    doesn't touch)."""
 
     def _minimal_args(self, tmp_path, outdir, **extra):
         from fillet.cli import build_parser
@@ -524,6 +531,8 @@ class TestAnalysesOutdirRouting:
         rc = cli_mod.cmd_classify(args)
         assert rc == 0
         assert (outdir / "fillet.supplementary_report.tsv").exists()
+        assert (outdir / "fillet.read_assignments.tsv").exists()
+        assert (outdir / "fillet.taxon_summary.tsv").exists()
         assert not (outdir / "Analyses").exists()
 
     def test_analyses_outdir_routes_supplementary_report(self, tmp_path):
@@ -537,10 +546,11 @@ class TestAnalysesOutdirRouting:
         assert (analyses_dir / "fillet.supplementary_report.tsv").exists()
         assert not (outdir / "fillet.supplementary_report.tsv").exists()
 
-    def test_analyses_outdir_does_not_move_read_assignments_or_taxon_summary(self, tmp_path):
-        """Only the downstream analysis outputs move -- the core per-read/
-        per-taxon TSVs and the .fillet stay at the bare outdir (see
-        metagenome.py's own post-hoc rename of .fillet into Libraries/)."""
+    def test_analyses_outdir_routes_read_assignments_and_taxon_summary(self, tmp_path):
+        """read_assignments.tsv/taxon_summary.tsv must move into
+        analyses_outdir when set, same as the supplementary report --
+        these six file types used to be the one exception that stayed
+        flat in outdir regardless of analyses_outdir."""
         import fillet.cli as cli_mod
 
         outdir = tmp_path / "out"
@@ -548,5 +558,36 @@ class TestAnalysesOutdirRouting:
         args = self._minimal_args(tmp_path, outdir, analyses_outdir=str(analyses_dir))
         rc = cli_mod.cmd_classify(args)
         assert rc == 0
-        assert (outdir / "fillet.read_assignments.tsv").exists()
-        assert (outdir / "fillet.taxon_summary.tsv").exists()
+        assert (analyses_dir / "fillet.read_assignments.tsv").exists()
+        assert (analyses_dir / "fillet.taxon_summary.tsv").exists()
+        assert not (outdir / "fillet.read_assignments.tsv").exists()
+        assert not (outdir / "fillet.taxon_summary.tsv").exists()
+
+    def test_analyses_outdir_routes_viewer_html_and_json(self, tmp_path):
+        import fillet.cli as cli_mod
+
+        outdir = tmp_path / "out"
+        analyses_dir = outdir / "Analyses" / "fillet"
+        args = self._minimal_args(tmp_path, outdir, analyses_outdir=str(analyses_dir))
+        args.no_viewer = False  # base args pass --no-viewer; override to exercise this path
+        rc = cli_mod.cmd_classify(args)
+        assert rc == 0
+        assert (analyses_dir / "fillet.viewer.html").exists()
+        assert (analyses_dir / "fillet.viewer.json").exists()
+        assert not (outdir / "fillet.viewer.html").exists()
+        assert not (outdir / "fillet.viewer.json").exists()
+
+    def test_analyses_outdir_does_not_move_the_fillet_database(self, tmp_path):
+        """The .fillet database is the one deliberate exception: it's always
+        written flat into outdir here, then moved into Libraries/ afterward
+        by the caller (metagenome.py) -- not cmd_classify's job to route it
+        into analyses_outdir."""
+        import fillet.cli as cli_mod
+
+        outdir = tmp_path / "out"
+        analyses_dir = outdir / "Analyses" / "fillet"
+        args = self._minimal_args(tmp_path, outdir, analyses_outdir=str(analyses_dir))
+        rc = cli_mod.cmd_classify(args)
+        assert rc == 0
+        assert (outdir / "fillet.fillet").exists()
+        assert not (analyses_dir / "fillet.fillet").exists()

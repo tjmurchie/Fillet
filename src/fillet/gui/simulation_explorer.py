@@ -134,6 +134,15 @@ def _find_classifier_tas_summary(db_path: str) -> Optional[str]:
     base_dir = os.path.dirname(os.path.abspath(db_path))
     candidates = [
         os.path.join(base_dir, "classifier_tas_summary.csv"),
+        # Canonical v0.9+ location: Benchmarks/ is a sibling of Libraries/ (where
+        # the .fillet itself lives), reserved for benchmark + simulation/TAS
+        # cross-classifier comparison output -- distinct from
+        # Libraries/Batched-Compare/, which holds .fltcomp combined-library merges.
+        os.path.join(base_dir, "..", "Benchmarks", "classifier_tas_summary.csv"),
+        os.path.join(base_dir, "..", "Benchmarks", "figures", "classifier_tas_summary.csv"),
+        # Pre-Benchmarks/ ad hoc convention (a manually-placed comparison/figures/
+        # directory from an earlier benchmarking session) -- kept so runs that
+        # already have this exact layout still auto-discover it.
         os.path.join(base_dir, "comparison", "figures", "classifier_tas_summary.csv"),
         os.path.join(base_dir, "..", "comparison", "figures", "classifier_tas_summary.csv"),
     ]

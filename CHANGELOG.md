@@ -6,6 +6,14 @@ All notable changes to Fillet are documented here.
 
 ### Added
 
+**v0.9 output layout: close the flat-per-sample-file gap + new `Benchmarks/` folder + Libraries/-nested Batched-Compare/Merged-Replicates (2026-08-07)**
+- `fillet batch`/`fillet metagenome` now route `read_assignments.tsv`, `taxon_summary.tsv`, `filter_removals.tsv`, `plausibility_audit.tsv`, `viewer.html`, and `viewer.json` into `Analyses/<sample>/` (they previously stayed flat at the batch root, unlike every other per-sample output — only the `.fillet` database itself got moved into `Libraries/`). A bare `fillet classify` call (no batch/metagenome orchestrator) is unaffected and keeps the old flat behavior.
+- New `Benchmarks/` folder holds `--benchmark`'s CSV/summary/context/dashboard plot and any simulation/TAS cross-classifier comparison output, replacing an ad hoc `comparison/` (singular) convention from a manual benchmarking session — kept as a fallback lookup for existing runs. Distinct from `Libraries/Batched-Compare/` (see next item), which stays reserved for `.fltcomp` combined-library merges.
+- `Comparisons/` renamed `Batched-Compare/` and, along with `Merged-Replicates/`, moved to nest under `Libraries/` instead of sitting at the top level — both are library-family artifacts (combined-library merges, pre-LCA replicate-merge working files), not independent top-level concerns.
+- `RunData/`'s vestigial numbered-directory scheme (`RunData/01_sample/`, holding only a `screen_taxids.txt` resume-cache file, alongside the real non-numbered `RunData/sample/` every batch run also created) removed at the source — `batch.py` now reuses the same non-numbered path directly, so every future run only ever creates one directory per sample.
+- `fillet migrate-output` extended to apply all of the above to already-completed pre-this-fix runs (`--dry-run` supported, same copy-then-unlink-only-on-success pattern as its existing `.viewer.sqlite`→`.fillet` migration; never overwrites a file that already exists at its destination).
+- See `FILLET_MANUAL.md` §10.6/§12.5.
+
 **Per-sample ecological plausibility for `fillet batch` (2026-08-03)**
 - `fillet batch`'s metadata sheet's existing `latitude`/`longitude`/`age_BP` columns (previously display-only) now automatically drive per-sample ecological plausibility: any row with both latitude and longitude gets its own plausibility table built and cached from its own coordinates, rather than one `--regional-taxa` file forced across a batch that spans different regions.
 - Three new optional metadata columns tune this per row: `eco_precision` (mirrors `--precision`, default `site`), `eco_radius_km` (mirrors `--radius-km`, overrides `eco_precision`), `eco_taxa` (comma-separated, default `animals,plants`).

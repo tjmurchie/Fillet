@@ -6,11 +6,15 @@ from __future__ import annotations
 
 import csv
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from fillet.benchmarking import CSV_COLUMNS, ResourceTracker, StepRecord, _cpu_model, _Sampler
+from fillet.benchmarking import (
+    CSV_COLUMNS, ResourceTracker, StepRecord, _cpu_model, _Sampler,
+    finalize_benchmark_tracker,
+)
 
 
 class TestCsvColumnsSchemaCompatibility:
@@ -620,3 +624,38 @@ class TestSamplerPidReuseDoesNotUncountWork:
         after = sampler.cum_cpu_user_s + sampler.cum_cpu_system_s
         assert after == pytest.approx(before)  # not lost, not double-counted
         assert 600 not in sampler._last_cpu  # pruned, bounding memory growth
+
+
+class TestFinalizeBenchmarkTrackerDefaultLocation:
+    """finalize_benchmark_tracker()'s default (no --benchmark-output) fallback
+    location moved from a flat outdir/benchmark.csv to outdir/Benchmarks/
+    benchmark.csv -- the batch-root litter this whole change targets."""
+
+    def _tracker(self, name="bench-test"):
+        t = ResourceTracker(name, interval_s=0.05)
+        t.start()
+        t.start_step("step-1")
+        return t
+
+    def test_default_writes_under_benchmarks_subdir(self, tmp_path):
+        result = finalize_benchmark_tracker(self._tracker(), tmp_path, None, verbose=False)
+        bench_dir = tmp_path / "Benchmarks"
+        assert Path(result["benchmark_csv"]).parent == bench_dir
+        assert Path(result["benchmark_summary_csv"]).parent == bench_dir
+        assert Path(result["benchmark_context_json"]).parent == bench_dir
+        assert (bench_dir / "benchmark.csv").exists()
+        assert (bench_dir / "benchmark_summary.csv").exists()
+        assert (bench_dir / "benchmark_context.json").exists()
+        assert not (tmp_path / "benchmark.csv").exists()
+
+    def test_explicit_benchmark_output_overrides_default(self, tmp_path):
+        explicit = tmp_path / "custom_dir" / "mybench.csv"
+        result = finalize_benchmark_tracker(self._tracker(), tmp_path, explicit, verbose=False)
+        assert Path(result["benchmark_csv"]) == explicit
+        assert explicit.exists()
+        assert not (tmp_path / "Benchmarks").exists()
+
+    def test_none_tracker_is_a_noop(self, tmp_path):
+        result = finalize_benchmark_tracker(None, tmp_path, None, verbose=False)
+        assert result == {"benchmark_csv": None, "benchmark_summary_csv": None, "benchmark_context_json": None}
+        assert not (tmp_path / "Benchmarks").exists()

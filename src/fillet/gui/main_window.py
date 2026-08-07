@@ -9294,7 +9294,16 @@ class FilletMainWindow(QMainWindow):
         if self._db is not None:
             try:
                 sqlite_path = str(self._db.path)
-                sample_dir = str(Path(sqlite_path).parent)
+                # The .fillet lives in Libraries/, but its sibling
+                # taxon_summary.tsv/read_assignments.tsv (what --sample-dir
+                # actually needs) live in Analyses/<sample>/ -- a SIBLING of
+                # Libraries/, not the same directory. Fall back to the old
+                # (pre-migration / bare `fillet classify`) flat layout, where
+                # they sit right next to the .fillet, if that's what's there.
+                _lib_dir = Path(sqlite_path).parent
+                _stem = Path(sqlite_path).stem
+                _analyses_dir = _lib_dir.parent / "Analyses" / _stem
+                sample_dir = str(_analyses_dir) if _analyses_dir.is_dir() else str(_lib_dir)
             except AttributeError:
                 pass
 

@@ -9,49 +9,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from fillet.batch import (
-    BatchProgress, _numbered_dir, _bench_stage_cb, _bench_substage_cb,
+    BatchProgress, _bench_stage_cb, _bench_substage_cb,
     sample_regional_taxa_override,
 )
-
-
-# ── _numbered_dir ────────────────────────────────────────────────────────────
-
-class TestNumberedDir:
-    def test_single_digit_total(self):
-        # minimum width is 2, so total=9 → width=max(2,1)=2 → "01_..."
-        assert _numbered_dir(1, 9, "SampleA") == "01_SampleA"
-
-    def test_two_digit_total(self):
-        assert _numbered_dir(1, 10, "SampleA") == "01_SampleA"
-        assert _numbered_dir(10, 10, "SampleA") == "10_SampleA"
-
-    def test_three_digit_total(self):
-        assert _numbered_dir(7, 100, "Lib7") == "007_Lib7"
-        assert _numbered_dir(100, 100, "Lib7") == "100_Lib7"
-
-    def test_slash_replaced(self):
-        result = _numbered_dir(1, 5, "A/B")
-        assert "/" not in result
-        assert result == "01_A_B"
-
-    def test_backslash_replaced(self):
-        result = _numbered_dir(1, 5, r"A\B")
-        assert "\\" not in result
-
-    def test_space_replaced(self):
-        result = _numbered_dir(1, 5, "Sample 01")
-        assert " " not in result
-        assert result == "01_Sample_01"
-
-    def test_zero_padding_width(self):
-        # total=99 → width=max(2,2)=2
-        assert _numbered_dir(3, 99, "X") == "03_X"
-        # total=100 → width=max(2,3)=3
-        assert _numbered_dir(3, 100, "X") == "003_X"
-
-    def test_minimum_width_two(self):
-        # total=1 → len("1")=1 → max(2,1)=2 → zero-padded to 2
-        assert _numbered_dir(1, 1, "Solo") == "01_Solo"
 
 
 # ── _derived_batch_stats ─────────────────────────────────────────────────────
@@ -1511,12 +1471,13 @@ class TestBenchmarkTrackerFinalizedOnEveryExitPath:
         tracker.start_step("only step")
         result = _finalize_benchmark_tracker(tracker, tmp_path, None, verbose=False)
 
-        assert result["benchmark_csv"] == str(tmp_path / "benchmark.csv")
-        assert result["benchmark_summary_csv"] == str(tmp_path / "benchmark_summary.csv")
-        assert result["benchmark_context_json"] == str(tmp_path / "benchmark_context.json")
-        assert (tmp_path / "benchmark.csv").exists()
-        assert (tmp_path / "benchmark_summary.csv").exists()
-        assert (tmp_path / "benchmark_context.json").exists()
+        bench_dir = tmp_path / "Benchmarks"
+        assert result["benchmark_csv"] == str(bench_dir / "benchmark.csv")
+        assert result["benchmark_summary_csv"] == str(bench_dir / "benchmark_summary.csv")
+        assert result["benchmark_context_json"] == str(bench_dir / "benchmark_context.json")
+        assert (bench_dir / "benchmark.csv").exists()
+        assert (bench_dir / "benchmark_summary.csv").exists()
+        assert (bench_dir / "benchmark_context.json").exists()
 
     def test_finalize_benchmark_tracker_honours_custom_benchmark_output_path(self, tmp_path):
         from fillet.benchmarking import ResourceTracker
@@ -1540,8 +1501,8 @@ class TestBenchmarkTrackerFinalizedOnEveryExitPath:
         # A directory passed as the CSV "file" path makes write_csv's open()
         # fail -- finalization must swallow this, not let it mask/replace
         # whatever real exception the caller is already propagating.
-        bogus_dir = tmp_path / "benchmark.csv"
-        bogus_dir.mkdir()
+        bogus_dir = tmp_path / "Benchmarks" / "benchmark.csv"
+        bogus_dir.mkdir(parents=True)
         result = _finalize_benchmark_tracker(tracker, tmp_path, None, verbose=False)
         assert result == {
             "benchmark_csv": None,

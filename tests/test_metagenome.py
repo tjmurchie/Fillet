@@ -1714,7 +1714,7 @@ class TestBatchMetagenomeBenchmarkMode:
             nodes_path=nodes, blast_db_dir="/fake/blast", verbose=False,
             benchmark=True,
         )
-        csv_path = shared_db_outdir / "benchmark.csv"
+        csv_path = shared_db_outdir / "Benchmarks" / "benchmark.csv"
         assert csv_path.exists()
         step_names = csv_path.read_text(encoding="utf-8")
         assert "Phase 1: Screening" in step_names
@@ -1746,7 +1746,7 @@ class TestBatchMetagenomeBenchmarkMode:
             benchmark=True, threads=32, threads_per_sample=4,  # -> _n_parallel = 8
         )
         import csv
-        csv_path = shared_db_outdir / "benchmark.csv"
+        csv_path = shared_db_outdir / "Benchmarks" / "benchmark.csv"
         with open(csv_path, newline="", encoding="utf-8") as fh:
             step_names = [row["step_name"] for row in csv.DictReader(fh)]
         phase3_rows = [n for n in step_names if n.startswith("Phase 3")]
@@ -1774,7 +1774,7 @@ class TestBatchMetagenomeBenchmarkMode:
                 nodes_path=nodes, blast_db_dir="/fake/blast", verbose=False,
                 benchmark=True,
             )
-        csv_path = shared_db_outdir / "benchmark.csv"
+        csv_path = shared_db_outdir / "Benchmarks" / "benchmark.csv"
         assert csv_path.exists(), (
             "benchmark.csv must exist even though the pipeline raised -- "
             "the original exception must still propagate (checked above), "
@@ -2693,9 +2693,13 @@ class TestBatchStatsAssignmentParsing:
         outdir = tmp_path / f"out_{sample_id}"
 
         def _classify_writes_tsv(args):
-            Path(args.outdir).mkdir(parents=True, exist_ok=True)
+            # Real cmd_classify writes read_assignments.tsv under analyses_outdir
+            # (falling back to outdir when unset, e.g. a bare `fillet classify`
+            # call) -- mirror that here so this mock matches reality.
+            out = Path(getattr(args, "analyses_outdir", None) or args.outdir)
+            out.mkdir(parents=True, exist_ok=True)
             # classify_args uses prefix= for the sample name, not sample_id=
-            tsv = Path(args.outdir) / f"{args.prefix}.read_assignments.tsv"
+            tsv = out / f"{args.prefix}.read_assignments.tsv"
             tsv.write_text(tsv_rows, encoding="utf-8")
 
         mocks["classify"].side_effect = _classify_writes_tsv
