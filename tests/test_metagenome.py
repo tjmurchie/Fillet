@@ -3026,6 +3026,90 @@ class TestTrackReadFateThreading:
         )
         assert mocks["preprocess_reads"].call_args.kwargs.get("track_read_fate") is True
 
+    def test_screen_reads_receives_track_read_fate(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(fasta_query), sample_id="s_screen_trf",
+            outdir=str(tmp_path / "out_screen_trf"),
+            nodes_path=str(nodes_file), blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db", last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100, chunked_db=False, verbose=False, yes=True,
+            track_read_fate=True,
+        )
+        assert mocks["screen_reads"].call_args.kwargs.get("track_read_fate") is True
+
+    def test_screen_per_read_path_recorded_when_file_present(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        """read-fate ledger plan Phase 4: metagenome.py records the per-read
+        screening path beside ku_screened_out_path, using the deterministic
+        naming convention screen_reads() itself writes to (its own return
+        signature is unchanged to protect its several other callers)."""
+        mocks = _make_mocks(tmp_path)
+        outdir = tmp_path / "out_screen_perread"
+
+        def _fake_screen_reads(**kwargs):
+            screen_dir = Path(kwargs["outdir"])
+            screen_dir.mkdir(parents=True, exist_ok=True)
+            (screen_dir / f"{kwargs['sample_id']}.kraken2.per_read.tsv.gz").write_bytes(b"")
+            return {"9606", "9031"}, screen_dir / "screen.report", "kraken2", None
+
+        mocks["screen_reads"].side_effect = _fake_screen_reads
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        result = run_metagenome_pipeline(
+            query=str(fasta_query), sample_id="s_screen_perread",
+            outdir=str(outdir),
+            nodes_path=str(nodes_file), blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db", last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100, chunked_db=False, verbose=False, yes=True,
+            track_read_fate=True,
+        )
+        assert "screen_per_read_path" in result
+        assert result["screen_per_read_path"].endswith("s_screen_perread.kraken2.per_read.tsv.gz")
+
+    def test_screen_per_read_path_absent_when_track_read_fate_false(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        result = run_metagenome_pipeline(
+            query=str(fasta_query), sample_id="s_screen_off",
+            outdir=str(tmp_path / "out_screen_off"),
+            nodes_path=str(nodes_file), blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db", last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100, chunked_db=False, verbose=False, yes=True,
+        )
+        assert "screen_per_read_path" not in result
+
+    def test_raw_taxids_set_exposed_in_result(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        """read-fate ledger plan Phase 4: the actual post-threshold taxid
+        SET (not just its count) must be recoverable from result, matching
+        run_screening_phase()'s pre-existing result["raw_taxids"] -- future
+        ledger-building needs the real set for kraken_taxid_in_last_db."""
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        result = run_metagenome_pipeline(
+            query=str(fasta_query), sample_id="s_raw_taxids",
+            outdir=str(tmp_path / "out_raw_taxids"),
+            nodes_path=str(nodes_file), blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db", last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100, chunked_db=False, verbose=False, yes=True,
+        )
+        assert result["raw_taxids"] == {"9606", "9031"}
+
     def test_align_classify_config_default_matches_run_metagenome_pipeline(self):
         import inspect
         from fillet.metagenome import AlignClassifyConfig, run_metagenome_pipeline

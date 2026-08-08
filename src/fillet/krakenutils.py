@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 
 def find_screener(preference: str = "auto") -> Tuple[str, str]:
@@ -170,17 +171,22 @@ def run_kraken2(
     classified_out: Optional[str | Path] = None,
     threads: int = 16,
     binary: str = "kraken2",
+    output_path: Optional[str | Path] = None,
 ) -> None:
     """Run Kraken2, writing a report to report_path.
 
-    Per-read output is discarded; stderr is captured to log_path if given.
+    Parameters
+    ----------
+    output_path : per-read assignment file path (read-fate ledger plan Part
+        3/4, Gap D); /dev/null if None (default -- Kraken2 previously had no
+        per-read support at all, hardcoded to /dev/null unconditionally).
     """
     cmd = [
         binary,
         "--db", str(db),
         "--report", str(report_path),
         "--threads", str(threads),
-        "--output", "/dev/null",
+        "--output", str(output_path) if output_path else "/dev/null",
     ]
     # kraken2 ≥2.1.2 autodetects FASTA/FASTQ — --fasta-input is not a valid flag
     # in recent builds (the underlying classify binary handles detection internally)
@@ -271,6 +277,42 @@ def _write_screened_out_reads(
     return n_dropped
 
 
+def parse_krakenuniq_per_read(path: str | Path, fmt: str = "krakenuniq") -> Iterator[Dict[str, str]]:
+    """Yield one dict per read from a KrakenUniq or Kraken2 per-read
+    ``--output`` file, for ALL reads -- not just the screened-out subset
+    ``_write_screened_out_reads()`` covers (read-fate ledger plan Part 3/4,
+    Gap D).
+
+    Both tools write the same 5-column TSV shape (status, read_id, taxid,
+    length, <5th column>); *fmt* only controls how the 5th column is
+    labeled in the returned dict (``"hit_groups"`` for ``"krakenuniq"``,
+    ``"lca_map"`` for ``"kraken2"``) -- the parsing itself is identical, so
+    one function serves both rather than duplicating it.
+
+    Transparently handles gzip-compressed input (the retained tracking file
+    written by ``screen_reads(track_read_fate=True)`` is always gzipped).
+    """
+    fifth_col = "hit_groups" if fmt == "krakenuniq" else "lca_map"
+    path = str(path)
+    opener = gzip.open(path, "rt", encoding="utf-8", errors="replace") if path.endswith(".gz") \
+        else open(path, "r", encoding="utf-8", errors="replace")
+    with opener as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            parts = line.split("\t")
+            if len(parts) < 5:
+                continue
+            yield {
+                "status": parts[0].strip(),
+                "read_id": parts[1].strip(),
+                "taxid": parts[2].strip(),
+                "length": parts[3].strip(),
+                fifth_col: parts[4].strip(),
+            }
+
+
 def screen_reads(
     query: str | Path,
     db: str | Path,
@@ -283,6 +325,7 @@ def screen_reads(
     max_dup_rate: Optional[float] = None,
     log_path: Optional[str | Path] = None,
     track_dropped_reads: bool = False,
+    track_read_fate: bool = False,
 ) -> Tuple[Set[str], Path, str, Optional[Path]]:
     """Run Kraken screening and return (taxids, report_path, tool_name, dropped_path).
 
@@ -292,6 +335,16 @@ def screen_reads(
     max_dup_rate : KrakenUniq only; rejects taxa with k-mer dup rate above this.
     log_path : captures all tool stdout/stderr; useful when running under a spinner.
     track_dropped_reads : if True, write per-read screened-out TSV (KU only).
+    track_read_fate : read-fate ledger-oriented (distinct from
+        track_dropped_reads above); retains the FULL per-read output
+        (gzipped, all reads, not just screened-out ones) at a deterministic
+        path this function does not itself return -- callers check for
+        ``{outdir}/{sample_id}.krakenuniq.per_read.tsv.gz`` or
+        ``{outdir}/{sample_id}.kraken2.per_read.tsv.gz`` (same pattern as
+        the pre-existing ``{sample_id}.ku_screened_out.tsv``), keeping this
+        function's return signature stable for its several existing
+        callers. Screening is informational only (does not gate reads) --
+        these columns are read-fate-ledger detail, never a status gate.
     """
     binary, tool = find_screener(screener)
     outdir = Path(outdir)
@@ -300,7 +353,8 @@ def screen_reads(
     dropped_path: Optional[Path] = None
 
     if tool == "krakenuniq":
-        if track_dropped_reads:
+        _need_raw_output = track_dropped_reads or track_read_fate
+        if _need_raw_output:
             with tempfile.NamedTemporaryFile(
                 suffix=".ku_output.tsv", dir=outdir, delete=False
             ) as _tmp_fh:
@@ -317,14 +371,32 @@ def screen_reads(
             max_dup_rate=max_dup_rate,
         )
         if ku_output_tmp and ku_output_tmp.exists():
-            dropped_path = outdir / f"{sample_id}.ku_screened_out.tsv"
-            _write_screened_out_reads(ku_output_tmp, taxids, dropped_path)
+            if track_dropped_reads:
+                dropped_path = outdir / f"{sample_id}.ku_screened_out.tsv"
+                _write_screened_out_reads(ku_output_tmp, taxids, dropped_path)
+            if track_read_fate:
+                per_read_path = outdir / f"{sample_id}.krakenuniq.per_read.tsv.gz"
+                with open(ku_output_tmp, "rb") as _src, gzip.open(per_read_path, "wb") as _dst:
+                    shutil.copyfileobj(_src, _dst)
             ku_output_tmp.unlink(missing_ok=True)
     else:
+        if track_read_fate:
+            with tempfile.NamedTemporaryFile(
+                suffix=".kraken2_output.tsv", dir=outdir, delete=False
+            ) as _tmp_fh:
+                k2_output_tmp = Path(_tmp_fh.name)
+        else:
+            k2_output_tmp = None
         run_kraken2(
             query=query, db=db, report_path=report_path,
             log_path=log_path, threads=threads, binary=binary,
+            output_path=k2_output_tmp,
         )
         taxids = parse_kraken2_report(report_path, min_reads=min_reads)
+        if k2_output_tmp and k2_output_tmp.exists():
+            per_read_path = outdir / f"{sample_id}.kraken2.per_read.tsv.gz"
+            with open(k2_output_tmp, "rb") as _src, gzip.open(per_read_path, "wb") as _dst:
+                shutil.copyfileobj(_src, _dst)
+            k2_output_tmp.unlink(missing_ok=True)
 
     return taxids, report_path, tool, dropped_path

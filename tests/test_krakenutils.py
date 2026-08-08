@@ -10,6 +10,7 @@ import pytest
 from fillet.krakenutils import (
     parse_krakenuniq_report,
     parse_kraken2_report,
+    parse_krakenuniq_per_read,
     get_unclassified_fraction,
     find_screener,
     run_krakenuniq,
@@ -431,6 +432,77 @@ def test_run_kraken2_with_classified_out(tmp_path):
     assert "--classified-out" in cmd
 
 
+def test_run_kraken2_default_output_is_dev_null(tmp_path):
+    """Non-regression: Kraken2 had zero per-read support at all before
+    read-fate ledger plan Phase 4 -- omitting output_path must reproduce
+    the exact prior hardcoded /dev/null behavior."""
+    with patch("fillet.krakenutils.subprocess.check_call") as mock_cc:
+        run_kraken2(query=tmp_path / "reads.fa", db=tmp_path / "db", report_path=tmp_path / "report.txt")
+    cmd = mock_cc.call_args[0][0]
+    assert cmd[cmd.index("--output") + 1] == "/dev/null"
+
+
+def test_run_kraken2_with_output_path_uses_real_path(tmp_path):
+    """read-fate ledger plan Part 3/4, Gap D: a real output_path replaces
+    the /dev/null default, recovering Kraken2's per-read assignments."""
+    out = tmp_path / "s.kraken2_output.tsv"
+    with patch("fillet.krakenutils.subprocess.check_call") as mock_cc:
+        run_kraken2(
+            query=tmp_path / "reads.fa", db=tmp_path / "db",
+            report_path=tmp_path / "report.txt", output_path=out,
+        )
+    cmd = mock_cc.call_args[0][0]
+    assert cmd[cmd.index("--output") + 1] == str(out)
+
+
+# ---------------------------------------------------------------------------
+# parse_krakenuniq_per_read
+# ---------------------------------------------------------------------------
+
+class TestParseKrakenuniqPerRead:
+    def test_krakenuniq_format_labels_fifth_column_hit_groups(self, tmp_path):
+        p = tmp_path / "ku.out"
+        p.write_text("C\tread1\t9606\t100\t9606:5\nU\tread2\t0\t80\t0:0\n")
+        rows = list(parse_krakenuniq_per_read(p, fmt="krakenuniq"))
+        assert rows == [
+            {"status": "C", "read_id": "read1", "taxid": "9606", "length": "100", "hit_groups": "9606:5"},
+            {"status": "U", "read_id": "read2", "taxid": "0", "length": "80", "hit_groups": "0:0"},
+        ]
+
+    def test_kraken2_format_labels_fifth_column_lca_map(self, tmp_path):
+        p = tmp_path / "k2.out"
+        p.write_text("C\tread1\t9606\t100\t9606:20 0:5\n")
+        rows = list(parse_krakenuniq_per_read(p, fmt="kraken2"))
+        assert rows[0]["lca_map"] == "9606:20 0:5"
+        assert "hit_groups" not in rows[0]
+
+    def test_all_reads_yielded_not_just_screened_out(self, tmp_path):
+        """Distinct from _write_screened_out_reads -- yields every read,
+        including ones that passed screening."""
+        p = tmp_path / "ku.out"
+        p.write_text("C\tread1\t9606\t100\t9606:5\nC\tread2\t9606\t100\t9606:3\n")
+        rows = list(parse_krakenuniq_per_read(p))
+        assert len(rows) == 2
+
+    def test_gzip_input_handled_transparently(self, tmp_path):
+        import gzip
+        p = tmp_path / "ku.out.tsv.gz"
+        with gzip.open(p, "wt", encoding="utf-8") as fh:
+            fh.write("C\tread1\t9606\t100\t9606:5\n")
+        rows = list(parse_krakenuniq_per_read(p))
+        assert rows == [{"status": "C", "read_id": "read1", "taxid": "9606", "length": "100", "hit_groups": "9606:5"}]
+
+    def test_short_lines_skipped(self, tmp_path):
+        p = tmp_path / "ku.out"
+        p.write_text("C\tread1\t9606\n")  # only 3 columns
+        assert list(parse_krakenuniq_per_read(p)) == []
+
+    def test_empty_lines_skipped(self, tmp_path):
+        p = tmp_path / "ku.out"
+        p.write_text("C\tread1\t9606\t100\t9606:5\n\n")
+        assert len(list(parse_krakenuniq_per_read(p))) == 1
+
+
 # ---------------------------------------------------------------------------
 # screen_reads
 # ---------------------------------------------------------------------------
@@ -475,6 +547,111 @@ def test_screen_reads_kraken2(tmp_path):
     mock_k2.assert_called_once()
     assert tool == "kraken2"
     assert "9180" in taxids
+
+
+class TestScreenReadsTrackReadFate:
+    """read-fate ledger plan Phase 4: screen_reads(track_read_fate=True)
+    retains the FULL per-read output (gzipped), distinct from
+    track_dropped_reads' screened-out-only TSV -- both may be requested
+    together."""
+
+    def test_krakenuniq_retains_full_per_read_file_gzipped(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        def _write_ku(**kwargs):
+            kwargs["report_path"].write_text(REPORT_HEADER + SCIURIDAE_ROW, encoding="utf-8")
+            if kwargs.get("output_path"):
+                Path(kwargs["output_path"]).write_text(
+                    "C\tread1\t55153\t100\t55153:5\nU\tread2\t0\t80\t0:0\n"
+                )
+
+        with patch("fillet.krakenutils.find_screener", return_value=(str(tmp_path / "krakenuniq"), "krakenuniq")):
+            with patch("fillet.krakenutils.run_krakenuniq", side_effect=_write_ku):
+                screen_reads(
+                    query=tmp_path / "reads.fa", db=tmp_path / "db",
+                    outdir=outdir, sample_id="s1", track_read_fate=True,
+                )
+        per_read = outdir / "s1.krakenuniq.per_read.tsv.gz"
+        assert per_read.exists()
+        import gzip
+        content = gzip.open(per_read, "rt", encoding="utf-8").read()
+        assert "read1" in content and "read2" in content
+        # temp file cleaned up
+        assert not list(outdir.glob("*.ku_output.tsv"))
+
+    def test_krakenuniq_default_off_creates_no_per_read_file(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        def _write_ku(**kwargs):
+            kwargs["report_path"].write_text(REPORT_HEADER + SCIURIDAE_ROW, encoding="utf-8")
+
+        with patch("fillet.krakenutils.find_screener", return_value=(str(tmp_path / "krakenuniq"), "krakenuniq")):
+            with patch("fillet.krakenutils.run_krakenuniq", side_effect=_write_ku):
+                screen_reads(
+                    query=tmp_path / "reads.fa", db=tmp_path / "db",
+                    outdir=outdir, sample_id="s1",
+                )
+        assert not (outdir / "s1.krakenuniq.per_read.tsv.gz").exists()
+
+    def test_krakenuniq_both_flags_together_produce_both_outputs(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        def _write_ku(**kwargs):
+            kwargs["report_path"].write_text(REPORT_HEADER + SCIURIDAE_ROW, encoding="utf-8")
+            if kwargs.get("output_path"):
+                Path(kwargs["output_path"]).write_text(
+                    "C\tread1\t55153\t100\t55153:5\nU\tread2\t0\t80\t0:0\n"
+                )
+
+        with patch("fillet.krakenutils.find_screener", return_value=(str(tmp_path / "krakenuniq"), "krakenuniq")):
+            with patch("fillet.krakenutils.run_krakenuniq", side_effect=_write_ku):
+                taxids, rpath, tool, dropped_path = screen_reads(
+                    query=tmp_path / "reads.fa", db=tmp_path / "db",
+                    outdir=outdir, sample_id="s1",
+                    track_dropped_reads=True, track_read_fate=True,
+                )
+        assert dropped_path is not None and dropped_path.exists()
+        assert dropped_path.read_text().splitlines()[0] == "read_id\treason\ttaxid"
+        assert (outdir / "s1.krakenuniq.per_read.tsv.gz").exists()
+
+    def test_kraken2_retains_full_per_read_file_gzipped(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        def _write_k2(**kwargs):
+            kwargs["report_path"].write_text(K2_HEADER + K2_BISON_ROW, encoding="utf-8")
+            if kwargs.get("output_path"):
+                Path(kwargs["output_path"]).write_text("C\tread1\t9180\t100\t9180:20\n")
+
+        with patch("fillet.krakenutils.find_screener", return_value=(str(tmp_path / "kraken2"), "kraken2")):
+            with patch("fillet.krakenutils.run_kraken2", side_effect=_write_k2):
+                screen_reads(
+                    query=tmp_path / "reads.fa", db=tmp_path / "db",
+                    outdir=outdir, sample_id="s1", track_read_fate=True,
+                )
+        per_read = outdir / "s1.kraken2.per_read.tsv.gz"
+        assert per_read.exists()
+        import gzip
+        assert "read1" in gzip.open(per_read, "rt", encoding="utf-8").read()
+        assert not list(outdir.glob("*.kraken2_output.tsv"))
+
+    def test_kraken2_default_off_creates_no_per_read_file(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        def _write_k2(**kwargs):
+            kwargs["report_path"].write_text(K2_HEADER + K2_BISON_ROW, encoding="utf-8")
+
+        with patch("fillet.krakenutils.find_screener", return_value=(str(tmp_path / "kraken2"), "kraken2")):
+            with patch("fillet.krakenutils.run_kraken2", side_effect=_write_k2):
+                screen_reads(
+                    query=tmp_path / "reads.fa", db=tmp_path / "db",
+                    outdir=outdir, sample_id="s1",
+                )
+        assert not (outdir / "s1.kraken2.per_read.tsv.gz").exists()
 
 
 # ── _write_screened_out_reads ─────────────────────────────────────────────────

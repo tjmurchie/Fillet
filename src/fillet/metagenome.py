@@ -562,6 +562,7 @@ def run_screening_phase(
             max_dup_rate=max_kraken_dup_rate,
             log_path=screen_log,
             track_dropped_reads=track_dropped_reads,
+            track_read_fate=track_read_fate,
         )
         if not raw_taxids:
             raise RuntimeError(
@@ -571,6 +572,10 @@ def run_screening_phase(
         result["taxids_from_screener"] = len(raw_taxids)
         if ku_dropped_path:
             result["ku_screened_out_path"] = str(ku_dropped_path)
+        if track_read_fate:
+            _per_read_screen_path = screen_outdir / f"{sample_id}.{tool_used}.per_read.tsv.gz"
+            if _per_read_screen_path.exists():
+                result["screen_per_read_path"] = str(_per_read_screen_path)
         # Mirror run_metagenome_pipeline()'s own Stage 1 screening block (this same
         # file, ~line 894), since this separate, smaller helper is the one
         # batch.py's shared-DB Phase 1 loop actually calls, and
@@ -1064,6 +1069,7 @@ def run_metagenome_pipeline(
                     max_dup_rate=max_kraken_dup_rate,
                     log_path=screen_log,
                     track_dropped_reads=track_dropped_reads,
+                    track_read_fate=track_read_fate,
                 )
 
             if not raw_taxids:
@@ -1075,6 +1081,10 @@ def run_metagenome_pipeline(
             result["taxids_from_screener"] = len(raw_taxids)
             if ku_dropped_path:
                 result["ku_screened_out_path"] = str(ku_dropped_path)
+            if track_read_fate:
+                _per_read_screen_path = screen_outdir / f"{sample_id}.{tool_used}.per_read.tsv.gz"
+                if _per_read_screen_path.exists():
+                    result["screen_per_read_path"] = str(_per_read_screen_path)
             from .krakenutils import get_unclassified_fraction
             unclass_frac = get_unclassified_fraction(report_path)
             result["screener_unclassified_fraction"] = unclass_frac
@@ -1143,6 +1153,15 @@ def run_metagenome_pipeline(
                 )
         result["taxids_from_screener"] = len(raw_taxids)
     # else: from_stage >= align/classify — raw_taxids not needed (DB already exists)
+
+    # Post-threshold screener taxid set, exposed the same way
+    # run_screening_phase() already does (result["raw_taxids"] there) -- read-
+    # fate ledger plan Part 3/4, Gap D: this is what a later ledger-building
+    # phase computes kraken_taxid_in_last_db from ("did Kraken call this
+    # read's taxon, and did that taxon survive screening thresholds into the
+    # subset LAST DB"). raw_taxids is always defined (initialized to an empty
+    # set above) even when this branch didn't run.
+    result["raw_taxids"] = raw_taxids
 
     # ── STAGE: Build subset LAST database ────────────────────────────────────
     # last_db_prefix already resolved above (before stage guards)
