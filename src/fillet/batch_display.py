@@ -2744,6 +2744,18 @@ def print_batch_summary(
                     print(f"  Full per-sample read-fate detail: {fate_report_path}")
                 except OSError:
                     pass
+
+            # Read-fate ledger (read-fate ledger plan Phase 5, --read-ledger):
+            # one row per input read, spanning preprocessing -> screening ->
+            # alignment -> hit filtering -> RELIC-LCA -> post-classification
+            # filters. Off by default -- only printed when at least one
+            # sample actually has one.
+            _n_ledgers = sum(
+                1 for s in samples
+                if (outdir_p / _DIR_ANALYSES / s["library_id"] / f"{s['library_id']}.read_ledger.manifest.json").exists()
+            )
+            if _n_ledgers:
+                print(f"  Read-fate ledger: {_n_ledgers} sample(s) -- Analyses/<sample>/<sample>.read_ledger.*")
     except Exception as _exc:
         print(f"  (read fate summary unavailable: {_exc})")
 

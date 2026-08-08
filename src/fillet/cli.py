@@ -172,6 +172,36 @@ def add_benchmark_args(p: argparse.ArgumentParser) -> None:
     )
 
 
+def add_read_ledger_args(p: argparse.ArgumentParser) -> None:
+    """--read-ledger and its supporting flags, shared by metagenome/batch/
+    batch-metagenome. See FILLET_READ_FATE_LEDGER_PLAN.md."""
+    p.add_argument(
+        "--read-ledger", choices=["off", "compact", "full"], default="off",
+        dest="read_ledger",
+        help="Write a per-read read-fate ledger (one row per input read, spanning "
+             "preprocessing -> screening -> alignment -> hit filtering -> RELIC-LCA -> "
+             "post-classification filters) to {prefix}.read_ledger.csv.gz alongside "
+             "read_fate_report.txt. 'compact' (~59 columns, no raw alignment evidence, "
+             "~4.4GB gz at 50M reads) or 'full' (adds the tree-walk trace and per-hit "
+             "evidence JSON -- ~7x larger gzipped). Default 'off'. Turning this on also "
+             "enables the reads-that-never-aligned population and preprocessing/screening "
+             "per-read tracking that closing that gap needs -- see CHANGELOG.md.",
+    )
+    p.add_argument(
+        "--read-ledger-format", choices=["csv.gz", "tsv.gz", "csv", "tsv"], default="csv.gz",
+        dest="read_ledger_format",
+        help="Ledger file format/compression (default: csv.gz).",
+    )
+    p.add_argument(
+        "--read-ledger-in-db", action="store_true", default=False,
+        dest="read_ledger_in_db",
+        help="Also write the full ledger into the .fillet SQLite database (random-access "
+             "GUI drill-down), not just the manifest. Off by default -- .fillet is the "
+             "shareable/GUI artifact; a multi-GB ledger inside it is hostile to "
+             "'fillet compress' and collaborators.",
+    )
+
+
 _QUICK_LCA_CLI_DEFAULTS: Dict[str, Any] = {
     # min_composite_authenticity: applied by default in all CLI runs. Filters
     # out low-confidence taxon calls without losing true positives in
@@ -834,6 +864,7 @@ Example:
                               "by default alongside taxon_summary.tsv).")
     add_simulation_args(met_clf)
     add_benchmark_args(met_clf)
+    add_read_ledger_args(met_clf)
     met_clf.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
                          help="Skip auto-generating mapDamage-style smile+FLD plots for the top "
                               "authenticated taxa (written by default to {prefix}_damage_plots.pdf/.png).")
@@ -1124,6 +1155,7 @@ Example:
     )
     add_lca_override_args(bmet)
     add_benchmark_args(bmet)
+    add_read_ledger_args(bmet)
 
     dcv = sub.add_parser(
         "deconvolve",
@@ -2051,6 +2083,7 @@ Example run:
                              "(written by default alongside taxon_summary.tsv).")
     add_simulation_args(bt_clf)
     add_benchmark_args(bt_clf)
+    add_read_ledger_args(bt_clf)
     bt_clf.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
                         help="Skip auto-generating mapDamage-style smile+FLD plots per sample "
                              "(written by default to {prefix}_damage_plots.pdf/.png).")
@@ -3249,6 +3282,9 @@ def cmd_batch(args: argparse.Namespace) -> int:
         dedup=getattr(args, "dedup", True),
         adapter_check=getattr(args, "adapter_check", True),
         track_dropped_reads=getattr(args, "track_dropped_reads", False),
+        read_ledger=getattr(args, "read_ledger", "off"),
+        read_ledger_format=getattr(args, "read_ledger_format", "csv.gz"),
+        read_ledger_in_db=getattr(args, "read_ledger_in_db", False),
         preprocess_tool=getattr(args, "preprocess_tool", "auto"),
         resume=getattr(args, "resume", True),
         merge_at_end=getattr(args, "merge_at_end", True),
@@ -3369,6 +3405,9 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         dedup=getattr(args, "dedup", True),
         adapter_check=getattr(args, "adapter_check", True),
         track_dropped_reads=getattr(args, "track_dropped_reads", False),
+        read_ledger=getattr(args, "read_ledger", "off"),
+        read_ledger_format=getattr(args, "read_ledger_format", "csv.gz"),
+        read_ledger_in_db=getattr(args, "read_ledger_in_db", False),
         kraken_db=getattr(args, "kraken_db", None),
         screener=args.screener,
         min_kraken_reads=args.min_kraken_reads,
@@ -3797,6 +3836,9 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         uniqueness_index=getattr(args, "uniqueness_index", None),
         no_uniweight=getattr(args, "no_uniweight", False),
         track_dropped_reads=getattr(args, "track_dropped_reads", False),
+        read_ledger=getattr(args, "read_ledger", "off"),
+        read_ledger_format=getattr(args, "read_ledger_format", "csv.gz"),
+        read_ledger_in_db=getattr(args, "read_ledger_in_db", False),
         yes=getattr(args, "yes", True),
         verbose=getattr(args, "verbose", True),
         threads_per_sample=getattr(args, "threads_per_sample", 16),

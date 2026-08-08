@@ -605,6 +605,9 @@ def run_metagenome_pipeline(
     adapter_check: bool = True,
     track_dropped_reads: bool = False,
     track_read_fate: bool = False,
+    read_ledger: str = "off",
+    read_ledger_format: str = "csv.gz",
+    read_ledger_in_db: bool = False,
     # ── Step-into controls ───────────────────────────────────────────────────
     from_stage: Optional[str] = None,   # "screen"|"build-db"|"align"|"classify"
     maf_path: Optional[str | Path] = None,  # explicit MAF when from_stage="classify"
@@ -754,6 +757,16 @@ def run_metagenome_pipeline(
     # without requiring the user to separately remember --track-dropped-reads.
     if simulation:
         track_dropped_reads = True
+
+    # read-fate ledger plan D7: --read-ledger implies both emit_unaligned_reads
+    # (closing the zero-alignment gap the ledger exists to make visible) and
+    # track_read_fate (the preprocessing/screening per-read detail the ledger's
+    # Stage 0/1 columns are sourced from) -- reassigned here rather than via
+    # separate `or` expressions at every downstream use site, so every later
+    # reference to either name in this function picks up the effective value.
+    if read_ledger != "off":
+        emit_unaligned_reads = True
+        track_read_fate = True
 
     # Auto-discover a pre-built UniqWeight SQLite index if not explicitly provided.
     # Only SQLite *.uniqueness.db files are accepted — the NT accession tsv.gz
@@ -1994,6 +2007,61 @@ def run_metagenome_pipeline(
         except Exception:
             pass  # non-fatal
 
+    # ── Build the read-fate ledger ───────────────────────────────────────────
+    # Degrades gracefully like every block above: any missing input (no
+    # assignments yet, preprocessing tracking wasn't on, etc.) just yields
+    # fewer/blanker rows, never a crash (read-fate ledger plan Part 4, Phase 5).
+    if read_ledger != "off":
+        try:
+            from .read_ledger import build_ledger, write_ledger, ledger_manifest
+            from .viewer_sqlite import write_read_ledger_manifest as _wrlm
+
+            def _existing(p: Path) -> Optional[Path]:
+                return p if p.exists() else None
+
+            _assign_path5 = _existing(_sample_analyses_dir / f"{sample_id}.read_assignments.tsv")
+            _dedup_fasta_path = _existing(_dirs.prep_dir / f"{sample_id}.dedup.fasta")
+            _removals_path5 = _existing(_sample_analyses_dir / f"{sample_id}.filter_removals.tsv")
+            _origin_path5 = _existing(_dirs.prep_dir / f"{sample_id}.read_origin.tsv")
+            _adapter_dropped5 = _existing(_dirs.prep_dir / f"{sample_id}.adapter_remnant_dropped.tsv")
+            _dedup_dropped_tsv5 = _existing(_dirs.prep_dir / f"{sample_id}.dedup_dropped.tsv")
+            _kraken_per_read = result.get("screen_per_read_path")
+            _kraken_fmt = "kraken2" if (_kraken_per_read and "kraken2" in str(_kraken_per_read)) else "krakenuniq"
+            _raw_taxids_for_ledger = result.get("raw_taxids")
+
+            _ledger_rows = build_ledger(
+                sample_id,
+                assignments_tsv_path=_assign_path5,
+                dedup_fasta_path=_dedup_fasta_path,
+                filter_removals_path=_removals_path5,
+                origin_tsv_path=_origin_path5,
+                adapter_dropped_tsv_path=_adapter_dropped5,
+                dedup_dropped_tsv_path=_dedup_dropped_tsv5,
+                kraken_per_read_path=_kraken_per_read,
+                kraken_fmt=_kraken_fmt,
+                kraken_taxid_in_last_db=(_raw_taxids_for_ledger if isinstance(_raw_taxids_for_ledger, set) else None),
+            )
+            _ledger_path = _sample_analyses_dir / f"{sample_id}.read_ledger.{read_ledger_format}"
+            _ledger_stats = write_ledger(_ledger_rows, _ledger_path, tier=read_ledger, fmt=read_ledger_format)
+            _ledger_manifest_dict = ledger_manifest(
+                _ledger_path, read_ledger, _ledger_stats["n_rows"],
+                reconciliation=result.get("read_stage_reconciliation"),
+            )
+            _ledger_manifest_path = _sample_analyses_dir / f"{sample_id}.read_ledger.manifest.json"
+            _ledger_manifest_path.write_text(
+                json.dumps(_ledger_manifest_dict, indent=2, default=str), encoding="utf-8",
+            )
+            result["read_ledger_path"] = str(_ledger_path)
+            result["read_ledger_manifest_path"] = str(_ledger_manifest_path)
+
+            if sqlite_path.exists():
+                _wrlm(sqlite_path, sample_id, _ledger_manifest_dict)
+                if read_ledger_in_db:
+                    from .viewer_sqlite import write_read_ledger as _wrl
+                    _wrl(sqlite_path, sample_id, _ledger_path, tier=read_ledger)
+        except Exception:
+            pass  # non-fatal
+
     if verbose:
         disp.stage_done(stage, "RELIC-LCA classification", [
             f"Fillet viewer:  {sqlite_path}" if sqlite_path.exists() else "Classification complete.",
@@ -2087,6 +2155,9 @@ class AlignClassifyConfig:
     no_uniweight: bool = False
     track_dropped_reads: bool = False
     track_read_fate: bool = False
+    read_ledger: str = "off"
+    read_ledger_format: str = "csv.gz"
+    read_ledger_in_db: bool = False
     yes: bool = False
     # These 10 are constant within a single orchestrator's own run (batch.py's
     # run_pipeline passes real values at both its call sites) but are NOT
@@ -2274,6 +2345,9 @@ def run_batch_metagenome_pipeline(
     no_uniweight: bool = False,
     track_dropped_reads: bool = False,
     track_read_fate: bool = False,
+    read_ledger: str = "off",
+    read_ledger_format: str = "csv.gz",
+    read_ledger_in_db: bool = False,
     yes: bool = True,
     verbose: bool = True,
     threads_per_sample: int = 16,
@@ -2415,6 +2489,9 @@ def run_batch_metagenome_pipeline(
         no_uniweight=no_uniweight,
         track_dropped_reads=track_dropped_reads,
         track_read_fate=track_read_fate,
+        read_ledger=read_ledger,
+        read_ledger_format=read_ledger_format,
+        read_ledger_in_db=read_ledger_in_db,
         yes=yes,
         custom_ref_fastas=custom_ref_fastas or [],
         max_seed_rank=max_seed_rank,

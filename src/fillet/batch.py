@@ -1065,6 +1065,9 @@ def run_pipeline(
     dedup: bool = True,
     adapter_check: bool = True,
     track_dropped_reads: bool = False,
+    read_ledger: str = "off",
+    read_ledger_format: str = "csv.gz",
+    read_ledger_in_db: bool = False,
     preprocess_tool: str = "auto",
     # Mini-DB deconvolution (post-classification, ambiguous-clade re-analysis)
     use_mini_db: bool = False,
@@ -1396,6 +1399,10 @@ def run_pipeline(
         uniqueness_index=uniqueness_index,
         no_uniweight=no_uniweight,
         track_dropped_reads=track_dropped_reads,
+        track_read_fate=(read_ledger != "off"),
+        read_ledger=read_ledger,
+        read_ledger_format=read_ledger_format,
+        read_ledger_in_db=read_ledger_in_db,
         yes=yes,
         custom_ref_fastas=custom_ref_fastas or [],
         max_seed_rank=max_seed_rank,
@@ -1570,6 +1577,7 @@ def run_pipeline(
                     threads=threads,
                     verbose=verbose,
                     track_dropped_reads=track_dropped_reads,
+                    track_read_fate=(read_ledger != "off"),
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Preprocess + Screen"),
                 )
 
@@ -2361,6 +2369,9 @@ def run_batch_pipeline(
     dedup: bool = True,
     adapter_check: bool = True,
     track_dropped_reads: bool = False,
+    read_ledger: str = "off",
+    read_ledger_format: str = "csv.gz",
+    read_ledger_in_db: bool = False,
     preprocess_tool: str = "auto",
     # Mini-DB deconvolution (post-classification, ambiguous-clade re-analysis)
     use_mini_db: bool = False,
@@ -2475,6 +2486,9 @@ def run_batch_pipeline(
         dedup=dedup,
         adapter_check=adapter_check,
         track_dropped_reads=track_dropped_reads,
+        read_ledger=read_ledger,
+        read_ledger_format=read_ledger_format,
+        read_ledger_in_db=read_ledger_in_db,
         preprocess_tool=preprocess_tool,
         use_mini_db=use_mini_db,
         max_clade_seqs_per_taxon=max_clade_seqs_per_taxon,

@@ -3121,6 +3121,154 @@ class TestTrackReadFateThreading:
 
 
 # ---------------------------------------------------------------------------
+# read_ledger build (read-fate ledger plan, Phase 5)
+# ---------------------------------------------------------------------------
+
+class TestReadLedgerBuild:
+    def test_read_ledger_off_by_default_produces_no_ledger(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        result = run_metagenome_pipeline(
+            query=str(fasta_query), sample_id="s_ledger_off",
+            outdir=str(tmp_path / "out_ledger_off"),
+            nodes_path=str(nodes_file), blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db", last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100, chunked_db=False, verbose=False, yes=True,
+        )
+        assert "read_ledger_path" not in result
+
+    def test_read_ledger_compact_builds_a_real_ledger_from_assignments(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        """End-to-end: read_ledger='compact' actually produces a readable
+        ledger file from the classify mock's own read_assignments.tsv, with
+        emit_unaligned_reads/track_read_fate auto-enabled per D7."""
+        mocks = _make_mocks(tmp_path)
+        outdir = tmp_path / "out_ledger_compact"
+        captured_classify_args = {}
+
+        def _fake_classify(args):
+            captured_classify_args["emit_unaligned_reads"] = getattr(args, "emit_unaligned_reads", None)
+            out = Path(getattr(args, "analyses_outdir", None) or args.outdir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f"{args.prefix}.read_assignments.tsv").write_text(
+                "read_id\tassigned_taxid\tassigned_name\tassigned_rank\tposterior\tentropy\t"
+                "status\treason\tn_hits_raw\tn_hits_used\tbest_hit_taxid\tbest_hit_name\t"
+                "best_bitscore\tbest_pident\tbest_qcov\tread_sequence\thit_filter_reason\thit_filter_breakdown\n"
+                "r1\t9606\tHomo sapiens\tspecies\t0.9\t0.1\tassigned\t\t3\t3\t9606\tHomo sapiens\t"
+                "200\t98\t0.9\tACGT\t\t\n",
+                encoding="utf-8",
+            )
+            lib_dir = outdir / "Libraries"
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            (lib_dir / "s_ledger_compact.fillet").touch()
+
+        mocks["classify"].side_effect = _fake_classify
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        result = run_metagenome_pipeline(
+            query=str(fasta_query), sample_id="s_ledger_compact",
+            outdir=str(outdir),
+            nodes_path=str(nodes_file), blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db", last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100, chunked_db=False, verbose=False, yes=True,
+            read_ledger="compact",
+        )
+
+        assert captured_classify_args["emit_unaligned_reads"] is True, (
+            "read_ledger != 'off' must auto-enable emit_unaligned_reads (plan D7)"
+        )
+        assert "read_ledger_path" in result
+        ledger_path = Path(result["read_ledger_path"])
+        assert ledger_path.exists()
+        assert ledger_path.name.endswith(".read_ledger.csv.gz")
+
+        import gzip, csv as _csv
+        with gzip.open(ledger_path, "rt", encoding="utf-8") as fh:
+            rows = list(_csv.DictReader(fh))
+        assert len(rows) == 1
+        assert rows[0]["read_id"] == "r1"
+        assert rows[0]["final_fate"] == "assigned"
+        assert rows[0]["sequence"] == "ACGT"
+
+        manifest_path = Path(result["read_ledger_manifest_path"])
+        assert manifest_path.exists()
+        import json as _json
+        manifest = _json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["n_rows"] == 1
+        assert manifest["tier"] == "compact"
+
+        # Manifest also lands in the .fillet SQLite database.
+        import sqlite3
+        con = sqlite3.connect(result["sqlite_path"])
+        row = con.execute("SELECT tier, n_rows FROM read_ledger_manifest").fetchone()
+        con.close()
+        assert row == ("compact", 1)
+
+    def test_read_ledger_in_db_writes_full_rows_to_sqlite(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        outdir = tmp_path / "out_ledger_in_db"
+
+        def _fake_classify(args):
+            out = Path(getattr(args, "analyses_outdir", None) or args.outdir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f"{args.prefix}.read_assignments.tsv").write_text(
+                "read_id\tassigned_taxid\tstatus\tread_sequence\n"
+                "r1\t9606\tassigned\tACGT\n",
+                encoding="utf-8",
+            )
+            lib_dir = outdir / "Libraries"
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            (lib_dir / "s_ledger_in_db.fillet").touch()
+
+        mocks["classify"].side_effect = _fake_classify
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        result = run_metagenome_pipeline(
+            query=str(fasta_query), sample_id="s_ledger_in_db",
+            outdir=str(outdir),
+            nodes_path=str(nodes_file), blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db", last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100, chunked_db=False, verbose=False, yes=True,
+            read_ledger="compact", read_ledger_in_db=True,
+        )
+
+        import sqlite3
+        con = sqlite3.connect(result["sqlite_path"])
+        rows = con.execute("SELECT read_id, sample_id FROM read_ledger").fetchall()
+        con.close()
+        assert rows == [("r1", "s_ledger_in_db")]
+
+    def test_read_ledger_survives_missing_assignments_file(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        """Non-fatal degradation: classify mock writes nothing at all --
+        the ledger block must not crash the whole pipeline run."""
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        result = run_metagenome_pipeline(
+            query=str(fasta_query), sample_id="s_ledger_no_assign",
+            outdir=str(tmp_path / "out_ledger_no_assign"),
+            nodes_path=str(nodes_file), blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db", last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100, chunked_db=False, verbose=False, yes=True,
+            read_ledger="compact",
+        )
+        # Ledger still gets written (just with 0 rows), no crash.
+        assert "read_ledger_path" in result
+
+
+# ---------------------------------------------------------------------------
 # Chunked alignment path (lines 983-1025)
 # ---------------------------------------------------------------------------
 

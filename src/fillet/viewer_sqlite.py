@@ -21,7 +21,9 @@ Calls:     taxonomy.py (Taxonomy object), io.py (ReadAssignment, TaxonSummary)
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime
+import gzip
 import json
 import os
 import sqlite3
@@ -2600,6 +2602,98 @@ def write_read_stage_reconciliation(
         con.commit()
     finally:
         con.close()
+
+
+def write_read_ledger_manifest(
+    db_path: str | Path,
+    sample_id: str,
+    manifest: "Dict[str, object]",
+) -> None:
+    """Store a per-sample read-fate ledger manifest (tier, row count,
+    sha256, reconciliation) in the .fillet SQLite database -- read-fate
+    ledger plan Phase 5. The full manifest is also kept as JSON for any
+    field this table's own columns don't surface directly (e.g. the
+    reconciliation sub-dict, or a future field added to ledger_manifest()
+    without a matching schema migration here)."""
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS read_ledger_manifest("
+            "sample_id TEXT NOT NULL PRIMARY KEY, ledger_path TEXT, tier TEXT, "
+            "n_rows INTEGER, sha256 TEXT, manifest_json TEXT NOT NULL)"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO read_ledger_manifest"
+            "(sample_id, ledger_path, tier, n_rows, sha256, manifest_json) VALUES(?,?,?,?,?,?)",
+            (
+                sample_id,
+                str(manifest.get("ledger_path", "")),
+                str(manifest.get("tier", "")),
+                int(manifest.get("n_rows", 0) or 0),
+                str(manifest.get("sha256", "")),
+                json.dumps(manifest, default=str),
+            ),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def write_read_ledger(
+    db_path: str | Path,
+    sample_id: str,
+    ledger_path: str | Path,
+    tier: str = "compact",
+    batch_size: int = 10000,
+) -> int:
+    """Load an already-written ledger file back into a read_ledger table in
+    the .fillet SQLite database (``--read-ledger-in-db``), for GUI random-
+    access drill-down. Streams the file in batches rather than loading it
+    all into memory -- reads the file the caller already wrote with
+    read_ledger.write_ledger() rather than re-materializing
+    build_ledger()'s generator a second time. Returns the row count
+    inserted. Idempotent: replaces any existing rows for *sample_id*.
+    """
+    from .read_ledger import LEDGER_COMPACT_FIELDS, LEDGER_FULL_FIELDS
+
+    ledger_path = Path(ledger_path)
+    # LEDGER_COMPACT_FIELDS/LEDGER_FULL_FIELDS already include "sample_id"
+    # (plan Part 2.4's Identity block) -- used directly as the table's own
+    # sample_id column rather than adding a second, redundant one.
+    field_list = list(LEDGER_FULL_FIELDS if tier == "full" else LEDGER_COMPACT_FIELDS)
+    is_gz = ledger_path.suffix == ".gz"
+    delimiter = "\t" if ".tsv" in ledger_path.suffixes else ","
+
+    con = sqlite3.connect(str(db_path))
+    n = 0
+    try:
+        cols_sql = ", ".join(f'"{c}" TEXT' for c in field_list)
+        con.execute(f"CREATE TABLE IF NOT EXISTS read_ledger({cols_sql})")
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_read_ledger_sample ON read_ledger(sample_id)"
+        )
+        con.execute("DELETE FROM read_ledger WHERE sample_id=?", (sample_id,))
+        col_list_sql = ", ".join(f'"{c}"' for c in field_list)
+        placeholders = ", ".join("?" for _ in field_list)
+        insert_sql = f"INSERT INTO read_ledger({col_list_sql}) VALUES({placeholders})"
+
+        opener = gzip.open(ledger_path, "rt", encoding="utf-8", newline="") if is_gz \
+            else open(ledger_path, "r", encoding="utf-8", newline="")
+        batch: List[tuple] = []
+        with opener as fh:
+            reader = csv.DictReader(fh, delimiter=delimiter)
+            for row in reader:
+                batch.append(tuple(row.get(c, "") for c in field_list))
+                n += 1
+                if len(batch) >= batch_size:
+                    con.executemany(insert_sql, batch)
+                    batch = []
+            if batch:
+                con.executemany(insert_sql, batch)
+        con.commit()
+    finally:
+        con.close()
+    return n
 
 
 def write_filter_removals(

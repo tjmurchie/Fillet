@@ -66,6 +66,46 @@ class TestEmitUnalignedReadsFlag:
         assert ns.emit_unaligned_reads is True
 
 
+class TestReadLedgerFlags:
+    """--read-ledger and friends (read-fate ledger plan Phase 5), shared by
+    metagenome/batch/batch-metagenome via add_read_ledger_args()."""
+
+    @pytest.mark.parametrize("sub,argv", [
+        ("metagenome", ["metagenome", "--outdir", "x", "--query", "q", "--sample-id", "s", "--nodes", "n"]),
+        ("batch", ["batch", "--outdir", "x", "--metadata", "m", "--nodes", "n"]),
+        ("batch-metagenome", ["batch-metagenome", "--samples", "m", "--nodes", "n", "--shared-db-dir", "d"]),
+    ])
+    def test_defaults_off(self, sub, argv):
+        ns = _parse(argv)
+        assert ns.read_ledger == "off"
+        assert ns.read_ledger_format == "csv.gz"
+        assert ns.read_ledger_in_db is False
+
+    def test_read_ledger_accepts_compact_and_full(self):
+        for tier in ("compact", "full"):
+            ns = _parse([
+                "metagenome", "--outdir", "x", "--query", "q", "--sample-id", "s",
+                "--nodes", "n", "--read-ledger", tier,
+            ])
+            assert ns.read_ledger == tier
+
+    def test_read_ledger_rejects_invalid_tier(self):
+        with pytest.raises(SystemExit):
+            _parse([
+                "metagenome", "--outdir", "x", "--query", "q", "--sample-id", "s",
+                "--nodes", "n", "--read-ledger", "bogus",
+            ])
+
+    def test_read_ledger_format_and_in_db_flags(self):
+        ns = _parse([
+            "metagenome", "--outdir", "x", "--query", "q", "--sample-id", "s",
+            "--nodes", "n", "--read-ledger", "full",
+            "--read-ledger-format", "tsv", "--read-ledger-in-db",
+        ])
+        assert ns.read_ledger_format == "tsv"
+        assert ns.read_ledger_in_db is True
+
+
 class TestUniweightDefaultsEnabled:
     def test_classify_defaults_enabled(self):
         ns = _parse(["classify", "--input", "x", "--outdir", "y", "--nodes", "z"])
