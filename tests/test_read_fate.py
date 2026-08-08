@@ -20,6 +20,7 @@ from fillet.read_fate import (
     read_fate_from_sqlite,
     lookup_read_fate,
     export_all_read_fates,
+    reconcile_counts,
     FATE_LABELS,
     STATUS_TO_FATE,
 )
@@ -257,6 +258,78 @@ def test_build_pipeline_summary_dropped_calcs():
     assert ps["stages"]["preprocessing"]["dropped_dedup"] == 80
 
 
+def test_build_pipeline_summary_omits_reconciliation_by_default():
+    # Non-regression: callers that don't pass n_assignment_rows (every call
+    # site before Phase 0) must get exactly the same dict shape as before.
+    ps = build_pipeline_summary(
+        sample_id="S1",
+        preprocess_stats={"raw_reads": 1000, "after_dedup": 800},
+        screen_stats=None, classify_counts=None,
+    )
+    assert "reconciliation" not in ps
+
+
+def test_build_pipeline_summary_includes_reconciliation_when_requested():
+    ps = build_pipeline_summary(
+        sample_id="S1",
+        preprocess_stats={"raw_reads": 1000, "after_dedup": 800},
+        screen_stats=None, classify_counts=None,
+        n_assignment_rows=800, n_maf_reads=750,
+    )
+    assert ps["reconciliation"]["balances"] is True
+    assert ps["reconciliation"]["n_unaligned"] == 50
+
+
+# ──────────────────────────────────────────────────────────────
+# read_fate: reconcile_counts
+# ──────────────────────────────────────────────────────────────
+
+def test_reconcile_counts_balances_when_every_read_has_a_row():
+    rec = reconcile_counts(
+        {"raw_reads": 1000, "after_trim": 950, "after_adapter_check": 920, "after_dedup": 800},
+        n_assignment_rows=800,
+        n_maf_reads=780,
+    )
+    assert rec["balances"] is True
+    assert rec["n_raw"] == 1000
+    assert rec["n_after_dedup"] == 800
+    assert rec["n_in_maf"] == 780
+    assert rec["n_unaligned"] == 20
+
+
+def test_reconcile_counts_flags_the_invisible_zero_alignment_population():
+    # This is the exact bug class Phase 0 exists to make measurable: reads
+    # that passed preprocessing but never got a row in read_assignments.tsv
+    # because group_hits_by_read() only sees read_ids present in the hit
+    # stream (plan Part 3, Gap A).
+    rec = reconcile_counts(
+        {"raw_reads": 86016, "after_dedup": 86016},
+        n_assignment_rows=67097,
+        n_maf_reads=67097,
+    )
+    assert rec["balances"] is False
+    assert rec["n_unaligned"] == 86016 - 67097
+
+
+def test_reconcile_counts_tolerates_missing_maf_read_count():
+    # n_maf_reads may be omitted (e.g. caller skips scanning a huge MAF) --
+    # "balances" must still be computable since it does not depend on it.
+    rec = reconcile_counts(
+        {"raw_reads": 1000, "after_dedup": 800},
+        n_assignment_rows=800,
+        n_maf_reads=None,
+    )
+    assert rec["balances"] is True
+    assert rec["n_in_maf"] is None
+    assert rec["n_unaligned"] is None
+
+
+def test_reconcile_counts_handles_no_preprocess_stats():
+    rec = reconcile_counts(None, n_assignment_rows=0, n_maf_reads=None)
+    assert rec["n_raw"] == 0
+    assert rec["balances"] is None  # n_after_dedup is 0/falsy -- nothing to compare
+
+
 # ──────────────────────────────────────────────────────────────
 # read_fate: format_fate_table
 # ──────────────────────────────────────────────────────────────
@@ -485,6 +558,75 @@ def test_write_filter_removals_upsert_replaces(db_path):
     rows = con.execute("SELECT filter_name FROM filter_removals WHERE taxid='562'").fetchall()
     con.close()
     assert rows == [("filter_b",)]
+
+
+# ──────────────────────────────────────────────────────────────
+# viewer_sqlite: write_read_stage_reconciliation
+# ──────────────────────────────────────────────────────────────
+
+def test_write_read_stage_reconciliation_creates_table_and_rows(db_path):
+    from fillet.viewer_sqlite import write_read_stage_reconciliation
+    write_read_stage_reconciliation(db_path, {
+        "S1": reconcile_counts(
+            {"raw_reads": 1000, "after_dedup": 800}, n_assignment_rows=800, n_maf_reads=780,
+        ),
+    })
+    con = sqlite3.connect(db_path)
+    row = con.execute(
+        "SELECT sample_id, n_raw, n_after_dedup, n_in_maf, n_assignment_rows, "
+        "n_unaligned, balances FROM read_stage_reconciliation WHERE sample_id='S1'"
+    ).fetchone()
+    con.close()
+    assert row == ("S1", 1000, 800, 780, 800, 20, 1)
+
+def test_write_read_stage_reconciliation_stores_null_for_missing_maf_count(db_path):
+    from fillet.viewer_sqlite import write_read_stage_reconciliation
+    write_read_stage_reconciliation(db_path, {
+        "S1": reconcile_counts(
+            {"raw_reads": 1000, "after_dedup": 800}, n_assignment_rows=800, n_maf_reads=None,
+        ),
+    })
+    con = sqlite3.connect(db_path)
+    row = con.execute(
+        "SELECT n_in_maf, n_unaligned FROM read_stage_reconciliation WHERE sample_id='S1'"
+    ).fetchone()
+    con.close()
+    assert row == (None, None)
+
+def test_write_read_stage_reconciliation_empty_dict_is_noop(db_path):
+    from fillet.viewer_sqlite import write_read_stage_reconciliation
+    write_read_stage_reconciliation(db_path, {})
+    con = sqlite3.connect(db_path)
+    exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='read_stage_reconciliation'"
+    ).fetchone()
+    con.close()
+    assert exists is None
+
+def test_write_read_stage_reconciliation_upsert_replaces(db_path):
+    from fillet.viewer_sqlite import write_read_stage_reconciliation
+    write_read_stage_reconciliation(db_path, {
+        "S1": reconcile_counts({"raw_reads": 1000, "after_dedup": 800}, n_assignment_rows=700, n_maf_reads=700),
+    })
+    write_read_stage_reconciliation(db_path, {
+        "S1": reconcile_counts({"raw_reads": 1000, "after_dedup": 800}, n_assignment_rows=800, n_maf_reads=800),
+    })
+    con = sqlite3.connect(db_path)
+    rows = con.execute("SELECT n_assignment_rows, balances FROM read_stage_reconciliation").fetchall()
+    con.close()
+    assert rows == [(800, 1)]
+
+def test_write_read_stage_reconciliation_schema_version_unchanged(db_path):
+    # Adding a new table must follow the CREATE TABLE IF NOT EXISTS +
+    # standalone-writer pattern without bumping SCHEMA_VERSION (plan §2.6) --
+    # same guarantee already relied on by filter_removals/plausibility_audit.
+    from fillet.viewer_sqlite import write_read_stage_reconciliation, SCHEMA_VERSION
+    before = SCHEMA_VERSION
+    write_read_stage_reconciliation(db_path, {
+        "S1": reconcile_counts({"raw_reads": 10, "after_dedup": 10}, n_assignment_rows=10, n_maf_reads=10),
+    })
+    from fillet import viewer_sqlite as _vs
+    assert _vs.SCHEMA_VERSION == before
 
 
 # ──────────────────────────────────────────────────────────────

@@ -2759,6 +2759,170 @@ class TestBatchStatsAssignmentParsing:
 
 
 # ---------------------------------------------------------------------------
+# Read-stage reconciliation (read-fate ledger plan, Phase 0)
+# ---------------------------------------------------------------------------
+
+class TestReadStageReconciliation:
+    """Every run must produce a reconcile_counts()-shaped block, both in
+    pipeline_summary.json and (when a .fillet exists) the
+    read_stage_reconciliation SQLite table -- this is the structural
+    guarantee that the zero-LAST-hit population (a read that passes
+    preprocessing but never gets a row in read_assignments.tsv) becomes
+    measurable instead of silently vanishing."""
+
+    def test_reconciliation_detects_invisible_zero_alignment_read(
+        self, tmp_path, nodes_file, monkeypatch
+    ):
+        import json as _json
+        import sqlite3 as _sqlite3
+        from fillet.metagenome import run_metagenome_pipeline, _DIR_RUNDATA
+
+        sample_id = "s_reconcile"
+        outdir = tmp_path / "out_reconcile"
+        maf_path = outdir / _DIR_RUNDATA / sample_id / "alignment" / f"{sample_id}.last.maf"
+
+        # preprocess_stats is only populated for fastq input (query=FASTA
+        # skips the preprocessing stage entirely) -- see
+        # test_preprocessing_not_called_for_fasta_query above.
+        r1 = tmp_path / "reconcile_r1.fastq.gz"
+        r1.write_text("@r1\nACGT\n+\nIIII\n")
+
+        mocks = _make_mocks(tmp_path)
+        # 4 reads passed preprocessing; only 3 (r1,r2,r3) get any LAST
+        # alignment block at all -- r4 is the invisible zero-alignment read.
+        mocks["preprocess_reads"].return_value = (
+            tmp_path / "preprocessed.fasta",
+            {"raw_reads": 5, "after_trim": 5, "after_adapter_check": 5, "after_dedup": 4},
+        )
+
+        def _classify_side_effect(args):
+            maf_path.parent.mkdir(parents=True, exist_ok=True)
+            maf_path.write_text(
+                "a score=100\n"
+                "s ref1|taxid:9606 0 10 + 100 ACGTACGTAC\n"
+                "s r1 0 10 + 12 ACGTACGTAC\n"
+                "\n"
+                "a score=90\n"
+                "s ref2|taxid:9606 0 10 + 100 ACGTACGTAC\n"
+                "s r2 0 10 + 12 ACGTACGTAC\n"
+                "\n"
+                "a score=80\n"
+                "s ref3|taxid:9031 0 10 + 100 ACGTACGTAC\n"
+                "s r3 0 10 + 12 ACGTACGTAC\n"
+                "\n",
+                encoding="utf-8",
+            )
+            out = Path(getattr(args, "analyses_outdir", None) or args.outdir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f"{args.prefix}.read_assignments.tsv").write_text(
+                "read_id\tassigned_taxid\tassigned_name\tdamage_score\tstatus\n"
+                "r1\t9606\tHomo sapiens\t0.00\tassigned\n"
+                "r2\t9606\tHomo sapiens\t0.00\tassigned\n"
+                "r3\t0\tunclassified\t0.00\tunclassified:no_candidate_hits\n",
+                encoding="utf-8",
+            )
+            lib_dir = outdir / "Libraries"
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            (lib_dir / f"{sample_id}.fillet").touch()
+
+        mocks["classify"].side_effect = _classify_side_effect
+        _apply_mocks(monkeypatch, mocks)
+
+        result = run_metagenome_pipeline(
+            fastq_r1=str(r1),
+            sample_id=sample_id,
+            outdir=str(outdir),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+        )
+
+        ps = _json.loads(Path(result["pipeline_summary_path"]).read_text(encoding="utf-8"))
+        rec = ps["reconciliation"]
+        assert rec["n_after_dedup"] == 4
+        assert rec["n_in_maf"] == 3
+        assert rec["n_assignment_rows"] == 3
+        assert rec["n_unaligned"] == 1
+        assert rec["balances"] is False, "4 preprocessed reads but only 3 assignment rows must NOT balance"
+
+        con = _sqlite3.connect(result["sqlite_path"])
+        row = con.execute(
+            "SELECT n_after_dedup, n_in_maf, n_assignment_rows, n_unaligned, balances "
+            "FROM read_stage_reconciliation WHERE sample_id=?",
+            (sample_id,),
+        ).fetchone()
+        con.close()
+        assert row == (4, 3, 3, 1, 0)
+
+    def test_reconciliation_balances_when_every_read_gets_a_row(
+        self, tmp_path, nodes_file, monkeypatch
+    ):
+        from fillet.metagenome import run_metagenome_pipeline, _DIR_RUNDATA
+
+        sample_id = "s_balanced"
+        outdir = tmp_path / "out_balanced"
+        maf_path = outdir / _DIR_RUNDATA / sample_id / "alignment" / f"{sample_id}.last.maf"
+
+        r1 = tmp_path / "balanced_r1.fastq.gz"
+        r1.write_text("@r1\nACGT\n+\nIIII\n")
+
+        mocks = _make_mocks(tmp_path)
+        mocks["preprocess_reads"].return_value = (
+            tmp_path / "preprocessed.fasta",
+            {"raw_reads": 2, "after_trim": 2, "after_adapter_check": 2, "after_dedup": 2},
+        )
+
+        def _classify_side_effect(args):
+            maf_path.parent.mkdir(parents=True, exist_ok=True)
+            maf_path.write_text(
+                "a score=100\n"
+                "s ref1|taxid:9606 0 10 + 100 ACGTACGTAC\n"
+                "s r1 0 10 + 12 ACGTACGTAC\n"
+                "\n"
+                "a score=90\n"
+                "s ref2|taxid:9606 0 10 + 100 ACGTACGTAC\n"
+                "s r2 0 10 + 12 ACGTACGTAC\n"
+                "\n",
+                encoding="utf-8",
+            )
+            out = Path(getattr(args, "analyses_outdir", None) or args.outdir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f"{args.prefix}.read_assignments.tsv").write_text(
+                "read_id\tassigned_taxid\tassigned_name\tdamage_score\tstatus\n"
+                "r1\t9606\tHomo sapiens\t0.00\tassigned\n"
+                "r2\t9606\tHomo sapiens\t0.00\tassigned\n",
+                encoding="utf-8",
+            )
+
+        mocks["classify"].side_effect = _classify_side_effect
+        _apply_mocks(monkeypatch, mocks)
+
+        result = run_metagenome_pipeline(
+            fastq_r1=str(r1),
+            sample_id=sample_id,
+            outdir=str(outdir),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+        )
+
+        import json as _json
+        ps = _json.loads(Path(result["pipeline_summary_path"]).read_text(encoding="utf-8"))
+        assert ps["reconciliation"]["balances"] is True
+        assert ps["reconciliation"]["n_unaligned"] == 0
+
+
+# ---------------------------------------------------------------------------
 # Chunked alignment path (lines 983-1025)
 # ---------------------------------------------------------------------------
 

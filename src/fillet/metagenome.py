@@ -1879,11 +1879,12 @@ def run_metagenome_pipeline(
         result["reads_with_damage"] = reads_with_damage
         result["mean_damage_score"] = sum(damage_scores) / len(damage_scores) if damage_scores else 0.0
 
-    # ── Write pipeline_summary.json ─────────────────────────────────────────
+    # ── Write pipeline_summary.json (incl. read-stage reconciliation) ───────
     try:
         from .read_fate import build_pipeline_summary
         import csv as _csv2
         _classify_counts: Dict[str, int] = {}
+        _n_assignment_rows = 0
         _assign_path2 = _sample_analyses_dir / f"{sample_id}.read_assignments.tsv"
         if _assign_path2.exists():
             from .read_fate import _status_to_fate
@@ -1891,6 +1892,16 @@ def run_metagenome_pipeline(
                 for _row2 in _csv2.DictReader(_fh2, delimiter="\t"):
                     _fate = _status_to_fate(_row2.get("status", "") or "")
                     _classify_counts[_fate] = _classify_counts.get(_fate, 0) + 1
+                    _n_assignment_rows += 1
+        # n_maf_reads: distinct reads with >=1 LAST alignment block, regardless
+        # of taxid resolution -- cheap enough to always compute (one more
+        # linear pass, same style as the read_assignments.tsv passes above)
+        # and it's what makes the zero-alignment gap measurable per-run.
+        _n_maf_reads: Optional[int] = None
+        _maf_for_reconcile = result.get("maf_path")
+        if _maf_for_reconcile and Path(_maf_for_reconcile).exists():
+            from .io import iter_maf_query_ids
+            _n_maf_reads = len(set(iter_maf_query_ids(_maf_for_reconcile)))
         _ps_dict = build_pipeline_summary(
             sample_id=sample_id,
             preprocess_stats=result.get("preprocess_stats"),
@@ -1899,11 +1910,14 @@ def run_metagenome_pipeline(
                 "screener_unclassified_fraction": result.get("screener_unclassified_fraction"),
             },
             classify_counts=_classify_counts,
+            n_assignment_rows=_n_assignment_rows,
+            n_maf_reads=_n_maf_reads,
         )
         _ps_path = _dirs.run_dir / "pipeline_summary.json"
         _ps_path.parent.mkdir(parents=True, exist_ok=True)
         _ps_path.write_text(json.dumps(_ps_dict, indent=2, default=str), encoding="utf-8")
         result["pipeline_summary_path"] = str(_ps_path)
+        result["read_stage_reconciliation"] = _ps_dict.get("reconciliation")
     except Exception:
         pass  # non-fatal
 
@@ -1943,6 +1957,15 @@ def run_metagenome_pipeline(
                 with _removals_path.open("r", encoding="utf-8") as _fh4:
                     _removal_rows = list(_csv4.DictReader(_fh4, delimiter="\t"))
                 _wfr(sqlite_path, _removal_rows)
+        except Exception:
+            pass  # non-fatal
+
+        # ── Write read_stage_reconciliation ─────────────────────────────────
+        try:
+            from .viewer_sqlite import write_read_stage_reconciliation as _wrsr
+            _reconciliation = result.get("read_stage_reconciliation")
+            if _reconciliation:
+                _wrsr(sqlite_path, {sample_id: _reconciliation})
         except Exception:
             pass  # non-fatal
 

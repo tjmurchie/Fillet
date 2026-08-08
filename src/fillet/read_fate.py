@@ -61,6 +61,8 @@ __all__ = [
     "rank_distribution_from_tsv",
     "DEFAULT_HIT_FILTER_THRESHOLDS",
     "hit_filter_reason_breakdown_from_tsv",
+    "reconcile_counts",
+    "build_pipeline_summary",
 ]
 
 # ── Fate constants ─────────────────────────────────────────────────────────────
@@ -753,11 +755,55 @@ def fate_counts_from_assignments(
     return per_sample
 
 
+def reconcile_counts(
+    preprocess_stats: Optional[Dict],
+    n_assignment_rows: int,
+    n_maf_reads: Optional[int] = None,
+) -> Dict:
+    """Audit whether every preprocessed read is accounted for by exactly one
+    read_assignments.tsv row.
+
+    This is the structural guarantee that a bug class like the zero-LAST-hit
+    population (a read that never gets a row in read_assignments.tsv because
+    group_hits_by_read() only ever sees read_ids present in the hit stream)
+    cannot silently recur without a loud signal. ``n_in_maf``/``n_unaligned``
+    are diagnostic detail about WHERE an imbalance comes from; ``balances``
+    is the top-level invariant and does not itself depend on n_maf_reads
+    being available (it may be expensive to compute on a multi-GB MAF, so
+    callers may omit it).
+    """
+    prep = preprocess_stats or {}
+    n_raw = prep.get("raw_reads") or 0
+    n_after_trim = prep.get("after_trim") or n_raw
+    n_after_adapter = prep.get("after_adapter_check") or n_after_trim
+    n_after_dedup = prep.get("after_dedup") or n_after_adapter
+
+    n_unaligned = (
+        (n_after_dedup - n_maf_reads)
+        if (n_after_dedup and n_maf_reads is not None)
+        else None
+    )
+    balances = (n_assignment_rows == n_after_dedup) if n_after_dedup else None
+
+    return {
+        "n_raw": n_raw,
+        "n_after_trim": n_after_trim,
+        "n_after_adapter": n_after_adapter,
+        "n_after_dedup": n_after_dedup,
+        "n_in_maf": n_maf_reads,
+        "n_assignment_rows": n_assignment_rows,
+        "n_unaligned": n_unaligned,
+        "balances": balances,
+    }
+
+
 def build_pipeline_summary(
     sample_id: str,
     preprocess_stats: Optional[Dict],
     screen_stats: Optional[Dict],
     classify_counts: Optional[Dict[str, int]],
+    n_assignment_rows: Optional[int] = None,
+    n_maf_reads: Optional[int] = None,
 ) -> Dict:
     """Build the pipeline_summary.json structure from pipeline result data."""
     prep = preprocess_stats or {}
@@ -793,6 +839,10 @@ def build_pipeline_summary(
             "assigned": (classify_counts or {}).get("assigned", 0),
         },
     }
+    if n_assignment_rows is not None:
+        summary["reconciliation"] = reconcile_counts(
+            preprocess_stats, n_assignment_rows, n_maf_reads
+        )
     return summary
 
 

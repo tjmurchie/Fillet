@@ -2551,6 +2551,40 @@ def print_batch_summary(
     else:
         print("  (batch_stats.tsv not found)")
 
+    # ── Reconciliation check (per sample) ───────────────────────────────────────
+    # read_fate.reconcile_counts()'s "balances" invariant: every preprocessed read
+    # must produce exactly one read_assignments.tsv row. A False here means reads
+    # are silently vanishing somewhere in the pipeline (e.g. the zero-LAST-hit
+    # population that never reaches classify_read() at all) -- surfaced loudly
+    # here rather than only in pipeline_summary.json, since that file is easy to
+    # never open.
+    try:
+        from .metagenome import _DIR_RUNDATA
+        _mismatches: List[str] = []
+        _total_unaccounted = 0
+        for s in samples:
+            lib_id = s["library_id"]
+            ps_path = outdir_p / _DIR_RUNDATA / lib_id / "pipeline_summary.json"
+            if not ps_path.exists():
+                continue
+            try:
+                _ps = _json.loads(ps_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            _rec = _ps.get("reconciliation") or {}
+            if _rec.get("balances") is False:
+                _gap = abs((_rec.get("n_after_dedup") or 0) - (_rec.get("n_assignment_rows") or 0))
+                _total_unaccounted += _gap
+                _mismatches.append(f"{lib_id} ({_gap:,})")
+        if _mismatches:
+            print()
+            print(
+                f"  RECONCILIATION MISMATCH: {_total_unaccounted:,} reads unaccounted across "
+                f"{len(_mismatches)} sample{'s' if len(_mismatches) != 1 else ''}: {', '.join(_mismatches)}"
+            )
+    except Exception:
+        pass
+
     # ── Read fate & rank distribution ──────────────────────────────────────────
     # "How many reads were kicked out at each step, by which measure, and how far
     # did the rest resolve (subspecies/species/genus/... vs never aligned/assigned)"

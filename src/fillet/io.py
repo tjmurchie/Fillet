@@ -632,6 +632,60 @@ def iter_last_maf_hits(
         yield from _process_block(a_line, s_lines)
 
 
+def iter_maf_query_ids(path: str | Path) -> Iterator[str]:
+    """Yield the query (read) id of every alignment block in a LAST MAF file.
+
+    Mirrors :func:`iter_last_maf_hits`'s block-boundary state machine exactly
+    (so it agrees on the same alignment blocks) but skips taxid resolution
+    and Hit construction entirely -- this exists purely to cheaply answer
+    "how many distinct reads got at least one LAST alignment block at all"
+    for the reconciliation invariant (read_fate.reconcile_counts), on
+    potentially multi-GB MAF files. A read whose only blocks have an
+    unresolvable taxid still counts here -- that is a distinct, finer gap
+    tracked separately (see iter_last_maf_hits's taxid-skip behaviour).
+    """
+    have_block = False
+    s_lines: List[str] = []
+
+    def _query_id() -> Optional[str]:
+        if len(s_lines) < 2:
+            return None
+        parts = s_lines[1].split()
+        return parts[1] if len(parts) == 7 else None
+
+    with open_text(path) as fh:
+        for raw_line in fh:
+            line = raw_line.rstrip("\n")
+            if line.startswith("#"):
+                if have_block:
+                    qid = _query_id()
+                    if qid:
+                        yield qid
+                have_block = False
+                s_lines = []
+            elif line.startswith("a ") or line == "a":
+                if have_block:
+                    qid = _query_id()
+                    if qid:
+                        yield qid
+                have_block = True
+                s_lines = []
+            elif line.startswith("s "):
+                if have_block:
+                    s_lines.append(line)
+            elif not line.strip():
+                if have_block:
+                    qid = _query_id()
+                    if qid:
+                        yield qid
+                have_block = False
+                s_lines = []
+    if have_block:
+        qid = _query_id()
+        if qid:
+            yield qid
+
+
 def group_hits_by_read(hits: Iterable[Hit]) -> Iterator[Tuple[str, List[Hit]]]:
     cur_id: Optional[str] = None
     buf: List[Hit] = []

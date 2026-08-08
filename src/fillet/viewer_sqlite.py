@@ -2553,6 +2553,55 @@ def write_read_fate_summary(
         con.close()
 
 
+def write_read_stage_reconciliation(
+    db_path: str | Path,
+    per_sample_reconciliation: "Dict[str, Dict[str, object]]",
+) -> None:
+    """Upsert the per-sample read-stage reconciliation invariant.
+
+    per_sample_reconciliation: {sample_id: reconcile_counts()-shaped dict},
+    i.e. n_raw/n_after_trim/n_after_adapter/n_after_dedup/n_in_maf/
+    n_assignment_rows/n_unaligned/balances (see fillet.read_fate.reconcile_counts).
+    ``balances`` is stored as 0/1; any of the integer fields may be NULL when
+    the caller could not compute them (e.g. n_in_maf on a very large MAF).
+    """
+    rows = []
+    for sid, rec in per_sample_reconciliation.items():
+        balances = rec.get("balances")
+        rows.append((
+            sid,
+            rec.get("n_raw"),
+            rec.get("n_after_trim"),
+            rec.get("n_after_adapter"),
+            rec.get("n_after_dedup"),
+            rec.get("n_in_maf"),
+            rec.get("n_assignment_rows"),
+            rec.get("n_unaligned"),
+            None if balances is None else int(bool(balances)),
+        ))
+
+    if not rows:
+        return
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS read_stage_reconciliation("
+            "sample_id TEXT NOT NULL PRIMARY KEY, n_raw INTEGER, n_after_trim INTEGER, "
+            "n_after_adapter INTEGER, n_after_dedup INTEGER, n_in_maf INTEGER, "
+            "n_assignment_rows INTEGER, n_unaligned INTEGER, balances INTEGER)"
+        )
+        con.executemany(
+            "INSERT OR REPLACE INTO read_stage_reconciliation(sample_id, n_raw, "
+            "n_after_trim, n_after_adapter, n_after_dedup, n_in_maf, "
+            "n_assignment_rows, n_unaligned, balances) VALUES(?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
 def write_filter_removals(
     db_path: str | Path,
     rows: "List[Dict[str, str]]",
