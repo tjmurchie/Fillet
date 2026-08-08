@@ -2981,6 +2981,61 @@ class TestEmitUnalignedReadsThreading:
         assert sig_default is False
 
 
+class TestTrackReadFateThreading:
+    """run_metagenome_pipeline's track_read_fate param (read-fate ledger plan
+    Phase 3) must reach preprocess_reads() -- same no-bare-CLI-flag-yet
+    scoping as emit_unaligned_reads above (deferred to Phase 5's read-ledger
+    flag)."""
+
+    def test_default_false_reaches_preprocess_reads(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        r1 = tmp_path / "trf_r1.fastq.gz"
+        r1.write_text("@r1\nACGT\n+\nIIII\n")
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            fastq_r1=str(r1), sample_id="s_trf_default",
+            outdir=str(tmp_path / "out_trf_default"),
+            nodes_path=str(nodes_file), blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db", last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100, chunked_db=False, verbose=False, yes=True,
+        )
+        assert mocks["preprocess_reads"].call_args.kwargs.get("track_read_fate") is False
+
+    def test_true_reaches_preprocess_reads(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        r1 = tmp_path / "trf_r1_true.fastq.gz"
+        r1.write_text("@r1\nACGT\n+\nIIII\n")
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            fastq_r1=str(r1), sample_id="s_trf_true",
+            outdir=str(tmp_path / "out_trf_true"),
+            nodes_path=str(nodes_file), blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db", last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100, chunked_db=False, verbose=False, yes=True,
+            track_read_fate=True,
+        )
+        assert mocks["preprocess_reads"].call_args.kwargs.get("track_read_fate") is True
+
+    def test_align_classify_config_default_matches_run_metagenome_pipeline(self):
+        import inspect
+        from fillet.metagenome import AlignClassifyConfig, run_metagenome_pipeline
+
+        cfg_default = AlignClassifyConfig().track_read_fate
+        sig_default = inspect.signature(run_metagenome_pipeline).parameters["track_read_fate"].default
+        assert cfg_default is False
+        assert sig_default is False
+
+
 # ---------------------------------------------------------------------------
 # Chunked alignment path (lines 983-1025)
 # ---------------------------------------------------------------------------

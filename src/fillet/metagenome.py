@@ -460,6 +460,7 @@ def run_screening_phase(
     threads: int = 16,
     verbose: bool = True,
     track_dropped_reads: bool = False,
+    track_read_fate: bool = False,
     stage_callback: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run Stage 0 (preprocessing) and Stage 1 (Kraken2/KrakenUniq screening) only.
@@ -521,6 +522,7 @@ def run_screening_phase(
             poly_g_trim=poly_g_trim,
             log_path=prep_log,
             track_dropped_reads=track_dropped_reads,
+            track_read_fate=track_read_fate,
         )
         query = preprocessed_fasta
         result["preprocess_stats"] = prep_stats
@@ -597,6 +599,7 @@ def run_metagenome_pipeline(
     dedup: bool = True,
     adapter_check: bool = True,
     track_dropped_reads: bool = False,
+    track_read_fate: bool = False,
     # ── Step-into controls ───────────────────────────────────────────────────
     from_stage: Optional[str] = None,   # "screen"|"build-db"|"align"|"classify"
     maf_path: Optional[str | Path] = None,  # explicit MAF when from_stage="classify"
@@ -963,6 +966,7 @@ def run_metagenome_pipeline(
                 poly_g_trim=poly_g_trim,
                 log_path=prep_log,
                 track_dropped_reads=track_dropped_reads,
+                track_read_fate=track_read_fate,
             )
 
         query = preprocessed_fasta
@@ -2063,6 +2067,7 @@ class AlignClassifyConfig:
     uniqueness_index: Optional[str | Path] = None
     no_uniweight: bool = False
     track_dropped_reads: bool = False
+    track_read_fate: bool = False
     yes: bool = False
     # These 10 are constant within a single orchestrator's own run (batch.py's
     # run_pipeline passes real values at both its call sites) but are NOT
@@ -2249,6 +2254,7 @@ def run_batch_metagenome_pipeline(
     uniqueness_index: Optional[str | Path] = None,
     no_uniweight: bool = False,
     track_dropped_reads: bool = False,
+    track_read_fate: bool = False,
     yes: bool = True,
     verbose: bool = True,
     threads_per_sample: int = 16,
@@ -2389,6 +2395,7 @@ def run_batch_metagenome_pipeline(
         uniqueness_index=uniqueness_index,
         no_uniweight=no_uniweight,
         track_dropped_reads=track_dropped_reads,
+        track_read_fate=track_read_fate,
         yes=yes,
         custom_ref_fastas=custom_ref_fastas or [],
         max_seed_rank=max_seed_rank,

@@ -137,6 +137,8 @@ def fastq_to_fasta(
     min_length: int = 24,
     append: bool = False,
     mate_suffix: Optional[str] = None,
+    origin_path: Optional[str | Path] = None,
+    origin_mate: str = "",
 ) -> int:
     """Convert a (possibly gzipped) FASTQ to FASTA, dropping reads shorter than min_length.
 
@@ -150,119 +152,105 @@ def fastq_to_fasta(
     needed by callers writing separate mates into the same FASTA (unmerged PE
     reads); the primary merged-read path has no such collision since each
     merged pair already collapses to one name.
+
+    origin_path: if given, append "read_id\tmate" for every read WRITTEN by
+    this call to this TSV, tagged with *origin_mate* (e.g. "merged", "R1",
+    "singleton") -- read-fate ledger plan Part 3, Gap C3. Written inline in
+    the same pass as the FASTA itself (no re-read), always in append mode
+    regardless of *append* (preprocess_reads() calls this once per source
+    file and expects the manifest to accumulate across all of them).
     """
     fasta_path = Path(fasta_path)
     fasta_path.parent.mkdir(parents=True, exist_ok=True)
     n = 0
     mode = "a" if append else "w"
-    with _open_fastq(fastq_path) as fq, fasta_path.open(mode, encoding="utf-8") as fa:
-        while True:
-            header = fq.readline()
-            if not header:
-                break
-            seq = fq.readline().rstrip("\n")
-            fq.readline()   # +
-            fq.readline()   # qual
-            if len(seq) >= min_length:
-                name = header[1:].rstrip("\n").split()[0]
-                if mate_suffix and not name.endswith(mate_suffix):
-                    name += mate_suffix
-                fa.write(f">{name}\n{seq}\n")
-                n += 1
+    origin_fh = open(origin_path, "a", encoding="utf-8") if origin_path else None
+    try:
+        with _open_fastq(fastq_path) as fq, fasta_path.open(mode, encoding="utf-8") as fa:
+            while True:
+                header = fq.readline()
+                if not header:
+                    break
+                seq = fq.readline().rstrip("\n")
+                fq.readline()   # +
+                fq.readline()   # qual
+                if len(seq) >= min_length:
+                    name = header[1:].rstrip("\n").split()[0]
+                    if mate_suffix and not name.endswith(mate_suffix):
+                        name += mate_suffix
+                    fa.write(f">{name}\n{seq}\n")
+                    n += 1
+                    if origin_fh is not None:
+                        origin_fh.write(f"{name}\t{origin_mate}\n")
+    finally:
+        if origin_fh is not None:
+            origin_fh.close()
     return n
 
 
 # ── Adapter extra-check ────────────────────────────────────────────────────────
 
-def _hamming_contains(seq: str, pattern: str, max_mm: int) -> bool:
-    """Return True if pattern appears anywhere in seq with ≤ max_mm mismatches."""
+def _hamming_find(seq: str, pattern: str, max_mm: int) -> Optional[Tuple[int, int]]:
+    """Return (offset, mismatches) for the first position where *pattern*
+    matches *seq* with <= max_mm mismatches, or None if no such position
+    exists."""
     plen = len(pattern)
     for i in range(len(seq) - plen + 1):
         mm = sum(a != b for a, b in zip(seq[i:i + plen], pattern))
         if mm <= max_mm:
-            return True
-    return False
+            return i, mm
+    return None
+
+
+def _hamming_contains(seq: str, pattern: str, max_mm: int) -> bool:
+    """Return True if pattern appears anywhere in seq with ≤ max_mm mismatches."""
+    return _hamming_find(seq, pattern, max_mm) is not None
 
 
 def filter_adapters_fasta(
     input_path: str | Path,
     output_path: str | Path,
     max_mismatches: int = 1,
+    dropped_path: Optional[str | Path] = None,
 ) -> Tuple[int, int]:
     """Remove FASTA records containing adapter sequence with up to max_mismatches.
 
     Checks for AGATCGGAA and TTCCGATCT (RC) — Illumina TruSeq 9-mer signature.
     Returns (n_in, n_removed).
+
+    Parameters
+    ----------
+    dropped_path : if given, write one dropped read per line to this TSV
+        (read_id, sequence, pattern, offset, mismatches) instead of
+        discarding the ID and sequence entirely (read-fate ledger plan Part
+        3, Gap C4).
     """
     input_path = Path(input_path)
     output_path = Path(output_path)
     n_in = n_removed = 0
     current_name = current_seq = ""
+    dropped_fh = open(dropped_path, "w", encoding="utf-8") if dropped_path else None
+    if dropped_fh is not None:
+        dropped_fh.write("read_id\tsequence\tpattern\toffset\tmismatches\n")
 
     def _flush(name: str, seq: str, out) -> int:
         nonlocal n_in, n_removed
         if not name:
             return 0
         n_in += 1
-        if (
-            _hamming_contains(seq, _ADAPTER1_SHORT, max_mismatches)
-            or _hamming_contains(seq, _ADAPTER2_SHORT, max_mismatches)
-        ):
+        hit = _hamming_find(seq, _ADAPTER1_SHORT, max_mismatches)
+        pattern = _ADAPTER1_SHORT
+        if hit is None:
+            hit = _hamming_find(seq, _ADAPTER2_SHORT, max_mismatches)
+            pattern = _ADAPTER2_SHORT
+        if hit is not None:
             n_removed += 1
+            if dropped_fh is not None:
+                offset, mismatches = hit
+                dropped_fh.write(f"{name}\t{seq}\t{pattern}\t{offset}\t{mismatches}\n")
             return 0
         out.write(f">{name}\n{seq}\n")
         return 1
-
-    with input_path.open("r", encoding="utf-8") as inp, \
-         output_path.open("w", encoding="utf-8") as out:
-        for line in inp:
-            line = line.rstrip("\n")
-            if line.startswith(">"):
-                _flush(current_name, current_seq, out)
-                current_name = line[1:]
-                current_seq = ""
-            else:
-                current_seq += line
-        _flush(current_name, current_seq, out)
-
-    return n_in, n_removed
-
-
-# ── Deduplication ─────────────────────────────────────────────────────────────
-
-def dedup_fasta(
-    input_path: str | Path,
-    output_path: str | Path,
-    dropped_path: Optional[str | Path] = None,
-) -> Tuple[int, int]:
-    """Exact-sequence deduplication of a FASTA file.
-
-    Keeps the first occurrence of each unique sequence (case-insensitive).
-    Returns (n_in, n_unique).
-
-    Parameters
-    ----------
-    dropped_path : if given, write one dropped read name per line to this file.
-    """
-    input_path = Path(input_path)
-    output_path = Path(output_path)
-    seen: set = set()
-    n_in = n_unique = 0
-    current_name = current_seq = ""
-    dropped_fh = open(dropped_path, "w", encoding="utf-8") if dropped_path else None
-
-    def _flush(name: str, seq: str, out) -> None:
-        nonlocal n_in, n_unique
-        if not name:
-            return
-        n_in += 1
-        key = seq.upper()
-        if key not in seen:
-            seen.add(key)
-            out.write(f">{name}\n{seq}\n")
-            n_unique += 1
-        elif dropped_fh is not None:
-            dropped_fh.write(name + "\n")
 
     try:
         with input_path.open("r", encoding="utf-8") as inp, \
@@ -280,6 +268,86 @@ def dedup_fasta(
         if dropped_fh is not None:
             dropped_fh.close()
 
+    return n_in, n_removed
+
+
+# ── Deduplication ─────────────────────────────────────────────────────────────
+
+def dedup_fasta(
+    input_path: str | Path,
+    output_path: str | Path,
+    dropped_path: Optional[str | Path] = None,
+    dropped_tsv_path: Optional[str | Path] = None,
+) -> Tuple[int, int]:
+    """Exact-sequence deduplication of a FASTA file.
+
+    Keeps the first occurrence of each unique sequence (case-insensitive).
+    Returns (n_in, n_unique).
+
+    `seen` is keyed by a blake2b digest of the uppercased sequence
+    (digest_size=16), not the sequence itself -- this REDUCES memory (the
+    prior implementation held every unique sequence in full) while making it
+    affordable to also track which representative read each duplicate
+    matches, for dropped_tsv_path below. Collision probability at 50M
+    sequences ~ 10^-24 (128-bit digest, birthday bound), negligible next to
+    any other error source in this pipeline.
+
+    Parameters
+    ----------
+    dropped_path : if given, write one dropped read NAME per line to this
+        file (legacy format, unchanged by the blake2b switch above) --
+        consumed by simulation.load_dedup_dropped_ids() for
+        --track-dropped-reads' true-negative accounting.
+    dropped_tsv_path : if given, write a richer TSV (read_id, duplicate_of,
+        sequence) for every dropped read -- the read-fate ledger's raw
+        material (plan Part 3, Gap C5). Independent of dropped_path/
+        track_dropped_reads above; either, both, or neither may be given.
+    """
+    input_path = Path(input_path)
+    output_path = Path(output_path)
+    seen: dict = {}   # blake2b(sequence) -> representative read_id
+    n_in = n_unique = 0
+    current_name = current_seq = ""
+    dropped_fh = open(dropped_path, "w", encoding="utf-8") if dropped_path else None
+    dropped_tsv_fh = open(dropped_tsv_path, "w", encoding="utf-8") if dropped_tsv_path else None
+    if dropped_tsv_fh is not None:
+        dropped_tsv_fh.write("read_id\tduplicate_of\tsequence\n")
+
+    def _flush(name: str, seq: str, out) -> None:
+        nonlocal n_in, n_unique
+        if not name:
+            return
+        n_in += 1
+        key = hashlib.blake2b(seq.upper().encode("utf-8"), digest_size=16).digest()
+        rep = seen.get(key)
+        if rep is None:
+            seen[key] = name
+            out.write(f">{name}\n{seq}\n")
+            n_unique += 1
+        else:
+            if dropped_fh is not None:
+                dropped_fh.write(name + "\n")
+            if dropped_tsv_fh is not None:
+                dropped_tsv_fh.write(f"{name}\t{rep}\t{seq}\n")
+
+    try:
+        with input_path.open("r", encoding="utf-8") as inp, \
+             output_path.open("w", encoding="utf-8") as out:
+            for line in inp:
+                line = line.rstrip("\n")
+                if line.startswith(">"):
+                    _flush(current_name, current_seq, out)
+                    current_name = line[1:]
+                    current_seq = ""
+                else:
+                    current_seq += line
+            _flush(current_name, current_seq, out)
+    finally:
+        if dropped_fh is not None:
+            dropped_fh.close()
+        if dropped_tsv_fh is not None:
+            dropped_tsv_fh.close()
+
     return n_in, n_unique
 
 
@@ -296,6 +364,7 @@ def run_fastp(
     poly_g_trim: bool = False,
     log_path: Optional[str | Path] = None,
     binary: str = "fastp",
+    failed_out: Optional[str | Path] = None,
 ) -> Tuple[Path, Optional[Path], Optional[Path]]:
     """Run fastp with PE merging (if r2 given).
 
@@ -303,6 +372,16 @@ def run_fastp(
     do not overlap are kept in unmerged_r1 / unmerged_r2 so callers can
     include them rather than discarding them.  For single-end input, the last
     two elements are None.
+
+    Parameters
+    ----------
+    failed_out : if given, fastp writes every read that fails its own
+        internal filters (length/quality/N-content/complexity) here, each
+        tagged with a `failed_<reason>` token in its header -- read-fate
+        ledger plan Part 3, Gap C1. Defaults to `/dev/null` for PE input
+        (matching prior behavior exactly) and is omitted entirely for SE
+        input when not given (also matching prior behavior) -- this is a
+        pure wiring change, not a new default.
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -331,11 +410,13 @@ def run_fastp(
             "--merged_out", str(merged_fq),
             "--out1", str(unmerged_r1),
             "--out2", str(unmerged_r2),
-            "--failed_out", "/dev/null",
+            "--failed_out", str(failed_out) if failed_out else "/dev/null",
         ]
     else:
         unmerged_r1 = unmerged_r2 = None
         cmd += ["--out1", str(merged_fq)]
+        if failed_out:
+            cmd += ["--failed_out", str(failed_out)]
 
     if dedup:
         cmd.append("--dedup")
@@ -460,6 +541,7 @@ def preprocess_reads(
     poly_g_trim: bool = False,
     log_path: Optional[str | Path] = None,
     track_dropped_reads: bool = False,
+    track_read_fate: bool = False,
 ) -> Tuple[Path, dict]:
     """Full preprocessing pipeline: raw input → clean FASTA for Fillet.
 
@@ -470,6 +552,15 @@ def preprocess_reads(
     tool   : "fastp", "AdapterRemoval", or "auto" (prefers fastp)
     dedup  : perform exact-sequence deduplication (FASTA level; always on)
     adapter_check : extra Hamming-1 adapter remnant filter after primary trimming
+    track_dropped_reads : simulation-oriented (--simulation's true-negative
+        scoring); writes only {prefix}.dedup_dropped.txt (bare read-ID list).
+    track_read_fate : read-fate ledger-oriented (distinct from
+        track_dropped_reads above); turns on, as a unit: fastp's
+        --failed_out (raw sequence + exact reason for every fastp-internal
+        drop), filter_adapters_fasta's widened dropped TSV (pattern/offset/
+        mismatches), dedup_fasta's widened dropped TSV (duplicate_of +
+        sequence), and a per-read origin TSV recording which source file
+        (merged/R1/R2/singleton) each read in the final FASTA came from.
 
     Returns
     -------
@@ -480,8 +571,18 @@ def preprocess_reads(
     outdir.mkdir(parents=True, exist_ok=True)
     stats: dict = {}
 
+    # Per-read origin (merged/R1/R2/singleton) manifest -- read-fate ledger
+    # plan Part 3, Gap C3. Truncated fresh here since fastq_to_fasta() below
+    # only ever appends to it across the several source files a sample's
+    # reads can come from.
+    origin_path = outdir / f"{prefix}.read_origin.tsv" if track_read_fate else None
+    if origin_path is not None:
+        origin_path.write_text("read_id\tmate\n", encoding="utf-8")
+
     if bam is not None:
-        # Path 1: BAM → FASTA (samtools) — reads are already trimmed/merged by eager
+        # Path 1: BAM → FASTA (samtools) — reads are already trimmed/merged by eager.
+        # No merged/unmerged distinction exists for pre-processed BAM input, so
+        # track_read_fate's per-read origin manifest is not populated here.
         raw_fasta = outdir / f"{prefix}.from_bam.fasta"
         n = bam_to_fasta(bam, raw_fasta, min_length=min_length)
         stats["raw_reads"] = n
@@ -494,24 +595,42 @@ def preprocess_reads(
 
         fastp_stats: dict = {}
         if tool_name == "fastp":
+            failed_out = outdir / f"{prefix}.fastp_failed.fastq.gz" if track_read_fate else None
             merged_fq, unmerged_r1, unmerged_r2 = run_fastp(
                 r1=r1, r2=r2, outdir=outdir, prefix=prefix,
                 min_length=min_length, threads=threads,
                 dedup=False,        # we do FASTA-level dedup ourselves for full control
                 poly_g_trim=poly_g_trim,
                 log_path=log_path, binary=binary,
+                failed_out=failed_out,
             )
             # fastp's JSON carries the pre-trim counts the file-based counting can't see.
             fastp_stats = _parse_fastp_stats(outdir / f"{prefix}.fastp.json")
+            if failed_out is not None and failed_out.exists() and failed_out.stat().st_size > 0:
+                stats["fastp_failed_path"] = str(failed_out)
+            singleton_fq = None
         else:
             merged_fq, unmerged_r1, unmerged_r2 = run_adapterremoval(
                 r1=r1, r2=r2, outdir=outdir, prefix=prefix,
                 min_length=min_length, threads=threads,
                 log_path=log_path, binary=binary,
             )
+            # AdapterRemoval2 always writes these two alongside collapsed/
+            # pair1/pair2 -- record their paths (free, already on disk;
+            # read-fate ledger plan Part 3, Gap C2) whether or not
+            # track_read_fate is on.
+            discarded_path = outdir / f"{prefix}.discarded.gz"
+            if discarded_path.exists() and discarded_path.stat().st_size > 0:
+                stats["ar2_discarded_path"] = str(discarded_path)
+            singleton_fq = outdir / f"{prefix}.singleton.truncated.gz"
+            if not (singleton_fq.exists() and singleton_fq.stat().st_size > 0):
+                singleton_fq = None
 
         trimmed_fasta = outdir / f"{prefix}.trimmed.fasta"
-        n_trimmed = fastq_to_fasta(merged_fq, trimmed_fasta, min_length=min_length)
+        n_trimmed = fastq_to_fasta(
+            merged_fq, trimmed_fasta, min_length=min_length,
+            origin_path=origin_path, origin_mate="merged",
+        )
 
         # Append non-overlapping reads — they still carry taxonomic signal.
         # mate_suffix disambiguates R1 from R2 in the shared FASTA -- real
@@ -525,16 +644,32 @@ def preprocess_reads(
                 n_unmerged += fastq_to_fasta(
                     unm, trimmed_fasta, min_length=min_length, append=True,
                     mate_suffix=f"/{mate_num}",
+                    origin_path=origin_path, origin_mate=f"R{mate_num}",
                 )
                 unm.unlink(missing_ok=True)
+
+        # AdapterRemoval2 singleton reads (mate discarded, this read itself
+        # survived intact) were previously silently lost entirely -- a real
+        # independent read-loss bug found while building the read-fate
+        # ledger, fixed here regardless of track_read_fate (unlike the
+        # tracking features above, this is a correctness fix, not new
+        # tracking). See CHANGELOG.md for its own bullet.
+        n_singleton = 0
+        if singleton_fq is not None:
+            n_singleton = fastq_to_fasta(
+                singleton_fq, trimmed_fasta, min_length=min_length, append=True,
+                origin_path=origin_path, origin_mate="singleton",
+            )
 
         stats["raw_reads"] = fastp_stats.get("raw_reads")   # total input reads (both mates for PE)
         if "adapter_trimmed_reads" in fastp_stats:
             stats["adapter_trimmed_reads"] = fastp_stats["adapter_trimmed_reads"]
         stats["merged_reads"] = n_trimmed          # overlapping PE pairs collapsed to one read
-        stats["after_trim"] = n_trimmed + n_unmerged
+        stats["after_trim"] = n_trimmed + n_unmerged + n_singleton
         if n_unmerged:
             stats["unmerged_reads"] = n_unmerged
+        if n_singleton:
+            stats["singleton_reads"] = n_singleton
         work_fasta = trimmed_fasta
 
     else:
@@ -543,8 +678,11 @@ def preprocess_reads(
     # Extra adapter remnant check (Hamming-1 on AGATCGGAA / TTCCGATCT)
     if adapter_check:
         checked_fasta = outdir / f"{prefix}.adapter-checked.fasta"
-        n_in, n_removed = filter_adapters_fasta(work_fasta, checked_fasta)
+        adapter_dropped_path = outdir / f"{prefix}.adapter_remnant_dropped.tsv" if track_read_fate else None
+        n_in, n_removed = filter_adapters_fasta(work_fasta, checked_fasta, dropped_path=adapter_dropped_path)
         stats["after_adapter_check"] = n_in - n_removed
+        if adapter_dropped_path and n_removed:
+            stats["adapter_remnant_dropped_path"] = str(adapter_dropped_path)
         if n_removed > 0:
             work_fasta = checked_fasta
     else:
@@ -554,15 +692,24 @@ def preprocess_reads(
     if dedup:
         dedup_fasta_path = outdir / f"{prefix}.dedup.fasta"
         dropped_path = outdir / f"{prefix}.dedup_dropped.txt" if track_dropped_reads else None
-        n_in, n_unique = dedup_fasta(work_fasta, dedup_fasta_path, dropped_path=dropped_path)
+        dropped_tsv_path = outdir / f"{prefix}.dedup_dropped.tsv" if track_read_fate else None
+        n_in, n_unique = dedup_fasta(
+            work_fasta, dedup_fasta_path,
+            dropped_path=dropped_path, dropped_tsv_path=dropped_tsv_path,
+        )
         stats["after_dedup"] = n_unique
         stats["dedup_dropped"] = n_in - n_unique
         if dropped_path:
             stats["dedup_dropped_path"] = str(dropped_path)
+        if dropped_tsv_path and n_in != n_unique:
+            stats["dedup_dropped_tsv_path"] = str(dropped_tsv_path)
         final_fasta = dedup_fasta_path
     else:
         stats["after_dedup"] = stats.get("after_adapter_check")
         stats["dedup_dropped"] = 0
         final_fasta = work_fasta
+
+    if origin_path is not None:
+        stats["read_origin_path"] = str(origin_path)
 
     return final_fasta, stats

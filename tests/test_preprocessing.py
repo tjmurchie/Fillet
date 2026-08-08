@@ -12,6 +12,7 @@ import pytest
 import fillet.preprocessing as pp
 from fillet.preprocessing import (
     _hamming_contains,
+    _hamming_find,
     dedup_fasta,
     fastq_to_fasta,
     filter_adapters_fasta,
@@ -81,6 +82,41 @@ class TestHammingContains:
 
     def test_empty_seq(self):
         assert not _hamming_contains("", "AGATCGGAA", 0)
+
+
+class TestHammingFind:
+    """_hamming_contains is now `_hamming_find(...) is not None` -- these
+    tests cover the (offset, mismatches) detail _hamming_contains discards,
+    used by filter_adapters_fasta's dropped_path TSV (read-fate ledger plan
+    Part 3, Gap C4)."""
+
+    def test_exact_match_returns_offset_and_zero_mismatches(self):
+        assert _hamming_find("AAAAGATCGGAAGGG", "AGATCGGAA", 0) == (3, 0)
+
+    def test_no_match_returns_none(self):
+        assert _hamming_find("AAACCCGGGTTTCCCGGG", "AGATCGGAA", 0) is None
+
+    def test_one_mismatch_reports_offset_and_count(self):
+        # "BGATCGGAA" at offset 3, 1 mismatch (B vs A)
+        assert _hamming_find("AAABGATCGGAAGGG", "AGATCGGAA", 1) == (3, 1)
+
+    def test_finds_first_matching_position(self):
+        # Two possible match positions -- must return the first (leftmost).
+        seq = "AGATCGGAAXXXAGATCGGAA"
+        assert _hamming_find(seq, "AGATCGGAA", 0) == (0, 0)
+
+    def test_pattern_longer_than_seq_returns_none(self):
+        assert _hamming_find("AGAT", "AGATCGGAA", 0) is None
+
+    def test_hamming_contains_agrees_with_hamming_find(self):
+        cases = [
+            ("AAACCCAGATCGGAAGGG", "AGATCGGAA", 0),
+            ("AAACCCGGGTTTCCCGGG", "AGATCGGAA", 0),
+            ("AAACCCBGATCGGAAGGG", "AGATCGGAA", 1),
+            ("AAACCCBGATCGGAAGGG", "AGATCGGAA", 0),
+        ]
+        for seq, pattern, max_mm in cases:
+            assert _hamming_contains(seq, pattern, max_mm) == (_hamming_find(seq, pattern, max_mm) is not None)
 
 
 # ── fastq_to_fasta ───────────────────────────────────────────────────────────
@@ -164,6 +200,45 @@ class TestFastqToFasta:
         fastq_to_fasta(fq, fa, min_length=1, mate_suffix="/2")
         records = read_fasta(fa)
         assert records[0][0] == "read1/2"  # not "read1/2/2"
+
+    def test_origin_path_records_mate_for_each_written_read(self, tmp_path):
+        """read-fate ledger plan Part 3, Gap C3: written inline in the same
+        pass as the FASTA (not a re-read), so the manifest is exactly the
+        set of reads this call actually wrote (post length-filtering)."""
+        fq = tmp_path / "reads.fastq"
+        fa = tmp_path / "reads.fasta"
+        origin = tmp_path / "origin.tsv"
+        write_fastq(fq, [
+            ("kept1", "ACGTACGTACGTACGTACGTACGTACGT"),  # len 28
+            ("tooshort", "ACGT"),                          # len 4 -- filtered, must not appear
+        ])
+        n = fastq_to_fasta(fq, fa, min_length=24, origin_path=origin, origin_mate="merged")
+        assert n == 1
+        rows = origin.read_text().splitlines()
+        assert rows == ["kept1\tmerged"]
+
+    def test_origin_path_accumulates_across_multiple_calls(self, tmp_path):
+        """preprocess_reads() calls fastq_to_fasta() once per source file
+        (merged, R1, R2, singleton) against the SAME origin_path -- must
+        accumulate (append), never truncate on a later call."""
+        fq1 = tmp_path / "a.fastq"
+        fq2 = tmp_path / "b.fastq"
+        fa = tmp_path / "reads.fasta"
+        origin = tmp_path / "origin.tsv"
+        write_fastq(fq1, [("m1", "ACGTACGT")])
+        write_fastq(fq2, [("u1", "TTTTGGGG")])
+        fastq_to_fasta(fq1, fa, min_length=1, origin_path=origin, origin_mate="merged")
+        fastq_to_fasta(fq2, fa, min_length=1, append=True, origin_path=origin, origin_mate="R1")
+        rows = origin.read_text().splitlines()
+        assert rows == ["m1\tmerged", "u1\tR1"]
+
+    def test_no_origin_file_when_none(self, tmp_path):
+        fq = tmp_path / "reads.fastq"
+        fa = tmp_path / "reads.fasta"
+        write_fastq(fq, [("r1", "ACGTACGT")])
+        fastq_to_fasta(fq, fa, min_length=1, origin_path=None)
+        extras = [p.name for p in tmp_path.iterdir() if p.name not in ("reads.fastq", "reads.fasta")]
+        assert extras == []
 
     def test_no_mate_suffix_by_default(self, tmp_path):
         fq = tmp_path / "reads.fastq"
@@ -274,6 +349,55 @@ class TestFilterAdaptersFasta:
         n_in, n_removed = filter_adapters_fasta(inp, out)
         assert n_in == 0
         assert n_removed == 0
+
+
+class TestFilterAdaptersFastaDroppedPath:
+    """dropped_path TSV (read-fate ledger plan Part 3, Gap C4) -- records
+    which pattern matched, at what offset, with how many mismatches, instead
+    of the dropped read's ID and sequence being unconditionally discarded."""
+
+    def test_dropped_tsv_has_header_and_pattern_offset_mismatches(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        dropped = tmp_path / "dropped.tsv"
+        adapter_read = "ACGTACGT" + _ADAPTER_SEQ + "TTTTT"
+        write_fasta(inp, [("clean", "ACGTACGTACGTACGTACGT"), ("contaminated", adapter_read)])
+        n_in, n_removed = filter_adapters_fasta(inp, out, dropped_path=dropped)
+        assert n_removed == 1
+        lines = dropped.read_text().splitlines()
+        assert lines[0] == "read_id\tsequence\tpattern\toffset\tmismatches"
+        cols = lines[1].split("\t")
+        assert cols[0] == "contaminated"
+        assert cols[1] == adapter_read
+        assert cols[2] == "AGATCGGAA"
+        assert cols[3] == "8"    # offset where the adapter starts
+        assert cols[4] == "0"    # exact match
+
+    def test_rc_adapter_reports_correct_pattern(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        dropped = tmp_path / "dropped.tsv"
+        rc_read = "GCGCGCGC" + _ADAPTER_RC + "AAAA"
+        write_fasta(inp, [("rc_contaminated", rc_read)])
+        filter_adapters_fasta(inp, out, dropped_path=dropped)
+        cols = dropped.read_text().splitlines()[1].split("\t")
+        assert cols[2] == "TTCCGATCT"
+
+    def test_no_dropped_file_when_none(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        write_fasta(inp, [("clean", "ACGTACGTACGTACGTACGT")])
+        filter_adapters_fasta(inp, out, dropped_path=None)
+        extras = [p.name for p in tmp_path.iterdir() if p.name not in ("in.fasta", "out.fasta")]
+        assert extras == []
+
+    def test_header_only_when_nothing_dropped(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        dropped = tmp_path / "dropped.tsv"
+        write_fasta(inp, [("clean", "ACGTACGTACGTACGTACGT")])
+        filter_adapters_fasta(inp, out, dropped_path=dropped)
+        assert dropped.read_text().splitlines() == ["read_id\tsequence\tpattern\toffset\tmismatches"]
 
 
 # ── dedup_fasta ──────────────────────────────────────────────────────────────
@@ -526,6 +650,7 @@ class TestRunFastp:
         cmd = mock_cc.call_args[0][0]
         assert "fastp" in cmd[0]
         assert "--out1" in cmd
+        assert "--failed_out" not in cmd   # SE default: omitted entirely, unchanged behavior
 
     def test_paired_end(self, tmp_path):
         """Lines 296-307: run_fastp PE mode includes merge and out1/out2."""
@@ -541,6 +666,33 @@ class TestRunFastp:
         assert "--out1" in cmd
         assert "--out2" in cmd
         assert ur1 is not None and ur2 is not None
+        # PE default: --failed_out /dev/null, unchanged from before failed_out existed.
+        assert cmd[cmd.index("--failed_out") + 1] == "/dev/null"
+
+    def test_paired_end_with_failed_out_uses_real_path(self, tmp_path):
+        """read-fate ledger plan Part 3, Gap C1: a real failed_out path
+        replaces the /dev/null default, recovering fastp-internal drops."""
+        failed = tmp_path / "s.fastp_failed.fastq.gz"
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            run_fastp(
+                r1=tmp_path / "r1.fastq.gz", r2=tmp_path / "r2.fastq.gz",
+                outdir=tmp_path / "out", prefix="samp", failed_out=failed,
+            )
+        cmd = mock_cc.call_args[0][0]
+        assert cmd[cmd.index("--failed_out") + 1] == str(failed)
+
+    def test_single_end_with_failed_out_adds_flag(self, tmp_path):
+        """SE branch previously never passed --failed_out at all -- a real
+        path must now add it (Gap C1 explicitly requires BOTH branches)."""
+        failed = tmp_path / "s.fastp_failed.fastq.gz"
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            run_fastp(
+                r1=tmp_path / "r1.fastq.gz", r2=None,
+                outdir=tmp_path / "out", prefix="samp", failed_out=failed,
+            )
+        cmd = mock_cc.call_args[0][0]
+        assert "--failed_out" in cmd
+        assert cmd[cmd.index("--failed_out") + 1] == str(failed)
 
     def test_with_dedup(self, tmp_path):
         """Line 313: dedup=True adds --dedup flag."""
@@ -630,7 +782,7 @@ class TestPreprocessReads:
             with patch("fillet.preprocessing.filter_adapters_fasta",
                        return_value=(1, 0)) as mock_check:
                 with patch("fillet.preprocessing.dedup_fasta",
-                           side_effect=lambda inp, out, dropped_path=None: (1, 1) or shutil.copy(str(inp), str(out))):
+                           side_effect=lambda inp, out, dropped_path=None, dropped_tsv_path=None: (1, 1) or shutil.copy(str(inp), str(out))):
                     # Create expected intermediate files
                     (tmp_path / "s.from_bam.fasta").write_text(">r1\n" + "A" * 30 + "\n")
                     (tmp_path / "s.adapter-checked.fasta").write_text(">r1\n" + "A" * 30 + "\n")
@@ -805,6 +957,247 @@ class TestPreprocessReads:
         # work_fasta became adapter-checked file
         assert fasta.name == "s.adapter-checked.fasta"
 
+    def test_ar2_singleton_reads_appended_not_lost(self, tmp_path):
+        """Real independent bug found while building the read-fate ledger
+        (read-fate ledger plan Part 3, Gap C2): AdapterRemoval2's singleton
+        output (one mate discarded, the other survived intact) was never
+        read by Fillet at all -- those reads vanished silently. Fixed
+        unconditionally (not gated behind track_read_fate, since this is a
+        correctness fix for real read loss, not new tracking)."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("m1", "A" * 30)])
+        singleton_fq = outdir / "s.singleton.truncated.gz"
+        self._make_fastq_gz(singleton_fq, [("singleton1", "G" * 30)])
+
+        def fake_ar(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/AdapterRemoval", "AdapterRemoval")):
+            with patch("fillet.preprocessing.run_adapterremoval", side_effect=fake_ar):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq", r2=tmp_path / "r2.fq",
+                    dedup=False, adapter_check=False,
+                )
+        records = read_fasta(fasta)
+        names = {name for name, _ in records}
+        assert "singleton1" in names, "AR2 singleton read must not be silently lost"
+        assert stats["after_trim"] == 2
+        assert stats.get("singleton_reads") == 1
+
+    def test_ar2_no_singleton_file_is_a_noop(self, tmp_path):
+        """Most runs have no singletons at all -- must not error or fabricate
+        a stats key when the file doesn't exist."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("m1", "A" * 30)])
+
+        def fake_ar(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/AdapterRemoval", "AdapterRemoval")):
+            with patch("fillet.preprocessing.run_adapterremoval", side_effect=fake_ar):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq", r2=tmp_path / "r2.fq",
+                    dedup=False, adapter_check=False,
+                )
+        assert "singleton_reads" not in stats
+        assert stats["after_trim"] == 1
+
+    def test_ar2_discarded_path_recorded_when_present(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("m1", "A" * 30)])
+        discarded = outdir / "s.discarded.gz"
+        with gzip.open(discarded, "wt") as f:
+            f.write("@discarded1\nAAAA\n+\nIIII\n")
+
+        def fake_ar(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/AdapterRemoval", "AdapterRemoval")):
+            with patch("fillet.preprocessing.run_adapterremoval", side_effect=fake_ar):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq", r2=tmp_path / "r2.fq",
+                    dedup=False, adapter_check=False,
+                )
+        assert stats.get("ar2_discarded_path") == str(discarded)
+        # Discarded reads are correctly-excluded reads, never appended to output.
+        assert "discarded1" not in {name for name, _ in read_fasta(fasta)}
+
+
+# ── preprocess_reads: track_read_fate (read-fate ledger plan, Phase 3) ──────
+
+class TestPreprocessReadsTrackReadFate:
+    def _make_fastq_gz(self, path: Path, records: list[tuple[str, str]]) -> None:
+        with gzip.open(path, "wt", encoding="utf-8") as f:
+            for name, seq in records:
+                f.write(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n")
+
+    def test_default_off_produces_no_new_files(self, tmp_path):
+        """Non-regression: track_read_fate=False (default) must not create
+        any of the new tracking outputs."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30), ("r2", "A" * 30)])  # r2 dup of r1
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            assert kwargs.get("failed_out") is None
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=True, adapter_check=True,
+                )
+        assert "read_origin_path" not in stats
+        assert "fastp_failed_path" not in stats
+        assert "adapter_remnant_dropped_path" not in stats
+        assert "dedup_dropped_tsv_path" not in stats
+        for name in ("s.read_origin.tsv", "s.fastp_failed.fastq.gz",
+                     "s.adapter_remnant_dropped.tsv", "s.dedup_dropped.tsv"):
+            assert not (outdir / name).exists()
+
+    def test_track_read_fate_passes_failed_out_to_fastp(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30)])
+        captured = {}
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            captured["failed_out"] = kwargs.get("failed_out")
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=False, adapter_check=False, track_read_fate=True,
+                )
+        assert captured["failed_out"] == outdir / "s.fastp_failed.fastq.gz"
+
+    def test_track_read_fate_records_adapter_remnant_dropped_path(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r_adap", "AGATCGGAAGAGCACACGT" + "A" * 20)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=False, adapter_check=True, track_read_fate=True,
+                )
+        assert "adapter_remnant_dropped_path" in stats
+        dropped = Path(stats["adapter_remnant_dropped_path"])
+        assert "r_adap" in dropped.read_text()
+
+    def test_track_read_fate_records_dedup_dropped_tsv_path(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30), ("r2", "A" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=True, adapter_check=False, track_read_fate=True,
+                )
+        assert "dedup_dropped_tsv_path" in stats
+        dropped = Path(stats["dedup_dropped_tsv_path"])
+        rows = dropped.read_text().splitlines()
+        assert rows[0] == "read_id\tduplicate_of\tsequence"
+        assert rows[1].startswith("r2\tr1\t")
+
+    def test_track_read_fate_read_origin_tags_merged_and_unmerged(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        unmerged_r1 = outdir / "s.unmerged_r1.fastq.gz"
+        unmerged_r2 = outdir / "s.unmerged_r2.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("m1", "A" * 30)])
+        self._make_fastq_gz(unmerged_r1, [("PAIR1 1:N:0:X", "T" * 30)])
+        self._make_fastq_gz(unmerged_r2, [("PAIR1 2:N:0:X", "C" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, unmerged_r1, unmerged_r2
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=False, adapter_check=False, track_read_fate=True,
+                )
+        origin = Path(stats["read_origin_path"])
+        rows = dict(l.split("\t") for l in origin.read_text().splitlines()[1:])
+        assert rows["m1"] == "merged"
+        assert rows["PAIR1/1"] == "R1"
+        assert rows["PAIR1/2"] == "R2"
+
+    def test_track_read_fate_read_origin_tags_ar2_singleton(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        singleton_fq = outdir / "s.singleton.truncated.gz"
+        self._make_fastq_gz(merged_fq, [("m1", "A" * 30)])
+        self._make_fastq_gz(singleton_fq, [("singleton1", "G" * 30)])
+
+        def fake_ar(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/AdapterRemoval", "AdapterRemoval")):
+            with patch("fillet.preprocessing.run_adapterremoval", side_effect=fake_ar):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq", r2=tmp_path / "r2.fq",
+                    dedup=False, adapter_check=False, track_read_fate=True,
+                )
+        origin = Path(stats["read_origin_path"])
+        rows = dict(l.split("\t") for l in origin.read_text().splitlines()[1:])
+        assert rows["singleton1"] == "singleton"
+
+    def test_track_dropped_reads_and_track_read_fate_together(self, tmp_path):
+        """The two flags are independent and may both be on at once."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30), ("r2", "A" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=True, adapter_check=False,
+                    track_dropped_reads=True, track_read_fate=True,
+                )
+        assert Path(stats["dedup_dropped_path"]).read_text().splitlines() == ["r2"]
+        assert "dedup_dropped_tsv_path" in stats
+
 
 # ── dedup_fasta dropped_path tracking ────────────────────────────────────────
 
@@ -860,6 +1253,79 @@ class TestDedupFastaDroppedPath:
         dropped_path = Path(stats["dedup_dropped_path"])
         assert dropped_path.exists()
         assert "r2" in dropped_path.read_text()
+
+
+class TestDedupFastaBlake2bKeying:
+    """dedup_fasta's `seen` set switched to a blake2b-digest-keyed dict
+    (read-fate ledger plan Part 3, Gap C5) -- these confirm the switch is
+    byte-identical to the old set-based dedup in its actual OUTPUT (dedup
+    correctness must be unaffected), while the new dropped_tsv_path exposes
+    the extra duplicate_of/sequence detail the old dropped_path never could."""
+
+    def test_output_identical_to_set_based_dedup_on_randomized_corpus(self, tmp_path):
+        import random
+        rng = random.Random(12345)
+        bases = "ACGT"
+        # Build a corpus with real duplicates: 500 unique sequences, each
+        # repeated a random 1-4 times, shuffled so duplicates aren't adjacent.
+        uniques = ["".join(rng.choice(bases) for _ in range(40)) for _ in range(500)]
+        records = []
+        for i, seq in enumerate(uniques):
+            for _ in range(rng.randint(1, 4)):
+                records.append((f"r{len(records)}_{i}", seq))
+        rng.shuffle(records)
+
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        write_fasta(inp, records)
+        n_in, n_unique = dedup_fasta(inp, out)
+
+        assert n_in == len(records)
+        assert n_unique == 500
+        out_records = read_fasta(out)
+        assert len(out_records) == 500
+        # Exactly one record survives per unique sequence, and it must be
+        # the FIRST occurrence in file order (same guarantee the old
+        # set-based implementation made).
+        first_seen: dict = {}
+        for name, seq in records:
+            first_seen.setdefault(seq, name)
+        assert {name for name, _ in out_records} == set(first_seen.values())
+
+    def test_dropped_tsv_records_duplicate_of_and_sequence(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        dropped_tsv = tmp_path / "dropped.tsv"
+        inp.write_text(">r1\nACGT\n>r2\nACGT\n>r3\nTTTT\n>r4\nACGT\n")
+        n_in, n_unique = dedup_fasta(inp, out, dropped_tsv_path=dropped_tsv)
+        assert n_in == 4
+        assert n_unique == 2
+        lines = dropped_tsv.read_text().splitlines()
+        assert lines[0] == "read_id\tduplicate_of\tsequence"
+        rows = {l.split("\t")[0]: l.split("\t")[1:] for l in lines[1:]}
+        assert rows["r2"] == ["r1", "ACGT"]
+        assert rows["r4"] == ["r1", "ACGT"]
+
+    def test_dropped_path_and_dropped_tsv_path_independent(self, tmp_path):
+        """Both may be requested together (track_dropped_reads AND
+        track_read_fate simultaneously) -- legacy bare-name format and the
+        widened TSV are two independent, simultaneously-writable outputs."""
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        dropped = tmp_path / "dropped.txt"
+        dropped_tsv = tmp_path / "dropped.tsv"
+        inp.write_text(">r1\nACGT\n>r2\nACGT\n")
+        dedup_fasta(inp, out, dropped_path=dropped, dropped_tsv_path=dropped_tsv)
+        assert dropped.read_text().splitlines() == ["r2"]
+        assert dropped_tsv.read_text().splitlines()[1] == "r2\tr1\tACGT"
+
+    def test_no_dropped_tsv_file_when_none(self, tmp_path):
+        inp = tmp_path / "in.fasta"
+        out = tmp_path / "out.fasta"
+        inp.write_text(">r1\nACGT\n>r2\nACGT\n")
+        dedup_fasta(inp, out, dropped_tsv_path=None)
+        extras = [p.name for p in tmp_path.iterdir() if p.name not in ("in.fasta", "out.fasta")]
+        assert extras == []
 
 
 class TestParseFastpStats:
