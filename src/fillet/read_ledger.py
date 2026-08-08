@@ -12,6 +12,7 @@ import csv
 import gzip
 import hashlib
 import json
+import tempfile
 from dataclasses import dataclass, asdict, fields
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
@@ -635,4 +636,148 @@ def ledger_manifest(
     }
     if reconciliation is not None:
         manifest["reconciliation"] = reconciliation
+    return manifest
+
+
+def rebuild_ledger(
+    outdir: str | Path,
+    sample_id: str,
+    tier: str = "compact",
+    fmt: str = "csv.gz",
+) -> Dict[str, object]:
+    """Retroactively build a read-fate ledger for a run completed BEFORE
+    ``track_read_fate``/``emit_unaligned_reads`` existed, from files
+    already on disk -- no re-run required (``fillet read-fate
+    --rebuild-ledger``).
+
+    Recovers what reconstruct_preprocess_drops() can (adapter-remnant and
+    dedup drops: read_id + sequence, not the richer live-tracked detail --
+    pattern/offset/mismatches, duplicate_of -- which isn't derivable after
+    the fact) into temporary TSVs matching build_ledger()'s expected
+    dropped-file column formats, then delegates to build_ledger() exactly
+    as a live ``--read-ledger`` run would.
+
+    The zero-alignment population (build_ledger()'s Population 4) needs no
+    MAF at all here -- it is already computed purely as "present in
+    dedup.fasta, absent from read_assignments.tsv" -- so no on-disk MAF
+    join is needed for the retroactive case either, despite the MAF not
+    being in query-FASTA order (plan Part 1.2(d)): that fact only matters
+    for a hypothetical *finer* retroactive distinction (genuinely-
+    unaligned vs. aligned-but-taxid-unresolved), which build_ledger()
+    itself does not yet make for ANY run, live or retroactive (deferred --
+    see the "n_hits_taxid_unresolved" column, still always blank).
+
+    origin_tsv_path/kraken_per_read_path are NOT recoverable retroactively
+    (no raw per-read screening/preprocessing-origin file was ever written
+    for a pre-track_read_fate run) and are left absent; build_ledger()
+    degrades those columns to blank, same as any other missing-input case.
+
+    Returns the ledger_manifest() dict (with two extra keys,
+    ``rebuilt_retroactively`` and ``recovered_adapter_remnant_drops``/
+    ``recovered_dedup_drops``), after writing the ledger + manifest files
+    to the same ``Analyses/<sample>/`` location a live run would use.
+    """
+    outdir = Path(outdir)
+    prep_dir = outdir / "RunData" / sample_id / "preprocessing"
+    screen_dir = outdir / "RunData" / sample_id / "screening"
+    analyses_dir = outdir / "Analyses" / sample_id
+
+    assignments_tsv_path = analyses_dir / f"{sample_id}.read_assignments.tsv"
+    if not assignments_tsv_path.exists():
+        # Pre-migration / bare `fillet classify` flat layout fallback.
+        assignments_tsv_path = outdir / f"{sample_id}.read_assignments.tsv"
+    dedup_fasta_path = prep_dir / f"{sample_id}.dedup.fasta"
+    filter_removals_path = analyses_dir / f"{sample_id}.filter_removals.tsv"
+
+    # A run that had track_read_fate=True but simply didn't request a
+    # ledger at the time already has the REAL, richer files -- prefer them
+    # outright over retroactive reconstruction, which only ever recovers
+    # read_id + sequence (no pattern/offset/mismatches, no duplicate_of).
+    # origin/kraken files have no retroactive-recovery fallback at all (see
+    # this function's own docstring), so "use if present, else blank" is
+    # the whole story for them.
+    origin_tsv_path = prep_dir / f"{sample_id}.read_origin.tsv"
+    real_adapter_dropped = prep_dir / f"{sample_id}.adapter_remnant_dropped.tsv"
+    real_dedup_dropped = prep_dir / f"{sample_id}.dedup_dropped.tsv"
+    kraken_per_read_path: Optional[Path] = None
+    kraken_fmt = "krakenuniq"
+    for _fmt, _fname in (
+        ("krakenuniq", f"{sample_id}.krakenuniq.per_read.tsv.gz"),
+        ("kraken2", f"{sample_id}.kraken2.per_read.tsv.gz"),
+    ):
+        _candidate = screen_dir / _fname
+        if _candidate.exists():
+            kraken_per_read_path, kraken_fmt = _candidate, _fmt
+            break
+
+    n_recovered = {"adapter_remnant": 0, "dedup": 0}
+    adapter_dropped_path = real_adapter_dropped if real_adapter_dropped.exists() else None
+    dedup_dropped_path = real_dedup_dropped if real_dedup_dropped.exists() else None
+
+    with tempfile.TemporaryDirectory(prefix="fillet_rebuild_ledger_") as _tmp:
+        tmp_dir = Path(_tmp)
+        tmp_adapter_dropped = tmp_dir / "adapter_remnant_dropped.tsv"
+        tmp_dedup_dropped = tmp_dir / "dedup_dropped.tsv"
+
+        # Only fall back to reconstruction for whichever of the two the
+        # real file didn't already cover.
+        if (adapter_dropped_path is None or dedup_dropped_path is None) and dedup_fasta_path.exists():
+            try:
+                with open(tmp_adapter_dropped, "w", newline="", encoding="utf-8") as _af, \
+                     open(tmp_dedup_dropped, "w", newline="", encoding="utf-8") as _df:
+                    _aw = csv.writer(_af, delimiter="\t")
+                    _dw = csv.writer(_df, delimiter="\t")
+                    _aw.writerow(["read_id", "sequence", "pattern", "offset", "mismatches"])
+                    _dw.writerow(["read_id", "duplicate_of", "sequence"])
+                    for rec in reconstruct_preprocess_drops(prep_dir, sample_id):
+                        if rec["dropped_at"] == "adapter_remnant":
+                            _aw.writerow([rec["read_id"], rec["sequence"], "", "", ""])
+                            n_recovered["adapter_remnant"] += 1
+                        else:
+                            _dw.writerow([rec["read_id"], "", rec["sequence"]])
+                            n_recovered["dedup"] += 1
+                if adapter_dropped_path is None and n_recovered["adapter_remnant"]:
+                    adapter_dropped_path = tmp_adapter_dropped
+                if dedup_dropped_path is None and n_recovered["dedup"]:
+                    dedup_dropped_path = tmp_dedup_dropped
+            except FileNotFoundError:
+                # Preprocessing intermediates incomplete/already cleaned up for
+                # this run -- degrade to no recovered drops rather than fail
+                # the whole rebuild; assignments + dedup.fasta alone still
+                # close the (larger) zero-alignment gap via Population 4.
+                pass
+
+        rows = build_ledger(
+            sample_id,
+            assignments_tsv_path=assignments_tsv_path if assignments_tsv_path.exists() else None,
+            dedup_fasta_path=dedup_fasta_path if dedup_fasta_path.exists() else None,
+            filter_removals_path=filter_removals_path if filter_removals_path.exists() else None,
+            origin_tsv_path=origin_tsv_path if origin_tsv_path.exists() else None,
+            adapter_dropped_tsv_path=adapter_dropped_path,
+            dedup_dropped_tsv_path=dedup_dropped_path,
+            kraken_per_read_path=kraken_per_read_path,
+            kraken_fmt=kraken_fmt,
+        )
+        ledger_path = analyses_dir / f"{sample_id}.read_ledger.{fmt}"
+        stats = write_ledger(rows, ledger_path, tier=tier, fmt=fmt)
+
+    manifest = ledger_manifest(ledger_path, tier, stats["n_rows"])
+    manifest["rebuilt_retroactively"] = True
+    manifest["used_real_adapter_dropped_file"] = real_adapter_dropped.exists()
+    manifest["used_real_dedup_dropped_file"] = real_dedup_dropped.exists()
+    # Report only what reconstruction actually CONTRIBUTED to the ledger --
+    # reconstruct_preprocess_drops() has no way to know a real file already
+    # covers one category, so it still counts that category's drops even
+    # when the real file (not the reconstruction) is what build_ledger()
+    # actually used.
+    if real_adapter_dropped.exists():
+        n_recovered["adapter_remnant"] = 0
+    if real_dedup_dropped.exists():
+        n_recovered["dedup"] = 0
+    manifest["recovered_adapter_remnant_drops"] = n_recovered["adapter_remnant"]
+    manifest["recovered_dedup_drops"] = n_recovered["dedup"]
+    manifest_path = analyses_dir / f"{sample_id}.read_ledger.manifest.json"
+    analyses_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
+    manifest["manifest_path"] = str(manifest_path)
     return manifest

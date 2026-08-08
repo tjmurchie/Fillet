@@ -1621,6 +1621,24 @@ Examples:
                     help="Export the resolved fate of EVERY read in the database "
                          "to FILE (TSV), including filter-removal attribution. "
                          "Requires a .fillet database, not a batch directory.")
+    rf.add_argument("--rebuild-ledger", action="store_true", dest="rebuild_ledger",
+                    help="Build a read-fate ledger for an ALREADY-COMPLETED run, "
+                         "from files already on disk -- no re-run required. Works "
+                         "even for runs made before --read-ledger existed (recovers "
+                         "adapter-remnant/dedup drops via reconstruct_preprocess_drops(), "
+                         "and always closes the zero-alignment gap from dedup.fasta "
+                         "alone); automatically prefers real per-read tracking files "
+                         "over reconstruction when a run already has them (e.g. "
+                         "--read-ledger was off but preprocessing tracking wasn't). "
+                         "PATH must be a batch/metagenome output directory, not a "
+                         ".fillet file. Rebuilds --sample if given, else every sample "
+                         "found under Libraries/.")
+    rf.add_argument("--ledger-tier", choices=["compact", "full"], default="compact",
+                    dest="ledger_tier",
+                    help="Tier for --rebuild-ledger (default: compact).")
+    rf.add_argument("--ledger-format", choices=["csv.gz", "tsv.gz", "csv", "tsv"], default="csv.gz",
+                    dest="ledger_format",
+                    help="File format/compression for --rebuild-ledger (default: csv.gz).")
 
     # ── compress ──────────────────────────────────────────────────────────────
     cmp = sub.add_parser(
@@ -4857,6 +4875,39 @@ def cmd_read_fate(args: argparse.Namespace) -> int:
         n = export_all_read_fates(path, Path(export_tsv), sample_id=sample_id)
         print(f"Wrote fate for {n:,} reads to {export_tsv}", file=sys.stderr)
         return 0
+
+    if getattr(args, "rebuild_ledger", False):
+        from .read_ledger import rebuild_ledger
+
+        if not path.is_dir():
+            print(f"Error: --rebuild-ledger requires a batch/metagenome output "
+                  f"directory, not {path}", file=sys.stderr)
+            return 1
+        tier = getattr(args, "ledger_tier", "compact")
+        fmt = getattr(args, "ledger_format", "csv.gz")
+
+        if sample_id:
+            sample_ids = [sample_id]
+        else:
+            libs_dir = path / "Libraries"
+            sample_ids = sorted(p.stem for p in libs_dir.glob("*.fillet")) if libs_dir.is_dir() else []
+            if not sample_ids:
+                print(f"Error: no samples found under {libs_dir} -- pass --sample "
+                      f"explicitly if your layout differs.", file=sys.stderr)
+                return 1
+
+        rc = 0
+        for sid in sample_ids:
+            try:
+                manifest = rebuild_ledger(path, sid, tier=tier, fmt=fmt)
+                print(f"[{sid}] {manifest['n_rows']:,} rows -> {manifest['ledger_path']}"
+                      f"  (recovered {manifest['recovered_adapter_remnant_drops']:,} adapter + "
+                      f"{manifest['recovered_dedup_drops']:,} dedup drops retroactively)",
+                      file=sys.stderr)
+            except Exception as exc:
+                print(f"[{sid}] FAILED: {exc}", file=sys.stderr)
+                rc = 1
+        return rc
 
     if path.is_file() and path.suffix in (".fillet", ".fltcomp", ".fltmerge", ".sqlite"):
         reports = read_fate_from_sqlite(path, sample_id=sample_id)

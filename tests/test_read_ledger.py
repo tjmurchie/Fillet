@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import csv
 import gzip
+import json
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +25,7 @@ from fillet.read_ledger import (
     write_ledger,
     ledger_manifest,
     ledger_row_to_dict,
+    rebuild_ledger,
 )
 
 
@@ -677,3 +680,163 @@ class TestReconstructPreprocessDrops:
         # pre-built list under a misleading Iterator type hint.
         import inspect
         assert inspect.isgeneratorfunction(reconstruct_preprocess_drops)
+
+
+# ──────────────────────────────────────────────────────────────
+# rebuild_ledger (read-fate ledger plan, Phase 6: retroactive rebuild)
+# ──────────────────────────────────────────────────────────────
+
+class TestRebuildLedger:
+    def _make_run(self, tmp_path, sample_id="s1"):
+        prep_dir = tmp_path / "RunData" / sample_id / "preprocessing"
+        analyses_dir = tmp_path / "Analyses" / sample_id
+        prep_dir.mkdir(parents=True)
+        analyses_dir.mkdir(parents=True)
+        return prep_dir, analyses_dir
+
+    def _write_assignments(self, path, rows):
+        cols = ["read_id", "sample_id", "assigned_taxid", "assigned_name", "status", "read_sequence"]
+        with path.open("w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=cols, delimiter="\t")
+            w.writeheader()
+            for r in rows:
+                w.writerow({c: r.get(c, "") for c in cols})
+
+    def test_recovers_adapter_and_dedup_drops_plus_invisible_population(self, tmp_path):
+        prep_dir, analyses_dir = self._make_run(tmp_path)
+        _write_fasta(prep_dir / "s1.trimmed.fasta", [
+            ("r1", "AAAA"), ("r2", "CCCC"), ("r3", "GGGG"), ("r4", "AAAA"), ("r5", "TTTT"),
+        ])
+        _write_fasta(prep_dir / "s1.adapter-checked.fasta", [
+            ("r1", "AAAA"), ("r3", "GGGG"), ("r4", "AAAA"), ("r5", "TTTT"),
+        ])
+        _write_fasta(prep_dir / "s1.dedup.fasta", [("r1", "AAAA"), ("r3", "GGGG"), ("r5", "TTTT")])
+        self._write_assignments(analyses_dir / "s1.read_assignments.tsv", [
+            {"read_id": "r1", "sample_id": "s1", "assigned_taxid": "9606",
+             "assigned_name": "Homo sapiens", "status": "assigned", "read_sequence": "AAAA"},
+        ])
+
+        manifest = rebuild_ledger(tmp_path, "s1", tier="compact", fmt="csv.gz")
+
+        assert manifest["rebuilt_retroactively"] is True
+        assert manifest["recovered_adapter_remnant_drops"] == 1
+        assert manifest["recovered_dedup_drops"] == 1
+        assert manifest["n_rows"] == 5
+
+        ledger_path = Path(manifest["ledger_path"])
+        assert ledger_path.exists()
+        with gzip.open(ledger_path, "rt", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        by_id = {r["read_id"]: r for r in rows}
+        assert by_id["r1"]["final_fate"] == "assigned"
+        assert by_id["r2"]["final_fate"] == "dropped_adapter"
+        assert by_id["r4"]["final_fate"] == "dropped_dedup"
+        assert by_id["r3"]["final_fate"] == "no_alignments"
+        assert by_id["r5"]["final_fate"] == "no_alignments"
+        assert set(by_id) == {"r1", "r2", "r3", "r4", "r5"}
+
+    def test_manifest_written_to_disk(self, tmp_path):
+        prep_dir, analyses_dir = self._make_run(tmp_path)
+        _write_fasta(prep_dir / "s1.trimmed.fasta", [("r1", "AAAA")])
+        _write_fasta(prep_dir / "s1.dedup.fasta", [("r1", "AAAA")])
+        self._write_assignments(analyses_dir / "s1.read_assignments.tsv", [
+            {"read_id": "r1", "sample_id": "s1", "assigned_taxid": "9606",
+             "assigned_name": "Homo sapiens", "status": "assigned", "read_sequence": "AAAA"},
+        ])
+        manifest = rebuild_ledger(tmp_path, "s1")
+        manifest_path = Path(manifest["manifest_path"])
+        assert manifest_path.exists()
+        on_disk = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert on_disk["rebuilt_retroactively"] is True
+
+    def test_no_preprocessing_intermediates_still_closes_zero_alignment_gap(self, tmp_path):
+        """Even with NOTHING recoverable from preprocessing (e.g. intermediates
+        already cleaned up), assignments + dedup.fasta alone still close the
+        (larger) zero-alignment gap via build_ledger()'s Population 4."""
+        prep_dir, analyses_dir = self._make_run(tmp_path)
+        _write_fasta(prep_dir / "s1.dedup.fasta", [("r1", "AAAA"), ("r2", "CCCC")])
+        self._write_assignments(analyses_dir / "s1.read_assignments.tsv", [
+            {"read_id": "r1", "sample_id": "s1", "assigned_taxid": "9606",
+             "assigned_name": "Homo sapiens", "status": "assigned", "read_sequence": "AAAA"},
+        ])
+        manifest = rebuild_ledger(tmp_path, "s1")
+        assert manifest["n_rows"] == 2
+        assert manifest["recovered_adapter_remnant_drops"] == 0
+        assert manifest["recovered_dedup_drops"] == 0
+
+    def test_missing_dedup_fasta_entirely_still_returns_manifest_from_assignments_only(self, tmp_path):
+        prep_dir, analyses_dir = self._make_run(tmp_path)
+        self._write_assignments(analyses_dir / "s1.read_assignments.tsv", [
+            {"read_id": "r1", "sample_id": "s1", "assigned_taxid": "9606",
+             "assigned_name": "Homo sapiens", "status": "assigned", "read_sequence": "AAAA"},
+        ])
+        manifest = rebuild_ledger(tmp_path, "s1")
+        assert manifest["n_rows"] == 1
+        assert manifest["recovered_adapter_remnant_drops"] == 0
+
+    def test_falls_back_to_flat_pre_migration_assignments_layout(self, tmp_path):
+        """Older runs kept read_assignments.tsv flat at the outdir root
+        instead of under Analyses/<sample>/ -- must still be found."""
+        prep_dir, analyses_dir = self._make_run(tmp_path)
+        _write_fasta(prep_dir / "s1.dedup.fasta", [("r1", "AAAA")])
+        self._write_assignments(tmp_path / "s1.read_assignments.tsv", [
+            {"read_id": "r1", "sample_id": "s1", "assigned_taxid": "9606",
+             "assigned_name": "Homo sapiens", "status": "assigned", "read_sequence": "AAAA"},
+        ])
+        manifest = rebuild_ledger(tmp_path, "s1")
+        assert manifest["n_rows"] == 1
+
+    def test_full_tier_supported(self, tmp_path):
+        prep_dir, analyses_dir = self._make_run(tmp_path)
+        _write_fasta(prep_dir / "s1.dedup.fasta", [("r1", "AAAA")])
+        self._write_assignments(analyses_dir / "s1.read_assignments.tsv", [
+            {"read_id": "r1", "sample_id": "s1", "assigned_taxid": "9606",
+             "assigned_name": "Homo sapiens", "status": "assigned", "read_sequence": "AAAA"},
+        ])
+        manifest = rebuild_ledger(tmp_path, "s1", tier="full")
+        assert manifest["tier"] == "full"
+        with gzip.open(manifest["ledger_path"], "rt", encoding="utf-8") as fh:
+            header = fh.readline()
+        assert "alignment_evidence_json" in header
+
+    def test_prefers_real_dedup_dropped_file_over_reconstruction(self, tmp_path):
+        """A run that had track_read_fate=True but simply never requested a
+        ledger already has the real, richer dedup_dropped.tsv (with
+        duplicate_of) -- must be used directly, not reconstructed (which
+        can only ever recover read_id + sequence, duplicate_of blank)."""
+        prep_dir, analyses_dir = self._make_run(tmp_path)
+        _write_fasta(prep_dir / "s1.trimmed.fasta", [("r1", "AAAA"), ("r2", "AAAA")])
+        _write_fasta(prep_dir / "s1.dedup.fasta", [("r1", "AAAA")])
+        (prep_dir / "s1.dedup_dropped.tsv").write_text(
+            "read_id\tduplicate_of\tsequence\nr2\tr1\tAAAA\n", encoding="utf-8",
+        )
+        self._write_assignments(analyses_dir / "s1.read_assignments.tsv", [
+            {"read_id": "r1", "sample_id": "s1", "assigned_taxid": "9606",
+             "assigned_name": "Homo sapiens", "status": "assigned", "read_sequence": "AAAA"},
+        ])
+        manifest = rebuild_ledger(tmp_path, "s1")
+        assert manifest["used_real_dedup_dropped_file"] is True
+        assert manifest["recovered_dedup_drops"] == 0  # not reconstructed -- real file used instead
+        with gzip.open(manifest["ledger_path"], "rt", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        r2 = next(r for r in rows if r["read_id"] == "r2")
+        assert r2["dedup_representative_id"] == "r1"  # only the real file carries this
+
+    def test_picks_up_real_origin_and_kraken_files_when_present(self, tmp_path):
+        prep_dir, analyses_dir = self._make_run(tmp_path)
+        screen_dir = tmp_path / "RunData" / "s1" / "screening"
+        screen_dir.mkdir(parents=True)
+        _write_fasta(prep_dir / "s1.dedup.fasta", [("r1", "AAAA")])
+        (prep_dir / "s1.read_origin.tsv").write_text("read_id\tmate\nr1\tsingleton\n", encoding="utf-8")
+        (screen_dir / "s1.krakenuniq.per_read.tsv.gz").write_bytes(
+            gzip.compress(b"C\tr1\t9606\t100\t9606:5\n")
+        )
+        self._write_assignments(analyses_dir / "s1.read_assignments.tsv", [
+            {"read_id": "r1", "sample_id": "s1", "assigned_taxid": "9606",
+             "assigned_name": "Homo sapiens", "status": "assigned", "read_sequence": "AAAA"},
+        ])
+        manifest = rebuild_ledger(tmp_path, "s1")
+        with gzip.open(manifest["ledger_path"], "rt", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        assert rows[0]["mate"] == "singleton"
+        assert rows[0]["kraken_taxid"] == "9606"
