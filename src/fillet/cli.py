@@ -1362,6 +1362,107 @@ Example:
                           "in scoring itself. 2-column TSV: 'key<TAB>value' per line. See "
                           "fillet.simulation.SIMULATION_METADATA_FIELDS for recognized keys.")
 
+    # ── bait-eval ──────────────────────────────────────────────────────────────
+    be = sub.add_parser(
+        "bait-eval",
+        help="Evaluate a FlyForge bait panel's on/off-target hybridization-capture specificity.",
+        description=(
+            "Imports a FlyForge bare-bait FASTA (no T7/amplification-primer sites) and runs "
+            "every bait through the real fillet pipeline shape -- Kraken[Uniq] screening -> "
+            "subset LAST database -> lastal alignment -> RELIC-LCA -- pointed at the full NT "
+            "database rather than a curated small reference, with a bait-tuned classification "
+            "profile (no damage-aware scoring matrix; looser identity/candidate-inclusion "
+            "floors reflecting hybridization capture's real tolerance for sequence divergence, "
+            "vs. Fillet's own tighter defaults for calling a real ancient read's species "
+            "identity with forensic confidence). Reports two independent things per bait: "
+            "(1) taxonomic distance to its own intended target when classified "
+            "(fillet.simulation.categorize_call's TP_exact/near_TP/.../FP_severe vocabulary), "
+            "and (2) whether any non-target kingdom's best NT hit rivals or beats the bait's "
+            "best hit within the resolved target panel -- a real capture-competition risk "
+            "signal, since environmental bacterial/fungal DNA routinely outnumbers the true "
+            "ancient target by orders of magnitude in a real sedaDNA extract. Baits broadly "
+            "conserved ACROSS the target panel's own species are never penalized (still useful "
+            "for whole-genome assembly); only competition from kingdoms outside the target "
+            "panel is flagged."
+        ),
+    )
+    be.add_argument("bait_fasta", metavar="BAIT_FASTA",
+                     help="FlyForge bare-bait FASTA (e.g. *_final_baits.fa / *_probes.fna).")
+    be.add_argument("--kraken-db", required=True, dest="kraken_db", metavar="DIR",
+                     help="KrakenUniq/Kraken2 database for first-pass screening of the bait "
+                          "FASTA (baits stand in for reads).")
+    be.add_argument("--screener", choices=["auto", "krakenuniq", "kraken2"], default="auto",
+                     help="Screener to use (default: auto, prefers krakenuniq).")
+    be.add_argument("--min-kraken-reads", type=int, default=1, dest="min_kraken_reads", metavar="N",
+                     help="Minimum reads for a screened taxon to enter the subset LAST DB "
+                          "(default: 1 -- much lower than real-sample classification's default "
+                          "of 5, since each bait is its own tiny one-read 'sample' and a rare "
+                          "but real off-target competitor is exactly what this tool exists to "
+                          "surface, not filter away before alignment).")
+    be.add_argument("--min-kraken-unique-kmers", type=int, default=20, dest="min_kraken_unique_kmers", metavar="N",
+                     help="KrakenUniq only: minimum unique k-mers for a screened taxon "
+                          "(default: 20, looser than real-sample classification's 50).")
+    be.add_argument("--max-seed-rank", default="family", dest="max_seed_rank", metavar="RANK",
+                     help="Drop screened taxa above this rank BEFORE expanding to their "
+                          "descendant clade (default: family, same as real-sample "
+                          "classification). KrakenUniq/Kraken2 report rows are clade-cumulative, "
+                          "so an overly-broad ancestor (root, a kingdom) routinely passes any "
+                          "--min-kraken-reads threshold -- always rank-filtered regardless of "
+                          "that setting. The resolved target panel's own taxa bypass this "
+                          "filter and are always kept.")
+    be.add_argument("--max-seqs-per-taxon", type=int, default=20, dest="max_seqs_per_taxon", metavar="N",
+                     help="Cap sequences extracted per screened taxon (default: 20). A heavily "
+                          "sequenced species (tens of thousands of NT deposits -- genome "
+                          "assemblies, SNP studies, repeated mitogenome submissions) makes the "
+                          "subset DB's per-taxon sequence VOLUME large even with a small taxon "
+                          "count; confirmed live, this can make LAST's default seeding miss even "
+                          "a bait's own perfect self-match. Works together with --last-m.")
+    be.add_argument("--blast-db-dir", required=True, dest="blast_db_dir", metavar="DIR",
+                     help="Directory containing the full NT BLAST+ database volumes, used to "
+                          "extract the subset LAST database's sequences.")
+    add_taxonomy_args(be, required=True)
+    be.add_argument("--outdir", "-o", required=True, metavar="DIR",
+                     help="Output directory for the screening/alignment workdir + report TSVs.")
+    be.add_argument("--prefix", default="bait_eval", metavar="PREFIX",
+                     help="Filename prefix for output files (default: bait_eval).")
+    be.add_argument("--target-taxa", dest="target_taxa_file", default=None, metavar="FILE",
+                     help="Explicit ref_hint/accession -> taxid table for target references "
+                          "not (yet) resolvable via --nt-index (e.g. an unpublished assembly). "
+                          "Tried before --nt-index for every bait's source reference.")
+    be.add_argument("--nt-index", dest="nt_accession_index_path", default=None, metavar="FILE",
+                     help="NT accession index (nt_accession_index.tsv.gz, built by "
+                          "'fillet build-nt-index') for automatic target-taxon resolution from "
+                          "each bait's own source-reference accession. At least one of this or "
+                          "--target-taxa is required.")
+    be.add_argument("--margin-threshold", type=float, default=0.10, dest="margin_threshold", metavar="FRACTION",
+                     help="Relative capture-competition margin below which a bait is flagged "
+                          "as at off-target risk even though its target technically still "
+                          "wins on raw bitscore (default: 0.10).")
+    be.add_argument("--evalue", default="1e-5", help="lastal e-value cutoff (default: 1e-5).")
+    be.add_argument("--max-target-seqs", type=int, default=2000, dest="max_target_seqs", metavar="N",
+                     help="Max target sequences retained per bait (default: 2000).")
+    be.add_argument("--last-min-score", type=int, default=None, dest="last_min_score", metavar="N",
+                     help="lastal -e (minimum gapped alignment score); default: LAST auto.")
+    be.add_argument("--last-m", type=int, default=1000, dest="last_m", metavar="N",
+                     help="lastal -m (max initial matches per query position); default: 1000, "
+                          "much higher than LAST's own default (10) or real-sample "
+                          "classification's usual value. bait-eval wants broad recall of "
+                          "plausible off-target competitors, not LAST's default recall/speed "
+                          "tradeoff -- confirmed live, -m 10 missed a bait's own perfect "
+                          "self-match in a heavily-sequenced target species' subset DB.")
+    be.add_argument("--threads", type=int, default=_DEFAULT_THREADS, metavar="N",
+                     help=f"Threads for screening/DB-build/alignment (default: 80%% of CPU "
+                          f"count = {_DEFAULT_THREADS}).")
+    be.add_argument("--keep-tiers", nargs="+", default=["target_specific", "borderline"], dest="keep_tiers",
+                     metavar="TIER",
+                     help="Recommendation tiers to include in the round-trip keep-FASTA "
+                          "(default: target_specific borderline). Choices: "
+                          "target_specific borderline off_target_risk off_target_dominant "
+                          "target_unresolved.")
+    be.add_argument("--no-keep-fasta", action="store_true", default=False, dest="no_keep_fasta",
+                     help="Skip writing the round-trip keep-tier FASTA.")
+    be.add_argument("--verbose", "-v", action="store_true", default=False)
+
     # ── assembly-candidates ───────────────────────────────────────────────────
     ac = sub.add_parser(
         "assembly-candidates",
@@ -4165,6 +4266,73 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bait_eval(args: argparse.Namespace) -> int:
+    """Evaluate a FlyForge bait panel's on/off-target capture specificity."""
+    from .baiteval import (
+        keep_tier_fasta, run_bait_eval, write_bait_eval_summary, write_bait_eval_tsv,
+    )
+    from .config import load_config
+
+    bait_fasta = Path(args.bait_fasta)
+    if not bait_fasta.exists():
+        print(f"Error: {bait_fasta} not found.", file=sys.stderr)
+        return 1
+    if not args.target_taxa_file and not args.nt_accession_index_path:
+        print("Error: at least one of --target-taxa or --nt-index is required.", file=sys.stderr)
+        return 1
+    if not args.nodes:
+        print("Error: --nodes/--names (real NCBI taxdump) is required, not --taxonomy-tsv -- "
+              "the subset LAST DB build expands seed taxids to their full descendant clade "
+              "directly from nodes.dmp, which a curated taxonomy TSV cannot provide.",
+              file=sys.stderr)
+        return 1
+
+    taxonomy = _load_tax(args)
+    config = load_config(None)  # bait_eval_config() inside run_bait_eval() applies the bait tuning
+
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    workdir = outdir / f"{args.prefix}.workdir"
+
+    rows = run_bait_eval(
+        bait_fasta,
+        taxonomy=taxonomy,
+        config=config,
+        workdir=workdir,
+        kraken_db=args.kraken_db,
+        blast_db_dir=args.blast_db_dir,
+        nodes_path=args.nodes,
+        target_taxa_file=args.target_taxa_file,
+        nt_accession_index_path=args.nt_accession_index_path,
+        margin_threshold=args.margin_threshold,
+        threads=args.threads,
+        screener=args.screener,
+        min_kraken_reads=args.min_kraken_reads,
+        min_kraken_unique_kmers=args.min_kraken_unique_kmers,
+        max_seed_rank=args.max_seed_rank,
+        max_seqs_per_taxon=args.max_seqs_per_taxon,
+        evalue=args.evalue,
+        max_target_seqs=args.max_target_seqs,
+        last_min_score=args.last_min_score,
+        last_m=args.last_m,
+        verbose=args.verbose,
+    )
+
+    report_path = outdir / f"{args.prefix}.bait_eval.tsv"
+    summary_path = outdir / f"{args.prefix}.bait_eval_summary.tsv"
+    write_bait_eval_tsv(report_path, rows)
+    write_bait_eval_summary(summary_path, rows)
+    print(f"[Fillet] Wrote: {report_path} ({len(rows)} baits)")
+    print(f"[Fillet] Wrote: {summary_path}")
+
+    if not args.no_keep_fasta:
+        keep_path = outdir / f"{args.prefix}.keep_baits.fa"
+        n_kept = keep_tier_fasta(bait_fasta, rows, keep_path, keep_tiers=args.keep_tiers)
+        print(f"[Fillet] Wrote: {keep_path} ({n_kept}/{len(rows)} baits kept: {', '.join(args.keep_tiers)})")
+
+    return 0
+
+
 def cmd_export_unassigned(args: argparse.Namespace) -> int:
     """Export unassigned/unclassified reads from a .fillet file as TSV."""
     import csv
@@ -4940,6 +5108,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_supplementary_report(args)
     if args.cmd == "score-simulation":
         return cmd_score_simulation(args)
+    if args.cmd == "bait-eval":
+        return cmd_bait_eval(args)
     if args.cmd == "versions":
         return cmd_versions(args)
     if args.cmd == "migrate-output":

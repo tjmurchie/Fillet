@@ -127,6 +127,7 @@
     - 13.4 `fillet read-fate` — Read fate funnel
     - 13.5 `fillet compress` / `fillet decompress` — Portable archives
     - 13.6 Community Analysis GUI workspace
+    - 13.7 `fillet bait-eval` — Hybridization-capture bait panel evaluation
 
 14. [Complete CLI Parameter Reference](#14-parameters)
 
@@ -2121,6 +2122,51 @@ The Horn-Morisita coefficient is the recommended default for ancient sedaDNA bec
 1. Is unaffected by differences in total read count between samples (automatically accounts for sequencing depth variation)
 2. Down-weights shared rare taxa, which are disproportionately affected by stochastic classification noise in low-read-count samples
 3. Is mathematically equivalent to the Morisita-Horn index used in paleoecology literature
+
+---
+
+### 13.7 `fillet bait-eval` — Hybridization-capture bait panel evaluation
+
+Evaluates a FlyForge-designed bare-bait FASTA (the tiled probe sequences themselves, without T7/amplification-primer sites) for on/off-target hybridization-capture competition, by running every bait through the same three-stage shape every real `fillet batch`/`fillet metagenome` sample goes through — Kraken[Uniq] screening → subset LAST database → `lastal` alignment → RELIC-LCA — pointed at the full NT database rather than a curated small reference.
+
+Two things are deliberately tuned differently from real-sample classification, both because a bait is a designed probe, not a physical ancient DNA fragment:
+
+- **No damage-aware scoring matrix** (`last_train_file` unset) and `damage_mode=modern` — a synthetic bait was never deaminated, so training LAST's substitution matrix on C→T/G→A patterns would apply a leniency that doesn't belong here.
+- **Looser identity/candidate-inclusion floors** (`min_pident` 80→65, `top_bitscore_fraction` 0.80→0.60, `min_bitscore` 40→20 — see `fillet.baiteval.bait_eval_config()`) — Fillet's packaged defaults are calibrated to call a real ancient read's species identity with forensic confidence; a bait's question is different ("would this probe plausibly hybridize to species X's DNA"), and hybridization tolerates substantially more sequence divergence than that. The rest of RELIC-LCA's logic (cross-clade penalty, genus caps, posterior thresholds) is left untouched — those model concerns (database-representation bias, evidence coherence) that apply just as validly to a bait as to a real read.
+- Kraken's own screening thresholds are also loosened by default (`--min-kraken-reads 1`, `--min-kraken-unique-kmers 20` vs. real-sample defaults of 5/50): each bait is its own tiny one-read "sample," so requiring several reads' worth of k-mer support before a candidate taxon even enters the subset database would silently exclude the rare-but-real off-target competitors this tool exists to surface.
+- **Screened taxa are always rank-filtered before the subset DB is built** (`--max-seed-rank`, default `family`, same as real-sample classification), independent of `--min-kraken-reads`. KrakenUniq/Kraken2 report rows are clade-cumulative (a species' reads also count toward every ancestor up to root), so a low `--min-kraken-reads` alone cannot stop an overly-broad ancestor (root, a kingdom) from passing the threshold — expanding such a seed to its full descendant clade means extracting a large fraction of NCBI taxonomy from NT. The resolved target panel's own taxa always bypass this filter.
+
+Real hybridization capture is a **competition** for finite bait binding capacity, not an absolute specificity threshold: a bait whose raw identity against its target looks fine in isolation can still be outcompeted in practice by the vastly more abundant bacterial/fungal environmental DNA present in a real sedaDNA extract. `bait-eval` reports two independent things per bait, never collapsed into one score:
+
+1. **Taxonomic distance to target** (`sim_category`/`tas`) — reuses `fillet.simulation.categorize_call()` directly: does the bait's own classification call land on its intended source taxon, a near-target relative, or something taxonomically distant?
+2. **Capture-competition margin** (`competition_margin_fraction`/`recommendation`) — among the bait's raw, unfiltered LAST hits (never passed through RELIC-LCA's own hit filters), does any kingdom **outside** the resolved target panel (bacteria, archaea, fungi, plants, animals, other eukaryotes, viruses — whichever the target panel does not itself occupy) score close to or better than the bait's best hit within the target panel?
+
+Baits broadly conserved *across* the target panel's own species (e.g. a conserved locus shared by two related target-panel organisms) are never penalized — still useful for whole-genome assembly — only competition from kingdoms outside the panel counts against a bait.
+
+**Target-panel provenance**: each bait's source reference is parsed from its own ID (FlyForge's `{ref}|b{idx}|pos{start}-{end}` tiling convention, with fallbacks for older schemes), then resolved to a taxid either automatically via `--nt-index` (the same NT accession index UniqWeight/Simulation Mode use) or explicitly via `--target-taxa` (a `ref_hint`/`taxid` TSV, for references not yet in NT). The resolved target-panel taxa are always seeded into the subset LAST database directly, even if Kraken's own screening under-calls them, so a target's own competition check is never silently empty.
+
+**Recommendation tiers** (from `competition_margin_fraction = (best_target_score − best_offtarget_score) / best_target_score`, default `--margin-threshold 0.10`):
+
+| Tier | Meaning |
+|------|---------|
+| `target_specific` | Target clearly wins (margin ≥ threshold, or no off-target hit at all) — keep |
+| `borderline` | Target still wins, but narrowly — review |
+| `off_target_risk` | An off-target kingdom edges out the target narrowly |
+| `off_target_dominant` | An off-target kingdom clearly beats the target — drop |
+| `target_unresolved` | The bait had no NT hit within the target panel at all (reference gap or unresolved ID) |
+
+```bash
+fillet bait-eval MyBaits_final_baits.fa \
+    --kraken-db /path/to/kraken_dbs/kraken-uniq_nt_db \
+    --blast-db-dir /path/to/blastdb \
+    --nodes /path/to/taxdb/nodes.dmp --names /path/to/taxdb/names.dmp \
+    --nt-index /path/to/blastdb/nt_accession_index.tsv.gz \
+    --outdir bait_eval_out/
+```
+
+`--nodes`/`--names` must be a real NCBI taxdump (not `--taxonomy-tsv`) — the subset LAST DB build expands seed taxids to their full descendant clade directly from `nodes.dmp`.
+
+Writes `{prefix}.bait_eval.tsv` (per-bait: both dimensions above plus raw hit counts/scores), `{prefix}.bait_eval_summary.tsv` (tier/category counts), and `{prefix}.keep_baits.fa` — a round-trip bare-bait FASTA (same header/sequence format as the input) containing only the kept tiers (`--keep-tiers`, default `target_specific borderline`), ready to feed directly into FlyForgeAudit's `opool` mode to build the final synthesizable oligo pool from the filtered panel.
 
 ---
 

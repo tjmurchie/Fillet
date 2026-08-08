@@ -51,6 +51,7 @@ _Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation desi
 - **Deconvolution**: `fillet deconvolve` disambiguates genus-level hits to species using a targeted mini-DB (e.g. *Bison priscus* vs *B. bison*)
 - **Assembly readiness**: `fillet assembly-candidates` tiers organisms by estimated assembly feasibility (Tier A–D + COMPETITIVE flag) with genome-type correction factors
 - **Read fate accounting**: `fillet read-fate` produces a per-stage funnel from raw input → assigned/novel/unclassified
+- **Bait panel evaluation**: `fillet bait-eval` runs a FlyForge bare-bait FASTA through Fillet's real NT classifier to flag hybridization-capture baits at risk of losing capture competition to off-target kingdoms (bacteria, fungi, etc.), alongside taxonomic-distance-to-target scoring
 - **Compression + portability**: `fillet compress/decompress` produces 8–12× smaller `.fillet.zip` / `.fillet.zst` archives for sharing; GUI opens compressed files transparently
 - **Resumable**: every stage writes checkpoint markers; interrupted runs resume from the last complete chunk
 - **Full provenance tracking**: `pipeline_params` table in every `.fillet` file; `fillet versions` generates methods-section text
