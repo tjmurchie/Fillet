@@ -115,6 +115,13 @@ def _status_to_fate(status: str) -> str:
     if not status:
         return "unclassified_other"
     s = status.lower()
+    # "no_alignment" (zero raw LAST alignment blocks at all) is distinct from
+    # "no_candidate"/"no_hit" (aligned, but nothing survived candidate
+    # filtering) -- see relic_lca.classify_read()'s n_raw==0 branch. Must be
+    # checked before the no_candidate/no_hit check below since it is a
+    # different, more specific population (emit_unaligned reads).
+    if "no_alignment" in s:
+        return "no_alignments"
     if "no_candidate" in s or "no_hit" in s:
         return "unclassified_no_hits"
     # em_coherence_lift's own "LCA resolved too broad" sub-case embeds BOTH

@@ -2923,6 +2923,65 @@ class TestReadStageReconciliation:
 
 
 # ---------------------------------------------------------------------------
+# emit_unaligned_reads flag threading (read-fate ledger plan, Phase 1)
+# ---------------------------------------------------------------------------
+
+class TestEmitUnalignedReadsThreading:
+    """run_metagenome_pipeline's emit_unaligned_reads param has no bare CLI
+    flag on `metagenome`/`batch` yet (deferred to Phase 5, tied to the
+    read-ledger flag) -- but it must still reach cmd_classify's args
+    correctly when passed programmatically, since AlignClassifyConfig
+    (batch.py's real per-sample config) already carries the field."""
+
+    def test_default_false_reaches_classify_args(
+        self, tmp_path, pipeline_kwargs, monkeypatch
+    ):
+        captured = {}
+        mocks = _make_mocks(tmp_path)
+
+        def _capture(args):
+            captured["emit_unaligned_reads"] = getattr(args, "emit_unaligned_reads", "MISSING")
+
+        mocks["classify"].side_effect = _capture
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**pipeline_kwargs)
+
+        assert captured["emit_unaligned_reads"] is False
+
+    def test_true_reaches_classify_args(
+        self, tmp_path, pipeline_kwargs, monkeypatch
+    ):
+        captured = {}
+        mocks = _make_mocks(tmp_path)
+
+        def _capture(args):
+            captured["emit_unaligned_reads"] = getattr(args, "emit_unaligned_reads", "MISSING")
+
+        mocks["classify"].side_effect = _capture
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**{**pipeline_kwargs, "emit_unaligned_reads": True})
+
+        assert captured["emit_unaligned_reads"] is True
+
+    def test_align_classify_config_default_matches_run_metagenome_pipeline(self):
+        """AlignClassifyConfig (batch.py's real per-sample config) and
+        run_metagenome_pipeline must agree on the default, or a caller that
+        constructs one without explicitly setting the field gets a silently
+        different behavior than a direct run_metagenome_pipeline() call."""
+        import inspect
+        from fillet.metagenome import AlignClassifyConfig, run_metagenome_pipeline
+
+        cfg_default = AlignClassifyConfig().emit_unaligned_reads
+        sig_default = inspect.signature(run_metagenome_pipeline).parameters["emit_unaligned_reads"].default
+        assert cfg_default is False
+        assert sig_default is False
+
+
+# ---------------------------------------------------------------------------
 # Chunked alignment path (lines 983-1025)
 # ---------------------------------------------------------------------------
 

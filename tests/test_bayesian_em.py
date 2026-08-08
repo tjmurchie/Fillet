@@ -88,6 +88,29 @@ def test_alpha_zero_matches_base():
     assert abs(res_base[0].posterior - res_bayes[0].posterior) < 1e-9
 
 
+def test_emit_unaligned_supported_for_both_em_iterations_branches():
+    """BayesianRelicLCAClassifier overrides classify_groups_with_em() entirely
+    (doesn't call super()), so it needs its own emit_unaligned support -- a
+    real gap found via cmd_classify raising TypeError when --dirichlet-alpha/
+    --damage-weight selected this classifier alongside
+    --emit-unaligned-reads (read-fate ledger plan Phase 1)."""
+    tax = _make_taxonomy()
+    bayes = _make_classifier(tax, alpha=0.0, damage_weight=0.0)
+    sequences = {"r1": "ACGT", "ghost": "TTTT"}
+
+    for em_iterations in (0, 1):
+        seqs = dict(sequences)
+        asgn = bayes.classify_groups_with_em(
+            iter([("r1", [_hit("9", 120)])]), "s1",
+            sequences=seqs, em_iterations=em_iterations, emit_unaligned=True,
+        )
+        assert {a.read_id for a in asgn} == {"r1", "ghost"}
+        ghost = next(a for a in asgn if a.read_id == "ghost")
+        assert ghost.status == "unclassified:no_alignment"
+        assert ghost.assigned_taxid == "0"
+        assert seqs == {}, f"sequences must be consumed (em_iterations={em_iterations})"
+
+
 # ---------------------------------------------------------------------------
 # 2. Dirichlet shrinkage suppresses a low-count spurious taxon
 # ---------------------------------------------------------------------------

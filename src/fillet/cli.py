@@ -309,6 +309,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "Taxa with fewer weighted reads than ALPHA receive no EM boost, "
                         "suppressing false-positive feedback from spurious assignments. "
                         "0.0 = disabled (default). Recommended: 0.5.")
+    c.add_argument("--emit-unaligned-reads", action="store_true", dest="emit_unaligned_reads",
+                   help="Emit a read_assignments.tsv row (status unclassified:no_alignment) for every "
+                        "--query-fasta read that never appears in the alignment input at all, instead "
+                        "of silently omitting it. Closes a real gap: on real aDNA samples this invisible "
+                        "population has measured at 10-22%% of all preprocessed reads. Requires "
+                        "--query-fasta (the full read population is only known from the FASTA, not the "
+                        "alignment file). Changes reads_unassigned/pct_assigned since previously-invisible "
+                        "reads are now counted; default off to keep those numbers comparable to prior runs.")
     c.add_argument("--damage-weight", type=float, default=0.0, dest="damage_weight",
                    metavar="W",
                    help="[Experimental] Weight for damage-integrated likelihood scoring. "
@@ -2515,12 +2523,18 @@ def cmd_classify(args: argparse.Namespace) -> int:
         raise SystemExit("--query-fasta must have same number of values as --input")
 
     em_iterations = int(getattr(args, "em_iterations", 1))
+    emit_unaligned_reads = bool(getattr(args, "emit_unaligned_reads", False))
     assignments: List[ReadAssignment] = []
     for path, sid, fasta in zip(inputs, sample_ids, fastas):
         if args.verbose and not live_display_active:
             print(f"[Fillet] Reading {path} as sample {sid}", file=sys.stderr)
         qlens = read_fasta_lengths(fasta) if fasta else {}
         seqs = read_fasta_records(fasta) if fasta else {}
+        _emit_unaligned_this_sample = emit_unaligned_reads and bool(fasta)
+        if emit_unaligned_reads and not fasta and not live_display_active:
+            print(f"[Fillet] {sid}: --emit-unaligned-reads has no effect without "
+                  f"--query-fasta (the full read population isn't known otherwise)",
+                  file=sys.stderr)
         is_maf = str(path).endswith('.maf') or str(path).endswith('.maf.gz')
         if is_maf:
             hits = iter_last_maf_hits(path, acc2taxid=acc2taxid, query_lengths=qlens, sample_id=sid)
@@ -2531,7 +2545,8 @@ def cmd_classify(args: argparse.Namespace) -> int:
             live_display_active=live_display_active,
         )
         sample_assignments = clf.classify_groups_with_em(
-            groups, sample_id=sid, sequences=seqs, em_iterations=em_iterations
+            groups, sample_id=sid, sequences=seqs, em_iterations=em_iterations,
+            emit_unaligned=_emit_unaligned_this_sample,
         )
         assignments.extend(sample_assignments)
         if args.verbose and not live_display_active:

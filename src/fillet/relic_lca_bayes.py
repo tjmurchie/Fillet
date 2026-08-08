@@ -316,6 +316,7 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
         sample_id: str,
         sequences: Optional[Dict[str, str]] = None,
         em_iterations: int = 1,
+        emit_unaligned: bool = False,
     ) -> List[ReadAssignment]:
         """EM with Dirichlet shrinkage (Option 1) and damage likelihood (Option 2).
 
@@ -324,11 +325,27 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
         1. Dirichlet shrinkage to the EM support map (if dirichlet_alpha > 0).
         2. Per-taxon damage rate estimation and damage-integrated re-scoring
            (if damage_likelihood_weight > 0 and qseq/sseq are available).
+
+        emit_unaligned: see RelicLCAClassifier.classify_groups_with_em() --
+        same pop-from-`sequences` consumption and unclassified:no_alignment
+        rows for reads that never appear in `groups` at all.
         """
         sequences = sequences or {}
         em_reclass_threshold = self._em_reclass_threshold
 
         if em_iterations <= 0:
+            if emit_unaligned:
+                assignments = [
+                    self.classify_read(rid, hits, sample_id=sample_id,
+                                       sequence=sequences.pop(rid, ""))
+                    for rid, hits in groups
+                ]
+                assignments.extend(
+                    self.classify_read(rid, [], sample_id=sample_id, sequence=seq)
+                    for rid, seq in sequences.items()
+                )
+                sequences.clear()
+                return assignments
             return [
                 self.classify_read(rid, hits, sample_id=sample_id,
                                    sequence=sequences.get(rid, ""))
@@ -340,14 +357,21 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
         ambiguous_hits: Dict[str, List[Hit]] = {}
 
         for rid, hits in groups:
-            a = self.classify_read(rid, hits, sample_id=sample_id,
-                                   sequence=sequences.get(rid, ""))
+            seq = sequences.pop(rid, "") if emit_unaligned else sequences.get(rid, "")
+            a = self.classify_read(rid, hits, sample_id=sample_id, sequence=seq)
             assignments.append(a)
             if (
                 a.assigned_taxid != "0"
                 and (a.posterior < em_reclass_threshold or "conflicted" in a.status)
             ):
                 ambiguous_hits[rid] = hits
+
+        if emit_unaligned:
+            assignments.extend(
+                self.classify_read(rid, [], sample_id=sample_id, sequence=seq)
+                for rid, seq in sequences.items()
+            )
+            sequences.clear()
 
         # ── EM iterations ────────────────────────────────────────────────────
         for _iter in range(em_iterations):

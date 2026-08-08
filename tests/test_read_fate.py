@@ -154,6 +154,12 @@ def test_status_to_fate_assigned_with_suffix():
 def test_status_to_fate_no_hits():
     assert _status_to_fate("unclassified:no_candidate_hits") == "unclassified_no_hits"
 
+def test_status_to_fate_no_alignment():
+    # Distinct from no_candidate_hits: zero raw LAST alignment blocks at all
+    # (emit_unaligned reads, read-fate ledger plan Phase 1), not "aligned but
+    # nothing passed filters".
+    assert _status_to_fate("unclassified:no_alignment") == "no_alignments"
+
 def test_status_to_fate_em_demoted():
     assert _status_to_fate("unclassified:em_coherence_lift:unclassified") == "unclassified_em_demoted"
 

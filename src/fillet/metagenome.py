@@ -646,6 +646,7 @@ def run_metagenome_pipeline(
     regional_taxa: Optional[str] = None,
     config: Optional[str] = None,
     em_iterations: int = 1,
+    emit_unaligned_reads: bool = False,
     dirichlet_alpha: float = 0.0,
     damage_weight: float = 0.0,
     no_deconvolve: bool = False,
@@ -1750,6 +1751,7 @@ def run_metagenome_pipeline(
         sqlite_viewer=sqlite_viewer,
         verbose=verbose,
         em_iterations=em_iterations,
+        emit_unaligned_reads=emit_unaligned_reads,
         dirichlet_alpha=dirichlet_alpha,
         damage_weight=damage_weight,
         no_deconvolve=no_deconvolve,
@@ -2037,6 +2039,7 @@ class AlignClassifyConfig:
     regional_taxa: Optional[str] = None
     config: Optional[str] = None
     em_iterations: int = 1
+    emit_unaligned_reads: bool = False
     dirichlet_alpha: float = 0.0
     damage_weight: float = 0.0
     no_deconvolve: bool = False
@@ -2212,6 +2215,7 @@ def run_batch_metagenome_pipeline(
     regional_taxa: Optional[str] = None,
     config: Optional[str] = None,
     em_iterations: int = 1,
+    emit_unaligned_reads: bool = False,
     dirichlet_alpha: float = 0.0,
     damage_weight: float = 0.0,
     no_deconvolve: bool = False,
@@ -2361,6 +2365,7 @@ def run_batch_metagenome_pipeline(
         regional_taxa=regional_taxa,
         config=config,
         em_iterations=em_iterations,
+        emit_unaligned_reads=emit_unaligned_reads,
         dirichlet_alpha=dirichlet_alpha,
         damage_weight=damage_weight,
         no_deconvolve=no_deconvolve,

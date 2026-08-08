@@ -50,6 +50,22 @@ class TestQuickLcaOverrideDefaults:
         assert ns.min_composite_authenticity == 0.0
 
 
+class TestEmitUnalignedReadsFlag:
+    """--emit-unaligned-reads (read-fate ledger plan Phase 1): default off,
+    to keep reads_unassigned/pct_assigned comparable to pre-existing runs."""
+
+    def test_defaults_false(self):
+        ns = _parse(["classify", "--input", "x", "--outdir", "y", "--nodes", "z"])
+        assert ns.emit_unaligned_reads is False
+
+    def test_flag_sets_true(self):
+        ns = _parse([
+            "classify", "--input", "x", "--outdir", "y", "--nodes", "z",
+            "--emit-unaligned-reads",
+        ])
+        assert ns.emit_unaligned_reads is True
+
+
 class TestUniweightDefaultsEnabled:
     def test_classify_defaults_enabled(self):
         ns = _parse(["classify", "--input", "x", "--outdir", "y", "--nodes", "z"])

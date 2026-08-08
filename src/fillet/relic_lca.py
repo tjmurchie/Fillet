@@ -1868,6 +1868,18 @@ class RelicLCAClassifier:
             # read_fate.hit_filter_reason_breakdown_from_tsv) always see 0.0/None and
             # misreport every such read as failing the same (lowest) threshold.
             best_raw = max(hits, key=lambda h: h.bitscore) if hits else None
+            # n_raw == 0 means this read never had a single raw alignment block at
+            # all -- distinct from n_raw > 0 (it aligned, but nothing survived the
+            # candidate filters). Read-fate ledger plan Part 3, Gap A: without this
+            # split, a genuinely never-aligned read is indistinguishable from one
+            # that aligned but failed every threshold, which matters for anyone
+            # diagnosing why a read has no taxon.
+            if n_raw == 0:
+                _no_cand_status = "unclassified:no_alignment"
+                _no_cand_reason = "Read had zero LAST alignment blocks."
+            else:
+                _no_cand_status = "unclassified:no_candidate_hits"
+                _no_cand_reason = "No hits passed minimal junk filters or mapped to known taxonomy."
             return ReadAssignment(
                 read_id=read_id,
                 sample_id=sample_id,
@@ -1876,8 +1888,8 @@ class RelicLCAClassifier:
                 assigned_rank="no rank",
                 posterior=0.0,
                 entropy=0.0,
-                status="unclassified:no_candidate_hits",
-                reason="No hits passed minimal junk filters or mapped to known taxonomy.",
+                status=_no_cand_status,
+                reason=_no_cand_reason,
                 n_hits_raw=n_raw,
                 n_hits_used=0,
                 best_hit_taxid=best_raw.taxid if best_raw else "",
@@ -2003,12 +2015,37 @@ class RelicLCAClassifier:
         groups: Iterable[Tuple[str, List[Hit]]],
         sample_id: str,
         sequences: Optional[Dict[str, str]] = None,
+        emit_unaligned: bool = False,
     ) -> List[ReadAssignment]:
+        """Classify pre-grouped (read_id, hits) pairs.
+
+        emit_unaligned: when True, `sequences` is treated as the full
+        preprocessed read population and is CONSUMED (each entry popped as
+        its read is classified) -- whatever remains in `sequences` after the
+        group loop never appeared in `groups` at all (zero LAST alignment
+        blocks) and is classified with an empty hit list too, giving it a
+        real unclassified:no_alignment row instead of silently vanishing
+        (read-fate ledger plan Part 3, Gap A). Do not reuse `sequences`
+        after calling this with emit_unaligned=True. Requires `sequences`
+        to actually be the full read population (e.g. from --query-fasta),
+        not a partial dict, or unaligned reads outside it are still missed.
+        """
         sequences = sequences or {}
-        return [
-            self.classify_read(read_id, hits, sample_id=sample_id, sequence=sequences.get(read_id, ""))
+        if not emit_unaligned:
+            return [
+                self.classify_read(read_id, hits, sample_id=sample_id, sequence=sequences.get(read_id, ""))
+                for read_id, hits in groups
+            ]
+        assignments = [
+            self.classify_read(read_id, hits, sample_id=sample_id, sequence=sequences.pop(read_id, ""))
             for read_id, hits in groups
         ]
+        assignments.extend(
+            self.classify_read(rid, [], sample_id=sample_id, sequence=seq)
+            for rid, seq in sequences.items()
+        )
+        sequences.clear()
+        return assignments
 
     def classify_groups_with_em(
         self,
@@ -2016,6 +2053,7 @@ class RelicLCAClassifier:
         sample_id: str,
         sequences: Optional[Dict[str, str]] = None,
         em_iterations: int = 1,
+        emit_unaligned: bool = False,
     ) -> List[ReadAssignment]:
         """Classify reads with optional sample-level EM support refinement.
 
@@ -2030,16 +2068,27 @@ class RelicLCAClassifier:
         their hits discarded immediately after first-pass classification, so
         memory usage scales with the fraction of ambiguous reads rather than
         total input size.  This makes EM safe for very large samples.
+
+        emit_unaligned: when True, `sequences` is treated as the full
+        preprocessed read population and is CONSUMED (each entry popped as
+        its read is classified) -- whatever remains after the first pass
+        never appeared in `groups` at all (zero LAST alignment blocks) and is
+        classified with an empty hit list too (status unclassified:no_alignment)
+        instead of silently vanishing (read-fate ledger plan Part 3, Gap A).
+        These reads are always unassigned (taxid "0"), so they are inert
+        through EM support-building/re-classification/coherence-lift below --
+        added once, after the first pass, and left untouched by every later
+        step. Do not reuse `sequences` after calling this with
+        emit_unaligned=True.
         """
         sequences = sequences or {}
         em_reclass_threshold = self._em_reclass_threshold
 
         if em_iterations <= 0:
             # Pure streaming — no EM, lowest possible memory footprint.
-            assignments = [
-                self.classify_read(rid, hits, sample_id=sample_id, sequence=sequences.get(rid, ""))
-                for rid, hits in groups
-            ]
+            assignments = self.classify_groups(
+                groups, sample_id=sample_id, sequences=sequences, emit_unaligned=emit_unaligned,
+            )
             return self._apply_rank_cap(assignments)
 
         # Streaming first pass: classify every read, retain hits only for reads
@@ -2048,7 +2097,8 @@ class RelicLCAClassifier:
         ambiguous_hits: Dict[str, List[Hit]] = {}
 
         for rid, hits in groups:
-            a = self.classify_read(rid, hits, sample_id=sample_id, sequence=sequences.get(rid, ""))
+            seq = sequences.pop(rid, "") if emit_unaligned else sequences.get(rid, "")
+            a = self.classify_read(rid, hits, sample_id=sample_id, sequence=seq)
             assignments.append(a)
             if (
                 a.assigned_taxid != "0"
@@ -2056,6 +2106,15 @@ class RelicLCAClassifier:
             ):
                 ambiguous_hits[rid] = hits
             # hits for high-confidence reads are discarded immediately
+
+        if emit_unaligned:
+            # `sequences` now contains exactly the reads that never appeared
+            # in `groups` at all.
+            assignments.extend(
+                self.classify_read(rid, [], sample_id=sample_id, sequence=seq)
+                for rid, seq in sequences.items()
+            )
+            sequences.clear()
 
         # Damage-aware antiquity detection for "auto" mode.
         # Compute mean damage score across first-pass assigned reads; if the sample

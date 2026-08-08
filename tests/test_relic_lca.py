@@ -1197,6 +1197,121 @@ def test_max_assignment_rank_level_keeps_family_and_below():
 
 
 # ---------------------------------------------------------------------------
+# emit_unaligned (read-fate ledger plan, Phase 1: close the zero-alignment gap)
+# ---------------------------------------------------------------------------
+
+def test_classify_read_zero_raw_hits_status_is_no_alignment():
+    """A read with an empty hit list gets a distinct status from one that had
+    raw hits but none survived candidate filtering (plan Part 1.2, Gap A)."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    a = clf.classify_read("r1", [], sample_id="s", sequence="ACGT")
+    assert a.status == "unclassified:no_alignment"
+    assert a.n_hits_raw == 0
+    assert a.assigned_taxid == "0"
+    assert a.read_sequence == "ACGT"
+
+
+def test_classify_read_hits_present_but_filtered_status_unchanged():
+    """Non-regression: n_raw > 0 with nothing surviving filters keeps the
+    original generic status -- only the n_raw == 0 case changes."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})["min_bitscore"] = 1000.0  # nothing survives
+    clf = SmartLCAClassifier(tax, cfg)
+
+    a = clf.classify_read("r1", [_make_hit("9", 50.0)], sample_id="s")
+    assert a.status == "unclassified:no_candidate_hits"
+    assert a.n_hits_raw == 1
+
+
+def test_classify_groups_emit_unaligned_default_false_matches_today():
+    """Non-regression: default behavior (emit_unaligned=False) is unchanged --
+    a sequence with no corresponding group is silently absent, same as before
+    this feature existed."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    groups = [("r1", [_make_hit("9", 200.0)])]
+    sequences = {"r1": "ACGT", "r2": "TTTT", "r3": "GGGG"}
+    asgn = clf.classify_groups(iter(groups), sample_id="s", sequences=sequences)
+    assert [a.read_id for a in asgn] == ["r1"]
+
+
+def test_classify_groups_emit_unaligned_true_adds_a_row_per_unconsumed_read():
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    groups = [("r1", [_make_hit("9", 200.0)])]
+    sequences = {"r1": "ACGT", "r2": "TTTT", "r3": "GGGG"}
+    expected_seqs = dict(sequences)  # emit_unaligned=True consumes `sequences`
+    asgn = clf.classify_groups(iter(groups), sample_id="s", sequences=sequences, emit_unaligned=True)
+
+    assert {a.read_id for a in asgn} == {"r1", "r2", "r3"}
+    unaligned = {a.read_id: a for a in asgn if a.read_id != "r1"}
+    for rid, a in unaligned.items():
+        assert a.status == "unclassified:no_alignment"
+        assert a.assigned_taxid == "0"
+        assert a.n_hits_raw == 0
+        assert a.read_sequence == expected_seqs[rid]
+    r1 = next(a for a in asgn if a.read_id == "r1")
+    assert r1.status != "unclassified:no_alignment"
+
+
+def test_classify_groups_emit_unaligned_consumes_sequences_dict():
+    """The pop-based memory design (plan Part 3, Gap A) means `sequences` is
+    left empty after the call -- documented behavior, not an accident."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    sequences = {"r1": "ACGT", "r2": "TTTT"}
+    groups = [("r1", [_make_hit("9", 200.0)])]
+    clf.classify_groups(iter(groups), sample_id="s", sequences=sequences, emit_unaligned=True)
+    assert sequences == {}
+
+
+def test_classify_groups_with_em_emit_unaligned_zero_iterations():
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    groups = [("r1", [_make_hit("9", 200.0)])]
+    sequences = {"r1": "ACGT", "r2": "TTTT"}
+    asgn = clf.classify_groups_with_em(
+        iter(groups), sample_id="s", sequences=sequences, em_iterations=0, emit_unaligned=True,
+    )
+    assert {a.read_id for a in asgn} == {"r1", "r2"}
+    r2 = next(a for a in asgn if a.read_id == "r2")
+    assert r2.status == "unclassified:no_alignment"
+
+
+def test_classify_groups_with_em_emit_unaligned_survives_em_pass():
+    """Unaligned reads (assigned_taxid='0') are inert through EM support-
+    building/re-classification/coherence-lift -- added once after the first
+    pass and never touched again."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    squirrel_groups = [(f"sq_{i}", [_make_hit("9", 200.0, read_id=f"sq_{i}")]) for i in range(20)]
+    sequences = {f"sq_{i}": "ACGT" for i in range(20)}
+    sequences["ghost_read"] = "TTTTGGGGCCCC"  # never appears in groups
+    asgn = clf.classify_groups_with_em(
+        iter(squirrel_groups), sample_id="s", sequences=sequences, em_iterations=2, emit_unaligned=True,
+    )
+    ghost = next(a for a in asgn if a.read_id == "ghost_read")
+    assert ghost.status == "unclassified:no_alignment"
+    assert ghost.assigned_taxid == "0"
+    assert ghost.em_refined == 0
+    assert len(asgn) == 21
+
+
+# ---------------------------------------------------------------------------
 # min_qcov filter
 # ---------------------------------------------------------------------------
 
@@ -6257,7 +6372,12 @@ class TestNoCandidateHitsSurfacesBestRawHit:
     def test_empty_hits_list_still_returns_zero_defaults_not_a_crash(self):
         clf = self._clf()
         a = clf.classify_read("r1", [], sample_id="s1")
-        assert a.status == "unclassified:no_candidate_hits"
+        # Read-fate ledger plan Phase 1: n_raw==0 (zero raw alignment blocks,
+        # e.g. an emit_unaligned row) is now its own status, distinct from
+        # n_raw>0-but-filtered ("unclassified:no_candidate_hits") -- see
+        # test_classify_read_zero_raw_hits_status_is_no_alignment above and
+        # read_fate.py's _status_to_fate "no_alignment" branch.
+        assert a.status == "unclassified:no_alignment"
         assert a.n_hits_raw == 0
         assert a.best_bitscore == 0.0
         assert a.best_hit_taxid == ""
