@@ -1197,6 +1197,102 @@ def test_max_assignment_rank_level_keeps_family_and_below():
 
 
 # ---------------------------------------------------------------------------
+# _hit_reject_reason / hit_filter_reason (read-fate ledger plan, Phase 2:
+# exact hit-filter rejection reasons)
+# ---------------------------------------------------------------------------
+
+def test_hit_reject_reason_matches_hit_passes_across_all_eight_predicates():
+    """_hit_passes() is defined as `not _hit_reject_reason()` -- this generates
+    one failing case per predicate (holding all others passing) plus one
+    fully-passing case, and checks the two never disagree. This is the
+    guarantee against logic drift the read-fate ledger plan's Gap B fix
+    exists for: a hand-maintained second implementation (like
+    read_fate._hit_filter_reason()'s approximation) can silently drift from
+    the real filter; a single function both derive from cannot."""
+    from fillet.io import Hit
+    from fillet.config import load_config
+
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("hit_filters", {})
+    cfg["hit_filters"]["min_qcov"] = 0.5     # 0 (disabled) by default -- enable for this test
+    cfg["hit_filters"]["max_read_len"] = 200  # 0 (disabled) by default -- enable for this test
+    clf = SmartLCAClassifier(tax, cfg)
+
+    def _h(**overrides):
+        base = dict(
+            read_id="r1", subject_id="acc_9_0", taxid="9",
+            bitscore=100.0, evalue=1e-10, pident=95.0, aln_len=50,
+            qstart=1, qend=50, qlen=60, qcov=0.9,
+        )
+        base.update(overrides)
+        return Hit(**base)
+
+    cases = {
+        "": _h(),  # fully passing
+        "min_bitscore": _h(bitscore=1.0),
+        "max_evalue": _h(evalue=1.0),
+        "min_aln_len": _h(aln_len=1),
+        "min_pident": _h(pident=1.0),
+        "min_qcov": _h(qcov=0.01),
+        "min_read_len": _h(qlen=1),
+        "max_read_len": _h(qlen=1000),
+        "unknown_taxid": _h(taxid="999999"),
+    }
+    for expected_reason, h in cases.items():
+        reason = clf._hit_reject_reason(h)
+        assert reason == expected_reason, f"expected {expected_reason!r}, got {reason!r}"
+        assert clf._hit_passes(h) == (reason == "")
+
+
+def test_classify_read_populates_hit_filter_reason_when_all_hits_rejected():
+    from fillet.io import Hit
+    from fillet.config import load_config
+
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    hits = [
+        Hit(read_id="r1", subject_id="acc_9_0", taxid="9",
+            bitscore=5.0, evalue=1e-10, pident=95.0, aln_len=50, qlen=60),   # min_bitscore
+        Hit(read_id="r1", subject_id="acc_9_1", taxid="9",
+            bitscore=10.0, evalue=1e-10, pident=95.0, aln_len=50, qlen=60),  # min_bitscore, best of the two
+        Hit(read_id="r1", subject_id="acc_13_0", taxid="13",
+            bitscore=999.0, evalue=1e-10, pident=10.0, aln_len=50, qlen=60), # min_pident, but best bitscore overall
+    ]
+    a = clf.classify_read("r1", hits, sample_id="s")
+    assert a.status == "unclassified:no_candidate_hits"
+    # hit_filter_reason is for the BEST-BITSCORE raw hit specifically (the
+    # pident-failing one, bitscore=999), not the majority reason.
+    assert a.hit_filter_reason == "min_pident"
+    assert a.hit_filter_breakdown == "min_bitscore:2|min_pident:1"
+
+
+def test_classify_read_hit_filter_reason_empty_when_assigned():
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    a = clf.classify_read("r1", [_make_hit("9", 200.0)], sample_id="s")
+    assert a.assigned_taxid != "0"
+    assert a.hit_filter_reason == ""
+    assert a.hit_filter_breakdown == ""
+
+
+def test_classify_read_hit_filter_reason_empty_when_zero_raw_hits():
+    """n_raw == 0 (emit_unaligned's unclassified:no_alignment path) has no
+    raw hit to compute a reject reason from -- stays empty, distinct from the
+    n_raw > 0 no-candidate-hits case."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    a = clf.classify_read("r1", [], sample_id="s")
+    assert a.status == "unclassified:no_alignment"
+    assert a.hit_filter_reason == ""
+    assert a.hit_filter_breakdown == ""
+
+
+# ---------------------------------------------------------------------------
 # emit_unaligned (read-fate ledger plan, Phase 1: close the zero-alignment gap)
 # ---------------------------------------------------------------------------
 

@@ -125,3 +125,49 @@ def test_per_sample_progress_printed_during_read_fate_computation(tmp_path, caps
 
     assert "[1/2]" in out and "a ..." in out
     assert "[2/2]" in out and "b ..." in out
+
+
+LEDGER_COLUMNS = COLUMNS + ["hit_filter_reason"]
+
+
+def _write_ledger_assignments(path, rows):
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=LEDGER_COLUMNS, delimiter="\t")
+        w.writeheader()
+        for r in rows:
+            w.writerow({c: r.get(c, "") for c in LEDGER_COLUMNS})
+
+
+def test_exact_hit_filter_reason_drops_approximate_label(tmp_path, capsys):
+    """read-fate ledger plan Phase 2: when read_assignments.tsv has the exact
+    hit_filter_reason column, print_batch_summary must prefer it over the
+    best-raw-hit approximation and stop calling the table "approximate"."""
+    _write_ledger_assignments(tmp_path / "a.read_assignments.tsv", [
+        {"status": "unclassified:no_candidate_hits", "n_hits_raw": 3,
+         "hit_filter_reason": "min_bitscore"},
+    ])
+    samples = [{"library_id": "a"}]
+
+    print_batch_summary(outdir=tmp_path, samples=samples, elapsed_sec=1.0, n_ok=1, n_failed=0)
+    out = capsys.readouterr().out
+
+    assert "Why no-valid-hit reads were excluded" in out
+    assert "approximate" not in out
+    lines = out.splitlines()
+    header_idx = next(i for i, l in enumerate(lines) if "Why no-valid-hit reads" in l)
+    reason_line = next(l for l in lines[header_idx:] if l.strip().startswith("a "))
+    cols = reason_line.strip().split()
+    assert cols[2] == "1"  # LowBitscr column, from the exact hit_filter_reason value
+
+
+def test_legacy_tsv_without_column_keeps_approximate_label(tmp_path, capsys):
+    _write_assignments(tmp_path / "a.read_assignments.tsv", [
+        {"status": "unclassified:no_candidate_hits", "n_hits_raw": 3,
+         "best_bitscore": 10, "best_aln_len": 100, "best_pident": 99, "read_len": 100},
+    ])
+    samples = [{"library_id": "a"}]
+
+    print_batch_summary(outdir=tmp_path, samples=samples, elapsed_sec=1.0, n_ok=1, n_failed=0)
+    out = capsys.readouterr().out
+
+    assert "Why no-valid-hit reads were excluded  (approximate — best raw hit only)" in out

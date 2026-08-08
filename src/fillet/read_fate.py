@@ -61,6 +61,8 @@ __all__ = [
     "rank_distribution_from_tsv",
     "DEFAULT_HIT_FILTER_THRESHOLDS",
     "hit_filter_reason_breakdown_from_tsv",
+    "hit_filter_reason_breakdown_from_ledger",
+    "hit_filter_reason_column_present",
     "reconcile_counts",
     "build_pipeline_summary",
 ]
@@ -1009,6 +1011,17 @@ def hit_filter_reason_breakdown_from_tsv(
     """Approximate WHY reads with no valid candidate hit failed, for one
     sample's read_assignments.tsv.
 
+    LEGACY / approximate: this is now the fallback for read_assignments.tsv
+    files written before the read-fate ledger plan's Phase 2 (relic_lca's
+    ReadAssignment.hit_filter_reason column, set by the exact same
+    _hit_reject_reason() predicate _hit_passes() itself uses). This function
+    can only infer from the best hit's bitscore/aln_len/pident/qcov/read_len
+    -- it cannot see evalue or the taxonomy.exists() check at all, and only
+    ever looks at the single best-bitscore hit rather than the full
+    distribution of raw hits. Prefer hit_filter_reason_breakdown_from_ledger()
+    (check hit_filter_reason_column_present() first) whenever the column is
+    available.
+
     Only covers reads whose status indicates no candidate hits survived hit
     filtering (see read_fate._status_to_fate's "no_candidate"/"no_hit" match) --
     assigned reads and reads unclassified for other reasons (EM-demoted,
@@ -1030,4 +1043,59 @@ def hit_filter_reason_breakdown_from_tsv(
             if fate != "unclassified_no_hits":
                 continue
             bucket_counts[_hit_filter_reason(row, thresholds)] += 1
+    return bucket_counts
+
+
+# Maps relic_lca._hit_reject_reason()'s exact 8-value vocabulary onto
+# HIT_FILTER_REASON_BUCKETS' legacy names, so callers (e.g. batch_display.py's
+# table) can render either source through the same bucket keys. "not_aligned"
+# is deliberately absent here -- a row reaches this mapping only when its
+# status maps to the "unclassified_no_hits" fate, which by construction always
+# has n_raw > 0 (n_raw == 0 is the separate "no_alignments" fate/emit_unaligned
+# path) -- so hit_filter_reason is always populated for these rows.
+_EXACT_REASON_TO_BUCKET: Dict[str, str] = {
+    "min_bitscore": "low_bitscore",
+    "max_evalue": "other",
+    "min_aln_len": "short_alignment",
+    "min_pident": "low_identity",
+    "min_qcov": "low_query_coverage",
+    "min_read_len": "read_length",
+    "max_read_len": "read_length",
+    "unknown_taxid": "other",
+}
+
+
+def hit_filter_reason_column_present(tsv_path: str | Path) -> bool:
+    """True if *tsv_path* has the exact hit_filter_reason column (read-fate
+    ledger plan Phase 2+), so a caller can prefer
+    hit_filter_reason_breakdown_from_ledger() over the legacy
+    hit_filter_reason_breakdown_from_tsv() approximation."""
+    tsv_path = Path(tsv_path)
+    if not tsv_path.exists():
+        return False
+    with open(tsv_path, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        return bool(reader.fieldnames) and "hit_filter_reason" in reader.fieldnames
+
+
+def hit_filter_reason_breakdown_from_ledger(tsv_path: str | Path) -> Dict[str, int]:
+    """Exact WHY breakdown for reads with no valid candidate hit, reading the
+    real relic_lca.ReadAssignment.hit_filter_reason column directly instead of
+    hit_filter_reason_breakdown_from_tsv()'s post-hoc approximation. Returns
+    the same HIT_FILTER_REASON_BUCKETS keys as the legacy function (see
+    _EXACT_REASON_TO_BUCKET) so callers don't need separate rendering logic.
+    """
+    tsv_path = Path(tsv_path)
+    if not tsv_path.exists():
+        raise FileNotFoundError(f"read_assignments.tsv not found: {tsv_path}")
+
+    bucket_counts = {b: 0 for b in HIT_FILTER_REASON_BUCKETS}
+    with open(tsv_path, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            fate = _status_to_fate(row.get("status") or "")
+            if fate != "unclassified_no_hits":
+                continue
+            exact = row.get("hit_filter_reason") or ""
+            bucket_counts[_EXACT_REASON_TO_BUCKET.get(exact, "other")] += 1
     return bucket_counts

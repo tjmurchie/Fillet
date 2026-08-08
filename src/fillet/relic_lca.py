@@ -29,6 +29,7 @@ Calls:     taxonomy.py (tree traversal), io.py (BLAST/LAST hit parsing)
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, asdict, replace as dc_replace
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Set
 import json
@@ -375,6 +376,15 @@ class ReadAssignment:
     # Reporting-only: nothing reads this field for scoring, so its addition cannot perturb any
     # existing classification behavior.
     best_barcode_weight: float = 1.0
+    # Exact reason the best raw hit failed _hit_passes() (see _hit_reject_reason()),
+    # populated only on the no-candidate-hits path -- "" for every read that reached
+    # the tree walk. Single source of truth with the actual filter logic, unlike
+    # read_fate._hit_filter_reason()'s post-hoc approximation (which cannot see
+    # evalue or the taxonomy.exists() check and infers only from the best hit).
+    hit_filter_reason: str = ""
+    # Compact "reason:count|reason:count" breakdown across ALL raw hits for this
+    # read (not just the best one), e.g. "min_bitscore:12|min_pident:3".
+    hit_filter_breakdown: str = ""
 
 
 @dataclass
@@ -619,6 +629,14 @@ def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
 def entropy(probs: Iterable[float]) -> float:
     vals = [p for p in probs if p > 0]
     return -sum(p * math.log(p, 2) for p in vals)
+
+
+def _format_hit_filter_breakdown(counts: Counter) -> str:
+    """Render a reject-reason Counter as "reason:count|reason:count", most
+    common first (ties broken alphabetically for determinism). Naturally
+    bounded -- _hit_reject_reason()'s vocabulary is 8 fixed strings, so this
+    is at most 8 short entries regardless of how many raw hits a read has."""
+    return "|".join(f"{reason}:{n}" for reason, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
 def _safe_float(x: object, default: float = 0.0) -> float:
@@ -1097,22 +1115,37 @@ class RelicLCAClassifier:
         self._genus_cache[taxid] = result
         return result
 
-    def _hit_passes(self, h: Hit) -> bool:
+    def _hit_reject_reason(self, h: Hit) -> str:
+        """Return "" if *h* passes every _hit_passes() filter, else the name of
+        the FIRST failing predicate, in the same order _hit_passes() checks
+        them. _hit_passes() is defined in terms of this function so the two
+        can never drift apart -- the exact failure mode
+        read_fate._hit_filter_reason()'s post-hoc approximation exists to work
+        around (it infers only from the best hit's bitscore/aln_len/pident/
+        qcov/read_len and cannot see evalue or the taxonomy.exists() check at
+        all). Vocabulary: min_bitscore | max_evalue | min_aln_len | min_pident
+        | min_qcov | min_read_len | max_read_len | unknown_taxid.
+        """
         if h.bitscore < self._min_bitscore:
-            return False
+            return "min_bitscore"
         if h.evalue > self._max_evalue:
-            return False
+            return "max_evalue"
         if h.aln_len < self._min_aln_len:
-            return False
+            return "min_aln_len"
         if h.pident < self._min_pident:
-            return False
+            return "min_pident"
         if self._min_qcov > 0 and h.query_coverage is not None and h.query_coverage < self._min_qcov:
-            return False
+            return "min_qcov"
         if self._min_read_len and h.qlen is not None and h.qlen < self._min_read_len:
-            return False
+            return "min_read_len"
         if self._max_read_len and h.qlen is not None and h.qlen > self._max_read_len:
-            return False
-        return self.taxonomy.exists(h.taxid)
+            return "max_read_len"
+        if not self.taxonomy.exists(h.taxid):
+            return "unknown_taxid"
+        return ""
+
+    def _hit_passes(self, h: Hit) -> bool:
+        return not self._hit_reject_reason(h)
 
     def _regional_prior(self, h: Hit) -> float:
         """Continuous per-hit score multiplier from *regional_taxa* (see module
@@ -1874,12 +1907,21 @@ class RelicLCAClassifier:
             # split, a genuinely never-aligned read is indistinguishable from one
             # that aligned but failed every threshold, which matters for anyone
             # diagnosing why a read has no taxon.
+            _hit_filter_reason = ""
+            _hit_filter_breakdown = ""
             if n_raw == 0:
                 _no_cand_status = "unclassified:no_alignment"
                 _no_cand_reason = "Read had zero LAST alignment blocks."
             else:
                 _no_cand_status = "unclassified:no_candidate_hits"
                 _no_cand_reason = "No hits passed minimal junk filters or mapped to known taxonomy."
+                # Exact reason, not the post-hoc read_fate._hit_filter_reason()
+                # approximation -- single source of truth with _hit_passes()
+                # itself (Gap B, plan Part 3).
+                _hit_filter_reason = self._hit_reject_reason(best_raw) if best_raw else ""
+                _hit_filter_breakdown = _format_hit_filter_breakdown(
+                    Counter(self._hit_reject_reason(h) for h in hits)
+                )
             return ReadAssignment(
                 read_id=read_id,
                 sample_id=sample_id,
@@ -1910,6 +1952,8 @@ class RelicLCAClassifier:
                 read_sequence=sequence,
                 lca_taxid="",
                 lca_name="",
+                hit_filter_reason=_hit_filter_reason,
+                hit_filter_breakdown=_hit_filter_breakdown,
             )
         candidates.sort(key=lambda h: h.bitscore, reverse=True)
         scores, anc_map = self._score_hits(candidates, em_support=em_support, sample_id=sample_id, is_ancient=is_ancient)

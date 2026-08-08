@@ -17,6 +17,8 @@ from fillet.read_fate import (
     DEFAULT_HIT_FILTER_THRESHOLDS,
     rank_distribution_from_tsv,
     hit_filter_reason_breakdown_from_tsv,
+    hit_filter_reason_breakdown_from_ledger,
+    hit_filter_reason_column_present,
 )
 
 COLUMNS = ["status", "assigned_rank", "n_hits_raw", "best_bitscore",
@@ -139,5 +141,80 @@ class TestHitFilterReasonBreakdownFromTsv:
         p = tmp_path / "a.read_assignments.tsv"
         _write_tsv(p, [{"status": "assigned", "n_hits_raw": 5, "best_bitscore": 999}])
         result = hit_filter_reason_breakdown_from_tsv(p)
+        assert set(result) == set(HIT_FILTER_REASON_BUCKETS)
+        assert sum(result.values()) == 0
+
+
+# ──────────────────────────────────────────────────────────────
+# read_fate: hit_filter_reason_column_present / _breakdown_from_ledger
+# (read-fate ledger plan, Phase 2 -- exact reasons, not the approximation)
+# ──────────────────────────────────────────────────────────────
+
+LEDGER_COLUMNS = ["status", "hit_filter_reason"]
+
+
+def _write_ledger_tsv(path, rows):
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=LEDGER_COLUMNS, delimiter="\t")
+        w.writeheader()
+        for r in rows:
+            w.writerow({c: r.get(c, "") for c in LEDGER_COLUMNS})
+
+
+class TestHitFilterReasonColumnPresent:
+    def test_missing_file_returns_false(self, tmp_path):
+        assert hit_filter_reason_column_present(tmp_path / "nope.tsv") is False
+
+    def test_true_when_column_exists(self, tmp_path):
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_ledger_tsv(p, [{"status": "assigned", "hit_filter_reason": ""}])
+        assert hit_filter_reason_column_present(p) is True
+
+    def test_false_for_legacy_tsv_without_column(self, tmp_path):
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_tsv(p, [{"status": "assigned", "n_hits_raw": 5}])
+        assert hit_filter_reason_column_present(p) is False
+
+
+class TestHitFilterReasonBreakdownFromLedger:
+    def test_missing_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            hit_filter_reason_breakdown_from_ledger(tmp_path / "nope.tsv")
+
+    def test_maps_exact_reasons_onto_legacy_buckets(self, tmp_path):
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_ledger_tsv(p, [
+            {"status": "unclassified:no_candidate_hits", "hit_filter_reason": "min_bitscore"},
+            {"status": "unclassified:no_candidate_hits", "hit_filter_reason": "max_evalue"},
+            {"status": "unclassified:no_candidate_hits", "hit_filter_reason": "min_aln_len"},
+            {"status": "unclassified:no_candidate_hits", "hit_filter_reason": "min_pident"},
+            {"status": "unclassified:no_candidate_hits", "hit_filter_reason": "min_qcov"},
+            {"status": "unclassified:no_candidate_hits", "hit_filter_reason": "min_read_len"},
+            {"status": "unclassified:no_candidate_hits", "hit_filter_reason": "max_read_len"},
+            {"status": "unclassified:no_candidate_hits", "hit_filter_reason": "unknown_taxid"},
+        ])
+        result = hit_filter_reason_breakdown_from_ledger(p)
+        assert result["low_bitscore"] == 1
+        assert result["short_alignment"] == 1
+        assert result["low_identity"] == 1
+        assert result["low_query_coverage"] == 1
+        assert result["read_length"] == 2       # min_read_len + max_read_len both map here
+        assert result["other"] == 2             # max_evalue + unknown_taxid both map here
+        assert result["not_aligned"] == 0        # n_raw==0 is a separate fate, never reaches here
+        assert sum(result.values()) == 8
+
+    def test_only_counts_unclassified_no_hits_fate(self, tmp_path):
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_ledger_tsv(p, [
+            {"status": "assigned", "hit_filter_reason": ""},
+            {"status": "unclassified:no_candidate_hits", "hit_filter_reason": "min_bitscore"},
+        ])
+        result = hit_filter_reason_breakdown_from_ledger(p)
+        assert sum(result.values()) == 1
+
+    def test_all_buckets_present_even_when_empty(self, tmp_path):
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_ledger_tsv(p, [{"status": "assigned", "hit_filter_reason": ""}])
+        result = hit_filter_reason_breakdown_from_ledger(p)
         assert set(result) == set(HIT_FILTER_REASON_BUCKETS)
         assert sum(result.values()) == 0

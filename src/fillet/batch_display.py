@@ -2597,6 +2597,7 @@ def print_batch_summary(
         from .read_fate import (
             read_fate_from_outdir, format_fate_table,
             rank_distribution_from_tsv, hit_filter_reason_breakdown_from_tsv,
+            hit_filter_reason_breakdown_from_ledger, hit_filter_reason_column_present,
             DEFAULT_HIT_FILTER_THRESHOLDS,
         )
 
@@ -2619,6 +2620,11 @@ def print_batch_summary(
         fate_by_sample = {r.sample_id: r for r in read_fate_from_outdir(outdir_p)}
         rank_by_sample: Dict[str, Dict[str, int]] = {}
         reason_by_sample: Dict[str, Dict[str, int]] = {}
+        # True only if every sample that contributed a reason breakdown had the
+        # exact hit_filter_reason column (plan Part 3, Gap B) -- a batch mixing
+        # pre-Phase-2 and post-Phase-2 runs in one outdir keeps the cautious
+        # "(approximate)" label rather than overclaiming precision.
+        _reason_source_exact = True
         for _idx, s in enumerate(samples, start=1):
             lib_id = s["library_id"]
             tsv_path = outdir_p / _DIR_ANALYSES / lib_id / f"{lib_id}.read_assignments.tsv"
@@ -2640,8 +2646,12 @@ def print_batch_summary(
             except Exception:
                 pass
             try:
-                reason_by_sample[lib_id] = hit_filter_reason_breakdown_from_tsv(
-                    tsv_path, thresholds=_thresholds)
+                if hit_filter_reason_column_present(tsv_path):
+                    reason_by_sample[lib_id] = hit_filter_reason_breakdown_from_ledger(tsv_path)
+                else:
+                    reason_by_sample[lib_id] = hit_filter_reason_breakdown_from_tsv(
+                        tsv_path, thresholds=_thresholds)
+                    _reason_source_exact = False
             except Exception:
                 pass
 
@@ -2700,7 +2710,8 @@ def print_batch_summary(
                 print()
 
             if reason_by_sample and any(sum(d.values()) for d in reason_by_sample.values()):
-                print("  Why no-valid-hit reads were excluded  (approximate — best raw hit only)")
+                _reason_header_suffix = "" if _reason_source_exact else "  (approximate — best raw hit only)"
+                print(f"  Why no-valid-hit reads were excluded{_reason_header_suffix}")
                 reason_h = (f"  {'Library':<{id_w2}}  {'NotAlign':>9}  {'LowBitscr':>9}  "
                             f"{'ShortAln':>9}  {'LowIdent':>9}  {'LowQcov':>8}  "
                             f"{'ReadLen':>8}  {'Other':>7}")
