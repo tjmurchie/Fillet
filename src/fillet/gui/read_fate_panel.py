@@ -164,6 +164,17 @@ class ReadFatePanel(QWidget):
         self._export_btn.clicked.connect(self._export_tsv)
         filter_row.addWidget(self._export_btn)
 
+        self._ledger_btn = QPushButton("Open Ledger…")
+        self._ledger_btn.setFixedWidth(100)
+        self._ledger_btn.setToolTip(
+            "Per-read drill-down into this sample's read-fate ledger, keyed on "
+            "ledger_key/read_id. Build one first via --read-ledger on fillet "
+            "metagenome/batch, or `fillet read-fate --rebuild-ledger` for an "
+            "already-completed run."
+        )
+        self._ledger_btn.clicked.connect(self._open_ledger)
+        filter_row.addWidget(self._ledger_btn)
+
         lay.addLayout(filter_row)
 
         # ── Summary strip ─────────────────────────────────────────────────────
@@ -387,3 +398,24 @@ class ReadFatePanel(QWidget):
         except Exception as exc:
             from qtpy.QtWidgets import QMessageBox
             QMessageBox.warning(self, "Export failed", str(exc))
+
+    def _open_ledger(self) -> None:
+        if not self._db_path:
+            return
+        from qtpy.QtWidgets import QMessageBox
+
+        sample_id = self._sample_combo.currentText()
+        if sample_id == "All samples":
+            if len(self._samples) == 1:
+                sample_id = self._samples[0]
+            else:
+                QMessageBox.information(
+                    self, "Select a sample",
+                    "Select a specific sample from the dropdown above to open its "
+                    "read ledger -- the ledger is per-sample, not aggregated."
+                )
+                return
+
+        from .read_ledger_dialog import ReadLedgerDialog
+        dlg = ReadLedgerDialog(self._db_path, sample_id, self)
+        dlg.exec()

@@ -577,6 +577,7 @@ v0.9 output uses a structured folder layout under `{outdir}`:
 | `Analyses/{prefix}/{prefix}.taxon_summary.tsv` | Per-taxon TSV: reads, damage, breadth, posterior, blank fraction, composite authenticity, RPM, quality flags |
 | `Analyses/{prefix}/{prefix}.read_assignments.tsv` | Per-read TSV: assigned taxid, posterior, entropy, damage scores, EM refinement flag |
 | `Analyses/{prefix}/{prefix}.viewer.html` | Standalone HTML viewer (embedded data, no server needed) |
+| `Analyses/{prefix}/{prefix}.read_ledger.csv.gz` | Per-read fate ledger (`--read-ledger compact\|full`): one row per input read, preprocessing → screening → alignment → hit filtering → RELIC-LCA → post-classification, with the exact stage/decision/reason for its outcome. Can also be built after the fact for an already-completed run via `fillet read-fate --rebuild-ledger` — see `FILLET_MANUAL.md` §13.4.1 |
 | `Metadata/` | Batch metadata spreadsheets and plausibility tables |
 | `Benchmarks/` | Benchmark CSV/dashboard (`--benchmark`) + simulation/TAS cross-classifier comparison output |
 | `pipeline_runtime.json` | Machine-readable stage timing and read counts |

@@ -125,6 +125,7 @@
     - 13.2 `fillet plausibility` — Ecological prior generation
     - 13.3 `fillet assembly-candidates` — Assembly readiness assessment
     - 13.4 `fillet read-fate` — Read fate funnel
+        - 13.4.1 Read-fate ledger
     - 13.5 `fillet compress` / `fillet decompress` — Portable archives
     - 13.6 Community Analysis GUI workspace
     - 13.7 `fillet bait-eval` — Hybridization-capture bait panel evaluation
@@ -1427,6 +1428,7 @@ The primary output database. From v0.9 onwards the file is named `{prefix}.fille
 - `read_assignment` — per-read assignments with status codes and payload JSON; the coverage panel's alignment coordinates are read from this table's `payload_json` blob (`best_sstart`/`best_send`), not from a separate table
 - `deconvolution` / `deconvolution_meta` — species-level disambiguation results (Section 9's within-clade deconvolution)
 - `read_fate_summary` — per-sample, per-stage, per-fate read counts (the funnel behind `fillet read-fate`)
+- `read_ledger_manifest` — tier/row-count/sha256/reconciliation metadata for the read-fate ledger (§13.4.1), if one has been built for this sample. `read_ledger` (the full per-read table itself) is only present when `--read-ledger-in-db` was passed.
 - `sample_meta` — per-sample metadata (age_BP, depth_cm, site_name, latitude, longitude)
 - `pipeline_params` — parameters used at each pipeline stage (stage, key, value)
 - `meta` — key/value store: Fillet version and tool-versions JSON
@@ -1464,7 +1466,8 @@ From v0.9, `fillet metagenome` and `fillet batch` place outputs in a standardise
 │   └── SAMPLE_B/
 ├── Analyses/           # per-sample outputs: read_assignments/taxon_summary/
 │   ├── SAMPLE_A/       # filter_removals/plausibility_audit TSVs, viewer html/json,
-│   │   └── ...         # damage/FLD plots, supplementary report, sim/deconv TSVs
+│   │   └── ...         # damage/FLD plots, supplementary report, sim/deconv TSVs,
+│   │                   # read_ledger.csv.gz + read_ledger.manifest.json (§13.4.1)
 │   └── SAMPLE_B/
 ├── Metadata/           # batch CSV, plausibility tables
 └── Benchmarks/         # benchmark CSV/dashboard (--benchmark) + simulation/TAS
@@ -2070,6 +2073,44 @@ fillet export-unassigned MySample.fillet --output novel_reads.tsv
 ```
 
 The read fate view is also available in the GUI under **Analysis → Read Fate**.
+
+#### 13.4.1 Read-fate ledger
+
+The funnel above answers "how many reads had each fate." The ledger answers "what happened to *this specific read*" — one row per input read, spanning preprocessing → screening → alignment → hit filtering → RELIC-LCA → post-classification taxon filters, with a single `final_fate`/`fate_stage`/`decision_maker`/`decision_detail` naming exactly what happened and why. It's built by streaming the assignments file plus the dropped-read populations rather than holding anything in memory, so it scales to full real-sample read counts.
+
+**Building a ledger for a new run**, via `fillet metagenome`/`fillet batch`/`fillet batch-metagenome`:
+
+```bash
+fillet metagenome ... --read-ledger compact
+```
+
+- `--read-ledger {off,compact,full}` (default `off`) — `compact` (~59 columns, no raw alignment evidence) or `full` (adds the verbose tree-walk trace and per-hit evidence JSON — measured ~7x larger gzipped). Turning this on also enables the reads-that-never-aligned population and the preprocessing/screening per-read tracking that population needs, automatically — no separate flags to remember.
+- `--read-ledger-format {csv.gz,tsv.gz,csv,tsv}` (default `csv.gz`) controls compression/delimiter independently of tier.
+- `--read-ledger-in-db` also loads the full ledger into a `read_ledger` table inside the `.fillet` database for GUI random-access drill-down. Off by default — `.fillet` is the shareable/compressible artifact; a multi-GB ledger inside it by default would work against `fillet compress` and collaborators.
+
+The ledger is written to `Analyses/<sample>/{sample}.read_ledger.csv.gz`, alongside a `{sample}.read_ledger.manifest.json` recording the tier, row count, sha256, and a reconciliation block confirming every input read appears exactly once. The manifest is always mirrored into the `.fillet` database's `read_ledger_manifest` table (§10.4), independent of `--read-ledger-in-db`.
+
+**Building a ledger for a run that's already finished**, without re-running the pipeline:
+
+```bash
+fillet read-fate results/MySample --rebuild-ledger
+fillet read-fate results/MySample --sample MySample --rebuild-ledger --ledger-tier full
+```
+
+`PATH` here must be the batch/metagenome output directory (not a `.fillet` file), since a rebuild reads preprocessing/screening intermediates from `RunData/` in addition to `Analyses/`. Omit `--sample` to rebuild every sample found under `Libraries/*.fillet`; a per-sample failure is reported individually rather than aborting the rest of the batch.
+
+`--rebuild-ledger` works even for runs made *before* `--read-ledger` existed:
+
+- Adapter-remnant and dedup drops are recovered via `reconstruct_preprocess_drops()`, which co-iterates the surviving `trimmed.fasta` → `adapter-checked.fasta` → `dedup.fasta` intermediates in `RunData/<sample>/preprocessing/` — recovering read ID and sequence, but not the richer live-tracked detail (adapter pattern/offset/mismatches, `duplicate_of`), which isn't derivable after the fact.
+- The zero-alignment population always closes regardless of tracking history — it's computed purely as "present in `dedup.fasta`, absent from `read_assignments.tsv`," with no dependency on the MAF file at all.
+- If a run already has the real per-read tracking files (`track_read_fate` was on, but a ledger simply wasn't built at the time), those are used directly in preference to reconstruction — reconstruction only fills in whichever category, if any, still lacks a real file. This is why there's no separate "rebuild from scratch" vs. "export from an already-tracked run" flag: `--rebuild-ledger` is the same code path either way.
+- `origin_tsv_path`/kraken per-read files have no retroactive-recovery path at all (no raw per-read screening/preprocessing-origin file was ever written for a pre-tracking run) — those columns degrade to blank, same as any other missing input.
+
+`--ledger-tier {compact,full}` / `--ledger-format {csv.gz,tsv.gz,csv,tsv}` on `--rebuild-ledger` mirror the live `--read-ledger`/`--read-ledger-format` flags above.
+
+**Reading the ledger**: `final_fate` is the single column to filter or group by for "what happened to my reads." `fate_stage` (one of `preprocess_trim`, `preprocess_adapter_remnant`, `preprocess_dedup`, `alignment`, `hit_filter`, `relic_lca`, `post_filter`, `passed`) and `decision_maker` (the specific function/predicate responsible — e.g. `RelicLCAClassifier._hit_passes:min_bitscore`, `em_coherence_lift`, `_apply_rank_cap`) narrow down *where* and *why*. `ledger_key` is a per-row-unique identifier (`read_id` plus an occurrence counter, since a read ID can legitimately repeat across combined populations) — this is the drill-down key the GUI uses (below).
+
+The ledger view is also available in the GUI under **Analysis → Read Fate → Open ledger…**, once one has been built for the sample (live `--read-ledger` or `--rebuild-ledger`).
 
 ---
 

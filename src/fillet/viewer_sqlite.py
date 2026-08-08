@@ -2672,6 +2672,9 @@ def write_read_ledger(
         con.execute(
             "CREATE INDEX IF NOT EXISTS idx_read_ledger_sample ON read_ledger(sample_id)"
         )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_read_ledger_read_id ON read_ledger(read_id)"
+        )
         con.execute("DELETE FROM read_ledger WHERE sample_id=?", (sample_id,))
         col_list_sql = ", ".join(f'"{c}"' for c in field_list)
         placeholders = ", ".join("?" for _ in field_list)
