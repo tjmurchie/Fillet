@@ -1,6 +1,6 @@
 # Fillet Installation Guide
 
-**Package**: `fillet` v0.10.0 (see `pyproject.toml`)  
+**Package**: `fillet` v0.10.1 (see `pyproject.toml`)  
 **Python**: 3.10+ (3.11 recommended)  
 **Platforms**: 64-bit Linux, macOS (Linux strongly recommended for full tool support)
 

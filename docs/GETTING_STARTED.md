@@ -3,7 +3,7 @@
 **For**: new users  
 **Goal**: get you from raw FASTQ to classified results and a working GUI session  
 **Depth**: practical how-to, not theory — see [FILLET_MANUAL.md](../FILLET_MANUAL.md) for algorithm details  
-**Version**: 0.10.0
+**Version**: 0.10.1
 
 ---
 
@@ -111,7 +111,7 @@ samtools --version
 
 ```bash
 conda activate fillet
-fillet --version          # should print: Fillet 0.10.0
+fillet --version          # should print: Fillet 0.10.1
 fillet gui --help         # should not raise ImportError
 ```
 

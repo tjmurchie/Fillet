@@ -4,6 +4,13 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-08-08
+
+### Fixed
+
+- **Simulation scoring silently dropped reads with colliding read IDs.** Gargammel/ART generates identical read-ID strings for multiple physically distinct reads whenever simulated depth is high relative to reference diversity (e.g. one Yukon `garg_up` read ID covered 9 genuinely different sequences) — `score_reads()`'s ground-truth and called-taxid loaders both built plain `{read_id: value}` dicts, silently collapsing colliding reads to a single last-write-wins survivor. Measured up to 92.6% of a scenario's true simulated population never scored as anything, worst for low-diversity/high-depth scenarios; `read_assignments.tsv` itself was never at fault. Fixed by scoring every row of `read_assignments.tsv` independently (new `score_simulation_from_read_rows()`/`score_dedup_dropped_as_tn()`/`resolve_accession_set()` in `simulation.py`), resolving each row's own true taxon from that row's own read ID rather than through a collapsing dict — colliding IDs always share the same embedded accession by construction, so no cross-file read-order assumption is needed (confirmed unsafe: 41.6% adjacent-position inversion between `dedup.fasta` and `read_assignments.tsv`, since LAST's parallel chunking reorders reads). Wired into both `fillet score-simulation` and the inline `--simulation` pipeline hook. Also fixes a related SQLite-persistence bug where `simulation_truth.read_key` had no per-row index and would have re-collapsed the now-row-preserved data on write.
+- **GUI: Simulation-truth legend swatch frozen to a hardcoded color.** `ColorLegendPanel` hardcoded its "not a simulated taxon"/"no reads" swatch as a literal hex string instead of reading the live `C_BORDER` color object that `_metric_color()` actually paints those nodes with — under a non-default theme or custom border color, the tree recolored correctly while this one legend swatch stayed pinned to the old default. Invisible under the default theme, which is why it went unnoticed. The core simulation-mode coloring/ancestor-rollup logic itself was independently re-verified correct against all 7 real Yukon `.fillet` files.
+
 ## [0.10.0] — 2026-08-08
 
 Two months of work since the 0.9.0 beta: the read-fate ledger (per-read pipeline
