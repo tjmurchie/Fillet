@@ -41,17 +41,17 @@ C_RED     = QColor("#e03838")   # logo red (Amanita mushroom cap)
 C_PURPLE  = QColor("#20c0b0")   # logo teal (right DNA strand / teal fish)
 
 # --simulation "colour by simulation truth" mode -- a dedicated palette, not
-# reusing the logo colours above (Tyler, 2026-07-13: fresh palette, not tied
-# to the existing tier system). Ordered best-to-worst; TP_exact/TP_conservative/
+# reusing the logo colours above (a fresh palette, not tied to the existing
+# tier system). Ordered best-to-worst; TP_exact/TP_conservative/
 # pTP/near_TP are all "good" (green family, near_TP a distinct lime/yellow-green
 # so it doesn't read as identical to a real ancestor call), TN is a separate
 # "good, but a different kind of good" grey-green, unclassified reuses the
 # existing C_DIM ("no evidence" grey) since it means the same thing here.
 SIM_TP_EXACT       = QColor("#2ecc71")   # bright green -- exact species match
 # A slightly less saturated green than TP_EXACT but still clearly "the bright
-# TP-family green" (2026-07-15, Tyler: "basically treated as an exact TP but
-# its own category") -- true taxon is below species rank (subspecies/strain),
-# call correctly stops at the parent species; distinct from PTP's darker,
+# TP-family green" -- basically treated as an exact TP but kept as its own
+# category: true taxon is below species rank (subspecies/strain), call
+# correctly stops at the parent species; distinct from PTP's darker,
 # more muted green (a genuinely coarser/worse ancestor call).
 SIM_TP_CONSERVATIVE = QColor("#5fd48a")
 SIM_PTP          = QColor("#4a7a5a")   # desaturated/darker green -- correct ancestor call
@@ -2881,8 +2881,13 @@ class ColorLegendPanel(QWidget):
                     f'<td style="color:{FG}; font-size:8pt; white-space:nowrap;">{label}</td>'
                     f'</tr>'
                 )
+            # C_BORDER.name(), not a hardcoded hex literal -- _metric_color()'s
+            # "simulation" branch paints an un-simulated node with the live
+            # C_BORDER singleton, which apply_theme()/the Colours dialog mutate
+            # in place for non-default themes/custom borders. A literal here
+            # would silently stop matching the tree the moment either changes.
             mode_rows.append(
-                f'<tr>{self._swatch_td("#2c3a4a")}'
+                f'<tr>{self._swatch_td(C_BORDER.name())}'
                 f'<td style="color:{DIM}; font-size:8pt; white-space:nowrap;">'
                 f'Not a simulated taxon</td></tr>'
             )
@@ -2903,8 +2908,10 @@ class ColorLegendPanel(QWidget):
                     f'<td style="color:{FG}; font-size:8pt; white-space:nowrap;">{label}</td>'
                     f'</tr>'
                 )
+            # Same live-singleton reasoning as the "simulation" branch above --
+            # _metric_color() paints a zero-read node with C_BORDER itself.
             mode_rows.append(
-                f'<tr>{self._swatch_td("#2c3a4a")}'
+                f'<tr>{self._swatch_td(C_BORDER.name())}'
                 f'<td style="color:{DIM}; font-size:8pt; white-space:nowrap;">No reads</td></tr>'
             )
         else:  # "tier" (default) and any unrecognised mode fall back to the tier key

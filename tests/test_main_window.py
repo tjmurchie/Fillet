@@ -843,6 +843,46 @@ class TestColorLegendPanelSwatchesActuallyRender:
             assert "display:inline-block" not in html, f"mode={mode} regressed to unsupported swatch markup"
 
 
+class TestColorLegendPanelBorderSwatchTracksLiveTheme:
+    """Audit finding: the "simulation" mode's "Not a simulated taxon" row and
+    every _THRESHOLD_LEGENDS mode's "No reads" row hardcoded the swatch colour
+    as the literal "#2c3a4a" instead of reading the live C_BORDER singleton --
+    the same value _metric_color() actually paints those nodes with on the
+    tree. C_BORDER is mutated in place by apply_theme() (theme switch) and by
+    the Colours dialog (custom border colour), so under any non-default theme
+    the tree correctly recoloured itself while this one legend swatch stayed
+    frozen on the Dark Navy default, silently going stale."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_theme(self):
+        from fillet.gui.main_window import apply_theme
+        apply_theme("Dark Navy")
+        yield
+        apply_theme("Dark Navy")
+
+    def test_simulation_not_simulated_swatch_tracks_theme_change(self):
+        from fillet.gui.main_window import apply_theme, C_BORDER
+        panel = ColorLegendPanel()
+        panel.set_color_mode("simulation")
+        assert f'bgcolor="{C_BORDER.name()}"' in panel._text.toHtml()
+
+        apply_theme("Dark Graphite")  # C_BORDER -> "#4a4a4a", distinct from Dark Navy's "#2c3a4a"
+        panel.set_color_mode("tier")     # force a re-render (set_color_mode no-ops on same mode)
+        panel.set_color_mode("simulation")
+        html = panel._text.toHtml()
+        assert f'bgcolor="{C_BORDER.name()}"' in html
+        assert 'bgcolor="#2c3a4a"' not in html
+
+    def test_threshold_no_reads_swatch_tracks_theme_change(self):
+        from fillet.gui.main_window import apply_theme, C_BORDER
+        panel = ColorLegendPanel()
+        apply_theme("Dark Graphite")
+        panel.set_color_mode("damage")
+        html = panel._text.toHtml()
+        assert f'bgcolor="{C_BORDER.name()}"' in html
+        assert 'bgcolor="#2c3a4a"' not in html
+
+
 class TestColorLegendPanelNodeBadgesSection:
     """2026-07-24 bug (user report: small colored dots on tree nodes --
     "a little turquoise dot, a little purple dot, and a blue and black
