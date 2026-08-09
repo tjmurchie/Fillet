@@ -30,7 +30,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .io import open_text
 from .taxonomy import AmbiguousNameError, Taxonomy
@@ -491,23 +491,36 @@ def resolve_accessions_via_manifest(
     return resolved
 
 
-def _ground_truth_from_read_accessions(
-    read_accessions: Dict[str, str],
+def resolve_accession_set(
+    accessions: Set[str],
     nt_accession_index_path: Optional[str | Path],
     min_resolution_fraction: float,
     source_desc: str,
     manifest_path: Optional[str | Path] = None,
     taxonomy: Optional[Taxonomy] = None,
 ) -> Dict[str, str]:
-    """Shared resolve + fail-loud-check step for both ground-truth builders below.
+    """Resolve a bare set of reference accessions to taxids, with the same
+    fail-loud checks ``_ground_truth_from_read_accessions`` has always done
+    (that function is now a thin wrapper around this one).
+
+    Extracted as its own accession-set-first entry point so that BOTH the
+    original ``{read_id: accession}``-dict-based ground-truth builders below
+    AND the row-preserving path (:func:`score_simulation_from_read_rows`,
+    which only ever needs "which taxid does THIS accession resolve to", never
+    a read_id-keyed dict) share one resolution/fail-loud/min-resolution-
+    fraction implementation rather than each maintaining its own copy.
 
     Tries the NT accession index first (fast, exact match for still-current
     accessions), then resolves any remaining unresolved accessions via a
     ground-truth manifest if one is supplied, and checks the resolution
     threshold against the union of both. At least one of
     *nt_accession_index_path*/*manifest_path* must be given.
+
+    Raises ``ValueError`` if *accessions* is empty, if neither resolution
+    source is given, or if fewer than *min_resolution_fraction* of
+    *accessions* resolve.
     """
-    if not read_accessions:
+    if not accessions:
         raise ValueError(
             f"{source_desc}: no read headers matched the ART/gargammel simulated-read "
             f"header convention ('<accession>:<strand>:<start>:<end>:.../<mate>') — "
@@ -519,29 +532,59 @@ def _ground_truth_from_read_accessions(
             f"least one of an NT accession index or a ground-truth manifest."
         )
 
-    unique_accessions = set(read_accessions.values())
     acc_to_taxid: Dict[str, str] = {}
     sources_tried: List[str] = []
     if nt_accession_index_path:
-        acc_to_taxid.update(resolve_accessions_to_taxid(unique_accessions, nt_accession_index_path))
+        acc_to_taxid.update(resolve_accessions_to_taxid(accessions, nt_accession_index_path))
         sources_tried.append(f"NT index ({nt_accession_index_path})")
     if manifest_path:
-        remaining = unique_accessions - set(acc_to_taxid)
+        remaining = accessions - set(acc_to_taxid)
         if remaining:
             manifest = load_ground_truth_manifest(manifest_path)
             acc_to_taxid.update(resolve_accessions_via_manifest(remaining, manifest, taxonomy))
         sources_tried.append(f"manifest ({manifest_path})")
 
-    resolved_fraction = len(acc_to_taxid) / len(unique_accessions)
+    resolved_fraction = len(acc_to_taxid) / len(accessions)
     if resolved_fraction < min_resolution_fraction:
         raise ValueError(
-            f"{source_desc}: only {len(acc_to_taxid)}/{len(unique_accessions)} "
+            f"{source_desc}: only {len(acc_to_taxid)}/{len(accessions)} "
             f"({resolved_fraction:.0%}) of read-header accessions resolved to a taxid "
             f"via {' + '.join(sources_tried)} — refusing to build ground truth from a "
             f"mostly-unresolved accession set. Check the accession index/manifest is "
             f"current and covers these references."
         )
+    return acc_to_taxid
 
+
+def _ground_truth_from_read_accessions(
+    read_accessions: Dict[str, str],
+    nt_accession_index_path: Optional[str | Path],
+    min_resolution_fraction: float,
+    source_desc: str,
+    manifest_path: Optional[str | Path] = None,
+    taxonomy: Optional[Taxonomy] = None,
+) -> Dict[str, str]:
+    """Shared resolve + fail-loud-check step for both ground-truth builders below.
+
+    NOTE: this collapses to (at most) one ground-truth entry per DISTINCT
+    ``read_id`` key, by construction of the ``{read_id: accession}`` dict
+    *read_accessions* itself -- fine for the dict-based builders below (a
+    read_id's true taxon is fully determined by its embedded accession alone,
+    so no information is lost collapsing accession lookups), but NOT safe to
+    reuse for scoring directly: high-read-depth ART/gargammel simulations can
+    legitimately emit the SAME read_id string for many distinct physical
+    reads (independently-resampled sequencing errors at the same simulated
+    fragment position), and building a ``{read_id: called_taxid}`` dict
+    elsewhere from such data collapses those reads too, silently dropping
+    every physical read but one from scoring. See
+    :func:`score_simulation_from_read_rows` for the row-preserving
+    alternative that never builds a read_id-keyed dict at all.
+    """
+    unique_accessions = set(read_accessions.values())
+    acc_to_taxid = resolve_accession_set(
+        unique_accessions, nt_accession_index_path, min_resolution_fraction, source_desc,
+        manifest_path=manifest_path, taxonomy=taxonomy,
+    )
     return {
         read_id: acc_to_taxid[acc]
         for read_id, acc in read_accessions.items()
@@ -621,6 +664,28 @@ def build_ground_truth_from_read_ids(
     )
 
 
+def iter_dedup_dropped_ids(path: str | Path) -> Iterator[str]:
+    """Stream read IDs from a ``{prefix}.dedup_dropped.txt`` file, one per
+    line, IN FILE ORDER, without deduplicating.
+
+    Companion to :func:`load_dedup_dropped_ids` (which collapses the same
+    file into a ``Set[str]``, fine for a pure membership test but not for
+    counting): if two distinct physical reads legitimately share the same
+    ART/gargammel-collided read_id (see :func:`parse_accession_from_read_id`'s
+    module docstring) and BOTH happen to be dropped as PCR duplicates, each
+    occurrence is still its own true-negative read and must be counted
+    separately -- see :func:`score_dedup_dropped_as_tn`.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"dedup-dropped-reads file not found: {path}")
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                yield line
+
+
 def load_dedup_dropped_ids(path: str | Path) -> Set[str]:
     """Load the set of read IDs dropped during PCR-duplicate removal.
 
@@ -630,12 +695,13 @@ def load_dedup_dropped_ids(path: str | Path) -> Set[str]:
     for). Used by ``--simulation`` to grade these reads as true negatives
     (correctly-recognized duplicates) rather than lumping them in with
     genuinely lost reads -- see :class:`SimCategory`'s ``TN`` member.
+
+    Collapses to one entry per distinct ID -- fine for the membership test
+    ``score_reads()`` uses it for, but see :func:`iter_dedup_dropped_ids`/
+    :func:`score_dedup_dropped_as_tn` if you need every dropped occurrence
+    counted rather than just checking set membership.
     """
-    path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(f"dedup-dropped-reads file not found: {path}")
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        return {line.strip() for line in fh if line.strip()}
+    return set(iter_dedup_dropped_ids(path))
 
 
 # ── Per-read categorization / scoring ───────────────────────────────────────
@@ -788,6 +854,20 @@ def score_reads(
     classification is instead scored ``TN`` when its read_id is in that set --
     a correctly-recognized PCR duplicate, not a lost read. Omit it (the
     default) to get the original UNCLASSIFIED-only behavior.
+
+    CAVEAT: both *ground_truth* and *called_taxids* are ``{read_id: ...}``
+    dicts, so this function can only ever score (at most) one read per
+    DISTINCT read_id string -- correct for real (non-simulated) data, where
+    read_id is unique per read, but high-read-depth ART/gargammel simulations
+    can legitimately emit the same read_id for many distinct physical reads
+    (see :func:`parse_accession_from_read_id`'s module docstring), and any
+    dict built from such data upstream has already silently collapsed those
+    duplicates before this function ever sees them. `fillet score-simulation`
+    and the inline ``--simulation`` pipeline hook use
+    :func:`score_simulation_from_read_rows` instead, which never builds a
+    read_id-keyed dict and so scores every physical read. This function
+    remains correct and is kept for real (non-colliding) data and for the
+    unit tests that exercise categorize_call/aggregation in isolation.
     """
     scores: List[ReadScore] = []
     for read_id, true_taxid in ground_truth.items():
@@ -808,6 +888,26 @@ def score_reads(
     return scores
 
 
+def iter_read_assignment_pairs(tsv_path: str | Path) -> Iterator[Tuple[str, Optional[str]]]:
+    """Stream ``(read_id, assigned_taxid)`` once per ROW of a Fillet
+    ``*.read_assignments.tsv``, in file order, without deduplicating.
+
+    Companion to :func:`load_called_taxids_from_read_assignments` (which
+    collapses the same file into a ``{read_id: assigned_taxid}`` dict): use
+    this when multiple physical reads may legitimately share a read_id (see
+    :func:`parse_accession_from_read_id`'s module docstring) and every row
+    needs to be seen, e.g. :func:`score_simulation_from_read_rows`. O(1)
+    memory -- suitable for tens-of-millions-of-row files.
+    """
+    tsv_path = Path(tsv_path)
+    if not tsv_path.exists():
+        raise FileNotFoundError(f"read_assignments.tsv not found: {tsv_path}")
+    with open(tsv_path, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            yield row["read_id"], (row.get("assigned_taxid") or None)
+
+
 def load_called_taxids_from_read_assignments(tsv_path: str | Path) -> Dict[str, Optional[str]]:
     """Load ``{read_id: assigned_taxid}`` from a Fillet ``*.read_assignments.tsv``.
 
@@ -815,16 +915,12 @@ def load_called_taxids_from_read_assignments(tsv_path: str | Path) -> Dict[str, 
     ``write_tsv`` in metagenome.py) -- columns are the ``ReadAssignment``
     dataclass field names, so the assigned-taxid column is ``assigned_taxid``,
     not ``taxid``.
+
+    Collapses to (at most) one entry per distinct read_id -- see
+    :func:`iter_read_assignment_pairs` if the file may contain more than one
+    physical read under the same read_id and every row needs to be scored.
     """
-    tsv_path = Path(tsv_path)
-    if not tsv_path.exists():
-        raise FileNotFoundError(f"read_assignments.tsv not found: {tsv_path}")
-    out: Dict[str, Optional[str]] = {}
-    with open(tsv_path, newline="", encoding="utf-8") as fh:
-        reader = csv.DictReader(fh, delimiter="\t")
-        for row in reader:
-            out[row["read_id"]] = row.get("assigned_taxid") or None
-    return out
+    return dict(iter_read_assignment_pairs(tsv_path))
 
 
 def load_called_taxids_from_fillet_db(
@@ -838,6 +934,13 @@ def load_called_taxids_from_fillet_db(
     A ``.fillet`` file may be a raw SQLite file or a Phase-B zip container
     (see ``viewer_sqlite.py``) -- handled the same way ``cmd_export_unassigned``
     already does, via ``_detect_fillet_fmt``/``_extract_db_from_zip``.
+
+    Collapses to (at most) one entry per distinct read_id -- see
+    :func:`iter_fillet_db_read_pairs` if the ``read_assignment`` table may
+    contain more than one physical read under the same read_id (possible for
+    high-read-depth ART/gargammel simulations, see
+    :func:`parse_accession_from_read_id`'s module docstring) and every row
+    needs to be scored.
     """
     import sqlite3
 
@@ -871,6 +974,41 @@ def load_called_taxids_from_fillet_db(
     return out
 
 
+def iter_fillet_db_read_pairs(
+    sqlite_path: str | Path,
+    sample_id: Optional[str] = None,
+) -> Iterator[Tuple[str, Optional[str]]]:
+    """Stream ``(read_id, assigned_taxid)`` once per ROW of an ALREADY-
+    resolved raw SQLite ``.fillet`` file's ``read_assignment`` table.
+
+    Unlike :func:`load_called_taxids_from_fillet_db`, *sqlite_path* must
+    already be a plain SQLite file, NOT a zip-container ``.fillet`` -- a
+    caller holding a zip container should extract it once via
+    ``viewer_sqlite._extract_db_from_zip`` and pass the extracted path here.
+    This is deliberate: a row-preserving 2-pass scorer (see
+    :func:`score_simulation_from_read_rows`) needs to iterate this twice,
+    and re-extracting a zip container on every pass would be wasteful I/O
+    for no benefit -- extract once, stream many times.
+
+    Does not deduplicate by read_id -- see
+    :func:`load_called_taxids_from_fillet_db` if a collapsed random-access
+    dict is what's actually wanted.
+    """
+    import sqlite3
+
+    sql = "SELECT read_id, assigned_taxid FROM read_assignment"
+    params: List[str] = []
+    if sample_id is not None:
+        sql += " WHERE sample_id = ?"
+        params.append(sample_id)
+    con = sqlite3.connect(str(sqlite_path))
+    try:
+        for read_id, assigned_taxid in con.execute(sql, params):
+            yield read_id, (assigned_taxid or None)
+    finally:
+        con.close()
+
+
 # ── Orchestration ────────────────────────────────────────────────────────────
 
 @dataclass
@@ -879,6 +1017,14 @@ class SimulationScoringResult:
     taxon_summaries: Dict[str, TaxonSimSummary]
     n_ground_truth_reads: int
     n_scored_reads: int
+    # Collision-magnitude diagnostics -- only meaningfully populated by the
+    # row-preserving path (score_simulation_from_read_rows()); left at their
+    # defaults (0) for the original dict-based score_simulation(), which
+    # never sees more than one row per distinct read_id to begin with (any
+    # collision already happened silently, upstream, before it was called).
+    n_rows: int = 0
+    n_distinct_read_ids: int = 0
+    n_duplicate_id_rows: int = 0
 
 
 def score_simulation(
@@ -887,9 +1033,18 @@ def score_simulation(
     taxonomy: Taxonomy,
     dedup_dropped_ids: Optional[Set[str]] = None,
 ) -> SimulationScoringResult:
-    """The single entry point both the standalone ``fillet score-simulation``
-    command and the inline ``--simulation`` pipeline hook call: score every
-    ground-truth read and roll the scores up per true taxon.
+    """Score every ground-truth read and roll the scores up per true taxon,
+    from a pair of already-built ``{read_id: ...}`` dicts.
+
+    NOT used by `fillet score-simulation`/the inline ``--simulation`` pipeline
+    hook as of the read-ID-collision fix -- both real dicts collapse (at
+    most) one entry per distinct read_id, which silently drops every extra
+    physical read sharing an ID under high-read-depth ART/gargammel
+    simulation (see :func:`score_reads`'s docstring). Those two real callers
+    now use :func:`score_simulation_from_read_rows` instead. This function
+    remains correct for real (non-colliding) read_ids and is kept for the
+    unit-test suite and any future caller building small, known-non-colliding
+    dicts directly.
 
     See :func:`score_reads` for *dedup_dropped_ids* (true-negative accounting).
     """
@@ -900,6 +1055,178 @@ def score_simulation(
         taxon_summaries=taxon_summaries,
         n_ground_truth_reads=len(ground_truth),
         n_scored_reads=len(scores),
+    )
+
+
+def score_dedup_dropped_as_tn(
+    dropped_id_provider: Callable[[], Iterator[str]],
+    taxonomy: Taxonomy,
+    nt_accession_index_path: Optional[str | Path] = None,
+    min_resolution_fraction: float = 0.5,
+    manifest_path: Optional[str | Path] = None,
+    source_desc: str = "dedup-dropped reads",
+) -> Tuple[List[ReadScore], int, int]:
+    """Score reads dropped during PCR-duplicate removal as ``TN`` (correctly-
+    recognized duplicates, not lost reads) -- the row-preserving analogue of
+    resolving ``load_dedup_dropped_ids()`` into ground truth and letting
+    :func:`score_reads` grade it as ``TN``.
+
+    These reads never reach ``read_assignments.tsv`` at all (dropped before
+    classification ever ran), so they have no ``called_taxid`` to speak of --
+    every resolved read is graded ``TN`` outright, with the same all-zero
+    ``lineage_recall``/``lineage_divergence``/``tas`` triple
+    ``categorize_call(true_taxid, None, taxonomy)`` would have produced (its
+    first branch returns immediately on ``called_taxid is None``, before ever
+    looking at *true_taxid*, so there is no taxonomy-existence check to
+    replicate here either).
+
+    *dropped_id_provider* is a zero-argument callable returning a FRESH
+    iterator of read IDs each time it's called (e.g.
+    ``lambda: iter_dedup_dropped_ids(path)``) -- called twice, once to
+    collect the accession set, once to build scores, so the whole dropped-ID
+    population never needs to be held in memory at once. Every occurrence of
+    a given ID is scored as its own read (not collapsed), matching
+    :func:`score_simulation_from_read_rows`'s row-preserving contract.
+
+    Returns ``(scores, n_rows, n_distinct_ids)``. Raises ``ValueError``/
+    ``FileNotFoundError`` the same way :func:`resolve_accession_set` does
+    (empty/unresolvable accession set, no resolution source, missing file) --
+    callers decide for themselves whether that should abort the whole run or
+    just skip true-negative accounting (existing callers differ on this; see
+    ``cli.py``'s two ``--simulation`` entry points).
+    """
+    accessions: Set[str] = set()
+    seen_ids: Set[str] = set()
+    n_rows = 0
+    for read_id in dropped_id_provider():
+        n_rows += 1
+        seen_ids.add(read_id)
+        acc = parse_accession_from_read_id(read_id)
+        if acc:
+            accessions.add(acc)
+    n_distinct = len(seen_ids)
+
+    acc_to_taxid = resolve_accession_set(
+        accessions, nt_accession_index_path, min_resolution_fraction, source_desc,
+        manifest_path=manifest_path, taxonomy=taxonomy,
+    )
+
+    scores: List[ReadScore] = []
+    for read_id in dropped_id_provider():
+        acc = parse_accession_from_read_id(read_id)
+        true_taxid = acc_to_taxid.get(acc) if acc else None
+        if true_taxid is None:
+            continue
+        scores.append(ReadScore(
+            read_id=read_id, true_taxid=true_taxid, called_taxid=None,
+            category=SimCategory.TN, lineage_recall=0.0, lineage_divergence=0.0, tas=0.0,
+        ))
+    return scores, n_rows, n_distinct
+
+
+def score_simulation_from_read_rows(
+    pairs_provider: Callable[[], Iterator[Tuple[str, Optional[str]]]],
+    taxonomy: Taxonomy,
+    nt_accession_index_path: Optional[str | Path] = None,
+    min_resolution_fraction: float = 0.5,
+    manifest_path: Optional[str | Path] = None,
+    source_desc: str = "read rows",
+    extra_scores: Optional[Sequence[ReadScore]] = None,
+) -> SimulationScoringResult:
+    """Score every ROW of a real classification output directly, without
+    ever building a ``{read_id: ...}`` dict for ground truth or for called
+    taxids -- the fix for high-read-depth ART/gargammel simulations, where
+    the SAME read_id string is legitimately emitted for many distinct
+    physical reads (independently-resampled sequencing errors at the same
+    simulated fragment position; confirmed on real Phase 13 Yukon data: one
+    read_id appeared 9 times in the deduplicated FASTA, all 9 genuinely
+    different sequences). :func:`score_simulation`/:func:`score_reads` build
+    exactly such dicts and silently keep only one representative read per
+    colliding ID -- on ``garg_up`` (single organism, highest read depth
+    relative to genome size) that collapsed 86,016 physical reads down to
+    32,741 distinct IDs, an ~62% silent undercount of every category
+    (TP/FP/unclassified alike), not just an error-rate distortion.
+
+    This works instead because every read sharing a given ID string shares
+    the identical embedded source accession BY CONSTRUCTION (the ID literally
+    starts with the accession -- see :func:`parse_accession_from_read_id`),
+    so there is no need to disambiguate which physical read owns which
+    ground truth: resolve accession -> taxid ONCE (a small map, one entry per
+    DISTINCT accession, not per read), then apply it to every row
+    independently. Each row already carries its own call
+    (``assigned_taxid``) right next to its own read_id -- nothing to
+    mis-pair, and no assumption that two independently-generated files (e.g.
+    a query FASTA and a MAF alignment) share the same row order, which does
+    NOT hold in this codebase (RELIC-LCA/LAST's parallel chunking reorders
+    reads relative to the original FASTA -- see the read-fate ledger work).
+
+    *pairs_provider* is a zero-argument callable returning a FRESH iterator
+    of ``(read_id, assigned_taxid)`` pairs each time it's called (e.g.
+    ``lambda: iter_read_assignment_pairs(tsv_path)`` or
+    ``lambda: iter_fillet_db_read_pairs(sqlite_path, sample_id)``) -- called
+    exactly twice (once to collect the accession set, once to score), so the
+    full row population never needs to be held in memory at once even for
+    tens-of-millions-of-row inputs. For an already-in-memory sequence (e.g.
+    the inline ``--simulation`` pipeline hook's own ``assignments`` list),
+    a trivial generator expression works fine as the provider -- iterating an
+    in-memory list twice is cheap.
+
+    A row whose read_id doesn't match the ART/gargammel accession convention,
+    or whose accession doesn't resolve to a taxid, is excluded from
+    ``.scores`` entirely -- same "no known truth, don't score it" contract
+    :func:`_ground_truth_from_read_accessions` has always had, not a new
+    filter.
+
+    *extra_scores*, if given, is appended to the main population before
+    per-taxon aggregation -- used to fold in dedup-dropped-as-TN scores from
+    :func:`score_dedup_dropped_as_tn` so both populations land in the same
+    :class:`SimulationScoringResult`/:class:`TaxonSimSummary` rollup.
+
+    The returned result's ``n_rows``/``n_distinct_read_ids``/
+    ``n_duplicate_id_rows`` make the collision magnitude visible (never
+    silent) -- ``n_duplicate_id_rows`` counts ROWS beyond the first for each
+    read_id, not the number of colliding read_id groups.
+    """
+    accessions: Set[str] = set()
+    seen_ids: Set[str] = set()
+    n_rows = 0
+    for read_id, _called in pairs_provider():
+        n_rows += 1
+        seen_ids.add(read_id)
+        acc = parse_accession_from_read_id(read_id)
+        if acc:
+            accessions.add(acc)
+    n_distinct_ids = len(seen_ids)
+
+    acc_to_taxid = resolve_accession_set(
+        accessions, nt_accession_index_path, min_resolution_fraction, source_desc,
+        manifest_path=manifest_path, taxonomy=taxonomy,
+    )
+
+    scores: List[ReadScore] = []
+    for read_id, called_taxid in pairs_provider():
+        acc = parse_accession_from_read_id(read_id)
+        true_taxid = acc_to_taxid.get(acc) if acc else None
+        if true_taxid is None:
+            continue
+        category, recall, divergence, tas = categorize_call(true_taxid, called_taxid, taxonomy)
+        scores.append(ReadScore(
+            read_id=read_id, true_taxid=true_taxid, called_taxid=called_taxid,
+            category=category, lineage_recall=recall, lineage_divergence=divergence, tas=tas,
+        ))
+
+    if extra_scores:
+        scores.extend(extra_scores)
+
+    taxon_summaries = summarize_by_true_taxon(scores, taxonomy)
+    return SimulationScoringResult(
+        scores=scores,
+        taxon_summaries=taxon_summaries,
+        n_ground_truth_reads=len(scores),
+        n_scored_reads=len(scores),
+        n_rows=n_rows,
+        n_distinct_read_ids=n_distinct_ids,
+        n_duplicate_id_rows=max(n_rows - n_distinct_ids, 0),
     )
 
 

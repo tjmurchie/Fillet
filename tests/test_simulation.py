@@ -20,6 +20,9 @@ from fillet.simulation import (
     build_ground_truth_from_read_ids,
     build_ground_truth_from_reads,
     categorize_call,
+    iter_dedup_dropped_ids,
+    iter_fillet_db_read_pairs,
+    iter_read_assignment_pairs,
     iter_read_ids,
     load_called_taxids_from_fillet_db,
     load_called_taxids_from_read_assignments,
@@ -28,10 +31,13 @@ from fillet.simulation import (
     parse_accession_from_read_id,
     parse_simulation_metadata_file,
     read_scores_to_rows,
+    resolve_accession_set,
     resolve_accessions_to_taxid,
     resolve_accessions_via_manifest,
+    score_dedup_dropped_as_tn,
     score_reads,
     score_simulation,
+    score_simulation_from_read_rows,
     simulation_metadata_to_rows,
     summarize_by_true_taxon,
     taxon_summaries_to_rows,
@@ -1175,3 +1181,336 @@ class TestSimulationMetadataToRows:
     def test_unrecognized_key_uses_key_as_label(self):
         rows = simulation_metadata_to_rows({"my_custom_field": "value"})
         assert rows[0]["label"] == "my_custom_field"
+
+
+# ── Read-ID-collision fix: row-preserving scoring ───────────────────────────
+#
+# High-read-depth ART/gargammel simulations can legitimately emit the SAME
+# read_id for many distinct physical reads (independently-resampled
+# sequencing errors at the same simulated fragment position). The dict-based
+# path above (build_ground_truth_from_read_ids -> {read_id: ...} ->
+# score_reads/score_simulation) silently collapses all but one such read at
+# the ground-truth-dict-building step; everything below tests the
+# row-preserving replacement that never builds a read_id-keyed dict.
+
+def _write_gz_index(tmp_path, rows, name="idx.tsv.gz"):
+    p = tmp_path / name
+    with gzip.open(p, "wt") as fh:
+        for row in rows:
+            fh.write("\t".join(row) + "\n")
+    return p
+
+
+class TestResolveAccessionSet:
+    """The accession-set-first entry point extracted out of
+    _ground_truth_from_read_accessions -- both the original dict-based
+    builders and the new row-preserving path share this one implementation."""
+
+    def test_resolves_via_index(self, tmp_path):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", "111", "10", "a"), ("NC_2.1", "222", "10", "b")])
+        result = resolve_accession_set({"NC_1.1", "NC_2.1"}, idx, 0.5, "test")
+        assert result == {"NC_1.1": "111", "NC_2.1": "222"}
+
+    def test_empty_accession_set_raises(self, tmp_path):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", "111", "10", "a")])
+        with pytest.raises(ValueError, match="no read headers matched"):
+            resolve_accession_set(set(), idx, 0.5, "test")
+
+    def test_below_threshold_raises(self, tmp_path):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", "111", "10", "a")])
+        with pytest.raises(ValueError, match="refusing to build ground truth"):
+            resolve_accession_set({"NC_1.1", "NC_2.1", "NC_3.1"}, idx, 0.5, "test")
+
+    def test_no_source_supplied_raises(self):
+        with pytest.raises(ValueError, match="no ground-truth resolution source"):
+            resolve_accession_set({"NC_1.1"}, None, 0.5, "test")
+
+
+class TestIterReadAssignmentPairs:
+    def test_streams_rows_in_order_without_collapsing_duplicates(self, tmp_path):
+        p = tmp_path / "sample.read_assignments.tsv"
+        p.write_text(
+            "read_id\tsample_id\tassigned_taxid\tstatus\n"
+            "r1\ts\t111\tassigned\n"
+            "r1\ts\t222\tassigned\n"
+            "r2\ts\t0\tunclassified_no_hits\n"
+        )
+        pairs = list(iter_read_assignment_pairs(p))
+        # Same read_id (r1) appears TWICE, each with its OWN called taxid --
+        # a dict built from this would keep only the last ("222"). "0" (an
+        # explicit rejected/no-confident-call taxid) is a truthy string, so
+        # it round-trips as "0", not None -- only a genuinely empty column
+        # value becomes None (see load_called_taxids_from_read_assignments's
+        # own `... or None` convention, unchanged here).
+        assert pairs == [("r1", "111"), ("r1", "222"), ("r2", "0")]
+
+    def test_missing_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            list(iter_read_assignment_pairs(tmp_path / "nope.tsv"))
+
+    def test_matches_dict_loader_when_no_collisions(self, tmp_path):
+        p = tmp_path / "sample.read_assignments.tsv"
+        p.write_text("read_id\tassigned_taxid\nr1\t111\nr2\t0\n")
+        assert dict(iter_read_assignment_pairs(p)) == load_called_taxids_from_read_assignments(p)
+
+
+class TestIterFilletDbReadPairs:
+    def _make_db(self, tmp_path, rows):
+        p = tmp_path / "run.fillet"
+        con = sqlite3.connect(p)
+        con.execute(
+            "CREATE TABLE read_assignment(read_key TEXT PRIMARY KEY, read_id TEXT, "
+            "sample_id TEXT, assigned_taxid TEXT, payload_json TEXT NOT NULL)"
+        )
+        for i, (read_id, sample_id, assigned_taxid) in enumerate(rows):
+            con.execute(
+                "INSERT INTO read_assignment VALUES (?, ?, ?, ?, '{}')",
+                (f"key{i}", read_id, sample_id, assigned_taxid),
+            )
+        con.commit()
+        con.close()
+        return p
+
+    def test_streams_all_rows_including_colliding_ids(self, tmp_path):
+        db = self._make_db(tmp_path, [("r1", "s1", "111"), ("r1", "s1", "222"), ("r2", "s1", "0")])
+        pairs = list(iter_fillet_db_read_pairs(db))
+        assert pairs == [("r1", "111"), ("r1", "222"), ("r2", "0")]
+
+    def test_filters_by_sample_id(self, tmp_path):
+        db = self._make_db(tmp_path, [("r1", "s1", "111"), ("r2", "s2", "222")])
+        pairs = list(iter_fillet_db_read_pairs(db, sample_id="s1"))
+        assert pairs == [("r1", "111")]
+
+
+class TestIterDedupDroppedIds:
+    def test_streams_duplicate_ids_without_collapsing(self, tmp_path):
+        p = tmp_path / "sample.dedup_dropped.txt"
+        p.write_text("r1\nr1\nr2\n")
+        assert list(iter_dedup_dropped_ids(p)) == ["r1", "r1", "r2"]
+
+    def test_skips_blank_lines_and_strips_whitespace(self, tmp_path):
+        p = tmp_path / "sample.dedup_dropped.txt"
+        p.write_text("  r1  \n\nr2\n\n")
+        assert list(iter_dedup_dropped_ids(p)) == ["r1", "r2"]
+
+    def test_missing_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            list(iter_dedup_dropped_ids(tmp_path / "nope.txt"))
+
+    def test_load_dedup_dropped_ids_still_collapses_to_a_set(self, tmp_path):
+        # load_dedup_dropped_ids() is now implemented in terms of
+        # iter_dedup_dropped_ids() -- confirm its own (unchanged) contract
+        # still holds: a plain deduplicated set for membership tests.
+        p = tmp_path / "sample.dedup_dropped.txt"
+        p.write_text("r1\nr1\nr2\n")
+        assert load_dedup_dropped_ids(p) == {"r1", "r2"}
+
+
+class TestScoreSimulationFromReadRows:
+    """The fix itself: score every ROW of a real classification output
+    directly, so N physical reads sharing one read_id all get scored, not
+    just whichever one survives a {read_id: ...} dict collapse."""
+
+    def test_colliding_read_id_scores_every_row_independently(self, tmp_path, taxonomy):
+        # 3 PHYSICAL reads all sharing read_id "r1" (same simulated fragment
+        # position, independently-resampled sequencing errors) but with
+        # THREE DIFFERENT classification outcomes -- the exact real-world
+        # shape confirmed on Phase 13 Yukon's garg_up scenario.
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+
+        def pairs():
+            return iter([
+                ("NC_1.1:+:1:2:a/1", TRUE),        # TP_exact
+                ("NC_1.1:+:1:2:a/1", "100003"),     # sister species -> NEAR_TP
+                ("NC_1.1:+:1:2:a/1", "100040"),     # different phylum -> FP_severe
+            ])
+
+        result = score_simulation_from_read_rows(pairs, taxonomy, idx)
+        assert len(result.scores) == 3
+        assert result.n_scored_reads == 3
+        cats = [s.category for s in result.scores]
+        assert cats == [SimCategory.TP_EXACT, SimCategory.NEAR_TP, SimCategory.FP_SEVERE]
+        # All 3 rolled up under the one true taxon -- this is the number that
+        # was silently undercounted (to 1) by the old dict-based path.
+        assert result.taxon_summaries[TRUE].n_simulated == 3
+
+    def test_contrasts_with_old_dict_based_undercount(self, tmp_path, taxonomy):
+        """Direct side-by-side proof of the bug and the fix on the SAME data:
+        the dict-based path (score_simulation) silently keeps only the LAST
+        of 3 colliding rows; the row-preserving path keeps all 3."""
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        rows = [
+            ("NC_1.1:+:1:2:a/1", TRUE),
+            ("NC_1.1:+:1:2:a/1", "100003"),
+            ("NC_1.1:+:1:2:a/1", "100040"),
+        ]
+
+        # Old (buggy) path: both ground truth and called-taxid dicts collapse
+        # the 3 colliding rows down to 1 (the read_id's last-seen taxid).
+        ground_truth = build_ground_truth_from_read_ids((rid for rid, _ in rows), idx)
+        called = dict(rows)
+        old_result = score_simulation(ground_truth, called, taxonomy)
+        assert old_result.n_scored_reads == 1
+
+        # New (fixed) path: all 3 physical reads scored.
+        new_result = score_simulation_from_read_rows(lambda: iter(rows), taxonomy, idx)
+        assert new_result.n_scored_reads == 3
+
+    def test_non_colliding_case_matches_old_dict_based_result(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a"), ("NC_2.1", "100011", "10", "b")])
+        rows = [("NC_1.1:+:1:2:a/1", TRUE), ("NC_2.1:+:1:2:b/1", "100011")]
+
+        ground_truth = build_ground_truth_from_read_ids((rid for rid, _ in rows), idx)
+        called = dict(rows)
+        old_result = score_simulation(ground_truth, called, taxonomy)
+
+        new_result = score_simulation_from_read_rows(lambda: iter(rows), taxonomy, idx)
+
+        assert new_result.n_scored_reads == old_result.n_scored_reads == 2
+        old_cats = {s.read_id: s.category for s in old_result.scores}
+        new_cats = {s.read_id: s.category for s in new_result.scores}
+        assert old_cats == new_cats
+
+    def test_unresolvable_accession_rows_excluded_not_scored(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        rows = [("NC_1.1:+:1:2:a/1", TRUE), ("NC_UNKNOWN.1:+:1:2:b/1", TRUE)]
+        result = score_simulation_from_read_rows(
+            lambda: iter(rows), taxonomy, idx, min_resolution_fraction=0.1,
+        )
+        assert {s.read_id for s in result.scores} == {"NC_1.1:+:1:2:a/1"}
+
+    def test_low_resolution_fraction_raises_before_scoring(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        rows = [
+            ("NC_1.1:+:1:2:a/1", TRUE),
+            ("NC_2.1:+:1:2:b/1", TRUE),
+            ("NC_3.1:+:1:2:c/1", TRUE),
+        ]
+        with pytest.raises(ValueError, match="refusing to build ground truth"):
+            score_simulation_from_read_rows(
+                lambda: iter(rows), taxonomy, idx, min_resolution_fraction=0.9,
+            )
+
+    def test_extra_scores_folded_into_result(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        rows = [("NC_1.1:+:1:2:a/1", TRUE)]
+        from fillet.simulation import ReadScore
+        extra = [ReadScore(
+            read_id="dropped/1", true_taxid=TRUE, called_taxid=None,
+            category=SimCategory.TN, lineage_recall=0.0, lineage_divergence=0.0, tas=0.0,
+        )]
+        result = score_simulation_from_read_rows(lambda: iter(rows), taxonomy, idx, extra_scores=extra)
+        assert result.n_scored_reads == 2
+        assert result.taxon_summaries[TRUE].n_TN == 1
+        assert result.taxon_summaries[TRUE].n_TP_exact == 1
+
+    def test_collision_diagnostics_are_populated(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        rows = [
+            ("NC_1.1:+:1:2:a/1", TRUE),
+            ("NC_1.1:+:1:2:a/1", TRUE),
+            ("NC_1.1:+:1:2:a/1", TRUE),
+            ("NC_1.1:+:3:4:b/1", TRUE),
+        ]
+        result = score_simulation_from_read_rows(lambda: iter(rows), taxonomy, idx)
+        assert result.n_rows == 4
+        assert result.n_distinct_read_ids == 2
+        assert result.n_duplicate_id_rows == 2
+
+    def test_no_collisions_gives_zero_duplicate_rows(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        rows = [("NC_1.1:+:1:2:a/1", TRUE), ("NC_1.1:+:3:4:b/1", TRUE)]
+        result = score_simulation_from_read_rows(lambda: iter(rows), taxonomy, idx)
+        assert result.n_rows == 2
+        assert result.n_distinct_read_ids == 2
+        assert result.n_duplicate_id_rows == 0
+
+    def test_manifest_path_supported(self, tmp_path, taxonomy):
+        manifest = tmp_path / "manifest.csv"
+        manifest.write_text(f"accession,taxid\nJBB01.1,{TRUE}\n", encoding="utf-8")
+        rows = [("JBB01.1:+:1:2:a/1", TRUE)]
+        result = score_simulation_from_read_rows(
+            lambda: iter(rows), taxonomy, nt_accession_index_path=None, manifest_path=manifest,
+        )
+        assert result.n_scored_reads == 1
+        assert result.scores[0].category == SimCategory.TP_EXACT
+
+
+class TestScoreDedupDroppedAsTn:
+    """Row-preserving analogue of the ground-truth-dict + score_reads(TN)
+    path, for reads dropped before classification (PCR duplicates)."""
+
+    def test_each_dropped_row_scored_as_tn_independently(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        # Same dropped read_id appearing twice -- two distinct physical reads
+        # both happened to be recognized as PCR duplicates.
+        dropped = ["NC_1.1:+:1:2:a/1", "NC_1.1:+:1:2:a/1", "NC_1.1:+:5:6:b/1"]
+        scores, n_rows, n_distinct = score_dedup_dropped_as_tn(lambda: iter(dropped), taxonomy, idx)
+        assert n_rows == 3
+        assert n_distinct == 2
+        assert len(scores) == 3
+        assert all(s.category == SimCategory.TN for s in scores)
+        assert all(s.true_taxid == TRUE for s in scores)
+        assert all(s.called_taxid is None for s in scores)
+
+    def test_unresolvable_dropped_id_excluded(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        dropped = ["NC_1.1:+:1:2:a/1", "NC_UNKNOWN.1:+:1:2:b/1"]
+        scores, _n_rows, _n_distinct = score_dedup_dropped_as_tn(
+            lambda: iter(dropped), taxonomy, idx, min_resolution_fraction=0.1,
+        )
+        assert [s.read_id for s in scores] == ["NC_1.1:+:1:2:a/1"]
+
+    def test_low_resolution_fraction_raises(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        dropped = ["NC_1.1:+:1:2:a/1", "NC_2.1:+:1:2:b/1", "NC_3.1:+:1:2:c/1"]
+        with pytest.raises(ValueError, match="refusing to build ground truth"):
+            score_dedup_dropped_as_tn(lambda: iter(dropped), taxonomy, idx, min_resolution_fraction=0.9)
+
+    def test_missing_file_propagates_via_iter_dedup_dropped_ids(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        missing = tmp_path / "nope.txt"
+        with pytest.raises(FileNotFoundError):
+            score_dedup_dropped_as_tn(lambda: iter_dedup_dropped_ids(missing), taxonomy, idx)
+
+
+class TestEndToEndCollisionRecoveryFromRealFile:
+    """A tiny synthetic read_assignments.tsv on disk, shaped like the real
+    bug (one read_id shared by several physical reads with different calls),
+    proving the row-preserving path recovers reads the dict-based path
+    silently dropped -- the actual regression this fix closes."""
+
+    def test_tsv_with_colliding_ids_fully_recovered(self, tmp_path, taxonomy):
+        ra_tsv = tmp_path / "sample.read_assignments.tsv"
+        ra_tsv.write_text(
+            "read_id\tsample_id\tassigned_taxid\tstatus\n"
+            f"NC_1.1:+:1:2:a/1\ts\t{TRUE}\tassigned\n"
+            f"NC_1.1:+:1:2:a/1\ts\t{TRUE}\tassigned\n"
+            f"NC_1.1:+:1:2:a/1\ts\t100003\tassigned\n"
+            f"NC_1.1:+:1:2:a/1\ts\t0\tunclassified_no_hits\n"
+            f"NC_1.1:+:1:2:a/1\ts\t100040\tassigned\n"
+        )
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+
+        # Old path: collapses to the LAST row's call only.
+        old_ground_truth = build_ground_truth_from_read_ids(
+            load_called_taxids_from_read_assignments(ra_tsv).keys(), idx,
+        )
+        old_called = load_called_taxids_from_read_assignments(ra_tsv)
+        old_result = score_simulation(old_ground_truth, old_called, taxonomy)
+        assert old_result.n_scored_reads == 1
+
+        # New path: every one of the 5 physical rows is scored.
+        new_result = score_simulation_from_read_rows(
+            lambda: iter_read_assignment_pairs(ra_tsv), taxonomy, idx,
+        )
+        assert new_result.n_scored_reads == 5
+        assert new_result.n_rows == 5
+        assert new_result.n_distinct_read_ids == 1
+        assert new_result.n_duplicate_id_rows == 4
+        summary = new_result.taxon_summaries[TRUE]
+        assert summary.n_simulated == 5
+        assert summary.n_TP_exact == 2
+        assert summary.n_near_TP == 1
+        assert summary.n_unclassified == 1
+        assert summary.n_FP_severe == 1

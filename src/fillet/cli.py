@@ -2311,15 +2311,26 @@ def _run_inline_simulation_scoring(
         return None
 
     from .simulation import (
-        build_ground_truth_from_read_ids, load_dedup_dropped_ids, read_scores_to_rows,
-        score_simulation, taxon_summaries_to_rows,
+        iter_dedup_dropped_ids, read_scores_to_rows, score_dedup_dropped_as_tn,
+        score_simulation_from_read_rows, summarize_by_true_taxon, taxon_summaries_to_rows,
     )
     min_resolution_fraction = getattr(args, "sim_min_resolution_fraction", 0.5)
+
+    # Row-preserving scoring straight off the in-memory `assignments` list --
+    # NOT via a {read_id: ...} dict (see score_simulation_from_read_rows's
+    # docstring): high-read-depth ART/gargammel simulations can legitimately
+    # emit the same read_id for many distinct physical reads, and a dict
+    # built from `assignments` here would silently keep only one of them.
+    # `assignments` is already fully in memory, so iterating it twice (once
+    # to resolve accessions, once to score) costs nothing extra.
+    def _assignment_pairs():
+        return ((a.read_id, (a.assigned_taxid or None)) for a in assignments)
+
     try:
-        ground_truth = build_ground_truth_from_read_ids(
-            (a.read_id for a in assignments), sim_nt_index,
+        sim_result = score_simulation_from_read_rows(
+            _assignment_pairs, tax, sim_nt_index,
             min_resolution_fraction=min_resolution_fraction,
-            manifest_path=sim_manifest, taxonomy=tax,
+            manifest_path=sim_manifest, source_desc=f"{args.prefix} read assignments",
         )
     except ValueError as e:
         print(f"[Fillet] WARNING: --simulation scoring skipped for {args.prefix}: {e}",
@@ -2327,30 +2338,29 @@ def _run_inline_simulation_scoring(
         return None
 
     # True-negative accounting: reads dropped as PCR duplicates never reach
-    # `assignments` at all, so they're invisible to the ground truth built
-    # above. Extend it with their own true taxa (resolved the same way, from
-    # their own read IDs -- no raw-FASTQ re-read needed) and mark them TN
-    # rather than counting them as lost. Best-effort: a missing/unreadable
-    # dedup-dropped file just means no TN accounting this run, not a failure.
-    dedup_dropped_ids = None
+    # `assignments` at all, so they're invisible to the scoring above. Score
+    # them (row-preserving, same principle as the main population -- the
+    # dedup-dropped file can itself contain the same read_id more than once)
+    # and fold the results in as TN rather than counting them as lost.
+    # Best-effort: a missing/unreadable dedup-dropped file just means no TN
+    # accounting this run, not a failure.
     sim_dedup_dropped_path = getattr(args, "sim_dedup_dropped_path", None)
     if sim_dedup_dropped_path:
         try:
-            dedup_dropped_ids = load_dedup_dropped_ids(sim_dedup_dropped_path)
-            dropped_ground_truth = build_ground_truth_from_read_ids(
-                dedup_dropped_ids, sim_nt_index,
-                min_resolution_fraction=min_resolution_fraction,
-                manifest_path=sim_manifest, taxonomy=tax,
+            tn_scores, _n_dropped_rows, _n_dropped_distinct = score_dedup_dropped_as_tn(
+                lambda: iter_dedup_dropped_ids(sim_dedup_dropped_path), tax,
+                sim_nt_index, min_resolution_fraction=min_resolution_fraction,
+                manifest_path=sim_manifest,
             )
-            ground_truth.update(dropped_ground_truth)
+            if tn_scores:
+                sim_result.scores.extend(tn_scores)
+                sim_result.taxon_summaries = summarize_by_true_taxon(sim_result.scores, tax)
+                sim_result.n_scored_reads = len(sim_result.scores)
         except (FileNotFoundError, ValueError) as e:
             print(f"[Fillet] WARNING: --simulation could not incorporate dedup-dropped "
                   f"reads for {args.prefix} (continuing without true-negative "
                   f"accounting): {e}", file=sys.stderr)
-            dedup_dropped_ids = None
 
-    called_taxids = {a.read_id: (a.assigned_taxid or None) for a in assignments}
-    sim_result = score_simulation(ground_truth, called_taxids, tax, dedup_dropped_ids=dedup_dropped_ids)
     sim_reads_path = outdir / f"{args.prefix}.simulation_reads.tsv"
     sim_summary_path = outdir / f"{args.prefix}.simulation_summary.tsv"
     read_rows = read_scores_to_rows(sim_result.scores)
@@ -2364,6 +2374,14 @@ def _run_inline_simulation_scoring(
                "divergence", "mean_tas"])
     print(f"[Fillet] Wrote: {sim_reads_path} ({sim_result.n_scored_reads} reads)")
     print(f"[Fillet] Wrote: {sim_summary_path} ({len(sim_result.taxon_summaries)} simulated taxa)")
+    if sim_result.n_duplicate_id_rows:
+        print(
+            f"[Fillet] Note: {args.prefix}: {sim_result.n_rows} simulated read(s), "
+            f"{sim_result.n_distinct_read_ids} distinct read ID(s) -- "
+            f"{sim_result.n_duplicate_id_rows} duplicate-ID row(s) scored individually "
+            f"rather than collapsed (expected for high-read-depth ART/gargammel "
+            f"simulation against a small reference set).",
+        )
 
     # Phase F: optional descriptive context (damage/fragment-length params,
     # age, free-form notes) -- purely informational, never fed back into the
@@ -4211,11 +4229,11 @@ def cmd_supplementary_report(args: argparse.Namespace) -> int:
 def cmd_score_simulation(args: argparse.Namespace) -> int:
     """Grade an existing run's classification calls against ART/gargammel simulation ground truth."""
     from .simulation import (
-        build_ground_truth_from_read_ids, load_called_taxids_from_fillet_db,
-        load_called_taxids_from_read_assignments, load_dedup_dropped_ids,
-        read_scores_to_rows, score_simulation, taxon_summaries_to_rows,
+        iter_dedup_dropped_ids, iter_fillet_db_read_pairs, iter_read_assignment_pairs,
+        read_scores_to_rows, score_dedup_dropped_as_tn, score_simulation_from_read_rows,
+        summarize_by_true_taxon, taxon_summaries_to_rows,
     )
-    from .viewer_sqlite import _detect_fillet_fmt
+    from .viewer_sqlite import _detect_fillet_fmt, _extract_db_from_zip
 
     input_path = Path(args.input)
     if not input_path.exists():
@@ -4229,91 +4247,141 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
     with open(input_path, "rb") as fh:
         magic = fh.read(16)
     is_fillet_db = _detect_fillet_fmt(input_path) == "zip" or magic[:6] == b"SQLite"
-    if is_fillet_db:
-        called_taxids = load_called_taxids_from_fillet_db(input_path, sample_id=args.sample)
-    else:
-        called_taxids = load_called_taxids_from_read_assignments(input_path)
 
-    if not called_taxids:
-        sample_note = f" for sample {args.sample!r}" if args.sample else ""
-        print(f"Error: no read assignments found in {input_path}{sample_note}.", file=sys.stderr)
-        return 1
-
-    sim_manifest = getattr(args, "sim_manifest", None)
-    if not args.sim_nt_index and not sim_manifest:
-        print("Error: at least one of --nt-index or --manifest is required.", file=sys.stderr)
-        return 1
-
-    # Loaded before ground-truth resolution so it can be passed in for the
-    # manifest's species-name fallback tier.
-    taxonomy = _load_tax(args)
-
+    # Row-preserving scoring (score_simulation_from_read_rows) reads its
+    # source TWICE via a zero-arg provider (once to resolve accessions, once
+    # to score) rather than collapsing it into a {read_id: ...} dict first --
+    # see that function's docstring for why the dict approach silently drops
+    # reads under high-read-depth ART/gargammel simulation. A zip-container
+    # .fillet is extracted ONCE here (re-extracting per pass would be
+    # wasteful I/O) and cleaned up in the `finally` below.
+    zip_cleanup: Optional[Any] = None
     try:
-        ground_truth = build_ground_truth_from_read_ids(
-            called_taxids.keys(), args.sim_nt_index,
-            min_resolution_fraction=args.sim_min_resolution_fraction,
-            manifest_path=sim_manifest, taxonomy=taxonomy,
-        )
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
+        if is_fillet_db:
+            sqlite_path = str(input_path)
+            if _detect_fillet_fmt(input_path) == "zip":
+                sqlite_path, zip_cleanup = _extract_db_from_zip(str(input_path))
+            sample_id = args.sample
 
-    # Optional true-negative accounting: reads dropped as PCR duplicates never
-    # reach `called_taxids` at all, so they're invisible to the ground truth
-    # built above unless explicitly supplied here.
-    dedup_dropped_ids = None
-    dedup_dropped_path = getattr(args, "sim_dedup_dropped_file", None)
-    if dedup_dropped_path:
+            def pairs_provider(_sqlite_path=sqlite_path, _sample_id=sample_id):
+                return iter_fillet_db_read_pairs(_sqlite_path, _sample_id)
+        else:
+            def pairs_provider(_input_path=input_path):
+                return iter_read_assignment_pairs(_input_path)
+
+        if next(pairs_provider(), None) is None:
+            sample_note = f" for sample {args.sample!r}" if args.sample else ""
+            print(f"Error: no read assignments found in {input_path}{sample_note}.", file=sys.stderr)
+            return 1
+
+        sim_manifest = getattr(args, "sim_manifest", None)
+        if not args.sim_nt_index and not sim_manifest:
+            print("Error: at least one of --nt-index or --manifest is required.", file=sys.stderr)
+            return 1
+
+        # Loaded before ground-truth resolution so it can be passed in for the
+        # manifest's species-name fallback tier.
+        taxonomy = _load_tax(args)
+
         try:
-            dedup_dropped_ids = load_dedup_dropped_ids(dedup_dropped_path)
-            ground_truth.update(build_ground_truth_from_read_ids(
-                dedup_dropped_ids, args.sim_nt_index,
+            result = score_simulation_from_read_rows(
+                pairs_provider, taxonomy, args.sim_nt_index,
                 min_resolution_fraction=args.sim_min_resolution_fraction,
-                manifest_path=sim_manifest, taxonomy=taxonomy,
-            ))
-        except (FileNotFoundError, ValueError) as e:
-            print(f"Error: --dedup-dropped-file: {e}", file=sys.stderr)
+                manifest_path=sim_manifest, source_desc=str(input_path),
+            )
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
             return 1
 
-    result = score_simulation(ground_truth, called_taxids, taxonomy, dedup_dropped_ids=dedup_dropped_ids)
+        # Optional true-negative accounting: reads dropped as PCR duplicates
+        # never reach the read_assignment population above, so they're
+        # invisible to the scoring above unless explicitly supplied here.
+        dedup_dropped_path = getattr(args, "sim_dedup_dropped_file", None)
+        if dedup_dropped_path:
+            try:
+                tn_scores, _n_dropped_rows, _n_dropped_distinct = score_dedup_dropped_as_tn(
+                    lambda: iter_dedup_dropped_ids(dedup_dropped_path), taxonomy,
+                    args.sim_nt_index, min_resolution_fraction=args.sim_min_resolution_fraction,
+                    manifest_path=sim_manifest,
+                )
+                if tn_scores:
+                    result.scores.extend(tn_scores)
+                    result.taxon_summaries = summarize_by_true_taxon(result.scores, taxonomy)
+                    result.n_scored_reads = len(result.scores)
+            except (FileNotFoundError, ValueError) as e:
+                print(f"Error: --dedup-dropped-file: {e}", file=sys.stderr)
+                return 1
 
-    out_prefix = Path(args.output) if getattr(args, "output", None) else input_path.with_suffix("")
-    reads_fields = ["read_id", "true_taxid", "called_taxid", "category",
-                     "lineage_recall", "lineage_divergence", "tas"]
-    summary_fields = ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
-                       "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
-                       "divergence", "mean_tas"]
-    reads_path = Path(f"{out_prefix}.simulation_reads.tsv")
-    summary_path = Path(f"{out_prefix}.simulation_summary.tsv")
-    read_rows = read_scores_to_rows(result.scores)
-    taxon_rows = taxon_summaries_to_rows(result.taxon_summaries)
-    write_tsv(reads_path, read_rows, reads_fields)
-    write_tsv(summary_path, taxon_rows, summary_fields)
+        out_prefix = Path(args.output) if getattr(args, "output", None) else input_path.with_suffix("")
+        reads_fields = ["read_id", "true_taxid", "called_taxid", "category",
+                         "lineage_recall", "lineage_divergence", "tas"]
+        summary_fields = ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
+                           "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
+                           "divergence", "mean_tas"]
+        reads_path = Path(f"{out_prefix}.simulation_reads.tsv")
+        summary_path = Path(f"{out_prefix}.simulation_summary.tsv")
+        read_rows = read_scores_to_rows(result.scores)
+        taxon_rows = taxon_summaries_to_rows(result.taxon_summaries)
+        write_tsv(reads_path, read_rows, reads_fields)
+        write_tsv(summary_path, taxon_rows, summary_fields)
 
-    print(f"[Fillet] Wrote: {reads_path} ({result.n_scored_reads} reads)")
-    print(f"[Fillet] Wrote: {summary_path} ({len(result.taxon_summaries)} simulated taxa)")
+        print(f"[Fillet] Wrote: {reads_path} ({result.n_scored_reads} reads)")
+        print(f"[Fillet] Wrote: {summary_path} ({len(result.taxon_summaries)} simulated taxa)")
+        if result.n_duplicate_id_rows:
+            print(
+                f"[Fillet] Note: {result.n_rows} read row(s), {result.n_distinct_read_ids} "
+                f"distinct read ID(s) -- {result.n_duplicate_id_rows} duplicate-ID row(s) "
+                f"scored individually rather than collapsed (expected for high-read-depth "
+                f"ART/gargammel simulation against a small reference set)."
+            )
 
-    # Phase F: optional descriptive context (damage/fragment-length params,
-    # age, free-form notes) -- purely informational, never fed into scoring.
-    sim_metadata: Dict[str, str] = {}
-    sim_metadata_file = getattr(args, "sim_metadata_file", None)
-    if sim_metadata_file:
-        from .simulation import parse_simulation_metadata_file, simulation_metadata_to_rows
-        try:
-            sim_metadata = parse_simulation_metadata_file(sim_metadata_file)
-            metadata_path = Path(f"{out_prefix}.simulation_metadata.tsv")
-            write_tsv(metadata_path, simulation_metadata_to_rows(sim_metadata),
-                      ["key", "label", "value"])
-            print(f"[Fillet] Wrote: {metadata_path} ({len(sim_metadata)} field(s))")
-        except (FileNotFoundError, ValueError) as e:
-            print(f"Error: --simulation-metadata: {e}", file=sys.stderr)
-            return 1
+        # Phase F: optional descriptive context (damage/fragment-length params,
+        # age, free-form notes) -- purely informational, never fed into scoring.
+        sim_metadata: Dict[str, str] = {}
+        sim_metadata_file = getattr(args, "sim_metadata_file", None)
+        if sim_metadata_file:
+            from .simulation import parse_simulation_metadata_file, simulation_metadata_to_rows
+            try:
+                sim_metadata = parse_simulation_metadata_file(sim_metadata_file)
+                metadata_path = Path(f"{out_prefix}.simulation_metadata.tsv")
+                write_tsv(metadata_path, simulation_metadata_to_rows(sim_metadata),
+                          ["key", "label", "value"])
+                print(f"[Fillet] Wrote: {metadata_path} ({len(sim_metadata)} field(s))")
+            except (FileNotFoundError, ValueError) as e:
+                print(f"Error: --simulation-metadata: {e}", file=sys.stderr)
+                return 1
 
+        return _persist_score_simulation_results(
+            input_path, is_fillet_db, args, read_rows, taxon_rows, sim_metadata, taxonomy,
+        )
+    finally:
+        if zip_cleanup is not None:
+            zip_cleanup()
+
+
+def _persist_score_simulation_results(
+    input_path: Path,
+    is_fillet_db: bool,
+    args: argparse.Namespace,
+    read_rows: List[Dict],
+    taxon_rows: List[Dict],
+    sim_metadata: Dict[str, str],
+    taxonomy: "Taxonomy",
+) -> int:
+    """The tail end of ``cmd_score_simulation``: persist results into the
+    ORIGINAL ``input_path`` (not any zip-extracted temp copy --
+    ``write_simulation_results_to_db`` only supports a raw SQLite file in
+    place, matching its own long-standing documented limitation for a
+    zip-container ``.fillet``; unchanged by the read-ID-collision fix).
+    Split out only so ``cmd_score_simulation`` can wrap the scoring/zip-
+    extraction lifetime in one `try/finally` without this whole tail sharing
+    that indentation level.
+    """
     # Also persist into the .fillet database itself (Phase D), not just sidecar
     # TSVs, so the GUI can query results without re-parsing anything -- only
     # when the input WAS a .fillet file and --sample unambiguously scopes every
     # row to one sample_id (an unfiltered multi-sample DB has no per-read
-    # sample attribution left in `called_taxids` to key the DB rows on).
+    # sample attribution left in `read_rows` to key the DB rows on).
     if is_fillet_db and args.sample:
         from .viewer_sqlite import write_simulation_results_to_db
         try:

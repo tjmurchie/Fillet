@@ -753,6 +753,35 @@ class TestWriteViewerSqliteWithSimulationRows:
         db = ViewerDB(db_path)
         assert db.has_simulation_data() is False
 
+    def test_colliding_read_ids_all_persist_not_collapsed(self, tmp_path):
+        """simulation_truth's read_key used to be bare f"{sample_id}::{read_id}"
+        -- for high-read-depth ART/gargammel simulation, simulation.py's
+        row-preserving scoring path (score_simulation_from_read_rows) can
+        legitimately hand back several read_rows sharing one read_id, and
+        INSERT OR REPLACE against that non-unique key would silently collapse
+        them back down to one row at the SQLite-persistence step, right after
+        simulation.py's own scoring already stopped losing them. read_key now
+        includes the row's own positional index so every row survives."""
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        read_rows = [
+            _sim_read_row("r1", "2", "2"),
+            _sim_read_row("r1", "2", "0", category="unclassified", recall=0.0, tas=0.0),
+            _sim_read_row("r1", "2", "3", category="FP_severe", recall=0.1, tas=-0.5),
+        ]
+        taxon_rows = [_sim_taxon_row("2", n_simulated=3, n_TP_exact=1, n_unclassified=1,
+                                      n_FP_severe=1, recall=2 / 3)]
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1", simulation_read_rows=read_rows, simulation_taxon_rows=taxon_rows,
+        )
+        db = ViewerDB(db_path)
+        reads = db.simulation_reads()
+        assert len(reads) == 3
+        assert db.simulation_reads_count() == 3
+        cats = sorted(r["category"] for r in reads)
+        assert cats == ["FP_severe", "TP_exact", "unclassified"]
+
 
 class TestSimulationSummaryFiltersAndAggregation:
     def _db_with_two_samples(self, tmp_path):

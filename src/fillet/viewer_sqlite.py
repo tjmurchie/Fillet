@@ -162,6 +162,17 @@ def _write_simulation_tables(
     callers) -- a no-op if both row lists are empty/None.
     """
     if read_rows:
+        # read_key includes the row's own positional index (enumerate), NOT
+        # just f"{sample_id}::{read_id}" -- high-read-depth ART/gargammel
+        # simulations can legitimately produce many `read_rows` entries that
+        # share the same read_id (see simulation.py's
+        # score_simulation_from_read_rows docstring); since read_key is this
+        # table's PRIMARY KEY, an index-free key would silently collapse
+        # those rows back down to one via INSERT OR REPLACE, reintroducing
+        # the exact undercount the row-preserving scoring path exists to fix,
+        # just at the SQLite-persistence step instead of at scoring time.
+        # Matches the same "append an index" pattern write_viewer_sqlite()'s
+        # own read_assignment table already uses for its read_key.
         cur.executemany(
             """INSERT OR REPLACE INTO simulation_truth
             (read_key, read_id, sample_id, true_taxid, called_taxid, category,
@@ -169,11 +180,11 @@ def _write_simulation_tables(
             VALUES(?,?,?,?,?,?,?,?,?)""",
             [
                 (
-                    f"{sample_id}::{r['read_id']}", r["read_id"], sample_id,
+                    f"{sample_id}::{r['read_id']}::{i}", r["read_id"], sample_id,
                     r["true_taxid"], r["called_taxid"], r["category"],
                     float(r["lineage_recall"]), float(r["lineage_divergence"]), float(r["tas"]),
                 )
-                for r in read_rows
+                for i, r in enumerate(read_rows, start=1)
             ],
         )
     if taxon_rows:
