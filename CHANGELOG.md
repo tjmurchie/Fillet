@@ -4,6 +4,18 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-08-08
+
+Two months of work since the 0.9.0 beta: the read-fate ledger (per-read pipeline
+history, closing a previously-invisible zero-alignment population measured at
+10-22% of preprocessed reads on real data), graduated + per-sample ecological
+plausibility with a bundled offline palaeo-occurrence database, `fillet bait-eval`
+for hybridization-capture panel design, several real reference-database
+construction fixes (RefKing tiering leaks, organelle "partial genome"
+exclusion), the v0.9 output-layout reorganization, and a large round of GUI
+fixes (Simulation/FP Explorer, Community Analysis tab, damage/coverage panels).
+See below for the full itemized list.
+
 ### Added
 
 **Read-fate ledger: `fillet metagenome/batch/batch-metagenome --read-ledger`, `fillet read-fate --rebuild-ledger` (2026-08-07)**

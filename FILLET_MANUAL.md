@@ -2,7 +2,7 @@
 
 ## RELIC-LCA–Based Classification of Ancient Environmental DNA
 
-**Version:** 0.9.0  
+**Version:** 0.10.0  
 **Authors:** Tyler Murchie et al., Hakai Institute  
 **Repository:** https://github.com/tjmurchie/Fillet
 
@@ -2491,6 +2491,6 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 ---
 
-*This manual documents Fillet v0.9.0. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
+*This manual documents Fillet v0.10.0. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
 
 *For the latest changes, see `CHANGELOG.md` in the repository. For questions and bug reports, open an issue at the TackleBox GitHub repository or use `Help → Report a Bug` in the GUI.*
