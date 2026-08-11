@@ -1153,14 +1153,18 @@ class ViewerDB:
             d = agg.setdefault(r["taxid"], {"name": r["name"], **{c: 0 for c in count_cols}})
             for c in count_cols:
                 d[c] += _get(r, c)
-            tas_weighted[r["taxid"]] = tas_weighted.get(r["taxid"], 0.0) + r["mean_tas"] * r["n_simulated"]
-            div_weighted[r["taxid"]] = div_weighted.get(r["taxid"], 0.0) + r["divergence"] * r["n_simulated"]
+            # Weight by this row's own ELIGIBLE count (n_simulated - n_TN), matching
+            # how mean_tas/divergence are themselves scoped per-sample -- weighting
+            # by the full n_simulated would reintroduce the TN-dilution this avoids.
+            row_eligible = _get(r, "n_simulated") - _get(r, "n_TN")
+            tas_weighted[r["taxid"]] = tas_weighted.get(r["taxid"], 0.0) + r["mean_tas"] * row_eligible
+            div_weighted[r["taxid"]] = div_weighted.get(r["taxid"], 0.0) + r["divergence"] * row_eligible
         for taxid, d in agg.items():
             n = d["n_simulated"]
             eligible = n - d["n_TN"]
             d["recall"] = (eligible - d["n_unclassified"]) / eligible if eligible > 0 else 0.0
-            d["divergence"] = div_weighted[taxid] / n if n > 0 else 0.0
-            d["mean_tas"] = tas_weighted[taxid] / n if n > 0 else 0.0
+            d["divergence"] = div_weighted[taxid] / eligible if eligible > 0 else 0.0
+            d["mean_tas"] = tas_weighted[taxid] / eligible if eligible > 0 else 0.0
         return agg
 
     def _simulation_reads_where(
@@ -1778,8 +1782,14 @@ class ViewerDB:
                             resolved_f = "n_pTP"
                         at[resolved_f] = at.get(resolved_f, 0) + n
                     at["n_simulated"] = at.get("n_simulated", 0) + n_sim
-                    at["_tas_weighted"] = at.get("_tas_weighted", 0.0) + sd.get("mean_tas", 0.0) * n_sim
-                    at["_div_weighted"] = at.get("_div_weighted", 0.0) + sd.get("divergence", 0.0) * n_sim
+                    # Weight by this true taxon's own ELIGIBLE count, not the full
+                    # n_simulated -- mean_tas/divergence are themselves scoped to
+                    # eligible reads (TN reads carry a hardcoded tas=0.0/divergence=0.0
+                    # that would otherwise dilute the rollup toward 0 for any taxon
+                    # with a nontrivial dedup-dropped-as-TN population).
+                    row_eligible = n_sim - sd.get("n_TN", 0)
+                    at["_tas_weighted"] = at.get("_tas_weighted", 0.0) + sd.get("mean_tas", 0.0) * row_eligible
+                    at["_div_weighted"] = at.get("_div_weighted", 0.0) + sd.get("divergence", 0.0) * row_eligible
 
             for atid, at in ancestor_totals.items():
                 m = by_tax.setdefault(atid, _blank_metrics())
@@ -1795,8 +1805,8 @@ class ViewerDB:
                 m["simulation_recall"] = (
                     (eligible - at.get("n_unclassified", 0)) / eligible if eligible > 0 else 0.0
                 )
-                m["simulation_divergence"] = at["_div_weighted"] / n_sim if n_sim > 0 else 0.0
-                m["simulation_mean_tas"] = at["_tas_weighted"] / n_sim if n_sim > 0 else 0.0
+                m["simulation_divergence"] = at["_div_weighted"] / eligible if eligible > 0 else 0.0
+                m["simulation_mean_tas"] = at["_tas_weighted"] / eligible if eligible > 0 else 0.0
                 for cat, field in _SIM_CATEGORY_FIELDS:
                     m[f"simulation_{field}"] = at.get(field, 0)
 

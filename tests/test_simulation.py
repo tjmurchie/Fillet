@@ -1116,6 +1116,56 @@ class TestRecallExcludesTrueNegatives:
         assert rows[0]["n_TN"] == 1
 
 
+class TestMeanTasExcludesTrueNegatives:
+    def test_mean_tas_denominator_excludes_tn_reads(self, taxonomy):
+        # r1: TP_exact (tas=1.0). r2/r3: dedup-dropped TN (tas=0.0 by
+        # construction). Dividing by the full n_simulated=3 would report
+        # mean_tas=0.333, wrongly treating correctly-deduped reads as failed
+        # classifications the way the pre-fix recall formula used to.
+        ground_truth = {"r1": TRUE, "r2": TRUE, "r3": TRUE}
+        called = {"r1": TRUE}
+        scores = score_reads(ground_truth, called, taxonomy, dedup_dropped_ids={"r2", "r3"})
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        summary = by_taxon[TRUE]
+        assert summary.n_simulated == 3
+        assert summary.n_TN == 2
+        assert summary.mean_tas == pytest.approx(1.0)
+
+    def test_divergence_denominator_excludes_tn_reads(self, taxonomy):
+        # r1: called as sister species 100003 (real nonzero divergence).
+        # r2: dedup-dropped TN (divergence=0.0 by construction). Dividing by
+        # the full n_simulated=2 would report half of r1's true divergence,
+        # wrongly diluting it with a read that was never a real call.
+        _, _, expected_div, _ = categorize_call(TRUE, "100003", taxonomy)
+        assert expected_div > 0.0
+        ground_truth = {"r1": TRUE, "r2": TRUE}
+        called = {"r1": "100003"}
+        scores = score_reads(ground_truth, called, taxonomy, dedup_dropped_ids={"r2"})
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        summary = by_taxon[TRUE]
+        assert summary.n_TN == 1
+        assert summary.divergence == pytest.approx(expected_div)
+
+    def test_mean_tas_formula_reduces_to_original_when_no_tn(self, taxonomy):
+        ground_truth = {"r1": TRUE, "r2": TRUE}
+        called = {"r1": TRUE, "r2": TRUE}
+        scores = score_reads(ground_truth, called, taxonomy)
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        summary = by_taxon[TRUE]
+        assert summary.n_TN == 0
+        assert summary.mean_tas == pytest.approx(1.0)
+
+    def test_all_reads_tn_gives_zero_mean_tas_not_zerodivision(self, taxonomy):
+        ground_truth = {"r1": TRUE}
+        called = {}
+        scores = score_reads(ground_truth, called, taxonomy, dedup_dropped_ids={"r1"})
+        by_taxon = summarize_by_true_taxon(scores, taxonomy)
+        summary = by_taxon[TRUE]
+        assert summary.n_TN == 1
+        assert summary.mean_tas == 0.0
+        assert summary.divergence == 0.0
+
+
 class TestParseSimulationMetadataFile:
     """Phase F: optional --simulation-metadata file -- descriptive context
     carried through to the .fillet DB/GUI, never read by scoring itself."""

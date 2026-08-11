@@ -1292,14 +1292,16 @@ def summarize_by_true_taxon(
     for taxid, summary in by_taxon.items():
         n = summary.n_simulated
         if n:
-            summary.mean_tas = tas_sums[taxid] / n
-            summary.divergence = divergence_sums[taxid] / n
-            # Recall is measured over ELIGIBLE reads only -- a correctly-recognized
-            # PCR duplicate (TN) was never a real classification opportunity, so it
-            # shouldn't count against recall the way a genuine loss does. When
-            # n_TN is 0 (the default, no dedup_dropped_ids supplied) this reduces
-            # to the original (n - n_unclassified) / n formula exactly.
+            # mean_tas/divergence/recall are all measured over ELIGIBLE reads only --
+            # a correctly-recognized PCR duplicate (TN) was never a real classification
+            # opportunity (score_dedup_dropped_as_tn gives it a hardcoded tas=0.0/
+            # divergence=0.0), so it shouldn't drag these metrics toward 0 the way a
+            # genuine miss/miscall would. When n_TN is 0 (the default, no
+            # dedup_dropped_ids supplied) eligible == n and this reduces to the
+            # original formulas exactly.
             eligible = n - summary.n_TN
+            summary.mean_tas = tas_sums[taxid] / eligible if eligible > 0 else 0.0
+            summary.divergence = divergence_sums[taxid] / eligible if eligible > 0 else 0.0
             summary.recall = (eligible - summary.n_unclassified) / eligible if eligible > 0 else 0.0
     return by_taxon
 
