@@ -454,11 +454,24 @@ def suggest_max_seqs_per_taxon(
     After extraction, ``memory_preflight_prompt`` uses the actual file size and
     will suggest a more precise cap if one is still needed.
 
-    Tier examples (432k expanded taxids, ~100k with actual sequences, 1500 bp):
-      128 GB  →  ~22 seqs/taxon suggested  (actual safe cap ~88)
-      512 GB  →  ~88 seqs/taxon suggested  (actual safe cap ~352)
-      1 TB    →  ~73 seqs/taxon suggested  (actual safe cap ~295)
-      2 TB    →  ~147 seqs/taxon suggested (actual safe cap ~588)
+    Tier examples (1500 bp avg seq length; re-verified directly against this
+    function 2026-08-11 -- prior numbers here did not reproduce from the
+    formula above and were stale):
+      n_taxids=432,000 (conservative default -- raw BFS-expanded count):
+        128 GB  →   9 seqs/taxon
+        256 GB  →  18 seqs/taxon
+        512 GB  →  37 seqs/taxon
+        1 TB    →  75 seqs/taxon
+        1.5 TB  → 113 seqs/taxon
+        2 TB    → 150 seqs/taxon
+      n_taxids=100,000 (realistic -- only the ~20-30% of expanded taxids that
+      actually have NT sequences, per the caveat above):
+        128 GB  →  40 seqs/taxon
+        256 GB  →  81 seqs/taxon
+        512 GB  → 162 seqs/taxon
+        1 TB    → 325 seqs/taxon
+        1.5 TB  → 488 seqs/taxon
+        2 TB    → 651 seqs/taxon
     """
     if n_taxids <= 0:
         return None
@@ -989,6 +1002,18 @@ class RefModeConfig:
     # organelle_cap becomes the fetch pool; organelle_diversity_n is the keep target.
     # Silently clamped to organelle_cap when larger.
     organelle_diversity_n: int = 0
+    # Per-kingdom override for the "mito_partial" near-complete length floor
+    # (see _PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH's comment above
+    # classify_sequence_tier()). 0 (default) = no override -- rely entirely on
+    # classify_sequence_tier()'s own _MITO_NEAR_COMPLETE_MIN_LENGTH check
+    # (calibrated from animal mitochondrial genome size). Set > 0 for kingdoms
+    # whose organelle genome size differs enough from that calibration to make
+    # the animal-derived floor meaningless (plants, ~10-100x larger) --
+    # select_accessions_by_tier() re-checks any "mito_partial" record's length
+    # against this value, on top of the floor classify_sequence_tier() already
+    # applied. Only affects "mito_partial"; the exact "mito" (true "complete
+    # genome") subtype is unaffected regardless of length.
+    mito_partial_min_length: int = 0
 
 
 _REF_MODES: Dict[str, "RefModeConfig"] = {
@@ -1217,7 +1242,46 @@ _NUCLEAR_COMPLETE_KW: frozenset = frozenset([
 # catch, not admit), and "genomic dna" appears routinely in explicitly
 # PARTIAL organelle fragment titles (e.g. "mitochondrial genomic DNA
 # containing partial 12S rRNA gene").
-_ORGANELLE_COMPLETE_KW: frozenset = frozenset(["complete genome", "complete sequence"])
+#
+# "complete genome" alone is safe as a bare substring -- confirmed against real
+# NT data (2026-07-27 snapshot): of 229,192 organelle-keyword + "complete
+# genome" records, only 3 (0.001%) contain a gene/clone-level marker, and even
+# those 3 are genuine ~16-18 kb complete mitogenomes sequenced from a named
+# clone/construct (AB361004.1/AP013030.1/AP013031.1), not sub-gene fragments.
+#
+# "complete sequence" is NOT safe as a bare substring -- it also matches a
+# single GENE's "complete sequence", not the whole organelle's. Confirmed
+# against the same snapshot: of 527,210 organelle-keyword + "complete
+# sequence" (but not "complete genome") records, only 10,257 (~2%) are
+# genuinely whole-molecule titles -- the other ~517,000 are single-gene
+# records like "Oryza sativa ... mitochondrial gene for tRNA-Cys, complete
+# sequence, clone: pMTVSCT1" (2,177 bp) or "Heuchera sanguinea ... 5S
+# ribosomal RNA (rrn5) gene, complete sequence; chloroplast" (121 bp) -- both
+# would otherwise be wrongly promoted to Tier 1 "mito"/"plastid", the same
+# top tier as a true complete genome. A gene/clone-level keyword blocklist
+# (the initial approach tried) does not generalise -- the "5S ribosomal RNA
+# gene, complete sequence; chloroplast" pattern has no "gene for"/"clone"/
+# " cds," marker at all. The reliable signal instead is STRUCTURAL: a
+# genuine whole-organelle title always has the organelle keyword directly
+# adjacent to "complete sequence" ("mitochondrion, complete sequence",
+# "mitochondrial DNA, complete sequence", "chloroplast, complete sequence",
+# etc.) -- confirmed on the same snapshot: this narrower adjacency check
+# matches 10,257 records, median length 28,092 bp (real complete-mitogenome
+# scale; e.g. D38113.1 "Pan troglodytes mitochondrial DNA, complete
+# sequence", 16,554 bp), essentially disjoint from the single-gene
+# population above. See _organelle_whole_complete_sequence() below.
+_ORGANELLE_WHOLE_COMPLETE_SEQ_RE = re.compile(
+    r"(mitochondrion|mitochondrial\s+dna|mitochondrial\s+genome|"
+    r"chloroplast(?:\s+genome)?|plastid|plastome),?\s*complete\s+sequence"
+)
+
+
+def _organelle_whole_complete_sequence(title_lower: str) -> bool:
+    """True if *title_lower* says the ORGANELLE itself (not one gene within
+    it) has a complete sequence -- see _ORGANELLE_WHOLE_COMPLETE_SEQ_RE's
+    comment above for the empirical basis. Does not check "complete genome"
+    (that remains a safe bare substring, checked separately by callers)."""
+    return bool(_ORGANELLE_WHOLE_COMPLETE_SEQ_RE.search(title_lower))
 
 # GenBank submitters routinely title a genuinely near-complete organelle
 # genome "partial genome" (e.g. one ambiguous base or an unresolved
@@ -1248,6 +1312,35 @@ _PLASTID_TYPICAL_COMPLETE_LENGTH = 155_512
 _ORGANELLE_PARTIAL_COMPLETENESS_FRACTION = 0.80
 _MITO_NEAR_COMPLETE_MIN_LENGTH = int(_MITO_TYPICAL_COMPLETE_LENGTH * _ORGANELLE_PARTIAL_COMPLETENESS_FRACTION)
 _PLASTID_NEAR_COMPLETE_MIN_LENGTH = int(_PLASTID_TYPICAL_COMPLETE_LENGTH * _ORGANELLE_PARTIAL_COMPLETENESS_FRACTION)
+# _MITO_TYPICAL_COMPLETE_LENGTH above is calibrated database-wide and is
+# overwhelmingly dominated by ANIMAL mitochondrial genome submissions (real
+# plant "mitochondrion, complete genome"-titled records are <2% of the global
+# calibration sample) -- real plant mitogenomes run 10-100x larger (200 kb -
+# 2 Mb) than the ~16.5 kb typical animal mitochondrion, so applying the
+# animal-derived floor to plants accepts fragments representing well under
+# 10% of a real plant mitogenome as "near-complete". Calibrated separately
+# against real NT data (2026-07-27 snapshot): median length of 2,563 records
+# with a Viridiplantae taxid, a "mitochondrion"/"mitochondrial" keyword, and
+# an exact "complete genome" title match that is NOT itself a single-gene/
+# clone-level submission (titles like "...mitochondrial gene for tRNA-Cys,
+# complete sequence, clone: pMTVSCT1" contain the substring "complete
+# sequence" but describe one gene, not the genome -- excluded from this
+# calibration sample via a "gene for"/"clone"/" cds," title check; genuinely
+# tiny genome-level records DO remain in the sample, e.g. individual
+# molecules of real multipartite plant mitogenomes like Begonia
+# fimbristipula's, which is why the median rather than a naive min/max is
+# used). Result: 363,091 bp -- consistent with commonly-cited land-plant
+# mitogenome sizes (Arabidopsis thaliana ~367 kb, Beta vulgaris ~368 kb, Oryza
+# sativa ~490 kb). Applied via RefModeConfig.mito_partial_min_length (see
+# get_kingdom_ref_config()'s "plants" branch and select_accessions_by_tier()),
+# NOT inside classify_sequence_tier() itself -- classify_sequence_tier() has
+# no kingdom context at the point it runs (see load_nt_accession_index()/
+# _metadata_pass(), which classify many taxa's records in one batch before
+# any taxon's kingdom is resolved), while select_accessions_by_tier() already
+# receives a kingdom-resolved RefModeConfig per taxon, making it the natural
+# place for a kingdom-specific override.
+_PLANT_MITO_TYPICAL_COMPLETE_LENGTH = 363_091
+_PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH = int(_PLANT_MITO_TYPICAL_COMPLETE_LENGTH * _ORGANELLE_PARTIAL_COMPLETENESS_FRACTION)
 # Excludes real NUMT/chimera titles (e.g. "Homo sapiens chromosome 17 sequence
 # containing mitochondrial genome insertion", AF227907.1, 14,722 bp -- long enough to
 # clear the length floor above, so keyword exclusion is the only thing stopping it)
@@ -1411,25 +1504,30 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     # Tier 1: Organelle genomes. NC_* accessions with an organelle keyword
     # qualify unconditionally (RefSeq's own curation is the quality signal).
     # A non-RefSeq accession ALSO qualifies if the title explicitly says the
-    # sequence is a complete genome/sequence, using the NARROW
-    # _ORGANELLE_COMPLETE_KW set (NOT the broader _NUCLEAR_COMPLETE_KW --
-    # see that set's own comment for why "chromosome"/"genomic dna" are
-    # unsafe here) -- real DDBJ/GenBank-only mitogenome accessions with no
-    # RefSeq NC_ mirror (common for non-model taxa, e.g. AP009156.1/
-    # AB038556.1 titled "...mitochondrial DNA, complete genome") must qualify
-    # here despite lacking the NC_ prefix -- without this, such sequences
-    # would fall to tier 5 "gbl" purely for lacking that prefix, both
-    # competing for the wrong cap AND bypassing organelle_max_length/
-    # plastid_max_length's NUMT/chimera safety ceiling entirely (gbl has no
-    # length ceiling). The narrower _ORGANELLE_COMPLETE_KW set (rather than
-    # the broader _NUCLEAR_COMPLETE_KW) is required here: "chromosome"+
+    # ORGANELLE ITSELF (not one gene within it) has a complete genome/
+    # sequence -- "complete genome" as a bare substring (safe on its own,
+    # see its check above) or the structural adjacency check in
+    # _organelle_whole_complete_sequence() for "complete sequence" (bare
+    # substring is NOT safe there -- see that function's comment). Neither
+    # uses the broader _NUCLEAR_COMPLETE_KW -- see that set's own comment for
+    # why "chromosome"/"genomic dna" are unsafe here -- real DDBJ/GenBank-only
+    # mitogenome accessions with no RefSeq NC_ mirror (common for non-model
+    # taxa, e.g. AP009156.1/AB038556.1 titled "...mitochondrial DNA, complete
+    # genome") must qualify here despite lacking the NC_ prefix -- without
+    # this, such sequences would fall to tier 5 "gbl" purely for lacking that
+    # prefix, both competing for the wrong cap AND bypassing
+    # organelle_max_length/plastid_max_length's NUMT/chimera safety ceiling
+    # entirely (gbl has no length ceiling). The narrow checks here (rather
+    # than the broader _NUCLEAR_COMPLETE_KW) matter because: "chromosome"+
     # "mitochondrial" together would wrongly promote real NUMTs (e.g. "Homo
     # sapiens chromosome 17 sequence containing mitochondrial genome
     # insertion") and "genomic dna"+"mitochondrial" would wrongly promote
     # explicitly partial fragments (e.g. "mitochondrial genomic DNA
     # containing partial 12S rRNA gene").
     if any(kw in tl for kw in _ORGANELLE_KW) and (
-        _NC_PREFIX.match(acc) or any(kw in tl for kw in _ORGANELLE_COMPLETE_KW)
+        _NC_PREFIX.match(acc)
+        or "complete genome" in tl
+        or _organelle_whole_complete_sequence(tl)
     ):
         subtype = "plastid" if ("chloroplast" in tl or "plastid" in tl or "plastome" in tl) else "mito"
         return (1, subtype)
@@ -1638,6 +1736,17 @@ def select_accessions_by_tier(
         if cap == 0:
             continue
         if rec.length < _min_len(rec.subtype):
+            continue
+        # Kingdom-specific re-check for "mito_partial": classify_sequence_tier()
+        # already applied the animal-calibrated floor, but a kingdom whose real
+        # organelle genome size differs enough from that calibration (plants)
+        # sets a stricter, kingdom-appropriate floor here -- see
+        # RefModeConfig.mito_partial_min_length's own comment.
+        if (
+            rec.subtype == "mito_partial"
+            and config.mito_partial_min_length > 0
+            and rec.length < config.mito_partial_min_length
+        ):
             continue
         if rec.subtype == "nuclear" and _nuclear_max > 0 and rec.length > _nuclear_max:
             continue
@@ -2187,6 +2296,15 @@ def _blastdbcmd_entry_batch_pairs(
     """Run one ``-entry_batch`` call and return every ``(accession, taxid)``
     pair blastdbcmd returned. Order is NOT guaranteed to match *accessions*.
 
+    Passes ``-target_only``: without it, an accession whose sequence is
+    byte-identical to other GenBank submissions (a common, benign occurrence
+    -- e.g. duplicate deposits from the same study) makes blastdbcmd return
+    EVERY accession sharing that underlying record, not just the one asked
+    for. That is normal BLAST+ behavior, not database corruption, and was
+    previously misread as such by callers checking set membership on the
+    unfiltered output. ``-target_only`` restricts each returned line to the
+    specific accession queried.
+
     Returns an empty list (as if nothing came back) if the call times out --
     callers already treat "requested but not in the returned set" as
     something to re-verify individually, so a timed-out batch is handled by
@@ -2199,7 +2317,8 @@ def _blastdbcmd_entry_batch_pairs(
     try:
         try:
             result = subprocess.run(
-                [blastdbcmd, "-db", db_name, "-entry_batch", entry_file, "-outfmt", outfmt],
+                [blastdbcmd, "-db", db_name, "-entry_batch", entry_file,
+                 "-target_only", "-outfmt", outfmt],
                 env=env, capture_output=True, text=True, timeout=timeout,
             )
         except subprocess.TimeoutExpired:
@@ -2237,10 +2356,18 @@ def _blastdbcmd_single_entry_pair(
     timeout -- logged distinctly, but treated as "missing" rather than
     "mismatched" so a slow/loaded NAS can't manufacture a false corruption
     verdict).
+
+    Passes ``-target_only`` -- see :func:`_blastdbcmd_entry_batch_pairs`'s
+    docstring. Without it, an accession sharing a byte-identical sequence
+    with other submissions returns one line per sibling accession, and
+    taking "the first line" (as this function must, for a single-entry
+    call) can pick a sibling instead of the requested accession itself --
+    a false "mismatch" with no actual corruption involved.
     """
     try:
         result = subprocess.run(
-            [blastdbcmd, "-db", db_name, "-entry", accession, "-outfmt", outfmt],
+            [blastdbcmd, "-db", db_name, "-entry", accession,
+             "-target_only", "-outfmt", outfmt],
             env=env, capture_output=True, text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -2888,20 +3015,25 @@ def _fetch_sequences_by_accession(
 
     Validation (defensive against corrupted BLAST DB volumes)
     -----------------------------------------------------------
-    A confirmed real-world failure mode: some NCBI NT snapshot volumes are
-    internally corrupted such that ``blastdbcmd -entry_batch`` silently
-    returns a completely wrong, unrelated record for a requested accession
-    (exit code 0, no error -- a real-looking but entirely wrong sequence).
-    ``-entry_batch`` also does not guarantee its output order matches the
-    input order, so records are validated by SET MEMBERSHIP against the
-    accessions requested in that specific batch, not by position: any
-    returned record whose accession is not one of the ones requested in this
-    batch is logged as an anomaly and EXCLUDED from the output FASTA (never
-    written). Separately, any requested accession with no returned record at
-    all is logged at a lower severity -- it may be a genuinely absent
-    accession (legitimate) or the same class of DB drift, but on its own
-    (without an accompanying unexpected record) it isn't the sharp corruption
-    signature that the "wrong record" case is.
+    Passes ``-target_only`` so each returned line is restricted to the
+    specific accession queried -- without it, an accession whose sequence is
+    byte-identical to other GenBank submissions (a common, benign occurrence)
+    makes blastdbcmd return every accession sharing that record, which looks
+    identical to real corruption if compared by set membership without this
+    flag.
+
+    With ``-target_only`` in place, ``-entry_batch`` still does not guarantee
+    its output order matches the input order, so records are validated by SET
+    MEMBERSHIP against the accessions requested in that specific batch, not
+    by position: any returned record whose accession is not one of the ones
+    requested in this batch is logged as an anomaly and EXCLUDED from the
+    output FASTA (never written) -- this now indicates a genuine index
+    problem rather than benign sequence-identity clustering. Separately, any
+    requested accession with no returned record at all is logged at a lower
+    severity -- it may be a genuinely absent accession (legitimate) or the
+    same class of DB drift, but on its own (without an accompanying
+    unexpected record) it isn't the sharp corruption signature that the
+    "wrong record" case is.
 
     *mismatch_report*, if given a dict, is populated with
     ``{"n_written", "n_mismatched", "n_missing", "examples"}`` at the end of
@@ -2951,6 +3083,7 @@ def _fetch_sequences_by_accession(
                 cmd = [
                     blastdbcmd, "-db", "nt",
                     "-entry_batch", acc_file,
+                    "-target_only",
                     "-outfmt", ">%a|taxid:%T\n%s",
                     "-out", chunk_fasta,
                 ]
@@ -4779,6 +4912,14 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             # ever reaching Tier 5 "gbl" -- this only matters for whatever
             # slips past every earlier tier.
             genbank_long_max_length=5_000_000,
+            # classify_sequence_tier()'s own "mito_partial" floor is
+            # calibrated from ANIMAL mitochondrial genome size (~16.5 kb) and
+            # is nearly meaningless for plants (real plant mitogenomes run
+            # 200 kb - 2 Mb) -- override with the plant-specific calibration
+            # so a plant fragment representing well under 10% of a real
+            # plant mitogenome can't pass as "near-complete" just because it
+            # clears the much smaller animal-derived floor.
+            mito_partial_min_length=_PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH,
         )
     if kingdom == "fungi":
         # ITS-primary; nuclear chromosomes excluded; higher barcode cap for ITS diversity
@@ -6314,15 +6455,19 @@ def build_barcode_index(
     if verbose:
         print(f"     Building barcode index for {len(accessions):,} sequences ...", flush=True)
 
-    # Query blastdbcmd for titles. Validated the same way as
-    # _fetch_sequences_by_accession(): blastdbcmd -entry_batch's output order
-    # is not guaranteed to match input order, and some corrupted NCBI NT
-    # snapshot volumes silently return a title/record for a completely
-    # different, unrequested accession (exit 0, no error). Any returned line
-    # whose accession is not in the requested set is dropped (never stored in
-    # *titles*, so it can never taint that accession's barcode classification)
-    # and logged as an anomaly; requested accessions with no returned line at
-    # all are logged at lower severity (may be legitimately absent).
+    # Query blastdbcmd for titles, with -target_only (see
+    # _fetch_sequences_by_accession()'s docstring: without it, an accession
+    # sharing a byte-identical sequence with other submissions returns every
+    # sibling accession too, which is benign and not database corruption).
+    # Validated the same way as _fetch_sequences_by_accession(): blastdbcmd
+    # -entry_batch's output order is not guaranteed to match input order, and
+    # a genuinely broken accession index can still return a title/record for
+    # a completely different, unrequested accession (exit 0, no error). Any
+    # returned line whose accession is not in the requested set is dropped
+    # (never stored in *titles*, so it can never taint that accession's
+    # barcode classification) and logged as an anomaly; requested accessions
+    # with no returned line at all are logged at lower severity (may be
+    # legitimately absent).
     requested_set = set(accessions)
     titles: Dict[str, str] = {}
     n_mismatched = 0
@@ -6337,7 +6482,8 @@ def build_barcode_index(
     try:
         try:
             result = subprocess.run(
-                [blastdbcmd, "-db", "nt", "-entry_batch", entry_file, "-outfmt", "%a\t%t"],
+                [blastdbcmd, "-db", "nt", "-entry_batch", entry_file,
+                 "-target_only", "-outfmt", "%a\t%t"],
                 env=env, capture_output=True, text=True,
                 timeout=_BLASTDBCMD_BATCH_TIMEOUT_SEC,
             )
@@ -6501,7 +6647,8 @@ def write_organelle_ref_index(
     try:
         try:
             result = subprocess.run(
-                [blastdbcmd, "-db", "nt", "-entry_batch", entry_file, "-outfmt", "%a\t%t"],
+                [blastdbcmd, "-db", "nt", "-entry_batch", entry_file,
+                 "-target_only", "-outfmt", "%a\t%t"],
                 env=env, capture_output=True, text=True,
                 timeout=_BLASTDBCMD_BATCH_TIMEOUT_SEC,
             )

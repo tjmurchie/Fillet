@@ -1,3 +1,3 @@
 """Fillet: RELIC-LCA metagenomics classifier and MEGAN-like browser for ancient DNA."""
-__version__ = "0.10.1"
+__version__ = "0.10.2"
 __author__ = "Tyler Murchie"

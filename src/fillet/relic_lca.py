@@ -946,18 +946,19 @@ class RelicLCAClassifier:
         # When True, a read whose accepted rank has entropy above that rank's threshold
         # is pulled up to the parent rank instead of just tagging it (high_entropy_<rank>
         # status) with no effect on the call.
-        # DEFAULT: False. At the pre-existing default thresholds
-        # (max_entropy_for_species/genus/family/order), pullup does reduce FP read-volume
-        # for the intended target (e.g. Spermophilus -24%, Marmota -26% cumulative reads),
-        # but entropy at a given rank does not cleanly separate "genuinely ambiguous
-        # background noise" from "real organism with many well-sequenced close relatives in
-        # NT" -- e.g. Canis lupus (a true positive with abundant congeneric Canis references
-        # in NT) has HIGHER median entropy (2.82) than the target FP genera Spermophilus/
-        # Marmota (2.35-2.43), so it also gets pulled up and loses species-level precision.
-        # Net effect at these defaults is a small mean_TAS regression (0.9269 -> 0.9199) on
-        # the key scenario. The mechanism itself is sound; the default thresholds need a
-        # proper AUROC-style calibration pass before defaulting this on.
-        self._entropy_pullup_enabled    = bool(a.get("entropy_pullup_enabled", False))
+        # DEFAULT: True. Species-pooled entropy (entropy_pool_by_species, above) already
+        # fixes the failure mode raw per-taxon entropy used to have: it couldn't distinguish
+        # "genuinely ambiguous background noise" from "real organism with many well-sequenced
+        # close relatives in NT" (e.g. Canis lupus has higher entropy than target FP genera
+        # like Spermophilus/Marmota purely from reference density, not ambiguity). With
+        # pooling on, pullup reduces FP_moderate/FP_severe and never increases per-read
+        # divergence in any tested scenario -- pulling a call up to a true ancestor of the
+        # correct taxon is divergence=0 by construction (called lineage is a strict subset of
+        # true lineage). The only residual cost is a small mean_TAS dip (~0.006-0.01) confined
+        # to bacteria-heavy/multi-organism scenarios: TAS's rightness term rewards lineage
+        # depth, so a shallower-but-correct call loses some depth credit even though nothing
+        # became wrong.
+        self._entropy_pullup_enabled    = bool(a.get("entropy_pullup_enabled", True))
         # Sample-coherence lift: after EM, reads assigned to taxa with very low sample
         # support relative to the dominant clade are lifted to their common ancestor with
         # the dominant taxon (or to unclassified if the LCA is at/above order level).

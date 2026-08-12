@@ -4643,6 +4643,7 @@ def test_genus_level_entropy_survives_pooling_for_cross_species_ambiguity():
         (5, 2, "species", "SpeciesC"),
     )
     clf = SmartLCAClassifier(tax, {})
+    clf._entropy_pullup_enabled = False  # isolate entropy/pooling from pullup's own rank promotion
     clf._max_entropy_genus = 0.5  # 3-way tie -> ent=log2(3)≈1.585 > 0.5
     result = clf.classify_read("r1", [_h("r1", 3), _h("r1", 4), _h("r1", 5)], sample_id="s1")
     assert result.assigned_rank == "genus"
@@ -4705,7 +4706,7 @@ def test_entropy_pullup_promotes_genus_call_to_family():
         (7, 4, "species", "SpeciesC"),
     )
     clf = SmartLCAClassifier(tax, {})
-    clf._entropy_pullup_enabled = True  # opt-in: default is False pending threshold calibration
+    clf._entropy_pullup_enabled = True  # explicit for clarity -- also the default now
     clf._max_entropy_genus = 0.5  # ent=log2(3)≈1.585 > 0.5 → pullup fires
     result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6), _h("r1", 7)], sample_id="s1")
     assert result.assigned_taxid == "3"
@@ -4727,7 +4728,7 @@ def test_entropy_pullup_climbs_multiple_ranks_when_all_thresholds_exceeded():
         (7, 4, "species", "SpeciesC"),
     )
     clf = SmartLCAClassifier(tax, {})
-    clf._entropy_pullup_enabled = True  # opt-in: default is False pending threshold calibration
+    clf._entropy_pullup_enabled = True  # explicit for clarity -- also the default now
     # Original walk stops at genus (3-way species tie). Setting genus AND family
     # thresholds below the observed entropy (log2(3)≈1.585) forces two
     # successive pull-ups (genus->family->order); order's threshold stays at
@@ -4740,14 +4741,14 @@ def test_entropy_pullup_climbs_multiple_ranks_when_all_thresholds_exceeded():
     assert "entropy_pullup:genus->order" in result.status
 
 
-def test_entropy_pullup_disabled_by_default():
-    """entropy_pullup_enabled defaults to False -- pending threshold calibration
-    (live-tested 2026-07-02: reduces target FP read-volume but also demotes some
-    genuine TPs whose real close relatives are well-represented in NT, e.g. Canis
-    lupus had higher entropy than the target FP genera it was meant to catch --
-    net small mean_TAS regression at default thresholds. See
-    project_lca_entropy_deadcode_and_fish_locus memory). Explicitly setting
-    entropy_pullup_enabled=True opts into the mechanism (tested above)."""
+def test_entropy_pullup_enabled_by_default():
+    """entropy_pullup_enabled defaults to True. Species-pooled entropy (also
+    default True) fixed the earlier TP-cost problem raw per-taxon entropy had,
+    and Phase 13 A/B testing across 3 regions / 9 simulated scenarios confirmed
+    pullup reduces FP_moderate/FP_severe and never increases per-read
+    divergence, at a small, well-understood mean_TAS cost on complex scenarios
+    (see project_entropy_pullup_phase13_check_2026-08-10 memory). No config
+    override needed here -- this is the classifier's own default behavior."""
     tax = _tax(
         (1, 1, "root",    "root"),
         (2, 1, "order",   "TestOrder"),
@@ -4758,6 +4759,28 @@ def test_entropy_pullup_disabled_by_default():
         (7, 4, "species", "SpeciesC"),
     )
     clf = SmartLCAClassifier(tax, {})
+    clf._max_entropy_genus = 0.5  # ent=log2(3)≈1.585 > 0.5 → pullup fires
+    result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6), _h("r1", 7)], sample_id="s1")
+    assert result.assigned_taxid == "3"
+    assert result.assigned_rank == "family"
+    assert "high_entropy_genus" in result.status
+    assert "entropy_pullup:genus->family" in result.status
+
+
+def test_entropy_pullup_can_be_disabled_via_config():
+    """entropy_pullup_enabled=False (explicit opt-out) restores the old
+    tag-only behavior: high_entropy_<rank> is still flagged, but the call is
+    not pulled up to a parent rank."""
+    tax = _tax(
+        (1, 1, "root",    "root"),
+        (2, 1, "order",   "TestOrder"),
+        (3, 2, "family",  "TestFamily"),
+        (4, 3, "genus",   "TestGenus"),
+        (5, 4, "species", "SpeciesA"),
+        (6, 4, "species", "SpeciesB"),
+        (7, 4, "species", "SpeciesC"),
+    )
+    clf = SmartLCAClassifier(tax, {"assignment": {"entropy_pullup_enabled": False}})
     clf._max_entropy_genus = 0.5
     result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6), _h("r1", 7)], sample_id="s1")
     assert "high_entropy_genus" in result.status
@@ -4795,7 +4818,7 @@ def test_entropy_pullup_recomputes_posterior_and_second_path():
         (7, 4, "species", "SpeciesC"),
     )
     clf = SmartLCAClassifier(tax, {})
-    clf._entropy_pullup_enabled = True  # opt-in: default is False pending threshold calibration
+    clf._entropy_pullup_enabled = True  # explicit for clarity -- also the default now
     clf._max_entropy_genus = 0.5
     result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6), _h("r1", 7)], sample_id="s1")
     # Pulled up to TestFamily, which has all the evidence (posterior == 1.0)

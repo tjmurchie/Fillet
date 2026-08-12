@@ -4,6 +4,49 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+## [0.10.2] — 2026-08-12
+
+### Changed
+
+- **`entropy_pullup_enabled` now defaults to `True`.** Species-pooled entropy already fixes
+  the failure mode raw per-taxon entropy had: it couldn't distinguish "genuinely ambiguous
+  background noise" from "a real organism with many well-sequenced close relatives in NT" —
+  e.g. *Canis lupus* has higher entropy than target false-positive genera like *Spermophilus*/
+  *Marmota* purely from reference density, not ambiguity. With pooling on, pullup reduces
+  FP_moderate/FP_severe and never increases per-read divergence in any tested scenario (9
+  scenarios A/B tested) — pulling a call up to a true ancestor of the correct taxon is
+  divergence=0 by construction. The only residual cost is a small mean_TAS dip (~0.006–0.01),
+  confined to bacteria-heavy/multi-organism scenarios.
+
+### Fixed
+
+- **Reference-building `blastdbcmd` calls could misreport benign duplicate-sequence
+  submissions as database corruption.** `_fetch_sequences_by_accession`, `build_barcode_index`,
+  `write_organelle_ref_index`, and the accession-integrity checker's own low-level helpers all
+  queried without `-target_only` — when an accession's sequence is byte-identical to other
+  GenBank submissions (a common, benign occurrence, e.g. duplicate deposits from the same
+  study), blastdbcmd returns every accession sharing that record, not just the one requested.
+  Existing set-membership validation (correctly guarding against genuine corruption) then
+  flagged those extra, legitimate siblings as "corrupted BLAST database volume" and excluded
+  them — a false positive, not a real defect. Confirmed via direct testing against a real NT
+  snapshot: two independent real-production accession samples reproduced this at 100%, and a
+  fresh, checksum-verified redownload from NCBI reproduced the identical behavior, ruling out
+  local corruption. All five call sites now pass `-target_only`.
+- **Gene-level "complete sequence" titles could be wrongly promoted to Tier 1.**
+  `classify_sequence_tier()`'s organelle-keyword + "complete sequence" check matched a bare
+  substring, promoting a single gene's complete sequence (not the whole organelle's) to the
+  cap-scarce top reference tier — e.g. a tRNA-Cys clone fragment, or a single "5S ribosomal RNA
+  gene, complete sequence; chloroplast" record. Affects ~517,000 NT records database-wide (only
+  ~2% of matches were genuinely whole-molecule titles). Fixed with a structural check requiring
+  the organelle keyword directly adjacent to "complete sequence"
+  (`_ORGANELLE_WHOLE_COMPLETE_SEQ_RE`); "complete genome" needed no fix (already clean).
+  Existing calibration constants re-verified unaffected.
+
+### Docs
+
+- `FILLET_MANUAL.md` §6.3's RAM-scaling table corrected with re-verified conservative/realistic
+  per-taxon-cap numbers; Tier-1 row updated to describe the adjacency fix above.
+
 ## [0.10.1] — 2026-08-08
 
 ### Fixed

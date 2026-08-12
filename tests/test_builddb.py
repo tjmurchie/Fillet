@@ -37,6 +37,8 @@ from fillet.builddb import (
     SequenceMetadata,
     RefModeConfig,
     _REF_MODES,
+    _MITO_NEAR_COMPLETE_MIN_LENGTH,
+    _PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH,
     _dedup_fasta_by_similarity,
     _write_dark_taxids_tsv,
     get_taxon_kingdom,
@@ -1409,6 +1411,51 @@ class TestClassifySequenceTier:
         assert tier == 5
         assert sub == "gbl"
 
+    def test_single_gene_complete_sequence_not_promoted_to_tier1(self):
+        """2026-08-11 fix: a single GENE's "complete sequence" (not the whole
+        organelle's) was wrongly promoted to Tier 1 -- real production title,
+        Oryza sativa tRNA-Cys clone, 2,177 bp. Correctly falls to Tier 5 gbl
+        (>=1000bp, no other keyword match), not Tier 1."""
+        tier, sub = classify_sequence_tier(
+            "D13097.1", 2177,
+            "Oryza sativa Japonica Group mitochondrial gene for tRNA-Cys, "
+            "complete sequence, clone: pMTVSCT1",
+        )
+        assert tier != 1
+
+    def test_single_rrna_gene_complete_sequence_not_promoted_to_tier1(self):
+        """Same bug, different real-world title shape with no "gene for"/
+        "clone" marker at all -- confirms the fix is structural (organelle
+        keyword must be directly adjacent to "complete sequence"), not a
+        keyword blocklist that only catches the first shape found."""
+        tier, sub = classify_sequence_tier(
+            "GQ998433.1", 121,
+            "Heuchera sanguinea voucher FLAS:M.J. Moore 329 5S ribosomal RNA "
+            "(rrn5) gene, complete sequence; chloroplast",
+        )
+        assert tier != 1
+
+    def test_whole_mitogenome_complete_sequence_still_tier1(self):
+        """Must NOT regress: a genuine whole mitochondrial genome titled via
+        "complete sequence" rather than "complete genome" (a real, common
+        older-style GenBank convention) must still reach Tier 1. Real
+        production title/length, Pan troglodytes."""
+        tier, sub = classify_sequence_tier(
+            "D38113.1", 16554, "Pan troglodytes mitochondrial DNA, complete sequence",
+        )
+        assert tier == 1
+        assert sub == "mito"
+
+    def test_whole_mitogenome_genome_word_complete_sequence_still_tier1(self):
+        """Same, "mitochondrial genome, complete sequence" phrasing (RefSeq
+        NC_ prefix already covers this via the NC_PREFIX branch, but this
+        title uses a non-NC_-shaped case to isolate the keyword path)."""
+        tier, sub = classify_sequence_tier(
+            "AB071201.1", 15717, "Panulirus japonicus mitochondrial DNA, complete sequence",
+        )
+        assert tier == 1
+        assert sub == "mito"
+
     def test_partial_mito_genomic_dna_fragment_not_promoted_to_tier1(self):
         """2026-07 audit finding (RefKing critical re-review, adversarial
         agent): an EARLIER version of the non-RefSeq-organelle Tier 1 fix
@@ -2030,6 +2077,50 @@ class TestSelectAccessionsByTier:
         ]
         selected = select_accessions_by_tier(records, config)
         assert "MW802543.1" in selected
+
+    def test_plant_mito_partial_rejected_below_plant_specific_floor(self):
+        """2026-08-11 fix: a plant mitochondrial fragment that clears
+        classify_sequence_tier()'s animal-calibrated mito_partial floor
+        (13,254 bp) but falls short of the plant-specific one (290,472 bp)
+        must be rejected for a plants config -- real plant mitogenomes run
+        200 kb - 2 Mb, so a ~100 kb fragment is not genuinely near-complete."""
+        config = get_kingdom_ref_config("plants", _REF_MODES["organelles-nuclear"])
+        rec = self._make_rec("XX000001.1", 100_000, "Some species mitochondrion, partial genome")
+        assert rec.tier == 1 and rec.subtype == "mito_partial"  # passes the generic floor
+        selected = select_accessions_by_tier([rec], config)
+        assert selected == []
+
+    def test_plant_mito_partial_accepted_above_plant_specific_floor(self):
+        """The same fragment, long enough to clear the plant-specific floor,
+        must still be selected -- this is not a blanket rejection of
+        mito_partial for plants, just a stricter length re-check."""
+        config = get_kingdom_ref_config("plants", _REF_MODES["organelles-nuclear"])
+        rec = self._make_rec("XX000002.1", _PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH + 1000,
+                              "Some species mitochondrion, partial genome")
+        selected = select_accessions_by_tier([rec], config)
+        assert selected == ["XX000002.1"]
+
+    def test_plant_specific_floor_does_not_affect_animals(self):
+        """A length that clears the animal-calibrated floor (13,254 bp) and
+        stays under the animal organelle_max_length ceiling (20,000 bp) --
+        must be selected for animals, since only plants override
+        mito_partial_min_length. (Deliberately kept under the 20,000 bp
+        animal ceiling so this test isolates the floor override, not the
+        unrelated per-kingdom ceiling check.)"""
+        config = get_kingdom_ref_config("animals", _REF_MODES["organelles-nuclear"])
+        rec = self._make_rec("XX000003.1", 15_000, "Some species mitochondrion, partial genome")
+        selected = select_accessions_by_tier([rec], config)
+        assert selected == ["XX000003.1"]
+
+    def test_plant_specific_floor_does_not_affect_true_complete_mito(self):
+        """A real "complete genome"-titled plant mitochondrion (subtype
+        "mito", not "mito_partial") must never be rejected by this floor,
+        regardless of length -- the override only re-checks "mito_partial"."""
+        config = get_kingdom_ref_config("plants", _REF_MODES["organelles-nuclear"])
+        rec = self._make_rec("NC_000001.1", 20_000, "Some species mitochondrion, complete genome")
+        assert rec.subtype == "mito"
+        selected = select_accessions_by_tier([rec], config)
+        assert selected == ["NC_000001.1"]
 
     def test_scaffold_never_selected(self):
         """Scaffold sequences (tier 8) are excluded from all modes."""
@@ -2798,6 +2889,29 @@ class TestKingdomAwareRefConfig:
         base = _REF_MODES["organelles-nuclear"]
         cfg = get_kingdom_ref_config("fungi", base)
         assert cfg.barcode_cap >= 10
+
+    def test_plant_config_sets_plant_specific_mito_partial_floor(self):
+        """2026-08-11 fix: plants must override the animal-calibrated
+        mito_partial floor with the plant-specific one -- real plant
+        mitogenomes (200 kb - 2 Mb) are 10-100x larger than the ~16.5 kb
+        animal calibration classify_sequence_tier() itself uses."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("plants", base)
+        assert cfg.mito_partial_min_length == _PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH
+        assert cfg.mito_partial_min_length > _MITO_NEAR_COMPLETE_MIN_LENGTH
+
+    def test_animal_config_does_not_override_mito_partial_floor(self):
+        """Animals rely on classify_sequence_tier()'s own (already
+        animal-calibrated) floor -- no override needed."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("animals", base)
+        assert cfg.mito_partial_min_length == 0
+
+    def test_fungi_config_does_not_override_mito_partial_floor(self):
+        """Only plants get this override -- other kingdoms are unaffected."""
+        base = _REF_MODES["organelles-nuclear"]
+        cfg = get_kingdom_ref_config("fungi", base)
+        assert cfg.mito_partial_min_length == 0
 
     def test_protist_config_excludes_nuclear(self):
         """Protists (other eukaryota): nuclear chromosomes excluded."""
@@ -7240,6 +7354,28 @@ class TestFetchSequencesByAccessionValidation:
             )
         assert n_written == 1
 
+    def test_passes_target_only(self, tmp_path):
+        """Regression guard: without -target_only, an accession sharing a
+        byte-identical sequence with other GenBank submissions makes
+        blastdbcmd return every sibling accession too -- benign BLAST+
+        behavior, not corruption -- which this function's own set-membership
+        check would otherwise misreport as a corrupted volume."""
+        from fillet.builddb import _fetch_sequences_by_accession
+
+        simulated_db = {"ACC1": ("ACC1", "100", "ACGTACGTAC")}
+        out_fasta = tmp_path / "out.fa"
+        seen_cmds = []
+
+        def capturing_run(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            return self._fake_run_factory(simulated_db)(cmd, **kwargs)
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=capturing_run):
+            _fetch_sequences_by_accession(["ACC1"], str(tmp_path), out_fasta, verbose=False)
+        assert seen_cmds, "subprocess.run was never called"
+        assert all("-target_only" in cmd for cmd in seen_cmds)
+
 
 class TestBuildBarcodeIndexAccessionValidation:
     """build_barcode_index() has the same class of vulnerability as
@@ -7299,6 +7435,98 @@ class TestBuildBarcodeIndexAccessionValidation:
         # it must fall back to unclassified, not be poisoned by the wrong title.
         assert rows["ACC1"]["locus_type"] == ""
         assert rows["ACC1"]["is_barcode"] == "0"
+
+    def test_passes_target_only(self, tmp_path):
+        """Same regression guard as _fetch_sequences_by_accession: this
+        function's own -entry_batch call must restrict output to the
+        requested accession, or benign sequence-identity clustering gets
+        misread as database corruption."""
+        from fillet.builddb import build_barcode_index
+
+        fasta = tmp_path / "combined.fa"
+        with open(fasta, "w") as fh:
+            fh.write(">ACC1|taxid:999\n" + "ACGT" * 50 + "\n")
+        mock_proc = MagicMock()
+        mock_proc.stdout = "ACC1\tSome sp. rbcL gene"
+        seen_cmds = []
+
+        def capturing_run(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            return mock_proc
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=capturing_run):
+            build_barcode_index(fasta, str(tmp_path), tmp_path / "index.tsv", verbose=False)
+        assert seen_cmds, "subprocess.run was never called"
+        assert all("-target_only" in cmd for cmd in seen_cmds)
+
+
+class TestWriteOrganelleRefIndexTargetOnly:
+    """write_organelle_ref_index() has the same -entry_batch call pattern as
+    build_barcode_index()/_fetch_sequences_by_accession() and needs the same
+    -target_only guard against benign sequence-identity clustering."""
+
+    def test_passes_target_only(self, tmp_path):
+        from fillet.builddb import write_organelle_ref_index
+
+        fasta = tmp_path / "combined.fa"
+        with open(fasta, "w") as fh:
+            fh.write(">ACC1|taxid:999\n" + "ACGT" * 50 + "\n")
+        mock_proc = MagicMock()
+        mock_proc.stdout = "ACC1\tSome sp. mitochondrion, complete genome"
+        seen_cmds = []
+
+        def capturing_run(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            return mock_proc
+
+        with patch("shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("subprocess.run", side_effect=capturing_run):
+            write_organelle_ref_index(fasta, str(tmp_path), tmp_path / "index.tsv", verbose=False)
+        assert seen_cmds, "subprocess.run was never called"
+        assert all("-target_only" in cmd for cmd in seen_cmds)
+
+
+class TestBlastdbcmdHelpersTargetOnly:
+    """_blastdbcmd_entry_batch_pairs() and _blastdbcmd_single_entry_pair()
+    back check_blast_db_integrity()'s own accession round-trip check. Without
+    -target_only, an accession sharing a byte-identical sequence with other
+    GenBank submissions returns one line per sibling -- for the single-entry
+    helper, which can only look at the first line, a sibling could be picked
+    instead of the requested accession itself, manufacturing a false
+    "mismatch" in the very tool meant to rule corruption in or out."""
+
+    def test_entry_batch_pairs_passes_target_only(self):
+        from fillet.builddb import _blastdbcmd_entry_batch_pairs
+
+        mock_result = MagicMock()
+        mock_result.stdout = "ACC1|100"
+        seen_cmds = []
+
+        def capturing_run(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            return mock_result
+
+        with patch("subprocess.run", side_effect=capturing_run):
+            _blastdbcmd_entry_batch_pairs("/usr/bin/blastdbcmd", "nt", ["ACC1"], {})
+        assert seen_cmds, "subprocess.run was never called"
+        assert all("-target_only" in cmd for cmd in seen_cmds)
+
+    def test_single_entry_pair_passes_target_only(self):
+        from fillet.builddb import _blastdbcmd_single_entry_pair
+
+        mock_result = MagicMock()
+        mock_result.stdout = "ACC1|100"
+        seen_cmds = []
+
+        def capturing_run(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            return mock_result
+
+        with patch("subprocess.run", side_effect=capturing_run):
+            _blastdbcmd_single_entry_pair("/usr/bin/blastdbcmd", "nt", "ACC1", {})
+        assert seen_cmds, "subprocess.run was never called"
+        assert all("-target_only" in cmd for cmd in seen_cmds)
 
 
 class TestCheckBlastDbIntegrity:

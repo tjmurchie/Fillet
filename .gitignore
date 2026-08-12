@@ -90,6 +90,9 @@ Thumbs.db
 docs/PAPER_DRAFT.md
 docs/PAPER_SUPPLEMENT.md
 
+# Internal-only, not for public repo
+CLAUDE.md
+
 # tools/build_palaeo_db.py ETL scratch caches — local, rebuildable, not source
 .neotoma_cache/
 .pbdb_cache/
