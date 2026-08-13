@@ -4,8 +4,6 @@ import argparse
 import os
 from pathlib import Path
 from typing import Any, Dict, Generator, Iterable, List, Optional, Sequence, Tuple
-import shutil
-import subprocess
 import sys
 import time
 
@@ -14,7 +12,7 @@ import time
 _DEFAULT_THREADS: int = max(4, int((os.cpu_count() or 4) * 0.8))
 
 from . import __version__
-from .align import run_chunked_alignment, fillet_blast_fields
+from .align import run_chunked_alignment
 from .config import load_config
 from .io import (
     group_hits_by_read,
@@ -29,7 +27,7 @@ from .io import (
     read_support_table,
     write_tsv,
 )
-from .relic_lca import RelicLCAClassifier, ReadAssignment, TaxonSummary, assignments_to_rows, summaries_to_rows, summarize_assignments, compute_read_damage
+from .relic_lca import RelicLCAClassifier, ReadAssignment, TaxonSummary, assignments_to_rows, summaries_to_rows, summarize_assignments
 from .taxonomy import Taxonomy
 from .viewer import build_viewer_payload, write_viewer_html, write_viewer_json
 from .viewer_sqlite import write_viewer_sqlite, serve_viewer, write_plausibility_audit
@@ -2951,7 +2949,6 @@ def cmd_run_blast(args: argparse.Namespace) -> int:
 
 def _estimate_runtime(n_reads: int, threads: int, with_inspection: bool, db_path: str | None = None) -> str:
     """Return a human-readable BLAST + classify runtime estimate."""
-    import os
     db_gb = 0.0
     if db_path:
         for ext in [".nal", ".nin", ".nsq", ""]:
@@ -3220,7 +3217,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         path = args.generate_template
         write_metadata_template(path)
         print(f"  Template written to: {path}")
-        print(f"  Fill in your library details, then run:")
+        print("  Fill in your library details, then run:")
         print(f"    fillet batch --metadata {path} --outdir /results/mybatch ...")
         return 0
 
@@ -3385,7 +3382,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
             poly_g_label = " (2-colour → poly-G trim ON)" if poly_g else ""
             print(f"  Platform:   {platform}{poly_g_label}")
         elif poly_g:
-            print(f"  Poly-G trim: enabled")
+            print("  Poly-G trim: enabled")
         if getattr(args, "from_stage", None):
             print(f"  From stage: {args.from_stage}  (earlier stages skipped)")
             if getattr(args, "maf", None):
@@ -3716,7 +3713,6 @@ def cmd_plot(args: argparse.Namespace) -> int:
 def cmd_update_taxonomy(args: argparse.Namespace) -> int:
     """Download fresh NCBI taxdump and extract nodes.dmp / names.dmp."""
     import tarfile
-    import tempfile
     import urllib.request
     from datetime import date
 
@@ -3897,7 +3893,6 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
 
 def cmd_deconvolve(args: argparse.Namespace) -> int:
     """After-action within-clade deconvolution for specific ambiguous clades."""
-    import glob
     import time
 
     sample_dir = Path(args.sample_dir)
@@ -3930,7 +3925,6 @@ def cmd_deconvolve(args: argparse.Namespace) -> int:
 
     tax = _load_tax(args)
 
-    from .relic_lca import ReadAssignment, TaxonSummary
 
     # Resolve target clade taxids early (before reading assignments) so we can
     # stream-filter the (potentially very large) read_assignments.tsv file.
@@ -3947,7 +3941,7 @@ def cmd_deconvolve(args: argparse.Namespace) -> int:
                         target_clades.add(t.taxid)
                         break
         if not target_clades:
-            print(f"Warning: none of the requested clades found in taxonomy.", file=sys.stderr)
+            print("Warning: none of the requested clades found in taxonomy.", file=sys.stderr)
         else:
             print(f"[fillet deconvolve] Targeting {len(target_clades)} clade(s): "
                   f"{', '.join(sorted(target_clades))}")
@@ -4094,9 +4088,9 @@ def cmd_deconvolve(args: argparse.Namespace) -> int:
             update_deconvolution_in_sqlite(sqlite_path, deconv_rows)
             print(f"[fillet deconvolve] Updated: {sqlite_path.name}")
         except (AttributeError, ImportError):
-            print(f"[fillet deconvolve] Note: SQLite viewer update not available "
-                  f"(update_deconvolution_in_sqlite not found). "
-                  f"Reload the viewer to see results.")
+            print("[fillet deconvolve] Note: SQLite viewer update not available "
+                  "(update_deconvolution_in_sqlite not found). "
+                  "Reload the viewer to see results.")
 
     # Print summary per clade
     print()
@@ -4169,7 +4163,7 @@ def cmd_plausibility(args: argparse.Namespace) -> int:
     weights = generate_plausibility(cfg, output_path=args.output, verbose=args.verbose)
     print(f"[fillet plausibility] {len(weights)} taxa written → {args.output}")
     if weights:
-        print(f"[fillet plausibility] Pass to classify with:")
+        print("[fillet plausibility] Pass to classify with:")
         print(f"  fillet classify --regional-taxa {args.output} --regional-prior-weight 1.0 ...")
     return 0
 
@@ -4479,7 +4473,6 @@ def cmd_bait_eval(args: argparse.Namespace) -> int:
 def cmd_export_unassigned(args: argparse.Namespace) -> int:
     """Export unassigned/unclassified reads from a .fillet file as TSV."""
     import csv
-    import io
     import json as _json
     import sqlite3
     from .viewer_sqlite import _detect_fillet_fmt, _extract_db_from_zip
@@ -4898,7 +4891,6 @@ def cmd_read_fate(args: argparse.Namespace) -> int:
         read_fate_from_sqlite, read_fate_from_outdir, format_fate_table,
         lookup_read_fate, export_all_read_fates,
     )
-    import io
 
     path = Path(args.input)
     sample_id = getattr(args, "sample", None)
@@ -5041,7 +5033,7 @@ def cmd_compress(args: argparse.Namespace) -> int:
                     print(f"  Ratio          : {sz / max(Path(path).stat().st_size, 1):.1f}×")
                     print(f"  Samples        : {', '.join(meta.get('samples', []))}")
                     print(f"  Taxa           : {meta.get('taxon_count', '?')}")
-                    print(f"  Total reads    : {meta.get('total_reads', '?'):,}" if isinstance(meta.get('total_reads'), int) else f"  Total reads    : ?")
+                    print(f"  Total reads    : {meta.get('total_reads', '?'):,}" if isinstance(meta.get('total_reads'), int) else "  Total reads    : ?")
                 else:
                     print("  (no metadata.json found in archive)")
             else:

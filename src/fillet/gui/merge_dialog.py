@@ -13,10 +13,8 @@ Classify   Pool stored hit evidence from viewer SQLite → re-run RELIC-LCA (alw
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -294,7 +292,6 @@ class _AlignMergeWorker(QThread):
             self.error.emit(f"{exc}\n{traceback.format_exc()}")
 
     def _run(self) -> None:
-        import subprocess
         from ..taxonomy import Taxonomy
         from ..io import iter_last_maf_hits
         from ..relic_lca import RelicLCAClassifier, summarize_assignments
@@ -824,7 +821,7 @@ class MergeWizardDialog(QDialog):
         if r1_files:
             merged_r1 = f"merged_{merged_name}_R1.fastq.gz"
             lines += [
-                f"# Concatenate R1 files first:",
+                "# Concatenate R1 files first:",
                 f"cat {' '.join(r1_files)} > {merged_r1}",
             ]
             if r2_files:
@@ -840,7 +837,7 @@ class MergeWizardDialog(QDialog):
         elif bam_files:
             merged_bam = f"merged_{merged_name}.bam"
             lines += [
-                f"# Merge BAM files:",
+                "# Merge BAM files:",
                 f"samtools merge {merged_bam} {' '.join(bam_files)}",
                 "",
             ]

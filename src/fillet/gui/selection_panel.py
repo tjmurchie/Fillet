@@ -5,7 +5,7 @@ All selection operations go through the TaxonGraphicsTree signal interface.
 """
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional, Set
+from typing import Dict, List
 
 try:
     from qtpy.QtWidgets import (
@@ -19,7 +19,7 @@ try:
 except ImportError:
     raise
 
-from .main_window import C_BG, C_PANEL, C_BORDER, C_TEXT, C_DIM, C_GREEN
+from .main_window import C_PANEL, C_BORDER, C_TEXT, C_DIM
 
 
 class SelectionPanel(QWidget):

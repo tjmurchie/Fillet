@@ -34,7 +34,7 @@ import tempfile
 import time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field, asdict, replace as _dc_replace
+from dataclasses import dataclass, asdict, replace as _dc_replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -5132,7 +5132,7 @@ def build_chunk_plan(
 
     if selected["rank"] == "single":
         # Single chunk: all taxids
-        chunk_id = f"single_1_all"
+        chunk_id = "single_1_all"
         chunk_spec = ChunkSpec(
             chunk_id=chunk_id,
             root_taxid="1",

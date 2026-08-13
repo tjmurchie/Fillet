@@ -13,7 +13,7 @@ from qtpy.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout,
     QLabel, QPushButton, QComboBox, QFrame,
     QTableWidget, QTableWidgetItem, QHeaderView,
-    QSizePolicy, QApplication, QTextEdit,
+    QSizePolicy, QTextEdit,
 )
 from qtpy.QtCore import Qt, QThread, Signal
 from qtpy.QtGui import QColor, QFont

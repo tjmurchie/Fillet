@@ -31,7 +31,7 @@ import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from .relic_lca import ReadAssignment, TaxonSummary
 from .taxonomy import Taxonomy

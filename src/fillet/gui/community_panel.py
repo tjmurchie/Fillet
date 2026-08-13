@@ -29,16 +29,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from qtpy.QtWidgets import (
-    QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QSplitter,
-    QLabel, QPushButton, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox,
-    QFileDialog, QSizePolicy, QFrame, QDialog, QDialogButtonBox,
-    QTableWidget, QTableWidgetItem, QGroupBox, QScrollArea, QToolButton,
-    QMessageBox, QTextEdit, QTabWidget, QLineEdit, QAbstractItemView,
-    QListWidget, QListWidgetItem, QColorDialog, QMenu, QAction,
-    QApplication,
+    QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QLabel, QPushButton, QComboBox, QCheckBox, QSpinBox, QFileDialog, QSizePolicy, QFrame, QDialog, QDialogButtonBox,
+    QTableWidget, QTableWidgetItem, QToolButton,
+    QMessageBox, QLineEdit, QAbstractItemView,
+    QListWidget, QListWidgetItem, QColorDialog,
 )
 from qtpy.QtCore import Qt, QThread, Signal, QTimer
-from qtpy.QtGui import QColor, QFont, QIcon, QPixmap, QCursor
+from qtpy.QtGui import QColor
 
 from .community_engine import (
     CommunityScope, SampleGroupRegistry,
@@ -331,7 +328,7 @@ class _StatsWorker(QThread):
             out["anosim"] = {"error": str(e)}
         try:
             out["betadisper"] = run_betadisper(self._D, self._groups)
-        except Exception as e:
+        except Exception:
             out["betadisper"] = None
         self.result_ready.emit(out)
 
@@ -1047,7 +1044,6 @@ class _PlotSlot(QWidget):
 
     def _draw_ellipse(self, ax, pts: np.ndarray, color: str) -> None:
         from matplotlib.patches import Ellipse
-        import matplotlib.transforms as transforms
         mean = pts.mean(axis=0)
         if self._hull_mode == "Hull":
             from matplotlib.patches import Polygon
@@ -2317,7 +2313,7 @@ class CommunityAnalysisPanel(QWidget):
             try:
                 slot._fig.savefig(path, dpi=300 if fmt == "png" else None,
                                   bbox_inches="tight", facecolor=slot._fig.get_facecolor())
-            except Exception as e:
+            except Exception:
                 pass
         QMessageBox.information(self, "Exported", f"Saved {len(self._slots)} plots to:\n{folder}")
 
@@ -2336,7 +2332,7 @@ class CommunityAnalysisPanel(QWidget):
         with open(path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f, delimiter="\t")
             # Header comment
-            f.write(f"# Fillet community count matrix\n")
+            f.write("# Fillet community count matrix\n")
             f.write(f"# Scope: kingdom={scope.kingdom_filter}, rank={scope.rank_filter}, "
                     f"auth={scope.auth_filter}, min_reads={scope.min_reads}\n")
             writer.writerow(["taxon"] + list(samples))

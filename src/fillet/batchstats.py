@@ -281,7 +281,7 @@ class BatchStats:
         path.parent.mkdir(parents=True, exist_ok=True)
 
         lines: list[str] = []
-        lines.append(f"Fillet Batch — Run Log")
+        lines.append("Fillet Batch — Run Log")
         lines.append(f"Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         lines.append("")
 

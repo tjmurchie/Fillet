@@ -15,7 +15,6 @@ from qtpy.QtWidgets import (
     QSizePolicy, QFileDialog, QApplication,
 )
 from qtpy.QtCore import Qt, QThread, Signal, QSize  # noqa: F401 (QSize used in sizeHint)
-from qtpy.QtCore import Qt, QThread, Signal
 from qtpy.QtGui import QColor, QFont
 
 # ── Tier display ──────────────────────────────────────────────────────────────

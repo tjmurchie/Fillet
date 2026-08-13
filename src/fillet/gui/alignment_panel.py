@@ -16,7 +16,7 @@ try:
 except ImportError:
     raise
 
-from .main_window import C_BG, C_TEXT, C_DIM, C_RED, C_GREEN, C_BLUE, C_YELLOW, C_ORANGE, SAMPLE_PALETTE
+from .main_window import C_TEXT, C_DIM, C_GREEN, C_BLUE, C_YELLOW
 from .coverage_panel import _coverage_score
 
 _LENGTH_SLIDER_MAX_DEFAULT = 150
@@ -118,7 +118,7 @@ def _render_length_histogram_html(reads: List[dict]) -> str:
     """Render a read-length histogram as an HTML vertical bar chart."""
     lengths = [int(r.get("read_len") or 0) for r in reads if r.get("read_len")]
     if not lengths:
-        return f"<span style='color:#8b949e; font-size:8pt;'>No length data</span>"
+        return "<span style='color:#8b949e; font-size:8pt;'>No length data</span>"
 
     # 7 bins: 0-29, 30-59, 60-89, 90-119, 120-149, 150-199, ≥200
     edges = [0, 30, 60, 90, 120, 150, 200]

@@ -20,7 +20,6 @@ Calls:     taxonomy.py (Taxonomy object), io.py (ReadAssignment, TaxonSummary)
 """
 from __future__ import annotations
 
-import argparse
 import csv
 import datetime
 import gzip
@@ -32,14 +31,13 @@ import threading
 import time
 import urllib.parse
 import zipfile
-from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from .relic_lca import ReadAssignment, TaxonSummary, compute_damage_pattern
 from .taxonomy import Taxonomy
-from .viewer import _blank_metrics, build_viewer_payload
+from .viewer import _blank_metrics
 
 # v5: simulation_summary gained the n_TP_conservative column. Written but not
 # itself enforced as a hard gate on open -- see ViewerDB.schema_version()/the
@@ -2536,7 +2534,6 @@ def write_read_fate_summary(
     per_sample_counts: {sample_id: {fate_key: count}}
     Fate keys match fillet.read_fate.FATE_LABELS keys.
     """
-    from .read_fate import FATE_LABELS  # local import to avoid circular
 
     # Stage mapping: fate_key → stage name for grouping in the table
     _FATE_STAGE: Dict[str, str] = {

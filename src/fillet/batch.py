@@ -58,22 +58,20 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
-import os
 import shutil
 import sys
 import time
 import traceback
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .batchmeta import (load_batch_metadata, validate_batch_metadata,
-                        is_two_color_platform, get_merged_groups)
+                        get_merged_groups)
 from .batchstats import BatchStats
 from .batch_display import (
     LiveBatchDisplay, print_batch_header, print_phase_header, print_lca_settings,
     print_tools_section, print_batch_summary,
-    _tui_width, _fmt_elapsed, _mini_bar, _ram_str, _cpu_str, _eta_str,
+    _tui_width, _fmt_elapsed, _mini_bar, _ram_str,
 )
 # Aliased under its old private name so every existing call site/regression
 # test in this module keeps working unchanged -- lives in benchmarking.py so
@@ -85,7 +83,6 @@ from .metagenome import (
     run_metagenome_pipeline, run_screening_phase,
     AlignClassifyConfig, run_sample_align_classify,
 )
-from .progress import PipelineDisplay, hms
 
 
 # ---------------------------------------------------------------------------
@@ -409,7 +406,8 @@ def _build_shared_db(
         filter_reference_sequences, build_taxon_kingdom_map_from_nodes, build_last_db,
         estimate_lastdb_memory_gb, _available_ram_gb,
     )
-    import io as _io, logging
+    import io as _io
+    import logging
 
     shared_db_prefix.parent.mkdir(parents=True, exist_ok=True)
     fasta_path = shared_db_prefix.parent / (shared_db_prefix.name + ".combined.fa")
@@ -1175,7 +1173,7 @@ def run_pipeline(
     if not samples:
         _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
         raise ValueError(
-            f"No samples found" + (f" in {metadata_path}" if metadata_path else "")
+            "No samples found" + (f" in {metadata_path}" if metadata_path else "")
         )
 
     # validate_batch_metadata() enforces TSV-sheet conventions (platform column
@@ -2136,7 +2134,8 @@ def run_pipeline(
                 # Store merged_from provenance in meta table
                 if fltmerge_out.exists():
                     try:
-                        import sqlite3 as _sqlite3, json as _json
+                        import sqlite3 as _sqlite3
+                        import json as _json
                         con = _sqlite3.connect(str(fltmerge_out))
                         con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
                                     ("merged_from", _json.dumps(completed_lib_ids)))
@@ -2180,7 +2179,8 @@ def run_pipeline(
             merge_result = merge_viewer_dbs(sqlite_paths, merged_sqlite)
             # Tag the fltcomp with its type
             try:
-                import sqlite3 as _sqlite3, json as _json
+                import sqlite3 as _sqlite3
+                import json as _json
                 con = _sqlite3.connect(str(merged_sqlite))
                 con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
                             ("file_type", "fltcomp"))

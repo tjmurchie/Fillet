@@ -9,7 +9,6 @@ Multiple samples overlay as separate lines.
 """
 from __future__ import annotations
 
-import math
 from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
@@ -27,8 +26,7 @@ except ImportError:
     raise
 
 from .main_window import (
-    C_BG, C_PANEL, C_BORDER, C_TEXT, C_DIM, C_ORANGE, C_BLUE,
-    SAMPLE_PALETTE, _render_scene_to_svg,
+    C_BG, C_TEXT, C_DIM, SAMPLE_PALETTE, _render_scene_to_svg,
 )
 
 # Panel colours
@@ -1130,7 +1128,7 @@ class DamagePanel(QWidget):
         self._last_selected = list(selected_samples) if selected_samples is not None else None
         self._current_limit = limit
 
-        loading_mode = "Loading all reads" if limit is None else f"Loading damage"
+        loading_mode = "Loading all reads" if limit is None else "Loading damage"
         self._title_label.setText(f"{loading_mode} for {taxon_name}...")
         self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
         self._reads_label.setText("")
@@ -1196,7 +1194,7 @@ class DamagePanel(QWidget):
             "Damage timed out — too many reads or samples. "
             "Try filtering to fewer samples."
         )
-        self._title_label.setStyleSheet(f"color: #c8a010; font-style: italic;")
+        self._title_label.setStyleSheet("color: #c8a010; font-style: italic;")
         self._ensure_load_finished()
 
     def _clear_thread(self) -> None:
@@ -1433,11 +1431,9 @@ class DamagePanel(QWidget):
         if not path:
             return
         if path.lower().endswith(".svg"):
-            from qtpy.QtWidgets import QGraphicsScene, QGraphicsProxyWidget
-            from qtpy.QtCore import QRectF as _QRectF
+            from qtpy.QtWidgets import QGraphicsScene
             scene = QGraphicsScene()
             pm = self._plot.render_to_pixmap()
-            from qtpy.QtWidgets import QGraphicsPixmapItem
             item = scene.addPixmap(pm)
             _render_scene_to_svg(scene, scene.sceneRect(), path)
         else:

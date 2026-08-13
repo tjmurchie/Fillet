@@ -48,7 +48,7 @@ def _stage1_frames() -> List[List[str]]:
         blocked = block_chars[i % len(block_chars)] * 4
         frames.append([
             f"  {wave(8)}>  [FILTER]  {wave(4)}  (blocked: {blocked})",
-            f"  Screening reads against reference database...",
+            "  Screening reads against reference database...",
         ])
     return frames
 
@@ -72,7 +72,7 @@ def _stage2_frames() -> List[List[str]]:
         frames.append([
             f"  ╔══NT══╗  {fish}→  {bear}",
             f"  ║ ><>  ║         pile: {trail}",
-            f"  ╚══════╝  Building BLAST index...",
+            "  ╚══════╝  Building BLAST index...",
         ])
     return frames
 
@@ -99,7 +99,7 @@ def _stage3_frames() -> List[List[str]]:
         frames.append([
             f"  {sw1}  →  {fill}",
             f"  {sw2}  →  {fill}",
-            f"  Aligning reads to reference sequences...",
+            "  Aligning reads to reference sequences...",
         ])
     return frames
 

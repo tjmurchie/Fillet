@@ -1956,8 +1956,8 @@ def print_batch_header(
         _div_str = ", ".join(f"{kname} (keep {n})" for kname, n in _diversity_kingdoms)
         print(f"  Organelle diversity selection ACTIVE for: {_div_str}")
     else:
-        print(f"  Organelle diversity selection: not engaged for this ref_mode/kingdom set "
-              f"(a mini-DB-only feature; see builddb.py mini-db-* modes)")
+        print("  Organelle diversity selection: not engaged for this ref_mode/kingdom set "
+              "(a mini-DB-only feature; see builddb.py mini-db-* modes)")
 
     # ── Phase 3 — Alignment & Classification ──────────────────────────────────
     print()
@@ -2159,8 +2159,8 @@ def print_lca_settings(config_path: Optional[str],
 
     # ── Hit filters ───────────────────────────────────────────────────────────
     print()
-    print(f"  Hit filters  (applied to each LAST alignment; a hit failing ANY of")
-    print(f"  these is dropped entirely and never reaches scoring below)")
+    print("  Hit filters  (applied to each LAST alignment; a hit failing ANY of")
+    print("  these is dropped entirely and never reaches scoring below)")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
 
     top_frac = float(hit_cfg.get("top_bitscore_fraction", 0.80))
@@ -2198,10 +2198,10 @@ def print_lca_settings(config_path: Optional[str],
 
     # ── Per-read RELIC scoring weights ────────────────────────────────────────
     print()
-    print(f"  Per-read RELIC score  =  bitscore^w₁ × qcov^w₂ × identity^w₃ × ...")
-    print(f"  (relative to THIS READ's own best hit — always active regardless of")
-    print(f"  the hard-floor settings above; see the graduated absolute bands below")
-    print(f"  for the complementary ABSOLUTE-quality check)")
+    print("  Per-read RELIC score  =  bitscore^w₁ × qcov^w₂ × identity^w₃ × ...")
+    print("  (relative to THIS READ's own best hit — always active regardless of")
+    print("  the hard-floor settings above; see the graduated absolute bands below")
+    print("  for the complementary ABSOLUTE-quality check)")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
 
     _row("w₁  bitscore exponent",
@@ -2227,7 +2227,7 @@ def print_lca_settings(config_path: Optional[str],
          "single hit with no sibling support is penalised")
     w_reg = float(weights_cfg.get("regional_prior", 0.0))
     if w_reg > 0:
-        _reg_note = f"ACTIVE — applied where --regional-taxa supplies ecological data for a taxon"
+        _reg_note = "ACTIVE — applied where --regional-taxa supplies ecological data for a taxon"
     else:
         _reg_note = "disabled (weight=0) — supply --regional-taxa and set weights.regional_prior>0 to enable"
     _row("w₈  regional prior", w_reg, float(base_weights.get("regional_prior", 0.0)), _reg_note)
@@ -2245,8 +2245,8 @@ def print_lca_settings(config_path: Optional[str],
     bands = describe_absolute_quality_bands()
     quality_enabled = bool(weights_cfg.get("absolute_quality_enabled", True))
     print()
-    print(f"  Graduated absolute-quality bands  (independent of the hit filters and")
-    print(f"  w₁-w₈ above -- multiplies further into the same per-read score)")
+    print("  Graduated absolute-quality bands  (independent of the hit filters and")
+    print("  w₁-w₈ above -- multiplies further into the same per-read score)")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
     if quality_enabled:
         print(f"  {'Status':<48}  ENABLED  (default; disable via weights.absolute_quality_enabled=false)")
@@ -2265,9 +2265,9 @@ def print_lca_settings(config_path: Optional[str],
         print(f"  {'Coverage bands':<48}  {cov_desc}")
         print(f"  {'Bitscore floor':<48}  <{bands['bitscore_floor']:g}→×{bands['bitscore_floor_factor']:.2f}, "
               f"else→×1.00")
-        print(f"  (fixed calibration, not config-overridable -- see relic_lca.py's")
-        print(f"  RelicLCAClassifier._IDENTITY_QUALITY_BANDS docstring for the")
-        print(f"  benchmark data these bands were tuned against)")
+        print("  (fixed calibration, not config-overridable -- see relic_lca.py's")
+        print("  RelicLCAClassifier._IDENTITY_QUALITY_BANDS docstring for the")
+        print("  benchmark data these bands were tuned against)")
 
     # ── Assignment depth + damage-aware scoring ───────────────────────────────
     # These [assignment]/[damage] config.toml settings govern how far down the
@@ -2282,8 +2282,8 @@ def print_lca_settings(config_path: Optional[str],
     damage_cfg = cfg.get("damage", {})
     base_damage = base_cfg.get("damage", {})
     print()
-    print(f"  Assignment depth  (how far down the tree RELIC-LCA descends before")
-    print(f"  stopping at a stable ancestor rather than forcing a brittle call)")
+    print("  Assignment depth  (how far down the tree RELIC-LCA descends before")
+    print("  stopping at a stable ancestor rather than forcing a brittle call)")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
     _row("min_node_posterior", float(assignment_cfg.get("min_node_posterior", 0.65)),
          float(base_assignment.get("min_node_posterior", 0.65)),
@@ -2321,7 +2321,7 @@ def print_lca_settings(config_path: Optional[str],
          if em_coh > 0 else "disabled (0) — requires em_iterations>=1 to matter even when set")
 
     print()
-    print(f"  aDNA damage-aware scoring")
+    print("  aDNA damage-aware scoring")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
     dmode = str(damage_cfg.get("damage_mode", "auto"))
     _dmode_notes = {
@@ -2340,7 +2340,7 @@ def print_lca_settings(config_path: Optional[str],
 
     # ── Post-classification output filters (summary section) ──────────────────
     print()
-    print(f"  Post-classification output filters")
+    print("  Post-classification output filters")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
 
     win_promote = float(summary_cfg.get("windows_rank_promote_threshold", 0.0))
@@ -2381,7 +2381,7 @@ def print_lca_settings(config_path: Optional[str],
 
     # ── Composite authenticity formula ────────────────────────────────────────
     print()
-    print(f"  Composite authenticity score  (0–1; used for filtering and spider chart)")
+    print("  Composite authenticity score  (0–1; used for filtering and spider chart)")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
     print(f"  {'Component':<48}  {'Weight':>6}  Description")
     print(f"  {'─' * 48}  {'─' * 6}  ─────────")
@@ -2396,7 +2396,7 @@ def print_lca_settings(config_path: Optional[str],
         ("Read count (log-scaled)",            " 3%", "saturates at ~10,000 reads"),
     ]:
         print(f"  {label:<48}  {weight:>6}  {note}")
-    print(f"  (damage weight reduced for short-reference kingdoms: fungi, protists)")
+    print("  (damage weight reduced for short-reference kingdoms: fungi, protists)")
 
     using_defaults = not any(k in summary_cfg for k in DEFAULTS) and not hit_cfg and not weights_cfg
     if using_defaults:
@@ -2829,17 +2829,17 @@ def print_batch_summary(
 
         print(f"  {lib_id}")
         if not fillet_p.exists():
-            print(f"    (output not found — may have failed or still running)")
+            print("    (output not found — may have failed or still running)")
             continue
 
         result = _query_fillet(fillet_p)
         if result is None:
-            print(f"    (could not read database)")
+            print("    (could not read database)")
             continue
 
         by_rank = result["by_rank"]
         if not by_rank:
-            print(f"    (no taxa with direct reads)")
+            print("    (no taxa with direct reads)")
         else:
             for rank in RANKS:
                 entries = by_rank.get(rank, [])[:TOP_N]
@@ -2946,7 +2946,7 @@ def print_batch_summary(
         for fp in fillet_files[:3]:
             print(f"        fillet gui {fp}")
     else:
-        print(f"        fillet gui <path/to/library.fillet>")
+        print("        fillet gui <path/to/library.fillet>")
     print()
     print("  2.  Compare samples (if not already done):")
     print(f"        fillet merge {libs_dir}/*.fillet --output comparison.fltcomp")
@@ -2957,11 +2957,11 @@ def print_batch_summary(
         print(f"        {log_p}")
     print()
     print("  4.  Check plausibility / ecological context (if --regional-taxa was used):")
-    print(f"        Look for eco_support / pal_support badges in the auth panel")
+    print("        Look for eco_support / pal_support badges in the auth panel")
     print()
     print("  5.  For publication figures:")
-    print(f"        File → Export publication figure  (in the GUI)")
-    print(f"        Or: fillet plot <library.fillet> --format pdf")
+    print("        File → Export publication figure  (in the GUI)")
+    print("        Or: fillet plot <library.fillet> --format pdf")
 
     # ── Hidden wave-footer minigame recap ───────────────────────────────────────
     # Only shown if the player actually played this run (never touched the arrow

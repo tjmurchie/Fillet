@@ -64,9 +64,8 @@ Schema (column names are case-insensitive):
 from __future__ import annotations
 
 import csv
-import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 # ---------------------------------------------------------------------------
 # Platform definitions

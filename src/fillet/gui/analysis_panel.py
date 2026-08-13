@@ -18,7 +18,7 @@ from qtpy.QtWidgets import (
     QAbstractItemView,
 )
 from qtpy.QtCore import Qt, QSize, Signal
-from qtpy.QtGui import QColor, QFont, QPixmap, QIcon
+from qtpy.QtGui import QColor, QPixmap, QIcon
 
 def _color_swatch_icon(color: QColor, size: int = 12) -> QIcon:
     """Return a solid-color square QIcon for use in list items."""
@@ -317,7 +317,6 @@ def _chao1(col):
 
 
 def _rarefaction_once(col, steps: int = 20, rng=None):
-    import numpy as np
     total = int(col.sum())
     if total == 0:
         return [0], [0]
@@ -1776,9 +1775,8 @@ class AnalysisPanel(QWidget):
     def _show_pub_export_dialog(self) -> None:
         """Open publication-quality export dialog."""
         from qtpy.QtWidgets import (
-            QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox,
-            QDoubleSpinBox, QSpinBox, QComboBox, QPushButton, QDialogButtonBox,
-            QFileDialog, QLabel, QCheckBox,
+            QDialog, QVBoxLayout, QFormLayout, QDoubleSpinBox, QSpinBox, QComboBox, QDialogButtonBox,
+            QFileDialog, QLabel,
         )
         dlg = QDialog(self)
         dlg.setWindowTitle("Publication Export")
@@ -1867,7 +1865,6 @@ class AnalysisPanel(QWidget):
                     dpi: int, theme: int, font_size: int) -> None:
         """Render the current chart in a light publication theme and save."""
         import matplotlib
-        import matplotlib.pyplot as plt
         from matplotlib.figure import Figure
         from matplotlib.backends.backend_agg import FigureCanvasAgg
 
@@ -2704,7 +2701,6 @@ class AnalysisPanel(QWidget):
             ax.legend(fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536", edgecolor="#2c3a4a")
 
     def _render_bar(self, nodes, samples, sample_colors) -> None:
-        import numpy as np
         log_sc = getattr(self, "_bar_log", None)
         log_sc = log_sc.isChecked() if log_sc else False
         color_mode = getattr(self, "_bar_color", None)
@@ -2836,7 +2832,6 @@ class AnalysisPanel(QWidget):
         ax.set_title(title, fontsize=10, color="#e6edf3")
 
     def _render_rank_abundance(self, nodes, samples, sample_colors) -> None:
-        import numpy as np
         log_y = getattr(self, "_ra_log", None)
         log_y = log_y.isChecked() if log_y else True
 
@@ -2869,7 +2864,6 @@ class AnalysisPanel(QWidget):
         ax.grid(True, alpha=0.15, which="both")
 
     def _render_pcoa(self, nodes, samples, sample_colors) -> None:
-        import numpy as np
         if len(samples) < 3:
             ax = self._fig.add_subplot(111)
             self._ax_style(ax)
@@ -3096,7 +3090,6 @@ class AnalysisPanel(QWidget):
         ys = [_get(n, y_met) for n in nodes]
         names = [n.get("name") or str(n.get("taxid", "?")) for n in nodes]
 
-        import numpy as np
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
 
@@ -3188,7 +3181,6 @@ class AnalysisPanel(QWidget):
         ys = [_node_damage(n) for n in nodes]
         names = [n.get("name") or str(n.get("taxid", "?")) for n in nodes]
 
-        import numpy as np, matplotlib.colors as mc
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
 
@@ -3275,7 +3267,6 @@ class AnalysisPanel(QWidget):
             ax.legend(fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536", edgecolor="#2c3a4a")
 
     def _render_tier_summary(self, nodes, samples, sample_colors) -> None:
-        import numpy as np
         stacked = getattr(self, "_tier_stacked", None)
         stacked = stacked.isChecked() if stacked else False
         all_tiers = sorted(_TIER_COLORS.keys())
@@ -3338,7 +3329,6 @@ class AnalysisPanel(QWidget):
                                 color="#e6edf3")
 
     def _render_sample_damage(self, nodes, samples, sample_colors) -> None:
-        import numpy as np
         plot_type = getattr(self, "_sdmg_type", None)
         plot_type = plot_type.currentText() if plot_type else "Violin"
         ax = self._fig.add_subplot(111)
@@ -3461,7 +3451,8 @@ class AnalysisPanel(QWidget):
         chart-specific R snippet (previously this always emitted a Python
         script hardcoded to a horizontal stacked bar regardless of which
         chart was on screen, mislabelled with the actual chart's name)."""
-        import io, zipfile
+        import io
+        import zipfile
         nodes, samples, sample_colors = self._get_active()
         if not nodes or not samples:
             from qtpy.QtWidgets import QMessageBox

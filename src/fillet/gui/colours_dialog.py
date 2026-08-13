@@ -15,16 +15,16 @@ Architecture:
 """
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from qtpy.QtWidgets import (
     QDialog, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QListWidget, QListWidgetItem, QWidget, QScrollArea,
-    QDialogButtonBox, QFrame, QSizePolicy, QSplitter,
-    QGroupBox, QColorDialog, QToolButton, QApplication, QComboBox,
+    QDialogButtonBox, QFrame, QSplitter,
+    QColorDialog, QComboBox,
 )
 from qtpy.QtCore import Qt, QSettings, Signal
-from qtpy.QtGui import QColor, QPixmap, QIcon, QPainter, QBrush, QPen, QFont
+from qtpy.QtGui import QColor, QPixmap, QIcon, QPainter, QPen
 
 
 # ── Color categories and keys ──────────────────────────────────────────────────
@@ -439,7 +439,7 @@ class ColoursDialog(QDialog):
         if not theme_name:
             return
         try:
-            from fillet.gui.main_window import THEMES, SAMPLE_PALETTE
+            from fillet.gui.main_window import THEMES
             t = THEMES.get(theme_name, {})
             # Map theme keys → internal colour keys
             mapping = {

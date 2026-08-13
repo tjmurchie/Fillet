@@ -13,9 +13,9 @@ import gzip
 import hashlib
 import json
 import tempfile
-from dataclasses import dataclass, asdict, fields
+from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, Optional, Set, Tuple
 
 from .read_fate import _status_to_fate
 

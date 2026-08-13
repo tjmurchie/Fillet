@@ -1,0 +1,38 @@
+cff-version: 1.2.0
+message: "If you use Fillet, please cite it using the metadata below. If you use the bundled aDNA-trained LAST substitution matrix, please also cite the reference in preferred-citation/references below."
+type: software
+title: Fillet
+version: 0.10.4
+date-released: "2026-08-12"
+authors:
+  - given-names: Tyler
+    family-names: Murchie
+    email: tyler.murchie@hakai.org
+repository-code: "https://github.com/tjmurchie/fillet"
+license: AGPL-3.0-or-later
+keywords:
+  - ancient DNA
+  - aDNA
+  - metagenomics
+  - sedaDNA
+  - taxonomy
+  - palaeogenomics
+abstract: >-
+  Fillet is a RELIC-LCA-based ancient environmental DNA metagenomics classifier
+  and MEGAN-like interactive browser, part of the TackleBox suite developed at
+  the Hakai Institute.
+references:
+  - type: data
+    title: >-
+      KrakenUniq database based on full NCBI NT from December 2020
+    authors:
+      - given-names: Claudio
+        family-names: Mirabello
+      - given-names: Nikolay
+        family-names: Oskolkov
+    year: 2022
+    doi: 10.17044/scilifelab.20205504.v2
+    notes: >-
+      Source of the aDNA-trained LAST substitution matrix
+      (nt_adna_deamination_aware.train) bundled with Fillet, derived within
+      an NBIS/SciLifeLab long-term support project.

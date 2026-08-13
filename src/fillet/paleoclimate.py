@@ -15,7 +15,7 @@ MIS boundary ages are in ka and are multiplied by 1000 on load.
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 

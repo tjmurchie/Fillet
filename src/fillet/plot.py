@@ -9,7 +9,7 @@ CLI entry point: ``fillet plot``
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import csv
 
@@ -223,7 +223,6 @@ def bubble_plot(
 ) -> "Any":
     """Bubble plot: taxa as rows, samples as columns; bubble size = read count."""
     import matplotlib.pyplot as plt
-    import numpy as np
 
     pivot, taxa_list, sample_list = pivot_for_plot(
         rows, metric=metric, rank_filter=rank_filter, min_reads=min_reads,
@@ -530,7 +529,6 @@ def _draw_14c_panel(
         so these must be converted, not plotted as raw age values.
     age_min, age_max : the visible age range for clipping.
     """
-    import numpy as np
 
     C_95 = "#546e7a"    # steel blue-grey for 95% bar
     C_68 = "#0d47a1"    # dark blue for 68% bar
@@ -871,7 +869,6 @@ def damage_distribution(
 
     all_taxa = taxa or None
     if all_taxa is None:
-        import csv as _csv
         # Pick top_n taxa by mean damage (use rows directly)
         by_taxon: Dict[str, List[float]] = {}
         for r in rows:

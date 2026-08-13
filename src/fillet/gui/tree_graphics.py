@@ -9,12 +9,12 @@ read extraction.
 from __future__ import annotations
 
 import math
-from typing import Dict, FrozenSet, List, Optional, Set
+from typing import Dict, List, Optional, Set
 
 from qtpy.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsEllipseItem,
     QGraphicsLineItem, QGraphicsTextItem, QGraphicsItem,
-    QGraphicsRectItem, QGraphicsPolygonItem, QGraphicsPathItem,
+    QGraphicsPolygonItem, QGraphicsPathItem,
     QMenu, QAction, QApplication, QWidget, QToolTip,
 )
 from qtpy.QtGui import (
@@ -22,13 +22,13 @@ from qtpy.QtGui import (
     QWheelEvent, QMouseEvent, QContextMenuEvent, QDesktopServices,
     QPainterPath, QFontMetrics,
 )
-from qtpy.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QUrl, Signal, QTimeLine, QTimer
+from qtpy.QtCore import Qt, QPointF, QRect, QRectF, QUrl, Signal, QTimeLine, QTimer
 
 from .spider_widget import metrics_to_values as _spider_metrics_to_values
 from .main_window import (
-    C_BG, C_BORDER, C_TEXT, C_DIM, C_GREEN, C_YELLOW, C_ORANGE, C_RED,
-    C_TREE_BG, C_TREE_TEXT, C_TREE_DIM,
-    SAMPLE_PALETTE, _support_color, _collect_nodes, _max_reads_in_tree,
+    C_BORDER, C_DIM, C_GREEN, C_YELLOW, C_ORANGE, C_RED,
+    C_TREE_BG, C_TREE_DIM,
+    SAMPLE_PALETTE, _support_color, _max_reads_in_tree,
     RANK_ORDER, _SIM_CATEGORY_COLORS,
 )
 
@@ -1057,7 +1057,7 @@ def _build_virtual_tooltip(node: "_LayoutNode") -> str:
     else:
         tip += f'<span style="color:{DIM};">0 reads in this category</span><br/>'
     if desc_html:
-        tip += f'<hr style="border:0; border-top:1px solid #2c3a4a; margin:4px 0;"/>'
+        tip += '<hr style="border:0; border-top:1px solid #2c3a4a; margin:4px 0;"/>'
         tip += f'<span style="color:{FG};">{desc_html}</span>'
     return tip
 
@@ -2441,7 +2441,7 @@ class TaxonGraphicsTree(QGraphicsView):
             menu.addAction(act_extract_sub)
             menu.addSeparator()
 
-            act_copy_name = QAction(f"Copy name", self)
+            act_copy_name = QAction("Copy name", self)
             act_copy_name.triggered.connect(
                 lambda: QApplication.clipboard().setText(node.name)
             )

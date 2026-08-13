@@ -9,7 +9,6 @@ identical species-row expand mechanic one tier deeper.
 """
 from __future__ import annotations
 
-import math
 from typing import Dict, List, Optional, Set, Tuple
 
 try:

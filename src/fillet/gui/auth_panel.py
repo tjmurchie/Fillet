@@ -19,7 +19,7 @@ try:
 except ImportError:
     raise
 
-from .main_window import C_BG, C_BORDER, C_TEXT, C_DIM, C_GREEN, C_YELLOW, C_ORANGE, C_RED, C_BLUE
+from .main_window import C_DIM
 
 _TIER_COLORS: Dict[int, str] = {
     1: "#50b840", 2: "#3498e0", 3: "#c8a010",

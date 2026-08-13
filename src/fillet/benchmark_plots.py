@@ -15,9 +15,9 @@ Calls: fillet.benchmarking (ResourceTracker, StepRecord)
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict
 
-from .benchmarking import ResourceTracker, StepRecord
+from .benchmarking import ResourceTracker
 
 _COL_WALL = "#3498e0"
 _COL_CPU = "#50b840"

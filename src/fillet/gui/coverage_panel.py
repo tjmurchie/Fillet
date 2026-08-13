@@ -1114,7 +1114,7 @@ class CoveragePanel(QWidget):
         else:
             shown_note = (
                 f"  (top {n_refs} of {n_refs_total} shown)" if n_refs_total > n_refs
-                else f"  (all shown)"
+                else "  (all shown)"
             )
             self._title_label.setText(
                 f"{name}  ·  {n_reads} reads  ·  {n_refs_total} reference sequence{'s' if n_refs_total != 1 else ''}"
@@ -1142,7 +1142,6 @@ class CoveragePanel(QWidget):
         try:
             self._view.load_coverage(subjects, name)
         except Exception as exc:
-            import traceback
             self._title_label.setText(f"Render error: {exc}")
             self._title_label.setStyleSheet(f"color: {C_RED.name()};")
         finally:

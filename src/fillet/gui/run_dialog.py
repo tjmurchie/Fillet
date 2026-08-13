@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -12,9 +11,8 @@ from qtpy.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox,
     QLabel, QLineEdit, QPushButton, QSpinBox, QDoubleSpinBox,
     QCheckBox, QComboBox, QFileDialog, QTextEdit, QDialogButtonBox,
-    QProgressBar, QSplitter, QWidget, QScrollArea, QTabWidget,
-    QRadioButton, QButtonGroup, QFrame, QSizePolicy, QMessageBox,
-    QApplication,
+    QProgressBar, QWidget, QScrollArea, QTabWidget,
+    QRadioButton, QButtonGroup, QFrame, QMessageBox,
 )
 from qtpy.QtCore import Qt, QThread, Signal, QSettings
 from qtpy.QtGui import QFont, QTextCursor

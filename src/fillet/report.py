@@ -24,9 +24,8 @@ Calls:     relic_lca.py (ReadAssignment, TaxonSummary types)
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, List, Optional
 import csv
-import json
 
 from .relic_lca import ReadAssignment, TaxonSummary
 from .taxonomy import Taxonomy

@@ -5,7 +5,7 @@ import hashlib
 import math
 import json
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional
 
 from qtpy.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -15,7 +15,7 @@ from qtpy.QtWidgets import (
     QPushButton, QToolBar, QFileDialog, QMessageBox,
     QScrollArea, QHeaderView, QAbstractItemView,
     QStackedWidget, QTextEdit, QApplication,
-    QCheckBox, QProgressBar, QGraphicsView, QLineEdit,
+    QCheckBox, QProgressBar, QLineEdit,
     QShortcut, QSpinBox, QDoubleSpinBox, QInputDialog, QMenu, QAction,
     QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QTabWidget,
     QPlainTextEdit,
@@ -789,7 +789,6 @@ class TaxonDetailPanel(QWidget):
         outer.addWidget(self._spider)
 
         # Notes section — collapsible single-line header with ▶/▼ expand arrow
-        from qtpy.QtWidgets import QPlainTextEdit
         notes_hdr_row = QHBoxLayout()
         notes_hdr_row.setContentsMargins(0, 2, 0, 0)
         notes_hdr_row.setSpacing(4)
@@ -3010,7 +3009,7 @@ class SoftwareVersionsPanel(QWidget):
         )
         layout.addWidget(self._banner)
 
-        from qtpy.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView
+        from qtpy.QtWidgets import QTableWidget, QHeaderView
         self._table = QTableWidget(0, 3)
         self._table.setHorizontalHeaderLabels(self._COLS)
         self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
@@ -3889,10 +3888,9 @@ class DeconvolveDialog(QDialog):
 
     def _build_ui(self) -> None:
         from qtpy.QtWidgets import (
-            QPlainTextEdit, QListWidget, QListWidgetItem,
-            QGroupBox, QProgressBar,
+            QListWidget, QListWidgetItem,
+            QProgressBar,
         )
-        from qtpy.QtCore import QProcess
 
         outer = QVBoxLayout(self)
         outer.setSpacing(8)
@@ -5536,7 +5534,7 @@ class _DockTitleBar(QWidget):
 
         hide_btn = QPushButton(arrow)
         hide_btn.setFixedSize(20, 20)
-        tip = f"Hide panel"
+        tip = "Hide panel"
         if shortcut_hint:
             tip += f"  ({shortcut_hint} to restore)"
         hide_btn.setToolTip(tip)
@@ -6693,7 +6691,6 @@ class FilletMainWindow(QMainWindow):
         self._sample_dock.raise_()  # keep Samples tab on top by default
 
     def _build_statusbar(self) -> None:
-        import time as _time
         sb = self.statusBar()
         sb.setSizeGripEnabled(False)
 
@@ -7014,7 +7011,7 @@ class FilletMainWindow(QMainWindow):
         if secs >= 120:
             time_str = f"~{secs // 60}–{secs // 60 + 1} min"
         elif secs >= 60:
-            time_str = f"~1–2 min"
+            time_str = "~1–2 min"
         else:
             time_str = f"~{secs}–{secs + 15} s"
         msg = QMessageBox(self)
@@ -7427,7 +7424,6 @@ class FilletMainWindow(QMainWindow):
         self.open_db(path)
 
     def open_db(self, path: str) -> None:
-        from ..viewer_sqlite import ViewerDB
         _gui_log.info("Opening database: %s", path)
         # Show loading indicator
         self._stack.setCurrentIndex(3)
@@ -7955,7 +7951,8 @@ class FilletMainWindow(QMainWindow):
     def _merge_db_path(self, path: str) -> bool:
         """Internal: merge a single db path into the current view. Returns True on success."""
         try:
-            import tempfile, os
+            import tempfile
+            import os
             from ..viewer_sqlite import ViewerDB, merge_viewer_dbs
             new_meta = ViewerDB(path).meta()
             new_samples: List[str] = json.loads(new_meta.get("samples", "[]"))
@@ -9464,8 +9461,7 @@ class FilletMainWindow(QMainWindow):
             QMessageBox.warning(self, "Format error", str(exc))
             return
 
-        import tempfile, os
-        from pathlib import Path as _Path
+        import tempfile
         tmp_dir = tempfile.mkdtemp(prefix="fillet_decomp_")
         try:
             QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -9647,8 +9643,7 @@ tr:hover{{background:#131a28}}
         import sys
         from fillet import __version__ as _fv
         from qtpy.QtWidgets import (
-            QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPlainTextEdit,
-            QDialogButtonBox, QPushButton, QFileDialog,
+            QDialog, QVBoxLayout, QHBoxLayout, QLabel, QDialogButtonBox, QPushButton, QFileDialog,
         )
 
         dlg = QDialog(self)

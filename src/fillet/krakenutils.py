@@ -1,13 +1,12 @@
 """KrakenUniq / Kraken2 screening utilities for the Fillet metagenomics pipeline."""
 from __future__ import annotations
 
-import csv
 import gzip
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Dict, Iterator, Optional, Set, Tuple
 
 
 def find_screener(preference: str = "auto") -> Tuple[str, str]:

@@ -507,7 +507,6 @@ def run_screening_phase(
         from .preprocessing import preprocess_reads, find_preprocessor
         if not bam:
             find_preprocessor(preprocess_tool)
-        from .preprocessing import preprocess_reads
         preprocessed_fasta, prep_stats = preprocess_reads(
             outdir=prep_outdir,
             prefix=sample_id,
@@ -1250,7 +1249,8 @@ def run_metagenome_pipeline(
 
         ctx = disp.spinner("Expanding taxonomy + extracting sequences + indexing LAST DB ...") if verbose else nullcontext()
         with ctx:
-            import logging, io as _io
+            import logging
+            import io as _io
 
             log_buf = _io.StringIO()
             builddb_log = logging.getLogger("fillet.builddb")
@@ -1462,7 +1462,7 @@ def run_metagenome_pipeline(
                             from collections import Counter as _Counter
                             _kc = _Counter(_taxon_kingdoms.values())
                             disp.info(
-                                f"[build-db] Kingdom map: "
+                                "[build-db] Kingdom map: "
                                 + ", ".join(f"{k}={v:,}" for k, v in sorted(_kc.items()))
                             )
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import time as _time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 try:
     from qtpy.QtWidgets import (
@@ -26,7 +26,7 @@ except ImportError:
 
 from .main_window import (
     C_BG, C_BORDER, C_TEXT, C_DIM, C_GREEN, C_YELLOW, C_ORANGE, C_RED,
-    SAMPLE_PALETTE, _support_color, _collect_nodes, _render_scene_to_svg,
+    _support_color, _render_scene_to_svg,
 )
 
 # ─── Layout constants ──────────────────────────────────────────────────────────

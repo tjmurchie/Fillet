@@ -76,7 +76,7 @@ def main(db_path: str | None = None) -> int:
     try:
         from qtpy.QtCore import (
             qInstallMessageHandler,
-            QtCriticalMsg, QtWarningMsg, QtFatalMsg, QtDebugMsg, QtInfoMsg,
+            QtCriticalMsg, QtWarningMsg, QtFatalMsg, QtInfoMsg,
         )
         _qt_log = logging.getLogger("fillet.qt")
         def _qt_msg_handler(msg_type, _ctx, message):
