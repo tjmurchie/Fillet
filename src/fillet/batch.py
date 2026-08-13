@@ -1131,7 +1131,8 @@ def run_pipeline(
     stop_on_error : if True, halt the batch on first failure. Default: continue.
     """
     from .metagenome import (_setup_batch_dirs, _SampleDirs,
-                             FILLET_EXT, FLTCOMP_EXT, FLTMERGE_EXT, _DIR_MERGED, _DIR_COMPS)
+                             FILLET_EXT, FLTCOMP_EXT, FLTMERGE_EXT, _DIR_MERGED, _DIR_COMPS,
+                             _DIR_LIBRARIES)
 
     metadata_path = Path(metadata_path) if metadata_path else None
     outdir = Path(outdir)

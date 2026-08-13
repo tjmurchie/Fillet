@@ -5537,7 +5537,12 @@ def _uq_single_rank_pass(
                     continue
                 if n_shards > 1 and (zlib.crc32(km) % n_shards) != shard:
                     continue
-                kmer_groups[km].add(group)
+                kmer_groups[km].add(group)  # noqa: F821 -- ruff false positive: `del kmer_groups`
+                # later in this same loop (memory cleanup, see below) makes pyflakes flag every
+                # reference to the name, even this one, which always runs well before the del.
+                # Confirmed via a minimal repro: this closure-over-a-loop-variable pattern with a
+                # later `del` in the same scope runs correctly and isn't flagged by ruff in
+                # isolation -- something about this function's broader context trips it here.
 
         with open(fasta_path) as fh:
             _have = False

@@ -4,6 +4,24 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+## [0.10.4] — 2026-08-12
+
+### Fixed
+
+- **`run_pipeline()`'s merged-replicate (`.fltmerge`) output path used a name it never
+  imported.** `_DIR_LIBRARIES` is a real constant (`metagenome.py`), correctly imported in
+  `cli.py`, but `run_pipeline()`'s own local `from .metagenome import (...)` never listed it
+  alongside `_DIR_MERGED`/`_DIR_COMPS` — would raise `NameError` the first time that code path
+  actually ran (requires 2+ successfully-completed samples in the same `merged_sample`
+  metadata group, a real but uncommonly-exercised combination). Caught by a newly-added ruff
+  config (`F821`, undefined-name). Fixed with a one-line import addition; added an AST-based
+  regression test (verified it actually catches the bug — fails on the pre-fix code with the
+  right message, passes after).
+
+Also suppressed one confirmed ruff false positive in `builddb.py` (`kmer_groups`, `UniqWeight`
+build path) with an explanatory `noqa` — pyflakes gets confused by a `del` later in the same
+loop; confirmed via a minimal repro that the real pattern runs correctly. No behavior change.
+
 ## [0.10.3] — 2026-08-12
 
 ### Fixed

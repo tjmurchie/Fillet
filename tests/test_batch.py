@@ -1115,6 +1115,44 @@ class TestCLISkipBuildIfExists:
                 f"call at batch.py:{call.lineno} is missing lca_overrides=lca_overrides"
             )
 
+    def test_merged_replicate_fltmerge_path_uses_an_imported_name(self):
+        """Real bug, found via ruff (F821 undefined-name): the merged-replicate
+        (.fltmerge) block builds `outdir / _DIR_LIBRARIES / ...`, but
+        run_pipeline()'s own local `from .metagenome import (...)` only listed
+        _DIR_MERGED/_DIR_COMPS alongside it -- _DIR_LIBRARIES itself was never
+        imported into this scope, so this line would raise NameError the
+        first time it actually ran (requires >=2 completed samples in the
+        same merged_sample group -- a real but not commonly exercised
+        combination, which is exactly why this went unnoticed). Static source
+        check, same reasoning as the lca_overrides check above: mocking the
+        full per-sample pipeline + merge-group machinery to drive this one
+        line at runtime is disproportionate to what's a missing-import bug."""
+        import ast
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod.run_pipeline)
+        tree = ast.parse(source)
+        used_dir_names = {
+            node.id for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and node.id.startswith("_DIR_")
+        }
+        assert "_DIR_LIBRARIES" in used_dir_names, (
+            "expected this test to exercise the same code path the bug was in -- "
+            "if this fails, the merged-replicate block itself may have moved/changed"
+        )
+        imported_names = {
+            alias.asname or alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+        }
+        missing = used_dir_names - imported_names
+        assert not missing, (
+            f"run_pipeline() uses {missing} without importing them into its own "
+            f"local scope -- this is the exact bug class this test guards against"
+        )
+
     def test_run_batch_pipeline_forwards_sim_metadata_file_to_metagenome_pipeline(self):
         """Same class of bug as the lca_overrides check above, caught while
         wiring Simulation Mode Phase F's --simulation-metadata support through
