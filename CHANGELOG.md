@@ -4,6 +4,17 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+## [0.10.3] — 2026-08-12
+
+### Fixed
+
+- **`psutil` was used but never declared as a dependency.** `benchmarking.py` imports it
+  unconditionally at module level, and `batch.py` has an unconditional, module-level import
+  from `benchmarking.py` — so `fillet batch` (one of the most commonly used commands) would
+  crash on any genuinely fresh install lacking `psutil`, not only when `--benchmark` is passed.
+  Went unnoticed because the development environment already had it present as an undeclared
+  transitive dependency of something else. Added `psutil>=5.9` to `dependencies`.
+
 ## [0.10.2] — 2026-08-12
 
 ### Changed
