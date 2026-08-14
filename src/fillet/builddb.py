@@ -343,6 +343,25 @@ def _running_lastdb_input_sizes() -> List[int]:
     return sizes
 
 
+_RAM_GUARD_HEARTBEAT_SEC = 900  # how often the always-on wait heartbeat prints, independent of poll_sec
+
+
+def _print_ram_guard_status(msg: str, *args: object) -> None:
+    """Print an unbuffered, timestamped lastdb RAM-guard status line to stderr.
+
+    Unlike the verbose-gated ``log.warning``/``log.info`` calls in
+    :func:`_wait_for_lastdb_headroom`, this always fires regardless of the
+    caller's ``verbose`` setting. Every production caller of that function
+    passes ``verbose=False`` (the chunked-DB path hardcodes it, and the
+    monolithic path passes it through unset), so without this, a multi-hour
+    or multi-day RAM wait produces zero visible output anywhere -- no
+    subprocess exists yet to inspect, no file is being written -- making a
+    legitimate wait indistinguishable from a hang.
+    """
+    formatted = msg % args if args else msg
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {formatted}", file=sys.stderr, flush=True)
+
+
 def _wait_for_lastdb_headroom(
     fasta_size_bytes: int,
     poll_sec: int = 60,
@@ -356,7 +375,14 @@ def _wait_for_lastdb_headroom(
     would exceed 85% of available RAM — so a small chunk (e.g. 19 GB → ~171 GB peak)
     can safely run alongside a large one when there is enough headroom.
 
-    Polls every *poll_sec* seconds and logs a status line each time.
+    Polls every *poll_sec* seconds and logs a status line each time (gated by
+    *verbose*, matching every other builddb log call). Separately, an
+    always-on heartbeat prints directly to stderr regardless of *verbose* --
+    once when the wait starts, then at most every 15 minutes of wall-clock
+    wait time, and once when it clears -- so a real multi-hour/multi-day wait
+    (which every production caller runs with verbose=False, and which has no
+    subprocess yet for an operator to inspect) doesn't look identical to a
+    hang from the outside.
 
     max_wait_sec:
         If not None, raise LastDbHeadroomTimeoutError once this many seconds have
@@ -373,6 +399,7 @@ def _wait_for_lastdb_headroom(
     need_gb = estimate_lastdb_memory_gb(fasta_size_bytes)
     first_wait = True
     waited_sec = 0
+    last_heartbeat_sec = 0
 
     while True:
         avail_gb = _available_ram_gb()
@@ -382,12 +409,18 @@ def _wait_for_lastdb_headroom(
         ram_ok = total_gb <= avail_gb * 0.90
 
         if ram_ok:
-            if not first_wait and verbose:
-                log.info(
+            if not first_wait:
+                _print_ram_guard_status(
                     "lastdb RAM guard: cleared — %.0f GB available, "
                     "%.0f GB this job + %.0f GB existing = %.0f GB total (≤90%%). Starting.",
                     avail_gb, need_gb, other_ram_gb, total_gb,
                 )
+                if verbose:
+                    log.info(
+                        "lastdb RAM guard: cleared — %.0f GB available, "
+                        "%.0f GB this job + %.0f GB existing = %.0f GB total (≤90%%). Starting.",
+                        avail_gb, need_gb, other_ram_gb, total_gb,
+                    )
             return
 
         if max_wait_sec is not None and waited_sec >= max_wait_sec:
@@ -399,19 +432,35 @@ def _wait_for_lastdb_headroom(
                 "raise max_wait_sec if this environment genuinely needs longer."
             )
 
-        if first_wait and verbose:
-            log.warning(
+        if first_wait:
+            _print_ram_guard_status(
                 "lastdb RAM guard: waiting — %.0f GB this job + %.0f GB existing = %.0f GB "
                 "total, but only %.0f GB available (need ≤90%% = %.0f GB). "
                 "Polling every %ds.",
                 need_gb, other_ram_gb, total_gb, avail_gb, avail_gb * 0.90, poll_sec,
             )
+            if verbose:
+                log.warning(
+                    "lastdb RAM guard: waiting — %.0f GB this job + %.0f GB existing = %.0f GB "
+                    "total, but only %.0f GB available (need ≤90%% = %.0f GB). "
+                    "Polling every %ds.",
+                    need_gb, other_ram_gb, total_gb, avail_gb, avail_gb * 0.90, poll_sec,
+                )
             first_wait = False
-        elif verbose:
-            log.info(
-                "lastdb RAM guard: still waiting — %.0f GB total estimated, %.0f GB available.",
-                total_gb, avail_gb,
-            )
+            last_heartbeat_sec = waited_sec
+        else:
+            if waited_sec - last_heartbeat_sec >= _RAM_GUARD_HEARTBEAT_SEC:
+                _print_ram_guard_status(
+                    "lastdb RAM guard: still waiting — %.0f GB total estimated, %.0f GB "
+                    "available (%d min elapsed).",
+                    total_gb, avail_gb, waited_sec // 60,
+                )
+                last_heartbeat_sec = waited_sec
+            if verbose:
+                log.info(
+                    "lastdb RAM guard: still waiting — %.0f GB total estimated, %.0f GB available.",
+                    total_gb, avail_gb,
+                )
 
         time.sleep(poll_sec)
         waited_sec += poll_sec

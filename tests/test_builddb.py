@@ -4769,6 +4769,95 @@ class TestWaitForLastdbHeadroom:
         assert calls[0] == 2
 
 
+class TestRamGuardAlwaysOnHeartbeat:
+    """Every production caller runs this wait with verbose=False (see
+    _print_ram_guard_status's docstring), so the always-on stderr heartbeat
+    must fire regardless of verbose -- otherwise a legitimate multi-hour wait
+    is silent and indistinguishable from a hang."""
+
+    @staticmethod
+    def _fasta_for_need_gb(need_gb: float) -> int:
+        return int(need_gb * (1024 ** 3) / 9)
+
+    def test_first_wait_prints_even_when_verbose_false(self, capsys):
+        from fillet.builddb import _wait_for_lastdb_headroom
+        fasta = self._fasta_for_need_gb(10.0)
+        calls = [0]
+
+        def _avail():
+            calls[0] += 1
+            return 10.0 if calls[0] == 1 else 100.0
+
+        with patch("fillet.builddb._available_ram_gb", side_effect=_avail), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep"):
+            _wait_for_lastdb_headroom(fasta, verbose=False, poll_sec=60)
+        assert "lastdb RAM guard: waiting" in capsys.readouterr().err
+
+    def test_cleared_prints_even_when_verbose_false(self, capsys):
+        from fillet.builddb import _wait_for_lastdb_headroom
+        fasta = self._fasta_for_need_gb(10.0)
+        calls = [0]
+
+        def _avail():
+            calls[0] += 1
+            return 10.0 if calls[0] == 1 else 100.0
+
+        with patch("fillet.builddb._available_ram_gb", side_effect=_avail), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep"):
+            _wait_for_lastdb_headroom(fasta, verbose=False, poll_sec=60)
+        assert "lastdb RAM guard: cleared" in capsys.readouterr().err
+
+    def test_immediate_clear_prints_nothing(self, capsys):
+        """RAM already OK on the very first check → no heartbeat at all (never waited)."""
+        from fillet.builddb import _wait_for_lastdb_headroom
+        fasta = self._fasta_for_need_gb(10.0)
+
+        with patch("fillet.builddb._available_ram_gb", return_value=1000.0), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep"):
+            _wait_for_lastdb_headroom(fasta, verbose=False)
+        assert capsys.readouterr().err == ""
+
+    def test_heartbeat_throttled_to_one_per_900s_not_every_poll(self, capsys):
+        """20 polls of 60s (1200s) span the 900s heartbeat interval once -- must
+        produce exactly one throttled 'still waiting' line, not one per poll
+        (which would spam stderr over a real multi-day wait)."""
+        from fillet.builddb import _wait_for_lastdb_headroom
+        fasta = self._fasta_for_need_gb(10.0)
+        calls = [0]
+
+        def _avail():
+            calls[0] += 1
+            return 10.0 if calls[0] <= 20 else 100.0
+
+        with patch("fillet.builddb._available_ram_gb", side_effect=_avail), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep"):
+            _wait_for_lastdb_headroom(fasta, verbose=False, poll_sec=60)
+        err = capsys.readouterr().err
+        still_waiting_lines = [l for l in err.splitlines() if "still waiting" in l]
+        assert len(still_waiting_lines) == 1
+
+    def test_no_heartbeat_within_interval(self, capsys):
+        """Waits shorter than the 900s heartbeat interval print no periodic
+        'still waiting' heartbeat -- only the bookend waiting/cleared lines."""
+        from fillet.builddb import _wait_for_lastdb_headroom
+        fasta = self._fasta_for_need_gb(10.0)
+        calls = [0]
+
+        def _avail():
+            calls[0] += 1
+            return 10.0 if calls[0] <= 5 else 100.0  # 5 * 60s = 300s < 900s
+
+        with patch("fillet.builddb._available_ram_gb", side_effect=_avail), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.time.sleep"):
+            _wait_for_lastdb_headroom(fasta, verbose=False, poll_sec=60)
+        assert "still waiting" not in capsys.readouterr().err
+
+
 class TestBuildLastDbRamWaitTimeoutForwarding:
     """build_last_db()'s own ram_wait_timeout_sec parameter (added alongside the
     _wait_for_lastdb_headroom fix above) must reach that function -- otherwise the
