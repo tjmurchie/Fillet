@@ -166,6 +166,24 @@ damage_mode = "auto"
 # exceeds this value (across classified reads) are treated as ancient.
 ancient_damage_threshold = 0.05
 
+# Per-taxon damage-likelihood scoring [experimental, off by default]. Multiplies a
+# candidate hit's score by exp(w * llr), where llr compares that specific hit's own
+# terminal C→T damage pattern against its taxon's own estimated ancient rate vs. a
+# modern background rate -- distinct from ancient_damage_threshold above, which only
+# decides whether to apply damage-corrected pident at the whole-sample level and has
+# no per-taxon specificity.
+# 0.0 = mechanism absent (bit-identical to not having this section at all).
+taxon_damage_likelihood_weight = 0.0
+# Null-hypothesis (modern/background) 5' C→T rate used in the likelihood ratio.
+taxon_damage_modern_rate = 0.02
+# Minimum number of confident (posterior >= taxon_damage_min_posterior) assignments
+# a taxon needs before it gets its own estimated damage rate.
+taxon_damage_min_reads = 5
+taxon_damage_min_posterior = 0.80
+# Symmetric clamp on the per-hit log-likelihood-ratio, so this term can only ever
+# act as a bounded nudge, never dominate the other scoring factors.
+taxon_damage_max_log_lr = 2.0
+
 [viewer]
 # Maximum retained alignment rows per read in the HTML/JSON evidence panel.
 max_alignment_hits_per_read = 80

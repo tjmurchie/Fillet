@@ -74,6 +74,7 @@ QUICK_LCA_FLAGS = [
     ("--min-confident-read-fraction", "summary", "min_confident_read_fraction", float),
     ("--min-direct-reads", "summary", "min_direct_reads_for_output", int),
     ("--damage-mode", "damage", "damage_mode", str),
+    ("--taxon-damage-weight", "damage", "taxon_damage_likelihood_weight", float),
     ("--regional-prior-weight", "weights", "regional_prior", float),
 ]
 

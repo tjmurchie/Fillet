@@ -1002,6 +1002,18 @@ class RelicLCAClassifier:
         # competing taxon that naturally carries T/A at those positions.
         # Default 8.0 ≈ LAST transition mismatch penalty + lost match score for DNA.
         self._damage_bitscore_correction = float(d.get("bitscore_correction_per_mismatch", 8.0))
+        # Per-taxon damage-likelihood scoring [experimental, off by default] -- see
+        # [damage] in default_config.toml for the full rationale of each knob.
+        self._taxon_damage_likelihood_weight = float(d.get("taxon_damage_likelihood_weight", 0.0))
+        self._taxon_damage_modern_rate       = float(d.get("taxon_damage_modern_rate", 0.02))
+        self._taxon_damage_min_reads         = int(d.get("taxon_damage_min_reads", 5))
+        self._taxon_damage_min_posterior     = float(d.get("taxon_damage_min_posterior", 0.80))
+        self._taxon_damage_max_log_lr        = float(d.get("taxon_damage_max_log_lr", 2.0))
+        # Per-sample, per-EM-iteration stash of estimated taxon damage rates, set by
+        # classify_groups_with_em and read by _base_score/_taxon_damage_log_lr. Always
+        # None outside an active EM re-classification loop -- see the finally block
+        # there for why this must never leak between samples/callers.
+        self._taxon_damage_rates: Optional[Dict[Tuple[str, str], float]] = None
         # Per-sample antiquity state (populated at runtime by classify_groups_with_em).
         if not hasattr(self, "_ancient_samples"):
             self._ancient_samples: Set[str] = set()
@@ -1355,6 +1367,96 @@ class RelicLCAClassifier:
             return h.bitscore
         return h.bitscore + n_damage * self._damage_bitscore_correction
 
+    def _terminal_ct_counts(self, h: Hit) -> Tuple[int, int]:
+        """Return (C→T mismatch count, reference-C count) in the 5' terminal window.
+
+        Unlike _damage_corrected_pident/_damage_adjusted_bitscore above (which only
+        need the mismatch count), the damage-likelihood LLR needs the true number of
+        binomial trials -- how many reference-C positions actually existed in the
+        window -- not a fixed n_terminal_bases constant, since not every terminal
+        base is a reference C. Returns (0, 0) when qseq/sseq are absent or ragged.
+        """
+        if not h.qseq or not h.sseq or len(h.qseq) != len(h.sseq):
+            return (0, 0)
+        q = h.qseq.upper()
+        s = h.sseq.upper()
+        pairs = [(qi, si) for qi, si in zip(q, s) if qi != '-' and si != '-']
+        if not pairs:
+            return (0, 0)
+        window = pairs[:self._damage_n_term]
+        ct_denom = sum(1 for _qi, si in window if si == 'C')
+        ct_count = sum(1 for qi, si in window if si == 'C' and qi == 'T')
+        return (ct_count, ct_denom)
+
+    def _estimate_taxon_damage_rates(
+        self, assignments: List["ReadAssignment"], sample_id: str,
+    ) -> Dict[Tuple[str, str], float]:
+        """Estimate each taxon's own mean 5' C→T damage rate from confident assignments.
+
+        Includes assignments with damage_ct_5p == 0.0 as long as damage_computable is
+        True -- excluding genuinely undamaged reads (as the dormant Bayesian variant's
+        equivalent function does) inflates every taxon's estimated rate, the same bias
+        test_damage_and_em.py's test_damage_mean_unbiased_includes_zero_damage_reads
+        guards against for the sample-level mean. Emits a rate only for taxa with
+        >= taxon_damage_min_reads qualifying contributors.
+        """
+        sums: Dict[str, float] = {}
+        counts: Dict[str, int] = {}
+        for a in assignments:
+            if (
+                a.sample_id != sample_id
+                or a.assigned_taxid == "0"
+                or a.posterior < self._taxon_damage_min_posterior
+                or not a.damage_computable
+            ):
+                continue
+            sums[a.assigned_taxid] = sums.get(a.assigned_taxid, 0.0) + a.damage_ct_5p
+            counts[a.assigned_taxid] = counts.get(a.assigned_taxid, 0) + 1
+        return {
+            (sample_id, taxid): sums[taxid] / counts[taxid]
+            for taxid in counts
+            if counts[taxid] >= self._taxon_damage_min_reads
+        }
+
+    def _taxon_damage_log_lr(
+        self, h: Hit, sample_id: str, anc_cache: Optional[Dict[str, List[str]]] = None,
+    ) -> float:
+        """Log-likelihood-ratio comparing this hit's own damage pattern against its
+        taxon's own estimated ancient rate vs. a modern background rate.
+
+        Walks the hit's lineage from its own taxid toward the root -- i.e. the
+        REVERSE of Taxonomy.ancestors()'s root-first return order -- so the MOST
+        SPECIFIC ancestor with an estimated rate wins. Walking in the un-reversed
+        order would silently collapse onto a broad ancestor's rate instead of the
+        hit's own taxon, losing the per-taxon specificity this mechanism exists to
+        provide. Returns 0.0 (no effect) when self._taxon_damage_rates is None (not
+        currently in an EM re-classification pass), no ancestor has an estimated
+        rate, the found rate is at or below taxon_damage_modern_rate (nothing to
+        distinguish), or the hit has no usable terminal-C positions. Result is
+        clamped to +/- taxon_damage_max_log_lr.
+        """
+        if self._taxon_damage_rates is None:
+            return 0.0
+        ancs = anc_cache[h.taxid] if anc_cache else self.taxonomy.ancestors(h.taxid, include_self=True)
+        rate = None
+        for anc in reversed(ancs):
+            r = self._taxon_damage_rates.get((sample_id, anc))
+            if r is not None:
+                rate = r
+                break
+        if rate is None or rate <= self._taxon_damage_modern_rate:
+            return 0.0
+        k, n = self._terminal_ct_counts(h)
+        if n == 0:
+            return 0.0
+        p_ancient = clamp(rate, 1e-6, 1.0 - 1e-6)
+        p_modern = clamp(self._taxon_damage_modern_rate, 1e-6, 1.0 - 1e-6)
+        llr = (
+            k * math.log(p_ancient / p_modern)
+            + (n - k) * math.log((1.0 - p_ancient) / (1.0 - p_modern))
+        )
+        return max(-self._taxon_damage_max_log_lr, min(self._taxon_damage_max_log_lr, llr))
+
     def _diversity_tier_boost(self, anc_map: Dict[str, List[str]], alpha: float, min_count: int, ranks: List[str]) -> float:
         """Shared formula for one hit-diversity tier: alpha × max(0, n_distinct − min_count),
         where n_distinct is the number of distinct *ranks*-ancestors among anc_map's unique
@@ -1483,6 +1585,15 @@ class RelicLCAClassifier:
             # We use log(1 + support) to avoid runaway feedback on already dominant taxa.
             em_factor = 1.0 + math.log1p(max(lineage_support, 0.0)) * 0.25
             score *= em_factor ** self._w_em
+        # Per-taxon damage-likelihood scoring [experimental, off by default]. Guarded
+        # on the stash being populated (only true inside an active EM re-classification
+        # pass, see classify_groups_with_em) so the added cost with the weight at its
+        # default of 0.0 is a single float comparison and the result is bit-identical
+        # to today's.
+        if self._taxon_damage_likelihood_weight > 0.0 and self._taxon_damage_rates is not None:
+            llr = self._taxon_damage_log_lr(h, sample_id, anc_cache)
+            if llr != 0.0:
+                score *= math.exp(self._taxon_damage_likelihood_weight * llr)
         return score
 
     def _candidate_hits(self, hits: List[Hit], is_ancient: bool = False) -> List[Hit]:
@@ -2010,6 +2121,20 @@ class RelicLCAClassifier:
         # Based on the raw locus classification, not the (possibly relaxed) barcode_weight,
         # so multi-locus corroboration doesn't mask that this was a barcode-locus hit.
         _is_bc = bool(best.locus_type)
+        # Per-taxon damage-likelihood LLR of the winning candidate hit -- i.e. the
+        # highest-scoring candidate whose taxid is on the assigned lineage. Stays
+        # 0.0 (the dataclass default) whenever the mechanism is off or inactive for
+        # this read, matching _base_score's own no-op guard.
+        _dmg_llr = 0.0
+        if self._taxon_damage_likelihood_weight > 0.0 and self._taxon_damage_rates is not None:
+            _winning_idx = None
+            _winning_score = -1.0
+            for i, h in enumerate(candidates):
+                if assigned in anc_map.get(h.taxid, ()) and scores[i] > _winning_score:
+                    _winning_score = scores[i]
+                    _winning_idx = i
+            if _winning_idx is not None:
+                _dmg_llr = self._taxon_damage_log_lr(candidates[_winning_idx], sample_id, anc_map)
         return ReadAssignment(
             read_id=read_id,
             sample_id=sample_id,
@@ -2048,6 +2173,7 @@ class RelicLCAClassifier:
             damage_ga_3p=ga_3p,
             damage_score=dmg,
             damage_computable=dmg_computable,
+            damage_log_lr=_dmg_llr,
             em_refined=int(em_refined),
             mean_hit_uniqueness=mean_uq,
             is_barcode_dominant=_is_bc,
@@ -2199,35 +2325,47 @@ class RelicLCAClassifier:
                     for anc in self.taxonomy.ancestors(a.assigned_taxid, include_self=False):
                         locus_diversity.setdefault((sample_id, anc), set()).add(loc)
 
-            # Re-classify only the buffered ambiguous reads.
-            new_assignments: List[ReadAssignment] = []
-            for a in assignments:
-                hits = ambiguous_hits.get(a.read_id)
-                if hits is not None:
-                    refined = self.classify_read(
-                        a.read_id,
-                        hits,
-                        sample_id=sample_id,
-                        sequence=sequences.get(a.read_id, a.read_sequence or ""),
-                        em_support=em_support,
-                        em_refined=False,
-                        locus_diversity=locus_diversity,
-                    )
-                    actually_changed = (
-                        refined.assigned_taxid != a.assigned_taxid
-                        or abs(refined.posterior - a.posterior) > 0.02
-                    )
-                    if actually_changed:
-                        clean_status = refined.status.replace(";em_refined", "")
-                        refined = dc_replace(
-                            refined,
-                            em_refined=1,
-                            status=clean_status + ";em_refined",
+            # Per-taxon damage-likelihood scoring [experimental, off by default]:
+            # estimate this iteration's per-taxon damage rates from the CURRENT
+            # assignments (before re-classification), fresh every iteration, matching
+            # how em_support/locus_diversity above are handled. Wrapped in try/finally
+            # so the stash can never leak into a later sample or a classify_read call
+            # outside this loop (e.g. baiteval.py's direct use) -- this classifier
+            # instance is reused across samples by cli.py's batch/pipeline callers.
+            if self._taxon_damage_likelihood_weight > 0.0:
+                self._taxon_damage_rates = self._estimate_taxon_damage_rates(assignments, sample_id)
+            try:
+                # Re-classify only the buffered ambiguous reads.
+                new_assignments: List[ReadAssignment] = []
+                for a in assignments:
+                    hits = ambiguous_hits.get(a.read_id)
+                    if hits is not None:
+                        refined = self.classify_read(
+                            a.read_id,
+                            hits,
+                            sample_id=sample_id,
+                            sequence=sequences.get(a.read_id, a.read_sequence or ""),
+                            em_support=em_support,
+                            em_refined=False,
+                            locus_diversity=locus_diversity,
                         )
-                    new_assignments.append(refined)
-                else:
-                    new_assignments.append(a)
-            assignments = new_assignments
+                        actually_changed = (
+                            refined.assigned_taxid != a.assigned_taxid
+                            or abs(refined.posterior - a.posterior) > 0.02
+                        )
+                        if actually_changed:
+                            clean_status = refined.status.replace(";em_refined", "")
+                            refined = dc_replace(
+                                refined,
+                                em_refined=1,
+                                status=clean_status + ";em_refined",
+                            )
+                        new_assignments.append(refined)
+                    else:
+                        new_assignments.append(a)
+                assignments = new_assignments
+            finally:
+                self._taxon_damage_rates = None
 
             # Shrink the ambiguous buffer for subsequent iterations.
             if _iter < em_iterations - 1:
