@@ -3740,6 +3740,279 @@ class TestDbChunkExists:
         assert _db_chunk_exists(tmp_path / "mydb") is False
 
 
+class TestHashTaxidSet:
+    """_hash_taxid_set: stable fingerprint of a taxid set for marker staleness checks."""
+
+    def test_same_set_same_hash(self):
+        from fillet.builddb import _hash_taxid_set
+        assert _hash_taxid_set({"9606", "10090"}) == _hash_taxid_set({"10090", "9606"})
+
+    def test_different_set_different_hash(self):
+        from fillet.builddb import _hash_taxid_set
+        assert _hash_taxid_set({"9606"}) != _hash_taxid_set({"9606", "10090"})
+
+    def test_accepts_int_taxids(self):
+        """Taxids are sometimes ints upstream -- must hash the same as their str form."""
+        from fillet.builddb import _hash_taxid_set
+        assert _hash_taxid_set({9606, 10090}) == _hash_taxid_set({"9606", "10090"})
+
+
+class TestStepMarker:
+    """_write_step_marker / _check_step_marker: the .done-marker resume mechanism.
+
+    Core safety property under test throughout this class: a marker may only ever
+    cause SLOW-BUT-SAFE reuse (skip re-extracting) to be skipped in favor of a fresh
+    redo -- it must never cause a WRONG or stale output to be silently trusted. Every
+    "returns None" test here is a guard against that failure mode.
+    """
+
+    def test_write_then_check_round_trip(self, tmp_path):
+        from fillet.builddb import _write_step_marker, _check_step_marker
+        out = tmp_path / "chunk.fa"
+        out.write_text(">seq1\nACGT\n")
+        meta = {"taxid_hash": "abc123", "ref_mode": "full"}
+        _write_step_marker(out, meta, result={"total_seqs": 5})
+        result = _check_step_marker(out, meta)
+        assert result == {"total_seqs": 5}
+
+    def test_marker_file_written_alongside_output(self, tmp_path):
+        from fillet.builddb import _write_step_marker
+        out = tmp_path / "chunk.fa"
+        out.write_text(">seq1\nACGT\n")
+        _write_step_marker(out, {"a": 1})
+        assert (tmp_path / "chunk.fa.done").exists()
+
+    def test_missing_output_file_returns_none(self, tmp_path):
+        """Marker existing but the output itself gone (e.g. manually deleted) must
+        not be trusted -- output existence is checked first, independent of the
+        marker's own content."""
+        from fillet.builddb import _write_step_marker, _check_step_marker
+        out = tmp_path / "chunk.fa"
+        out.write_text(">seq1\nACGT\n")
+        meta = {"taxid_hash": "abc123"}
+        _write_step_marker(out, meta)
+        out.unlink()
+        assert _check_step_marker(out, meta) is None
+
+    def test_missing_marker_returns_none(self, tmp_path):
+        from fillet.builddb import _check_step_marker
+        out = tmp_path / "chunk.fa"
+        out.write_text(">seq1\nACGT\n")
+        assert _check_step_marker(out, {"a": 1}) is None
+
+    def test_corrupt_marker_json_returns_none(self, tmp_path):
+        from fillet.builddb import _check_step_marker
+        out = tmp_path / "chunk.fa"
+        out.write_text(">seq1\nACGT\n")
+        (tmp_path / "chunk.fa.done").write_text("{not valid json")
+        assert _check_step_marker(out, {"a": 1}) is None
+
+    def test_wrong_schema_version_returns_none(self, tmp_path):
+        import json
+        from fillet.builddb import _check_step_marker
+        out = tmp_path / "chunk.fa"
+        out.write_text(">seq1\nACGT\n")
+        (tmp_path / "chunk.fa.done").write_text(json.dumps(
+            {"schema_version": 999, "metadata": {"a": 1}, "result": {}}
+        ))
+        assert _check_step_marker(out, {"a": 1}) is None
+
+    def test_mismatched_metadata_returns_none(self, tmp_path):
+        """A single differing field (e.g. a different taxid set or ref_mode)
+        must invalidate the marker -- this is the core staleness guard."""
+        from fillet.builddb import _write_step_marker, _check_step_marker
+        out = tmp_path / "chunk.fa"
+        out.write_text(">seq1\nACGT\n")
+        _write_step_marker(out, {"taxid_hash": "abc123", "ref_mode": "full"})
+        assert _check_step_marker(out, {"taxid_hash": "DIFFERENT", "ref_mode": "full"}) is None
+        assert _check_step_marker(out, {"taxid_hash": "abc123", "ref_mode": "organelles-nuclear"}) is None
+
+    def test_extra_or_missing_metadata_keys_returns_none(self, tmp_path):
+        from fillet.builddb import _write_step_marker, _check_step_marker
+        out = tmp_path / "chunk.fa"
+        out.write_text(">seq1\nACGT\n")
+        _write_step_marker(out, {"a": 1, "b": 2})
+        assert _check_step_marker(out, {"a": 1}) is None
+        assert _check_step_marker(out, {"a": 1, "b": 2, "c": 3}) is None
+
+    def test_write_is_atomic_no_tmp_left_behind(self, tmp_path):
+        from fillet.builddb import _write_step_marker
+        out = tmp_path / "chunk.fa"
+        out.write_text(">seq1\nACGT\n")
+        _write_step_marker(out, {"a": 1})
+        assert not (tmp_path / "chunk.fa.done.tmp").exists()
+
+    def test_result_defaults_to_empty_dict(self, tmp_path):
+        from fillet.builddb import _write_step_marker, _check_step_marker
+        out = tmp_path / "chunk.fa"
+        out.write_text(">seq1\nACGT\n")
+        _write_step_marker(out, {"a": 1})
+        assert _check_step_marker(out, {"a": 1}) == {}
+
+
+class TestBuildOneChunkExtractionMarkerResume:
+    """_build_one_chunk's two-tier resume: full LAST index -> skip entirely
+    (pre-existing behavior, unchanged); only the extraction marker valid ->
+    reuse the FASTA and rebuild just the index (new behavior, the fix for the
+    2026-08-14 LBL-1p-Shg-current incident: a chunk interrupted between
+    finishing extraction and finishing indexing previously always re-extracted
+    from scratch, discarding what could be hours of already-done work)."""
+
+    def _chunk(self, tmp_path, chunk_id="bacteria"):
+        db_dir = tmp_path / chunk_id
+        db_dir.mkdir(parents=True, exist_ok=True)
+        return ChunkSpec(
+            chunk_id=chunk_id,
+            root_taxid="2",
+            taxids={"1", "2", "3"},
+            db_prefix=db_dir / chunk_id,
+            fasta_path=db_dir / f"{chunk_id}.extracted.fa",
+        )
+
+    def test_valid_marker_skips_extraction_rebuilds_index_only(self, tmp_path):
+        from fillet.builddb import _build_one_chunk, _write_step_marker, _hash_taxid_set
+        chunk = self._chunk(tmp_path)
+        chunk.fasta_path.write_text(">NC_1.1|taxid:1\n" + "ACGT" * 50 + "\n")
+        metadata = {
+            "taxid_count": len(chunk.taxids),
+            "taxid_hash": _hash_taxid_set(chunk.taxids),
+            "ref_mode": "organelles-nuclear",
+            "max_seqs_per_taxon": None,
+            "min_seq_length": 0,
+            "dedup_similarity": 0.90,
+            "mask_cp_ir": False,
+            "blast_db_dir": "/fake/blast",
+            "custom_ref_fastas": [],
+        }
+        _write_step_marker(chunk.fasta_path, metadata, result={"total_seqs": 7, "dark_taxids": {}})
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted") as mock_extract, \
+             patch("fillet.builddb.extract_sequences_blastdbcmd") as mock_extract_flat, \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db:
+            result = _build_one_chunk(
+                chunk, "/fake/blast", 4, False,
+                ref_mode="organelles-nuclear",
+            )
+
+        mock_extract.assert_not_called()
+        mock_extract_flat.assert_not_called()
+        mock_build_last_db.assert_called_once()
+        assert result["status"] == "built"
+        assert result["n_seqs"] == 7
+
+    def test_mismatched_metadata_does_not_reuse(self, tmp_path):
+        """Different ref_mode than what the marker recorded -> redo extraction,
+        never silently reuse a FASTA built under different parameters."""
+        from fillet.builddb import _build_one_chunk, _write_step_marker, _hash_taxid_set
+        chunk = self._chunk(tmp_path)
+        chunk.fasta_path.write_text(">NC_1.1|taxid:1\n" + "ACGT" * 50 + "\n")
+        _write_step_marker(
+            chunk.fasta_path,
+            {
+                "taxid_count": len(chunk.taxids), "taxid_hash": _hash_taxid_set(chunk.taxids),
+                "ref_mode": "full",  # different from the run below
+                "max_seqs_per_taxon": None, "min_seq_length": 0, "dedup_similarity": 0.90,
+                "mask_cp_ir": False, "blast_db_dir": "/fake/blast", "custom_ref_fastas": [],
+            },
+            result={"total_seqs": 7, "dark_taxids": {}},
+        )
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
+            Path(output_fasta).write_text(">NC_2.1|taxid:2\n" + "ACGT" * 50 + "\n")
+            return 3, {}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract) as mock_extract, \
+             patch("fillet.builddb.curate_extracted_fasta",
+                   return_value={"n_out": 3, "n_removed_xr": 0}), \
+             patch("fillet.builddb.filter_reference_sequences", return_value={"n_out": 3}), \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db:
+            result = _build_one_chunk(
+                chunk, "/fake/blast", 4, False,
+                ref_mode="organelles-nuclear",  # differs from marker's "full"
+            )
+
+        mock_extract.assert_called_once()
+        mock_build_last_db.assert_called_once()
+        assert result["n_seqs"] == 3
+
+    def test_force_rebuild_ignores_valid_marker(self, tmp_path):
+        """force_rebuild=True must still redo everything even with a fully valid,
+        matching marker present -- the explicit escape hatch must keep working."""
+        from fillet.builddb import _build_one_chunk, _write_step_marker, _hash_taxid_set
+        chunk = self._chunk(tmp_path)
+        chunk.fasta_path.write_text(">NC_1.1|taxid:1\n" + "ACGT" * 50 + "\n")
+        metadata = {
+            "taxid_count": len(chunk.taxids), "taxid_hash": _hash_taxid_set(chunk.taxids),
+            "ref_mode": "organelles-nuclear", "max_seqs_per_taxon": None, "min_seq_length": 0,
+            "dedup_similarity": 0.90, "mask_cp_ir": False, "blast_db_dir": "/fake/blast",
+            "custom_ref_fastas": [],
+        }
+        _write_step_marker(chunk.fasta_path, metadata, result={"total_seqs": 7, "dark_taxids": {}})
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
+            Path(output_fasta).write_text(">NC_9.1|taxid:9\n" + "ACGT" * 50 + "\n")
+            return 1, {}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract) as mock_extract, \
+             patch("fillet.builddb.curate_extracted_fasta",
+                   return_value={"n_out": 1, "n_removed_xr": 0}), \
+             patch("fillet.builddb.filter_reference_sequences", return_value={"n_out": 1}), \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db:
+            result = _build_one_chunk(
+                chunk, "/fake/blast", 4, False,
+                ref_mode="organelles-nuclear", force_rebuild=True,
+            )
+
+        mock_extract.assert_called_once()
+        mock_build_last_db.assert_called_once()
+        assert result["n_seqs"] == 1
+
+    def test_lastdb_index_already_exists_still_wins_over_marker(self, tmp_path):
+        """If the LAST index already exists, skip entirely -- unchanged
+        pre-existing behavior takes priority over the new marker check
+        (checked first, cheaper, and doesn't even need build_last_db called)."""
+        from fillet.builddb import _build_one_chunk, _write_step_marker, _hash_taxid_set
+        chunk = self._chunk(tmp_path)
+        chunk.fasta_path.write_text(">NC_1.1|taxid:1\n" + "ACGT" * 50 + "\n")
+        (chunk.db_prefix.parent / (chunk.db_prefix.name + ".prj")).write_text("")
+        metadata = {
+            "taxid_count": len(chunk.taxids), "taxid_hash": _hash_taxid_set(chunk.taxids),
+            "ref_mode": "organelles-nuclear", "max_seqs_per_taxon": None, "min_seq_length": 0,
+            "dedup_similarity": 0.90, "mask_cp_ir": False, "blast_db_dir": "/fake/blast",
+            "custom_ref_fastas": [],
+        }
+        _write_step_marker(chunk.fasta_path, metadata, result={"total_seqs": 7, "dark_taxids": {}})
+
+        with patch("fillet.builddb.build_last_db") as mock_build_last_db:
+            result = _build_one_chunk(chunk, "/fake/blast", 4, False, ref_mode="organelles-nuclear")
+
+        mock_build_last_db.assert_not_called()
+        assert result["status"] == "skipped"
+
+    def test_no_marker_does_full_extraction_and_writes_marker(self, tmp_path):
+        """Fresh build (no marker present) extracts as normal AND leaves a
+        marker behind afterward so the NEXT interrupted-before-indexing restart
+        can benefit."""
+        from fillet.builddb import _build_one_chunk
+        chunk = self._chunk(tmp_path)
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
+            Path(output_fasta).write_text(">NC_1.1|taxid:1\n" + "ACGT" * 50 + "\n")
+            return 1, {}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract) as mock_extract, \
+             patch("fillet.builddb.curate_extracted_fasta",
+                   return_value={"n_out": 1, "n_removed_xr": 0}), \
+             patch("fillet.builddb.filter_reference_sequences", return_value={"n_out": 1}), \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db:
+            result = _build_one_chunk(chunk, "/fake/blast", 4, False, ref_mode="organelles-nuclear")
+
+        mock_extract.assert_called_once()
+        mock_build_last_db.assert_called_once()
+        assert result["status"] == "built"
+        assert (chunk.fasta_path.parent / (chunk.fasta_path.name + ".done")).exists()
+
+
 # ---------------------------------------------------------------------------
 # load_nt_accession_index (lines 1242-1280)
 # ---------------------------------------------------------------------------

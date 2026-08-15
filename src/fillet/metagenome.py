@@ -1318,7 +1318,43 @@ def run_metagenome_pipeline(
                 # both branches below so it's always defined by the time
                 # curate_extracted_fasta is called further down.
                 _subtype_map_flat: Dict[str, str] = {}
-                if blast_db_dir and expanded_taxids and not _will_chunk:
+
+                # Extraction-step marker (monolithic/non-chunked path): covers
+                # extraction + custom-ref append + ref-scope filter + curation below
+                # -- everything that mutates fasta_path before the chunked-vs-single
+                # branching further down builds the actual lastdb. Lets a restart
+                # find this exact reference set already fully extracted+curated (but
+                # never indexed) and skip straight past all four steps, instead of
+                # redoing a multi-hour blastdbcmd extraction. Any parameter mismatch
+                # safely falls back to redoing the work -- see _check_step_marker.
+                _reused_monolithic_extraction = False
+                if not _will_chunk and blast_db_dir and expanded_taxids:
+                    from .builddb import _hash_taxid_set, _check_step_marker
+                    _mono_extraction_metadata = {
+                        "taxid_count": len(expanded_taxids),
+                        "taxid_hash": _hash_taxid_set(expanded_taxids),
+                        "ref_mode": ref_mode,
+                        "max_seqs_per_taxon": _eff_max_seqs,
+                        "custom_ref_fastas": sorted(str(p) for p in (custom_ref_fastas or [])),
+                        "ref_scope": ref_scope,
+                        "curate_refs": curate_refs,
+                        "min_ref_length": min_ref_length,
+                        "max_ref_n_fraction": max_ref_n_fraction,
+                        "blast_db_dir": str(blast_db_dir),
+                    }
+                    if skip_build_if_exists:
+                        _mono_marker_result = _check_step_marker(fasta_path, _mono_extraction_metadata)
+                        if _mono_marker_result is not None:
+                            _reused_monolithic_extraction = True
+                            n_nt_sequences = _mono_marker_result.get("n_nt_sequences", 0)
+                            n_custom_sequences = _mono_marker_result.get("n_custom_sequences", 0)
+                            if verbose:
+                                disp.info(
+                                    "Reusing already-extracted+curated reference FASTA "
+                                    "(extraction marker verified) -- skipping re-extraction."
+                                )
+
+                if blast_db_dir and expanded_taxids and not _will_chunk and not _reused_monolithic_extraction:
                     from .builddb import build_taxon_kingdom_map_from_nodes, filter_reference_sequences
                     _taxon_kingdoms_flat = (
                         build_taxon_kingdom_map_from_nodes(expanded_taxids, str(nodes_path))
@@ -1345,7 +1381,7 @@ def run_metagenome_pipeline(
                                 f"{_qf_flat['n_removed_complexity']:,} low-complexity, "
                                 f"{_qf_flat['n_removed_n']:,} N-heavy removed)"
                             )
-                elif not _will_chunk:
+                elif not _will_chunk and not _reused_monolithic_extraction:
                     # No NT extraction — seed the file for custom-ref-only mode
                     fasta_path.write_text("", encoding="utf-8")
 
@@ -1353,12 +1389,13 @@ def run_metagenome_pipeline(
                 # For the chunked path, custom refs are injected at the chunk level (each
                 # chunk already contains its taxon's NT sequences; custom refs go alongside).
                 # If no chunked path: append to combined.fa as usual.
-                if custom_ref_fastas and not _will_chunk:
+                if custom_ref_fastas and not _will_chunk and not _reused_monolithic_extraction:
                     for ref in custom_ref_fastas:
                         n_custom_sequences += _append_fasta(ref, fasta_path)
 
                 # Apply reference scope filter (before curation: scope first, then quality)
-                if ref_scope != "all" and not _will_chunk and fasta_path.exists() and fasta_path.stat().st_size > 0:
+                if (ref_scope != "all" and not _will_chunk and not _reused_monolithic_extraction
+                        and fasta_path.exists() and fasta_path.stat().st_size > 0):
                     from .builddb import filter_fasta_by_scope
                     _scope_stats = filter_fasta_by_scope(fasta_path, ref_scope, verbose=False)
                     if verbose:
@@ -1369,7 +1406,8 @@ def run_metagenome_pipeline(
                         )
 
                 # Curate combined FASTA (length filter, N-filter, dedup)
-                if curate_refs and not _will_chunk and fasta_path.exists() and fasta_path.stat().st_size > 0:
+                if (curate_refs and not _will_chunk and not _reused_monolithic_extraction
+                        and fasta_path.exists() and fasta_path.stat().st_size > 0):
                     from .builddb import curate_extracted_fasta
                     _curate_stats = curate_extracted_fasta(
                         fasta_path=fasta_path,
@@ -1393,6 +1431,13 @@ def run_metagenome_pipeline(
                             f"{_curate_stats.get('n_removed_xr', 0):,} predicted ncRNA, "
                             f"{_curate_stats['n_removed_n']:,} N-heavy removed)"
                         )
+
+                if not _will_chunk and not _reused_monolithic_extraction and blast_db_dir and expanded_taxids:
+                    from .builddb import _write_step_marker
+                    _write_step_marker(
+                        fasta_path, _mono_extraction_metadata,
+                        result={"n_nt_sequences": n_nt_sequences, "n_custom_sequences": n_custom_sequences},
+                    )
 
                 # Step 4a (chunked): partition by rank, build N small DBs.
                 # Step 4b (single):  legacy monolithic DB with preflight RAM check.
@@ -1473,7 +1518,20 @@ def run_metagenome_pipeline(
                         parallel_chunks=parallel_chunks,
                         verbose=verbose,
                         max_seqs_per_taxon=_eff_max_seqs,
-                        force_rebuild=(_from == 2),
+                        # Previously hardcoded to (_from == 2) -- meant *every*
+                        # `--from-stage build-db` invocation unconditionally forced
+                        # every chunk to fully re-extract+re-index from scratch, even
+                        # when a chunk's index (or, with the extraction-marker feature
+                        # in _build_one_chunk, its already-extracted+filtered FASTA)
+                        # already existed and was reusable. That's what "--from-stage
+                        # build-db" is FOR (resuming at this stage) -- forcing a full
+                        # rebuild is what `skip_build_if_exists=False` (--no wiring of
+                        # --skip-build-db) already means, tested by
+                        # test_force_rebuild_ignores_existing_db_when_skip_build_if_exists_false
+                        # in test_batch.py for the sibling _build_shared_db path. Tying
+                        # force_rebuild to that same flag instead makes both paths
+                        # consistent and lets --from-stage build-db actually resume.
+                        force_rebuild=(not skip_build_if_exists),
                         custom_ref_fastas=custom_ref_fastas or [],
                         min_seq_length=min_ref_length,
                         ref_mode=ref_mode,

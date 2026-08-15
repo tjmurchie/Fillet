@@ -5256,6 +5256,84 @@ def load_chunk_plan(path: Path) -> List[ChunkSpec]:
     return [ChunkSpec.from_dict(d) for d in data]
 
 
+_STEP_MARKER_SCHEMA_VERSION = 1
+
+
+def _hash_taxid_set(taxids: Iterable[str]) -> str:
+    """Stable fingerprint of a taxid set, for step-marker staleness checks.
+
+    A hash (not the raw list) so markers stay small even for chunks with
+    hundreds of thousands of taxids -- the full list isn't needed, only
+    something that changes if the set changes.
+    """
+    return hashlib.sha256(
+        ",".join(sorted(str(t) for t in taxids)).encode("utf-8")
+    ).hexdigest()
+
+
+def _step_marker_path(output_path: Path) -> Path:
+    return output_path.parent / (output_path.name + ".done")
+
+
+def _write_step_marker(
+    output_path: Path, metadata: Dict[str, Any], result: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Record that *output_path* was fully, successfully produced with *metadata*
+    (the parameters that determine its content).
+
+    Call this ONLY after *output_path*'s content is fully finalized (all
+    extraction/filtering/dedup steps done) -- a marker's mere existence is
+    trusted by :func:`_check_step_marker` to mean "safe to reuse, no need to
+    redo the work that produced this file", so writing one early or
+    speculatively would let a later step reuse an incomplete file. Written via
+    a temp-file + atomic rename so a crash mid-write can never leave a
+    corrupt-but-present marker behind.
+    """
+    marker = _step_marker_path(output_path)
+    payload = {
+        "schema_version": _STEP_MARKER_SCHEMA_VERSION,
+        "completed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "metadata": metadata,
+        "result": result or {},
+    }
+    tmp = marker.with_name(marker.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8")
+    tmp.replace(marker)
+
+
+def _check_step_marker(
+    output_path: Path, expected_metadata: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Return the recorded ``result`` dict if *output_path* has a valid,
+    matching completion marker -- else None.
+
+    "Valid and matching" means: *output_path* itself still exists, its
+    ``.done`` marker exists and parses as JSON, the schema version matches,
+    and EVERY field in *expected_metadata* matches the marker's recorded
+    metadata exactly. Any mismatch -- missing output, missing/corrupt marker,
+    wrong schema version, or ANY parameter difference (different taxid set,
+    different ref_mode, different caps, etc.) -- returns None, which callers
+    must treat as "not done, redo the work". This asymmetry is deliberate:
+    the safe default on any doubt is to redo (slow but correct), never to
+    silently trust a marker that might describe a different or truncated
+    output.
+    """
+    if not output_path.exists():
+        return None
+    marker = _step_marker_path(output_path)
+    if not marker.exists():
+        return None
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("schema_version") != _STEP_MARKER_SCHEMA_VERSION:
+        return None
+    if payload.get("metadata") != expected_metadata:
+        return None
+    return payload.get("result") or {}
+
+
 def _db_chunk_exists(db_prefix: Path) -> bool:
     """Return True if at least one LAST index file exists for this prefix."""
     lastdb_exts = {".suf", ".bck", ".sds", ".des", ".ssp", ".prj"}
@@ -5286,6 +5364,45 @@ def _build_one_chunk(
         return {"chunk_id": chunk.chunk_id, "status": "skipped", "n_seqs": 0, "dark_taxids": {}}
 
     chunk.db_prefix.parent.mkdir(parents=True, exist_ok=True)
+
+    # Extraction-step marker: covers everything below that mutates chunk.fasta_path
+    # (extraction, XR/XM removal, quality filters, similarity dedup, custom-ref
+    # injection) -- lets a restart that finds this exact chunk already fully
+    # extracted+filtered (but never indexed, e.g. interrupted between the two)
+    # skip straight to build_last_db() instead of redoing potentially hours of
+    # blastdbcmd work. See _check_step_marker's docstring for why any parameter
+    # mismatch safely falls back to redoing the work rather than risking reuse
+    # of stale/wrong output.
+    _extraction_metadata = {
+        "taxid_count": len(chunk.taxids),
+        "taxid_hash": _hash_taxid_set(chunk.taxids),
+        "ref_mode": ref_mode,
+        "max_seqs_per_taxon": max_seqs_per_taxon,
+        "min_seq_length": min_seq_length,
+        "dedup_similarity": dedup_similarity,
+        "mask_cp_ir": mask_cp_ir,
+        "blast_db_dir": str(blast_db_dir),
+        "custom_ref_fastas": sorted(str(p) for p in (custom_ref_fastas or [])),
+    }
+    if not force_rebuild:
+        _marker_result = _check_step_marker(chunk.fasta_path, _extraction_metadata)
+        if _marker_result is not None:
+            log.info(
+                "Chunk %s: reusing already-extracted+filtered FASTA (extraction "
+                "marker verified) — rebuilding index only.", chunk.chunk_id,
+            )
+            total_seqs = _marker_result.get("total_seqs", 0)
+            dark_taxids = _marker_result.get("dark_taxids", {})
+            if total_seqs == 0:
+                log.warning("No sequences for chunk %s — no DB built.", chunk.chunk_id)
+                return {"chunk_id": chunk.chunk_id, "status": "empty", "n_seqs": 0, "dark_taxids": dark_taxids}
+            build_last_db(
+                input_fasta=chunk.fasta_path,
+                output_prefix=chunk.db_prefix,
+                threads=threads_per_chunk,
+                verbose=verbose,
+            )
+            return {"chunk_id": chunk.chunk_id, "status": "built", "n_seqs": total_seqs, "dark_taxids": dark_taxids}
 
     dark_taxids: Dict[str, str] = {}
     if ref_mode is not None:
@@ -5386,6 +5503,11 @@ def _build_one_chunk(
     if total_seqs == 0:
         log.warning("No sequences for chunk %s — no DB built.", chunk.chunk_id)
         return {"chunk_id": chunk.chunk_id, "status": "empty", "n_seqs": 0, "dark_taxids": dark_taxids}
+
+    _write_step_marker(
+        chunk.fasta_path, _extraction_metadata,
+        result={"total_seqs": total_seqs, "dark_taxids": dark_taxids},
+    )
 
     build_last_db(
         input_fasta=chunk.fasta_path,

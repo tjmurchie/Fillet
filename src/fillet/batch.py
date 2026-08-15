@@ -405,6 +405,7 @@ def _build_shared_db(
         expand_taxids, filter_seeds_by_rank, extract_sequences_tier_sorted,
         filter_reference_sequences, build_taxon_kingdom_map_from_nodes, build_last_db,
         estimate_lastdb_memory_gb, _available_ram_gb,
+        _hash_taxid_set, _check_step_marker, _write_step_marker,
     )
     import io as _io
     import logging
@@ -431,6 +432,31 @@ def _build_shared_db(
     from .metagenome import _db_exists
     _lastdb_already_built = skip_build_if_exists and _db_exists(shared_db_prefix)
 
+    # Extraction-step marker: covers extraction + quality filtering + custom-ref
+    # injection + curation below (everything that mutates fasta_path before
+    # build_last_db runs on it). Lets a restart that finds this exact reference
+    # set already fully extracted+curated -- but never indexed, e.g. interrupted
+    # mid-way through what the log calls "the slow step" -- skip straight to
+    # rebuilding just the lastdb index, instead of redoing a multi-hour blastdbcmd
+    # extraction from scratch. Any parameter mismatch (different taxid union,
+    # different ref_mode/caps/custom refs) safely falls back to redoing the work
+    # -- see _check_step_marker's docstring.
+    _extraction_metadata = {
+        "taxid_count": len(all_raw_taxids),
+        "taxid_hash": _hash_taxid_set(all_raw_taxids),
+        "ref_mode": ref_mode,
+        "max_seed_rank": max_seed_rank,
+        "max_seqs_per_taxon": max_seqs_per_taxon,
+        "min_ref_length": min_ref_length,
+        "custom_ref_fastas": sorted(str(p) for p in (custom_ref_fastas or [])),
+        "blast_db_dir": str(blast_db_dir) if blast_db_dir else None,
+    }
+    _reuse_extraction = (
+        not _lastdb_already_built
+        and skip_build_if_exists
+        and _check_step_marker(fasta_path, _extraction_metadata) is not None
+    )
+
     n_expanded = n_nt_seqs = n_custom_seqs = 0
     try:
         if _lastdb_already_built:
@@ -440,6 +466,22 @@ def _build_shared_db(
                 print(f"     Output prefix:       {shared_db_prefix}")
                 print("     Skipping extraction/curation/lastdb build; "
                       "checking UniqWeight index ...", flush=True)
+        elif _reuse_extraction:
+            if verbose:
+                print()
+                print("  ── Reusing already-extracted+curated reference FASTA ───────────")
+                print(f"     Output prefix:       {shared_db_prefix}")
+                print("     Extraction marker verified — skipping re-extraction/curation; "
+                      "rebuilding lastdb index only ...", flush=True)
+            # Cap lastdb threads at 16 -- see the matching comment on the fresh-build
+            # call below for why.
+            _lastdb_threads = min(threads, 16)
+            build_last_db(
+                input_fasta=fasta_path,
+                output_prefix=shared_db_prefix,
+                threads=_lastdb_threads,
+                verbose=False,
+            )
         else:
             if verbose:
                 print()
@@ -656,6 +698,11 @@ def _build_shared_db(
                         flush=True,
                     )
                 n_nt_seqs = _curate_stats["n_out"]
+
+            _write_step_marker(
+                fasta_path, _extraction_metadata,
+                result={"n_nt_seqs": n_nt_seqs, "n_custom_seqs": n_custom_seqs},
+            )
 
             if verbose:
                 print("     Building lastdb index ...", flush=True)

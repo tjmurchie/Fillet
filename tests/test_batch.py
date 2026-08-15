@@ -2242,6 +2242,201 @@ class TestBuildSharedDbResumeStillChecksUniqWeight:
         mock_build_last_db.assert_called_once()
 
 
+class TestBuildSharedDbExtractionMarkerResume:
+    """Real production incident (2026-08-14, Phase 13 WEurope): a host reboot
+    killed _build_shared_db mid-way through "Extracting tier-sorted references"
+    -- the ONLY existing resume check (_lastdb_already_built, gated on the
+    final LAST index existing) meant restarting always redid the full,
+    multi-hour extraction+curation from scratch even though the coarse check
+    is the only thing that changed; a finer-grained extraction-step marker
+    lets a restart that finds an already fully extracted+curated combined.fa
+    skip straight to rebuilding just the lastdb index."""
+
+    def _nodes(self, tmp_path):
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        return nodes
+
+    def _make_marker_metadata(self, taxids=("1",), **overrides):
+        from fillet.builddb import _hash_taxid_set
+        meta = {
+            "taxid_count": len(taxids),
+            "taxid_hash": _hash_taxid_set(taxids),
+            "ref_mode": "full",
+            "max_seed_rank": "family",
+            "max_seqs_per_taxon": None,
+            "min_ref_length": 300,
+            "custom_ref_fastas": [],
+            "blast_db_dir": None,
+        }
+        meta.update(overrides)
+        return meta
+
+    def _make_reusable_extraction(self, tmp_path, metadata=None):
+        """A combined.fa + valid .done marker, but crucially NO lastdb index --
+        mirrors exactly what's left on disk after extraction+curation finished
+        but the process died before lastdb ran (WEurope's exact 2026-08-14
+        scenario, and LBL-1p-Shg-current's chunk-level equivalent)."""
+        from fillet.builddb import _write_step_marker
+        shared_dir = tmp_path / "shared"
+        shared_dir.mkdir()
+        prefix = shared_dir / "batch_shared"
+        fasta_path = shared_dir / "batch_shared.combined.fa"
+        fasta_path.write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+        _write_step_marker(fasta_path, metadata or self._make_marker_metadata(),
+                            result={"n_nt_seqs": 1, "n_custom_seqs": 0})
+        return prefix
+
+    def test_valid_marker_skips_extraction_rebuilds_index_only(self, tmp_path):
+        from fillet.batch import _build_shared_db
+
+        prefix = self._make_reusable_extraction(tmp_path)
+        with patch("fillet.builddb.extract_sequences_tier_sorted") as mock_extract, \
+             patch("fillet.builddb.curate_extracted_fasta") as mock_curate, \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db, \
+             patch("fillet.builddb.build_uniqueness_index"), \
+             patch("fillet.builddb.extract_uniweight_scope", return_value=(1, 1, 100)):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=None,
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=False,
+                no_uniweight=True,
+            )
+
+        mock_extract.assert_not_called()
+        mock_curate.assert_not_called()
+        mock_build_last_db.assert_called_once()
+
+    def test_mismatched_metadata_does_not_reuse(self, tmp_path):
+        """Different ref_mode than what the marker recorded -> redo extraction,
+        never silently reuse a FASTA built under different parameters."""
+        from fillet.batch import _build_shared_db
+
+        prefix = self._make_reusable_extraction(
+            tmp_path, metadata=self._make_marker_metadata(ref_mode="organelles-nuclear"),
+        )
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
+            Path(output_fasta).write_text(">NC_002.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract) as mock_extract, \
+             patch("fillet.builddb.curate_extracted_fasta",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_dup": 0,
+                                  "n_removed_length": 0, "n_removed_xr": 0}), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                  "n_removed_complexity": 0, "n_removed_n": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db, \
+             patch("fillet.builddb.build_uniqueness_index"), \
+             patch("fillet.builddb.extract_uniweight_scope", return_value=(1, 1, 100)):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=False,
+                no_uniweight=True,
+                ref_mode="full",  # differs from the marker's "organelles-nuclear"
+            )
+
+        mock_extract.assert_called_once()
+        mock_build_last_db.assert_called_once()
+
+    def test_skip_build_if_exists_false_ignores_valid_marker(self, tmp_path):
+        """skip_build_if_exists=False is the explicit force-rebuild escape hatch
+        (already tested against the coarse lastdb-exists check in
+        TestBuildSharedDbResumeStillChecksUniqWeight) -- it must also override
+        a fully valid, matching extraction marker, not just the final index."""
+        from fillet.batch import _build_shared_db
+
+        prefix = self._make_reusable_extraction(tmp_path)
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
+            Path(output_fasta).write_text(">NC_002.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract) as mock_extract, \
+             patch("fillet.builddb.curate_extracted_fasta",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_dup": 0,
+                                  "n_removed_length": 0, "n_removed_xr": 0}), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                  "n_removed_complexity": 0, "n_removed_n": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db, \
+             patch("fillet.builddb.build_uniqueness_index"), \
+             patch("fillet.builddb.extract_uniweight_scope", return_value=(1, 1, 100)):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=False,
+                no_uniweight=True,
+                skip_build_if_exists=False,
+            )
+
+        mock_extract.assert_called_once()
+        mock_build_last_db.assert_called_once()
+
+    def test_no_marker_does_full_extraction_and_writes_marker(self, tmp_path):
+        """Fresh build (no marker present) extracts as normal AND leaves a
+        marker behind so a future interrupted-before-indexing restart can
+        benefit."""
+        from fillet.batch import _build_shared_db
+
+        shared_dir = tmp_path / "shared"
+        shared_dir.mkdir()
+        prefix = shared_dir / "batch_shared"
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
+            Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract) as mock_extract, \
+             patch("fillet.builddb.curate_extracted_fasta",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_dup": 0,
+                                  "n_removed_length": 0, "n_removed_xr": 0}), \
+             patch("fillet.builddb.filter_reference_sequences",
+                   return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                  "n_removed_complexity": 0, "n_removed_n": 0}), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.build_last_db") as mock_build_last_db, \
+             patch("fillet.builddb.build_uniqueness_index"), \
+             patch("fillet.builddb.extract_uniweight_scope", return_value=(1, 1, 100)):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=prefix,
+                threads=4,
+                verbose=False,
+                no_uniweight=True,
+            )
+
+        mock_extract.assert_called_once()
+        mock_build_last_db.assert_called_once()
+        fasta_path = shared_dir / "batch_shared.combined.fa"
+        assert (fasta_path.parent / (fasta_path.name + ".done")).exists()
+
+
 class TestBuildSharedDbCallsHealthcheckPreflight:
     """_build_shared_db() must run the BLAST DB integrity pre-flight check
     (db_healthcheck_preflight) before committing to the expensive extraction/

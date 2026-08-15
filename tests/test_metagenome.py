@@ -1967,6 +1967,111 @@ class TestKingdomAwareChunkedDB:
         assert kw["taxon_kingdoms"] is None
 
 
+class TestChunkedDbForceRebuildWiring:
+    """Real production incident (2026-08-14, LBL-1p-Shg-current): force_rebuild
+    used to be hardcoded to (_from == 2), meaning EVERY `--from-stage build-db`
+    invocation unconditionally forced every chunk to fully re-extract+re-index
+    from scratch -- even a chunk whose extraction (or full index) already
+    existed and was reusable via the new marker feature in _build_one_chunk.
+    That's what --from-stage build-db is FOR (resuming at this stage); forcing
+    a full rebuild is what skip_build_if_exists=False already means (see
+    test_batch.py's test_force_rebuild_ignores_existing_db_when_skip_build_if_exists_false
+    for the sibling _build_shared_db path). force_rebuild is now tied to that
+    same flag instead, so --from-stage build-db can actually resume."""
+
+    def _chunked_mocks(self, tmp_path):
+        from fillet.builddb import ChunkSpec
+        fake_chunk = ChunkSpec(
+            chunk_id="superkingdom_1_root",
+            root_taxid="1",
+            taxids={"9606", "9031"},
+            db_prefix=tmp_path / "chunks" / "superkingdom_1_root",
+            fasta_path=tmp_path / "chunks" / "superkingdom_1_root.fa",
+        )
+        mocks = _make_mocks(tmp_path)
+        mocks["build_chunk_plan"] = MagicMock(return_value=([fake_chunk], {"options": []}))
+        mocks["save_chunk_plan"] = MagicMock(return_value=None)
+        mocks["build_chunked_db"] = MagicMock(return_value=None)
+        mocks["avail_mem"] = MagicMock(return_value=100.0)
+        return mocks
+
+    def _apply(self, monkeypatch, mocks):
+        _apply_mocks(monkeypatch, mocks)
+        monkeypatch.setattr("fillet.builddb.build_chunk_plan", mocks["build_chunk_plan"])
+        monkeypatch.setattr("fillet.builddb.save_chunk_plan", mocks["save_chunk_plan"])
+        monkeypatch.setattr("fillet.builddb.build_chunked_db", mocks["build_chunked_db"])
+        monkeypatch.setattr("fillet.builddb.available_memory_gb", mocks["avail_mem"])
+
+    def _run(self, tmp_path, fasta_query, nodes_file, monkeypatch, mocks, run_id, **overrides):
+        self._apply(monkeypatch, mocks)
+        kwargs = dict(
+            query=str(fasta_query),
+            sample_id=run_id,
+            outdir=str(tmp_path / f"out_{run_id}"),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=True,
+            chunked_db_rank="superkingdom",
+            verbose=False,
+            yes=True,
+        )
+        kwargs.update(overrides)
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**kwargs)
+
+    def test_fresh_run_default_does_not_force_rebuild(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        mocks = self._chunked_mocks(tmp_path)
+        self._run(tmp_path, fasta_query, nodes_file, monkeypatch, mocks, "fresh")
+        kw = mocks["build_chunked_db"].call_args[1]
+        assert kw["force_rebuild"] is False
+
+    def test_from_stage_build_db_does_not_force_rebuild(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        """The exact real-world scenario: --from-stage build-db must NOT
+        unconditionally wipe every chunk -- this is the actual fix."""
+        mocks = self._chunked_mocks(tmp_path)
+        taxid_file = tmp_path / "taxids.txt"
+        taxid_file.write_text("9606\n9031\n")
+        self._run(
+            tmp_path, fasta_query, nodes_file, monkeypatch, mocks, "from_build_db",
+            from_stage="build-db", taxid_file=str(taxid_file),
+        )
+        kw = mocks["build_chunked_db"].call_args[1]
+        assert kw["force_rebuild"] is False
+
+    def test_skip_build_if_exists_false_forces_rebuild_regardless_of_from_stage(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        """The explicit escape hatch: skip_build_if_exists=False must still
+        force a full rebuild -- both with and without --from-stage build-db."""
+        mocks = self._chunked_mocks(tmp_path)
+        self._run(
+            tmp_path, fasta_query, nodes_file, monkeypatch, mocks, "no_skip",
+            skip_build_if_exists=False,
+        )
+        kw = mocks["build_chunked_db"].call_args[1]
+        assert kw["force_rebuild"] is True
+
+    def test_from_stage_build_db_plus_skip_build_if_exists_false_forces_rebuild(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        mocks = self._chunked_mocks(tmp_path)
+        taxid_file = tmp_path / "taxids2.txt"
+        taxid_file.write_text("9606\n9031\n")
+        self._run(
+            tmp_path, fasta_query, nodes_file, monkeypatch, mocks, "from_build_db_no_skip",
+            from_stage="build-db", taxid_file=str(taxid_file), skip_build_if_exists=False,
+        )
+        kw = mocks["build_chunked_db"].call_args[1]
+        assert kw["force_rebuild"] is True
+
+
 class TestKingdomAwareNonChunkedDB:
     """Parity check: the legacy non-chunked ("single mode") DB-build path
     (chunked_db=False) must use the SAME kingdom-aware tiered extraction +
@@ -2026,6 +2131,86 @@ class TestKingdomAwareNonChunkedDB:
         mocks["kingdom_map"].assert_not_called()
         kw = mocks["extract_blast"].call_args[1]
         assert kw["taxon_kingdoms"] is None
+
+
+class TestNonChunkedDBExtractionMarkerResume:
+    """Same real incident class as TestBuildSharedDbExtractionMarkerResume
+    (test_batch.py) and TestBuildOneChunkExtractionMarkerResume (test_builddb.py),
+    applied to the single-sample `fillet metagenome` non-chunked (chunked_db=False)
+    path: a restart that finds the reference FASTA already fully extracted+curated
+    but the lastdb index missing (interrupted between the two, or the index was
+    never written because build_last_db is mocked in these tests -- which
+    incidentally reproduces the real "index missing" condition without extra
+    setup) must skip straight to rebuilding the index, not redo the extraction."""
+
+    def _run(self, tmp_path, fasta_query, nodes_file, monkeypatch, extract_side_effect, **overrides):
+        mocks = _make_mocks(tmp_path)
+        mocks["extract_blast"] = MagicMock(side_effect=extract_side_effect)
+        _apply_mocks(monkeypatch, mocks)
+        monkeypatch.setattr(
+            "fillet.builddb.curate_extracted_fasta",
+            MagicMock(return_value={
+                "n_in": 1, "n_out": 1, "n_removed_dup": 0,
+                "n_removed_length": 0, "n_removed_n": 0, "n_removed_xr": 0,
+            }),
+        )
+        kwargs = dict(
+            query=str(fasta_query),
+            sample_id="marker_resume",
+            outdir=str(tmp_path / "out_marker_resume"),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+        )
+        kwargs.update(overrides)
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**kwargs)
+        return mocks
+
+    def _write_fasta(self, taxids, blast_db_dir, output_fasta, **kwargs):
+        Path(output_fasta).write_text(">NC_001.1|taxid:9606\n" + "ACGT" * 100 + "\n")
+        return 1, {}
+
+    def test_second_run_reuses_marker_skips_extraction(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        # First run: fresh extraction, writes the FASTA + marker. build_last_db
+        # is mocked (doesn't write real index files), so on a second run the
+        # top-level "LAST DB already exists" check is False -- exactly
+        # reproducing "extraction done, index missing" without extra setup.
+        self._run(tmp_path, fasta_query, nodes_file, monkeypatch, self._write_fasta)
+
+        mocks2 = self._run(tmp_path, fasta_query, nodes_file, monkeypatch, self._write_fasta)
+        mocks2["extract_blast"].assert_not_called()
+        mocks2["build_last"].assert_called_once()
+
+    def test_mismatched_ref_mode_does_not_reuse(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        self._run(tmp_path, fasta_query, nodes_file, monkeypatch, self._write_fasta,
+                   ref_mode="organelles-nuclear")
+
+        mocks2 = self._run(tmp_path, fasta_query, nodes_file, monkeypatch, self._write_fasta,
+                            ref_mode="full")  # differs from the first run's marker
+        mocks2["extract_blast"].assert_called_once()
+        mocks2["build_last"].assert_called_once()
+
+    def test_first_run_writes_marker_file(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        self._run(tmp_path, fasta_query, nodes_file, monkeypatch, self._write_fasta)
+        fasta_path = tmp_path / "out_marker_resume" / "subset_last_db" / "marker_resume.combined.fa"
+        if not fasta_path.exists():
+            # last_db_prefix layout may differ by version; fall back to a search.
+            candidates = list((tmp_path / "out_marker_resume").rglob("*.combined.fa"))
+            assert candidates, "no combined.fa produced by the fresh run"
+            fasta_path = candidates[0]
+        assert (fasta_path.parent / (fasta_path.name + ".done")).exists()
 
 
 # ---------------------------------------------------------------------------
