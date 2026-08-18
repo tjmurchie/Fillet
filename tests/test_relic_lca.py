@@ -1371,6 +1371,67 @@ def test_classify_groups_emit_unaligned_consumes_sequences_dict():
     assert sequences == {}
 
 
+def test_classify_groups_colliding_read_id_gets_distinct_sequences_in_order():
+    """Real bug found investigating Yukon's read_assignments.tsv row-vs-id ratio:
+    ART/gargammel PCR-duplicate reads legitimately share one coordinate-derived
+    read_id -- each of several groups sharing that id must get its OWN sequence
+    (FIFO, matching read_fasta_records_multi's file order), not all silently
+    sharing whichever single value a plain dict happened to retain."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Two physically distinct reads sharing one collided id -- collision-safe
+    # shape as produced by fillet.io.read_fasta_records_multi.
+    sequences = {"dup": ["AAAA", "CCCC"]}
+    groups = [
+        ("dup", [_make_hit("9", 200.0, read_id="dup", idx=0)]),
+        ("dup", [_make_hit("9", 190.0, read_id="dup", idx=1)]),
+    ]
+    asgn = clf.classify_groups(iter(groups), sample_id="s", sequences=sequences)
+    assert len(asgn) == 2
+    assert [a.read_sequence for a in asgn] == ["AAAA", "CCCC"]
+
+
+def test_classify_groups_legacy_plain_string_sequences_backward_compatible():
+    """A plain {read_id: seq} dict (no collisions expected) keeps behaving
+    exactly as before: every group sharing that id gets it once via .get()-
+    like semantics, and the caller's own dict is left untouched/reusable."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    sequences = {"r1": "ACGT"}
+    groups = [("r1", [_make_hit("9", 200.0)])]
+    asgn = clf.classify_groups(iter(groups), sample_id="s", sequences=sequences)
+    assert asgn[0].read_sequence == "ACGT"
+    assert sequences == {"r1": "ACGT"}  # untouched -- non-consuming path, reusable across calls
+
+
+def test_classify_groups_emit_unaligned_multiple_colliding_reads_each_get_own_row():
+    """When several colliding-id physical reads all fail to align (the exact
+    mechanism behind ~3.7% of garg_up's reads silently vanishing from
+    read_assignments.tsv), each must still get its own unclassified:no_alignment
+    row -- not collapsed to a single row for the shared id."""
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # 3 physical reads share id "dup": one aligns (consumed by the group
+    # below), two never appear in `groups` at all (zero alignment blocks).
+    sequences = {"dup": ["AAAA", "CCCC", "GGGG"]}
+    groups = [("dup", [_make_hit("9", 200.0, read_id="dup")])]
+    asgn = clf.classify_groups(iter(groups), sample_id="s", sequences=sequences, emit_unaligned=True)
+
+    assert len(asgn) == 3
+    aligned = [a for a in asgn if a.status != "unclassified:no_alignment"]
+    unaligned = [a for a in asgn if a.status == "unclassified:no_alignment"]
+    assert len(aligned) == 1 and aligned[0].read_sequence == "AAAA"
+    assert len(unaligned) == 2
+    assert {a.read_sequence for a in unaligned} == {"CCCC", "GGGG"}
+    assert sequences == {}  # still fully consumed, same documented contract
+
+
 def test_classify_groups_with_em_emit_unaligned_zero_iterations():
     tax = _build_squirrel_fish_taxonomy()
     cfg = load_config(None)

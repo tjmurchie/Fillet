@@ -44,7 +44,9 @@ import json
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from .taxonomy import Taxonomy
 
 __all__ = [
     "ReadFateLine",
@@ -65,6 +67,10 @@ __all__ = [
     "hit_filter_reason_column_present",
     "reconcile_counts",
     "build_pipeline_summary",
+    "resolve_final_taxid",
+    "resolve_final_read_taxa",
+    "final_classification_rows",
+    "export_final_classifications",
 ]
 
 # ── Fate constants ─────────────────────────────────────────────────────────────
@@ -519,6 +525,199 @@ def export_all_read_fates(
                     r["read_id"], r["sample_id"], r["assigned_taxid"], r["assigned_name"],
                     r["assigned_rank"], r["posterior"], r["entropy"], r["status"], fate, excluded_by,
                 ])
+                n += 1
+        return n
+    finally:
+        con.close()
+
+
+# ── Final gated classification (post taxon-level filter resolution) ────────────
+#
+# lookup_read_fate()/export_all_read_fates() above FLAG a read whose assigned
+# taxon was later removed by a hard filter (excluded_by_filter), but they don't
+# resolve WHAT the read's assignment collapses to after that removal -- i.e.
+# what a real user actually sees for that read once the GUI/taxon_summary
+# gating has run. summarize_assignments() (relic_lca.py) already implements
+# this resolution for AGGREGATE per-taxon read counts (a filtered taxon's
+# cumulative counts are still attributed to its surviving ancestors, since the
+# cumulative-propagation pass runs once, before any hard filter deletes a row --
+# see that function's own comments around its `del rows[k]` calls). This
+# section reimplements the equivalent per-READ resolution, using exactly the
+# same "nearest surviving ancestor" rule, driven by the filter_removals table/
+# dict that summarize_assignments() already populates -- so per-read final
+# counts, aggregated by ancestor-inclusion, reconstruct taxon_summary.tsv's
+# cumulative_hard_reads exactly (see resolve_final_read_taxa()'s own tests for
+# the concrete invariant).
+
+def resolve_final_taxid(
+    raw_taxid: str,
+    sample_id: str,
+    filtered_keys: Set[Tuple[str, str]],
+    taxonomy: Taxonomy,
+) -> Tuple[Optional[str], bool]:
+    """Resolve one read's raw ``assigned_taxid`` to its FINAL taxid.
+
+    *filtered_keys* is the set of ``(sample_id, taxid)`` pairs that
+    summarize_assignments() removed from its output (its own
+    ``filter_removal_log``/the persisted ``filter_removals`` table --
+    covers every hard-filter removal AND the orphaned-ancestor cascade
+    cleanup, so "not in this set" is exactly equivalent to "has a row in
+    the final taxon_summary").
+
+    Returns ``(final_taxid, was_filtered)``:
+      - Never classified (``raw_taxid`` is ``""``/``"0"``): ``(None, False)``.
+      - ``raw_taxid`` survives filtering: ``(raw_taxid, False)`` -- no change.
+      - ``raw_taxid`` was filtered: walks ``taxonomy.ancestors(raw_taxid,
+        include_self=False)`` nearest-first and returns the first ancestor
+        NOT in *filtered_keys*, with ``was_filtered=True``.
+      - The vanishingly rare case where EVERY ancestor (root included) was
+        also filtered: ``(None, True)`` -- deliberately distinct from the
+        "never classified" case above (same ``final_taxid=None``, but
+        ``was_filtered=True`` distinguishes "reached a real answer that got
+        entirely filtered out" from "never resolved to anything"). Callers
+        that care about filter calibration (are the filters too strict?)
+        should count this combination separately rather than lumping it in
+        with truly-unclassified reads.
+    """
+    if not raw_taxid or raw_taxid == "0":
+        return None, False
+    was_filtered = (sample_id, raw_taxid) in filtered_keys
+    if not was_filtered:
+        return raw_taxid, False
+    # Taxonomy.ancestors() returns ROOT-FIRST (immediate parent last) -- must
+    # walk in REVERSE to find the NEAREST surviving ancestor first, not the
+    # most distant one. (This exact direction mistake is a documented, real
+    # bug class in this codebase's history -- see the taxon-damage-likelihood
+    # plan's "lineage-walk direction error" finding when porting similar logic.)
+    for anc in reversed(taxonomy.ancestors(raw_taxid, include_self=False)):
+        if (sample_id, anc) not in filtered_keys:
+            return anc, True
+    return None, True
+
+
+def resolve_final_read_taxa(
+    assignments: Iterable[Any],
+    filter_removal_log: Dict[Tuple[str, str], str],
+    taxonomy: Taxonomy,
+) -> Dict[Tuple[str, str], Tuple[Optional[str], bool]]:
+    """Resolve every DISTINCT ``(sample_id, raw_assigned_taxid)`` pair
+    appearing in *assignments* ONCE, returning a cache keyed by that pair.
+
+    Cheap regardless of read count: bounded by the number of distinct
+    (sample, taxon) pairs in a run, never by the number of reads (a taxon
+    with a million reads costs exactly one ancestor walk, same as a taxon
+    with one). *assignments* may be `ReadAssignment` objects (attribute
+    access) or plain dicts (e.g. rows read back from `read_assignments.tsv`)
+    -- both expose `sample_id`/`assigned_taxid`.
+    """
+    filtered_keys = set(filter_removal_log.keys())
+    cache: Dict[Tuple[str, str], Tuple[Optional[str], bool]] = {}
+    for a in assignments:
+        sid = a.sample_id if hasattr(a, "sample_id") else a["sample_id"]
+        raw = a.assigned_taxid if hasattr(a, "assigned_taxid") else a["assigned_taxid"]
+        key = (sid, raw)
+        if key not in cache:
+            cache[key] = resolve_final_taxid(raw, sid, filtered_keys, taxonomy)
+    return cache
+
+
+def final_classification_rows(
+    assignments: Iterable[Any],
+    filter_removal_log: Dict[Tuple[str, str], str],
+    taxonomy: Taxonomy,
+) -> List[Dict[str, Any]]:
+    """Build one final-classification row per read in *assignments*.
+
+    Columns: read_id, sample_id, raw_assigned_taxid, raw_assigned_name,
+    raw_assigned_rank, final_taxid, final_name, final_rank, was_filtered,
+    filter_reason, posterior, entropy, damage_score. `raw_assigned_taxid`/
+    `read_assignments.tsv`'s existing `assigned_taxid` column is left
+    completely untouched elsewhere -- this is a purely additive view, not a
+    replacement (see the final-gated-classification plan's explicit
+    "don't silently change read_assignments.tsv's existing semantics").
+    """
+    cache = resolve_final_read_taxa(assignments, filter_removal_log, taxonomy)
+    rows: List[Dict[str, Any]] = []
+    for a in assignments:
+        sid = a.sample_id if hasattr(a, "sample_id") else a["sample_id"]
+        raw = a.assigned_taxid if hasattr(a, "assigned_taxid") else a["assigned_taxid"]
+        final_taxid, was_filtered = cache[(sid, raw)]
+        rows.append({
+            "read_id": a.read_id if hasattr(a, "read_id") else a["read_id"],
+            "sample_id": sid,
+            "raw_assigned_taxid": raw,
+            "raw_assigned_name": a.assigned_name if hasattr(a, "assigned_name") else a.get("assigned_name", ""),
+            "raw_assigned_rank": a.assigned_rank if hasattr(a, "assigned_rank") else a.get("assigned_rank", ""),
+            "final_taxid": final_taxid or "",
+            "final_name": taxonomy.name(final_taxid) if final_taxid else "",
+            "final_rank": taxonomy.rank(final_taxid) if final_taxid else "",
+            "was_filtered": was_filtered,
+            "filter_reason": filter_removal_log.get((sid, raw), ""),
+            "posterior": a.posterior if hasattr(a, "posterior") else a.get("posterior", ""),
+            "entropy": a.entropy if hasattr(a, "entropy") else a.get("entropy", ""),
+            "damage_score": a.damage_score if hasattr(a, "damage_score") else a.get("damage_score", ""),
+        })
+    return rows
+
+
+def export_final_classifications(
+    db_path: str | Path,
+    output_path: str | Path,
+    taxonomy: Taxonomy,
+    sample_id: Optional[str] = None,
+) -> int:
+    """Build the final-classification TSV directly from an existing ``.fillet``
+    SQLite database + its persisted ``filter_removals`` table -- the
+    retroactive path for re-scoring already-completed runs (no reclassification
+    needed). Returns the row count written.
+    """
+    db_path = Path(db_path)
+    output_path = Path(output_path)
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database not found: {db_path}")
+
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        # NOTE: damage_score is NOT a read_assignment column in the .fillet
+        # SQLite schema (only a curated subset is persisted there -- see this
+        # module's own docstring) -- final_classification_rows() below still
+        # emits a damage_score field for API consistency with the TSV-sourced
+        # path, it just comes back empty here, same limitation
+        # export_all_read_fates() already has for n_hits_raw/best_aln_len.
+        query = (
+            "SELECT read_id, sample_id, assigned_taxid, assigned_name, assigned_rank, "
+            "posterior, entropy FROM read_assignment"
+        )
+        params: tuple = ()
+        if sample_id:
+            query += " WHERE sample_id=?"
+            params = (sample_id,)
+
+        filter_removal_log: Dict[Tuple[str, str], str] = {}
+        if _has_table(con, "filter_removals"):
+            rquery = "SELECT sample_id, taxid, filter_name FROM filter_removals"
+            rparams: tuple = ()
+            if sample_id:
+                rquery += " WHERE sample_id=?"
+                rparams = (sample_id,)
+            for r in con.execute(rquery, rparams):
+                filter_removal_log[(r["sample_id"], r["taxid"])] = r["filter_name"]
+
+        rows = [dict(r) for r in con.execute(query, params)]
+        final_rows = final_classification_rows(rows, filter_removal_log, taxonomy)
+
+        n = 0
+        with output_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh, delimiter="\t")
+            fieldnames = list(final_rows[0].keys()) if final_rows else [
+                "read_id", "sample_id", "raw_assigned_taxid", "raw_assigned_name",
+                "raw_assigned_rank", "final_taxid", "final_name", "final_rank",
+                "was_filtered", "filter_reason", "posterior", "entropy", "damage_score",
+            ]
+            writer.writerow(fieldnames)
+            for row in final_rows:
+                writer.writerow([row[f] for f in fieldnames])
                 n += 1
         return n
     finally:

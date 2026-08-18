@@ -798,6 +798,37 @@ def _best_hit_damage(hits: List[Hit], n_term: int = 5) -> Tuple[float, float, fl
     return 0.0, 0.0, 0.0, False
 
 
+def _normalize_sequence_pool(sequences: Optional[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """Normalize a caller-supplied ``sequences`` mapping into ``{read_id: [seq, ...]}``.
+
+    Accepts either the legacy ``{read_id: seq}`` shape (each value wrapped
+    into a single-element list, preserving old callers' exact behavior for
+    non-colliding IDs) or the collision-safe ``{read_id: [seq, ...]}`` shape
+    produced by :func:`fillet.io.read_fasta_records_multi` (multiple ART/
+    gargammel-simulated physical reads can legitimately share one
+    coordinate-derived read_id -- see that function's docstring). Returns a
+    fresh dict of fresh lists so popping from it never mutates the caller's
+    original mapping.
+    """
+    if not sequences:
+        return {}
+    return {k: (list(v) if isinstance(v, list) else [v]) for k, v in sequences.items()}
+
+
+def _pop_next_sequence(pool: Dict[str, List[str]], read_id: str) -> str:
+    """Pop and return the next queued sequence for *read_id*, or "" if none remain.
+
+    Consuming in FIFO order gives each of several colliding-ID physical reads
+    its own distinct sequence (matching MAF/group encounter order) instead of
+    every one silently sharing whichever sequence a plain ``{read_id: seq}``
+    dict happened to retain.
+    """
+    lst = pool.get(read_id)
+    if not lst:
+        return ""
+    return lst.pop(0)
+
+
 def describe_absolute_quality_bands() -> Dict[str, Any]:
     """Single source of truth for the graduated absolute-quality-band constants,
     for display purposes (TUI settings summary, docs) — importers should call
@@ -2185,44 +2216,57 @@ class RelicLCAClassifier:
         self,
         groups: Iterable[Tuple[str, List[Hit]]],
         sample_id: str,
-        sequences: Optional[Dict[str, str]] = None,
+        sequences: Optional[Dict[str, Any]] = None,
         emit_unaligned: bool = False,
     ) -> List[ReadAssignment]:
         """Classify pre-grouped (read_id, hits) pairs.
 
+        `sequences` accepts either a legacy ``{read_id: seq}`` mapping or the
+        collision-safe ``{read_id: [seq, ...]}`` shape produced by
+        :func:`fillet.io.read_fasta_records_multi` -- see
+        :func:`_normalize_sequence_pool`. Each group consumes the NEXT queued
+        sequence for its read_id (FIFO, matching MAF/group encounter order),
+        so several ART/gargammel-simulated physical reads that legitimately
+        share one coordinate-derived read_id each get their own correct
+        sequence instead of all silently sharing whichever one a plain dict
+        happened to retain.
+
         emit_unaligned: when True, `sequences` is treated as the full
-        preprocessed read population and is CONSUMED (each entry popped as
-        its read is classified) -- whatever remains in `sequences` after the
-        group loop never appeared in `groups` at all (zero LAST alignment
-        blocks) and is classified with an empty hit list too, giving it a
-        real unclassified:no_alignment row instead of silently vanishing
-        (read-fate ledger plan Part 3, Gap A). Do not reuse `sequences`
-        after calling this with emit_unaligned=True. Requires `sequences`
-        to actually be the full read population (e.g. from --query-fasta),
-        not a partial dict, or unaligned reads outside it are still missed.
+        preprocessed read population and is CONSUMED (each queued sequence
+        popped as its read is classified) -- whatever remains queued after
+        the group loop never appeared in `groups` at all (zero LAST
+        alignment blocks) and is classified with an empty hit list too,
+        giving it a real unclassified:no_alignment row instead of silently
+        vanishing (read-fate ledger plan Part 3, Gap A). Do not reuse
+        `sequences` after calling this with emit_unaligned=True. Requires
+        `sequences` to actually be the full read population (e.g. from
+        --query-fasta), not a partial dict, or unaligned reads outside it
+        are still missed.
         """
-        sequences = sequences or {}
+        pool = _normalize_sequence_pool(sequences)
         if not emit_unaligned:
             return [
-                self.classify_read(read_id, hits, sample_id=sample_id, sequence=sequences.get(read_id, ""))
+                self.classify_read(read_id, hits, sample_id=sample_id, sequence=_pop_next_sequence(pool, read_id))
                 for read_id, hits in groups
             ]
         assignments = [
-            self.classify_read(read_id, hits, sample_id=sample_id, sequence=sequences.pop(read_id, ""))
+            self.classify_read(read_id, hits, sample_id=sample_id, sequence=_pop_next_sequence(pool, read_id))
             for read_id, hits in groups
         ]
         assignments.extend(
             self.classify_read(rid, [], sample_id=sample_id, sequence=seq)
-            for rid, seq in sequences.items()
+            for rid, remaining in pool.items() for seq in remaining
         )
-        sequences.clear()
+        pool.clear()
+        if sequences is not None:
+            sequences.clear()  # preserve the documented "consumed" contract on the CALLER's own dict
         return assignments
 
     def classify_groups_with_em(
         self,
         groups: Iterable[Tuple[str, List[Hit]]],
         sample_id: str,
-        sequences: Optional[Dict[str, str]] = None,
+        sequences: Optional[Dict[str, Any]] = None,
         em_iterations: int = 1,
         emit_unaligned: bool = False,
     ) -> List[ReadAssignment]:
@@ -2240,19 +2284,27 @@ class RelicLCAClassifier:
         memory usage scales with the fraction of ambiguous reads rather than
         total input size.  This makes EM safe for very large samples.
 
+        `sequences` accepts either a legacy ``{read_id: seq}`` mapping or the
+        collision-safe ``{read_id: [seq, ...]}`` shape produced by
+        :func:`fillet.io.read_fasta_records_multi` -- see
+        :func:`_normalize_sequence_pool`. Each read consumes the NEXT queued
+        sequence for its read_id (FIFO), so several ART/gargammel-simulated
+        physical reads sharing one coordinate-derived read_id each get their
+        own correct sequence instead of all silently sharing one.
+
         emit_unaligned: when True, `sequences` is treated as the full
-        preprocessed read population and is CONSUMED (each entry popped as
-        its read is classified) -- whatever remains after the first pass
-        never appeared in `groups` at all (zero LAST alignment blocks) and is
-        classified with an empty hit list too (status unclassified:no_alignment)
-        instead of silently vanishing (read-fate ledger plan Part 3, Gap A).
-        These reads are always unassigned (taxid "0"), so they are inert
-        through EM support-building/re-classification/coherence-lift below --
-        added once, after the first pass, and left untouched by every later
-        step. Do not reuse `sequences` after calling this with
-        emit_unaligned=True.
+        preprocessed read population and is CONSUMED (each queued sequence
+        popped as its read is classified) -- whatever remains queued after
+        the first pass never appeared in `groups` at all (zero LAST alignment
+        blocks) and is classified with an empty hit list too (status
+        unclassified:no_alignment) instead of silently vanishing (read-fate
+        ledger plan Part 3, Gap A). These reads are always unassigned (taxid
+        "0"), so they are inert through EM support-building/re-classification/
+        coherence-lift below -- added once, after the first pass, and left
+        untouched by every later step. Do not reuse `sequences` after calling
+        this with emit_unaligned=True.
         """
-        sequences = sequences or {}
+        pool = _normalize_sequence_pool(sequences)
         em_reclass_threshold = self._em_reclass_threshold
 
         if em_iterations <= 0:
@@ -2268,7 +2320,7 @@ class RelicLCAClassifier:
         ambiguous_hits: Dict[str, List[Hit]] = {}
 
         for rid, hits in groups:
-            seq = sequences.pop(rid, "") if emit_unaligned else sequences.get(rid, "")
+            seq = _pop_next_sequence(pool, rid)
             a = self.classify_read(rid, hits, sample_id=sample_id, sequence=seq)
             assignments.append(a)
             if (
@@ -2279,13 +2331,18 @@ class RelicLCAClassifier:
             # hits for high-confidence reads are discarded immediately
 
         if emit_unaligned:
-            # `sequences` now contains exactly the reads that never appeared
-            # in `groups` at all.
+            # `pool` now contains exactly the queued sequences that never
+            # appeared in `groups` at all (one classify_read call per
+            # remaining queued sequence, not per key, so N colliding-id
+            # physical reads that all failed to align each still get their
+            # own unclassified:no_alignment row).
             assignments.extend(
                 self.classify_read(rid, [], sample_id=sample_id, sequence=seq)
-                for rid, seq in sequences.items()
+                for rid, remaining in pool.items() for seq in remaining
             )
-            sequences.clear()
+            pool.clear()
+            if sequences is not None:
+                sequences.clear()  # preserve the documented "consumed" contract on the CALLER's own dict
 
         # Damage-aware antiquity detection for "auto" mode.
         # Compute mean damage score across first-pass assigned reads; if the sample
@@ -2344,7 +2401,14 @@ class RelicLCAClassifier:
                             a.read_id,
                             hits,
                             sample_id=sample_id,
-                            sequence=sequences.get(a.read_id, a.read_sequence or ""),
+                            # Reuse the exact sequence the first pass already
+                            # resolved for THIS specific physical read (via
+                            # `pool`, already consumed above) -- re-querying
+                            # `sequences`/`pool` here would risk handing a
+                            # colliding read_id's re-classification the WRONG
+                            # queued sequence (the next one in FIFO order,
+                            # not the one this read actually got).
+                            sequence=a.read_sequence,
                             em_support=em_support,
                             em_refined=False,
                             locus_diversity=locus_diversity,

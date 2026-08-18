@@ -811,6 +811,53 @@ def test_read_fasta_records_max_records(tmp_path):
     assert "r2" in recs
 
 
+# ---------------------------------------------------------------------------
+# io.read_fasta_records_multi -- collision-safe variant (real bug found
+# investigating Yukon's ~2.6x read_assignments.tsv row-vs-id ratio: ART/
+# gargammel PCR-duplicate reads legitimately share one coordinate-derived
+# header; a plain read_fasta_records() dict silently keeps only the last one)
+# ---------------------------------------------------------------------------
+
+def test_read_fasta_records_multi_no_collisions_matches_plain(tmp_path):
+    from fillet.io import read_fasta_records_multi
+    f = tmp_path / "test.fasta"
+    f.write_text(">read1\nACGT\n>read2\nTGCA\n")
+    recs = read_fasta_records_multi(f)
+    assert recs == {"read1": ["ACGT"], "read2": ["TGCA"]}
+
+
+def test_read_fasta_records_multi_preserves_all_colliding_records_in_order(tmp_path):
+    from fillet.io import read_fasta_records_multi
+    f = tmp_path / "test.fasta"
+    f.write_text(">dup\nAAAA\n>other\nCCCC\n>dup\nTTTT\n>dup\nGGGG\n")
+    recs = read_fasta_records_multi(f)
+    assert recs["dup"] == ["AAAA", "TTTT", "GGGG"]
+    assert recs["other"] == ["CCCC"]
+
+
+def test_read_fasta_records_multi_none_returns_empty():
+    from fillet.io import read_fasta_records_multi
+    assert read_fasta_records_multi(None) == {}
+
+
+def test_read_fasta_records_multi_multiline_sequence(tmp_path):
+    from fillet.io import read_fasta_records_multi
+    f = tmp_path / "test.fasta"
+    f.write_text(">r1\nACGT\nACGT\n")
+    recs = read_fasta_records_multi(f)
+    assert recs["r1"] == ["ACGTACGT"]
+
+
+def test_read_fasta_records_multi_max_records_counts_distinct_headers(tmp_path):
+    from fillet.io import read_fasta_records_multi
+    f = tmp_path / "test.fasta"
+    f.write_text(">r1\nAAAA\n>r2\nCCCC\n>r3\nGGGG\n")
+    recs = read_fasta_records_multi(f, max_records=2)
+    assert len(recs) == 2
+    assert "r1" in recs
+    assert "r2" in recs
+
+
 def test_read_fasta_lengths_returns_lengths(tmp_path):
     from fillet.io import read_fasta_lengths
     f = tmp_path / "test.fasta"

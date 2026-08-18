@@ -23,6 +23,10 @@ from fillet.read_fate import (
     reconcile_counts,
     FATE_LABELS,
     STATUS_TO_FATE,
+    resolve_final_taxid,
+    resolve_final_read_taxa,
+    final_classification_rows,
+    export_final_classifications,
 )
 from fillet.assembly_readiness import (
     AssemblyCandidate,
@@ -528,6 +532,275 @@ def test_export_all_read_fates_sample_filter(db_path, tmp_path):
 def test_export_all_read_fates_missing_db(tmp_path):
     with pytest.raises(FileNotFoundError):
         export_all_read_fates(str(tmp_path / "ghost.fillet"), tmp_path / "out.tsv")
+
+
+# ──────────────────────────────────────────────────────────────
+# read_fate: resolve_final_taxid / resolve_final_read_taxa /
+# final_classification_rows -- the final-gated-classification plan's per-read
+# resolver (walks a filtered read's raw assigned_taxid up to the nearest
+# taxon-level-filter-surviving ancestor, matching summarize_assignments()'s
+# own aggregate cumulative-count semantics exactly).
+# ──────────────────────────────────────────────────────────────
+
+def _linear_taxonomy():
+    """species(9) -> genus(8) -> family(7) -> order(6) -> root(1), a simple
+    single-branch lineage for testing the ancestor walk in isolation."""
+    from fillet.taxonomy import Taxonomy, Taxon
+    taxa = {
+        "1": Taxon("1", "1", "root",   "Life"),
+        "6": Taxon("6", "1", "order",  "Artiodactyla"),
+        "7": Taxon("7", "6", "family", "Bovidae"),
+        "8": Taxon("8", "7", "genus",  "Bison"),
+        "9": Taxon("9", "8", "species", "Bison bison"),
+    }
+    return Taxonomy(taxa, root_taxid="1")
+
+
+def test_resolve_final_taxid_survives_unchanged():
+    tax = _linear_taxonomy()
+    final, was_filtered = resolve_final_taxid("9", "s1", set(), tax)
+    assert final == "9"
+    assert was_filtered is False
+
+
+def test_resolve_final_taxid_promoted_one_level():
+    tax = _linear_taxonomy()
+    filtered = {("s1", "9")}
+    final, was_filtered = resolve_final_taxid("9", "s1", filtered, tax)
+    assert final == "8"
+    assert was_filtered is True
+
+
+def test_resolve_final_taxid_promoted_two_levels():
+    """Walk must not stop at the first ancestor -- species AND genus both
+    filtered, family survives."""
+    tax = _linear_taxonomy()
+    filtered = {("s1", "9"), ("s1", "8")}
+    final, was_filtered = resolve_final_taxid("9", "s1", filtered, tax)
+    assert final == "7"
+    assert was_filtered is True
+
+
+def test_resolve_final_taxid_never_classified_stays_none():
+    tax = _linear_taxonomy()
+    final, was_filtered = resolve_final_taxid("0", "s1", set(), tax)
+    assert final is None
+    assert was_filtered is False
+    final2, was_filtered2 = resolve_final_taxid("", "s1", set(), tax)
+    assert final2 is None
+    assert was_filtered2 is False
+
+
+def test_resolve_final_taxid_all_ancestors_filtered_distinct_from_unclassified():
+    """When every ancestor including root is filtered, final_taxid is None
+    like the never-classified case, but was_filtered=True distinguishes it --
+    a real answer that got entirely filtered out, not a read that never
+    resolved to anything."""
+    tax = _linear_taxonomy()
+    filtered = {("s1", "9"), ("s1", "8"), ("s1", "7"), ("s1", "6"), ("s1", "1")}
+    final, was_filtered = resolve_final_taxid("9", "s1", filtered, tax)
+    assert final is None
+    assert was_filtered is True
+
+
+def test_resolve_final_taxid_different_sample_not_affected():
+    """filtered_keys is per-sample -- another sample's filter removal must
+    not affect this sample's resolution."""
+    tax = _linear_taxonomy()
+    filtered = {("OTHER_SAMPLE", "9")}
+    final, was_filtered = resolve_final_taxid("9", "s1", filtered, tax)
+    assert final == "9"
+    assert was_filtered is False
+
+
+def test_resolve_final_read_taxa_resolves_each_distinct_pair_once():
+    tax = _linear_taxonomy()
+    filter_removal_log = {("s1", "9"): "min_direct_reads_for_output"}
+    assignments = [
+        {"sample_id": "s1", "assigned_taxid": "9"},
+        {"sample_id": "s1", "assigned_taxid": "9"},
+        {"sample_id": "s1", "assigned_taxid": "8"},
+    ]
+    cache = resolve_final_read_taxa(assignments, filter_removal_log, tax)
+    assert cache[("s1", "9")] == ("8", True)
+    assert cache[("s1", "8")] == ("8", False)
+    assert len(cache) == 2  # exactly one entry per DISTINCT (sample, taxid) pair
+
+
+def test_final_classification_rows_shape_and_values():
+    tax = _linear_taxonomy()
+    filter_removal_log = {("s1", "9"): "min_direct_reads_for_output"}
+    assignments = [
+        {"read_id": "r1", "sample_id": "s1", "assigned_taxid": "9",
+         "assigned_name": "Bison bison", "assigned_rank": "species",
+         "posterior": 0.9, "entropy": 0.1, "damage_score": 0.02},
+        {"read_id": "r2", "sample_id": "s1", "assigned_taxid": "8",
+         "assigned_name": "Bison", "assigned_rank": "genus",
+         "posterior": 0.8, "entropy": 0.2, "damage_score": 0.0},
+    ]
+    rows = final_classification_rows(assignments, filter_removal_log, tax)
+    r1 = next(r for r in rows if r["read_id"] == "r1")
+    assert r1["raw_assigned_taxid"] == "9"
+    assert r1["final_taxid"] == "8"
+    assert r1["final_name"] == "Bison"
+    assert r1["final_rank"] == "genus"
+    assert r1["was_filtered"] is True
+    assert r1["filter_reason"] == "min_direct_reads_for_output"
+
+    r2 = next(r for r in rows if r["read_id"] == "r2")
+    assert r2["raw_assigned_taxid"] == "8"
+    assert r2["final_taxid"] == "8"
+    assert r2["was_filtered"] is False
+    assert r2["filter_reason"] == ""
+
+
+def test_final_classification_rows_unclassified_read_stays_empty():
+    tax = _linear_taxonomy()
+    assignments = [
+        {"read_id": "r1", "sample_id": "s1", "assigned_taxid": "0",
+         "assigned_name": "unclassified", "assigned_rank": "no rank",
+         "posterior": 0.0, "entropy": 0.0, "damage_score": 0.0},
+    ]
+    rows = final_classification_rows(assignments, {}, tax)
+    assert rows[0]["final_taxid"] == ""
+    assert rows[0]["was_filtered"] is False
+
+
+def _bacteria_bison_taxonomy():
+    """Real lineage from _make_fillet_db's fixture: 562(species)->561(genus)
+    ... and 9901(species)->9904(genus)..., as a hand-built Taxonomy."""
+    from fillet.taxonomy import Taxonomy, Taxon
+    taxa = {t[0]: Taxon(t[0], t[1], t[2], t[3]) for t in [
+        ("1", "1", "root", "Life"),
+        ("2", "1", "superkingdom", "Bacteria"),
+        ("1224", "2", "phylum", "Proteobacteria"),
+        ("1236", "1224", "class", "Gammaproteobacteria"),
+        ("91347", "1236", "order", "Enterobacterales"),
+        ("543", "91347", "family", "Enterobacteriaceae"),
+        ("561", "543", "genus", "Escherichia"),
+        ("562", "561", "species", "Escherichia coli"),
+        ("33208", "1", "kingdom", "Metazoa"),
+        ("9895", "33208", "order", "Artiodactyla"),
+        ("9900", "9895", "family", "Bovidae"),
+        ("9904", "9900", "genus", "Bison"),
+        ("9901", "9904", "species", "Bison bison"),
+    ]}
+    return Taxonomy(taxa, root_taxid="1")
+
+
+def test_export_final_classifications_from_sqlite(db_path, tmp_path):
+    """Retroactive path: build the final-classification TSV directly from an
+    existing .fillet DB's read_assignment + filter_removals tables, no
+    reclassification needed."""
+    from fillet.viewer_sqlite import write_filter_removals
+    write_filter_removals(db_path, [
+        {"sample_id": "S1", "taxid": "562", "filter_name": "min_composite_authenticity"},
+    ])
+    tax = _bacteria_bison_taxonomy()
+
+    out = tmp_path / "final.tsv"
+    n = export_final_classifications(db_path, out, tax)
+    assert n == 5  # r001..r005 in the fixture
+    rows = {line.split("\t")[0]: line.split("\t") for line in out.read_text().splitlines()[1:]}
+    header = out.read_text().splitlines()[0].split("\t")
+
+    def get(rid, col):
+        return rows[rid][header.index(col)]
+
+    # r001, r002 -> raw taxid 562 (E. coli species), filtered -> promoted to genus 561
+    assert get("r001", "raw_assigned_taxid") == "562"
+    assert get("r001", "final_taxid") == "561"
+    assert get("r001", "was_filtered") == "True"
+    assert get("r001", "filter_reason") == "min_composite_authenticity"
+    # r005 -> taxid 9901 (Bison bison), untouched
+    assert get("r005", "raw_assigned_taxid") == "9901"
+    assert get("r005", "final_taxid") == "9901"
+    assert get("r005", "was_filtered") == "False"
+
+
+def test_export_final_classifications_missing_db(tmp_path):
+    from fillet.taxonomy import Taxonomy
+    with pytest.raises(FileNotFoundError):
+        export_final_classifications(
+            str(tmp_path / "ghost.fillet"), tmp_path / "out.tsv", Taxonomy({}, root_taxid="1"),
+        )
+
+
+def test_final_classification_reconstructs_cumulative_hard_reads_via_ancestor_inclusion():
+    """THE real correctness bar (per the final-gated-classification plan): summing
+    resolved reads by ANCESTOR-INCLUSION (a read counts toward node X if X is an
+    ancestor-or-self of that read's final_taxid) must exactly reconstruct
+    summarize_assignments()'s own cumulative_hard_reads at every surviving node --
+    proving the resolver reimplements the SAME "nearest surviving ancestor" rule
+    the aggregate cascade-cleanup already relies on, not a reinvented one.
+
+    Uses the real default min_direct_reads_for_output=5 filter (no config
+    override needed) to deterministically remove one low-count species while
+    its genus survives on its own separate reads, and a taxonomically distant
+    third branch survives independently -- set up so that at a shared ancestor
+    (class Mammalia, taxid 5) NOTHING's final_taxid is exactly 5 itself (an
+    exact-match count there would wrongly read 0), while ancestor-inclusion
+    correctly reconstructs the full cumulative total.
+    """
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    from fillet.config import load_config
+    from fillet.taxonomy import Taxonomy
+
+    BASE = Path(__file__).resolve().parents[1] / "examples" / "synthetic"
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+
+    def _mk(rid, taxid, name, rank):
+        return ReadAssignment(rid, "s1", taxid, name, rank, 1.0, 0.0, "assigned", "",
+                               1, 1, taxid, name, 100, 99, 1.0,
+                               best_subject_id=f"ACC_{taxid}", best_sstart=1, best_send=50, best_slen=5000)
+
+    assignments = []
+    # species "9" (Bison bison): only 3 direct reads -- below default threshold (5), gets filtered
+    assignments += [_mk(f"sp{i}", "9", "Bison bison", "species") for i in range(3)]
+    # genus "8" (Bison): 6 direct reads of its own -- survives independently
+    assignments += [_mk(f"ge{i}", "8", "Bison", "genus") for i in range(6)]
+    # taxonomically distant species "13" (Tursiops truncatus, under a different
+    # order/family entirely) sharing class Mammalia ("5") as a common ancestor
+    # with Bison's lineage -- 6 direct reads, survives independently
+    assignments += [_mk(f"do{i}", "13", "Tursiops truncatus", "species") for i in range(6)]
+
+    filter_removal_log: dict = {}
+    rows = summarize_assignments(tax, assignments, config=cfg, filter_removal_log=filter_removal_log)
+    by_taxid = {r.taxid: r for r in rows if r.sample_id == "s1"}
+
+    # Species "9" must be gone (filtered), genus "8" and "13" must survive.
+    assert "9" not in by_taxid
+    assert "8" in by_taxid
+    assert "13" in by_taxid
+    assert by_taxid["5"].cumulative_hard_reads == 15   # 3 + 6 + 6, all descend from Mammalia
+    assert by_taxid["8"].cumulative_hard_reads == 9    # 3 (promoted from 9) + 6 (direct)
+    assert ("s1", "9") in filter_removal_log
+
+    final_rows = final_classification_rows(assignments, filter_removal_log, tax)
+    # Sanity: species 9's reads were genuinely promoted, not left dangling
+    for r in final_rows:
+        if r["raw_assigned_taxid"] == "9":
+            assert r["final_taxid"] == "8"
+            assert r["was_filtered"] is True
+
+    # THE invariant: ancestor-inclusion sum at every surviving node == cumulative_hard_reads
+    for taxid, row in by_taxid.items():
+        ancestor_incl_count = sum(
+            1 for r in final_rows
+            if r["final_taxid"] and taxid in tax.ancestors(r["final_taxid"], include_self=True)
+        )
+        assert ancestor_incl_count == row.cumulative_hard_reads, (
+            f"taxid={taxid} ({row.name}): ancestor-inclusion count "
+            f"{ancestor_incl_count} != cumulative_hard_reads {row.cumulative_hard_reads}"
+        )
+
+    # And explicitly confirm the exact-match-would-be-wrong case: nothing's
+    # final_taxid is exactly "5" (Mammalia) itself, even though its cumulative
+    # total is 15 -- proving ancestor-inclusion is the ONLY correct comparison.
+    exact_match_at_mammalia = sum(1 for r in final_rows if r["final_taxid"] == "5")
+    assert exact_match_at_mammalia == 0
+    assert by_taxid["5"].cumulative_hard_reads == 15
 
 
 # ──────────────────────────────────────────────────────────────

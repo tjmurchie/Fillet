@@ -159,6 +159,49 @@ def read_fasta_records(path: str | Path | None, max_records: Optional[int] = Non
     return records
 
 
+def read_fasta_records_multi(path: str | Path | None, max_records: Optional[int] = None) -> Dict[str, List[str]]:
+    """Like :func:`read_fasta_records`, but preserves EVERY record under a
+    given header rather than keeping only the last-parsed one.
+
+    ART/gargammel-simulated reads can legitimately emit the SAME coordinate-
+    derived header for multiple distinct physical reads (independently-
+    resampled sequencing errors on PCR duplicates of one fragment) -- a plain
+    ``{header: seq}`` dict silently collapses those down to whichever record
+    was parsed last, corrupting any downstream consumer that expects the
+    sequence for a *specific* physical read rather than "some read with this
+    header" (see :func:`fillet.relic_lca.RelicLCAClassifier.classify_groups`,
+    which consumes this list-valued mapping in file order so each colliding
+    physical read gets its own correct sequence instead of all of them
+    silently sharing one). Real (non-simulated) sequencer read names don't
+    collide, so this only ever matters for simulated benchmark data.
+
+    *max_records* counts DISTINCT headers, matching :func:`read_fasta_records`'s
+    own contract, not total records seen.
+    """
+    if not path:
+        return {}
+    records: Dict[str, List[str]] = {}
+    cur: Optional[str] = None
+    chunks: List[str] = []
+    with open_text(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if cur is not None:
+                    records.setdefault(cur, []).append("".join(chunks))
+                    if max_records is not None and len(records) >= max_records:
+                        return records
+                cur = line[1:].split()[0]
+                chunks = []
+            else:
+                chunks.append(line)
+    if cur is not None:
+        records.setdefault(cur, []).append("".join(chunks))
+    return records
+
+
 def read_acc2taxid(path: str | Path | None) -> Dict[str, str]:
     if not path:
         return {}

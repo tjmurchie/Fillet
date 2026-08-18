@@ -21,7 +21,7 @@ from .io import (
     read_acc2taxid,
     read_contaminants,
     read_fasta_lengths,
-    read_fasta_records,
+    read_fasta_records_multi,
     read_regional_taxa,
     read_sample_sheet,
     read_support_table,
@@ -2278,6 +2278,7 @@ def _run_inline_simulation_scoring(
     assignments: "List[ReadAssignment]",
     tax: "Taxonomy",
     outdir: Path,
+    filter_removal_log: "Optional[Dict[Tuple[str, str], str]]" = None,
 ) -> "Optional[Tuple[List[Dict], List[Dict], Dict[str, str]]]":
     """The --simulation hook fired at the end of cmd_classify (and therefore
     every metagenome/batch/bmet run, all of which construct a classify_args
@@ -2336,6 +2337,36 @@ def _run_inline_simulation_scoring(
               file=sys.stderr)
         return None
 
+    # Final-gated scoring: same ground truth, but the CALLED side is each
+    # read's final_taxid (post taxon-level authenticity/stacking filters --
+    # what the GUI/taxon_summary actually shows) instead of the raw pre-filter
+    # assigned_taxid above. This is the scoring basis that should be trusted
+    # for TAS/recall/FP judgments going forward -- the raw-based
+    # simulation_reads.tsv/simulation_summary.tsv above are kept unchanged
+    # alongside it specifically so the two remain directly comparable (are
+    # the taxon-level filters themselves too strict/not strict enough?).
+    # Reuses the identical accession/ground-truth resolution machinery, so
+    # this costs one more full pass over `assignments`, not a rebuilt index.
+    from .read_fate import resolve_final_read_taxa
+    _final_cache = resolve_final_read_taxa(assignments, filter_removal_log or {}, tax)
+
+    def _final_pairs():
+        return (
+            (a.read_id, (_final_cache[(a.sample_id, a.assigned_taxid)][0] or None))
+            for a in assignments
+        )
+
+    try:
+        sim_result_final = score_simulation_from_read_rows(
+            _final_pairs, tax, sim_nt_index,
+            min_resolution_fraction=min_resolution_fraction,
+            manifest_path=sim_manifest, source_desc=f"{args.prefix} final classifications",
+        )
+    except ValueError as e:
+        sim_result_final = None
+        print(f"[Fillet] WARNING: --simulation final-gated scoring skipped for "
+              f"{args.prefix}: {e}", file=sys.stderr)
+
     # True-negative accounting: reads dropped as PCR duplicates never reach
     # `assignments` at all, so they're invisible to the scoring above. Score
     # them (row-preserving, same principle as the main population -- the
@@ -2355,6 +2386,14 @@ def _run_inline_simulation_scoring(
                 sim_result.scores.extend(tn_scores)
                 sim_result.taxon_summaries = summarize_by_true_taxon(sim_result.scores, tax)
                 sim_result.n_scored_reads = len(sim_result.scores)
+                if sim_result_final is not None:
+                    # Same TN population applies unchanged to the final-gated
+                    # result: dropped-as-duplicate reads never reached
+                    # classification at all, so there's no raw-vs-final
+                    # distinction for them.
+                    sim_result_final.scores.extend(tn_scores)
+                    sim_result_final.taxon_summaries = summarize_by_true_taxon(sim_result_final.scores, tax)
+                    sim_result_final.n_scored_reads = len(sim_result_final.scores)
         except (FileNotFoundError, ValueError) as e:
             print(f"[Fillet] WARNING: --simulation could not incorporate dedup-dropped "
                   f"reads for {args.prefix} (continuing without true-negative "
@@ -2371,8 +2410,8 @@ def _run_inline_simulation_scoring(
               ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
                "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
                "divergence", "mean_tas"])
-    print(f"[Fillet] Wrote: {sim_reads_path} ({sim_result.n_scored_reads} reads)")
-    print(f"[Fillet] Wrote: {sim_summary_path} ({len(sim_result.taxon_summaries)} simulated taxa)")
+    print(f"[Fillet] Wrote: {sim_reads_path} ({sim_result.n_scored_reads} reads) [raw, pre-filter]")
+    print(f"[Fillet] Wrote: {sim_summary_path} ({len(sim_result.taxon_summaries)} simulated taxa) [raw, pre-filter]")
     if sim_result.n_duplicate_id_rows:
         print(
             f"[Fillet] Note: {args.prefix}: {sim_result.n_rows} simulated read(s), "
@@ -2381,6 +2420,25 @@ def _run_inline_simulation_scoring(
             f"rather than collapsed (expected for high-read-depth ART/gargammel "
             f"simulation against a small reference set).",
         )
+
+    # Final-gated counterpart -- the recommended scoring basis (reflects what
+    # a real user sees after taxon-level filtering), written alongside the
+    # raw files above rather than replacing them, so the two stay directly
+    # comparable (see this function's own comment above `_final_pairs`).
+    if sim_result_final is not None:
+        sim_reads_final_path = outdir / f"{args.prefix}.simulation_reads_final.tsv"
+        sim_summary_final_path = outdir / f"{args.prefix}.simulation_summary_final.tsv"
+        read_rows_final = read_scores_to_rows(sim_result_final.scores)
+        taxon_rows_final = taxon_summaries_to_rows(sim_result_final.taxon_summaries)
+        write_tsv(sim_reads_final_path, read_rows_final,
+                  ["read_id", "true_taxid", "called_taxid", "category",
+                   "lineage_recall", "lineage_divergence", "tas"])
+        write_tsv(sim_summary_final_path, taxon_rows_final,
+                  ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
+                   "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
+                   "divergence", "mean_tas"])
+        print(f"[Fillet] Wrote: {sim_reads_final_path} ({sim_result_final.n_scored_reads} reads) [final-gated]")
+        print(f"[Fillet] Wrote: {sim_summary_final_path} ({len(sim_result_final.taxon_summaries)} simulated taxa) [final-gated]")
 
     # Phase F: optional descriptive context (damage/fragment-length params,
     # age, free-form notes) -- purely informational, never fed back into the
@@ -2597,7 +2655,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         if args.verbose and not live_display_active:
             print(f"[Fillet] Reading {path} as sample {sid}", file=sys.stderr)
         qlens = read_fasta_lengths(fasta) if fasta else {}
-        seqs = read_fasta_records(fasta) if fasta else {}
+        seqs = read_fasta_records_multi(fasta) if fasta else {}
         _emit_unaligned_this_sample = emit_unaligned_reads and bool(fasta)
         if emit_unaligned_reads and not fasta and not live_display_active:
             print(f"[Fillet] {sid}: --emit-unaligned-reads has no effect without "
@@ -2724,6 +2782,21 @@ def cmd_classify(args: argparse.Namespace) -> int:
              for (sid, tid), fname in _filter_removal_log.items()],
             ["sample_id", "taxid", "filter_name"],
         )
+    # Final-gated per-read classification: what a read's raw assigned_taxid
+    # collapses to once summarize_assignments()'s taxon-level authenticity/
+    # stacking filters have run -- i.e. what the GUI/taxon_summary actually
+    # shows for that read, not the pre-filter algorithm output. Additive:
+    # read_assignments.tsv above keeps its existing raw semantics unchanged.
+    if assignments:
+        from .read_fate import final_classification_rows
+        final_rows = final_classification_rows(assignments, _filter_removal_log, tax)
+        final_path = analyses_outdir / f"{args.prefix}.final_classifications.tsv"
+        write_tsv(
+            final_path, final_rows,
+            ["read_id", "sample_id", "raw_assigned_taxid", "raw_assigned_name",
+             "raw_assigned_rank", "final_taxid", "final_name", "final_rank",
+             "was_filtered", "filter_reason", "posterior", "entropy", "damage_score"],
+        )
     if _plausibility_audit_log:
         plausibility_audit_path = analyses_outdir / f"{args.prefix}.plausibility_audit.tsv"
         write_tsv(
@@ -2748,7 +2821,9 @@ def cmd_classify(args: argparse.Namespace) -> int:
     # section/sheet (Phase B follow-up, deferred at the time it shipped).
     sim_rows_for_db = None
     if getattr(args, "simulation", False):
-        sim_rows_for_db = _run_inline_simulation_scoring(args, assignments, tax, analyses_outdir)
+        sim_rows_for_db = _run_inline_simulation_scoring(
+            args, assignments, tax, analyses_outdir, filter_removal_log=_filter_removal_log,
+        )
 
     # Publication-ready per-taxon supplementary table (default on; see cmd_supplementary_report
     # for the standalone command that regenerates this from an existing .fillet file).
