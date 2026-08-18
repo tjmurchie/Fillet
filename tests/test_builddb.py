@@ -6411,6 +6411,165 @@ class TestUniquenessIndex:
         assert score < 0.99, f"Expected conserved score for SHARED1 window 0, got {score:.3f}"
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# TestNFSStaging — auto-staging a networked .uniqueness.db to local disk
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestNFSStaging:
+    """Tests for _filesystem_type / _stage_locally_if_networked (load_uniqueness_index's
+    transparent fix for catastrophically slow random-access reads over NFS)."""
+
+    def _fake_mounts(self, tmp_path, entries):
+        """entries: list of (mount_point, fs_type) tuples, written as a fake /proc/mounts."""
+        mounts_file = tmp_path / "fake_mounts"
+        mounts_file.write_text(
+            "\n".join(f"device {mp} {fs} rw,relatime 0 0" for mp, fs in entries) + "\n"
+        )
+        return mounts_file
+
+    def test_filesystem_type_picks_longest_matching_mount(self, tmp_path, monkeypatch):
+        import fillet.builddb as bdb
+        mounts = self._fake_mounts(tmp_path, [("/", "ext4"), ("/mnt/nfs_share", "nfs4")])
+        monkeypatch.setattr(bdb, "_PROC_MOUNTS_PATH", str(mounts))
+        assert bdb._filesystem_type(Path("/mnt/nfs_share/sub/dir/file.db")) == "nfs4"
+        assert bdb._filesystem_type(Path("/home/someone/file.db")) == "ext4"
+
+    def test_filesystem_type_returns_none_when_mounts_unreadable(self, tmp_path, monkeypatch):
+        import fillet.builddb as bdb
+        monkeypatch.setattr(bdb, "_PROC_MOUNTS_PATH", str(tmp_path / "does_not_exist"))
+        assert bdb._filesystem_type(Path("/anything")) is None
+
+    def test_stage_locally_if_networked_noop_when_not_networked(self, tmp_path, monkeypatch):
+        import fillet.builddb as bdb
+        mounts = self._fake_mounts(tmp_path, [("/", "ext4")])
+        monkeypatch.setattr(bdb, "_PROC_MOUNTS_PATH", str(mounts))
+        src = tmp_path / "batch_shared.uniqueness.db"
+        src.write_bytes(b"fake sqlite content")
+        result = bdb._stage_locally_if_networked(src)
+        assert result == src
+
+    def test_stage_locally_if_networked_copies_when_networked(self, tmp_path, monkeypatch):
+        import fillet.builddb as bdb
+        mounts = self._fake_mounts(tmp_path, [("/", "ext4"), (str(tmp_path / "nfs"), "nfs")])
+        monkeypatch.setattr(bdb, "_PROC_MOUNTS_PATH", str(mounts))
+        stage_dir = tmp_path / "stage"
+        monkeypatch.setenv("FILLET_NFS_STAGE_DIR", str(stage_dir))
+        src_dir = tmp_path / "nfs"
+        src_dir.mkdir()
+        src = src_dir / "batch_shared.uniqueness.db"
+        src.write_bytes(b"fake sqlite content" * 1000)
+        result = bdb._stage_locally_if_networked(src)
+        assert result != src
+        assert result.parent == stage_dir / "fillet_nfs_stage"
+        assert result.read_bytes() == src.read_bytes()
+
+    def test_stage_locally_if_networked_reuses_cached_copy(self, tmp_path, monkeypatch):
+        import fillet.builddb as bdb
+        mounts = self._fake_mounts(tmp_path, [("/", "ext4"), (str(tmp_path / "nfs"), "nfs")])
+        monkeypatch.setattr(bdb, "_PROC_MOUNTS_PATH", str(mounts))
+        monkeypatch.setenv("FILLET_NFS_STAGE_DIR", str(tmp_path / "stage"))
+        src_dir = tmp_path / "nfs"
+        src_dir.mkdir()
+        src = src_dir / "batch_shared.uniqueness.db"
+        src.write_bytes(b"fake sqlite content" * 1000)
+
+        first = bdb._stage_locally_if_networked(src)
+        first_mtime = first.stat().st_mtime
+        copy_calls = []
+        real_copy2 = shutil.copy2
+
+        def _tracking_copy2(*a, **kw):
+            copy_calls.append(a)
+            return real_copy2(*a, **kw)
+
+        monkeypatch.setattr(shutil, "copy2", _tracking_copy2)
+        second = bdb._stage_locally_if_networked(src)
+        assert second == first
+        assert second.stat().st_mtime == first_mtime
+        assert not copy_calls, "second call against an unchanged source must not re-copy"
+
+    def test_stage_locally_if_networked_recopies_when_source_changes(self, tmp_path, monkeypatch):
+        import fillet.builddb as bdb
+        mounts = self._fake_mounts(tmp_path, [("/", "ext4"), (str(tmp_path / "nfs"), "nfs")])
+        monkeypatch.setattr(bdb, "_PROC_MOUNTS_PATH", str(mounts))
+        monkeypatch.setenv("FILLET_NFS_STAGE_DIR", str(tmp_path / "stage"))
+        src_dir = tmp_path / "nfs"
+        src_dir.mkdir()
+        src = src_dir / "batch_shared.uniqueness.db"
+        src.write_bytes(b"version one" * 1000)
+        first = bdb._stage_locally_if_networked(src)
+        assert first.read_bytes() == src.read_bytes()
+
+        import time as _time
+        _time.sleep(1.1)  # force a distinguishable mtime past the 2s tolerance window
+        src.write_bytes(b"version two, a different length" * 500)
+        second = bdb._stage_locally_if_networked(src)
+        assert second == first  # same cache path...
+        assert second.read_bytes() == src.read_bytes()  # ...but re-copied to match the new content
+
+    def test_stage_locally_if_networked_falls_back_on_insufficient_space(self, tmp_path, monkeypatch):
+        import fillet.builddb as bdb
+        mounts = self._fake_mounts(tmp_path, [("/", "ext4"), (str(tmp_path / "nfs"), "nfs")])
+        monkeypatch.setattr(bdb, "_PROC_MOUNTS_PATH", str(mounts))
+        monkeypatch.setenv("FILLET_NFS_STAGE_DIR", str(tmp_path / "stage"))
+        src_dir = tmp_path / "nfs"
+        src_dir.mkdir()
+        src = src_dir / "batch_shared.uniqueness.db"
+        src.write_bytes(b"x" * 1000)
+
+        class _TinyDiskUsage:
+            free = 1  # far less than needed
+
+        monkeypatch.setattr(shutil, "disk_usage", lambda _p: _TinyDiskUsage())
+        result = bdb._stage_locally_if_networked(src)
+        assert result == src, "must fall back to the network path rather than fail the run"
+
+    def test_stage_locally_if_networked_falls_back_on_copy_failure(self, tmp_path, monkeypatch):
+        import fillet.builddb as bdb
+        mounts = self._fake_mounts(tmp_path, [("/", "ext4"), (str(tmp_path / "nfs"), "nfs")])
+        monkeypatch.setattr(bdb, "_PROC_MOUNTS_PATH", str(mounts))
+        monkeypatch.setenv("FILLET_NFS_STAGE_DIR", str(tmp_path / "stage"))
+        src_dir = tmp_path / "nfs"
+        src_dir.mkdir()
+        src = src_dir / "batch_shared.uniqueness.db"
+        src.write_bytes(b"x" * 1000)
+
+        monkeypatch.setattr(shutil, "copy2", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")))
+        result = bdb._stage_locally_if_networked(src)
+        assert result == src, "a copy failure must degrade to the network path, not raise"
+
+    def test_stage_locally_if_networked_env_var_disables(self, tmp_path, monkeypatch):
+        import fillet.builddb as bdb
+        mounts = self._fake_mounts(tmp_path, [("/", "ext4"), (str(tmp_path / "nfs"), "nfs")])
+        monkeypatch.setattr(bdb, "_PROC_MOUNTS_PATH", str(mounts))
+        monkeypatch.setenv("FILLET_DISABLE_NFS_STAGING", "1")
+        src_dir = tmp_path / "nfs"
+        src_dir.mkdir()
+        src = src_dir / "batch_shared.uniqueness.db"
+        src.write_bytes(b"x" * 1000)
+        result = bdb._stage_locally_if_networked(src)
+        assert result == src
+
+    def test_load_uniqueness_index_uses_staged_copy_when_networked(self, tmp_path, monkeypatch):
+        """End-to-end: load_uniqueness_index() itself opens the staged copy, not the network path."""
+        from fillet.builddb import build_uniqueness_index, load_uniqueness_index
+        import fillet.builddb as bdb
+        mounts = self._fake_mounts(tmp_path, [("/", "ext4"), (str(tmp_path / "nfs"), "nfs")])
+        monkeypatch.setattr(bdb, "_PROC_MOUNTS_PATH", str(mounts))
+        monkeypatch.setenv("FILLET_NFS_STAGE_DIR", str(tmp_path / "stage"))
+        src_dir = tmp_path / "nfs"
+        src_dir.mkdir()
+        fa = src_dir / "test.fa"
+        fa.write_text(">ACC1|taxid:100\nACGTACGTACGTACGTACGTACGTACGTACGT\n>ACC2|taxid:200\nACGTACGTACGTACGTACGTACGTACGTACGT\n")
+        idx = src_dir / "idx.sqlite3"
+        build_uniqueness_index(fa, idx, k=10, window_size=50, verbose=False)
+        con = load_uniqueness_index(idx)
+        assert con is not None
+        con.close()
+        staged = tmp_path / "stage" / "fillet_nfs_stage"
+        assert staged.exists() and any(staged.iterdir()), "expected a staged copy to have been written"
+
+
 class TestUniquenessIndexCLI:
     """UQ-C: tests for --uniqueness-index CLI wiring in fillet classify."""
 

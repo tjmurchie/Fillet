@@ -5906,6 +5906,137 @@ def build_uniqueness_index(
     return len(rows)
 
 
+_NETWORK_FS_TYPES = {
+    "nfs", "nfs4", "cifs", "smb2", "smbfs", "9p", "afs", "ceph", "glusterfs",
+    "fuse.sshfs",
+}
+# Overridable in tests (monkeypatch this constant) so _filesystem_type() never
+# has to touch the real /proc/mounts.
+_PROC_MOUNTS_PATH = "/proc/mounts"
+
+
+def _filesystem_type(path: Path) -> Optional[str]:
+    """Best-effort filesystem type of *path*'s mount point, via /proc/mounts.
+
+    Returns None (never raises) if /proc/mounts can't be read -- callers must
+    treat None as "unknown, assume local" so this never blocks a run on a
+    platform/sandbox where the check itself isn't available.
+    """
+    try:
+        with open(_PROC_MOUNTS_PATH) as fh:
+            mounts = [line.split() for line in fh if line.strip()]
+    except OSError:
+        return None
+
+    path_str = str(path)
+    best_mount = ""
+    best_type: Optional[str] = None
+    for parts in mounts:
+        if len(parts) < 3:
+            continue
+        mount_point, fs_type = parts[1], parts[2]
+        matches = path_str == mount_point or path_str.startswith(mount_point.rstrip("/") + "/")
+        if matches and len(mount_point) >= len(best_mount):
+            best_mount = mount_point
+            best_type = fs_type
+    return best_type
+
+
+def _stage_locally_if_networked(index_path: Path) -> Path:
+    """Transparently copy *index_path* to local disk if it lives on a network
+    filesystem, returning the local copy's path; returns *index_path*
+    unchanged otherwise (including on any failure -- degrades to "slow but
+    working", never blocks the caller).
+
+    Real incident this fixes: UniqWeight's `.uniqueness.db` is opened for
+    many small random-access SQLite reads during classification (one lookup
+    per candidate hit). Over NFS, especially under concurrent host load, that
+    access pattern is catastrophically slow -- a classify-only rerun observed
+    stuck for 2+ hours accumulating <1 CPU-minute before this fix, vs ~44 min
+    once the exact same file was staged locally by hand. This makes that
+    manual workaround automatic and permanent for every caller of
+    load_uniqueness_index() (fillet metagenome/batch/classify all funnel
+    through it), instead of relying on someone noticing and re-copying files
+    by hand each time it recurs.
+
+    Caching: a staged copy is reused across calls (keyed by the resolved
+    source path, invalidated on any source size/mtime change) so repeated
+    classify-only reruns against the same DB (e.g. a weight-sweep loop) don't
+    re-copy a multi-GB file on every invocation. Copies are written via a
+    per-process temp name + atomic rename so two processes staging the same
+    file concurrently can never observe a half-written cache entry.
+    """
+    import shutil
+
+    log = logging.getLogger(__name__)
+    if os.environ.get("FILLET_DISABLE_NFS_STAGING"):
+        return index_path
+
+    try:
+        resolved = index_path.resolve()
+    except OSError:
+        return index_path
+
+    if _filesystem_type(resolved) not in _NETWORK_FS_TYPES:
+        return index_path
+
+    stage_dir = Path(os.environ.get("FILLET_NFS_STAGE_DIR") or tempfile.gettempdir()) / "fillet_nfs_stage"
+    try:
+        stage_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return index_path
+
+    try:
+        src_stat = resolved.stat()
+    except OSError:
+        return index_path
+
+    cache_key = hashlib.sha1(str(resolved).encode()).hexdigest()[:16]
+    staged = stage_dir / f"{cache_key}_{resolved.name}"
+
+    try:
+        staged_stat = staged.stat()
+        if staged_stat.st_size == src_stat.st_size and abs(staged_stat.st_mtime - src_stat.st_mtime) < 2:
+            return staged  # cache hit: already staged and matches the source
+    except OSError:
+        pass  # not staged yet (or stale) -- fall through and (re)copy below
+
+    try:
+        free_bytes = shutil.disk_usage(stage_dir).free
+    except OSError:
+        free_bytes = None
+    if free_bytes is not None and free_bytes < src_stat.st_size * 1.1:
+        log.warning(
+            "Not enough local space to stage %s (need ~%.1f GB, %.1f GB free at %s) "
+            "-- using the network path directly (may be slow).",
+            resolved, src_stat.st_size / 1e9, free_bytes / 1e9, stage_dir,
+        )
+        return index_path
+
+    print(
+        f"[UniqWeight] {resolved} is on a network filesystem "
+        f"({_filesystem_type(resolved)}) -- staging a local copy for fast "
+        f"random-access reads: {staged}",
+        flush=True,
+    )
+    tmp_target = staged.with_name(staged.name + f".partial-{os.getpid()}")
+    try:
+        shutil.copy2(resolved, tmp_target)
+        os.replace(tmp_target, staged)
+    except OSError as exc:
+        log.warning(
+            "Failed to stage %s locally (%s) -- using the network path "
+            "directly (may be slow).", resolved, exc,
+        )
+        try:
+            tmp_target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return index_path
+
+    return staged
+
+
 def load_uniqueness_index(index_path: Path) -> Optional["sqlite3.Connection"]:
     """Open a uniqueness index SQLite file in read-only mode.
 
@@ -5920,6 +6051,7 @@ def load_uniqueness_index(index_path: Path) -> Optional["sqlite3.Connection"]:
     index_path = Path(index_path)
     if not index_path.exists():
         return None
+    index_path = _stage_locally_if_networked(index_path)
     # Fast magic-byte check: SQLite files begin with "SQLite format 3\x00".
     # Gzip files begin with \x1f\x8b.  This prevents sqlite3.connect() from
     # returning a connection that later fails with "file is not a database"
