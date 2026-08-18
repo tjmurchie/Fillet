@@ -931,7 +931,7 @@ The per-chunk MAF files are merged after all chunks complete (`merge_chunked_maf
 |---|---|---|
 | `--last-train-file` | `nt_adna_deamination_aware.train` (bundled) | The LAST training file. Override if you have a custom matrix trained on your specific library type or target organism. The bundled file was trained on real aDNA data and handles typical C→T/G→A deamination. |
 | `--last-min-score` | LAST automatic | Minimum LAST alignment score (the `-e` parameter). If not set, LAST uses its own automatic threshold. **Recommended for ancient DNA: 150–180** — this corresponds to approximately 50–60 bits, suitable for 30–50 bp reads. Increase for longer modern reads (try 200); omit to let LAST decide automatically. |
-| `--last-m` | LAST automatic (10) | Maximum initial seed matches per query position (`-m` in `lastal`). LAST's default of 10 works well for full NT-scale databases — leave it unset. **Only raise it (1000–10000) for small organelle-only/marker-only databases**, to avoid missing self-hits at conserved positions (12S/16S rRNA, CO1). **Never raise `--last-m` for full NT / large databases** — it massively increases alignment time (potentially weeks) without benefit. |
+| `--last-m` | **1000** (Fillet default; LAST's own default is 10) | Maximum initial seed matches per query position (`-m` in `lastal`). LAST's low default of 10 was found to silently exclude a read's own correct-species candidate at conserved loci shared by many congeners (e.g. mitochondrial rRNA regions), before it ever reaches classification — confirmed on real Phase13 benchmark data to cut region-wide false-positive burden by roughly 70–85%, with no TAS/recall cost in the clearer case (WEurope) and a real FP reduction with a small TAS cost in the more equivocal case (a single-species Yukon sample). Pass `--last-m 10` to restore LAST's original behavior. Raising further (10000+) may help small organelle-only/marker-only databases further; not validated at full-NT scale beyond 1000. |
 | `--threads` | 80% of CPUs (min 4) | Threads for `lastal`. With a subset DB that fits in RAM, linear speedup up to ~32 threads is typical. |
 
 ---
@@ -2238,10 +2238,10 @@ fillet metagenome
   --last-train-file FILE    LAST training file (default: bundled aDNA file)
   --last-min-score INT      LAST minimum alignment score (-e). Default: LAST automatic (not a
                              fixed number). Recommended for ancient DNA: 150-180.
-  --last-m INT              LAST max seed matches per query position (-m). Default: LAST
-                             automatic (10). Raise to 1000-10000 ONLY for small organelle-only/
-                             marker-only DBs; never raise it for full NT / large DBs --
-                             catastrophically slow.
+  --last-m INT              LAST max seed matches per query position (-m). Default: 1000
+                             (Fillet default; LAST's own default is 10 -- pass --last-m 10 to
+                             restore it). See section 7.9 for the full rationale. Raising
+                             further (10000+) may help small organelle-only/marker-only DBs.
   --ref-mode {full,organelles-markers,organelles-only,organelles-nuclear}
                              Reference selection strategy (default: full). organelles-nuclear
                              is recommended for mixed bacteria+eukaryote aDNA/sedaDNA.
@@ -2300,22 +2300,33 @@ Use `bacteria-genome` for soil microbiome, sedaDNA bacterial community profiling
 
 Use `mixed` for typical ancient sedaDNA studies that expect both bacteria and macroorganisms.
 
-**`--last-m`: only raise it for small databases**
+**`--last-m`: Fillet defaults to 1000, following real Phase13 benchmark evidence**
 
 The `-m` parameter in `lastal` controls how many initial seed matches per query position are
-extended into full alignments. LAST's own default is 10, and it works well for large databases
-(bacterial genomes, full NT) precisely *because* it is small: a low cap keeps lastal from
-extending every one of the thousands of near-identical seed hits a conserved read can produce
-against a big database.
+extended into full alignments. LAST's own default is 10. The original assumption in this manual
+was that a low cap was necessary for large databases (bacterial genomes, full NT) to keep
+`lastal` from extending every one of the thousands of near-identical seed hits a conserved read
+can produce — and that raising it there would be catastrophically slow.
 
-For **small, organelle-only or marker-only databases** — where nearly every reference sequence
-is a legitimate potential match and the total number of seeds is naturally small — raising
-`--last-m` to 1000–10000 ensures no genuine self-hit is missed at conserved positions (12S/16S
-rRNA, CO1) purely because of the low default cap.
+A direct, controlled test on real Phase13 benchmark data (WEurope: identical run, identical
+reference DB, only `--last-m` changed) found the opposite was the bigger risk: LAST's low
+default of 10 was silently **excluding a read's own correct-species reference** from ever
+reaching the classifier at conserved loci shared by many congeners (e.g. cervid mitochondrial
+rRNA) — a candidate-generation problem, not a scoring problem. Raising `--last-m` to 1000 cut
+that region's false-positive burden by ~85%, with TAS and recall both improving too. A
+single-species Yukon sample tested the same way showed a smaller but still real FP reduction
+(~72%), at a small TAS cost rather than a gain — so the effect is real but its size depends on
+how densely congeneric the sample's true community is, not a uniform free win.
 
-**Never raise `--last-m` for full NT / large databases.** Doing so is a 100–1000× increase over
-LAST's own default, and against a large database that means extending vastly more low-quality
-seeds per read — this is what makes alignment run for weeks, not the reverse.
+Fillet now defaults `--last-m` to **1000** for `fillet metagenome`/`fillet batch`/
+`fillet batch-metagenome` (unchanged for `fillet bait-eval`, which already used 1000 for its
+own, separate reason — broad recall of off-target bait competitors). Pass `--last-m 10` to
+restore LAST's original behavior if you want it. The wall-clock cost of this change at full
+production scale has not been cleanly isolated (the one real timing comparison available was
+confounded by concurrent host load) — if alignment time becomes a concern on a very large
+database, that is the first thing to check. Raising further (10000+) may help small,
+organelle-only/marker-only databases even more; not validated for full-NT-scale databases
+beyond 1000.
 
 **`--em-iterations 0`**
 

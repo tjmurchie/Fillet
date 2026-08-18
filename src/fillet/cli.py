@@ -821,12 +821,18 @@ Example:
                            help="Minimum lastal gapped alignment score (-e). Lower values recover "
                                 "damaged alignments that fall below LAST's auto threshold. "
                                 "Recommended for ancient DNA: 150–180. Default: LAST automatic.")
-    met_align.add_argument("--last-m", type=int, metavar="N", dest="last_m",
-                           help="Max initial seed matches per query position (-m). LAST default=10. "
-                                "Increase to 1000–10000 for small reference DBs (e.g. organelles-only) "
-                                "to avoid missing self-hits at conserved positions (12S/16S rRNA, CO1). "
-                                "Do NOT increase for large DBs (full NT) — catastrophically slow. "
-                                "Default: LAST automatic (10).")
+    met_align.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
+                           help="Max initial seed matches per query position (-m). LAST's own "
+                                "default is 10; Fillet defaults to 1000 (as of the Phase13 "
+                                "--last-m investigation) since LAST's default silently excludes "
+                                "a read's own correct-species candidate at conserved loci shared "
+                                "by many congeners before it ever reaches classification — "
+                                "confirmed on real Phase13 data to cut region-wide false-positive "
+                                "burden by roughly 70 to 85 percent, with no TAS/recall cost in "
+                                "the clearer case. Pass --last-m 10 to restore LAST's original "
+                                "behavior. Raising further (10000+) for genuinely small reference "
+                                "sets (e.g. organelles-only) may help more; not validated for "
+                                "larger DBs.")
     met_align.add_argument("--last-threads", type=int, metavar="N",
                            help="Threads for lastal (default: --threads).")
     met_align.add_argument("--evalue", default="1e-5")
@@ -1039,9 +1045,13 @@ Example:
     bmet.add_argument("--chunked-db-rank", default=None, dest="chunked_db_rank")
     bmet.add_argument("--parallel-chunks", type=int, default=1, dest="parallel_chunks")
     bmet.add_argument("--last-train-file", metavar="FILE", dest="last_train_file")
-    bmet.add_argument("--last-m", type=int, default=None, metavar="N", dest="last_m",
-                      help="Max initial matches per query position in LAST (-m). "
-                           "Default: LAST default (10). Use 1000 for large DBs, 10000 for small organelle DBs.")
+    bmet.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
+                      help="Max initial matches per query position in LAST (-m). LAST's own "
+                           "default is 10; Fillet defaults to 1000 (confirmed on real Phase13 "
+                           "data to cut region-wide false-positive burden by roughly 70 to 85 "
+                           "percent, see 'fillet metagenome --help' for the full rationale). "
+                           "Pass 10 to restore LAST's original behavior; 10000 may help small "
+                           "organelle-only DBs further.")
     bmet.add_argument("--last-min-score", type=int, default=None, metavar="N", dest="last_min_score",
                       help="Minimum gapped alignment score for LAST (-e). "
                            "Use 150 with --damage-mode ancient to tighten specificity.")
@@ -2044,9 +2054,13 @@ Example run:
     bt_align = bt.add_argument_group("Stage 3: LAST alignment")
     bt_align.add_argument("--last-train-file", metavar="FILE",
                           help="LAST training file. Default: bundled nt_adna.train.")
-    bt_align.add_argument("--last-m", type=int, default=None, metavar="N", dest="last_m",
-                          help="Max initial matches per query position in LAST (-m). "
-                               "Default: LAST default (10). Use 1000 for large DBs, 10000 for small organelle DBs.")
+    bt_align.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
+                          help="Max initial matches per query position in LAST (-m). LAST's own "
+                               "default is 10; Fillet defaults to 1000 (confirmed on real Phase13 "
+                               "data to cut region-wide false-positive burden by roughly 70 to 85 "
+                               "percent, see 'fillet metagenome --help' for the full rationale). "
+                               "Pass 10 to restore LAST's original behavior; 10000 may help small "
+                               "organelle-only DBs further.")
     bt_align.add_argument("--last-min-score", type=int, default=None, metavar="N", dest="last_min_score",
                           help="Minimum gapped alignment score for LAST (-e). "
                                "Use 150 with --damage-mode ancient to tighten specificity.")

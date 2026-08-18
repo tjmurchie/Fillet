@@ -4,6 +4,43 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- **`--last-m` (LAST's max seed matches per query position) now defaults to `1000` for
+  `fillet metagenome`/`fillet batch`/`fillet batch-metagenome`** — LAST's own default of 10
+  was found to silently exclude a read's own correct-species candidate at conserved loci
+  shared by many congeners (e.g. cervid mitochondrial rRNA), before it ever reaches
+  classification. A controlled test on real Phase13 data (WEurope: identical run, identical
+  reference DB, only `--last-m` changed) confirmed raising it to 1000 cuts region-wide
+  false-positive burden by ~85%, with TAS and recall both improving; a single-species Yukon
+  sample tested the same way showed a smaller FP reduction (~72%) at a small TAS cost rather
+  than a gain, so the benefit scales with how densely congeneric the sample's community is.
+  Pass `--last-m 10` to restore LAST's original behavior. Unchanged for `fillet bait-eval`,
+  which already defaulted to 1000 for its own, separate reason.
+
+### Fixed
+
+- **`read_assignments.tsv`'s `read_sequence` field could show the wrong physical read's
+  sequence** whenever ART/gargammel simulated reads legitimately shared one coordinate-derived
+  read ID (independently-resampled PCR-duplicate reads) — every group sharing that ID
+  silently got whichever sequence `read_fasta_records()`'s plain dict happened to retain last,
+  not its own. Fixed via a new collision-safe `read_fasta_records_multi()` plus FIFO-consuming
+  sequence resolution in `classify_groups`/`classify_groups_with_em`. Does not affect
+  classification correctness (each physical read's alignment/scoring was always independently
+  correct) — only the displayed/re-exported sequence for affected reads.
+
+### Added
+
+- **Final-gated per-read classification output** (`{sample}.final_classifications.tsv`,
+  written alongside the existing `read_assignments.tsv`): resolves what a read's raw
+  classification collapses to after `summarize_assignments()`'s taxon-level authenticity/
+  stacking filters run — i.e. what the GUI/taxon_summary actually shows for that read, not
+  the raw pre-filter algorithm output. `--simulation` mode now also writes a second,
+  final-gated TAS/recall/FP scoring pass (`{prefix}.simulation_reads_final.tsv`/
+  `{prefix}.simulation_summary_final.tsv`) alongside the existing raw one, so pre- vs.
+  post-filter comparisons stay possible (useful for judging whether taxon-level filters
+  themselves are well-calibrated).
+
 ## [0.10.4] — 2026-08-12
 
 ### Fixed

@@ -299,9 +299,12 @@ Damage-corrected scoring reduces the penalty for C→T and G→A terminal mismat
 
 # LAST alignment:
 --last-min-score 150           # recommended for ancient DNA (default: LAST automatic — no Fillet default set)
---last-m 10000                 # raise ONLY for small reference DBs (organelles-only, marker-only)
-                               # to avoid missing self-hits at conserved positions (12S/16S rRNA, CO1)
-                               # do NOT raise this for full NT / large DBs — catastrophically slow
+--last-m 1000                  # Fillet's default (LAST's own default is 10) -- confirmed on real
+                               # Phase13 data to cut region-wide false positives ~70-85% by
+                               # avoiding missing a read's own self-hit at conserved positions
+                               # shared by many congeners (12S/16S rRNA, CO1). Pass 10 to
+                               # restore LAST's original behavior. Raise further (10000) for
+                               # small reference DBs (organelles-only, marker-only) if needed.
                                # (default: LAST automatic = 10)
 
 # Skip specific stages if already done:
@@ -470,8 +473,10 @@ classification pass. Run `fillet batch --help` for the full current list.
                                  # plant-chloroplast | fungi-its | auto
 
 # LAST alignment tuning:
---last-m 10000                  # max seed matches per query position; raise ONLY for small
-                                 # organelle-only DBs (never for full NT DBs — catastrophically slow)
+--last-m 1000                   # default (LAST's own default is 10); confirmed on real Phase13
+                                 # data to cut region-wide false positives ~70-85%. Pass 10 to
+                                 # restore LAST's original behavior; raise further (10000) for
+                                 # small organelle-only DBs if needed.
 --last-min-score 150            # recommended for ancient DNA
 
 # Cap sequences per taxon in the shared DB (prevents RAM overflow on large batches):

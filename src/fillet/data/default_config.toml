@@ -93,6 +93,12 @@ max_entropy_for_species = 1.80
 max_entropy_for_genus = 2.20
 max_entropy_for_family = 3.00
 max_entropy_for_order = 3.50
+# When a read's accepted rank exceeds that rank's entropy threshold above, pull the
+# call up to the parent rank instead of just tagging it (high_entropy_<rank> status)
+# with no effect. Default: true (shipped in v0.10.2 after a 9-scenario A/B check
+# across Yukon/Patagonia/Australia showed consistent FP_moderate/FP_severe reduction
+# with only a small mean_tas cost). Set to false to restore the pre-v0.10.2 behavior.
+entropy_pullup_enabled = true
 allow_unresolved = true
 prefer_stable_ancestor = true
 min_posterior_species = 0.78

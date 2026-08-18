@@ -186,7 +186,7 @@ sample's classification pass.
 | `--threads` | 80% of CPUs (min 4) | Total CPU thread budget. Default reserves ≥20% of CPUs for other users on shared servers. In batch mode, automatically split across parallel samples (see [Parallelisation](#parallelisation)). |
 | `--kraken-db` | (required) | Path to KrakenUniq/Kraken2 database directory. |
 | `--blast-db-dir` | (required) | Directory containing NCBI NT BLAST+ database files. |
-| `--last-m` | LAST automatic (10) | Max seed matches per query position. Raise to 1000–10000 ONLY for small organelle-only/marker databases (avoids missing conserved-region self-hits); do NOT raise it for full NT / large databases — catastrophically slow. |
+| `--last-m` | **1000** (LAST's own default is 10) | Max seed matches per query position. LAST's low default was found to silently exclude a read's own correct-species candidate at conserved loci shared by many congeners — confirmed on real Phase13 benchmark data to cut region-wide false positives ~70–85% (see the manual's §7.9 for the full rationale). Pass `--last-m 10` to restore LAST's original behavior. |
 | `--last-min-score` | LAST automatic | Minimum LAST alignment score. Recommended for ancient DNA: 150–180. |
 | `--min-composite-authenticity` | **0.20** | Post-classification filter: remove taxa with composite authenticity < X. Applied by default on every CLI command (`classify`, `metagenome`, `batch`, `batch-metagenome`). Override with `--min-composite-authenticity 0` to disable. |
 | `--from-stage` | (stage 0) | Resume from `screen`, `build-db`, `align`, or `classify`. |
