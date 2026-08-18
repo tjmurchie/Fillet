@@ -7,6 +7,11 @@ and the corrected RAM estimation functions.
 """
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -5129,6 +5134,203 @@ class TestRamGuardAlwaysOnHeartbeat:
              patch("fillet.builddb.time.sleep"):
             _wait_for_lastdb_headroom(fasta, verbose=False, poll_sec=60)
         assert "still waiting" not in capsys.readouterr().err
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# TestLastdbReservationCoordination — cross-process RAM-guard coordination lock
+# (fixes the confirmed gap: two waiters could both see "clear" in the same poll
+# window since neither's lastdb subprocess had spawned yet)
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestLastdbReservationCoordination:
+
+    @staticmethod
+    def _fasta_for_need_gb(need_gb: float) -> int:
+        return int(need_gb * (1024 ** 3) / 9)
+
+    def _spawn_alive_pid(self):
+        """A real, currently-alive pid distinct from this test process's own."""
+        proc = subprocess.Popen(["sleep", "30"])
+        return proc
+
+    def _spawn_dead_pid(self):
+        """A real pid that has already exited -- guaranteed dead by the time
+        this returns, still extremely unlikely to have been reused this soon."""
+        proc = subprocess.Popen(["true"])
+        proc.wait()
+        return proc.pid
+
+    def test_pid_alive_true_for_running_process(self):
+        from fillet.builddb import _pid_alive
+        proc = self._spawn_alive_pid()
+        try:
+            assert _pid_alive(proc.pid) is True
+        finally:
+            proc.terminate()
+            proc.wait()
+
+    def test_pid_alive_false_for_exited_process(self):
+        from fillet.builddb import _pid_alive
+        dead_pid = self._spawn_dead_pid()
+        assert _pid_alive(dead_pid) is False
+
+    def test_write_and_sum_reservation_round_trip(self, tmp_path):
+        from fillet.builddb import _write_lastdb_reservation, _prune_and_sum_other_reservations
+        proc = self._spawn_alive_pid()
+        try:
+            # Simulate an OTHER process (proc.pid) having reserved 100 GB.
+            path = tmp_path / f"pid_{proc.pid}.json"
+            path.write_text(json.dumps({"pid": proc.pid, "need_gb": 100.0, "created": time.time()}))
+            total = _prune_and_sum_other_reservations(tmp_path, exclude_pid=os.getpid())
+            assert total == 100.0
+        finally:
+            proc.terminate()
+            proc.wait()
+
+    def test_own_reservation_excluded_from_sum(self, tmp_path):
+        from fillet.builddb import _write_lastdb_reservation, _prune_and_sum_other_reservations
+        _write_lastdb_reservation(tmp_path, need_gb=50.0)
+        total = _prune_and_sum_other_reservations(tmp_path, exclude_pid=os.getpid())
+        assert total == 0.0
+
+    def test_stale_reservation_pruned_and_removed(self, tmp_path):
+        """A reservation older than the stale threshold is discarded even if its
+        pid happens to still be alive (belt-and-suspenders against a waiter that
+        reserved but got stuck before ever spawning lastdb)."""
+        from fillet.builddb import _prune_and_sum_other_reservations, _LASTDB_RESERVATION_STALE_SEC
+        proc = self._spawn_alive_pid()
+        try:
+            path = tmp_path / f"pid_{proc.pid}.json"
+            path.write_text(json.dumps({
+                "pid": proc.pid, "need_gb": 100.0,
+                "created": time.time() - _LASTDB_RESERVATION_STALE_SEC - 1,
+            }))
+            total = _prune_and_sum_other_reservations(tmp_path, exclude_pid=os.getpid())
+            assert total == 0.0
+            assert not path.exists(), "stale reservation file must be removed, not just ignored"
+        finally:
+            proc.terminate()
+            proc.wait()
+
+    def test_dead_pid_reservation_pruned_regardless_of_age(self, tmp_path):
+        from fillet.builddb import _prune_and_sum_other_reservations
+        dead_pid = self._spawn_dead_pid()
+        path = tmp_path / f"pid_{dead_pid}.json"
+        path.write_text(json.dumps({"pid": dead_pid, "need_gb": 100.0, "created": time.time()}))
+        total = _prune_and_sum_other_reservations(tmp_path, exclude_pid=os.getpid())
+        assert total == 0.0
+        assert not path.exists()
+
+    def test_malformed_reservation_file_pruned(self, tmp_path):
+        from fillet.builddb import _prune_and_sum_other_reservations
+        path = tmp_path / "pid_99999999.json"
+        path.write_text("not valid json{{{")
+        total = _prune_and_sum_other_reservations(tmp_path, exclude_pid=os.getpid())
+        assert total == 0.0
+        assert not path.exists()
+
+    def test_release_removes_own_reservation(self, tmp_path, monkeypatch):
+        from fillet.builddb import _write_lastdb_reservation, _release_lastdb_reservation, _lastdb_reservation_dir
+        monkeypatch.setenv("FILLET_LASTDB_LOCK_DIR", str(tmp_path))
+        reservation_dir = _lastdb_reservation_dir()
+        reservation_dir.mkdir(parents=True)
+        _write_lastdb_reservation(reservation_dir, need_gb=50.0)
+        assert (reservation_dir / f"pid_{os.getpid()}.json").exists()
+        _release_lastdb_reservation()
+        assert not (reservation_dir / f"pid_{os.getpid()}.json").exists()
+
+    def test_release_is_a_noop_when_nothing_reserved(self, tmp_path, monkeypatch):
+        from fillet.builddb import _release_lastdb_reservation
+        monkeypatch.setenv("FILLET_LASTDB_LOCK_DIR", str(tmp_path))
+        _release_lastdb_reservation()  # must not raise
+
+    def test_wait_for_headroom_writes_reservation_on_clear(self, tmp_path, monkeypatch):
+        """After a successful (non-blocking) clear, this process's own reservation
+        must exist on disk -- build_last_db() is responsible for releasing it once
+        the real subprocess spawns; _wait_for_lastdb_headroom() itself never does."""
+        from fillet.builddb import _wait_for_lastdb_headroom
+        monkeypatch.setenv("FILLET_LASTDB_LOCK_DIR", str(tmp_path))
+        fasta = self._fasta_for_need_gb(10.0)
+        with patch("fillet.builddb._available_ram_gb", return_value=1000.0), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]):
+            _wait_for_lastdb_headroom(fasta, verbose=False)
+        assert (tmp_path / "fillet_lastdb_reservations" / f"pid_{os.getpid()}.json").exists()
+
+    def test_other_waiters_reservation_blocks_a_second_waiter(self, tmp_path, monkeypatch):
+        """The actual bug this fixes: system RAM alone would be fine for this job,
+        but ANOTHER process has already reserved enough (about to launch its own
+        lastdb, no subprocess visible yet) that the combined total exceeds 90% —
+        this waiter must wait, not proceed and jointly overshoot."""
+        from fillet.builddb import _wait_for_lastdb_headroom, _lastdb_reservation_dir
+        monkeypatch.setenv("FILLET_LASTDB_LOCK_DIR", str(tmp_path))
+        reservation_dir = _lastdb_reservation_dir()
+        reservation_dir.mkdir(parents=True)
+
+        other_proc = self._spawn_alive_pid()
+        try:
+            (reservation_dir / f"pid_{other_proc.pid}.json").write_text(json.dumps({
+                "pid": other_proc.pid, "need_gb": 95.0, "created": time.time(),
+            }))
+            # System has 100 GB available; this job alone needs 10 GB (fine),
+            # but 10 + 95 (other waiter's reservation) = 105 > 90 GB threshold.
+            fasta = self._fasta_for_need_gb(10.0)
+            calls = [0]
+
+            def _avail():
+                calls[0] += 1
+                if calls[0] == 1:
+                    return 100.0
+                # Other waiter "finishes" (its reservation goes stale) before the
+                # second poll -- simulate by removing it here.
+                (reservation_dir / f"pid_{other_proc.pid}.json").unlink(missing_ok=True)
+                return 100.0
+
+            with patch("fillet.builddb._available_ram_gb", side_effect=_avail), \
+                 patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+                 patch("fillet.builddb.time.sleep"):
+                _wait_for_lastdb_headroom(fasta, verbose=False, poll_sec=0)
+            assert calls[0] == 2, "must have waited for at least one extra poll before clearing"
+        finally:
+            other_proc.terminate()
+            other_proc.wait()
+
+    def test_build_last_db_releases_reservation_after_spawning(self, tmp_path, monkeypatch):
+        """Integration: build_last_db() must release its own reservation right
+        after the subprocess spawns, not hold it for the whole (potentially
+        multi-hour) build. _available_ram_gb/_running_lastdb_input_sizes are
+        mocked to a deterministic "plenty free" state -- this test is about the
+        reservation lifecycle, not about exercising the real RAM-guard against
+        whatever else happens to be running on the host at test time."""
+        from fillet.builddb import build_last_db, _lastdb_reservation_dir
+        monkeypatch.setenv("FILLET_LASTDB_LOCK_DIR", str(tmp_path))
+        fasta = tmp_path / "in.fa"
+        fasta.write_text(">s1\nACGT\n")
+        proc = MagicMock()
+        proc.communicate.return_value = ("", "")
+        proc.returncode = 0
+
+        with patch("shutil.which", return_value="/usr/bin/lastdb"), \
+             patch("fillet.builddb._available_ram_gb", return_value=100000.0), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.subprocess.Popen", return_value=proc):
+            build_last_db(fasta, tmp_path / "out", verbose=False)
+
+        assert not (_lastdb_reservation_dir() / f"pid_{os.getpid()}.json").exists()
+
+    def test_build_last_db_releases_reservation_even_if_popen_raises(self, tmp_path, monkeypatch):
+        from fillet.builddb import build_last_db, _lastdb_reservation_dir
+        monkeypatch.setenv("FILLET_LASTDB_LOCK_DIR", str(tmp_path))
+        fasta = tmp_path / "in.fa"
+        fasta.write_text(">s1\nACGT\n")
+
+        with patch("shutil.which", return_value="/usr/bin/lastdb"), \
+             patch("fillet.builddb._available_ram_gb", return_value=100000.0), \
+             patch("fillet.builddb._running_lastdb_input_sizes", return_value=[]), \
+             patch("fillet.builddb.subprocess.Popen", side_effect=OSError("boom")):
+            with pytest.raises(OSError):
+                build_last_db(fasta, tmp_path / "out", verbose=False)
+
+        assert not (_lastdb_reservation_dir() / f"pid_{os.getpid()}.json").exists()
 
 
 class TestBuildLastDbRamWaitTimeoutForwarding:

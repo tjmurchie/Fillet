@@ -23,6 +23,8 @@ Typical usage::
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import logging
@@ -362,6 +364,110 @@ def _print_ram_guard_status(msg: str, *args: object) -> None:
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {formatted}", file=sys.stderr, flush=True)
 
 
+_LASTDB_RESERVATION_STALE_SEC = 600  # generous: spawning lastdb right after a
+# reservation clears should take well under this; only covers a crashed/hung
+# waiter that reserved but never actually launched.
+
+
+def _lastdb_reservation_dir() -> Path:
+    """Directory holding cross-process lastdb-launch reservations plus the lock
+    file that serializes access to them. Overridable via FILLET_LASTDB_LOCK_DIR
+    (tests isolate this to a per-test tmp_path; see tests/conftest.py) so test
+    runs never touch the real shared production location."""
+    return Path(os.environ.get("FILLET_LASTDB_LOCK_DIR") or tempfile.gettempdir()) / "fillet_lastdb_reservations"
+
+
+@contextlib.contextmanager
+def _lastdb_launch_lock():
+    """Cross-process mutex serializing the RAM-guard's check-then-reserve step.
+
+    Closes a real, confirmed gap: _wait_for_lastdb_headroom() only sees OTHER
+    processes' RAM need once their lastdb subprocess has actually spawned (via
+    _running_lastdb_input_sizes()'s /proc scan). Two separate waiters can both
+    observe "clear to launch" within the same ~poll_sec window -- neither's
+    subprocess is visible to the other yet -- and both proceed, jointly
+    exceeding the RAM either check was individually based on. An flock()-based
+    exclusive lock on a shared file makes each process's read-then-write of the
+    reservation directory atomic with respect to every other process doing the
+    same, so only one waiter at a time can ever decide "I'm clear" and record
+    that decision for others to see.
+    """
+    reservation_dir = _lastdb_reservation_dir()
+    reservation_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(reservation_dir / "lock"), os.O_CREAT | os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield reservation_dir
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _pid_alive(pid: int) -> bool:
+    """Best-effort liveness check via signal 0 (sends nothing, just probes)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # e.g. EPERM (owned by another user) -- assume alive, safer than assuming dead
+    return True
+
+
+def _prune_and_sum_other_reservations(reservation_dir: Path, exclude_pid: int) -> float:
+    """Sum reserved GB across all OTHER processes' active reservations.
+
+    Discards (deletes) any reservation file that is unreadable, whose pid is no
+    longer alive, or that has outlived _LASTDB_RESERVATION_STALE_SEC -- so a
+    waiter that crashed (or was killed) between reserving and actually spawning
+    lastdb can never permanently block every future waiter. Must be called
+    while holding _lastdb_launch_lock().
+    """
+    total_gb = 0.0
+    now = time.time()
+    for entry in reservation_dir.glob("pid_*.json"):
+        try:
+            data = json.loads(entry.read_text())
+            pid = int(data["pid"])
+            created = float(data["created"])
+            reserved_gb = float(data["need_gb"])
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            entry.unlink(missing_ok=True)
+            continue
+        if (now - created) > _LASTDB_RESERVATION_STALE_SEC or not _pid_alive(pid):
+            entry.unlink(missing_ok=True)
+            continue
+        if pid != exclude_pid:
+            total_gb += reserved_gb
+    return total_gb
+
+
+def _write_lastdb_reservation(reservation_dir: Path, need_gb: float) -> None:
+    """Record that this process is about to launch a lastdb needing *need_gb*.
+    Must be called while holding _lastdb_launch_lock(), before releasing it --
+    otherwise another waiter could slip through the same window this exists to
+    close."""
+    path = reservation_dir / f"pid_{os.getpid()}.json"
+    path.write_text(json.dumps({"pid": os.getpid(), "need_gb": need_gb, "created": time.time()}))
+
+
+def _release_lastdb_reservation() -> None:
+    """Remove this process's own reservation, if any.
+
+    Called by build_last_db() immediately after the lastdb subprocess is
+    actually spawned -- at that point it's directly visible to
+    _running_lastdb_input_sizes()'s own /proc scan, so the reservation is
+    redundant and would double-count this job's RAM need if left in place.
+    """
+    path = _lastdb_reservation_dir() / f"pid_{os.getpid()}.json"
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def _wait_for_lastdb_headroom(
     fasta_size_bytes: int,
     poll_sec: int = 60,
@@ -374,6 +480,16 @@ def _wait_for_lastdb_headroom(
     (9× rule) and adds this job's estimate.  Only blocks when the combined total
     would exceed 85% of available RAM — so a small chunk (e.g. 19 GB → ~171 GB peak)
     can safely run alongside a large one when there is enough headroom.
+
+    Also accounts for OTHER processes currently waiting in this same function that
+    have already been cleared to launch but haven't spawned their lastdb subprocess
+    yet (via a cross-process reservation, see _lastdb_launch_lock/
+    _write_lastdb_reservation) -- without this, two waiters could both observe
+    "clear" within the same poll window (neither's subprocess is visible to the
+    other yet) and both proceed, jointly exceeding the RAM either check was based
+    on. The check-then-reserve step itself is done under an flock() so it's
+    atomic across processes; only the surrounding logging/sleep happens outside
+    the lock.
 
     Polls every *poll_sec* seconds and logs a status line each time (gated by
     *verbose*, matching every other builddb log call). Separately, an
@@ -400,26 +516,33 @@ def _wait_for_lastdb_headroom(
     first_wait = True
     waited_sec = 0
     last_heartbeat_sec = 0
+    my_pid = os.getpid()
 
     while True:
-        avail_gb = _available_ram_gb()
-        other_sizes = _running_lastdb_input_sizes()
-        other_ram_gb = sum(estimate_lastdb_memory_gb(s) for s in other_sizes)
-        total_gb = need_gb + other_ram_gb
-        ram_ok = total_gb <= avail_gb * 0.90
+        with _lastdb_launch_lock() as reservation_dir:
+            avail_gb = _available_ram_gb()
+            other_sizes = _running_lastdb_input_sizes()
+            other_ram_gb = sum(estimate_lastdb_memory_gb(s) for s in other_sizes)
+            reserved_gb = _prune_and_sum_other_reservations(reservation_dir, exclude_pid=my_pid)
+            total_gb = need_gb + other_ram_gb + reserved_gb
+            ram_ok = total_gb <= avail_gb * 0.90
+            if ram_ok:
+                _write_lastdb_reservation(reservation_dir, need_gb)
 
         if ram_ok:
             if not first_wait:
                 _print_ram_guard_status(
-                    "lastdb RAM guard: cleared — %.0f GB available, "
-                    "%.0f GB this job + %.0f GB existing = %.0f GB total (≤90%%). Starting.",
-                    avail_gb, need_gb, other_ram_gb, total_gb,
+                    "lastdb RAM guard: cleared — %.0f GB available, %.0f GB this job + "
+                    "%.0f GB existing + %.0f GB reserved by other waiters = %.0f GB total "
+                    "(≤90%%). Starting.",
+                    avail_gb, need_gb, other_ram_gb, reserved_gb, total_gb,
                 )
                 if verbose:
                     log.info(
-                        "lastdb RAM guard: cleared — %.0f GB available, "
-                        "%.0f GB this job + %.0f GB existing = %.0f GB total (≤90%%). Starting.",
-                        avail_gb, need_gb, other_ram_gb, total_gb,
+                        "lastdb RAM guard: cleared — %.0f GB available, %.0f GB this job + "
+                        "%.0f GB existing + %.0f GB reserved by other waiters = %.0f GB total "
+                        "(≤90%%). Starting.",
+                        avail_gb, need_gb, other_ram_gb, reserved_gb, total_gb,
                     )
             return
 
@@ -427,24 +550,25 @@ def _wait_for_lastdb_headroom(
             raise LastDbHeadroomTimeoutError(
                 f"lastdb RAM guard: waited {waited_sec}s (limit {max_wait_sec}s) for "
                 f"headroom — {avail_gb:.0f} GB available, need {total_gb:.0f} GB total "
-                f"({need_gb:.0f} GB this job + {other_ram_gb:.0f} GB existing). Giving up "
+                f"({need_gb:.0f} GB this job + {other_ram_gb:.0f} GB existing + "
+                f"{reserved_gb:.0f} GB reserved by other waiters). Giving up "
                 "rather than blocking forever. Free RAM, lower max_seqs_per_taxon, or "
                 "raise max_wait_sec if this environment genuinely needs longer."
             )
 
         if first_wait:
             _print_ram_guard_status(
-                "lastdb RAM guard: waiting — %.0f GB this job + %.0f GB existing = %.0f GB "
-                "total, but only %.0f GB available (need ≤90%% = %.0f GB). "
-                "Polling every %ds.",
-                need_gb, other_ram_gb, total_gb, avail_gb, avail_gb * 0.90, poll_sec,
+                "lastdb RAM guard: waiting — %.0f GB this job + %.0f GB existing + %.0f GB "
+                "reserved by other waiters = %.0f GB total, but only %.0f GB available "
+                "(need ≤90%% = %.0f GB). Polling every %ds.",
+                need_gb, other_ram_gb, reserved_gb, total_gb, avail_gb, avail_gb * 0.90, poll_sec,
             )
             if verbose:
                 log.warning(
-                    "lastdb RAM guard: waiting — %.0f GB this job + %.0f GB existing = %.0f GB "
-                    "total, but only %.0f GB available (need ≤90%% = %.0f GB). "
-                    "Polling every %ds.",
-                    need_gb, other_ram_gb, total_gb, avail_gb, avail_gb * 0.90, poll_sec,
+                    "lastdb RAM guard: waiting — %.0f GB this job + %.0f GB existing + %.0f GB "
+                    "reserved by other waiters = %.0f GB total, but only %.0f GB available "
+                    "(need ≤90%% = %.0f GB). Polling every %ds.",
+                    need_gb, other_ram_gb, reserved_gb, total_gb, avail_gb, avail_gb * 0.90, poll_sec,
                 )
             first_wait = False
             last_heartbeat_sec = waited_sec
@@ -3950,13 +4074,21 @@ def build_last_db(
 
     from ._proc import child_preexec
     import signal as _signal
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE if not verbose else None,
-        stderr=subprocess.PIPE if not verbose else None,
-        text=True,
-        preexec_fn=child_preexec,
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE if not verbose else None,
+            stderr=subprocess.PIPE if not verbose else None,
+            text=True,
+            preexec_fn=child_preexec,
+        )
+    finally:
+        # The subprocess is now spawned (or the attempt is over, having failed) --
+        # either way it's directly visible to _running_lastdb_input_sizes()'s own
+        # /proc scan from here on (or never consumed any RAM at all), so the
+        # reservation _wait_for_lastdb_headroom() wrote is redundant and would
+        # double-count this job's need against every other waiter if left in place.
+        _release_lastdb_reservation()
     try:
         _stdout, _stderr = proc.communicate(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
