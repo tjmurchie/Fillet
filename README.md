@@ -15,14 +15,15 @@ Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite 
 ancient DNA research tools developed at the [Hakai Institute](https://www.hakai.org/).
 
 Fillet classifies ancient DNA metagenomes accurately — recovering reads that standard
-LCA classifiers discard because cytosine deamination (the hallmark of ancient DNA) reduces
-alignment scores below hard acceptance thresholds. The RELIC-LCA algorithm
+LCA classifiers discard or misclassify because cytosine deamination (the hallmark of ancient
+DNA) and reference-database biases reduce alignment scores below hard acceptance thresholds,
+driving false-positive classifications. The RELIC-LCA algorithm
 (**R**ead **E**vidence **L**ikelihoods for **I**nformed **C**lassifications — Lowest Common Ancestor)
 treats alignment evidence as continuous rather than binary, retaining damaged authentic reads
 while a multi-stage gating system prevents the false-positive inflation that a simple threshold
 reduction would cause.
 
-**Benchmark result (most complex scenario — bacteria + eukaryotes + ancient damage):**
+**Benchmark results (most complex scenario — Yukon simulated bacteria + eukaryotes + ancient damage):**
 
 | Classifier | TAS | Recall-weighted recall | Classified reads |
 |---|---|---|---|
@@ -42,19 +43,19 @@ _Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation desi
 ## Features
 
 - **RELIC-LCA**: probabilistic, EM-refined Lowest Common Ancestor classifier — see [How RELIC-LCA works](#how-relic-lca-works) for the full multi-stage pipeline
-- **RefKing reference database**: kingdom-partitioned NCBI NT subset (complete bacterial genomes; organelles for eukaryotes; chloroplasts for plants), built once per batch (or per sample in single-sample mode) — the DB build is the slowest step so batching multiple samples together saves hours
-- **Complete pipeline**: paired FASTQ → preprocessing (fastp) → KrakenUniq screening → RefKing LAST DB → LAST alignment → RELIC-LCA classification
-- **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + read count + stacking/Gini metrics → composite score per taxon, plus a separate blank-fraction (negative control) check and evidence-line-count authentication tier; UniqWeight and the ecological prior act upstream, at alignment scoring and EM time respectively
-- **Interactive Qt GUI**: MEGAN-like taxonomy tree, per-read alignment inspection, damage plots, 7-spoke spider charts, virtual unclassified branch, plausibility badges, community ecology workspace (ordination, diversity, PERMANOVA), assembly candidates, read fate funnel
+- **RefKing reference database**: kingdom-partitioned NCBI NT subset (complete bacterial genomes; organelles for eukaryotes; chloroplasts for plants), built once per batch (or per sample in single-sample mode) — the DB build is the slowest step so batching multiple samples together saves days; filtered to remove adapter contamination, duplicate sequences, and reference-DB errors
+- **Complete pipeline, one command**: paired FASTQ → preprocessing (fastp) → KrakenUniq screening → dynamically-built, per-sample-set RefKing LAST DB → LAST alignment → RELIC-LCA classification
+- **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + read count + stacking/Gini metrics → composite score per taxon, plus a separate blank-fraction (negative control) check and evidence-line-count authentication tier; UniqWeight and a GBIF/Neotoma-derived ecological plausibility prior act upstream, at alignment scoring and EM time respectively
+- **Interactive Qt GUI**: MEGAN-like taxonomy tree, per-read alignment inspection, damage plots, 7-spoke LCA-assessment spider charts, virtual unclassified branch, plausibility badges (fossil support and ecological plausibility for region/age), full plot creation and export to publication figures or R code for further customization, community ecology workspace (ordination, diversity, PERMANOVA), assembly candidates, read fate funnel
 - **Batch mode**: metadata spreadsheet → all samples processed → `.fltcomp` multi-sample SQLite viewer, replicate merging, blank-fraction contamination estimation
 - **Ecological plausibility**: `fillet plausibility` queries GBIF + Neotoma/PBDB to build a regional taxa prior; plausible taxa flagged with `eco_support` in GUI
-- **Deconvolution**: `fillet deconvolve` disambiguates genus-level hits to species using a targeted mini-DB (e.g. *Bison priscus* vs *B. bison*)
+- **Deconvolution**: `fillet deconvolve` disambiguates genus-level hits to species (or subspecies/strains) using a targeted mini-DB extension that pulls in additional references to fully resolve cases such as *Bison priscus* vs *B. bison*
 - **Assembly readiness**: `fillet assembly-candidates` tiers organisms by estimated assembly feasibility (Tier A–D + COMPETITIVE flag) with genome-type correction factors
-- **Read fate accounting**: `fillet read-fate` produces a per-stage funnel from raw input → assigned/novel/unclassified
+- **Read fate accounting**: `fillet read-fate` produces a per-stage funnel from raw input → assigned/novel/unclassified, tracking where every read lands and why
 - **Bait panel evaluation**: `fillet bait-eval` runs a FlyForge bare-bait FASTA through Fillet's real NT classifier to flag hybridization-capture baits at risk of losing capture competition to off-target kingdoms (bacteria, fungi, etc.), alongside taxonomic-distance-to-target scoring
 - **Compression + portability**: `fillet compress/decompress` produces 8–12× smaller `.fillet.zip` / `.fillet.zst` archives for sharing; GUI opens compressed files transparently
 - **Resumable**: every stage writes checkpoint markers; interrupted runs resume from the last complete chunk
-- **Full provenance tracking**: `pipeline_params` table in every `.fillet` file; `fillet versions` generates methods-section text
+- **Full provenance tracking**: `pipeline_params` table in every `.fillet` file; `fillet versions` generates methods-section text describing the software and run parameters used
 
 ---
 
