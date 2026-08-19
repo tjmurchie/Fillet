@@ -3875,13 +3875,16 @@ class TestBuildOneChunkExtractionMarkerResume:
         )
 
     def test_valid_marker_skips_extraction_rebuilds_index_only(self, tmp_path):
-        from fillet.builddb import _build_one_chunk, _write_step_marker, _hash_taxid_set
+        from fillet.builddb import (
+            _build_one_chunk, _write_step_marker, _hash_taxid_set, _KINGDOM_REF_CONFIG_VERSION,
+        )
         chunk = self._chunk(tmp_path)
         chunk.fasta_path.write_text(">NC_1.1|taxid:1\n" + "ACGT" * 50 + "\n")
         metadata = {
             "taxid_count": len(chunk.taxids),
             "taxid_hash": _hash_taxid_set(chunk.taxids),
             "ref_mode": "organelles-nuclear",
+            "kingdom_ref_config_version": _KINGDOM_REF_CONFIG_VERSION,
             "max_seqs_per_taxon": None,
             "min_seq_length": 0,
             "dedup_similarity": 0.90,
@@ -6257,6 +6260,124 @@ class TestOrganelleDiversitySelection:
         mini = _REF_MODES["mini-db"]
         assert mini.organelle_diversity_n == 8
         assert mini.organelle_cap == 20
+
+
+class TestDiversifyOrganellesPerTaxidOverride:
+    """2026-08-19: per_taxid_n lets diversify_organelles_per_taxon() apply a
+    DIFFERENT keep-target per taxon (e.g. per-kingdom organelle_diversity_n
+    values) instead of one flat cap for the whole FASTA -- needed to wire this
+    into the real production build path, where a single combined FASTA/chunk
+    can span multiple kingdoms with different diversity budgets."""
+
+    def _write_fa(self, tmp_path, taxid_to_seqs):
+        fa = tmp_path / "refs.fa"
+        lines = ""
+        for taxid, seqs in taxid_to_seqs.items():
+            for i, s in enumerate(seqs):
+                lines += f">acc{taxid}_{i} taxid={taxid}\n{s}\n"
+        fa.write_text(lines)
+        return fa
+
+    def test_per_taxid_n_overrides_flat_n_diverse(self, tmp_path):
+        from fillet.builddb import diversify_organelles_per_taxon
+        seqs_a = [("A" * 1000 + c * 5000) for c in "ACGTN"]  # 5 seqs, taxid A
+        seqs_b = [("G" * 1000 + c * 5000) for c in "ACGTN"]  # 5 seqs, taxid B
+        fa = self._write_fa(tmp_path, {"100": seqs_a, "200": seqs_b})
+        # Flat n_diverse=5 would keep everything; per_taxid_n caps taxid 100 to 2.
+        n_removed = diversify_organelles_per_taxon(
+            fa, n_diverse=5, organelle_min_len=1000,
+            per_taxid_n={"100": 2}, verbose=False,
+        )
+        assert n_removed == 3  # only taxid 100's excess removed
+        remaining = [l for l in fa.read_text().splitlines() if l.startswith(">")]
+        assert sum(1 for l in remaining if "taxid=100" in l) == 2
+        assert sum(1 for l in remaining if "taxid=200" in l) == 5
+
+    def test_per_taxid_n_zero_means_no_filtering_not_keep_zero(self, tmp_path):
+        """Critical safety case: a resolved n_diverse of 0 (today's universal
+        per-kingdom default) must pass the taxon through UNCHANGED, never
+        delete all of its sequences."""
+        from fillet.builddb import diversify_organelles_per_taxon
+        seqs = [("A" * 1000 + c * 5000) for c in "ACGTN"]
+        fa = self._write_fa(tmp_path, {"100": seqs})
+        original = fa.read_text()
+        n_removed = diversify_organelles_per_taxon(
+            fa, n_diverse=5, organelle_min_len=1000,
+            per_taxid_n={"100": 0}, verbose=False,
+        )
+        assert n_removed == 0
+        assert fa.read_text() == original
+
+    def test_taxon_not_in_per_taxid_n_falls_back_to_flat_n_diverse(self, tmp_path):
+        from fillet.builddb import diversify_organelles_per_taxon
+        seqs_a = [("A" * 1000 + c * 5000) for c in "ACGTN"]
+        seqs_b = [("G" * 1000 + c * 5000) for c in "ACGTN"]
+        fa = self._write_fa(tmp_path, {"100": seqs_a, "200": seqs_b})
+        # per_taxid_n only mentions taxid 100 -- taxid 200 falls back to flat n_diverse=2.
+        n_removed = diversify_organelles_per_taxon(
+            fa, n_diverse=2, organelle_min_len=1000,
+            per_taxid_n={"100": 5}, verbose=False,
+        )
+        remaining = [l for l in fa.read_text().splitlines() if l.startswith(">")]
+        assert sum(1 for l in remaining if "taxid=100" in l) == 5  # kept all (within budget)
+        assert sum(1 for l in remaining if "taxid=200" in l) == 2  # capped via flat fallback
+
+
+class TestResolveOrganelleDiversityTargets:
+    """resolve_organelle_diversity_targets() builds the {taxid: n} mapping for
+    diversify_organelles_per_taxon()'s per_taxid_n from a taxon_kingdoms map.
+    As of 2026-08-19, "animals" is the one real, named kingdom with
+    organelle_diversity_n>0 (=8, see get_kingdom_ref_config's "animals"
+    branch) -- every other named kingdom still ships organelle_diversity_n=0
+    and stays a safe no-op."""
+
+    def test_none_taxon_kingdoms_returns_empty(self):
+        from fillet.builddb import resolve_organelle_diversity_targets, _REF_MODES
+        assert resolve_organelle_diversity_targets(None, _REF_MODES["organelles-nuclear"]) == {}
+
+    def test_empty_taxon_kingdoms_returns_empty(self):
+        from fillet.builddb import resolve_organelle_diversity_targets, _REF_MODES
+        assert resolve_organelle_diversity_targets({}, _REF_MODES["organelles-nuclear"]) == {}
+
+    def test_real_named_kingdoms_animals_active_others_inert(self):
+        """animals is the one real, named kingdom with organelle_diversity_n>0
+        (=8) today -- every other named kingdom's config still has
+        organelle_diversity_n=0, so only the animal taxon should appear in
+        the resolved targets dict."""
+        from fillet.builddb import resolve_organelle_diversity_targets, _REF_MODES
+        taxon_kingdoms = {
+            "9999": "animals", "10000": "plants", "10001": "bacteria",
+            "10002": "fungi", "10003": "eukaryota", "10004": "archaea",
+            "10005": "viruses",
+        }
+        assert resolve_organelle_diversity_targets(taxon_kingdoms, _REF_MODES["organelles-nuclear"]) == {"9999": 8}
+
+    def test_unknown_kingdom_falls_back_to_base_config(self):
+        """get_kingdom_ref_config() returns base_config unchanged for an
+        unrecognised kingdom string -- if base_config itself has
+        organelle_diversity_n>0, that taxon should show up in the targets."""
+        from fillet.builddb import resolve_organelle_diversity_targets, RefModeConfig
+        base = RefModeConfig(
+            name="test", organelle_cap=30, organelle_diversity_n=12,
+            nuclear_chrom_cap=0, refseq_transcript_cap=0, barcode_cap=0,
+            genbank_long_cap=0, predicted_cap=0,
+        )
+        targets = resolve_organelle_diversity_targets({"9999": "totally-unrecognized"}, base)
+        assert targets == {"9999": 12}
+
+    def test_mixed_known_and_unknown_kingdoms(self):
+        from fillet.builddb import resolve_organelle_diversity_targets, RefModeConfig
+        base = RefModeConfig(
+            name="test", organelle_cap=30, organelle_diversity_n=12,
+            nuclear_chrom_cap=0, refseq_transcript_cap=0, barcode_cap=0,
+            genbank_long_cap=0, predicted_cap=0,
+        )
+        targets = resolve_organelle_diversity_targets(
+            {"1": "animals", "2": "totally-unrecognized"}, base,
+        )
+        # "animals" is a real, named kingdom -> its own hardcoded config (diversity_n=8) wins
+        # over base's diversity_n=12; "2" is unrecognized so it falls back to base's value.
+        assert targets == {"1": 8, "2": 12}
 
 
 class TestMiniDbTierLeakageDefenseInDepth:

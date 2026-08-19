@@ -4684,6 +4684,7 @@ def diversify_organelles_per_taxon(
     k: int = 21,
     sketch_size: int = 500,
     verbose: bool = True,
+    per_taxid_n: Optional[Dict[str, int]] = None,
 ) -> int:
     """Diversity-filter organelle sequences in a FASTA in-place, per taxon.
 
@@ -4693,6 +4694,19 @@ def diversify_organelles_per_taxon(
     selection.  Shorter sequences (barcodes, transcripts) and sequences longer
     than *organelle_max_len* (large nuclear scaffolds, WGS contigs) are passed
     through unchanged.
+
+    per_taxid_n:
+        Optional ``{taxid: n_diverse}`` override, for callers that need a
+        DIFFERENT keep-target per taxon (e.g. per-kingdom
+        `organelle_diversity_n` values via :func:`get_kingdom_ref_config` --
+        animals and plants may want different haplotype budgets within the
+        same combined FASTA). When a taxid isn't in this mapping, falls back
+        to the flat *n_diverse* parameter. **A resolved value of 0 or less
+        means "do not diversity-filter this taxon at all"** (pass its
+        sequences through unchanged) -- NOT "keep zero sequences". This
+        matters because 0 is the universal current-production value for
+        every kingdom config; treating 0 as a real cap would silently
+        delete every organelle sequence for any taxon resolving to it.
 
     Returns the number of organelle sequences removed.
     """
@@ -4726,11 +4740,14 @@ def diversify_organelles_per_taxon(
     keep_mask = [True] * len(records)
 
     for tid, indices in organelle_by_taxid.items():
-        if len(indices) <= n_diverse:
+        effective_n = per_taxid_n.get(tid, n_diverse) if per_taxid_n is not None else n_diverse
+        if effective_n <= 0:
+            continue  # this taxon has no diversity cap configured -- pass through unchanged
+        if len(indices) <= effective_n:
             continue  # already within budget
         sketches = [_minhash_sketch(records[i][1], k=k, n=sketch_size) for i in indices]
         lengths = [len(records[i][1]) for i in indices]
-        chosen_positions = _greedy_diverse_indices(sketches, n_diverse, lengths)
+        chosen_positions = _greedy_diverse_indices(sketches, effective_n, lengths)
         chosen_set = {indices[p] for p in chosen_positions}
         for i in indices:
             if i not in chosen_set:
@@ -5013,6 +5030,15 @@ def build_taxon_kingdom_map_from_nodes(
     return build_taxon_kingdom_map(taxids, parents, ranks)
 
 
+# Bump whenever get_kingdom_ref_config()'s returned values change in a way that affects
+# extraction output (cap/diversity_n tuning, new kingdom branches, etc.) -- included in
+# _build_chunk()'s _extraction_metadata fingerprint so a --resume against a chunk extracted
+# under an older config correctly redoes extraction instead of silently reusing stale output
+# that predates the tuning change. Bumped 2026-08-19 for the animals organelle_cap 3->15/
+# organelle_diversity_n 0->8 change (see get_kingdom_ref_config's "animals" branch).
+_KINGDOM_REF_CONFIG_VERSION = 2
+
+
 def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefModeConfig":
     """Return a per-kingdom :class:`RefModeConfig` for taxon-specific reference selection.
 
@@ -5039,9 +5065,23 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
         # conserved nuclear loci cause cross-order FPs (squirrel reads → human nuclear).
         # organelle_max_length=20_000: real vertebrate mt is 14-20 kb; NUMTs and chimeric
         # sequences are often larger — ceiling prevents them entering the DB.
+        #
+        # organelle_cap=15 (fetch pool) / organelle_diversity_n=8 (keep target), raised from
+        # a flat organelle_cap=3 with no diversity selection: species with many near-identical
+        # mitogenome depositions (e.g. Megaloceros giganteus, ~20 real GenBank mitogenomes
+        # within ~1% length of each other) previously kept only the top 3 by raw length --
+        # an arbitrary tie-break among near-tied candidates that could exclude the specific
+        # accession closest to a real (or simulated) sample's own haplotype entirely, not just
+        # score it lower. diversify_organelles_per_taxon() (MinHash-based greedy diverse
+        # selection) now picks 8 spread-out representatives from a 15-deep fetch pool instead
+        # of the 3 longest -- confirmed against real NCBI data (WEurope Megaloceros
+        # investigation, 2026-08-19) to recover the true simulated accession that the old
+        # organelle_cap=3 excluded. Same final reference-DB size class as raising organelle_cap
+        # to 8-15 outright, but selects for diversity rather than just length.
         return RefModeConfig(
             name="kingdom-animals",
-            organelle_cap=3,
+            organelle_cap=15,
+            organelle_diversity_n=8,
             nuclear_chrom_cap=0,
             refseq_transcript_cap=0,
             barcode_cap=5,            # CO1, cytb, 12S, 18S, 28S
@@ -5141,6 +5181,42 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
         )
     # Unknown / unrecognised → return base config unchanged (safe fallback)
     return base_config
+
+
+def resolve_organelle_diversity_targets(
+    taxon_kingdoms: Optional[Dict[str, str]],
+    base_config: "RefModeConfig",
+) -> Dict[str, int]:
+    """Build the ``{taxid: organelle_diversity_n}`` mapping for
+    :func:`diversify_organelles_per_taxon`'s *per_taxid_n* parameter, from a
+    per-taxon kingdom map and the base ref-mode config.
+
+    Only taxa whose resolved per-kingdom config (:func:`get_kingdom_ref_config`)
+    has ``organelle_diversity_n > 0`` are included -- this keeps the returned
+    dict empty (and therefore the diversity-select pass a correct, cheap no-op)
+    under every currently-shipped config, where every kingdom's
+    `organelle_diversity_n` is 0. Callers should skip calling
+    `diversify_organelles_per_taxon` entirely when this returns an empty dict,
+    to avoid the FASTA read/write overhead for a pass that would remove
+    nothing.
+
+    Returns {} if *taxon_kingdoms* is None (caller has no per-taxon kingdom
+    map -- e.g. a single global `ref_mode`/`base_config` applies to every
+    taxon uniformly; in that case the caller should use `base_config`'s own
+    `organelle_diversity_n` as the flat `n_diverse` argument directly instead
+    of this per-taxid override).
+    """
+    if not taxon_kingdoms:
+        return {}
+    targets: Dict[str, int] = {}
+    resolved_by_kingdom: Dict[str, int] = {}
+    for taxid, kingdom in taxon_kingdoms.items():
+        if kingdom not in resolved_by_kingdom:
+            resolved_by_kingdom[kingdom] = get_kingdom_ref_config(kingdom, base_config).organelle_diversity_n
+        n = resolved_by_kingdom[kingdom]
+        if n > 0:
+            targets[taxid] = n
+    return targets
 
 
 def _load_names(names_path: str | Path) -> Dict[str, str]:
@@ -5509,6 +5585,7 @@ def _build_one_chunk(
         "taxid_count": len(chunk.taxids),
         "taxid_hash": _hash_taxid_set(chunk.taxids),
         "ref_mode": ref_mode,
+        "kingdom_ref_config_version": _KINGDOM_REF_CONFIG_VERSION,
         "max_seqs_per_taxon": max_seqs_per_taxon,
         "min_seq_length": min_seq_length,
         "dedup_similarity": dedup_similarity,
@@ -5574,6 +5651,34 @@ def _build_one_chunk(
                     "bypassed the per-kingdom tier cap.",
                     chunk.chunk_id, _xr_stats["n_removed_xr"],
                 )
+        # Organelle haplotype diversity-select (per-kingdom organelle_diversity_n).
+        # ACTIVE for animals as of 2026-08-19 (organelle_cap=15/organelle_diversity_n=8,
+        # see get_kingdom_ref_config's "animals" branch) -- still a no-op for every other
+        # kingdom, which all still ship organelle_diversity_n=0. Mirrors
+        # build_clade_mini_db()'s existing step 2b. _extraction_metadata above now includes
+        # `kingdom_ref_config_version` specifically so the step-marker resume cache detects
+        # this exact tuning change and re-extracts rather than silently reusing FASTA
+        # extracted under the old organelle_cap=3/no-diversity-selection behavior -- bump
+        # `_KINGDOM_REF_CONFIG_VERSION` again for any future per-kingdom cap/diversity_n
+        # tuning change, same reasoning.
+        if n_seqs > 0:
+            _base_ref_config = _REF_MODES.get(ref_mode, _REF_MODES["full"]) if ref_mode else _REF_MODES["full"]
+            _diversity_targets = resolve_organelle_diversity_targets(taxon_kingdoms, _base_ref_config)
+            _flat_diversity_n = _base_ref_config.organelle_diversity_n if not taxon_kingdoms else 0
+            if _diversity_targets or _flat_diversity_n > 0:
+                _n_div_removed = diversify_organelles_per_taxon(
+                    chunk.fasta_path,
+                    n_diverse=_flat_diversity_n,
+                    per_taxid_n=_diversity_targets or None,
+                    verbose=verbose,
+                )
+                if _n_div_removed > 0:
+                    n_seqs -= _n_div_removed
+                    if verbose:
+                        log.info(
+                            "Chunk %s: diversity-select removed %d redundant organelle "
+                            "sequence(s).", chunk.chunk_id, _n_div_removed,
+                        )
         # Phase C quality filters: N-content, adapter contamination, low-complexity.
         # Applied after extraction (streaming, low-memory safe for large chunks).
         if n_seqs > 0:

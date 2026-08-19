@@ -406,6 +406,7 @@ def _build_shared_db(
         filter_reference_sequences, build_taxon_kingdom_map_from_nodes, build_last_db,
         estimate_lastdb_memory_gb, _available_ram_gb,
         _hash_taxid_set, _check_step_marker, _write_step_marker,
+        diversify_organelles_per_taxon, resolve_organelle_diversity_targets, _REF_MODES,
     )
     import io as _io
     import logging
@@ -644,6 +645,33 @@ def _build_shared_db(
                             subtype_out=_subtype_map,
                         )
                         _effective_cap = auto_cap
+
+                # Organelle haplotype diversity-select (per-kingdom organelle_diversity_n).
+                # A no-op (and skipped entirely, no FASTA read/write) under every currently-
+                # shipped config -- every kingdom's organelle_diversity_n is 0 today. Additive
+                # plumbing so a future config change actually takes effect on this (non-chunked)
+                # build path too, mirroring the chunked path's own equivalent step in
+                # builddb.py's _build_one_chunk() and the existing mini-DB path
+                # (build_clade_mini_db()'s step 2b).
+                if n_nt_seqs > 0 and fasta_path.exists() and fasta_path.stat().st_size > 0:
+                    _base_ref_config = _REF_MODES.get(ref_mode, _REF_MODES["full"]) if ref_mode else _REF_MODES["full"]
+                    _diversity_targets = resolve_organelle_diversity_targets(taxon_kingdoms, _base_ref_config)
+                    _flat_diversity_n = _base_ref_config.organelle_diversity_n if not taxon_kingdoms else 0
+                    if _diversity_targets or _flat_diversity_n > 0:
+                        _n_div_removed = diversify_organelles_per_taxon(
+                            fasta_path,
+                            n_diverse=_flat_diversity_n,
+                            per_taxid_n=_diversity_targets or None,
+                            verbose=False,
+                        )
+                        if _n_div_removed > 0:
+                            n_nt_seqs -= _n_div_removed
+                            if verbose:
+                                print(
+                                    f"     Organelle diversity-select: removed {_n_div_removed:,} "
+                                    "redundant haplotype sequence(s).",
+                                    flush=True,
+                                )
 
                 # Phase C quality filters: N-content, adapter contamination, low-complexity.
                 # Applied after extraction (streaming, low-memory safe for large FASTAs).
