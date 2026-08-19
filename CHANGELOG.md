@@ -4,8 +4,29 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+## [0.10.5] — 2026-08-19
+
 ### Changed
 
+- **Animal organelle reference selection now diversity-selects instead of taking a flat
+  top-N-by-length.** `get_kingdom_ref_config()`'s animals branch raises `organelle_cap`
+  3→15 (candidates fetched per taxon) and sets `organelle_diversity_n=8` (candidates
+  actually kept, chosen by `diversify_organelles_per_taxon()`'s greedy MinHash selection
+  for mutual dissimilarity rather than by length). Root cause: plain top-N-by-length
+  selection systematically discards true-positive accessions when a taxon has many
+  near-identical-length organelle depositions — the length tie-break becomes essentially
+  arbitrary. Traced during the WEurope FP investigation to a real *Megaloceros giganteus*
+  false negative, where the one simulated-true accession lost every length tie-break
+  against 19 other near-identical-length congener depositions and never made it into the
+  database. Scoped to animals only (validated against real data); plants (mito-exclusion
+  is a separate, still-pending decision), fungi, and Protists/Other Eukaryotes are
+  unchanged (`organelle_diversity_n=0`, inactive). The diversity-selection mechanism
+  itself already existed (`diversify_organelles_per_taxon()`, previously wired only into
+  the mini-DB build path) — this change is what activates it for real production builds
+  (both `builddb.py`'s chunked path and `batch.py`'s `_build_shared_db()`), plus a new
+  `_KINGDOM_REF_CONFIG_VERSION` fingerprint so `--resume` correctly detects this class of
+  config change and rebuilds rather than silently reusing FASTA output extracted under
+  the old caps.
 - **`--last-m` (LAST's max seed matches per query position) now defaults to `1000` for
   `fillet metagenome`/`fillet batch`/`fillet batch-metagenome`** — LAST's own default of 10
   was found to silently exclude a read's own correct-species candidate at conserved loci
@@ -20,6 +41,21 @@ All notable changes to Fillet are documented here.
 
 ### Fixed
 
+- **Minus-strand LAST hits stored `qseq`/`sseq` in the wrong orientation relative to the
+  already-correctly-mirrored `qstart`/`qend`.** `iter_last_maf_hits()` parsed the MAF
+  block's raw query/subject text without reverse-complementing either string for
+  minus-strand alignments, even though `_maf_coords_to_blast()` already correctly mirrors
+  the coordinates to BLAST convention — the sequence strings and coordinates disagreed on
+  orientation. This flips which end of a minus-strand read the damage-detection functions
+  (`_terminal_ct_counts()`/`compute_read_damage()`/`_best_hit_damage()`) treat as the 5'/3'
+  terminus, since they read `qseq[:n_term]`/`qseq[-n_term:]` directly. Fixed by
+  reverse-complementing both `q_text` and `s_text` together (never one alone — that would
+  break valid base-pairing between them) whenever `q_strand == "-"`. Investigated whether
+  Fillet's damage-mode calibration had silently absorbed this bug's effect: low risk in
+  current production, since the one gating decision that consumes per-read damage output
+  is mathematically insensitive to which physical end is scored wrong (a symmetric
+  terminal-window check). 2 new regression tests confirm correct orientation and correct
+  5' C→T detection post-fix.
 - **`read_assignments.tsv`'s `read_sequence` field could show the wrong physical read's
   sequence** whenever ART/gargammel simulated reads legitimately shared one coordinate-derived
   read ID (independently-resampled PCR-duplicate reads) — every group sharing that ID
@@ -31,6 +67,21 @@ All notable changes to Fillet are documented here.
 
 ### Added
 
+- **Simulation scoring now grades a wrong call's specificity, not just its taxonomic
+  distance.** New `fp_specificity()` in `simulation.py` classifies every `FP_moderate`/
+  `FP_severe` read as `"species"` (the called taxid is genus-rank-or-more-specific — a
+  concrete, actionable organism claim someone could misread ecologically) or `"ancestral"`
+  (family-rank-or-broader/unranked/clade — too vague to carry any specific claim, mild
+  regardless of how taxonomically distant it is). Orthogonal to and fully additive on top
+  of the existing distance-based severity ladder: `categorize_call()`'s own
+  category/recall/divergence/tas outputs are unchanged. Threaded through the full stack —
+  `ReadScore.fp_specificity`, `TaxonSimSummary`'s new `n_FP_{moderate,severe}_
+  {species,ancestral}` sub-split fields (always summing to the existing
+  `n_FP_moderate`/`n_FP_severe` totals), TSV output (`read_assignments`/simulation-summary
+  writers in `cli.py`), the `.fillet` SQLite schema (bumped to `SCHEMA_VERSION = 6`, with
+  backward-compatible `ALTER TABLE`/column-add migration for older files), and the GUI
+  (Simulation Explorer's stacked-bar scorecard now shows 4 FP buckets instead of 2;
+  `SimulationBreakdownPanel` gained 4 matching columns).
 - **Final-gated per-read classification output** (`{sample}.final_classifications.tsv`,
   written alongside the existing `read_assignments.tsv`): resolves what a read's raw
   classification collapses to after `summarize_assignments()`'s taxon-level authenticity/
