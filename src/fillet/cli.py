@@ -2419,10 +2419,11 @@ def _run_inline_simulation_scoring(
     taxon_rows = taxon_summaries_to_rows(sim_result.taxon_summaries)
     write_tsv(sim_reads_path, read_rows,
               ["read_id", "true_taxid", "called_taxid", "category",
-               "lineage_recall", "lineage_divergence", "tas"])
+               "lineage_recall", "lineage_divergence", "tas", "fp_specificity"])
     write_tsv(sim_summary_path, taxon_rows,
               ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
-               "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
+               "n_FP_moderate", "n_FP_severe", "n_FP_moderate_species", "n_FP_moderate_ancestral",
+               "n_FP_severe_species", "n_FP_severe_ancestral", "n_unclassified", "n_TN", "recall",
                "divergence", "mean_tas"])
     print(f"[Fillet] Wrote: {sim_reads_path} ({sim_result.n_scored_reads} reads) [raw, pre-filter]")
     print(f"[Fillet] Wrote: {sim_summary_path} ({len(sim_result.taxon_summaries)} simulated taxa) [raw, pre-filter]")
@@ -2446,10 +2447,11 @@ def _run_inline_simulation_scoring(
         taxon_rows_final = taxon_summaries_to_rows(sim_result_final.taxon_summaries)
         write_tsv(sim_reads_final_path, read_rows_final,
                   ["read_id", "true_taxid", "called_taxid", "category",
-                   "lineage_recall", "lineage_divergence", "tas"])
+                   "lineage_recall", "lineage_divergence", "tas", "fp_specificity"])
         write_tsv(sim_summary_final_path, taxon_rows_final,
                   ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
-                   "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
+                   "n_FP_moderate", "n_FP_severe", "n_FP_moderate_species", "n_FP_moderate_ancestral",
+                   "n_FP_severe_species", "n_FP_severe_ancestral", "n_unclassified", "n_TN", "recall",
                    "divergence", "mean_tas"])
         print(f"[Fillet] Wrote: {sim_reads_final_path} ({sim_result_final.n_scored_reads} reads) [final-gated]")
         print(f"[Fillet] Wrote: {sim_summary_final_path} ({len(sim_result_final.taxon_summaries)} simulated taxa) [final-gated]")
@@ -4398,9 +4400,10 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
 
         out_prefix = Path(args.output) if getattr(args, "output", None) else input_path.with_suffix("")
         reads_fields = ["read_id", "true_taxid", "called_taxid", "category",
-                         "lineage_recall", "lineage_divergence", "tas"]
+                         "lineage_recall", "lineage_divergence", "tas", "fp_specificity"]
         summary_fields = ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
-                           "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN", "recall",
+                           "n_FP_moderate", "n_FP_severe", "n_FP_moderate_species", "n_FP_moderate_ancestral",
+                           "n_FP_severe_species", "n_FP_severe_ancestral", "n_unclassified", "n_TN", "recall",
                            "divergence", "mean_tas"]
         reads_path = Path(f"{out_prefix}.simulation_reads.tsv")
         summary_path = Path(f"{out_prefix}.simulation_summary.tsv")

@@ -20,6 +20,7 @@ from fillet.simulation import (
     build_ground_truth_from_read_ids,
     build_ground_truth_from_reads,
     categorize_call,
+    fp_specificity,
     iter_dedup_dropped_ids,
     iter_fillet_db_read_pairs,
     iter_read_assignment_pairs,
@@ -703,6 +704,78 @@ class TestCategorizeCall:
         assert SimCategory.FP_MODERATE not in TP_LIKE_CATEGORIES
 
 
+class TestFpSpecificity:
+    """fp_specificity() -- the orthogonal call-specificity axis (2026-08-18):
+    is FP_moderate/FP_severe's called_taxid itself a specific organism claim
+    (genus-or-more-specific) or an ancestral/non-specific one (family-or-
+    broader)? Purely additive -- must never change categorize_call()'s own
+    category/recall/divergence/tas."""
+
+    def test_none_for_tp_exact(self, taxonomy):
+        assert fp_specificity(SimCategory.TP_EXACT, TRUE, taxonomy) is None
+
+    def test_none_for_near_tp(self, taxonomy):
+        assert fp_specificity(SimCategory.NEAR_TP, "100000", taxonomy) is None  # Genus G1
+
+    def test_none_for_ptp(self, taxonomy):
+        assert fp_specificity(SimCategory.PTP, "10000", taxonomy) is None  # Family A1a1
+
+    def test_none_for_unclassified(self, taxonomy):
+        assert fp_specificity(SimCategory.UNCLASSIFIED, None, taxonomy) is None
+
+    def test_none_for_tn(self, taxonomy):
+        assert fp_specificity(SimCategory.TN, None, taxonomy) is None
+
+    def test_fp_moderate_species_level_call_is_species(self, taxonomy):
+        # true=S1, called=S3 (genus G2, species rank) -- FP_moderate per
+        # TestCategorizeCall.test_sister_genus_same_family_is_fp_moderate.
+        cat, *_ = categorize_call(TRUE, "100011", taxonomy)
+        assert cat == SimCategory.FP_MODERATE
+        assert fp_specificity(cat, "100011", taxonomy) == "species"
+
+    def test_fp_moderate_ancestral_call_is_ancestral(self, taxonomy):
+        # true=S1 (order A1a), called=Order A1b itself (not a species under
+        # it) -- sister branch, LCA=Class A1 -> FP_moderate, but the CALL
+        # itself is order-rank, not a specific organism claim.
+        cat, *_ = categorize_call(TRUE, "1001", taxonomy)
+        assert cat == SimCategory.FP_MODERATE
+        assert fp_specificity(cat, "1001", taxonomy) == "ancestral"
+
+    def test_fp_severe_species_level_call_is_species(self, taxonomy):
+        # true=S1 (class A1), called=S5 (class A2, species rank) -- sister
+        # branch, LCA=Phylum A -> FP_severe.
+        cat, *_ = categorize_call(TRUE, "100030", taxonomy)
+        assert cat == SimCategory.FP_SEVERE
+        assert fp_specificity(cat, "100030", taxonomy) == "species"
+
+    def test_fp_severe_ancestral_call_is_ancestral(self, taxonomy):
+        # true=S1, called=Class A2 itself -- sister branch, LCA=Phylum A ->
+        # FP_severe, call itself is class-rank, no specific organism claim.
+        cat, *_ = categorize_call(TRUE, "101", taxonomy)
+        assert cat == SimCategory.FP_SEVERE
+        assert fp_specificity(cat, "101", taxonomy) == "ancestral"
+
+    def test_genus_rank_call_counts_as_specific(self, taxonomy):
+        # A wrong-branch call landing exactly on a genus node (not a species
+        # under it) is still a concrete, actionable claim ("this genus was
+        # here") -- treated as "species"-type, not "ancestral".
+        cat, *_ = categorize_call(TRUE, "100010", taxonomy)  # Genus G2
+        assert cat == SimCategory.FP_MODERATE
+        assert fp_specificity(cat, "100010", taxonomy) == "species"
+
+    def test_none_when_called_taxid_unknown(self, taxonomy):
+        assert fp_specificity(SimCategory.FP_SEVERE, "99999999", taxonomy) is None
+
+    def test_does_not_change_categorize_call_outputs(self, taxonomy):
+        """Calling fp_specificity() alongside categorize_call() must not alter
+        categorize_call()'s own return values at all -- it's a read-only,
+        purely additive second opinion computed from the same inputs."""
+        cat, recall, div, tas = categorize_call(TRUE, "100011", taxonomy)
+        _ = fp_specificity(cat, "100011", taxonomy)
+        cat2, recall2, div2, tas2 = categorize_call(TRUE, "100011", taxonomy)
+        assert (cat, recall, div, tas) == (cat2, recall2, div2, tas2)
+
+
 # ── Known taxonomic-equivalence groups ──────────────────────────────────────
 #
 # A second, real-taxid mini taxonomy mirroring the actual NCBI nodes.dmp/
@@ -940,6 +1013,34 @@ class TestScoreReadsAndAggregate:
         assert summary.recall == 4 / 5  # 4 of 5 reads got SOME call
         assert summary.name == "Species S1"
 
+    def test_fp_specificity_subsplit_sums_to_existing_totals(self, taxonomy):
+        """The new n_FP_moderate_species/_ancestral and n_FP_severe_species/
+        _ancestral columns (2026-08-18) are additive sub-splits -- they must
+        sum exactly to the pre-existing n_FP_moderate/n_FP_severe totals,
+        which must themselves be completely unaffected by this feature."""
+        ground_truth = {"r1": TRUE, "r2": TRUE, "r3": TRUE, "r4": TRUE}
+        called = {
+            "r1": "100011",  # FP_moderate, called is species-rank -> "species"
+            "r2": "1001",    # FP_moderate, called is order-rank -> "ancestral"
+            "r3": "100030",  # FP_severe, called is species-rank -> "species"
+            "r4": "101",     # FP_severe, called is class-rank -> "ancestral"
+        }
+        scores = score_reads(ground_truth, called, taxonomy)
+        by_spec = {s.read_id: s.fp_specificity for s in scores}
+        assert by_spec == {"r1": "species", "r2": "ancestral", "r3": "species", "r4": "ancestral"}
+
+        summary = summarize_by_true_taxon(scores, taxonomy)[TRUE]
+        assert summary.n_FP_moderate == 2
+        assert summary.n_FP_moderate_species == 1
+        assert summary.n_FP_moderate_ancestral == 1
+        assert summary.n_FP_severe == 2
+        assert summary.n_FP_severe_species == 1
+        assert summary.n_FP_severe_ancestral == 1
+        assert (summary.n_FP_moderate_species + summary.n_FP_moderate_ancestral
+                == summary.n_FP_moderate)
+        assert (summary.n_FP_severe_species + summary.n_FP_severe_ancestral
+                == summary.n_FP_severe)
+
     def test_tp_conservative_counted_and_treated_as_recalled(self, taxonomy):
         """A below-species true taxon whose call correctly stops at its parent
         species contributes to n_TP_conservative, is NOT unclassified, and
@@ -968,6 +1069,7 @@ class TestScoreReadsAndAggregate:
             "lineage_recall": "1",
             "lineage_divergence": "0",
             "tas": "1",
+            "fp_specificity": "",
         }]
 
         by_taxon = summarize_by_true_taxon(scores, taxonomy)
@@ -976,6 +1078,23 @@ class TestScoreReadsAndAggregate:
         assert taxon_rows[0]["taxid"] == TRUE
         assert taxon_rows[0]["n_simulated"] == 1
         assert taxon_rows[0]["n_TP_exact"] == 1
+        assert taxon_rows[0]["n_FP_moderate_species"] == 0
+        assert taxon_rows[0]["n_FP_moderate_ancestral"] == 0
+        assert taxon_rows[0]["n_FP_severe_species"] == 0
+        assert taxon_rows[0]["n_FP_severe_ancestral"] == 0
+
+    def test_row_conversion_includes_fp_specificity_when_present(self, taxonomy):
+        ground_truth = {"r1": TRUE}
+        called = {"r1": "100011"}  # FP_moderate, called is species-rank
+        scores = score_reads(ground_truth, called, taxonomy)
+        read_rows = read_scores_to_rows(scores)
+        assert read_rows[0]["category"] == "FP_moderate"
+        assert read_rows[0]["fp_specificity"] == "species"
+
+        taxon_rows = taxon_summaries_to_rows(summarize_by_true_taxon(scores, taxonomy))
+        assert taxon_rows[0]["n_FP_moderate"] == 1
+        assert taxon_rows[0]["n_FP_moderate_species"] == 1
+        assert taxon_rows[0]["n_FP_moderate_ancestral"] == 0
 
     def test_multi_taxon_rows_sorted_by_n_simulated_desc(self, taxonomy):
         ground_truth = {"a1": TRUE, "a2": TRUE, "b1": "100011"}

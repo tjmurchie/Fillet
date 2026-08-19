@@ -44,7 +44,12 @@ from .viewer import _blank_metrics
 # defensive column-read in simulation_summary() below, so opening an older
 # .fillet file with code that expects a newer column degrades gracefully
 # instead of failing.
-SCHEMA_VERSION = 5
+# v6: simulation_summary gained n_FP_{moderate,severe}_{species,ancestral} (the
+# fp_specificity() call-specificity axis, 2026-08-18) -- sub-splits of the
+# existing n_FP_moderate/n_FP_severe totals, which are themselves untouched.
+# simulation_truth gained a matching fp_specificity TEXT column. Same
+# graceful-degradation contract as v5.
+SCHEMA_VERSION = 6
 
 
 def _j(x: object) -> str:
@@ -174,13 +179,14 @@ def _write_simulation_tables(
         cur.executemany(
             """INSERT OR REPLACE INTO simulation_truth
             (read_key, read_id, sample_id, true_taxid, called_taxid, category,
-             lineage_recall, lineage_divergence, tas)
-            VALUES(?,?,?,?,?,?,?,?,?)""",
+             lineage_recall, lineage_divergence, tas, fp_specificity)
+            VALUES(?,?,?,?,?,?,?,?,?,?)""",
             [
                 (
                     f"{sample_id}::{r['read_id']}::{i}", r["read_id"], sample_id,
                     r["true_taxid"], r["called_taxid"], r["category"],
                     float(r["lineage_recall"]), float(r["lineage_divergence"]), float(r["tas"]),
+                    r.get("fp_specificity") or None,
                 )
                 for i, r in enumerate(read_rows, start=1)
             ],
@@ -189,14 +195,18 @@ def _write_simulation_tables(
         cur.executemany(
             """INSERT OR REPLACE INTO simulation_summary
             (taxid, sample_id, name, n_simulated, n_TP_exact, n_TP_conservative, n_near_TP, n_pTP,
-             n_FP_moderate, n_FP_severe, n_unclassified, n_TN, recall, divergence, mean_tas)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             n_FP_moderate, n_FP_severe, n_FP_moderate_species, n_FP_moderate_ancestral,
+             n_FP_severe_species, n_FP_severe_ancestral, n_unclassified, n_TN, recall, divergence, mean_tas)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             [
                 (
                     r["taxid"], sample_id, r["name"],
                     int(r["n_simulated"]), int(r["n_TP_exact"]), int(r.get("n_TP_conservative", 0)),
                     int(r["n_near_TP"]), int(r["n_pTP"]),
-                    int(r["n_FP_moderate"]), int(r["n_FP_severe"]), int(r["n_unclassified"]), int(r["n_TN"]),
+                    int(r["n_FP_moderate"]), int(r["n_FP_severe"]),
+                    int(r.get("n_FP_moderate_species", 0)), int(r.get("n_FP_moderate_ancestral", 0)),
+                    int(r.get("n_FP_severe_species", 0)), int(r.get("n_FP_severe_ancestral", 0)),
+                    int(r["n_unclassified"]), int(r["n_TN"]),
                     float(r["recall"]), float(r["divergence"]), float(r["mean_tas"]),
                 )
                 for r in taxon_rows
@@ -258,7 +268,8 @@ def write_simulation_results_to_db(
                 category TEXT,
                 lineage_recall REAL,
                 lineage_divergence REAL,
-                tas REAL
+                tas REAL,
+                fp_specificity TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_simtruth_sample ON simulation_truth(sample_id);
             CREATE INDEX IF NOT EXISTS idx_simtruth_true_taxid ON simulation_truth(true_taxid);
@@ -274,6 +285,10 @@ def write_simulation_results_to_db(
                 n_pTP INTEGER DEFAULT 0,
                 n_FP_moderate INTEGER DEFAULT 0,
                 n_FP_severe INTEGER DEFAULT 0,
+                n_FP_moderate_species INTEGER DEFAULT 0,
+                n_FP_moderate_ancestral INTEGER DEFAULT 0,
+                n_FP_severe_species INTEGER DEFAULT 0,
+                n_FP_severe_ancestral INTEGER DEFAULT 0,
                 n_unclassified INTEGER DEFAULT 0,
                 n_TN INTEGER DEFAULT 0,
                 recall REAL DEFAULT 0,
@@ -290,11 +305,21 @@ def write_simulation_results_to_db(
         # commit 8a3a10b) would otherwise fail the INSERT below with "no column
         # named n_TP_conservative" -- same migration idiom already used for the
         # deconvolution table.
-        for _col, _typedef in [("n_TP_conservative", "INTEGER DEFAULT 0")]:
+        for _col, _typedef in [
+            ("n_TP_conservative", "INTEGER DEFAULT 0"),
+            ("n_FP_moderate_species", "INTEGER DEFAULT 0"),
+            ("n_FP_moderate_ancestral", "INTEGER DEFAULT 0"),
+            ("n_FP_severe_species", "INTEGER DEFAULT 0"),
+            ("n_FP_severe_ancestral", "INTEGER DEFAULT 0"),
+        ]:
             try:
                 cur.execute(f"ALTER TABLE simulation_summary ADD COLUMN {_col} {_typedef}")
             except Exception:
                 pass  # column already exists
+        try:
+            cur.execute("ALTER TABLE simulation_truth ADD COLUMN fp_specificity TEXT")
+        except Exception:
+            pass  # column already exists
         _write_simulation_tables(cur, sample_id, read_rows, taxon_rows)
         con.commit()
     finally:
@@ -466,7 +491,8 @@ def write_viewer_sqlite(
             category TEXT,
             lineage_recall REAL,
             lineage_divergence REAL,
-            tas REAL
+            tas REAL,
+            fp_specificity TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_simtruth_sample ON simulation_truth(sample_id);
         CREATE INDEX IF NOT EXISTS idx_simtruth_true_taxid ON simulation_truth(true_taxid);
@@ -482,6 +508,10 @@ def write_viewer_sqlite(
             n_pTP INTEGER DEFAULT 0,
             n_FP_moderate INTEGER DEFAULT 0,
             n_FP_severe INTEGER DEFAULT 0,
+            n_FP_moderate_species INTEGER DEFAULT 0,
+            n_FP_moderate_ancestral INTEGER DEFAULT 0,
+            n_FP_severe_species INTEGER DEFAULT 0,
+            n_FP_severe_ancestral INTEGER DEFAULT 0,
             n_unclassified INTEGER DEFAULT 0,
             n_TN INTEGER DEFAULT 0,
             recall REAL DEFAULT 0,
@@ -1118,7 +1148,8 @@ class ViewerDB:
             return {}
         count_cols = [
             "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
-            "n_FP_moderate", "n_FP_severe", "n_unclassified", "n_TN",
+            "n_FP_moderate", "n_FP_severe", "n_FP_moderate_species", "n_FP_moderate_ancestral",
+            "n_FP_severe_species", "n_FP_severe_ancestral", "n_unclassified", "n_TN",
         ]
         # Defensive against an older .fillet file whose simulation_summary
         # table predates a column this code now expects (e.g. n_TP_conservative,

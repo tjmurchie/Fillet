@@ -798,7 +798,7 @@ class TestScoreSimulationIntegration:
         reads_lines = reads_out.read_text().splitlines()
         assert reads_lines[0].split("\t") == [
             "read_id", "true_taxid", "called_taxid", "category",
-            "lineage_recall", "lineage_divergence", "tas",
+            "lineage_recall", "lineage_divergence", "tas", "fp_specificity",
         ]
         assert len(reads_lines) == 4  # header + 3 reads
         assert "TP_exact" in reads_out.read_text()

@@ -49,7 +49,10 @@ from qtpy.QtWidgets import (
 )
 from qtpy.QtCore import Qt, Signal
 
-from .main_window import _SIM_CATEGORY_COLORS
+from .main_window import (
+    _SIM_CATEGORY_COLORS, SIM_FP_MODERATE_SPECIES, SIM_FP_MODERATE_ANCESTRAL,
+    SIM_FP_SEVERE_SPECIES, SIM_FP_SEVERE_ANCESTRAL,
+)
 from .simulation_panel import SimulationBreakdownPanel, aggregate_simulation_summary
 from ..simulation import _NEAR_TP_RANKS, _MODERATE_RANKS
 
@@ -107,10 +110,23 @@ _CATEGORY_ORDER = [
     ("TP_conservative", "n_TP_conservative"),
     ("pTP", "n_pTP"),
     ("near_TP", "n_near_TP"),
-    ("FP_moderate", "n_FP_moderate"),
-    ("FP_severe", "n_FP_severe"),
+    # FP_moderate/FP_severe are split by call specificity (fp_specificity(), 2026-08-18) --
+    # ancestral (vague call, mild regardless of distance) vs species (a concrete organism
+    # claim, the real ecological-interpretation-risk signal) -- rather than shown as flat
+    # lumped totals, so the stacked bar doesn't make every wrong call "look equally bad".
+    ("FP_moderate_ancestral", "n_FP_moderate_ancestral"),
+    ("FP_severe_ancestral", "n_FP_severe_ancestral"),
+    ("FP_moderate_species", "n_FP_moderate_species"),
+    ("FP_severe_species", "n_FP_severe_species"),
     ("unclassified", "n_unclassified"),
 ]
+
+_FP_BUCKET_COLORS = {
+    "FP_moderate_ancestral": SIM_FP_MODERATE_ANCESTRAL,
+    "FP_severe_ancestral": SIM_FP_SEVERE_ANCESTRAL,
+    "FP_moderate_species": SIM_FP_MODERATE_SPECIES,
+    "FP_severe_species": SIM_FP_SEVERE_SPECIES,
+}
 
 # Fixed width for the single-category stacked bars below -- matplotlib's
 # default (0.8, centered on a single categorical x position) stretches to
@@ -120,7 +136,7 @@ _STACKED_BAR_WIDTH = 0.4
 
 
 def _cat_color(cat: str) -> str:
-    c = _SIM_CATEGORY_COLORS.get(cat)
+    c = _FP_BUCKET_COLORS.get(cat) or _SIM_CATEGORY_COLORS.get(cat)
     return c.name() if c is not None else "#7890a0"
 
 

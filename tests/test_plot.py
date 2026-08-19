@@ -1080,10 +1080,12 @@ class TestWriteViewerSqliteSampleMeta:
         tax._ranks = {}
         return tax
 
-    def test_schema_version_is_5(self):
+    def test_schema_version_is_6(self):
         # Bumped 4->5, 2026-07-15: simulation_summary gained n_TP_conservative.
+        # Bumped 5->6, 2026-08-18: simulation_summary gained n_FP_{moderate,severe}_
+        # {species,ancestral}; simulation_truth gained fp_specificity.
         from fillet.viewer_sqlite import SCHEMA_VERSION
-        assert SCHEMA_VERSION == 5
+        assert SCHEMA_VERSION == 6
 
     def test_sample_meta_table_created(self, tmp_path):
         import sqlite3

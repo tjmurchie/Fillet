@@ -58,6 +58,18 @@ SIM_PTP          = QColor("#4a7a5a")   # desaturated/darker green -- correct anc
 SIM_NEAR_TP      = QColor("#a8c93a")   # lime/yellow-green -- right genus, wrong species
 SIM_FP_MODERATE  = QColor("#f39c12")   # orange -- off-lineage, same order/class
 SIM_FP_SEVERE    = QColor("#e74c3c")   # red -- genuinely wrong (different phylum/kingdom)
+# Call-specificity sub-split of FP_moderate/FP_severe (fp_specificity(), 2026-08-18): does the
+# CALL ITSELF make a concrete organism claim (species/genus-rank) or a vague one (family-rank-
+# or-broader)? Only the former carries real ecological-interpretation risk -- an ancestral call
+# is mild regardless of how far off it is, since no one could misread it as a specific organism.
+# Yellow family = ancestral (mild); orange/red = species (the real severity signal). Consumers
+# that want this finer breakdown (simulation_explorer.py's Scorecard) key off these directly --
+# _SIM_CATEGORY_COLORS below stays keyed by real SimCategory values only (used by tree-node
+# coloring, which has no per-node specificity split), so these are NOT added to that dict.
+SIM_FP_MODERATE_ANCESTRAL = QColor("#ffe066")
+SIM_FP_SEVERE_ANCESTRAL   = QColor("#e8c547")
+SIM_FP_MODERATE_SPECIES   = QColor("#f39c12")
+SIM_FP_SEVERE_SPECIES     = QColor("#c0392b")
 SIM_TN           = QColor("#8a9e8a")   # grey-green/sage -- correctly-recognized PCR duplicate
 SIM_UNCLASSIFIED = C_DIM               # no call reached this read at all
 

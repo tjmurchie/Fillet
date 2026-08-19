@@ -95,6 +95,53 @@ _MODERATE_RANKS = frozenset({
 # spans everything from a several-order botanical subclade ("fabids") to a
 # near-kingdom-scale split ("Eutheria"/"Mesangiospermae").
 
+# ── FP call-specificity axis (orthogonal to the distance ladder above) ─────
+# _MODERATE_RANKS/_NEAR_TP_RANKS above grade a wrong call by how far its LCA
+# with the truth is -- they say nothing about whether the CALL ITSELF makes a
+# specific organism claim. A wrong species call ("Canis lupus") and a wrong
+# ancestral call ("Carnivora") at the identical LCA distance are graded
+# identically today (both FP_moderate/FP_severe), but only the first one could
+# mislead someone into thinking a specific organism was present -- the second
+# is too vague to carry any ecological claim at all. fp_specificity() (below)
+# adds this second axis without changing categorize_call()'s existing
+# category/distance logic at all.
+#
+# Anything NOT in this set (species, subspecies, genus, subgenus, "species
+# group"/"species subgroup", and the many narrower infraspecific rank strings
+# NCBI uses, e.g. "varietas"/"forma"/"strain"/"serotype"/"biotype") is treated
+# as a specific, actionable claim. Only the broad/ancestral side needs an
+# explicit allowlist -- the narrow side is too varied to enumerate exhaustively,
+# same reasoning _MODERATE_RANKS/_NEAR_TP_RANKS already use.
+_ANCESTRAL_RANKS = frozenset({
+    "family", "subfamily", "superfamily", "tribe", "subtribe",
+    "order", "suborder", "infraorder", "superorder", "parvorder",
+    "class", "subclass", "infraclass", "superclass", "cohort", "subcohort",
+    "phylum", "subphylum", "superphylum",
+    "kingdom", "subkingdom", "superkingdom", "domain",
+    "no rank", "clade",
+})
+
+
+def fp_specificity(category: "SimCategory", called_taxid: Optional[str],
+                    taxonomy: Taxonomy) -> Optional[str]:
+    """Classify an FP_moderate/FP_severe call as ``"species"`` (called_taxid's
+    own rank is genus-or-more-specific -- a concrete organism claim) or
+    ``"ancestral"`` (family-rank-or-broader, or unranked/clade -- no specific
+    claim). Returns ``None`` for every other category, where the distinction
+    doesn't apply (TP-like/near-TP/pTP calls aren't wrong-branch FPs at all;
+    unclassified/TN made no call to grade).
+
+    Purely additive: does not change categorize_call()'s category/recall/
+    divergence/tas at all -- callers that only care about the existing
+    severity ladder need not call this.
+    """
+    if category not in (SimCategory.FP_MODERATE, SimCategory.FP_SEVERE):
+        return None
+    if called_taxid in (None, "0", "") or not taxonomy.exists(called_taxid):
+        return None
+    return "ancestral" if taxonomy.rank(called_taxid) in _ANCESTRAL_RANKS else "species"
+
+
 # Calibration anchor for unranked "clade"/"no rank" LCA calls in
 # categorize_call(): the median tas of real sister-branch calls whose LCA is
 # the current broadest-accepted _MODERATE_RANKS tier ("class"). An
@@ -715,6 +762,10 @@ class ReadScore:
     lineage_recall: float
     lineage_divergence: float
     tas: float
+    # "species"/"ancestral" for FP_moderate/FP_severe reads, else None -- see
+    # fp_specificity() above. Optional field, defaults to None so existing
+    # keyword-arg ReadScore(...) construction call sites don't need to change.
+    fp_specificity: Optional[str] = None
 
 
 def categorize_call(
@@ -884,6 +935,7 @@ def score_reads(
             lineage_recall=recall,
             lineage_divergence=divergence,
             tas=tas,
+            fp_specificity=fp_specificity(category, called_taxid, taxonomy),
         ))
     return scores
 
@@ -1213,6 +1265,7 @@ def score_simulation_from_read_rows(
         scores.append(ReadScore(
             read_id=read_id, true_taxid=true_taxid, called_taxid=called_taxid,
             category=category, lineage_recall=recall, lineage_divergence=divergence, tas=tas,
+            fp_specificity=fp_specificity(category, called_taxid, taxonomy),
         ))
 
     if extra_scores:
@@ -1245,6 +1298,14 @@ class TaxonSimSummary:
     n_pTP: int = 0
     n_FP_moderate: int = 0
     n_FP_severe: int = 0
+    # Sub-splits of n_FP_moderate/n_FP_severe by fp_specificity() (see above) --
+    # n_FP_moderate_species + n_FP_moderate_ancestral == n_FP_moderate always,
+    # same for severe. Purely additive: the two totals above are untouched by
+    # this split and mean exactly what they meant before it existed.
+    n_FP_moderate_species: int = 0
+    n_FP_moderate_ancestral: int = 0
+    n_FP_severe_species: int = 0
+    n_FP_severe_ancestral: int = 0
     n_unclassified: int = 0
     n_TN: int = 0              # correctly-recognized PCR duplicates, not lost reads
     mean_tas: float = 0.0
@@ -1286,6 +1347,9 @@ def summarize_by_true_taxon(
         summary.n_simulated += 1
         field_name = TaxonSimSummary._CATEGORY_FIELD[s.category]
         setattr(summary, field_name, getattr(summary, field_name) + 1)
+        if s.fp_specificity is not None:
+            sub_field = f"{field_name}_{s.fp_specificity}"
+            setattr(summary, sub_field, getattr(summary, sub_field) + 1)
         tas_sums[s.true_taxid] = tas_sums.get(s.true_taxid, 0.0) + s.tas
         divergence_sums[s.true_taxid] = divergence_sums.get(s.true_taxid, 0.0) + s.lineage_divergence
 
@@ -1316,6 +1380,7 @@ def read_scores_to_rows(scores: Sequence[ReadScore]) -> List[Dict[str, object]]:
             "lineage_recall": f"{s.lineage_recall:.6g}",
             "lineage_divergence": f"{s.lineage_divergence:.6g}",
             "tas": f"{s.tas:.6g}",
+            "fp_specificity": s.fp_specificity or "",
         }
         for s in scores
     ]
@@ -1334,6 +1399,10 @@ def taxon_summaries_to_rows(summaries: Dict[str, TaxonSimSummary]) -> List[Dict[
             "n_pTP": summary.n_pTP,
             "n_FP_moderate": summary.n_FP_moderate,
             "n_FP_severe": summary.n_FP_severe,
+            "n_FP_moderate_species": summary.n_FP_moderate_species,
+            "n_FP_moderate_ancestral": summary.n_FP_moderate_ancestral,
+            "n_FP_severe_species": summary.n_FP_severe_species,
+            "n_FP_severe_ancestral": summary.n_FP_severe_ancestral,
             "n_unclassified": summary.n_unclassified,
             "n_TN": summary.n_TN,
             "recall": f"{summary.recall:.6g}",

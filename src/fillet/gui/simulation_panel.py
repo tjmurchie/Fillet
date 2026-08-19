@@ -42,6 +42,10 @@ _COLUMNS = [
     ("TN",            "n_TN",              55),
     ("FP moderate",   "n_FP_moderate",     90),
     ("FP severe",     "n_FP_severe",       80),
+    ("FP mod-species",   "n_FP_moderate_species",   95),
+    ("FP mod-ancestral", "n_FP_moderate_ancestral", 100),
+    ("FP sev-species",   "n_FP_severe_species",     90),
+    ("FP sev-ancestral", "n_FP_severe_ancestral",   95),
     ("Unclassified",  "n_unclassified",    90),
     ("Recall",        "recall",            70),
     ("Divergence",    "divergence",        80),
@@ -70,6 +74,18 @@ _COLUMN_TOOLTIPS = {
                    "same order/class as the true taxon.",
     "FP severe": "False positives that are genuinely wrong -- a different "
                  "phylum/kingdom from the true taxon.",
+    "FP mod-species": "Of FP moderate: the call itself is a specific organism claim "
+                       "(species/genus-rank) -- a real, actionable wrong claim someone "
+                       "could misread ecologically.",
+    "FP mod-ancestral": "Of FP moderate: the call itself is vague (family-rank-or-broader, "
+                         "no specific organism named) -- mild, since no one could misread "
+                         "this ecologically even though it's technically wrong.",
+    "FP sev-species": "Of FP severe: the call itself is a specific organism claim "
+                       "(species/genus-rank) and very taxonomically distant -- the highest-risk "
+                       "category for a misleading ecological interpretation.",
+    "FP sev-ancestral": "Of FP severe: the call itself is vague (family-rank-or-broader) "
+                         "despite being taxonomically distant -- still mild in practice, since "
+                         "the call never claimed a specific organism.",
     "Unclassified": "Reads that never received any confident call at all "
                      "(false negatives).",
     "Recall": (
