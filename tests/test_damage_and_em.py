@@ -960,6 +960,57 @@ def test_maf_coords_to_blast_minus_strand():
     assert e == 100
 
 
+def test_iter_last_maf_hits_minus_strand_reverse_complements_qseq_sseq(tmp_path):
+    """2026-08-18 bug fix: LAST prints q/s alignment text in whatever orientation
+    it actually aligned (q_strand records which), but qstart/qend were already
+    mirrored into plus-strand (true-read) coordinates regardless of strand --
+    leaving qseq/sseq in the WRONG orientation for a minus-strand query disagreed
+    with those coordinates. Confirmed on real data to swap 5'/3' terminal-damage
+    signal completely for every such hit (~half of all hits, not rare).
+
+    True forward read (post-damage, 5' C->T): "TACGTACGTAC" vs reference
+    "CACGTACGTAC" (mismatch only at position 0). LAST reports this block on the
+    query's minus strand -- the raw MAF text is the reverse complement of both.
+    """
+    from fillet.io import iter_last_maf_hits
+    maf = tmp_path / "minus.maf"
+    maf.write_text(
+        "a score=200.0\n"
+        "s ref|taxid:9999\t0\t11\t+\t11\tGTACGTACGTG\n"
+        "s read1\t0\t11\t-\t11\tGTACGTACGTA\n\n",
+        encoding="utf-8",
+    )
+    hits = list(iter_last_maf_hits(maf))
+    assert len(hits) == 1
+    h = hits[0]
+    # Reverse-complemented back to the true forward orientation, matching qstart/qend.
+    assert h.qseq == "TACGTACGTAC"
+    assert h.sseq == "CACGTACGTAC"
+    assert h.qstart == 1 and h.qend == 11
+
+
+def test_iter_last_maf_hits_minus_strand_fixes_terminal_damage_orientation(tmp_path):
+    """Same scenario as above, but proves the downstream consequence: before this
+    fix, relic_lca.py's _terminal_ct_counts() would have read the wrong end of the
+    read (finding a spurious 3' G->A signal instead of the real 5' C->T one)."""
+    from fillet.io import iter_last_maf_hits
+    from fillet.relic_lca import RelicLCAClassifier
+    maf = tmp_path / "minus2.maf"
+    maf.write_text(
+        "a score=200.0\n"
+        "s ref|taxid:9999\t0\t11\t+\t11\tGTACGTACGTG\n"
+        "s read1\t0\t11\t-\t11\tGTACGTACGTA\n\n",
+        encoding="utf-8",
+    )
+    h = list(iter_last_maf_hits(maf))[0]
+    clf = RelicLCAClassifier.__new__(RelicLCAClassifier)
+    clf._damage_n_term = 5
+    ct_count, ct_denom = clf._terminal_ct_counts(h)
+    # Real 5' C->T damage correctly detected at the 5' end post-fix.
+    assert ct_count == 1
+    assert ct_denom == 2
+
+
 def test_maf_coords_to_blast_start_leq_end():
     from fillet.io import _maf_coords_to_blast
     for strand in ("+", "-"):

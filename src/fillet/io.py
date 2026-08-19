@@ -421,6 +421,19 @@ def _parse_maf_s_line(line: str):
     return name, start, size, strand, src_size, text
 
 
+_COMPLEMENT_TABLE = str.maketrans(
+    "ACGTUNRYSWKMBDHVacgtunryswkmbdhv-",
+    "TGCAANYRSWMKVHDBtgcaanyrswmkvhdb-",
+)
+
+
+def _reverse_complement(seq: str) -> str:
+    """Reverse-complement an aligned sequence string (gap char ``'-'`` passes
+    through unchanged, standard IUPAC ambiguity codes handled, case preserved).
+    """
+    return seq.translate(_COMPLEMENT_TABLE)[::-1]
+
+
 def _maf_coords_to_blast(start: int, size: int, strand: str, src_size: int):
     """Convert 0-based LAST/MAF half-open coords to 1-based BLAST closed coords.
 
@@ -571,6 +584,22 @@ def iter_last_maf_hits(
             q_name, q_start, q_size, q_strand, q_src_size, q_text = _parse_maf_s_line(s_lns[1])
         except (ValueError, IndexError):
             return  # malformed block — skip silently
+
+        # LAST prints the alignment text in whatever orientation it actually aligned
+        # (q_strand records which). _maf_coords_to_blast() below already mirrors
+        # qstart/qend into plus-strand (original-read) coordinates regardless of
+        # strand, but the raw q_text/s_text were, until this fix, stored verbatim --
+        # i.e. still in minus-strand orientation for a "-" query, disagreeing with
+        # the now-plus-strand qstart/qend. That mismatch meant qseq[:n]/qseq[-n:]
+        # (relic_lca.py's 5'/3' terminal-damage windows) read the WRONG end of the
+        # read for every minus-strand hit -- confirmed on real data to swap 5' C->T
+        # and 3' G->A signal completely, on ~half of all hits (qstrand is roughly
+        # 50/50). Reverse-complementing BOTH strings together (not qseq alone)
+        # keeps them column-registered -- flipping only one half of a pairwise
+        # alignment would turn real base-pairing into nonsense.
+        if q_strand == "-":
+            q_text = _reverse_complement(q_text)
+            s_text = _reverse_complement(s_text)
 
         # --- taxid resolution ---
         raw_taxid = _parse_taxid_from_last_name(s_name)
