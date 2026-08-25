@@ -1040,6 +1040,21 @@ class RelicLCAClassifier:
         self._taxon_damage_min_reads         = int(d.get("taxon_damage_min_reads", 5))
         self._taxon_damage_min_posterior     = float(d.get("taxon_damage_min_posterior", 0.80))
         self._taxon_damage_max_log_lr        = float(d.get("taxon_damage_max_log_lr", 2.0))
+        # Consensus-based damage dampening [experimental, off by default] -- Fork 1
+        # investigation (2026-08). _damage_adjusted_bitscore() credits every terminal
+        # C->T(5')/G->A(3') mismatch uniformly, regardless of whether that read
+        # position actually distinguishes the hit from its competing candidates. On a
+        # crowded congener panel, a real deamination event at a position the whole
+        # genus shares looks like "damage" against several sister references at once,
+        # manufacturing bitscore ties specifically where the panel is already dense
+        # (confirmed root mechanism, see project memory). When True, a terminal
+        # mismatch is only credited if at least one OTHER passed hit for the same read
+        # covers that exact read position with a DIFFERENT reference base (i.e. the
+        # position actually discriminates); if no other hit covers the position at
+        # all, it is still credited (absence of counter-evidence must not suppress --
+        # this is what keeps commit 1a875ad's regression scenario intact, see
+        # test_consensus_damage_dampening_preserves_1a875ad_scenario).
+        self._consensus_damage_dampening = bool(d.get("consensus_damage_dampening", False))
         # Per-sample, per-EM-iteration stash of estimated taxon damage rates, set by
         # classify_groups_with_em and read by _base_score/_taxon_damage_log_lr. Always
         # None outside an active EM re-classification loop -- see the finally block
@@ -1398,6 +1413,67 @@ class RelicLCAClassifier:
             return h.bitscore
         return h.bitscore + n_damage * self._damage_bitscore_correction
 
+    @staticmethod
+    def _consensus_qpos_refbase_map(h: "Hit") -> Dict[int, str]:
+        """Map absolute 1-indexed query (read) position -> reference base for one
+        hit's own alignment. Empty dict if no usable alignment strings. All hits for
+        one physical read align the SAME query, so qstart/qseq/sseq are directly
+        comparable across hits in this query-coordinate frame without any subject/
+        genome-coordinate translation."""
+        if not h.qseq or not h.sseq or len(h.qseq) != len(h.sseq):
+            return {}
+        q = h.qseq.upper()
+        s = h.sseq.upper()
+        qpos = h.qstart if h.qstart is not None else 1
+        mapping: Dict[int, str] = {}
+        for qi, si in zip(q, s):
+            if qi != '-':
+                if si != '-':
+                    mapping[qpos] = si
+                qpos += 1
+        return mapping
+
+    def _consensus_damage_adjusted_bitscore(self, h: Hit, pool: List[Hit]) -> float:
+        """Consensus-aware variant of _damage_adjusted_bitscore(): a terminal C->T(5')/
+        G->A(3') mismatch is credited only if it is discriminating -- i.e. at least one
+        OTHER hit in *pool* (same read's candidate set) covers that exact read position
+        with a DIFFERENT reference base. A position no other hit covers at all is still
+        credited (no counter-evidence must not suppress). *pool* must contain only hits
+        for the same physical read; the caller (_candidate_hits) guarantees this since
+        it only ever calls this within one read's own hit list."""
+        if not h.qseq or not h.sseq or len(h.qseq) != len(h.sseq):
+            return h.bitscore
+        q = h.qseq.upper()
+        s = h.sseq.upper()
+        n_term = self._damage_n_term
+        qpos = h.qstart if h.qstart is not None else 1
+        own_pairs: List[Tuple[int, str, str]] = []
+        for qi, si in zip(q, s):
+            if qi != '-':
+                own_pairs.append((qpos, qi, si))
+                qpos += 1
+        if not own_pairs:
+            return h.bitscore
+
+        other_maps = [self._consensus_qpos_refbase_map(o) for o in pool if o is not h]
+
+        def _is_discriminating(qpos_i: int, own_refbase: str) -> bool:
+            covering = [m[qpos_i] for m in other_maps if qpos_i in m]
+            if not covering:
+                return True
+            return any(rb != own_refbase for rb in covering)
+
+        n_damage = 0
+        for qpos_i, qi, si in own_pairs[:n_term]:
+            if si == 'C' and qi == 'T' and _is_discriminating(qpos_i, si):
+                n_damage += 1
+        for qpos_i, qi, si in own_pairs[-n_term:]:
+            if si == 'G' and qi == 'A' and _is_discriminating(qpos_i, si):
+                n_damage += 1
+        if n_damage == 0:
+            return h.bitscore
+        return h.bitscore + n_damage * self._damage_bitscore_correction
+
     def _terminal_ct_counts(self, h: Hit) -> Tuple[int, int]:
         """Return (C→T mismatch count, reference-C count) in the 5' terminal window.
 
@@ -1649,7 +1725,10 @@ class RelicLCAClassifier:
             # whose raw bitscore is suppressed only by terminal C→T/G→A damage
             # mismatches are not excluded from the candidate set.  The adjusted score
             # is used for filtering only; downstream scoring still uses raw bitscore.
-            rank_score = {id(h): self._damage_adjusted_bitscore(h) for h in passed}
+            if self._consensus_damage_dampening:
+                rank_score = {id(h): self._consensus_damage_adjusted_bitscore(h, passed) for h in passed}
+            else:
+                rank_score = {id(h): self._damage_adjusted_bitscore(h) for h in passed}
             max_bits = max(rank_score.values())
             threshold = max_bits * self._top_bitscore_frac
             candidates = [h for h in passed if rank_score[id(h)] >= threshold]

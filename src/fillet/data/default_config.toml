@@ -190,6 +190,17 @@ taxon_damage_min_posterior = 0.80
 # act as a bounded nudge, never dominate the other scoring factors.
 taxon_damage_max_log_lr = 2.0
 
+# Consensus-based damage dampening [experimental, off by default] -- Fork 1
+# investigation. On a crowded same-genus reference panel, a real terminal deamination
+# event at a position the whole genus shares looks like "damage" against every
+# sister reference at once, manufacturing bitscore ties specifically where the panel
+# is already dense. When true, a terminal C→T(5')/G→A(3') mismatch only counts toward
+# a hit's damage-adjusted bitscore if >=1 other candidate hit for the same read
+# covers that exact read position with a DIFFERENT reference base (i.e. the position
+# actually discriminates); a position no other hit covers at all is still credited.
+# false = bit-identical to today's behavior (_damage_adjusted_bitscore unchanged).
+consensus_damage_dampening = false
+
 [viewer]
 # Maximum retained alignment rows per read in the HTML/JSON evidence panel.
 max_alignment_hits_per_read = 80

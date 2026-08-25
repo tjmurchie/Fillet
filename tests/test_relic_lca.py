@@ -2366,6 +2366,169 @@ def test_genus_soft_cap_tiebreak_uses_damage_adjusted_score_for_ancient_reads():
     assert "200" in taxids
 
 
+# ---------------------------------------------------------------------------
+# Consensus-based damage dampening (Fork 1, experimental, off by default)
+# ---------------------------------------------------------------------------
+
+def test_consensus_damage_dampening_off_by_default():
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    clf = SmartLCAClassifier(tax, cfg)
+    assert clf._consensus_damage_dampening is False
+
+
+def test_consensus_damage_dampening_preserves_1a875ad_scenario():
+    """Literal 1a875ad regression scenario, re-run through the consensus-aware
+    scorer with the mechanism explicitly enabled: the undamaged sister Y carries
+    no qseq/sseq (exactly as in the real 1a875ad test), so it contributes zero
+    counter-evidence -- X must still get full credit and survive, same as today's
+    default behavior. This is the guarantee that must never regress."""
+    from fillet.taxonomy import Taxonomy, Taxon
+
+    taxa = {
+        "1":   Taxon(taxid="1",   parent="1",  rank="root",    name="root"),
+        "10":  Taxon(taxid="10",  parent="1",  rank="genus",   name="Genus"),
+        "100": Taxon(taxid="100", parent="10", rank="species", name="SpeciesX_true_source"),
+        "200": Taxon(taxid="200", parent="10", rank="species", name="SpeciesY_undamaged_sister"),
+    }
+    taxonomy = Taxonomy(taxa=taxa, root_taxid="1")
+    cfg = {"damage": {"consensus_damage_dampening": True}}
+    clf = SmartLCAClassifier(taxonomy, cfg)
+
+    qseq_x = "TTACGTACGTACGTACGTACGTACGTACGT"
+    sseq_x = "CCACGTACGTACGTACGTACGTACGTACGT"
+    hit_x = _make_damaged_hit("100", 65.0, qseq_x, sseq_x)
+    hit_y = _make_hit("200", 100.0)  # no qseq/sseq, exactly as 1a875ad's own test
+
+    adjusted = clf._consensus_damage_adjusted_bitscore(hit_x, [hit_x, hit_y])
+    assert adjusted == 81.0, "Y has no alignment data -> no counter-evidence -> X must still get full credit"
+
+    candidates = clf._candidate_hits([hit_x, hit_y], is_ancient=True)
+    taxids = {h.taxid for h in candidates}
+    assert "100" in taxids, "consensus dampening must not resurrect the 1a875ad regression"
+    assert "200" in taxids
+
+
+def test_consensus_damage_dampening_suppresses_nondiscriminating_congener_position():
+    """A same-genus congener Y2 that DOES have real alignment data, and agrees with
+    X's own reference base at X's damage position (i.e. the position is conserved
+    across the genus, not diagnostic) -- that position must NOT be credited, since a
+    read landing there can't tell X and Y2 apart at that site."""
+    from fillet.taxonomy import Taxonomy, Taxon
+
+    taxa = {
+        "1":   Taxon(taxid="1",   parent="1",  rank="root",    name="root"),
+        "10":  Taxon(taxid="10",  parent="1",  rank="genus",   name="Genus"),
+        "100": Taxon(taxid="100", parent="10", rank="species", name="SpeciesX"),
+        "201": Taxon(taxid="201", parent="10", rank="species", name="SpeciesY2_conserved_position"),
+    }
+    taxonomy = Taxonomy(taxa=taxa, root_taxid="1")
+    cfg = {"damage": {"consensus_damage_dampening": True}}
+    clf = SmartLCAClassifier(taxonomy, cfg)
+
+    qseq_x = "TTACGTACGTACGTACGTACGTACGTACGT"
+    sseq_x = "CCACGTACGTACGTACGTACGTACGTACGT"  # 2 C->T at positions 1,2
+    hit_x = _make_damaged_hit("100", 65.0, qseq_x, sseq_x)
+    # Y2: position 1 ref is ALSO 'C' (agrees with X -> not diagnostic), position 2
+    # ref is 'A' (disagrees with X's 'C' -> still diagnostic).
+    hit_y2 = _make_damaged_hit(
+        "201", 95.0,
+        "TAACGTACGTACGTACGTACGTACGTACGT",
+        "CAACGTACGTACGTACGTACGTACGTACGT",
+    )
+
+    assert clf._consensus_damage_adjusted_bitscore(hit_x, [hit_x, hit_y2]) == 65.0 + 1 * 8.0, (
+        "only the diagnostic position (2) should be credited -- the conserved "
+        "position (1) is shared with Y2 and must not count toward the rescue"
+    )
+    # Contrast with today's default (non-consensus) behavior: both positions credited.
+    assert clf._damage_adjusted_bitscore(hit_x) == 65.0 + 2 * 8.0
+
+
+def test_consensus_damage_dampening_credits_fully_diagnostic_position():
+    """A same-genus congener Y3 whose reference genuinely DIFFERS from X's at the
+    damage position (i.e. the position discriminates X from Y3) -- full credit,
+    same as today's default, since this position isn't a crowding artifact."""
+    from fillet.taxonomy import Taxonomy, Taxon
+
+    taxa = {
+        "1":   Taxon(taxid="1",   parent="1",  rank="root",    name="root"),
+        "10":  Taxon(taxid="10",  parent="1",  rank="genus",   name="Genus"),
+        "100": Taxon(taxid="100", parent="10", rank="species", name="SpeciesX"),
+        "202": Taxon(taxid="202", parent="10", rank="species", name="SpeciesY3_diagnostic"),
+    }
+    taxonomy = Taxonomy(taxa=taxa, root_taxid="1")
+    cfg = {"damage": {"consensus_damage_dampening": True}}
+    clf = SmartLCAClassifier(taxonomy, cfg)
+
+    qseq_x = "TTACGTACGTACGTACGTACGTACGTACGT"
+    sseq_x = "CCACGTACGTACGTACGTACGTACGTACGT"
+    hit_x = _make_damaged_hit("100", 65.0, qseq_x, sseq_x)
+    # Y3 matches the read natively at position 1 (ref 'T', not 'C') -- genuinely
+    # discriminates X from Y3 at that site.
+    hit_y3 = _make_damaged_hit(
+        "202", 95.0, qseq_x,
+        "TTACGTACGTACGTACGTACGTACGTACGT",
+    )
+
+    adjusted = clf._consensus_damage_adjusted_bitscore(hit_x, [hit_x, hit_y3])
+    assert adjusted == 65.0 + 2 * 8.0, "fully diagnostic position must still be credited in full"
+
+
+def test_consensus_damage_dampening_changes_candidate_set_vs_default_off():
+    """End-to-end at _candidate_hits() level: a 3-way congener panel where X's only
+    terminal damage position is conserved across BOTH same-genus sisters (a crowding
+    artifact, not real discriminating signal). With the mechanism off (today's
+    default), X's damage-adjusted score clears the top-level threshold and the
+    dense genus panel manufactures a tie. With it on, that position isn't credited,
+    so X's rank_score drops back toward its raw (suppressed) bitscore -- directly
+    demonstrating the congener-widening effect this mechanism targets."""
+    from fillet.taxonomy import Taxonomy, Taxon
+
+    taxa = {
+        "1":   Taxon(taxid="1",   parent="1",  rank="root",    name="root"),
+        "10":  Taxon(taxid="10",  parent="1",  rank="genus",   name="Genus"),
+        "100": Taxon(taxid="100", parent="10", rank="species", name="SpeciesX"),
+        "201": Taxon(taxid="201", parent="10", rank="species", name="SpeciesSister1"),
+        "202": Taxon(taxid="202", parent="10", rank="species", name="SpeciesSister2"),
+    }
+    taxonomy = Taxonomy(taxa=taxa, root_taxid="1")
+
+    # X: single 5' C->T mismatch at position 1, raw bitscore chosen so that only the
+    # damage-adjusted score (not raw) clears an 0.80 top-level threshold set by the
+    # genus sisters' own (higher, undamaged) bitscore.
+    qseq_x = "TACGTACGTACGTACGTACGTACGTACGTA"
+    sseq_x = "CACGTACGTACGTACGTACGTACGTACGTA"  # 1 C->T at position 1
+    hit_x = _make_damaged_hit("100", 78.0, qseq_x, sseq_x)  # +1*8 = 86 if credited
+    # Both sisters agree with X's own reference ('C') at position 1 -- conserved,
+    # non-diagnostic -- and otherwise score higher (undamaged, natural match).
+    sister_qs = "CACGTACGTACGTACGTACGTACGTACGTA"
+    hit_y1 = _make_damaged_hit("201", 100.0, sister_qs, sister_qs)
+    hit_y2 = _make_damaged_hit("202", 100.0, sister_qs, sister_qs)
+
+    hits = [hit_x, hit_y1, hit_y2]
+
+    cfg_off = {"hit_filters": {"top_bitscore_fraction": 0.85}}
+    clf_off = SmartLCAClassifier(taxonomy, cfg_off)
+    cand_off = {h.taxid for h in clf_off._candidate_hits(hits, is_ancient=True)}
+
+    cfg_on = {"hit_filters": {"top_bitscore_fraction": 0.85},
+              "damage": {"consensus_damage_dampening": True}}
+    clf_on = SmartLCAClassifier(taxonomy, cfg_on)
+    cand_on = {h.taxid for h in clf_on._candidate_hits(hits, is_ancient=True)}
+
+    # Default (off): X's damage-adjusted score is 86 (>= 100*0.85=85) -> included.
+    assert "100" in cand_off, "sanity check: today's default should include X via damage adjustment"
+    # Consensus dampening (on): the position is non-diagnostic (both sisters agree
+    # with X's own reference there), so X's score stays at raw 78 (< 85) -> excluded
+    # from the top-level candidate set, no longer manufacturing a false tie.
+    assert "100" not in cand_on, (
+        "consensus dampening should have suppressed the non-diagnostic damage "
+        "credit, removing the manufactured tie in this crowded congener panel"
+    )
+
+
 def test_classify_read_ancient_damage_fixes_wrong_tribe_assignment():
     """With damage_mode='ancient', a read that would be wrongly assigned to a competing
     same-family taxon (Tamias scenario) is instead assigned to the correct clade when the
