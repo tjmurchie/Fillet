@@ -30,7 +30,10 @@ from .io import (
 from .relic_lca import RelicLCAClassifier, ReadAssignment, TaxonSummary, assignments_to_rows, summaries_to_rows, summarize_assignments
 from .taxonomy import Taxonomy
 from .viewer import build_viewer_payload, write_viewer_html, write_viewer_json
-from .viewer_sqlite import write_viewer_sqlite, serve_viewer, write_plausibility_audit
+from .viewer_sqlite import (
+    write_viewer_sqlite, serve_viewer, write_plausibility_audit,
+    _nodes_dmp_mtime_iso, taxonomy_age_warning_for_date,
+)
 from .report import write_metamerge_tables, write_megan_wide, write_holi_compat, write_read2tax, write_krona_like
 
 
@@ -2236,6 +2239,11 @@ def _sample_roles(sheet: Dict[str, Dict[str, str]]) -> Dict[str, str]:
 
 
 def _load_tax(args: argparse.Namespace) -> Taxonomy:
+    nodes_path = getattr(args, "nodes", None)
+    if nodes_path:
+        warning = taxonomy_age_warning_for_date(_nodes_dmp_mtime_iso(nodes_path))
+        if warning:
+            print(f"[Fillet] WARNING: {warning} (path: {nodes_path})")
     return Taxonomy.from_paths(nodes=args.nodes, names=args.names, taxonomy_tsv=args.taxonomy_tsv, root_taxid=args.root_taxid)
 
 

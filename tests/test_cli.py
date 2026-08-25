@@ -14,7 +14,10 @@ import argparse
 
 import pytest
 
-from fillet.cli import build_parser, _resolve_uniweight_for_classify, _progress_groups
+import os
+import time
+
+from fillet.cli import build_parser, _resolve_uniweight_for_classify, _progress_groups, _load_tax
 
 
 def _parse(argv):
@@ -264,6 +267,53 @@ class TestBatchMetagenomeAcceptsTaxonomyTsv:
         assert captured["taxonomy_tsv"] == "tax.tsv"
         assert captured["root_taxid"] == "131567"
         assert captured["nodes_path"] is None
+
+
+class TestLoadTaxWarnsOnStaleNodesDmp:
+    """Found 2026-08-24: every completed Phase 13 region + LBL-1p-Shg-current used a
+    ~1-year-stale taxonomy dump because a launch script hardcoded a stale path -- the
+    mismatch was only ever surfaced later, at GUI-open time, via ViewerDB.taxonomy_age_warning().
+    _load_tax() now checks nodes.dmp's own mtime at launch time (the same threshold/wording,
+    via taxonomy_age_warning_for_date()), so a stale --nodes path is visible immediately in the
+    run's own console output instead of silently propagating through a multi-day batch."""
+
+    @staticmethod
+    def _write_minimal_dmp_pair(tmp_path, mtime=None):
+        nodes = tmp_path / "nodes.dmp"
+        names = tmp_path / "names.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        names.write_text("1\t|\troot\t|\t\t|\tscientific name\t|\n")
+        if mtime is not None:
+            os.utime(nodes, (mtime, mtime))
+        return nodes, names
+
+    def _namespace(self, nodes, names):
+        return argparse.Namespace(
+            nodes=str(nodes), names=str(names), taxonomy_tsv=None, root_taxid="1",
+        )
+
+    def test_stale_nodes_dmp_prints_warning(self, tmp_path, capsys):
+        stale_mtime = time.time() - 200 * 86400  # 200 days old, over the 180-day threshold
+        nodes, names = self._write_minimal_dmp_pair(tmp_path, mtime=stale_mtime)
+        _load_tax(self._namespace(nodes, names))
+        out = capsys.readouterr().out
+        assert "[Fillet] WARNING" in out
+        assert "months old" in out
+        assert str(nodes) in out
+
+    def test_fresh_nodes_dmp_prints_no_warning(self, tmp_path, capsys):
+        nodes, names = self._write_minimal_dmp_pair(tmp_path, mtime=time.time())
+        _load_tax(self._namespace(nodes, names))
+        out = capsys.readouterr().out
+        assert "[Fillet] WARNING" not in out
+
+    def test_taxonomy_tsv_path_is_not_checked_for_age(self, tmp_path, capsys):
+        tsv = tmp_path / "tax.tsv"
+        tsv.write_text("taxid\tparent_taxid\trank\tname\n1\t1\tno rank\troot\n")
+        ns = argparse.Namespace(nodes=None, names=None, taxonomy_tsv=str(tsv), root_taxid="1")
+        _load_tax(ns)
+        out = capsys.readouterr().out
+        assert "[Fillet] WARNING" not in out
 
 
 class TestResolveUniweightForClassify:

@@ -74,6 +74,27 @@ def _nodes_dmp_mtime_iso(nodes_dmp_path: Optional[str | Path]) -> Optional[str]:
         return None
 
 
+def taxonomy_age_warning_for_date(nodes_date: Optional[str], warn_after_days: int = 180) -> Optional[str]:
+    """Shared by ViewerDB.taxonomy_age_warning() (GUI, checks a stored .fillet
+    meta date) and the CLI's own launch-time freshness check (checks a live
+    nodes.dmp path via _nodes_dmp_mtime_iso) -- one wording/threshold so a
+    build-time warning and the GUI's open-time warning never disagree."""
+    if not nodes_date:
+        return None
+    try:
+        dt = datetime.datetime.strptime(nodes_date, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    age_days = (datetime.date.today() - dt).days
+    if age_days >= warn_after_days:
+        months = age_days // 30
+        return (
+            f"Taxonomy database is {months} months old (nodes.dmp from {nodes_date}). "
+            "Consider running `fillet update-taxonomy` to download a fresh NCBI taxonomy."
+        )
+    return None
+
+
 # ── zip-container helpers ─────────────────────────────────────────────────────
 # A .fillet file may be either:
 #   1. A raw SQLite file (legacy / default for v0.x)
@@ -1522,20 +1543,7 @@ class ViewerDB:
     def taxonomy_age_warning(self, warn_after_days: int = 180) -> Optional[str]:
         """Return a warning string if the stored taxonomy is older than warn_after_days, else None."""
         nodes_date = self.meta().get("nodes_dmp_date")
-        if not nodes_date:
-            return None
-        try:
-            dt = datetime.datetime.strptime(nodes_date, "%Y-%m-%d").date()
-        except ValueError:
-            return None
-        age_days = (datetime.date.today() - dt).days
-        if age_days >= warn_after_days:
-            months = age_days // 30
-            return (
-                f"Taxonomy database is {months} months old (nodes.dmp from {nodes_date}). "
-                "Consider running `fillet update-taxonomy` to download a fresh NCBI taxonomy."
-            )
-        return None
+        return taxonomy_age_warning_for_date(nodes_date, warn_after_days=warn_after_days)
 
     def children_map(self) -> Dict[str, List[str]]:
         if self._children_cache is not None:
