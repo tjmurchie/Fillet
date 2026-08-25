@@ -911,7 +911,8 @@ Example:
     )
     met_clf.add_argument(
         "--ref-mode", default="full", dest="ref_mode",
-        choices=["full", "organelles-markers", "organelles-only", "organelles-nuclear"],
+        choices=["full", "organelles-markers", "organelles-only", "organelles-nuclear",
+                 "organelles-nuclear-no-plant-mito"],
         help=(
             "Two-pass tier-sorted reference selection mode [default: full]. "
             "Sequences are classified into priority tiers before extraction: "
@@ -924,6 +925,9 @@ Example:
             "organelles-nuclear: like organelles-markers but adds nuclear_chrom_cap=1 "
             "with max 15 Mb — admits complete bacterial/archaeal genomes while blocking "
             "large eukaryote chromosomes. "
+            "organelles-nuclear-no-plant-mito: identical to organelles-nuclear except "
+            "plant mitochondrial references are excluded (plant chloroplast references "
+            "are unaffected; other kingdoms are unaffected). "
             "Scaffold/unplaced contigs are excluded in all modes. "
             "'full': all tiers with per-type sub-caps (best for complex samples). "
             "'organelles-markers': organelle genomes + barcode markers only "
@@ -1104,7 +1108,8 @@ Example:
     )
     bmet.add_argument(
         "--ref-mode", default="full", dest="ref_mode",
-        choices=["full", "organelles-markers", "organelles-only", "organelles-nuclear"],
+        choices=["full", "organelles-markers", "organelles-only", "organelles-nuclear",
+                 "organelles-nuclear-no-plant-mito"],
         help="Two-pass tier-sorted reference selection mode [default: full]. See 'fillet metagenome --help'.",
     )
     bmet.add_argument(
@@ -2050,7 +2055,8 @@ Example run:
 
     bt_db.add_argument(
         "--ref-mode", default="full", dest="ref_mode",
-        choices=["full", "organelles-markers", "organelles-only", "organelles-nuclear"],
+        choices=["full", "organelles-markers", "organelles-only", "organelles-nuclear",
+                 "organelles-nuclear-no-plant-mito"],
         help="Two-pass tier-sorted reference selection mode [default: full]. See 'fillet metagenome --help'.",
     )
 

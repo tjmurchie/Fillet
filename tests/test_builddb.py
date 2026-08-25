@@ -2127,6 +2127,24 @@ class TestSelectAccessionsByTier:
         selected = select_accessions_by_tier([rec], config)
         assert selected == ["NC_000001.1"]
 
+    def test_exclude_plant_mito_drops_mito_keeps_plastid_end_to_end(self):
+        """2026-08-24: the organelles-nuclear-no-plant-mito preset, resolved
+        through get_kingdom_ref_config for a plant taxon, must actually drop
+        mitochondrial accessions at selection time (not just in the raw
+        config numbers) while still selecting a real chloroplast accession
+        for the same taxon."""
+        config = get_kingdom_ref_config(
+            "plants", _REF_MODES["organelles-nuclear-no-plant-mito"]
+        )
+        mito_rec = self._make_rec(
+            "NC_000004.1", 400_000, "Some species mitochondrion, complete genome"
+        )
+        plastid_rec = self._make_rec(
+            "NC_000005.1", 150_000, "Some species chloroplast, complete genome"
+        )
+        selected = select_accessions_by_tier([mito_rec, plastid_rec], config)
+        assert selected == ["NC_000005.1"]
+
     def test_scaffold_never_selected(self):
         """Scaffold sequences (tier 8) are excluded from all modes."""
         config = _REF_MODES["full"]
@@ -2960,6 +2978,65 @@ class TestKingdomAwareRefConfig:
         base = _REF_MODES["organelles-nuclear"]
         cfg = get_kingdom_ref_config("fungi", base)
         assert 0 < cfg.organelle_max_length <= 200_000
+
+    # -- exclude_plant_mito (2026-08-24) --
+
+    def test_plant_mito_not_excluded_by_default(self):
+        """Default base config (exclude_plant_mito=False) must not change the
+        existing plants organelle_cap -- this opt-in must be a true no-op
+        unless a caller explicitly requests it."""
+        base = _REF_MODES["organelles-nuclear"]
+        assert base.exclude_plant_mito is False
+        cfg = get_kingdom_ref_config("plants", base)
+        assert cfg.organelle_cap == 2
+
+    def test_plant_mito_excluded_when_opted_in(self):
+        """exclude_plant_mito=True zeroes plants' organelle_cap (mito)."""
+        base = replace(_REF_MODES["organelles-nuclear"], exclude_plant_mito=True)
+        cfg = get_kingdom_ref_config("plants", base)
+        assert cfg.organelle_cap == 0
+
+    def test_plant_plastid_unaffected_by_mito_exclusion(self):
+        """exclude_plant_mito must not touch plastid_cap -- chloroplast
+        selection is a deliberately separate channel."""
+        base = replace(_REF_MODES["organelles-nuclear"], exclude_plant_mito=True)
+        cfg = get_kingdom_ref_config("plants", base)
+        assert cfg.plastid_cap == 3
+
+    def test_plant_nuclear_exclusion_unaffected_by_mito_exclusion(self):
+        """exclude_plant_mito must not change the pre-existing
+        nuclear_chrom_cap=0 plant rule."""
+        base = replace(_REF_MODES["organelles-nuclear"], exclude_plant_mito=True)
+        cfg = get_kingdom_ref_config("plants", base)
+        assert cfg.nuclear_chrom_cap == 0
+
+    def test_animal_config_ignores_exclude_plant_mito(self):
+        """exclude_plant_mito is read only by the "plants" branch -- setting
+        it on the base config must not affect any other kingdom."""
+        base_off = _REF_MODES["organelles-nuclear"]
+        base_on = replace(base_off, exclude_plant_mito=True)
+        assert get_kingdom_ref_config("animals", base_on).organelle_cap == \
+            get_kingdom_ref_config("animals", base_off).organelle_cap
+
+    def test_organelles_nuclear_no_plant_mito_preset_registered(self):
+        """New ref_mode preset exists and matches organelles-nuclear except
+        for the one flag it exists to flip."""
+        on = _REF_MODES["organelles-nuclear-no-plant-mito"]
+        off = _REF_MODES["organelles-nuclear"]
+        assert on.exclude_plant_mito is True
+        assert off.exclude_plant_mito is False
+        for field in ("organelle_cap", "nuclear_chrom_cap", "refseq_transcript_cap",
+                      "barcode_cap", "genbank_long_cap", "predicted_cap",
+                      "nuclear_chrom_max_length"):
+            assert getattr(on, field) == getattr(off, field), field
+
+    def test_organelles_nuclear_no_plant_mito_preset_excludes_plant_mito_end_to_end(self):
+        """The new preset, resolved through get_kingdom_ref_config for a plant
+        taxon, actually zeroes organelle_cap (not just the raw preset field)."""
+        preset = _REF_MODES["organelles-nuclear-no-plant-mito"]
+        cfg = get_kingdom_ref_config("plants", preset)
+        assert cfg.organelle_cap == 0
+        assert cfg.plastid_cap == 3
 
     # -- build_taxon_kingdom_map --
 

@@ -1187,6 +1187,13 @@ class RefModeConfig:
     # applied. Only affects "mito_partial"; the exact "mito" (true "complete
     # genome") subtype is unaffected regardless of length.
     mito_partial_min_length: int = 0
+    # Opt-in, default-off: when True, get_kingdom_ref_config()'s "plants" branch
+    # zeroes out organelle_cap (mito) for plant taxa while leaving plastid_cap
+    # untouched -- see that branch's own comment for why chloroplast/plastid
+    # selection is unaffected. Read only by the "plants" kingdom branch; every
+    # other kingdom ignores this field, so setting it has no effect on
+    # animal/fungi/bacteria/etc. reference selection.
+    exclude_plant_mito: bool = False
 
 
 _REF_MODES: Dict[str, "RefModeConfig"] = {
@@ -1303,6 +1310,24 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         genbank_long_cap=5,
         predicted_cap=0,
         nuclear_chrom_max_length=15_000_000,
+    ),
+    # Identical to "organelles-nuclear" for every kingdom except plants: the
+    # "plants" branch of get_kingdom_ref_config() reads this preset's
+    # exclude_plant_mito=True and drops plant mitochondrial references
+    # (organelle_cap 2->0) while leaving plant chloroplast/plastid selection
+    # (plastid_cap=3) untouched. Every other kingdom (animals, fungi,
+    # bacteria, etc.) is unaffected -- exclude_plant_mito only has an effect
+    # inside that one branch.
+    "organelles-nuclear-no-plant-mito": RefModeConfig(
+        name="organelles-nuclear-no-plant-mito",
+        organelle_cap=3,
+        nuclear_chrom_cap=1,
+        refseq_transcript_cap=0,
+        barcode_cap=10,
+        genbank_long_cap=5,
+        predicted_cap=0,
+        nuclear_chrom_max_length=15_000_000,
+        exclude_plant_mito=True,
     ),
 }
 
@@ -5113,8 +5138,14 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
         # on clearly anomalous sequences.
         return RefModeConfig(
             name="kingdom-plants",
-            organelle_cap=2,          # mt genomes (plant mt: 200 kb – 2 Mb)
-            plastid_cap=3,            # cp genomes (~120-160 kb); separate cap
+            # exclude_plant_mito: real plant shotgun mito signal is small and
+            # ambiguous relative to nuclear/bacterial background on the one
+            # real sample checked so far (LBL-1p-Shg-current, 2026-08-24) --
+            # off by default (organelle_cap=2 unchanged) so this is a no-op
+            # unless a caller explicitly opts in via the
+            # "organelles-nuclear-no-plant-mito" ref_mode preset.
+            organelle_cap=(0 if base_config.exclude_plant_mito else 2),  # mt genomes (plant mt: 200 kb – 2 Mb)
+            plastid_cap=3,            # cp genomes (~120-160 kb); separate cap -- NEVER zeroed by exclude_plant_mito
             nuclear_chrom_cap=0,      # HARD EXCLUDE nuclear chromosomes
             refseq_transcript_cap=0,
             barcode_cap=5,            # rbcL, matK, trnH-psbA, ITS1/ITS2
