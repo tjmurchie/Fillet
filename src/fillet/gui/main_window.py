@@ -41,36 +41,64 @@ C_RED     = QColor("#e03838")   # logo red (Amanita mushroom cap)
 C_PURPLE  = QColor("#20c0b0")   # logo teal (right DNA strand / teal fish)
 
 # --simulation "colour by simulation truth" mode -- a dedicated palette, not
-# reusing the logo colours above (a fresh palette, not tied to the existing
-# tier system). Ordered best-to-worst; TP_exact/TP_conservative/
-# pTP/near_TP are all "good" (green family, near_TP a distinct lime/yellow-green
-# so it doesn't read as identical to a real ancestor call), TN is a separate
-# "good, but a different kind of good" grey-green, unclassified reuses the
-# existing C_DIM ("no evidence" grey) since it means the same thing here.
-SIM_TP_EXACT       = QColor("#2ecc71")   # bright green -- exact species match
-# A slightly less saturated green than TP_EXACT but still clearly "the bright
-# TP-family green" -- basically treated as an exact TP but kept as its own
-# category: true taxon is below species rank (subspecies/strain), call
-# correctly stops at the parent species; distinct from PTP's darker,
-# more muted green (a genuinely coarser/worse ancestor call).
-SIM_TP_CONSERVATIVE = QColor("#5fd48a")
-SIM_PTP          = QColor("#4a7a5a")   # desaturated/darker green -- correct ancestor call
-SIM_NEAR_TP      = QColor("#a8c93a")   # lime/yellow-green -- right genus, wrong species
-SIM_FP_MODERATE  = QColor("#f39c12")   # orange -- off-lineage, same order/class
-SIM_FP_SEVERE    = QColor("#e74c3c")   # red -- genuinely wrong (different phylum/kingdom)
-# Call-specificity sub-split of FP_moderate/FP_severe (fp_specificity(), 2026-08-18): does the
-# CALL ITSELF make a concrete organism claim (species/genus-rank) or a vague one (family-rank-
-# or-broader)? Only the former carries real ecological-interpretation risk -- an ancestral call
-# is mild regardless of how far off it is, since no one could misread it as a specific organism.
-# Yellow family = ancestral (mild); orange/red = species (the real severity signal). Consumers
-# that want this finer breakdown (simulation_explorer.py's Scorecard) key off these directly --
-# _SIM_CATEGORY_COLORS below stays keyed by real SimCategory values only (used by tree-node
-# coloring, which has no per-node specificity split), so these are NOT added to that dict.
-SIM_FP_MODERATE_ANCESTRAL = QColor("#ffe066")
-SIM_FP_SEVERE_ANCESTRAL   = QColor("#e8c547")
-SIM_FP_MODERATE_SPECIES   = QColor("#f39c12")
-SIM_FP_SEVERE_SPECIES     = QColor("#c0392b")
-SIM_TN           = QColor("#8a9e8a")   # grey-green/sage -- correctly-recognized PCR duplicate
+# reusing the logo colours above. Computed (not hand-picked) via the dataviz
+# skill's categorical-color method: OKLCH lightness/chroma bands, then
+# validated for CVD (protan/deutan) and normal-vision separation against this
+# app's real tree-canvas surface (C_BG "#0d1220"), all-pairs, using a Python
+# port of the skill's validator (no node runtime available here). Full report
+# logged in project_pending_decisions.md item 24.
+#
+# The prior palette had a real, undocumented collision: SIM_FP_MODERATE_ANCESTRAL
+# (#ffe066) and SIM_FP_SEVERE_ANCESTRAL (#e8c547) were both yellow, sitting right
+# next to SIM_NEAR_TP's yellow-green (#a8c93a) -- exactly the "too similar to tell
+# apart" complaint. This palette re-derives every slot from scratch instead of
+# patching individual hexes.
+#
+# Six macro families, each validated all-pairs on the real dark surface:
+#   green (TP_exact/TP_conservative/pTP, one hue, ordinal light->dark: pTP is
+#     the darkest/most desaturated step, matching "pTP is a darker, more
+#     muted ancestor call" -- TP_exact/TP_conservative are lighter,
+#     more saturated steps of the SAME hue, not a hue change)
+#   near_TP: its own yellow-green hue, distinct from both the TP-green and the
+#     FP-orange families. Note: near_TP cannot clear the full CVD/normal-vision
+#     floor against BOTH its green and orange neighbors simultaneously -- it sits
+#     mathematically between them by semantic necessity (right genus, wrong
+#     species -- literally "between good and off-lineage"), so a color exactly
+#     between two well-separated hues is bounded in how far it can sit from
+#     either. Documented tradeoff, not an oversight; mitigated by the same
+#     secondary encoding (legend, hover tooltips, node labels) the skill
+#     requires for its own floor-band pairs.
+#   FP_moderate (orange) / FP_severe (red), each split ordinal light->dark into
+#     ancestral (lighter/less saturated -- a vaguer wrong call) vs species
+#     (darker/more saturated -- a concrete wrong-organism claim, the real
+#     severity signal)
+#   TN: a blue-violet, deliberately OUTSIDE the green-yellow-orange-red
+#     spectrum entirely (an earlier grey-green candidate collided with the
+#     green family on exactly the same axis the original palette already
+#     got wrong) -- reads as "a different kind of good," never confusable
+#     with the correctness gradient.
+#   unclassified: unchanged, reuses the existing C_DIM ("no evidence" grey) --
+#     deliberately exempt from the chroma-floor check like a status/structural
+#     color, not a real categorical competitor for hue-identity space.
+SIM_TP_EXACT         = QColor("#36af88")   # brightest/most saturated green -- exact species match
+SIM_TP_CONSERVATIVE  = QColor("#1f936d")   # mid green -- true taxon below species, call stops at parent species
+SIM_PTP              = QColor("#097250")   # darkest/most desaturated green -- correct ancestor call
+SIM_NEAR_TP          = QColor("#6baa08")   # distinct yellow-green hue -- right genus, wrong species
+SIM_FP_MODERATE      = QColor("#a86e00")   # orange -- off-lineage, same order/class (alias of _SPECIES below)
+SIM_FP_SEVERE        = QColor("#b40005")   # red -- genuinely wrong, different phylum/kingdom (alias of _SPECIES below)
+# Call-specificity sub-split of FP_moderate/FP_severe (fp_specificity()): does the
+# CALL ITSELF make a concrete organism claim (species-rank) or a vague one
+# (ancestor-rank)? Species = darker/more saturated step of the same hue as its
+# parent category (the real severity signal); ancestral = lighter/less
+# saturated step (milder -- no one could misread a vague ancestor call as a
+# specific organism). Both consumers of this split (simulation_explorer.py's
+# Scorecard, and item 18 #1's tree-coloring mode via _SIM_CATEGORY_COLORS
+# below) key off these same four values now.
+SIM_FP_MODERATE_SPECIES   = QColor("#a86e00")
+SIM_FP_MODERATE_ANCESTRAL = QColor("#cba55b")
+SIM_FP_SEVERE_SPECIES     = QColor("#b40005")
+SIM_FP_SEVERE_ANCESTRAL   = QColor("#dc6366")
+SIM_TN           = QColor("#4c53a8")   # blue-violet -- correctly-recognized PCR duplicate, deliberately outside the TP/FP hue spectrum
 SIM_UNCLASSIFIED = C_DIM               # no call reached this read at all
 
 _SIM_CATEGORY_COLORS = {
@@ -82,6 +110,14 @@ _SIM_CATEGORY_COLORS = {
     "FP_severe": SIM_FP_SEVERE,
     "TN": SIM_TN,
     "unclassified": SIM_UNCLASSIFIED,
+    # fp_specificity variants (item 18 #1) -- looked up first by tree-node
+    # coloring when a node has a dominant specificity; base FP_moderate/
+    # FP_severe above stay as the fallback for nodes/older data with no
+    # specificity split available.
+    "FP_moderate_species": SIM_FP_MODERATE_SPECIES,
+    "FP_moderate_ancestral": SIM_FP_MODERATE_ANCESTRAL,
+    "FP_severe_species": SIM_FP_SEVERE_SPECIES,
+    "FP_severe_ancestral": SIM_FP_SEVERE_ANCESTRAL,
 }
 
 # Tree-panel-specific color overrides (can differ from main panel theme)

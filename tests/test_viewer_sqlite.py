@@ -688,21 +688,28 @@ class TestCoverageAllSubjectsUntruncated:
 # ── Phase D: --simulation persistence (simulation_truth/simulation_summary) ─
 
 def _sim_read_row(read_id, true_taxid, called_taxid, category="TP_exact",
-                   recall=1.0, divergence=0.0, tas=1.0):
+                   recall=1.0, divergence=0.0, tas=1.0, fp_specificity=None):
     return {
         "read_id": read_id, "true_taxid": true_taxid, "called_taxid": called_taxid,
         "category": category, "lineage_recall": recall, "lineage_divergence": divergence, "tas": tas,
+        "fp_specificity": fp_specificity,
     }
 
 
 def _sim_taxon_row(taxid, name="Species S1", n_simulated=10, n_TP_exact=8, n_TP_conservative=0,
-                    n_near_TP=0, n_pTP=0, n_FP_moderate=0, n_FP_severe=0, n_unclassified=2, n_TN=0,
+                    n_near_TP=0, n_pTP=0, n_FP_moderate=0, n_FP_severe=0,
+                    n_FP_moderate_species=0, n_FP_moderate_ancestral=0,
+                    n_FP_severe_species=0, n_FP_severe_ancestral=0,
+                    n_unclassified=2, n_TN=0,
                     recall=0.8, divergence=0.0, mean_tas=0.8):
     return {
         "taxid": taxid, "name": name, "n_simulated": n_simulated, "n_TP_exact": n_TP_exact,
         "n_TP_conservative": n_TP_conservative,
         "n_near_TP": n_near_TP, "n_pTP": n_pTP, "n_FP_moderate": n_FP_moderate,
-        "n_FP_severe": n_FP_severe, "n_unclassified": n_unclassified, "n_TN": n_TN,
+        "n_FP_severe": n_FP_severe,
+        "n_FP_moderate_species": n_FP_moderate_species, "n_FP_moderate_ancestral": n_FP_moderate_ancestral,
+        "n_FP_severe_species": n_FP_severe_species, "n_FP_severe_ancestral": n_FP_severe_ancestral,
+        "n_unclassified": n_unclassified, "n_TN": n_TN,
         "recall": recall, "divergence": divergence, "mean_tas": mean_tas,
     }
 
@@ -1066,6 +1073,41 @@ class TestSimulationDataInPayload:
         db = ViewerDB(db_path)
         node = _find_node(db.payload()["tree"], "2")
         assert node["metrics"]["simulation_category"] == "FP_severe"
+
+    def test_dominant_fp_specificity_attached_when_category_is_fp(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "2", "2", category="FP_moderate")],
+            simulation_taxon_rows=[_sim_taxon_row(
+                "2", n_simulated=10, n_TP_exact=0, n_FP_moderate=7, n_FP_moderate_species=5,
+                n_FP_moderate_ancestral=2, n_unclassified=3,
+            )],
+        )
+        db = ViewerDB(db_path)
+        node = _find_node(db.payload()["tree"], "2")
+        m = node["metrics"]
+        assert m["simulation_category"] == "FP_moderate"
+        assert m["simulation_fp_specificity"] == "species"  # 5 > 2
+
+    def test_fp_specificity_is_none_for_non_fp_categories(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[_sim_read_row("r1", "2", "2")],
+            simulation_taxon_rows=[_sim_taxon_row(
+                "2", n_simulated=10, n_TP_exact=8, n_unclassified=2,
+            )],
+        )
+        db = ViewerDB(db_path)
+        node = _find_node(db.payload()["tree"], "2")
+        m = node["metrics"]
+        assert m["simulation_category"] == "TP_exact"
+        assert m["simulation_fp_specificity"] is None
 
     def test_no_simulation_data_leaves_metrics_without_the_field(self, tmp_path):
         tax = _make_tax()
@@ -1541,6 +1583,27 @@ class TestFpConfusionSummary:
         names = {(r["true_name"], r["called_name"]) for r in rows}
         assert ("TestSpecies", "TestSpecies") not in names  # sanity: not a placeholder default
         assert all(r["true_name"] and r["called_name"] for r in rows)
+
+    def test_surfaces_fp_specificity_per_row(self, tmp_path):
+        tax = _make_tax_multi()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("4")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=[
+                _sim_read_row("a1", "2", "4", category="FP_severe", fp_specificity="species"),
+                _sim_read_row("b1", "3", "4", category="FP_moderate", fp_specificity="ancestral"),
+            ],
+            simulation_taxon_rows=[
+                _sim_taxon_row("2", n_simulated=1, n_FP_severe=1, n_FP_severe_species=1, n_unclassified=0),
+                _sim_taxon_row("3", n_simulated=1, n_FP_moderate=1, n_FP_moderate_ancestral=1, n_unclassified=0),
+            ],
+        )
+        db = ViewerDB(db_path)
+        rows = db.fp_confusion_summary()
+        by_key = {(r["true_taxid"], r["called_taxid"], r["category"]): r["fp_specificity"] for r in rows}
+        assert by_key[("2", "4", "FP_severe")] == "species"
+        assert by_key[("3", "4", "FP_moderate")] == "ancestral"
 
     def test_default_categories_are_fp_moderate_and_severe_only(self, tmp_path):
         tax = _make_tax()

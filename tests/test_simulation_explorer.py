@@ -63,10 +63,11 @@ def _assignment(taxid, sid="S1", read_id="r1"):
     )
 
 
-def _sim_read_row(read_id, true_taxid, called_taxid, category="TP_exact"):
+def _sim_read_row(read_id, true_taxid, called_taxid, category="TP_exact", fp_specificity=None):
     return {
         "read_id": read_id, "true_taxid": true_taxid, "called_taxid": called_taxid,
         "category": category, "lineage_recall": 1.0, "lineage_divergence": 0.0, "tas": 1.0,
+        "fp_specificity": fp_specificity,
     }
 
 
@@ -405,6 +406,38 @@ class TestFPExplorerPanelMagnetsTable:
         assert len(panel._magnets) == 2
         assert panel._magnets[0]["called_taxid"] == "2"  # 9 FP reads, sorted first
         assert panel._magnets[1]["called_taxid"] == "3"  # 2 FP reads
+
+    def test_magnets_table_shows_specificity_split(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.fillet"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("3")], [],
+            simulation_sample_id="S1",
+            simulation_read_rows=(
+                [_sim_read_row(f"a{i}", "2", "3", category="FP_severe", fp_specificity="species")
+                 for i in range(3)]
+                + [_sim_read_row("b1", "2", "3", category="FP_severe", fp_specificity="ancestral")]
+            ),
+            simulation_taxon_rows=[_sim_taxon_row(
+                "2", n_simulated=4, n_FP_severe=4, n_unclassified=0,
+            )],
+        )
+        db = ViewerDB(db_path)
+        panel = FPExplorerPanel()
+        panel.set_db(db, str(db_path))
+        assert len(panel._magnets) == 1
+        magnet = panel._magnets[0]
+        assert magnet["n_species"] == 3
+        assert magnet["n_ancestral"] == 1
+        spec_cell = panel._magnets_table.item(0, 4).text()
+        assert "3" in spec_cell and "1" in spec_cell
+
+    def test_magnets_table_specificity_column_is_dash_when_unknown(self, tmp_path):
+        db = self._db_with_confusion(tmp_path)
+        panel = FPExplorerPanel()
+        panel.set_db(db, str(tmp_path / "v.fillet"))
+        spec_cell = panel._magnets_table.item(0, 4).text()
+        assert spec_cell == "—"
 
     def test_clicking_magnet_row_emits_taxon_selected(self, tmp_path):
         db = self._db_with_confusion(tmp_path)

@@ -220,13 +220,13 @@ class TestSimulationColorMode:
         assert node.simulation_category is None
 
     @pytest.mark.parametrize("category,expected_name", [
-        ("TP_exact", "#2ecc71"),
-        ("TP_conservative", "#5fd48a"),
-        ("pTP", "#4a7a5a"),
-        ("near_TP", "#a8c93a"),
-        ("FP_moderate", "#f39c12"),
-        ("FP_severe", "#e74c3c"),
-        ("TN", "#8a9e8a"),
+        ("TP_exact", "#36af88"),
+        ("TP_conservative", "#1f936d"),
+        ("pTP", "#097250"),
+        ("near_TP", "#6baa08"),
+        ("FP_moderate", "#a86e00"),
+        ("FP_severe", "#b40005"),
+        ("TN", "#4c53a8"),
         ("unclassified", "#7890a0"),
     ])
     def test_each_category_maps_to_its_own_colour(self, category, expected_name):
@@ -241,6 +241,36 @@ class TestSimulationColorMode:
         node = _make_node(metrics={"by_sample": {}})
         color = _metric_color(node, "simulation")
         assert color.name() == "#2c3a4a"  # C_BORDER
+
+    def _node_with_specificity(self, category, specificity):
+        return _make_node(metrics={
+            "simulation_category": category, "simulation_fp_specificity": specificity,
+            "simulation_n_simulated": 10, "simulation_recall": 0.8,
+            "simulation_divergence": 0.0, "simulation_mean_tas": 0.8, "by_sample": {},
+        })
+
+    @pytest.mark.parametrize("category,specificity,expected_name", [
+        ("FP_moderate", "species", "#a86e00"),
+        ("FP_moderate", "ancestral", "#cba55b"),
+        ("FP_severe", "species", "#b40005"),
+        ("FP_severe", "ancestral", "#dc6366"),
+    ])
+    def test_fp_specificity_variant_takes_priority_over_base_category_colour(
+        self, category, specificity, expected_name,
+    ):
+        node = self._node_with_specificity(category, specificity)
+        assert node.simulation_fp_specificity == specificity
+        color = _metric_color(node, "simulation")
+        assert color.name() == expected_name
+
+    def test_missing_specificity_falls_back_to_base_category_colour(self):
+        # Older data / a category with no specificity concept (e.g. TP_exact)
+        # must still resolve via the base _SIM_CATEGORY_COLORS lookup, not crash
+        # or silently show C_BORDER.
+        node = self._node_with_category("FP_moderate")
+        assert node.simulation_fp_specificity is None
+        color = _metric_color(node, "simulation")
+        assert color.name() == "#a86e00"
 
 
 # ─── Qt-requiring tests below (mini spider-glyph tier colours) ─────────────────

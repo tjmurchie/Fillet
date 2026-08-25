@@ -517,6 +517,9 @@ class FPExplorerPanel(QWidget):
             ("FP moderate", "Reads called here that are off-lineage but stay within the same "
                             "order/class as their true origin."),
             ("Total FP", "FP severe + FP moderate for this called taxon."),
+            ("Specificity", "How many of this magnet's FP reads named a concrete wrong species "
+                            "(\"species\") vs stopped at a vaguer wrong ancestor (\"ancestral\") -- "
+                            "see fp_specificity() in simulation.py."),
             ("Origin taxa", "Which TRUE (simulated) taxa's reads ended up FP-called here, and how many."),
         ]
         self._magnets_table.setColumnCount(len(self._magnets_cols))
@@ -719,11 +722,16 @@ class FPExplorerPanel(QWidget):
             ct = str(r["called_taxid"])
             m = magnets.setdefault(ct, {
                 "called_taxid": ct, "called_name": r.get("called_name") or ct,
-                "FP_severe": 0, "FP_moderate": 0, "origins": {},
+                "FP_severe": 0, "FP_moderate": 0, "n_species": 0, "n_ancestral": 0, "origins": {},
             })
             cat = r["category"]
             if cat in ("FP_severe", "FP_moderate"):
                 m[cat] += int(r["n"])
+            specificity = r.get("fp_specificity")
+            if specificity == "species":
+                m["n_species"] += int(r["n"])
+            elif specificity == "ancestral":
+                m["n_ancestral"] += int(r["n"])
             true_taxid = str(r["true_taxid"])
             origin = m["origins"].setdefault(
                 true_taxid,
@@ -758,9 +766,19 @@ class FPExplorerPanel(QWidget):
             item_total.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self._magnets_table.setItem(row, 3, item_total)
 
+            n_spec_known = m["n_species"] + m["n_ancestral"]
+            if n_spec_known:
+                pct_species = 100 * m["n_species"] / n_spec_known
+                spec_str = f"{m['n_species']:,} species / {m['n_ancestral']:,} ancestral ({pct_species:.0f}% species)"
+            else:
+                spec_str = "—"
+            item_spec = QTableWidgetItem(spec_str)
+            item_spec.setToolTip(spec_str)
+            self._magnets_table.setItem(row, 4, item_spec)
+
             item_origins = QTableWidgetItem(origins_str)
             item_origins.setToolTip(origins_str)
-            self._magnets_table.setItem(row, 4, item_origins)
+            self._magnets_table.setItem(row, 5, item_origins)
         self._magnets_table.setSortingEnabled(True)
 
     def _on_magnet_clicked(self, row: int, _col: int) -> None:

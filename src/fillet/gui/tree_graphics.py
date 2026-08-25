@@ -194,6 +194,10 @@ class _LayoutNode:
         # (no data, not "unclassified" — see ViewerDB.payload()'s own guard against
         # attaching a category from an all-zero/empty tie).
         self.simulation_category: Optional[str] = m.get("simulation_category") or None
+        # Dominant species/ancestral split (item 18 #1) -- only set when
+        # simulation_category is FP_moderate/FP_severe; None otherwise (see
+        # ViewerDB.payload()'s own rollup for why).
+        self.simulation_fp_specificity: Optional[str] = m.get("simulation_fp_specificity") or None
         self.simulation_n_simulated: int = int(m.get("simulation_n_simulated") or 0)
         self.simulation_recall: float = float(m.get("simulation_recall") or 0.0)
         self.simulation_divergence: float = float(m.get("simulation_divergence") or 0.0)
@@ -574,6 +578,10 @@ def _metric_color(
     if color_by == "simulation":
         if node.simulation_category is None:
             return C_BORDER  # not a simulated taxon at all -- distinct from "unclassified"
+        if node.simulation_fp_specificity:
+            specific_key = f"{node.simulation_category}_{node.simulation_fp_specificity}"
+            if specific_key in _SIM_CATEGORY_COLORS:
+                return _SIM_CATEGORY_COLORS[specific_key]
         return _SIM_CATEGORY_COLORS.get(node.simulation_category, C_BORDER)
     if color_by == "sample" and sample_colors:
         # Color by dominant sample (the one contributing the most reads)

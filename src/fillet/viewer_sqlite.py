@@ -1364,13 +1364,13 @@ class ViewerDB:
         clause = "WHERE " + " AND ".join(where)
         rows = self.con.execute(
             f"""
-            SELECT st.true_taxid, st.called_taxid, st.category, COUNT(*) as n,
-                   t_true.name as true_name, t_called.name as called_name
+            SELECT st.true_taxid, st.called_taxid, st.category, st.fp_specificity,
+                   COUNT(*) as n, t_true.name as true_name, t_called.name as called_name
             FROM simulation_truth st
             LEFT JOIN taxon t_true ON t_true.taxid = st.true_taxid
             LEFT JOIN taxon t_called ON t_called.taxid = st.called_taxid
             {clause}
-            GROUP BY st.true_taxid, st.called_taxid, st.category
+            GROUP BY st.true_taxid, st.called_taxid, st.category, st.fp_specificity
             """,
             params,
         ).fetchall()
@@ -1741,6 +1741,17 @@ class ViewerDB:
                 ("unclassified", "n_unclassified"),
             ]
             _SIM_COUNT_FIELDS = [f for _, f in _SIM_CATEGORY_FIELDS]
+            # fp_specificity() sub-split fields (item 18 #1) -- rolled up in
+            # parallel with their parent FP_moderate/FP_severe count so a
+            # displayed ancestor can show a dominant species-vs-ancestral
+            # split, not just the base FP category. Dropped (not rolled
+            # forward) at any ancestor level where the parent count itself
+            # gets redirected to n_pTP below -- a resolved pTP read has no
+            # "wrong species vs wrong ancestor" specificity to speak of.
+            _SIM_SPECIFICITY_FIELDS = {
+                "n_FP_moderate": ("n_FP_moderate_species", "n_FP_moderate_ancestral"),
+                "n_FP_severe": ("n_FP_severe_species", "n_FP_severe_ancestral"),
+            }
 
             def _lineage(tid: str) -> List[str]:
                 chain = []
@@ -1818,6 +1829,15 @@ class ViewerDB:
                             # label rather than risk showing pTP too early.
                             resolved_f = "n_pTP"
                         at[resolved_f] = at.get(resolved_f, 0) + n
+                        # Roll the species/ancestral sub-split forward in lockstep
+                        # with its parent -- but only while the parent itself still
+                        # reads as FP_moderate/FP_severe at this ancestor (resolved_f
+                        # unchanged from f); once the parent resolves to n_pTP the
+                        # specificity split no longer applies to this ancestor.
+                        if resolved_f == f and f in _SIM_SPECIFICITY_FIELDS:
+                            species_f, ancestral_f = _SIM_SPECIFICITY_FIELDS[f]
+                            at[species_f] = at.get(species_f, 0) + sd.get(species_f, 0)
+                            at[ancestral_f] = at.get(ancestral_f, 0) + sd.get(ancestral_f, 0)
                     at["n_simulated"] = at.get("n_simulated", 0) + n_sim
                     # Weight by this true taxon's own ELIGIBLE count, not the full
                     # n_simulated -- mean_tas/divergence are themselves scoped to
@@ -1838,6 +1858,18 @@ class ViewerDB:
                 n_sim = at.get("n_simulated", 0)
                 eligible = n_sim - at.get("n_TN", 0)
                 m["simulation_category"] = dominant_category
+                # Dominant fp_specificity (item 18 #1) -- only meaningful when the
+                # dominant category itself is FP_moderate/FP_severe; None otherwise
+                # (mirrors dominant_category's own None-for-no-data convention, not
+                # a fabricated default for categories that were never FP calls).
+                m["simulation_fp_specificity"] = None
+                spec_fields = _SIM_SPECIFICITY_FIELDS.get(f"n_{dominant_category}")
+                if spec_fields:
+                    species_f, ancestral_f = spec_fields
+                    n_species = at.get(species_f, 0)
+                    n_ancestral = at.get(ancestral_f, 0)
+                    if n_species or n_ancestral:
+                        m["simulation_fp_specificity"] = "species" if n_species >= n_ancestral else "ancestral"
                 m["simulation_n_simulated"] = n_sim
                 m["simulation_recall"] = (
                     (eligible - at.get("n_unclassified", 0)) / eligible if eligible > 0 else 0.0
