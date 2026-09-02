@@ -120,16 +120,24 @@ def aggregate_simulation_summary(summary: Dict[str, Dict[str, object]]) -> Dict[
     eligible = total_sim - total_TN
     overall_recall = (eligible - total_unclass) / eligible if eligible > 0 else 0.0
     # Per-taxon recall/divergence/mean_tas are already counted-aggregated across
-    # samples (ViewerDB.simulation_summary()); weight by n_simulated to roll them
-    # up across taxa the same way, rather than a naive per-taxon average.
+    # samples (ViewerDB.simulation_summary()), each normalized by THAT taxon's own
+    # eligible count (n_simulated - n_TN) -- see simulation.py's summarize_by_true_taxon().
+    # Rolling them up must weight/divide by each taxon's eligible count too, not raw
+    # n_simulated/total_sim: a taxon with an unusually high duplicate rate (e.g. 92.5%
+    # TN observed for Urocitellus parryii in the "up" scenario, vs 14-19% for others)
+    # would otherwise be weighted by its full read count while its own mean_tas was
+    # computed over a much smaller eligible pool, distorting the aggregate whenever
+    # TN rates differ across taxa (found 2026-08-30, Tyler).
     tas_weighted = sum(
-        float(d.get("mean_tas") or 0) * int(d.get("n_simulated") or 0) for d in summary.values()
+        float(d.get("mean_tas") or 0) * (int(d.get("n_simulated") or 0) - int(d.get("n_TN") or 0))
+        for d in summary.values()
     )
     div_weighted = sum(
-        float(d.get("divergence") or 0) * int(d.get("n_simulated") or 0) for d in summary.values()
+        float(d.get("divergence") or 0) * (int(d.get("n_simulated") or 0) - int(d.get("n_TN") or 0))
+        for d in summary.values()
     )
-    mean_tas = tas_weighted / total_sim if total_sim > 0 else 0.0
-    mean_div = div_weighted / total_sim if total_sim > 0 else 0.0
+    mean_tas = tas_weighted / eligible if eligible > 0 else 0.0
+    mean_div = div_weighted / eligible if eligible > 0 else 0.0
     return {
         "n_taxa": n_taxa, "total_sim": total_sim, "total_TN": total_TN, "total_fp": total_fp,
         "total_unclass": total_unclass, "overall_recall": overall_recall,

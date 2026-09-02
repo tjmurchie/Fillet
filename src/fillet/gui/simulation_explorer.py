@@ -128,6 +128,21 @@ _FP_BUCKET_COLORS = {
     "FP_severe_species": SIM_FP_SEVERE_SPECIES,
 }
 
+# Same colour-plus-pattern convention used in the offline comparison figures
+# (taxonomic_accuracy_score.py, build_taxcomp_*.py -- Tyler, 2026-08-31): a second,
+# non-colour-dependent channel for categories that are otherwise easy to mistake for
+# a similarly-shaded neighbour (TP_conservative/near_TP/pTP all use close green
+# shades in the validated SIM_* palette). FP categories are NOT hatched here -- their
+# moderate/severe x ancestral/species split is already fully colour-coded (4 distinct
+# SIM_FP_* colours), so a hatch would add a channel with nothing new to encode.
+_CATEGORY_HATCH = {
+    "TN": ".",
+    "TP_conservative": "/",
+    "pTP": "/",
+    "near_TP": "/",
+    "unclassified": "xx",
+}
+
 # Fixed width for the single-category stacked bars below -- matplotlib's
 # default (0.8, centered on a single categorical x position) stretches to
 # fill the whole plot area when there's only one bar, which looked oversized
@@ -363,7 +378,7 @@ class ScorecardPanel(QWidget):
             if v <= 0:
                 continue
             ax.bar([0], [v], bottom=bottom, width=_STACKED_BAR_WIDTH, color=_cat_color(cat),
-                   label=cat, edgecolor="#0d1220", linewidth=0.4)
+                   label=cat, edgecolor="#0d1220", linewidth=0.4, hatch=_CATEGORY_HATCH.get(cat))
             bottom += v
         ax.set_xlim(-0.6, 0.6)
         ax.set_xticks([0])
@@ -438,7 +453,7 @@ class ScorecardPanel(QWidget):
             if pct <= 0:
                 continue
             ax.bar([0], [pct], bottom=bottom, width=_STACKED_BAR_WIDTH, color=_cat_color(cat),
-                   label=cat, edgecolor="#0d1220", linewidth=0.4)
+                   label=cat, edgecolor="#0d1220", linewidth=0.4, hatch=_CATEGORY_HATCH.get(cat))
             bottom += pct
         ax.set_xlim(-0.6, 0.6)
         ax.set_xticks([0])

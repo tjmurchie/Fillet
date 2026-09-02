@@ -112,6 +112,26 @@ class TestAggregateSimulationSummaryExtraction:
         assert agg["total_TN"] == 2
         assert agg["total_fp"] == 4  # (1+0)+(2+1)
 
+    def test_mean_tas_weighted_by_eligible_not_raw_n_simulated(self):
+        """Found 2026-08-30 (Tyler): taxon "2" has a much higher TN (duplicate) rate
+        than taxon "3" (20% vs 0%). Each taxon's own mean_tas/divergence was already
+        computed over its OWN eligible count (n_simulated - n_TN) by
+        summarize_by_true_taxon() -- rolling them up must weight/divide by eligible
+        too, or a taxon with an unusually high duplicate rate gets over-weighted by
+        its raw (duplicate-inflated) read count, silently distorting the aggregate."""
+        summary = {
+            "2": _sim_taxon_row("2", n_simulated=10, n_TN=2, n_FP_moderate=0, n_FP_severe=0,
+                                 n_unclassified=0, mean_tas=0.8, divergence=0.1),
+            "3": _sim_taxon_row("3", n_simulated=20, n_TN=0, n_FP_moderate=0, n_FP_severe=0,
+                                 n_unclassified=0, mean_tas=0.6, divergence=0.3),
+        }
+        agg = aggregate_simulation_summary(summary)
+        # eligible: taxon 2 = 8, taxon 3 = 20, total = 28
+        # correct: (0.8*8 + 0.6*20) / 28 = 18.4/28 ; (0.1*8 + 0.3*20) / 28 = 6.8/28
+        # the old (buggy) formula would give 20/30=0.6667 and 6.8/30=0.2267 instead.
+        assert agg["mean_tas"] == pytest.approx(18.4 / 28)
+        assert agg["mean_div"] == pytest.approx(6.8 / 28)
+
 
 class TestScorecardPanelNoData:
     def test_no_db_shows_placeholder_not_a_crash(self):
