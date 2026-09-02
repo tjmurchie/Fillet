@@ -48,6 +48,7 @@ from fillet.builddb import (
     _write_dark_taxids_tsv,
     get_taxon_kingdom,
     get_kingdom_ref_config,
+    diversify_organelles_per_taxon,
     build_taxon_kingdom_map,
     build_taxon_kingdom_map_from_nodes,
     filter_reference_sequences,
@@ -2144,6 +2145,75 @@ class TestSelectAccessionsByTier:
         )
         selected = select_accessions_by_tier([mito_rec, plastid_rec], config)
         assert selected == ["NC_000005.1"]
+
+    def test_shipped_organelles_nuclear_preset_plants_fungi_diversity_off(self):
+        """The shipped "organelles-nuclear" preset must leave plants/fungi exactly as
+        before this feature existed: plastid_cap=3, organelle_cap=2, diversity_n=0 --
+        confirms adding test_plant_fungi_organelle_diversity changed nothing for any
+        config that doesn't explicitly opt in (WEurope investigation, 2026-08-31)."""
+        base = _REF_MODES["organelles-nuclear"]
+        plants_cfg = get_kingdom_ref_config("plants", base)
+        assert plants_cfg.plastid_cap == 3
+        assert plants_cfg.organelle_diversity_n == 0
+        fungi_cfg = get_kingdom_ref_config("fungi", base)
+        assert fungi_cfg.organelle_cap == 2
+        assert fungi_cfg.organelle_diversity_n == 0
+
+    def test_diversity_test_preset_widens_plants_fungi_fetch_pool(self):
+        """The opt-in "organelles-nuclear-plant-fungi-diversity-test" preset widens the
+        plant plastid fetch pool and fungal mt fetch pool, mirroring the animals fix
+        (organelle_cap 3->15/diversity_n 0->8) -- and must NOT touch animals/bacteria."""
+        base = _REF_MODES["organelles-nuclear-plant-fungi-diversity-test"]
+        plants_cfg = get_kingdom_ref_config("plants", base)
+        assert plants_cfg.plastid_cap == 12
+        assert plants_cfg.organelle_diversity_n == 6
+        fungi_cfg = get_kingdom_ref_config("fungi", base)
+        assert fungi_cfg.organelle_cap == 10
+        assert fungi_cfg.organelle_diversity_n == 5
+        # Unaffected kingdoms: unchanged from the shipped preset's own values.
+        animals_cfg = get_kingdom_ref_config("animals", base)
+        assert animals_cfg.organelle_cap == 15 and animals_cfg.organelle_diversity_n == 8
+        bacteria_cfg = get_kingdom_ref_config("bacteria", base)
+        assert bacteria_cfg.organelle_cap == 0
+
+    def test_diversity_test_preset_selects_more_diverse_plastids_end_to_end(self, tmp_path):
+        """With the diversity-test preset, 15 near-tied chloroplast candidates for one
+        taxon fetch a deeper pool (12, vs the shipped preset's 3) and then
+        diversity-select down to 6 representatives -- run through both real pipeline
+        steps (select_accessions_by_tier for the fetch pool, then
+        diversify_organelles_per_taxon for the keep target), not just checked against
+        the raw config numbers (WEurope investigation, 2026-08-31)."""
+        import random
+        random.seed(0)
+        records = []
+        seqs_by_acc = {}
+        for i in range(15):
+            acc = f"XX{i:06d}.1"
+            seq_len = 150_000 + i * 100
+            seqs_by_acc[acc] = "".join(random.choice("ACGT") for _ in range(seq_len))
+            records.append(SequenceMetadata(
+                accession=acc, taxid="12345", length=seq_len,
+                title="Some species chloroplast, complete genome", tier=1, subtype="plastid",
+            ))
+
+        shipped_cfg = get_kingdom_ref_config("plants", _REF_MODES["organelles-nuclear"])
+        shipped_selected = select_accessions_by_tier(records, shipped_cfg)
+        assert len(shipped_selected) == 3, "Shipped preset: flat plastid_cap=3, no diversity pass"
+
+        test_cfg = get_kingdom_ref_config(
+            "plants", _REF_MODES["organelles-nuclear-plant-fungi-diversity-test"]
+        )
+        test_fetch_pool = select_accessions_by_tier(records, test_cfg)
+        assert len(test_fetch_pool) == 12, "Diversity-test preset: deeper fetch pool (plastid_cap=12)"
+
+        fasta_path = tmp_path / "fetch_pool.fa"
+        with fasta_path.open("w") as fh:
+            for acc in test_fetch_pool:
+                fh.write(f">{acc}|taxid:12345\n{seqs_by_acc[acc]}\n")
+        removed = diversify_organelles_per_taxon(fasta_path, n_diverse=test_cfg.organelle_diversity_n, verbose=False)
+        remaining = [line[1:].split("|")[0] for line in fasta_path.read_text().splitlines() if line.startswith(">")]
+        assert removed == 6, "12-candidate fetch pool diversity-selected down to the 6-keep target"
+        assert len(remaining) == 6
 
     def test_scaffold_never_selected(self):
         """Scaffold sequences (tier 8) are excluded from all modes."""

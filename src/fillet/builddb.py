@@ -1194,6 +1194,17 @@ class RefModeConfig:
     # other kingdom ignores this field, so setting it has no effect on
     # animal/fungi/bacteria/etc. reference selection.
     exclude_plant_mito: bool = False
+    # Opt-in, default-off validation flag (WEurope Calluna vulgaris / organelle-richness
+    # investigation, 2026-08-31): when True, get_kingdom_ref_config()'s "plants" and
+    # "fungi" branches widen their organelle/plastid fetch pool and enable
+    # organelle_diversity_n, mirroring the "animals" branch's already-shipped tuning
+    # (organelle_cap 3->15/diversity_n 0->8, see that branch's own comment). Read only
+    # by those two kingdom branches; every other kingdom ignores this field. This
+    # exists to let a caller test the animal-style fix for plants/fungi WITHOUT
+    # touching the shipped "organelles-nuclear" preset's behavior for anyone who
+    # doesn't explicitly opt in via the "organelles-nuclear-plant-fungi-diversity-test"
+    # preset below.
+    test_plant_fungi_organelle_diversity: bool = False
 
 
 _REF_MODES: Dict[str, "RefModeConfig"] = {
@@ -1328,6 +1339,20 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         predicted_cap=0,
         nuclear_chrom_max_length=15_000_000,
         exclude_plant_mito=True,
+    ),
+    # Identical to "organelles-nuclear" for every kingdom except plants and fungi: see
+    # RefModeConfig.test_plant_fungi_organelle_diversity's own comment. Validation-only
+    # preset (WEurope Calluna investigation, 2026-08-31) -- not the shipped default.
+    "organelles-nuclear-plant-fungi-diversity-test": RefModeConfig(
+        name="organelles-nuclear-plant-fungi-diversity-test",
+        organelle_cap=3,
+        nuclear_chrom_cap=1,
+        refseq_transcript_cap=0,
+        barcode_cap=10,
+        genbank_long_cap=5,
+        predicted_cap=0,
+        nuclear_chrom_max_length=15_000_000,
+        test_plant_fungi_organelle_diversity=True,
     ),
 }
 
@@ -5061,7 +5086,10 @@ def build_taxon_kingdom_map_from_nodes(
 # under an older config correctly redoes extraction instead of silently reusing stale output
 # that predates the tuning change. Bumped 2026-08-19 for the animals organelle_cap 3->15/
 # organelle_diversity_n 0->8 change (see get_kingdom_ref_config's "animals" branch).
-_KINGDOM_REF_CONFIG_VERSION = 2
+# Bumped again 2026-08-31 for the new opt-in test_plant_fungi_organelle_diversity flag
+# (plants/fungi branches; off by default, no effect on any config that doesn't
+# explicitly request the "organelles-nuclear-plant-fungi-diversity-test" preset).
+_KINGDOM_REF_CONFIG_VERSION = 3
 
 
 def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefModeConfig":
@@ -5145,7 +5173,14 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             # unless a caller explicitly opts in via the
             # "organelles-nuclear-no-plant-mito" ref_mode preset.
             organelle_cap=(0 if base_config.exclude_plant_mito else 2),  # mt genomes (plant mt: 200 kb – 2 Mb)
-            plastid_cap=3,            # cp genomes (~120-160 kb); separate cap -- NEVER zeroed by exclude_plant_mito
+            # plastid_cap: fetch pool for chloroplast genomes (~120-160 kb) -- separate
+            # cap, NEVER zeroed by exclude_plant_mito. Flat 3 (unvalidated -- same
+            # length-then-RefSeq-priority selection that arbitrarily excluded
+            # Megaloceros giganteus's true haplotype before the animals fix) unless
+            # test_plant_fungi_organelle_diversity opts into a deeper fetch pool +
+            # diversity-select, mirroring that fix (WEurope investigation, 2026-08-31).
+            plastid_cap=(12 if base_config.test_plant_fungi_organelle_diversity else 3),
+            organelle_diversity_n=(6 if base_config.test_plant_fungi_organelle_diversity else 0),
             nuclear_chrom_cap=0,      # HARD EXCLUDE nuclear chromosomes
             refseq_transcript_cap=0,
             barcode_cap=5,            # rbcL, matK, trnH-psbA, ITS1/ITS2
@@ -5179,7 +5214,15 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
         # clear outliers (chimeric assemblies, misannotated nuclear sequences).
         return RefModeConfig(
             name="kingdom-fungi",
-            organelle_cap=2,          # mt genomes (secondary)
+            # organelle_cap: fetch pool for fungal mt genomes (secondary signal; ITS
+            # barcode is primary). Flat 2 (unvalidated -- same length-then-RefSeq-priority
+            # selection that arbitrarily excluded Megaloceros giganteus's true haplotype
+            # before the animals fix; well-studied species like Saccharomyces cerevisiae
+            # have 1,000+ candidate mt genome depositions vs this cap) unless
+            # test_plant_fungi_organelle_diversity opts into a deeper fetch pool +
+            # diversity-select, mirroring that fix (WEurope investigation, 2026-08-31).
+            organelle_cap=(10 if base_config.test_plant_fungi_organelle_diversity else 2),
+            organelle_diversity_n=(5 if base_config.test_plant_fungi_organelle_diversity else 0),
             nuclear_chrom_cap=0,
             refseq_transcript_cap=0,
             barcode_cap=10,           # ITS1+ITS2+5.8S, LSU (28S D1-D2)
@@ -5684,8 +5727,11 @@ def _build_one_chunk(
                 )
         # Organelle haplotype diversity-select (per-kingdom organelle_diversity_n).
         # ACTIVE for animals as of 2026-08-19 (organelle_cap=15/organelle_diversity_n=8,
-        # see get_kingdom_ref_config's "animals" branch) -- still a no-op for every other
-        # kingdom, which all still ship organelle_diversity_n=0. Mirrors
+        # see get_kingdom_ref_config's "animals" branch). Also available (opt-in only,
+        # off by default) for plants/fungi as of 2026-08-31 via the
+        # test_plant_fungi_organelle_diversity flag -- see those branches' own comments.
+        # A no-op for every other kingdom, and for plants/fungi under the shipped
+        # "organelles-nuclear" preset, which all still ship organelle_diversity_n=0. Mirrors
         # build_clade_mini_db()'s existing step 2b. _extraction_metadata above now includes
         # `kingdom_ref_config_version` specifically so the step-marker resume cache detects
         # this exact tuning change and re-extracts rather than silently reusing FASTA

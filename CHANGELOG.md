@@ -4,6 +4,26 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+### Removed
+
+- **`consensus_damage_dampening` (experimental, was off by default) removed after real-data
+  A/B validation showed no benefit.** Introduced in `ac6ee0b` (2026-08-24) to address a
+  theorized "Fork 1" mechanism: damage-adjusted bitscore credits every terminal C→T(5')/
+  G→A(3') mismatch uniformly, so on a crowded congener reference panel a real deamination
+  event at a position the whole genus shares can manufacture bitscore ties across several
+  sister references at once. The fix only credited a terminal mismatch when it was
+  discriminating (≥1 other candidate hit for the same read covered that exact position with
+  a different reference base). Validated 2026-09-01 via a controlled classify-only rerun of
+  all 7 Yukon Fork1 libraries (dampening on vs. the main batch's own dampening-off results,
+  identical inputs/alignments) — recall was unchanged in every library, and FP_moderate+
+  FP_severe was flat in 3/7 and modestly worse in the other 4 (up to +485 reads), never
+  better, in any library. Divergence showed the same flat-or-slightly-worse pattern.
+  Conclusion: the theorized mechanism doesn't translate into a measurable real-world benefit
+  as implemented, so the config flag, its two supporting methods
+  (`_consensus_qpos_refbase_map`, `_consensus_damage_adjusted_bitscore`), and their dedicated
+  regression tests were removed rather than left as disabled dead code. **Not recommended**
+  if anyone considers resurrecting this from git history without new evidence.
+
 ## [0.10.5] — 2026-08-19
 
 ### Changed

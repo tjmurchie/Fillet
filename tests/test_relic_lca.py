@@ -2366,169 +2366,6 @@ def test_genus_soft_cap_tiebreak_uses_damage_adjusted_score_for_ancient_reads():
     assert "200" in taxids
 
 
-# ---------------------------------------------------------------------------
-# Consensus-based damage dampening (Fork 1, experimental, off by default)
-# ---------------------------------------------------------------------------
-
-def test_consensus_damage_dampening_off_by_default():
-    from fillet.config import load_config
-    tax = _build_squirrel_fish_taxonomy()
-    cfg = load_config(None)
-    clf = SmartLCAClassifier(tax, cfg)
-    assert clf._consensus_damage_dampening is False
-
-
-def test_consensus_damage_dampening_preserves_1a875ad_scenario():
-    """Literal 1a875ad regression scenario, re-run through the consensus-aware
-    scorer with the mechanism explicitly enabled: the undamaged sister Y carries
-    no qseq/sseq (exactly as in the real 1a875ad test), so it contributes zero
-    counter-evidence -- X must still get full credit and survive, same as today's
-    default behavior. This is the guarantee that must never regress."""
-    from fillet.taxonomy import Taxonomy, Taxon
-
-    taxa = {
-        "1":   Taxon(taxid="1",   parent="1",  rank="root",    name="root"),
-        "10":  Taxon(taxid="10",  parent="1",  rank="genus",   name="Genus"),
-        "100": Taxon(taxid="100", parent="10", rank="species", name="SpeciesX_true_source"),
-        "200": Taxon(taxid="200", parent="10", rank="species", name="SpeciesY_undamaged_sister"),
-    }
-    taxonomy = Taxonomy(taxa=taxa, root_taxid="1")
-    cfg = {"damage": {"consensus_damage_dampening": True}}
-    clf = SmartLCAClassifier(taxonomy, cfg)
-
-    qseq_x = "TTACGTACGTACGTACGTACGTACGTACGT"
-    sseq_x = "CCACGTACGTACGTACGTACGTACGTACGT"
-    hit_x = _make_damaged_hit("100", 65.0, qseq_x, sseq_x)
-    hit_y = _make_hit("200", 100.0)  # no qseq/sseq, exactly as 1a875ad's own test
-
-    adjusted = clf._consensus_damage_adjusted_bitscore(hit_x, [hit_x, hit_y])
-    assert adjusted == 81.0, "Y has no alignment data -> no counter-evidence -> X must still get full credit"
-
-    candidates = clf._candidate_hits([hit_x, hit_y], is_ancient=True)
-    taxids = {h.taxid for h in candidates}
-    assert "100" in taxids, "consensus dampening must not resurrect the 1a875ad regression"
-    assert "200" in taxids
-
-
-def test_consensus_damage_dampening_suppresses_nondiscriminating_congener_position():
-    """A same-genus congener Y2 that DOES have real alignment data, and agrees with
-    X's own reference base at X's damage position (i.e. the position is conserved
-    across the genus, not diagnostic) -- that position must NOT be credited, since a
-    read landing there can't tell X and Y2 apart at that site."""
-    from fillet.taxonomy import Taxonomy, Taxon
-
-    taxa = {
-        "1":   Taxon(taxid="1",   parent="1",  rank="root",    name="root"),
-        "10":  Taxon(taxid="10",  parent="1",  rank="genus",   name="Genus"),
-        "100": Taxon(taxid="100", parent="10", rank="species", name="SpeciesX"),
-        "201": Taxon(taxid="201", parent="10", rank="species", name="SpeciesY2_conserved_position"),
-    }
-    taxonomy = Taxonomy(taxa=taxa, root_taxid="1")
-    cfg = {"damage": {"consensus_damage_dampening": True}}
-    clf = SmartLCAClassifier(taxonomy, cfg)
-
-    qseq_x = "TTACGTACGTACGTACGTACGTACGTACGT"
-    sseq_x = "CCACGTACGTACGTACGTACGTACGTACGT"  # 2 C->T at positions 1,2
-    hit_x = _make_damaged_hit("100", 65.0, qseq_x, sseq_x)
-    # Y2: position 1 ref is ALSO 'C' (agrees with X -> not diagnostic), position 2
-    # ref is 'A' (disagrees with X's 'C' -> still diagnostic).
-    hit_y2 = _make_damaged_hit(
-        "201", 95.0,
-        "TAACGTACGTACGTACGTACGTACGTACGT",
-        "CAACGTACGTACGTACGTACGTACGTACGT",
-    )
-
-    assert clf._consensus_damage_adjusted_bitscore(hit_x, [hit_x, hit_y2]) == 65.0 + 1 * 8.0, (
-        "only the diagnostic position (2) should be credited -- the conserved "
-        "position (1) is shared with Y2 and must not count toward the rescue"
-    )
-    # Contrast with today's default (non-consensus) behavior: both positions credited.
-    assert clf._damage_adjusted_bitscore(hit_x) == 65.0 + 2 * 8.0
-
-
-def test_consensus_damage_dampening_credits_fully_diagnostic_position():
-    """A same-genus congener Y3 whose reference genuinely DIFFERS from X's at the
-    damage position (i.e. the position discriminates X from Y3) -- full credit,
-    same as today's default, since this position isn't a crowding artifact."""
-    from fillet.taxonomy import Taxonomy, Taxon
-
-    taxa = {
-        "1":   Taxon(taxid="1",   parent="1",  rank="root",    name="root"),
-        "10":  Taxon(taxid="10",  parent="1",  rank="genus",   name="Genus"),
-        "100": Taxon(taxid="100", parent="10", rank="species", name="SpeciesX"),
-        "202": Taxon(taxid="202", parent="10", rank="species", name="SpeciesY3_diagnostic"),
-    }
-    taxonomy = Taxonomy(taxa=taxa, root_taxid="1")
-    cfg = {"damage": {"consensus_damage_dampening": True}}
-    clf = SmartLCAClassifier(taxonomy, cfg)
-
-    qseq_x = "TTACGTACGTACGTACGTACGTACGTACGT"
-    sseq_x = "CCACGTACGTACGTACGTACGTACGTACGT"
-    hit_x = _make_damaged_hit("100", 65.0, qseq_x, sseq_x)
-    # Y3 matches the read natively at position 1 (ref 'T', not 'C') -- genuinely
-    # discriminates X from Y3 at that site.
-    hit_y3 = _make_damaged_hit(
-        "202", 95.0, qseq_x,
-        "TTACGTACGTACGTACGTACGTACGTACGT",
-    )
-
-    adjusted = clf._consensus_damage_adjusted_bitscore(hit_x, [hit_x, hit_y3])
-    assert adjusted == 65.0 + 2 * 8.0, "fully diagnostic position must still be credited in full"
-
-
-def test_consensus_damage_dampening_changes_candidate_set_vs_default_off():
-    """End-to-end at _candidate_hits() level: a 3-way congener panel where X's only
-    terminal damage position is conserved across BOTH same-genus sisters (a crowding
-    artifact, not real discriminating signal). With the mechanism off (today's
-    default), X's damage-adjusted score clears the top-level threshold and the
-    dense genus panel manufactures a tie. With it on, that position isn't credited,
-    so X's rank_score drops back toward its raw (suppressed) bitscore -- directly
-    demonstrating the congener-widening effect this mechanism targets."""
-    from fillet.taxonomy import Taxonomy, Taxon
-
-    taxa = {
-        "1":   Taxon(taxid="1",   parent="1",  rank="root",    name="root"),
-        "10":  Taxon(taxid="10",  parent="1",  rank="genus",   name="Genus"),
-        "100": Taxon(taxid="100", parent="10", rank="species", name="SpeciesX"),
-        "201": Taxon(taxid="201", parent="10", rank="species", name="SpeciesSister1"),
-        "202": Taxon(taxid="202", parent="10", rank="species", name="SpeciesSister2"),
-    }
-    taxonomy = Taxonomy(taxa=taxa, root_taxid="1")
-
-    # X: single 5' C->T mismatch at position 1, raw bitscore chosen so that only the
-    # damage-adjusted score (not raw) clears an 0.80 top-level threshold set by the
-    # genus sisters' own (higher, undamaged) bitscore.
-    qseq_x = "TACGTACGTACGTACGTACGTACGTACGTA"
-    sseq_x = "CACGTACGTACGTACGTACGTACGTACGTA"  # 1 C->T at position 1
-    hit_x = _make_damaged_hit("100", 78.0, qseq_x, sseq_x)  # +1*8 = 86 if credited
-    # Both sisters agree with X's own reference ('C') at position 1 -- conserved,
-    # non-diagnostic -- and otherwise score higher (undamaged, natural match).
-    sister_qs = "CACGTACGTACGTACGTACGTACGTACGTA"
-    hit_y1 = _make_damaged_hit("201", 100.0, sister_qs, sister_qs)
-    hit_y2 = _make_damaged_hit("202", 100.0, sister_qs, sister_qs)
-
-    hits = [hit_x, hit_y1, hit_y2]
-
-    cfg_off = {"hit_filters": {"top_bitscore_fraction": 0.85}}
-    clf_off = SmartLCAClassifier(taxonomy, cfg_off)
-    cand_off = {h.taxid for h in clf_off._candidate_hits(hits, is_ancient=True)}
-
-    cfg_on = {"hit_filters": {"top_bitscore_fraction": 0.85},
-              "damage": {"consensus_damage_dampening": True}}
-    clf_on = SmartLCAClassifier(taxonomy, cfg_on)
-    cand_on = {h.taxid for h in clf_on._candidate_hits(hits, is_ancient=True)}
-
-    # Default (off): X's damage-adjusted score is 86 (>= 100*0.85=85) -> included.
-    assert "100" in cand_off, "sanity check: today's default should include X via damage adjustment"
-    # Consensus dampening (on): the position is non-diagnostic (both sisters agree
-    # with X's own reference there), so X's score stays at raw 78 (< 85) -> excluded
-    # from the top-level candidate set, no longer manufacturing a false tie.
-    assert "100" not in cand_on, (
-        "consensus dampening should have suppressed the non-diagnostic damage "
-        "credit, removing the manufactured tie in this crowded congener panel"
-    )
-
-
 def test_classify_read_ancient_damage_fixes_wrong_tribe_assignment():
     """With damage_mode='ancient', a read that would be wrongly assigned to a competing
     same-family taxon (Tamias scenario) is instead assigned to the correct clade when the
@@ -2763,6 +2600,376 @@ def test_genus_cap_soft_tbf_excludes_distant_genus_member():
     salmo_hits = [h for h in cands if h.taxid in {"13", "14"}]
     assert len(salmo_hits) == 1, f"Distant species (88% of genus best) should be excluded; got {len(salmo_hits)}"
     assert salmo_hits[0].taxid == "13"
+
+
+def _build_ericaceae_multigenus_taxonomy():
+    """Taxonomy mirroring the real Calluna vulgaris / Ericaceae case (WEurope
+    Phase14 investigation, 2026-08-31): one monotypic genus (Calluna) sharing a
+    family with several OTHER, DIFFERENT genera (Rhododendron, Vaccinium,
+    Kalmia, Erica) -- the scenario max_hits_per_genus alone cannot help with,
+    since each genus here has only one hit to begin with. Kingdom node uses the
+    real NCBI Viridiplantae taxid (33090), not an arbitrary placeholder, so
+    _taxon_kingdom() (and therefore family_cap_kingdoms's default ["plants"])
+    correctly recognises this fixture as a plant lineage."""
+    from fillet.taxonomy import Taxonomy, Taxon
+    return Taxonomy({
+        "1":  Taxon("1",  "1",  "root",    "Life"),
+        "2":  Taxon("2",  "1",  "superkingdom", "Eukaryota"),
+        "33090": Taxon("33090", "2", "kingdom", "Viridiplantae"),
+        "4":  Taxon("4",  "33090",  "phylum",  "Streptophyta"),
+        "5":  Taxon("5",  "4",  "class",   "Magnoliopsida"),
+        "6":  Taxon("6",  "5",  "order",   "Ericales"),
+        "7":  Taxon("7",  "6",  "family",  "Ericaceae"),
+        "20": Taxon("20", "7",  "genus",   "Calluna"),
+        "21": Taxon("21", "20", "species", "Calluna vulgaris"),
+        "30": Taxon("30", "7",  "genus",   "Rhododendron"),
+        "31": Taxon("31", "30", "species", "Rhododendron ponticum"),
+        "32": Taxon("32", "7",  "genus",   "Vaccinium"),
+        "33": Taxon("33", "32", "species", "Vaccinium myrtillus"),
+        "34": Taxon("34", "7",  "genus",   "Kalmia"),
+        "35": Taxon("35", "34", "species", "Kalmia latifolia"),
+        "36": Taxon("36", "7",  "genus",   "Erica"),
+        "37": Taxon("37", "36", "species", "Erica cinerea"),
+    }, root_taxid="1")
+
+
+def test_family_ancestor_returns_family_across_different_genera():
+    """_family_ancestor should resolve species in DIFFERENT genera to the same family."""
+    tax = _build_ericaceae_multigenus_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_no_caps())
+    assert clf._family_ancestor("21") == "7", "Calluna vulgaris -> family Ericaceae (7)"
+    assert clf._family_ancestor("31") == "7", "Rhododendron ponticum -> family Ericaceae (7)"
+    assert clf._family_ancestor("33") == "7", "Vaccinium myrtillus -> family Ericaceae (7)"
+
+
+def test_family_ancestor_returns_self_for_order():
+    """_family_ancestor for an order-level (coarser than family) taxid should return itself."""
+    tax = _build_ericaceae_multigenus_taxonomy()
+    clf = SmartLCAClassifier(tax, _cfg_no_caps())
+    assert clf._family_ancestor("6") == "6", "Ericales (order) -> self"
+
+
+def test_family_cap_default_disabled_no_collapsing():
+    """max_hits_per_family defaults to 0 (disabled) -- hits from 4 different genera in the
+    same family all survive unfiltered by the family cap when no config override is passed,
+    so introducing this mechanism changes nothing for existing runs/tests by default."""
+    tax = _build_ericaceae_multigenus_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    # max_hits_per_family left unset -> library default 0 (disabled)
+    clf = SmartLCAClassifier(tax, cfg)
+    assert clf._max_hits_per_family == 0
+
+    # Bitscores kept within the default top_bitscore_fraction (0.80) of each other so the
+    # GLOBAL tbf filter (applied before either cap) doesn't strip any of them out first --
+    # this test is specifically about the family cap being a no-op when disabled.
+    hits = [
+        _make_hit("21", 500.0, idx=0),   # Calluna vulgaris — the true/monotypic taxon
+        _make_hit("31", 490.0, idx=0),   # Rhododendron ponticum
+        _make_hit("33", 480.0, idx=0),   # Vaccinium myrtillus
+        _make_hit("35", 470.0, idx=0),   # Kalmia latifolia
+        _make_hit("37", 460.0, idx=0),   # Erica cinerea
+    ]
+    cands = clf._candidate_hits(hits)
+    ericaceae_hits = [h for h in cands if h.taxid in {"21", "31", "33", "35", "37"}]
+    assert len(ericaceae_hits) == 5, (
+        f"With max_hits_per_family=0 (default), all 5 distinct-genus hits should survive "
+        f"unfiltered by the family cap; got {len(ericaceae_hits)}"
+    )
+
+
+def test_family_cap_hard_only_collapses_four_genera_to_one():
+    """With max_hits_per_family=1 and family_soft_cap_tbf=False, hits from 4 DIFFERENT genera
+    sharing one family collapse to a single representative -- the mechanism max_hits_per_genus
+    cannot provide, since each genus here contributes only one hit to begin with."""
+    tax = _build_ericaceae_multigenus_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["max_hits_per_family"] = 1
+    cfg["hit_filters"]["family_soft_cap_tbf"] = False   # legacy hard-cap mode
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Bitscores kept within the default top_bitscore_fraction (0.80) of each other so the
+    # GLOBAL tbf filter doesn't strip them down to 1 before the family cap even runs --
+    # otherwise this test would "pass" without ever exercising the family-cap collapse.
+    hits = [
+        _make_hit("21", 500.0, idx=0),   # Calluna vulgaris — best overall
+        _make_hit("31", 490.0, idx=0),   # Rhododendron ponticum
+        _make_hit("33", 480.0, idx=0),   # Vaccinium myrtillus
+        _make_hit("35", 470.0, idx=0),   # Kalmia latifolia
+        _make_hit("37", 460.0, idx=0),   # Erica cinerea
+    ]
+    cands = clf._candidate_hits(hits)
+    ericaceae_hits = [h for h in cands if h.taxid in {"21", "31", "33", "35", "37"}]
+    assert len(ericaceae_hits) == 1, (
+        f"Hard family cap (soft_tbf=False) should keep only 1 Ericaceae hit, got {len(ericaceae_hits)}"
+    )
+    assert ericaceae_hits[0].taxid == "21", "Should keep the highest-bitscore hit (Calluna vulgaris)"
+
+
+def test_family_cap_soft_tbf_admits_tied_sister_genera():
+    """With family_soft_cap_tbf=True (default), near-tied hits from DIFFERENT genera in the
+    same family both survive the family cap even when max_hits_per_family=1."""
+    tax = _build_ericaceae_multigenus_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["max_hits_per_family"] = 1
+    cfg["hit_filters"]["top_bitscore_fraction"] = 0.90
+    # family_soft_cap_tbf defaults to True
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Both hits score near the global max — both pass global tbf (499 >= 500*0.90=450).
+    # After global tbf, family cap: Calluna (500) is admitted first; Rhododendron (499)
+    # exceeds hard cap but is within family-best*tbf (500*0.90=450) → soft cap admits it.
+    hits = [
+        _make_hit("21", 500.0, idx=0),   # Calluna vulgaris — family best = global best
+        _make_hit("31", 499.0, idx=0),   # Rhododendron ponticum — 99.8% of family best
+    ]
+    cands = clf._candidate_hits(hits)
+    ericaceae_hits = [h for h in cands if h.taxid in {"21", "31"}]
+    assert len(ericaceae_hits) == 2, (
+        f"Soft cap should admit both tied sister genera; got {len(ericaceae_hits)}"
+    )
+
+
+def test_family_cap_soft_tbf_excludes_distant_family_member():
+    """With family_soft_cap_tbf=True, a species clearly below the family tie-break
+    threshold is excluded by the hard cap even though soft tbf is active -- only the
+    best survives. Uses family_soft_cap_tbf_fraction (own threshold, default 0.95),
+    not top_bitscore_fraction -- kept at the global default (0.80) here so the
+    Rhododendron hit survives basic hit admission and this test isolates the
+    family-specific tie-break decision, not the earlier global filter."""
+    tax = _build_ericaceae_multigenus_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["max_hits_per_family"] = 1
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Rhododendron at 440 is 88% of family best (500): above the global top_bitscore_fraction
+    # (0.80, survives basic admission) but below family_soft_cap_tbf_fraction's default 0.95
+    # (440 < 500*0.95=475) → NOT within_family_tbf → excluded by the family hard cap.
+    hits = [
+        _make_hit("21", 500.0, idx=0),   # Calluna vulgaris — family best
+        _make_hit("31", 440.0, idx=0),   # Rhododendron ponticum — 88% of family best
+    ]
+    cands = clf._candidate_hits(hits)
+    ericaceae_hits = [h for h in cands if h.taxid in {"21", "31"}]
+    assert len(ericaceae_hits) == 1, f"Distant genus (88% of family best) should be excluded; got {len(ericaceae_hits)}"
+    assert ericaceae_hits[0].taxid == "21"
+
+
+def test_family_soft_cap_tbf_fraction_decoupled_from_top_bitscore_fraction():
+    """2026-09-01 fix: the family tie-break threshold must NOT move when
+    top_bitscore_fraction changes -- it has its own, separate, stricter default (0.95).
+    This is the real WEurope Calluna case: ~40 Rhododendron species from one matK
+    sequencing project scored 86% of Calluna's own correct hit (199 vs 231) --
+    comfortably inside the loose 0.80 admission threshold, but not a meaningful tie
+    at the family level. Setting top_bitscore_fraction very low (0.50, so both hits
+    trivially clear basic admission) must not also loosen the family tie-break."""
+    tax = _build_ericaceae_multigenus_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["max_hits_per_family"] = 1
+    cfg["hit_filters"]["top_bitscore_fraction"] = 0.50   # would admit the 86%-tied hit if reused
+    clf = SmartLCAClassifier(tax, cfg)
+    assert clf._family_soft_cap_tbf_fraction == 0.95, "Default must be 0.95, independent of top_bitscore_fraction"
+
+    hits = [
+        _make_hit("21", 500.0, idx=0),   # Calluna vulgaris — family best
+        _make_hit("31", 430.0, idx=0),   # Rhododendron ponticum — 86% of family best (the real case)
+    ]
+    cands = clf._candidate_hits(hits)
+    ericaceae_hits = [h for h in cands if h.taxid in {"21", "31"}]
+    assert len(ericaceae_hits) == 1, (
+        f"86% tie must still be excluded by the family cap's own 0.95 threshold, "
+        f"regardless of top_bitscore_fraction being loosened to 0.50; got {len(ericaceae_hits)}"
+    )
+    assert ericaceae_hits[0].taxid == "21"
+
+
+def test_family_soft_cap_tbf_fraction_admits_genuine_near_tie():
+    """A hit at 97% of the family best (a genuine near-tie, e.g. two truly
+    hard-to-distinguish sister genera) is still admitted under the default 0.95
+    family threshold -- this fix must not become a blunt "always pick the single
+    best hit" rule; it should only reject noise-level, not genuine, ties."""
+    tax = _build_ericaceae_multigenus_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["max_hits_per_family"] = 1
+    clf = SmartLCAClassifier(tax, cfg)
+
+    hits = [
+        _make_hit("21", 500.0, idx=0),   # Calluna vulgaris — family best
+        _make_hit("31", 485.0, idx=0),   # Rhododendron ponticum — 97% of family best
+    ]
+    cands = clf._candidate_hits(hits)
+    ericaceae_hits = [h for h in cands if h.taxid in {"21", "31"}]
+    assert len(ericaceae_hits) == 2, (
+        f"Genuine 97% near-tie should still be admitted by the default 0.95 threshold; "
+        f"got {len(ericaceae_hits)}"
+    )
+
+
+def test_family_soft_cap_tbf_fraction_configurable():
+    """family_soft_cap_tbf_fraction can be tuned independently -- lowering it to 0.80
+    (matching the old, pre-fix shared behavior) re-admits the 86% tie."""
+    tax = _build_ericaceae_multigenus_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["max_hits_per_family"] = 1
+    cfg["hit_filters"]["family_soft_cap_tbf_fraction"] = 0.80
+    clf = SmartLCAClassifier(tax, cfg)
+    assert clf._family_soft_cap_tbf_fraction == 0.80
+
+    hits = [
+        _make_hit("21", 500.0, idx=0),   # Calluna vulgaris — family best
+        _make_hit("31", 430.0, idx=0),   # Rhododendron ponticum — 86% of family best
+    ]
+    cands = clf._candidate_hits(hits)
+    ericaceae_hits = [h for h in cands if h.taxid in {"21", "31"}]
+    assert len(ericaceae_hits) == 2, (
+        f"With the threshold lowered to 0.80, the 86% tie should be admitted again; "
+        f"got {len(ericaceae_hits)}"
+    )
+
+
+def _build_cervidae_multigenus_taxonomy():
+    """Taxonomy mirroring the real Megaloceros giganteus / Cervidae regression (WEurope
+    investigation, 2026-09-01 follow-up): several DIFFERENT genera in one animal family,
+    each genuinely informative about the read's true position (unlike Calluna's
+    Rhododendron flood, which was redundant same-species-project noise). Kingdom node
+    uses the real NCBI Metazoa taxid (33208) so _taxon_kingdom() correctly recognises
+    this as an animal lineage, out of family_cap_kingdoms's default ["plants"] scope."""
+    from fillet.taxonomy import Taxonomy, Taxon
+    return Taxonomy({
+        "1":  Taxon("1",  "1",  "root",    "Life"),
+        "2":  Taxon("2",  "1",  "superkingdom", "Eukaryota"),
+        "33208": Taxon("33208", "2", "kingdom", "Metazoa"),
+        "4":  Taxon("4",  "33208", "phylum",  "Chordata"),
+        "5":  Taxon("5",  "4",  "class",   "Mammalia"),
+        "6":  Taxon("6",  "5",  "order",   "Artiodactyla"),
+        "7":  Taxon("7",  "6",  "family",  "Cervidae"),
+        "20": Taxon("20", "7",  "genus",   "Megaloceros"),
+        "21": Taxon("21", "20", "species", "Megaloceros giganteus"),
+        "30": Taxon("30", "7",  "genus",   "Rucervus"),
+        "31": Taxon("31", "30", "species", "Rucervus eldii"),
+        "32": Taxon("32", "7",  "genus",   "Cervus"),
+        "33": Taxon("33", "32", "species", "Cervus elaphus"),
+        "34": Taxon("34", "7",  "genus",   "Muntiacus"),
+        "35": Taxon("35", "34", "species", "Muntiacus muntjak"),
+    }, root_taxid="1")
+
+
+def test_family_cap_default_scope_excludes_animals():
+    """family_cap_kingdoms defaults to ("plants",) -- an animal family (Cervidae) is
+    NOT capped by default even with max_hits_per_family=1 and 4 competing genera tied
+    at the family best, exactly the WEurope Megaloceros regression this closes. All 4
+    hits must survive untouched, regardless of score or count."""
+    tax = _build_cervidae_multigenus_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["max_hits_per_family"] = 1
+    cfg["hit_filters"]["family_soft_cap_tbf"] = False   # even hard-only mode must not apply
+    clf = SmartLCAClassifier(tax, cfg)
+    assert clf._family_cap_kingdoms == frozenset({"plants"})
+
+    hits = [
+        _make_hit("21", 500.0, idx=0),   # Megaloceros giganteus — family best
+        _make_hit("31", 495.0, idx=0),   # Rucervus eldii
+        _make_hit("33", 490.0, idx=0),   # Cervus elaphus
+        _make_hit("35", 485.0, idx=0),   # Muntiacus muntjak
+    ]
+    cands = clf._candidate_hits(hits)
+    cervidae_hits = [h for h in cands if h.taxid in {"21", "31", "33", "35"}]
+    assert len(cervidae_hits) == 4, (
+        f"Animal family must bypass the cap entirely by default (out of scope); "
+        f"got {len(cervidae_hits)}"
+    )
+
+
+def test_family_cap_kingdoms_configurable_to_include_animals():
+    """Explicitly broadening family_cap_kingdoms to include "animals" makes the cap
+    apply to Cervidae too -- confirms the gate is a real scope control, not a no-op."""
+    tax = _build_cervidae_multigenus_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["max_hits_per_family"] = 1
+    cfg["hit_filters"]["family_soft_cap_tbf"] = False
+    cfg["hit_filters"]["family_cap_kingdoms"] = ["plants", "animals"]
+    clf = SmartLCAClassifier(tax, cfg)
+
+    hits = [
+        _make_hit("21", 500.0, idx=0),
+        _make_hit("31", 495.0, idx=0),
+        _make_hit("33", 490.0, idx=0),
+        _make_hit("35", 485.0, idx=0),
+    ]
+    cands = clf._candidate_hits(hits)
+    cervidae_hits = [h for h in cands if h.taxid in {"21", "31", "33", "35"}]
+    assert len(cervidae_hits) == 1, (
+        f"With animals explicitly in scope, the hard cap (soft tbf off) should collapse "
+        f"to 1; got {len(cervidae_hits)}"
+    )
+    assert cervidae_hits[0].taxid == "21"
+
+
+def test_family_cap_default_scope_still_covers_plants():
+    """Sanity check paired with the animal-exclusion test above: the SAME default
+    scope (["plants"]) still applies normally to Ericaceae -- the kingdom gate
+    narrows scope, it doesn't disable the whole feature."""
+    tax = _build_ericaceae_multigenus_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["max_hits_per_family"] = 1
+    cfg["hit_filters"]["family_soft_cap_tbf"] = False
+    clf = SmartLCAClassifier(tax, cfg)
+
+    hits = [
+        _make_hit("21", 500.0, idx=0),
+        _make_hit("31", 490.0, idx=0),
+        _make_hit("33", 480.0, idx=0),
+    ]
+    cands = clf._candidate_hits(hits)
+    ericaceae_hits = [h for h in cands if h.taxid in {"21", "31", "33"}]
+    assert len(ericaceae_hits) == 1, f"Plants must still be capped by default; got {len(ericaceae_hits)}"
+    assert ericaceae_hits[0].taxid == "21"
+
+
+def test_family_cap_runs_after_genus_cap_composition():
+    """Family cap should operate on the ALREADY genus-collapsed candidate list: 3 hits from the
+    same genus (Rhododendron) collapse to 1 via the genus cap first, then compete against
+    Calluna and Vaccinium at the family-cap stage."""
+    tax = _build_ericaceae_multigenus_taxonomy()
+    from fillet.taxonomy import Taxon
+    # Add two more Rhododendron species sharing genus 30 for this test only.
+    tax.taxa["38"] = Taxon("38", "30", "species", "Rhododendron arboreum")
+    tax.taxa["39"] = Taxon("39", "30", "species", "Rhododendron catawbiense")
+
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    cfg["hit_filters"]["max_hits_per_genus"] = 1
+    cfg["hit_filters"]["genus_soft_cap_tbf"] = False
+    cfg["hit_filters"]["max_hits_per_family"] = 1
+    cfg["hit_filters"]["family_soft_cap_tbf"] = False
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Bitscores kept within the default top_bitscore_fraction (0.80) of each other so the
+    # GLOBAL tbf filter doesn't strip this down before either cap runs -- otherwise this
+    # test would "pass" without ever exercising the genus-then-family composition.
+    hits = [
+        _make_hit("21", 500.0, idx=0),   # Calluna vulgaris — best overall
+        _make_hit("31", 490.0, idx=0),   # Rhododendron ponticum — genus best among Rhododendron
+        _make_hit("38", 485.0, idx=0),   # Rhododendron arboreum
+        _make_hit("39", 480.0, idx=0),   # Rhododendron catawbiense
+        _make_hit("33", 470.0, idx=0),   # Vaccinium myrtillus
+    ]
+    cands = clf._candidate_hits(hits)
+    surviving_taxids = {h.taxid for h in cands}
+    # Genus cap first collapses the 3 Rhododendron hits to 1 (taxid 31, its own best).
+    # Family cap then collapses across {Calluna, Rhododendron, Vaccinium} to 1 (Calluna, the best).
+    assert surviving_taxids == {"21"}, (
+        f"Expected only Calluna vulgaris (21) to survive both caps; got {surviving_taxids}"
+    )
 
 
 def test_graduated_factor_at_phylum_level():

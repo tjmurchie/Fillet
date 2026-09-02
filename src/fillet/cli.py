@@ -49,6 +49,7 @@ QUICK_LCA_FLAGS = [
     ("--max-hits-per-read", "hit_filters", "max_hits_per_read", int),
     ("--max-hits-per-taxon", "hit_filters", "max_hits_per_taxon", int),
     ("--max-hits-per-genus", "hit_filters", "max_hits_per_genus", int),
+    ("--max-hits-per-family", "hit_filters", "max_hits_per_family", int),
     ("--min-node-posterior", "assignment", "min_node_posterior", float),
     ("--min-posterior-margin", "assignment", "min_posterior_margin", float),
     ("--min-posterior-family", "assignment", "min_posterior_family", float),

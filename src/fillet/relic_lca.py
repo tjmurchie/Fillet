@@ -933,9 +933,66 @@ class RelicLCAClassifier:
         # For reads at species-discriminating loci the sister falls below the tbf threshold
         # and is excluded normally — correct species assignment is preserved.
         self._genus_soft_cap_tbf = bool(f.get("genus_soft_cap_tbf", True))
+        # Cap hits at the family level: at most this many (post-genus-collapse) hits
+        # from any single family. The genus cap above stops one over-represented genus
+        # from swamping a correct call, but does nothing when MANY DIFFERENT genera in
+        # the same family each contribute their own (already genus-collapsed) hit --
+        # e.g. a monotypic genus like Calluna (Ericaceae) sitting next to Rhodoreae,
+        # a tribe spanning ~570 distinct genera in the reference DB, none individually
+        # over-represented but collectively outweighing Calluna's single-genus signal
+        # at the shared family ancestor (WEurope investigation, 2026-08-31). Unlike the
+        # sibling caps above, this is a NEW, unvalidated mechanism -- defaults to 0
+        # (disabled) so existing behavior is unchanged unless explicitly requested.
+        self._max_hits_per_family = int(f.get("max_hits_per_family", 0))
+        # Soft family cap: same rationale as genus_soft_cap_tbf, one rank up -- hits
+        # that score within top_bitscore_frac% of the best hit in the same family
+        # bypass the hard per-family cap, so genuinely tied sister genera/tribes still
+        # reach LCA scoring and resolve to their common family rather than one being
+        # arbitrarily dropped.
+        self._family_soft_cap_tbf = bool(f.get("family_soft_cap_tbf", True))
+        # Separate, stricter tie-break threshold for the family cap specifically, instead
+        # of reusing top_bitscore_fraction (the same 0.80 threshold used for basic hit
+        # admission and the genus cap). Rationale (WEurope Calluna investigation,
+        # 2026-09-01): a threshold loose enough for basic hit admission is too loose to
+        # distinguish "genuinely tied sister genera" from "noise from one lab's
+        # single-species phylogenetic accession dump" -- e.g. ~40 Rhododendron species
+        # from one matK sequencing project scored 86% of Calluna vulgaris's own correct
+        # hit (199 vs 231): comfortably inside 0.80, but not a meaningful tie. Only
+        # consulted when max_hits_per_family > 0 and family_soft_cap_tbf is True; default
+        # 0.95 is deliberately tighter than the 0.80 used elsewhere since this is a
+        # brand-new, unvalidated knob -- max_hits_per_family itself still defaults to 0
+        # (disabled), so this has no effect on any existing config regardless of its own
+        # default value.
+        self._family_soft_cap_tbf_fraction = float(f.get("family_soft_cap_tbf_fraction", 0.95))
+        # Kingdom scope for the family cap (WEurope investigation, 2026-09-01 follow-up):
+        # even with the stricter family_soft_cap_tbf_fraction above, the cap still
+        # regressed Megaloceros giganteus (+528 FP reads, WEurope) -- traced to a
+        # DIFFERENT mechanism than the Calluna case it was built for. Calluna's problem
+        # was ~40 REDUNDANT same-species-project accessions all saying "not Calluna";
+        # capping to 1 loses nothing. Megaloceros's problem is a SMALL number (~14
+        # distinct destinations) of genuinely-informative sister subfamilies/genera
+        # within Cervidae, each carrying real partial evidence the LCA consensus needs
+        # to correctly resolve the read's true position (or safely retreat to a shared
+        # ancestor) -- capping to 1 discards that evidence and can flip a correct
+        # conservative call (e.g. "Cervinae", Megaloceros's true subfamily) to a wrong
+        # sibling (e.g. "Muntiacinae") or worse. A single score-ratio threshold can't
+        # distinguish these two cases; scoping BY KINGDOM can, since only the plant case
+        # has been validated. Only families whose _taxon_kingdom() is in this set are
+        # capped; every other family's hits bypass the cap entirely, regardless of count
+        # or score. Default ("plants",) reflects what's actually been validated -- not
+        # "all kingdoms" -- so enabling max_hits_per_family without further configuration
+        # cannot silently regress animal (or any other kingdom's) calls.
+        _family_cap_kingdoms_raw = f.get("family_cap_kingdoms", ["plants"])
+        self._family_cap_kingdoms = frozenset(_family_cap_kingdoms_raw)
         # Per-instance cache for genus-ancestor lookups (populated lazily during classification).
         if not hasattr(self, "_genus_cache"):
             self._genus_cache: Dict[str, str] = {}
+        # Per-instance cache for family-ancestor lookups (populated lazily during classification).
+        if not hasattr(self, "_family_cache"):
+            self._family_cache: Dict[str, str] = {}
+        # Per-instance cache for family-kingdom-in-scope lookups (populated lazily).
+        if not hasattr(self, "_family_kingdom_in_scope_cache"):
+            self._family_kingdom_in_scope_cache: Dict[str, bool] = {}
         a = self.cfg.get("assignment", {})
         self._min_posterior_margin      = float(a.get("min_posterior_margin", 0.10))
         self._min_node_posterior        = float(a.get("min_node_posterior", 0.65))
@@ -1040,21 +1097,6 @@ class RelicLCAClassifier:
         self._taxon_damage_min_reads         = int(d.get("taxon_damage_min_reads", 5))
         self._taxon_damage_min_posterior     = float(d.get("taxon_damage_min_posterior", 0.80))
         self._taxon_damage_max_log_lr        = float(d.get("taxon_damage_max_log_lr", 2.0))
-        # Consensus-based damage dampening [experimental, off by default] -- Fork 1
-        # investigation (2026-08). _damage_adjusted_bitscore() credits every terminal
-        # C->T(5')/G->A(3') mismatch uniformly, regardless of whether that read
-        # position actually distinguishes the hit from its competing candidates. On a
-        # crowded congener panel, a real deamination event at a position the whole
-        # genus shares looks like "damage" against several sister references at once,
-        # manufacturing bitscore ties specifically where the panel is already dense
-        # (confirmed root mechanism, see project memory). When True, a terminal
-        # mismatch is only credited if at least one OTHER passed hit for the same read
-        # covers that exact read position with a DIFFERENT reference base (i.e. the
-        # position actually discriminates); if no other hit covers the position at
-        # all, it is still credited (absence of counter-evidence must not suppress --
-        # this is what keeps commit 1a875ad's regression scenario intact, see
-        # test_consensus_damage_dampening_preserves_1a875ad_scenario).
-        self._consensus_damage_dampening = bool(d.get("consensus_damage_dampening", False))
         # Per-sample, per-EM-iteration stash of estimated taxon damage rates, set by
         # classify_groups_with_em and read by _base_score/_taxon_damage_log_lr. Always
         # None outside an active EM re-classification loop -- see the finally block
@@ -1172,6 +1214,32 @@ class RelicLCAClassifier:
                 result = anc
                 break
         self._genus_cache[taxid] = result
+        return result
+
+    def _family_ancestor(self, taxid: str) -> str:
+        """Return the family-level ancestor of *taxid*, or *taxid* itself when it
+        is already at or above family level.  Results are cached per-instance.
+
+        Mirrors :meth:`_genus_ancestor` one rank higher. Intermediate ranks not
+        present in ``_RANK_LEVEL`` (e.g. tribe, subfamily) are skipped over
+        automatically by the ``lvl >= _family_level`` walk, so a tribe-rank
+        taxon (e.g. Rhodoreae) still correctly resolves to its family (e.g.
+        Ericaceae) rather than stopping short.
+        """
+        cached = self._family_cache.get(taxid)
+        if cached is not None:
+            return cached
+        _family_level = _RANK_LEVEL["family"]  # 11
+        ancs = self.taxonomy.ancestors(taxid, include_self=True)  # root → leaf order
+        result = taxid
+        # Walk leaf→root: first ancestor whose rank level ≥ family is the family
+        # (or the nearest coarser group if family is missing from the lineage).
+        for anc in reversed(ancs):
+            lvl = _RANK_LEVEL.get(self.taxonomy.rank(anc), -1)
+            if lvl >= _family_level:
+                result = anc
+                break
+        self._family_cache[taxid] = result
         return result
 
     def _hit_reject_reason(self, h: Hit) -> str:
@@ -1408,67 +1476,6 @@ class RelicLCAClassifier:
                 n_damage += 1
         for qi, si in pairs[-n_term:]:
             if si == 'G' and qi == 'A':
-                n_damage += 1
-        if n_damage == 0:
-            return h.bitscore
-        return h.bitscore + n_damage * self._damage_bitscore_correction
-
-    @staticmethod
-    def _consensus_qpos_refbase_map(h: "Hit") -> Dict[int, str]:
-        """Map absolute 1-indexed query (read) position -> reference base for one
-        hit's own alignment. Empty dict if no usable alignment strings. All hits for
-        one physical read align the SAME query, so qstart/qseq/sseq are directly
-        comparable across hits in this query-coordinate frame without any subject/
-        genome-coordinate translation."""
-        if not h.qseq or not h.sseq or len(h.qseq) != len(h.sseq):
-            return {}
-        q = h.qseq.upper()
-        s = h.sseq.upper()
-        qpos = h.qstart if h.qstart is not None else 1
-        mapping: Dict[int, str] = {}
-        for qi, si in zip(q, s):
-            if qi != '-':
-                if si != '-':
-                    mapping[qpos] = si
-                qpos += 1
-        return mapping
-
-    def _consensus_damage_adjusted_bitscore(self, h: Hit, pool: List[Hit]) -> float:
-        """Consensus-aware variant of _damage_adjusted_bitscore(): a terminal C->T(5')/
-        G->A(3') mismatch is credited only if it is discriminating -- i.e. at least one
-        OTHER hit in *pool* (same read's candidate set) covers that exact read position
-        with a DIFFERENT reference base. A position no other hit covers at all is still
-        credited (no counter-evidence must not suppress). *pool* must contain only hits
-        for the same physical read; the caller (_candidate_hits) guarantees this since
-        it only ever calls this within one read's own hit list."""
-        if not h.qseq or not h.sseq or len(h.qseq) != len(h.sseq):
-            return h.bitscore
-        q = h.qseq.upper()
-        s = h.sseq.upper()
-        n_term = self._damage_n_term
-        qpos = h.qstart if h.qstart is not None else 1
-        own_pairs: List[Tuple[int, str, str]] = []
-        for qi, si in zip(q, s):
-            if qi != '-':
-                own_pairs.append((qpos, qi, si))
-                qpos += 1
-        if not own_pairs:
-            return h.bitscore
-
-        other_maps = [self._consensus_qpos_refbase_map(o) for o in pool if o is not h]
-
-        def _is_discriminating(qpos_i: int, own_refbase: str) -> bool:
-            covering = [m[qpos_i] for m in other_maps if qpos_i in m]
-            if not covering:
-                return True
-            return any(rb != own_refbase for rb in covering)
-
-        n_damage = 0
-        for qpos_i, qi, si in own_pairs[:n_term]:
-            if si == 'C' and qi == 'T' and _is_discriminating(qpos_i, si):
-                n_damage += 1
-        for qpos_i, qi, si in own_pairs[-n_term:]:
-            if si == 'G' and qi == 'A' and _is_discriminating(qpos_i, si):
                 n_damage += 1
         if n_damage == 0:
             return h.bitscore
@@ -1725,10 +1732,7 @@ class RelicLCAClassifier:
             # whose raw bitscore is suppressed only by terminal C→T/G→A damage
             # mismatches are not excluded from the candidate set.  The adjusted score
             # is used for filtering only; downstream scoring still uses raw bitscore.
-            if self._consensus_damage_dampening:
-                rank_score = {id(h): self._consensus_damage_adjusted_bitscore(h, passed) for h in passed}
-            else:
-                rank_score = {id(h): self._damage_adjusted_bitscore(h) for h in passed}
+            rank_score = {id(h): self._damage_adjusted_bitscore(h) for h in passed}
             max_bits = max(rank_score.values())
             threshold = max_bits * self._top_bitscore_frac
             candidates = [h for h in passed if rank_score[id(h)] >= threshold]
@@ -1780,7 +1784,61 @@ class RelicLCAClassifier:
                     genus_deduped.append(h)
                     per_genus[genus] = n + 1
             candidates = genus_deduped
+        # Family-level cap: collapse (already genus-collapsed) hits from the same family.
+        # Hard cap: at most max_hits_per_family representatives per family. The genus cap
+        # above only helps when ONE genus is over-represented; it does nothing when MANY
+        # DIFFERENT genera in the same family each contribute their own (already
+        # genus-collapsed) hit -- e.g. a monotypic genus sitting next to a species-rich
+        # sister tribe spanning hundreds of genera, none individually capped but
+        # collectively outweighing the monotypic genus's signal once every hit's lineage
+        # support is pooled at their shared family ancestor.
+        # Soft tie-break (family_soft_cap_tbf=True, default): same rationale as the genus
+        # tie-break, one rank up -- hits that score within top_bitscore_frac% of the best
+        # hit in the same family bypass the hard cap, so genuinely tied sister genera still
+        # reach LCA scoring and resolve to their common family rather than one being
+        # arbitrarily dropped. Off by default (max_hits_per_family=0); opt in explicitly.
+        if self._max_hits_per_family > 0:
+            family_best_bits: Dict[str, float] = {}
+            for h in candidates:
+                family = self._family_ancestor(h.taxid)
+                score = rank_score[id(h)]
+                if family not in family_best_bits or score > family_best_bits[family]:
+                    family_best_bits[family] = score
+            per_family: Dict[str, int] = {}
+            family_deduped = []
+            for h in candidates:
+                family = self._family_ancestor(h.taxid)
+                # Kingdom gate: a family whose kingdom isn't in family_cap_kingdoms
+                # bypasses the cap entirely -- its hits always survive, regardless of
+                # count or score. See family_cap_kingdoms's own comment for why (the
+                # Megaloceros/Cervidae regression this closes).
+                if not self._family_in_cap_scope(family):
+                    family_deduped.append(h)
+                    continue
+                n = per_family.get(family, 0)
+                within_hard_cap = n < self._max_hits_per_family
+                # Soft tie-break: admit hits tied with the family best even past the hard cap.
+                # Uses family_soft_cap_tbf_fraction (own, stricter threshold), NOT
+                # top_bitscore_frac -- see that field's own comment for why the two must
+                # be decoupled.
+                within_family_tbf = (
+                    self._family_soft_cap_tbf
+                    and rank_score[id(h)] >= family_best_bits[family] * self._family_soft_cap_tbf_fraction
+                )
+                if within_hard_cap or within_family_tbf:
+                    family_deduped.append(h)
+                    per_family[family] = n + 1
+            candidates = family_deduped
         return candidates[:self._max_hits_per_read]
+
+    def _family_in_cap_scope(self, family_taxid: str) -> bool:
+        """Return True if *family_taxid*'s kingdom is in family_cap_kingdoms (cached)."""
+        cached = self._family_kingdom_in_scope_cache.get(family_taxid)
+        if cached is not None:
+            return cached
+        result = _taxon_kingdom(family_taxid, self.taxonomy) in self._family_cap_kingdoms
+        self._family_kingdom_in_scope_cache[family_taxid] = result
+        return result
 
     def _score_hits(self, hits: List[Hit], em_support: Optional[Dict[Tuple[str, str], float]] = None, sample_id: str = "", is_ancient: bool = False) -> Tuple[List[float], Dict[str, List[str]]]:
         if not hits:
