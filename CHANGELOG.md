@@ -4,6 +4,94 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- **Rank-dropped-seed anchor-pull, KrakenUniq screening-DB size reduction, and native DB build
+  tooling.** Three related additions from a KrakenUniq-screening-gap investigation:
+  `get_dropped_seed_taxids()`/`pull_anchor_seeds_for_dropped()` (`builddb.py`) generalize the
+  validated Option 3A fix — when `filter_seeds_by_rank()` drops a coarse-rank KrakenUniq
+  screening seed, pull back a small, bounded anchor reference set instead of leaving that taxon
+  with zero representation (caps total anchors per dropped seed, not per descendant taxon, after
+  an earlier per-taxon-cap design was caught via real-data validation pulling 35,000+ sequences
+  for a single dropped seed); not yet wired into a CLI flag, numeric defaults still pending
+  validation. A new `"kraken-screening"` `--ref-mode` plus `fillet download-nt`/
+  `fillet build-kraken-db` (new `dbfetch.py` module) let KrakenUniq's screening database exclude
+  eukaryote nuclear genomes and predicted sequences — confirmed via a full pass over the NT
+  accession index that these are ~76%/~6% of NT's total bp respectively, and unnecessary since
+  KrakenUniq only does upstream species-level candidate narrowing in Fillet, never strain
+  resolution — reusing the existing, already-shipped per-kingdom `RefModeConfig` branches rather
+  than new filtering logic. Both new commands auto-generate a `fillet_manifest.json` build
+  manifest (new `manifest.py`, Phase 1 of a reproducibility feature) recording build parameters,
+  exclusions applied, tool/source versions, and file fingerprints. Resource-tier `--max-db-size`
+  values are placeholders pending real build data. Documented prominently (not buried) in
+  `FILLET_MANUAL.md` §6.10, `README.md`, and both install docs: **Fillet (as of v1) does not
+  support nuclear-genome-level resolution for eukaryotes** via the default screening database.
+- **Kingdom-scoped `max_hits_per_family` cap** (`relic_lca.py`), an opt-in hit-filter cap
+  analogous to the existing `max_hits_per_genus`, for the case genus capping can't reach — many
+  *different* genera in one family each contributing a hit (e.g. *Calluna vulgaris*, a monotypic
+  genus, sitting next to Rhodoreae's ~570 distinct genera). Has its own decoupled tie-break
+  threshold (`family_soft_cap_tbf_fraction`, default 0.95) since the shared 0.80 threshold
+  readmitted noise-level "ties" that weren't real ambiguity. A hard, ungated version of this cap
+  measurably helped the Calluna case but caused a large regression elsewhere (*Megaloceros
+  giganteus* FP +1,195% in one real test) by also suppressing genuinely informative sister-genus
+  evidence within animal families — a structurally different mechanism (redundant same-study
+  accessions vs. real biological ambiguity). Scoped via `family_cap_kingdoms` (default: plants
+  only) so the cap can't touch kingdoms where it hasn't been validated.
+- **Opt-in `"organelles-nuclear-no-plant-mito"` `--ref-mode` preset** to exclude plant
+  mitochondrial references (`RefModeConfig.exclude_plant_mito`, default off, read only by the
+  plants branch of `get_kingdom_ref_config()`). Prompted by a real-sample check on
+  LBL-1p-Shg-current: plant signal overall is tiny (0.18% of reads), but mitochondrial hits are
+  the single largest category within that small pool (38.25%, ahead of chloroplast at 27.73%) —
+  not obviously safe to assume negligible. Left off by default pending validation on real data.
+- Hatch-pattern channel (dots for TN, diagonal for conservative/near_TP/pTP, cross-hatch for
+  unclassified) on `ScorecardPanel`'s stacked category bars (`simulation_explorer.py`), matching
+  the convention already used in the offline comparison figures — a second, non-colour-dependent
+  channel for categories otherwise easy to mistake for a similarly-shaded neighbour.
+
+### Changed
+
+- **Sim-mode tree color palette re-derived from scratch** (via OKLab/CVD/contrast validation
+  against the app's real dark tree-canvas surface, not hand-picked hex) after finding a real,
+  undocumented collision: `FP_moderate_ancestral` (#ffe066) and `FP_severe_ancestral` (#e8c547)
+  were both yellow, sitting next to `near_TP`'s yellow-green (#a8c93a). New palette: one green hue
+  ordinal light→dark for TP_exact/TP_conservative/pTP, `near_TP` its own yellow-green hue,
+  FP_moderate/FP_severe each split ordinal light→dark into species (concrete wrong-organism
+  claim) vs ancestral (vague call), and TN moved to blue-violet, deliberately outside the
+  green-to-red correctness spectrum. `near_TP` can't clear full separation from both its green and
+  orange neighbours simultaneously — a real geometric constraint, not an oversight — mitigated by
+  the existing legend/tooltip/label secondary encoding. Also wires the `fp_specificity()`
+  species/ancestral axis into the 2 GUI pieces the original FP-categorization work stopped short
+  of: the FP Explorer's magnets table now shows a Specificity column, and "colour by simulation"
+  tree-node mode looks up a per-node dominant specificity before falling back to the base category
+  color.
+
+### Fixed
+
+- **`--nodes` taxonomy staleness now warns at launch time, not just at GUI-open time.** Every
+  completed Phase 13 region + LBL-1p-Shg-current silently used a ~1-year-old NCBI taxonomy dump
+  because a launch script pointed `--nodes` at a stale path — the mismatch was only ever surfaced
+  later, via `ViewerDB.taxonomy_age_warning()`. `_load_tax()` now runs the same age check at
+  launch time (shared via a new `taxonomy_age_warning_for_date()` helper) so a stale path is
+  visible immediately in the run's own console output instead of silently propagating through a
+  multi-day batch.
+- **TN-weighted rollup bug in simulation and damage-curve GUI aggregation.**
+  `aggregate_simulation_summary()` (`simulation_panel.py`) was weighting/dividing per-taxon
+  `mean_tas`/divergence by raw `n_simulated` when rolling up across taxa, instead of each taxon's
+  own eligible count (`n_simulated - n_TN`) the way `simulation.py`'s own per-taxon summary
+  already does — found 2026-08-30 via a taxon (*Urocitellus parryii*, "up" scenario) with an
+  unusually high 92.5% TN rate vs. 14-19% elsewhere, which distorted the aggregate. The same class
+  of bug existed in `damage_panel.py`'s overlay-group averaging: merging per-sample damage
+  patterns divided by the raw number of samples in a group, giving a 10-read sample and a
+  50,000-read sample equal weight — a small, noisy sample's near-arbitrary rate estimates could
+  visibly distort the merged curve. Both now weight by each contributing sample/taxon's own read
+  count, with a plain-average fallback when no sample in a group has a usable count. Regression
+  tests with hand-computed expected values confirm both fixes.
+- Misattributed citation for the aDNA-trained LAST substitution matrix
+  (`nt_adna_deamination_aware.train`) removed from `README.md`/`docs/PAPER_DRAFT.md` — it was
+  incorrectly tied to an unrelated KrakenUniq database paper (a citation/attribution mixup, not
+  intentional). The matrix was generated via `last-train` on real ancient DNA data and refined
+  during Fillet development; docs now say so directly. No functional change.
+
 ### Removed
 
 - **`consensus_damage_dampening` (experimental, was off by default) removed after real-data
