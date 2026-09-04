@@ -150,3 +150,66 @@ class TestDmgWorkerScopesTheQueryToSelectedSamples:
             with patch.object(_FakeDB, "reads", _spy_reads):
                 _run_worker([])
         assert calls == []
+
+
+class TestWeightedGroupAverage:
+    """Tests for _weighted_group_average() -- the overlay-mode merge bug found
+    2026-09-01 (investigating a "damage curve looks wrong in the GUI" report):
+    previously divided by n_p (pattern count) instead of weighting by each
+    pattern's own total_reads, so a tiny noisy sample and a huge well-supported
+    sample were given equal influence over the merged curve."""
+
+    def test_weighted_by_reads_not_by_pattern_count(self):
+        from fillet.gui.damage_panel import _weighted_group_average
+
+        # Pattern A: 10 reads, rate 1.0 everywhere (noisy small sample).
+        # Pattern B: 1000 reads, rate 0.1 everywhere (well-supported).
+        pat_a = {"total_reads": 10, "ct_5p": [1.0, 1.0], "ga_3p": [1.0, 1.0], "fld": {}}
+        pat_b = {"total_reads": 1000, "ct_5p": [0.1, 0.1], "ga_3p": [0.1, 0.1], "fld": {}}
+        patterns = [("S1", pat_a), ("S2", pat_b)]
+
+        ct_avg, ga_avg, fld_norm, total_reads = _weighted_group_average(patterns, n_pos=2)
+
+        # Old (buggy) unweighted average: (1.0 + 0.1) / 2 = 0.55
+        # New (correct) weighted average: (1.0*10 + 0.1*1000) / (10+1000) = 110/1010
+        expected = (1.0 * 10 + 0.1 * 1000) / 1010
+        assert ct_avg == pytest.approx([expected, expected])
+        assert ga_avg == pytest.approx([expected, expected])
+        assert abs(ct_avg[0] - 0.55) > 0.1, (
+            "sanity check: weighted result must differ meaningfully from the "
+            "old unweighted 0.55 -- otherwise this test wouldn't have caught "
+            "the bug"
+        )
+        assert total_reads == 1010
+
+    def test_fld_merge_also_weighted_by_reads(self):
+        from fillet.gui.damage_panel import _weighted_group_average
+
+        # Pattern A: 10 reads, all length 30 (fld sums to 1.0 -- a per-sample
+        # normalized distribution, same as the real pipeline produces).
+        # Pattern B: 1000 reads, all length 50.
+        pat_a = {"total_reads": 10, "ct_5p": [], "ga_3p": [], "fld": {30: 1.0}}
+        pat_b = {"total_reads": 1000, "ct_5p": [], "ga_3p": [], "fld": {50: 1.0}}
+        patterns = [("S1", pat_a), ("S2", pat_b)]
+
+        _, _, fld_norm, _ = _weighted_group_average(patterns, n_pos=2)
+
+        # Old (buggy): {30: 0.5, 50: 0.5} -- equal weight regardless of read count.
+        # New (correct): length 50 (1000 reads) should dominate length 30 (10 reads).
+        assert fld_norm[50] > fld_norm[30]
+        assert fld_norm[30] == pytest.approx(10 / 1010)
+        assert fld_norm[50] == pytest.approx(1000 / 1010)
+
+    def test_zero_total_reads_falls_back_to_plain_average(self):
+        """Degenerate case (e.g. placeholder/all-zero patterns): must not divide
+        by zero, and must not crash -- falls back to a plain per-pattern average."""
+        from fillet.gui.damage_panel import _weighted_group_average
+
+        pat_a = {"total_reads": 0, "ct_5p": [0.4], "ga_3p": [0.4], "fld": {}}
+        pat_b = {"total_reads": 0, "ct_5p": [0.8], "ga_3p": [0.8], "fld": {}}
+        patterns = [("S1", pat_a), ("S2", pat_b)]
+
+        ct_avg, ga_avg, fld_norm, total_reads = _weighted_group_average(patterns, n_pos=1)
+        assert ct_avg == pytest.approx([0.6])
+        assert ga_avg == pytest.approx([0.6])
+        assert total_reads == 0

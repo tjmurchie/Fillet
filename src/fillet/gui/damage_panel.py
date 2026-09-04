@@ -290,6 +290,66 @@ class _OverlayLoader(QObject):
         self._start_next()
 
 
+def _weighted_group_average(
+    patterns: List[Tuple[str, dict]], n_pos: int,
+) -> Tuple[List[float], List[float], Dict[int, float], int]:
+    """Merge one overlay group's per-sample damage patterns into one averaged
+    (ct_avg, ga_avg, fld_norm, total_reads), weighted by each contributing
+    pattern's own total_reads -- NOT by n_p (the raw number of patterns/samples
+    in the group). Found 2026-09-01 while investigating a "damage curve looks
+    wrong in the GUI" report: a group combining e.g. a 10-read sample and a
+    50,000-read sample previously gave both EQUAL weight (divide-by-n_p), so a
+    small, noisy sample's rate estimates (near-arbitrary at low n) could visibly
+    distort the merged curve away from the true, well-supported pattern -- same
+    class of bug as gui/simulation_panel.py's aggregate_simulation_summary()
+    TN-weighting fix earlier this session. FLD merging had the identical flaw:
+    each pattern's `fld` dict is already a per-sample-normalized distribution
+    (sums to 1.0), so naively summing several and renormalizing also weighted
+    every contributing sample equally regardless of how many reads it
+    represented.
+
+    *patterns* must be non-empty (callers filter this before calling).
+    """
+    ct_sum = [0.0] * n_pos
+    ga_sum = [0.0] * n_pos
+    ct_sum_unweighted = [0.0] * n_pos
+    ga_sum_unweighted = [0.0] * n_pos
+    fld_merged: Dict[int, float] = {}
+    total_reads = 0
+    weight_sum = 0
+    for _, pat in patterns:
+        w = int(pat.get("total_reads", 0) or 0)
+        total_reads += w
+        weight_sum += w
+        for i, v in enumerate(pat.get("ct_5p") or []):
+            if i < n_pos:
+                fv = float(v or 0)
+                ct_sum[i] += fv * w
+                ct_sum_unweighted[i] += fv
+        for i, v in enumerate(pat.get("ga_3p") or []):
+            if i < n_pos:
+                fv = float(v or 0)
+                ga_sum[i] += fv * w
+                ga_sum_unweighted[i] += fv
+        for k, v in (pat.get("fld") or {}).items():
+            fld_merged[int(k)] = fld_merged.get(int(k), 0.0) + float(v or 0) * w
+    if weight_sum > 0:
+        ct_avg = [v / weight_sum for v in ct_sum]
+        ga_avg = [v / weight_sum for v in ga_sum]
+    else:
+        # No pattern had a usable read count (e.g. all-zero/placeholder data) --
+        # can't weight by reads at all, so fall back to a plain per-pattern
+        # average of the UNWEIGHTED sums (ct_sum/ga_sum are all-zero here, since
+        # every term above was multiplied by w=0).
+        ct_sum, ga_sum = ct_sum_unweighted, ga_sum_unweighted
+        n_p = len(patterns)
+        ct_avg = [v / n_p for v in ct_sum]
+        ga_avg = [v / n_p for v in ga_sum]
+    fld_total = sum(fld_merged.values())
+    fld_norm = {k: v / fld_total for k, v in fld_merged.items()} if fld_total > 0 else {}
+    return ct_avg, ga_avg, fld_norm, total_reads
+
+
 # ─── Plot widget (QPainter-based, three panels) ────────────────────────────────
 
 class _DamagePlot(QWidget):
@@ -807,31 +867,11 @@ class _DamagePlot(QWidget):
         if not groups:
             return
 
-        # Pre-compute per-group averaged CT/GA/FLD
-        avg_groups = []
-        for name, color, patterns in groups:
-            if not patterns:
-                continue
-            n_p = len(patterns)
-            ct_sum = [0.0] * _N_POS
-            ga_sum = [0.0] * _N_POS
-            fld_merged: Dict[int, float] = {}
-            total_reads = 0
-            for _, pat in patterns:
-                total_reads += pat.get("total_reads", 0)
-                for i, v in enumerate(pat.get("ct_5p") or []):
-                    if i < _N_POS:
-                        ct_sum[i] += float(v or 0)
-                for i, v in enumerate(pat.get("ga_3p") or []):
-                    if i < _N_POS:
-                        ga_sum[i] += float(v or 0)
-                for k, v in (pat.get("fld") or {}).items():
-                    fld_merged[int(k)] = fld_merged.get(int(k), 0.0) + float(v or 0)
-            ct_avg = [v / n_p for v in ct_sum]
-            ga_avg = [v / n_p for v in ga_sum]
-            fld_total = sum(fld_merged.values())
-            fld_norm = {k: v / fld_total for k, v in fld_merged.items()} if fld_total > 0 else {}
-            avg_groups.append((name, color, ct_avg, ga_avg, fld_norm, total_reads))
+        avg_groups = [
+            (name, color) + _weighted_group_average(patterns, _N_POS)
+            for name, color, patterns in groups
+            if patterns
+        ]
 
         if not avg_groups:
             return
