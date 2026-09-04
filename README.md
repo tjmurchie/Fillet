@@ -137,6 +137,19 @@ Full dependency details: [docs/INSTALLATION.md](docs/INSTALLATION.md)
 
 [1] Mirabello & Oskolkov 2022 KrakenUniq NT database: https://doi.org/10.17044/scilifelab.20205504.v2
 
+**KrakenUniq screening database — what's included, what isn't, and why.** By default, `fillet
+build-kraken-db` builds a screening database covering complete bacterial/archaeal/viral genomes,
+organelle genomes (mitochondrial/chloroplast) for eukaryotes, and taxonomic marker/barcode genes
+(16S, ITS, CO1, rbcL, matK, etc.) — but **excludes eukaryote nuclear (chromosomal) genomes**,
+predicted/computational sequences, and synthetic constructs. **If you need nuclear-genome-level
+resolution for eukaryotes, Fillet (as of v1) does not support that** in its default screening
+database — eukaryote nuclear genomes make up ~76% of NCBI NT's total size, and including them
+would require a database an order of magnitude larger (tens of TB at build time), worse
+cross-species false-positive behavior at the screening stage, and impractical per-sample
+screening time. See
+[FILLET_MANUAL.md §6.10](FILLET_MANUAL.md#610-the-krakenuniq-screening-database-fillet-build-kraken-db)
+for the full rationale and exactly what's included per kingdom.
+
 **Verify your NT BLAST database before trusting it.** Some NCBI NT snapshot volumes have a
 confirmed formatting defect where `blastdbcmd -entry <accession>` silently returns a completely
 wrong, unrelated sequence (exit 0, no error) for a fraction of accessions — an external NCBI

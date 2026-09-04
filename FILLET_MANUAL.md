@@ -786,6 +786,77 @@ unfixable biological gap.
 | `--blast-db-dir` | required unless `--skip-build-db` and a pre-built DB exists | Path to local NCBI NT BLAST database directory. |
 | `--nt-index` | none (optional) | Path to a pre-built NT accession metadata index (`nt_accession_index.tsv.gz`, from `fillet build-nt-index`) — speeds up repeated DB builds against the same NT version, but is not required. |
 
+### 6.10 The KrakenUniq Screening Database (`fillet build-kraken-db`)
+
+**Source file:** `src/fillet/dbfetch.py` — `download_nt()`, `build_kraken_db()`
+**Key functions:** `extract_sequences_tier_sorted(ref_mode="kraken-screening")`, `get_kingdom_ref_config()`
+
+KrakenUniq's role in Fillet is purely **fast first-pass screening** — narrowing the candidate
+species list before Stage 2/3 above build a tier-filtered LAST reference database and run
+damage-aware alignment. Screening never needs strain- or subspecies-level resolution; it only
+needs to correctly identify which species-level (or higher) candidates are plausibly present, so
+RefKing can build the right reference panel afterward. Losing strain resolution at this stage
+costs nothing the rest of the pipeline was going to use anyway.
+
+`fillet build-kraken-db` builds this database using a `"kraken-screening"` `RefModeConfig` (in
+`builddb.py`, alongside the Stage-2 ref-modes documented in §6.3) combined with the *same*
+per-kingdom `get_kingdom_ref_config()` logic already described above — this is not new,
+separately-validated filtering logic, it's the identical, already-shipped per-kingdom behavior
+Stage 2 already relies on in every normal run, applied one layer earlier. Concretely, the
+default screening database **includes**:
+
+| Kingdom | Included |
+|---|---|
+| Bacteria / Archaea | Complete genomes, 16S/23S rRNA barcodes |
+| Viruses | Complete genomes, long GenBank sequences, marker genes |
+| Animals | Mitochondrial genomes, CO1/cytb/12S/18S/28S barcodes |
+| Plants | Mitochondrial + chloroplast genomes, rbcL/matK/trnH-psbA/ITS1/ITS2 barcodes |
+| Fungi | Mitochondrial genomes, ITS1/ITS2/5.8S/LSU barcodes |
+| Protists / Other Eukaryotes | Mitochondrial genomes, 18S/28S/ITS barcodes |
+
+...and **excludes**, for every kingdom:
+
+- **Eukaryote nuclear (chromosomal) genomes** — animals, plants, fungi, protists. Bacteria,
+  archaea, and viruses keep their nuclear/complete genomes: it's their primary identifying
+  sequence, and prokaryote genomes don't carry the cross-family conservation problem described
+  in point 2 below.
+- **Predicted/computationally-derived sequences** (RefSeq `XM_`/`XR_`).
+- **Synthetic constructs** (cloning vectors, lab constructs — taxid 81077 and its full
+  descendant subtree, same exclusion §6.2's `expand_taxids()` already applies; never a
+  legitimate ancient-DNA signal).
+
+**If your work requires eukaryote nuclear-genome-level resolution, Fillet (as of v1) does not
+support that via its default screening database.** This is a deliberate tradeoff, not an
+oversight, for the same underlying reason Stage 2's animal/plant nuclear-chromosome exclusion
+exists (§6.3) — now confirmed with real numbers from a full pass over the NT accession index
+(2026-09-03, 141.6M records):
+
+1. **Size.** Eukaryote nuclear genomes account for ~76% of NCBI NT's total sequence volume by
+   base pairs (animals ~59%, plants ~16%); predicted sequences add another ~6%. Including them
+   would require a KrakenUniq database at least an order of magnitude larger than the filtered
+   default, with peak build-time storage requirements in the tens of terabytes — not something
+   most research computing environments can provide. (A real, unfiltered full-NT KrakenUniq
+   build attempted during this database's development peaked at ~22TB for the sorted k-mer set
+   alone, before the sort/LCA steps had even finished, and was ultimately abandoned as
+   impractical on this project's own infrastructure.)
+2. **Accuracy.** Nuclear genomes carry long stretches of sequence conserved across genus/family/
+   order boundaries, producing real, confirmed cross-species false positives at the screening
+   stage — the same mechanism already documented for Stage 2 in §6.3's per-kingdom cap table
+   (e.g. the *Triticodae*/*Triticeae* wheat-vs-sedge case, and a ground-squirrel-reads-vs-human-
+   nuclear-chromosome case from earlier project history). Mitochondrial, chloroplast, and
+   barcode markers evolve faster and discriminate species far more reliably per base pair —
+   exactly the property a screening step needs.
+3. **Time.** Every read of every sample passes through this database. Its size drives both
+   build time (already multi-day even after this reduction) and per-sample screening time
+   directly — an order-of-magnitude larger database would make routine analysis impractical on
+   typical available hardware.
+
+Resource tiers (`--build-tier {workstation,server,hpc}`) control `krakenuniq-build`'s own
+`--max-db-size` k-mer-set shrink on top of the exclusions above, for further scaling down to
+whatever a given host can handle. See `fillet build-kraken-db --help` for current tier
+definitions — as of 2026-09, tier size boundaries are still being validated against real build
+data and should be treated as a starting point, not a guarantee.
+
 ---
 
 ## 7. Stage 3 — Alignment with LAST

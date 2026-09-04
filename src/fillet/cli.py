@@ -1947,6 +1947,64 @@ Examples:
                      help="Parallel workers for --per-volume-samples (default: 80%% of CPU count, "
                           "capped at the number of volumes).")
 
+    # ── download-nt ──────────────────────────────────────────────────────────
+    dnt = sub.add_parser(
+        "download-nt",
+        help="Download/update the NT BLAST database and prepare it for Fillet use.",
+        description=(
+            "Wraps NCBI's own update_blastdb.pl for the actual multi-volume "
+            "download/decompress/resume (not reimplemented here -- that tool "
+            "already handles it robustly). After downloading, automatically "
+            "builds the accession index ('fillet build-nt-index') and runs a "
+            "per-volume integrity check ('fillet check-db') so you get one "
+            "verified, ready-to-use snapshot from a single command."
+        ),
+    )
+    dnt.add_argument("--outdir", "-o", required=True, metavar="DIR",
+                      help="Directory to download NT into.")
+    dnt.add_argument("--skip-index", action="store_true", default=False,
+                      help="Skip building the accession index after download.")
+    dnt.add_argument("--skip-healthcheck", action="store_true", default=False,
+                      help="Skip the post-download integrity check.")
+
+    # ── build-kraken-db ──────────────────────────────────────────────────────
+    bkd = sub.add_parser(
+        "build-kraken-db",
+        help="Build a KrakenUniq screening database from an NT BLAST DB snapshot.",
+        description=(
+            "Builds a KrakenUniq database for Fillet's screening step (narrows "
+            "candidate species before the real LAST-alignment/RELIC-LCA "
+            "classification -- RefKing expands the real reference panel "
+            "afterward). Uses the 'kraken-screening' reference mode, which "
+            "excludes predicted sequences and eukaryote nuclear genomes "
+            "(screening never needs strain/subspecies resolution) while "
+            "keeping bacteria/archaea/virus genomes intact. Always runs "
+            "krakenuniq-build with --work-on-disk (required to avoid the "
+            "in-memory sort OOM crash at NT scale) and, unless --build-tier "
+            "hpc is chosen, --max-db-size to shrink the k-mer set before the "
+            "expensive sort/LCA steps."
+        ),
+    )
+    bkd.add_argument("--db-dir", required=True, dest="db_dir", metavar="DIR",
+                      help="Directory to build the KrakenUniq database in.")
+    bkd.add_argument("--blast-db-dir", required=True, dest="blast_db_dir", metavar="DIR",
+                      help="NT BLAST+ database directory (e.g. from 'fillet download-nt').")
+    bkd.add_argument("--nodes", required=True, dest="nodes_path", metavar="FILE",
+                      help="Path to NCBI taxonomy nodes.dmp (e.g. from 'fillet update-taxonomy').")
+    bkd.add_argument("--accession-index", required=True, dest="accession_index_path", metavar="FILE",
+                      help="Path to nt_accession_index.tsv.gz (e.g. from 'fillet download-nt').")
+    bkd.add_argument("--build-tier", default="server", dest="build_tier",
+                      choices=["workstation", "server", "hpc"],
+                      help="Resource tier controlling krakenuniq-build's --max-db-size "
+                           "(default: server). workstation: aggressively shrunk for a single "
+                           "machine. server: moderate shrink for a lab server. hpc: no shrink, "
+                           "full-resolution DB, needs ~2TB+ RAM and tens of TB free disk. "
+                           "NOTE: tier boundaries are provisional pending real peak-RAM-vs-size "
+                           "validation (see task tracking) -- treat as a starting point, not a "
+                           "guarantee.")
+    bkd.add_argument("--threads", type=int, default=None,
+                      help="Threads for krakenuniq-build (default: 80%% of CPU count).")
+
     # ── batch ──────────────────────────────────────────────────────────────────
     bt = sub.add_parser(
         "batch",
@@ -4696,6 +4754,46 @@ def cmd_check_db(args: argparse.Namespace) -> int:
     return 0 if result.get("passed", True) else 1
 
 
+def cmd_download_nt(args: argparse.Namespace) -> int:
+    """Download/update the NT BLAST database (fillet download-nt)."""
+    from .dbfetch import download_nt
+
+    try:
+        result = download_nt(
+            args.outdir,
+            skip_index=args.skip_index,
+            skip_healthcheck=args.skip_healthcheck,
+            verbose=True,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    healthcheck = result.get("healthcheck")
+    if healthcheck and not healthcheck.get("passed", True) and not healthcheck.get("error"):
+        return 1
+    return 0
+
+
+def cmd_build_kraken_db(args: argparse.Namespace) -> int:
+    """Build a KrakenUniq screening database (fillet build-kraken-db)."""
+    from .dbfetch import build_kraken_db, InsufficientDiskSpaceError
+
+    try:
+        build_kraken_db(
+            args.db_dir,
+            args.blast_db_dir,
+            args.nodes_path,
+            args.accession_index_path,
+            tier=args.build_tier,
+            threads=args.threads,
+            verbose=True,
+        )
+    except (InsufficientDiskSpaceError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_versions(args: argparse.Namespace) -> int:
     """Print software version table."""
     from .versions import collect_versions, versions_as_tsv, versions_methods_paragraph
@@ -5370,6 +5468,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.cmd == "check-db":
         return cmd_check_db(args)
+    if args.cmd == "download-nt":
+        return cmd_download_nt(args)
+    if args.cmd == "build-kraken-db":
+        return cmd_build_kraken_db(args)
     if args.cmd == "assembly-candidates":
         return cmd_assembly_candidates(args)
     if args.cmd == "read-fate":

@@ -170,7 +170,59 @@ kraken2-build --standard --db /data/kraken2-standard --threads 32
 
 ### KrakenUniq NT Database
 
-A prebuilt KrakenUniq NT database is available from the SciLifeLab National Bioinformatics
+> **What's included, what isn't, and why — read this before building.**
+>
+> KrakenUniq's only role in Fillet is fast first-pass *screening* — narrowing candidate species
+> before the real reference-building and alignment stages. By default, `fillet build-kraken-db`
+> builds a screening database that includes:
+>
+> - **Bacteria / Archaea**: complete genomes, 16S/23S rRNA barcodes
+> - **Viruses**: complete genomes, long GenBank sequences, marker genes
+> - **Animals**: mitochondrial genomes, CO1/cytb/12S/18S/28S barcodes
+> - **Plants**: mitochondrial + chloroplast genomes, rbcL/matK/trnH-psbA/ITS1/ITS2 barcodes
+> - **Fungi**: mitochondrial genomes, ITS1/ITS2/5.8S/LSU barcodes
+> - **Protists / other eukaryotes**: mitochondrial genomes, 18S/28S/ITS barcodes
+>
+> It **excludes**, for every kingdom: predicted/computational sequences (RefSeq `XM_`/`XR_`) and
+> synthetic constructs (cloning vectors). For animals/plants/fungi/protists specifically, it also
+> excludes **eukaryote nuclear (chromosomal) genomes** — bacteria, archaea, and viruses keep
+> their nuclear/complete genomes, since that's their primary identifying sequence.
+>
+> **If you need eukaryote nuclear-genome-level resolution, Fillet (as of v1) does not support
+> that** via this default database. This isn't an oversight — it's a deliberate tradeoff:
+> eukaryote nuclear genomes are ~76% of NCBI NT's total size (confirmed by a full pass over the
+> NT accession index, 2026-09-03), they carry long cross-species-conserved regions that produce
+> real false positives at the screening stage, and every read of every sample gets screened
+> against this database, so its size drives both build time and per-sample runtime directly.
+> Including full nuclear genomes would need a database an order of magnitude larger — tens of TB
+> at build time — impractical for most research computing environments. See
+> [FILLET_MANUAL.md §6.10](../FILLET_MANUAL.md#610-the-krakenuniq-screening-database-fillet-build-kraken-db)
+> for the full rationale.
+
+**Option A (recommended): build with Fillet's own tools.**
+
+```bash
+# 1. Download NT (resumable; auto-verifies integrity + builds the accession index)
+fillet download-nt --outdir /data/blast/nt
+
+# 2. Download taxonomy, if you haven't already (see "NCBI Taxonomy" above)
+fillet update-taxonomy --outdir /data/taxonomy/
+
+# 3. Build the KrakenUniq screening database
+fillet build-kraken-db \
+  --db-dir /data/krakenuniq-nt \
+  --blast-db-dir /data/blast/nt \
+  --nodes /data/taxonomy/2026-03-31/nodes.dmp \
+  --accession-index /data/blast/nt/nt_accession_index.tsv.gz \
+  --build-tier server
+```
+
+> **Note (2026-09):** `--build-tier` size boundaries (`workstation`/`server`/`hpc`) are still
+> being validated against real build data and may change. `server` is a reasonable starting
+> point for a typical lab server; run `fillet build-kraken-db --help` for current definitions.
+
+**Option B: use a prebuilt database.** A prebuilt, **unfiltered** (full-NT, including eukaryote
+nuclear genomes) KrakenUniq NT database is available from the SciLifeLab National Bioinformatics
 Infrastructure Sweden (NBIS) Figshare repository:
 
 ```
@@ -178,7 +230,8 @@ https://figshare.scilifelab.se/articles/dataset/KrakenUniq_NT_database/
 ```
 
 Download and extract to a directory, then pass `--krakenuniq-db /data/krakenuniq-nt/` to
-`fillet metagenome`.
+`fillet metagenome`. This database is correspondingly much larger (~2.6 TB) than Option A's
+filtered default.
 
 ---
 

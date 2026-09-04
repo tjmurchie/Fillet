@@ -203,6 +203,178 @@ def filter_seeds_by_rank(
     return kept, n_dropped
 
 
+def get_dropped_seed_taxids(
+    seed_taxids: Iterable[str],
+    nodes_path: str,
+    max_seed_rank: str = "family",
+) -> Set[str]:
+    """Return the seed taxids that :func:`filter_seeds_by_rank` would drop.
+
+    Mirrors filter_seeds_by_rank's exact rank-cutoff logic (same _RANK_LEVEL
+    walk via _effective_rank_level) but returns the DROPPED set instead of the
+    kept set + count. filter_seeds_by_rank's own return signature is left
+    untouched -- it has ~15 tests in test_batch.py keyed on its exact
+    (kept_set, n_dropped) shape -- this is a separate, additive companion for
+    callers (e.g. pull_anchor_seeds_for_dropped) that need to know WHICH seeds
+    were dropped, not just how many.
+    """
+    cutoff = _RANK_LEVEL.get(max_seed_rank)
+    if cutoff is None:
+        raise ValueError(f"Unknown rank '{max_seed_rank}'. Choose from: {sorted(_RANK_LEVEL)}")
+    ranks, parents = load_taxonomy_ranks_and_parents(nodes_path)
+    dropped: Set[str] = set()
+    for t in seed_taxids:
+        t = str(t).strip()
+        if t == "1":  # root — always dropped, matches filter_seeds_by_rank
+            dropped.add(t)
+            continue
+        level = _effective_rank_level(t, ranks, parents)
+        if level != -1 and level > cutoff:
+            dropped.add(t)
+    return dropped
+
+
+def pull_anchor_seeds_for_dropped(
+    dropped_taxids: Iterable[str],
+    nodes_path: str,
+    index_path: "str | Path",
+    blast_db_dir: "str | Path",
+    output_fasta: Path,
+    max_descendants: int = 100_000,
+    max_anchors_per_seed: int = 8,
+    verbose: bool = True,
+) -> Tuple[int, Dict[str, int]]:
+    """Pull a small, bounded anchor reference set for seeds that
+    :func:`filter_seeds_by_rank`/:func:`get_dropped_seed_taxids` would
+    otherwise drop entirely.
+
+    filter_seeds_by_rank() exists to stop one ambiguous, coarse-rank
+    KrakenUniq screening hit from BFS-pulling in an entire order/class/
+    phylum's worth of descendants into the reference DB -- but the dropped
+    taxon then has ZERO reference representation, which can orphan reads
+    whose true source sits under it with no nearby reference to align to.
+    Confirmed for 3 real taxa (Asterionella formosa, Thalassobaculum sp.
+    OXR-137, Leptothermofonsia sichuanensis -- see
+    option3a_anchor_pull_validation/PROGRESS.md): adding back a handful of
+    representative sequences for exactly this case recovered 96.6% of the
+    affected reads with 0% cross-clade misattribution.
+
+    **Capping strategy (revised 2026-09-03 after real-data validation).** An
+    earlier version of this function capped sequences per DESCENDANT taxon
+    (reusing extract_sequences_tier_sorted's own max_seqs_per_taxon) and
+    bounded eligibility by raw descendant-taxid count. Real numbers from the
+    4 production datasets (Yukon/Patagonia/Ontario/WEurope) showed this does
+    NOT bound total DB growth: capping at "2 sequences per descendant taxon"
+    still pulled 35,054 sequences for the single Cyanophyceae case (26,520
+    of its 35,531 descendants have >=1 real NT record) -- silently
+    re-doing the exact full-clade expansion filter_seeds_by_rank exists to
+    prevent, vs. the 5 sequences the original validation actually needed.
+
+    This version instead caps TOTAL anchors PER DROPPED SEED at
+    *max_anchors_per_seed*, regardless of clade size -- bounding total DB
+    growth to a small, predictable `n_dropped_seeds * max_anchors_per_seed`
+    no matter how large the underlying clade is. Anchors are spread across
+    the seed's immediate taxonomic sub-branches (round-robin, best NT tier
+    first within each branch) rather than piling onto whichever single
+    species happens to have the most/best-tier records, so a small N still
+    gives real taxonomic coverage of the dropped clade.
+
+    Because the output size no longer depends on clade size,
+    *max_descendants* now only bounds BFS/lookup compute cost and excludes
+    a handful of genuinely nonsensical mega-basal seeds (root, "cellular
+    organisms", Eukaryota, Opisthokonta all sit at 1.5-2.8 million
+    descendants in real data -- two orders of magnitude above any real
+    class/order/phylum clade observed, including Cyanophyceae's 35,531) --
+    it is a generous sanity bound, not the thing doing the safety work.
+
+    Returns
+    -------
+    (n_written, stats) -- *n_written* is the number of anchor sequences
+    actually extracted; *stats* has keys ``n_dropped_seeds``, ``n_eligible``,
+    ``n_too_broad_skipped``, ``n_anchor_accessions``.
+    """
+    stats: Dict[str, int] = {
+        "n_dropped_seeds": 0, "n_eligible": 0,
+        "n_too_broad_skipped": 0, "n_anchor_accessions": 0,
+    }
+    children = load_taxonomy_children(nodes_path)
+    excluded = _bfs_descendants([ARTIFICIAL_SEQUENCES_ROOT_TAXID], children)
+
+    # Pass 1 (cheap, pure taxonomy-tree walk): resolve eligibility and each
+    # eligible seed's descendant/branch structure, without touching the
+    # accession index yet.
+    eligible: List[Tuple[str, Set[str], Dict[str, str]]] = []
+    union_descendants: Set[str] = set()
+    for t in dropped_taxids:
+        t = str(t).strip()
+        stats["n_dropped_seeds"] += 1
+        descendants = _bfs_descendants([t], children) - excluded
+        if len(descendants) > max_descendants:
+            stats["n_too_broad_skipped"] += 1
+            if verbose:
+                log.info(
+                    "Anchor-pull: seed %s subtree too broad (%d descendants > "
+                    "max_descendants=%d) -- skipped, falling back to plain drop",
+                    t, len(descendants), max_descendants,
+                )
+            continue
+        stats["n_eligible"] += 1
+        # Which of the seed's immediate children each descendant falls
+        # under, so anchor selection can spread across the seed's major
+        # sub-lineages instead of collapsing onto one well-sequenced branch.
+        branch_of: Dict[str, str] = {t: t}  # the seed's own direct records, if any
+        for child in children.get(t, []):
+            for d in _bfs_descendants([child], children) - excluded:
+                branch_of.setdefault(d, child)
+        eligible.append((t, descendants, branch_of))
+        union_descendants |= descendants
+
+    if not eligible:
+        output_fasta.write_text("")
+        return 0, stats
+
+    # Pass 2: ONE accession-index lookup for the union of every eligible
+    # seed's descendants -- a single pass over the (potentially 100M+ row)
+    # index regardless of how many dropped seeds are being processed, rather
+    # than one pass per seed (a real production run can have 200+ dropped
+    # seeds; a per-seed pass would make this function unusably slow).
+    per_taxid_records = load_nt_accession_index(index_path, taxids=union_descendants)
+
+    # Pass 3 (pure in-memory): per-seed branch-grouped round-robin selection.
+    all_anchor_accessions: List[str] = []
+    for t, descendants, branch_of in eligible:
+        by_branch: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
+        for taxid in descendants:
+            records = per_taxid_records.get(taxid)
+            if not records:
+                continue
+            best = min(records, key=lambda r: r.tier)  # tier 1 = highest priority
+            by_branch[branch_of.get(taxid, taxid)].append((best.tier, best.accession))
+        for branch in by_branch:
+            by_branch[branch].sort()  # best tier first within each branch
+
+        branch_order = sorted(by_branch)
+        picked: List[str] = []
+        i = 0
+        while len(picked) < max_anchors_per_seed and branch_order and any(by_branch[b] for b in branch_order):
+            branch = branch_order[i % len(branch_order)]
+            if by_branch[branch]:
+                _, acc = by_branch[branch].pop(0)
+                picked.append(acc)
+            i += 1
+        all_anchor_accessions.extend(picked)
+
+    stats["n_anchor_accessions"] = len(all_anchor_accessions)
+    if not all_anchor_accessions:
+        output_fasta.write_text("")
+        return 0, stats
+
+    n_written = _fetch_sequences_by_accession(
+        all_anchor_accessions, blast_db_dir, output_fasta, verbose=verbose,
+    )
+    return n_written, stats
+
+
 # NCBI taxid 81077 = "artificial sequences" (root -> "other entries" -> "other
 # sequences" -> "artificial sequences" -> e.g. "eukaryotic synthetic constructs"
 # 111786 -> "eukaryotic synthetic construct" 111789). Every accession filed
@@ -1234,6 +1406,38 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         barcode_cap=10,
         genbank_long_cap=10,
         predicted_cap=5,
+    ),
+    # For building the KrakenUniq SCREENING database (fillet build-kraken-db),
+    # not the LAST reference DB. KrakenUniq here only narrows candidate species
+    # for RefKing to expand from afterward -- it never needs to resolve to
+    # strain/subspecies, so losing that resolution costs nothing. This preset
+    # is deliberately restrictive as the FALLBACK base for taxa whose kingdom
+    # can't be resolved (get_kingdom_ref_config() returns unknown-kingdom taxa
+    # this config UNCHANGED, builddb.py's get_kingdom_ref_config() docstring) --
+    # for every taxon whose kingdom IS resolved (the overwhelming majority),
+    # the already-shipped per-kingdom branches in get_kingdom_ref_config()
+    # already exclude predicted sequences and eukaryote nuclear genomes
+    # (animals/plants/fungi/eukaryota all hard-set nuclear_chrom_cap=0,
+    # predicted_cap=0 -- validated production defaults, not new logic), while
+    # keeping bacteria/archaea/viruses' small nuclear genomes (their primary
+    # identifying sequence, unlike eukaryotes). Real kingdom x tier bp
+    # breakdown CONFIRMED this is worth doing (2026-09-03,
+    # nt_kingdom_tier_breakdown.py, full 141.6M-row NT accession index):
+    # eukaryote nuclear genomes (T2, animals+plants+fungi+other-euk) alone
+    # are 76.15% of NT's total bp (animals 59.49%, plants 15.50%); predicted
+    # sequences (T6) add another 5.79%. Excluding both drops the KrakenUniq
+    # screening input to ~18.05% of NT's current 4.19 Tbp -- a ~5.5x
+    # reduction before krakenuniq-build's own --max-db-size shrink is even
+    # applied on top.
+    "kraken-screening": RefModeConfig(
+        name="kraken-screening",
+        organelle_cap=3,
+        nuclear_chrom_cap=2,      # modest, unknown-kingdom fallback only
+        refseq_transcript_cap=5,
+        barcode_cap=10,
+        genbank_long_cap=5,
+        predicted_cap=0,
+        nuclear_chrom_max_length=15_000_000,  # same ceiling as bacteria/archaea
     ),
     # Deconvolution mini-DBs: organelle-first, barcode-heavy, no predicted noise.
     # organelle_cap is the fetch pool; organelle_diversity_n is the keep target after

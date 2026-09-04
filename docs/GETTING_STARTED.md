@@ -157,9 +157,28 @@ fillet update-taxonomy --outdir /data/taxonomy
 KrakenUniq NT is strongly preferred — its unique k-mer counts give a more reliable signal
 of genuine presence vs. spurious hits from conserved sequences.
 
+> **What's in Fillet's default KrakenUniq build, and what isn't.** KrakenUniq only does
+> first-pass screening in Fillet (narrowing candidates before real reference-building and
+> alignment), so `fillet build-kraken-db`'s default database includes complete
+> bacterial/archaeal/viral genomes, eukaryote organelle genomes (mitochondrial/chloroplast), and
+> marker/barcode genes (16S, ITS, CO1, rbcL, matK, etc.) — but **excludes eukaryote nuclear
+> (chromosomal) genomes**, predicted sequences, and synthetic constructs. **If you need
+> nuclear-genome-level resolution for eukaryotes, Fillet (as of v1) does not support that** by
+> default — nuclear genomes are ~76% of NCBI NT's total size, and including them would need a
+> database an order of magnitude larger with worse screening-stage false positives. Full
+> rationale: [FILLET_MANUAL.md §6.10](FILLET_MANUAL.md#610-the-krakenuniq-screening-database-fillet-build-kraken-db).
+
 ```bash
-# KrakenUniq NT prebuilt (~2.6 TB):
-# Available from SciLifeLab NBIS Figshare:
+# Build with Fillet's own tools (recommended):
+fillet download-nt --outdir /data/blast/nt
+fillet build-kraken-db \
+    --db-dir /data/krakenuniq-nt \
+    --blast-db-dir /data/blast/nt \
+    --nodes /data/taxonomy/2026-03-31/nodes.dmp \
+    --accession-index /data/blast/nt/nt_accession_index.tsv.gz \
+    --build-tier server
+
+# OR use a prebuilt, UNFILTERED (full-NT, ~2.6 TB) KrakenUniq NT database:
 # https://figshare.scilifelab.se/articles/dataset/KrakenUniq_NT_database/
 
 # Kraken2 standard (222 GB, less precise but more accessible):

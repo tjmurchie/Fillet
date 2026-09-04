@@ -27,6 +27,8 @@ from fillet.builddb import (
     _is_refseq,
     estimate_lastdb_memory_gb,
     filter_seeds_by_rank,
+    get_dropped_seed_taxids,
+    pull_anchor_seeds_for_dropped,
     load_taxonomy_ranks_and_parents,
     suggest_max_seqs_per_taxon,
     partition_taxids_by_rank,
@@ -388,6 +390,273 @@ class TestFilterSeedsByRank:
         # root(1) + superkingdom(2) + phylum(3) + class(4) + order(5) = 5 dropped
         assert n_dropped == 5
         assert len(kept) == 3  # family, genus, species
+
+
+# ---------------------------------------------------------------------------
+# get_dropped_seed_taxids
+# ---------------------------------------------------------------------------
+
+class TestGetDroppedSeedTaxids:
+    """get_dropped_seed_taxids() must return exactly the complement of
+    filter_seeds_by_rank()'s kept set, for the same inputs -- these two
+    functions must never disagree on which seeds are dropped."""
+
+    def test_root_is_dropped(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        dropped = get_dropped_seed_taxids(["1"], nodes, "family")
+        assert dropped == {"1"}
+
+    def test_family_not_dropped_at_family_cutoff(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        dropped = get_dropped_seed_taxids(["6"], nodes, "family")
+        assert dropped == set()
+
+    def test_order_dropped_at_family_cutoff(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        dropped = get_dropped_seed_taxids(["5"], nodes, "family")
+        assert dropped == {"5"}
+
+    def test_matches_filter_seeds_by_rank_complement(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        seeds = ["1", "2", "3", "4", "5", "6", "7", "8"]
+        kept, n_dropped = filter_seeds_by_rank(seeds, nodes, "family")
+        dropped = get_dropped_seed_taxids(seeds, nodes, "family")
+        assert dropped == set(seeds) - kept
+        assert len(dropped) == n_dropped
+
+    def test_empty_input(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        assert get_dropped_seed_taxids([], nodes, "family") == set()
+
+    def test_absent_taxid_not_dropped_conservatively(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        dropped = get_dropped_seed_taxids(["99999"], nodes, "family")
+        assert dropped == set()
+
+    def test_unknown_rank_name_raises(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        with pytest.raises(ValueError, match="Unknown rank"):
+            get_dropped_seed_taxids(["6"], nodes, "biome")
+
+    def test_duplicate_seeds_not_double_counted(self, tmp_path):
+        nodes = _linear_nodes(tmp_path)
+        dropped = get_dropped_seed_taxids(["5", "5", "5"], nodes, "family")
+        assert dropped == {"5"}
+
+
+# ---------------------------------------------------------------------------
+# pull_anchor_seeds_for_dropped
+# ---------------------------------------------------------------------------
+
+class TestPullAnchorSeedsForDropped:
+    """pull_anchor_seeds_for_dropped() caps TOTAL anchors PER DROPPED SEED
+    (not per descendant taxon -- an earlier version capped per-descendant-taxon
+    via extract_sequences_tier_sorted and, per real-data validation, could
+    pull 35,054 sequences for a single dropped seed; see the function's own
+    docstring), spreading picks across the seed's immediate taxonomic
+    branches, and delegates the final fetch to _fetch_sequences_by_accession().
+    """
+
+    def _branching_nodes(self, tmp_path):
+        # seed "10" (order) with 3 family-level branches, each with one
+        # species-level leaf.
+        return _nodes_dmp(tmp_path, [
+            ("1",   "1",  "no rank"),
+            ("10",  "1",  "order"),
+            ("11",  "10", "family"),
+            ("111", "11", "species"),
+            ("12",  "10", "family"),
+            ("121", "12", "species"),
+            ("13",  "10", "family"),
+            ("131", "13", "species"),
+        ])
+
+    def test_seed_within_bound_gets_anchors_from_each_branch(self, tmp_path):
+        from fillet.builddb import SequenceMetadata
+        nodes = self._branching_nodes(tmp_path)
+        out = tmp_path / "anchors.fa"
+        fake_index = {
+            "111": [SequenceMetadata(accession="ACC111", taxid="111", length=1000, title="x", tier=2, subtype="nuclear")],
+            "121": [SequenceMetadata(accession="ACC121", taxid="121", length=1000, title="x", tier=2, subtype="nuclear")],
+            "131": [SequenceMetadata(accession="ACC131", taxid="131", length=1000, title="x", tier=2, subtype="nuclear")],
+        }
+        fetched = []
+
+        def fake_fetch(accessions, *a, **kw):
+            fetched.extend(accessions)
+            out.write_text("".join(f">{acc}\nACGT\n" for acc in accessions))
+            return len(accessions)
+
+        with patch("fillet.builddb.load_nt_accession_index", return_value=fake_index), \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            n_written, stats = pull_anchor_seeds_for_dropped(
+                ["10"], nodes, "fake_index_path", "fake_blast_dir", out,
+                max_descendants=100_000, max_anchors_per_seed=8, verbose=False,
+            )
+        assert n_written == 3
+        assert set(fetched) == {"ACC111", "ACC121", "ACC131"}
+        assert stats == {
+            "n_dropped_seeds": 1, "n_eligible": 1,
+            "n_too_broad_skipped": 0, "n_anchor_accessions": 3,
+        }
+
+    def test_total_anchors_capped_regardless_of_taxa_with_records(self, tmp_path):
+        # Regression test for the real-data finding: 3 branches each have a
+        # taxon with records, but max_anchors_per_seed=2 must still win.
+        from fillet.builddb import SequenceMetadata
+        nodes = self._branching_nodes(tmp_path)
+        out = tmp_path / "anchors.fa"
+        fake_index = {
+            "111": [SequenceMetadata(accession="ACC111", taxid="111", length=1000, title="x", tier=2, subtype="nuclear")],
+            "121": [SequenceMetadata(accession="ACC121", taxid="121", length=1000, title="x", tier=2, subtype="nuclear")],
+            "131": [SequenceMetadata(accession="ACC131", taxid="131", length=1000, title="x", tier=2, subtype="nuclear")],
+        }
+
+        def fake_fetch(accessions, *a, **kw):
+            out.write_text("x")
+            return len(accessions)
+
+        with patch("fillet.builddb.load_nt_accession_index", return_value=fake_index), \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            n_written, stats = pull_anchor_seeds_for_dropped(
+                ["10"], nodes, "idx", "db", out,
+                max_descendants=100_000, max_anchors_per_seed=2, verbose=False,
+            )
+        assert n_written == 2
+        assert stats["n_anchor_accessions"] == 2
+
+    def test_round_robin_spreads_across_branches_before_exhausting_one(self, tmp_path):
+        # Branch "11" has 2 species with records; branch "12" has 1. With
+        # max_anchors_per_seed=2, must pick 1 from each branch, not both
+        # from "11".
+        nodes = _nodes_dmp(tmp_path, [
+            ("1",   "1",  "no rank"),
+            ("10",  "1",  "order"),
+            ("11",  "10", "family"),
+            ("111", "11", "species"),
+            ("112", "11", "species"),
+            ("12",  "10", "family"),
+            ("121", "12", "species"),
+        ])
+        from fillet.builddb import SequenceMetadata
+        out = tmp_path / "anchors.fa"
+        fake_index = {
+            "111": [SequenceMetadata(accession="ACC111", taxid="111", length=1000, title="x", tier=1, subtype="mito")],
+            "112": [SequenceMetadata(accession="ACC112", taxid="112", length=1000, title="x", tier=1, subtype="mito")],
+            "121": [SequenceMetadata(accession="ACC121", taxid="121", length=1000, title="x", tier=1, subtype="mito")],
+        }
+        picked = []
+
+        def fake_fetch(accessions, *a, **kw):
+            picked.extend(accessions)
+            out.write_text("x")
+            return len(accessions)
+
+        with patch("fillet.builddb.load_nt_accession_index", return_value=fake_index), \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            pull_anchor_seeds_for_dropped(
+                ["10"], nodes, "idx", "db", out,
+                max_descendants=100_000, max_anchors_per_seed=2, verbose=False,
+            )
+        assert "ACC121" in picked, "must reach branch 12, not exhaust branch 11 first"
+        assert len(picked) == 2
+
+    def test_seed_over_bound_skipped(self, tmp_path):
+        # "10"'s subtree = {10,11,111,12,121,13,131} = 7 descendants > 2.
+        nodes = self._branching_nodes(tmp_path)
+        out = tmp_path / "anchors.fa"
+        with patch("fillet.builddb.load_nt_accession_index") as mock_idx, \
+             patch("fillet.builddb._fetch_sequences_by_accession") as mock_fetch:
+            n_written, stats = pull_anchor_seeds_for_dropped(
+                ["10"], nodes, "idx", "db", out,
+                max_descendants=2, max_anchors_per_seed=8, verbose=False,
+            )
+        mock_idx.assert_not_called()
+        mock_fetch.assert_not_called()
+        assert n_written == 0
+        assert stats == {
+            "n_dropped_seeds": 1, "n_eligible": 0,
+            "n_too_broad_skipped": 1, "n_anchor_accessions": 0,
+        }
+        assert out.read_text() == ""
+
+    def test_empty_dropped_set_is_safe_noop(self, tmp_path):
+        nodes = self._branching_nodes(tmp_path)
+        out = tmp_path / "anchors.fa"
+        with patch("fillet.builddb.load_nt_accession_index") as mock_idx, \
+             patch("fillet.builddb._fetch_sequences_by_accession") as mock_fetch:
+            n_written, stats = pull_anchor_seeds_for_dropped(
+                [], nodes, "idx", "db", out, verbose=False,
+            )
+        mock_idx.assert_not_called()
+        mock_fetch.assert_not_called()
+        assert n_written == 0
+        assert stats["n_dropped_seeds"] == 0
+        assert out.read_text() == ""
+
+    def test_no_records_for_any_descendant_contributes_zero_anchors(self, tmp_path):
+        nodes = self._branching_nodes(tmp_path)
+        out = tmp_path / "anchors.fa"
+        with patch("fillet.builddb.load_nt_accession_index", return_value={}), \
+             patch("fillet.builddb._fetch_sequences_by_accession") as mock_fetch:
+            n_written, stats = pull_anchor_seeds_for_dropped(
+                ["10"], nodes, "idx", "db", out,
+                max_descendants=100_000, max_anchors_per_seed=8, verbose=False,
+            )
+        mock_fetch.assert_not_called()
+        assert n_written == 0
+        assert stats["n_eligible"] == 1
+        assert stats["n_anchor_accessions"] == 0
+        assert out.read_text() == ""
+
+    def test_mixed_eligible_and_too_broad_seeds(self, tmp_path):
+        # "11" -> descendants {11,111} = 2 <= 3 (eligible).
+        # "10" -> descendants {10,11,111,12,121,13,131} = 7 > 3 (too broad).
+        from fillet.builddb import SequenceMetadata
+        nodes = self._branching_nodes(tmp_path)
+        out = tmp_path / "anchors.fa"
+        fake_index = {
+            "111": [SequenceMetadata(accession="ACC111", taxid="111", length=1000, title="x", tier=1, subtype="mito")],
+        }
+
+        def fake_fetch(accessions, *a, **kw):
+            out.write_text("x")
+            return len(accessions)
+
+        with patch("fillet.builddb.load_nt_accession_index", return_value=fake_index), \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            n_written, stats = pull_anchor_seeds_for_dropped(
+                ["11", "10"], nodes, "idx", "db", out,
+                max_descendants=3, max_anchors_per_seed=8, verbose=False,
+            )
+        assert stats["n_dropped_seeds"] == 2
+        assert stats["n_eligible"] == 1
+        assert stats["n_too_broad_skipped"] == 1
+        assert n_written == 1
+
+    def test_accession_index_loaded_exactly_once_regardless_of_seed_count(self, tmp_path):
+        # A production run can have 200+ dropped seeds -- the accession index
+        # (100M+ rows) must be loaded ONCE for the whole call, not once per
+        # seed, or this function is unusably slow at real scale.
+        from fillet.builddb import SequenceMetadata
+        nodes = self._branching_nodes(tmp_path)
+        out = tmp_path / "anchors.fa"
+        fake_index = {
+            "111": [SequenceMetadata(accession="ACC111", taxid="111", length=1000, title="x", tier=1, subtype="mito")],
+            "121": [SequenceMetadata(accession="ACC121", taxid="121", length=1000, title="x", tier=1, subtype="mito")],
+        }
+
+        def fake_fetch(accessions, *a, **kw):
+            out.write_text("x")
+            return len(accessions)
+
+        with patch("fillet.builddb.load_nt_accession_index", return_value=fake_index) as mock_idx, \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            pull_anchor_seeds_for_dropped(
+                ["10", "11", "12"], nodes, "idx", "db", out,
+                max_descendants=100_000, max_anchors_per_seed=8, verbose=False,
+            )
+        assert mock_idx.call_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -3209,6 +3478,55 @@ class TestKingdomAwareRefConfig:
         ]
         selected = select_accessions_by_tier(records, cfg)
         assert len(selected) == 2  # organelle_cap=2 for mito
+
+
+class TestKrakenScreeningRefMode:
+    """The 'kraken-screening' ref_mode (for fillet build-kraken-db, not LAST
+    reference building) must exclude predicted sequences everywhere, and --
+    via the ALREADY-SHIPPED per-kingdom branches in get_kingdom_ref_config(),
+    not new logic -- exclude eukaryote nuclear genomes while preserving
+    bacteria/archaea/virus nuclear genomes (their primary identifying
+    sequence)."""
+
+    @pytest.fixture
+    def taxonomy(self, tmp_path):
+        nodes = _kingdom_nodes(tmp_path)
+        return load_taxonomy_ranks_and_parents(nodes)
+
+    def test_preset_exists_with_predicted_excluded(self):
+        config = _REF_MODES["kraken-screening"]
+        assert config.predicted_cap == 0
+
+    def test_unknown_kingdom_fallback_keeps_predicted_excluded(self):
+        # get_kingdom_ref_config returns base_config UNCHANGED for an
+        # unresolved kingdom -- this preset's own values are what a taxon
+        # with no resolvable kingdom actually gets.
+        base = _REF_MODES["kraken-screening"]
+        resolved = get_kingdom_ref_config("unknown", base)
+        assert resolved is base
+        assert resolved.predicted_cap == 0
+
+    @pytest.mark.parametrize("kingdom", ["animals", "plants", "fungi", "eukaryota"])
+    def test_eukaryote_kingdoms_exclude_nuclear_and_predicted(self, kingdom):
+        base = _REF_MODES["kraken-screening"]
+        config = get_kingdom_ref_config(kingdom, base)
+        assert config.nuclear_chrom_cap == 0
+        assert config.predicted_cap == 0
+
+    @pytest.mark.parametrize("kingdom", ["bacteria", "archaea", "viruses"])
+    def test_prokaryotes_and_viruses_keep_nuclear_genome(self, kingdom):
+        base = _REF_MODES["kraken-screening"]
+        config = get_kingdom_ref_config(kingdom, base)
+        assert config.nuclear_chrom_cap > 0
+        assert config.predicted_cap == 0
+
+    def test_real_taxids_resolve_through_kraken_screening_base(self, taxonomy):
+        ranks, parents = taxonomy
+        base = _REF_MODES["kraken-screening"]
+        human_kingdom = get_taxon_kingdom("9606", parents, ranks)
+        ecoli_kingdom = get_taxon_kingdom("1234", parents, ranks)
+        assert get_kingdom_ref_config(human_kingdom, base).nuclear_chrom_cap == 0
+        assert get_kingdom_ref_config(ecoli_kingdom, base).nuclear_chrom_cap > 0
 
 
 # ---------------------------------------------------------------------------

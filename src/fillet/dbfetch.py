@@ -1,0 +1,414 @@
+"""Orchestration for obtaining Fillet's two big external reference assets:
+the NT BLAST database and a KrakenUniq screening database built from it.
+
+This module wraps existing, battle-tested tools rather than reimplementing
+them: NCBI's own ``update_blastdb.pl`` handles the actual multi-volume NT
+download/decompress/resume, and ``krakenuniq-build`` handles the actual
+k-mer/sort/LCA build. What lives here is the sequencing, resource-aware
+defaults, and integration with the rest of Fillet (accession index,
+integrity checking, kingdom-aware tier filtering) that turns those two
+external tools into one reliable, documented `fillet` command each.
+
+Two commands: ``fillet download-nt`` (:func:`download_nt`) and
+``fillet build-kraken-db`` (:func:`build_kraken_db`).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Optional
+
+from .builddb import (
+    ARTIFICIAL_SEQUENCES_ROOT_TAXID,
+    _bfs_descendants,
+    available_memory_gb,
+    build_nt_accession_index,
+    build_taxon_kingdom_map_from_nodes,
+    check_blast_db_integrity,
+    extract_sequences_tier_sorted,
+    format_db_healthcheck_report,
+    load_nt_accession_index,
+    load_taxonomy_children,
+)
+from .manifest import build_kraken_manifest, build_nt_manifest
+
+log = logging.getLogger("fillet.dbfetch")
+
+
+# ---------------------------------------------------------------------------
+# fillet download-nt
+# ---------------------------------------------------------------------------
+
+def download_nt(
+    outdir: str | Path,
+    *,
+    verbose: bool = True,
+    skip_index: bool = False,
+    skip_healthcheck: bool = False,
+) -> Dict[str, object]:
+    """Download/update the NT BLAST database and prepare it for Fillet use.
+
+    Wraps NCBI's own ``update_blastdb.pl`` for the actual transfer --
+    deliberately not reimplemented here. That tool already handles
+    multi-volume download, decompression, and resuming a partial/interrupted
+    download; redoing that logic badly would be a worse outcome than a thin
+    wrapper around a tool NCBI maintains for exactly this purpose.
+
+    After the download, automatically builds the accession index
+    (:func:`build_nt_accession_index`) and runs a per-volume integrity check
+    (:func:`check_blast_db_integrity`) so a user gets one verified,
+    ready-to-use snapshot from one command instead of three manual steps
+    plus an unverified assumption that the download succeeded cleanly.
+
+    Returns a dict with keys ``outdir``, ``accession_index_path``,
+    ``healthcheck`` (the :func:`check_blast_db_integrity` result dict, or
+    None if skipped).
+    """
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    updater = shutil.which("update_blastdb.pl")
+    if updater is None:
+        raise RuntimeError(
+            "update_blastdb.pl not found in PATH. It ships with NCBI BLAST+ "
+            "(https://ftp.ncbi.nlm.nih.gov/blast/executables/blast+/) -- "
+            "install BLAST+ and ensure its bin/ directory is on PATH before "
+            "running 'fillet download-nt'."
+        )
+
+    if verbose:
+        print(f"Downloading NT BLAST database to {outdir} via update_blastdb.pl ...")
+    proc = subprocess.run(
+        [updater, "--decompress", "nt"],
+        cwd=str(outdir),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"update_blastdb.pl exited with code {proc.returncode} -- NT "
+            f"download did not complete successfully. Re-run 'fillet "
+            f"download-nt' with the same --outdir to resume; "
+            f"update_blastdb.pl skips volumes it has already verified."
+        )
+
+    accession_index_path: Optional[Path] = None
+    if not skip_index:
+        if verbose:
+            print("Building NT accession index ...")
+        accession_index_path = outdir / "nt_accession_index.tsv.gz"
+        build_nt_accession_index(outdir, output_path=accession_index_path, verbose=verbose)
+
+    healthcheck: Optional[Dict[str, object]] = None
+    if not skip_healthcheck:
+        if verbose:
+            print("Verifying BLAST DB integrity (per-volume sample) ...")
+        healthcheck = check_blast_db_integrity(
+            outdir,
+            per_volume_samples=3,
+            verbose=verbose,
+        )
+        if verbose:
+            print(format_db_healthcheck_report(healthcheck))
+        if not healthcheck.get("passed", True) and not healthcheck.get("error"):
+            log.warning(
+                "NT download completed but the integrity check FAILED -- see "
+                "the report above. Do not build a KrakenUniq or LAST "
+                "reference DB from this snapshot until this is resolved."
+            )
+
+    manifest = build_nt_manifest(
+        outdir, accession_index_path=accession_index_path, healthcheck=healthcheck,
+    )
+    manifest_path = manifest.write(outdir)
+    if verbose:
+        print(f"Build manifest: {manifest.build_id} -> {manifest_path}")
+
+    return {
+        "outdir": outdir,
+        "accession_index_path": accession_index_path,
+        "healthcheck": healthcheck,
+        "manifest": manifest,
+        "manifest_path": manifest_path,
+    }
+
+
+# ---------------------------------------------------------------------------
+# fillet build-kraken-db: resource tiers
+# ---------------------------------------------------------------------------
+
+@dataclass
+class KrakenBuildTier:
+    """One named resource tier for :func:`build_kraken_db`.
+
+    ``max_db_size_gb``: passed straight through to krakenuniq-build's own
+    ``--max-db-size`` (structured minimizer-based k-mer-set shrink, run
+    BEFORE the sort/LCA steps -- reduces transient build scratch as well as
+    final DB size, not just final size). 0 means no shrink (full build).
+
+    ``est_disk_gb``/``est_time``: honest estimates for the preflight checks
+    and CLI help text -- not hard guarantees.
+
+    PLACEHOLDER VALUES (2026-09-03): kraken_mediumscale_test_v2 has not yet
+    produced real peak-RAM-vs-size numbers (task #3, still running). These
+    tier boundaries are provisional and MUST be replaced with real
+    measurements before this tool is documented/shipped as validated --
+    see ~/.claude/plans/stateful-wiggling-walrus.md.
+    """
+    name: str
+    max_db_size_gb: int
+    description: str
+    est_disk_gb: int
+    est_time: str
+
+
+_KRAKEN_BUILD_TIERS: Dict[str, KrakenBuildTier] = {
+    "workstation": KrakenBuildTier(
+        name="workstation",
+        max_db_size_gb=500,       # PLACEHOLDER pending real numbers
+        description="Aggressively shrunk DB for a single workstation (a "
+                     "few hundred GB RAM, a few TB free disk). Loses the "
+                     "most k-mer resolution of the three tiers.",
+        est_disk_gb=2_000,        # PLACEHOLDER
+        est_time="hours-to-1 day (PLACEHOLDER, unvalidated)",
+    ),
+    "server": KrakenBuildTier(
+        name="server",
+        max_db_size_gb=2_000,     # PLACEHOLDER pending real numbers
+        description="Moderate shrink for a lab server (~1TB RAM, ~10TB "
+                     "free disk). Default recommendation once validated.",
+        est_disk_gb=8_000,        # PLACEHOLDER
+        est_time="1-2 days (PLACEHOLDER, unvalidated)",
+    ),
+    "hpc": KrakenBuildTier(
+        name="hpc",
+        max_db_size_gb=0,         # 0 = no shrink, full build
+        description="No k-mer-set shrink -- full-resolution DB. Needs "
+                     "~2TB+ RAM and tens of TB of free disk (this session's "
+                     "real production build peaked around ~40TB of "
+                     "transient scratch before shrink was available as an "
+                     "option). Only for well-resourced HPC infrastructure.",
+        est_disk_gb=50_000,       # PLACEHOLDER, roughly matches this session's observed peak
+        est_time="multiple days (observed this session)",
+    ),
+}
+
+
+def resolve_kraken_build_tier(
+    tier: str,
+    tier_override: Optional[KrakenBuildTier] = None,
+) -> KrakenBuildTier:
+    """Resolve a named tier to a :class:`KrakenBuildTier`, same
+    ``.get()``/``None``-check/``ValueError`` idiom as
+    :func:`fillet.builddb._REF_MODES` resolution."""
+    if tier_override is not None:
+        return tier_override
+    config = _KRAKEN_BUILD_TIERS.get(tier)
+    if config is None:
+        raise ValueError(
+            f"Unknown build tier {tier!r}. Choose from: {list(_KRAKEN_BUILD_TIERS)}"
+        )
+    return config
+
+
+# ---------------------------------------------------------------------------
+# fillet build-kraken-db: jellyfish hash-size auto-calc
+# ---------------------------------------------------------------------------
+
+# Empirically-derived bytes-per-slot ratio for jellyfish 1.x canonical
+# counting at k=31 (see build_kraken_uniq_2026-07-27.sh's own derivation
+# history -- the naive 4.9092 figure from an early crash only held at that
+# specific, much larger, auto-estimated scale; 8.5147 is the re-derived,
+# scale-correct ratio from a second real crash at production scale).
+_JELLYFISH_BYTES_PER_SLOT = 8.5147
+_JELLYFISH_RAM_BUDGET_FRACTION = 0.65  # leaves headroom for jellyfish's own overhead + other host load
+
+
+def compute_jellyfish_hash_size(
+    avail_ram_gb: Optional[float] = None,
+    ram_budget_fraction: float = _JELLYFISH_RAM_BUDGET_FRACTION,
+    bytes_per_slot: float = _JELLYFISH_BYTES_PER_SLOT,
+) -> int:
+    """Compute a jellyfish ``--jellyfish-hash-size`` value that actually fits
+    in available RAM, instead of letting krakenuniq-build auto-estimate one
+    from raw library bp (which has crashed in production by requesting
+    hash sizes far beyond available RAM -- see build_kraken_uniq_2026-07-27.sh).
+    """
+    if avail_ram_gb is None:
+        avail_ram_gb = available_memory_gb()
+    budget_bytes = avail_ram_gb * (1024 ** 3) * ram_budget_fraction
+    return int(budget_bytes / bytes_per_slot)
+
+
+# ---------------------------------------------------------------------------
+# fillet build-kraken-db: disk-space preflight
+# ---------------------------------------------------------------------------
+
+def check_disk_space(target_dir: str | Path, required_gb: int) -> Dict[str, object]:
+    """Compare free space at *target_dir* against *required_gb*.
+
+    Returns ``{"free_gb": float, "required_gb": int, "sufficient": bool}``.
+    Never raises -- callers decide whether to abort, matching
+    :func:`fillet.builddb.check_blast_db_integrity`'s never-raises convention
+    (:func:`fillet.builddb.db_healthcheck_preflight` is the layer that turns
+    a bad result into an exception, for callers that want that).
+    """
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    usage = shutil.disk_usage(target_dir)
+    free_gb = usage.free / (1024 ** 3)
+    return {
+        "free_gb": free_gb,
+        "required_gb": required_gb,
+        "sufficient": free_gb >= required_gb,
+    }
+
+
+class InsufficientDiskSpaceError(RuntimeError):
+    """Raised by :func:`build_kraken_db` when the target directory doesn't
+    have enough free space for the requested tier -- fails fast before an
+    expensive multi-day build, not hours/days into it."""
+
+
+# ---------------------------------------------------------------------------
+# fillet build-kraken-db: orchestration
+# ---------------------------------------------------------------------------
+
+def build_kraken_db(
+    db_dir: str | Path,
+    blast_db_dir: str | Path,
+    nodes_path: str | Path,
+    accession_index_path: str | Path,
+    *,
+    tier: str = "server",
+    tier_override: Optional[KrakenBuildTier] = None,
+    threads: Optional[int] = None,
+    verbose: bool = True,
+) -> Dict[str, object]:
+    """Build a KrakenUniq screening database from an existing NT BLAST DB
+    snapshot, using the ``"kraken-screening"`` ref_mode (see
+    :data:`fillet.builddb._REF_MODES`) so the screening library excludes
+    predicted sequences and eukaryote nuclear genomes -- KrakenUniq here
+    only narrows candidate species for RefKing to expand from afterward, so
+    losing strain/subspecies resolution costs nothing.
+
+    Steps: preflight disk-space check -> extract the screening library FASTA
+    via :func:`fillet.builddb.extract_sequences_tier_sorted` -> auto-sized
+    jellyfish hash -> ``krakenuniq-build --work-on-disk --max-db-size ...``
+    -> ``krakenuniq-build --clean``.
+
+    ``--work-on-disk`` is always used regardless of tier -- this session's
+    real OOM crash history on the in-memory sort made that non-optional.
+    """
+    db_dir = Path(db_dir)
+    resolved_tier = resolve_kraken_build_tier(tier, tier_override)
+
+    space = check_disk_space(db_dir, resolved_tier.est_disk_gb)
+    if not space["sufficient"]:
+        raise InsufficientDiskSpaceError(
+            f"Tier {resolved_tier.name!r} needs an estimated "
+            f"{resolved_tier.est_disk_gb}GB free at {db_dir}, but only "
+            f"{space['free_gb']:.0f}GB is available. Choose a smaller tier "
+            f"or free up space before retrying."
+        )
+
+    db_dir.mkdir(parents=True, exist_ok=True)
+    library_dir = db_dir / "library" / "added"
+    library_dir.mkdir(parents=True, exist_ok=True)
+    library_fasta = library_dir / "nt_screening.fna"
+
+    if verbose:
+        print(f"Extracting KrakenUniq screening library (ref_mode=kraken-screening) "
+              f"to {library_fasta} ...")
+    # Load the accession index ONCE (a full pass takes ~15min at production
+    # NT scale) and reuse it both to enumerate every taxid and as
+    # extract_sequences_tier_sorted's preloaded_per_taxid -- passing
+    # index_path instead would make the function reload the same ~130M-row
+    # index a second time for no benefit, since the taxid set IS the index's
+    # own full taxid set at this (whole-NT, not per-project-subset) scale.
+    per_taxid = load_nt_accession_index(accession_index_path)
+    all_taxids = set(per_taxid.keys())
+
+    # expand_taxids() (used for per-project LAST reference building) excludes
+    # taxid 81077 "artificial sequences" (cloning vectors, synthetic genes --
+    # never a legitimate ancient-DNA reference) and all its descendants. This
+    # whole-NT extraction doesn't go through expand_taxids() at all (there's
+    # no BFS from a seed set -- every taxid with a real NT record is already
+    # a "seed"), so that exclusion has to be applied explicitly here too, or
+    # ~47K synthetic-construct accessions silently leak into the screening DB.
+    children = load_taxonomy_children(nodes_path)
+    synthetic = _bfs_descendants([ARTIFICIAL_SEQUENCES_ROOT_TAXID], children)
+    n_synthetic_excluded = len(all_taxids & synthetic)
+    all_taxids -= synthetic
+    if verbose and n_synthetic_excluded:
+        print(f"Excluded {n_synthetic_excluded:,} synthetic-construct taxids "
+              f"(taxid {ARTIFICIAL_SEQUENCES_ROOT_TAXID} subtree).")
+
+    taxon_kingdoms = build_taxon_kingdom_map_from_nodes(all_taxids, nodes_path)
+    n_seqs, dark_taxids = extract_sequences_tier_sorted(
+        taxids=all_taxids,
+        blast_db_dir=blast_db_dir,
+        output_fasta=library_fasta,
+        ref_mode="kraken-screening",
+        preloaded_per_taxid=per_taxid,
+        taxon_kingdoms=taxon_kingdoms,
+        verbose=verbose,
+    )
+    if verbose:
+        print(f"Screening library: {n_seqs:,} sequences "
+              f"({len(dark_taxids):,} taxids had no qualifying sequence).")
+
+    krakenuniq_build = shutil.which("krakenuniq-build")
+    if krakenuniq_build is None:
+        raise RuntimeError(
+            "krakenuniq-build not found in PATH. Install KrakenUniq "
+            "(https://github.com/fbreitwieser/krakenuniq) before running "
+            "'fillet build-kraken-db'."
+        )
+
+    hash_size = compute_jellyfish_hash_size()
+    n_threads = threads or max(1, int(os.cpu_count() * 0.8))  # 80%-of-CPU default, matching Fillet convention elsewhere
+
+    if verbose:
+        print(f"Running krakenuniq-build (tier={resolved_tier.name}, "
+              f"max_db_size={resolved_tier.max_db_size_gb or 'unlimited'}GB, "
+              f"threads={n_threads}) ...")
+    cmd = [
+        krakenuniq_build, "--db", str(db_dir), "--build",
+        "--threads", str(n_threads), "--kmer-len", "31",
+        "--taxids-for-genomes", "--taxids-for-sequences",
+        "--jellyfish-hash-size", str(hash_size),
+        "--work-on-disk",
+    ]
+    if resolved_tier.max_db_size_gb > 0:
+        cmd += ["--max-db-size", str(resolved_tier.max_db_size_gb)]
+    proc = subprocess.run(cmd)
+    if proc.returncode != 0:
+        raise RuntimeError(f"krakenuniq-build exited with code {proc.returncode}")
+
+    if verbose:
+        print("Cleaning build artifacts ...")
+    subprocess.run([krakenuniq_build, "--db", str(db_dir), "--clean"], check=True)
+
+    manifest = build_kraken_manifest(
+        db_dir, tier=resolved_tier, nodes_path=nodes_path,
+        n_library_sequences=n_seqs, n_dark_taxids=len(dark_taxids),
+        n_synthetic_excluded=n_synthetic_excluded,
+        hash_size=hash_size, threads=n_threads,
+    )
+    manifest_path = manifest.write(db_dir)
+    if verbose:
+        print(f"Build manifest: {manifest.build_id} -> {manifest_path}")
+
+    return {
+        "db_dir": db_dir,
+        "tier": resolved_tier.name,
+        "n_library_sequences": n_seqs,
+        "n_dark_taxids": len(dark_taxids),
+        "manifest": manifest,
+        "manifest_path": manifest_path,
+    }
