@@ -590,6 +590,74 @@ class TestSkipDbHealthcheckFlag:
         assert mock_run.call_args.kwargs["skip_db_healthcheck"] is True
 
 
+class TestAnchorPullFlags:
+    """--anchor-pull/--anchor-pull-max-per-seed/--anchor-pull-max-descendants:
+    opt-in (off by default) companion to --max-seed-rank, wired into `batch`
+    and `metagenome` (both route through batch.py's run_pipeline()/
+    _build_shared_db() engine, per project_anchor_pull_generalization memory).
+    NOT wired into `batch-metagenome`, which uses a separate engine
+    (metagenome.py's run_batch_metagenome_pipeline) -- a documented scope
+    limit, not an oversight."""
+
+    def test_batch_defaults_off(self):
+        args = _parse([
+            "batch", "--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp",
+        ])
+        assert args.anchor_pull is False
+        assert args.anchor_pull_max_per_seed == 8
+        assert args.anchor_pull_max_descendants == 100_000
+
+    def test_metagenome_defaults_off(self):
+        args = _parse([
+            "metagenome", "--query", "q.fa", "--sample-id", "s1", "--outdir", "/out",
+            "--nodes", "n.dmp",
+        ])
+        assert args.anchor_pull is False
+        assert args.anchor_pull_max_per_seed == 8
+        assert args.anchor_pull_max_descendants == 100_000
+
+    def test_batch_flags_can_be_set(self):
+        args = _parse([
+            "batch", "--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp",
+            "--anchor-pull", "--anchor-pull-max-per-seed", "3", "--anchor-pull-max-descendants", "5000",
+        ])
+        assert args.anchor_pull is True
+        assert args.anchor_pull_max_per_seed == 3
+        assert args.anchor_pull_max_descendants == 5000
+
+    def test_batch_flag_forwarded_to_pipeline(self):
+        """The parsed flags must actually reach run_batch_pipeline, not just parse."""
+        from unittest.mock import patch
+
+        args = _parse([
+            "batch", "--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp",
+            "--anchor-pull", "--anchor-pull-max-per-seed", "3", "--yes",
+        ])
+        with patch("fillet.batch.run_batch_pipeline") as mock_run:
+            from fillet import cli as cli_module
+            cli_module.cmd_batch(args)
+        assert mock_run.call_count == 1
+        assert mock_run.call_args.kwargs["anchor_pull"] is True
+        assert mock_run.call_args.kwargs["anchor_pull_max_per_seed"] == 3
+        assert mock_run.call_args.kwargs["anchor_pull_max_descendants"] == 100_000
+
+    def test_metagenome_flag_forwarded_to_pipeline(self):
+        """The parsed flags must actually reach run_pipeline, not just parse."""
+        from unittest.mock import patch
+
+        args = _parse([
+            "metagenome", "--query", "q.fa", "--sample-id", "s1", "--outdir", "/out",
+            "--nodes", "n.dmp", "--anchor-pull", "--anchor-pull-max-descendants", "5000", "--yes",
+        ])
+        with patch("fillet.batch.run_pipeline") as mock_run:
+            from fillet import cli as cli_module
+            cli_module.cmd_metagenome(args)
+        assert mock_run.call_count == 1
+        assert mock_run.call_args.kwargs["anchor_pull"] is True
+        assert mock_run.call_args.kwargs["anchor_pull_max_per_seed"] == 8
+        assert mock_run.call_args.kwargs["anchor_pull_max_descendants"] == 5000
+
+
 class TestAnalysesOutdirRouting:
     """cmd_classify previously wrote damage plots/supplementary report/sim
     and deconvolution TSVs flat into `outdir`, ignoring the v0.9

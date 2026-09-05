@@ -1960,6 +1960,154 @@ class TestBuildSharedDbProactiveMemoryCap:
         assert "Memory auto-cap" in captured.out
 
 
+class TestBuildSharedDbAnchorPull:
+    """anchor_pull (default off) pulls a small, bounded reference set for
+    seeds max_seed_rank drops entirely -- see pull_anchor_seeds_for_dropped's
+    own docstring for why (those seeds otherwise get ZERO reference
+    representation). Real spot-check validation (2026-09-04, Ontario/Crawford,
+    see project_anchor_pull_generalization memory): 54.1% correct-clade
+    recovery / 12.1% cross-clade contamination at max_anchors_per_seed=8 --
+    one real data point, feature ships off by default pending broader
+    validation."""
+
+    def _nodes(self, tmp_path):
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        return nodes
+
+    def _blast_db_dir_with_index(self, tmp_path):
+        blast_db_dir = tmp_path / "blast"
+        blast_db_dir.mkdir(parents=True, exist_ok=True)
+        (blast_db_dir / "nt_accession_index.tsv.gz").write_bytes(b"")
+        return blast_db_dir
+
+    def _common_patches(self):
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kw):
+            Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        return [
+            patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract),
+            patch("fillet.builddb.filter_reference_sequences",
+                  return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}),
+            patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals"}),
+            patch("fillet.builddb.build_last_db", return_value=None),
+            patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 1)),
+            patch("fillet.builddb.expand_taxids", return_value={"1"}),
+            patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001),
+            patch("fillet.builddb._available_ram_gb", return_value=1000.0),
+        ]
+
+    def test_disabled_by_default_never_calls_anchor_pull(self, tmp_path):
+        from fillet.batch import _build_shared_db
+
+        patches = self._common_patches()
+        with patch("fillet.builddb.get_dropped_seed_taxids") as mock_dropped, \
+             patch("fillet.builddb.pull_anchor_seeds_for_dropped") as mock_pull, \
+             patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+            _build_shared_db(
+                all_raw_taxids={"1", "99"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=self._blast_db_dir_with_index(tmp_path),
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+            )
+        mock_dropped.assert_not_called()
+        mock_pull.assert_not_called()
+
+    def test_enabled_pulls_anchors_and_appends_to_combined_fasta(self, tmp_path):
+        from fillet.batch import _build_shared_db
+
+        def fake_pull(dropped, nodes_path, index_path, blast_db_dir, output_fasta, **kw):
+            # Must clear min_ref_length's default 300bp floor (curate_extracted_fasta
+            # runs for real here, unmocked) or the anchor sequence gets silently
+            # dropped as "too short" before the assertion below even runs.
+            Path(output_fasta).write_text(">ANCHOR_ACC.1|taxid:99\n" + "GGGG" * 100 + "\n")
+            return 1, {"n_dropped_seeds": 1, "n_eligible": 1, "n_too_broad_skipped": 0,
+                       "n_anchor_accessions": 1}
+
+        patches = self._common_patches()
+        with patch("fillet.builddb.get_dropped_seed_taxids", return_value={"99"}) as mock_dropped, \
+             patch("fillet.builddb.pull_anchor_seeds_for_dropped", side_effect=fake_pull) as mock_pull, \
+             patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+            shared_db_prefix = tmp_path / "shared" / "batch_shared"
+            result = _build_shared_db(
+                all_raw_taxids={"1", "99"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=self._blast_db_dir_with_index(tmp_path),
+                custom_ref_fastas=None,
+                shared_db_prefix=shared_db_prefix,
+                threads=4,
+                verbose=False,
+                anchor_pull=True,
+                anchor_pull_max_per_seed=8,
+                anchor_pull_max_descendants=100_000,
+            )
+
+        mock_dropped.assert_called_once()
+        mock_pull.assert_called_once()
+        _, pull_kwargs = mock_pull.call_args
+        assert pull_kwargs["max_anchors_per_seed"] == 8
+        assert pull_kwargs["max_descendants"] == 100_000
+
+        combined_fasta = shared_db_prefix.parent / (shared_db_prefix.name + ".combined.fa")
+        combined_text = combined_fasta.read_text()
+        assert combined_text.count(">") == 2, "expected exactly 1 NT seq + 1 anchor seq in the combined FASTA"
+        assert "ANCHOR_ACC.1" in combined_text
+        assert result["n_sequences"] >= 2  # pre-existing quirk (shared with custom_ref_fastas):
+        # curation's n_out already recounts appended sequences, so this can double-count them --
+        # not something anchor-pull introduces, so only asserting a lower bound here.
+
+    def test_no_dropped_seeds_means_no_pull_call(self, tmp_path):
+        from fillet.batch import _build_shared_db
+
+        patches = self._common_patches()
+        with patch("fillet.builddb.get_dropped_seed_taxids", return_value=set()) as mock_dropped, \
+             patch("fillet.builddb.pull_anchor_seeds_for_dropped") as mock_pull, \
+             patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=self._blast_db_dir_with_index(tmp_path),
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+                anchor_pull=True,
+            )
+        mock_dropped.assert_called_once()
+        mock_pull.assert_not_called()
+
+    def test_enabled_but_no_accession_index_skips_gracefully(self, tmp_path):
+        """blast_db_dir without nt_accession_index.tsv.gz (e.g. an older DB
+        snapshot predating the index) must not crash -- anchor-pull silently
+        no-ops, same as if it were disabled."""
+        from fillet.batch import _build_shared_db
+
+        blast_db_dir = tmp_path / "blast_no_index"
+        blast_db_dir.mkdir(parents=True, exist_ok=True)
+
+        patches = self._common_patches()
+        with patch("fillet.builddb.get_dropped_seed_taxids") as mock_dropped, \
+             patch("fillet.builddb.pull_anchor_seeds_for_dropped") as mock_pull, \
+             patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=blast_db_dir,
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+                anchor_pull=True,
+            )
+        mock_dropped.assert_not_called()
+        mock_pull.assert_not_called()
+
+
 class TestBuildSharedDbResumeStillChecksUniqWeight:
     """Real production incident (Phase 10, Patagonia project, 2026-07-15): a
     resume/restart where the LAST DB (.suf etc.) already existed but

@@ -802,6 +802,24 @@ Example:
                         help="Maximum taxonomic rank allowed as a seed for DB expansion (default: family). "
                              "Seeds above this rank (order, class, phylum, …) are dropped before BFS expansion "
                              "to prevent a single high-rank k-mer hit from pulling in millions of sequences.")
+    met_db.add_argument("--anchor-pull", action="store_true", default=False,
+                        help="Pull back a small, bounded anchor reference set for seeds --max-seed-rank "
+                             "drops entirely (default: off). Those seeds otherwise get ZERO reference "
+                             "representation, which can orphan real reads whose true source sits under "
+                             "them. Real spot-check validation (2026-09-04) recovered 54.1%% of "
+                             "previously-orphaned reads to the correct clade with 12.1%% cross-clade "
+                             "contamination at the default settings below -- one real data point, opt-in "
+                             "pending broader validation.")
+    met_db.add_argument("--anchor-pull-max-per-seed", type=int, default=8, metavar="N",
+                        dest="anchor_pull_max_per_seed",
+                        help="Max anchor sequences pulled per dropped seed, spread round-robin across its "
+                             "taxonomic sub-branches (default: 8). Bounds total DB growth to "
+                             "n_dropped_seeds * N regardless of clade size.")
+    met_db.add_argument("--anchor-pull-max-descendants", type=int, default=100_000, metavar="N",
+                        dest="anchor_pull_max_descendants",
+                        help="Skip anchor-pull for a dropped seed whose subtree exceeds N descendants "
+                             "(default: 100,000) -- excludes mega-basal seeds (root, Eukaryota, …) where "
+                             "anchor-pull isn't meaningful; falls back to a plain drop for those.")
 
     met_db.add_argument("--no-chunked-db", dest="chunked_db", action="store_false", default=True,
                         help="Disable hierarchical chunked DB; use single monolithic LAST DB (legacy, "
@@ -2097,6 +2115,19 @@ Example run:
     bt_db.add_argument("--max-seed-rank", default="family", metavar="RANK",
                        help="Maximum rank allowed as a DB expansion seed (default: family). "
                             "Seeds above this rank are dropped before BFS expansion.")
+    bt_db.add_argument("--anchor-pull", action="store_true", default=False,
+                       help="Pull back a small, bounded anchor reference set for seeds --max-seed-rank "
+                            "drops entirely (default: off). Real spot-check validation (2026-09-04) "
+                            "recovered 54.1%% of previously-orphaned reads to the correct clade with "
+                            "12.1%% cross-clade contamination at the default settings below -- one real "
+                            "data point, opt-in pending broader validation.")
+    bt_db.add_argument("--anchor-pull-max-per-seed", type=int, default=8, metavar="N",
+                       dest="anchor_pull_max_per_seed",
+                       help="Max anchor sequences pulled per dropped seed (default: 8).")
+    bt_db.add_argument("--anchor-pull-max-descendants", type=int, default=100_000, metavar="N",
+                       dest="anchor_pull_max_descendants",
+                       help="Skip anchor-pull for a dropped seed whose subtree exceeds N descendants "
+                            "(default: 100,000).")
     bt_db.add_argument("--max-seqs-per-taxon", type=int, default=None, dest="max_seqs_per_taxon",
                        metavar="N",
                        help="Cap sequences extracted per taxon from NT (default: no cap). "
@@ -3442,6 +3473,9 @@ def cmd_batch(args: argparse.Namespace) -> int:
         skip_db_healthcheck=bool(getattr(args, "skip_db_healthcheck", False)),
         custom_ref_fastas=getattr(args, "custom_ref_fasta", None) or [],
         max_seed_rank=getattr(args, "max_seed_rank", "family"),
+        anchor_pull=bool(getattr(args, "anchor_pull", False)),
+        anchor_pull_max_per_seed=getattr(args, "anchor_pull_max_per_seed", 8),
+        anchor_pull_max_descendants=getattr(args, "anchor_pull_max_descendants", 100_000),
         max_seqs_per_taxon=getattr(args, "max_seqs_per_taxon", None) or None,
         chunked_db=getattr(args, "chunked_db", True),
         chunked_db_rank=getattr(args, "chunked_db_rank", None),
@@ -3617,6 +3651,9 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         skip_build_if_exists=bool(getattr(args, "skip_build_db", False)),
         skip_db_healthcheck=bool(getattr(args, "skip_db_healthcheck", False)),
         max_seed_rank=getattr(args, "max_seed_rank", "family"),
+        anchor_pull=bool(getattr(args, "anchor_pull", False)),
+        anchor_pull_max_per_seed=getattr(args, "anchor_pull_max_per_seed", 8),
+        anchor_pull_max_descendants=getattr(args, "anchor_pull_max_descendants", 100_000),
         last_train_file=getattr(args, "last_train_file", None),
         last_min_score=getattr(args, "last_min_score", None),
         last_m=getattr(args, "last_m", None),

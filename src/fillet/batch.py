@@ -388,6 +388,9 @@ def _build_shared_db(
     ref_mode: str = "full",
     skip_build_if_exists: bool = True,
     skip_db_healthcheck: bool = False,
+    anchor_pull: bool = False,
+    anchor_pull_max_per_seed: int = 8,
+    anchor_pull_max_descendants: int = 100_000,
     substage_cb=None,  # optional callable(label: str) to update TUI footer substage
 ) -> Dict[str, Any]:
     """Expand taxids from all samples, run kingdom-aware tiered extraction once, build shared lastdb.
@@ -407,6 +410,7 @@ def _build_shared_db(
         estimate_lastdb_memory_gb, _available_ram_gb,
         _hash_taxid_set, _check_step_marker, _write_step_marker,
         diversify_organelles_per_taxon, resolve_organelle_diversity_targets, _REF_MODES,
+        get_dropped_seed_taxids, pull_anchor_seeds_for_dropped,
     )
     import io as _io
     import logging
@@ -451,6 +455,9 @@ def _build_shared_db(
         "min_ref_length": min_ref_length,
         "custom_ref_fastas": sorted(str(p) for p in (custom_ref_fastas or [])),
         "blast_db_dir": str(blast_db_dir) if blast_db_dir else None,
+        "anchor_pull": anchor_pull,
+        "anchor_pull_max_per_seed": anchor_pull_max_per_seed if anchor_pull else None,
+        "anchor_pull_max_descendants": anchor_pull_max_descendants if anchor_pull else None,
     }
     _reuse_extraction = (
         not _lastdb_already_built
@@ -530,6 +537,56 @@ def _build_shared_db(
             if verbose and n_rank_dropped:
                 print(f"     Rank filter ({max_seed_rank}): dropped {n_rank_dropped:,} high-rank seeds, "
                       f"{len(filtered_seeds):,} remaining", flush=True)
+
+            # Anchor-pull: rank-dropped seeds above get ZERO reference
+            # representation by design (that's the whole point of the rank
+            # filter -- stop one coarse hit from BFS-pulling in an entire
+            # order/class/phylum). Real validation (2026-09-03/04, see
+            # project_anchor_pull_generalization memory) showed this can
+            # orphan real reads whose true source sits under a dropped seed
+            # with no nearby reference to align to. Pulling back a small,
+            # per-seed-capped anchor set (not a per-descendant-taxon cap --
+            # that was tried first and doesn't bound anything, see
+            # pull_anchor_seeds_for_dropped's own docstring) recovers a real
+            # majority of those reads to the correct clade in production-
+            # scale spot checks (54.1% correct-clade recovery, 12.1%
+            # cross-clade contamination at max_anchors_per_seed=8, one real
+            # data point so far -- opt-in, off by default, pending broader
+            # validation before flipping the default).
+            anchor_fasta_path: Optional[Path] = None
+            n_anchor_seqs = 0
+            if anchor_pull and blast_db_dir:
+                _anchor_index_path = Path(str(blast_db_dir)) / "nt_accession_index.tsv.gz"
+                if not _anchor_index_path.exists():
+                    _anchor_index_path = None
+                if _anchor_index_path is not None:
+                    dropped_seeds = get_dropped_seed_taxids(
+                        all_raw_taxids, str(nodes_path), max_seed_rank
+                    )
+                    if dropped_seeds:
+                        anchor_fasta_path = shared_db_prefix.parent / (
+                            shared_db_prefix.name + ".anchor_pull.fa"
+                        )
+                        n_anchor_seqs, _anchor_stats = pull_anchor_seeds_for_dropped(
+                            dropped_seeds, str(nodes_path), _anchor_index_path,
+                            blast_db_dir, anchor_fasta_path,
+                            max_descendants=anchor_pull_max_descendants,
+                            max_anchors_per_seed=anchor_pull_max_per_seed,
+                            verbose=verbose,
+                        )
+                        if verbose:
+                            print(
+                                f"     Anchor-pull: {_anchor_stats['n_eligible']}/"
+                                f"{_anchor_stats['n_dropped_seeds']} dropped seeds eligible "
+                                f"({_anchor_stats['n_too_broad_skipped']} too broad, plain-dropped) "
+                                f"-> {n_anchor_seqs:,} anchor sequences", flush=True,
+                            )
+                elif verbose:
+                    print(
+                        "     Anchor-pull: requested but no nt_accession_index.tsv.gz found "
+                        f"in {blast_db_dir} -- skipped.", flush=True,
+                    )
+
             expanded = expand_taxids(filtered_seeds, str(nodes_path))
             n_expanded = len(expanded)
             if verbose:
@@ -696,6 +753,10 @@ def _build_shared_db(
                 from .metagenome import _append_fasta
                 for ref in custom_ref_fastas:
                     n_custom_seqs += _append_fasta(ref, fasta_path)
+
+            if anchor_fasta_path is not None and anchor_fasta_path.exists() and anchor_fasta_path.stat().st_size > 0:
+                from .metagenome import _append_fasta
+                n_custom_seqs += _append_fasta(anchor_fasta_path, fasta_path)
 
             if verbose:
                 print(f"     NT sequences:        {n_nt_seqs:,}", flush=True)
@@ -1085,6 +1146,9 @@ def run_pipeline(
     max_seed_rank: str = "family",
     max_seqs_per_taxon: Optional[int] = None,
     min_ref_length: int = 300,
+    anchor_pull: bool = False,
+    anchor_pull_max_per_seed: int = 8,
+    anchor_pull_max_descendants: int = 100_000,
     chunked_db: bool = True,
     chunked_db_rank: Optional[str] = None,
     parallel_chunks: int = 1,
@@ -1750,6 +1814,9 @@ def run_pipeline(
             ref_mode=ref_mode,
             skip_build_if_exists=skip_build_if_exists,
             skip_db_healthcheck=skip_db_healthcheck,
+            anchor_pull=anchor_pull,
+            anchor_pull_max_per_seed=anchor_pull_max_per_seed,
+            anchor_pull_max_descendants=anchor_pull_max_descendants,
             substage_cb=functools.partial(_bench_substage_cb, display, tracker),
         )
 
@@ -2392,6 +2459,9 @@ def run_batch_pipeline(
     max_seed_rank: str = "family",
     max_seqs_per_taxon: Optional[int] = None,
     min_ref_length: int = 300,
+    anchor_pull: bool = False,
+    anchor_pull_max_per_seed: int = 8,
+    anchor_pull_max_descendants: int = 100_000,
     chunked_db: bool = True,
     chunked_db_rank: Optional[str] = None,
     parallel_chunks: int = 1,
@@ -2512,6 +2582,9 @@ def run_batch_pipeline(
         max_seed_rank=max_seed_rank,
         max_seqs_per_taxon=max_seqs_per_taxon,
         min_ref_length=min_ref_length,
+        anchor_pull=anchor_pull,
+        anchor_pull_max_per_seed=anchor_pull_max_per_seed,
+        anchor_pull_max_descendants=anchor_pull_max_descendants,
         chunked_db=chunked_db,
         chunked_db_rank=chunked_db_rank,
         parallel_chunks=parallel_chunks,
