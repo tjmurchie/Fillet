@@ -29,8 +29,11 @@ All notable changes to Fillet are documented here.
   resolution — reusing the existing, already-shipped per-kingdom `RefModeConfig` branches rather
   than new filtering logic. Both new commands auto-generate a `fillet_manifest.json` build
   manifest (new `manifest.py`, Phase 1 of a reproducibility feature) recording build parameters,
-  exclusions applied, tool/source versions, and file fingerprints. Resource-tier `--max-db-size`
-  values are placeholders pending real build data. Documented prominently (not buried) in
+  exclusions applied, tool/source versions, and file fingerprints. Resource-tier `--max-db-size`/
+  `est_disk_gb` values are now derived from one real completed build (`kraken_mediumscale_test_v2`,
+  ~1/72nd of full-NT scale: peak RAM ~1.01x and peak disk ~3.2x the final k-mer database size) --
+  a grounded starting recommendation, not yet independently validated at each tier's own scale.
+  Documented prominently (not buried) in
   `FILLET_MANUAL.md` §6.10, `README.md`, and both install docs: **Fillet (as of v1) does not
   support nuclear-genome-level resolution for eukaryotes** via the default screening database.
 - **Kingdom-scoped `max_hits_per_family` cap** (`relic_lca.py`), an opt-in hit-filter cap
