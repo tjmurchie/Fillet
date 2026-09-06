@@ -854,8 +854,9 @@ exists (§6.3) — now confirmed with real numbers from a full pass over the NT 
 Resource tiers (`--build-tier {workstation,server,hpc}`) control `krakenuniq-build`'s own
 `--max-db-size` k-mer-set shrink on top of the exclusions above, for further scaling down to
 whatever a given host can handle. See `fillet build-kraken-db --help` for current tier
-definitions — as of 2026-09, tier size boundaries are still being validated against real build
-data and should be treated as a starting point, not a guarantee.
+definitions — as of 2026-09-05, tier boundaries are grounded in one real build (~1/72nd of
+full-NT scale, peak RAM ~1.01x and peak disk ~3.2x the final k-mer database size) but not yet
+independently validated at each tier's own scale; treat as a starting point, not a guarantee.
 
 ---
 

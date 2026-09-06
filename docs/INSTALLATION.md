@@ -217,9 +217,12 @@ fillet build-kraken-db \
   --build-tier server
 ```
 
-> **Note (2026-09):** `--build-tier` size boundaries (`workstation`/`server`/`hpc`) are still
-> being validated against real build data and may change. `server` is a reasonable starting
-> point for a typical lab server; run `fillet build-kraken-db --help` for current definitions.
+> **Note (2026-09-05):** `--build-tier` size boundaries (`workstation`/`server`/`hpc`) are now
+> grounded in one real build (`kraken_mediumscale_test_v2`, ~1/72nd of full-NT scale) that
+> measured peak RAM at ~1.01x the final k-mer database size and peak disk at ~3.2x -- not yet
+> independently validated at each tier's own scale, so treat these as a starting recommendation,
+> not a final answer. `server` is a reasonable starting point for a typical lab server; run
+> `fillet build-kraken-db --help` for current definitions.
 
 **Option B: use a prebuilt database.** A prebuilt, **unfiltered** (full-NT, including eukaryote
 nuclear genomes) KrakenUniq NT database is available from the SciLifeLab National Bioinformatics

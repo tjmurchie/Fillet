@@ -153,11 +153,36 @@ class KrakenBuildTier:
     ``est_disk_gb``/``est_time``: honest estimates for the preflight checks
     and CLI help text -- not hard guarantees.
 
-    PLACEHOLDER VALUES (2026-09-03): kraken_mediumscale_test_v2 has not yet
-    produced real peak-RAM-vs-size numbers (task #3, still running). These
-    tier boundaries are provisional and MUST be replaced with real
-    measurements before this tool is documented/shipped as validated --
-    see ~/.claude/plans/stateful-wiggling-walrus.md.
+    VALUES DERIVED FROM ONE REAL BUILD (2026-09-05): ``kraken_mediumscale_test_v2``
+    (25,674,547,914 keys / 381,169 sequences / a 308GB unshrunk k-mer database,
+    ~1/72nd of the ~22TB full-NT scale abandoned earlier as unbuildable) measured:
+
+    - Peak RSS during ``db_sort`` (step 3, the higher of the two OOM-risk steps):
+      310.9GB -- **~1.01x** the final k-mer database size.
+    - Peak RSS during ``set_lcas`` (step 6): 293.1GB -- ~0.95x the k-mer DB size.
+    - Peak on-disk footprint with intermediates NOT cleaned up (this test did not
+      pass ``--clean``): ``database.jdb`` (jellyfish output, 308GB) +
+      ``database0.kdb`` (308GB) + the finalized ``database.kdb`` copy (308GB) +
+      ``database.idx`` (8.6GB) + the extracted reference library (61GB) --
+      **~3.2x** the k-mer database size. Real ``build_kraken_db()`` calls always
+      pass ``--clean``, which should remove the jellyfish/intermediate ``.kdb``
+      duplicates and bring steady-state disk down to roughly ~1.2x -- not
+      independently verified here, since this specific test didn't exercise
+      ``--clean``, so ``est_disk_gb`` below stays conservative (sized off the
+      uncleaned ~3.2x peak, since a preflight check failing safe on disk space
+      is far cheaper than running out of disk 50+ hours into a build).
+    - Total wall-clock time was dominated overwhelmingly by ``set_lcas``
+      (55h58m of a ~60h total build) and correlated more with erratic host/NFS
+      I/O conditions (see project_kraken_build_performance_it_concern_2026-09-04
+      memory) than cleanly with k-mer database size -- ``est_time`` below is
+      intentionally left as a wide, hedged range rather than a false-precision
+      number extrapolated from RAM/disk ratios.
+
+    Tier boundaries below apply the RAM ratio (~1.01x) to each tier's stated
+    RAM envelope with a safety margin, then derive ``est_disk_gb`` from the
+    disk ratio (~3.2x). This is **one real data point at one scale**, not
+    independently measured at each tier's own scale -- treat as a grounded
+    starting recommendation pending broader validation, not a final answer.
     """
     name: str
     max_db_size_gb: int
@@ -169,31 +194,62 @@ class KrakenBuildTier:
 _KRAKEN_BUILD_TIERS: Dict[str, KrakenBuildTier] = {
     "workstation": KrakenBuildTier(
         name="workstation",
-        max_db_size_gb=500,       # PLACEHOLDER pending real numbers
-        description="Aggressively shrunk DB for a single workstation (a "
-                     "few hundred GB RAM, a few TB free disk). Loses the "
-                     "most k-mer resolution of the three tiers.",
-        est_disk_gb=2_000,        # PLACEHOLDER
-        est_time="hours-to-1 day (PLACEHOLDER, unvalidated)",
+        # 180GB target -> ~182GB peak RSS at the measured ~1.01x db_sort ratio,
+        # leaving headroom under a ~256GB workstation RAM envelope.
+        max_db_size_gb=180,
+        description="Shrunk DB for a single workstation (a few hundred GB "
+                     "RAM, ~700GB+ free disk). Loses the most k-mer "
+                     "resolution of the three tiers.",
+        # 180 * ~3.2x measured (uncleaned) disk ratio, rounded up.
+        est_disk_gb=700,
+        est_time="Real measured total build time at 1/72nd this scale was "
+                  "~60h (dominated by set_lcas, ~56h of it) on a host with "
+                  "documented erratic NFS I/O -- treat as at least many "
+                  "hours to multiple days, not a tight range; a quieter "
+                  "host or smaller sequence count may be faster but this "
+                  "isn't independently measured at this tier's scale.",
     ),
     "server": KrakenBuildTier(
         name="server",
-        max_db_size_gb=2_000,     # PLACEHOLDER pending real numbers
-        description="Moderate shrink for a lab server (~1TB RAM, ~10TB "
-                     "free disk). Default recommendation once validated.",
-        est_disk_gb=8_000,        # PLACEHOLDER
-        est_time="1-2 days (PLACEHOLDER, unvalidated)",
+        # 700GB target -> ~707GB peak RSS at ~1.01x, leaving headroom under
+        # a ~1TB lab-server RAM envelope.
+        max_db_size_gb=700,
+        description="Moderate shrink for a lab server (~1TB RAM, ~2.5TB+ "
+                     "free disk). Reasonable default starting point.",
+        # 700 * ~3.2x measured (uncleaned) disk ratio, rounded up.
+        est_disk_gb=2_500,
+        est_time="Same caveat as workstation -- real measured total build "
+                  "time at 1/72nd this scale was ~60h dominated by "
+                  "set_lcas; expect at least many hours to multiple days, "
+                  "not independently measured at this tier's scale.",
     ),
     "hpc": KrakenBuildTier(
         name="hpc",
         max_db_size_gb=0,         # 0 = no shrink, full build
-        description="No k-mer-set shrink -- full-resolution DB. Needs "
-                     "~2TB+ RAM and tens of TB of free disk (this session's "
-                     "real production build peaked around ~40TB of "
-                     "transient scratch before shrink was available as an "
-                     "option). Only for well-resourced HPC infrastructure.",
-        est_disk_gb=50_000,       # PLACEHOLDER, roughly matches this session's observed peak
-        est_time="multiple days (observed this session)",
+        description="No k-mer-set shrink -- full-resolution DB. Peak RAM "
+                     "needed is roughly equal to the final (unshrunk) "
+                     "k-mer database size (measured ~1.01x ratio at "
+                     "1/72nd scale) -- at full-NT scale (the ~22TB k-mer "
+                     "set of the abandoned production rebuild) that's on "
+                     "the order of tens of TB of RAM, which is exactly "
+                     "why that build was abandoned as impractical. Only "
+                     "use this tier if your infrastructure's RAM genuinely "
+                     "matches your target --max-db-size.",
+        # The abandoned full-NT attempt observed ~40TB of disk peak; the
+        # measured ~3.2x disk ratio extrapolated to a ~22TB k-mer set
+        # predicts more like ~70TB -- the two don't agree closely (the
+        # abandoned build may never have reached its own final-copy/cp
+        # phase before being abandoned, i.e. that 40TB may itself have been
+        # a partial, not true, peak). Sized off the higher, ratio-based
+        # estimate since under-provisioning disk mid-build is the costlier
+        # failure mode.
+        est_disk_gb=70_000,
+        est_time="Real full-NT-scale attempts were abandoned before "
+                  "completing (see project_krakenuniq memory) -- no real "
+                  "completed-build time exists at this scale. Expect "
+                  "multiple days at minimum, likely much longer given "
+                  "set_lcas dominated even the much smaller 1/72nd-scale "
+                  "test at ~56 hours.",
     ),
 }
 
