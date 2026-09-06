@@ -13,8 +13,15 @@ All notable changes to Fillet are documented here.
   screening seed, pull back a small, bounded anchor reference set instead of leaving that taxon
   with zero representation (caps total anchors per dropped seed, not per descendant taxon, after
   an earlier per-taxon-cap design was caught via real-data validation pulling 35,000+ sequences
-  for a single dropped seed); not yet wired into a CLI flag, numeric defaults still pending
-  validation. A new `"kraken-screening"` `--ref-mode` plus `fillet download-nt`/
+  for a single dropped seed). Now wired into opt-in (off by default) `--anchor-pull`/
+  `--anchor-pull-max-per-seed`/`--anchor-pull-max-descendants` flags on `fillet batch` and
+  `fillet metagenome` (both route through `batch.py`'s shared `run_pipeline()` DB-build engine;
+  `batch-metagenome`'s separate engine isn't wired yet). Defaults (`max_anchors_per_seed=8`,
+  `max_descendants=100_000`) are grounded in one real production-scale spot check
+  (Ontario/Crawford, 2026-09-04): 54.1% correct-clade recovery of previously-orphaned reads,
+  12.1% cross-clade contamination — a real but narrow-scope data point, not yet broadly
+  validated across all datasets/taxa. A new `"kraken-screening"` `--ref-mode` plus
+  `fillet download-nt`/
   `fillet build-kraken-db` (new `dbfetch.py` module) let KrakenUniq's screening database exclude
   eukaryote nuclear genomes and predicted sequences — confirmed via a full pass over the NT
   accession index that these are ~76%/~6% of NT's total bp respectively, and unnecessary since
