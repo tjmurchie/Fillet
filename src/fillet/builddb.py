@@ -1377,6 +1377,42 @@ class RefModeConfig:
     # doesn't explicitly opt in via the "organelles-nuclear-plant-fungi-diversity-test"
     # preset below.
     test_plant_fungi_organelle_diversity: bool = False
+    # Opt-in, default-off (0): when > 0, select_accessions_by_tier() caps
+    # "barcode" (Tier 4) candidates PER DISTINCT LOCUS TYPE (COI, 16S_rRNA,
+    # ITS, rbcL, etc. -- via the existing _classify_barcode_locus() helper)
+    # instead of applying barcode_cap as one flat total across every locus
+    # combined. Read by get_kingdom_ref_config() and threaded into every
+    # kingdom branch's returned config; every ref_mode that doesn't set this
+    # (i.e. every one except "kraken-screening") keeps today's flat-total
+    # behavior unchanged. Added 2026-09-06 after real-data analysis (two
+    # independent investigations, see project_krakenuniq_screening_reduction_
+    # and_dbtools_2026-09-03 memory) found the flat total-across-loci cap
+    # silently collapses ~1-in-5 multi-locus animal taxa (e.g. one with both
+    # COI and 16S deposited in NT) down to a single retained locus, chosen
+    # purely by RefSeq-priority-then-length with zero gene-identity
+    # awareness -- a real aDNA sensitivity risk (a damaged read overlapping
+    # the DROPPED locus shares no k-mers with anything retained for that
+    # taxon, so it never gets flagged as a KrakenUniq screening candidate at
+    # all). A per-locus cap of 1 measurably BEATS even the current shipped
+    # flat cap=5 default on locus-diversity preserved (1.365 vs 1.256 mean
+    # distinct loci kept per animal taxon) while using ~32% fewer sequences
+    # and ~34% less bp -- a genuine Pareto improvement for screening
+    # purposes, not a size-vs-sensitivity trade-off.
+    barcode_per_locus_cap: int = 0
+    # Opt-in, default-off (0): when > 0, get_kingdom_ref_config()'s
+    # bacteria/archaea branch uses THIS value for nuclear_chrom_cap instead
+    # of its normal 3. Every other kingdom branch ignores this field. Added
+    # 2026-09-06: real full-NT accession-index measurement found bacteria are
+    # only ~14% of the kraken-screening library's sequence COUNT but ~85% of
+    # its total bp (nuclear_chrom_cap=3 at nuclear_chrom_max_length=15Mb
+    # admits up to 3 near-complete bacterial genomes per taxon, each
+    # potentially multiple Mb -- dwarfing every barcode/organelle sequence by
+    # orders of magnitude). Screening only needs to narrow candidates to
+    # roughly the right part of the tree (RefKing resolves strain-level
+    # identity downstream, not KrakenUniq) so a single representative genome
+    # per bacterial/archaeal taxon costs essentially nothing for screening
+    # purposes while capturing most of the achievable bp reduction.
+    bacteria_nuclear_chrom_cap_override: int = 0
 
 
 _REF_MODES: Dict[str, "RefModeConfig"] = {
@@ -1438,6 +1474,14 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         genbank_long_cap=5,
         predicted_cap=0,
         nuclear_chrom_max_length=15_000_000,  # same ceiling as bacteria/archaea
+        # See RefModeConfig.barcode_per_locus_cap's own docstring for the real-data
+        # justification -- Pareto improvement over the flat cap, not a trade-off.
+        barcode_per_locus_cap=1,
+        # See RefModeConfig.bacteria_nuclear_chrom_cap_override's own docstring --
+        # bacteria are ~85% of the library's total bp from only ~14% of its
+        # sequence count; screening doesn't need multiple representative genomes
+        # per taxon (RefKing resolves strain-level identity downstream).
+        bacteria_nuclear_chrom_cap_override=1,
     ),
     # Deconvolution mini-DBs: organelle-first, barcode-heavy, no predicted noise.
     # organelle_cap is the fetch pool; organelle_diversity_n is the keep target after
@@ -2115,9 +2159,22 @@ def select_accessions_by_tier(
     # (rec.subtype itself stays "mito_partial"/"plastid_partial" for
     # subtype_out/downstream reporting -- only the CAP/counts lookup is grouped).
     _CAP_GROUP: Dict[str, str] = {"mito_partial": "mito", "plastid_partial": "plastid"}
+    _BARCODE_LOCUS_PREFIX = "barcode:"
 
-    def _cap_key(subtype: str) -> str:
-        return _CAP_GROUP.get(subtype, subtype)
+    def _cap_key(rec: "SequenceMetadata") -> str:
+        # barcode_per_locus_cap (opt-in, see RefModeConfig's own docstring):
+        # count each distinct barcode locus (COI, 16S_rRNA, ITS, ...) against
+        # its own sub-budget instead of one flat total across every locus
+        # combined -- otherwise a taxon with e.g. both COI and 16S deposited
+        # in NT silently collapses to whichever locus happens to sort first
+        # (RefSeq-priority then length), losing the other locus's k-mer
+        # content entirely. subtype_out still records the plain "barcode"
+        # subtype (see below) -- only this internal counting key is grouped
+        # by locus.
+        if rec.subtype == "barcode" and config.barcode_per_locus_cap > 0:
+            locus = _classify_barcode_locus(rec.title, rec.length)
+            return f"{_BARCODE_LOCUS_PREFIX}{locus}"
+        return _CAP_GROUP.get(rec.subtype, rec.subtype)
 
     def _min_len(subtype: str) -> int:
         if subtype in ("mito", "plastid", "nuclear", "mito_partial", "plastid_partial"):
@@ -2158,8 +2215,11 @@ def select_accessions_by_tier(
     selected: List[str] = []
 
     for rec in sorted_records:
-        cap_key = _cap_key(rec.subtype)
-        cap = _subcap.get(cap_key, 0)
+        cap_key = _cap_key(rec)
+        if cap_key.startswith(_BARCODE_LOCUS_PREFIX):
+            cap = config.barcode_per_locus_cap
+        else:
+            cap = _subcap.get(cap_key, 0)
         if cap == 0:
             continue
         if rec.length < _min_len(rec.subtype):
@@ -5310,12 +5370,18 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
         return RefModeConfig(
             name=f"kingdom-{kingdom}",
             organelle_cap=0,
-            nuclear_chrom_cap=3,
+            # nuclear_chrom_cap: normally 3 real representative genomes per taxon;
+            # bacteria_nuclear_chrom_cap_override lets kraken-screening specifically
+            # ask for fewer (see that field's own docstring) without touching this
+            # value for any other ref_mode (every other ref_mode leaves the
+            # override at its default 0, which is falsy here).
+            nuclear_chrom_cap=(base_config.bacteria_nuclear_chrom_cap_override or 3),
             refseq_transcript_cap=0,
             barcode_cap=10,           # 16S / 23S rRNA
             genbank_long_cap=5,
             predicted_cap=0,
             nuclear_chrom_max_length=15_000_000,  # bacteria ≤10 Mb; safety margin
+            barcode_per_locus_cap=base_config.barcode_per_locus_cap,
         )
     if kingdom == "animals":
         # Mitochondrial genomes + CO1/cytb barcodes; nuclear chromosomes hard-excluded:
@@ -5359,6 +5425,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             # second safety net even with genbank_long_cap=0 above, in case
             # a future config change re-opens this tier.
             genbank_long_max_length=5_000_000,
+            barcode_per_locus_cap=base_config.barcode_per_locus_cap,
         )
     if kingdom == "plants":
         # Chloroplast + mt genomes; nuclear chromosomes HARD-EXCLUDED.
@@ -5411,6 +5478,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             # plant mitogenome can't pass as "near-complete" just because it
             # clears the much smaller animal-derived floor.
             mito_partial_min_length=_PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH,
+            barcode_per_locus_cap=base_config.barcode_per_locus_cap,
         )
     if kingdom == "fungi":
         # ITS-primary; nuclear chromosomes excluded; higher barcode cap for ITS diversity
@@ -5434,6 +5502,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             predicted_cap=0,
             organelle_max_length=200_000,
             genbank_long_max_length=5_000_000,
+            barcode_per_locus_cap=base_config.barcode_per_locus_cap,
         )
     if kingdom == "eukaryota":
         # Other eukaryotes / protists: 18S-primary
@@ -5446,6 +5515,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             genbank_long_cap=3,
             predicted_cap=0,
             genbank_long_max_length=5_000_000,
+            barcode_per_locus_cap=base_config.barcode_per_locus_cap,
         )
     if kingdom == "viruses":
         return RefModeConfig(
@@ -5456,6 +5526,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             barcode_cap=5,
             genbank_long_cap=5,
             predicted_cap=0,
+            barcode_per_locus_cap=base_config.barcode_per_locus_cap,
         )
     # Unknown / unrecognised → return base config unchanged (safe fallback)
     return base_config

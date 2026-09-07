@@ -2819,6 +2819,70 @@ _FASTA_SINGLE = f""">ACC001|taxid:9999
 _FASTA_EMPTY = ""
 
 
+class TestSelectAccessionsByTierPerLocusBarcode:
+    """barcode_per_locus_cap (opt-in, default 0/off): caps barcode-tier
+    candidates per distinct locus type (via _classify_barcode_locus()) instead
+    of one flat total across every locus combined. Added 2026-09-06 after a
+    real-data investigation (two independent agent analyses, see
+    project_krakenuniq_screening_reduction_and_dbtools_2026-09-03 memory)
+    found the flat cap silently collapses ~1-in-5 multi-locus animal taxa
+    (e.g. a taxon with both COI and 16S deposited in NT) down to a single
+    retained locus -- a real aDNA sensitivity risk, since a damaged read
+    overlapping the DROPPED locus shares no k-mers with anything retained."""
+
+    def _make_rec(self, acc, length, title, taxid="9999") -> SequenceMetadata:
+        tier, sub = classify_sequence_tier(acc, length, title)
+        return SequenceMetadata(accession=acc, taxid=taxid, length=length,
+                                title=title, tier=tier, subtype=sub)
+
+    def test_default_off_preserves_flat_cap_behavior(self):
+        """barcode_per_locus_cap=0 (every ref_mode except kraken-screening)
+        must behave identically to before this feature existed -- flat cap
+        collapses a multi-locus taxon down to barcode_cap total, regardless
+        of how many distinct loci are available."""
+        config = replace(_REF_MODES["full"], barcode_cap=1)
+        records = [
+            self._make_rec("AB111111.1", 658, "Species voucher cytochrome oxidase subunit 1 (COI) gene"),
+            self._make_rec("AB222222.1", 550, "Species voucher 16S ribosomal RNA gene, partial sequence"),
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert len(selected) == 1
+
+    def test_per_locus_cap_keeps_one_of_each_distinct_locus(self):
+        """barcode_per_locus_cap=1: a taxon with COI AND 16S both available
+        keeps ONE OF EACH, not just one overall -- the actual fix."""
+        config = replace(_REF_MODES["kraken-screening"], barcode_cap=1, barcode_per_locus_cap=1)
+        records = [
+            self._make_rec("AB111111.1", 658, "Species voucher cytochrome oxidase subunit 1 (COI) gene"),
+            self._make_rec("AB222222.1", 550, "Species voucher 16S ribosomal RNA gene, partial sequence"),
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert set(selected) == {"AB111111.1", "AB222222.1"}
+
+    def test_per_locus_cap_still_caps_within_a_single_locus(self):
+        """Multiple candidates for the SAME locus still respect the per-locus
+        cap -- this is a finer-grained bucket, not a bypass of capping."""
+        config = replace(_REF_MODES["kraken-screening"], barcode_per_locus_cap=1)
+        records = [
+            self._make_rec(f"AB{i:06d}.1", 658, "Species voucher cytochrome oxidase subunit 1 (COI) gene")
+            for i in range(5)
+        ]
+        selected = select_accessions_by_tier(records, config)
+        assert len(selected) == 1
+
+    def test_subtype_out_still_records_plain_barcode_not_locus_key(self):
+        """subtype_out is a public contract used by curate_extracted_fasta's
+        min-length-floor lookup -- it must keep recording the plain "barcode"
+        subtype, not an internal locus-keyed bucket name."""
+        config = replace(_REF_MODES["kraken-screening"], barcode_cap=1, barcode_per_locus_cap=1)
+        records = [
+            self._make_rec("AB111111.1", 658, "Species voucher cytochrome oxidase subunit 1 (COI) gene"),
+        ]
+        subtype_out: dict = {}
+        select_accessions_by_tier(records, config, subtype_out=subtype_out)
+        assert subtype_out == {"AB111111.1": "barcode"}
+
+
 class TestDedupFastaBySimilarity:
     """Tests for _dedup_fasta_by_similarity."""
 
@@ -3527,6 +3591,59 @@ class TestKrakenScreeningRefMode:
         ecoli_kingdom = get_taxon_kingdom("1234", parents, ranks)
         assert get_kingdom_ref_config(human_kingdom, base).nuclear_chrom_cap == 0
         assert get_kingdom_ref_config(ecoli_kingdom, base).nuclear_chrom_cap > 0
+
+    def test_preset_sets_bacteria_nuclear_chrom_cap_override_to_1(self):
+        """Added 2026-09-06: real full-NT measurement found bacteria are
+        ~14% of the kraken-screening library's sequence count but ~85% of its
+        total bp (nuclear_chrom_cap=3 admits up to 3 near-complete genomes per
+        taxon). Screening only needs to narrow candidates, not resolve
+        strain-level identity (RefKing's job downstream) -- locking in the
+        shipped override value."""
+        config = _REF_MODES["kraken-screening"]
+        assert config.bacteria_nuclear_chrom_cap_override == 1
+
+    @pytest.mark.parametrize("kingdom", ["bacteria", "archaea"])
+    def test_bacteria_archaea_nuclear_chrom_cap_respects_override(self, kingdom):
+        base = _REF_MODES["kraken-screening"]
+        assert get_kingdom_ref_config(kingdom, base).nuclear_chrom_cap == 1
+
+    @pytest.mark.parametrize("kingdom", ["bacteria", "archaea"])
+    def test_override_only_affects_kraken_screening_not_other_ref_modes(self, kingdom):
+        """The override must not change behavior for ref_modes that don't set
+        it (bacteria_nuclear_chrom_cap_override defaults to 0/falsy) -- the
+        real production LAST-reference-building pipeline (ref_mode="full")
+        must keep its existing, already-validated nuclear_chrom_cap=3."""
+        base = _REF_MODES["full"]
+        assert base.bacteria_nuclear_chrom_cap_override == 0
+        assert get_kingdom_ref_config(kingdom, base).nuclear_chrom_cap == 3
+
+    def test_viruses_nuclear_chrom_cap_unaffected_by_bacteria_override(self):
+        """The override field name is bacteria-specific by design -- viruses'
+        nuclear_chrom_cap (complete viral genomes) must stay untouched even
+        though viruses also has a nonzero nuclear_chrom_cap."""
+        base = _REF_MODES["kraken-screening"]
+        assert get_kingdom_ref_config("viruses", base).nuclear_chrom_cap == 3
+
+    def test_preset_sets_barcode_per_locus_cap_to_1(self):
+        config = _REF_MODES["kraken-screening"]
+        assert config.barcode_per_locus_cap == 1
+
+    @pytest.mark.parametrize(
+        "kingdom", ["bacteria", "archaea", "animals", "plants", "fungi", "eukaryota", "viruses"]
+    )
+    def test_barcode_per_locus_cap_threads_through_every_kingdom(self, kingdom):
+        """Every kingdom branch must pass base_config.barcode_per_locus_cap
+        through -- otherwise it would silently reset to the dataclass default
+        (0/off) for that kingdom, defeating the preset's own setting."""
+        base = _REF_MODES["kraken-screening"]
+        assert get_kingdom_ref_config(kingdom, base).barcode_per_locus_cap == 1
+
+    def test_barcode_per_locus_cap_off_by_default_for_other_ref_modes(self):
+        """Ref_modes that don't opt in (every one except kraken-screening)
+        must keep the flat-cap behavior unchanged."""
+        base = _REF_MODES["full"]
+        assert base.barcode_per_locus_cap == 0
+        assert get_kingdom_ref_config("animals", base).barcode_per_locus_cap == 0
 
 
 # ---------------------------------------------------------------------------
