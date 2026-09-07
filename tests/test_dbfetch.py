@@ -223,7 +223,7 @@ class TestBuildKrakenDb:
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
                 tier="hpc", verbose=False,
             )
-        build_cmd = run_calls[0]
+        build_cmd = next(c for c in run_calls if "--build" in c)
         assert "--work-on-disk" in build_cmd
         assert "--max-db-size" not in build_cmd  # hpc tier = 0 = no shrink
 
@@ -283,6 +283,99 @@ class TestBuildKrakenDb:
                 )
         mock_run.assert_not_called()
 
+    def test_auto_name_db_dir_appends_generated_name(self, tmp_path):
+        """auto_name_db_dir=True treats db_dir as a PARENT and auto-names the
+        real build directory using the real NT snapshot date -- added
+        2026-09-07 so a directory name always tells you which NT snapshot
+        went in, without a user having to hand-craft this themselves."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        info_result = MagicMock(returncode=0, stdout="Date: Jul 20, 2026  7:46 PM\n")
+
+        def fake_run(cmd, **kw):
+            return info_result if "-info" in cmd else MagicMock(returncode=0)
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest") as mock_manifest, \
+             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+            mock_manifest.return_value = MagicMock()
+            build_kraken_db(
+                tmp_path, "blastdb/2026-07-27", "nodes.dmp", "index.tsv.gz",
+                tier="hpc", auto_name_db_dir=True, verbose=False,
+            )
+        expected_dir = tmp_path / "KrakenUniq-RefKingKeep_NT2026-07-20"
+        assert expected_dir.exists()
+        assert mock_manifest.call_args.kwargs["nt_snapshot_date"] == "2026-07-20"
+
+    def test_auto_name_db_dir_with_prefix_and_suffix(self, tmp_path):
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        info_result = MagicMock(returncode=0, stdout="Date: Jul 20, 2026  7:46 PM\n")
+
+        def fake_run(cmd, **kw):
+            return info_result if "-info" in cmd else MagicMock(returncode=0)
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+            build_kraken_db(
+                tmp_path, "blastdb/2026-07-27", "nodes.dmp", "index.tsv.gz",
+                tier="hpc", auto_name_db_dir=True,
+                db_name_prefix="myproj", db_name_suffix="v2", verbose=False,
+            )
+        expected_dir = tmp_path / "myproj_KrakenUniq-RefKingKeep_NT2026-07-20_v2"
+        assert expected_dir.exists()
+
+    def test_auto_name_db_dir_raises_when_date_unresolvable(self, tmp_path):
+        """Auto-naming without a trustworthy date would defeat its own
+        purpose -- must fail loud, not silently fall back to today's date."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.shutil.which", return_value=None):
+            with pytest.raises(Exception, match="snapshot date"):
+                build_kraken_db(
+                    tmp_path, "not-a-date-dir", "nodes.dmp", "index.tsv.gz",
+                    tier="hpc", auto_name_db_dir=True, verbose=False,
+                )
+
+    def test_db_dir_used_literally_when_auto_name_disabled(self, tmp_path):
+        """Default behavior (auto_name_db_dir=False) must be completely
+        unchanged -- db_dir is used exactly as given."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+
+        def fake_which(name):
+            return {"krakenuniq-build": "/usr/bin/krakenuniq-build",
+                    "jellyfish": "/usr/bin/jellyfish"}.get(name)  # blastdbcmd: None
+
+        def fake_run(cmd, **kw):
+            return MagicMock(returncode=0)
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", side_effect=fake_which), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+            build_kraken_db(
+                tmp_path / "my-exact-dir", "blastdb", "nodes.dmp", "index.tsv.gz",
+                tier="hpc", verbose=False,
+            )
+        assert (tmp_path / "my-exact-dir").exists()
+        assert not (tmp_path / "my-exact-dir" / "KrakenUniq-RefKingKeep_NT2026-07-27").exists()
+
     def test_work_on_disk_false_omits_the_flag(self, tmp_path):
         """work_on_disk=False lets krakenuniq-build use its default
         RAM-resident (-M) mode instead -- added 2026-09-06 after real evidence
@@ -333,7 +426,7 @@ class TestBuildKrakenDb:
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
                 tier="workstation", verbose=False,
             )
-        build_cmd = run_calls[0]
+        build_cmd = next(c for c in run_calls if "--build" in c)
         assert "--max-db-size" in build_cmd
         idx = build_cmd.index("--max-db-size")
         assert build_cmd[idx + 1] == str(_KRAKEN_BUILD_TIERS["workstation"].max_db_size_gb)
@@ -359,8 +452,7 @@ class TestBuildKrakenDb:
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
                 tier="server", verbose=False,
             )
-        assert len(run_calls) == 2
-        assert "--clean" in run_calls[1]
+        assert "--clean" in run_calls[-1]
 
     def test_raises_if_krakenuniq_build_not_on_path(self, tmp_path):
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))

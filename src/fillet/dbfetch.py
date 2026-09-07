@@ -36,7 +36,13 @@ from .builddb import (
     load_nt_accession_index,
     load_taxonomy_children,
 )
-from .manifest import build_kraken_manifest, build_nt_manifest
+from .manifest import (
+    build_kraken_manifest,
+    build_nt_manifest,
+    generate_kraken_db_name,
+    get_nt_snapshot_date,
+    UnresolvableNtSnapshotDateError,
+)
 
 log = logging.getLogger("fillet.dbfetch")
 
@@ -344,6 +350,9 @@ def build_kraken_db(
     tier_override: Optional[KrakenBuildTier] = None,
     threads: Optional[int] = None,
     work_on_disk: bool = True,
+    auto_name_db_dir: bool = False,
+    db_name_prefix: str = "",
+    db_name_suffix: str = "",
     verbose: bool = True,
 ) -> Dict[str, object]:
     """Build a KrakenUniq screening database from an existing NT BLAST DB
@@ -376,9 +385,45 @@ def build_kraken_db(
     RAM-resident mode -- only do this with real host RAM sized against the
     resulting k-mer database (see ``KrakenBuildTier``'s own docstring for the
     measured ~1.01x peak-RAM-to-k-mer-DB-size ratio), not blindly.
+
+    ``auto_name_db_dir`` (default False, fully backward compatible): when
+    True, *db_dir* is treated as a PARENT directory, and the actual build
+    directory is auto-named ``{db_dir}/{db_name_prefix}_KrakenUniq-
+    RefKingKeep_NT{snapshot_date}_{db_name_suffix}`` (see
+    :func:`fillet.manifest.generate_kraken_db_name`) using the real NT
+    snapshot date from :func:`fillet.manifest.get_nt_snapshot_date` --
+    deliberately NOT *blast_db_dir*'s own directory name or today's date,
+    since either can silently diverge from the data actually being used
+    (real example, 2026-09-07: a directory named ``2026-07-27`` contained an
+    NT snapshot whose own BLAST DB metadata reports ``Date: Jul 20, 2026``).
+    Raises :class:`fillet.manifest.UnresolvableNtSnapshotDateError` if the
+    real date can't be determined -- auto-naming without a trustworthy date
+    would defeat its own purpose, so this fails loud rather than silently
+    falling back to today's date. When False (default), *db_dir* is used
+    exactly as given, unchanged from prior behavior.
     """
     db_dir = Path(db_dir)
     resolved_tier = resolve_kraken_build_tier(tier, tier_override)
+
+    # Best-effort, not required: improves the manifest's citable build_id to
+    # use the real NT snapshot date instead of the build's own run date (see
+    # generate_build_id's docstring for why that distinction matters). Never
+    # blocks the build over this alone -- see auto_name_db_dir above for the
+    # one case where an unresolvable date SHOULD stop the build.
+    try:
+        nt_snapshot_date = get_nt_snapshot_date(blast_db_dir)
+    except UnresolvableNtSnapshotDateError as exc:
+        if auto_name_db_dir:
+            raise
+        if verbose:
+            print(f"NOTE: could not determine the real NT snapshot date ({exc}) -- "
+                  f"the build manifest's build_id will use the build date instead.")
+        nt_snapshot_date = None
+
+    if auto_name_db_dir:
+        db_dir = db_dir / generate_kraken_db_name(nt_snapshot_date, db_name_prefix, db_name_suffix)
+        if verbose:
+            print(f"Auto-named build directory: {db_dir}")
 
     space = check_disk_space(db_dir, resolved_tier.est_disk_gb)
     if not space["sufficient"]:
@@ -493,6 +538,7 @@ def build_kraken_db(
         n_library_sequences=n_seqs, n_dark_taxids=len(dark_taxids),
         n_synthetic_excluded=n_synthetic_excluded,
         hash_size=hash_size, threads=n_threads,
+        work_on_disk=work_on_disk, nt_snapshot_date=nt_snapshot_date,
     )
     manifest_path = manifest.write(db_dir)
     if verbose:

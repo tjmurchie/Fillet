@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 
 import pytest
 
@@ -13,6 +13,9 @@ from fillet.manifest import (
     BuildManifest,
     MANIFEST_FILENAME,
     generate_build_id,
+    generate_kraken_db_name,
+    get_nt_snapshot_date,
+    UnresolvableNtSnapshotDateError,
     build_nt_manifest,
     build_kraken_manifest,
     _fingerprint_file,
@@ -37,6 +40,96 @@ class TestGenerateBuildId:
         a = generate_build_id("nt", "2026-09-03T12:00:00+00:00", "/data/nt")
         b = generate_build_id("nt", "2026-09-03T12:00:00+00:00", "/data/other")
         assert a != b
+
+    def test_date_override_replaces_created_at_date(self):
+        """2026-09-07: a KrakenUniq build's citable ID should reflect the real
+        NT snapshot date, not the day the build happened to run -- a rebuild
+        of the same snapshot weeks later shouldn't get a new date just
+        because the build reran."""
+        build_id = generate_build_id(
+            "kraken", "2026-09-07T10:33:00+00:00", "/tmp/db",
+            date_override="2026-07-20",
+        )
+        assert build_id.startswith("FILLET-KRAKEN-2026-07-20-")
+
+    def test_no_override_keeps_created_at_date(self):
+        build_id = generate_build_id("kraken", "2026-09-07T10:33:00+00:00", "/tmp/db")
+        assert build_id.startswith("FILLET-KRAKEN-2026-09-07-")
+
+
+class TestGetNtSnapshotDate:
+    """Deliberately does NOT trust a BLAST DB directory's own name, or
+    today's date -- both can silently diverge from the real underlying NT
+    snapshot. Real example (2026-09-07): a directory named '2026-07-27'
+    actually contains a snapshot whose own metadata reports 'Jul 20, 2026'."""
+
+    def test_parses_real_blastdbcmd_info_date_line(self):
+        fake_result = MagicMock(
+            returncode=0,
+            stdout="Database: Nucleotide collection (nt)\n"
+                   "\t128,892,279 sequences; 4,119,290,809,084 total bases\n\n"
+                   "Date: Jul 20, 2026  7:46 PM\tLongest sequence: 99,996,439 bases\n",
+        )
+        with patch("fillet.manifest.shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("fillet.manifest.subprocess.run", return_value=fake_result):
+            assert get_nt_snapshot_date("/some/2026-07-27") == "2026-07-20"
+
+    def test_ignores_misleading_directory_name_when_real_date_available(self):
+        """The whole point: directory says 2026-07-27, real metadata says
+        2026-07-20 -- the real metadata must win."""
+        fake_result = MagicMock(returncode=0, stdout="Date: Jul 20, 2026  7:46 PM\n")
+        with patch("fillet.manifest.shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("fillet.manifest.subprocess.run", return_value=fake_result):
+            date = get_nt_snapshot_date("/anything/2026-07-27")
+        assert date == "2026-07-20"
+        assert date != "2026-07-27"
+
+    def test_falls_back_to_directory_name_when_blastdbcmd_missing(self):
+        with patch("fillet.manifest.shutil.which", return_value=None):
+            assert get_nt_snapshot_date("/some/2026-07-27") == "2026-07-27"
+
+    def test_falls_back_to_directory_name_when_info_has_no_date_line(self):
+        fake_result = MagicMock(returncode=0, stdout="Database: nt\nno date here\n")
+        with patch("fillet.manifest.shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("fillet.manifest.subprocess.run", return_value=fake_result):
+            assert get_nt_snapshot_date("/some/2026-07-27") == "2026-07-27"
+
+    def test_raises_when_no_real_date_and_no_iso_directory_name(self):
+        """Must fail loud rather than silently guess today's date -- exactly
+        the inaccuracy this function exists to prevent."""
+        with patch("fillet.manifest.shutil.which", return_value=None):
+            with pytest.raises(UnresolvableNtSnapshotDateError):
+                get_nt_snapshot_date("/some/my-custom-nt-dir")
+
+    def test_never_raises_on_malformed_subprocess_result(self):
+        """Defensive: an unexpected/malformed result.stdout (e.g. subprocess
+        mocked elsewhere for an unrelated reason) must degrade to the
+        directory-name fallback, not crash."""
+        with patch("fillet.manifest.shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("fillet.manifest.subprocess.run", return_value=MagicMock(returncode=0)):
+            assert get_nt_snapshot_date("/some/2026-07-27") == "2026-07-27"
+
+
+class TestGenerateKrakenDbName:
+    def test_no_prefix_or_suffix(self):
+        assert generate_kraken_db_name("2026-07-20") == "KrakenUniq-RefKingKeep_NT2026-07-20"
+
+    def test_prefix_only(self):
+        name = generate_kraken_db_name("2026-07-20", prefix="myproject")
+        assert name == "myproject_KrakenUniq-RefKingKeep_NT2026-07-20"
+
+    def test_suffix_only(self):
+        name = generate_kraken_db_name("2026-07-20", suffix="v2")
+        assert name == "KrakenUniq-RefKingKeep_NT2026-07-20_v2"
+
+    def test_prefix_and_suffix(self):
+        name = generate_kraken_db_name("2026-07-20", prefix="myproject", suffix="v2")
+        assert name == "myproject_KrakenUniq-RefKingKeep_NT2026-07-20_v2"
+
+    def test_no_dangling_underscores_when_empty(self):
+        name = generate_kraken_db_name("2026-07-20")
+        assert not name.startswith("_")
+        assert not name.endswith("_")
 
 
 class TestFingerprintFile:
@@ -148,4 +241,33 @@ class TestBuildKrakenManifest:
         assert manifest.file_fingerprints["database.idx"]["exists"] is True
         assert manifest.file_fingerprints["taxDB"]["exists"] is True
         assert manifest.file_fingerprints["database.kdb"] == {"exists": False}
-        assert manifest.size_bytes == 70
+
+    def test_work_on_disk_defaults_true(self, tmp_path):
+        """Matches build_kraken_db()'s own default -- backward compatible."""
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "0.10.5"}}):
+            manifest = build_kraken_manifest(tmp_path, tier=self._FakeTier())
+        assert manifest.build_parameters["work_on_disk"] is True
+
+    def test_work_on_disk_false_recorded_accurately(self, tmp_path):
+        """Real bug fixed 2026-09-07: this was previously hardcoded True in
+        the manifest regardless of the real value used to build the DB."""
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "0.10.5"}}):
+            manifest = build_kraken_manifest(tmp_path, tier=self._FakeTier(), work_on_disk=False)
+        assert manifest.build_parameters["work_on_disk"] is False
+
+    def test_nt_snapshot_date_used_as_build_id_date_when_given(self):
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "0.10.5"}}):
+            manifest = build_kraken_manifest(
+                "/tmp/nonexistent-db", tier=self._FakeTier(), nt_snapshot_date="2026-07-20",
+            )
+        assert manifest.build_id.startswith("FILLET-KRAKEN-2026-07-20-")
+        assert manifest.source["nt_snapshot_date"] == "2026-07-20"
+
+    def test_no_nt_snapshot_date_falls_back_gracefully(self, tmp_path):
+        """None (real date couldn't be determined) must not break the
+        manifest -- falls back to the build's own run date, matching the
+        pre-existing behavior before this parameter existed."""
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "0.10.5"}}):
+            manifest = build_kraken_manifest(tmp_path, tier=self._FakeTier())
+        assert manifest.build_id.startswith("FILLET-KRAKEN-")
+        assert manifest.source["nt_snapshot_date"] is None

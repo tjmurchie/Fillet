@@ -2010,9 +2010,29 @@ Examples:
         ),
     )
     bkd.add_argument("--db-dir", required=True, dest="db_dir", metavar="DIR",
-                      help="Directory to build the KrakenUniq database in.")
+                      help="Directory to build the KrakenUniq database in. With "
+                           "--auto-name-db-dir, this is treated as a PARENT directory instead "
+                           "and the actual build directory is auto-named underneath it (see "
+                           "--auto-name-db-dir).")
     bkd.add_argument("--blast-db-dir", required=True, dest="blast_db_dir", metavar="DIR",
-                      help="NT BLAST+ database directory (e.g. from 'fillet download-nt').")
+                      help="NT BLAST+ database directory (e.g. from 'fillet download-nt'). "
+                           "The real NT snapshot date is read from this DB's own metadata "
+                           "(`blastdbcmd -info`), not this directory's name -- the two can "
+                           "genuinely differ (a directory named after the day someone ran a "
+                           "download is not necessarily the day NCBI formatted that snapshot).")
+    bkd.add_argument("--auto-name-db-dir", action="store_true", default=False,
+                      help="Treat --db-dir as a parent directory and auto-name the real build "
+                           "directory as '{prefix}_KrakenUniq-RefKingKeep_NT{snapshot_date}"
+                           "_{suffix}' underneath it, using the real NT snapshot date (never a "
+                           "directory name or today's date -- see --blast-db-dir). Fails loud "
+                           "if that date can't be determined, rather than silently guessing. "
+                           "Default: off (--db-dir is used exactly as given).")
+    bkd.add_argument("--db-name-prefix", default="", metavar="STR",
+                      help="Optional prefix for --auto-name-db-dir's generated directory name. "
+                           "Purely organizational -- has no effect without --auto-name-db-dir.")
+    bkd.add_argument("--db-name-suffix", default="", metavar="STR",
+                      help="Optional suffix for --auto-name-db-dir's generated directory name. "
+                           "Purely organizational -- has no effect without --auto-name-db-dir.")
     bkd.add_argument("--nodes", required=True, dest="nodes_path", metavar="FILE",
                       help="Path to NCBI taxonomy nodes.dmp (e.g. from 'fillet update-taxonomy').")
     bkd.add_argument("--accession-index", required=True, dest="accession_index_path", metavar="FILE",
@@ -4835,6 +4855,9 @@ def cmd_build_kraken_db(args: argparse.Namespace) -> int:
             tier=args.build_tier,
             threads=args.threads,
             work_on_disk=getattr(args, "work_on_disk", True),
+            auto_name_db_dir=getattr(args, "auto_name_db_dir", False),
+            db_name_prefix=getattr(args, "db_name_prefix", ""),
+            db_name_suffix=getattr(args, "db_name_suffix", ""),
             verbose=True,
         )
     except (InsufficientDiskSpaceError, RuntimeError) as exc:

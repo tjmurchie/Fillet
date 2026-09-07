@@ -816,3 +816,43 @@ class TestBuildKrakenDbWorkOnDiskFlag:
             cli_module.cmd_build_kraken_db(args)
         assert mock_build.call_count == 1
         assert mock_build.call_args.kwargs["work_on_disk"] is False
+
+
+class TestBuildKrakenDbAutoNameFlags:
+    """--auto-name-db-dir/--db-name-prefix/--db-name-suffix (opt-in, default
+    off -- --db-dir is used literally by default): auto-names the real build
+    directory using the real NT snapshot date. Added 2026-09-07."""
+
+    def test_defaults_off(self):
+        args = _parse([
+            "build-kraken-db", "--db-dir", "/db", "--blast-db-dir", "/blast",
+            "--nodes", "n.dmp", "--accession-index", "idx.tsv.gz",
+        ])
+        assert args.auto_name_db_dir is False
+        assert args.db_name_prefix == ""
+        assert args.db_name_suffix == ""
+
+    def test_flags_can_be_set(self):
+        args = _parse([
+            "build-kraken-db", "--db-dir", "/db", "--blast-db-dir", "/blast",
+            "--nodes", "n.dmp", "--accession-index", "idx.tsv.gz",
+            "--auto-name-db-dir", "--db-name-prefix", "myproj", "--db-name-suffix", "v2",
+        ])
+        assert args.auto_name_db_dir is True
+        assert args.db_name_prefix == "myproj"
+        assert args.db_name_suffix == "v2"
+
+    def test_flags_forwarded_to_build_kraken_db(self):
+        from unittest.mock import patch
+        args = _parse([
+            "build-kraken-db", "--db-dir", "/db", "--blast-db-dir", "/blast",
+            "--nodes", "n.dmp", "--accession-index", "idx.tsv.gz",
+            "--auto-name-db-dir", "--db-name-prefix", "myproj", "--db-name-suffix", "v2",
+        ])
+        with patch("fillet.dbfetch.build_kraken_db") as mock_build:
+            from fillet import cli as cli_module
+            cli_module.cmd_build_kraken_db(args)
+        assert mock_build.call_count == 1
+        assert mock_build.call_args.kwargs["auto_name_db_dir"] is True
+        assert mock_build.call_args.kwargs["db_name_prefix"] == "myproj"
+        assert mock_build.call_args.kwargs["db_name_suffix"] == "v2"

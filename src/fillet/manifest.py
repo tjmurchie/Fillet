@@ -17,6 +17,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import shutil
+import subprocess
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,14 +75,131 @@ def _fingerprint_file(path: Path) -> Dict[str, Any]:
     }
 
 
-def generate_build_id(artifact_type: str, created_at: str, content_for_hash: str = "") -> str:
+class UnresolvableNtSnapshotDateError(RuntimeError):
+    """Raised by :func:`get_nt_snapshot_date` when the real NT snapshot date
+    can't be determined from the BLAST DB's own metadata or a safe
+    directory-name fallback."""
+
+
+_BLASTDBCMD_INFO_DATE_RE = re.compile(r"Date:\s+([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4})")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def get_nt_snapshot_date(blast_db_dir: str | Path, db_name: str = "nt") -> str:
+    """Return the real NT BLAST DB snapshot date as an ISO ``YYYY-MM-DD`` string.
+
+    Deliberately does NOT trust *blast_db_dir*'s own directory name, or
+    "today" (the day a build happens to run), as the snapshot date -- both
+    can silently diverge from the real underlying data. Concretely observed
+    in production (2026-09-07): a directory named ``2026-07-27`` (the day
+    someone ran the download) actually contains an NT snapshot whose own
+    BLAST DB metadata reports ``Date: Jul 20, 2026`` -- a full week earlier.
+
+    Primary source: ``blastdbcmd -db <db_name> -info``'s own ``Date:`` line,
+    which real BLAST DB volumes carry as formatting metadata regardless of
+    how the containing directory is named or when it happens to be
+    inspected. This is the same real date whether Fillet downloaded this NT
+    snapshot itself (``fillet download-nt``) or a user pointed
+    ``--blast-db-dir`` at their own pre-existing copy -- both workflows get
+    identical, correct behavior with no special-casing.
+
+    Falls back to *blast_db_dir*'s own name if it's already a bare
+    ``YYYY-MM-DD`` (lower confidence -- logged, not silent) when
+    ``blastdbcmd`` isn't available or doesn't report a usable date, then
+    raises :class:`UnresolvableNtSnapshotDateError` rather than guessing
+    further (e.g. falling back to today's date, which is exactly the kind
+    of silent inaccuracy this function exists to avoid).
+    """
+    blastdbcmd = shutil.which("blastdbcmd")
+    if blastdbcmd is not None:
+        env = os.environ.copy()
+        env["BLASTDB"] = str(blast_db_dir)
+        try:
+            result = subprocess.run(
+                [blastdbcmd, "-db", db_name, "-info"],
+                env=env, capture_output=True, text=True, timeout=60,
+            )
+            if result.returncode == 0:
+                m = _BLASTDBCMD_INFO_DATE_RE.search(result.stdout)
+                if m:
+                    return datetime.strptime(m.group(1), "%b %d, %Y").strftime("%Y-%m-%d")
+        except (subprocess.TimeoutExpired, OSError, ValueError, TypeError, AttributeError):
+            # TypeError/AttributeError: defensive against a malformed or
+            # unexpectedly-typed result.stdout (e.g. subprocess.run mocked
+            # elsewhere in the same process for an unrelated reason) --
+            # degrade to the directory-name fallback below rather than crash.
+            pass
+
+    dirname = Path(blast_db_dir).name
+    if _ISO_DATE_RE.match(dirname):
+        import logging
+        logging.getLogger("fillet.manifest").warning(
+            "get_nt_snapshot_date: could not read a real Date: from "
+            "'blastdbcmd -db %s -info' for %s -- falling back to the "
+            "directory's own name (%s). This is a lower-confidence guess, "
+            "not the DB's own metadata.",
+            db_name, blast_db_dir, dirname,
+        )
+        return dirname
+
+    raise UnresolvableNtSnapshotDateError(
+        f"Could not determine a real NT snapshot date for {blast_db_dir!r} -- "
+        f"'blastdbcmd -db {db_name} -info' didn't report a usable Date: line "
+        "(or blastdbcmd isn't installed), and the directory isn't named "
+        "YYYY-MM-DD either. Pass an explicit date to resolve this rather "
+        "than silently guessing today's date."
+    )
+
+
+def generate_kraken_db_name(nt_snapshot_date: str, prefix: str = "", suffix: str = "") -> str:
+    """Human-facing, filesystem-safe name for a KrakenUniq screening DB build.
+
+    Format: ``{prefix}_KrakenUniq-RefKingKeep_NT{date}_{suffix}`` -- prefix/
+    suffix sections are omitted entirely when empty (no dangling
+    underscores). The ``NT{date}`` section is never optional or
+    user-overridable: pass the real value from :func:`get_nt_snapshot_date`,
+    not a directory name or "today", so this name always tells you which
+    real NT snapshot the DB was built from, not when the build happened to
+    run or what a source directory happened to be named.
+
+    "RefKingKeep" names the specific per-locus-barcode + targeted-bacteria-
+    genome capping scheme this DB was built with (see the "kraken-screening"
+    ref_mode's ``barcode_per_locus_cap``/``bacteria_nuclear_chrom_cap_override``
+    fields in builddb.py) -- ties the screening DB conceptually to Fillet's
+    RefKing reference-selection system: same underlying tiered, kingdom-aware
+    selection logic, deliberately economized ("kept" lean) for what coarse
+    candidate-narrowing screening actually needs, rather than a separate,
+    unrelated mechanism.
+    """
+    sections = []
+    if prefix:
+        sections.append(prefix)
+    sections.append("KrakenUniq-RefKingKeep")
+    sections.append(f"NT{nt_snapshot_date}")
+    if suffix:
+        sections.append(suffix)
+    return "_".join(sections)
+
+
+def generate_build_id(
+    artifact_type: str, created_at: str, content_for_hash: str = "",
+    date_override: Optional[str] = None,
+) -> str:
     """A stable, citable build ID like ``FILLET-KRAKEN-2026-09-03-a3f9c1e2``.
 
     The hash suffix is derived from *content_for_hash* (e.g. the target
     directory path) purely to disambiguate same-day builds -- it is not a
     security checksum.
+
+    *date_override* (``YYYY-MM-DD``), when given, replaces the date derived
+    from *created_at* -- use this for artifacts (like a KrakenUniq screening
+    DB) where a real, more meaningful date exists (the NT snapshot's own
+    date, from :func:`get_nt_snapshot_date`) that shouldn't be conflated with
+    *created_at*'s "when was this build run" timestamp, which can diverge
+    from it (a rebuild of the same NT snapshot weeks later shouldn't get a
+    new date in its citable ID just because the build reran).
     """
-    date_part = created_at[:10]
+    date_part = date_override if date_override else created_at[:10]
     digest = hashlib.sha256(f"{artifact_type}|{created_at}|{content_for_hash}".encode()).hexdigest()[:8]
     return f"FILLET-{artifact_type.upper()}-{date_part}-{digest}"
 
@@ -167,8 +288,18 @@ def build_kraken_manifest(
     n_synthetic_excluded: Optional[int] = None,
     hash_size: Optional[int] = None,
     threads: Optional[int] = None,
+    work_on_disk: bool = True,
+    nt_snapshot_date: Optional[str] = None,
 ) -> BuildManifest:
-    """Manifest for a freshly-built KrakenUniq screening database."""
+    """Manifest for a freshly-built KrakenUniq screening database.
+
+    *nt_snapshot_date* (``YYYY-MM-DD``, ideally from :func:`get_nt_snapshot_date`),
+    when given, is used as the citable ``build_id``'s date component instead
+    of the build's own run date -- see :func:`generate_build_id`'s own
+    docstring for why. ``None`` (e.g. the real date couldn't be determined)
+    falls back to the previous behavior (build date) rather than failing the
+    whole manifest over a missing nice-to-have.
+    """
     db_dir = Path(db_dir)
     created_at = _now_iso()
     versions = collect_versions(nodes_dmp_path=nodes_path, kraken_db=db_dir)
@@ -187,7 +318,7 @@ def build_kraken_manifest(
         fingerprints[name] = fp
 
     return BuildManifest(
-        build_id=generate_build_id("kraken", created_at, str(db_dir)),
+        build_id=generate_build_id("kraken", created_at, str(db_dir), date_override=nt_snapshot_date),
         artifact_type="krakenuniq_db",
         created_at=created_at,
         fillet_version=versions["fillet"]["version"],
@@ -199,7 +330,7 @@ def build_kraken_manifest(
             "max_db_size_gb": getattr(tier, "max_db_size_gb", None),
             "jellyfish_hash_size": hash_size,
             "threads": threads,
-            "work_on_disk": True,
+            "work_on_disk": work_on_disk,
         },
         exclusions_applied=[
             "eukaryote_nuclear_genomes (animals/plants/fungi/protists; "
@@ -210,6 +341,7 @@ def build_kraken_manifest(
         source={
             "ncbi_taxonomy": versions.get("ncbi_taxonomy", {}),
             "n_synthetic_excluded": n_synthetic_excluded,
+            "nt_snapshot_date": nt_snapshot_date,
         },
         size_bytes=total_size or None,
         n_sequences=n_library_sequences,
