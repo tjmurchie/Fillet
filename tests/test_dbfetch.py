@@ -227,6 +227,62 @@ class TestBuildKrakenDb:
         assert "--work-on-disk" in build_cmd
         assert "--max-db-size" not in build_cmd  # hpc tier = 0 = no shrink
 
+    def test_jellyfish_bin_passed_explicitly(self, tmp_path):
+        """Real bug found 2026-09-07 via the first-ever real end-to-end run
+        of build_kraken_db(): krakenuniq-build's own build_db.sh (v1.0.4-4)
+        references $JELLYFISH_BIN unguarded under `set -u` -- when
+        --jellyfish-bin is never passed, the variable is never declared and
+        the script crashes with "unbound variable" instead of reaching its
+        own "default to plain 'jellyfish'" fallback line. Must always be
+        resolved via shutil.which() and passed explicitly."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        run_calls = []
+
+        def fake_run(cmd, **kw):
+            run_calls.append(cmd)
+            return MagicMock(returncode=0)
+
+        def fake_which(name):
+            return {"krakenuniq-build": "/usr/bin/krakenuniq-build",
+                    "jellyfish": "/usr/bin/jellyfish"}.get(name)
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", side_effect=fake_which), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+            build_kraken_db(
+                tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
+                tier="hpc", verbose=False,
+            )
+        build_cmd = run_calls[0]
+        assert "--jellyfish-bin" in build_cmd
+        assert build_cmd[build_cmd.index("--jellyfish-bin") + 1] == "/usr/bin/jellyfish"
+
+    def test_missing_jellyfish_raises_before_any_build_work(self, tmp_path):
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+
+        def fake_which(name):
+            return {"krakenuniq-build": "/usr/bin/krakenuniq-build"}.get(name)  # jellyfish: None
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.shutil.which", side_effect=fake_which), \
+             patch("fillet.dbfetch.subprocess.run") as mock_run:
+            with pytest.raises(RuntimeError, match="jellyfish"):
+                build_kraken_db(
+                    tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
+                    tier="hpc", verbose=False,
+                )
+        mock_run.assert_not_called()
+
     def test_work_on_disk_false_omits_the_flag(self, tmp_path):
         """work_on_disk=False lets krakenuniq-build use its default
         RAM-resident (-M) mode instead -- added 2026-09-06 after real evidence

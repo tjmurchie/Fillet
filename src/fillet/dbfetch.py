@@ -443,6 +443,25 @@ def build_kraken_db(
             "'fillet build-kraken-db'."
         )
 
+    # krakenuniq-build's own build_db.sh (v1.0.4-4) references $JELLYFISH_BIN
+    # unguarded under `set -u` -- when --jellyfish-bin is never passed at all,
+    # the variable is never declared, so the script's own "default to plain
+    # 'jellyfish' if empty" fallback line crashes with "unbound variable"
+    # instead of reaching it. This is real, not hypothetical: this exact
+    # unbound-variable crash is what a real end-to-end validation run hit
+    # 2026-09-07 (see project_krakenuniq_screening_reduction_and_dbtools_
+    # 2026-09-03 memory) -- build_kraken_db() had never actually been run for
+    # real before that, only unit-tested with mocked subprocess calls, so
+    # this bug went uncaught since the function was first written. Must be
+    # resolved via shutil.which() the same way krakenuniq_build itself is,
+    # not left to krakenuniq-build's own broken fallback.
+    jellyfish_bin = shutil.which("jellyfish")
+    if jellyfish_bin is None:
+        raise RuntimeError(
+            "jellyfish (Jellyfish 1, required by krakenuniq-build) not found "
+            "in PATH. Install it before running 'fillet build-kraken-db'."
+        )
+
     hash_size = compute_jellyfish_hash_size()
     n_threads = threads or max(1, int(os.cpu_count() * 0.8))  # 80%-of-CPU default, matching Fillet convention elsewhere
 
@@ -455,6 +474,7 @@ def build_kraken_db(
         "--threads", str(n_threads), "--kmer-len", "31",
         "--taxids-for-genomes", "--taxids-for-sequences",
         "--jellyfish-hash-size", str(hash_size),
+        "--jellyfish-bin", jellyfish_bin,
     ]
     if work_on_disk:
         cmd.append("--work-on-disk")
