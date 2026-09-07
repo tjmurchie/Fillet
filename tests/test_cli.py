@@ -780,3 +780,39 @@ class TestAnalysesOutdirRouting:
         assert rc == 0
         assert (outdir / "fillet.fillet").exists()
         assert not (analyses_dir / "fillet.fillet").exists()
+
+
+class TestBuildKrakenDbWorkOnDiskFlag:
+    """--no-work-on-disk (opt-in, default off -- --work-on-disk stays on by
+    default): lets krakenuniq-build use its default RAM-resident (-M) mode.
+    Added 2026-09-06 after real evidence this may be dramatically faster for
+    set_lcas specifically (see
+    project_krakenuniq_screening_reduction_and_dbtools_2026-09-03 memory)."""
+
+    def test_defaults_to_work_on_disk_true(self):
+        args = _parse([
+            "build-kraken-db", "--db-dir", "/db", "--blast-db-dir", "/blast",
+            "--nodes", "n.dmp", "--accession-index", "idx.tsv.gz",
+        ])
+        assert args.work_on_disk is True
+
+    def test_no_work_on_disk_flag_sets_false(self):
+        args = _parse([
+            "build-kraken-db", "--db-dir", "/db", "--blast-db-dir", "/blast",
+            "--nodes", "n.dmp", "--accession-index", "idx.tsv.gz",
+            "--no-work-on-disk",
+        ])
+        assert args.work_on_disk is False
+
+    def test_flag_forwarded_to_build_kraken_db(self):
+        from unittest.mock import patch
+        args = _parse([
+            "build-kraken-db", "--db-dir", "/db", "--blast-db-dir", "/blast",
+            "--nodes", "n.dmp", "--accession-index", "idx.tsv.gz",
+            "--no-work-on-disk",
+        ])
+        with patch("fillet.dbfetch.build_kraken_db") as mock_build:
+            from fillet import cli as cli_module
+            cli_module.cmd_build_kraken_db(args)
+        assert mock_build.call_count == 1
+        assert mock_build.call_args.kwargs["work_on_disk"] is False

@@ -343,6 +343,7 @@ def build_kraken_db(
     tier: str = "server",
     tier_override: Optional[KrakenBuildTier] = None,
     threads: Optional[int] = None,
+    work_on_disk: bool = True,
     verbose: bool = True,
 ) -> Dict[str, object]:
     """Build a KrakenUniq screening database from an existing NT BLAST DB
@@ -354,11 +355,27 @@ def build_kraken_db(
 
     Steps: preflight disk-space check -> extract the screening library FASTA
     via :func:`fillet.builddb.extract_sequences_tier_sorted` -> auto-sized
-    jellyfish hash -> ``krakenuniq-build --work-on-disk --max-db-size ...``
+    jellyfish hash -> ``krakenuniq-build [--work-on-disk] --max-db-size ...``
     -> ``krakenuniq-build --clean``.
 
-    ``--work-on-disk`` is always used regardless of tier -- this session's
-    real OOM crash history on the in-memory sort made that non-optional.
+    ``work_on_disk`` (default True, matching the original behavior): when
+    True, passes ``--work-on-disk`` to krakenuniq-build, which disables its
+    default RAM-resident (``-M``) mode for EVERY build step, not just the one
+    it was originally added to protect -- this was carried over unconditionally
+    after a real OOM crash history at the abandoned ~22TB unshrunk full-NT
+    scale (genuinely un-RAM-able), but was never validated at the much
+    smaller, already-``--max-db-size``-capped tiers this tool actually ships
+    (`workstation`=180GB, `server`=700GB), which comfortably fit in a
+    typical ~1-2TB-RAM host. Real investigation (2026-09-06, see
+    project_krakenuniq_screening_reduction_and_dbtools_2026-09-03 memory)
+    found evidence (not yet fully conclusive -- see that memory for the real,
+    unresolved disagreement between two independent analyses) that
+    RAM-resident mode may be dramatically faster for the ``set_lcas`` step
+    specifically, since its per-k-mer random-access lookup/update pattern is
+    a poor fit for network-filesystem-backed disk I/O. Set ``False`` to try
+    RAM-resident mode -- only do this with real host RAM sized against the
+    resulting k-mer database (see ``KrakenBuildTier``'s own docstring for the
+    measured ~1.01x peak-RAM-to-k-mer-DB-size ratio), not blindly.
     """
     db_dir = Path(db_dir)
     resolved_tier = resolve_kraken_build_tier(tier, tier_override)
@@ -438,8 +455,9 @@ def build_kraken_db(
         "--threads", str(n_threads), "--kmer-len", "31",
         "--taxids-for-genomes", "--taxids-for-sequences",
         "--jellyfish-hash-size", str(hash_size),
-        "--work-on-disk",
     ]
+    if work_on_disk:
+        cmd.append("--work-on-disk")
     if resolved_tier.max_db_size_gb > 0:
         cmd += ["--max-db-size", str(resolved_tier.max_db_size_gb)]
     proc = subprocess.run(cmd)

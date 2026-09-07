@@ -200,7 +200,9 @@ class TestBuildKrakenDb:
             )
         assert mock_extract.call_args.kwargs["ref_mode"] == "kraken-screening"
 
-    def test_always_passes_work_on_disk(self, tmp_path):
+    def test_work_on_disk_passed_by_default(self, tmp_path):
+        """work_on_disk defaults to True, matching the original (unconditional)
+        behavior before the parameter existed."""
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
         run_calls = []
 
@@ -224,6 +226,35 @@ class TestBuildKrakenDb:
         build_cmd = run_calls[0]
         assert "--work-on-disk" in build_cmd
         assert "--max-db-size" not in build_cmd  # hpc tier = 0 = no shrink
+
+    def test_work_on_disk_false_omits_the_flag(self, tmp_path):
+        """work_on_disk=False lets krakenuniq-build use its default
+        RAM-resident (-M) mode instead -- added 2026-09-06 after real evidence
+        this may be dramatically faster for set_lcas (see
+        project_krakenuniq_screening_reduction_and_dbtools_2026-09-03 memory);
+        not yet the default, opt-in only."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        run_calls = []
+
+        def fake_run(cmd, **kw):
+            run_calls.append(cmd)
+            return MagicMock(returncode=0)
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+            build_kraken_db(
+                tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
+                tier="hpc", work_on_disk=False, verbose=False,
+            )
+        build_cmd = run_calls[0]
+        assert "--work-on-disk" not in build_cmd
 
     def test_max_db_size_passed_for_shrinking_tier(self, tmp_path):
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))

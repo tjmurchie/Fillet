@@ -1996,11 +1996,17 @@ Examples:
             "afterward). Uses the 'kraken-screening' reference mode, which "
             "excludes predicted sequences and eukaryote nuclear genomes "
             "(screening never needs strain/subspecies resolution) while "
-            "keeping bacteria/archaea/virus genomes intact. Always runs "
-            "krakenuniq-build with --work-on-disk (required to avoid the "
-            "in-memory sort OOM crash at NT scale) and, unless --build-tier "
-            "hpc is chosen, --max-db-size to shrink the k-mer set before the "
-            "expensive sort/LCA steps."
+            "keeping bacteria/archaea/virus genomes intact, plus a per-locus "
+            "barcode cap and a targeted bacteria/archaea genome cap (see "
+            "FILLET_MANUAL.md for detail). By default runs krakenuniq-build "
+            "with --work-on-disk (disk-backed, not RAM-resident) and, unless "
+            "--build-tier hpc is chosen, --max-db-size to shrink the k-mer "
+            "set before the expensive sort/LCA steps. --no-work-on-disk lets "
+            "krakenuniq-build use its default RAM-resident (-M) mode instead "
+            "-- real evidence (2026-09-06) suggests this may be dramatically "
+            "faster for the set_lcas step specifically, but is not yet fully "
+            "validated at production scale; only use it with real host RAM "
+            "sized against the resulting k-mer database."
         ),
     )
     bkd.add_argument("--db-dir", required=True, dest="db_dir", metavar="DIR",
@@ -2022,6 +2028,11 @@ Examples:
                            "guarantee.")
     bkd.add_argument("--threads", type=int, default=None,
                       help="Threads for krakenuniq-build (default: 80%% of CPU count).")
+    bkd.add_argument("--no-work-on-disk", dest="work_on_disk", action="store_false", default=True,
+                      help="Let krakenuniq-build use its default RAM-resident (-M) mode instead "
+                           "of --work-on-disk. Default: --work-on-disk (disk-backed) stays on, "
+                           "matching prior behavior. See this command's own description for the "
+                           "real evidence/caveats around this flag.")
 
     # ── batch ──────────────────────────────────────────────────────────────────
     bt = sub.add_parser(
@@ -4823,6 +4834,7 @@ def cmd_build_kraken_db(args: argparse.Namespace) -> int:
             args.accession_index_path,
             tier=args.build_tier,
             threads=args.threads,
+            work_on_disk=getattr(args, "work_on_disk", True),
             verbose=True,
         )
     except (InsufficientDiskSpaceError, RuntimeError) as exc:
