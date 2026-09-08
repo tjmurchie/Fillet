@@ -15,7 +15,9 @@ import pytest
 from fillet.dbfetch import (
     KrakenBuildTier,
     InsufficientDiskSpaceError,
+    KrakenBuildMappingFailedError,
     _KRAKEN_BUILD_TIERS,
+    _check_build_classified_sequences,
     compute_jellyfish_hash_size,
     resolve_kraken_build_tier,
     check_disk_space,
@@ -467,3 +469,167 @@ class TestBuildKrakenDb:
                     tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
                     tier="server", verbose=False,
                 )
+
+    def test_writes_real_seqid2taxid_map_matching_header_format(self, tmp_path):
+        """Real bug found 2026-09-08 via a real overnight end-to-end run:
+        build_kraken_db() never wrote a seqid2taxid.map, so krakenuniq-build's
+        set_lcas got 0 real taxid mappings and the build self-reported
+        "3,273,146 sequences unclassified (100.00%)". The map's key must
+        exactly match the FASTA header token blastdbcmd writes
+        (">%a|taxid:%T", i.e. "ACCESSION|taxid:N" with no separating space)
+        -- confirmed against krakenuniq's own error text ("Didn't find
+        taxonomy ID mapping for sequence ACCESSION|taxid:N")."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+
+        def fake_extract(*a, accession_taxid_out=None, **kw):
+            if accession_taxid_out is not None:
+                accession_taxid_out["NC_100001.1"] = "111"
+                accession_taxid_out["KJ200002.1"] = "222"
+            return (2, {})
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
+            build_kraken_db(
+                tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
+                tier="hpc", verbose=False,
+            )
+        map_path = tmp_path / "db" / "seqid2taxid.map"
+        assert map_path.exists()
+        lines = sorted(map_path.read_text().splitlines())
+        assert lines == sorted([
+            "NC_100001.1|taxid:111\t111",
+            "KJ200002.1|taxid:222\t222",
+        ])
+
+    def test_does_not_pass_taxids_for_genome_or_sequence_flags(self, tmp_path):
+        """--taxids-for-genomes/--taxids-for-sequences don't mean "read taxid
+        from header" (despite the names) -- per krakenuniq-build --help they
+        assign brand-new synthetic per-genome/per-sequence taxids LAYERED ON
+        TOP of an existing real seqid2taxid.map. Passing them compounded the
+        empty-map bug (with no real map, krakenuniq-build hit "No ID mappings
+        present!!" immediately). A screening DB has no use for this
+        finer-than-species resolution, so these must not be passed."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        run_calls = []
+
+        def fake_run(cmd, **kw):
+            run_calls.append(cmd)
+            return MagicMock(returncode=0)
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+            build_kraken_db(
+                tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
+                tier="hpc", verbose=False,
+            )
+        build_cmd = next(c for c in run_calls if "--build" in c)
+        assert "--taxids-for-genomes" not in build_cmd
+        assert "--taxids-for-sequences" not in build_cmd
+
+    def test_raises_when_build_report_shows_mapping_failure(self, tmp_path):
+        """Real functional check, not just rc=0 -- the exact gap that let the
+        empty-seqid2taxid.map bug ship unnoticed through a full 15h build.
+        If krakenuniq-build's own database.report.tsv shows the library came
+        out mostly unclassified, build_kraken_db() must raise rather than
+        silently completing (and must not proceed to --clean, which would
+        delete the evidence)."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        run_calls = []
+
+        def fake_run(cmd, **kw):
+            run_calls.append(cmd)
+            if "--build" in cmd:
+                db_dir = Path(cmd[cmd.index("--db") + 1])
+                (db_dir / "database.report.tsv").write_text(
+                    "# KrakenUniq v1.0.4\n"
+                    "%\treads\ttaxReads\tkmers\tdup\tcov\ttaxID\trank\ttaxName\n"
+                    "100\t100\t100\t1000\t1.0\t0.5\t0\tno rank\tunclassified\n"
+                )
+            return MagicMock(returncode=0)
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+            with pytest.raises(KrakenBuildMappingFailedError, match="unclassified"):
+                build_kraken_db(
+                    tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
+                    tier="hpc", verbose=False,
+                )
+        assert not any("--clean" in c for c in run_calls), \
+            "must not clean up (destroy evidence) after a detected mapping failure"
+
+
+class TestCheckBuildClassifiedSequences:
+    """Unit tests for _check_build_classified_sequences, the real
+    functional-check gap-closer added 2026-09-08 after a real overnight
+    build silently completed (rc=0) with 100% of its library unclassified
+    due to the seqid2taxid.map bug -- nothing had ever read this report file
+    programmatically before."""
+
+    def _write_report(self, tmp_path, unclassified_reads, total_reads):
+        report = tmp_path / "database.report.tsv"
+        classified_reads = total_reads - unclassified_reads
+        lines = [
+            "# KrakenUniq v1.0.4 DATE:2026-09-08T00:00:00Z DB:. DB_SIZE:1 WD:.",
+            "# CL:krakenuniq --preload --db . --report-file database.report.tsv",
+            "%\treads\ttaxReads\tkmers\tdup\tcov\ttaxID\trank\ttaxName",
+        ]
+        if unclassified_reads:
+            pct = 100 * unclassified_reads / total_reads
+            lines.append(f"{pct:.2f}\t{unclassified_reads}\t{unclassified_reads}\t1\t1.0\t1.0\t0\tno rank\tunclassified")
+        if classified_reads:
+            pct = 100 * classified_reads / total_reads
+            lines.append(f"{pct:.2f}\t{classified_reads}\t{classified_reads}\t1\t1.0\t1.0\t9606\tspecies\tHomo sapiens")
+        report.write_text("\n".join(lines) + "\n")
+        return report
+
+    def test_raises_on_total_mapping_failure(self, tmp_path):
+        self._write_report(tmp_path, unclassified_reads=100, total_reads=100)
+        with pytest.raises(KrakenBuildMappingFailedError, match="100.0%"):
+            _check_build_classified_sequences(tmp_path)
+
+    def test_no_raise_on_tiny_expected_unclassified_fraction(self, tmp_path):
+        """A real full-NT-scope library has a tiny, expected number of
+        accessions blastdbcmd itself can't resolve a taxid for (confirmed:
+        5 of 3,273,146, ~0.00015%) -- must not false-positive on that."""
+        self._write_report(tmp_path, unclassified_reads=5, total_reads=3_273_146)
+        _check_build_classified_sequences(tmp_path)  # must not raise
+
+    def test_no_raise_when_report_missing(self, tmp_path):
+        """Report generation failing/missing isn't itself grounds to fail an
+        otherwise-rc=0 build -- older krakenuniq-build versions may not
+        always produce this file."""
+        _check_build_classified_sequences(tmp_path)  # no database.report.tsv here at all
+
+    def test_no_raise_on_zero_unclassified(self, tmp_path):
+        self._write_report(tmp_path, unclassified_reads=0, total_reads=100)
+        _check_build_classified_sequences(tmp_path)  # must not raise
+
+    def test_boundary_just_above_threshold_raises(self, tmp_path):
+        self._write_report(tmp_path, unclassified_reads=2, total_reads=100)  # 2% > 1%
+        with pytest.raises(KrakenBuildMappingFailedError):
+            _check_build_classified_sequences(tmp_path)
+
+    def test_boundary_at_threshold_does_not_raise(self, tmp_path):
+        self._write_report(tmp_path, unclassified_reads=1, total_reads=100)  # 1% == threshold
+        _check_build_classified_sequences(tmp_path)  # must not raise

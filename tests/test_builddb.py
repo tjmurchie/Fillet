@@ -4007,6 +4007,70 @@ class TestExtractSequencesTierSorted:
         assert subtype_out == {"NC_100001.1": "mito", "KJ200002.1": "barcode"}
         assert n == 2
 
+    def test_accession_taxid_out_accumulates_across_multiple_taxids(self, tmp_path):
+        """2026-09-08 fix for the real seqid2taxid.map bug (build_kraken_db()
+        never generated one, so krakenuniq-build's set_lcas got 0 real taxid
+        mappings and a real overnight build self-reported 100% of 3.27M
+        sequences unclassified). accession_taxid_out must accumulate
+        {accession: taxid} across EVERY taxid processed, mirroring
+        subtype_out's existing accumulation contract, so callers (build_kraken_db)
+        can write a real seqid2taxid.map from data already in memory during
+        extraction."""
+        from fillet.builddb import extract_sequences_tier_sorted, SequenceMetadata
+
+        taxid_a, taxid_b = "111", "222"
+        rec_a = SequenceMetadata(
+            accession="NC_100001.1", taxid=taxid_a, length=16000,
+            title="Species A mitochondrion, complete genome", tier=1, subtype="mito",
+        )
+        rec_b = SequenceMetadata(
+            accession="KJ200002.1", taxid=taxid_b, length=650,
+            title="Species B cytochrome oxidase subunit 1 gene", tier=4, subtype="barcode",
+        )
+
+        def fake_fetch(accessions, *a, **kw):
+            return len(accessions)
+
+        with patch("fillet.builddb._metadata_pass",
+                   return_value={taxid_a: [rec_a], taxid_b: [rec_b]}), \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            accession_taxid_out: dict = {}
+            n, dark = extract_sequences_tier_sorted(
+                taxids={taxid_a, taxid_b},
+                blast_db_dir=str(tmp_path),
+                output_fasta=tmp_path / "out_taxid_map.fa",
+                ref_mode="full",
+                verbose=False,
+                accession_taxid_out=accession_taxid_out,
+            )
+
+        assert accession_taxid_out == {"NC_100001.1": taxid_a, "KJ200002.1": taxid_b}
+        assert n == 2
+
+    def test_accession_taxid_out_none_by_default_no_error(self, tmp_path):
+        """accession_taxid_out is purely additive/optional -- omitting it
+        (the pre-fix call signature) must not raise."""
+        from fillet.builddb import extract_sequences_tier_sorted, SequenceMetadata
+
+        rec = SequenceMetadata(
+            accession="NC_100001.1", taxid="111", length=16000,
+            title="Species A mitochondrion, complete genome", tier=1, subtype="mito",
+        )
+
+        def fake_fetch(accessions, *a, **kw):
+            return len(accessions)
+
+        with patch("fillet.builddb._metadata_pass", return_value={"111": [rec]}), \
+             patch("fillet.builddb._fetch_sequences_by_accession", side_effect=fake_fetch):
+            n, dark = extract_sequences_tier_sorted(
+                taxids={"111"},
+                blast_db_dir=str(tmp_path),
+                output_fasta=tmp_path / "out_no_taxid_map.fa",
+                ref_mode="full",
+                verbose=False,
+            )
+        assert n == 1
+
     def test_bacteria_taxid_gets_nuclear_config_from_taxon_kingdoms(self, tmp_path):
         """Bacteria taxid in taxon_kingdoms uses bacteria config (nuclear_chrom_cap=3)."""
         from fillet.builddb import extract_sequences_tier_sorted, SequenceMetadata

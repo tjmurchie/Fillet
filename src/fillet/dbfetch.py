@@ -336,6 +336,68 @@ class InsufficientDiskSpaceError(RuntimeError):
     expensive multi-day build, not hours/days into it."""
 
 
+class KrakenBuildMappingFailedError(RuntimeError):
+    """Raised when krakenuniq-build's own database.report.tsv shows most/all
+    library sequences came out "unclassified" -- a real, confirmed failure
+    mode (2026-09-07: a seqid2taxid.map bug left 100% of a 3.27M-sequence
+    library unclassified, only caught by reading this exact report after a
+    full 15h build). Fails loud instead of silently completing a
+    non-functional database."""
+
+
+# Above this fraction of library sequences reporting as "unclassified" in
+# krakenuniq-build's own database.report.tsv, treat it as a build-time
+# mapping failure rather than expected edge-case noise. A real full-NT-scope
+# library has a tiny number of accessions blastdbcmd itself can't resolve a
+# taxid for (confirmed: 5 of 3,273,146, ~0.00015%) -- 1% is generous headroom
+# above that real baseline while still catching a gross, bug-scale failure
+# (the actual incident this guards against was 100%).
+_MAX_ACCEPTABLE_UNCLASSIFIED_FRACTION = 0.01
+
+
+def _check_build_classified_sequences(db_dir: Path) -> None:
+    """Read krakenuniq-build's own database.report.tsv and raise
+    :class:`KrakenBuildMappingFailedError` if the "unclassified" row's
+    fraction of total library sequences exceeds
+    :data:`_MAX_ACCEPTABLE_UNCLASSIFIED_FRACTION`. Called after --build,
+    before --clean removes intermediate files. Deliberately reads the report
+    directly rather than capturing --build's own stdout, since the report
+    file is krakenuniq's own authoritative self-accounting and doesn't
+    require silencing --build's live progress output to capture."""
+    report_path = db_dir / "database.report.tsv"
+    if not report_path.exists():
+        # Report generation failing/missing is itself worth knowing about,
+        # but not grounds to fail a build that otherwise reported rc=0 --
+        # older krakenuniq-build versions may not always produce this file.
+        return
+    total_reads = 0
+    unclassified_reads = 0
+    with open(report_path) as fh:
+        for line in fh:
+            if line.startswith("#") or line.startswith("%\t"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) < 9:
+                continue
+            reads = int(fields[1])
+            tax_name = fields[8]
+            total_reads += reads
+            if tax_name == "unclassified":
+                unclassified_reads += reads
+    if total_reads == 0:
+        return
+    fraction = unclassified_reads / total_reads
+    if fraction > _MAX_ACCEPTABLE_UNCLASSIFIED_FRACTION:
+        raise KrakenBuildMappingFailedError(
+            f"krakenuniq-build's own database.report.tsv shows "
+            f"{unclassified_reads:,}/{total_reads:,} ({fraction:.1%}) library "
+            f"sequences came out unclassified during the build itself -- this "
+            f"almost certainly means seqid2taxid.map mapping failed (see "
+            f"{report_path}), not that the database is usable. Fix the "
+            f"mapping before trusting this build."
+        )
+
+
 # ---------------------------------------------------------------------------
 # fillet build-kraken-db: orchestration
 # ---------------------------------------------------------------------------
@@ -467,6 +529,7 @@ def build_kraken_db(
               f"(taxid {ARTIFICIAL_SEQUENCES_ROOT_TAXID} subtree).")
 
     taxon_kingdoms = build_taxon_kingdom_map_from_nodes(all_taxids, nodes_path)
+    accession_taxid_map: Dict[str, str] = {}
     n_seqs, dark_taxids = extract_sequences_tier_sorted(
         taxids=all_taxids,
         blast_db_dir=blast_db_dir,
@@ -475,10 +538,32 @@ def build_kraken_db(
         preloaded_per_taxid=per_taxid,
         taxon_kingdoms=taxon_kingdoms,
         verbose=verbose,
+        accession_taxid_out=accession_taxid_map,
     )
     if verbose:
         print(f"Screening library: {n_seqs:,} sequences "
               f"({len(dark_taxids):,} taxids had no qualifying sequence).")
+
+    # krakenuniq-build cannot infer a seqid2taxid.map for a library it didn't
+    # create itself via its own --add-to-library mechanism (that mechanism is
+    # what normally writes the *.map sidecar files build_db.sh auto-discovers
+    # via `find -name '*.map'`) -- without this, set_lcas gets 0 real taxid
+    # mappings and silently completes with every sequence "unclassified".
+    # Confirmed real, not hypothetical: the 2026-09-07 end-to-end validation
+    # build hit exactly this, discovered only because it self-reported
+    # "3,273,146 sequences unclassified (100.00%)" in database.report.tsv --
+    # every KrakenUniq DB build_kraken_db() had ever produced before this fix
+    # carries the same defect. The map's key must exactly match the FASTA
+    # header token blastdbcmd wrote (">%a|taxid:%T", i.e. "ACCESSION|taxid:N"
+    # with no separating space), confirmed against krakenuniq's own error
+    # text ("Didn't find taxonomy ID mapping for sequence ACCESSION|taxid:N").
+    seqid2taxid_path = db_dir / "seqid2taxid.map"
+    with open(seqid2taxid_path, "w") as fh:
+        for accession, taxid in accession_taxid_map.items():
+            fh.write(f"{accession}|taxid:{taxid}\t{taxid}\n")
+    if verbose:
+        print(f"Wrote {len(accession_taxid_map):,} accession->taxid mappings "
+              f"to {seqid2taxid_path}")
 
     krakenuniq_build = shutil.which("krakenuniq-build")
     if krakenuniq_build is None:
@@ -514,10 +599,20 @@ def build_kraken_db(
         print(f"Running krakenuniq-build (tier={resolved_tier.name}, "
               f"max_db_size={resolved_tier.max_db_size_gb or 'unlimited'}GB, "
               f"threads={n_threads}) ...")
+    # Deliberately NOT passing --taxids-for-genomes/--taxids-for-sequences:
+    # despite the names, these don't mean "read taxid from header" -- per
+    # krakenuniq-build --help they assign brand-new synthetic per-genome/
+    # per-sequence taxids (starting at 1 billion) LAYERED ON TOP of an
+    # existing real seqid2taxid.map, for finer-than-species resolution. A
+    # coarse screening DB (candidate narrowing only, RefKing does the real
+    # reference selection afterward) has no use for that resolution, and
+    # passing them compounded the empty-map bug above: with no real map to
+    # build on, krakenuniq-build immediately hit "No ID mappings present!!"
+    # for every sequence rather than falling back to the real per-taxid
+    # mapping our seqid2taxid.map now provides directly.
     cmd = [
         krakenuniq_build, "--db", str(db_dir), "--build",
         "--threads", str(n_threads), "--kmer-len", "31",
-        "--taxids-for-genomes", "--taxids-for-sequences",
         "--jellyfish-hash-size", str(hash_size),
         "--jellyfish-bin", jellyfish_bin,
     ]
@@ -528,6 +623,17 @@ def build_kraken_db(
     proc = subprocess.run(cmd)
     if proc.returncode != 0:
         raise RuntimeError(f"krakenuniq-build exited with code {proc.returncode}")
+
+    # Real functional check, not just rc=0 (see project_v1_roadmap_2026-08-12
+    # memory -- this exact gap is what let the empty-seqid2taxid.map bug ship
+    # unnoticed through a full 15h build). krakenuniq-build's own
+    # database.report.tsv always includes an "unclassified" row (taxID 0) --
+    # a correctly-mapped library should have this near 0%; a handful of
+    # accessions blastdbcmd itself couldn't resolve a taxid for (confirmed
+    # real, ~0.0002% of a real full-NT-scope library) is expected, so this
+    # only fails loud on a gross, bug-scale failure, not a fussy 0%
+    # requirement.
+    _check_build_classified_sequences(db_dir)
 
     if verbose:
         print("Cleaning build artifacts ...")

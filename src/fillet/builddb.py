@@ -3813,6 +3813,7 @@ def extract_sequences_tier_sorted(
     ref_mode_override: Optional[RefModeConfig] = None,
     preloaded_per_taxid: Optional[Dict[str, List["SequenceMetadata"]]] = None,
     subtype_out: Optional[Dict[str, str]] = None,
+    accession_taxid_out: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, int]]:
     """Two-pass tier-sorted sequence extraction.
 
@@ -3859,6 +3860,14 @@ def extract_sequences_tier_sorted(
         *subtype_by_accession* parameter so curation can apply the correct
         per-subtype length floor (e.g. barcode sequences) instead of one
         blanket cutoff for the whole extracted FASTA.
+    accession_taxid_out:
+        Optional dict, mutated in place: accumulates ``{accession: taxid}``
+        for every accession selected across every taxid processed. Purely
+        additive/optional -- existing callers see no behavior change. Needed
+        by callers (e.g. :func:`fillet.dbfetch.build_kraken_db`) that must
+        build a ``seqid2taxid.map`` for the extracted library themselves,
+        since ``krakenuniq-build`` cannot infer one from a FASTA it didn't
+        create via its own ``--add-to-library`` mechanism.
 
     Returns
     -------
@@ -3919,6 +3928,9 @@ def extract_sequences_tier_sorted(
             continue
         taxid_seq_counts[taxid] = len(chosen)
         selected_accessions.extend(chosen)
+        if accession_taxid_out is not None:
+            for accession in chosen:
+                accession_taxid_out[accession] = taxid
 
     if verbose:
         log.info(
