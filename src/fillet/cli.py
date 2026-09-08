@@ -1975,7 +1975,11 @@ Examples:
             "already handles it robustly). After downloading, automatically "
             "builds the accession index ('fillet build-nt-index') and runs a "
             "per-volume integrity check ('fillet check-db') so you get one "
-            "verified, ready-to-use snapshot from a single command."
+            "verified, ready-to-use snapshot from a single command. Also writes "
+            "a fillet_manifest.json build manifest into --outdir recording tool "
+            "versions, the integrity-check result, and file fingerprints -- "
+            "feed --blast-db-dir <outdir> into 'fillet build-kraken-db' next "
+            "(see 'fillet build-kraken-db --help' and FILLET_MANUAL.md §6.11)."
         ),
     )
     dnt.add_argument("--outdir", "-o", required=True, metavar="DIR",
@@ -1998,7 +2002,7 @@ Examples:
             "(screening never needs strain/subspecies resolution) while "
             "keeping bacteria/archaea/virus genomes intact, plus a per-locus "
             "barcode cap and a targeted bacteria/archaea genome cap (see "
-            "FILLET_MANUAL.md for detail). By default runs krakenuniq-build "
+            "FILLET_MANUAL.md §6.10 for detail). By default runs krakenuniq-build "
             "with --work-on-disk (disk-backed, not RAM-resident) and, unless "
             "--build-tier hpc is chosen, --max-db-size to shrink the k-mer "
             "set before the expensive sort/LCA steps. --no-work-on-disk lets "
@@ -2006,7 +2010,10 @@ Examples:
             "-- real evidence (2026-09-06) suggests this may be dramatically "
             "faster for the set_lcas step specifically, but is not yet fully "
             "validated at production scale; only use it with real host RAM "
-            "sized against the resulting k-mer database."
+            "sized against the resulting k-mer database. Always writes a "
+            "fillet_manifest.json build manifest (citable build ID, tool/source "
+            "versions, exclusions applied, file fingerprints) into --db-dir when "
+            "finished -- see FILLET_MANUAL.md §6.11."
         ),
     )
     bkd.add_argument("--db-dir", required=True, dest="db_dir", metavar="DIR",
@@ -2039,13 +2046,28 @@ Examples:
                       help="Path to nt_accession_index.tsv.gz (e.g. from 'fillet download-nt').")
     bkd.add_argument("--build-tier", default="server", dest="build_tier",
                       choices=["workstation", "server", "hpc"],
-                      help="Resource tier controlling krakenuniq-build's --max-db-size "
-                           "(default: server). workstation: aggressively shrunk for a single "
-                           "machine. server: moderate shrink for a lab server. hpc: no shrink, "
-                           "full-resolution DB, needs ~2TB+ RAM and tens of TB free disk. "
-                           "NOTE: tier boundaries are provisional pending real peak-RAM-vs-size "
-                           "validation (see task tracking) -- treat as a starting point, not a "
-                           "guarantee.")
+                      help="Resource tier controlling krakenuniq-build's --max-db-size k-mer-set "
+                           "shrink and the preflight disk-space check (default: server). "
+                           "workstation: --max-db-size 180GB, ~700GB free disk needed, for a "
+                           "single machine (a few hundred GB RAM). server: --max-db-size 700GB, "
+                           "~2.5TB free disk needed, for a lab server (~1TB RAM) -- reasonable "
+                           "default starting point. hpc: no shrink (full-resolution DB), ~70TB "
+                           "free disk needed, peak RAM roughly equal to the final (unshrunk) "
+                           "k-mer database size -- at full-NT scale that's tens of TB of RAM, "
+                           "which is why an earlier unshrunk full-NT build attempt was abandoned "
+                           "as impractical; only choose hpc if your infrastructure's RAM genuinely "
+                           "matches your target. These size/RAM figures are derived from one "
+                           "real build at ~1/72nd of full-NT scale (peak RAM ~1.01x, peak disk "
+                           "~3.2x the final k-mer database size) -- a grounded starting "
+                           "recommendation, not yet independently validated at each tier's own "
+                           "scale. Wall-clock time has NO trustworthy estimate at all right now: "
+                           "the one build this was going to be timed from was later found to "
+                           "have a data defect (a missing taxid mapping, since fixed) that likely "
+                           "made its runtime unrepresentative of a correctly-mapped build -- "
+                           "budget generously (likely many hours to multiple days at "
+                           "workstation/server scale, multiple days at minimum at hpc scale) "
+                           "until a real timed build exists. See FILLET_MANUAL.md §6.10.1 for "
+                           "the full derivation.")
     bkd.add_argument("--threads", type=int, default=None,
                       help="Threads for krakenuniq-build (default: 80%% of CPU count).")
     bkd.add_argument("--no-work-on-disk", dest="work_on_disk", action="store_false", default=True,

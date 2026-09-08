@@ -137,6 +137,51 @@ Full dependency details: [docs/INSTALLATION.md](docs/INSTALLATION.md)
 
 [1] Mirabello & Oskolkov 2022 KrakenUniq NT database: https://doi.org/10.17044/scilifelab.20205504.v2
 
+### Getting Fillet Ready
+
+Before running `fillet metagenome` / `fillet batch`, you need an NT BLAST database and a
+KrakenUniq screening database built from it. Fillet ships two commands that handle both,
+wrapping NCBI's own `update_blastdb.pl` and KrakenUniq's own `krakenuniq-build` rather than
+reimplementing either.
+
+**Workflow A — fully Fillet-managed.**
+
+```bash
+# 1. Download/update NT (also builds the accession index and runs an integrity check)
+fillet download-nt --outdir /data/ncbi-nt/2026-09-07
+
+# 2. Build the KrakenUniq screening DB from it
+fillet build-kraken-db \
+  --db-dir /data/kraken_dbs \
+  --blast-db-dir /data/ncbi-nt/2026-09-07 \
+  --nodes /data/taxonomy/nodes.dmp \
+  --accession-index /data/ncbi-nt/2026-09-07/nt_accession_index.tsv.gz \
+  --auto-name-db-dir --build-tier server
+```
+
+**Workflow B — bring your own NT.** Already have an NT BLAST DB (your own download, a
+lab-shared copy, a mirror)? Just point `--blast-db-dir` at it and skip step 1 — this is still
+safe, because the NT snapshot date Fillet uses for naming/manifests is read from the BLAST DB's
+own metadata (`blastdbcmd -db nt -info`), never trusted from your directory's name or from
+today's date. That distinction is real, not theoretical: a directory literally named
+`2026-07-27` was confirmed, via `blastdbcmd -info`, to actually contain a snapshot NCBI dated
+`Jul 20, 2026` — a full week earlier.
+
+**`--auto-name-db-dir` / `--db-name-prefix` / `--db-name-suffix`.** By default `--db-dir` is
+used exactly as given. With `--auto-name-db-dir`, it's instead treated as a *parent* directory,
+and the real build directory is auto-named
+`{prefix}_KrakenUniq-RefKingKeep_NT{snapshot_date}_{suffix}` underneath it, using that same
+real, verified NT snapshot date — e.g.
+`--db-dir /data/kraken_dbs --db-name-prefix lab1 --auto-name-db-dir` on a 2026-09-05 snapshot
+builds `/data/kraken_dbs/lab1_KrakenUniq-RefKingKeep_NT2026-09-05`. `prefix`/`suffix` are
+optional and purely organizational; the `NT{date}` core always reflects the real snapshot, so
+the directory name alone tells you (or a collaborator) exactly which NT snapshot a given
+screening DB was built from — useful for citing a specific build, and for keeping multiple
+KrakenUniq DBs straight over time. Every build also writes a `fillet_manifest.json` with a
+citable build ID and the full parameter/version/exclusion record. See
+[FILLET_MANUAL.md §6.11](FILLET_MANUAL.md#611-build-manifests-and-reproducibility) for the full
+reproducibility system, and §6.11.3 specifically for the naming/date-resolution mechanics.
+
 **KrakenUniq screening database — what's included, what isn't, and why.** By default, `fillet
 build-kraken-db` builds a screening database covering complete bacterial/archaeal/viral genomes,
 organelle genomes (mitochondrial/chloroplast) for eukaryotes, and taxonomic marker/barcode genes
@@ -182,6 +227,8 @@ fillet migrate-output     Migrate pre-v0.9 output directory layout to v0.9 struc
 fillet update-taxonomy    Rebuild NT accession index from a new NCBI NT release
 fillet build-nt-index     Build nt_accession_index.tsv.gz for a BLAST DB directory
 fillet check-db           Verify BLAST DB accession integrity (detects corrupted NT volumes)
+fillet download-nt        Download/update the NCBI NT BLAST DB (wraps update_blastdb.pl)
+fillet build-kraken-db    Build a KrakenUniq screening DB from an NT BLAST DB (see "Getting Fillet Ready" above)
 ```
 
 ### Key `fillet metagenome` / `fillet batch` options

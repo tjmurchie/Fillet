@@ -50,6 +50,8 @@
    - 6.7 UniqWeight: The Uniqueness Index
    - 6.8 Reference Database Integrity Validation
    - 6.9 Key Parameters
+   - 6.10 The KrakenUniq Screening Database (`fillet build-kraken-db`)
+   - 6.11 Build Manifests and Reproducibility
 
 7. [Stage 3 — Alignment with LAST](#7-stage-3-alignment)
    - 7.1 What LAST Is and How It Works
@@ -853,10 +855,281 @@ exists (§6.3) — now confirmed with real numbers from a full pass over the NT 
 
 Resource tiers (`--build-tier {workstation,server,hpc}`) control `krakenuniq-build`'s own
 `--max-db-size` k-mer-set shrink on top of the exclusions above, for further scaling down to
-whatever a given host can handle. See `fillet build-kraken-db --help` for current tier
-definitions — as of 2026-09-05, tier boundaries are grounded in one real build (~1/72nd of
-full-NT scale, peak RAM ~1.01x and peak disk ~3.2x the final k-mer database size) but not yet
-independently validated at each tier's own scale; treat as a starting point, not a guarantee.
+whatever a given host can handle.
+
+#### 6.10.1 Resource tiers in detail
+
+`--build-tier` picks a named `KrakenBuildTier` (`dbfetch._KRAKEN_BUILD_TIERS`), each carrying a
+target `--max-db-size` (0 = no shrink), an estimated peak disk footprint used by a preflight
+disk-space check (`InsufficientDiskSpaceError` aborts *before* the multi-day build if the target
+directory doesn't have enough free space), and a wall-clock caveat that, as of this writing,
+amounts to "budget generously, no trustworthy estimate exists yet" (see below):
+
+| Tier | `--max-db-size` | Est. peak disk | Notes |
+|---|---|---|---|
+| `workstation` | 180 GB | ~700 GB | Aggressively shrunk for a single machine (a few hundred GB RAM, ~700GB+ free disk). Loses the most k-mer resolution of the three tiers. |
+| `server` (default) | 700 GB | ~2,500 GB | Moderate shrink for a lab server (~1TB RAM, ~2.5TB+ free disk). Reasonable default starting point. |
+| `hpc` | 0 (unlimited — full resolution) | ~70,000 GB | No k-mer-set shrink at all. Peak RAM needed is roughly the final (unshrunk) k-mer database size — at full-NT scale that's on the order of tens of TB of RAM, which is exactly why the original unfiltered full-NT KrakenUniq build (§6.10 above) was abandoned as impractical. Only use this tier if your infrastructure's RAM genuinely matches your target `--max-db-size`. |
+
+**Where these numbers come from, and how much to trust them.** All three tiers' disk estimates
+and the peak-RAM assumption behind the RAM guidance in each tier's description are derived from
+one real completed build, `kraken_mediumscale_test_v2` (2026-09-05): 25,674,547,914 k-mer keys /
+381,169 sequences, a 308GB unshrunk k-mer database — about 1/72nd of the ~22TB full-NT scale
+build abandoned earlier as unbuildable. That run measured:
+
+- Peak RSS during `db_sort` (the higher of the two OOM-risk build steps): 310.9GB, **~1.01x** the
+  final k-mer database size — the ratio the RAM guidance above is built from.
+- Peak RSS during `set_lcas`: 293.1GB, ~0.95x the k-mer database size.
+- Peak on-disk footprint *without* `--clean` (this test run didn't pass it): the jellyfish output,
+  the pre-finalization `.kdb`, and the finalized `database.kdb` copy stacked up simultaneously —
+  **~3.2x** the k-mer database size. Real `build_kraken_db()` calls always pass `--clean`
+  afterward, which should remove the intermediate duplicates and bring steady-state disk down to
+  roughly ~1.2x — that specific claim was **not independently re-measured** with `--clean`
+  exercised, so the `est_disk_gb` figures above stay conservative (sized off the uncleaned ~3.2x
+  peak) rather than assume the cleaner, unverified number. A preflight check failing safe on disk
+  space is far cheaper than running out of disk 50+ hours into a build.
+
+**Wall-clock time: treat as genuinely unknown, not just "hedged."** An earlier version of this
+section cited a total elapsed time (dominated by the `set_lcas` step) from this same test run.
+That number is **withdrawn**, not merely hedged: a separate, subsequent real end-to-end build
+(§6.10.4) uncovered a `seqid2taxid.map` defect that had been present in `build_kraken_db()` since
+it was first written, and which is very plausibly also true of this RAM/disk-ratio build — every
+sequence lacking a real taxid mapping means `set_lcas` never had to do genuine
+lowest-common-ancestor merge work across taxa, only a degenerate fall-through to "unclassified"
+for everything. That workload is structurally cheaper than a correctly-mapped run's, so any
+elapsed-time figure taken from it — for `set_lcas` specifically, and for total wall-clock time in
+general — cannot be trusted as representative, even loosely. The peak-RSS and peak-disk *size*
+ratios above are unaffected by this (sorting/storing a given k-mer set takes the same space
+regardless of whether its taxid labels are correct), so they remain the grounded basis for
+`est_disk_gb`/the RAM guidance — only the *timing* claim is invalidated. `fillet build-kraken-db
+--help`'s `--build-tier` text reflects this: it no longer states a specific number, only that
+wall-clock time is not currently known with any real confidence and should be budgeted
+generously. Treat this as an open question pending a real, correctly-mapped timed build.
+
+#### 6.10.2 `--work-on-disk` / `--no-work-on-disk`: RAM vs. wall-clock, honestly unresolved
+
+`build_kraken_db()` defaults to passing `krakenuniq-build --work-on-disk`, which disables
+`krakenuniq-build`'s own default RAM-resident (`-M`) mode for **every** build step, not just the
+one it was originally introduced to protect. That default was carried over unconditionally from
+a real OOM crash history at the abandoned ~22TB unshrunk full-NT scale (genuinely un-RAM-able on
+this project's infrastructure) — but it was never validated at the much smaller,
+`--max-db-size`-capped tiers this tool actually ships (`workstation`=180GB, `server`=700GB),
+which comfortably fit in a typical multi-hundred-GB-to-multi-TB-RAM host.
+
+A real investigation (2026-09-06, two independent adversarial analyses) found evidence — **not
+yet fully conclusive; the two analyses genuinely disagreed** — that `krakenuniq-build`'s default
+RAM-resident mode may be dramatically faster for the `set_lcas` step specifically, since its
+per-k-mer random-access lookup/update pattern is a poor fit for network-filesystem-backed disk
+I/O. (Note: this section previously also cited `set_lcas`'s share of a specific build's total
+wall-clock time as supporting color for how much that step matters — that specific number has
+since been withdrawn as unreliable, see §6.10.1's update, so it is not repeated here; the
+mechanistic argument above stands independently of it.) This is described here deliberately as
+an **open, unresolved question**, not a recommendation either way: passing `--no-work-on-disk`
+(`work_on_disk=False` in
+`build_kraken_db()`) is the way to try RAM-resident mode, but only do so with real host RAM sized
+against the resulting k-mer database — see §6.10.1's measured ~1.01x peak-RAM-to-k-mer-DB-size
+ratio — not blindly. The default (`--work-on-disk`, disk-backed) remains unchanged so existing
+behavior is preserved unless you explicitly opt out.
+
+#### 6.10.3 Capping knobs specific to `kraken-screening`: per-locus barcode cap and bacteria genome cap
+
+Two additional, opt-in `RefModeConfig` fields are set on the `"kraken-screening"` preset only —
+every other `--ref-mode` (the real, already-validated LAST-reference-building pipeline Stage 2
+uses for actual alignment) is completely unaffected:
+
+- **`barcode_per_locus_cap`** (`kraken-screening`: 1). Normally, `barcode_cap` (Tier 4) is one
+  flat total applied across *every* barcode/marker locus combined for a taxon — COI, 16S, 18S,
+  ITS, etc. all draw from the same shared budget, selected purely by RefSeq-priority then length
+  with no gene-identity awareness. A real full-NT accession-index analysis found this silently
+  collapses roughly 1-in-5 multi-locus animal taxa (e.g. a taxon with COI **and** 16S **and** 18S
+  deposited in NT) down to a single retained locus — a real aDNA sensitivity risk, since a
+  damaged read overlapping the *dropped* locus shares no k-mers with anything retained for that
+  taxon and may never get flagged as a screening candidate at all. `barcode_per_locus_cap`, when
+  set > 0, instead caps candidates **per distinct locus type** (via the existing
+  `_classify_barcode_locus()` classifier) — each locus gets its own small budget instead of
+  competing for one shared pool. Measured against the current shipped flat default
+  (`barcode_cap=5`): a per-locus cap of 1 *improves* mean distinct loci preserved per animal taxon
+  (1.365 vs. 1.256) while using ~32% fewer sequences and ~34% less bp — a genuine Pareto
+  improvement for screening purposes (more diversity *and* smaller), not a size-vs-sensitivity
+  trade-off.
+- **`bacteria_nuclear_chrom_cap_override`** (`kraken-screening`: 1). A real pass over the full NT
+  accession index found bacteria/archaea are only ~14% of the screening library's sequence
+  *count* but ~85% of its total *bp* — the normal `nuclear_chrom_cap=3` (up to 3 near-complete
+  genomes per taxon, each potentially several Mb under the shared 15Mb length ceiling) is the
+  single largest bp contributor in the whole screening library. Since KrakenUniq screening only
+  needs to narrow candidates to roughly the right part of the tree (RefKing resolves strain-level
+  identity downstream, never KrakenUniq), a single representative genome per bacterial/archaeal
+  taxon costs essentially nothing for screening purposes while capturing most of the achievable
+  bp reduction. Set >0 to override; every other `--ref-mode` ignores this field (defaults to 0,
+  falsy, so `get_kingdom_ref_config()`'s bacteria/archaea branch falls back to its normal 3).
+
+Both knobs are read by `get_kingdom_ref_config()`/`select_accessions_by_tier()` in `builddb.py`
+and threaded through every kingdom branch automatically when set on the base config passed to
+`extract_sequences_tier_sorted()` — `fillet build-kraken-db` sets both on its internal
+`"kraken-screening"` config; there is no separate CLI flag for either (they are not intended to
+be independently tunable outside this one preset).
+
+#### 6.10.4 Real functional verification: `seqid2taxid.map` and the classified-sequences check
+
+`krakenuniq-build` normally auto-populates its own `seqid2taxid.map` by concatenating `.map`
+sidecar files it finds under the library directory — a convention only its own
+`--add-to-library` mechanism produces. Because `build_kraken_db()` writes its own custom
+screening FASTA directly (via `extract_sequences_tier_sorted()`), that convention never
+produced anything, and `seqid2taxid.map` came out as a literal empty file — which means
+`set_lcas` got zero real taxid mappings for every sequence in the library.
+
+This was a real, confirmed defect, not a hypothetical edge case: a full overnight end-to-end
+validation build (2026-09-07) completed with exit code 0 in 15 hours and only revealed the
+problem because `krakenuniq-build`'s own `database.report.tsv` self-reported "3,273,146
+sequences unclassified (100.00%)" — every KrakenUniq screening database `build_kraken_db()` had
+ever produced before this fix carried the same defect, since builds were only ever checked via
+exit code and resource usage, never a real functional check of whether the resulting database
+actually classified anything.
+
+Two changes close this gap:
+
+- **A real `seqid2taxid.map` is now written directly.** `extract_sequences_tier_sorted()` gained
+  an `accession_taxid_out` parameter (the same additive, purely-optional pattern as the
+  pre-existing `subtype_out`) that accumulates `{accession: taxid}` for every sequence selected.
+  `build_kraken_db()` uses it to write `seqid2taxid.map` itself — a two-column TSV keyed on the
+  exact FASTA header token `blastdbcmd` writes (`ACCESSION|taxid:N`, no separating space,
+  confirmed against `krakenuniq`'s own "Didn't find taxonomy ID mapping for sequence
+  ACCESSION|taxid:N" error text) — without a second pass over the library file. The
+  `krakenuniq-build --taxids-for-genomes`/`--taxids-for-sequences` flags, previously passed
+  unconditionally, are now deliberately **not** passed: despite their names, these assign
+  brand-new synthetic per-genome/per-sequence taxids layered on top of an existing real map (for
+  finer-than-species resolution a coarse screening DB has no use for) — passing them with no real
+  map underneath compounded the original failure into an immediate "No ID mappings present!!"
+  error instead of a silent 100%-unclassified completion.
+- **A real post-build sanity check.** `_check_build_classified_sequences()` reads
+  `krakenuniq-build`'s own `database.report.tsv` after `--build` completes (before `--clean`
+  removes it) and raises `KrakenBuildMappingFailedError` if the "unclassified" row accounts for
+  more than 1% of total library sequences (`_MAX_ACCEPTABLE_UNCLASSIFIED_FRACTION`). A real
+  full-NT-scope library has a tiny, expected number of accessions `blastdbcmd` itself can't
+  resolve a taxid for (confirmed: 5 of 3,273,146, ~0.00015%) — the 1% threshold is generous
+  headroom above that real baseline while still catching a gross, bug-scale failure like the
+  100%-unclassified incident above.
+
+Both changes were validated against real `krakenuniq-build`/`classify` binaries, not only mocked
+subprocess calls: a tiny 3-sequence library (human/mouse/*E. coli*) now reports "got 3 mappings"
+and "0 sequences unclassified (0.00%)" at build time, and a real classification of a read
+correctly resolves to its source taxid.
+
+### 6.11 Build Manifests and Reproducibility
+
+**Source file:** `src/fillet/manifest.py`
+**Key functions/classes:** `BuildManifest`, `generate_build_id()`, `get_nt_snapshot_date()`,
+`generate_kraken_db_name()`, `build_nt_manifest()`, `build_kraken_manifest()`
+
+Both `fillet download-nt` and `fillet build-kraken-db` end by writing a `fillet_manifest.json`
+sidecar into the database directory — a small JSON record of exactly how that database artifact
+was built, so a database (or a result produced from it) can be traced back to a specific,
+reproducible build rather than just "the NT database", with no further record of which snapshot,
+which build parameters, or which exclusions applied. This is **Phase 1** of a two-phase
+reproducibility feature: build-time manifest generation only. Phase 2 — tying build IDs to
+individual samples and surfacing them in the GUI — is a separate, larger effort and has not been
+started.
+
+#### 6.11.1 What a manifest contains
+
+`BuildManifest` (a dataclass, serialized as-is to JSON) records:
+
+| Field | Contents |
+|---|---|
+| `build_id` | Citable ID, e.g. `FILLET-KRAKEN-2026-09-03-a3f9c1e2` — see §6.11.2. |
+| `artifact_type` | `"nt_blastdb"` or `"krakenuniq_db"`. |
+| `created_at` | ISO-8601 UTC timestamp of when the build actually ran. |
+| `fillet_version` | Fillet's own version at build time (via `versions.collect_versions()`). |
+| `tool_versions` | External tool versions actually used (`blastdbcmd`/`blastn`/`python` for an NT manifest; `krakenuniq`/`python` for a KrakenUniq manifest) — reuses the same version-detection machinery as `fillet versions`, not re-implemented here. |
+| `build_parameters` | The actual parameters used: for a KrakenUniq build, `ref_mode`, `build_tier`, `max_db_size_gb`, `jellyfish_hash_size`, `threads`, `work_on_disk`. |
+| `exclusions_applied` | Plain-language list of what was excluded and why, e.g. `"eukaryote_nuclear_genomes (animals/plants/fungi/protists; bacteria/archaea/viruses keep theirs)"`, `"predicted_sequences (RefSeq XM_/XR_, all kingdoms)"`, `"synthetic_constructs (taxid 81077 subtree, all kingdoms)"`. |
+| `source` | Provenance: for an NT manifest, how it was downloaded (`update_blastdb.pl --decompress nt`) and NCBI's own reported NT version; for a KrakenUniq manifest, the real `nt_snapshot_date` it was built from and how many synthetic-construct taxids were excluded. |
+| `size_bytes` / `n_sequences` | Total size and sequence count of the built artifact. |
+| `file_fingerprints` | Per-file `{exists, size_bytes, mtime, sha256}` for the artifact's key files (e.g. `database.kdb`, `database.idx`, `taxDB`, `seqid2taxid.map` for a KrakenUniq DB; the `nt.*` volume files and the accession index for an NT DB). Files larger than 2 GiB get a size+mtime fingerprint only, not a full SHA-256 — hashing a multi-hundred-GB-to-multi-TB `database.kdb` would take hours for no real benefit; that 2 GiB threshold comfortably covers metadata files (taxDB, database.idx, seqid2taxid.map, the accession index) while skipping the large data files. |
+| `notes` | Free-text notes, e.g. the integrity healthcheck's pass/fail summary, or a count of taxids with no qualifying sequence. |
+
+#### 6.11.2 Build IDs
+
+`generate_build_id(artifact_type, created_at, content_for_hash, date_override=None)` produces a
+stable, citable ID of the form `FILLET-{TYPE}-{date}-{8-char hex digest}`, e.g.
+`FILLET-KRAKEN-2026-09-03-a3f9c1e2`. The digest suffix is derived from a hash of the artifact
+type, creation timestamp, and *content_for_hash* (the target directory path) purely to
+disambiguate same-day builds — it is **not** a security checksum. The date component normally
+comes from *created_at* (the build's own run date), but `build_kraken_manifest()` passes
+*date_override* = the real NT snapshot date (§6.11.3) instead when it's known, specifically so
+that **re-running a build against the same NT snapshot weeks later doesn't get a new date in its
+citable ID just because the build reran** — the ID identifies the data, not the moment the build
+job happened to execute.
+
+#### 6.11.3 Why the NT snapshot date is read from `blastdbcmd -info`, not a directory name
+
+`get_nt_snapshot_date(blast_db_dir, db_name="nt")` exists because a BLAST DB directory's own name
+and "today" (the day a build happens to run) are both unreliable proxies for which real NT data
+actually went into a build — and this isn't a hypothetical concern. A concrete, real example
+found during development (2026-09-07): a directory literally named `2026-07-27` (presumably the
+day someone ran the download) was confirmed, via `blastdbcmd -db nt -info`, to actually contain
+an NT snapshot whose own embedded metadata reports `Date: Jul 20, 2026` — a full week earlier
+than the directory's name implied. Trusting the directory name (or the day the download
+happened) would have silently mislabeled every downstream artifact built from it.
+
+The resolution order is:
+
+1. Run `blastdbcmd -db <db_name> -info` (with `BLASTDB` pointed at *blast_db_dir*) and parse its
+   own `Date:` metadata line — the same real formatting metadata every BLAST DB volume carries,
+   regardless of how the containing directory is named or when it's inspected. This is the
+   primary, trusted source, and works identically whether the NT snapshot was fetched by `fillet
+   download-nt` itself or is a user's own pre-existing copy pointed at via `--blast-db-dir` —
+   neither workflow is special-cased.
+2. If `blastdbcmd` isn't available, times out, or doesn't report a usable `Date:` line, fall back
+   to *blast_db_dir*'s own directory name — **only** if that name is already a bare `YYYY-MM-DD`
+   string, and only with a logged warning marking it as a lower-confidence guess, not silent.
+3. If neither works, raise `UnresolvableNtSnapshotDateError` rather than guess further (e.g.
+   silently falling back to today's date, which is exactly the kind of inaccuracy this function
+   exists to avoid).
+
+`build_kraken_db()` calls this best-effort: an unresolvable date never blocks a build by itself
+(the manifest's build ID just falls back to using the build's own run date instead, with a
+printed note) — **except** when `--auto-name-db-dir` is set, where an unresolvable date fails the
+build outright, since auto-naming a directory specifically to track its NT snapshot would defeat
+its own purpose if it silently fell back to a meaningless date.
+
+#### 6.11.4 The KrakenUniq DB naming convention (`--auto-name-db-dir`)
+
+By default, `--db-dir` is used exactly as given — this whole feature is opt-in and backward
+compatible. Passing `--auto-name-db-dir` instead treats `--db-dir` as a **parent** directory, and
+`generate_kraken_db_name(nt_snapshot_date, prefix, suffix)` builds the real build directory name
+underneath it:
+
+```
+{prefix}_KrakenUniq-RefKingKeep_NT{snapshot_date}_{suffix}
+```
+
+`prefix` and `suffix` sections are omitted entirely when empty (no dangling underscores) — so
+with neither set, the name is simply `KrakenUniq-RefKingKeep_NT{snapshot_date}`. "RefKingKeep"
+names the specific per-locus-barcode-cap + targeted-bacteria-genome-cap scheme this DB was built
+with (§6.10.3) — it deliberately ties the screening DB's name back to Fillet's RefKing
+reference-selection system conceptually (same underlying tiered, kingdom-aware selection logic,
+economized/"kept" lean for what coarse screening needs), not to a separate, unrelated naming
+scheme. The `NT{date}` section is never optional or independently user-overridable — it is always
+the real value from `get_nt_snapshot_date()` (§6.11.3), specifically so the directory name can be
+trusted at a glance, rather than a directory name a user could accidentally get wrong.
+
+**Worked example.** Given an NT BLAST DB at `/data/ncbi-nt/2026-07-27` whose real embedded
+snapshot date is actually 2026-07-20 (the concrete case above):
+
+```bash
+fillet build-kraken-db \
+  --db-dir /data/kraken_dbs \
+  --blast-db-dir /data/ncbi-nt/2026-07-27 \
+  --nodes /data/taxonomy/nodes.dmp \
+  --accession-index /data/ncbi-nt/2026-07-27/nt_accession_index.tsv.gz \
+  --auto-name-db-dir --db-name-prefix lab1 --build-tier server
+```
+
+builds into `/data/kraken_dbs/lab1_KrakenUniq-RefKingKeep_NT2026-07-20` — the *real* snapshot
+date, not `2026-07-27` — with a `fillet_manifest.json` inside it whose `build_id` also uses
+`2026-07-20` as its date component (§6.11.2), and whose `source.nt_snapshot_date` field records
+the same value explicitly.
 
 ---
 

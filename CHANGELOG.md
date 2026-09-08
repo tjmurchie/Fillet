@@ -6,6 +6,62 @@ All notable changes to Fillet are documented here.
 
 ### Added
 
+- **KrakenUniq screening-DB build tooling: per-locus/bacteria capping knobs, `--no-work-on-disk`,
+  a real crash fix, and NT-snapshot-date-driven manifests/naming.** Four follow-on additions to
+  `fillet download-nt`/`fillet build-kraken-db` (see the "Rank-dropped-seed anchor-pull..." entry
+  below for the tools' original introduction):
+  - **Per-locus barcode cap + targeted bacteria genome cap.** Two independent adversarial-agent
+    investigations into why the screening-DB build was projected to take weeks converged on the
+    same real gap: the flat per-taxon `barcode_cap` lumps every marker gene (COI/16S/18S/ITS/
+    etc.) into one undifferentiated bucket with zero gene-identity awareness, silently collapsing
+    ~1-in-5 multi-locus animal taxa to a single retained locus — a real aDNA sensitivity risk (a
+    damaged read overlapping the dropped locus shares no k-mers with anything retained for that
+    taxon). New opt-in `RefModeConfig` fields, both set on the `"kraken-screening"` preset only:
+    `barcode_per_locus_cap` (caps barcode candidates per distinct locus, via the existing
+    `_classify_barcode_locus()` classifier, instead of one flat total) — a per-locus cap of 1
+    measurably *beats* the current shipped flat `barcode_cap=5` default on locus-diversity
+    preserved (1.365 vs. 1.256 mean distinct loci kept per animal taxon) while using ~32% fewer
+    sequences and ~34% less bp, a genuine Pareto improvement, not a size-vs-sensitivity trade-off;
+    and `bacteria_nuclear_chrom_cap_override` (a lower nuclear-genome cap specifically for
+    bacteria/archaea, which are only ~14% of the screening library's sequence count but ~85% of
+    its total bp under the normal `nuclear_chrom_cap=3`).
+  - **`--no-work-on-disk`.** `build_kraken_db()` had hardcoded `krakenuniq-build --work-on-disk`
+    unconditionally, carried over from an OOM crash history at the abandoned ~22TB unshrunk
+    full-NT scale but never validated at the much smaller `--max-db-size`-capped tiers this tool
+    actually ships. Real investigation (two independent agents) found evidence — not yet fully
+    conclusive, the two analyses genuinely disagreed — that `krakenuniq-build`'s default
+    RAM-resident (`-M`) mode may be dramatically faster for the `set_lcas` step specifically.
+    New `work_on_disk: bool = True` (`dbfetch.py`) / `--no-work-on-disk` (`cli.py`), defaulting to
+    the exact prior behavior so nothing changes unless explicitly opted out.
+  - **Real crash fix: `--jellyfish-bin` now passed explicitly.** The first-ever real end-to-end
+    run of `build_kraken_db()` crashed immediately (`JELLYFISH_BIN: unbound variable`) —
+    `krakenuniq-build`'s own `build_db.sh` (v1.0.4-4) references `$JELLYFISH_BIN` unguarded under
+    `set -u`, and its own "default to plain `jellyfish`" fallback never fires when the flag is
+    never passed at all. Present since `build_kraken_db()` was first written; every prior test
+    only mocked the subprocess call, so this went uncaught until a real validation run hit it.
+    Now resolved via `shutil.which("jellyfish")`, the same way `krakenuniq-build`'s own path is
+    resolved, and passed explicitly.
+  - **Real NT snapshot date derivation + auto-naming.** New `get_nt_snapshot_date()`
+    (`manifest.py`) reads the real NT snapshot date from `blastdbcmd -db nt -info`'s own `Date:`
+    metadata line rather than trusting a BLAST DB directory's name or today's date — both can
+    silently diverge from the real underlying data (concrete example found during development: a
+    directory named `2026-07-27` actually contained a snapshot dated `Jul 20, 2026` internally,
+    a full week off). Falls back to a bare `YYYY-MM-DD` directory name only with a logged warning,
+    otherwise raises `UnresolvableNtSnapshotDateError` rather than guessing. New
+    `generate_kraken_db_name()` builds a `{prefix}_KrakenUniq-RefKingKeep_NT{date}_{suffix}`
+    directory name from that real date; `build_kraken_db()` gains three new opt-in parameters
+    (`auto_name_db_dir`, `db_name_prefix`, `db_name_suffix`; `--auto-name-db-dir`/
+    `--db-name-prefix`/`--db-name-suffix` on the CLI), default off with zero behavior change
+    unless explicitly opted into. The real snapshot date is now also used (best-effort, never
+    blocks a build) as the build manifest's citable `build_id` date component instead of the
+    build's own run date, so re-running against the same NT snapshot weeks later doesn't get a
+    new ID date just because the build reran. Also fixes a real bug from the immediately
+    preceding `work_on_disk` change: `build_kraken_manifest()`'s
+    `build_parameters["work_on_disk"]` was hardcoded `True` regardless of the actual value used.
+  Each of the four additions above landed with its own new/updated tests across
+  `builddb.py`/`dbfetch.py`/`manifest.py`/`cli.py`; full suite green throughout. Documented in
+  full in `FILLET_MANUAL.md` §6.10–§6.11 and `README.md`'s "Getting Fillet Ready" section.
+
 - **Rank-dropped-seed anchor-pull, KrakenUniq screening-DB size reduction, and native DB build
   tooling.** Three related additions from a KrakenUniq-screening-gap investigation:
   `get_dropped_seed_taxids()`/`pull_anchor_seeds_for_dropped()` (`builddb.py`) generalize the
@@ -77,6 +133,30 @@ All notable changes to Fillet are documented here.
 
 ### Fixed
 
+- **`fillet build-kraken-db` produced a non-functional database every time it ran, silently,
+  until now.** `krakenuniq-build` normally auto-populates its own `seqid2taxid.map` from `.map`
+  sidecar files its own `--add-to-library` mechanism writes — a convention `build_kraken_db()`
+  never triggers, since it writes its own custom screening FASTA directly. The map came out as a
+  literal empty file, so `set_lcas` got zero real taxid mappings for every sequence. Confirmed
+  real via a full overnight end-to-end validation build (2026-09-07): completed with exit code 0
+  in 15 hours and only surfaced the defect because `krakenuniq-build`'s own
+  `database.report.tsv` self-reported "3,273,146 sequences unclassified (100.00%)" — every
+  KrakenUniq screening database `build_kraken_db()` had ever produced before this fix carried
+  the same defect, since builds were only ever checked via exit code and resource usage, never a
+  real functional check. Fix: `extract_sequences_tier_sorted()` gains an `accession_taxid_out`
+  parameter (mirrors the existing `subtype_out` pattern) so `build_kraken_db()` can write a real
+  `seqid2taxid.map` itself, keyed on the exact FASTA header token `blastdbcmd` writes
+  (`ACCESSION|taxid:N`); also drops `--taxids-for-genomes`/`--taxids-for-sequences` from the
+  `krakenuniq-build` invocation (these assign new synthetic taxids layered on an existing real
+  map — useless for a coarse screening DB, and they compounded the failure into an immediate "No
+  ID mappings present!!" error when the map was empty). Adds a post-build sanity check
+  (`_check_build_classified_sequences()`, new `KrakenBuildMappingFailedError`) reading
+  `krakenuniq-build`'s own `database.report.tsv` and failing loud if more than 1% of the library
+  comes out "unclassified" — the real functional-check gap that let this ship unnoticed in the
+  first place. Validated against real `krakenuniq-build`/`classify` binaries (not just mocked
+  subprocess calls): a tiny 3-sequence library now reports "0 sequences unclassified (0.00%)" at
+  build time, and a real classification of a read correctly resolves to its source taxid. 29
+  new/updated tests, full suite 4,396 passed. See `FILLET_MANUAL.md` §6.10.4.
 - **`--nodes` taxonomy staleness now warns at launch time, not just at GUI-open time.** Every
   completed Phase 13 region + LBL-1p-Shg-current silently used a ~1-year-old NCBI taxonomy dump
   because a launch script pointed `--nodes` at a stale path — the mismatch was only ever surfaced
