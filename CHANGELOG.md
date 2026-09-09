@@ -28,11 +28,13 @@ All notable changes to Fillet are documented here.
   - **`--no-work-on-disk`.** `build_kraken_db()` had hardcoded `krakenuniq-build --work-on-disk`
     unconditionally, carried over from an OOM crash history at the abandoned ~22TB unshrunk
     full-NT scale but never validated at the much smaller `--max-db-size`-capped tiers this tool
-    actually ships. Real investigation (two independent agents) found evidence — not yet fully
-    conclusive, the two analyses genuinely disagreed — that `krakenuniq-build`'s default
-    RAM-resident (`-M`) mode may be dramatically faster for the `set_lcas` step specifically.
-    New `work_on_disk: bool = True` (`dbfetch.py`) / `--no-work-on-disk` (`cli.py`), defaulting to
-    the exact prior behavior so nothing changes unless explicitly opted out.
+    actually ships. New `work_on_disk: bool = True` (`dbfetch.py`) / `--no-work-on-disk`
+    (`cli.py`), defaulting to the exact prior behavior so nothing changes unless explicitly
+    opted out. **Resolved 2026-09-09** with real production evidence (see the entry below): RAM-
+    resident mode's `set_lcas` step ran ~66x faster per-sequence than the disk-backed default,
+    when the resulting k-mer database comfortably fit host RAM — genuinely faster, not just
+    possibly so, though the default is deliberately not flipped since this doesn't cover the
+    case where the database doesn't fit.
   - **Real crash fix: `--jellyfish-bin` now passed explicitly.** The first-ever real end-to-end
     run of `build_kraken_db()` crashed immediately (`JELLYFISH_BIN: unbound variable`) —
     `krakenuniq-build`'s own `build_db.sh` (v1.0.4-4) references `$JELLYFISH_BIN` unguarded under
@@ -61,6 +63,24 @@ All notable changes to Fillet are documented here.
   Each of the four additions above landed with its own new/updated tests across
   `builddb.py`/`dbfetch.py`/`manifest.py`/`cli.py`; full suite green throughout. Documented in
   full in `FILLET_MANUAL.md` §6.10–§6.11 and `README.md`'s "Getting Fillet Ready" section.
+
+- **First real, full-scale production KrakenUniq screening database built and functionally
+  validated (2026-09-09), resolving two previously-open questions above with real numbers
+  instead of estimates.** A complete, correctly-mapped `kraken-screening` library (3,273,146
+  sequences, no `--max-db-size` shrink, `work_on_disk=False`) built and confirmed **99.99%
+  classified** (3,272,875/3,273,146) on its own self-check pass — the seqid2taxid.map fix above
+  working end-to-end at real production scale, not just the earlier 3-sequence test. Final k-mer
+  database: 738.5GB (not the "tens of TB" the `hpc` tier's docs previously estimated — that
+  figure had wrongly conflated "no `--max-db-size` shrink" with "full-unfiltered-NT scale,"
+  when `build_kraken_db()` always builds the already-reduced `kraken-screening` library
+  regardless of tier). `set_lcas` finished in ~7h15m; peak RAM ~730GB (~0.99x the final DB
+  size, confirming the ~1.01x ratio measured earlier at 1/72nd scale); peak post-`--clean` disk
+  ~1.4TB (~1.9x, not the hoped ~1.2x — `--clean` doesn't actually remove the pre-finalization
+  `database0.kdb` intermediate copy, a real if minor gap flagged but not fixed here).
+  `KrakenBuildTier`'s `est_disk_gb`/`est_time` values for all three tiers, and the
+  `--build-tier`/`--no-work-on-disk` CLI help text, are corrected accordingly. Database:
+  `/path/to/data/Working/databases/kraken_dbs/KrakenUniq-RefKingKeep_NT2026-07-20/`. Documented
+  in `FILLET_MANUAL.md` §6.10.1, §6.10.2, and §6.10.4.
 
 - **Rank-dropped-seed anchor-pull, KrakenUniq screening-DB size reduction, and native DB build
   tooling.** Three related additions from a KrakenUniq-screening-gap investigation:

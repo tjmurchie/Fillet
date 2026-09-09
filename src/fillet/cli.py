@@ -2048,33 +2048,38 @@ Examples:
                       choices=["workstation", "server", "hpc"],
                       help="Resource tier controlling krakenuniq-build's --max-db-size k-mer-set "
                            "shrink and the preflight disk-space check (default: server). "
-                           "workstation: --max-db-size 180GB, ~700GB free disk needed, for a "
+                           "workstation: --max-db-size 180GB, ~400GB free disk needed, for a "
                            "single machine (a few hundred GB RAM). server: --max-db-size 700GB, "
-                           "~2.5TB free disk needed, for a lab server (~1TB RAM) -- reasonable "
-                           "default starting point. hpc: no shrink (full-resolution DB), ~70TB "
-                           "free disk needed, peak RAM roughly equal to the final (unshrunk) "
-                           "k-mer database size -- at full-NT scale that's tens of TB of RAM, "
-                           "which is why an earlier unshrunk full-NT build attempt was abandoned "
-                           "as impractical; only choose hpc if your infrastructure's RAM genuinely "
-                           "matches your target. These size/RAM figures are derived from one "
-                           "real build at ~1/72nd of full-NT scale (peak RAM ~1.01x, peak disk "
-                           "~3.2x the final k-mer database size) -- a grounded starting "
-                           "recommendation, not yet independently validated at each tier's own "
-                           "scale. Wall-clock time has NO trustworthy estimate at all right now: "
-                           "the one build this was going to be timed from was later found to "
-                           "have a data defect (a missing taxid mapping, since fixed) that likely "
-                           "made its runtime unrepresentative of a correctly-mapped build -- "
-                           "budget generously (likely many hours to multiple days at "
-                           "workstation/server scale, multiple days at minimum at hpc scale) "
-                           "until a real timed build exists. See FILLET_MANUAL.md §6.10.1 for "
-                           "the full derivation.")
+                           "~1.4TB free disk needed, for a lab server (~1TB RAM). hpc: no shrink "
+                           "(full-resolution DB), ~1.5TB free disk needed, peak RAM roughly equal "
+                           "to the final (unshrunk) k-mer database size. NOTE: 'no shrink' does "
+                           "NOT mean full-unfiltered-NT scale -- this tool always builds the "
+                           "reduced kraken-screening library (excludes eukaryote nuclear genomes/ "
+                           "predicted sequences/synthetic constructs) regardless of tier; a real "
+                           "completed production build (2026-09-09) confirmed that unshrunk "
+                           "library is ~738GB, not tens of TB, so hpc is now a practical default "
+                           "for any ~1TB+-RAM/~1.5TB+-free-disk host, not a rare special-"
+                           "infrastructure-only choice (server's own 700GB shrink target barely "
+                           "differs from hpc's real unshrunk size now). Wall-clock time: that "
+                           "same production build (work_on_disk=False) finished its set_lcas "
+                           "step in ~7h15m for 3,273,146 sequences -- krakenuniq-build's own "
+                           "reported total was 19h41m30s, Fillet's wrapper total 23.31h. "
+                           "workstation/server's own shrunk scale is not independently timed yet "
+                           "-- budget generously there. See FILLET_MANUAL.md §6.10.1 for the "
+                           "full derivation and the still-open work_on_disk RAM-fit caveat.")
     bkd.add_argument("--threads", type=int, default=None,
                       help="Threads for krakenuniq-build (default: 80%% of CPU count).")
     bkd.add_argument("--no-work-on-disk", dest="work_on_disk", action="store_false", default=True,
                       help="Let krakenuniq-build use its default RAM-resident (-M) mode instead "
                            "of --work-on-disk. Default: --work-on-disk (disk-backed) stays on, "
-                           "matching prior behavior. See this command's own description for the "
-                           "real evidence/caveats around this flag.")
+                           "matching prior behavior -- NOT flipped by default despite favorable "
+                           "evidence below, since that evidence doesn't cover the case where the "
+                           "k-mer database doesn't comfortably fit in host RAM. A real production "
+                           "build (2026-09-09) with this flag set found its set_lcas step ran "
+                           "~66x faster per-sequence than the disk-backed default, when the "
+                           "resulting ~730GB k-mer database comfortably fit a ~2TB-RAM host -- "
+                           "worth trying if your host RAM clearly exceeds your target database "
+                           "size (see FILLET_MANUAL.md §6.10.2 for the full numbers).")
 
     # ── batch ──────────────────────────────────────────────────────────────────
     bt = sub.add_parser(

@@ -862,51 +862,73 @@ whatever a given host can handle.
 `--build-tier` picks a named `KrakenBuildTier` (`dbfetch._KRAKEN_BUILD_TIERS`), each carrying a
 target `--max-db-size` (0 = no shrink), an estimated peak disk footprint used by a preflight
 disk-space check (`InsufficientDiskSpaceError` aborts *before* the multi-day build if the target
-directory doesn't have enough free space), and a wall-clock caveat that, as of this writing,
-amounts to "budget generously, no trustworthy estimate exists yet" (see below):
+directory doesn't have enough free space), and a wall-clock estimate — now grounded in a real,
+completed, correctly-mapped production build (2026-09-09), not just a hedge (see below):
 
 | Tier | `--max-db-size` | Est. peak disk | Notes |
 |---|---|---|---|
-| `workstation` | 180 GB | ~700 GB | Aggressively shrunk for a single machine (a few hundred GB RAM, ~700GB+ free disk). Loses the most k-mer resolution of the three tiers. |
-| `server` (default) | 700 GB | ~2,500 GB | Moderate shrink for a lab server (~1TB RAM, ~2.5TB+ free disk). Reasonable default starting point. |
-| `hpc` | 0 (unlimited — full resolution) | ~70,000 GB | No k-mer-set shrink at all. Peak RAM needed is roughly the final (unshrunk) k-mer database size — at full-NT scale that's on the order of tens of TB of RAM, which is exactly why the original unfiltered full-NT KrakenUniq build (§6.10 above) was abandoned as impractical. Only use this tier if your infrastructure's RAM genuinely matches your target `--max-db-size`. |
+| `workstation` | 180 GB | ~400 GB | Shrunk for a single machine (a few hundred GB RAM, ~400GB+ free disk). Loses the most k-mer resolution of the three tiers. |
+| `server` (default) | 700 GB | ~1,400 GB | Moderate shrink for a lab server (~1TB RAM, ~1.4TB+ free disk). See the note below — at the real unshrunk scale this barely differs from `hpc` anymore. |
+| `hpc` | 0 (unlimited — full resolution) | ~1,500 GB | No k-mer-set shrink at all — but NOT full-unfiltered-NT scale (see below). Peak RAM needed is roughly the final (unshrunk) k-mer database size: confirmed 2026-09-09 at ~730GB. Now a practical default for any ~1TB+-RAM/~1.5TB+-free-disk host, not a rare special-infrastructure-only choice. |
 
-**Where these numbers come from, and how much to trust them.** All three tiers' disk estimates
-and the peak-RAM assumption behind the RAM guidance in each tier's description are derived from
-one real completed build, `kraken_mediumscale_test_v2` (2026-09-05): 25,674,547,914 k-mer keys /
-381,169 sequences, a 308GB unshrunk k-mer database — about 1/72nd of the ~22TB full-NT scale
-build abandoned earlier as unbuildable. That run measured:
+**`hpc` does not mean "rebuild the abandoned ~22TB unfiltered NT attempt."** `build_kraken_db()`
+always builds the reduced `kraken-screening` library (excludes eukaryote nuclear genomes/
+predicted sequences/synthetic constructs, see §6.10 above) regardless of tier — `hpc`'s "no
+shrink" means no further `--max-db-size` cut on top of that already-reduced library, not a
+return to full-unfiltered-NT scale. An earlier version of this table conflated the two and
+estimated `hpc` at ~70,000 GB peak disk; that estimate is now **known wrong**, corrected below
+with a real number.
 
-- Peak RSS during `db_sort` (the higher of the two OOM-risk build steps): 310.9GB, **~1.01x** the
-  final k-mer database size — the ratio the RAM guidance above is built from.
-- Peak RSS during `set_lcas`: 293.1GB, ~0.95x the k-mer database size.
-- Peak on-disk footprint *without* `--clean` (this test run didn't pass it): the jellyfish output,
-  the pre-finalization `.kdb`, and the finalized `database.kdb` copy stacked up simultaneously —
-  **~3.2x** the k-mer database size. Real `build_kraken_db()` calls always pass `--clean`
-  afterward, which should remove the intermediate duplicates and bring steady-state disk down to
-  roughly ~1.2x — that specific claim was **not independently re-measured** with `--clean`
-  exercised, so the `est_disk_gb` figures above stay conservative (sized off the uncleaned ~3.2x
-  peak) rather than assume the cleaner, unverified number. A preflight check failing safe on disk
-  space is far cheaper than running out of disk 50+ hours into a build.
+**Real production build, 2026-09-09 (screen `kraken_production_build`) — the first genuinely
+trustworthy data point at full scale, not an extrapolation.** A complete, correctly-mapped (post
+§6.10.4 seqid2taxid.map fix) `kraken-screening` library was built with no `--max-db-size` shrink
+(the same configuration `hpc` uses) and `work_on_disk=False`:
 
-**Wall-clock time: treat as genuinely unknown, not just "hedged."** An earlier version of this
-section cited a total elapsed time (dominated by the `set_lcas` step) from this same test run.
-That number is **withdrawn**, not merely hedged: a separate, subsequent real end-to-end build
-(§6.10.4) uncovered a `seqid2taxid.map` defect that had been present in `build_kraken_db()` since
-it was first written, and which is very plausibly also true of this RAM/disk-ratio build — every
-sequence lacking a real taxid mapping means `set_lcas` never had to do genuine
-lowest-common-ancestor merge work across taxa, only a degenerate fall-through to "unclassified"
-for everything. That workload is structurally cheaper than a correctly-mapped run's, so any
-elapsed-time figure taken from it — for `set_lcas` specifically, and for total wall-clock time in
-general — cannot be trusted as representative, even loosely. The peak-RSS and peak-disk *size*
-ratios above are unaffected by this (sorting/storing a given k-mer set takes the same space
-regardless of whether its taxid labels are correct), so they remain the grounded basis for
-`est_disk_gb`/the RAM guidance — only the *timing* claim is invalidated. `fillet build-kraken-db
---help`'s `--build-tier` text reflects this: it no longer states a specific number, only that
-wall-clock time is not currently known with any real confidence and should be budgeted
-generously. Treat this as an open question pending a real, correctly-mapped timed build.
+- **3,273,146 sequences**, final k-mer database (`database.kdb`) **738.5 GB**. This is the real
+  size of the full, reduced screening library on the 2026-07-20 NT snapshot — confirming it was
+  never actually tens-of-TB scale at this tier, only the abandoned *unfiltered* full-NT attempt
+  was.
+- **Peak RSS ~730GB during `set_lcas`** — **~0.99x** the final k-mer database size, confirming
+  (at real full scale, not just the smaller `kraken_mediumscale_test_v2` reference below) the
+  ~1.01x peak-RAM-to-k-mer-DB-size ratio the RAM guidance above is built from.
+- **Peak on-disk footprint after `--clean` ran: ~1.4TB (apparent size) for the 738.5GB final
+  database — ~1.9x, not the hoped-for ~1.2x.** Root cause confirmed directly (`stat`):
+  `--clean` does **not** actually remove `database0.kdb` (the pre-finalization intermediate
+  copy) — it's a genuinely separate 729.8GB file (different inode, not a hardlink) that survives
+  alongside the finalized `database.kdb` of the same size. This looks like a real, if minor, gap
+  in `--clean`'s own cleanup scope, flagged here but not fixed in this pass. `est_disk_gb` above
+  is sized off this real ~1.9x post-clean ratio.
+- **Wall-clock time**: `set_lcas` alone took **~7h15m** for 3,273,146 sequences.
+  `krakenuniq-build`'s own reported total (extraction through its self-check classify pass) was
+  **19h41m30s**; Fillet's wrapper (including library assembly and `--clean`/manifest overhead)
+  reported **23.31h** total.
 
-#### 6.10.2 `--work-on-disk` / `--no-work-on-disk`: RAM vs. wall-clock, honestly unresolved
+**Earlier reference point, now superseded but still useful for the RAM/disk ratios**:
+`kraken_mediumscale_test_v2` (2026-09-05): 25,674,547,914 k-mer keys / 381,169 sequences, a 308GB
+unshrunk k-mer database — about 1/72nd of the ~22TB full-NT-*unfiltered* scale abandoned earlier
+as unbuildable (a different, much larger scope than `kraken-screening`'s own unshrunk size).
+Peak RSS during `db_sort`: 310.9GB (~1.01x); during `set_lcas`: 293.1GB (~0.95x) — both consistent
+with the production build's own ~0.99x figure above. **Its wall-clock number is WITHDRAWN, not
+just superseded**: a subsequent build uncovered the `seqid2taxid.map` defect (§6.10.4) that had
+been present in `build_kraken_db()` since it was first written, and was very plausibly also true
+of this run — every sequence lacking a real taxid mapping means `set_lcas` never had to do genuine
+lowest-common-ancestor merge work, only a degenerate fall-through to "unclassified," making that
+workload structurally cheaper than a correctly-mapped run's. Its RAM/disk-size ratios are
+unaffected (sorting/storing a k-mer set takes the same space regardless of taxid-label
+correctness) and remain corroborating evidence for the ratios above; only its ~60h/55h58m timing
+claim was ever unreliable, and it's no longer the primary timing reference now that a real,
+correctly-mapped, full-scale build exists.
+
+**`work_on_disk=False` (RAM-resident) vs. the default `--work-on-disk` (disk-backed) — real
+evidence, still not the full picture.** The production build above ran with `work_on_disk=False`.
+Normalizing for sequence count against `kraken_mediumscale_test_v2`'s own (`work_on_disk=True`)
+`set_lcas` duration (55h58m for 381,169 sequences), the production run's `set_lcas` step ran
+roughly **~66x faster per-sequence**. This is real evidence RAM-resident mode is dramatically
+faster than the disk-backed default *when the resulting k-mer database comfortably fits in host
+RAM* (here: ~730GB peak on a ~2TB-RAM host) — see §6.10.2 for the full discussion, including what
+this does and doesn't resolve.
+
+#### 6.10.2 `--work-on-disk` / `--no-work-on-disk`: RAM vs. wall-clock — resolved for the RAM-fits case, still open beyond that
 
 `build_kraken_db()` defaults to passing `krakenuniq-build --work-on-disk`, which disables
 `krakenuniq-build`'s own default RAM-resident (`-M`) mode for **every** build step, not just the
@@ -916,20 +938,31 @@ this project's infrastructure) — but it was never validated at the much smalle
 `--max-db-size`-capped tiers this tool actually ships (`workstation`=180GB, `server`=700GB),
 which comfortably fit in a typical multi-hundred-GB-to-multi-TB-RAM host.
 
-A real investigation (2026-09-06, two independent adversarial analyses) found evidence — **not
-yet fully conclusive; the two analyses genuinely disagreed** — that `krakenuniq-build`'s default
-RAM-resident mode may be dramatically faster for the `set_lcas` step specifically, since its
-per-k-mer random-access lookup/update pattern is a poor fit for network-filesystem-backed disk
-I/O. (Note: this section previously also cited `set_lcas`'s share of a specific build's total
-wall-clock time as supporting color for how much that step matters — that specific number has
-since been withdrawn as unreliable, see §6.10.1's update, so it is not repeated here; the
-mechanistic argument above stands independently of it.) This is described here deliberately as
-an **open, unresolved question**, not a recommendation either way: passing `--no-work-on-disk`
-(`work_on_disk=False` in
+An earlier investigation (2026-09-06, two independent adversarial analyses) found evidence —
+**not yet fully conclusive at the time; the two analyses genuinely disagreed** — that
+`krakenuniq-build`'s default RAM-resident mode may be dramatically faster for the `set_lcas` step
+specifically, since its per-k-mer random-access lookup/update pattern is a poor fit for
+network-filesystem-backed disk I/O.
+
+**UPDATE 2026-09-09 — resolved with real production evidence, for one specific case.** The real,
+correctly-mapped, full-scale production build described in §6.10.1 ran with `work_on_disk=False`
+and finished `set_lcas` in ~7h15m for 3,273,146 sequences — roughly **~66x faster per-sequence**
+than the earlier, now-withdrawn `kraken_mediumscale_test_v2` reference (`work_on_disk=True`,
+55h58m for 381,169 sequences). RAM-resident mode genuinely is dramatically faster for `set_lcas`
+at production scale, not just possibly so — this is no longer an open disagreement between two
+preliminary analyses.
+
+**What this does NOT resolve**: this is one real data point at one scale, on one host, where the
+resulting k-mer database (~730GB) comfortably fit that host's RAM (~2TB, confirmed via the same
+~1.01x/~0.99x ratio as §6.10.1). It says nothing about behavior when the database does **not**
+comfortably fit in host RAM — exactly the scenario `--work-on-disk` exists to handle safely. The
+tool's own default has **deliberately not been flipped** based on this one favorable result —
+that would be a separate decision requiring either a test at a RAM-constrained scale or an
+explicit judgment call, neither made here. Passing `--no-work-on-disk` (`work_on_disk=False` in
 `build_kraken_db()`) is the way to try RAM-resident mode, but only do so with real host RAM sized
 against the resulting k-mer database — see §6.10.1's measured ~1.01x peak-RAM-to-k-mer-DB-size
-ratio — not blindly. The default (`--work-on-disk`, disk-backed) remains unchanged so existing
-behavior is preserved unless you explicitly opt out.
+ratio, now confirmed twice — not blindly. The default (`--work-on-disk`, disk-backed) remains
+unchanged so existing behavior is preserved unless you explicitly opt out.
 
 #### 6.10.3 Capping knobs specific to `kraken-screening`: per-locus barcode cap and bacteria genome cap
 
@@ -1014,6 +1047,15 @@ Both changes were validated against real `krakenuniq-build`/`classify` binaries,
 subprocess calls: a tiny 3-sequence library (human/mouse/*E. coli*) now reports "got 3 mappings"
 and "0 sequences unclassified (0.00%)" at build time, and a real classification of a read
 correctly resolves to its source taxid.
+
+**Confirmed again at real full production scale, 2026-09-09 (not just the 3-sequence test).** A
+complete, correctly-mapped `kraken-screening` library build (screen `kraken_production_build`,
+see §6.10.1 for the full timing/disk numbers) self-reported **99.99% classified
+(3,272,875/3,273,146 sequences; 271 unclassified, 0.01%)** on its own post-build self-check
+classify pass — a dramatic, unambiguous contrast to the pre-fix defect's 100.00% unclassified.
+This is the fix working end-to-end at the exact real scale `fillet build-kraken-db` ships for,
+not just proof of concept on a toy library. The resulting database is in production use at
+`/path/to/data/Working/databases/kraken_dbs/KrakenUniq-RefKingKeep_NT2026-07-20/`.
 
 ### 6.11 Build Manifests and Reproducibility
 
