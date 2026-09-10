@@ -705,6 +705,20 @@ def build_kraken_db(
         print("Cleaning build artifacts ...")
     subprocess.run([krakenuniq_build, "--db", str(db_dir), "--clean"], check=True)
 
+    # krakenuniq-build's own --clean does not remove database0.kdb (the
+    # pre-finalization intermediate copy of database.kdb) -- confirmed via a
+    # real production build where it survived as a byte-identical but
+    # separate-inode ~730GB file, inflating post-clean disk footprint to
+    # ~1.9x the final DB size instead of the intended ~1.2x. Remove it
+    # ourselves; safe here since _check_build_classified_sequences() above
+    # already confirmed database.kdb (the finalized file --clean keeps) is
+    # real and correctly built.
+    stale_db0 = db_dir / "database0.kdb"
+    if stale_db0.exists():
+        if verbose:
+            print(f"Removing stale build intermediate: {stale_db0}")
+        stale_db0.unlink()
+
     manifest = build_kraken_manifest(
         db_dir, tier=resolved_tier, nodes_path=nodes_path,
         n_library_sequences=n_seqs, n_dark_taxids=len(dark_taxids),

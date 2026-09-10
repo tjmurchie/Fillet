@@ -177,6 +177,14 @@ All notable changes to Fillet are documented here.
   subprocess calls): a tiny 3-sequence library now reports "0 sequences unclassified (0.00%)" at
   build time, and a real classification of a read correctly resolves to its source taxid. 29
   new/updated tests, full suite 4,396 passed. See `FILLET_MANUAL.md` §6.10.4.
+- **`fillet build-kraken-db`'s `--clean` step left a ~730GB stale intermediate on disk.**
+  `krakenuniq-build --clean` does not remove `database0.kdb` (the pre-finalization copy of
+  `database.kdb`) — confirmed via `stat` on a real production build that it survives as a
+  byte-identical but separate-inode file, inflating post-clean disk footprint to ~1.9x the final
+  DB size instead of the intended ~1.2x. `build_kraken_db()` now removes it itself immediately
+  after `--clean` runs, once the post-build classification sanity check has already confirmed
+  `database.kdb` (the file `--clean` is supposed to keep) is real and correctly built. 2 new
+  tests.
 - **`--nodes` taxonomy staleness now warns at launch time, not just at GUI-open time.** Every
   completed Phase 13 region + LBL-1p-Shg-current silently used a ~1-year-old NCBI taxonomy dump
   because a launch script pointed `--nodes` at a stale path — the mismatch was only ever surfaced

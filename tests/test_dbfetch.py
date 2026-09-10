@@ -456,6 +456,55 @@ class TestBuildKrakenDb:
             )
         assert "--clean" in run_calls[-1]
 
+    def test_removes_stale_database0_kdb_after_clean(self, tmp_path):
+        """Real gap found 2026-09-09 in a production build: krakenuniq-build's
+        own --clean does not remove database0.kdb (the pre-finalization
+        intermediate copy of database.kdb) -- confirmed via `stat` that it
+        survives as a separate-inode ~730GB file, inflating post-clean disk
+        footprint to ~1.9x the final DB size instead of the intended ~1.2x.
+        build_kraken_db() must remove it itself after --clean runs."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        db_dir = tmp_path / "db"
+        db_dir.mkdir()
+        stale_db0 = db_dir / "database0.kdb"
+        stale_db0.write_bytes(b"stale intermediate")
+        (db_dir / "database.kdb").write_bytes(b"finalized")
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
+            build_kraken_db(
+                db_dir, "blastdb", "nodes.dmp", "index.tsv.gz",
+                tier="server", verbose=False,
+            )
+        assert not stale_db0.exists(), "database0.kdb must be removed after --clean"
+        assert (db_dir / "database.kdb").exists(), "finalized database.kdb must survive"
+
+    def test_missing_database0_kdb_is_not_an_error(self, tmp_path):
+        """Older/differently-configured krakenuniq-build runs may not leave a
+        database0.kdb behind at all -- the post-clean removal must be a no-op
+        in that case, not an error."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
+            build_kraken_db(
+                tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
+                tier="server", verbose=False,
+            )
+
     def test_raises_if_krakenuniq_build_not_on_path(self, tmp_path):
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
         with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
