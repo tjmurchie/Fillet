@@ -38,7 +38,10 @@ from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, asdict, replace as _dc_replace
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+if TYPE_CHECKING:
+    from .batch_display import LiveBatchDisplay
 
 log = logging.getLogger(__name__)
 
@@ -2252,10 +2255,47 @@ def select_accessions_by_tier(
     return selected
 
 
+# Matches dbfetch.py's _FORWARD_THROTTLE_SEC cadence (not imported directly --
+# dbfetch.py already imports FROM this module, so importing back would create
+# a cycle; a local constant at the same value keeps the same update rhythm
+# without one).
+_PROGRESS_THROTTLE_SEC = 5.0
+
+_BLASTDBCMD_INFO_SEQ_COUNT_RE = re.compile(r"([\d,]+)\s+sequences", re.IGNORECASE)
+
+
+def _blastdbcmd_total_sequences(
+    blastdbcmd: str, db_name: str, env: Dict[str, str],
+) -> Optional[int]:
+    """Best-effort total sequence count for *db_name* via ``blastdbcmd -info``
+    (near-instant -- reads volume metadata, not the sequences themselves).
+    Returns None on any failure (unparseable output, non-zero exit, missing
+    binary) -- this only feeds a live progress percentage, never anything
+    correctness-critical, so a caller should treat None as "no total known"
+    and fall back to an elapsed-time-only display rather than raising."""
+    try:
+        proc = subprocess.run(
+            [blastdbcmd, "-db", db_name, "-info"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    m = _BLASTDBCMD_INFO_SEQ_COUNT_RE.search(proc.stdout)
+    if not m:
+        return None
+    try:
+        return int(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
 def build_nt_accession_index(
     blast_db_dir: str | Path,
     output_path: Optional[str | Path] = None,
     verbose: bool = True,
+    display: Optional["LiveBatchDisplay"] = None,
 ) -> Path:
     """Build a taxid-keyed accession metadata index from the NT BLAST database.
 
@@ -2278,6 +2318,18 @@ def build_nt_accession_index(
         if not specified.
     verbose:
         Log progress.
+    display:
+        Optional live TUI (:class:`fillet.batch_display.LiveBatchDisplay`)
+        to drive with a real completion percentage as rows stream in --
+        this is the single longest, most silent step in Fillet's NT setup
+        journey (2-4h with no progress signal at all otherwise), so a caller
+        already running a DB-build TUI (``fillet download-nt``/
+        ``build-nt-index``) should pass its display through. Total sequence
+        count for the percentage is fetched via a near-instant
+        ``blastdbcmd -info`` call up front; if that fails for any reason
+        (older BLAST+, unusual DB layout) this silently falls back to
+        elapsed-time-only rather than raising -- a missing progress bar is
+        not worth failing an otherwise-working build over.
 
     Returns
     -------
@@ -2304,8 +2356,14 @@ def build_nt_accession_index(
         log.info("Building NT accession index (this takes ~2–4 hours) …")
         log.info("Running: %s", " ".join(cmd))
 
+    total_seqs = _blastdbcmd_total_sequences(blastdbcmd, "nt", env) if display is not None else None
+    if display is not None:
+        note = f"0 / {total_seqs:,} sequences" if total_seqs else "counting (total unknown)"
+        display.set_db_substage_progress(0.0 if total_seqs else None, note)
+
     tmp_path = output_path.with_suffix(".tmp.gz")
     n_rows = 0
+    last_update = 0.0
     with subprocess.Popen(
         cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, bufsize=1 << 20,
@@ -2315,8 +2373,17 @@ def build_nt_accession_index(
             n_rows += 1
             if verbose and n_rows % 10_000_000 == 0:
                 log.info("  … %d M sequences indexed", n_rows // 1_000_000)
+            if display is not None and total_seqs:
+                now = time.time()
+                if now - last_update >= _PROGRESS_THROTTLE_SEC:
+                    last_update = now
+                    pct = 100.0 * min(n_rows, total_seqs) / total_seqs
+                    display.set_db_substage_progress(pct, f"{n_rows:,} / {total_seqs:,} sequences")
     if proc.returncode not in (0, None):
         raise RuntimeError(f"blastdbcmd failed building index (exit {proc.returncode})")
+    if display is not None:
+        final_note = f"{n_rows:,} / {total_seqs:,} sequences" if total_seqs else f"{n_rows:,} sequences"
+        display.set_db_substage_progress(100.0 if total_seqs else None, final_note)
 
     tmp_path.rename(output_path)
     if verbose:
@@ -2705,6 +2772,7 @@ def _sample_accessions_per_volume(
     rng_seed: Optional[int] = None,
     max_workers: Optional[int] = None,
     verbose: bool = True,
+    display: Optional["LiveBatchDisplay"] = None,
 ) -> Dict[str, List[str]]:
     """Sample *per_volume_samples* accessions from EVERY volume in *volumes*,
     in parallel. Returns ``{volume_name: [accessions]}`` -- a volume that
@@ -2733,6 +2801,8 @@ def _sample_accessions_per_volume(
             "%d volume(s) (%d parallel workers) ...",
             per_volume_samples, len(volumes), max_workers,
         )
+    if display is not None:
+        display.set_db_substage_progress(0.0, f"0 / {len(volumes)} volumes")
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         # Seed each volume's RNG deterministically-but-distinctly from the
         # overall seed (when given) so results are reproducible without every
@@ -2756,6 +2826,10 @@ def _sample_accessions_per_volume(
             n_done += 1
             if verbose and (n_done % 25 == 0 or n_done == len(volumes)):
                 log.info("_sample_accessions_per_volume: %d/%d volumes sampled ...", n_done, len(volumes))
+            if display is not None:
+                display.set_db_substage_progress(
+                    100.0 * n_done / len(volumes), f"{n_done} / {len(volumes)} volumes",
+                )
     return per_volume
 
 
@@ -2957,10 +3031,17 @@ def check_blast_db_integrity(
     per_volume_samples: Optional[int] = None,
     volume_workers: Optional[int] = None,
     max_examples: int = 5,
+    display: Optional["LiveBatchDisplay"] = None,
 ) -> Dict[str, Any]:
     """Sample accessions from a BLAST DB and confirm ``blastdbcmd -entry``
     returns the SAME accession/record it was asked for -- the standalone,
     reusable core of ``fillet check-db``.
+
+    *display*: optional live TUI (:class:`fillet.batch_display.LiveBatchDisplay`)
+    to drive with a live "N / total volumes" readout during per-volume-mode
+    sampling (the only sub-step here slow enough to be worth it -- flat mode
+    is fast and unaffected). Only used when *per_volume_samples* is set;
+    ignored in flat mode.
 
     Detects the confirmed real-world failure mode where a corrupted NCBI NT
     snapshot volume causes ``blastdbcmd`` to silently return a completely
@@ -3058,6 +3139,7 @@ def check_blast_db_integrity(
         per_volume_accs = _sample_accessions_per_volume(
             blast_db_dir, volumes, per_volume_samples, blastdbcmd, env,
             rng_seed=rng_seed, max_workers=volume_workers, verbose=verbose,
+            display=display,
         )
         # Map each sampled accession back to its source volume (accessions
         # are globally unique, so this is unambiguous) for per-volume

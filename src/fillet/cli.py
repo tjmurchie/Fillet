@@ -4829,18 +4829,27 @@ def cmd_check_db(args: argparse.Namespace) -> int:
     the corrupted-NCBI-NT-volume defect this detects.
     """
     from .builddb import check_blast_db_integrity, format_db_healthcheck_report
+    from .batch_display import LiveBatchDisplay
 
-    result = check_blast_db_integrity(
-        args.blast_db_dir,
-        sample_size=args.sample_size,
-        mismatch_threshold=args.mismatch_threshold,
-        accession_index_path=getattr(args, "accession_index_path", None),
-        db_name=getattr(args, "db_name", "nt"),
-        rng_seed=getattr(args, "seed", None),
-        per_volume_samples=getattr(args, "per_volume_samples", None),
-        volume_workers=getattr(args, "volume_workers", None),
-        verbose=True,
-    )
+    display = LiveBatchDisplay(n_samples=1, verbose=True)
+    display.start()
+    display.set_phase(1, 1, "fillet check-db", n_samples=0)
+    try:
+        display.set_db_substage("[1/1] Verifying BLAST DB integrity", total=1)
+        result = check_blast_db_integrity(
+            args.blast_db_dir,
+            sample_size=args.sample_size,
+            mismatch_threshold=args.mismatch_threshold,
+            accession_index_path=getattr(args, "accession_index_path", None),
+            db_name=getattr(args, "db_name", "nt"),
+            rng_seed=getattr(args, "seed", None),
+            per_volume_samples=getattr(args, "per_volume_samples", None),
+            volume_workers=getattr(args, "volume_workers", None),
+            verbose=True,
+            display=display,
+        )
+    finally:
+        display.stop()
     print(format_db_healthcheck_report(result))
     if result.get("error"):
         # Inconclusive (no index, no blastdbcmd, ...) rather than a confirmed
@@ -5557,8 +5566,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "update-taxonomy":
         return cmd_update_taxonomy(args)
     if args.cmd == "build-nt-index":
-        from .builddb import build_nt_accession_index
-        out = build_nt_accession_index(
+        from .dbfetch import build_nt_index_standalone
+        out = build_nt_index_standalone(
             blast_db_dir=args.blast_db_dir,
             output_path=args.output,
             verbose=True,

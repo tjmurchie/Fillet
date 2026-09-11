@@ -17,13 +17,16 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
+from .batch_display import LiveBatchDisplay, _fmt_elapsed, _tui_width
 from .builddb import (
     ARTIFICIAL_SEQUENCES_ROOT_TAXID,
     _bfs_descendants,
@@ -45,6 +48,61 @@ from .manifest import (
 )
 
 log = logging.getLogger("fillet.dbfetch")
+
+
+# ---------------------------------------------------------------------------
+# Shared TUI helpers for the two DB-prep commands
+#
+# Both commands are long-running (minutes to multi-day), typically launched
+# under a stays-open `screen` session per this project's own convention (see
+# feedback_screen_nohup) with stdout tee'd to a log file for later review.
+# LiveBatchDisplay already exists for exactly this shape of job (built for
+# `fillet batch`/`metagenome`'s own DB-build phase) and already opens
+# /dev/tty directly so its live footer renders even when stdout itself is
+# piped through `tee` -- reused here as-is rather than building a second TUI
+# implementation, matching this project's "unify samplers" preference.
+# set_phase(..., n_samples=0) switches the footer into "DB Build" mode: a
+# step counter + live substage label/percentage, instead of the multi-sample
+# batch bars that mode doesn't apply to here.
+# ---------------------------------------------------------------------------
+
+def _print_db_tool_header(title: str, sections: "List[tuple[str, List[tuple[str, str]]]]") -> None:
+    """Print a key-value settings header in the same visual convention as
+    print_batch_header/print_tools_section (batch_display.py) -- section
+    titles, a key column, no per-field ``default``-marking (these commands
+    have no meaningful "non-default" concept the way pipeline settings do).
+    """
+    w = _tui_width()
+    sep_d = "=" * (w - 1)
+    sep_l = "-" * (w - 1)
+    K = 22
+    from . import __version__
+    import time as _time
+    print()
+    print(sep_d)
+    print(f"  {title}  --  Fillet v{__version__}")
+    print(f"  {_time.strftime('%Y-%m-%d  %H:%M:%S')}")
+    print(sep_d)
+    for section_title, kv in sections:
+        print()
+        print(f"  {section_title}")
+        print("  " + sep_l[2:])
+        for k, v in kv:
+            print(f"  {k:<{K}}  {v}")
+    print()
+    print(sep_d)
+    print(flush=True)
+
+
+def _system_resources_line() -> str:
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        return (f"{psutil.cpu_count(logical=True)} logical CPUs  ·  "
+                f"{vm.total / 1e9:.0f} GB RAM total  ·  "
+                f"{vm.available / 1e9:.1f} GB available")
+    except Exception:
+        return "(psutil unavailable)"
 
 
 # ---------------------------------------------------------------------------
@@ -88,51 +146,90 @@ def download_nt(
             "running 'fillet download-nt'."
         )
 
+    total_steps = 2 + (0 if skip_index else 1) + (0 if skip_healthcheck else 1)  # download + manifest, always
+
     if verbose:
-        print(f"Downloading NT BLAST database to {outdir} via update_blastdb.pl ...")
-    proc = subprocess.run(
-        [updater, "--decompress", "nt"],
-        cwd=str(outdir),
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"update_blastdb.pl exited with code {proc.returncode} -- NT "
-            f"download did not complete successfully. Re-run 'fillet "
-            f"download-nt' with the same --outdir to resume; "
-            f"update_blastdb.pl skips volumes it has already verified."
-        )
+        _print_db_tool_header("fillet download-nt", [
+            ("Target", [
+                ("Output directory", str(outdir)),
+                ("update_blastdb.pl", updater),
+            ]),
+            ("Steps", [
+                ("Download NT (update_blastdb.pl)", "always"),
+                ("Build accession index", "skipped" if skip_index else "yes"),
+                ("Integrity healthcheck", "skipped" if skip_healthcheck else "yes"),
+                ("Write build manifest", "always"),
+            ]),
+            ("System", [("Resources", _system_resources_line())]),
+        ])
 
-    accession_index_path: Optional[Path] = None
-    if not skip_index:
+    display = LiveBatchDisplay(n_samples=1, verbose=verbose)
+    display.start()
+    display.set_phase(1, 1, "fillet download-nt", n_samples=0)
+    try:
+        step_n = 1
+        label = f"[{step_n}/{total_steps}] Downloading NT via update_blastdb.pl"
+        display.set_db_substage(label, total=total_steps)
         if verbose:
-            print("Building NT accession index ...")
-        accession_index_path = outdir / "nt_accession_index.tsv.gz"
-        build_nt_accession_index(outdir, output_path=accession_index_path, verbose=verbose)
-
-    healthcheck: Optional[Dict[str, object]] = None
-    if not skip_healthcheck:
-        if verbose:
-            print("Verifying BLAST DB integrity (per-volume sample) ...")
-        healthcheck = check_blast_db_integrity(
-            outdir,
-            per_volume_samples=3,
-            verbose=verbose,
+            print(f"{label} -- this streams update_blastdb.pl's own per-volume "
+                  f"progress directly; no separate progress bar duplicates it.")
+        proc = subprocess.run(
+            [updater, "--decompress", "nt"],
+            cwd=str(outdir),
         )
-        if verbose:
-            print(format_db_healthcheck_report(healthcheck))
-        if not healthcheck.get("passed", True) and not healthcheck.get("error"):
-            log.warning(
-                "NT download completed but the integrity check FAILED -- see "
-                "the report above. Do not build a KrakenUniq or LAST "
-                "reference DB from this snapshot until this is resolved."
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"update_blastdb.pl exited with code {proc.returncode} -- NT "
+                f"download did not complete successfully. Re-run 'fillet "
+                f"download-nt' with the same --outdir to resume; "
+                f"update_blastdb.pl skips volumes it has already verified."
             )
 
-    manifest = build_nt_manifest(
-        outdir, accession_index_path=accession_index_path, healthcheck=healthcheck,
-    )
-    manifest_path = manifest.write(outdir)
-    if verbose:
-        print(f"Build manifest: {manifest.build_id} -> {manifest_path}")
+        accession_index_path: Optional[Path] = None
+        if not skip_index:
+            step_n += 1
+            accession_index_path = outdir / "nt_accession_index.tsv.gz"
+            label = f"[{step_n}/{total_steps}] Building NT accession index"
+            display.set_db_substage(label, watch=[str(accession_index_path)])
+            if verbose:
+                print(label + " ...")
+            build_nt_accession_index(
+                outdir, output_path=accession_index_path, verbose=verbose, display=display,
+            )
+
+        healthcheck: Optional[Dict[str, object]] = None
+        if not skip_healthcheck:
+            step_n += 1
+            label = f"[{step_n}/{total_steps}] Verifying BLAST DB integrity (per-volume sample)"
+            display.set_db_substage(label)
+            if verbose:
+                print(label + " ...")
+            healthcheck = check_blast_db_integrity(
+                outdir,
+                per_volume_samples=3,
+                verbose=verbose,
+                display=display,
+            )
+            if verbose:
+                print(format_db_healthcheck_report(healthcheck))
+            if not healthcheck.get("passed", True) and not healthcheck.get("error"):
+                log.warning(
+                    "NT download completed but the integrity check FAILED -- see "
+                    "the report above. Do not build a KrakenUniq or LAST "
+                    "reference DB from this snapshot until this is resolved."
+                )
+
+        step_n += 1
+        label = f"[{step_n}/{total_steps}] Writing build manifest"
+        display.set_db_substage(label)
+        manifest = build_nt_manifest(
+            outdir, accession_index_path=accession_index_path, healthcheck=healthcheck,
+        )
+        manifest_path = manifest.write(outdir)
+        if verbose:
+            print(f"Build manifest: {manifest.build_id} -> {manifest_path}")
+    finally:
+        display.stop()
 
     return {
         "outdir": outdir,
@@ -141,6 +238,53 @@ def download_nt(
         "manifest": manifest,
         "manifest_path": manifest_path,
     }
+
+
+# ---------------------------------------------------------------------------
+# fillet build-nt-index (standalone): same TUI lifecycle as download_nt/
+# build_kraken_db, for the case a user already has NT downloaded and just
+# wants to (re)build or refresh the accession index on its own -- the actual
+# indexing work is build_nt_accession_index() (builddb.py), which download_nt()
+# also calls internally with its own display already threaded through; this
+# is the standalone entry point's equivalent header+display ownership.
+# ---------------------------------------------------------------------------
+
+def build_nt_index_standalone(
+    blast_db_dir: str | Path,
+    output_path: Optional[str | Path] = None,
+    *,
+    verbose: bool = True,
+) -> Path:
+    """Build the NT accession index with the same live TUI as
+    ``fillet download-nt``/``fillet build-kraken-db`` -- the ``fillet
+    build-nt-index`` CLI command's implementation."""
+    blast_db_dir = Path(blast_db_dir)
+    resolved_output = Path(output_path) if output_path else blast_db_dir / "nt_accession_index.tsv.gz"
+
+    if verbose:
+        _print_db_tool_header("fillet build-nt-index", [
+            ("Target", [
+                ("BLAST DB directory", str(blast_db_dir)),
+                ("Output index", str(resolved_output)),
+            ]),
+            ("System", [("Resources", _system_resources_line())]),
+        ])
+
+    display = LiveBatchDisplay(n_samples=1, verbose=verbose)
+    display.start()
+    display.set_phase(1, 1, "fillet build-nt-index", n_samples=0)
+    try:
+        display.set_db_substage(
+            "[1/1] Building NT accession index", watch=[str(resolved_output)], total=1,
+        )
+        if verbose:
+            print("[1/1] Building NT accession index ...")
+        out = build_nt_accession_index(
+            blast_db_dir, output_path=resolved_output, verbose=verbose, display=display,
+        )
+    finally:
+        display.stop()
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -454,6 +598,170 @@ def _check_build_classified_sequences(db_dir: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# fillet build-kraken-db: live progress parsing for the krakenuniq-build
+# subprocess itself
+#
+# krakenuniq-build (v1.0.4-4) runs a fixed jellyfish -> db_sort -> set_lcas ->
+# self-check-classify -> report sequence internally, as ONE subprocess call --
+# previously run via a plain blocking subprocess.run(cmd) that just inherited
+# stdout, giving zero structured visibility into which of those internal
+# steps was active or how far through it was (a real, repeatedly-hit gap this
+# session -- see the project's own monitoring notes on `set_lcas` being
+# opaque for many hours at a time). Its stdout DOES actually carry real,
+# parseable progress signal for most of that -- jellyfish's own wget-style
+# "NN%" meter, and critically a live "Processed N sequences" counter during
+# set_lcas's own sequence-processing pass (confirmed against a real completed
+# production build's log) -- it was just never captured/parsed, only ever
+# eyeballed live via `screen -X hardcopy`/`tail -c`. This reads the
+# subprocess's stdout live (bytes, not line-buffered -- krakenuniq mixes
+# '\r'-rewritten progress meters with real '\n' lines) and both (a) forwards
+# it to this process's own stdout unchanged, so an attached screen/tee'd log
+# file sees the exact same output a plain subprocess.run(cmd) always would,
+# and (b) parses recognized lines to drive the live TUI's step
+# label/percentage. Two specific line shapes (the jellyfish meter and
+# "Processed N sequences") repeat at very high frequency -- forwarding EVERY
+# occurrence to stdout would flood the log; those two are throttled to at
+# most one forwarded line per _FORWARD_THROTTLE_SEC while every other line is
+# still forwarded immediately and unthrottled. The TUI itself is still
+# updated on every single occurrence regardless of throttling -- only the
+# plain-text passthrough is throttled.
+# ---------------------------------------------------------------------------
+
+_FORWARD_THROTTLE_SEC = 5.0
+
+_KRAKEN_STAGE_PATTERNS = [
+    (re.compile(r"Building taxonomy index"), "krakenuniq-build: building taxonomy index"),
+    (re.compile(r"Creating k-mer set \(step \d+ of \d+\)"), "krakenuniq-build: jellyfish k-mer counting"),
+    (re.compile(r"K-mer set created\."), "krakenuniq-build: jellyfish k-mer counting -- done"),
+    (re.compile(r"Creating taxDB \(step \d+ of \d+\)"), "krakenuniq-build: creating taxonomy DB (taxDB)"),
+    (re.compile(r"db_sort: Getting database into memory"), "krakenuniq-build: db_sort -- loading into memory"),
+    (re.compile(r"db_sort: Sorting \.\.\."), "krakenuniq-build: db_sort -- sorting k-mers"),
+    (re.compile(r"Sorting complete - writing database to disk"),
+     "krakenuniq-build: db_sort -- writing sorted database to disk"),
+    (re.compile(r"K-mer set sorted\."), "krakenuniq-build: db_sort -- done"),
+    (re.compile(r"Building\s+KrakenUniq LCA database \(step \d+ of \d+\)"),
+     "krakenuniq-build: set_lcas -- building LCA database"),
+    (re.compile(r"LCA database created\."), "krakenuniq-build: set_lcas -- done"),
+    (re.compile(r"Getting database\d*\.kdb into memory"),
+     "krakenuniq-build: self-check -- loading database for classification"),
+    (re.compile(r"Creating database summary report"),
+     "krakenuniq-build: writing database.report.tsv"),
+]
+
+_KRAKEN_MAPPING_RE = re.compile(r"Reading sequence ID to taxonomy ID mapping.*?got (\d+) mappings")
+_KRAKEN_PROCESSED_RE = re.compile(r"Processed (\d+) sequences")
+_KRAKEN_CLASSIFIED_RE = re.compile(r"(\d+) sequences classified \(([\d.]+)%\)")
+_KRAKEN_JELLYFISH_PCT_RE = re.compile(r"(\d+)%")
+_KRAKEN_TOTAL_RE = re.compile(r"Database construction complete\.\s*\[Total:\s*(.+?)\]")
+
+
+def _parse_kraken_build_chunk(
+    text: str,
+    state: Dict[str, object],
+    display: "LiveBatchDisplay",
+    n_expected_seqs: int,
+) -> None:
+    """Update *state*/*display* from one '\\r' or '\\n'-delimited chunk of
+    krakenuniq-build's stdout. Mutates *state* in place (keys: "stage",
+    "db_sort_entered" -- whether db_sort's own sorting phase, which has no
+    internal progress signal, has been announced honestly to the display)."""
+    for rx, label in _KRAKEN_STAGE_PATTERNS:
+        if rx.search(text):
+            state["stage"] = label
+            display.set_db_substage_label(label)
+            if "sorting k-mers" in label:
+                # db_sort's actual sort pass has no percentage/count output at
+                # all in krakenuniq-build's own stdout (confirmed against a
+                # real completed build's log) -- clear any stale percentage
+                # from the PRIOR substage rather than leaving it visually
+                # stuck, and do not fabricate one here.
+                display.set_db_substage_progress(None)
+            return  # a stage-transition line is never also a progress line
+    m = _KRAKEN_MAPPING_RE.search(text)
+    if m:
+        state["stage"] = f"krakenuniq-build: set_lcas -- taxonomy mapping loaded ({int(m.group(1)):,} mappings)"
+        display.set_db_substage_label(state["stage"])
+        return
+    m = _KRAKEN_PROCESSED_RE.search(text)
+    if m and n_expected_seqs > 0:
+        n = int(m.group(1))
+        pct = 100.0 * min(n, n_expected_seqs) / n_expected_seqs
+        display.set_db_substage_progress(pct, f"{n:,} / {n_expected_seqs:,} sequences")
+        return
+    m = _KRAKEN_CLASSIFIED_RE.search(text)
+    if m:
+        n, pct = m.group(1), float(m.group(2))
+        display.set_db_substage_label("krakenuniq-build: self-check -- classifying library against its own new DB")
+        display.set_db_substage_progress(pct, f"{int(n):,} sequences")
+        return
+    if "jellyfish k-mer counting" in str(state.get("stage", "")):
+        m = None
+        for m in _KRAKEN_JELLYFISH_PCT_RE.finditer(text):
+            pass  # take the LAST %-match on the line -- jellyfish's meter ends with its own running total %
+        if m:
+            display.set_db_substage_progress(float(m.group(1)))
+
+
+def _run_krakenuniq_build_live(
+    cmd: List[str],
+    display: "LiveBatchDisplay",
+    n_expected_seqs: int,
+    verbose: bool = True,
+) -> int:
+    """Run krakenuniq-build, forwarding its stdout live (throttled for the
+    two highest-frequency progress-line shapes, see module note above) and
+    parsing it to drive *display*'s substage label/percentage. Returns the
+    process's exit code -- callers still do their own returncode check, this
+    never raises on a non-zero exit itself."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    state: Dict[str, object] = {"stage": "krakenuniq-build: starting"}
+    last_forward: Dict[str, float] = {"jellyfish": 0.0, "processed": 0.0}
+    buf = b""
+    assert proc.stdout is not None
+    try:
+        while True:
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                # krakenuniq-build interleaves '\r'-rewritten meters with
+                # ordinary '\n' lines -- split on whichever comes first.
+                idx_n, idx_r = buf.find(b"\n"), buf.find(b"\r")
+                candidates = [i for i in (idx_n, idx_r) if i != -1]
+                if not candidates:
+                    break
+                cut = min(candidates)
+                raw, buf = buf[:cut], buf[cut + 1:]
+                text = raw.decode("utf-8", errors="replace")
+                if not text.strip():
+                    continue
+                _parse_kraken_build_chunk(text, state, display, n_expected_seqs)
+                is_jellyfish_meter = bool(_KRAKEN_JELLYFISH_PCT_RE.search(text)) and "%" in text and (
+                    "......" in text)
+                is_processed = bool(_KRAKEN_PROCESSED_RE.search(text))
+                now = time.time()
+                if is_jellyfish_meter:
+                    if now - last_forward["jellyfish"] < _FORWARD_THROTTLE_SEC:
+                        continue
+                    last_forward["jellyfish"] = now
+                elif is_processed:
+                    if now - last_forward["processed"] < _FORWARD_THROTTLE_SEC:
+                        continue
+                    last_forward["processed"] = now
+                if verbose:
+                    print(text)
+        if buf.strip():
+            text = buf.decode("utf-8", errors="replace")
+            _parse_kraken_build_chunk(text, state, display, n_expected_seqs)
+            if verbose:
+                print(text)
+    finally:
+        proc.stdout.close()
+    return proc.wait()
+
+
+# ---------------------------------------------------------------------------
 # fillet build-kraken-db: orchestration
 # ---------------------------------------------------------------------------
 
@@ -567,168 +875,228 @@ def build_kraken_db(
     library_dir.mkdir(parents=True, exist_ok=True)
     library_fasta = library_dir / "nt_screening.fna"
 
-    if verbose:
-        print(f"Extracting KrakenUniq screening library (ref_mode=kraken-screening) "
-              f"to {library_fasta} ...")
-    # Load the accession index ONCE (a full pass takes ~15min at production
-    # NT scale) and reuse it both to enumerate every taxid and as
-    # extract_sequences_tier_sorted's preloaded_per_taxid -- passing
-    # index_path instead would make the function reload the same ~130M-row
-    # index a second time for no benefit, since the taxid set IS the index's
-    # own full taxid set at this (whole-NT, not per-project-subset) scale.
-    per_taxid = load_nt_accession_index(accession_index_path)
-    all_taxids = set(per_taxid.keys())
-
-    # expand_taxids() (used for per-project LAST reference building) excludes
-    # taxid 81077 "artificial sequences" (cloning vectors, synthetic genes --
-    # never a legitimate ancient-DNA reference) and all its descendants. This
-    # whole-NT extraction doesn't go through expand_taxids() at all (there's
-    # no BFS from a seed set -- every taxid with a real NT record is already
-    # a "seed"), so that exclusion has to be applied explicitly here too, or
-    # ~47K synthetic-construct accessions silently leak into the screening DB.
-    children = load_taxonomy_children(nodes_path)
-    synthetic = _bfs_descendants([ARTIFICIAL_SEQUENCES_ROOT_TAXID], children)
-    n_synthetic_excluded = len(all_taxids & synthetic)
-    all_taxids -= synthetic
-    if verbose and n_synthetic_excluded:
-        print(f"Excluded {n_synthetic_excluded:,} synthetic-construct taxids "
-              f"(taxid {ARTIFICIAL_SEQUENCES_ROOT_TAXID} subtree).")
-
-    taxon_kingdoms = build_taxon_kingdom_map_from_nodes(all_taxids, nodes_path)
-    accession_taxid_map: Dict[str, str] = {}
-    n_seqs, dark_taxids = extract_sequences_tier_sorted(
-        taxids=all_taxids,
-        blast_db_dir=blast_db_dir,
-        output_fasta=library_fasta,
-        ref_mode="kraken-screening",
-        preloaded_per_taxid=per_taxid,
-        taxon_kingdoms=taxon_kingdoms,
-        verbose=verbose,
-        accession_taxid_out=accession_taxid_map,
-    )
-    if verbose:
-        print(f"Screening library: {n_seqs:,} sequences "
-              f"({len(dark_taxids):,} taxids had no qualifying sequence).")
-
-    # krakenuniq-build cannot infer a seqid2taxid.map for a library it didn't
-    # create itself via its own --add-to-library mechanism (that mechanism is
-    # what normally writes the *.map sidecar files build_db.sh auto-discovers
-    # via `find -name '*.map'`) -- without this, set_lcas gets 0 real taxid
-    # mappings and silently completes with every sequence "unclassified".
-    # Confirmed real, not hypothetical: the 2026-09-07 end-to-end validation
-    # build hit exactly this, discovered only because it self-reported
-    # "3,273,146 sequences unclassified (100.00%)" in database.report.tsv --
-    # every KrakenUniq DB build_kraken_db() had ever produced before this fix
-    # carries the same defect. The map's key must exactly match the FASTA
-    # header token blastdbcmd wrote (">%a|taxid:%T", i.e. "ACCESSION|taxid:N"
-    # with no separating space), confirmed against krakenuniq's own error
-    # text ("Didn't find taxonomy ID mapping for sequence ACCESSION|taxid:N").
-    seqid2taxid_path = db_dir / "seqid2taxid.map"
-    with open(seqid2taxid_path, "w") as fh:
-        for accession, taxid in accession_taxid_map.items():
-            fh.write(f"{accession}|taxid:{taxid}\t{taxid}\n")
-    if verbose:
-        print(f"Wrote {len(accession_taxid_map):,} accession->taxid mappings "
-              f"to {seqid2taxid_path}")
-
-    krakenuniq_build = shutil.which("krakenuniq-build")
-    if krakenuniq_build is None:
-        raise RuntimeError(
-            "krakenuniq-build not found in PATH. Install KrakenUniq "
-            "(https://github.com/fbreitwieser/krakenuniq) before running "
-            "'fillet build-kraken-db'."
-        )
-
-    # krakenuniq-build's own build_db.sh (v1.0.4-4) references $JELLYFISH_BIN
-    # unguarded under `set -u` -- when --jellyfish-bin is never passed at all,
-    # the variable is never declared, so the script's own "default to plain
-    # 'jellyfish' if empty" fallback line crashes with "unbound variable"
-    # instead of reaching it. This is real, not hypothetical: this exact
-    # unbound-variable crash is what a real end-to-end validation run hit
-    # 2026-09-07 (see project_krakenuniq_screening_reduction_and_dbtools_
-    # 2026-09-03 memory) -- build_kraken_db() had never actually been run for
-    # real before that, only unit-tested with mocked subprocess calls, so
-    # this bug went uncaught since the function was first written. Must be
-    # resolved via shutil.which() the same way krakenuniq_build itself is,
-    # not left to krakenuniq-build's own broken fallback.
-    jellyfish_bin = shutil.which("jellyfish")
-    if jellyfish_bin is None:
-        raise RuntimeError(
-            "jellyfish (Jellyfish 1, required by krakenuniq-build) not found "
-            "in PATH. Install it before running 'fillet build-kraken-db'."
-        )
-
-    hash_size = compute_jellyfish_hash_size()
     n_threads = threads or max(1, int(os.cpu_count() * 0.8))  # 80%-of-CPU default, matching Fillet convention elsewhere
+    n_top_steps = 6  # extract, seqid2taxid.map, krakenuniq-build, functional check, clean, manifest
 
     if verbose:
-        print(f"Running krakenuniq-build (tier={resolved_tier.name}, "
-              f"max_db_size={resolved_tier.max_db_size_gb or 'unlimited'}GB, "
-              f"threads={n_threads}) ...")
-    # Deliberately NOT passing --taxids-for-genomes/--taxids-for-sequences:
-    # despite the names, these don't mean "read taxid from header" -- per
-    # krakenuniq-build --help they assign brand-new synthetic per-genome/
-    # per-sequence taxids (starting at 1 billion) LAYERED ON TOP of an
-    # existing real seqid2taxid.map, for finer-than-species resolution. A
-    # coarse screening DB (candidate narrowing only, RefKing does the real
-    # reference selection afterward) has no use for that resolution, and
-    # passing them compounded the empty-map bug above: with no real map to
-    # build on, krakenuniq-build immediately hit "No ID mappings present!!"
-    # for every sequence rather than falling back to the real per-taxid
-    # mapping our seqid2taxid.map now provides directly.
-    cmd = [
-        krakenuniq_build, "--db", str(db_dir), "--build",
-        "--threads", str(n_threads), "--kmer-len", "31",
-        "--jellyfish-hash-size", str(hash_size),
-        "--jellyfish-bin", jellyfish_bin,
-    ]
-    if work_on_disk:
-        cmd.append("--work-on-disk")
-    if resolved_tier.max_db_size_gb > 0:
-        cmd += ["--max-db-size", str(resolved_tier.max_db_size_gb)]
-    proc = subprocess.run(cmd)
-    if proc.returncode != 0:
-        raise RuntimeError(f"krakenuniq-build exited with code {proc.returncode}")
+        _print_db_tool_header("fillet build-kraken-db", [
+            ("Target", [
+                ("Build directory", str(db_dir)),
+                ("BLAST DB source", str(blast_db_dir)),
+                ("NT snapshot date", nt_snapshot_date or "(unresolved -- using build date)"),
+                ("Taxonomy nodes", str(nodes_path)),
+            ]),
+            ("Build tier", [
+                ("Tier", resolved_tier.name),
+                ("max-db-size", f"{resolved_tier.max_db_size_gb}GB" if resolved_tier.max_db_size_gb
+                    else "unlimited (no shrink)"),
+                ("Estimated disk needed", f"{resolved_tier.est_disk_gb:,}GB"),
+                ("work_on_disk", "yes (--work-on-disk, disk-backed)" if work_on_disk
+                    else "no (RAM-resident -M mode)"),
+                ("Threads", str(n_threads)),
+            ]),
+            ("System", [("Resources", _system_resources_line())]),
+        ])
 
-    # Real functional check, not just rc=0 (see project_v1_roadmap_2026-08-12
-    # memory -- this exact gap is what let the empty-seqid2taxid.map bug ship
-    # unnoticed through a full 15h build). krakenuniq-build's own
-    # database.report.tsv always includes an "unclassified" row (taxID 0) --
-    # a correctly-mapped library should have this near 0%; a handful of
-    # accessions blastdbcmd itself couldn't resolve a taxid for (confirmed
-    # real, ~0.0002% of a real full-NT-scope library) is expected, so this
-    # only fails loud on a gross, bug-scale failure, not a fussy 0%
-    # requirement.
-    _check_build_classified_sequences(db_dir)
-
-    if verbose:
-        print("Cleaning build artifacts ...")
-    subprocess.run([krakenuniq_build, "--db", str(db_dir), "--clean"], check=True)
-
-    # krakenuniq-build's own --clean does not remove database0.kdb (the
-    # pre-finalization intermediate copy of database.kdb) -- confirmed via a
-    # real production build where it survived as a byte-identical but
-    # separate-inode ~730GB file, inflating post-clean disk footprint to
-    # ~1.9x the final DB size instead of the intended ~1.2x. Remove it
-    # ourselves; safe here since _check_build_classified_sequences() above
-    # already confirmed database.kdb (the finalized file --clean keeps) is
-    # real and correctly built.
-    stale_db0 = db_dir / "database0.kdb"
-    if stale_db0.exists():
+    display = LiveBatchDisplay(n_samples=1, verbose=verbose)
+    display.start()
+    display.set_phase(1, 1, "fillet build-kraken-db", n_samples=0)
+    try:
+        step_n = 1
+        label = f"[{step_n}/{n_top_steps}] Extracting screening library (blastdbcmd)"
+        display.set_db_substage(label, watch=[str(library_fasta)], total=n_top_steps)
         if verbose:
-            print(f"Removing stale build intermediate: {stale_db0}")
-        stale_db0.unlink()
+            print(f"{label} to {library_fasta} ...")
+        # Load the accession index ONCE (a full pass takes ~15min at
+        # production NT scale) and reuse it both to enumerate every taxid and
+        # as extract_sequences_tier_sorted's preloaded_per_taxid -- passing
+        # index_path instead would make the function reload the same
+        # ~130M-row index a second time for no benefit, since the taxid set
+        # IS the index's own full taxid set at this (whole-NT, not
+        # per-project-subset) scale.
+        per_taxid = load_nt_accession_index(accession_index_path)
+        all_taxids = set(per_taxid.keys())
 
-    manifest = build_kraken_manifest(
-        db_dir, tier=resolved_tier, nodes_path=nodes_path,
-        n_library_sequences=n_seqs, n_dark_taxids=len(dark_taxids),
-        n_synthetic_excluded=n_synthetic_excluded,
-        hash_size=hash_size, threads=n_threads,
-        work_on_disk=work_on_disk, nt_snapshot_date=nt_snapshot_date,
-    )
-    manifest_path = manifest.write(db_dir)
-    if verbose:
-        print(f"Build manifest: {manifest.build_id} -> {manifest_path}")
+        # expand_taxids() (used for per-project LAST reference building)
+        # excludes taxid 81077 "artificial sequences" (cloning vectors,
+        # synthetic genes -- never a legitimate ancient-DNA reference) and
+        # all its descendants. This whole-NT extraction doesn't go through
+        # expand_taxids() at all (there's no BFS from a seed set -- every
+        # taxid with a real NT record is already a "seed"), so that
+        # exclusion has to be applied explicitly here too, or ~47K
+        # synthetic-construct accessions silently leak into the screening DB.
+        children = load_taxonomy_children(nodes_path)
+        synthetic = _bfs_descendants([ARTIFICIAL_SEQUENCES_ROOT_TAXID], children)
+        n_synthetic_excluded = len(all_taxids & synthetic)
+        all_taxids -= synthetic
+        if verbose and n_synthetic_excluded:
+            print(f"Excluded {n_synthetic_excluded:,} synthetic-construct taxids "
+                  f"(taxid {ARTIFICIAL_SEQUENCES_ROOT_TAXID} subtree).")
+
+        taxon_kingdoms = build_taxon_kingdom_map_from_nodes(all_taxids, nodes_path)
+        accession_taxid_map: Dict[str, str] = {}
+        n_seqs, dark_taxids = extract_sequences_tier_sorted(
+            taxids=all_taxids,
+            blast_db_dir=blast_db_dir,
+            output_fasta=library_fasta,
+            ref_mode="kraken-screening",
+            preloaded_per_taxid=per_taxid,
+            taxon_kingdoms=taxon_kingdoms,
+            verbose=verbose,
+            accession_taxid_out=accession_taxid_map,
+        )
+        if verbose:
+            print(f"Screening library: {n_seqs:,} sequences "
+                  f"({len(dark_taxids):,} taxids had no qualifying sequence).")
+
+        # krakenuniq-build cannot infer a seqid2taxid.map for a library it
+        # didn't create itself via its own --add-to-library mechanism (that
+        # mechanism is what normally writes the *.map sidecar files
+        # build_db.sh auto-discovers via `find -name '*.map'`) -- without
+        # this, set_lcas gets 0 real taxid mappings and silently completes
+        # with every sequence "unclassified". Confirmed real, not
+        # hypothetical: the 2026-09-07 end-to-end validation build hit
+        # exactly this, discovered only because it self-reported
+        # "3,273,146 sequences unclassified (100.00%)" in
+        # database.report.tsv -- every KrakenUniq DB build_kraken_db() had
+        # ever produced before this fix carries the same defect. The map's
+        # key must exactly match the FASTA header token blastdbcmd wrote
+        # (">%a|taxid:%T", i.e. "ACCESSION|taxid:N" with no separating
+        # space), confirmed against krakenuniq's own error text ("Didn't
+        # find taxonomy ID mapping for sequence ACCESSION|taxid:N").
+        step_n += 1
+        seqid2taxid_path = db_dir / "seqid2taxid.map"
+        label = f"[{step_n}/{n_top_steps}] Writing seqid2taxid.map"
+        display.set_db_substage(label, watch=[str(seqid2taxid_path)])
+        if verbose:
+            print(label + " ...")
+        with open(seqid2taxid_path, "w") as fh:
+            for accession, taxid in accession_taxid_map.items():
+                fh.write(f"{accession}|taxid:{taxid}\t{taxid}\n")
+        if verbose:
+            print(f"Wrote {len(accession_taxid_map):,} accession->taxid mappings "
+                  f"to {seqid2taxid_path}")
+
+        krakenuniq_build = shutil.which("krakenuniq-build")
+        if krakenuniq_build is None:
+            raise RuntimeError(
+                "krakenuniq-build not found in PATH. Install KrakenUniq "
+                "(https://github.com/fbreitwieser/krakenuniq) before running "
+                "'fillet build-kraken-db'."
+            )
+
+        # krakenuniq-build's own build_db.sh (v1.0.4-4) references
+        # $JELLYFISH_BIN unguarded under `set -u` -- when --jellyfish-bin is
+        # never passed at all, the variable is never declared, so the
+        # script's own "default to plain 'jellyfish' if empty" fallback line
+        # crashes with "unbound variable" instead of reaching it. This is
+        # real, not hypothetical: this exact unbound-variable crash is what a
+        # real end-to-end validation run hit 2026-09-07 (see
+        # project_krakenuniq_screening_reduction_and_dbtools_2026-09-03
+        # memory) -- build_kraken_db() had never actually been run for real
+        # before that, only unit-tested with mocked subprocess calls, so this
+        # bug went uncaught since the function was first written. Must be
+        # resolved via shutil.which() the same way krakenuniq_build itself
+        # is, not left to krakenuniq-build's own broken fallback.
+        jellyfish_bin = shutil.which("jellyfish")
+        if jellyfish_bin is None:
+            raise RuntimeError(
+                "jellyfish (Jellyfish 1, required by krakenuniq-build) not found "
+                "in PATH. Install it before running 'fillet build-kraken-db'."
+            )
+
+        hash_size = compute_jellyfish_hash_size()
+
+        step_n += 1
+        label = f"[{step_n}/{n_top_steps}] Running krakenuniq-build"
+        display.set_db_substage(label, watch=[
+            str(db_dir / "database.jdb"), str(db_dir / "database0.kdb"), str(db_dir / "database.kdb"),
+        ])
+        if verbose:
+            print(f"{label} (tier={resolved_tier.name}, "
+                  f"max_db_size={resolved_tier.max_db_size_gb or 'unlimited'}GB, "
+                  f"threads={n_threads}) -- internal stage/progress parsed live below "
+                  f"(jellyfish/db_sort/set_lcas/self-check), each high-frequency progress "
+                  f"line throttled to one forwarded print per {_FORWARD_THROTTLE_SEC:.0f}s; "
+                  f"the live TUI footer updates on every occurrence regardless.")
+        # Deliberately NOT passing --taxids-for-genomes/--taxids-for-sequences:
+        # despite the names, these don't mean "read taxid from header" -- per
+        # krakenuniq-build --help they assign brand-new synthetic per-genome/
+        # per-sequence taxids (starting at 1 billion) LAYERED ON TOP of an
+        # existing real seqid2taxid.map, for finer-than-species resolution. A
+        # coarse screening DB (candidate narrowing only, RefKing does the real
+        # reference selection afterward) has no use for that resolution, and
+        # passing them compounded the empty-map bug above: with no real map to
+        # build on, krakenuniq-build immediately hit "No ID mappings present!!"
+        # for every sequence rather than falling back to the real per-taxid
+        # mapping our seqid2taxid.map now provides directly.
+        cmd = [
+            krakenuniq_build, "--db", str(db_dir), "--build",
+            "--threads", str(n_threads), "--kmer-len", "31",
+            "--jellyfish-hash-size", str(hash_size),
+            "--jellyfish-bin", jellyfish_bin,
+        ]
+        if work_on_disk:
+            cmd.append("--work-on-disk")
+        if resolved_tier.max_db_size_gb > 0:
+            cmd += ["--max-db-size", str(resolved_tier.max_db_size_gb)]
+        returncode = _run_krakenuniq_build_live(cmd, display, n_seqs, verbose=verbose)
+        if returncode != 0:
+            raise RuntimeError(f"krakenuniq-build exited with code {returncode}")
+
+        # Real functional check, not just rc=0 (see
+        # project_v1_roadmap_2026-08-12 memory -- this exact gap is what let
+        # the empty-seqid2taxid.map bug ship unnoticed through a full 15h
+        # build). krakenuniq-build's own database.report.tsv always includes
+        # an "unclassified" row (taxID 0) -- a correctly-mapped library
+        # should have this near 0%; a handful of accessions blastdbcmd itself
+        # couldn't resolve a taxid for (confirmed real, ~0.0002% of a real
+        # full-NT-scope library) is expected, so this only fails loud on a
+        # gross, bug-scale failure, not a fussy 0% requirement.
+        step_n += 1
+        label = f"[{step_n}/{n_top_steps}] Verifying build classified successfully"
+        display.set_db_substage(label)
+        if verbose:
+            print(label + " ...")
+        _check_build_classified_sequences(db_dir)
+
+        step_n += 1
+        label = f"[{step_n}/{n_top_steps}] Cleaning build artifacts (--clean)"
+        display.set_db_substage(label)
+        if verbose:
+            print(label + " ...")
+        subprocess.run([krakenuniq_build, "--db", str(db_dir), "--clean"], check=True)
+
+        # krakenuniq-build's own --clean does not remove database0.kdb (the
+        # pre-finalization intermediate copy of database.kdb) -- confirmed
+        # via a real production build where it survived as a byte-identical
+        # but separate-inode ~730GB file, inflating post-clean disk footprint
+        # to ~1.9x the final DB size instead of the intended ~1.2x. Remove it
+        # ourselves; safe here since _check_build_classified_sequences()
+        # above already confirmed database.kdb (the finalized file --clean
+        # keeps) is real and correctly built.
+        stale_db0 = db_dir / "database0.kdb"
+        if stale_db0.exists():
+            display.set_db_substage_label(label + "  ·  removing stale database0.kdb")
+            if verbose:
+                print(f"Removing stale build intermediate: {stale_db0}")
+            stale_db0.unlink()
+
+        step_n += 1
+        label = f"[{step_n}/{n_top_steps}] Writing build manifest"
+        display.set_db_substage(label)
+        manifest = build_kraken_manifest(
+            db_dir, tier=resolved_tier, nodes_path=nodes_path,
+            n_library_sequences=n_seqs, n_dark_taxids=len(dark_taxids),
+            n_synthetic_excluded=n_synthetic_excluded,
+            hash_size=hash_size, threads=n_threads,
+            work_on_disk=work_on_disk, nt_snapshot_date=nt_snapshot_date,
+        )
+        manifest_path = manifest.write(db_dir)
+        if verbose:
+            print(f"Build manifest: {manifest.build_id} -> {manifest_path}")
+    finally:
+        display.stop()
 
     return {
         "db_dir": db_dir,

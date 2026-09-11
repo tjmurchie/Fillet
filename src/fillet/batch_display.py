@@ -3206,6 +3206,15 @@ class LiveBatchDisplay:
         self._db_rate_t: float = 0.0         # wall-clock at last rate sample
         self._db_rate_bytes: int = 0         # watched bytes at last rate sample
         self._db_rate_bps: float = 0.0       # smoothed bytes/sec
+        # Externally-computed substage progress (see set_db_substage_progress) --
+        # for substeps with a real completion fraction that ISN'T file-size-based
+        # (e.g. "Processed N/M sequences" parsed live from a subprocess's own
+        # stdout), as an alternative/addition to the _db_watch byte-rate readout
+        # above. None means "no percentage available for this substage" -- shown
+        # as elapsed-time-only rather than a fabricated bar (see set_db_substage_
+        # progress's own docstring).
+        self._db_substage_pct: Optional[float] = None
+        self._db_substage_note: str = ""
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -3317,6 +3326,8 @@ class LiveBatchDisplay:
             self._db_steps_total = 3
             self._db_watch = []
             self._db_rate_bps = 0.0
+            self._db_substage_pct = None
+            self._db_substage_note = ""
             self._anim_frame = 0
             self._active_idx = 0
             if self._is_tty:
@@ -3360,6 +3371,45 @@ class LiveBatchDisplay:
             self._db_rate_t = time.time()
             self._db_rate_bytes = self._db_watched_bytes()
             self._db_rate_bps = 0.0
+            # A new substage starts with no externally-computed percentage yet --
+            # the previous substage's own % must not visually carry over onto this
+            # one's (different) unit of work.
+            self._db_substage_pct = None
+            self._db_substage_note = ""
+            if self._is_tty:
+                self._draw_footer()
+
+    def set_db_substage_label(self, label: str) -> None:
+        """Update the CURRENT substage's display label only, without advancing
+        the step counter or resetting its watch-list/percentage -- for
+        finer-grained text updates within one already-counted top-level step
+        (see set_db_substage, which both advances the counter and resets
+        watch/percentage; this is for sub-transitions the caller doesn't want
+        counted as separate top-level steps, e.g. krakenuniq-build's own
+        internal jellyfish/db_sort/set_lcas phases inside the single "run
+        krakenuniq-build" step)."""
+        with self._lock:
+            self._db_substage = label
+            if self._is_tty:
+                self._draw_footer()
+
+    def set_db_substage_progress(self, pct: Optional[float], note: str = "") -> None:
+        """Report a real completion fraction for the CURRENT DB-build substage,
+        parsed by the caller from a subprocess's own progress output (e.g.
+        krakenuniq-build's "Processed N sequences" or jellyfish's "NN%" meter) --
+        for substeps whose progress isn't file-size-based, as an alternative to
+        set_db_substage's *watch* mechanism.
+
+        *pct*: 0-100, or None to explicitly clear back to "no percentage
+        available" (e.g. a step like db_sort's actual sort pass that genuinely
+        has no internal progress signal to parse -- callers should pass None,
+        or simply never call this for that substage, rather than fabricating a
+        number). *note*: short human-readable detail shown alongside the
+        percentage (e.g. "3,263,512 / 3,273,146 sequences").
+        """
+        with self._lock:
+            self._db_substage_pct = None if pct is None else max(0.0, min(100.0, pct))
+            self._db_substage_note = note
             if self._is_tty:
                 self._draw_footer()
 
@@ -4098,6 +4148,9 @@ class LiveBatchDisplay:
                 gb = self._db_watched_bytes() / (1024 ** 3)
                 rate = self._db_rate_bps / 1e6
                 prog = f"  ·  {gb:.1f} GB" + (f" @ {rate:.0f} MB/s" if rate >= 1.0 else "")
+            if self._db_substage_pct is not None:
+                note = f"  ({self._db_substage_note})" if self._db_substage_note else ""
+                prog += f"  ·  {self._db_substage_pct:.0f}%{note}"
             g_line = (
                 f"  {'DB Build':<7}[{db_bar}]  step {db_steps}/{db_total}{prog}"
                 f"  ·  {_fmt_elapsed(g_elapsed)}"

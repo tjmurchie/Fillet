@@ -18,12 +18,32 @@ from fillet.dbfetch import (
     KrakenBuildMappingFailedError,
     _KRAKEN_BUILD_TIERS,
     _check_build_classified_sequences,
+    _parse_kraken_build_chunk,
+    _run_krakenuniq_build_live,
     compute_jellyfish_hash_size,
     resolve_kraken_build_tier,
     check_disk_space,
     download_nt,
     build_kraken_db,
 )
+
+
+def _make_fake_build_live(calls, returncode=0, on_call=None):
+    """Test stand-in for _run_krakenuniq_build_live: records the cmd it was
+    called with instead of actually invoking krakenuniq-build via a real
+    subprocess, matching the real function's (cmd, display, n_expected_seqs,
+    verbose) call signature. build_kraken_db()'s own tests patch this rather
+    than fillet.dbfetch.subprocess.run for the --build step specifically,
+    since that step now goes through subprocess.Popen (for live progress
+    parsing) inside _run_krakenuniq_build_live, not a plain subprocess.run
+    call in dbfetch.py's own namespace -- the --clean/update_blastdb.pl/
+    blastdbcmd-info calls are unaffected and still go through subprocess.run."""
+    def _fake(cmd, display, n_expected_seqs, verbose=True):
+        calls.append(cmd)
+        if on_call is not None:
+            on_call(cmd)
+        return returncode
+    return _fake
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +187,7 @@ class TestBuildKrakenDb:
         # must never reach extract_sequences_tier_sorted's taxid set.
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
         fake_children = {"81077": ["999"]}
+        build_calls = []
         with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
              patch("fillet.dbfetch.load_nt_accession_index",
                    return_value={"1234": [], "999": []}), \
@@ -176,6 +197,7 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
              patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
             build_kraken_db(
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
@@ -187,6 +209,7 @@ class TestBuildKrakenDb:
 
     def test_uses_kraken_screening_ref_mode(self, tmp_path):
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        build_calls = []
         with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
              patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
              patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
@@ -195,6 +218,7 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
              patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
             build_kraken_db(
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
@@ -206,11 +230,7 @@ class TestBuildKrakenDb:
         """work_on_disk defaults to True, matching the original (unconditional)
         behavior before the parameter existed."""
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
-        run_calls = []
-
-        def fake_run(cmd, **kw):
-            run_calls.append(cmd)
-            return MagicMock(returncode=0)
+        build_calls = []
 
         with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
              patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
@@ -220,12 +240,13 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
-             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
             build_kraken_db(
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
                 tier="hpc", verbose=False,
             )
-        build_cmd = next(c for c in run_calls if "--build" in c)
+        build_cmd = build_calls[0]
         assert "--work-on-disk" in build_cmd
         assert "--max-db-size" not in build_cmd  # hpc tier = 0 = no shrink
 
@@ -238,11 +259,7 @@ class TestBuildKrakenDb:
         own "default to plain 'jellyfish'" fallback line. Must always be
         resolved via shutil.which() and passed explicitly."""
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
-        run_calls = []
-
-        def fake_run(cmd, **kw):
-            run_calls.append(cmd)
-            return MagicMock(returncode=0)
+        build_calls = []
 
         def fake_which(name):
             return {"krakenuniq-build": "/usr/bin/krakenuniq-build",
@@ -256,12 +273,13 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", side_effect=fake_which), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
-             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
             build_kraken_db(
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
                 tier="hpc", verbose=False,
             )
-        build_cmd = run_calls[0]
+        build_cmd = build_calls[0]
         assert "--jellyfish-bin" in build_cmd
         assert build_cmd[build_cmd.index("--jellyfish-bin") + 1] == "/usr/bin/jellyfish"
 
@@ -292,6 +310,7 @@ class TestBuildKrakenDb:
         went in, without a user having to hand-craft this themselves."""
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
         info_result = MagicMock(returncode=0, stdout="Date: Jul 20, 2026  7:46 PM\n")
+        build_calls = []
 
         def fake_run(cmd, **kw):
             return info_result if "-info" in cmd else MagicMock(returncode=0)
@@ -304,6 +323,7 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest") as mock_manifest, \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
              patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
             mock_manifest.return_value = MagicMock()
             build_kraken_db(
@@ -317,6 +337,7 @@ class TestBuildKrakenDb:
     def test_auto_name_db_dir_with_prefix_and_suffix(self, tmp_path):
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
         info_result = MagicMock(returncode=0, stdout="Date: Jul 20, 2026  7:46 PM\n")
+        build_calls = []
 
         def fake_run(cmd, **kw):
             return info_result if "-info" in cmd else MagicMock(returncode=0)
@@ -329,6 +350,7 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
              patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
             build_kraken_db(
                 tmp_path, "blastdb/2026-07-27", "nodes.dmp", "index.tsv.gz",
@@ -354,6 +376,7 @@ class TestBuildKrakenDb:
         """Default behavior (auto_name_db_dir=False) must be completely
         unchanged -- db_dir is used exactly as given."""
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        build_calls = []
 
         def fake_which(name):
             return {"krakenuniq-build": "/usr/bin/krakenuniq-build",
@@ -370,6 +393,7 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", side_effect=fake_which), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
              patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
             build_kraken_db(
                 tmp_path / "my-exact-dir", "blastdb", "nodes.dmp", "index.tsv.gz",
@@ -385,11 +409,7 @@ class TestBuildKrakenDb:
         project_krakenuniq_screening_reduction_and_dbtools_2026-09-03 memory);
         not yet the default, opt-in only."""
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
-        run_calls = []
-
-        def fake_run(cmd, **kw):
-            run_calls.append(cmd)
-            return MagicMock(returncode=0)
+        build_calls = []
 
         with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
              patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
@@ -399,21 +419,18 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
-             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
             build_kraken_db(
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
                 tier="hpc", work_on_disk=False, verbose=False,
             )
-        build_cmd = run_calls[0]
+        build_cmd = build_calls[0]
         assert "--work-on-disk" not in build_cmd
 
     def test_max_db_size_passed_for_shrinking_tier(self, tmp_path):
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
-        run_calls = []
-
-        def fake_run(cmd, **kw):
-            run_calls.append(cmd)
-            return MagicMock(returncode=0)
+        build_calls = []
 
         with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
              patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
@@ -423,12 +440,13 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
-             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
             build_kraken_db(
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
                 tier="workstation", verbose=False,
             )
-        build_cmd = next(c for c in run_calls if "--build" in c)
+        build_cmd = build_calls[0]
         assert "--max-db-size" in build_cmd
         idx = build_cmd.index("--max-db-size")
         assert build_cmd[idx + 1] == str(_KRAKEN_BUILD_TIERS["workstation"].max_db_size_gb)
@@ -436,6 +454,7 @@ class TestBuildKrakenDb:
     def test_clean_runs_after_build(self, tmp_path):
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
         run_calls = []
+        build_calls = []
 
         def fake_run(cmd, **kw):
             run_calls.append(cmd)
@@ -449,11 +468,15 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
              patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
             build_kraken_db(
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
                 tier="server", verbose=False,
             )
+        # The build step itself no longer goes through subprocess.run (see
+        # _run_krakenuniq_build_live, mocked above) -- run_calls now only
+        # ever contains the --clean call.
         assert "--clean" in run_calls[-1]
 
     def test_removes_stale_database0_kdb_after_clean(self, tmp_path):
@@ -470,6 +493,7 @@ class TestBuildKrakenDb:
         stale_db0.write_bytes(b"stale intermediate")
         (db_dir / "database.kdb").write_bytes(b"finalized")
 
+        build_calls = []
         with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
              patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
              patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
@@ -478,6 +502,7 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
              patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
             build_kraken_db(
                 db_dir, "blastdb", "nodes.dmp", "index.tsv.gz",
@@ -491,6 +516,7 @@ class TestBuildKrakenDb:
         database0.kdb behind at all -- the post-clean removal must be a no-op
         in that case, not an error."""
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        build_calls = []
         with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
              patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
              patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
@@ -499,6 +525,7 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
              patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
             build_kraken_db(
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
@@ -529,6 +556,7 @@ class TestBuildKrakenDb:
         -- confirmed against krakenuniq's own error text ("Didn't find
         taxonomy ID mapping for sequence ACCESSION|taxid:N")."""
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        build_calls = []
 
         def fake_extract(*a, accession_taxid_out=None, **kw):
             if accession_taxid_out is not None:
@@ -544,6 +572,7 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
              patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
             build_kraken_db(
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
@@ -566,11 +595,7 @@ class TestBuildKrakenDb:
         present!!" immediately). A screening DB has no use for this
         finer-than-species resolution, so these must not be passed."""
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
-        run_calls = []
-
-        def fake_run(cmd, **kw):
-            run_calls.append(cmd)
-            return MagicMock(returncode=0)
+        build_calls = []
 
         with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
              patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
@@ -580,12 +605,13 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
-             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
             build_kraken_db(
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
                 tier="hpc", verbose=False,
             )
-        build_cmd = next(c for c in run_calls if "--build" in c)
+        build_cmd = build_calls[0]
         assert "--taxids-for-genomes" not in build_cmd
         assert "--taxids-for-sequences" not in build_cmd
 
@@ -601,14 +627,16 @@ class TestBuildKrakenDb:
 
         def fake_run(cmd, **kw):
             run_calls.append(cmd)
-            if "--build" in cmd:
-                db_dir = Path(cmd[cmd.index("--db") + 1])
-                (db_dir / "database.report.tsv").write_text(
-                    "# KrakenUniq v1.0.4\n"
-                    "%\treads\ttaxReads\tkmers\tdup\tcov\ttaxID\trank\ttaxName\n"
-                    "100\t100\t100\t1000\t1.0\t0.5\t0\tno rank\tunclassified\n"
-                )
             return MagicMock(returncode=0)
+
+        def fake_build_live(cmd, display, n_expected_seqs, verbose=True):
+            db_dir = Path(cmd[cmd.index("--db") + 1])
+            (db_dir / "database.report.tsv").write_text(
+                "# KrakenUniq v1.0.4\n"
+                "%\treads\ttaxReads\tkmers\tdup\tcov\ttaxID\trank\ttaxName\n"
+                "100\t100\t100\t1000\t1.0\t0.5\t0\tno rank\tunclassified\n"
+            )
+            return 0
 
         with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
              patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
@@ -618,6 +646,7 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
              patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=fake_build_live), \
              patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
             with pytest.raises(KrakenBuildMappingFailedError, match="unclassified"):
                 build_kraken_db(
@@ -682,3 +711,153 @@ class TestCheckBuildClassifiedSequences:
     def test_boundary_at_threshold_does_not_raise(self, tmp_path):
         self._write_report(tmp_path, unclassified_reads=1, total_reads=100)  # 1% == threshold
         _check_build_classified_sequences(tmp_path)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# krakenuniq-build live progress parsing (_parse_kraken_build_chunk /
+# _run_krakenuniq_build_live) -- added so fillet build-kraken-db shows a real
+# live stage/percentage for krakenuniq-build's own internal steps instead of
+# being a multi-hour opaque single subprocess.run() call. krakenuniq-build's
+# stdout DOES carry real, parseable progress (jellyfish's own "NN%" meter,
+# and critically "Processed N sequences" during set_lcas) -- confirmed
+# against a real completed production build's log this session, just never
+# previously captured/parsed.
+# ---------------------------------------------------------------------------
+
+class _FakeDisplay:
+    """Records set_db_substage_label/set_db_substage_progress calls without
+    any real LiveBatchDisplay machinery (no TTY/threading) -- for focused
+    unit tests of the pure-function parser."""
+
+    def __init__(self):
+        self.labels = []
+        self.progress = []  # (pct, note) tuples
+
+    def set_db_substage_label(self, label):
+        self.labels.append(label)
+
+    def set_db_substage_progress(self, pct, note=""):
+        self.progress.append((pct, note))
+
+
+class TestParseKrakenBuildChunk:
+    def test_jellyfish_stage_transition_sets_label(self):
+        display = _FakeDisplay()
+        state = {"stage": "krakenuniq-build: starting"}
+        _parse_kraken_build_chunk("Creating k-mer set (step 1 of 6)...", state, display, 1000)
+        assert "jellyfish" in display.labels[-1]
+        assert "jellyfish" in state["stage"]
+
+    def test_jellyfish_percent_only_parsed_during_jellyfish_stage(self):
+        display = _FakeDisplay()
+        state = {"stage": "krakenuniq-build: starting"}
+        # A stray "%" before the jellyfish stage has even started must not be
+        # misread as jellyfish's own meter.
+        _parse_kraken_build_chunk("   42K .......... ..........  42%  1.2M 3s", state, display, 1000)
+        assert display.progress == []
+
+        _parse_kraken_build_chunk("Creating k-mer set (step 1 of 6)...", state, display, 1000)
+        display.progress.clear()
+        _parse_kraken_build_chunk("   42K .......... ..........  42%  1.2M 3s", state, display, 1000)
+        assert display.progress[-1][0] == 42.0
+
+    def test_jellyfish_percent_uses_last_percent_on_line(self):
+        """jellyfish's real meter format has multiple numbers on one line
+        (byte offset, running total) -- only the trailing running-total %
+        (the LAST %-match) is the real completion fraction."""
+        display = _FakeDisplay()
+        state = {"stage": "krakenuniq-build: jellyfish k-mer counting"}
+        _parse_kraken_build_chunk("   42K .......... .......... .......... .......... ..........  17%  1.2M 3s",
+                                   state, display, 1000)
+        assert display.progress[-1][0] == 17.0
+
+    def test_processed_sequences_computes_percent_against_expected_total(self):
+        display = _FakeDisplay()
+        state = {"stage": "krakenuniq-build: set_lcas -- building LCA database"}
+        _parse_kraken_build_chunk("Processed 500 sequences", state, display, 1000)
+        pct, note = display.progress[-1]
+        assert pct == 50.0
+        assert "500" in note and "1,000" in note
+
+    def test_processed_sequences_clamped_if_it_overshoots_expected_total(self):
+        """A real library can have a handful more/fewer processed-lines than
+        the extraction step's own n_seqs in edge cases -- must clamp to 100%,
+        never show e.g. 103%."""
+        display = _FakeDisplay()
+        state = {"stage": "set_lcas"}
+        _parse_kraken_build_chunk("Processed 1030 sequences", state, display, 1000)
+        assert display.progress[-1][0] == 100.0
+
+    def test_no_percent_computed_when_expected_total_unknown(self):
+        display = _FakeDisplay()
+        state = {"stage": "set_lcas"}
+        _parse_kraken_build_chunk("Processed 500 sequences", state, display, 0)
+        assert display.progress == []
+
+    def test_self_check_classified_percent_uses_krakens_own_reported_percent(self):
+        display = _FakeDisplay()
+        state = {"stage": "krakenuniq-build: self-check -- loading database for classification"}
+        _parse_kraken_build_chunk("  596668 sequences classified (18.23%)", state, display, 3_273_146)
+        pct, note = display.progress[-1]
+        assert pct == 18.23
+        assert "596,668" in note
+
+    def test_mapping_line_sets_informative_label_not_a_percent(self):
+        """"got N mappings" is a real, useful sanity signal (the exact line
+        used this session to confirm the seqid2taxid.map fix worked at
+        production scale) but is NOT itself a completion fraction -- must
+        update the label only, not fabricate a percentage."""
+        display = _FakeDisplay()
+        state = {"stage": "set_lcas"}
+        _parse_kraken_build_chunk(
+            "Reading sequence ID to taxonomy ID mapping ...  got 3273146 mappings.",
+            state, display, 3_273_146,
+        )
+        assert "3,273,146 mappings" in display.labels[-1]
+        assert display.progress == []
+
+    def test_db_sort_sorting_phase_clears_stale_percentage_honestly(self):
+        """db_sort's actual sort pass has no internal progress signal at all
+        -- entering it must clear any percentage left over from the PRIOR
+        substage (e.g. jellyfish's 100%) rather than leaving a stale number
+        that looks like it still applies."""
+        display = _FakeDisplay()
+        state = {"stage": "krakenuniq-build: jellyfish k-mer counting"}
+        _parse_kraken_build_chunk("db_sort: Sorting ...", state, display, 1000)
+        assert display.progress[-1] == (None, "")
+
+
+class TestRunKrakenuniqBuildLive:
+    def test_forwards_output_and_returns_real_exit_code(self, capsys):
+        display = _FakeDisplay()
+        cmd = ["python3", "-c", "print('Building taxonomy index from x'); print('hello world')"]
+        rc = _run_krakenuniq_build_live(cmd, display, 100, verbose=True)
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "hello world" in out
+        assert any("taxonomy index" in lbl for lbl in display.labels)
+
+    def test_nonzero_exit_code_surfaces_to_caller(self):
+        display = _FakeDisplay()
+        cmd = ["python3", "-c", "import sys; sys.exit(3)"]
+        rc = _run_krakenuniq_build_live(cmd, display, 100, verbose=False)
+        assert rc == 3
+
+    def test_processed_sequences_progress_reaches_display_live(self):
+        """A real subprocess emitting '\\r'-delimited "Processed N sequences"
+        updates (krakenuniq-build's actual style) must drive the display's
+        percentage, not just a single flush at exit."""
+        display = _FakeDisplay()
+        script = (
+            "import sys, time\n"
+            "for n in (100, 500, 1000):\n"
+            "    sys.stdout.write(f'Processed {n} sequences\\r')\n"
+            "    sys.stdout.flush()\n"
+            "sys.stdout.write('\\n')\n"
+        )
+        cmd = ["python3", "-c", script]
+        rc = _run_krakenuniq_build_live(cmd, display, 1000, verbose=False)
+        assert rc == 0
+        assert (10.0, "100 / 1,000 sequences") in display.progress
+        assert (50.0, "500 / 1,000 sequences") in display.progress
+        assert (100.0, "1,000 / 1,000 sequences") in display.progress
