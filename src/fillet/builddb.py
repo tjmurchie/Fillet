@@ -2778,6 +2778,13 @@ def _sample_accessions_per_volume(
     in parallel. Returns ``{volume_name: [accessions]}`` -- a volume that
     failed/timed out simply maps to an empty list, not an exception.
 
+    *display*: optional live TUI (:class:`fillet.batch_display.LiveBatchDisplay`)
+    updated with a real ``N / total volumes`` completion count as each
+    worker finishes its volume -- this is the sub-step
+    :func:`check_blast_db_integrity` calls out as "the only one slow enough
+    to be worth it" in its own docstring. Purely additive: when None
+    (the default), behavior is unchanged from before this parameter existed.
+
     *max_workers* defaults to ``_VOLUME_CHECK_MAX_WORKERS_DEFAULT`` (12),
     capped at the number of volumes -- deliberately NOT scaled with CPU
     count. Each worker launches a full ``blastdbcmd -entry all`` scan of its

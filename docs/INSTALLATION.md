@@ -199,7 +199,9 @@ kraken2-build --standard --db /data/kraken2-standard --threads 32
 > [FILLET_MANUAL.md §6.10](../FILLET_MANUAL.md#610-the-krakenuniq-screening-database-fillet-build-kraken-db)
 > for the full rationale.
 
-**Option A (recommended): build with Fillet's own tools.**
+**Option A (recommended): build with Fillet's own tools.** Each step below shows a live progress
+display (real percentages where the underlying tool reports them, honest elapsed-time-only where
+it doesn't) instead of running silently for hours.
 
 ```bash
 # 1. Download NT (resumable; auto-verifies integrity + builds the accession index)

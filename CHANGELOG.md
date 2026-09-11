@@ -6,6 +6,28 @@ All notable changes to Fillet are documented here.
 
 ### Added
 
+- **Live TUI progress for all 4 DB-build/setup CLI tools** (`download-nt`, `build-nt-index`,
+  `build-kraken-db`, `check-db`). Extends the existing `LiveBatchDisplay` (the same sticky-footer
+  TUI `fillet batch`/`fillet metagenome` already use) to cover every previously-silent,
+  multi-hour step in this tooling:
+  - `build_kraken_db()`'s `krakenuniq-build --build` call moved from a blocking `subprocess.run()`
+    to a `Popen`-based live parser (`_run_krakenuniq_build_live()`/`_parse_kraken_build_chunk()`,
+    `dbfetch.py`) reading krakenuniq-build's own stdout — real percentages for jellyfish counting,
+    `set_lcas`'s "Processed N sequences" pass, and the self-check `classify` pass; an honest
+    elapsed-time-only display for `db_sort`, which has no internal progress signal to parse.
+  - `download_nt()`/`build_nt_index_standalone()` drive a real percentage off `blastdbcmd -info`'s
+    reported total-sequence count as `build_nt_accession_index()`'s accession-index rows stream
+    in — previously just a log line every 10 million rows. `download_nt()` threads one continuous
+    TUI across download → index build → integrity healthcheck → manifest write, rather than three
+    disconnected tools.
+  - `check_blast_db_integrity()`'s per-volume sampling mode (`_sample_accessions_per_volume()`)
+    reports live `N / total volumes` progress, now wired into the standalone `fillet check-db` CLI
+    command as well as `download_nt()`'s internal healthcheck call.
+  59 new/updated tests across `test_dbfetch.py` and the new
+  `test_batch_display_db_substage_progress.py`; full suite 4,414 passed, 0 failed. Documented in
+  `FILLET_MANUAL.md` §6.8/§6.10, `README.md`'s "Getting Fillet Ready" section, and
+  `docs/GETTING_STARTED.md`/`docs/INSTALLATION.md`.
+
 - **KrakenUniq screening-DB build tooling: per-locus/bacteria capping knobs, `--no-work-on-disk`,
   a real crash fix, and NT-snapshot-date-driven manifests/naming.** Four follow-on additions to
   `fillet download-nt`/`fillet build-kraken-db` (see the "Rank-dropped-seed anchor-pull..." entry

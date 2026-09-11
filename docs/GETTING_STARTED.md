@@ -168,6 +168,9 @@ of genuine presence vs. spurious hits from conserved sequences.
 > database an order of magnitude larger with worse screening-stage false positives. Full
 > rationale: [FILLET_MANUAL.md §6.10](FILLET_MANUAL.md#610-the-krakenuniq-screening-database-fillet-build-kraken-db).
 
+Both commands show a live progress display (real percentages where the underlying tool reports
+them, honest elapsed-time-only where it doesn't) instead of running silently for hours.
+
 ```bash
 # Build with Fillet's own tools (recommended):
 fillet download-nt --outdir /data/blast/nt
@@ -204,7 +207,7 @@ by default and its index is auto-built alongside the LAST DB during `fillet batc
 metagenome`'s normal build stage.
 
 ```bash
-# Build once (~6 hours; index is ~1.8 GB compressed):
+# Build once (~6 hours; index is ~1.8 GB compressed; shows a live progress bar):
 fillet build-nt-index \
     --blast-db-dir /data/NCBI_NT \
     --out /data/NCBI_NT/nt_accession_index.tsv.gz

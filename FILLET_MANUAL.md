@@ -730,8 +730,10 @@ newly-downloaded or otherwise unfamiliar NT snapshot.
    alignment run silently proceeds against it. **On by default** — no flag needed to enable it —
    and runs the same stratified per-volume mode as `check-db --per-volume-samples` above, but with
    a quick default of 3 accessions/volume (a full thorough audit is not needed on every pipeline
-   run, only when standing up or replacing a database), shown in the run's console output as its
-   own "Verifying reference DB integrity" line. The result is cached per database directory (a
+   run, only when standing up or replacing a database), shown in the run's console output as a
+   live-updating "Verifying reference DB integrity" progress readout (real `N / total volumes`
+   count as each volume finishes, not just a static line). The result is cached per database
+   directory (a
    `.fillet_db_healthcheck.json` marker, invalidated after 7 days or if the directory's contents
    change) so it is not re-run on every single invocation. If the database directory itself isn't
    writable by the user running Fillet — a common real-world layout for shared reference databases
@@ -856,6 +858,20 @@ exists (§6.3) — now confirmed with real numbers from a full pass over the NT 
 Resource tiers (`--build-tier {workstation,server,hpc}`) control `krakenuniq-build`'s own
 `--max-db-size` k-mer-set shrink on top of the exclusions above, for further scaling down to
 whatever a given host can handle.
+
+**Live progress, not silence, for the many-hour steps below.** Every timing figure quoted in this
+section (`set_lcas` alone running ~7h15m, `krakenuniq-build`'s own total of 19h41m30s, Fillet's
+wrapper total of 23.31h) used to run with zero internal visibility — `krakenuniq-build` was
+invoked as one plain blocking subprocess call, so there was no way to tell which of its internal
+stages (jellyfish counting, `db_sort`, `set_lcas`, self-check `classify`) was active or how far
+through it was short of guessing from elapsed wall-clock time alone. As of 2026-09-11,
+`fillet build-kraken-db` parses `krakenuniq-build`'s own stdout live and drives a progress footer
+with real percentages for jellyfish counting, `set_lcas`'s sequence-processing pass, and the
+self-check classify pass; `db_sort` genuinely has no internal progress signal to parse, so it
+correctly falls back to elapsed-time-only rather than a fabricated bar. `fillet download-nt`,
+`fillet build-nt-index`, and `fillet check-db` got the equivalent treatment for their own
+previously-silent long steps (NT accession-index building, per-volume integrity sampling) in the
+same pass — see each command's own `--help` text for specifics.
 
 #### 6.10.1 Resource tiers in detail
 

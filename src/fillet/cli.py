@@ -1909,7 +1909,8 @@ Examples:
             "length, and title metadata for every sequence (~2-4 hours for 124M sequences). "
             "The resulting nt_accession_index.tsv.gz can be passed to 'fillet metagenome "
             "--nt-index' to skip the per-build metadata pass and speed up repeated DB builds "
-            "against the same NT version."
+            "against the same NT version. Shows a live progress bar (real percentage, from "
+            "blastdbcmd's own reported sequence total) for the duration of the run."
         ),
     )
     bni.add_argument("--blast-db-dir", required=True, dest="blast_db_dir", metavar="DIR",
@@ -1934,7 +1935,10 @@ Examples:
             "silently poison a reference database and propagate through a multi-hour "
             "pipeline run undetected. This command is the standalone diagnostic; "
             "'fillet batch'/'fillet metagenome' also run it automatically before building "
-            "a reference database (cached; see --skip-db-healthcheck on those commands)."
+            "a reference database (cached; see --skip-db-healthcheck on those commands). "
+            "--per-volume-samples mode shows a live 'N / total volumes' progress readout as "
+            "the check proceeds; flat (default) mode shows elapsed time only, since it has no "
+            "meaningful sub-step to report a percentage against."
         ),
     )
     cdb.add_argument("--blast-db-dir", required=True, dest="blast_db_dir", metavar="DIR",
@@ -1979,7 +1983,10 @@ Examples:
             "a fillet_manifest.json build manifest into --outdir recording tool "
             "versions, the integrity-check result, and file fingerprints -- "
             "feed --blast-db-dir <outdir> into 'fillet build-kraken-db' next "
-            "(see 'fillet build-kraken-db --help' and FILLET_MANUAL.md §6.11)."
+            "(see 'fillet build-kraken-db --help' and FILLET_MANUAL.md §6.11). "
+            "Shows one continuous live-progress TUI across all steps: the download "
+            "itself streams update_blastdb.pl's own native progress, then the index "
+            "build and integrity check each show a real percentage."
         ),
     )
     dnt.add_argument("--outdir", "-o", required=True, metavar="DIR",
@@ -2013,7 +2020,11 @@ Examples:
             "sized against the resulting k-mer database. Always writes a "
             "fillet_manifest.json build manifest (citable build ID, tool/source "
             "versions, exclusions applied, file fingerprints) into --db-dir when "
-            "finished -- see FILLET_MANUAL.md §6.11."
+            "finished -- see FILLET_MANUAL.md §6.11. Shows a live progress bar for "
+            "the krakenuniq-build step itself -- real percentages during the "
+            "jellyfish/set_lcas/self-check-classify stages (parsed from its own "
+            "stdout), honest elapsed-time-only during db_sort, which has no internal "
+            "progress signal to parse."
         ),
     )
     bkd.add_argument("--db-dir", required=True, dest="db_dir", metavar="DIR",
@@ -4827,6 +4838,12 @@ def cmd_check_db(args: argparse.Namespace) -> int:
     Standalone diagnostic wrapping :func:`fillet.builddb.check_blast_db_integrity`
     -- see that function and the 'check-db' subparser help for background on
     the corrupted-NCBI-NT-volume defect this detects.
+
+    Drives a live TUI footer for the duration of the check -- in
+    ``--per-volume-samples`` mode this shows a real ``N / total volumes``
+    completion count as each volume finishes (see
+    :func:`fillet.builddb._sample_accessions_per_volume`); flat mode has no
+    per-step signal to parse, so it just shows elapsed time.
     """
     from .builddb import check_blast_db_integrity, format_db_healthcheck_report
     from .batch_display import LiveBatchDisplay
@@ -4859,7 +4876,13 @@ def cmd_check_db(args: argparse.Namespace) -> int:
 
 
 def cmd_download_nt(args: argparse.Namespace) -> int:
-    """Download/update the NT BLAST database (fillet download-nt)."""
+    """Download/update the NT BLAST database (fillet download-nt).
+
+    Thin CLI wrapper around :func:`fillet.dbfetch.download_nt` -- see that
+    function's docstring for the live-TUI/step sequencing detail. Returns 1
+    on a download failure or a failed post-download integrity check, 0
+    otherwise (an inconclusive/skipped healthcheck does not fail the run).
+    """
     from .dbfetch import download_nt
 
     try:
@@ -4879,7 +4902,15 @@ def cmd_download_nt(args: argparse.Namespace) -> int:
 
 
 def cmd_build_kraken_db(args: argparse.Namespace) -> int:
-    """Build a KrakenUniq screening database (fillet build-kraken-db)."""
+    """Build a KrakenUniq screening database (fillet build-kraken-db).
+
+    Thin CLI wrapper around :func:`fillet.dbfetch.build_kraken_db` -- see
+    that function's docstring for the live-TUI progress mechanism (real
+    percentages during jellyfish/set_lcas/self-check-classify, honest
+    elapsed-time-only where krakenuniq-build has no internal signal to
+    parse). Returns 1 on a preflight disk-space failure or any other
+    RuntimeError from the build itself.
+    """
     from .dbfetch import build_kraken_db, InsufficientDiskSpaceError
 
     try:

@@ -142,7 +142,9 @@ Full dependency details: [docs/INSTALLATION.md](docs/INSTALLATION.md)
 Before running `fillet metagenome` / `fillet batch`, you need an NT BLAST database and a
 KrakenUniq screening database built from it. Fillet ships two commands that handle both,
 wrapping NCBI's own `update_blastdb.pl` and KrakenUniq's own `krakenuniq-build` rather than
-reimplementing either.
+reimplementing either. Both commands (plus `build-nt-index` and `check-db`) show a live progress
+display for the long, previously-silent steps involved — real percentages where the underlying
+tool reports them, honest elapsed-time-only where it genuinely can't.
 
 **Workflow A — fully Fillet-managed.**
 

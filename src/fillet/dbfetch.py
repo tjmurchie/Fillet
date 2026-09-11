@@ -130,6 +130,15 @@ def download_nt(
     ready-to-use snapshot from one command instead of three manual steps
     plus an unverified assumption that the download succeeded cleanly.
 
+    Drives one continuous :class:`fillet.batch_display.LiveBatchDisplay`
+    footer across all three steps (numbered ``[n/total]``) plus the final
+    manifest write, rather than three disconnected progress indicators. The
+    download step itself deliberately shows ``update_blastdb.pl``'s own
+    native per-volume progress output verbatim instead of a second,
+    duplicate Fillet-driven bar; the index-build and integrity-check steps
+    get real Fillet-driven percentages (see :func:`build_nt_accession_index`/
+    :func:`fillet.builddb.check_blast_db_integrity`).
+
     Returns a dict with keys ``outdir``, ``accession_index_path``,
     ``healthcheck`` (the :func:`check_blast_db_integrity` result dict, or
     None if skipped).
@@ -791,6 +800,18 @@ def build_kraken_db(
     via :func:`fillet.builddb.extract_sequences_tier_sorted` -> auto-sized
     jellyfish hash -> ``krakenuniq-build [--work-on-disk] --max-db-size ...``
     -> ``krakenuniq-build --clean``.
+
+    The ``krakenuniq-build`` step itself (by far the longest -- see the
+    real timing evidence below) runs through :func:`_run_krakenuniq_build_live`
+    instead of a plain blocking subprocess call, so its own stdout is parsed
+    live and drives a :class:`fillet.batch_display.LiveBatchDisplay` footer
+    with real completion percentages where krakenuniq-build's own output
+    supports it (jellyfish's "NN%" hash-counting meter, a live "Processed N
+    sequences" count during ``set_lcas``, the final self-check ``classify``
+    pass) -- see :func:`_parse_kraken_build_chunk` for the exact stage
+    patterns matched. Steps with no internal progress signal to parse (e.g.
+    ``db_sort``'s own sort pass) fall back to an honest elapsed-time-only
+    display rather than a fabricated percentage.
 
     ``work_on_disk`` (default True, matching the original behavior): when
     True, passes ``--work-on-disk`` to krakenuniq-build, which disables its
