@@ -27,7 +27,7 @@ reduction would cause.
 
 | Classifier | TAS | Recall-weighted recall | Classified reads |
 |---|---|---|---|
-| **Fillet** | **0.918** | **0.935** | 870,520 |
+| **Fillet** | **0.881** | **0.999** | 925,541 |
 | MEGAN | 0.696 | 0.134 | 196,636 |
 | aMeta-MALT | 0.490 | 0.443 | 768,575 |
 | HoLi | 0.305 | 0.768† | 2,897,169 |
@@ -36,7 +36,7 @@ reduction would cause.
 
 _TAS = Lineage Recall − Lineage Divergence ∈ [−1, +1]. † HoLi over-classifies by 2.5×._
 
-_Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation design and ground-truth taxa are derived from scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted independently of that study._
+_Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation design and ground-truth taxa are derived from scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted independently of that study. Fillet's row reflects Phase 14's final-gated `garg_up_bac_euk_damage` scenario (2026-09-02) under current code; the other 5 classifiers' rows are unchanged static results from the original gargammel benchmark and were not rerun, so treat this as Fillet's own current number, not a freshly re-run head-to-head. "Recall-weighted recall" here counts any classification call (not just exact) as recall, per this project's current metric definition — a stricter exact-match-only rate (Fillet's TP_exact) is 0.537 for this same scenario._
 
 ---
 
