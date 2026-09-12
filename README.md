@@ -25,18 +25,34 @@ reduction would cause.
 
 **Benchmark results (most complex scenario — Yukon simulated bacteria + eukaryotes + ancient damage):**
 
-| Classifier | TAS | Recall-weighted recall | Classified reads |
-|---|---|---|---|
-| **Fillet** | **0.881** | **0.999** | 925,541 |
-| MEGAN | 0.696 | 0.134 | 196,636 |
-| aMeta-MALT | 0.490 | 0.443 | 768,575 |
-| HoLi | 0.305 | 0.768† | 2,897,169 |
-| MALT | −0.275 | 0.228 | 979,550 |
-| Kraken2 | −0.286 | 0.254 | 1,136,202 |
+| Classifier | TAS | TAS-FN | Recall | Divergence |
+|---|---|---|---|---|
+| **Fillet** | **0.896** | **0.721** | **0.907** | **0.012** |
+| MEGAN | 0.697 | 0.119 | 0.782 | 0.085 |
+| aMeta-MALT | 0.491 | 0.328 | 0.663 | 0.172 |
+| HoLi | −0.140† | −0.352† | 0.361 | 0.500 |
+| MALT | −0.275 | −0.234 | 0.268 | 0.543 |
+| Kraken2 | −0.286 | −0.282 | 0.257 | 0.543 |
 
-_TAS = Lineage Recall − Lineage Divergence ∈ [−1, +1]. † HoLi over-classifies by 2.5×._
+- **Recall** — how much of each read's true lineage was recovered (0 = no shared ancestry with the
+  true taxon; 1 = exact species match). **Higher is better.**
+- **Divergence** — how far a call reaches into the *wrong* branch beyond any real shared ancestry
+  (0 = a correct call, or a conservative ancestor-level call that just stops short; 1 = a
+  confident, fully wrong-branch call). **Lower is better.**
+- **TAS** (Taxonomic Accuracy Score) = Recall − Divergence ∈ [−1, +1], normalized over each
+  classifier's own classified reads only — a classifier that calls very few reads can still score
+  high here, since reads it never touches at all don't enter this metric. **Higher is better.**
+- **TAS-FN** — the same Recall/Divergence values, normalized over *all* simulated reads instead of
+  just the classified ones, so reads a classifier never calls at all (false negatives) dilute the
+  score too, the same way a wrong call already does. Always ≤ TAS, equal only at a 0%
+  false-negative rate. **Higher is better.**
 
-_Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation design and ground-truth taxa are derived from scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted independently of that study. Fillet's row reflects Phase 14's final-gated `garg_up_bac_euk_damage` scenario (2026-09-02) under current code; the other 5 classifiers' rows are unchanged static results from the original gargammel benchmark and were not rerun, so treat this as Fillet's own current number, not a freshly re-run head-to-head. "Recall-weighted recall" here counts any classification call (not just exact) as recall, per this project's current metric definition — a stricter exact-match-only rate (Fillet's TP_exact) is 0.537 for this same scenario._
+† HoLi over-classifies by 2.5× (see figure below) — its TAS is already negative here despite
+scoring well on easier, lower-complexity scenarios.
+
+![Fate of all simulated reads, up+bac+euk+damage scenario](docs/assets/simulated_read_fate_phase14.png)
+
+_Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation design and ground-truth taxa are derived from scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted independently of that study. All 6 rows (table and figure) are computed by the same methodology (`V0.9-Phase13/Yukon/comparison/taxonomic_accuracy_score.py`, `classifier_tas_summary.csv`). Fillet's row is its own Phase 14 final-gated rerun (2026-09-02, current code)._
 
 ---
 
