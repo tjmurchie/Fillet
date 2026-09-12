@@ -441,6 +441,44 @@ class TestBuildKrakenDb:
         assert expected_dir.exists()
         assert mock_manifest.call_args.kwargs["nt_snapshot_date"] == "2026-07-20"
 
+    def test_captures_seqid2taxid_fingerprint_before_clean_and_passes_through(self, tmp_path):
+        """Real bug fixed 2026-09-11: krakenuniq-build --clean deletes
+        seqid2taxid.map, and build_kraken_manifest() is only ever called
+        AFTER --clean runs -- so without this capture, the manifest always
+        recorded exists:false for this file, identically for a healthy build
+        and the catastrophic all-unclassified one. build_kraken_db() must
+        fingerprint the file itself right after --build (while it still
+        exists) and pass that through to build_kraken_manifest()."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+
+        def fake_run(cmd, **kw):
+            return MagicMock(returncode=0)
+
+        def on_build_call(cmd):
+            db_dir = Path(cmd[cmd.index("--db") + 1]) if "--db" in cmd else tmp_path / "db"
+            (tmp_path / "db").mkdir(parents=True, exist_ok=True)
+            (tmp_path / "db" / "seqid2taxid.map").write_text("1234\t9606\n")
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest") as mock_manifest, \
+             patch("fillet.dbfetch._run_krakenuniq_build_live",
+                   side_effect=_make_fake_build_live([], on_call=on_build_call)), \
+             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+            mock_manifest.return_value = MagicMock()
+            build_kraken_db(
+                tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
+                tier="hpc", verbose=False,
+            )
+        fp = mock_manifest.call_args.kwargs["seqid2taxid_fingerprint"]
+        assert fp is not None
+        assert fp["exists"] is True
+
     def test_auto_name_db_dir_with_prefix_and_suffix(self, tmp_path):
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
         info_result = MagicMock(returncode=0, stdout="Date: Jul 20, 2026  7:46 PM\n")
@@ -818,6 +856,36 @@ class TestCheckBuildClassifiedSequences:
     def test_boundary_at_threshold_does_not_raise(self, tmp_path):
         self._write_report(tmp_path, unclassified_reads=1, total_reads=100)  # 1% == threshold
         _check_build_classified_sequences(tmp_path)  # must not raise
+
+    def test_uses_exclusive_taxreads_not_clade_cumulative_reads(self, tmp_path):
+        """Regression test for a real bug: krakenuniq's report.tsv 'reads'
+        column (index 2) is clade-CUMULATIVE (includes every descendant
+        taxon's reads too), so summing it double/triple/N-counts most reads
+        up the whole ancestor chain to 'root' -- confirmed on a real
+        production report this inflated total_reads ~19.8x. Column 3
+        ('taxReads') is the exclusive per-taxon count and is the one whose
+        sum across all rows equals the true total exactly once. This
+        fixture's 'root' row mimics that real shape (huge cumulative reads,
+        tiny taxReads) -- the old (buggy) code would compute a fraction far
+        below the real one and silently miss a real mapping failure."""
+        report = tmp_path / "database.report.tsv"
+        report.write_text(
+            "# KrakenUniq v1.0.4 DATE:2026-09-08T00:00:00Z DB:. DB_SIZE:1 WD:.\n"
+            "# CL:krakenuniq --preload --db . --report-file database.report.tsv\n"
+            "%\treads\ttaxReads\tkmers\tdup\tcov\ttaxID\trank\ttaxName\n"
+            # unclassified: reads == taxReads (a real leaf pseudo-node)
+            "50.00\t50\t50\t1\t1.0\t1.0\t0\tno rank\tunclassified\n"
+            # root: reads is the whole-library clade-cumulative count (100),
+            # but its OWN taxReads (exclusive) is 0 -- everything below it
+            # was assigned more specifically.
+            "100.0\t100\t0\t1\t1.0\t1.0\t1\tno rank\troot\n"
+            # one real taxon: exclusive taxReads=50, so exclusive total is
+            # 50 (unclassified) + 0 (root) + 50 (taxon) = 100, giving the
+            # true 50% unclassified fraction -- above the 1% threshold.
+            "50.00\t50\t50\t1\t1.0\t1.0\t9606\tspecies\tHomo sapiens\n"
+        )
+        with pytest.raises(KrakenBuildMappingFailedError, match="50.0%"):
+            _check_build_classified_sequences(tmp_path)
 
 
 # ---------------------------------------------------------------------------

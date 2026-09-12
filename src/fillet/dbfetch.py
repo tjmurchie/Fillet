@@ -45,6 +45,7 @@ from .manifest import (
     generate_kraken_db_name,
     get_nt_snapshot_date,
     UnresolvableNtSnapshotDateError,
+    _fingerprint_file,
 )
 
 log = logging.getLogger("fillet.dbfetch")
@@ -726,7 +727,15 @@ def _check_build_classified_sequences(db_dir: Path) -> None:
     before --clean removes intermediate files. Deliberately reads the report
     directly rather than capturing --build's own stdout, since the report
     file is krakenuniq's own authoritative self-accounting and doesn't
-    require silencing --build's live progress output to capture."""
+    require silencing --build's live progress output to capture.
+
+    Sums column 3 (``taxReads``, reads assigned EXCLUSIVELY to that row's own
+    taxon), not column 2 (``reads``, the clade-CUMULATIVE count that also
+    includes every descendant taxon's reads). Every row's taxReads sums to
+    the true total exactly once; summing the cumulative column instead
+    massively overcounts (confirmed on a real production report: 19.8x too
+    high, since most reads get counted again at every ancestor rank up to
+    "root")."""
     report_path = db_dir / "database.report.tsv"
     if not report_path.exists():
         # Report generation failing/missing is itself worth knowing about,
@@ -742,11 +751,11 @@ def _check_build_classified_sequences(db_dir: Path) -> None:
             fields = line.rstrip("\n").split("\t")
             if len(fields) < 9:
                 continue
-            reads = int(fields[1])
+            tax_reads = int(fields[2])
             tax_name = fields[8]
-            total_reads += reads
+            total_reads += tax_reads
             if tax_name == "unclassified":
-                unclassified_reads += reads
+                unclassified_reads += tax_reads
     if total_reads == 0:
         return
     fraction = unclassified_reads / total_reads
@@ -1236,6 +1245,12 @@ def build_kraken_db(
             print(label + " ...")
         _check_build_classified_sequences(db_dir)
 
+        # krakenuniq-build --clean (below) deletes seqid2taxid.map -- capture
+        # its fingerprint now, while it still exists, so build_kraken_manifest()
+        # can record real evidence instead of an always-"exists: false" stub
+        # (see build_kraken_manifest's own seqid2taxid_fingerprint docstring).
+        seqid2taxid_fingerprint = _fingerprint_file(db_dir / "seqid2taxid.map")
+
         step_n += 1
         label = f"[{step_n}/{n_top_steps}] Cleaning build artifacts (--clean)"
         display.set_db_substage(label)
@@ -1267,6 +1282,7 @@ def build_kraken_db(
             n_synthetic_excluded=n_synthetic_excluded,
             hash_size=hash_size, threads=n_threads,
             work_on_disk=work_on_disk, nt_snapshot_date=nt_snapshot_date,
+            seqid2taxid_fingerprint=seqid2taxid_fingerprint,
         )
         manifest_path = manifest.write(db_dir)
         if verbose:

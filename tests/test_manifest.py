@@ -271,3 +271,28 @@ class TestBuildKrakenManifest:
             manifest = build_kraken_manifest(tmp_path, tier=self._FakeTier())
         assert manifest.build_id.startswith("FILLET-KRAKEN-")
         assert manifest.source["nt_snapshot_date"] is None
+
+    def test_seqid2taxid_fingerprint_param_used_when_given(self, tmp_path):
+        """Real bug fixed 2026-09-11: krakenuniq-build --clean deletes
+        seqid2taxid.map before this function is ever called, so reading it
+        fresh from disk always recorded exists:false -- identically for a
+        healthy build and the 2026-09-08 catastrophic all-unclassified one.
+        A caller that captured the fingerprint BEFORE --clean ran (this
+        param) must have that real evidence recorded instead, even though
+        the file is genuinely gone from disk by the time this runs."""
+        pre_clean_fp = {"exists": True, "size_bytes": 12345, "mtime": "2026-09-09T00:00:00+00:00", "sha256": "abc123"}
+        assert not (tmp_path / "seqid2taxid.map").exists()  # simulates post---clean state
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "0.10.5"}}):
+            manifest = build_kraken_manifest(
+                tmp_path, tier=self._FakeTier(), seqid2taxid_fingerprint=pre_clean_fp,
+            )
+        assert manifest.file_fingerprints["seqid2taxid.map"] == pre_clean_fp
+
+    def test_seqid2taxid_fingerprint_falls_back_to_disk_when_not_given(self, tmp_path):
+        """Backward compatible: an older/other caller that doesn't pass this
+        new param gets the same disk-read behavior as before it existed."""
+        (tmp_path / "seqid2taxid.map").write_text("x" * 30)
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "0.10.5"}}):
+            manifest = build_kraken_manifest(tmp_path, tier=self._FakeTier())
+        assert manifest.file_fingerprints["seqid2taxid.map"]["exists"] is True
+        assert manifest.file_fingerprints["seqid2taxid.map"]["size_bytes"] == 30

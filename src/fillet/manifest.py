@@ -290,6 +290,7 @@ def build_kraken_manifest(
     threads: Optional[int] = None,
     work_on_disk: bool = True,
     nt_snapshot_date: Optional[str] = None,
+    seqid2taxid_fingerprint: Optional[Dict[str, Any]] = None,
 ) -> BuildManifest:
     """Manifest for a freshly-built KrakenUniq screening database.
 
@@ -299,6 +300,18 @@ def build_kraken_manifest(
     docstring for why. ``None`` (e.g. the real date couldn't be determined)
     falls back to the previous behavior (build date) rather than failing the
     whole manifest over a missing nice-to-have.
+
+    *seqid2taxid_fingerprint*: ``krakenuniq-build --clean`` deletes
+    ``seqid2taxid.map`` from *db_dir* (confirmed on a real production build --
+    it is simply absent afterward), and this function is always called
+    *after* ``--clean`` has already run. Reading the file fresh here would
+    therefore record ``exists: false`` identically for a healthy build and
+    for the catastrophic all-unclassified build this fingerprint exists to
+    help diagnose -- zero discriminating value for exactly the failure mode
+    it's meant to catch. Callers that captured a fingerprint of the file
+    *before* ``--clean`` ran should pass it here; ``None`` (e.g. an older
+    caller, or a build that skipped ``--clean``) falls back to fingerprinting
+    whatever is on disk right now, same as every other name in the loop below.
     """
     db_dir = Path(db_dir)
     created_at = _now_iso()
@@ -306,13 +319,18 @@ def build_kraken_manifest(
 
     fingerprints: Dict[str, Dict[str, Any]] = {}
     total_size = 0
-    # These are the artifacts left after `krakenuniq-build --clean`.
-    # database.kdb can be very large even after --max-db-size shrinking, so
-    # it (like the others) only gets a full sha256 if it happens to be under
-    # _HASH_MAX_BYTES -- see _fingerprint_file.
+    # These are the artifacts left after `krakenuniq-build --clean` --
+    # EXCEPT seqid2taxid.map, which --clean itself deletes; see
+    # seqid2taxid_fingerprint above. database.kdb can be very large even
+    # after --max-db-size shrinking, so it (like the others) only gets a
+    # full sha256 if it happens to be under _HASH_MAX_BYTES -- see
+    # _fingerprint_file.
     for name in ("database.kdb", "database.idx", "taxDB", "seqid2taxid.map", "database.kdb.counts"):
-        p = db_dir / name
-        fp = _fingerprint_file(p)
+        if name == "seqid2taxid.map" and seqid2taxid_fingerprint is not None:
+            fp = seqid2taxid_fingerprint
+        else:
+            p = db_dir / name
+            fp = _fingerprint_file(p)
         if fp.get("exists"):
             total_size += fp["size_bytes"]
         fingerprints[name] = fp
