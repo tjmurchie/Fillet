@@ -19,11 +19,13 @@ from fillet.dbfetch import (
     _KRAKEN_BUILD_TIERS,
     _check_build_classified_sequences,
     _parse_kraken_build_chunk,
+    _print_download_nt_next_steps,
     _run_krakenuniq_build_live,
     compute_jellyfish_hash_size,
     resolve_kraken_build_tier,
     check_disk_space,
     download_nt,
+    download_taxonomy,
     build_kraken_db,
 )
 
@@ -140,30 +142,135 @@ class TestDownloadNt:
             with pytest.raises(RuntimeError, match="did not complete successfully"):
                 download_nt(tmp_path)
 
-    def test_success_runs_index_and_healthcheck(self, tmp_path):
+    def test_success_runs_index_healthcheck_and_taxonomy(self, tmp_path):
         healthcheck_result = {"passed": True, "n_sampled": 10}
+        taxonomy_result = {"outdir": tmp_path / "taxonomy", "nodes_path": tmp_path / "taxonomy" / "nodes.dmp",
+                            "names_path": tmp_path / "taxonomy" / "names.dmp"}
         with patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/update_blastdb.pl"), \
              patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)), \
              patch("fillet.dbfetch.build_nt_accession_index") as mock_index, \
              patch("fillet.dbfetch.check_blast_db_integrity", return_value=healthcheck_result) as mock_check, \
              patch("fillet.dbfetch.format_db_healthcheck_report", return_value="report"), \
+             patch("fillet.dbfetch.download_taxonomy", return_value=taxonomy_result) as mock_taxonomy, \
              patch("fillet.dbfetch.build_nt_manifest", return_value=MagicMock()):
             result = download_nt(tmp_path, verbose=False)
         mock_index.assert_called_once()
         mock_check.assert_called_once()
+        mock_taxonomy.assert_called_once()
+        # default taxonomy_outdir is {outdir}/taxonomy, written with no dated subfolder
+        _, kwargs = mock_taxonomy.call_args
+        assert mock_taxonomy.call_args[0][0] == tmp_path / "taxonomy"
+        assert kwargs["no_date_subdir"] is True
         assert result["healthcheck"] == healthcheck_result
+        assert result["taxonomy"] == taxonomy_result
 
-    def test_skip_index_and_healthcheck(self, tmp_path):
+    def test_skip_index_healthcheck_and_taxonomy(self, tmp_path):
         with patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/update_blastdb.pl"), \
              patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)), \
              patch("fillet.dbfetch.build_nt_accession_index") as mock_index, \
              patch("fillet.dbfetch.check_blast_db_integrity") as mock_check, \
+             patch("fillet.dbfetch.download_taxonomy") as mock_taxonomy, \
              patch("fillet.dbfetch.build_nt_manifest", return_value=MagicMock()):
-            result = download_nt(tmp_path, verbose=False, skip_index=True, skip_healthcheck=True)
+            result = download_nt(
+                tmp_path, verbose=False,
+                skip_index=True, skip_healthcheck=True, skip_taxonomy=True,
+            )
         mock_index.assert_not_called()
         mock_check.assert_not_called()
+        mock_taxonomy.assert_not_called()
         assert result["accession_index_path"] is None
         assert result["healthcheck"] is None
+        assert result["taxonomy"] is None
+
+    def test_custom_taxonomy_outdir_passed_through(self, tmp_path):
+        custom_dir = tmp_path / "my_taxonomy"
+        with patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/update_blastdb.pl"), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)), \
+             patch("fillet.dbfetch.build_nt_accession_index"), \
+             patch("fillet.dbfetch.check_blast_db_integrity", return_value={"passed": True}), \
+             patch("fillet.dbfetch.format_db_healthcheck_report", return_value="report"), \
+             patch("fillet.dbfetch.download_taxonomy", return_value={"nodes_path": custom_dir / "nodes.dmp"}) as mock_taxonomy, \
+             patch("fillet.dbfetch.build_nt_manifest", return_value=MagicMock()):
+            download_nt(tmp_path, verbose=False, taxonomy_outdir=custom_dir)
+        assert mock_taxonomy.call_args[0][0] == custom_dir
+
+
+class TestDownloadTaxonomy:
+    def test_downloads_and_extracts_expected_files(self, tmp_path):
+        def fake_urlretrieve(url, tarball_path, reporthook=None):
+            if reporthook:
+                reporthook(1, 100, 100)
+            Path(tarball_path).write_bytes(b"fake")
+
+        fake_members = ["nodes.dmp", "names.dmp", "merged.dmp", "delnodes.dmp", "citations.dmp"]
+
+        class _FakeMember:
+            def __init__(self, name):
+                self.name = name
+                self.size = 123
+
+        class _FakeTarfile:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def getmembers(self):
+                return [_FakeMember(n) for n in fake_members]
+
+            def extract(self, member, path):
+                (Path(path) / member.name).write_text("x")
+
+        with patch("urllib.request.urlretrieve", side_effect=fake_urlretrieve), \
+             patch("tarfile.open", return_value=_FakeTarfile()):
+            result = download_taxonomy(tmp_path, no_date_subdir=True, verbose=False)
+
+        assert result["nodes_path"] == tmp_path / "nodes.dmp"
+        assert result["names_path"] == tmp_path / "names.dmp"
+        assert (tmp_path / "nodes.dmp").exists()
+        assert (tmp_path / "merged.dmp").exists()
+        assert not (tmp_path / "citations.dmp").exists()  # not in the extracted-files set
+        assert not (tmp_path / "taxdump.tar.gz").exists()  # deleted by default
+
+    def test_no_date_subdir_false_creates_dated_directory(self, tmp_path):
+        from datetime import date
+
+        with patch("urllib.request.urlretrieve"), \
+             patch("tarfile.open") as mock_tarfile_open:
+            mock_tarfile_open.return_value.__enter__.return_value.getmembers.return_value = []
+            result = download_taxonomy(tmp_path, no_date_subdir=False, keep_tarball=True, verbose=False)
+        assert result["outdir"] == tmp_path / date.today().isoformat()
+
+    def test_keep_tarball(self, tmp_path):
+        def fake_urlretrieve(url, tarball_path, reporthook=None):
+            Path(tarball_path).write_bytes(b"fake")
+
+        with patch("urllib.request.urlretrieve", side_effect=fake_urlretrieve), \
+             patch("tarfile.open") as mock_tarfile_open:
+            mock_tarfile_open.return_value.__enter__.return_value.getmembers.return_value = []
+            download_taxonomy(tmp_path, no_date_subdir=True, keep_tarball=True, verbose=False)
+        assert (tmp_path / "taxdump.tar.gz").exists()
+
+
+class TestPrintDownloadNtNextSteps:
+    def test_fills_in_real_paths_when_available(self, tmp_path, capsys):
+        _print_download_nt_next_steps(
+            tmp_path,
+            accession_index_path=tmp_path / "nt_accession_index.tsv.gz",
+            taxonomy={"nodes_path": tmp_path / "taxonomy" / "nodes.dmp"},
+        )
+        out = capsys.readouterr().out
+        assert "fillet build-kraken-db" in out
+        assert str(tmp_path / "nt_accession_index.tsv.gz") in out
+        assert str(tmp_path / "taxonomy" / "nodes.dmp") in out
+        assert str(tmp_path) in out  # --blast-db-dir
+
+    def test_placeholders_when_steps_were_skipped(self, tmp_path, capsys):
+        _print_download_nt_next_steps(tmp_path, accession_index_path=None, taxonomy=None)
+        out = capsys.readouterr().out
+        assert "--skip-taxonomy" in out or "update-taxonomy" in out
+        assert "--skip-index" in out or "build-nt-index" in out
 
 
 # ---------------------------------------------------------------------------

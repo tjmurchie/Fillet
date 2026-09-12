@@ -1769,6 +1769,14 @@ Examples:
     ut = sub.add_parser(
         "update-taxonomy",
         help="Download a fresh NCBI taxdump and extract nodes.dmp / names.dmp.",
+        description=(
+            "Downloads NCBI's taxdump.tar.gz directly (no manual browser download needed) and "
+            "extracts nodes.dmp/names.dmp/merged.dmp/delnodes.dmp. Note: 'fillet download-nt' "
+            "also runs this same download automatically as one of its own steps (skippable via "
+            "its --skip-taxonomy) -- use this standalone command when you want a taxonomy "
+            "refresh independent of any particular NT download, e.g. a shared taxonomy "
+            "directory reused across multiple NT snapshots."
+        ),
     )
     ut.add_argument(
         "--outdir", "-o", required=True,
@@ -1977,16 +1985,17 @@ Examples:
             "Wraps NCBI's own update_blastdb.pl for the actual multi-volume "
             "download/decompress/resume (not reimplemented here -- that tool "
             "already handles it robustly). After downloading, automatically "
-            "builds the accession index ('fillet build-nt-index') and runs a "
-            "per-volume integrity check ('fillet check-db') so you get one "
-            "verified, ready-to-use snapshot from a single command. Also writes "
+            "builds the accession index ('fillet build-nt-index'), runs a "
+            "per-volume integrity check ('fillet check-db'), and downloads NCBI's "
+            "taxonomy dump ('fillet update-taxonomy') so you get everything "
+            "'fillet build-kraken-db' needs from a single command. Also writes "
             "a fillet_manifest.json build manifest into --outdir recording tool "
-            "versions, the integrity-check result, and file fingerprints -- "
-            "feed --blast-db-dir <outdir> into 'fillet build-kraken-db' next "
-            "(see 'fillet build-kraken-db --help' and FILLET_MANUAL.md §6.11). "
-            "Shows one continuous live-progress TUI across all steps: the download "
-            "itself streams update_blastdb.pl's own native progress, then the index "
-            "build and integrity check each show a real percentage."
+            "versions, the integrity-check result, and file fingerprints, then "
+            "prints a ready-to-run 'fillet build-kraken-db' command with real "
+            "paths already filled in (see 'fillet build-kraken-db --help' and "
+            "FILLET_MANUAL.md §6.11). Shows one continuous live-progress TUI "
+            "across all steps: the download itself streams update_blastdb.pl's "
+            "own native progress, the rest each show a real percentage."
         ),
     )
     dnt.add_argument("--outdir", "-o", required=True, metavar="DIR",
@@ -1995,6 +2004,16 @@ Examples:
                       help="Skip building the accession index after download.")
     dnt.add_argument("--skip-healthcheck", action="store_true", default=False,
                       help="Skip the post-download integrity check.")
+    dnt.add_argument("--skip-taxonomy", action="store_true", default=False,
+                      help="Skip downloading NCBI's taxonomy dump (nodes.dmp/names.dmp). "
+                           "Use this if you already maintain a separate, shared taxonomy "
+                           "directory across multiple NT downloads and don't want a redundant "
+                           "copy written alongside this one.")
+    dnt.add_argument("--taxonomy-outdir", default=None, dest="taxonomy_outdir", metavar="DIR",
+                      help="Where to extract the taxonomy dump (default: <outdir>/taxonomy, "
+                           "written directly with no dated subfolder -- unlike 'fillet "
+                           "update-taxonomy' run standalone, which dates its own subfolder by "
+                           "default). Ignored if --skip-taxonomy is set.")
 
     # ── build-kraken-db ──────────────────────────────────────────────────────
     bkd = sub.add_parser(
@@ -3982,47 +4001,23 @@ def cmd_plot(args: argparse.Namespace) -> int:
 
 
 def cmd_update_taxonomy(args: argparse.Namespace) -> int:
-    """Download fresh NCBI taxdump and extract nodes.dmp / names.dmp."""
-    import tarfile
-    import urllib.request
-    from datetime import date
+    """Download fresh NCBI taxdump and extract nodes.dmp / names.dmp.
 
-    outdir = Path(args.outdir)
-    if not args.no_date_subdir:
-        outdir = outdir / date.today().isoformat()
-    outdir.mkdir(parents=True, exist_ok=True)
+    Thin CLI wrapper around :func:`fillet.dbfetch.download_taxonomy` -- see
+    that function's docstring for detail. Note 'fillet download-nt' also runs
+    this same download automatically as one of its own steps (skippable via
+    --skip-taxonomy); reach for this standalone command when you want a
+    taxonomy refresh independent of any particular NT download.
+    """
+    from .dbfetch import download_taxonomy
 
-    url = "https://ftp.ncbi.nlm.nih.gov/pub/taxonomy/taxdump.tar.gz"
-    tarball = outdir / "taxdump.tar.gz"
-
-    print(f"  Downloading {url}")
-    print(f"  → {tarball}")
-
-    def _progress(count: int, block_size: int, total_size: int) -> None:
-        if total_size > 0:
-            pct = min(100, count * block_size * 100 // total_size)
-            mb = count * block_size / 1_048_576
-            total_mb = total_size / 1_048_576
-            sys.stdout.write(f"\r  {pct:3d}%  {mb:.0f} / {total_mb:.0f} MB")
-            sys.stdout.flush()
-
-    urllib.request.urlretrieve(url, tarball, reporthook=_progress)
-    print()
-
-    want = {"nodes.dmp", "names.dmp", "merged.dmp", "delnodes.dmp"}
-    print(f"  Extracting to {outdir} ...")
-    with tarfile.open(tarball, "r:gz") as tf:
-        for member in tf.getmembers():
-            if member.name in want:
-                tf.extract(member, path=outdir)
-                print(f"    {member.name}  ({member.size / 1_048_576:.1f} MB)")
-
-    if not args.keep_tarball:
-        tarball.unlink()
-
-    nodes = outdir / "nodes.dmp"
-    names = outdir / "names.dmp"
-    print(f"\n  Done.  nodes: {nodes}\n         names: {names}")
+    result = download_taxonomy(
+        args.outdir,
+        no_date_subdir=args.no_date_subdir,
+        keep_tarball=args.keep_tarball,
+        verbose=True,
+    )
+    nodes, names = result["nodes_path"], result["names_path"]
     print(f"\n  Use with:  --nodes {nodes} --names {names}")
     return 0
 
@@ -4890,6 +4885,8 @@ def cmd_download_nt(args: argparse.Namespace) -> int:
             args.outdir,
             skip_index=args.skip_index,
             skip_healthcheck=args.skip_healthcheck,
+            skip_taxonomy=getattr(args, "skip_taxonomy", False),
+            taxonomy_outdir=getattr(args, "taxonomy_outdir", None),
             verbose=True,
         )
     except RuntimeError as exc:

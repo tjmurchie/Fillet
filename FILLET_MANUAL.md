@@ -251,11 +251,22 @@ fillet --version
 | `lastdb` / `lastal` | Sequence alignment | LAST ≥ 1500 |
 | `blastdbcmd` | Sequence extraction from NT | BLAST+ ≥ 2.13 |
 
-**Required databases:**
-- NCBI NT BLAST database (downloaded with `update_blastdb.pl`)
-- NCBI taxonomy dump (`nodes.dmp`, `names.dmp`) from `ftp.ncbi.nlm.nih.gov/pub/taxonomy/`
-- KrakenUniq NT database (optional but strongly recommended)
-- Fillet NT accession index (`nt_accession_index.tsv.gz`, downloadable separately or built with `fillet update-taxonomy`)
+**Required databases** (each has a dedicated Fillet command that wraps the underlying NCBI/
+KrakenUniq tool rather than requiring you to run it directly — see README.md's "Getting Fillet
+Ready" section for a full worked walkthrough of all four together):
+- NCBI NT BLAST database — `fillet download-nt` (wraps `update_blastdb.pl`)
+- NCBI taxonomy dump (`nodes.dmp`, `names.dmp`) — a **separate** download from NT itself (not
+  derived from it), fetched automatically by `fillet download-nt` as one of its own steps by
+  default (into `<outdir>/taxonomy/`; skip with `--skip-taxonomy`), or standalone via `fillet
+  update-taxonomy`
+- Fillet NT accession index (`nt_accession_index.tsv.gz`) — built automatically by
+  `fillet download-nt`, or standalone via `fillet build-nt-index --blast-db-dir <dir>`
+- KrakenUniq NT database (optional but strongly recommended) — `fillet build-kraken-db` (see §6.10),
+  which needs the NT BLAST DB, the taxonomy dump, and the accession index above as explicit
+  `--blast-db-dir`/`--nodes`/`--accession-index` inputs (none of the three is auto-discovered from
+  another — even though `download-nt` conveniently produces all three, it still won't build the
+  actual `fillet build-kraken-db` command for you beyond printing one at the end with the real
+  paths filled in)
 
 ---
 
@@ -720,9 +731,23 @@ newly-downloaded or otherwise unfamiliar NT snapshot.
      one-off audit of a newly deployed snapshot. When `--per-volume-samples` is set,
      `--sample-size` is ignored.
    ```bash
-   fillet check-db --blast-db-dir /path/to/blastdb                        # flat mode
-   fillet check-db --blast-db-dir /path/to/blastdb --per-volume-samples 100  # stratified, thorough
+   # Flat mode (default): --blast-db-dir is the only required flag. Needs
+   # nt_accession_index.tsv.gz to already exist alongside it (build one with
+   # `fillet build-nt-index` first if it doesn't).
+   fillet check-db --blast-db-dir /path/to/blastdb
+
+   # Per-volume (stratified) mode: add --per-volume-samples N to sample N accessions from
+   # EVERY volume individually instead of one flat sample. Does NOT need nt_accession_index.tsv.gz.
+   # Costs more wall-clock time (roughly proportional to volume count); 100/volume is a thorough
+   # one-off audit, 5-10 is enough for routine use. When set, --sample-size is ignored.
+   fillet check-db --blast-db-dir /path/to/blastdb --per-volume-samples 100
    ```
+
+   Other flags, both modes: `--sample-size N` (flat-mode sample size, default 200),
+   `--mismatch-threshold X` (fail above this fraction, default 0.02 = 2%), `--seed N`
+   (reproducible sampling), `--accession-index FILE` (override the auto-discovered
+   `<blast-db-dir>/nt_accession_index.tsv.gz`, flat mode only), `--volume-workers N`
+   (parallelism for per-volume mode, default 80% of CPU count capped at the volume count).
    Use either any time a new database snapshot is deployed, or if classification results look
    suspicious in a way that doesn't fit a known biological explanation.
 3. **An automatic pre-flight check** at the start of `fillet batch`/`fillet metagenome`, so a
@@ -749,6 +774,8 @@ newly-downloaded or otherwise unfamiliar NT snapshot.
    as an attachment when reporting a suspected corruption to a database provider. Produces the
    same per-volume markdown report plus raw JSON results:
    ```bash
+   # Same --per-volume-samples meaning as `fillet check-db` above -- N accessions sampled from
+   # every volume. stdlib-only: no Fillet install or Python packages needed, just Python 3 itself.
    python3 tools/check_blastdb_integrity_standalone.py /path/to/blastdb --per-volume-samples 100
    ```
    Prefer `fillet check-db` when Fillet is already installed (it integrates with the pipeline's
@@ -1176,6 +1203,12 @@ trusted at a glance, rather than a directory name a user could accidentally get 
 snapshot date is actually 2026-07-20 (the concrete case above):
 
 ```bash
+# --nodes/--accession-index are both required, explicit paths here -- neither is derived from
+# --blast-db-dir automatically. Both are auto-fetched by `fillet download-nt` itself (into
+# <outdir>/taxonomy/ and <outdir>/nt_accession_index.tsv.gz respectively, which also then
+# prints a ready-to-run build-kraken-db command with real paths filled in), or --nodes can
+# come from a standalone `fillet update-taxonomy` run instead. See README.md's "Getting
+# Fillet Ready" section for the full multi-step walkthrough this snippet is a shorthand for.
 fillet build-kraken-db \
   --db-dir /data/kraken_dbs \
   --blast-db-dir /data/ncbi-nt/2026-07-27 \
@@ -2280,10 +2313,12 @@ When RELIC-LCA resolves a read set to genus level (because alignments to two or 
 **When not to use**: Genera with fewer than 10 direct reads (underdetermined model), or highly conserved genera (e.g. *Bacillus*) where even genus-specific mini-DB will produce ambiguous alignments.
 
 ```bash
+# --sensitivity: fast | balanced | thorough | exhaustive (more thorough = slower, considers
+# more candidate alignments per clade).
 fillet deconvolve \
     --sample-dir results/MySample \
     --clades "Bison" "Ursus" \
-    --sensitivity balanced \        # fast | balanced | thorough | exhaustive
+    --sensitivity balanced \
     --nodes /data/taxonomy/nodes.dmp \
     --names /data/taxonomy/names.dmp \
     --db /data/NCBI_NT \
@@ -2307,10 +2342,12 @@ You have two ways to specify a sample's origin. **Use `--point` unless you have 
 **Option A — `--point` (recommended): a single coordinate, with a precision setting**
 
 ```bash
+# --point: WGS84 lat,lon (Dawson City, Yukon, in this example). --precision: how well is this
+# point actually known -- see table below. --age-years: sample age in years BP.
 fillet plausibility \
-    --point     64.06,-139.43 \       # WGS84: lat,lon (Dawson City, Yukon, in this example)
-    --precision site \                 # how well is this point actually known? see table below
-    --age-years 14000 \                # sample age in years BP
+    --point     64.06,-139.43 \
+    --precision site \
+    --age-years 14000 \
     --taxa      animals plants fungi \
     --out       plausibility/site_taxa.tsv
 ```

@@ -447,6 +447,59 @@ class TestProgressGroups:
         assert len([l for l in captured.err.splitlines() if l]) == 2
 
 
+class TestUpdateTaxonomyCommand:
+    """`fillet update-taxonomy` -- now a thin wrapper around dbfetch.download_taxonomy."""
+
+    def test_delegates_to_download_taxonomy_and_prints_hint(self, tmp_path, capsys):
+        from fillet.cli import cmd_update_taxonomy
+        from unittest.mock import patch
+
+        args = _parse(["update-taxonomy", "--outdir", str(tmp_path)])
+        fake_result = {"outdir": tmp_path, "nodes_path": tmp_path / "nodes.dmp", "names_path": tmp_path / "names.dmp"}
+        with patch("fillet.dbfetch.download_taxonomy", return_value=fake_result) as mock_dl:
+            rc = cmd_update_taxonomy(args)
+        assert rc == 0
+        mock_dl.assert_called_once_with(
+            str(tmp_path), no_date_subdir=False, keep_tarball=False, verbose=True,
+        )
+        out = capsys.readouterr().out
+        assert str(tmp_path / "nodes.dmp") in out
+        assert str(tmp_path / "names.dmp") in out
+
+
+class TestDownloadNtCommand:
+    """`fillet download-nt` -- taxonomy step flags (--skip-taxonomy/--taxonomy-outdir)."""
+
+    def test_parses_new_taxonomy_flags(self):
+        args = _parse([
+            "download-nt", "--outdir", "/data/nt",
+            "--skip-taxonomy", "--taxonomy-outdir", "/data/taxo",
+        ])
+        assert args.skip_taxonomy is True
+        assert args.taxonomy_outdir == "/data/taxo"
+
+    def test_taxonomy_flags_default_off(self):
+        args = _parse(["download-nt", "--outdir", "/data/nt"])
+        assert args.skip_taxonomy is False
+        assert args.taxonomy_outdir is None
+
+    def test_cmd_passes_taxonomy_args_through(self):
+        from fillet.cli import cmd_download_nt
+        from unittest.mock import patch
+
+        args = _parse([
+            "download-nt", "--outdir", "/data/nt",
+            "--skip-taxonomy", "--taxonomy-outdir", "/data/taxo",
+        ])
+        with patch("fillet.dbfetch.download_nt", return_value={"healthcheck": None}) as mock_dl:
+            rc = cmd_download_nt(args)
+        assert rc == 0
+        mock_dl.assert_called_once_with(
+            "/data/nt", skip_index=False, skip_healthcheck=False,
+            skip_taxonomy=True, taxonomy_outdir="/data/taxo", verbose=True,
+        )
+
+
 class TestCheckDbCommand:
     """`fillet check-db` -- standalone BLAST DB integrity diagnostic CLI."""
 

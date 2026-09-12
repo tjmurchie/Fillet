@@ -106,6 +106,89 @@ def _system_resources_line() -> str:
 
 
 # ---------------------------------------------------------------------------
+# fillet update-taxonomy (also called internally by download_nt(), see below)
+# ---------------------------------------------------------------------------
+
+def download_taxonomy(
+    outdir: str | Path,
+    *,
+    no_date_subdir: bool = False,
+    keep_tarball: bool = False,
+    verbose: bool = True,
+    display: Optional["LiveBatchDisplay"] = None,
+) -> Dict[str, Path]:
+    """Download NCBI's taxonomy dump and extract ``nodes.dmp``/``names.dmp``/
+    ``merged.dmp``/``delnodes.dmp`` -- the shared implementation behind both
+    the standalone ``fillet update-taxonomy`` command and :func:`download_nt`'s
+    own automatic taxonomy step (``build-kraken-db`` needs a taxonomy tree as
+    well as NT sequence data, and there's no reason to force two separate
+    download commands when one can reasonably do both).
+
+    *no_date_subdir*: when False (default), extracts into ``outdir/YYYY-MM-DD/``
+    rather than directly into *outdir*, so multiple taxonomy snapshots taken on
+    different days can coexist without overwriting each other.
+    *keep_tarball*: keep the downloaded ``taxdump.tar.gz`` after extraction
+    (default: delete it once ``nodes.dmp``/``names.dmp`` are safely extracted).
+    *display*: optional live TUI (:class:`fillet.batch_display.LiveBatchDisplay`),
+    driven with a real download percentage from urllib's own byte-count
+    reporthook -- same purely-additive pattern as the rest of this module.
+
+    Returns a dict with keys ``outdir`` (the real, possibly-dated extraction
+    directory), ``nodes_path``, ``names_path``.
+    """
+    import tarfile
+    import urllib.request
+    from datetime import date
+
+    outdir = Path(outdir)
+    if not no_date_subdir:
+        outdir = outdir / date.today().isoformat()
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    url = "https://ftp.ncbi.nlm.nih.gov/pub/taxonomy/taxdump.tar.gz"
+    tarball = outdir / "taxdump.tar.gz"
+
+    if verbose:
+        print(f"  Downloading {url}")
+        print(f"  -> {tarball}")
+
+    def _progress(count: int, block_size: int, total_size: int) -> None:
+        if total_size <= 0:
+            return
+        pct = min(100, count * block_size * 100 // total_size)
+        mb = count * block_size / 1_048_576
+        total_mb = total_size / 1_048_576
+        if verbose:
+            sys.stdout.write(f"\r  {pct:3d}%  {mb:.0f} / {total_mb:.0f} MB")
+            sys.stdout.flush()
+        if display is not None:
+            display.set_db_substage_progress(float(pct), f"{mb:.0f} / {total_mb:.0f} MB")
+
+    urllib.request.urlretrieve(url, tarball, reporthook=_progress)
+    if verbose:
+        print()
+
+    want = {"nodes.dmp", "names.dmp", "merged.dmp", "delnodes.dmp"}
+    if verbose:
+        print(f"  Extracting to {outdir} ...")
+    with tarfile.open(tarball, "r:gz") as tf:
+        for member in tf.getmembers():
+            if member.name in want:
+                tf.extract(member, path=outdir)
+                if verbose:
+                    print(f"    {member.name}  ({member.size / 1_048_576:.1f} MB)")
+
+    if not keep_tarball:
+        tarball.unlink()
+
+    nodes = outdir / "nodes.dmp"
+    names = outdir / "names.dmp"
+    if verbose:
+        print(f"\n  Done.  nodes: {nodes}\n         names: {names}")
+    return {"outdir": outdir, "nodes_path": nodes, "names_path": names}
+
+
+# ---------------------------------------------------------------------------
 # fillet download-nt
 # ---------------------------------------------------------------------------
 
@@ -115,6 +198,8 @@ def download_nt(
     verbose: bool = True,
     skip_index: bool = False,
     skip_healthcheck: bool = False,
+    skip_taxonomy: bool = False,
+    taxonomy_outdir: Optional[str | Path] = None,
 ) -> Dict[str, object]:
     """Download/update the NT BLAST database and prepare it for Fillet use.
 
@@ -125,23 +210,40 @@ def download_nt(
     wrapper around a tool NCBI maintains for exactly this purpose.
 
     After the download, automatically builds the accession index
-    (:func:`build_nt_accession_index`) and runs a per-volume integrity check
-    (:func:`check_blast_db_integrity`) so a user gets one verified,
-    ready-to-use snapshot from one command instead of three manual steps
-    plus an unverified assumption that the download succeeded cleanly.
+    (:func:`build_nt_accession_index`), runs a per-volume integrity check
+    (:func:`check_blast_db_integrity`), and downloads NCBI's taxonomy dump
+    (:func:`download_taxonomy`) so a user gets everything ``fillet
+    build-kraken-db`` needs from one command instead of juggling multiple
+    manual/separate downloads and an unverified assumption that the NT
+    download succeeded cleanly. Prints a ready-to-run ``fillet
+    build-kraken-db`` command with real paths filled in at the end (see
+    ``taxonomy_outdir``/``skip_taxonomy`` below to control the taxonomy step).
+
+    ``taxonomy_outdir`` (default: ``{outdir}/taxonomy``): where the taxonomy
+    dump is extracted, via :func:`download_taxonomy` with ``no_date_subdir=True``
+    (unlike the standalone ``fillet update-taxonomy`` command, which dates its
+    own subdirectory by default) -- since *this* taxonomy fetch is scoped to
+    one specific NT snapshot's own directory already, a further per-date split
+    underneath it isn't useful the way it is for a taxonomy directory shared
+    across multiple unrelated NT downloads over time.
+    ``skip_taxonomy`` (default False): skip this step entirely, e.g. if you
+    already maintain a separate, shared taxonomy directory across multiple NT
+    snapshots and don't want a redundant copy per download.
 
     Drives one continuous :class:`fillet.batch_display.LiveBatchDisplay`
-    footer across all three steps (numbered ``[n/total]``) plus the final
-    manifest write, rather than three disconnected progress indicators. The
+    footer across all four steps (numbered ``[n/total]``) plus the final
+    manifest write, rather than disconnected progress indicators. The NT
     download step itself deliberately shows ``update_blastdb.pl``'s own
     native per-volume progress output verbatim instead of a second,
-    duplicate Fillet-driven bar; the index-build and integrity-check steps
-    get real Fillet-driven percentages (see :func:`build_nt_accession_index`/
-    :func:`fillet.builddb.check_blast_db_integrity`).
+    duplicate Fillet-driven bar; the index-build, integrity-check, and
+    taxonomy-download steps get real Fillet-driven percentages (see
+    :func:`build_nt_accession_index`/:func:`fillet.builddb.check_blast_db_integrity`/
+    :func:`download_taxonomy`).
 
     Returns a dict with keys ``outdir``, ``accession_index_path``,
     ``healthcheck`` (the :func:`check_blast_db_integrity` result dict, or
-    None if skipped).
+    None if skipped), ``taxonomy`` (the :func:`download_taxonomy` result dict,
+    or None if skipped).
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -155,7 +257,9 @@ def download_nt(
             "running 'fillet download-nt'."
         )
 
-    total_steps = 2 + (0 if skip_index else 1) + (0 if skip_healthcheck else 1)  # download + manifest, always
+    total_steps = (
+        2 + (0 if skip_index else 1) + (0 if skip_healthcheck else 1) + (0 if skip_taxonomy else 1)
+    )  # download + manifest, always
 
     if verbose:
         _print_db_tool_header("fillet download-nt", [
@@ -167,6 +271,7 @@ def download_nt(
                 ("Download NT (update_blastdb.pl)", "always"),
                 ("Build accession index", "skipped" if skip_index else "yes"),
                 ("Integrity healthcheck", "skipped" if skip_healthcheck else "yes"),
+                ("Download taxonomy (nodes.dmp/names.dmp)", "skipped" if skip_taxonomy else "yes"),
                 ("Write build manifest", "always"),
             ]),
             ("System", [("Resources", _system_resources_line())]),
@@ -228,6 +333,18 @@ def download_nt(
                     "reference DB from this snapshot until this is resolved."
                 )
 
+        taxonomy: Optional[Dict[str, Path]] = None
+        if not skip_taxonomy:
+            step_n += 1
+            resolved_taxonomy_outdir = Path(taxonomy_outdir) if taxonomy_outdir else outdir / "taxonomy"
+            label = f"[{step_n}/{total_steps}] Downloading taxonomy (nodes.dmp/names.dmp)"
+            display.set_db_substage(label, total=total_steps)
+            if verbose:
+                print(label + " ...")
+            taxonomy = download_taxonomy(
+                resolved_taxonomy_outdir, no_date_subdir=True, verbose=verbose, display=display,
+            )
+
         step_n += 1
         label = f"[{step_n}/{total_steps}] Writing build manifest"
         display.set_db_substage(label)
@@ -240,13 +357,51 @@ def download_nt(
     finally:
         display.stop()
 
+    if verbose:
+        _print_download_nt_next_steps(
+            outdir, accession_index_path=accession_index_path, taxonomy=taxonomy,
+        )
+
     return {
         "outdir": outdir,
         "accession_index_path": accession_index_path,
         "healthcheck": healthcheck,
+        "taxonomy": taxonomy,
         "manifest": manifest,
         "manifest_path": manifest_path,
     }
+
+
+def _print_download_nt_next_steps(
+    outdir: Path,
+    *,
+    accession_index_path: Optional[Path],
+    taxonomy: Optional[Dict[str, Path]],
+) -> None:
+    """Print a ready-to-run `fillet build-kraken-db` command with as many real
+    paths filled in as this run actually produced -- --db-dir is the one
+    genuine choice left to the user (there's no sensible default for where to
+    build a new database), shown as a clearly-marked placeholder."""
+    nodes_line = (
+        str(taxonomy["nodes_path"]) if taxonomy is not None
+        else "<path to nodes.dmp -- run `fillet update-taxonomy` first, or re-run without --skip-taxonomy>"
+    )
+    accession_line = (
+        str(accession_index_path) if accession_index_path is not None
+        else "<path to nt_accession_index.tsv.gz -- run `fillet build-nt-index` first, or re-run without --skip-index>"
+    )
+    print()
+    print("=" * 70)
+    print("Next step: build the KrakenUniq screening database")
+    print("=" * 70)
+    print()
+    print("  fillet build-kraken-db \\")
+    print("    --db-dir <path to build the screening DB into> \\")
+    print(f"    --blast-db-dir {outdir} \\")
+    print(f"    --nodes {nodes_line} \\")
+    print(f"    --accession-index {accession_line} \\")
+    print("    --auto-name-db-dir --build-tier server")
+    print()
 
 
 # ---------------------------------------------------------------------------

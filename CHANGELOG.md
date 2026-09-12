@@ -6,6 +6,25 @@ All notable changes to Fillet are documented here.
 
 ### Added
 
+- **`fillet download-nt` now auto-fetches NCBI's taxonomy dump too, and prints a ready-to-run
+  `fillet build-kraken-db` command.** Previously `--nodes`/`--names` (`nodes.dmp`/`names.dmp`)
+  required a separate, manually-run `fillet update-taxonomy` before `build-kraken-db` could be
+  run — every user had to juggle three commands and reconstruct four file paths by hand.
+  `download_taxonomy()` (`dbfetch.py`) is now the shared implementation behind both the
+  standalone `fillet update-taxonomy` command and a new automatic step inside `download_nt()`
+  (skippable with `--skip-taxonomy`; redirectable with `--taxonomy-outdir DIR`, default
+  `<outdir>/taxonomy/`). `download_nt()` finishes by printing a copy-pasteable
+  `fillet build-kraken-db` command with `--blast-db-dir`/`--nodes`/`--accession-index` already
+  filled in from the run that just completed (`--db-dir` left as the one placeholder nothing can
+  guess). `--nodes`/`--accession-index` are still always required, explicit inputs to
+  `build-kraken-db` itself — neither is auto-discovered from `--blast-db-dir` — this change only
+  removes the need to run a separate download command and hand-copy paths beforehand. New tests
+  in `test_dbfetch.py` (`TestDownloadTaxonomy`, `TestPrintDownloadNtNextSteps`, plus
+  `download_nt()` coverage for the new skip/outdir params) and `test_cli.py`
+  (`TestDownloadNtCommand`, `TestUpdateTaxonomyCommand`); full suite 4,424 passed, 0 failed.
+  Documented in `README.md`'s "Getting Fillet Ready" section, `FILLET_MANUAL.md` §6.11.4, and
+  `docs/GETTING_STARTED.md`/`docs/INSTALLATION.md`.
+
 - **Live TUI progress for all 4 DB-build/setup CLI tools** (`download-nt`, `build-nt-index`,
   `build-kraken-db`, `check-db`). Extends the existing `LiveBatchDisplay` (the same sticky-footer
   TUI `fillet batch`/`fillet metagenome` already use) to cover every previously-silent,

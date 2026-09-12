@@ -146,6 +146,8 @@ on each run (overrides `BLASTDB`).
 Fillet has a built-in downloader:
 
 ```bash
+# --outdir is the only required flag. Pass --no-date-subdir to write directly into it
+# instead of creating a dated subfolder; --keep-tarball to keep the downloaded taxdump.tar.gz.
 fillet update-taxonomy --outdir /data/taxonomy/
 # Creates /data/taxonomy/YYYY-MM-DD/ with nodes.dmp, names.dmp, merged.dmp
 ```
@@ -204,17 +206,30 @@ display (real percentages where the underlying tool reports them, honest elapsed
 it doesn't) instead of running silently for hours.
 
 ```bash
-# 1. Download NT (resumable; auto-verifies integrity + builds the accession index)
+# 1. Download NT (resumable; auto-verifies integrity + builds the accession index). As of
+#    2026-09-11 this ALSO downloads NCBI's taxonomy dump automatically (into
+#    /data/blast/nt/taxonomy/, unless --skip-taxonomy or --taxonomy-outdir DIR says
+#    otherwise) -- step 2 below is now only needed if you deliberately skipped that or
+#    want a taxonomy refresh independent of this particular NT download. Either way,
+#    build-kraken-db in step 3 still needs --nodes/--accession-index passed explicitly;
+#    it never looks inside --blast-db-dir for them on its own.
 fillet download-nt --outdir /data/blast/nt
+#    Finishes by printing a ready-to-run `fillet build-kraken-db` command with every path
+#    already filled in -- copy that instead of retyping step 3's paths by hand.
 
-# 2. Download taxonomy, if you haven't already (see "NCBI Taxonomy" above)
+# 2. OPTIONAL -- only if you skipped taxonomy above, or want a separate/shared taxonomy
+#    directory reused across multiple NT downloads instead of a fresh copy each time.
 fillet update-taxonomy --outdir /data/taxonomy/
+#    Creates /data/taxonomy/YYYY-MM-DD/nodes.dmp -- match that real dated subfolder in
+#    --nodes below, not the literal "2026-03-31" placeholder shown here.
 
-# 3. Build the KrakenUniq screening database
+# 3. Build the KrakenUniq screening database. --db-dir/--blast-db-dir/--nodes/
+#    --accession-index are all required; --build-tier controls how hard to shrink the
+#    k-mer set (workstation/server/hpc -- see the note and FILLET_MANUAL.md §6.10.1 below).
 fillet build-kraken-db \
   --db-dir /data/krakenuniq-nt \
   --blast-db-dir /data/blast/nt \
-  --nodes /data/taxonomy/2026-03-31/nodes.dmp \
+  --nodes /data/blast/nt/taxonomy/nodes.dmp \
   --accession-index /data/blast/nt/nt_accession_index.tsv.gz \
   --build-tier server
 ```
@@ -225,6 +240,13 @@ fillet build-kraken-db \
 > independently validated at each tier's own scale, so treat these as a starting recommendation,
 > not a final answer. `server` is a reasonable starting point for a typical lab server; run
 > `fillet build-kraken-db --help` for current definitions.
+>
+> **`--auto-name-db-dir` / `--db-name-prefix` / `--db-name-suffix`** (not shown above, all
+> optional): with `--auto-name-db-dir`, `--db-dir` is instead treated as a *parent* directory and
+> the real build directory is auto-named from the NT snapshot's own real date (read from the BLAST
+> DB's metadata, never trusted from a directory name) -- see
+> [FILLET_MANUAL.md §6.11.4](../FILLET_MANUAL.md#6114-the-krakenuniq-db-naming-convention---auto-name-db-dir)
+> for the full naming mechanics and a worked example.
 
 **Option B: use a prebuilt database.** A prebuilt, **unfiltered** (full-NT, including eukaryote
 nuclear genomes) KrakenUniq NT database is available from the SciLifeLab National Bioinformatics

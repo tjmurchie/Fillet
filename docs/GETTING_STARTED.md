@@ -142,12 +142,19 @@ adapter-contaminated sequences. If you have access to this, use it instead.
 
 ### NCBI Taxonomy
 
+`fillet download-nt` (below) already fetches this automatically as one of its own steps, so you
+don't need to run this separately in the common case -- it's shown here standalone for when you
+want a taxonomy refresh independent of any particular NT download (e.g. one shared taxonomy
+directory reused across several NT snapshots over time).
+
 ```bash
-# Built-in downloader:
+# Built-in downloader. --outdir is the only required flag; a dated subdirectory
+# (YYYY-MM-DD) is created underneath it automatically -- pass --no-date-subdir to instead
+# write nodes.dmp/names.dmp directly into --outdir with no dated subfolder.
 fillet update-taxonomy --outdir /data/taxonomy
 # Creates /data/taxonomy/YYYY-MM-DD/nodes.dmp and names.dmp
 
-# Pass per-run:
+# Pass per-run (match the actual dated subfolder the download above created):
 --nodes /data/taxonomy/2026-03-31/nodes.dmp \
 --names /data/taxonomy/2026-03-31/names.dmp
 ```
@@ -172,12 +179,23 @@ Both commands show a live progress display (real percentages where the underlyin
 them, honest elapsed-time-only where it doesn't) instead of running silently for hours.
 
 ```bash
-# Build with Fillet's own tools (recommended):
+# Build with Fillet's own tools (recommended). download-nt handles NT AND taxonomy in one
+# command: it writes nt_accession_index.tsv.gz automatically inside --outdir, and also
+# downloads NCBI's taxonomy dump into --outdir/taxonomy/ (skip with --skip-taxonomy, or
+# redirect it with --taxonomy-outdir DIR if you keep a separate shared taxonomy directory).
+# It finishes by printing a ready-to-run `fillet build-kraken-db` command with every path
+# already filled in -- copy that instead of retyping the paths below by hand.
 fillet download-nt --outdir /data/blast/nt
+
+# --db-dir: where to build the DB.  --blast-db-dir: from the download above.
+# --nodes: written automatically by download-nt above, into /data/blast/nt/taxonomy/nodes.dmp
+# -- still must be passed explicitly, build-kraken-db never looks for it on its own.
+# --accession-index: also auto-written by download-nt, also still must be passed explicitly.
+# --build-tier: workstation/server/hpc -- see FILLET_MANUAL.md §6.10.1 for sizing.
 fillet build-kraken-db \
     --db-dir /data/krakenuniq-nt \
     --blast-db-dir /data/blast/nt \
-    --nodes /data/taxonomy/2026-03-31/nodes.dmp \
+    --nodes /data/blast/nt/taxonomy/nodes.dmp \
     --accession-index /data/blast/nt/nt_accession_index.tsv.gz \
     --build-tier server
 
@@ -207,10 +225,12 @@ by default and its index is auto-built alongside the LAST DB during `fillet batc
 metagenome`'s normal build stage.
 
 ```bash
-# Build once (~6 hours; index is ~1.8 GB compressed; shows a live progress bar):
+# Build once (~6 hours; index is ~1.8 GB compressed; shows a live progress bar).
+# --blast-db-dir is the only required flag; --output defaults to
+# {blast-db-dir}/nt_accession_index.tsv.gz if omitted (shown here explicitly for clarity).
 fillet build-nt-index \
     --blast-db-dir /data/NCBI_NT \
-    --out /data/NCBI_NT/nt_accession_index.tsv.gz
+    --output /data/NCBI_NT/nt_accession_index.tsv.gz
 
 # Pass per-run:
 --nt-index /data/NCBI_NT/nt_accession_index.tsv.gz
@@ -873,9 +893,11 @@ output — it is a soft nudge, not a hard filter.
 ### Generate the plausibility TSV automatically
 
 ```bash
+# --bbox: WGS84 minLon,minLat,maxLon,maxLat. --age-years: sample age in years BP -- search
+# radius scales automatically with age (see below).
 fillet plausibility \
-    --bbox      -130,48,-120,55 \     # WGS84: minLon,minLat,maxLon,maxLat
-    --age-years 14000 \               # sample age in years BP
+    --bbox      -130,48,-120,55 \
+    --age-years 14000 \
     --taxa      animals plants fungi \
     --out       plausibility/site_taxa.tsv
 ```
@@ -1016,10 +1038,12 @@ fillet deconvolve \
 To target specific clades:
 
 ```bash
+# --sensitivity: fast | balanced | thorough | exhaustive (more thorough = slower, considers
+# more candidate alignments per clade).
 fillet deconvolve \
     --sample-dir results/MySample \
     --clades "Bison" "Ursus" \
-    --sensitivity thorough \     # fast | balanced | thorough | exhaustive
+    --sensitivity thorough \
     --nodes /data/taxonomy/2026-03-31/nodes.dmp \
     --names /data/taxonomy/2026-03-31/names.dmp \
     --db /data/NCBI_NT \
