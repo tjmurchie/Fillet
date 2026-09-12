@@ -1,7 +1,17 @@
 """Shared pytest fixtures for the Fillet test suite."""
 from __future__ import annotations
 
+import os
+
 import pytest
+
+# GUI tests (test_main_window.py etc.) construct a real QApplication and call
+# .show() on real widgets. Without this, those windows actually render on
+# whatever display the test process is attached to -- including flashing
+# on-screen over an X11-forwarded SSH session -- instead of staying invisible
+# test fixtures. setdefault() so an explicit override (e.g. deliberately
+# watching a GUI test run interactively) still works.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 @pytest.fixture(autouse=True)
