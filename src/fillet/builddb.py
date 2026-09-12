@@ -1362,13 +1362,19 @@ class RefModeConfig:
     # applied. Only affects "mito_partial"; the exact "mito" (true "complete
     # genome") subtype is unaffected regardless of length.
     mito_partial_min_length: int = 0
-    # Opt-in, default-off: when True, get_kingdom_ref_config()'s "plants" branch
-    # zeroes out organelle_cap (mito) for plant taxa while leaving plastid_cap
+    # Default-on: when False, get_kingdom_ref_config()'s "plants" branch zeroes
+    # out organelle_cap (mito) for plant taxa while leaving plastid_cap
     # untouched -- see that branch's own comment for why chloroplast/plastid
     # selection is unaffected. Read only by the "plants" kingdom branch; every
     # other kingdom ignores this field, so setting it has no effect on
-    # animal/fungi/bacteria/etc. reference selection.
-    exclude_plant_mito: bool = False
+    # animal/fungi/bacteria/etc. reference selection. Default True (include)
+    # matches the original, pre-2026-08-24 behavior -- plant signal in
+    # shotgun data is small overall, but mitochondrial reads are the single
+    # largest category within it, and at least one real simulated panel
+    # (Crawford/Ontario's algae/lichen component) depends on a real plant
+    # mitochondrial reference -- see project memory (pending-decisions item
+    # 25) for the full real-data writeup behind this default.
+    include_plant_mito: bool = True
     # Opt-in, default-off validation flag (WEurope Calluna vulgaris / organelle-richness
     # investigation, 2026-08-31): when True, get_kingdom_ref_config()'s "plants" and
     # "fungi" branches widen their organelle/plastid fetch pool and enable
@@ -1575,10 +1581,10 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
     ),
     # Identical to "organelles-nuclear" for every kingdom except plants: the
     # "plants" branch of get_kingdom_ref_config() reads this preset's
-    # exclude_plant_mito=True and drops plant mitochondrial references
+    # include_plant_mito=False and drops plant mitochondrial references
     # (organelle_cap 2->0) while leaving plant chloroplast/plastid selection
     # (plastid_cap=3) untouched. Every other kingdom (animals, fungi,
-    # bacteria, etc.) is unaffected -- exclude_plant_mito only has an effect
+    # bacteria, etc.) is unaffected -- include_plant_mito only has an effect
     # inside that one branch.
     "organelles-nuclear-no-plant-mito": RefModeConfig(
         name="organelles-nuclear-no-plant-mito",
@@ -1589,7 +1595,7 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         genbank_long_cap=5,
         predicted_cap=0,
         nuclear_chrom_max_length=15_000_000,
-        exclude_plant_mito=True,
+        include_plant_mito=False,
     ),
     # Identical to "organelles-nuclear" for every kingdom except plants and fungi: see
     # RefModeConfig.test_plant_fungi_organelle_diversity's own comment. Validation-only
@@ -5538,15 +5544,14 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
         # on clearly anomalous sequences.
         return RefModeConfig(
             name="kingdom-plants",
-            # exclude_plant_mito: real plant shotgun mito signal is small and
-            # ambiguous relative to nuclear/bacterial background on the one
-            # real sample checked so far (LBL-1p-Shg-current, 2026-08-24) --
-            # off by default (organelle_cap=2 unchanged) so this is a no-op
-            # unless a caller explicitly opts in via the
-            # "organelles-nuclear-no-plant-mito" ref_mode preset.
-            organelle_cap=(0 if base_config.exclude_plant_mito else 2),  # mt genomes (plant mt: 200 kb – 2 Mb)
+            # include_plant_mito: real plant shotgun mito signal is small
+            # overall but is the single largest category within it (see the
+            # field's own docstring) -- on by default (organelle_cap=2
+            # unchanged) so this is a no-op unless a caller explicitly opts
+            # out via the "organelles-nuclear-no-plant-mito" ref_mode preset.
+            organelle_cap=(2 if base_config.include_plant_mito else 0),  # mt genomes (plant mt: 200 kb – 2 Mb)
             # plastid_cap: fetch pool for chloroplast genomes (~120-160 kb) -- separate
-            # cap, NEVER zeroed by exclude_plant_mito. Flat 3 (unvalidated -- same
+            # cap, NEVER zeroed by include_plant_mito. Flat 3 (unvalidated -- same
             # length-then-RefSeq-priority selection that arbitrarily excluded
             # Megaloceros giganteus's true haplotype before the animals fix) unless
             # test_plant_fungi_organelle_diversity opts into a deeper fetch pool +
@@ -7303,15 +7308,27 @@ import re as _re
 
 def _rrna_pattern(n: str) -> _re.Pattern:
     """Match e.g. '16S rRNA' AND the (very common, GenBank-standard) spelled-out
-    '16S ribosomal RNA' form, in either word order, with loose separators."""
-    rrna = r'(?:rRNA|ribosomal(?:\s+RNA)?)'
+    '16S ribosomal RNA' form, PLUS 'rDNA'/'ribosomal DNA' phrasing (the same
+    physical locus, described via the gene's DNA rather than its RNA product --
+    a real, common GenBank title synonym, already accepted as a barcode-
+    eligibility signal by _BARCODE_KW but previously unrecognized here), in
+    either word order, with loose separators."""
+    rrna = r'(?:rRNA|ribosomal(?:\s+RNA)?|rDNA|ribosomal\s+DNA)'
     return _re.compile(rf'\b{n}S\b.{{0,25}}{rrna}|{rrna}.{{0,25}}\b{n}S\b', _re.I)
 
 
 _BARCODE_PATTERNS: List[Tuple[_re.Pattern, str]] = [
-    (_re.compile(r'\brbcL\b', _re.I), 'rbcL'),
-    (_re.compile(r'\bmatK\b', _re.I), 'matK'),
-    (_re.compile(r'\btrnL\b', _re.I), 'trnL'),
+    # rbcL: abbreviation + "ribulose" (bisphosphate carboxylase/RuBisCO large
+    # subunit's spelled-out common name) -- already accepted as a barcode-
+    # eligibility keyword by _BARCODE_KW, extended here so it resolves to its
+    # own real locus key instead of falling into the shared unrecognized
+    # bucket.
+    (_re.compile(r'\brbcL\b|ribulose', _re.I), 'rbcL'),
+    # matK: abbreviation + spelled-out "maturase K" (same eligibility/cap-key
+    # gap as rbcL above).
+    (_re.compile(r'\bmatK\b|maturase\s*K\b', _re.I), 'matK'),
+    # trnL: abbreviation + spelled-out "tRNA-Leu"/"tRNA Leu" (same gap).
+    (_re.compile(r'\btrnL\b|tRNA[\s-]?Leu\b', _re.I), 'trnL'),
     (_re.compile(r'\btrnH\b', _re.I), 'trnH'),
     (_re.compile(r'\btrnS\b', _re.I), 'trnS'),
     (_re.compile(r'\bpsbA\b', _re.I), 'psbA'),
@@ -7328,13 +7345,25 @@ _BARCODE_PATTERNS: List[Tuple[_re.Pattern, str]] = [
     (_rrna_pattern('18'), '18S_rRNA'),
     (_rrna_pattern('28'), '28S_rRNA'),
     (_rrna_pattern('23'), '23S_rRNA'),
-    (_re.compile(r'\bITS[12]?\b', _re.I), 'ITS'),
+    # ITS: abbreviation + spelled-out "internal transcribed spacer" (same
+    # eligibility/cap-key gap as rbcL/matK/trnL above).
+    (_re.compile(r'\bITS[12]?\b|internal\s+transcribed\s+spacer', _re.I), 'ITS'),
     # COI: abbreviations (COI/CO1/cox1/coxI) + spelled-out "cytochrome (c) oxidase
     # subunit I/1" -- GenBank titles commonly insert "c" and use flexible spacing,
     # which the original single-`.`-per-gap pattern missed entirely.
     (_re.compile(r'\bCOI\b|\bCO1\b|\bcox\s*[I1]\b|cytochrome\s+c?\s*oxidase\s+subunit\s+[I1]\b', _re.I), 'COI'),
     # cytb: spelled-out "cytochrome b" (loose spacing) + abbreviations "cytb"/"cyt b".
     (_re.compile(r'\bcytb\b|\bcyt\.?\s*b\b|cytochrome\s+b\b', _re.I), 'cytb'),
+    # ND2: NADH dehydrogenase subunit 2 -- a real, distinct animal
+    # mitochondrial barcode locus already accepted by _BARCODE_KW's
+    # eligibility set but previously unrecognized here, collapsing into the
+    # shared unrecognized-locus bucket alongside every other unmatched
+    # barcode and defeating barcode_per_locus_cap's whole point.
+    (_re.compile(r'\bND2\b|NADH\s+dehydrogenase\s+subunit\s+2\b', _re.I), 'ND2'),
+    # D-loop / control region: two common, synonymous GenBank title
+    # phrasings for the same physical mitochondrial displacement-loop locus
+    # -- mapped to one shared key (same gap as ND2 above).
+    (_re.compile(r'\bD-loop\b|\bcontrol\s+region\b', _re.I), 'D-loop'),
 ]
 
 # Titles containing these terms describe a genuine (possibly small) complete genome,

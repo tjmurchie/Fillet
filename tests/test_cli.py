@@ -318,7 +318,7 @@ class TestLoadTaxWarnsOnStaleNodesDmp:
 
 class TestPlantMitoExclusionRefModeChoice:
     """2026-08-24: the opt-in `organelles-nuclear-no-plant-mito` ref_mode preset
-    (builddb.py's RefModeConfig.exclude_plant_mito) needs a real --ref-mode
+    (builddb.py's RefModeConfig.include_plant_mito) needs a real --ref-mode
     choice on every subcommand that exposes --ref-mode at all, or it's
     unreachable from the CLI regardless of how correct the underlying config
     logic is -- the exact class of gap flagged before for other flags

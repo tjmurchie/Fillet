@@ -165,11 +165,15 @@ All notable changes to Fillet are documented here.
   accessions vs. real biological ambiguity). Scoped via `family_cap_kingdoms` (default: plants
   only) so the cap can't touch kingdoms where it hasn't been validated.
 - **Opt-in `"organelles-nuclear-no-plant-mito"` `--ref-mode` preset** to exclude plant
-  mitochondrial references (`RefModeConfig.exclude_plant_mito`, default off, read only by the
-  plants branch of `get_kingdom_ref_config()`). Prompted by a real-sample check on
-  LBL-1p-Shg-current: plant signal overall is tiny (0.18% of reads), but mitochondrial hits are
-  the single largest category within that small pool (38.25%, ahead of chloroplast at 27.73%) —
-  not obviously safe to assume negligible. Left off by default pending validation on real data.
+  mitochondrial references (`RefModeConfig.include_plant_mito`, default `True`, read only by the
+  plants branch of `get_kingdom_ref_config()`; renamed 2026-09-11 from `exclude_plant_mito`
+  default `False` — same behavior, inclusion-framed name/default to match the decision it encodes).
+  Prompted by a real-sample check on LBL-1p-Shg-current: plant signal overall is tiny (0.18% of
+  reads), but mitochondrial hits are the single largest category within that small pool (38.25%,
+  ahead of chloroplast at 27.73%) — not obviously safe to assume negligible. Left included by
+  default (2026-08-24 decision, re-confirmed 2026-09-11): a real Phase 14 simulated panel
+  (Crawford/Ontario's algae/lichen component) depends on a real plant-mitochondrial reference, and
+  nobody has yet turned the exclusion on for a real production run.
 - Hatch-pattern channel (dots for TN, diagonal for conservative/near_TP/pTP, cross-hatch for
   unclassified) on `ScorecardPanel`'s stacked category bars (`simulation_explorer.py`), matching
   the convention already used in the offline comparison figures — a second, non-colour-dependent

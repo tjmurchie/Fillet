@@ -2397,7 +2397,7 @@ class TestSelectAccessionsByTier:
         selected = select_accessions_by_tier([rec], config)
         assert selected == ["NC_000001.1"]
 
-    def test_exclude_plant_mito_drops_mito_keeps_plastid_end_to_end(self):
+    def test_plant_mito_exclusion_preset_drops_mito_keeps_plastid_end_to_end(self):
         """2026-08-24: the organelles-nuclear-no-plant-mito preset, resolved
         through get_kingdom_ref_config for a plant taxon, must actually drop
         mitochondrial accessions at selection time (not just in the raw
@@ -3382,56 +3382,56 @@ class TestKingdomAwareRefConfig:
         cfg = get_kingdom_ref_config("fungi", base)
         assert 0 < cfg.organelle_max_length <= 200_000
 
-    # -- exclude_plant_mito (2026-08-24) --
+    # -- include_plant_mito (2026-08-24, renamed from exclude_plant_mito 2026-09-11) --
 
-    def test_plant_mito_not_excluded_by_default(self):
-        """Default base config (exclude_plant_mito=False) must not change the
-        existing plants organelle_cap -- this opt-in must be a true no-op
-        unless a caller explicitly requests it."""
+    def test_plant_mito_included_by_default(self):
+        """Default base config (include_plant_mito=True) must not change the
+        existing plants organelle_cap -- the opt-OUT preset must be the one
+        that changes behavior, not the default."""
         base = _REF_MODES["organelles-nuclear"]
-        assert base.exclude_plant_mito is False
+        assert base.include_plant_mito is True
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.organelle_cap == 2
 
-    def test_plant_mito_excluded_when_opted_in(self):
-        """exclude_plant_mito=True zeroes plants' organelle_cap (mito)."""
-        base = replace(_REF_MODES["organelles-nuclear"], exclude_plant_mito=True)
+    def test_plant_mito_excluded_when_opted_out(self):
+        """include_plant_mito=False zeroes plants' organelle_cap (mito)."""
+        base = replace(_REF_MODES["organelles-nuclear"], include_plant_mito=False)
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.organelle_cap == 0
 
     def test_plant_plastid_unaffected_by_mito_exclusion(self):
-        """exclude_plant_mito must not touch plastid_cap -- chloroplast
+        """include_plant_mito must not touch plastid_cap -- chloroplast
         selection is a deliberately separate channel."""
-        base = replace(_REF_MODES["organelles-nuclear"], exclude_plant_mito=True)
+        base = replace(_REF_MODES["organelles-nuclear"], include_plant_mito=False)
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.plastid_cap == 3
 
     def test_plant_nuclear_exclusion_unaffected_by_mito_exclusion(self):
-        """exclude_plant_mito must not change the pre-existing
+        """include_plant_mito must not change the pre-existing
         nuclear_chrom_cap=0 plant rule."""
-        base = replace(_REF_MODES["organelles-nuclear"], exclude_plant_mito=True)
+        base = replace(_REF_MODES["organelles-nuclear"], include_plant_mito=False)
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.nuclear_chrom_cap == 0
 
-    def test_animal_config_ignores_exclude_plant_mito(self):
-        """exclude_plant_mito is read only by the "plants" branch -- setting
+    def test_animal_config_ignores_include_plant_mito(self):
+        """include_plant_mito is read only by the "plants" branch -- setting
         it on the base config must not affect any other kingdom."""
-        base_off = _REF_MODES["organelles-nuclear"]
-        base_on = replace(base_off, exclude_plant_mito=True)
+        base_on = _REF_MODES["organelles-nuclear"]
+        base_off = replace(base_on, include_plant_mito=False)
         assert get_kingdom_ref_config("animals", base_on).organelle_cap == \
             get_kingdom_ref_config("animals", base_off).organelle_cap
 
     def test_organelles_nuclear_no_plant_mito_preset_registered(self):
         """New ref_mode preset exists and matches organelles-nuclear except
         for the one flag it exists to flip."""
-        on = _REF_MODES["organelles-nuclear-no-plant-mito"]
-        off = _REF_MODES["organelles-nuclear"]
-        assert on.exclude_plant_mito is True
-        assert off.exclude_plant_mito is False
+        excluded = _REF_MODES["organelles-nuclear-no-plant-mito"]
+        included = _REF_MODES["organelles-nuclear"]
+        assert excluded.include_plant_mito is False
+        assert included.include_plant_mito is True
         for field in ("organelle_cap", "nuclear_chrom_cap", "refseq_transcript_cap",
                       "barcode_cap", "genbank_long_cap", "predicted_cap",
                       "nuclear_chrom_max_length"):
-            assert getattr(on, field) == getattr(off, field), field
+            assert getattr(excluded, field) == getattr(included, field), field
 
     def test_organelles_nuclear_no_plant_mito_preset_excludes_plant_mito_end_to_end(self):
         """The new preset, resolved through get_kingdom_ref_config for a plant
@@ -8092,6 +8092,57 @@ class TestBarcodeLocusRegexSynonyms:
         assert self._classify("Some sp. 16S rRNA gene, partial sequence") == "16S_rRNA"
         assert self._classify("Some sp. COI gene, partial cds") == "COI"
         assert self._classify("Some sp. cytochrome b gene, partial cds") == "cytb"
+
+    def test_16S_rDNA_phrasing(self):
+        """'rDNA' is a real, common GenBank synonym for the same rRNA locus
+        (gene's DNA vs. its RNA product) -- already accepted by _BARCODE_KW's
+        eligibility check, must also resolve to a real cap-key here."""
+        assert self._classify("Some sp. 16S rDNA, partial sequence") == "16S_rRNA"
+
+    def test_12S_ribosomal_dna_spelled_out(self):
+        assert self._classify("Some sp. 12S ribosomal DNA, partial sequence") == "12S_rRNA"
+
+    def test_ribulose_spelled_out_form_of_rbcL(self):
+        assert self._classify("Some sp. ribulose-1,5-bisphosphate carboxylase large subunit (rbcL) gene") == "rbcL"
+
+    def test_maturase_k_spelled_out_form_of_matK(self):
+        assert self._classify("Some sp. maturase K gene, partial cds") == "matK"
+
+    def test_trna_leu_spelled_out_form_of_trnL(self):
+        assert self._classify("Some sp. tRNA-Leu gene, partial sequence") == "trnL"
+        assert self._classify("Some sp. tRNA Leu gene, partial sequence") == "trnL"
+
+    def test_internal_transcribed_spacer_spelled_out_form_of_ITS(self):
+        assert self._classify("Some sp. internal transcribed spacer 1, partial sequence") == "ITS"
+
+    def test_nd2_abbreviation_and_spelled_out_form(self):
+        assert self._classify("Some sp. ND2 gene, partial cds") == "ND2"
+        assert self._classify("Some sp. NADH dehydrogenase subunit 2 gene, partial cds") == "ND2"
+
+    def test_d_loop_and_control_region_map_to_same_locus(self):
+        """D-loop and control region are synonymous names for the same
+        physical mitochondrial locus -- must share one cap-key, not two."""
+        assert self._classify("Some sp. D-loop, partial sequence") == "D-loop"
+        assert self._classify("Some sp. control region, partial sequence") == "D-loop"
+
+    def test_previously_ungrouped_loci_no_longer_collapse_into_shared_bucket(self):
+        """Regression test for the real bug: before this fix, ND2/D-loop/
+        control region/tRNA-Leu/ribulose/maturase K/rDNA-phrased titles all
+        returned '' (unrecognized), so barcode_per_locus_cap's _cap_key()
+        grouped them all under one shared 'barcode:' key -- defeating the
+        whole point of per-locus capping. Confirm none of these still fall
+        through to ''."""
+        previously_ungrouped = [
+            "Some sp. ND2 gene, partial cds",
+            "Some sp. D-loop, partial sequence",
+            "Some sp. control region, partial sequence",
+            "Some sp. tRNA-Leu gene, partial sequence",
+            "Some sp. maturase K gene, partial cds",
+            "Some sp. ribulose-1,5-bisphosphate carboxylase large subunit (rbcL) gene",
+            "Some sp. 16S rDNA, partial sequence",
+        ]
+        for title in previously_ungrouped:
+            assert self._classify(title) != "", f"still falls through to unrecognized: {title!r}"
 
 
 class TestShortUnclassifiedBarcodeFallback:
