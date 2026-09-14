@@ -148,6 +148,7 @@ def write_holi_compat(
 
 def write_read2tax(outdir: str | Path, assignments: List[ReadAssignment]) -> None:
     outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
     path = outdir / "fillet_read2tax.tsv"
     with path.open("w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh, delimiter="\t")
@@ -164,6 +165,7 @@ def write_krona_like(outdir: str | Path, assignments: List[ReadAssignment], taxo
     custom plotting or possible Krona import.
     """
     outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
     path = outdir / "fillet_lineage_counts.tsv"
     counts: Dict[tuple, float] = {}
     for a in assignments:

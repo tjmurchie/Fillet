@@ -114,6 +114,133 @@ class TestMinBitscoreAndMinNodePosteriorAreEmitted:
         assert args.min_node_posterior == pytest.approx(0.80)
 
 
+class TestAlignerAndDbSettingsAreEmitted:
+    """H10 audit finding, fixed: self._max_target_seqs, self._evalue,
+    self._chunk_size, self._resume, self._db_path and self._blast_db2 were
+    all built, pre-filled, and enabled/disabled by real GUI logic, but
+    _build_cmd() never read any of them -- editing them in the GUI had zero
+    effect on the launched command. (self._inspection is the 7th widget
+    named in that finding but is intentionally left unwired: `fillet
+    metagenome` has no --with-inspection-fields/--no-inspection-fields
+    equivalent at all -- see the NOTE in _build_cmd().)"""
+
+    def test_max_target_seqs_default_value_is_emitted(self):
+        dlg = _configured_dialog()
+        cmd = dlg._build_cmd()
+        assert "--max-target-seqs" in cmd
+        args = build_parser().parse_args(cmd[1:])
+        assert args.max_target_seqs == 2000
+
+    def test_max_target_seqs_edited_value_is_emitted(self):
+        dlg = _configured_dialog()
+        dlg._max_target_seqs.setValue(500)
+        cmd = dlg._build_cmd()
+        args = build_parser().parse_args(cmd[1:])
+        assert args.max_target_seqs == 500
+
+    def test_evalue_default_value_is_emitted(self):
+        dlg = _configured_dialog()
+        cmd = dlg._build_cmd()
+        assert "--evalue" in cmd
+        args = build_parser().parse_args(cmd[1:])
+        assert args.evalue == "1e-5"
+
+    def test_evalue_edited_value_is_emitted(self):
+        dlg = _configured_dialog()
+        dlg._evalue.setText("1e-10")
+        cmd = dlg._build_cmd()
+        args = build_parser().parse_args(cmd[1:])
+        assert args.evalue == "1e-10"
+
+    def test_chunk_size_default_value_is_emitted(self):
+        dlg = _configured_dialog()
+        cmd = dlg._build_cmd()
+        assert "--chunk-size" in cmd
+        args = build_parser().parse_args(cmd[1:])
+        assert args.chunk_size == 50000
+
+    def test_chunk_size_edited_value_is_emitted(self):
+        dlg = _configured_dialog()
+        dlg._chunk_size.setValue(10000)
+        cmd = dlg._build_cmd()
+        args = build_parser().parse_args(cmd[1:])
+        assert args.chunk_size == 10000
+
+    def test_resume_checked_by_default_omits_no_resume_flag(self):
+        dlg = _configured_dialog()
+        cmd = dlg._build_cmd()
+        assert "--no-resume" not in cmd
+        args = build_parser().parse_args(cmd[1:])
+        assert args.resume is True
+
+    def test_resume_unchecked_emits_no_resume_flag(self):
+        dlg = _configured_dialog()
+        dlg._resume.setChecked(False)
+        cmd = dlg._build_cmd()
+        assert "--no-resume" in cmd
+        args = build_parser().parse_args(cmd[1:])
+        assert args.resume is False
+
+    def test_db_path_field_feeds_last_db_prefix(self):
+        dlg = _configured_dialog()
+        dlg._last_db.setText("")  # only the Reference Database tab's field is set
+        dlg._db_path.setText("/tmp/refdb_prefix")
+        cmd = dlg._build_cmd()
+        args = build_parser().parse_args(cmd[1:])
+        assert args.last_db_prefix == "/tmp/refdb_prefix"
+
+    def test_db_path_field_takes_priority_over_aligner_tab_last_db(self):
+        dlg = _configured_dialog()  # sets self._last_db to /tmp/lastdb_prefix
+        dlg._db_path.setText("/tmp/refdb_prefix")
+        cmd = dlg._build_cmd()
+        args = build_parser().parse_args(cmd[1:])
+        assert args.last_db_prefix == "/tmp/refdb_prefix"
+
+    def test_blast_db2_used_for_blast_db_dir_when_building_new_db(self):
+        dlg = _configured_dialog()
+        dlg._blast_db.setText("/tmp/aligner_tab_blast_dir")
+        dlg._blast_db2.setText("/tmp/source_nt_blast_dir")
+        dlg._db_build_radio.setChecked(True)
+        cmd = dlg._build_cmd()
+        assert "--blast-db-dir" in cmd
+        args = build_parser().parse_args(cmd[1:])
+        assert args.blast_db_dir == "/tmp/source_nt_blast_dir"
+
+    def test_aligner_tab_blast_db_used_when_not_building_new_db(self):
+        dlg = _configured_dialog()
+        dlg._blast_db.setText("/tmp/aligner_tab_blast_dir")
+        dlg._blast_db2.setText("/tmp/source_nt_blast_dir")
+        dlg._db_load_radio.setChecked(True)
+        cmd = dlg._build_cmd()
+        args = build_parser().parse_args(cmd[1:])
+        assert args.blast_db_dir == "/tmp/aligner_tab_blast_dir"
+
+
+class TestReclassifyModeRadioIsDisabledNotSilentlyDeadWired:
+    """The 'Mode' selector at the top of the dialog has two radio buttons:
+    'Classify new samples' and 'Reclassify currently open samples'. Neither
+    _build_cmd() nor _do_run() ever reads which one is checked -- selecting
+    'Reclassify currently open samples' used to silently run the identical
+    'classify new samples' flow with no indication anything was ignored
+    (the same "looks wired, isn't read" bug shape as the original T3
+    finding, just for this widget instead of one of the Aligner/DB tab
+    fields). Since implementing real reclassify-from-open-samples behaviour
+    is a separate feature build (there is no code path here that has access
+    to a currently-open GUI sample), it's disabled instead -- matching this
+    same file's own self._db_prebuilt_radio ("coming soon") precedent and
+    main_window.py's reclassify_subtree_dialog(), which shows a "Not yet
+    implemented" message rather than leave a dormant control reachable."""
+
+    def test_reclassify_radio_is_disabled(self):
+        dlg = _configured_dialog()
+        assert dlg._mode_reclassify.isEnabled() is False
+
+    def test_classify_new_samples_radio_is_enabled_and_default_checked(self):
+        dlg = _configured_dialog()
+        assert dlg._mode_new.isEnabled() is True
+        assert dlg._mode_new.isChecked() is True
+
+
 class TestMultiFileInputValidation:
     def test_multiple_inputs_produce_empty_command_not_a_broken_one(self):
         dlg = _configured_dialog(input_text="/tmp/a.fastq\n/tmp/b.fastq")

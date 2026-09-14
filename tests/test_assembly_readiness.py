@@ -281,6 +281,63 @@ class TestLoadPrimaryAccessions:
         con = self._db(tmp_path, [])
         assert _load_primary_accessions(con, "s1") == {}
 
+    def test_fast_path_uses_best_subject_id_column_not_payload_json(self, tmp_path):
+        """C1 fix: a SCHEMA_VERSION 7+ .fillet file persists best_subject_id as
+        its own indexed read_assignment column (populated at write time in
+        viewer_sqlite.py, straight from the in-memory ReadAssignment). When that
+        column exists, _load_primary_accessions() must read it directly (a plain
+        indexed column scan) instead of json.loads()-ing payload_json -- prove
+        this by making the column and payload_json disagree; the column's value
+        must win since it is the one the fast path is supposed to consult."""
+        from fillet.assembly_readiness import _load_primary_accessions
+        path = tmp_path / "test_fast.fillet"
+        con = sqlite3.connect(str(path))
+        con.execute(
+            "CREATE TABLE read_assignment(read_key TEXT PRIMARY KEY, read_id TEXT, "
+            "sample_id TEXT, assigned_taxid TEXT, payload_json TEXT NOT NULL, "
+            "best_subject_id TEXT)"
+        )
+        con.execute(
+            "INSERT INTO read_assignment VALUES (?,?,?,?,?,?)",
+            ("k0", "r0", "s1", "9",
+             json.dumps({"best_subject_id": "WRONG_FROM_PAYLOAD_JSON"}),
+             "REAL_FAST_PATH_ACCESSION"),
+        )
+        con.commit()
+        con.row_factory = sqlite3.Row
+        result = _load_primary_accessions(con, "s1")
+        assert result["9"] == "REAL_FAST_PATH_ACCESSION"
+
+    def test_fast_path_still_excludes_unclassified_and_other_samples(self, tmp_path):
+        """Same fast-path column, but confirm the sample_id/assigned_taxid!='0'
+        filtering still applies exactly as it does on the slow (payload_json)
+        path."""
+        from fillet.assembly_readiness import _load_primary_accessions
+        path = tmp_path / "test_fast2.fillet"
+        con = sqlite3.connect(str(path))
+        con.execute(
+            "CREATE TABLE read_assignment(read_key TEXT PRIMARY KEY, read_id TEXT, "
+            "sample_id TEXT, assigned_taxid TEXT, payload_json TEXT NOT NULL, "
+            "best_subject_id TEXT)"
+        )
+        rows = [
+            ("k0", "r0", "s1", "0", "ACC_UNCLASSIFIED"),
+            ("k1", "r1", "s1", "9", "ACC_A"),
+            ("k2", "r2", "s1", "9", "ACC_A"),
+            ("k3", "r3", "s1", "9", "ACC_B"),
+            ("k4", "r4", "s2", "9", "ACC_OTHER_SAMPLE"),
+        ]
+        for key, rid, sid, taxid, acc in rows:
+            con.execute(
+                "INSERT INTO read_assignment VALUES (?,?,?,?,?,?)",
+                (key, rid, sid, taxid, "{}", acc),
+            )
+        con.commit()
+        con.row_factory = sqlite3.Row
+        result = _load_primary_accessions(con, "s1")
+        assert "0" not in result
+        assert result["9"] == "ACC_A"
+
 
 def _metrics(direct_reads, windows=10, stk=0.1):
     return json.dumps({

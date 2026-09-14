@@ -124,13 +124,18 @@ class AuthenticationPanel(QWidget):
         self._tier_badge = QLabel("")
         self._tier_badge.setStyleSheet("font-weight: bold; font-size: 9pt; padding: 1px 8px;")
         self._tier_badge.setToolTip(
-            "Authentication tier summary:\n"
-            "  T1 Excellent — posterior ≥ 0.90 + strong aDNA damage\n"
-            "  T2 Strong    — posterior ≥ 0.80 + detectable damage\n"
-            "  T3 Moderate  — posterior ≥ 0.65, low or borderline damage\n"
-            "  T4 Weak      — posterior 0.50–0.65, minimal evidence\n"
-            "  T5 Uncertain — posterior < 0.50, likely noise\n"
-            "  T0 Rejected  — below minimum thresholds"
+            "Authentication tier — a count of independent support lines (0–7),\n"
+            "not a posterior threshold ladder; posterior is only 1 of 7 inputs:\n"
+            "  damage ≥0.02, reference breadth ≥0.05, posterior ≥0.75, clean blank\n"
+            "  control (when negatives exist), ecological / palynological / fossil\n"
+            "  plausibility support. (defaults; configurable per run)\n"
+            "  T1 Excellent — ≥4 support lines AND damage ≥ 0.05, no stacking\n"
+            "  warning (tier-1 floor)\n"
+            "  T2 Strong    — ≥3 support lines AND damage ≥ 0.02 (tier-2 floor)\n"
+            "  T3 Moderate  — ≥2 support lines (no damage floor)\n"
+            "  T4 Weak      — exactly 1 support line\n"
+            "  T5 Uncertain — 0 support lines\n"
+            "  T0 Rejected  — flagged as contaminant, or blank_fraction > 0.5"
         )
         self._tier_badge.hide()
         hdr.addWidget(self._tier_badge)
@@ -325,13 +330,18 @@ class AuthenticationPanel(QWidget):
         if post is None:
             post = m.get("posterior_probability")
         _row("Tier", _TIER_LABELS.get(tier, "—") if tier is not None else "—",
-             "Authentication tier summary:\n"
-             "  T1 Excellent — posterior ≥ 0.90 + strong aDNA damage\n"
-             "  T2 Strong    — posterior ≥ 0.80 + detectable damage\n"
-             "  T3 Moderate  — posterior ≥ 0.65, low or borderline damage\n"
-             "  T4 Weak      — posterior 0.50–0.65, minimal evidence\n"
-             "  T5 Uncertain — posterior < 0.50, likely noise\n"
-             "  T0 Rejected  — below minimum thresholds")
+             "Authentication tier — a count of independent support lines (0–7),\n"
+             "not a posterior threshold ladder; posterior is only 1 of 7 inputs:\n"
+             "  damage ≥0.02, reference breadth ≥0.05, posterior ≥0.75, clean blank\n"
+             "  control (when negatives exist), ecological / palynological / fossil\n"
+             "  plausibility support. (defaults; configurable per run)\n"
+             "  T1 Excellent — ≥4 support lines AND damage ≥ 0.05, no stacking\n"
+             "  warning (tier-1 floor)\n"
+             "  T2 Strong    — ≥3 support lines AND damage ≥ 0.02 (tier-2 floor)\n"
+             "  T3 Moderate  — ≥2 support lines (no damage floor)\n"
+             "  T4 Weak      — exactly 1 support line\n"
+             "  T5 Uncertain — 0 support lines\n"
+             "  T0 Rejected  — flagged as contaminant, or blank_fraction > 0.5")
         _row("Posterior", f"{float(post):.3f}" if post is not None else "—",
              "Posterior probability that this assignment is correct (RELIC-LCA)")
         dmg = m.get("mean_damage_score")

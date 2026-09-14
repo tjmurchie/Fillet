@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace as dc_replace
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .io import Hit
 from .relic_lca import (
@@ -46,6 +46,8 @@ from .relic_lca import (
     RelicLCAClassifier,
     TaxonSummary,
     compute_read_damage,
+    _normalize_sequence_pool,
+    _pop_next_sequence,
 )
 from .taxonomy import Taxonomy
 
@@ -80,7 +82,7 @@ def estimate_taxon_damage_rates(
             a.sample_id != sample_id
             or a.assigned_taxid == "0"
             or a.posterior < min_posterior
-            or a.damage_ct_5p <= 0.0
+            or not a.damage_computable
         ):
             continue
         key = (sample_id, a.assigned_taxid)
@@ -261,7 +263,7 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
         )
 
         lambda_ancient = 0.0
-        for anc in ancs:
+        for anc in reversed(ancs):
             rate = self._current_damage_rates.get((sample_id, anc))
             if rate is not None:
                 lambda_ancient = rate
@@ -314,7 +316,7 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
         self,
         groups,
         sample_id: str,
-        sequences: Optional[Dict[str, str]] = None,
+        sequences: Optional[Dict[str, Any]] = None,
         em_iterations: int = 1,
         emit_unaligned: bool = False,
     ) -> List[ReadAssignment]:
@@ -330,25 +332,27 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
         same pop-from-`sequences` consumption and unclassified:no_alignment
         rows for reads that never appear in `groups` at all.
         """
-        sequences = sequences or {}
+        pool = _normalize_sequence_pool(sequences)
         em_reclass_threshold = self._em_reclass_threshold
 
         if em_iterations <= 0:
             if emit_unaligned:
                 assignments = [
                     self.classify_read(rid, hits, sample_id=sample_id,
-                                       sequence=sequences.pop(rid, ""))
+                                       sequence=_pop_next_sequence(pool, rid))
                     for rid, hits in groups
                 ]
                 assignments.extend(
                     self.classify_read(rid, [], sample_id=sample_id, sequence=seq)
-                    for rid, seq in sequences.items()
+                    for rid, remaining in pool.items() for seq in remaining
                 )
-                sequences.clear()
+                pool.clear()
+                if sequences is not None:
+                    sequences.clear()
                 return assignments
             return [
                 self.classify_read(rid, hits, sample_id=sample_id,
-                                   sequence=sequences.get(rid, ""))
+                                   sequence=_pop_next_sequence(pool, rid))
                 for rid, hits in groups
             ]
 
@@ -357,7 +361,7 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
         ambiguous_hits: Dict[str, List[Hit]] = {}
 
         for rid, hits in groups:
-            seq = sequences.pop(rid, "") if emit_unaligned else sequences.get(rid, "")
+            seq = _pop_next_sequence(pool, rid)
             a = self.classify_read(rid, hits, sample_id=sample_id, sequence=seq)
             assignments.append(a)
             if (
@@ -369,9 +373,11 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
         if emit_unaligned:
             assignments.extend(
                 self.classify_read(rid, [], sample_id=sample_id, sequence=seq)
-                for rid, seq in sequences.items()
+                for rid, remaining in pool.items() for seq in remaining
             )
-            sequences.clear()
+            pool.clear()
+            if sequences is not None:
+                sequences.clear()
 
         # ── EM iterations ────────────────────────────────────────────────────
         for _iter in range(em_iterations):
@@ -408,7 +414,7 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
                             a.read_id,
                             hits,
                             sample_id=sample_id,
-                            sequence=sequences.get(a.read_id, a.read_sequence or ""),
+                            sequence=a.read_sequence or "",
                             em_support=em_support,
                             em_refined=False,
                         )

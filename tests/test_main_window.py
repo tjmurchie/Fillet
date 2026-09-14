@@ -352,6 +352,48 @@ class TestOpenFileDialogPasteFilterNoNameError:
         assert "error" not in captured, f"eventFilter raised: {captured.get('error')!r}"
 
 
+def _shortcut_collisions(win):
+    """Return a list of ``(key, first_name, second_name)`` collisions across
+    both live ``QAction``\\ s and plain ``QShortcut``\\ s parented on ``win``.
+
+    2026-09-12 audit finding (M19): ``main_window.py`` registers 8 window-level
+    ``QShortcut(...)`` objects (see ``_build_shortcuts()``) in addition to its
+    ``QAction``\\ s. Both participate in the exact same Qt ambiguous-shortcut
+    runtime dispatch (default ``Qt.WindowShortcut`` context, same window), so a
+    collision check that only walks ``findChildren(QAction)`` has a coverage
+    gap: a future ``QShortcut`` added with a key sequence already used by a
+    live ``QAction`` (or vice versa) would go undetected.
+    """
+    from qtpy.QtWidgets import QAction, QShortcut
+
+    attr_by_action = {
+        val: attr for attr, val in vars(win).items() if isinstance(val, QAction)
+    }
+    seen: dict = {}
+    collisions = []
+
+    def _record(key: str, name) -> None:
+        if key not in seen:
+            seen[key] = name
+            return
+        collisions.append((key, seen[key], name))
+
+    for action in win.findChildren(QAction):
+        seq = action.shortcut()
+        if seq.isEmpty():
+            continue
+        name = attr_by_action.get(action, action.text())
+        _record(seq.toString(), name)
+
+    for shortcut in win.findChildren(QShortcut):
+        seq = shortcut.key()
+        if seq.isEmpty():
+            continue
+        _record(seq.toString(), f"QShortcut({seq.toString()!r})")
+
+    return collisions
+
+
 class TestNoAmbiguousShortcuts:
     """2026-07-12 audit finding: THREE pairs of QActions on the same window
     shared an identical shortcut -- "Add samples from database" vs "Open
@@ -369,33 +411,61 @@ class TestNoAmbiguousShortcuts:
     action per duplicate pair (the other stays reachable via its menu, just
     without a key binding) -- so this test now asserts NO two live QActions
     share a shortcut, full stop, with no allowlist for "intentional" pairs.
+
+    2026-09-12 audit finding (M19): this originally only walked
+    ``findChildren(QAction)``, missing the 8 plain ``QShortcut(...)``
+    objects ``_build_shortcuts()`` registers directly on the window, which
+    are just as capable of colliding with a QAction's shortcut (or with each
+    other) under Qt's ambiguous-shortcut dispatch. Extended to also collect
+    ``findChildren(QShortcut)`` into the same collision check via the shared
+    ``_shortcut_collisions()`` helper above.
     """
 
     def test_no_two_distinct_actions_share_a_shortcut(self):
-        from qtpy.QtWidgets import QAction
+        from fillet.gui.main_window import FilletMainWindow
+
+        win = FilletMainWindow()
+        try:
+            collisions = _shortcut_collisions(win)
+            if collisions:
+                key, prev_name, cur_name = collisions[0]
+                pytest.fail(
+                    f"Ambiguous shortcut {key!r} shared by {prev_name!r} and {cur_name!r}"
+                )
+        finally:
+            win.close()
+            win.deleteLater()
+
+    def test_qshortcut_vs_qaction_collision_is_detected(self):
+        """Proves the M19 coverage gap is actually closed: a bare QShortcut
+        parented on the window (exactly how ``_build_shortcuts()`` wires up
+        its 8 shortcuts) that happens to reuse a live QAction's key sequence
+        must be flagged as a collision, not silently missed because
+        ``findChildren(QAction)`` alone can never see a QShortcut.
+        """
+        from qtpy.QtGui import QKeySequence
+        from qtpy.QtWidgets import QAction, QShortcut
 
         from fillet.gui.main_window import FilletMainWindow
 
         win = FilletMainWindow()
         try:
-            attr_by_action = {
-                val: attr for attr, val in vars(win).items() if isinstance(val, QAction)
-            }
-            seen: dict = {}
-            for action in win.findChildren(QAction):
-                seq = action.shortcut()
-                if seq.isEmpty():
-                    continue
-                key = seq.toString()
-                if key not in seen:
-                    seen[key] = action
-                    continue
-                prev = seen[key]
-                prev_name = attr_by_action.get(prev, prev.text())
-                cur_name = attr_by_action.get(action, action.text())
-                pytest.fail(
-                    f"Ambiguous shortcut {key!r} shared by {prev_name!r} and {cur_name!r}"
-                )
+            actions_with_shortcuts = [
+                a for a in win.findChildren(QAction) if not a.shortcut().isEmpty()
+            ]
+            assert actions_with_shortcuts, "expected at least one QAction with a real shortcut"
+            colliding_seq = actions_with_shortcuts[0].shortcut()
+
+            # Deliberately duplicate that key sequence on a plain QShortcut,
+            # parented on the window the same way _build_shortcuts() does.
+            dupe = QShortcut(QKeySequence(colliding_seq), win)
+            dupe.activated.connect(lambda: None)
+
+            collisions = _shortcut_collisions(win)
+            assert collisions, (
+                "a QShortcut reusing a live QAction's key sequence must be "
+                "reported as an ambiguous-shortcut collision"
+            )
         finally:
             win.close()
             win.deleteLater()

@@ -2,7 +2,7 @@
 
 ## RELIC-LCA–Based Classification of Ancient Environmental DNA
 
-**Version:** 0.10.1  
+**Version:** 0.10.5  
 **Authors:** Tyler Murchie et al., Hakai Institute  
 **Repository:** https://github.com/tjmurchie/Fillet
 
@@ -480,7 +480,7 @@ Every extracted NT accession is assigned to one of eight priority tiers (nine co
 | Tier | Name | Criteria | Min length |
 |---|---|---|---|
 | 1 | `mito` / `plastid` | Title contains an organelle keyword ("mitochondrion", "chloroplast", "plastid", "plastome") **AND** either the accession is RefSeq (NC\_\*), **or** the title also says the organelle *itself* is complete: "complete genome" anywhere in the title, or the organelle keyword directly adjacent to "complete sequence" (e.g. "mitochondrion, complete sequence", "mitochondrial DNA, complete sequence"). The adjacency requirement matters: a bare "complete sequence" substring also matches a single *gene's* complete sequence within the organelle (e.g. "...mitochondrial gene for tRNA-Cys, complete sequence, clone: X", or "...5S ribosomal RNA gene, complete sequence; chloroplast") — fixed 2026-08-11 after confirming ~517,000 NT records database-wide matched that pattern and were being wrongly promoted to this cap-scarce top tier. An organelle keyword alone on a non-NC\_ accession is NOT enough otherwise: a narrower "complete" check is required here than Tier 2's, since "chromosome"/"genomic dna" alone on a non-RefSeq organelle mention are too generic and would promote NUMTs/partial fragments into this tier. | none |
-| 1 | `mito_partial` / `plastid_partial` | A non-RefSeq organelle sequence that fails the exact "complete genome"/"complete sequence" check above — usually because the submitter titled it "partial genome" even though it's functionally complete or near-complete (a common, benign GenBank convention: one ambiguous base, or an unresolved control-region repeat count, is enough for a submitter to say "partial"). Promoted to Tier 1 anyway if it clears a length floor calibrated at 80% of the real median length of genuinely "complete genome"-titled sequences of the same organelle type — **≥13,254 bp for mitochondrial, ≥124,410 bp for chloroplast/plastid** — **and** its title does not contain "insertion" or "numt" (excludes NUMT/chimera sequences describing a nuclear chromosome that merely *contains* an organelle-derived insertion; "chromosome" alone is deliberately NOT an exclusion keyword here, since plant mitochondrial genomes are routinely multipartite — several real "chromosomes"/molecules per genome — and excluding on that word would wrongly lose legitimate multipartite mitogenome pieces). Shares Tier 1's organelle/plastid cap budget with the plain `mito`/`plastid` subtype (never a separate, additional budget), but always sorts *after* a true "complete"/RefSeq entry when both exist for the same taxon — a real complete genome is always preferred when one is available. This titling convention affects a substantial number of organelle records genome-wide: for example, *Megaloceros giganteus* (extinct Irish elk) has 20 near-complete (16,130–16,347 bp) mitochondrial genomes in NT, all titled "partial genome" despite being functionally complete; the same pattern recurs across thousands of mitochondrial and plastid records database-wide. **Plants get a separate, higher mitochondrial floor (≥290,472 bp)** applied at selection time rather than at this classification step — see the per-kingdom cap table's note below for why. | see thresholds above |
+| 1 | `mito_partial` / `plastid_partial` | A non-RefSeq organelle sequence that fails the exact "complete genome"/"complete sequence" check above — usually because the submitter titled it "partial genome" even though it's functionally complete or near-complete (a common, benign GenBank convention: one ambiguous base, or an unresolved control-region repeat count, is enough for a submitter to say "partial"). Promoted to Tier 1 anyway if it clears a length floor calibrated at 80% of the real median length of genuinely "complete genome"-titled sequences of the same organelle type — **≥13,254 bp for mitochondrial, ≥124,409 bp for chloroplast/plastid** — **and** its title does not contain "insertion" or "numt" (excludes NUMT/chimera sequences describing a nuclear chromosome that merely *contains* an organelle-derived insertion; "chromosome" alone is deliberately NOT an exclusion keyword here, since plant mitochondrial genomes are routinely multipartite — several real "chromosomes"/molecules per genome — and excluding on that word would wrongly lose legitimate multipartite mitogenome pieces). Shares Tier 1's organelle/plastid cap budget with the plain `mito`/`plastid` subtype (never a separate, additional budget), but always sorts *after* a true "complete"/RefSeq entry when both exist for the same taxon — a real complete genome is always preferred when one is available. This titling convention affects a substantial number of organelle records genome-wide: for example, *Megaloceros giganteus* (extinct Irish elk) has 20 near-complete (16,130–16,347 bp) mitochondrial genomes in NT, all titled "partial genome" despite being functionally complete; the same pattern recurs across thousands of mitochondrial and plastid records database-wide. **Plants get a separate, higher mitochondrial floor (≥290,472 bp)** applied at selection time rather than at this classification step — see the per-kingdom cap table's note below for why. | see thresholds above |
 | 2 | `nuclear` | Complete chromosome or complete bacterial/archaeal genome: accession is RefSeq (NC\_\*), RefSeq NZ_CP\_\*, RefSeq-adjacent AC\_\*, plain GenBank CP\_\*/AE\_\* (plain-GenBank complete bacterial genomes), or a modern ENA/EBI/DDBJ chromosome-assembly prefix (OY/OZ/OX/OW/LR/AP/OU/HG/LS/OV/LT), **AND** title contains "chromosome", "complete genome", "complete sequence", or "genomic dna". RefSeqGene excerpts (NG\_\*) also qualify unconditionally by NCBI convention — these and large-insert genomic clones (BAC/PAC/cosmid, typically 80–200 kb+) are real nuclear-locus excerpts, not whole chromosomes, so a taxon relying only on these for Tier 2 is not "complete-genome" quality the way a true chromosome-scale entry is. | none |
 | 3 | `mrna` | RefSeq mRNA or non-coding RNA transcript (NM\_*, NR\_*) | none |
 | 4 | `barcode` | Any accession with a barcode marker in the title: COI/CO1 (including "cytochrome c oxidase subunit I/1" phrasing and hyphenated "CO-I"/"COX1" forms), 16S rRNA, 18S rRNA, 28S rRNA, rbcL, matK, ITS/ITS1/ITS2 (including hyphenated short forms), cytb, 12S rRNA, ND2, trnL, D-loop, control region | none |
@@ -727,9 +727,8 @@ newly-downloaded or otherwise unfamiliar NT snapshot.
      small volumes are easy for a flat sample to miss entirely by chance (flat sampling is
      implicitly accession-count-weighted). Does **not** require `nt_accession_index.tsv.gz`. Costs
      more wall-clock time (roughly proportional to volume count, parallelized across
-     `--volume-workers`) — recommend 5-10 samples/volume for a routine check, 100 for a thorough
-     one-off audit of a newly deployed snapshot. When `--per-volume-samples` is set,
-     `--sample-size` is ignored.
+     `--volume-workers`) — recommend 5-10 samples/volume for a thorough one-off audit of a newly
+     deployed snapshot. When `--per-volume-samples` is set, `--sample-size` is ignored.
    ```bash
    # Flat mode (default): --blast-db-dir is the only required flag. Needs
    # nt_accession_index.tsv.gz to already exist alongside it (build one with
@@ -738,13 +737,15 @@ newly-downloaded or otherwise unfamiliar NT snapshot.
 
    # Per-volume (stratified) mode: add --per-volume-samples N to sample N accessions from
    # EVERY volume individually instead of one flat sample. Does NOT need nt_accession_index.tsv.gz.
-   # Costs more wall-clock time (roughly proportional to volume count); 100/volume is a thorough
-   # one-off audit, 5-10 is enough for routine use. When set, --sample-size is ignored.
-   fillet check-db --blast-db-dir /path/to/blastdb --per-volume-samples 100
+   # Costs more wall-clock time (roughly proportional to volume count); 5-10/volume is recommended
+   # for a thorough one-off audit. When set, --sample-size is ignored.
+   fillet check-db --blast-db-dir /path/to/blastdb --per-volume-samples 10
    ```
 
-   Other flags, both modes: `--sample-size N` (flat-mode sample size, default 200),
-   `--mismatch-threshold X` (fail above this fraction, default 0.02 = 2%), `--seed N`
+   Other flags: `--sample-size N` (flat-mode sample size, default 200),
+   `--mismatch-threshold X` (flat mode only: fail above this fraction, default 0.02 = 2%;
+   per-volume mode is zero-tolerance by design and ignores this flag -- any single mismatch in
+   any one sampled volume fails, regardless of the aggregate rate), `--seed N`
    (reproducible sampling), `--accession-index FILE` (override the auto-discovered
    `<blast-db-dir>/nt_accession_index.tsv.gz`, flat mode only), `--volume-workers N`
    (parallelism for per-volume mode, default 80% of CPU count capped at the volume count).
@@ -1714,17 +1715,27 @@ The tier system assigns each taxon to one of six categories based on how many in
 
 ```python
 # n = number of evidence lines satisfied
-if flagged:                                    t = 0  # ✕ Flagged/contaminant
-elif n >= 4 and damage >= damage_tier1(0.05):  t = 1  # ★ Tier 1 — highly supported
-elif n >= 3 and damage >= damage_tier2(0.02):  t = 2  # ● Tier 2 — well supported
-elif n >= 2:                                   t = 3  # ◆ Tier 3 — moderate support
-elif n == 1:                                   t = 4  # ▲ Tier 4 — weak support
-else:                                          t = 5  # ○ Tier 5 — present only
+# has_stacking_warning = a stacked_locus_warning or high_ses_warning flag is present
+# (single-locus / conserved-region stacking signature) -- reused from the flags
+# already computed earlier in the same function, not recomputed here.
+if flagged:                                                             t = 0  # ✕ Flagged/contaminant
+elif n >= 4 and damage >= damage_tier1(0.05) and not has_stacking_warning: t = 1  # ★ Tier 1 — highly supported
+elif n >= 3 and damage >= damage_tier2(0.02):                           t = 2  # ● Tier 2 — well supported
+elif n >= 2:                                                            t = 3  # ◆ Tier 3 — moderate support
+elif n == 1:                                                            t = 4  # ▲ Tier 4 — weak support
+else:                                                                   t = 5  # ○ Tier 5 — present only
 ```
+
+Tier 1 additionally requires the absence of a `stacked_locus_warning`/`high_ses_warning`
+flag: without this veto, a single-locus conserved-region false positive with modest
+breadth/damage/posterior and a clean blank control could otherwise reach Tier 1 — the
+GUI's highest-confidence badge — despite the same stacking signature (and correlated low
+`composite_authenticity`) independently marking it as a likely cross-clade artefact.
+Tiers 2–5 do not apply this veto.
 
 | Tier | Badge | Meaning | Typical interpretation |
 |---|---|---|---|
-| 1 | ★ | ≥ 4 evidence lines + tier1 damage (≥5% C→T) | Strong aDNA signal; likely genuine ancient detection |
+| 1 | ★ | ≥ 4 evidence lines + tier1 damage (≥5% C→T) + no stacking-locus warning | Strong aDNA signal; likely genuine ancient detection |
 | 2 | ● | ≥ 3 evidence lines + tier2 damage (≥2% C→T) | Good evidence; likely genuine |
 | 3 | ◆ | ≥ 2 evidence lines | Moderate evidence; treat cautiously |
 | 4 | ▲ | 1 evidence line | Weak evidence; may be modern contamination or FP |
@@ -1768,7 +1779,7 @@ The confidence tier is designed for the GUI's default display: by default, Fille
 
 The **damage panel** in the Fillet GUI displays the classic aDNA damage pattern: the fraction of reads showing C→T substitutions at each position from the 5′ terminus (and G→A from the 3′ end).
 
-`compute_damage_pattern()` in `relic_lca.py` (line ~238) computes this by iterating over all aligned read pairs for a taxon and counting the fraction of reads where position i (counting from the 5′ end) shows a T in the query versus a C in the reference.
+`compute_damage_pattern()` in `relic_lca.py` (line ~681) computes this by iterating over all aligned read pairs for a taxon and counting the fraction of reads where position i (counting from the 5′ end) shows a T in the query versus a C in the reference.
 
 For a genuinely ancient detection, the expected pattern:
 - Position 1 (terminus): 15–50% C→T rate
@@ -1781,9 +1792,9 @@ This creates the characteristic "smile" shape — high rates at both ends, falli
 
 ### 9.8 The Estimated Damage Rate
 
-The `estimated_damage_rate` field in `TaxonSummary` represents the mean C→T rate at position 1 across all reads assigned to that taxon. This is the single number used in the tier logic (`mean_damage_score`).
+The `estimated_damage_rate` field in `TaxonSummary` is a separate, EM/Bayesian-derived deamination-rate estimate, populated only via the experimental Bayesian classifier path (`relic_lca_bayes.py`, part of the dormant Bayesian-classifier feature) — it stays at its default `0.0` in a standard run. The field actually used by the authenticity-tier logic is `mean_damage_score` (see §10.1).
 
-**Important distinction:** This is the mean rate at position 1, not the overall mismatch rate. A read that is 50 bp long with a C→T at position 1 contributes a damage score of 1.0 for that read; all other reads contribute 0.0 or 1.0 depending on whether their position 1 is a C→T mismatch. The mean across reads is the per-taxon `estimated_damage_rate`.
+**Important distinction:** `mean_damage_score` is not a single-position rate. Each read's own contribution is already a *combined* score — the average of that read's 5′ C→T rate and 3′ G→A rate, each computed across a 5-position terminal window (`compute_read_damage()`, not a single 0.0/1.0 value keyed off position 1 alone). `mean_damage_score` is then the mean of that per-read combined score across all reads assigned to the taxon.
 
 ---
 
@@ -1804,10 +1815,10 @@ The primary result file. Each row is one detected taxon. Key columns:
 | `direct_weighted_reads` / `cumulative_weighted_reads` | Posterior-weighted read count, direct vs. cumulative (same distinction as above) — there is no single unqualified `weighted_reads` column |
 | `mean_posterior` | Average posterior probability across assigned reads |
 | `best_reference_breadth` | Fraction of the best-covered reference sequence covered by alignments |
-| `mean_damage_score` | Mean C→T rate at position 1 across all assigned reads |
-| `max_damage_score` | Maximum C→T rate observed at any single position |
-| `terminus_ct_5p` | C→T substitution rate at read position 1 (5′ terminus); most sensitive single-position damage indicator |
-| `terminus_ga_3p` | G→A substitution rate at position 1 from the 3′ terminus; confirms double-stranded damage signature |
+| `mean_damage_score` | Mean per-read combined damage score across all assigned reads — each read's score averages its own `terminus_ct_5p`/`terminus_ga_3p` (C→T and G→A rates over a 5-position terminal window, not a single position) |
+| `max_damage_score` | Maximum per-read combined damage score (same C→T/G→A, 5-position-window average as `mean_damage_score`) observed among assigned reads — the single most-damaged read, not a single sequence position |
+| `terminus_ct_5p` | Mean C→T substitution rate across the first 5 aligned positions of the read's 5′ terminus, averaged across all assigned reads |
+| `terminus_ga_3p` | Mean G→A substitution rate across the last 5 aligned positions of the read's 3′ terminus, averaged across all assigned reads; together with `terminus_ct_5p` forms the classic double-stranded aDNA damage signature |
 | `estimated_damage_rate` | EM-estimated deamination rate (proportion of cytosines deaminated); derived from the damage model fit |
 | `stack_concentration` | Fraction of reads in the single most-covered 50 bp window |
 | `coverage_gini` | Gini coefficient of coverage distribution |
@@ -1815,7 +1826,7 @@ The primary result file. Each row is one detected taxon. Key columns:
 | `mean_windows_per_ref` | Mean windows covered per reference accession; low values (1–2) indicate stacking FP |
 | `stack_excess_score` | SES: excess alignments per window vs. the expectation under uniform coverage; >40,000 is extreme stacking |
 | `composite_authenticity` | Weighted composite score (0–1) combining damage, coverage breadth, Gini, and SES |
-| `authenticity_tier` | Tier 0–5 (0=lowest, 5=highest) |
+| `authenticity_tier` | Tier 1–5, where 1 = highest authenticity (strongest, most independent evidence lines) and 5 = minimal evidence (fewest); Tier 0 is a separate flagged/rejected category (manually marked contaminant, or high blank-fraction), not "below" Tier 5 on the same scale |
 | `authenticity_badge` | ★ ● ◆ ▲ ○ ✕ |
 | `confidence_tier` | HIGH / MEDIUM / LOW |
 | `mean_hit_uniqueness` | Mean per-alignment uniqueness score (0–1); low values indicate alignments to conserved/repeated regions; requires `--uniqueness-index` |
@@ -2530,7 +2541,7 @@ The funnel above answers "how many reads had each fate." The ledger answers "wha
 fillet metagenome ... --read-ledger compact
 ```
 
-- `--read-ledger {off,compact,full}` (default `off`) — `compact` (~59 columns, no raw alignment evidence) or `full` (adds the verbose tree-walk trace and per-hit evidence JSON — measured ~7x larger gzipped). Turning this on also enables the reads-that-never-aligned population and the preprocessing/screening per-read tracking that population needs, automatically — no separate flags to remember.
+- `--read-ledger {off,compact,full}` (default `off`) — `compact` (67 columns, no raw alignment evidence) or `full` (adds the verbose tree-walk trace and per-hit evidence JSON — measured ~7x larger gzipped). Turning this on also enables the reads-that-never-aligned population and the preprocessing/screening per-read tracking that population needs, automatically — no separate flags to remember.
 - `--read-ledger-format {csv.gz,tsv.gz,csv,tsv}` (default `csv.gz`) controls compression/delimiter independently of tier.
 - `--read-ledger-in-db` also loads the full ledger into a `read_ledger` table inside the `.fillet` database for GUI random-access drill-down. Off by default — `.fillet` is the shareable/compressible artifact; a multi-GB ledger inside it by default would work against `fillet compress` and collaborators.
 
@@ -2948,6 +2959,6 @@ For bacteria-only datasets, this filter is safe and removes a significant fracti
 
 ---
 
-*This manual documents Fillet v0.10.1. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
+*This manual documents Fillet v0.10.5. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
 
 *For the latest changes, see `CHANGELOG.md` in the repository. For questions and bug reports, open an issue at the TackleBox GitHub repository or use `Help → Report a Bug` in the GUI.*

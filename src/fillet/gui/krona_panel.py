@@ -430,7 +430,17 @@ class KronaPanel(QWidget):
     """
 
     node_selected = Signal(dict)
-    show_in_tree_requested = Signal(str)   # emits taxid of currently selected node
+    # emits taxid of currently selected node, to be shown in the main tree. NOTE: this same
+    # "select this taxid in the main tree" job is done under at least three different signal
+    # names across the GUI -- show_in_tree_requested (here, and separately on main_window.py's
+    # own top-taxa table widget), navigate_requested (top_taxa_panel.py, main_window.py's
+    # breadcrumb/bookmarks widgets), and taxon_selected (assembly_panel.py, simulation_panel.py,
+    # simulation_explorer.py) -- all ultimately wired to MainWindow._show_taxid_in_tree. Purely
+    # cosmetic/naming inconsistency, does not affect functionality; left as-is here since
+    # unifying the names would require touching cross-file signal/slot connections in several
+    # other GUI modules this file doesn't own -- flagging for a future dedicated pass rather
+    # than acting on it now.
+    show_in_tree_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)

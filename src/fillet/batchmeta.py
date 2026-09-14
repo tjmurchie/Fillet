@@ -189,9 +189,13 @@ _CONTROL_TYPE_TO_SAMPLE_TYPE: Dict[str, str] = {
     "extraction_blank": "extraction_blank",
     "lab_negative_library": "library_blank",
     "library_blank": "library_blank",
+    # Indexing and PCR negative controls both guard against contamination
+    "lab_negative_indexing": "library_blank",
+    "lab_negative_pcr": "library_blank",
     "lab_positive": "positive_ctrl",
     "positive_ctrl": "positive_ctrl",
     "positive_control": "positive_ctrl",
+    "field_positive": "positive_ctrl",
 }
 
 _VALID_SAMPLE_TYPES = frozenset({

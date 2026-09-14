@@ -1099,7 +1099,7 @@ rarer category for exceptionally well-covered taxa (mostly bacteria in aDNA data
 | A | ≥50 direct reads, ≥8 windows, stk ≤ 0.50 (mito) — or ≥200 reads, ≥30 windows, stk ≤ 0.30 (bacteria) | Strong candidate for assembly |
 | B | ≥15 reads, ≥3 windows (mito) — or ≥50 reads, ≥8 windows (bacteria) | Partial coverage — try assembly; may need enrichment |
 | C | Below B thresholds but has some direct reads | Low coverage — unlikely to assemble well |
-| D | Very high estimated depth (≥20×) AND breadth (≥80% mito/chloroplast, ≥70% bacteria, ≥50% nuclear) | De novo assembly viable, not just reference-mapped — rare in aDNA, mostly seen in well-preserved bacterial genomes |
+| D | Very high estimated depth (≥20× mito/chloroplast/bacteria, ≥30× nuclear) AND breadth (≥80% mito/chloroplast, ≥70% bacteria, ≥50% nuclear) | De novo assembly viable, not just reference-mapped — rare in aDNA, mostly seen in well-preserved bacterial genomes |
 | COMPETITIVE | Two+ species in same genus, both Tier A/B, conflict_frac > 0.30 | Do not assemble independently — reads are ambiguous between species |
 
 ### Filter and export
@@ -1515,7 +1515,9 @@ database (can happen if BLAST DB and taxonomy are from different dates).
 **Fixes**:
 - Lower score threshold: `--last-min-score 50` (if you set 150 explicitly, try lowering it; if unset, LAST uses its automatic threshold)
 - Check read length: very short reads (< 25 bp) may not align
-- Check that the subset DB was built successfully (look for `.prj` file in `subset_last_db/`)
+- Check that the subset DB was built successfully (look for `.suf`/`.bck` files in
+  `subset_last_db/` — not `.prj`, which LAST's `lastdb` writes at the *start* of indexing
+  and does not indicate a completed build)
 
 ---
 

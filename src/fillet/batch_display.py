@@ -778,6 +778,7 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
     # ocean flipping colour at once.  (First render / no phase change → no visible sweep.)
     new_pal = _WATER_PALETTES.get(phase, _WATER_DEFAULT)
     if phase != state.cur_phase:
+        was_first_call = state.cur_phase is None   # capture before it's overwritten below
         state.trans_from = (_WATER_PALETTES.get(state.cur_phase, _WATER_DEFAULT)
                             if state.cur_phase is not None else new_pal)
         state.trans_t0 = elapsed
@@ -798,6 +799,45 @@ def _wave_grid(width: int, elapsed: float, n_rows: int = _WAVE_ROWS,
         state.last_bird_spawn = elapsed
         state.last_cloud_spawn = elapsed
         state.last_monster_spawn = elapsed
+        # Same absolute-elapsed-expiry pattern affects the decorative catch/score
+        # flash overlays and the hidden minigame's own timers: catch_marks/
+        # score_flashes entries carry an "expire" elapsed value that a stale OLD
+        # phase's large elapsed would leave far in the future relative to the new
+        # phase's near-zero elapsed, so the flashes would never clear (stuck
+        # rendered for as long as the previous phase ran), and the minigame's
+        # game_t0/crashed_until/throw_ready_at would similarly appear stuck.
+        # Unlike the spawn timers above, only do this on a REAL subsequent
+        # transition (not the very first call, where state.cur_phase starts
+        # None) -- these fields can hold a genuinely live, freshly-set state
+        # (e.g. an active crash) established via direct _wave_grid(phase=None)
+        # calls before the phase-aware caller's first call ever reaches here
+        # with a real phase number, and that first real-phase call must not be
+        # misread as "the previous phase's timers are stale" and cancel it.
+        if not was_first_call:
+            # Clear outright rather than trying to rebase each tuple's expire
+            # field -- they're purely decorative, so losing at most
+            # _CATCH_FLASH_S/_SCORE_FLASH_S seconds of an in-flight flash's
+            # remaining display time is unobservable in practice.
+            state.catch_marks = []
+            state.score_flashes = []
+            # game_t0 (life-start reference for the "alive" HUD clock) has the
+            # same issue -- reset it to the new phase's baseline so the
+            # survival clock doesn't freeze at 0 for as long as the previous
+            # phase ran. Harmless when no game is in progress: _game_begin()
+            # overwrites it unconditionally on the next life anyway.
+            state.game_t0 = elapsed
+            # throw_ready_at gates the fish-throw cooldown (`elapsed <
+            # throw_ready_at` means "still reloading"); rebase so a cooldown
+            # that was pending in the old phase doesn't appear to persist
+            # until the new phase's elapsed catches up to the old phase's
+            # much larger value.
+            state.throw_ready_at = elapsed
+            # crashed_until is falsy (0.0) while the boat is NOT wrecked --
+            # only rebase it when it's already truthy (an active post-crash
+            # respawn countdown), so a phase change never fabricates a
+            # "crashed" state out of an otherwise-inactive 0.0 sentinel.
+            if state.crashed_until:
+                state.crashed_until = elapsed
         state.initialized = True
     sweep_frac = (1.0 if _PHASE_FADE_S <= 0
                   else min(1.0, max(0.0, (elapsed - state.trans_t0) / _PHASE_FADE_S)))
@@ -3494,7 +3534,34 @@ class LiveBatchDisplay:
                           + (f"  [{elapsed}]" if elapsed else ""), flush=True)
 
     def sample_done(self, lib_id: str, elapsed: float,
-                    reads: int = 0, taxa: int = 0) -> None:
+                    reads: int = 0, taxa: int = 0,
+                    weight: Optional[float] = None) -> None:
+        """Resolve one sample as done, advancing both the count-based bars
+        (_phase_done/_global_done against _phase_n_samples/_global_n) and the
+        work-weighted ETA accounting (_weight_done against _weight_total).
+
+        *weight*, if given, is credited to _weight_done instead of the
+        tracked _active_weight -- this is what a caller resolving a sample
+        that was never itself made "active" via sample_starting() must pass
+        (e.g. a ``--resume`` run's samples that were already complete before
+        this invocation started: batch.py's resume-skip branches never call
+        sample_starting() for those, since no work is actually run, so
+        _active_weight would otherwise be 0.0 for them). n_samples/global_total
+        are fixed at the FULL batch size regardless of --resume (so the footer
+        reflects whole-batch progress across runs), so every sample --
+        including ones skipped as already-complete -- must still resolve
+        through here (or sample_failed()) or the numerator can never catch up
+        to that denominator, leaving the footer stuck below 100% for the rest
+        of an otherwise-successful run. Passing the resolved sample's known
+        weight (e.g. from the same weights dict given to set_sample_weights())
+        keeps weight_done in step with weight_total too, so the phase ETA
+        doesn't keep reporting time remaining for work that was actually
+        already done in a prior invocation.  Omit it for a sample that WAS
+        made active via sample_starting() in this run (existing behavior:
+        credits _active_weight, unchanged) -- passing it does NOT touch
+        _active_weight, which may still legitimately belong to a DIFFERENT,
+        genuinely in-progress sample tracked separately.
+        """
         with self._lock:
             parts = [_fmt_elapsed(elapsed)]
             if reads:
@@ -3507,8 +3574,11 @@ class LiveBatchDisplay:
             self._phase_times.append(elapsed)
             self._phase_done += 1
             self._global_done += 1
-            self._weight_done += self._active_weight
-            self._active_weight = 0.0
+            if weight is not None:
+                self._weight_done += weight
+            else:
+                self._weight_done += self._active_weight
+                self._active_weight = 0.0
             self._total_reads += reads
             self._total_taxa += taxa
             self._active_lib_id = None
@@ -3518,7 +3588,22 @@ class LiveBatchDisplay:
             elif self._verbose:
                 self._print_fallback()
 
-    def sample_failed(self, lib_id: str) -> None:
+    def sample_failed(self, lib_id: str, weight: Optional[float] = None) -> None:
+        """Resolve one sample as failed, advancing both the count-based bars
+        and the work-weighted ETA accounting -- mirrors sample_done()'s own
+        *weight* handling exactly (see its docstring for the full rationale).
+
+        *weight*, if given, is credited to _weight_done instead of the
+        tracked _active_weight -- required for a caller resolving a sample
+        that was never made "active" via sample_starting() in this
+        invocation (e.g. a --resume run's Phase-3 loop skipping a sample
+        whose screening already failed in Phase 1 of this SAME invocation,
+        or whose screening data is otherwise missing/invalid -- neither
+        case ever calls sample_starting() for that sample in Phase 3, so
+        _active_weight would otherwise be 0.0 for it). Omit it for a sample
+        that WAS made active via sample_starting() in this run (existing
+        behavior: credits _active_weight, unchanged).
+        """
         with self._lock:
             self._recent.append((lib_id, "FAILED"))
             if len(self._recent) > _RECENT_MAX:
@@ -3528,8 +3613,11 @@ class LiveBatchDisplay:
                                       # global work -- omitting this left "Total"/
                                       # "Completed" permanently stuck below 100% for
                                       # the rest of the batch after any failure.
-            self._weight_done += self._active_weight
-            self._active_weight = 0.0
+            if weight is not None:
+                self._weight_done += weight
+            else:
+                self._weight_done += self._active_weight
+                self._active_weight = 0.0
             self._active_lib_id = None
             self._active_stage = ""
             if self._is_tty:

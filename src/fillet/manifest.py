@@ -119,10 +119,24 @@ def get_nt_snapshot_date(blast_db_dir: str | Path, db_name: str = "nt") -> str:
                 [blastdbcmd, "-db", db_name, "-info"],
                 env=env, capture_output=True, text=True, timeout=60,
             )
-            if result.returncode == 0:
-                m = _BLASTDBCMD_INFO_DATE_RE.search(result.stdout)
-                if m:
-                    return datetime.strptime(m.group(1), "%b %d, %Y").strftime("%Y-%m-%d")
+            # Deliberately does NOT gate on result.returncode == 0 here:
+            # blastdbcmd has been observed to exit non-zero (e.g. version/
+            # alias-resolution warnings on some BLAST+ builds) while still
+            # emitting a fully valid, parseable -info block -- including a
+            # real Date: line -- to stdout. Gating on returncode==0 silently
+            # discarded that good data and fell through to the directory-name
+            # fallback below, which is exactly the unreliable-guess failure
+            # mode this function exists to avoid (confirmed: a real returncode
+            # -1-with-valid-output case made this function report a date 7
+            # days off from the truth, while versions.py's parallel
+            # _parse_blastdb_info_date -- which never checked returncode --
+            # got it right on the identical stdout). The regex match itself
+            # already gates correctly: real error/garbage output from a
+            # broken invocation won't match this specific "Date: Mon D, YYYY"
+            # pattern, so no additional returncode check is needed for safety.
+            m = _BLASTDBCMD_INFO_DATE_RE.search(result.stdout or result.stderr or "")
+            if m:
+                return datetime.strptime(m.group(1), "%b %d, %Y").strftime("%Y-%m-%d")
         except (subprocess.TimeoutExpired, OSError, ValueError, TypeError, AttributeError):
             # TypeError/AttributeError: defensive against a malformed or
             # unexpectedly-typed result.stdout (e.g. subprocess.run mocked
@@ -234,10 +248,32 @@ def build_nt_manifest(
     accession_index_path: Optional[str | Path] = None,
     healthcheck: Optional[Dict[str, Any]] = None,
 ) -> BuildManifest:
-    """Manifest for a freshly-downloaded/updated NT BLAST DB snapshot."""
+    """Manifest for a freshly-downloaded/updated NT BLAST DB snapshot.
+
+    The citable ``build_id`` and ``source.nt_snapshot_date`` use the real NT
+    snapshot date from :func:`get_nt_snapshot_date` (``blast_db_dir``'s own
+    BLAST DB metadata) rather than trusting ``collect_versions()``'s
+    ``ncbi_nt`` entry, which is derived only from file mtime -- see
+    :func:`get_nt_snapshot_date`'s docstring for why that's unreliable.
+    """
     blast_db_dir = Path(blast_db_dir)
     created_at = _now_iso()
     versions = collect_versions(blast_db_dir=blast_db_dir)
+
+    # Best-effort, not required: use the real NT snapshot date (from the
+    # BLAST DB's own `blastdbcmd -info` metadata, via get_nt_snapshot_date)
+    # for this manifest's citable build_id and recorded source date, instead
+    # of collect_versions()'s ncbi_nt "version" -- that field is derived only
+    # from nt.nal/nt.nia file mtime and has been confirmed 3 days wrong
+    # against the real underlying snapshot on a real production DB (the same
+    # directory-name/mtime unreliability get_nt_snapshot_date's own docstring
+    # documents). Never blocks manifest generation over this alone -- same
+    # fallback-to-None-and-continue build_kraken_db() already uses for the
+    # identical reason.
+    try:
+        nt_snapshot_date = get_nt_snapshot_date(blast_db_dir)
+    except UnresolvableNtSnapshotDateError:
+        nt_snapshot_date = None
 
     fingerprints: Dict[str, Dict[str, Any]] = {}
     total_size = 0
@@ -261,7 +297,7 @@ def build_nt_manifest(
                  f"{healthcheck.get('n_mismatched', 0)} mismatched)"]
 
     return BuildManifest(
-        build_id=generate_build_id("nt", created_at, str(blast_db_dir)),
+        build_id=generate_build_id("nt", created_at, str(blast_db_dir), date_override=nt_snapshot_date),
         artifact_type="nt_blastdb",
         created_at=created_at,
         fillet_version=versions["fillet"]["version"],
@@ -271,6 +307,7 @@ def build_nt_manifest(
         source={
             "downloaded_via": "update_blastdb.pl --decompress nt",
             "ncbi_nt": versions.get("ncbi_nt", {}),
+            "nt_snapshot_date": nt_snapshot_date,
         },
         size_bytes=total_size or None,
         file_fingerprints=fingerprints,

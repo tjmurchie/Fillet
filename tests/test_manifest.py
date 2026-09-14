@@ -109,6 +109,28 @@ class TestGetNtSnapshotDate:
              patch("fillet.manifest.subprocess.run", return_value=MagicMock(returncode=0)):
             assert get_nt_snapshot_date("/some/2026-07-27") == "2026-07-27"
 
+    def test_uses_real_date_even_when_blastdbcmd_exits_nonzero(self):
+        """blastdbcmd has been observed to exit non-zero (version/alias
+        warnings on some BLAST+ builds) while still emitting a fully valid,
+        parseable -info block including a real Date: line. Gating on
+        returncode == 0 before attempting the regex match previously
+        discarded that good data and silently fell back to the directory
+        name -- exactly the unreliable-guess failure mode this function
+        exists to avoid, and a real, demonstrated disagreement with
+        versions.py's parallel _parse_blastdb_info_date (which never checks
+        returncode and parses the identical stdout correctly)."""
+        fake_result = MagicMock(
+            returncode=1,
+            stdout="Database: Nucleotide collection (nt)\n"
+                   "\t126,000,000 sequences; 3,800,000,000,000 total bases\n\n"
+                   "Date: Jul 20, 2026  3:01 PM\tLongest sequence: 99,996,439 bases\n",
+        )
+        with patch("fillet.manifest.shutil.which", return_value="/usr/bin/blastdbcmd"), \
+             patch("fillet.manifest.subprocess.run", return_value=fake_result):
+            date = get_nt_snapshot_date("/some/2026-07-27")
+        assert date == "2026-07-20"
+        assert date != "2026-07-27"
+
 
 class TestGenerateKrakenDbName:
     def test_no_prefix_or_suffix(self):
@@ -208,6 +230,32 @@ class TestBuildNtManifest:
         assert "nt.000.nsq" in manifest.file_fingerprints
         assert "nt.001.nsq" in manifest.file_fingerprints
         assert manifest.size_bytes == 300
+
+    def test_uses_real_nt_snapshot_date_not_mtime_derived_version(self, tmp_path):
+        """H2 (2026-09-12): build_nt_manifest() must call
+        get_nt_snapshot_date() itself for the citable build_id and recorded
+        source date, rather than trusting collect_versions()'s ncbi_nt
+        "version" (derived only from nt.nal/nt.nia file mtime -- live-
+        confirmed 3 days wrong on the real production DB). Here the mtime-
+        derived version deliberately disagrees with the real snapshot date
+        so the two can't be confused with each other."""
+        with patch("fillet.manifest.collect_versions", return_value={
+            "fillet": {"version": "0.10.5"},
+            "ncbi_nt": {"version": "2026-07-27"},  # wrong: file-mtime-derived
+        }), patch("fillet.manifest.get_nt_snapshot_date", return_value="2026-07-20"):
+            manifest = build_nt_manifest(tmp_path)
+        assert manifest.build_id.startswith("FILLET-NT-2026-07-20-")
+        assert manifest.source["nt_snapshot_date"] == "2026-07-20"
+
+    def test_falls_back_gracefully_when_snapshot_date_unresolvable(self, tmp_path):
+        """None (real date couldn't be determined) must not break the
+        manifest -- falls back to the build's own run date, and
+        source["nt_snapshot_date"] is recorded as None rather than a guess."""
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "0.10.5"}}), \
+             patch("fillet.manifest.get_nt_snapshot_date", side_effect=UnresolvableNtSnapshotDateError("nope")):
+            manifest = build_nt_manifest(tmp_path)
+        assert manifest.build_id.startswith("FILLET-NT-")
+        assert manifest.source["nt_snapshot_date"] is None
 
 
 class TestBuildKrakenManifest:

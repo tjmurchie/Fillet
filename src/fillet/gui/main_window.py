@@ -4024,7 +4024,15 @@ class DeconvolveDialog(QDialog):
         th_row.addWidget(QLabel("Threads:"))
         self._threads_spin = QSpinBox()
         self._threads_spin.setRange(1, 64)
-        self._threads_spin.setValue(8)
+        # Mirror the "fillet deconvolve" CLI subcommand's own default (80% of
+        # available CPUs, floor 4) rather than a flat guess, so the GUI and
+        # CLI paths agree; falls back to 8 only if the CLI module is
+        # unavailable for some reason.
+        try:
+            from ..cli import _DEFAULT_THREADS
+            self._threads_spin.setValue(min(64, _DEFAULT_THREADS))
+        except ImportError:
+            self._threads_spin.setValue(8)
         th_row.addWidget(self._threads_spin)
         th_row.addStretch()
         outer.addLayout(th_row)
@@ -5654,7 +5662,7 @@ class FilletMainWindow(QMainWindow):
         self._recent_menu = fm.addMenu("Open &Recent")
         self._update_recent_menu()
 
-        self._act_reload = QAction("&Reload database", self)
+        self._act_reload = QAction("Reload &database", self)
         self._act_reload.setShortcut(QKeySequence("F5"))
         self._act_reload.setEnabled(False)
         self._act_reload.setToolTip("Reload from disk (useful after re-running classify on the same output path)")
@@ -5674,7 +5682,7 @@ class FilletMainWindow(QMainWindow):
         fm.addAction(self._act_save_proj)
 
         fm.addSeparator()
-        act_run = QAction("&Classify…", self)
+        act_run = QAction("Classi&fy…", self)
         act_run.setShortcut(QKeySequence("Ctrl+R"))
         act_run.triggered.connect(self.run_analysis_dialog)
         fm.addAction(act_run)
@@ -5686,7 +5694,7 @@ class FilletMainWindow(QMainWindow):
         act_add.triggered.connect(self.open_additional_db)
         fm.addAction(act_add)
 
-        self._act_save_merged = QAction("&Save combined database…", self)
+        self._act_save_merged = QAction("Save comb&ined database…", self)
         self._act_save_merged.setEnabled(False)
         self._act_save_merged.setToolTip("Save the current merged view as a new .fillet database")
         self._act_save_merged.triggered.connect(self.save_merged_db)
@@ -5702,7 +5710,7 @@ class FilletMainWindow(QMainWindow):
         fm.addAction(self._act_merge_reclassify)
 
         fm.addSeparator()
-        act_batch = QAction("Open &batch output…", self)
+        act_batch = QAction("Ope&n batch output…", self)
         act_batch.setShortcut(QKeySequence("Ctrl+B"))
         act_batch.setToolTip("Open a batch output directory and show progress in the Batch panel")
         act_batch.triggered.connect(self._open_batch_output)
@@ -5724,18 +5732,18 @@ class FilletMainWindow(QMainWindow):
         fm.addAction(act_export_html)
 
         fm.addSeparator()
-        act_export_sel = QAction("Export &selection as TSV…", self)
+        act_export_sel = QAction("Export selec&tion as TSV…", self)
         act_export_sel.setToolTip("Export currently selected taxa (Ctrl+click) as a TSV file")
         act_export_sel.setShortcut(QKeySequence("Ctrl+Shift+S"))
         act_export_sel.triggered.connect(self._export_selection_tsv)
         fm.addAction(act_export_sel)
 
-        act_save_sel = QAction("&Save selection…", self)
+        act_save_sel = QAction("Sa&ve selection…", self)
         act_save_sel.setToolTip("Save current taxon selection by name for later recall")
         act_save_sel.triggered.connect(self._save_named_selection)
         fm.addAction(act_save_sel)
 
-        self._saved_sel_menu = fm.addMenu("Load saved &selection")
+        self._saved_sel_menu = fm.addMenu("L&oad saved selection")
         self._rebuild_saved_selections_menu()
 
         fm.addSeparator()
@@ -5773,7 +5781,7 @@ class FilletMainWindow(QMainWindow):
         self._act_tree = QAction("&Tree", self)
         self._act_tree.setCheckable(True)
         self._act_tree.setChecked(True)
-        self._act_krona = QAction("&Krona", self)
+        self._act_krona = QAction("Kro&na", self)
         self._act_krona.setCheckable(True)
         self._act_data = QAction("&Data table", self)
         self._act_data.setCheckable(True)
@@ -5806,7 +5814,7 @@ class FilletMainWindow(QMainWindow):
         )
         vm.addAction(self._act_inspect_dock)
 
-        self._act_tab_aln = QAction("Show &Alignment tab", self)
+        self._act_tab_aln = QAction("Show Alignm&ent tab", self)
         self._act_tab_aln.triggered.connect(lambda: self._show_inspector_tab(0))
         vm.addAction(self._act_tab_aln)
 
@@ -5814,15 +5822,15 @@ class FilletMainWindow(QMainWindow):
         self._act_tab_cov.triggered.connect(lambda: self._show_inspector_tab(1))
         vm.addAction(self._act_tab_cov)
 
-        self._act_tab_dmg = QAction("Show &Damage tab", self)
+        self._act_tab_dmg = QAction("Show Da&mage tab", self)
         self._act_tab_dmg.triggered.connect(lambda: self._show_inspector_tab(2))
         vm.addAction(self._act_tab_dmg)
 
-        self._act_tab_auth = QAction("Show &Authentication tab", self)
+        self._act_tab_auth = QAction("Show A&uthentication tab", self)
         self._act_tab_auth.triggered.connect(lambda: self._show_inspector_tab(3))
         vm.addAction(self._act_tab_auth)
 
-        self._act_lookup_dock = QAction("Organism &lookup", self)
+        self._act_lookup_dock = QAction("&Organism lookup", self)
         self._act_lookup_dock.setCheckable(True)
         self._act_lookup_dock.setChecked(False)
         self._act_lookup_dock.triggered.connect(
@@ -5851,7 +5859,7 @@ class FilletMainWindow(QMainWindow):
         )
         vm.addAction(self._act_sample_dock)
 
-        self._act_detail_dock = QAction("&Taxon Details", self)
+        self._act_detail_dock = QAction("Ta&xon Details", self)
         self._act_detail_dock.setCheckable(True)
         self._act_detail_dock.setChecked(True)   # visible by default
         self._act_detail_dock.setShortcut(QKeySequence("Ctrl+Shift+D"))
@@ -5860,7 +5868,7 @@ class FilletMainWindow(QMainWindow):
         )
         vm.addAction(self._act_detail_dock)
 
-        self._act_log_dock = QAction("&Terminal Log", self)
+        self._act_log_dock = QAction("Terminal Lo&g", self)
         self._act_log_dock.setCheckable(True)
         self._act_log_dock.setChecked(False)
         self._act_log_dock.setShortcut(QKeySequence("Ctrl+Shift+L"))
@@ -5914,18 +5922,18 @@ class FilletMainWindow(QMainWindow):
         act_exp_svg.triggered.connect(lambda: self._analysis_panel._export("svg"))
         am.addAction(act_exp_svg)
 
-        act_exp_csv = QAction("Export chart data as &CSV…", self)
+        act_exp_csv = QAction("Export chart data as CS&V…", self)
         act_exp_csv.triggered.connect(lambda: self._analysis_panel._export("csv"))
         am.addAction(act_exp_csv)
 
-        act_copy_clip = QAction("&Copy chart to clipboard", self)
+        act_copy_clip = QAction("Cop&y chart to clipboard", self)
         act_copy_clip.setShortcut(QKeySequence("Ctrl+Shift+C"))
         act_copy_clip.triggered.connect(self._copy_chart_to_clipboard)
         am.addAction(act_copy_clip)
 
         am.addSeparator()
 
-        act_exp_all = QAction("Export &all charts to folder…", self)
+        act_exp_all = QAction("Export all charts to &folder…", self)
         act_exp_all.setToolTip("Render every chart type and save as PNG files to a chosen folder")
         act_exp_all.triggered.connect(self._export_all_charts)
         am.addAction(act_exp_all)
@@ -5950,7 +5958,7 @@ class FilletMainWindow(QMainWindow):
 
         am.addSeparator()
 
-        self._act_sim_explorer = QAction("Simulation &Explorer…", self)
+        self._act_sim_explorer = QAction("Simu&lation Explorer…", self)
         self._act_sim_explorer.setToolTip(
             "Open the Simulation Explorer: run-level scorecard figures (recall/divergence, "
             "TAS category breakdown, per-sample TAS) plus a per-taxon table, cross-linked to "
@@ -5967,7 +5975,7 @@ class FilletMainWindow(QMainWindow):
         act_exp_sel.triggered.connect(self._export_selection_tsv)
         am.addAction(act_exp_sel)
 
-        act_save_sel = QAction("&Save taxon selection…", self)
+        act_save_sel = QAction("Save &taxon selection…", self)
         act_save_sel.setToolTip("Save current selection by name for later recall")
         act_save_sel.triggered.connect(self._save_named_selection)
         am.addAction(act_save_sel)
@@ -5992,7 +6000,7 @@ class FilletMainWindow(QMainWindow):
         act_sel_direct.triggered.connect(self._sel_direct_reads)
         self._sel_menu.addAction(act_sel_direct)
 
-        act_sel_clade = QAction("Select Nodes with &Clade Reads", self)
+        act_sel_clade = QAction("Select Nodes wit&h Clade Reads", self)
         act_sel_clade.setToolTip("Select all taxa that have at least 1 clade read")
         act_sel_clade.triggered.connect(self._sel_clade_reads)
         self._sel_menu.addAction(act_sel_clade)
@@ -6025,7 +6033,7 @@ class FilletMainWindow(QMainWindow):
             _a.triggered.connect(lambda _c=False, n=_n: self._sel_top_n(n))
             topn_sub.addAction(_a)
 
-        act_sel_thresh = QAction("Select by &Read Threshold…", self)
+        act_sel_thresh = QAction("Select b&y Read Threshold…", self)
         act_sel_thresh.setToolTip("Select all nodes with clade reads ≥ a threshold you specify")
         act_sel_thresh.triggered.connect(self._sel_by_reads_threshold)
         self._sel_menu.addAction(act_sel_thresh)
@@ -6035,12 +6043,12 @@ class FilletMainWindow(QMainWindow):
         act_sel_post.triggered.connect(self._sel_by_posterior)
         self._sel_menu.addAction(act_sel_post)
 
-        act_sel_auth = QAction("Select &Authentic (Tier 1–2)", self)
+        act_sel_auth = QAction("Select Au&thentic (Tier 1–2)", self)
         act_sel_auth.setToolTip("Select taxa classified as Tier 1 (Excellent) or Tier 2 (Strong)")
         act_sel_auth.triggered.connect(self._sel_authentic)
         self._sel_menu.addAction(act_sel_auth)
 
-        act_sel_dmg = QAction("Select &Damaged (CT > 0.02)", self)
+        act_sel_dmg = QAction("Select Da&maged (CT > 0.02)", self)
         act_sel_dmg.setToolTip("Select taxa with mean CT damage score > 0.02")
         act_sel_dmg.triggered.connect(self._sel_damaged)
         self._sel_menu.addAction(act_sel_dmg)
@@ -6053,7 +6061,7 @@ class FilletMainWindow(QMainWindow):
         act_sel_subtree.triggered.connect(self._sel_subtree_of_primary)
         self._sel_menu.addAction(act_sel_subtree)
 
-        act_sel_ancestors = QAction("Select &Ancestors to Root", self)
+        act_sel_ancestors = QAction("Select Ancestors t&o Root", self)
         act_sel_ancestors.setToolTip("Select the path from the focused node up to the root")
         act_sel_ancestors.triggered.connect(self._sel_ancestors_of_primary)
         self._sel_menu.addAction(act_sel_ancestors)
@@ -6065,7 +6073,7 @@ class FilletMainWindow(QMainWindow):
 
         self._sel_menu.addSeparator()
 
-        act_save_sel2 = QAction("&Save Selection…", self)
+        act_save_sel2 = QAction("Sa&ve Selection…", self)
         act_save_sel2.setToolTip("Save current selection under a name for recall later")
         act_save_sel2.triggered.connect(self._save_named_selection)
         self._sel_menu.addAction(act_save_sel2)
@@ -6080,7 +6088,7 @@ class FilletMainWindow(QMainWindow):
 
         self._sel_menu.addSeparator()
 
-        act_sel_panel = QAction("Show &Selection Panel", self)
+        act_sel_panel = QAction("Sho&w Selection Panel", self)
         act_sel_panel.setToolTip("Open the dedicated Selection panel dock")
         act_sel_panel.setCheckable(True)
         act_sel_panel.setChecked(False)

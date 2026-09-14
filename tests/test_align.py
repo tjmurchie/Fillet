@@ -154,6 +154,38 @@ def test_run_chunked_empty_query_raises(tmp_path):
 
 # ── run_chunked_alignment — BLAST path ───────────────────────────────────────
 
+def test_run_chunked_blast_writes_alignment_log(tmp_path):
+    """L7 regression: the BLAST branch previously hardcoded `_run(cmd,
+    log_path=None)`, ignoring the `log_path = workdir / 'alignment.log'`
+    variable computed just above it -- so BLAST runs (unlike LAST, whose
+    lastal command line is at least printed when verbose) never got an
+    alignment.log recording the actual blastn command line. It must pass
+    the real log_path through."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n")
+    out = tmp_path / "results.tsv"
+
+    def fake_check_call(cmd, **kwargs):
+        out_idx = cmd.index("-out")
+        Path(cmd[out_idx + 1]).write_text(
+            "r1\tref1\t99\t8\t0\t0\t1\t8\t1\t8\t1e-5\t20\t1\tSome taxon\n",
+            encoding="utf-8",
+        )
+
+    with patch("fillet.align.shutil.which", return_value="/usr/bin/blastn"):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            run_chunked_alignment(
+                aligner="blast", query=q, output=out, workdir=tmp_path,
+                blast_db="/db/nt", verbose=False,
+            )
+
+    log_path = tmp_path / "alignment.log"
+    assert log_path.exists(), "alignment.log must be written for the BLAST path"
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "Running:" in log_text
+    assert "blastn" in log_text
+
+
 def test_run_chunked_blast_basic(tmp_path):
     """Lines 195-204: BLAST path writes output."""
     q = tmp_path / "q.fa"
@@ -335,6 +367,110 @@ def test_run_chunked_last_tab(tmp_path):
                     verbose=False,
                 )
     assert result.chunks_done >= 0
+
+
+def test_run_chunked_last_maf_writes_alignment_log(tmp_path):
+    """The LAST 'maf' branch never wrote to alignment.log at all -- unlike
+    the (now-fixed) BLAST branch, it only ever *printed* its command line to
+    the console, and only under verbose=True and not live_display_active.
+    metagenome.py's real production pipeline (Stage 3) always uses
+    aligner="last" and always sets live_display_active=True whenever a live
+    TUI stage_callback is active, so in the actual production path there was
+    no console print AND no log file -- zero persisted record of the exact
+    lastal command line per chunk. This asserts alignment.log now records it
+    unconditionally (verbose=False here), same as the BLAST branch does."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n")
+    out = tmp_path / "results.maf"
+
+    fake_lastal = tmp_path / "lastal"
+    fake_lastal.touch()
+
+    def fake_which(name):
+        if name == "lastal":
+            return str(fake_lastal)
+        return None
+
+    def fake_check_call(cmd, **kwargs):
+        stdout_file = kwargs.get("stdout")
+        if stdout_file and hasattr(stdout_file, "write"):
+            stdout_file.write("a score=100\n")
+
+    with patch("fillet.align.shutil.which", side_effect=fake_which):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            run_chunked_alignment(
+                aligner="last", query=q, output=out, workdir=tmp_path,
+                last_db_prefix="/db/nt", last_output_format="maf",
+                verbose=False,
+            )
+
+    log_path = tmp_path / "alignment.log"
+    assert log_path.exists(), "alignment.log must be written for the LAST maf path"
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "Running:" in log_text
+    assert str(fake_lastal) in log_text
+
+
+def test_run_chunked_last_tab_writes_alignment_log(tmp_path):
+    """Same gap as the maf-format test above, for the LAST 'tab' (maf-convert)
+    branch: alignment.log must record the actual lastal command line."""
+    q = tmp_path / "q.fa"
+    q.write_text(">r1\nACGTACGT\n")
+    out = tmp_path / "results.outfmt6"
+
+    fake_lastal = tmp_path / "lastal"
+    fake_lastal.touch()
+
+    def fake_which(name):
+        if name == "lastal":
+            return str(fake_lastal)
+        if name == "maf-convert":
+            return "/usr/bin/maf-convert"
+        return None
+
+    def fake_check_call(cmd, **kwargs):
+        if str(fake_lastal) in str(cmd):
+            stdout_file = kwargs.get("stdout")
+            if stdout_file and hasattr(stdout_file, "write"):
+                stdout_file.write("a score=100\n")
+
+    chunk_dir = tmp_path / "alignment_chunks"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"{out.stem}.chunk00001"
+    tab_tmp = chunk_dir / f"{stem}.outfmt6.tmp"
+
+    mock_maf_proc = MagicMock()
+    mock_maf_proc.stdout = MagicMock()
+    mock_maf_proc.wait.return_value = 0
+
+    mock_awk_proc = MagicMock()
+    mock_awk_proc.returncode = 0
+
+    def fake_awk_communicate():
+        tab_tmp.write_text("r1\tref1\t99\t8\n", encoding="utf-8")
+        return (b"", b"")
+
+    mock_awk_proc.communicate.side_effect = fake_awk_communicate
+
+    def fake_popen(cmd, **kwargs):
+        if "maf-convert" in str(cmd):
+            return mock_maf_proc
+        return mock_awk_proc
+
+    with patch("fillet.align.shutil.which", side_effect=fake_which):
+        with patch("fillet.align.subprocess.check_call", side_effect=fake_check_call):
+            with patch("fillet.align.subprocess.Popen", side_effect=fake_popen):
+                run_chunked_alignment(
+                    aligner="last", query=q, output=out, workdir=tmp_path,
+                    last_db_prefix="/db/nt", last_output_format="tab",
+                    verbose=False,
+                )
+
+    log_path = tmp_path / "alignment.log"
+    assert log_path.exists(), "alignment.log must be written for the LAST tab path"
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "Running:" in log_text
+    assert str(fake_lastal) in log_text
 
 
 # ── run_chunked_alignment — resume path ──────────────────────────────────────

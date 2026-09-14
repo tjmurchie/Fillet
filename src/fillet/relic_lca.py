@@ -3656,12 +3656,30 @@ def summarize_assignments(
     # taxa (e.g. plant cp gene families), which is the hallmark of cross-family FPs.
     # Only applied to taxa with cumulative_hard_reads >= min_reads_flag to protect low-read
     # but genuine detections (e.g. trace ancient DNA from rare species). Default 0.0 = disabled.
+    # direct_hard_reads > 0 guard: skip pure ancestor/LCA-passthrough rows (direct_hard_reads == 0).
+    # Such rows never accumulate their own direct coverage (best_reference_breadth,
+    # mean_windows_per_ref, stack_excess_score, max_per_ref_ses all stay at their zero/absent
+    # defaults) while cumulative_hard_reads is typically HIGH (it aggregates every descendant),
+    # so they get no protection from the min_reads_flag exemption above and _composite_authenticity
+    # mathematically floors at 0.31-0.50 regardless of real evidence quality.
+    # Deliberately keyed on direct_hard_reads rather than evidence_reads: evidence_reads==0
+    # does not always mean "ancestor row" -- a real direct detection (direct_hard_reads > 0)
+    # can still have evidence_reads == 0 if its hits carry no usable subject coordinates
+    # (missing best_sstart/best_send/best_subject_id, e.g. a malformed or coordinate-free hit
+    # table), since coverage/evidence_reads is derived purely from those coordinates. Such a
+    # row is a genuine detection, not an ancestor passthrough, and must not silently bypass this
+    # filter the way a true ancestor row is meant to. The sibling stacking filters
+    # (min_mean_windows_per_ref/max_per_ref_ses_filter, windows_rank_promote_threshold,
+    # stack_exclusion_robustness) still guard on evidence_reads == 0 for their own coverage-shape
+    # metrics (which are equally undefined without coordinates regardless of direct_hard_reads);
+    # this hard filter is the one place a coordinate-free direct detection must still be checked.
     min_comp_hard = float(summary_cfg.get("min_composite_authenticity", 0.0))
     if min_comp_hard > 0.0:
         comp_low_keys = [
             k for k, row in rows.items()
             if row.composite_authenticity < min_comp_hard
             and row.cumulative_hard_reads >= min_reads_flag
+            and row.direct_hard_reads > 0
         ]
         for k in comp_low_keys:
             if filter_removal_log is not None:
@@ -3919,9 +3937,18 @@ def summarize_assignments(
         n = sum(ev)
         row.n_support_lines = n
         flagged = "user_contaminant" in row.flags or row.blank_fraction > 0.5
+        # Reuse the stacking warning flags already computed in the flags-assembly loop
+        # above (stacked_locus_warning/high_ses_warning) rather than recomputing them
+        # from stack_concentration/stack_excess_score/mean_windows_per_ref here. Without
+        # this, a single-locus stacking FP with modest breadth/damage/posterior and
+        # low blank-fraction could reach Tier 1 -- the GUI's highest-confidence badge --
+        # even though these same flags (and the correlated low composite_authenticity)
+        # independently mark it as a likely conserved-locus cross-clade false positive.
+        _row_flag_set = set(row.flags.split(";")) if row.flags else set()
+        has_stacking_warning = bool({"stacked_locus_warning", "high_ses_warning"} & _row_flag_set)
         if flagged:
             t = 0
-        elif n >= 4 and row.mean_damage_score >= _dmg_tier1:
+        elif n >= 4 and row.mean_damage_score >= _dmg_tier1 and not has_stacking_warning:
             t = 1
         elif n >= 3 and row.mean_damage_score >= _dmg_tier2:
             t = 2

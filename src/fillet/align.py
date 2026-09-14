@@ -121,6 +121,28 @@ def _run(cmd: List[str], log_path: Optional[Path] = None) -> None:
         subprocess.check_call(cmd)
 
 
+def _log_run_line(log_path: Optional[Path], cmd: List[str]) -> None:
+    """Append a "[Fillet align] Running: ..." line to *log_path*, in the
+    same format _run() writes for the BLAST branch.
+
+    The LAST branch can't route its subprocess.check_call through _run()
+    itself (it needs stdout=<the MAF file> plus preexec_fn=child_preexec for
+    orphan-process cleanup, neither of which _run() supports), so without
+    this it never recorded anything about the lastal command it ran -- not
+    even to the console, since the existing `print(...)` for it is gated on
+    `verbose and not live_display_active`, and metagenome.py's Stage 3 (the
+    real production pipeline, aligner="last") always sets
+    live_display_active=True whenever a live-TUI stage_callback is active.
+    That made BLAST's alignment.log (fixed to log unconditionally,
+    regardless of verbose/live_display_active) strictly more informative
+    than LAST's for exactly the aligner production runs actually use.
+    """
+    if log_path:
+        with log_path.open('a', encoding='utf-8') as log:
+            log.write('[Fillet align] Running: ' + ' '.join(cmd) + '\n')
+            log.flush()
+
+
 def _query_fingerprint(path: Path) -> str:
     """Cheap content fingerprint of a (potentially very large) query FASTA:
     file size plus a hash of its first and last 1 MiB. Bounded I/O cost
@@ -289,7 +311,7 @@ def run_chunked_alignment(
                 '-max_target_seqs', str(max_target_seqs), '-max_hsps', str(max_hsps),
                 '-outfmt', '6 ' + ' '.join(fields), '-out', str(chunk_out) + '.tmp',
             ]
-            _run(cmd, log_path=None)
+            _run(cmd, log_path=log_path)
             Path(str(chunk_out) + '.tmp').replace(chunk_out)
         else:
             # LAST: always run lastal → MAF first
@@ -309,6 +331,7 @@ def run_chunked_alignment(
                 # Keep raw MAF (preserves aligned sequences for damage detection)
                 if verbose and not live_display_active:
                     print('[Fillet align] Running:', ' '.join(last_cmd), '(MAF output)')
+                _log_run_line(log_path, last_cmd)
                 with maf_tmp.open('w', encoding='utf-8') as maf:
                     subprocess.check_call(last_cmd, stdout=maf, preexec_fn=_child_preexec)
                 maf_tmp.replace(chunk_out)
@@ -317,6 +340,7 @@ def run_chunked_alignment(
                 tab_tmp = Path(str(chunk_out) + '.tmp')
                 if verbose and not live_display_active:
                     print('[Fillet align] Running:', ' '.join(last_cmd), '| maf-convert blasttab')
+                _log_run_line(log_path, last_cmd)
                 with maf_tmp.open('w', encoding='utf-8') as maf:
                     subprocess.check_call(last_cmd, stdout=maf, preexec_fn=_child_preexec)
                 with tab_tmp.open('w', encoding='utf-8') as tab:

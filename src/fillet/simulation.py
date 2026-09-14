@@ -1309,7 +1309,12 @@ class TaxonSimSummary:
     n_unclassified: int = 0
     n_TN: int = 0              # correctly-recognized PCR duplicates, not lost reads
     mean_tas: float = 0.0
-    recall: float = 0.0        # fraction of ELIGIBLE reads (n_simulated - n_TN) NOT unclassified
+    # fraction of ELIGIBLE reads (n_simulated - n_TN) that got ANY call at all, right or
+    # wrong ("classification rate") -- NOT the same concept as README.md's benchmark-table
+    # "Recall" column (read-weighted mean lineage_recall, i.e. correctness of the calls
+    # made); see the GUI's "Recall" column/header tooltips in gui/simulation_panel.py for
+    # the in-app disclosure of this same distinction. Do not conflate the two.
+    recall: float = 0.0
     divergence: float = 0.0    # read-weighted mean lineage_divergence
 
     _CATEGORY_FIELD = {

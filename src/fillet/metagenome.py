@@ -1372,7 +1372,16 @@ def run_metagenome_pipeline(
                         subtype_out=_subtype_map_flat,
                     )
                     if n_nt_sequences > 0:
-                        _qf_flat = filter_reference_sequences(fasta_path, verbose=False)
+                        # L4: chloroplast inverted-repeat masking is applied in the
+                        # chunked (default) path (see _build_chunked_db's own
+                        # mask_cp_ir=(_taxon_kingdoms is not None) below) but was
+                        # silently omitted here in the legacy --no-chunked-db path --
+                        # mirror the exact same condition (a taxon-kingdom map was
+                        # built, i.e. nodes_path was given) for parity.
+                        _qf_flat = filter_reference_sequences(
+                            fasta_path, verbose=False,
+                            mask_cp_ir=(_taxon_kingdoms_flat is not None),
+                        )
                         n_nt_sequences = _qf_flat["n_out"]
                         if verbose:
                             disp.info(
@@ -1511,13 +1520,47 @@ def run_metagenome_pipeline(
                                 + ", ".join(f"{k}={v:,}" for k, v in sorted(_kc.items()))
                             )
 
+                    # M10: _eff_max_seqs (above) was auto-computed ONCE from the
+                    # whole run's BFS-expanded taxid count (n_expanded, often
+                    # hundreds of thousands) via suggest_max_seqs_per_taxon(), which
+                    # divides a fixed RAM budget by that count -- so a huge
+                    # n_expanded yields a tiny per-taxon cap. build_chunk_plan()
+                    # (above) already has its OWN independent per-chunk RAM-safety
+                    # mechanism: it picks a partition rank specifically so the
+                    # LARGEST chunk's estimated peak RAM fits within the same 40%
+                    # budget. Applying the whole-run cap uniformly to every chunk
+                    # gives small chunks (often the vast majority) no RAM benefit
+                    # at all -- they were never going to approach that budget on
+                    # their own -- while systematically thinning their reference
+                    # coverage for no reason. Re-scale using the LARGEST chunk's
+                    # own taxid count instead: since build_chunk_plan() already
+                    # guarantees that chunk fits the RAM budget, the resulting cap
+                    # is still RAM-safe for every chunk (the largest is the worst
+                    # case) but far less restrictive for smaller ones. Only
+                    # recomputed when the user didn't pass an explicit
+                    # --max-seqs-per-taxon (mirrors the same "auto-suggest only
+                    # when unset" gate used for _eff_max_seqs itself, above).
+                    _eff_max_seqs_chunked = _eff_max_seqs
+                    if max_seqs_per_taxon is None and _chunk_plan:
+                        from .builddb import suggest_max_seqs_per_taxon as _suggest_per_chunk
+                        _max_chunk_taxids = max(len(_cs.taxids) for _cs in _chunk_plan)
+                        if _max_chunk_taxids > 0:
+                            _eff_max_seqs_chunked = _suggest_per_chunk(_max_chunk_taxids, _avail_gb)
+                            if verbose and _eff_max_seqs_chunked is not None:
+                                disp.info(
+                                    f"Memory auto-cap (per-chunk): {_avail_gb:.0f} GB available, "
+                                    f"largest chunk {_max_chunk_taxids:,} taxids → "
+                                    f"max {_eff_max_seqs_chunked:,} seqs/taxon "
+                                    f"(override with --max-seqs-per-taxon)"
+                                )
+
                     _build_chunked_db(
                         _chunk_plan,
                         blast_db_dir=str(blast_db_dir),
                         threads=threads,
                         parallel_chunks=parallel_chunks,
                         verbose=verbose,
-                        max_seqs_per_taxon=_eff_max_seqs,
+                        max_seqs_per_taxon=_eff_max_seqs_chunked,
                         # Previously hardcoded to (_from == 2) -- meant *every*
                         # `--from-stage build-db` invocation unconditionally forced
                         # every chunk to fully re-extract+re-index from scratch, even
@@ -2366,6 +2409,7 @@ def run_batch_metagenome_pipeline(
     root_taxid: str = "1",
     sample_sheet: Optional[str] = None,
     regional_taxa: Optional[str] = None,
+    fossil_table: Optional[str] = None,
     config: Optional[str] = None,
     em_iterations: int = 1,
     emit_unaligned_reads: bool = False,
@@ -2442,6 +2486,19 @@ def run_batch_metagenome_pipeline(
     # own identical override) so PCR duplicates can be graded as true negatives.
     if simulation:
         track_dropped_reads = True
+
+    # ── Load fossil records (mirrors run_batch_pipeline's own loading in
+    # batch.py) ── this sample sheet's columns (sample_id/outdir/group_id/
+    # query/fastq_r1/fastq_r2) carry no site_name/age_BP the way `fillet
+    # batch`'s Excel metadata sheet does, so filter_fossil_taxa_for_sample()
+    # below is called with site_name=None/age_BP=None for every sample here
+    # -- only records with no site/age restriction of their own can match,
+    # which is exactly what this flag's own help text documents ("Applied to
+    # all samples in the batch").
+    from .io import read_fossil_table_structured, filter_fossil_taxa_for_sample
+    _fossil_records = read_fossil_table_structured(fossil_table) if fossil_table else []
+    if _fossil_records and verbose:
+        print(f"  Fossil records loaded: {len(_fossil_records)} occurrence(s) from {fossil_table}", flush=True)
 
     # Benchmark-mode tracker owned here (mirrors run_batch_pipeline's own
     # internal-construction convention), not by the CLI layer. Phase 3 runs
@@ -2709,6 +2766,9 @@ def run_batch_metagenome_pipeline(
                     tracker.start_step(f"Phase 2 [{_gid}]: {label}", phase_tag="Build shared DB(s)")
 
             _first_sim_dedup_dropped_path = screened[fsid].get("preprocess_stats", {}).get("dedup_dropped_path")
+            _first_fos_taxa, _first_fos_ev = filter_fossil_taxa_for_sample(
+                _fossil_records, first.get("site_name"), first.get("age_BP")
+            ) if _fossil_records else (None, [])
             live_display.sample_starting(_gidx, fsid)
             _group_t0 = time.time()
             try:
@@ -2724,6 +2784,8 @@ def run_batch_metagenome_pipeline(
                     threads=threads,
                     last_threads=last_threads,
                     sim_dedup_dropped_path=_first_sim_dedup_dropped_path,
+                    fossil_taxa_override=_first_fos_taxa if _first_fos_taxa else None,
+                    fos_evidence_texts_override=_first_fos_ev if _first_fos_ev else None,
                     lca_overrides=_sample_lca(first),
                     verbose=verbose,
                     stage_callback=_group_stage_cb,
@@ -2802,6 +2864,9 @@ def run_batch_metagenome_pipeline(
         if display is not None:
             display.slot_start(slot, sid, str(s.get("outdir", "")))
         try:
+            _fos_taxa, _fos_ev = filter_fossil_taxa_for_sample(
+                _fossil_records, s.get("site_name"), s.get("age_BP")
+            ) if _fossil_records else (None, [])
             run_sample_align_classify(
                 s, align_classify_cfg_aligned,
                 query=screened[sid]["query"],
@@ -2812,6 +2877,8 @@ def run_batch_metagenome_pipeline(
                 threads=_actual_tps,
                 last_threads=last_threads or _actual_tps,
                 sim_dedup_dropped_path=screened[sid].get("preprocess_stats", {}).get("dedup_dropped_path"),
+                fossil_taxa_override=_fos_taxa if _fos_taxa else None,
+                fos_evidence_texts_override=_fos_ev if _fos_ev else None,
                 lca_overrides=_sample_lca(s),
                 verbose=(verbose and _n_parallel == 1),
             )

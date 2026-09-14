@@ -288,7 +288,15 @@ def _compress_zip(
     progress: Optional[Callable],
     src_size: int,
 ) -> None:
-    """Write a ZIP archive containing data.db + metadata.json."""
+    """Write a ZIP archive containing data.db + metadata.json.
+
+    Written to a ``<dst>.fillet_tmp`` sibling first, then atomically renamed
+    onto ``dst`` only once the archive is fully and successfully written. An
+    interruption (Ctrl-C, disk-full, crash) part-way through therefore never
+    leaves a truncated/corrupt file at ``dst`` -- at worst it leaves (and
+    cleans up) the ``.fillet_tmp`` file, and ``dst`` is left exactly as it
+    was before the call (absent, or the previous valid file untouched).
+    """
     # Build metadata before compressing (requires DB access)
     meta = build_metadata(src)
 
@@ -297,22 +305,29 @@ def _compress_zip(
     # zipfile supports compresslevel from Python 3.7+
     kw = {"compresslevel": level} if sys.version_info >= (3, 7) else {}
 
-    with zipfile.ZipFile(dst, "w", compression=compress_type, **kw) as zf:
-        # Add metadata.json first (fast, small)
-        zf.writestr("metadata.json", json.dumps(meta, indent=2, ensure_ascii=False))
+    tmp_dst = dst + ".fillet_tmp"
+    try:
+        with zipfile.ZipFile(tmp_dst, "w", compression=compress_type, **kw) as zf:
+            # Add metadata.json first (fast, small)
+            zf.writestr("metadata.json", json.dumps(meta, indent=2, ensure_ascii=False))
 
-        # Add database with progress reporting
-        written = 0
-        with open(src, "rb") as f_in:
-            with zf.open(db_entry_name, "w", force_zip64=True) as f_out:
-                while True:
-                    chunk = f_in.read(_CHUNK)
-                    if not chunk:
-                        break
-                    f_out.write(chunk)
-                    written += len(chunk)
-                    if progress:
-                        progress(written, src_size)
+            # Add database with progress reporting
+            written = 0
+            with open(src, "rb") as f_in:
+                with zf.open(db_entry_name, "w", force_zip64=True) as f_out:
+                    while True:
+                        chunk = f_in.read(_CHUNK)
+                        if not chunk:
+                            break
+                        f_out.write(chunk)
+                        written += len(chunk)
+                        if progress:
+                            progress(written, src_size)
+        os.replace(tmp_dst, dst)
+    except BaseException:
+        if os.path.exists(tmp_dst):
+            os.unlink(tmp_dst)
+        raise
 
 
 def _compress_zst(
@@ -322,25 +337,42 @@ def _compress_zst(
     progress: Optional[Callable],
     src_size: int,
 ) -> None:
-    """Write a zstandard-compressed stream."""
+    """Write a zstandard-compressed stream.
+
+    Written to a ``<dst>.fillet_tmp`` sibling first, then atomically renamed
+    onto ``dst`` only once the stream is fully and successfully written --
+    see ``_compress_zip`` for why this matters on interruption.
+    """
     import zstandard
     threads = _cpu_count()
     cctx = zstandard.ZstdCompressor(level=level, threads=threads)
+    tmp_dst = dst + ".fillet_tmp"
     written = 0
-    with open(src, "rb") as f_in, open(dst, "wb") as f_out:
-        with cctx.stream_writer(f_out, size=src_size, closefd=False) as compressor:
-            while True:
-                chunk = f_in.read(_CHUNK)
-                if not chunk:
-                    break
-                compressor.write(chunk)
-                written += len(chunk)
-                if progress:
-                    progress(written, src_size)
+    try:
+        with open(src, "rb") as f_in, open(tmp_dst, "wb") as f_out:
+            with cctx.stream_writer(f_out, size=src_size, closefd=False) as compressor:
+                while True:
+                    chunk = f_in.read(_CHUNK)
+                    if not chunk:
+                        break
+                    compressor.write(chunk)
+                    written += len(chunk)
+                    if progress:
+                        progress(written, src_size)
+        os.replace(tmp_dst, dst)
+    except BaseException:
+        if os.path.exists(tmp_dst):
+            os.unlink(tmp_dst)
+        raise
 
 
 def _decompress_zip(src: str, out_dir: str, progress: Optional[Callable]) -> str:
-    """Extract the database from a zip archive; return the extracted path."""
+    """Extract the database from a zip archive; return the extracted path.
+
+    Extracted to a ``<out_path>.fillet_tmp`` sibling first, then atomically
+    renamed onto ``out_path`` only once fully and successfully extracted --
+    see ``_compress_zip`` for why this matters on interruption.
+    """
     with zipfile.ZipFile(src, "r") as zf:
         names = zf.namelist()
         # Find the database entry (anything that isn't metadata.json)
@@ -349,27 +381,48 @@ def _decompress_zip(src: str, out_dir: str, progress: Optional[Callable]) -> str
             raise ValueError(f"No database found inside {src}")
         db_entry = db_entries[0]
 
-        # Determine output filename from entry name or original archive name
+        # Determine output filename from entry name or original archive name.
+        # `db_entry` is read from inside the archive, which is not
+        # necessarily one Fillet's own compress() produced -- a user can
+        # point `fillet decompress` at any .zip they were handed. Resolve
+        # it defensively so a crafted entry name (e.g. "../../.bashrc" or
+        # an absolute path) can never redirect the write outside `out_dir`
+        # (the classic "Zip Slip" vulnerability class); zipfile's own
+        # namelist()/open() do not sanitize entry names for us here since
+        # we bypass ZipFile.extract() to stream with progress reporting.
         out_name = _original_name_from_archive(src, db_entry)
-        out_path = os.path.join(out_dir, out_name)
+        out_path = _safe_extract_path(out_dir, out_name)
+        tmp_path = out_path + ".fillet_tmp"
 
         info = zf.getinfo(db_entry)
         total = info.file_size
         written = 0
-        with zf.open(db_entry) as f_in, open(out_path, "wb") as f_out:
-            while True:
-                chunk = f_in.read(_CHUNK)
-                if not chunk:
-                    break
-                f_out.write(chunk)
-                written += len(chunk)
-                if progress:
-                    progress(written, total)
+        try:
+            with zf.open(db_entry) as f_in, open(tmp_path, "wb") as f_out:
+                while True:
+                    chunk = f_in.read(_CHUNK)
+                    if not chunk:
+                        break
+                    f_out.write(chunk)
+                    written += len(chunk)
+                    if progress:
+                        progress(written, total)
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
     return out_path
 
 
 def _decompress_zst(src: str, out_dir: str, progress: Optional[Callable]) -> str:
-    """Decompress a .zst stream to the output directory."""
+    """Decompress a .zst stream to the output directory.
+
+    Decompressed to a ``<out_path>.fillet_tmp`` sibling first, then
+    atomically renamed onto ``out_path`` only once fully and successfully
+    decompressed -- see ``_compress_zip`` for why this matters on
+    interruption.
+    """
     if not _check_zst():
         raise ImportError(
             "zstandard package required to decompress .zst files.\n"
@@ -379,21 +432,28 @@ def _decompress_zst(src: str, out_dir: str, progress: Optional[Callable]) -> str
 
     out_name = _original_name_from_archive(src, None)
     out_path = os.path.join(out_dir, out_name)
+    tmp_path = out_path + ".fillet_tmp"
     src_size = os.path.getsize(src)
 
     dctx = zstandard.ZstdDecompressor()
     written = 0
-    with open(src, "rb") as f_in, open(out_path, "wb") as f_out:
-        with dctx.stream_reader(f_in) as reader:
-            while True:
-                chunk = reader.read(_CHUNK)
-                if not chunk:
-                    break
-                f_out.write(chunk)
-                written += len(chunk)
-                if progress:
-                    # For zst we track input bytes for progress (compressed size)
-                    progress(min(f_in.tell(), src_size), src_size)
+    try:
+        with open(src, "rb") as f_in, open(tmp_path, "wb") as f_out:
+            with dctx.stream_reader(f_in) as reader:
+                while True:
+                    chunk = reader.read(_CHUNK)
+                    if not chunk:
+                        break
+                    f_out.write(chunk)
+                    written += len(chunk)
+                    if progress:
+                        # For zst we track input bytes for progress (compressed size)
+                        progress(min(f_in.tell(), src_size), src_size)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
     return out_path
 
 
@@ -403,33 +463,71 @@ def _decompress_to_path(
     fmt: str,
     progress: Optional[Callable],
 ) -> str:
-    """Decompress to an explicit output file path."""
+    """Decompress to an explicit output file path.
+
+    ``_decompress_zip``/``_decompress_zst`` already extract to a temp name
+    and atomically rename onto their own output path before returning, so
+    the path each returns is always either a complete, valid file or absent
+    (never partial/corrupt) -- an exception propagates instead. If that
+    path differs from the caller-requested ``dst_path`` (i.e. the entry/
+    original name inferred from the archive doesn't match what the caller
+    asked for), do one more atomic rename onto ``dst_path``; ``os.replace``
+    is itself a single atomic filesystem op, so this never leaves a partial
+    file at ``dst_path`` either.
+    """
     out_dir = os.path.dirname(dst_path) or "."
     os.makedirs(out_dir, exist_ok=True)
-    # Decompress to a temp name, then rename
-    tmp = dst_path + ".fillet_tmp"
-    try:
-        if fmt == "zip":
-            _decompress_zip(src, out_dir, progress)
-            # The zip extractor writes the entry name, not dst_path
-            # We need to rename
-            guessed = os.path.join(out_dir, _original_name_from_archive(src, None))
-            if guessed != dst_path and os.path.exists(guessed):
-                os.rename(guessed, dst_path)
-        else:
-            _decompress_zst(src, out_dir, progress)
-            guessed = os.path.join(out_dir, _original_name_from_archive(src, None))
-            if guessed != dst_path and os.path.exists(guessed):
-                os.rename(guessed, dst_path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    if fmt == "zip":
+        written_path = _decompress_zip(src, out_dir, progress)
+    else:
+        written_path = _decompress_zst(src, out_dir, progress)
+    if written_path != dst_path:
+        os.replace(written_path, dst_path)
     return dst_path
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Name inference helpers
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _safe_extract_path(out_dir: str, name: str) -> str:
+    """Resolve *name* (a filename read from inside an archive) against
+    *out_dir*, refusing to build a path outside it.
+
+    Archive entry names are untrusted data as far as this function is
+    concerned -- the archive being decompressed may not have been produced
+    by this module's own `compress()` (a user can run `fillet decompress`
+    on any .zip/.zst they were handed) -- so a crafted or malformed entry
+    name such as `"../../etc/cron.d/x"` or an absolute path must never be
+    able to redirect the extracted file outside `out_dir` (the classic
+    "Zip Slip" path-traversal class). Raises ValueError if it would.
+    """
+    # Legitimate archives produced by this module's own compress() always
+    # store the database under a bare filename with no path separators (see
+    # `_db_entry_name()`, which uses os.path.basename()). Reject anything
+    # else outright rather than trying to reinterpret a path-like entry name
+    # as "safe": this catches directory traversal ("../../etc/x"), absolute
+    # paths ("/etc/x", "C:\\Windows\\x"), and nested subdirectories in one
+    # rule, with no ambiguity and no risk of os.path.join silently dropping
+    # `out_dir` (which it does whenever the second argument is absolute).
+    cleaned = name.replace("\\", "/")
+    if "/" in cleaned or cleaned in ("", ".", ".."):
+        raise ValueError(
+            f"Refusing to extract archive entry with an unexpected name "
+            f"{name!r} (expected a plain filename with no path separators)"
+        )
+
+    out_dir_resolved = os.path.realpath(out_dir)
+    candidate = os.path.realpath(os.path.join(out_dir_resolved, cleaned))
+    # Belt-and-braces: with no "/" in `cleaned` this can only fail to hold
+    # if `cleaned` were "..", already rejected above.
+    if candidate != out_dir_resolved and not candidate.startswith(out_dir_resolved + os.sep):
+        raise ValueError(
+            f"Refusing to extract archive entry outside the output directory "
+            f"({name!r} resolves outside {out_dir!r})"
+        )
+    return candidate
+
 
 def _db_entry_name(src: str) -> str:
     """Entry name for the database inside a zip archive."""

@@ -17,6 +17,7 @@ import pytest
 
 qtpy = pytest.importorskip("qtpy")
 from qtpy.QtWidgets import QApplication, QLabel  # noqa: E402
+from qtpy.QtGui import QColor  # noqa: E402
 
 from fillet.gui.top_taxa_panel import TopTaxaPanel, _RANK_TIERS  # noqa: E402
 
@@ -228,3 +229,63 @@ class TestSetDbPath:
         panel = TopTaxaPanel()
         panel.set_db_path(None)
         assert panel._db_path == ""
+
+
+class TestTierColorsMatchCanonicalPalette:
+    """_TIER_COLORS (used for the "T" column badge foreground) must agree
+    with the SAME tier's colour everywhere else in the GUI (tree_graphics.py's
+    _AUTH_TIER_COLORS, which analysis_panel.py's own _TIER_COLORS already
+    matches) -- otherwise a flagged (tier 0) taxon renders with a neutral grey
+    badge while a merely-thin-evidence (tier 5) taxon renders in alarm red,
+    exactly backwards from what the colour is supposed to communicate. This is
+    the same class of tier-0/tier-5 colour inversion already found and fixed
+    in tree_graphics.py's own inline spider-glyph dict."""
+
+    def test_tier_0_is_red_not_grey(self):
+        from fillet.gui.top_taxa_panel import _TIER_COLORS
+
+        assert QColor(_TIER_COLORS[0]).name() == "#e03838", (
+            "tier 0 (rejected/flagged) must be red, matching "
+            "tree_graphics.py's _AUTH_TIER_COLORS[0]"
+        )
+
+    def test_tier_5_is_grey_not_red(self):
+        from fillet.gui.top_taxa_panel import _TIER_COLORS
+
+        assert QColor(_TIER_COLORS[5]).name() == "#7890a0", (
+            "tier 5 (present only, minimal evidence) must be blue-grey, "
+            "matching tree_graphics.py's _AUTH_TIER_COLORS[5]"
+        )
+
+    def test_matches_tree_graphics_auth_tier_colors_for_every_tier(self):
+        from fillet.gui.top_taxa_panel import _TIER_COLORS
+        from fillet.gui.tree_graphics import _AUTH_TIER_COLORS
+
+        for tier in range(6):
+            assert QColor(_TIER_COLORS[tier]).name() == _AUTH_TIER_COLORS[tier].name(), (
+                f"tier {tier}: top_taxa_panel._TIER_COLORS "
+                f"({QColor(_TIER_COLORS[tier]).name()}) disagrees with "
+                f"tree_graphics._AUTH_TIER_COLORS ({_AUTH_TIER_COLORS[tier].name()})"
+            )
+
+    def test_row_fill_uses_canonical_tier_color(self):
+        """End-to-end: a species row with tier 0 must actually be painted
+        red, not the old swapped dark-grey, when the tree is populated and
+        filled in via _fill_item."""
+        panel = TopTaxaPanel()
+        tree_data = _family_genus_species_tree()
+        # root -> Metazoa -> TestFamily -> TestGenus -> TestSpecies
+        species_node = tree_data["children"][0]["children"][0]["children"][0]["children"][0]
+        # Flag the species leaf as tier 0 (rejected/flagged).
+        species_node["metrics"]["authenticity_tier"] = 0
+        panel.load_tree(tree_data, ["s1"])
+        tree = panel._make_tree(panel._all_rows["Animals"], tier_idx=0)
+        family_item = tree.topLevelItem(0)
+        panel._on_tree_item_expanded(family_item, tier_idx=0)
+        genus_item = family_item.child(0)
+        panel._on_tree_item_expanded(genus_item, tier_idx=1)
+        species_item = genus_item.child(0)
+        # _on_tree_item_expanded's genus->species leaf fetch already ran
+        # _fill_item on the species row (tier 0) -- check its foreground
+        # directly reflects tier 0's canonical red, not the old inverted grey.
+        assert species_item.foreground(3).color().name() == "#e03838"

@@ -1154,6 +1154,81 @@ class TestBatchMetagenomePipeline:
         assert "taxid_file" in call_kwargs
         assert call_kwargs["taxid_file"] is not None
 
+    # ── fossil table ──────────────────────────────────────────────────────────
+
+    def test_fossil_table_reaches_both_call_sites(
+        self, tmp_path, monkeypatch
+    ):
+        """--fossil-table was defined on the batch-metagenome CLI subparser
+        but run_batch_metagenome_pipeline() had no fossil_table parameter at
+        all, and cmd_batch_metagenome() never forwarded it -- a silent no-op
+        with the same bug shape as H6. Confirms the fix: a real fossil table
+        (with no site/age restriction, so it matches every sample -- this
+        sample sheet has no site_name/age_BP columns to filter on) reaches
+        run_metagenome_pipeline's fossil_taxa_override for BOTH the Phase 2
+        first-sample build-db call and the Phase 3 remaining-sample align
+        call."""
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+        s2 = self._sample(tmp_path, "s2", "g1")
+
+        fossil_table = tmp_path / "fossils.tsv"
+        fossil_table.write_text(
+            "taxon\tevidence_type\tsource\n"
+            "9999\tbone\tSmith2020\n",
+            encoding="utf-8",
+        )
+
+        screen_mock = MagicMock(side_effect=[
+            self._screening_result(s1["query"], {"9999"}),
+            self._screening_result(s2["query"], {"55153"}),
+        ])
+        pipeline_mock = MagicMock(return_value={})
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        run_batch_metagenome_pipeline(
+            samples=[s1, s2],
+            shared_db_outdir=str(tmp_path / "shared_dbs"),
+            nodes_path=nodes,
+            blast_db_dir="/fake/blast",
+            fossil_table=str(fossil_table),
+            verbose=False,
+        )
+
+        assert pipeline_mock.call_count == 2
+        first_kwargs = pipeline_mock.call_args_list[0][1]
+        second_kwargs = pipeline_mock.call_args_list[1][1]
+        assert first_kwargs.get("fossil_taxa_override") == {"9999"}
+        assert second_kwargs.get("fossil_taxa_override") == {"9999"}
+        assert any("9999" in ev for ev in (first_kwargs.get("fos_evidence_texts_override") or []))
+
+    def test_no_fossil_table_means_no_override(
+        self, tmp_path, monkeypatch
+    ):
+        """Sanity check: omitting --fossil-table (the default) must not
+        inject a fossil_taxa_override, matching pre-existing behavior."""
+        nodes = self._nodes(tmp_path)
+        s1 = self._sample(tmp_path, "s1", "g1")
+
+        screen_mock = MagicMock(return_value=self._screening_result(s1["query"], {"9999"}))
+        pipeline_mock = MagicMock(return_value={})
+        monkeypatch.setattr("fillet.metagenome.run_screening_phase", screen_mock)
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        from fillet.metagenome import run_batch_metagenome_pipeline
+        run_batch_metagenome_pipeline(
+            samples=[s1],
+            shared_db_outdir=str(tmp_path / "shared_dbs"),
+            nodes_path=nodes,
+            blast_db_dir="/fake/blast",
+            verbose=False,
+        )
+
+        call_kwargs = pipeline_mock.call_args_list[0][1]
+        assert call_kwargs.get("fossil_taxa_override") is None
+
     # ── two groups ────────────────────────────────────────────────────────────
 
     def test_two_groups_two_db_builds(
@@ -1967,6 +2042,105 @@ class TestKingdomAwareChunkedDB:
         assert kw["taxon_kingdoms"] is None
 
 
+class TestChunkedDbPerChunkMemoryCap:
+    """M10: the RAM auto-cap (suggest_max_seqs_per_taxon) was previously
+    computed ONCE from the whole run's BFS-expanded taxid count (n_expanded,
+    often hundreds of thousands) and applied uniformly to every chunk in the
+    default chunked-DB path -- even though build_chunk_plan() already has its
+    own independent per-chunk RAM-safety mechanism (it picks a partition rank
+    specifically so the LARGEST chunk's estimated peak RAM fits the same 40%-
+    of-available-RAM budget). Small chunks got the same restrictive global
+    cap as the whole run for no RAM benefit, systematically thinning their
+    reference coverage. Fixed by re-scaling the per-taxon cap using the
+    largest chunk's own taxid count instead of the whole run's n_expanded."""
+
+    def _chunked_mocks(self, tmp_path, chunk_taxids, n_expanded_simulated=50_000):
+        from fillet.builddb import ChunkSpec
+        fake_chunk = ChunkSpec(
+            chunk_id="superkingdom_1_root",
+            root_taxid="1",
+            taxids=set(chunk_taxids),
+            db_prefix=tmp_path / "chunks" / "superkingdom_1_root",
+            fasta_path=tmp_path / "chunks" / "superkingdom_1_root.fa",
+        )
+        mocks = _make_mocks(tmp_path)
+        # Simulate a whole-run BFS-expanded taxid set MUCH larger than any one
+        # chunk -- the exact scenario that made the pre-fix global cap
+        # unnecessarily restrictive for small chunks.
+        mocks["expand_taxids"]      = MagicMock(return_value={str(i) for i in range(n_expanded_simulated)})
+        mocks["build_chunk_plan"]   = MagicMock(return_value=([fake_chunk], {"options": []}))
+        mocks["save_chunk_plan"]    = MagicMock(return_value=None)
+        mocks["build_chunked_db"]   = MagicMock(return_value=None)
+        mocks["kingdom_map"]        = MagicMock(return_value={t: "animals" for t in chunk_taxids})
+        mocks["avail_mem"]          = MagicMock(return_value=100.0)
+        return mocks
+
+    def _apply(self, monkeypatch, mocks):
+        _apply_mocks(monkeypatch, mocks)
+        monkeypatch.setattr("fillet.builddb.build_chunk_plan",                   mocks["build_chunk_plan"])
+        monkeypatch.setattr("fillet.builddb.save_chunk_plan",                    mocks["save_chunk_plan"])
+        monkeypatch.setattr("fillet.builddb.build_chunked_db",                   mocks["build_chunked_db"])
+        monkeypatch.setattr("fillet.builddb.build_taxon_kingdom_map_from_nodes", mocks["kingdom_map"])
+        monkeypatch.setattr("fillet.builddb.available_memory_gb",                mocks["avail_mem"])
+
+    def _run(self, tmp_path, fasta_query, nodes_path, monkeypatch, mocks, run_id="ck", **override_kwargs):
+        self._apply(monkeypatch, mocks)
+        from fillet.metagenome import run_metagenome_pipeline
+        kwargs = dict(
+            query=str(fasta_query),
+            sample_id=run_id,
+            outdir=str(tmp_path / f"out_{run_id}"),
+            nodes_path=nodes_path,
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=None,  # unset -- auto-cap must engage
+            chunked_db=True,
+            chunked_db_rank="superkingdom",
+            verbose=False,
+            yes=True,
+        )
+        kwargs.update(override_kwargs)
+        run_metagenome_pipeline(**kwargs)
+
+    def test_chunk_cap_uses_largest_chunk_taxid_count_not_whole_run_n_expanded(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        # A tiny 2-taxid chunk against a simulated 50,000-taxid whole-run
+        # expansion: the pre-fix cap (derived from 50,000) is far smaller
+        # than the correct cap (derived from the chunk's own 2 taxids).
+        mocks = self._chunked_mocks(tmp_path, {"9606", "9031"})
+        self._run(tmp_path, fasta_query, str(nodes_file), monkeypatch, mocks)
+
+        kw = mocks["build_chunked_db"].call_args[1]
+        cap_used = kw["max_seqs_per_taxon"]
+
+        from fillet.builddb import suggest_max_seqs_per_taxon
+        whole_run_cap = suggest_max_seqs_per_taxon(50_000, 100.0)
+        chunk_cap = suggest_max_seqs_per_taxon(2, 100.0)
+
+        assert cap_used == chunk_cap, (
+            f"expected the per-chunk-rescaled cap ({chunk_cap:,}, from the "
+            f"chunk's own 2 taxids), got {cap_used!r}"
+        )
+        assert cap_used > whole_run_cap * 100, (
+            f"cap should be derived from the 2-taxid chunk (~{chunk_cap:,}), not the "
+            f"50,000-taxid whole run (~{whole_run_cap:,}); got {cap_used!r}"
+        )
+
+    def test_explicit_max_seqs_per_taxon_is_never_rescaled(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        """An explicit --max-seqs-per-taxon must reach build_chunked_db()
+        verbatim -- the per-chunk auto-rescale only fills in when unset."""
+        mocks = self._chunked_mocks(tmp_path, {"9606", "9031"})
+        self._run(tmp_path, fasta_query, str(nodes_file), monkeypatch, mocks,
+                   max_seqs_per_taxon=42)
+
+        kw = mocks["build_chunked_db"].call_args[1]
+        assert kw["max_seqs_per_taxon"] == 42
+
+
 class TestChunkedDbForceRebuildWiring:
     """Real production incident (2026-08-14, LBL-1p-Shg-current): force_rebuild
     used to be hardcoded to (_from == 2), meaning EVERY `--from-stage build-db`
@@ -2131,6 +2305,62 @@ class TestKingdomAwareNonChunkedDB:
         mocks["kingdom_map"].assert_not_called()
         kw = mocks["extract_blast"].call_args[1]
         assert kw["taxon_kingdoms"] is None
+
+    def test_mask_cp_ir_true_when_nodes_path_provided(
+        self, tmp_path, fasta_query, nodes_file, monkeypatch
+    ):
+        """L4: chloroplast inverted-repeat masking is applied in the chunked
+        (default) path (build_chunked_db's mask_cp_ir=(taxon_kingdoms is not
+        None)) but was silently omitted in this legacy --no-chunked-db path's
+        own filter_reference_sequences() call -- must now mirror the same
+        condition (a taxon-kingdom map was built, i.e. nodes_path was given)."""
+        mocks = _make_mocks(tmp_path)
+        mocks["kingdom_map"].return_value = {"9606": "animals", "9031": "animals", "9603": "animals"}
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(fasta_query),
+            sample_id="nonchunked_maskcpir",
+            outdir=str(tmp_path / "out_nc_maskcpir"),
+            nodes_path=str(nodes_file),
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+        )
+
+        mocks["filter_ref_seqs"].assert_called_once()
+        kw = mocks["filter_ref_seqs"].call_args[1]
+        assert kw.get("mask_cp_ir") is True
+
+    def test_mask_cp_ir_false_when_nodes_path_none(
+        self, tmp_path, fasta_query, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            query=str(fasta_query),
+            sample_id="nonchunked_maskcpir_nonodes",
+            outdir=str(tmp_path / "out_nc_maskcpir_nonodes"),
+            nodes_path=None,
+            blast_db_dir="/fake/blast_db",
+            kraken_db="/fake/kraken_db",
+            last_train_file="/fake/train.model",
+            max_seqs_per_taxon=100,
+            chunked_db=False,
+            verbose=False,
+            yes=True,
+        )
+
+        mocks["filter_ref_seqs"].assert_called_once()
+        kw = mocks["filter_ref_seqs"].call_args[1]
+        assert kw.get("mask_cp_ir") is False
 
 
 class TestNonChunkedDBExtractionMarkerResume:

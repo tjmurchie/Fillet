@@ -8,7 +8,7 @@ Fillet replaces brittle hard-threshold LCA with a weighted, auditable evidence m
 
 ## Why not just use MEGAN?
 
-MEGAN's tree GUI is excellent, but its classifier is frustrating for ancient DNA metagenomics: hard parameters create cliff effects, and MEGAN assigns many reads to very broad nodes (Bacteria, root) that RELIC-LCA resolves to genus or family. In benchmarks on simulated ancient DNA (gargammel), Fillet recovers ~6.8× more reads to their correct taxon (weighted_rightness 0.935 vs MEGAN's recall_rightness 0.134), while Taxonomic Accuracy Score (TAS) is 0.918 vs MEGAN 0.696 (`Comparisons/alpha-comparisons/results/classifier_tas_summary.csv`, `up+bac+euk+damage` scenario).
+MEGAN's tree GUI is excellent, but its classifier is frustrating for ancient DNA metagenomics: hard parameters create cliff effects, and MEGAN assigns many reads to very broad nodes (Bacteria, root) that RELIC-LCA resolves to genus or family. In benchmarks on simulated ancient DNA (gargammel), Fillet's Taxonomic Accuracy Score (TAS) is 0.896 vs MEGAN's 0.697, with higher recall (0.907 vs 0.782) and lower divergence into wrong-branch calls (0.012 vs 0.085) — see README.md's benchmark table for the full cross-classifier comparison and current methodology (Fillet's row is its own Phase 14 final-gated rerun; the other classifiers' rows are computed by `V0.9-Phase13/Yukon/comparison/taxonomic_accuracy_score.py` — the two are not from the identical source file, see README.md's own footnote for the exact provenance of each).
 
 Fillet keeps the useful interactive tree idea while making the classifier independent, scriptable, and transparent.
 
@@ -88,14 +88,14 @@ Each taxon receives a `composite_authenticity` score combining:
 
 A `direct_conflicted_fraction` field records the fraction of direct reads with `conflicted_cross_clade` flag — near 1.0 at species/genus level signals cross-species artifact risk. GUI shows an amber `~` badge when ≥50%.
 
-Authenticity tiers (1–4) are computed from threshold combinations; the GUI `AuthenticationPanel` shows the tier breakdown and authentication criteria. In the spider chart, **Composite** spoke = `composite_authenticity / 0.6`.
+Authenticity tiers (1–4) are computed from threshold combinations; the GUI `AuthenticationPanel` shows the tier breakdown and authentication criteria. In the spider chart, the **RELIC Score** (`composite_authenticity`, formerly labelled "Composite") is not a spoke wedge — it's rendered as a border/ring colour around the whole chart, computed as `composite_authenticity / 0.6`.
 
 **Calibrated weights** (AUROC 0.71 for TP/FP separation on a mixed bacteria + eukaryote + damage benchmark):
 - Breadth 0.29, Gini 0.20, Reads 0.18, Damage 0.15×damage_weight, SES 0.06, per-ref SES 0.05, Posterior 0.04, Windows 0.03
 - Posterior and Windows have low weight because FPs from single-locus stacking (conserved cp genes) have artificially high posterior scores — these metrics are inversely correlated with genuine TP signal in cp-genome-heavy mixed datasets.
 - Breadth weight scales with freed damage weight: `breadth_w = 0.29 + 0.15*(1 - damage_w)`
 
-Spider chart normalisations: reads spoke saturates at 1,000 (median TP ~373 reads); composite divisor 0.6 (typical TP composite 0.3–0.5 with calibrated weights).
+Spider chart normalisations: reads spoke saturates at 1,000 (median TP ~373 reads); RELIC Score divisor 0.6 (typical TP `composite_authenticity` 0.3–0.5 with calibrated weights).
 
 ---
 
@@ -144,9 +144,9 @@ Computed per taxon per sample; stored in `taxon_summary.tsv`. A taxon with `blan
 
 **Open formats only.** TSV, JSON, SQLite, compressed `.fillet` archives. No proprietary formats.
 
-**`.fillet` extension.** SQLite databases with extension `.fillet` (SCHEMA_VERSION 4). The file contains all classification results, alignment evidence, taxonomy, and metadata in a single portable file. Can be compressed with `fillet compress` (zstd, LZ4, or gzip).
+**`.fillet` extension.** SQLite databases with extension `.fillet` (SCHEMA_VERSION 7). The file contains all classification results, alignment evidence, taxonomy, and metadata in a single portable file. Can be compressed with `fillet compress` (zstd, LZ4, or gzip).
 
-**SQLite schema (SCHEMA_VERSION 4).** Key tables (`viewer_sqlite.py`):
+**SQLite schema (SCHEMA_VERSION 7).** Key tables (`viewer_sqlite.py`):
 - `taxon` — taxonomy nodes (name, rank, parent_taxid)
 - `summary` — per-taxon `TaxonSummary` metrics (`metrics_json`), one row per (sample, taxid)
 - `read_assignment` — per-read classification results, including a `payload_json` blob that carries the alignment evidence (qseq/sseq, coordinates, bitscore/pident/evalue) — there is no separate alignments table
@@ -164,7 +164,7 @@ There is no stored `assembly_candidates` table — assembly readiness is compute
 - `__rank_capped__` — capped at rank ceiling
 - `__contaminants__` — user-marked contaminants
 
-**Read fate tracking.** Every input read has a documented fate (`read_fate.py`'s `FATE_LABELS`), spanning preprocessing through classification: `input`, `dropped_dedup`, `dropped_adapter`, `dropped_short`, `dropped_quality`, `passed_preprocessing`, `screen_taxa_found`, `screen_no_hit_pct` (screening is informational only — reads are never filtered by it), `with_alignments`, `no_alignments`, `assigned`, `unclassified_no_hits`, `unclassified_em_demoted`, `unclassified_lca_broad`, `unclassified_rank_capped`, `unclassified_other`, `contamination_flagged`, `excluded_by_filter`, `novel_reads`. The distribution is shown in the GUI's `ReadFatePanel`.
+**Read fate tracking.** Every input read has a documented fate (`read_fate.py`'s `FATE_LABELS`), spanning preprocessing through classification: `input`, `dropped_dedup`, `dropped_adapter`, `dropped_short`, `dropped_quality`, `passed_preprocessing`, `screen_taxa_found`, `screen_no_hit_pct` (screening is informational only — reads are never filtered by it), `no_alignments`, `assigned`, `unclassified_no_hits`, `unclassified_em_demoted`, `unclassified_lca_broad`, `unclassified_rank_capped`, `unclassified_other`, `contamination_flagged`, `excluded_by_filter`. The distribution is shown in the GUI's `ReadFatePanel`.
 
 **TSV outputs.** Also written alongside the `.fillet` file: `taxon_summary.tsv`, `read_assignments.tsv` (alignment evidence is embedded as a JSON column on each row, not a separate file).
 
@@ -180,7 +180,7 @@ There is no stored `assembly_candidates` table — assembly readiness is compute
 5. **Classification**: RELIC-LCA with EM refinement
 6. **Reports**: TSV + SQLite `.fillet` output
 
-The subset LAST DB is shared across samples with the same KrakenUniq profile (`--shared-last-db`). The batch command logs progress to `batch_progress.json` and supports `--resume` to retry failed samples without re-aligning.
+The subset LAST DB is shared across samples in the same batch by default; pass `--no-shared-db` to build a separate LAST database per library instead. The batch command logs progress to `batch_progress.json` and supports `--resume` to retry failed samples without re-aligning.
 
 ---
 
@@ -192,7 +192,7 @@ The subset LAST DB is shared across samples with the same KrakenUniq profile (`-
 - `CoveragePanel` — read coverage across reference sequence; supports multi-node overlay
 - `DamagePanel` — R-style damage plot (C→T / G→A per position); supports multi-node overlay
 - `AuthenticationPanel` — authenticity tier breakdown; eco_support badges; multi-node overlay
-- `SpiderGraphWidget` — 7-spoke radar chart per taxon: Damage, Breadth, Posterior, Windows, Reads, Blank ctrl, Composite (normalisation logic lives in the Qt-free `authenticity_spokes.py`, shared with `damage_plots.py`'s static authentication panel)
+- `SpiderGraphWidget` — 7-spoke radar chart per taxon: Damage, Coverage, Posterior, Reads, Blank ctrl, Robustness, Identity, with the RELIC Score (`composite_authenticity`, formerly "Composite") shown as a border/ring colour around the chart rather than an 8th spoke (normalisation logic lives in the Qt-free `authenticity_spokes.py`, shared with `damage_plots.py`'s static authentication panel)
 - `TopTaxaPanel` — ranked taxon list with read counts and review marks
 - `CommunityAnalysisPanel` — 10 chart types: PCoA (Horn-Morisita distance by default in sedaDNA mode), NMDS, PCA, Alpha Diversity, Rarefaction, SIMPER, Stacked Bar, Heatmap, Bubble Plot, Stratigraphic (with climate overlays); PERMANOVA/ANOSIM/betadisper/envfit and biplot arrows are overlays/stats on top of these charts, not separate chart types
 - `ReadFatePanel` — read fate distribution (pie + table)
@@ -230,7 +230,7 @@ A single-number read-level accuracy metric that distinguishes:
 TAS = recall-rightness - recall-wrongness
 ```
 
-On a mixed bacteria + eukaryote + ancient-damage benchmark scenario: Fillet mean TAS=0.918 (weighted_rightness=0.935, weighted_wrongness=0.018) vs MEGAN mean TAS=0.697 (weighted_rightness=0.782, weighted_wrongness=0.085). Plots generated by `Comparisons/alpha-comparisons/plot_comparison.py` (TAS computed by `Comparisons/alpha-comparisons/taxonomic_accuracy_score.py`).
+On a mixed bacteria + eukaryote + ancient-damage benchmark scenario: Fillet mean TAS=0.896 (recall-rightness=0.907, recall-wrongness=0.012) vs MEGAN mean TAS=0.697 (recall-rightness=0.782, recall-wrongness=0.085) — see README.md's benchmark table for the full cross-classifier comparison. Plots generated by `Comparisons/alpha-comparisons/plot_comparison.py` (TAS computed by `Comparisons/alpha-comparisons/taxonomic_accuracy_score.py`).
 
 ---
 

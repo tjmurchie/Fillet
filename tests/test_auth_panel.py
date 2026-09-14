@@ -70,6 +70,55 @@ class TestPanelLevelTooltips:
         assert "Modern/contaminant" in tip
 
 
+class TestTierTooltipMatchesRealLogic:
+    """2026-09-12 audit finding: the tier badge's tooltip (both the header
+    badge, set in _build_ui(), and the "Tier" metrics row, set in
+    load_node()) described a fictional posterior-probability tier ladder
+    ("T1 Excellent -- posterior >= 0.90 ... T5 Uncertain -- posterior <
+    0.50") that matches neither real tier system in relic_lca.py. The real
+    authenticity_tier is a count of up to 7 independent evidence lines
+    (damage/breadth/posterior/blank/eco/pal/fos) gated by a damage floor at
+    the top two tiers -- posterior is only 1 of 7 inputs, not a per-tier
+    threshold ladder. Both tooltips must describe the real logic, and
+    neither may still contain the old fictional per-tier posterior
+    thresholds."""
+
+    _OLD_FICTIONAL_SNIPPETS = [
+        "posterior ≥ 0.90", "posterior ≥ 0.80", "posterior ≥ 0.65",
+        "posterior 0.50", "posterior < 0.50",
+    ]
+
+    def test_header_badge_tooltip_describes_evidence_line_count(self):
+        panel = AuthenticationPanel()
+        tip = panel._tier_badge.toolTip()
+        for snippet in self._OLD_FICTIONAL_SNIPPETS:
+            assert snippet not in tip, f"stale fictional tooltip text still present: {snippet!r}"
+        assert "support line" in tip
+        assert "damage floor" in tip or "tier-1 floor" in tip
+
+    def test_details_row_tier_tooltip_describes_evidence_line_count(self):
+        panel = AuthenticationPanel()
+        panel.load_node(_node(tier=2))
+        lay = panel._metrics_layout
+        tip = None
+        for i in range(lay.count()):
+            w = lay.itemAt(i).widget()
+            if w is None or w.layout() is None:
+                continue
+            row_lay = w.layout()
+            if row_lay.count() < 2:
+                continue
+            lbl_widget = row_lay.itemAt(0).widget()
+            if lbl_widget is not None and lbl_widget.text() == "Tier:":
+                tip = lbl_widget.toolTip()
+                break
+        assert tip is not None, "no 'Tier' row found in Details metrics"
+        for snippet in self._OLD_FICTIONAL_SNIPPETS:
+            assert snippet not in tip, f"stale fictional tooltip text still present: {snippet!r}"
+        assert "support line" in tip
+        assert "damage floor" in tip or "tier-1 floor" in tip
+
+
 def _multi_sample_node(by_sample, taxid="1", name="TestTaxon"):
     metrics = {"by_sample": by_sample}
     return {"taxid": taxid, "name": name, "metrics": metrics}

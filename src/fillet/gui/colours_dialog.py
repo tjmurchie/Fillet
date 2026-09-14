@@ -563,10 +563,10 @@ def _apply_custom_colours(colours: Dict[str, str]) -> None:
                 "tier_4": 4, "tier_5": 5, "tier_0": 0,
             }
             for key, idx in tier_map.items():
-                if key in colours and idx in tg._TIER_NODE_COLORS:
-                    tg._TIER_NODE_COLORS[idx].setNamedColor(colours[key])
-        except Exception:
-            pass
+                if key in colours and idx in tg._AUTH_TIER_COLORS:
+                    tg._AUTH_TIER_COLORS[idx].setNamedColor(colours[key])
+        except (AttributeError, KeyError) as exc:
+            print(f"[colours_dialog] failed to apply tier colours: {exc!r}")
 
         # Update Qt application palette with qt_high, qt_btn, qt_tip, qt_text
         from qtpy.QtWidgets import QApplication

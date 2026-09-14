@@ -185,6 +185,17 @@ class SimulationBreakdownPanel(QWidget):
         self._samples: List[str] = []
         self._summary: Dict[str, Dict[str, object]] = {}
         self._worker: Optional[_LoadWorker] = None
+        # Keeps strong refs to in-flight workers so a reentrant _refresh()
+        # call -- e.g. a queued Refresh/sample-combo signal landing during
+        # this method's own QApplication.processEvents() call, before THIS
+        # call has assigned self._worker to its own new worker -- can't
+        # silently orphan the other dispatch's worker by overwriting
+        # self._worker while it's still actually running. Without this,
+        # Python drops the only reference to the orphaned worker and Qt
+        # aborts with "QThread: Destroyed while thread is still running" the
+        # moment it's garbage collected (same bug class as assembly_panel's
+        # _LoadWorker/_workers).
+        self._workers: List[_LoadWorker] = []
         self._build_ui()
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
 
@@ -298,11 +309,19 @@ class SimulationBreakdownPanel(QWidget):
         self.load_started.emit()
         QApplication.processEvents()
 
-        self._worker = _LoadWorker(self._db_path, sample_id)
-        self._worker.finished.connect(self._on_loaded)
-        self._worker.start()
+        worker = _LoadWorker(self._db_path, sample_id)
+        self._worker = worker
+        self._workers.append(worker)
+        worker.finished.connect(
+            lambda summary, metadata, error, _worker=worker:
+                self._on_loaded(summary, metadata, error, _worker)
+        )
+        worker.start()
 
-    def _on_loaded(self, summary: dict, metadata: dict, error: str) -> None:
+    def _on_loaded(self, summary: dict, metadata: dict, error: str,
+                   worker: Optional["_LoadWorker"] = None) -> None:
+        if worker is not None and worker in self._workers:
+            self._workers.remove(worker)
         self._refresh_btn.setEnabled(True)
         self.load_finished.emit()
         if error:

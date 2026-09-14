@@ -147,6 +147,32 @@ class _LoadWorker(QThread):
             self.finished.emit([], str(exc))
 
 
+class _LineageLoadWorker(QThread):
+    """Background worker for the lazy genus/family lineage lookup fired by
+    expanding a species row (see AssemblyPanel._on_item_expanded). Mirrors
+    _LoadWorker's shape so the same load_started/load_finished wiring covers
+    both -- without this, expanding a row called get_lineage_assembly_stats()
+    synchronously on the Qt main thread and froze the whole GUI for however
+    long that lookup took, with no "Loading…" cue at all (2026-09-12)."""
+    finished = Signal(dict, str)  # lineage stats dict ({"genus": ..., "family": ...}), error message
+
+    def __init__(self, db_path: str, taxid, sample_id: Optional[str]):
+        super().__init__()
+        self._db = db_path
+        self._taxid = taxid
+        self._sample_id = sample_id
+
+    def run(self) -> None:
+        try:
+            from fillet.assembly_readiness import get_lineage_assembly_stats
+            stats = get_lineage_assembly_stats(
+                self._db, self._taxid, sample_id=self._sample_id,
+            )
+            self.finished.emit(stats, "")
+        except Exception as exc:
+            self.finished.emit({}, str(exc))
+
+
 # ── Panel ─────────────────────────────────────────────────────────────────────
 class AssemblyPanel(QWidget):
     """Assembly Candidates tab: shows tier-ranked taxa ready for genome assembly."""
@@ -165,7 +191,41 @@ class AssemblyPanel(QWidget):
         self._samples: List[str] = []
         self._candidates = []
         self._worker: Optional[_LoadWorker] = None
+        # Keeps strong refs to in-flight main-load workers so they aren't
+        # garbage-collected mid-run if `self._worker` gets reassigned to a
+        # newer dispatch before an older one has actually finished -- mirrors
+        # `_lineage_workers` below (2026-09-14: a reentrant _refresh() call,
+        # triggered from inside another _refresh()'s own processEvents() call
+        # -- e.g. a queued Refresh click for a different sample landing mid-
+        # load -- can overwrite `self._worker` while the superseded worker is
+        # still actually running; with no other reference kept, Qt aborts
+        # with "QThread: Destroyed while thread is still running" the moment
+        # the orphaned wrapper is garbage-collected -- reproduced directly).
+        self._workers: List[_LoadWorker] = []
         self._current_sample_id: Optional[str] = None
+        # Cache of the full (unfiltered-by-kingdom/genome_type/min_tier)
+        # per-sample candidate list, keyed by sample_id -- those 3 filters
+        # never alter the SQL query (only sample_id does), so re-filtering
+        # a cache hit in memory avoids re-dispatching the whole worker/query
+        # just because a filter dropdown changed (see _refresh/M23 2026-09-12).
+        self._full_candidates_by_sample: Dict[Optional[str], list] = {}
+        self._pending_sample_id: Optional[str] = None
+        # Keeps strong refs to in-flight lineage workers so they aren't
+        # garbage-collected mid-run; multiple species rows can be expanded
+        # (and thus fetching) concurrently.
+        self._lineage_workers: List[_LineageLoadWorker] = []
+        # Bumped by _populate_table() every time the tree is rebuilt. A
+        # lineage worker started via _on_item_expanded() captures the
+        # generation active when IT started; if the tree gets rebuilt
+        # (Refresh, a filter/sample change, set_data()/set_db_path()) while
+        # that worker is still in flight, Qt deletes the C++-side
+        # QTreeWidgetItem the worker's finished-callback closure holds --
+        # touching it afterward would raise "wrapped C/C++ object ... has
+        # been deleted" (2026-09-13 regression found in C2's own review,
+        # made easier to hit in practice by M23's caching making refreshes
+        # faster). The callback checks its captured generation against the
+        # current one and no-ops if the tree has since moved on.
+        self._tree_generation: int = 0
         self._build_ui()
         # Prevent the wide table from forcing the right dock to expand on first load.
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
@@ -183,6 +243,10 @@ class AssemblyPanel(QWidget):
 
     def set_db_path(self, db_path: str) -> None:
         self._db_path = db_path
+        # A (possibly different) database invalidates any previously cached
+        # per-sample candidate lists -- a same-named sample_id in a new db
+        # could refer to completely different data.
+        self._full_candidates_by_sample = {}
         self._sample_combo.clear()
         self._sample_combo.addItem("All samples")
         if self._samples:
@@ -193,6 +257,9 @@ class AssemblyPanel(QWidget):
     def set_data(self, tree_data, samples: List[str], sample_colors: Dict[str, QColor],
                  active_samples=None) -> None:
         self._samples = list(samples)
+        # New tree data can mean the underlying stats changed too -- don't
+        # keep serving a stale cached candidate list (see set_db_path above).
+        self._full_candidates_by_sample = {}
         self._sample_combo.clear()
         self._sample_combo.addItem("All samples")
         for s in self._samples:
@@ -346,27 +413,102 @@ class AssemblyPanel(QWidget):
 
         min_tier = _MIN_TIER_MAP.get(self._min_tier_combo.currentText(), "D")
 
+        # kingdom/genome_type/min_tier are pure Python post-filters applied
+        # over the SAME per-sample candidate rows -- get_assembly_candidates's
+        # SQL query only varies with sample_id (see assembly_readiness.
+        # get_assembly_candidates). So if we already fetched the full
+        # (unfiltered-by-these-3) list for this sample_id, just re-filter it
+        # in memory instead of re-dispatching the worker; only a genuinely
+        # new sample_id needs a real re-fetch (M23, 2026-09-12).
+        if sample_id in self._full_candidates_by_sample:
+            self._apply_filters_and_display(
+                self._full_candidates_by_sample[sample_id], kingdom, genome_type, min_tier
+            )
+            return
+
         self._status_lbl.setText("Loading…")
         self._refresh_btn.setEnabled(False)
         self.load_started.emit()
         QApplication.processEvents()
 
-        self._worker = _LoadWorker(
-            self._db_path, sample_id, kingdom, genome_type, min_tier
+        self._pending_sample_id = sample_id
+        worker = _LoadWorker(
+            # Always fetch the loosest kingdom/genome_type/min_tier so the
+            # result is the FULL per-sample candidate list -- narrower
+            # selections are applied in memory afterward (see
+            # _apply_filters_and_display and the cache check above).
+            self._db_path, sample_id, None, None, "D"
         )
-        self._worker.finished.connect(self._on_loaded)
-        self._worker.start()
+        self._worker = worker
+        self._workers.append(worker)
+        # Captures THIS dispatch's own sample_id/worker instead of relying on
+        # `self._on_loaded` reading back `self._pending_sample_id`/
+        # `self._worker` later -- both are shared, mutable instance state
+        # that a later reentrant/queued _refresh() call (e.g. a queued
+        # Refresh click for a different sample landing inside THIS call's
+        # own processEvents() above) can reassign before this worker's
+        # finished signal actually arrives. Reading the shared state back at
+        # that point mis-files this worker's results under the WRONG (now-
+        # current) sample_id; and since the reassignment also drops the only
+        # reference to this worker from `self._worker`, letting it be
+        # dropped from `self._workers` too would abort with "QThread:
+        # Destroyed while thread is still running" if it's still actually
+        # running at that point (2026-09-14, reproduced directly).
+        worker.finished.connect(
+            lambda candidates, error, _sample_id=sample_id, _worker=worker:
+                self._on_loaded(candidates, error, _sample_id, _worker)
+        )
+        worker.start()
 
-    def _on_loaded(self, candidates: list, error: str) -> None:
+    def _on_loaded(self, candidates: list, error: str,
+                    sample_id: Optional[str] = None,
+                    worker: Optional[_LoadWorker] = None) -> None:
+        if worker is not None and worker in self._workers:
+            self._workers.remove(worker)
         self._refresh_btn.setEnabled(True)
         self.load_finished.emit()
+        # `sample_id`/`worker` are what THIS callback was actually dispatched
+        # for (captured in _refresh() above) -- unlike reading back
+        # `self._pending_sample_id`/`self._worker`, this stays correct even
+        # if a newer _refresh() call has since superseded this one.
+        is_current = worker is None or worker is self._worker
         if error:
-            self._status_lbl.setText(f"Error: {error}")
+            if is_current:
+                self._status_lbl.setText(f"Error: {error}")
             return
-        self._candidates = candidates
-        self._populate_table(candidates)
-        self._update_summary(candidates)
-        count = len(candidates)
+        cache_key = sample_id if worker is not None else self._pending_sample_id
+        self._full_candidates_by_sample[cache_key] = candidates
+        if not is_current:
+            # A newer dispatch now owns the visible table -- still worth
+            # caching this result (harmless, pre-warms `cache_key` for
+            # later), but repainting the table with it now would show the
+            # wrong sample's candidates under the CURRENTLY selected sample.
+            return
+
+        kingdom_text = self._kingdom_combo.currentText()
+        kingdom = _KINGDOM_FILTER_MAP.get(kingdom_text) if kingdom_text != "All kingdoms" else None
+        gtype_text = self._genome_type_combo.currentText()
+        genome_type = None if gtype_text == "All types" else gtype_text
+        min_tier = _MIN_TIER_MAP.get(self._min_tier_combo.currentText(), "D")
+        self._apply_filters_and_display(candidates, kingdom, genome_type, min_tier)
+
+    def _apply_filters_and_display(self, full_candidates: list, kingdom: Optional[str],
+                                    genome_type: Optional[str], min_tier: str) -> None:
+        """Re-filter an already-fetched full candidate list by kingdom/
+        genome_type/min_tier -- the same post-filter logic
+        get_assembly_candidates() applies server-side, just run locally so
+        a filter-only change doesn't need a fresh worker/query (M23)."""
+        from fillet.assembly_readiness import _passes_min_tier
+        filtered = [
+            c for c in full_candidates
+            if (not kingdom or c.kingdom == kingdom)
+            and (not genome_type or c.genome_type == genome_type)
+            and _passes_min_tier(c.tier, min_tier)
+        ]
+        self._candidates = filtered
+        self._populate_table(filtered)
+        self._update_summary(filtered)
+        count = len(filtered)
         self._status_lbl.setText(f"{count} candidate{'s' if count != 1 else ''}")
 
     def _populate_tree_item(self, item, cand) -> None:
@@ -423,6 +565,7 @@ class AssemblyPanel(QWidget):
                     item.setToolTip(col, "\n".join(notes))
 
     def _populate_table(self, candidates: list) -> None:
+        self._tree_generation += 1
         self._table.setSortingEnabled(False)
         self._table.clear()
 
@@ -457,7 +600,14 @@ class AssemblyPanel(QWidget):
         FIRST time it's expanded -- replaces the dummy "Loading…" child.
         Genus/family stats already exist as their own `summary` rows (the
         same mechanism species_only= filters OUT of the main list), so this
-        is a lookup, not new aggregation -- see get_lineage_assembly_stats()."""
+        is a lookup, not new aggregation -- see get_lineage_assembly_stats().
+
+        Runs on a _LineageLoadWorker QThread (not the Qt main thread) --
+        this used to call get_lineage_assembly_stats() synchronously and
+        could freeze the whole GUI for minutes with zero visual cue (C2,
+        2026-09-12). Wired to the same load_started/load_finished signals
+        _refresh() already uses, with a processEvents() call before starting
+        so the "Loading…" placeholder can actually paint."""
         taxon_col = [i for i, (_, attr, _, _) in enumerate(_COLUMNS) if attr == "taxon_name"][0]
         taxid = item.data(taxon_col, Qt.UserRole)
         level = item.data(taxon_col, Qt.UserRole + 1)
@@ -470,30 +620,57 @@ class AssemblyPanel(QWidget):
         if item.childCount() != 1 or item.child(0).data(taxon_col, Qt.UserRole + 1) != "dummy":
             return
         item.child(0).setData(taxon_col, Qt.UserRole + 1, "fetching")  # guard against re-entrancy
-        try:
-            from fillet.assembly_readiness import get_lineage_assembly_stats
-            stats = get_lineage_assembly_stats(
-                self._db_path, taxid, sample_id=self._current_sample_id,
-            )
-        except Exception as exc:
-            item.takeChildren()
-            err_item = QTreeWidgetItem([f"Error loading lineage stats: {exc}"])
-            item.addChild(err_item)
-            return
 
-        item.takeChildren()
-        for level_name, cand in (("genus", stats.get("genus")), ("family", stats.get("family"))):
-            if cand is None:
-                continue
-            child = QTreeWidgetItem()
-            self._populate_tree_item(child, cand)
-            child.setText(taxon_col, f"↳ {level_name.title()}: {cand.taxon_name}")
-            child.setData(taxon_col, Qt.UserRole, cand.taxon_id)
-            child.setData(taxon_col, Qt.UserRole + 1, level_name)
-            item.addChild(child)
-        if item.childCount() == 0:
-            no_data = QTreeWidgetItem(["No genus/family-level data for this lineage"])
-            item.addChild(no_data)
+        # Captured BEFORE load_started.emit()/processEvents() -- if that
+        # processEvents() call reenters and dispatches a queued event that
+        # rebuilds the tree (e.g. a queued Refresh click, trivially fast via
+        # M23's cache), `item` is already stale by the time this function
+        # continues. Capturing the generation only after processEvents()
+        # would match the POST-rebuild generation instead of the one `item`
+        # actually belongs to, defeating the whole guard (2026-09-13,
+        # independently reproduced regression in adversarial re-review).
+        _generation = self._tree_generation
+
+        self.load_started.emit()
+        QApplication.processEvents()
+
+        worker = _LineageLoadWorker(self._db_path, taxid, self._current_sample_id)
+        self._lineage_workers.append(worker)
+
+        def _on_finished(stats: dict, error: str, _item=item, _worker=worker, _generation=_generation) -> None:
+            if _worker in self._lineage_workers:
+                self._lineage_workers.remove(_worker)
+            self.load_finished.emit()
+            if _generation != self._tree_generation:
+                # The tree was rebuilt (Refresh, filter/sample change, a
+                # set_data()/set_db_path() reload) while this lineage fetch
+                # was still in flight -- Qt has already deleted the C++-side
+                # QTreeWidgetItem _item points at. Touching it now would
+                # raise "wrapped C/C++ object of type QTreeWidgetItem has
+                # been deleted"; the result is simply stale, so drop it.
+                return
+            if error:
+                _item.takeChildren()
+                err_item = QTreeWidgetItem([f"Error loading lineage stats: {error}"])
+                _item.addChild(err_item)
+                return
+
+            _item.takeChildren()
+            for level_name, cand in (("genus", stats.get("genus")), ("family", stats.get("family"))):
+                if cand is None:
+                    continue
+                child = QTreeWidgetItem()
+                self._populate_tree_item(child, cand)
+                child.setText(taxon_col, f"↳ {level_name.title()}: {cand.taxon_name}")
+                child.setData(taxon_col, Qt.UserRole, cand.taxon_id)
+                child.setData(taxon_col, Qt.UserRole + 1, level_name)
+                _item.addChild(child)
+            if _item.childCount() == 0:
+                no_data = QTreeWidgetItem(["No genus/family-level data for this lineage"])
+                _item.addChild(no_data)
+
+        worker.finished.connect(_on_finished)
+        worker.start()
 
     def _on_item_clicked(self, item, _column: int) -> None:
         """Clicking any species/genus/family row selects that same taxon in

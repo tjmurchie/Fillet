@@ -111,8 +111,23 @@ class RunAnalysisDialog(QDialog):
         mode_grp = QGroupBox("Mode")
         mode_h = QHBoxLayout(mode_grp)
         self._mode_new = QRadioButton("Classify new samples")
-        self._mode_reclassify = QRadioButton("Reclassify currently open samples")
+        self._mode_reclassify = QRadioButton("Reclassify currently open samples  (not yet implemented)")
         self._mode_new.setChecked(True)
+        # Not wired to anything: this dialog only ever builds a `fillet
+        # metagenome` command from the Input/Output tab's file list (see
+        # _build_cmd()) -- there is no code path here that reads a
+        # currently-open GUI sample, so selecting this radio would silently
+        # run the identical "classify new samples" flow instead of doing
+        # anything different. Disabled (matching self._db_prebuilt_radio's
+        # "coming soon" treatment below, and main_window.py's
+        # reclassify_subtree_dialog(), which shows a "Not yet implemented"
+        # message rather than leave a dormant control reachable) so it can't
+        # mislead a user into thinking it does something it doesn't.
+        self._mode_reclassify.setEnabled(False)
+        self._mode_reclassify.setToolTip(
+            "Not yet implemented -- selecting this would have no effect: 'Start' "
+            "always runs the 'Classify new samples' flow regardless."
+        )
         self._mode_grp = QButtonGroup(self)
         self._mode_grp.addButton(self._mode_new)
         self._mode_grp.addButton(self._mode_reclassify)
@@ -526,15 +541,33 @@ class RunAnalysisDialog(QDialog):
         # BLAST+ database used to build one if it doesn't exist yet -- these
         # are independent inputs, not mutually-exclusive "aligner" choices
         # (there is no --aligner flag on this subcommand).
-        if self._last_db.text():
-            cmd += ["--last-db-prefix", self._last_db.text()]
-        if self._blast_db.text():
+        # --last-db-prefix: the Reference Database tab's own "DB path /
+        # prefix" field (self._db_path) takes priority; the Aligner tab's
+        # self._last_db is kept as a fallback for users who only fill that
+        # field in.
+        last_db_prefix = self._db_path.text().strip() or self._last_db.text().strip()
+        if last_db_prefix:
+            cmd += ["--last-db-prefix", last_db_prefix]
+        # --blast-db-dir: when "Build new database from NT" is selected, the
+        # source BLAST DB must come from the Reference Database tab's own
+        # "Source BLAST DB (for build)" field (self._blast_db2), NOT the
+        # Aligner tab's self._blast_db -- self._blast_db keeps feeding
+        # --blast-db-dir only in the non-build-new-db case.
+        if self._db_build_radio.isChecked():
+            if self._blast_db2.text():
+                cmd += ["--blast-db-dir", self._blast_db2.text()]
+        elif self._blast_db.text():
             cmd += ["--blast-db-dir", self._blast_db.text()]
         if self._kraken_check.isChecked() and self._kraken_db.text():
             cmd += ["--kraken-db", self._kraken_db.text()]
         if not self._dedup_check.isChecked():
             cmd += ["--no-dedup"]
         cmd += ["--threads", str(self._threads.value())]
+        cmd += ["--evalue", self._evalue.text().strip() or "1e-5"]
+        cmd += ["--max-target-seqs", str(self._max_target_seqs.value())]
+        cmd += ["--chunk-size", str(self._chunk_size.value())]
+        if not self._resume.isChecked():
+            cmd += ["--no-resume"]
         cmd += ["--min-bitscore", str(self._min_bitscore.value())]
         cmd += ["--top-bitscore-fraction", str(self._top_bs_frac.value())]
         cmd += ["--min-aln-len", str(self._min_aln_len.value())]
@@ -542,6 +575,16 @@ class RunAnalysisDialog(QDialog):
         cmd += ["--em-iterations", str(self._em_iterations.value())]
         cmd += ["--damage-mode", self._damage_mode.currentData()]
         cmd += ["--min-node-posterior", str(self._min_posterior.value())]
+        # NOTE: self._inspection ("Include aligned sequences (needed for
+        # damage & alignment viewer)") is intentionally left unwired here.
+        # `fillet metagenome` has no --with-inspection-fields/
+        # --no-inspection-fields equivalent -- that pair only exists on the
+        # run-align/run-blast/workflow subcommands. metagenome's LAST path
+        # (metagenome.py's run_chunked_alignment call) always emits MAF
+        # output with with_inspection_fields left at its hardcoded default
+        # of True, and MAF format inherently carries the full pairwise
+        # alignment -- there is no CLI flag on this subcommand for this
+        # checkbox to control today.
         return cmd
 
     def _show_command(self) -> None:

@@ -8,7 +8,12 @@ Thank you for your interest in contributing. Fillet is research software in acti
 git clone https://github.com/tjmurchie/Fillet.git
 cd Fillet
 pip install -e '.[dev,gui]'
-pytest -q --ignore=tests/test_mini_db_scalability.py   # 2400+ tests passing
+pytest -q --ignore=tests/test_mini_db_scalability.py   # 4,584 tests collected as of this
+                                                        # writing -- this count drifts fast;
+                                                        # re-run with --collect-only -q for
+                                                        # the real current number (a
+                                                        # build-time-generated badge would be
+                                                        # more reliable than a hand-edited one)
 ```
 
 ## Running the tests
@@ -19,7 +24,7 @@ pytest tests/test_damage_and_em.py  # specific file
 pytest -k "em"                      # keyword filter
 ```
 
-Tests use only Python stdlib + pytest — no external tools required, no fixture files or `conftest.py`. Do not mock the taxonomy or classifier internals; build minimal `ReadAssignment`/`TaxonSummary`/`Taxonomy` objects directly in the test module (see the `_ra()`/`_summary()`-style helpers at the top of most `test_*.py` files for the established pattern).
+Tests use only Python stdlib + pytest — no external tools required, no separate fixture-data files. `tests/conftest.py` exists but is deliberately thin: it forces the headless Qt platform for GUI tests and isolates one autouse per-test lock directory — it holds no shared object-construction fixtures. Do not mock the taxonomy or classifier internals; build minimal `ReadAssignment`/`TaxonSummary`/`Taxonomy` objects directly in the test module (see the `_ra()`/`_summary()`-style helpers at the top of most `test_*.py` files for the established pattern).
 
 ## Code style
 

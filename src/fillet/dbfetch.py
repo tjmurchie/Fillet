@@ -110,6 +110,19 @@ def _system_resources_line() -> str:
 # fillet update-taxonomy (also called internally by download_nt(), see below)
 # ---------------------------------------------------------------------------
 
+class TaxonomyExtractionError(RuntimeError):
+    """Raised by :func:`download_taxonomy` when ``nodes.dmp``/``names.dmp``
+    are not both actually present on disk after the tar-extraction loop --
+    the loop previously never checked this and unconditionally printed
+    "Done." and returned the expected paths regardless of whether extraction
+    actually produced them (e.g. a corrupt/incomplete download, or NCBI
+    changing the taxdump's internal member names). Fails loud instead of
+    silently handing back paths to files that don't exist, which every
+    downstream caller (``build_kraken_db``'s own taxonomy-tree loading among
+    them) would otherwise only discover much later as a confusing
+    file-not-found error far from the real cause."""
+
+
 def download_taxonomy(
     outdir: str | Path,
     *,
@@ -179,11 +192,24 @@ def download_taxonomy(
                 if verbose:
                     print(f"    {member.name}  ({member.size / 1_048_576:.1f} MB)")
 
+    nodes = outdir / "nodes.dmp"
+    names = outdir / "names.dmp"
+    missing = [p.name for p in (nodes, names) if not p.exists()]
+    if missing:
+        # Deliberately does NOT delete the tarball here, regardless of
+        # keep_tarball -- it's the only evidence available for diagnosing
+        # why extraction didn't produce the expected files.
+        raise TaxonomyExtractionError(
+            f"Taxonomy extraction from {tarball} did not produce the "
+            f"expected file(s): {', '.join(missing)}. The downloaded tarball "
+            f"has been left at {tarball} for inspection -- this may mean a "
+            f"corrupt/incomplete download, or NCBI having changed the "
+            f"taxdump's internal member layout."
+        )
+
     if not keep_tarball:
         tarball.unlink()
 
-    nodes = outdir / "nodes.dmp"
-    names = outdir / "names.dmp"
     if verbose:
         print(f"\n  Done.  nodes: {nodes}\n         names: {names}")
     return {"outdir": outdir, "nodes_path": nodes, "names_path": names}
@@ -700,6 +726,47 @@ class InsufficientDiskSpaceError(RuntimeError):
     expensive multi-day build, not hours/days into it."""
 
 
+class ExistingBuildDirectoryError(RuntimeError):
+    """Raised by :func:`build_kraken_db` when *db_dir* already contains real
+    output from a previous build and ``force=True`` was not passed.
+
+    With ``auto_name_db_dir=True`` and the default empty prefix/suffix,
+    :func:`fillet.manifest.generate_kraken_db_name` is fully deterministic
+    from the NT snapshot date alone -- re-running against the same snapshot
+    would otherwise silently land in the exact same directory as a prior
+    (possibly still ~20-24h-long) build: ``mkdir(exist_ok=True)`` would
+    succeed silently, ``seqid2taxid.map`` would be reopened ``"w"`` (silently
+    truncating it), and ``krakenuniq-build --build`` would re-run on top of
+    whatever partial/complete state was already on disk. This is not
+    specific to auto-naming, though -- an explicit ``--db-dir`` pointed at an
+    old build directory hits the exact same risk. Fails loud instead of
+    proceeding; pass ``force=True`` if you really do want to rebuild in this
+    exact directory (e.g. resuming/redoing a known-bad build)."""
+
+
+_KRAKEN_BUILD_ARTIFACT_NAMES = (
+    "database.kdb",
+    "database0.kdb",
+    "database.jdb",
+    "taxDB",
+    "seqid2taxid.map",
+    "fillet_manifest.json",
+    "database.report.tsv",
+    os.path.join("library", "added", "nt_screening.fna"),
+)
+
+
+def _find_existing_kraken_build_artifacts(db_dir: Path) -> List[str]:
+    """Return the names of any real krakenuniq-build (or Fillet-written)
+    output files already present under *db_dir* -- an empty or genuinely
+    not-yet-built directory has none of these; a directory holding a prior
+    build (complete or still in progress) will have at least one. Used by
+    :func:`build_kraken_db` to guard against silently building into a
+    directory that already has a previous build's output (see
+    :class:`ExistingBuildDirectoryError`)."""
+    return [name for name in _KRAKEN_BUILD_ARTIFACT_NAMES if (db_dir / name).exists()]
+
+
 class KrakenBuildMappingFailedError(RuntimeError):
     """Raised when krakenuniq-build's own database.report.tsv shows most/all
     library sequences came out "unclassified" -- a real, confirmed failure
@@ -951,6 +1018,7 @@ def build_kraken_db(
     auto_name_db_dir: bool = False,
     db_name_prefix: str = "",
     db_name_suffix: str = "",
+    force: bool = False,
     verbose: bool = True,
 ) -> Dict[str, object]:
     """Build a KrakenUniq screening database from an existing NT BLAST DB
@@ -1022,6 +1090,24 @@ def build_kraken_db(
     would defeat its own purpose, so this fails loud rather than silently
     falling back to today's date. When False (default), *db_dir* is used
     exactly as given, unchanged from prior behavior.
+
+    With ``auto_name_db_dir`` on and the default empty prefix/suffix, the
+    resulting directory name is fully deterministic from the NT snapshot
+    date alone -- a second run against the same snapshot would otherwise
+    land in the exact same directory. Before doing any real work (extraction,
+    ``seqid2taxid.map``, ``krakenuniq-build``), this function checks whether
+    the resolved *db_dir* already contains output from a previous build
+    (:func:`_find_existing_kraken_build_artifacts`) and raises
+    :class:`ExistingBuildDirectoryError` if so, unless ``force=True`` --
+    otherwise ``mkdir(exist_ok=True)`` would succeed silently,
+    ``seqid2taxid.map`` would be reopened ``"w"`` (silently truncating a
+    prior one), and ``krakenuniq-build --build`` would re-run on top of
+    whatever partial/complete state (potentially a ~20-24h build) was
+    already there. This check applies regardless of ``auto_name_db_dir``
+    -- an explicit, reused ``--db-dir`` hits the same risk.
+
+    ``force`` (default False): bypass the existing-build-directory check
+    above and proceed anyway.
     """
     db_dir = Path(db_dir)
     resolved_tier = resolve_kraken_build_tier(tier, tier_override)
@@ -1046,6 +1132,27 @@ def build_kraken_db(
         if verbose:
             print(f"Auto-named build directory: {db_dir}")
 
+    # Fail loud before doing ANY real work (extraction, seqid2taxid.map,
+    # krakenuniq-build) if db_dir already holds output from a previous
+    # build -- see ExistingBuildDirectoryError's own docstring for why this
+    # matters most with auto_name_db_dir (fully deterministic naming from
+    # the snapshot date alone) but is checked unconditionally, since an
+    # explicit reused --db-dir hits the identical silent-overwrite risk.
+    existing_artifacts = _find_existing_kraken_build_artifacts(db_dir)
+    if existing_artifacts and not force:
+        raise ExistingBuildDirectoryError(
+            f"{db_dir} already contains output from a previous build "
+            f"({', '.join(existing_artifacts)}) -- refusing to proceed and "
+            f"silently overwrite/re-run into it (a prior build here may "
+            f"represent ~20-24h of work). Pass force=True (--force on the "
+            f"CLI) if you really want to rebuild in this exact directory."
+        )
+    if existing_artifacts and force and verbose:
+        print(f"WARNING: {db_dir} already contains output from a previous "
+              f"build ({', '.join(existing_artifacts)}) -- proceeding anyway "
+              f"because force=True was passed. This may overwrite/corrupt "
+              f"that prior build.")
+
     space = check_disk_space(db_dir, resolved_tier.est_disk_gb)
     if not space["sufficient"]:
         raise InsufficientDiskSpaceError(
@@ -1060,7 +1167,11 @@ def build_kraken_db(
     library_dir.mkdir(parents=True, exist_ok=True)
     library_fasta = library_dir / "nt_screening.fna"
 
-    n_threads = threads or max(1, int(os.cpu_count() * 0.8))  # 80%-of-CPU default, matching Fillet convention elsewhere
+    # 80%-of-CPU default, matching cli.py's own _DEFAULT_THREADS convention
+    # exactly (including its `or 4` fallback) -- os.cpu_count() can return
+    # None on some containerized/restricted platforms, which would otherwise
+    # crash this with "unsupported operand type(s) for *: 'NoneType' and 'float'".
+    n_threads = threads or max(4, int((os.cpu_count() or 4) * 0.8))
     n_top_steps = 6  # extract, seqid2taxid.map, krakenuniq-build, functional check, clean, manifest
 
     if verbose:
@@ -1256,7 +1367,22 @@ def build_kraken_db(
         display.set_db_substage(label)
         if verbose:
             print(label + " ...")
-        subprocess.run([krakenuniq_build, "--db", str(db_dir), "--clean"], check=True)
+        try:
+            subprocess.run([krakenuniq_build, "--db", str(db_dir), "--clean"], check=True)
+        except subprocess.CalledProcessError as exc:
+            # Converted to a clean RuntimeError rather than letting
+            # CalledProcessError propagate as a raw traceback -- matching
+            # how the --build step's own failure is already handled above
+            # (returncode != 0 -> RuntimeError), not this cleanup step's
+            # own separate, uncaught exception type.
+            raise RuntimeError(
+                f"krakenuniq-build --clean exited with code {exc.returncode} "
+                f"-- the build itself (--build step) already completed and "
+                f"was verified classified successfully above, but cleanup of "
+                f"intermediate build artifacts under {db_dir} failed. The "
+                f"database (database.kdb) is likely still usable alongside "
+                f"leftover intermediates; investigate before retrying."
+            ) from exc
 
         # krakenuniq-build's own --clean does not remove database0.kdb (the
         # pre-finalization intermediate copy of database.kdb) -- confirmed

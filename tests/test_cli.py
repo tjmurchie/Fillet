@@ -214,19 +214,30 @@ class TestWorkflowThreadsUniweightIntoClassifyArgs:
         assert captured["args"].no_uniweight is True
 
 
-class TestBatchMetagenomeAcceptsTaxonomyTsv:
-    """Audit finding, fixed 2026-07-15: batch-metagenome was locked into NCBI
-    --nodes/--names, unlike classify/metagenome/batch/workflow which all
-    already support --taxonomy-tsv as a curated-taxonomy alternative."""
+class TestBatchMetagenomeRequiresNodes:
+    """H7 (2026-09-12): the 2026-07-15 fix let --taxonomy-tsv alone satisfy
+    batch-metagenome's --nodes/--taxonomy-tsv mutually-exclusive-required
+    group, so a run picking --taxonomy-tsv alone parsed fine -- but
+    run_batch_metagenome_pipeline()'s DB-build stage (batch-metagenome always
+    builds a shared LAST DB) unconditionally needs a real nodes_path, so that
+    combination crashed at runtime with FileNotFoundError instead of failing
+    fast at the CLI layer. Fixed by making --nodes unconditionally required
+    for batch-metagenome specifically (mirroring `fillet metagenome`'s own
+    --nodes required=True and cmd_batch()'s already-correct required-nodes
+    handling for plain `fillet batch`), with --taxonomy-tsv now a genuinely
+    optional classification-stage extra rather than a fake DB-build
+    alternative. See also M11 (help text correction) for the sibling finding."""
 
-    def test_taxonomy_tsv_accepted_as_alternative_to_nodes(self):
-        ns = _parse([
-            "batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "d",
-            "--taxonomy-tsv", "tax.tsv",
-        ])
-        assert ns.taxonomy_tsv == "tax.tsv"
-        assert ns.nodes is None
-        assert ns.root_taxid == "1"
+    def test_taxonomy_tsv_alone_without_nodes_is_now_an_error(self):
+        with pytest.raises(SystemExit):
+            _parse([
+                "batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "d",
+                "--taxonomy-tsv", "tax.tsv",
+            ])
+
+    def test_neither_nodes_nor_taxonomy_tsv_is_an_error(self):
+        with pytest.raises(SystemExit):
+            _parse(["batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "d"])
 
     def test_nodes_still_works_as_before(self):
         ns = _parse([
@@ -235,12 +246,19 @@ class TestBatchMetagenomeAcceptsTaxonomyTsv:
         ])
         assert ns.nodes == "n.dmp"
         assert ns.taxonomy_tsv is None
+        assert ns.root_taxid == "1"
 
-    def test_neither_nodes_nor_taxonomy_tsv_is_an_error(self):
-        with pytest.raises(SystemExit):
-            _parse(["batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "d"])
+    def test_nodes_plus_taxonomy_tsv_both_accepted_together(self):
+        """--taxonomy-tsv is now an optional classification-stage extra,
+        combinable with the required --nodes -- not an alternative to it."""
+        ns = _parse([
+            "batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "d",
+            "--nodes", "n.dmp", "--names", "nm.dmp", "--taxonomy-tsv", "tax.tsv",
+        ])
+        assert ns.nodes == "n.dmp"
+        assert ns.taxonomy_tsv == "tax.tsv"
 
-    def test_taxonomy_tsv_and_root_taxid_reach_run_batch_metagenome_pipeline(self, tmp_path, monkeypatch):
+    def test_nodes_and_root_taxid_reach_run_batch_metagenome_pipeline(self, tmp_path, monkeypatch):
         from fillet import cli as cli_mod
         import fillet.metagenome as metagenome_mod
 
@@ -251,7 +269,7 @@ class TestBatchMetagenomeAcceptsTaxonomyTsv:
         )
         ns = _parse([
             "batch-metagenome", "--samples", str(samples_tsv), "--shared-db-dir", str(tmp_path / "shared"),
-            "--taxonomy-tsv", "tax.tsv", "--root-taxid", "131567", "--yes",
+            "--nodes", "n.dmp", "--names", "nm.dmp", "--root-taxid", "131567", "--yes",
         ])
 
         captured = {}
@@ -264,9 +282,37 @@ class TestBatchMetagenomeAcceptsTaxonomyTsv:
         # namespace (which never holds a module-level reference to it at all).
         monkeypatch.setattr(metagenome_mod, "run_batch_metagenome_pipeline", _fake_run)
         assert cli_mod.cmd_batch_metagenome(ns) == 0
-        assert captured["taxonomy_tsv"] == "tax.tsv"
+        assert captured["nodes_path"] == "n.dmp"
         assert captured["root_taxid"] == "131567"
-        assert captured["nodes_path"] is None
+
+
+class TestMetagenomeTaxonomyTsvHelpTextNotAFalseAlternative:
+    """M11: `fillet metagenome --taxonomy-tsv`/`--names` help text used to
+    claim --taxonomy-tsv was an unconditional alternative to --nodes/--names,
+    but --nodes is registered required=True (Stage 2, DB-build/taxid-expansion)
+    with no mutually-exclusive grouping -- the claim was simply false for this
+    command (unlike plain 'fillet classify', which never builds a DB and so
+    genuinely accepts --taxonomy-tsv as a standalone alternative)."""
+
+    @staticmethod
+    def _action(dest):
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        met = subparsers["metagenome"]
+        return next(a for a in met._actions if a.dest == dest)
+
+    def test_names_help_no_longer_claims_unconditional_alternative(self):
+        help_text = self._action("names").help
+        assert "alternative: --taxonomy-tsv" not in help_text.lower()
+        assert "required" in help_text.lower()
+
+    def test_taxonomy_tsv_help_no_longer_claims_unconditional_alternative(self):
+        help_text = self._action("taxonomy_tsv").help
+        assert "not an alternative" in help_text.lower()
+
+    def test_nodes_is_still_actually_required_argparse_action(self):
+        # The help text fix only makes sense if --nodes really is required;
+        # confirm that invariant hasn't drifted out from under the new wording.
+        assert self._action("nodes").required is True
 
 
 class TestLoadTaxWarnsOnStaleNodesDmp:
@@ -643,14 +689,66 @@ class TestSkipDbHealthcheckFlag:
         assert mock_run.call_args.kwargs["skip_db_healthcheck"] is True
 
 
+class TestBatchMetagenomeFossilTableFlag:
+    """--fossil-table is defined on the batch-metagenome subparser (help text:
+    "Applied to all samples in the batch. Matched records gain fos_support=True"),
+    the same as it is on `fillet batch` -- but cmd_batch_metagenome() never read
+    args.fossil_table at all, and run_batch_metagenome_pipeline() had no
+    fossil_table parameter or any fossil-related code anywhere in its body.
+    The flag parsed fine and was silently and completely ignored: the same bug
+    SHAPE as H6 (a defined-but-never-forwarded flag), found during a later
+    systematic re-check of batch-metagenome's remaining flags."""
+
+    def test_flag_parses(self):
+        args = _parse([
+            "batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "d",
+            "--nodes", "n.dmp", "--fossil-table", "fossils.tsv",
+        ])
+        assert args.fossil_table == "fossils.tsv"
+
+    def test_flag_defaults_to_none(self):
+        args = _parse([
+            "batch-metagenome", "--samples", "s.tsv", "--shared-db-dir", "d",
+            "--nodes", "n.dmp",
+        ])
+        assert args.fossil_table is None
+
+    def test_flag_forwarded_to_run_batch_metagenome_pipeline(self, tmp_path):
+        """The parsed flag must actually reach run_batch_metagenome_pipeline,
+        not just parse -- cmd_batch_metagenome() previously never forwarded
+        it at all (this call would have raised a KeyError on
+        mock_run.call_args.kwargs["fossil_table"] before the fix, since the
+        kwarg was never passed)."""
+        from unittest.mock import patch
+
+        samples_tsv = tmp_path / "s.tsv"
+        samples_tsv.write_text("sample_id\toutdir\tquery\ns1\t/out/s1\tq.fa\n")
+        args = _parse([
+            "batch-metagenome", "--samples", str(samples_tsv), "--shared-db-dir", "/out",
+            "--nodes", "n.dmp", "--fossil-table", "fossils.tsv", "--yes",
+        ])
+        with patch("fillet.metagenome.run_batch_metagenome_pipeline") as mock_run:
+            from fillet import cli as cli_module
+            cli_module.cmd_batch_metagenome(args)
+        assert mock_run.call_count == 1
+        assert mock_run.call_args.kwargs["fossil_table"] == "fossils.tsv"
+
+
 class TestAnchorPullFlags:
     """--anchor-pull/--anchor-pull-max-per-seed/--anchor-pull-max-descendants:
-    opt-in (off by default) companion to --max-seed-rank, wired into `batch`
-    and `metagenome` (both route through batch.py's run_pipeline()/
-    _build_shared_db() engine, per project_anchor_pull_generalization memory).
-    NOT wired into `batch-metagenome`, which uses a separate engine
-    (metagenome.py's run_batch_metagenome_pipeline) -- a documented scope
-    limit, not an oversight."""
+    opt-in (off by default) companion to --max-seed-rank. The real
+    implementation lives entirely inside batch.py's run_pipeline()
+    `if use_shared_db:` branch (_build_shared_db()'s BFS-expansion step, per
+    project_anchor_pull_generalization memory). `fillet batch` uses
+    use_shared_db=True, so anchor-pull genuinely works there. `fillet
+    metagenome` (H4 fix, 2026-09-12) always calls run_pipeline() with
+    use_shared_db=False (single sample, no group-DB concept applies), which
+    routes to run_metagenome_pipeline() instead -- a function with no
+    anchor_pull parameter anywhere -- so --anchor-pull on `fillet metagenome`
+    is now a hard CLI error rather than a silent no-op. NOT wired into
+    `batch-metagenome` either, which uses a separate engine (metagenome.py's
+    run_batch_metagenome_pipeline) -- a documented scope limit, not an
+    oversight."""
 
     def test_batch_defaults_off(self):
         args = _parse([
@@ -694,8 +792,13 @@ class TestAnchorPullFlags:
         assert mock_run.call_args.kwargs["anchor_pull_max_per_seed"] == 3
         assert mock_run.call_args.kwargs["anchor_pull_max_descendants"] == 100_000
 
-    def test_metagenome_flag_forwarded_to_pipeline(self):
-        """The parsed flags must actually reach run_pipeline, not just parse."""
+    def test_metagenome_anchor_pull_is_a_hard_error_not_a_silent_no_op(self):
+        """H4: --anchor-pull on 'fillet metagenome' has no implementation on the
+        single-sample (use_shared_db=False) path -- run_metagenome_pipeline()
+        has no anchor_pull parameter at all. Before the fix, cmd_metagenome
+        forwarded anchor_pull=True to run_pipeline() anyway, where it was
+        silently dropped (never reached any code that acts on it). Now it
+        must fail loudly instead, and must NOT call run_pipeline() at all."""
         from unittest.mock import patch
 
         args = _parse([
@@ -704,11 +807,24 @@ class TestAnchorPullFlags:
         ])
         with patch("fillet.batch.run_pipeline") as mock_run:
             from fillet import cli as cli_module
+            rc = cli_module.cmd_metagenome(args)
+        assert rc == 1
+        assert mock_run.call_count == 0
+
+    def test_metagenome_without_anchor_pull_still_calls_run_pipeline(self):
+        """Sanity check: the new hard-error guard must not fire for ordinary
+        runs that never pass --anchor-pull."""
+        from unittest.mock import patch
+
+        args = _parse([
+            "metagenome", "--query", "q.fa", "--sample-id", "s1", "--outdir", "/out",
+            "--nodes", "n.dmp", "--yes",
+        ])
+        with patch("fillet.batch.run_pipeline") as mock_run:
+            from fillet import cli as cli_module
             cli_module.cmd_metagenome(args)
         assert mock_run.call_count == 1
-        assert mock_run.call_args.kwargs["anchor_pull"] is True
-        assert mock_run.call_args.kwargs["anchor_pull_max_per_seed"] == 8
-        assert mock_run.call_args.kwargs["anchor_pull_max_descendants"] == 5000
+        assert mock_run.call_args.kwargs["anchor_pull"] is False
 
 
 class TestAnalysesOutdirRouting:
@@ -909,3 +1025,312 @@ class TestBuildKrakenDbAutoNameFlags:
         assert mock_build.call_args.kwargs["auto_name_db_dir"] is True
         assert mock_build.call_args.kwargs["db_name_prefix"] == "myproj"
         assert mock_build.call_args.kwargs["db_name_suffix"] == "v2"
+
+
+class TestBuildKrakenDbForceFlag:
+    """--force (opt-in, default off): bypasses ExistingBuildDirectoryError so a
+    caller can intentionally rebuild into a --db-dir that already holds output
+    from a previous build. dbfetch.build_kraken_db()'s own docstring and
+    ExistingBuildDirectoryError's message both advertise this as "--force on
+    the CLI", but the flag itself was never actually registered on the
+    build-kraken-db subparser nor forwarded by cmd_build_kraken_db -- so the
+    documented recovery path for a crashed/partial build (real scenario: a
+    host reboot mid-build) had no way to actually be invoked from the CLI."""
+
+    def test_defaults_to_false(self):
+        args = _parse([
+            "build-kraken-db", "--db-dir", "/db", "--blast-db-dir", "/blast",
+            "--nodes", "n.dmp", "--accession-index", "idx.tsv.gz",
+        ])
+        assert args.force is False
+
+    def test_flag_sets_true(self):
+        args = _parse([
+            "build-kraken-db", "--db-dir", "/db", "--blast-db-dir", "/blast",
+            "--nodes", "n.dmp", "--accession-index", "idx.tsv.gz",
+            "--force",
+        ])
+        assert args.force is True
+
+    def test_flag_forwarded_to_build_kraken_db(self):
+        from unittest.mock import patch
+        args = _parse([
+            "build-kraken-db", "--db-dir", "/db", "--blast-db-dir", "/blast",
+            "--nodes", "n.dmp", "--accession-index", "idx.tsv.gz",
+            "--force",
+        ])
+        with patch("fillet.dbfetch.build_kraken_db") as mock_build:
+            from fillet import cli as cli_module
+            cli_module.cmd_build_kraken_db(args)
+        assert mock_build.call_count == 1
+        assert mock_build.call_args.kwargs["force"] is True
+
+    def test_default_false_forwarded_to_build_kraken_db(self):
+        from unittest.mock import patch
+        args = _parse([
+            "build-kraken-db", "--db-dir", "/db", "--blast-db-dir", "/blast",
+            "--nodes", "n.dmp", "--accession-index", "idx.tsv.gz",
+        ])
+        with patch("fillet.dbfetch.build_kraken_db") as mock_build:
+            from fillet import cli as cli_module
+            cli_module.cmd_build_kraken_db(args)
+        assert mock_build.call_count == 1
+        assert mock_build.call_args.kwargs["force"] is False
+
+
+class TestBatchParityFlags:
+    """`fillet batch` previously lacked ~20 flags that run_batch_pipeline()
+    already accepts and that `fillet metagenome`/`batch-metagenome` already
+    expose (H6), plus never forwarded an already-parsed --max-kraken-dup-rate
+    (M7). Both fixed together since they touch the same cmd_batch() call
+    site to run_batch_pipeline()."""
+
+    def _base_argv(self, **extra):
+        argv = [
+            "batch", "--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp", "--yes",
+        ]
+        for k, v in extra.items():
+            argv.append(k)
+            if v is not True:
+                argv.append(str(v))
+        return argv
+
+    def test_new_flags_parse_with_expected_defaults(self):
+        args = _parse(self._base_argv())
+        assert args.no_deconvolve is False
+        assert args.no_curate_refs is False
+        assert args.no_viewer is False
+        assert args.sqlite_viewer is True
+        assert args.mini_db is False
+        assert args.max_clade_db_mb == 50.0
+        assert args.mini_db_timeout_min == 30.0
+        assert args.max_clade_seqs_per_taxon == 5000
+        assert args.max_parallel_mini_dbs == 1
+        assert args.min_ref_length == 300
+        assert args.max_ref_n_fraction == 0.5
+        assert args.dedup_similarity == 0.90
+        assert args.ref_scope == "all"
+        assert args.nt_index is None
+        assert args.custom_ref_taxid_map is None
+        assert args.max_kraken_dup_rate is None
+
+    def test_new_flags_can_be_set(self):
+        args = _parse(self._base_argv(**{
+            "--no-deconvolve": True,
+            "--no-curate-refs": True,
+            "--no-viewer": True,
+            "--no-sqlite-viewer": True,
+            "--mini-db": True,
+            "--max-clade-db-mb": 12.5,
+            "--mini-db-timeout-min": 5,
+            "--max-clade-seqs": 111,
+            "--max-parallel-mini-dbs": 4,
+            "--min-ref-length": 250,
+            "--max-ref-n-fraction": 0.25,
+            "--dedup-similarity": 0.95,
+            "--ref-scope": "organelle",
+            "--nt-index": "idx.tsv.gz",
+            "--custom-ref-taxid-map": "map.txt",
+            "--max-kraken-dup-rate": 0.3,
+        }))
+        assert args.no_deconvolve is True
+        assert args.no_curate_refs is True
+        assert args.no_viewer is True
+        assert args.sqlite_viewer is False
+        assert args.mini_db is True
+        assert args.max_clade_db_mb == 12.5
+        assert args.mini_db_timeout_min == 5.0
+        assert args.max_clade_seqs_per_taxon == 111
+        assert args.max_parallel_mini_dbs == 4
+        assert args.min_ref_length == 250
+        assert args.max_ref_n_fraction == 0.25
+        assert args.dedup_similarity == 0.95
+        assert args.ref_scope == "organelle"
+        assert args.nt_index == "idx.tsv.gz"
+        assert args.custom_ref_taxid_map == "map.txt"
+        assert args.max_kraken_dup_rate == 0.3
+
+    def test_new_flags_forwarded_to_run_batch_pipeline(self):
+        from unittest.mock import patch
+
+        args = _parse(self._base_argv(**{
+            "--no-deconvolve": True,
+            "--no-curate-refs": True,
+            "--no-viewer": True,
+            "--no-sqlite-viewer": True,
+            "--mini-db": True,
+            "--max-clade-db-mb": 12.5,
+            "--mini-db-timeout-min": 5,
+            "--max-clade-seqs": 111,
+            "--max-parallel-mini-dbs": 4,
+            "--min-ref-length": 250,
+            "--max-ref-n-fraction": 0.25,
+            "--dedup-similarity": 0.95,
+            "--ref-scope": "organelle",
+            "--nt-index": "idx.tsv.gz",
+            "--custom-ref-taxid-map": "map.txt",
+            "--max-kraken-dup-rate": 0.3,
+        }))
+        with patch("fillet.batch.run_batch_pipeline") as mock_run:
+            from fillet import cli as cli_module
+            cli_module.cmd_batch(args)
+        assert mock_run.call_count == 1
+        kw = mock_run.call_args.kwargs
+        assert kw["no_deconvolve"] is True
+        assert kw["curate_refs"] is False  # no_curate_refs=True inverted
+        assert kw["no_viewer"] is True
+        assert kw["sqlite_viewer"] is False
+        assert kw["use_mini_db"] is True
+        assert kw["max_clade_db_mb"] == 12.5
+        assert kw["mini_db_timeout_min"] == 5.0
+        assert kw["max_clade_seqs_per_taxon"] == 111
+        assert kw["max_parallel_mini_dbs"] == 4
+        assert kw["min_ref_length"] == 250
+        assert kw["max_ref_n_fraction"] == 0.25
+        assert kw["dedup_similarity"] == 0.95
+        assert kw["ref_scope"] == "organelle"
+        assert kw["nt_index_path"] == "idx.tsv.gz"
+        assert kw["custom_ref_taxid_map"] == "map.txt"
+        assert kw["max_kraken_dup_rate"] == 0.3
+
+
+class TestQuickLcaOverrideFlagsHaveHelpText:
+    """M12: 41 of the 42 'quick RELIC-LCA override' flags rendered with zero
+    help text in --help output because add_lca_override_args() only set
+    help= for min_composite_authenticity (the one key present in
+    _QUICK_LCA_CLI_DEFAULTS). Every other flag must now have real, non-empty
+    help text sourced from _QUICK_LCA_HELP."""
+
+    def test_every_quick_lca_flag_key_has_help_or_cli_default_entry(self):
+        from fillet.cli import QUICK_LCA_FLAGS, _QUICK_LCA_HELP, _QUICK_LCA_CLI_DEFAULTS
+
+        missing = [
+            key for _flag, _section, key, _caster in QUICK_LCA_FLAGS
+            if key not in _QUICK_LCA_HELP and key not in _QUICK_LCA_CLI_DEFAULTS
+        ]
+        assert missing == []
+
+    def test_sample_of_previously_blank_flags_render_real_help_text(self):
+        # Spot-check a handful of the 41 flags the finding named explicitly.
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        help_text = subparsers["classify"].format_help()
+        for flag, expect_substring in [
+            ("--ses-combined-filter", "bacteria-only"),
+            ("--windows-rank-promote-threshold", "rank-promotion"),
+            ("--damage-mode", "damage-aware"),
+            ("--taxon-damage-weight", "damage-likelihood"),
+            ("--regional-prior-weight", "regional-taxa"),
+        ]:
+            assert flag in help_text
+            idx = help_text.index(flag, help_text.index(flag) + 1)
+            # Collapse argparse's line-wrapping whitespace so a substring
+            # split across a wrapped line doesn't spuriously fail the check.
+            snippet = " ".join(help_text[idx:idx + 400].lower().split())
+            assert expect_substring in snippet, f"{flag} help text missing expected content: {snippet!r}"
+
+    def test_no_quick_lca_flag_has_argparse_default_help_suppress(self):
+        # Regression guard: previously argparse.add_argument() was called with
+        # no help= kwarg at all for 41/42 flags, which renders as either no
+        # entry or a bare flag name with no description in --help. Assert
+        # every flag's help attribute (as stored on the action) is a
+        # non-empty string.
+        parser = build_parser()
+        subparsers = parser._subparsers._group_actions[0].choices
+        classify_parser = subparsers["classify"]
+        from fillet.cli import QUICK_LCA_FLAGS
+
+        flag_names = {flag for flag, _s, _k, _c in QUICK_LCA_FLAGS}
+        checked = 0
+        for action in classify_parser._actions:
+            if action.option_strings and action.option_strings[0] in flag_names:
+                assert action.help, f"{action.option_strings[0]} has no help text"
+                checked += 1
+        assert checked == len(flag_names)
+
+
+class TestDeconvolveIndexWithoutDbWarns:
+    """`fillet deconvolve --index` (mini_db_index_path) only speeds up
+    per-clade mini-DB reference extraction, which itself requires --db
+    (--blast-db-dir) -- cmd_deconvolve derives use_mini_db solely from
+    whether --db was passed, and deconvolution.run_deconvolution() only ever
+    reads mini_db_index_path inside its own `if _do_mini_db` branch (gated on
+    blast_db_dir being set). So --index without --db reached
+    run_deconvolution as a kwarg but was never read anywhere -- a silent,
+    completely undetectable no-op. cmd_deconvolve now warns on stderr in
+    that specific combination instead of staying silent."""
+
+    @staticmethod
+    def _make_sample_dir(tmp_path):
+        sample_dir = tmp_path / "sample_out"
+        sample_dir.mkdir()
+        (sample_dir / "s1.taxon_summary.tsv").write_text("taxid\tname\trank\tsample_id\n")
+        (sample_dir / "s1.read_assignments.tsv").write_text("read_id\tsample_id\tassigned_taxid\n")
+        return sample_dir
+
+    @staticmethod
+    def _make_taxdump(tmp_path):
+        nodes = tmp_path / "nodes.dmp"
+        names = tmp_path / "names.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+        names.write_text("1\t|\troot\t|\t\t|\tscientific name\t|\n")
+        return nodes, names
+
+    def _namespace(self, tmp_path, *, blast_db_dir=None, mini_db_index_path=None):
+        sample_dir = self._make_sample_dir(tmp_path)
+        nodes, names = self._make_taxdump(tmp_path)
+        return argparse.Namespace(
+            sample_dir=str(sample_dir), clades=None, prefix=None,
+            nodes=str(nodes), names=str(names), taxonomy_tsv=None, root_taxid="1",
+            blast_db_dir=blast_db_dir, mini_db_index_path=mini_db_index_path, query_fasta=None,
+            threads=4, max_clade_seqs_per_taxon=5000, max_clade_db_mb=100.0,
+            mini_db_timeout_min=30.0, min_species_reads=10, min_clade_reads=20,
+            sensitivity="balanced", no_length_normalize=False, estimate_runtime=False,
+        )
+
+    def test_index_without_db_warns_and_is_ignored(self, tmp_path, capsys):
+        from fillet import cli as cli_mod
+
+        index_path = tmp_path / "nt_accession_index.tsv.gz"
+        index_path.write_text("")
+        ns = self._namespace(tmp_path, blast_db_dir=None, mini_db_index_path=str(index_path))
+        rc = cli_mod.cmd_deconvolve(ns)
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "no effect without --db" in captured.err
+        assert "Ignoring --index" in captured.err
+
+    def test_no_warning_when_index_not_passed(self, tmp_path, capsys):
+        from fillet import cli as cli_mod
+
+        ns = self._namespace(tmp_path, blast_db_dir=None, mini_db_index_path=None)
+        rc = cli_mod.cmd_deconvolve(ns)
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "no effect without --db" not in captured.err
+
+    def test_no_warning_when_index_passed_with_db(self, tmp_path, capsys):
+        from fillet import cli as cli_mod
+
+        index_path = tmp_path / "nt_accession_index.tsv.gz"
+        index_path.write_text("")
+        blast_dir = tmp_path / "blastdb"
+        blast_dir.mkdir()
+        ns = self._namespace(tmp_path, blast_db_dir=str(blast_dir), mini_db_index_path=str(index_path))
+        rc = cli_mod.cmd_deconvolve(ns)
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "no effect without --db" not in captured.err
+
+    def test_no_warning_when_db_passed_without_index(self, tmp_path, capsys):
+        """--db alone (no --index) is the normal mini-DB path: mini-DB
+        enrichment turns on and no --index warning should be printed."""
+        from fillet import cli as cli_mod
+
+        blast_dir = tmp_path / "blastdb"
+        blast_dir.mkdir()
+        ns = self._namespace(tmp_path, blast_db_dir=str(blast_dir), mini_db_index_path=None)
+        rc = cli_mod.cmd_deconvolve(ns)
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "no effect without --db" not in captured.err
+        assert "Mini-DB enrichment: ON" in captured.out

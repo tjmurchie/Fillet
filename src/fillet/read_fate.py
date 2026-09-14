@@ -87,7 +87,6 @@ FATE_LABELS: Dict[str, str] = {
     "screen_taxa_found":        "Screen: taxids found",
     "screen_no_hit_pct":        "Screen: % reads no hit (informational)",
     # LAST alignment (inferred)
-    "with_alignments":          "Has LAST alignments",
     "no_alignments":            "No LAST alignments (no candidate hits)",
     # RELIC-LCA classification
     "assigned":                 "Classified (assigned taxon)",
@@ -101,8 +100,6 @@ FATE_LABELS: Dict[str, str] = {
     # a hard taxon-level filter in summarize_assignments() (see filter_removals
     # table / relic_lca.summarize_assignments(filter_removal_log=...)).
     "excluded_by_filter":       "Assigned, but taxon later excluded by a filter",
-    # Totals
-    "novel_reads":              "Novel / unknown sequences (aligned but unclassified)",
 }
 
 # Map from read_assignment.status → fate key

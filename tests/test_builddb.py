@@ -4382,8 +4382,18 @@ class TestDbChunkExists:
         (tmp_path / "mydb.suf").write_text("")
         assert _db_chunk_exists(tmp_path / "mydb") is True
 
-    def test_returns_true_when_prj_present(self, tmp_path):
+    def test_returns_false_when_only_prj_present(self, tmp_path):
+        """.prj is written at the START of lastdb, not on completion (see
+        build_clade_mini_db's matching skip-if-exists check) -- a lone .prj
+        must NOT count as "built", else a crash right after .prj is written
+        but before .suf/.bck causes a resumed run to wrongly skip a
+        truncated chunk."""
         (tmp_path / "mydb.prj").write_text("")
+        assert _db_chunk_exists(tmp_path / "mydb") is False
+
+    def test_returns_true_when_suf_present_alongside_prj(self, tmp_path):
+        (tmp_path / "mydb.prj").write_text("")
+        (tmp_path / "mydb.suf").write_text("")
         assert _db_chunk_exists(tmp_path / "mydb") is True
 
     def test_returns_false_with_unrelated_file(self, tmp_path):
@@ -4406,6 +4416,90 @@ class TestHashTaxidSet:
         """Taxids are sometimes ints upstream -- must hash the same as their str form."""
         from fillet.builddb import _hash_taxid_set
         assert _hash_taxid_set({9606, 10090}) == _hash_taxid_set({"9606", "10090"})
+
+
+class TestCustomRefFastasFingerprint:
+    """_custom_ref_fastas_fingerprint: mirrors _blast_db_dir_fingerprint's cheap
+    mtime-based (not content-hashing) approach, but per custom-ref-FASTA file
+    rather than per BLAST-DB directory. Must change when a custom-ref FASTA is
+    edited in place between two --resume runs, else the extraction step-marker
+    silently reuses a stale pre-edit extraction (a path-only fingerprint can't
+    tell the file changed at all)."""
+
+    def test_same_path_unchanged_content_same_fingerprint(self, tmp_path):
+        from fillet.builddb import _custom_ref_fastas_fingerprint
+        ref = tmp_path / "custom.fasta"
+        ref.write_text(">a|taxid:1\nACGT\n")
+        fp1 = _custom_ref_fastas_fingerprint([ref])
+        fp2 = _custom_ref_fastas_fingerprint([ref])
+        assert fp1 == fp2
+
+    def test_editing_file_in_place_changes_fingerprint(self, tmp_path):
+        """Core regression: same path, edited content -> different fingerprint,
+        so the step-marker resume mechanism correctly treats it as stale."""
+        from fillet.builddb import _custom_ref_fastas_fingerprint
+        ref = tmp_path / "custom.fasta"
+        ref.write_text(">a|taxid:1\nACGT\n")
+        fp_before = _custom_ref_fastas_fingerprint([ref])
+
+        # Force a distinct mtime (some filesystems have coarse mtime
+        # resolution) and different content/size, as a real in-place edit
+        # between two --resume runs would produce.
+        new_mtime = ref.stat().st_mtime + 5
+        ref.write_text(">a|taxid:1\nACGTACGTACGT\n")
+        os.utime(ref, (new_mtime, new_mtime))
+
+        fp_after = _custom_ref_fastas_fingerprint([ref])
+        assert fp_before != fp_after
+
+    def test_missing_file_does_not_raise(self, tmp_path):
+        from fillet.builddb import _custom_ref_fastas_fingerprint
+        missing = tmp_path / "does_not_exist.fasta"
+        fp = _custom_ref_fastas_fingerprint([missing])
+        assert fp == [[str(missing), None, None]]
+
+    def test_past_mtime_still_detected_as_changed(self, tmp_path):
+        """A backward-moving mtime (e.g. a git checkout of an older commit,
+        or a file copied with `cp -p` preserving an old mtime) must not be
+        mistaken for "unchanged" -- unlike a one-directional "newer wins"
+        staleness check, this fingerprint is a plain equality comparison of
+        [path, mtime, size], so it must correctly flag a change regardless of
+        which direction the mtime moves, not just when it moves forward."""
+        from fillet.builddb import _custom_ref_fastas_fingerprint
+        ref = tmp_path / "custom.fasta"
+        ref.write_text(">a|taxid:1\nACGTACGTACGT\n")
+        cached_fp = _custom_ref_fastas_fingerprint([ref])
+        baseline_mtime = ref.stat().st_mtime
+        past_mtime = baseline_mtime - 1000  # 1000s in the past
+
+        # Different content (different size) + mtime moved into the past:
+        # must still be detected as changed.
+        ref.write_text(">a|taxid:1\nACGT\n")
+        os.utime(ref, (past_mtime, past_mtime))
+        fp_diff_size = _custom_ref_fastas_fingerprint([ref])
+        assert fp_diff_size != cached_fp
+
+        # Content restored to the original (same size), but mtime still set
+        # into the past (as `cp -p` from an old snapshot would do): the mtime
+        # field itself differs from the cached fingerprint, so this must
+        # still be detected as changed -- "unchanged" requires BOTH mtime and
+        # size to match, not just size.
+        ref.write_text(">a|taxid:1\nACGTACGTACGT\n")
+        os.utime(ref, (past_mtime, past_mtime))
+        fp_same_size_past_mtime = _custom_ref_fastas_fingerprint([ref])
+        assert fp_same_size_past_mtime != cached_fp
+
+        # Restoring both the original mtime and content: fingerprint must
+        # match the original cached one again (mtime+size both genuinely
+        # match -> correctly unchanged).
+        os.utime(ref, (baseline_mtime, baseline_mtime))
+        fp_restored = _custom_ref_fastas_fingerprint([ref])
+        assert fp_restored == cached_fp
+
+    def test_empty_list_returns_empty(self):
+        from fillet.builddb import _custom_ref_fastas_fingerprint
+        assert _custom_ref_fastas_fingerprint(None) == []
+        assert _custom_ref_fastas_fingerprint([]) == []
 
 
 class TestStepMarker:
@@ -4554,6 +4648,68 @@ class TestBuildOneChunkExtractionMarkerResume:
         assert result["status"] == "built"
         assert result["n_seqs"] == 7
 
+    def test_edited_custom_ref_fasta_content_invalidates_marker(self, tmp_path):
+        """Regression: editing a custom-ref FASTA's content in place (same
+        path) between two --resume runs must invalidate the extraction
+        step-marker and force re-extraction -- a path-only fingerprint would
+        wrongly treat the stale pre-edit extraction as still valid.
+
+        Deliberately drives this through two REAL _build_one_chunk calls
+        (rather than hand-constructing a marker dict) so the test doesn't
+        assume any particular internal metadata format/shape -- it only
+        relies on the observable contract: same inputs except the custom-ref
+        FASTA's content changed on disk -> the second call must re-extract."""
+        from fillet.builddb import _build_one_chunk
+        chunk = self._chunk(tmp_path)
+
+        custom_ref = tmp_path / "custom.fasta"
+        custom_ref.write_text(">orig|taxid:1\nAAAA\n")
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
+            Path(output_fasta).write_text(">NC_2.1|taxid:2\n" + "ACGT" * 50 + "\n")
+            return 3, {}
+
+        common_patches = lambda: (
+            patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract),
+            patch("fillet.builddb.curate_extracted_fasta",
+                  return_value={"n_out": 3, "n_removed_xr": 0}),
+            patch("fillet.builddb.filter_reference_sequences", return_value={"n_out": 3}),
+            patch("fillet.builddb.build_last_db"),
+        )
+
+        # First (real) build -- writes chunk.fasta_path + a step marker
+        # fingerprinting the ORIGINAL custom_ref content.
+        p1, p2, p3, p4 = common_patches()
+        with p1 as mock_extract_1, p2, p3, p4 as mock_build_last_db_1:
+            result_1 = _build_one_chunk(
+                chunk, "/fake/blast", 4, False,
+                ref_mode="organelles-nuclear",
+                custom_ref_fastas=[custom_ref],
+            )
+        mock_extract_1.assert_called_once()
+        mock_build_last_db_1.assert_called_once()
+        assert result_1["status"] == "built"
+
+        # Edit the custom-ref FASTA in place (same path, new content+mtime) --
+        # simulates fixing/updating a reference sequence between runs.
+        new_mtime = custom_ref.stat().st_mtime + 5
+        custom_ref.write_text(">edited|taxid:1\nAAAAAAAA\n")
+        os.utime(custom_ref, (new_mtime, new_mtime))
+
+        # Second (real) build, same inputs except the on-disk custom-ref
+        # content -- must NOT silently reuse the first run's stale extraction.
+        p1, p2, p3, p4 = common_patches()
+        with p1 as mock_extract_2, p2, p3, p4 as mock_build_last_db_2:
+            result_2 = _build_one_chunk(
+                chunk, "/fake/blast", 4, False,
+                ref_mode="organelles-nuclear",
+                custom_ref_fastas=[custom_ref],
+            )
+
+        mock_extract_2.assert_called_once()
+        mock_build_last_db_2.assert_called_once()
+        assert result_2["status"] == "built"
+
     def test_mismatched_metadata_does_not_reuse(self, tmp_path):
         """Different ref_mode than what the marker recorded -> redo extraction,
         never silently reuse a FASTA built under different parameters."""
@@ -4628,7 +4784,8 @@ class TestBuildOneChunkExtractionMarkerResume:
         from fillet.builddb import _build_one_chunk, _write_step_marker, _hash_taxid_set
         chunk = self._chunk(tmp_path)
         chunk.fasta_path.write_text(">NC_1.1|taxid:1\n" + "ACGT" * 50 + "\n")
-        (chunk.db_prefix.parent / (chunk.db_prefix.name + ".prj")).write_text("")
+        # .suf (not .prj -- .prj alone does not indicate a completed lastdb build)
+        (chunk.db_prefix.parent / (chunk.db_prefix.name + ".suf")).write_text("")
         metadata = {
             "taxid_count": len(chunk.taxids), "taxid_hash": _hash_taxid_set(chunk.taxids),
             "ref_mode": "organelles-nuclear", "max_seqs_per_taxon": None, "min_seq_length": 0,
@@ -4642,6 +4799,36 @@ class TestBuildOneChunkExtractionMarkerResume:
 
         mock_build_last_db.assert_not_called()
         assert result["status"] == "skipped"
+
+    def test_prj_only_does_not_win_as_already_built_regression(self, tmp_path):
+        """Regression for the .prj-as-completion-marker bug: a chunk directory
+        containing only a .prj file (written at the START of lastdb, per real
+        host-crash incidents interrupting an in-progress build) must NOT be
+        treated as "already built" and skipped -- it must proceed to rebuild,
+        exactly like a chunk with no index files at all."""
+        from fillet.builddb import (
+            _build_one_chunk, _write_step_marker, _hash_taxid_set, _KINGDOM_REF_CONFIG_VERSION,
+        )
+        chunk = self._chunk(tmp_path)
+        chunk.fasta_path.write_text(">NC_1.1|taxid:1\n" + "ACGT" * 50 + "\n")
+        # Only .prj present -- simulates a crash mid-lastdb, before .suf/.bck
+        # were ever written.
+        (chunk.db_prefix.parent / (chunk.db_prefix.name + ".prj")).write_text("")
+        metadata = {
+            "taxid_count": len(chunk.taxids), "taxid_hash": _hash_taxid_set(chunk.taxids),
+            "ref_mode": "organelles-nuclear",
+            "kingdom_ref_config_version": _KINGDOM_REF_CONFIG_VERSION,
+            "max_seqs_per_taxon": None, "min_seq_length": 0,
+            "dedup_similarity": 0.90, "mask_cp_ir": False, "blast_db_dir": "/fake/blast",
+            "custom_ref_fastas": [],
+        }
+        _write_step_marker(chunk.fasta_path, metadata, result={"total_seqs": 7, "dark_taxids": {}})
+
+        with patch("fillet.builddb.build_last_db") as mock_build_last_db:
+            result = _build_one_chunk(chunk, "/fake/blast", 4, False, ref_mode="organelles-nuclear")
+
+        mock_build_last_db.assert_called_once()
+        assert result["status"] == "built"
 
     def test_no_marker_does_full_extraction_and_writes_marker(self, tmp_path):
         """Fresh build (no marker present) extracts as normal AND leaves a
@@ -4874,7 +5061,7 @@ class TestAlignChunked:
     def _make_chunk(self, tmp_path, chunk_id: str) -> "ChunkSpec":
         db_dir = tmp_path / "chunks" / chunk_id
         db_dir.mkdir(parents=True, exist_ok=True)
-        (db_dir / f"{chunk_id}.prj").write_text("")  # marks DB as built
+        (db_dir / f"{chunk_id}.suf").write_text("")  # marks DB as built (.prj alone does not)
         return ChunkSpec(
             chunk_id=chunk_id,
             root_taxid="1",
@@ -4903,8 +5090,9 @@ class TestAlignChunked:
         assert len(result) == 1
 
     def test_empty_db_chunk_skipped(self, tmp_path):
-        """Lines 3305-3307: chunk without .prj → _db_chunk_exists=False → skipped."""
-        # Make a chunk WITHOUT the .prj file
+        """Lines 3305-3307: chunk without a built LAST index (.suf/.bck/etc.) →
+        _db_chunk_exists=False → skipped."""
+        # Make a chunk WITHOUT any LAST index file
         db_dir = tmp_path / "chunks" / "empty_chunk"
         db_dir.mkdir(parents=True, exist_ok=True)
         chunk = ChunkSpec(
@@ -5192,7 +5380,7 @@ class TestBuildChunkedDbParallel:
         from fillet.builddb import _build_one_chunk
         db_dir = tmp_path / "chunk_skip"
         db_dir.mkdir(parents=True, exist_ok=True)
-        # .prj file makes _db_chunk_exists return True
+        # .suf (not .prj alone) makes _db_chunk_exists return True
         (db_dir / "chunk_skip.prj").write_text(""), (db_dir / "chunk_skip.suf").write_text("")
         chunk = ChunkSpec(
             chunk_id="chunk_skip",
@@ -9715,6 +9903,10 @@ class TestFormatDbHealthcheckReportPerVolume:
         assert "per-volume" in report.lower()
         assert "nt.002" in report and "nt.004" in report
         assert "2 of 5" in report
+        # The suppression of the "Threshold:" line is keyed on mode, not on
+        # passed/failed -- a FAILED per-volume report must not show it either,
+        # since --mismatch-threshold still played no role in this verdict.
+        assert "Threshold:" not in report
 
     def test_renders_zero_volumes_with_mismatches_cleanly(self):
         from fillet.builddb import format_db_healthcheck_report
@@ -9736,6 +9928,12 @@ class TestFormatDbHealthcheckReportPerVolume:
         }
         report = format_db_healthcheck_report(result)
         assert "0 of 5" in report
+        # The misleading "Threshold:" line must not appear in per-volume mode
+        # (--mismatch-threshold is ignored there), and the PASS line must give
+        # the real per-volume rationale in its place, not just omit the old one.
+        assert "Threshold:" not in report
+        assert "does not use --mismatch-threshold" in report
+        assert "regardless of the aggregate rate" in report
 
 
 class TestDbHealthcheckPreflightCaching:

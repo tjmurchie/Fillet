@@ -8,7 +8,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Python ≥3.10](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/tests-2434%20passing-brightgreen)](#tests)
+[![Tests](https://img.shields.io/badge/tests-4584%20passing-brightgreen)](#tests)
 [![Version](https://img.shields.io/badge/version-0.10.5-orange)](CHANGELOG.md)
 
 Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite of targeted
@@ -44,15 +44,18 @@ reduction would cause.
   high here, since reads it never touches at all don't enter this metric. **Higher is better.**
 - **TAS-FN** — the same Recall/Divergence values, normalized over *all* simulated reads instead of
   just the classified ones, so reads a classifier never calls at all (false negatives) dilute the
-  score too, the same way a wrong call already does. Always ≤ TAS, equal only at a 0%
-  false-negative rate. **Higher is better.**
+  score too, the same way a wrong call already does. TAS-FN = TAS × (classified reads / total
+  simulated reads) — same sign as TAS, scaled toward zero by the classified fraction, so it is
+  **not** simply "always ≤ TAS": for a classifier with negative TAS, under-classifying moves
+  TAS-FN *closer to zero* (i.e. higher), while over-classifying (e.g. HoLi, below) moves it
+  further negative. **Higher is better.**
 
 † HoLi over-classifies by 2.5× (see figure below) — its TAS is already negative here despite
 scoring well on easier, lower-complexity scenarios.
 
 ![Fate of all simulated reads, up+bac+euk+damage scenario](docs/assets/simulated_read_fate_phase14.png)
 
-_Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation design and ground-truth taxa are derived from scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted independently of that study. All 6 rows (table and figure) are computed by the same methodology (`V0.9-Phase13/Yukon/comparison/taxonomic_accuracy_score.py`, `classifier_tas_summary.csv`). Fillet's row is its own Phase 14 final-gated rerun (2026-09-02, current code)._
+_Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation design and ground-truth taxa are derived from scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted independently of that study. All 6 rows (table and figure) are computed by the same methodology (`V0.9-Phase13/Yukon/comparison/taxonomic_accuracy_score.py`, `classifier_tas_summary.csv`). Fillet's row is its own Phase 14 final-gated rerun (2026-08-29, current code)._
 
 ---
 
@@ -294,22 +297,46 @@ reach for which, and the full background.
 
 ## CLI Reference
 
+The full subcommand list (`fillet --help`), grouped by role — 32 subcommands total:
+
 ```
-fillet metagenome         Full pipeline: FASTQ → screen → build DB → align → classify
-fillet classify           Classification-only (from MAF or existing DB)
-fillet merge              Merge multiple .fillet databases into a .fltcomp comparison file
-fillet batch              Run pipeline on all samples from a metadata spreadsheet
-fillet batch-status       Show progress of a running batch
-fillet gui                Open interactive Qt desktop viewer
-fillet plot               Generate stratigraphic or comparative plots
-fillet versions           Print software versions for methods-section reproducibility
-fillet export-unassigned  Export unclassified reads as TSV from a .fillet file
-fillet migrate-output     Migrate pre-v0.9 output directory layout to v0.9 structure
-fillet update-taxonomy    Download NCBI's taxdump and extract nodes.dmp/names.dmp
-fillet build-nt-index     Build nt_accession_index.tsv.gz for a BLAST DB directory
-fillet check-db           Verify BLAST DB accession integrity (detects corrupted NT volumes)
-fillet download-nt        Download/update the NCBI NT BLAST DB (also fetches taxonomy by default)
-fillet build-kraken-db    Build a KrakenUniq screening DB from an NT BLAST DB (see "Getting Fillet Ready" above)
+# Primary pipeline
+fillet metagenome            Full pipeline: FASTQ → screen → build DB → align → classify
+fillet batch                 Run the full pipeline on all samples from a metadata spreadsheet
+fillet batch-metagenome      Run the metagenomics pipeline for multiple samples sharing one LAST DB per group
+fillet workflow              Restartable BLAST/LAST alignment on FASTA, immediately classified (RELIC-LCA/viewer outputs)
+fillet classify              Classification-only, from existing MAF/tabular alignments or an existing DB
+fillet run-align             Restartable BLAST or LAST alignment wrapper with chunks, ETA, resume
+fillet run-blast             Restartable BLASTn/megablast wrapper writing Fillet-friendly outfmt6
+fillet build-db              Build a targeted LAST database for a set of taxids (subset of NCBI NT)
+fillet init                  Create a runnable skeleton directory with config and sample sheets
+fillet batch-status          Show progress of a running batch
+
+# Viewing, reporting, and post-classification tools
+fillet gui                   Open the interactive Qt desktop viewer
+fillet view                  Build/rebuild the standalone HTML viewer from Fillet output TSVs
+fillet serve-viewer          Serve a SQLite-backed viewer locally in your browser
+fillet plot                  Generate stratigraphic or comparative plots from taxon_summary.tsv
+fillet supplementary-report  Write a single, publication-ready per-taxon evidence table
+fillet read-fate             Report what happened to every read through the pipeline
+fillet assembly-candidates   Identify organisms with sufficient coverage for genome assembly
+fillet deconvolve            Re-analyse specific ambiguous clades with a targeted mini reference DB for sharper resolution
+fillet export-unassigned     Export unclassified reads as TSV from a .fillet file
+fillet score-simulation      Grade an existing run's calls against known ART/gargammel simulation ground truth
+fillet bait-eval             Evaluate a FlyForge bait panel's on/off-target hybridization-capture specificity
+fillet plausibility          Build an ecological plausibility TSV from GBIF and palaeo databases (FlyGuide integration)
+fillet merge                 Merge multiple .fillet databases into a .fltcomp comparison file
+fillet migrate-output        Migrate pre-v0.9 output directory layout to v0.9 structure
+fillet compress              Compress a .fillet or .fltcomp database for sharing or archiving
+fillet decompress            Decompress a .fillet.zip or .fillet.zst archive back to a SQLite database
+fillet versions              Print software versions for methods-section reproducibility
+
+# Database and taxonomy setup tooling
+fillet download-nt           Download/update the NCBI NT BLAST DB (also fetches taxonomy by default)
+fillet update-taxonomy       Download NCBI's taxdump and extract nodes.dmp/names.dmp
+fillet build-nt-index        Build nt_accession_index.tsv.gz for a BLAST DB directory
+fillet check-db              Verify BLAST DB accession integrity (detects corrupted NT volumes)
+fillet build-kraken-db       Build a KrakenUniq screening DB from an NT BLAST DB (see "Getting Fillet Ready" above)
 ```
 
 ### Key `fillet metagenome` / `fillet batch` options
@@ -651,8 +678,9 @@ only the sequences relevant to the taxa screened by KrakenUniq. Kingdom-specific
 rules ensure each kingdom is represented by its most informative reference sequences:
 
 - **Bacteria/Archaea**: complete or chromosome-level genomes preferred; ≤ 3 sequences per
-  taxon; length cap 10 Mb; short amplicons (≤ 1,500 bp) excluded. Complete genomes are
-  preferred because they provide full-genome breadth evidence, enabling stacking detection.
+  taxon; length cap: real genomes typically ≤ 10 Mb, hard ceiling enforced at 15 Mb (safety
+  margin above typical genome size); short amplicons (≤ 1,500 bp) excluded. Complete genomes
+  are preferred because they provide full-genome breadth evidence, enabling stacking detection.
 - **Eukaryotes (animals)**: mitochondrial genomes only (`--ref-mode organelles-only`) or
   mitochondria + nuclear chromosomes up to a length ceiling (`--ref-mode organelles-nuclear`).
   Mitochondria are always included as they provide the richest ancient DNA signal for animals.
@@ -856,7 +884,7 @@ python -m pytest -x -q --ignore=tests/test_mini_db_scalability.py
 ```
 
 Run from the repo root. `test_mini_db_scalability.py` is excluded because it hangs on a real
-`lastdb` subprocess call rather than failing cleanly. 2,370 tests pass.
+`lastdb` subprocess call rather than failing cleanly. 4584 tests pass.
 
 ---
 

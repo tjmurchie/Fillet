@@ -597,32 +597,61 @@ def _load_primary_accessions(con: sqlite3.Connection, sample_id: str) -> Dict[st
     metrics.get("top_accession")/metrics.get("best_subject_id") directly on the
     metrics_json blob, both of which are read_assignment-level (per-read) fields,
     not TaxonSummary fields, so primary_accession was always None regardless of
-    real data. The accession has to be aggregated here, from read_assignment's
-    payload_json, the same place supplementary_report.py's read-stat aggregation
-    reads best_bitscore/best_pident/best_evalue from.
+    real data. The accession has to be aggregated here, from read_assignment.
 
     Picks the most frequent accession per taxon (the reference most of its reads
     actually hit) rather than the first/last read's accession, since that is the
     more meaningful choice for "which reference should I map against."
+
+    Fast path: SCHEMA_VERSION 7+ .fillet files persist best_subject_id as its own
+    indexed read_assignment column (populated at write time in viewer_sqlite.py's
+    write_viewer_sqlite(), straight from the in-memory ReadAssignment -- no
+    re-parsing involved), so this can do a plain column scan instead of
+    json.loads()-ing every row's payload_json (~6.7KB each) just to pull this one
+    field back out -- measured at 228s of a 265s total runtime against a real
+    production DB before this column existed.
+
+    Slow path: a .fillet file written before SCHEMA_VERSION 7 has no such column
+    (detected via PRAGMA table_info, the project's established "absence means
+    degrade gracefully, don't crash" convention -- see ViewerDB._table_columns())
+    -- falls back to the original payload_json-parsing method so those files keep
+    working exactly as before, just without the speedup.
     """
     import json as _json
     from collections import Counter
 
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(read_assignment)").fetchall()}
+    except sqlite3.OperationalError:
+        return {}
+    has_best_subject_col = "best_subject_id" in cols
+
     counts: Dict[str, Counter] = {}
     try:
-        for r in con.execute(
-            "SELECT assigned_taxid, payload_json FROM read_assignment "
-            "WHERE sample_id=? AND assigned_taxid != '0'",
-            (sample_id,),
-        ):
-            taxid = r["assigned_taxid"]
-            try:
-                payload = _json.loads(r["payload_json"] or "{}")
-            except (_json.JSONDecodeError, TypeError):
-                continue
-            acc = payload.get("best_subject_id")
-            if acc:
-                counts.setdefault(taxid, Counter())[acc] += 1
+        if has_best_subject_col:
+            for r in con.execute(
+                "SELECT assigned_taxid, best_subject_id FROM read_assignment "
+                "WHERE sample_id=? AND assigned_taxid != '0'",
+                (sample_id,),
+            ):
+                taxid = r["assigned_taxid"]
+                acc = r["best_subject_id"]
+                if acc:
+                    counts.setdefault(taxid, Counter())[acc] += 1
+        else:
+            for r in con.execute(
+                "SELECT assigned_taxid, payload_json FROM read_assignment "
+                "WHERE sample_id=? AND assigned_taxid != '0'",
+                (sample_id,),
+            ):
+                taxid = r["assigned_taxid"]
+                try:
+                    payload = _json.loads(r["payload_json"] or "{}")
+                except (_json.JSONDecodeError, TypeError):
+                    continue
+                acc = payload.get("best_subject_id")
+                if acc:
+                    counts.setdefault(taxid, Counter())[acc] += 1
     except sqlite3.OperationalError:
         return {}
 

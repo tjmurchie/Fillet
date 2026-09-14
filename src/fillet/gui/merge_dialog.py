@@ -112,6 +112,90 @@ def _detect_sample_info(db_path: str, sample_id: str) -> _SampleInfo:
     return info
 
 
+# ── nodes.dmp auto-discovery ──────────────────────────────────────────────────
+
+def _read_nodes_path_from_pipeline_params(db_path: str) -> Optional[str]:
+    """Read the nodes.dmp path a sample's pipeline run used, if recorded.
+
+    ``write_pipeline_params()`` (metagenome.py) stores this under
+    stage="classify", param_key="nodes_path" in the .fillet SQLite's own
+    ``pipeline_params`` table -- a different (and more complete) source than
+    the pipeline_runtime.json "config" snapshot read by ``_detect_sample_info``
+    above, which does not include nodes_path at all.
+    """
+    try:
+        con = sqlite3.connect(db_path)
+        try:
+            row = con.execute(
+                "SELECT param_value FROM pipeline_params WHERE stage = ? AND param_key = ?",
+                ("classify", "nodes_path"),
+            ).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    if not row:
+        return None
+    value = str(row[0] or "").strip()
+    return value or None
+
+
+def _discover_nodes_path(infos: List[_SampleInfo]) -> str:
+    """Best-effort auto-discovery of the NCBI nodes.dmp path used by the
+    original pipeline run(s), so Alignment-merge doesn't force a manual file
+    picker when the provenance is already on disk.
+
+    Checks each selected sample's own ``pipeline_params`` table in turn and
+    returns the first recorded nodes_path that still exists on disk. Returns
+    "" (never raises) if none is found -- callers should fall back to a
+    manual file picker in that case.
+    """
+    for info in infos:
+        candidate = _read_nodes_path_from_pipeline_params(info.db_path)
+        if candidate and Path(candidate).exists():
+            return candidate
+    return ""
+
+
+# ── classifier config ─────────────────────────────────────────────────────────
+
+def _cli_default_classifier_config() -> Dict:
+    """Build a RelicLCAClassifier config matching a plain (no-flags) CLI run.
+
+    Every real ``fillet classify``/``metagenome``/``batch`` invocation builds
+    its config via ``load_config()`` (default_config.toml) then layers
+    ``apply_mode_profile()`` and ``apply_config_overrides()`` on top -- the
+    latter is what applies the CLI-only ``min_composite_authenticity=0.20``
+    default (relic_lca.py's own library default remains 0.0/no-filtering, and
+    default_config.toml itself has no min_composite_authenticity key at all).
+    Merge/reclassify workers previously built their RelicLCAClassifier from an
+    empty ``{}`` config, so merged output silently used the unfiltered library
+    defaults instead of matching what both source runs actually used. Reusing
+    the real CLI functions here (rather than hand-duplicating the defaults)
+    keeps this in sync if those defaults ever change.
+    """
+    import argparse
+
+    from ..cli import (
+        QUICK_LCA_FLAGS,
+        _QUICK_LCA_CLI_DEFAULTS,
+        apply_config_overrides,
+        apply_mode_profile,
+    )
+    from ..config import load_config
+
+    args = argparse.Namespace()
+    for _flag, _section, key, _caster in QUICK_LCA_FLAGS:
+        setattr(args, key, _QUICK_LCA_CLI_DEFAULTS.get(key, None))
+    args.cross_clade_graduated_off = False
+    args.suppress_unclassified_nodes = False
+
+    cfg = load_config(None)
+    cfg = apply_mode_profile(cfg, "auto")
+    cfg = apply_config_overrides(cfg, args)
+    return cfg
+
+
 # ── compatibility analysis ────────────────────────────────────────────────────
 
 def _analyse_compatibility(infos: List[_SampleInfo]) -> Tuple[str, str, str]:
@@ -253,7 +337,13 @@ class _ClassifyMergeWorker(QThread):
             em_iterations = 3,
         )
         self.progress.emit(f"Classified {len(assignments):,} reads → computing summaries…")
-        summaries = summarize_assignments(taxonomy=taxonomy, assignments=assignments)
+        # config=... is required here too -- min_composite_authenticity (and every
+        # other summary-level filter) is applied inside summarize_assignments()
+        # itself, not by RelicLCAClassifier, so omitting it would silently
+        # disable the same filtering even with a correctly-built classifier config.
+        summaries = summarize_assignments(
+            taxonomy=taxonomy, assignments=assignments, config=dict(self._ckwargs),
+        )
 
         self.progress.emit(f"Writing → {self._out_path}")
         write_viewer_sqlite(
@@ -349,7 +439,13 @@ class _AlignMergeWorker(QThread):
             em_iterations = 3,
         )
         self.progress.emit(f"Classified {len(assignments):,} reads → computing summaries…")
-        summaries = summarize_assignments(taxonomy=taxonomy, assignments=assignments)
+        # config=... is required here too -- min_composite_authenticity (and every
+        # other summary-level filter) is applied inside summarize_assignments()
+        # itself, not by RelicLCAClassifier, so omitting it would silently
+        # disable the same filtering even with a correctly-built classifier config.
+        summaries = summarize_assignments(
+            taxonomy=taxonomy, assignments=assignments, config=dict(self._ckwargs),
+        )
 
         self.progress.emit(f"Writing → {self._out_path}")
         write_viewer_sqlite(
@@ -746,7 +842,7 @@ class MergeWizardDialog(QDialog):
             sample_infos      = infos,
             merged_name       = merged_name,
             out_path          = out_path,
-            classifier_kwargs = {},
+            classifier_kwargs = _cli_default_classifier_config(),
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.done.connect(self._on_done)
@@ -754,18 +850,10 @@ class MergeWizardDialog(QDialog):
         self._worker.start()
 
     def _run_align(self, infos: List[_SampleInfo], merged_name: str, out_path: str) -> None:
-        # Need nodes_path for taxonomy
-        nodes_path = ""
-        if self._db:
-            try:
-                meta = self._db.meta()
-                # Use stored nodes_dmp_date to hint, but we need the actual path
-                # Try to get it from pipeline_runtime.json config
-                for info in infos:
-                    if info.config_found:
-                        break
-            except Exception:
-                pass
+        # Need nodes_path for taxonomy -- try auto-discovery from each
+        # sample's own pipeline_params (recorded by the original pipeline
+        # run) before falling back to a manual file picker.
+        nodes_path = _discover_nodes_path(infos)
 
         # Ask for nodes.dmp if we don't have it
         blast_db_dir = infos[0].blast_db_dir or ""
@@ -785,7 +873,7 @@ class MergeWizardDialog(QDialog):
             sample_infos      = infos,
             merged_name       = merged_name,
             out_path          = out_path,
-            classifier_kwargs = {},
+            classifier_kwargs = _cli_default_classifier_config(),
             nodes_path        = nodes_path,
             blast_db_dir      = blast_db_dir,
         )

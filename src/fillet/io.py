@@ -585,6 +585,17 @@ def iter_last_maf_hits(
         except (ValueError, IndexError):
             return  # malformed block — skip silently
 
+        if len(s_text) != len(q_text):
+            # A truncated/corrupted MAF file (e.g. a lastal process killed
+            # mid-write) can leave a final block whose two 's' lines each
+            # still parse as valid 7-field lines (so the guard above doesn't
+            # catch it) but whose trailing alignment-text fields differ in
+            # length -- _pident_from_alignment() below asserts on that and
+            # would otherwise crash the entire generator instead of skipping
+            # just this one bad block, same as every other malformed-block
+            # case in this function.
+            return
+
         # LAST prints the alignment text in whatever orientation it actually aligned
         # (q_strand records which). _maf_coords_to_blast() below already mirrors
         # qstart/qend into plus-strand (original-read) coordinates regardless of

@@ -110,3 +110,84 @@ class TestStatsResultLabelsShowTheMetric:
         panel._export_stats()
         text = out_path.read_text()
         assert "Horn-Morisita (sedaDNA)" in text
+
+
+class TestReentrantStartStatsDoesNotOrphanASupersededWorker:
+    """_start_stats() re-fires on its own debounce timer whenever
+    grouping/samples/n_perm change again. Pre-fix it did
+    `if isRunning(): quit(); wait(500)` and then unconditionally overwrote
+    self._stats_worker -- quit() is a no-op (_StatsWorker.run() never starts
+    a Qt event loop, it's a plain synchronous computation) and a real
+    permutation test (n_perm defaults to 999) routinely takes longer than
+    500ms, so the old worker could still be running when its only Python
+    reference was dropped. Qt aborts with "QThread: Destroyed while thread
+    is still running" the moment a still-running QThread is garbage
+    collected (same bug class as assembly_panel's _LoadWorker/_workers). It
+    also left the superseded worker's result_ready connected, so its stale
+    result could land AFTER and clobber the newer run's on-screen numbers.
+    """
+
+    def test_reentrant_start_stats_keeps_old_worker_alive_and_ignores_its_stale_result(
+        self, monkeypatch
+    ):
+        import threading
+        import time
+
+        import numpy as np
+
+        import fillet.gui.community_panel as cp
+
+        received = []
+        monkeypatch.setattr(
+            CommunityAnalysisPanel, "_on_stats_result",
+            lambda self, out: received.append(out),
+        )
+
+        call_idx = {"n": 0}
+        started_evt = threading.Event()
+
+        def _fake_permanova(D, groups, n_perm):
+            idx = call_idx["n"]
+            call_idx["n"] += 1
+            if idx == 0:
+                started_evt.set()
+                time.sleep(0.2)  # still running when the 2nd _start_stats() fires
+            return {"call": idx}
+
+        monkeypatch.setattr(cp, "run_permanova", _fake_permanova)
+        monkeypatch.setattr(cp, "run_anosim", lambda D, groups, n_perm: {})
+        monkeypatch.setattr(cp, "run_betadisper", lambda D, groups: None)
+
+        panel = CommunityAnalysisPanel()
+        panel._all_samples = ["s1", "s2"]
+        panel._grouping = {"s1": "G1", "s2": "G2"}
+        # taxa (rows) x samples (columns) -- matches compute_distance's
+        # expected orientation, one column per sample in panel._all_samples.
+        panel._mat = np.array([[5, 0], [0, 5], [2, 1]], dtype=np.int64)
+
+        panel._start_stats()
+        first_worker = panel._stats_worker
+        assert started_evt.wait(2.0), "background worker never started running"
+        assert first_worker is not None and first_worker.isRunning()
+
+        panel._start_stats()  # simulates the debounce timer re-firing mid-run
+        second_worker = panel._stats_worker
+        assert second_worker is not first_worker
+
+        # The superseded worker must be kept alive (not orphaned) until it
+        # actually finishes -- this is the fix itself.
+        assert first_worker in panel._retiring_stats_workers
+
+        second_worker.wait(2000)
+        first_worker.wait(2000)
+        for _ in range(5):
+            QApplication.processEvents()
+
+        assert panel._retiring_stats_workers == [], (
+            "superseded worker must remove itself once actually finished"
+        )
+        # Only the SECOND (superseding) run's result should ever have reached
+        # _on_stats_result -- the first (stale, slow) run's result must have
+        # been silently dropped, not allowed to clobber the display later.
+        assert len(received) == 1
+        assert received[0]["permanova"]["call"] == 1

@@ -22,6 +22,8 @@ try:
 except ImportError:
     raise
 
+from .tree_graphics import _AUTH_TIER_COLORS
+
 # ── taxonomy helpers ──────────────────────────────────────────────────────────
 
 # Superkingdom / sub-kingdom taxids (order = display order)
@@ -52,9 +54,12 @@ _RANK_TIERS: List[Tuple[str, Set[str]]] = [
     }),
 ]
 
-_TIER_COLORS: Dict[int, str] = {
-    1: "#1a9850", 2: "#3498e0", 3: "#c8a010", 4: "#e08028", 5: "#e03838", 0: "#555555",
-}
+# Reuses the canonical tier palette (tree_graphics.py's _AUTH_TIER_COLORS,
+# also matched by analysis_panel.py's own _TIER_COLORS) instead of a separate
+# inline dict -- that dict had tier 0 ("Rejected") and tier 5 ("Uncertain")
+# swapped relative to every other tier-colour consumer in the GUI, so a
+# flagged taxon's row showed a neutral grey badge instead of red.
+_TIER_COLORS: Dict[int, "QColor"] = _AUTH_TIER_COLORS
 _TIER_BADGES: Dict[int, str] = {1: "★", 2: "●", 3: "◆", 4: "▲", 5: "○", 0: "✕"}
 
 _C_BG    = "#131a28"

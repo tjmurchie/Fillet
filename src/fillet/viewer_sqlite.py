@@ -49,7 +49,16 @@ from .viewer import _blank_metrics
 # existing n_FP_moderate/n_FP_severe totals, which are themselves untouched.
 # simulation_truth gained a matching fp_specificity TEXT column. Same
 # graceful-degradation contract as v5.
-SCHEMA_VERSION = 6
+# v7: read_assignment gained a best_subject_id TEXT column (+ index), populated
+# directly from the in-memory ReadAssignment at write time. Lets a reader that
+# only needs this one field (e.g. assembly_readiness.py's
+# _load_primary_accessions()) do a plain indexed column scan instead of
+# json.loads()-ing every row's payload_json just to pull one key back out of
+# it. A .fillet file written before v7 simply lacks the column -- readers must
+# detect that (PRAGMA table_info / _table_columns()) and fall back to the old
+# payload_json-parsing method for those files, same graceful-degradation
+# contract as v5/v6.
+SCHEMA_VERSION = 7
 
 
 def _j(x: object) -> str:
@@ -441,12 +450,14 @@ def write_viewer_sqlite(
             reason TEXT,
             read_len INTEGER,
             read_sequence TEXT,
-            payload_json TEXT NOT NULL
+            payload_json TEXT NOT NULL,
+            best_subject_id TEXT
         );
         CREATE INDEX idx_read_taxid ON read_assignment(assigned_taxid);
         CREATE INDEX idx_read_sample ON read_assignment(sample_id);
         CREATE INDEX idx_read_id ON read_assignment(read_id);
         CREATE INDEX idx_read_taxid_post ON read_assignment(assigned_taxid, posterior DESC);
+        CREATE INDEX idx_read_best_subject ON read_assignment(best_subject_id);
         CREATE TABLE deconvolution(
             clade_taxid TEXT,
             sample_id TEXT,
@@ -626,6 +637,11 @@ def write_viewer_sqlite(
             "mean_pident": getattr(s, "mean_pident", 0.0),
             "mean_qcov": getattr(s, "mean_qcov", 0.0),
             "mean_entropy": getattr(s, "mean_entropy", 0.0),
+            # "no data" for this field means "no reason to distrust the hit",
+            # not "worst case" -- 1.0 (fully unique), matching
+            # TaxonSummary.mean_hit_uniqueness's own dataclass default, not the
+            # generic 0.0 used for fields where higher=more-concerning.
+            "mean_hit_uniqueness": getattr(s, "mean_hit_uniqueness", 1.0),
             "max_terminus_ct_5p": getattr(s, "max_terminus_ct_5p", 0.0),
             "max_terminus_ga_3p": getattr(s, "max_terminus_ga_3p", 0.0),
             "direct_weighted_reads": s.direct_weighted_reads,
@@ -711,10 +727,11 @@ def write_viewer_sqlite(
         key = f"{a.sample_id}::{a.read_id}::{i}"
         cur.execute(
             """INSERT INTO read_assignment
-            (read_key,read_id,sample_id,assigned_taxid,assigned_name,assigned_rank,posterior,entropy,status,reason,read_len,read_sequence,payload_json)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (read_key,read_id,sample_id,assigned_taxid,assigned_name,assigned_rank,posterior,entropy,status,reason,read_len,read_sequence,payload_json,best_subject_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (key, a.read_id, a.sample_id, a.assigned_taxid, a.assigned_name, a.assigned_rank,
-             a.posterior, a.entropy, a.status, a.reason, a.read_len, a.read_sequence, _j(payload)),
+             a.posterior, a.entropy, a.status, a.reason, a.read_len, a.read_sequence, _j(payload),
+             a.best_subject_id),
         )
     if deconvolution_rows:
         import time as _time
@@ -1053,6 +1070,10 @@ class ViewerDB:
 
         self.path = str(path)  # always the original path the caller provided
 
+        # Percent-encode before embedding in a sqlite3 URI: an unescaped "#" or "?"
+        # is a URI fragment/query delimiter and gets silently truncated/misparsed by
+        # SQLite's filename parser, opening the wrong file instead of raising -- see
+        # read_plausibility_audit()'s fuller explanation of this same pattern.
         import urllib.parse as _up
         _uri = "file:" + _up.quote(sqlite_path, safe="/:@") + "?mode=ro"
         try:
@@ -1393,6 +1414,15 @@ class ViewerDB:
         "mean_hit_uniqueness": "min", "barcode_fraction": "max", "stack_concentration": "max",
         "unique_references": "max", "composite_authenticity": "max",
     }
+    # Per-field "no data at all" fallback -- defaults to 0.0 (the generic
+    # "nothing observed" value) EXCEPT where a field's own "no data" meaning
+    # is actually the best case, not the worst: mean_hit_uniqueness of 1.0
+    # means "fully unique hit, no reason to distrust it" (matches
+    # TaxonSummary.mean_hit_uniqueness's own dataclass default), so a taxon
+    # with no data for it must not read as the worst-possible uniqueness score.
+    _TAXON_METRICS_EMPTY_DEFAULTS: Dict[str, float] = {
+        "mean_hit_uniqueness": 1.0,
+    }
 
     def total_reads(self, sample_id: Optional[str] = None) -> int:
         """Total classified reads across this run (or one sample), summing
@@ -1441,7 +1471,7 @@ class ViewerDB:
                 if v is not None:
                     values.append(float(v))
             if not values:
-                agg[field] = 0.0
+                agg[field] = self._TAXON_METRICS_EMPTY_DEFAULTS.get(field, 0.0)
             elif reducer == "sum":
                 agg[field] = sum(values)
             elif reducer == "min":
@@ -1636,9 +1666,33 @@ class ViewerDB:
                 m[k] = max(float(m.get(k) or 0), float(metrics.get(k) or 0))
             # Bool "supported/flagged if true in ANY sample" fields.
             for k in ["eco_support", "pal_support", "fos_support", "windows_capped",
-                      "short_fragment_only"]:
+                      "short_fragment_only", "eco_implausibility_flag", "organelle_gap_flag"]:
                 if metrics.get(k):
                     m[k] = True
+            # eco_implausibility_weight / organelle_gap_weight: persisted per-sample
+            # in metrics_json (see write_viewer_sqlite() above) but never rolled up
+            # onto the node here until now -- the Authentication panel's ecological
+            # warning badge reads these two top-level keys directly (unlike
+            # tree_graphics.py's LayoutNode, which works around the gap with its own
+            # by_sample fallback), so without this the badge could never fire from
+            # payload(). Min-reduction (lower = more severe) is safe unconditionally
+            # here (not just across samples where the flag actually fired, unlike
+            # the by_sample fallback's more careful version) because both weights are
+            # defined to be exactly 1.0 (the neutral no-op value) in any sample
+            # where their gate didn't fire -- see organelle_locus.py's
+            # eco_implausibility_weight()/organelle_gap_weight() docstrings.
+            eco_w = metrics.get("eco_implausibility_weight")
+            if eco_w is not None:
+                cur_eco_w = m.get("eco_implausibility_weight")
+                m["eco_implausibility_weight"] = (
+                    float(eco_w) if cur_eco_w is None else min(float(cur_eco_w), float(eco_w))
+                )
+            org_w = metrics.get("organelle_gap_weight")
+            if org_w is not None:
+                cur_org_w = m.get("organelle_gap_weight")
+                m["organelle_gap_weight"] = (
+                    float(org_w) if cur_org_w is None else min(float(cur_org_w), float(org_w))
+                )
             # n_support_lines: relic_lca.py defines this as
             # sum([eco_support, pal_support, fos_support]) (0-3) for a SINGLE
             # sample -- it must be re-derived from THIS aggregate's own
@@ -2209,12 +2263,14 @@ def merge_viewer_dbs(
             reason TEXT,
             read_len INTEGER,
             read_sequence TEXT,
-            payload_json TEXT NOT NULL
+            payload_json TEXT NOT NULL,
+            best_subject_id TEXT
         );
         CREATE INDEX idx_read_taxid ON read_assignment(assigned_taxid);
         CREATE INDEX idx_read_sample ON read_assignment(sample_id);
         CREATE INDEX idx_read_id ON read_assignment(read_id);
         CREATE INDEX idx_read_taxid_post ON read_assignment(assigned_taxid, posterior DESC);
+        CREATE INDEX idx_read_best_subject ON read_assignment(best_subject_id);
         CREATE TABLE deconvolution(
             clade_taxid TEXT,
             sample_id TEXT,
@@ -2327,12 +2383,20 @@ def merge_viewer_dbs(
             rows,
         )
 
-        # read_assignment — keyed by read_key = sample_id:read_id; only copy active samples
+        # read_assignment — keyed by read_key = sample_id:read_id; only copy active samples.
+        # best_subject_id (SCHEMA_VERSION 7+) may not exist in an older source DB's
+        # read_assignment table -- same optional-column idiom used for the
+        # deconvolution table below; a source predating it just contributes NULL,
+        # which _load_primary_accessions() already treats as "no data for this row".
+        _src_read_cols = {
+            r[1] for r in src_con.execute("PRAGMA table_info(read_assignment)").fetchall()
+        }
+        _best_subj_sel = "best_subject_id" if "best_subject_id" in _src_read_cols else "NULL"
         rows = [
             r for r in src_con.execute(
-                """SELECT read_key, read_id, sample_id, assigned_taxid, assigned_name,
+                f"""SELECT read_key, read_id, sample_id, assigned_taxid, assigned_name,
                    assigned_rank, posterior, entropy, status, reason,
-                   read_len, read_sequence, payload_json
+                   read_len, read_sequence, payload_json, {_best_subj_sel}
                    FROM read_assignment"""
             ).fetchall()
             if r[2] in active_samples  # r[2] = sample_id column
@@ -2341,8 +2405,8 @@ def merge_viewer_dbs(
             """INSERT OR IGNORE INTO read_assignment(
                 read_key, read_id, sample_id, assigned_taxid, assigned_name,
                 assigned_rank, posterior, entropy, status, reason,
-                read_len, read_sequence, payload_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                read_len, read_sequence, payload_json, best_subject_id
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             rows,
         )
 
@@ -2886,7 +2950,13 @@ def read_plausibility_audit(
     db_path = Path(db_path)
     if not db_path.exists():
         raise FileNotFoundError(f"Database not found: {db_path}")
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    # Percent-encode the path before embedding it in a sqlite3 URI (same pattern as
+    # ViewerDB.__init__) -- a raw, unescaped path containing "#" or "?" is silently
+    # truncated/misparsed by SQLite's URI filename parser (those are the URI
+    # fragment/query delimiters), which can open the wrong file entirely instead of
+    # raising a clear error.
+    _uri = "file:" + urllib.parse.quote(str(db_path), safe="/:@") + "?mode=ro"
+    con = sqlite3.connect(_uri, uri=True)
     con.row_factory = sqlite3.Row
     try:
         exists = con.execute(

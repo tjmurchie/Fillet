@@ -3286,12 +3286,18 @@ def format_db_healthcheck_report(result: Dict[str, Any]) -> str:
     n_missing = result.get("n_missing", 0)
     rate = result.get("mismatch_rate", 0.0)
     threshold = result.get("threshold", 0.02)
-    if result.get("mode") == "per_volume":
+    is_per_volume = result.get("mode") == "per_volume"
+    if is_per_volume:
         lines.append(f"  Mode:        per-volume (stratified across {result.get('n_volumes', '?')} volumes)")
     lines.append(f"  Sampled:     {n_sampled}")
     lines.append(f"  Mismatched:  {n_mismatched} ({rate * 100:.2f}%) -- wrong record returned by blastdbcmd")
     lines.append(f"  Missing:     {n_missing} -- no record returned at all (may be legitimate)")
-    lines.append(f"  Threshold:   {threshold * 100:.2f}%")
+    # --mismatch-threshold has no effect in per-volume mode (see the PASS/FAIL
+    # rationale below) -- printing it here regardless would read as though it
+    # were the applied gate, when a single mismatch in a single volume fails
+    # the check no matter how high --mismatch-threshold is set.
+    if not is_per_volume:
+        lines.append(f"  Threshold:   {threshold * 100:.2f}%")
 
     volumes_with_mismatches = result.get("volumes_with_mismatches")
     if volumes_with_mismatches is not None:
@@ -3324,10 +3330,18 @@ def format_db_healthcheck_report(result: Dict[str, Any]) -> str:
             )
 
     if result.get("passed", True):
-        lines.append(
-            f"  PASS -- mismatch rate {rate * 100:.2f}% is within the "
-            f"{threshold * 100:.2f}% threshold."
-        )
+        if is_per_volume:
+            lines.append(
+                "  PASS -- every sampled volume returned zero mismatches "
+                "(per-volume mode does not use --mismatch-threshold; ANY "
+                "volume with even one mismatch fails this check regardless "
+                "of the aggregate rate)."
+            )
+        else:
+            lines.append(
+                f"  PASS -- mismatch rate {rate * 100:.2f}% is within the "
+                f"{threshold * 100:.2f}% threshold."
+            )
     elif not n_mismatched and volumes_unsampled:
         lines.append(
             f"  FAIL -- {len(volumes_unsampled)} volume(s) could not be sampled at all "
@@ -5934,6 +5948,28 @@ def _hash_taxid_set(taxids: Iterable[str]) -> str:
     ).hexdigest()
 
 
+def _custom_ref_fastas_fingerprint(
+    custom_ref_fastas: Optional[List[str | Path]],
+) -> List[List[Any]]:
+    """Cheap per-file fingerprint of custom reference FASTAs for step-marker
+    staleness checks.
+
+    Mirrors :func:`_blast_db_dir_fingerprint`'s mtime-based (not
+    content-hashing) approach: cheap enough to call on every invocation, but
+    still catches the case that matters -- a custom-ref FASTA edited in place
+    between two ``--resume`` runs (same path, new content/mtime) -- which a
+    path-only fingerprint would silently miss and treat as unchanged.
+    """
+    fingerprint = []
+    for p in sorted(str(x) for x in (custom_ref_fastas or [])):
+        try:
+            st = Path(p).stat()
+            fingerprint.append([p, st.st_mtime, st.st_size])
+        except OSError:
+            fingerprint.append([p, None, None])
+    return fingerprint
+
+
 def _step_marker_path(output_path: Path) -> Path:
     return output_path.parent / (output_path.name + ".done")
 
@@ -5998,8 +6034,17 @@ def _check_step_marker(
 
 
 def _db_chunk_exists(db_prefix: Path) -> bool:
-    """Return True if at least one LAST index file exists for this prefix."""
-    lastdb_exts = {".suf", ".bck", ".sds", ".des", ".ssp", ".prj"}
+    """Return True if at least one LAST index file exists for this prefix.
+
+    Deliberately excludes ``.prj`` -- like :func:`build_clade_mini_db`'s own
+    skip-if-exists check, ``.prj`` is written at the *start* of ``lastdb`` and
+    does NOT indicate a completed build (empirically, it appears a few
+    seconds into a real ``lastdb`` run and is the only file present for
+    several more seconds after that). Treating it as "built" lets a host
+    crash right after ``.prj`` is written but before ``.suf``/``.bck`` cause
+    the next resumed run to wrongly skip rebuilding a truncated chunk.
+    """
+    lastdb_exts = {".suf", ".bck", ".sds", ".des", ".ssp"}
     return any(
         (db_prefix.parent / (db_prefix.name + ext)).exists()
         for ext in lastdb_exts
@@ -6046,7 +6091,7 @@ def _build_one_chunk(
         "dedup_similarity": dedup_similarity,
         "mask_cp_ir": mask_cp_ir,
         "blast_db_dir": str(blast_db_dir),
-        "custom_ref_fastas": sorted(str(p) for p in (custom_ref_fastas or [])),
+        "custom_ref_fastas": _custom_ref_fastas_fingerprint(custom_ref_fastas),
     }
     if not force_rebuild:
         _marker_result = _check_step_marker(chunk.fasta_path, _extraction_metadata)
@@ -7011,7 +7056,8 @@ def align_chunked(
 ) -> List[Path]:
     """Align query FASTA against each chunk DB; return list of chunk MAF paths.
 
-    Skips chunks whose DB was empty (no .prj file).  Optionally runs multiple
+    Skips chunks whose DB was empty (no .suf/.bck/etc. LAST index file --
+    see _db_chunk_exists).  Optionally runs multiple
     chunks in parallel (each chunk's lastal uses threads // parallel_chunks threads).
     Returns paths to chunk MAF files (existing for skip-if-exists, generated otherwise).
     """

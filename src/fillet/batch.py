@@ -198,6 +198,77 @@ class BatchProgress:
 _VALID_FROM_STAGES = {"screen", "build-db", "align", "classify"}
 
 
+# H9: reconciles batchmeta.py's already-normalized `sample_type` vocabulary
+# (see its _CONTROL_TYPE_TO_SAMPLE_TYPE / _infer_sample_type -- always one of
+# "sample", "extraction_blank", "library_blank", "field_blank", "positive_ctrl",
+# or a material type treated as "sample") with the FIXED literal vocabulary
+# relic_lca.py's summarize_assignments() actually recognizes for its
+# blank-fraction contamination machinery: {"negative", "neg", "blank",
+# "control_negative", "extraction_blank", "library_blank"} (see its
+# `negative_samples = {... in {...}}` line). "extraction_blank"/"library_blank"
+# already match verbatim; "field_blank" has no literal counterpart so maps to
+# the closest recognized synonym, "negative"; "positive_ctrl" is deliberately
+# NOT mapped into that set (a positive control is not a blank/negative control
+# -- treating it as one would corrupt blank_fraction for every other sample)
+# and instead gets a purely descriptive, functionally-inert role name so it's
+# still visible in the synthesized sheet.
+_BATCHMETA_SAMPLE_TYPE_TO_RELIC_ROLE: Dict[str, str] = {
+    "extraction_blank": "extraction_blank",
+    "library_blank": "library_blank",
+    "field_blank": "negative",
+    "positive_ctrl": "positive_control",
+}
+
+
+def _relic_role_for_batch_sample(sample: Dict[str, Any]) -> Optional[str]:
+    """Map one parsed batch-metadata sample dict's is_control/control_type/
+    sample_type fields to a role in relic_lca.py's recognized vocabulary.
+    Returns None for an ordinary (non-control) sample -- no sheet entry needed."""
+    sample_type = str(sample.get("sample_type") or "").strip().lower()
+    if sample_type in _BATCHMETA_SAMPLE_TYPE_TO_RELIC_ROLE:
+        return _BATCHMETA_SAMPLE_TYPE_TO_RELIC_ROLE[sample_type]
+    # Defensive fallback for a sample dict that (unlike anything produced by
+    # load_batch_metadata()) lacks a normalized sample_type but does carry the
+    # raw is_control flag -- e.g. a hand-built sample dict from a caller other
+    # than batchmeta.py. is_control=TRUE with no more specific type is treated
+    # as a generic negative control (batchmeta.py's own _infer_sample_type
+    # applies the same "safe default for untyped controls" reasoning).
+    if sample.get("is_control") in (True, "True", "TRUE", "true", "1", 1):
+        return "negative"
+    return None
+
+
+def _synthesize_sample_sheet_from_batch_metadata(
+    samples: List[Dict[str, Any]], outdir: Path,
+) -> Optional[Path]:
+    """Write a read_sample_sheet()-compatible TSV (sample_id, role columns)
+    derived from the batch metadata's own is_control/control_type/sample_type
+    fields, so a separate --sample-sheet file is genuinely optional (as
+    FILLET_MANUAL.md already claims) instead of being the ONLY way to get
+    control-library labelling into RELIC-LCA's blank-fraction machinery.
+
+    Returns None (writes nothing) when no sample has any control designation
+    -- keeps a plain non-control batch's outdir free of a pointless empty file.
+    """
+    rows = []
+    for sample in samples:
+        lib_id = sample.get("library_id")
+        if not lib_id:
+            continue
+        role = _relic_role_for_batch_sample(sample)
+        if role:
+            rows.append((str(lib_id), role))
+    if not rows:
+        return None
+    sheet_path = Path(outdir) / "Metadata" / "batch_sample_roles.auto.tsv"
+    sheet_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(sheet_path, "w", encoding="utf-8") as fh:
+        fh.write("sample_id\trole\n")
+        for lib_id, role in rows:
+            fh.write(f"{lib_id}\t{role}\n")
+    return sheet_path
+
+
 def validate_sample_options(
     samples: List[Dict[str, Any]], outdir: str | Path, use_shared_db: bool,
 ) -> Tuple[List[str], List[str]]:
@@ -378,6 +449,7 @@ def _build_shared_db(
     nodes_path: str | Path,
     blast_db_dir: Optional[str | Path],
     custom_ref_fastas: Optional[List[str | Path]],
+    custom_ref_taxid_map: Optional[str | Path] = None,
     shared_db_prefix: Path,
     threads: int,
     verbose: bool,
@@ -411,7 +483,9 @@ def _build_shared_db(
         _hash_taxid_set, _check_step_marker, _write_step_marker,
         diversify_organelles_per_taxon, resolve_organelle_diversity_targets, _REF_MODES,
         get_dropped_seed_taxids, pull_anchor_seeds_for_dropped,
+        extract_taxids_from_fasta,
     )
+    from .metagenome import _load_taxids_from_file
     import io as _io
     import logging
 
@@ -454,6 +528,7 @@ def _build_shared_db(
         "max_seqs_per_taxon": max_seqs_per_taxon,
         "min_ref_length": min_ref_length,
         "custom_ref_fastas": sorted(str(p) for p in (custom_ref_fastas or [])),
+        "custom_ref_taxid_map": str(custom_ref_taxid_map) if custom_ref_taxid_map else None,
         "blast_db_dir": str(blast_db_dir) if blast_db_dir else None,
         "anchor_pull": anchor_pull,
         "anchor_pull_max_per_seed": anchor_pull_max_per_seed if anchor_pull else None,
@@ -591,6 +666,31 @@ def _build_shared_db(
             n_expanded = len(expanded)
             if verbose:
                 print(f"     After expansion:     {n_expanded:,}", flush=True)
+
+            # H5: exclude taxids already covered by custom refs from NT extraction.
+            # This prevents pulling lower-quality NT copies when a curated version
+            # already exists -- mirrors run_metagenome_pipeline()'s own per-library
+            # path (metagenome.py, "Exclude taxids already covered by custom refs
+            # from NT extraction" comment) exactly, since that path already got
+            # this right and this shared-DB path did not.
+            _excluded_taxids: Set[str] = set()
+            if custom_ref_fastas and blast_db_dir:
+                for _crf in custom_ref_fastas:
+                    try:
+                        _excluded_taxids.update(extract_taxids_from_fasta(Path(_crf)))
+                    except Exception:
+                        pass
+            if custom_ref_taxid_map:
+                _excluded_taxids.update(_load_taxids_from_file(custom_ref_taxid_map))
+            if _excluded_taxids:
+                _n_excl = len(expanded & _excluded_taxids)
+                expanded -= _excluded_taxids
+                n_expanded = len(expanded)
+                if verbose and _n_excl:
+                    print(
+                        f"     Custom-ref dedup: {_n_excl:,} taxid(s) excluded from NT extraction "
+                        f"(already covered by custom reference FASTAs)", flush=True,
+                    )
 
             _effective_cap: Optional[int] = max_seqs_per_taxon  # tracks the cap actually used
             # Accumulates {accession: subtype} across extraction so curation can apply
@@ -736,7 +836,18 @@ def _build_shared_db(
                     if substage_cb:
                         substage_cb("Filtering references (adapter/low-complexity contamination)",
                                     [str(fasta_path)], total=_expected_db_steps)
-                    _qf_stats = filter_reference_sequences(fasta_path, verbose=False)
+                    # cp-IR masking (see filter_reference_sequences's own docstring):
+                    # applied here on the same condition as run_metagenome_pipeline()'s
+                    # legacy flat path (mask_cp_ir=(taxon_kingdoms is not None)) -- this
+                    # shared-DB build is ALSO always a flat/monolithic build (never
+                    # chunked), and taxon_kingdoms is always populated by this point
+                    # (built unconditionally above, just like that path's own
+                    # _taxon_kingdoms_flat), so omitting this left every default
+                    # `fillet batch` run's chloroplast references IR-unmasked.
+                    _qf_stats = filter_reference_sequences(
+                        fasta_path, verbose=False,
+                        mask_cp_ir=(taxon_kingdoms is not None),
+                    )
                     n_nt_seqs = _qf_stats["n_out"]
                     if verbose:
                         print(
@@ -1346,6 +1457,21 @@ def run_pipeline(
         _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
         raise ValueError(f"{len(_stage_errors)} stage-override error(s) — fix before running batch")
 
+    # H9: labelling controls in the batch-metadata sheet (is_control/
+    # control_type/sample_type) previously had ZERO functional connection to
+    # RELIC-LCA's blank-fraction contamination machinery -- only a separate,
+    # optional --sample-sheet file (with a different, unreconciled vocabulary)
+    # fed sample_roles/negative_samples. An explicit --sample-sheet always
+    # wins here (never overridden) -- this only fills the gap when none was
+    # given, matching FILLET_MANUAL.md's claim that metadata-sheet labelling
+    # alone is sufficient.
+    if sample_sheet is None:
+        _auto_sample_sheet = _synthesize_sample_sheet_from_batch_metadata(samples, outdir)
+        if _auto_sample_sheet is not None:
+            sample_sheet = str(_auto_sample_sheet)
+            if verbose:
+                print(f"  Control librar(y/ies) auto-detected from batch metadata → {_auto_sample_sheet}")
+
     # ── Load fossil records (age/site-resolved) ──────────────────────────────
     _fossil_records = read_fossil_table_structured(fossil_table) if fossil_table else []
 
@@ -1611,7 +1737,17 @@ def run_pipeline(
             # missing/stale, it still falls through to "Fall through to re-run
             # screening if cache is stale" below, so widening this tuple cannot
             # cause a "running" sample with genuinely absent cache to be misused.
-            if resume and cur_status in ("screened", "running", "complete"):
+            #
+            # "failed" is included for the same reason: a sample that failed
+            # during Phase 3 (align/classify) AFTER Phase 1 screening completed
+            # fine still has its screening fields intact on disk (set_status()
+            # merges kwargs into the existing record rather than replacing it,
+            # confirmed above/below), but without "failed" here, a --resume run
+            # would silently redo preprocessing + KrakenUniq screening from
+            # scratch for that sample instead of reusing the still-valid cache.
+            # The same file-existence check two lines below is the safety net
+            # if a "failed" record's cache turns out to be genuinely missing.
+            if resume and cur_status in ("screened", "running", "complete", "failed"):
                 # Already screened — reload cached taxids and query path
                 cached_query = progress.get_field(lib_id, "preprocessed_query")
                 cached_taxids_file = progress.get_field(lib_id, "taxids_file")
@@ -1661,6 +1797,24 @@ def run_pipeline(
                         if cached_prep_stats:
                             from .metagenome import print_preprocess_stats
                             print_preprocess_stats(cached_prep_stats, lib_id)
+                    # H8: this is the DOMINANT resume path (a genuinely valid
+                    # on-disk screening cache for cur_status in ("screened",
+                    # "running", "complete", "failed")) -- Phase 1's own unit
+                    # of global work for this sample is done (screening
+                    # genuinely already succeeded), regardless of what
+                    # happens to it later in Phase 3. Without this call,
+                    # LiveBatchDisplay's global_total (= n_samples * 2 in
+                    # shared-DB mode) never gets this sample's Phase-1 slot
+                    # credited, so the footer's global bar stays permanently
+                    # short by 1 unit per resumed sample -- this was the
+                    # dominant real-world cause of H8 (the 3 previously-
+                    # patched call sites only covered rarer fallback/edge
+                    # branches this loop otherwise falls through to). Pass
+                    # the sample's own known weight, exactly like the other
+                    # resume-skip call sites -- this sample was never made
+                    # "active" via sample_starting() in this invocation, so
+                    # _active_weight would otherwise be 0.0 for it.
+                    display.sample_done(lib_id, 0.0, weight=_sample_weights.get(lib_id))
                     continue
                 # Fall through to re-run screening if cache is stale
 
@@ -1675,6 +1829,7 @@ def run_pipeline(
             # immediately.
             if resume and cur_status == "complete":
                 n_complete += 1
+                display.sample_done(lib_id, 0.0, weight=_sample_weights.get(lib_id))
                 if verbose:
                     print(f"  ✓  [{idx}/{n_samples}]  {lib_id}  — already complete")
                 continue
@@ -1804,6 +1959,7 @@ def run_pipeline(
             nodes_path=nodes_path,
             blast_db_dir=blast_db_dir,
             custom_ref_fastas=custom_ref_fastas,
+            custom_ref_taxid_map=custom_ref_taxid_map,
             shared_db_prefix=shared_db_prefix,
             threads=threads,
             verbose=verbose,
@@ -1852,6 +2008,7 @@ def run_pipeline(
 
             if resume and cur_status == "complete":
                 n_complete += 1
+                display.sample_done(lib_id, 0.0, weight=_sample_weights.get(lib_id))
                 if verbose:
                     print(f"  ✓  [{idx}/{n_samples}]  {lib_id}  — already complete")
                 continue
@@ -1859,12 +2016,36 @@ def run_pipeline(
             if cur_status == "failed" and lib_id not in screening_cache:
                 if verbose:
                     print(f"  ✗  [{idx}/{n_samples}]  {lib_id}  — failed in Phase 1, skipping")
+                # H8: this sample's Phase 1 (screening) genuinely failed --
+                # display.sample_failed() was already called for it once,
+                # in THIS invocation's Phase 1 loop (n_failed was
+                # incremented there too, so it is NOT repeated here --
+                # n_complete/n_failed count physical SAMPLES, once each,
+                # not phase-slots). But that only credited Phase 1's global
+                # slot; without resolving Phase 3's slot too, the footer's
+                # global bar is permanently stuck below 100% after ANY
+                # screening failure, resumed or not. weight= since this
+                # sample was never made "active" via sample_starting() in
+                # Phase 3 (we are skipping before that call).
+                display.sample_failed(lib_id, weight=_sample_weights.get(lib_id))
                 continue
 
             screen_data = screening_cache.get(lib_id)
             if screen_data is None:
                 if verbose:
                     print(f"  !  [{idx}/{n_samples}]  {lib_id}  — no screening data, skipping")
+                # H8: defensive sibling of the branch just above -- covers
+                # any sample that reaches Phase 3 with no usable screening
+                # data at all (e.g. Phase 1's own "complete but cache
+                # missing" fallback leaving no screening_cache entry,
+                # should cur_status ever not already be caught by this
+                # loop's own "resume and complete" check above). Nothing
+                # can run for this sample in Phase 3, so it resolves as a
+                # failure, matching the branch above; not counted in
+                # n_complete/n_failed here for the same double-counting
+                # reason given above -- only the display bookkeeping (this
+                # sample's Phase-3 global slot) is genuinely unresolved.
+                display.sample_failed(lib_id, weight=_sample_weights.get(lib_id))
                 continue
 
             preprocessed_query = screen_data["query"]
@@ -2032,6 +2213,7 @@ def run_pipeline(
 
             if resume and progress.status(lib_id) == "complete":
                 n_complete += 1
+                display.sample_done(lib_id, 0.0, weight=_sample_weights.get(lib_id))
                 if verbose:
                     print(f"  ✓  [{idx:>{len(str(n_samples))}}/{n_samples}]  {lib_id}  — already complete")
                 continue
@@ -2188,9 +2370,16 @@ def run_pipeline(
                 _write_batch_stats(stats, outdir, stats_json)
 
     # ── Merged-replicate files (.fltmerge) ───────────────────────────────────
+    # M9: this block used to run independent of merge_at_end (--no-merge),
+    # even though --no-merge's own help text ("Skip merging all SQLite
+    # outputs at the end") reads as covering ALL merging -- and this is the
+    # MORE expensive half (merge_mafs() + a full run_metagenome_pipeline(
+    # from_stage="classify") reclassification pass per replicate group), not
+    # just the final .fltcomp comparison-file join below. Gating it on
+    # merge_at_end too means --no-merge now genuinely skips both.
     merged_groups = get_merged_groups(samples)
     fltmerge_paths: List[str] = []
-    if merged_groups and n_complete > 0:
+    if merge_at_end and merged_groups and n_complete > 0:
         from .align import merge_mafs
         results_by_lib = {r["library_id"]: r for r in results if r.get("status") == "complete"}
         merged_reps_dir = outdir / _DIR_MERGED

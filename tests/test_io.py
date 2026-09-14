@@ -109,3 +109,28 @@ def test_iter_maf_query_ids_ignores_incomplete_block(tmp_path):
 def test_iter_maf_query_ids_empty_file(tmp_path):
     p = _write_maf(tmp_path, "")
     assert list(iter_maf_query_ids(p)) == []
+
+
+def test_iter_last_maf_hits_skips_mismatched_alignment_length_block(tmp_path):
+    """A truncated/corrupted MAF file (e.g. lastal killed mid-write) can leave
+    a block whose two 's' lines both still parse as valid 7-field MAF lines
+    but whose trailing alignment-text fields differ in length. This used to
+    crash the whole generator with an uncaught AssertionError from
+    _pident_from_alignment(); it must instead be skipped like any other
+    malformed block, and later well-formed blocks in the same file must still
+    be yielded."""
+    from fillet.io import iter_last_maf_hits
+
+    content = (
+        "a score=100\n"
+        "s ref1|taxid:9606 100 20 + 1000 ACGTACGTACGTACGTACGT\n"
+        "s r1 0 15 + 20 ACGTACGTACGTACG\n"
+        "\n"
+        "a score=200\n"
+        "s ref2|taxid:9615 0 10 + 100 ACGTACGTAC\n"
+        "s r2 0 10 + 12 ACGTACGTAC\n"
+        "\n"
+    )
+    p = _write_maf(tmp_path, content)
+    hits = list(iter_last_maf_hits(p))
+    assert [h.read_id for h in hits] == ["r2"]

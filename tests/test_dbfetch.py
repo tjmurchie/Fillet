@@ -7,6 +7,7 @@ re-testing the delegated functions themselves.
 """
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -14,10 +15,13 @@ import pytest
 
 from fillet.dbfetch import (
     KrakenBuildTier,
+    ExistingBuildDirectoryError,
     InsufficientDiskSpaceError,
     KrakenBuildMappingFailedError,
+    TaxonomyExtractionError,
     _KRAKEN_BUILD_TIERS,
     _check_build_classified_sequences,
+    _find_existing_kraken_build_artifacts,
     _parse_kraken_build_chunk,
     _print_download_nt_next_steps,
     _run_krakenuniq_build_live,
@@ -27,7 +31,26 @@ from fillet.dbfetch import (
     download_nt,
     download_taxonomy,
     build_kraken_db,
+    build_nt_index_standalone,
 )
+
+
+def _configure_fake_tarfile_extracts_taxonomy_files(mock_tarfile_open, names=("nodes.dmp", "names.dmp")):
+    """Configure a patched ``tarfile.open`` MagicMock so that its
+    ``getmembers()``/``extract()`` pair actually writes real (empty, content
+    doesn't matter for these tests) files to disk -- needed because
+    download_taxonomy() now verifies nodes.dmp/names.dmp genuinely exist
+    after extraction (see TaxonomyExtractionError) rather than trusting the
+    extraction loop unconditionally succeeded."""
+    class _FakeMember:
+        def __init__(self, name):
+            self.name = name
+            self.size = 1
+
+    fake_members = [_FakeMember(n) for n in names]
+    tf = mock_tarfile_open.return_value.__enter__.return_value
+    tf.getmembers.return_value = fake_members
+    tf.extract.side_effect = lambda member, path: (Path(path) / member.name).write_text("x")
 
 
 def _make_fake_build_live(calls, returncode=0, on_call=None):
@@ -238,7 +261,7 @@ class TestDownloadTaxonomy:
 
         with patch("urllib.request.urlretrieve"), \
              patch("tarfile.open") as mock_tarfile_open:
-            mock_tarfile_open.return_value.__enter__.return_value.getmembers.return_value = []
+            _configure_fake_tarfile_extracts_taxonomy_files(mock_tarfile_open)
             result = download_taxonomy(tmp_path, no_date_subdir=False, keep_tarball=True, verbose=False)
         assert result["outdir"] == tmp_path / date.today().isoformat()
 
@@ -248,9 +271,28 @@ class TestDownloadTaxonomy:
 
         with patch("urllib.request.urlretrieve", side_effect=fake_urlretrieve), \
              patch("tarfile.open") as mock_tarfile_open:
-            mock_tarfile_open.return_value.__enter__.return_value.getmembers.return_value = []
+            _configure_fake_tarfile_extracts_taxonomy_files(mock_tarfile_open)
             download_taxonomy(tmp_path, no_date_subdir=True, keep_tarball=True, verbose=False)
         assert (tmp_path / "taxdump.tar.gz").exists()
+
+    def test_raises_when_nodes_or_names_missing_after_extraction(self, tmp_path):
+        """Real gap: the tar-extraction loop never verified nodes.dmp/
+        names.dmp actually landed on disk -- it unconditionally printed
+        "Done." and returned the expected paths regardless. Must now raise
+        TaxonomyExtractionError instead of silently returning paths to
+        nonexistent files, and must leave the tarball in place (regardless
+        of keep_tarball) for inspection."""
+        def fake_urlretrieve(url, tarball_path, reporthook=None):
+            Path(tarball_path).write_bytes(b"fake")
+
+        with patch("urllib.request.urlretrieve", side_effect=fake_urlretrieve), \
+             patch("tarfile.open") as mock_tarfile_open:
+            # Only names.dmp actually gets written -- nodes.dmp is missing.
+            _configure_fake_tarfile_extracts_taxonomy_files(mock_tarfile_open, names=("names.dmp",))
+            with pytest.raises(TaxonomyExtractionError, match="nodes.dmp"):
+                download_taxonomy(tmp_path, no_date_subdir=True, keep_tarball=False, verbose=False)
+        assert (tmp_path / "taxdump.tar.gz").exists(), \
+            "tarball must be preserved for inspection when extraction verification fails"
 
 
 class TestPrintDownloadNtNextSteps:
@@ -271,6 +313,65 @@ class TestPrintDownloadNtNextSteps:
         out = capsys.readouterr().out
         assert "--skip-taxonomy" in out or "update-taxonomy" in out
         assert "--skip-index" in out or "build-nt-index" in out
+
+
+class TestBuildNtIndexStandalone:
+    """build_nt_index_standalone() is the 'fillet build-nt-index' CLI
+    command's implementation (cf07910's live-TUI-progress feature) -- unlike
+    download_nt()/build_kraken_db()/check_blast_db_integrity() (each with
+    extensive dedicated coverage), this thin wrapper around
+    build_nt_accession_index() had zero direct tests."""
+
+    def test_default_output_path_derived_from_blast_db_dir(self, tmp_path):
+        with patch("fillet.dbfetch.build_nt_accession_index") as mock_index:
+            mock_index.return_value = tmp_path / "nt_accession_index.tsv.gz"
+            result = build_nt_index_standalone(tmp_path, verbose=False)
+        args, kwargs = mock_index.call_args
+        assert kwargs["output_path"] == tmp_path / "nt_accession_index.tsv.gz"
+        assert result == tmp_path / "nt_accession_index.tsv.gz"
+
+    def test_custom_output_path_passed_through(self, tmp_path):
+        custom_output = tmp_path / "custom" / "index.tsv.gz"
+        with patch("fillet.dbfetch.build_nt_accession_index") as mock_index:
+            mock_index.return_value = custom_output
+            build_nt_index_standalone(tmp_path, output_path=custom_output, verbose=False)
+        args, kwargs = mock_index.call_args
+        assert kwargs["output_path"] == custom_output
+
+    def test_custom_output_path_as_string_is_converted_to_path(self, tmp_path):
+        """The real caller (``fillet build-nt-index``'s CLI handler) always
+        passes ``args.output`` -- a plain argparse string, never a ``Path``
+        -- so the ``str`` branch of ``Path(output_path) if output_path else
+        ...`` is the one production traffic actually exercises, not the
+        ``Path``-object case above."""
+        custom_output_str = str(tmp_path / "custom" / "index.tsv.gz")
+        with patch("fillet.dbfetch.build_nt_accession_index") as mock_index:
+            mock_index.return_value = Path(custom_output_str)
+            build_nt_index_standalone(tmp_path, output_path=custom_output_str, verbose=False)
+        args, kwargs = mock_index.call_args
+        assert kwargs["output_path"] == Path(custom_output_str)
+        assert isinstance(kwargs["output_path"], Path)
+
+    def test_passes_verbose_and_a_live_display_through(self, tmp_path):
+        with patch("fillet.dbfetch.build_nt_accession_index") as mock_index:
+            mock_index.return_value = tmp_path / "nt_accession_index.tsv.gz"
+            build_nt_index_standalone(tmp_path, verbose=False)
+        args, kwargs = mock_index.call_args
+        assert args[0] == tmp_path
+        assert kwargs["verbose"] is False
+        assert kwargs["display"] is not None
+
+    def test_display_stopped_even_when_build_raises(self, tmp_path):
+        """The LiveBatchDisplay is started before build_nt_accession_index()
+        runs and stopped in a finally block -- a failed build must not leave
+        the footer/scroll-region reservation dangling."""
+        fake_display = MagicMock()
+        with patch("fillet.dbfetch.build_nt_accession_index", side_effect=RuntimeError("boom")), \
+             patch("fillet.dbfetch.LiveBatchDisplay", return_value=fake_display):
+            with pytest.raises(RuntimeError, match="boom"):
+                build_nt_index_standalone(tmp_path, verbose=False)
+        fake_display.start.assert_called_once()
+        fake_display.stop.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -649,9 +750,14 @@ class TestBuildKrakenDb:
              patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
              patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
              patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
+            # force=True: this test pre-populates db_dir with
+            # database0.kdb/database.kdb to simulate the on-disk state right
+            # after a (here, mocked) --build step, which the
+            # existing-build-directory guard added 2026-09-12 would
+            # otherwise (correctly) refuse to build into.
             build_kraken_db(
                 db_dir, "blastdb", "nodes.dmp", "index.tsv.gz",
-                tier="server", verbose=False,
+                tier="server", force=True, verbose=False,
             )
         assert not stale_db0.exists(), "database0.kdb must be removed after --clean"
         assert (db_dir / "database.kdb").exists(), "finalized database.kdb must survive"
@@ -676,6 +782,66 @@ class TestBuildKrakenDb:
                 tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
                 tier="server", verbose=False,
             )
+
+    def test_clean_step_failure_converted_to_runtime_error(self, tmp_path):
+        """The --build step's own failure is deliberately converted to a
+        clean RuntimeError (returncode != 0 check above) -- but the --clean
+        step used a bare subprocess.run(..., check=True) with no equivalent
+        conversion, so its failure raised an uncaught
+        subprocess.CalledProcessError (a raw traceback) instead of a clean
+        ERROR message. Must be wrapped the same way."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        build_calls = []
+
+        def fake_run(cmd, **kw):
+            if "--clean" in cmd:
+                raise subprocess.CalledProcessError(returncode=137, cmd=cmd)
+            return MagicMock(returncode=0)
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
+             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+            with pytest.raises(RuntimeError, match="--clean") as excinfo:
+                build_kraken_db(
+                    tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
+                    tier="hpc", verbose=False,
+                )
+        # Must be a clean RuntimeError, not the raw CalledProcessError itself.
+        assert not isinstance(excinfo.value, subprocess.CalledProcessError)
+
+    def test_n_threads_default_survives_none_cpu_count(self, tmp_path):
+        """os.cpu_count() can return None on some containerized/restricted
+        platforms -- the 80%-of-CPU thread default must not crash with
+        TypeError in that case (`None * 0.8`), matching cli.py's own
+        `(os.cpu_count() or 4)` guard used for this exact same convention."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        build_calls = []
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.os.cpu_count", return_value=None), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
+            build_kraken_db(
+                tmp_path / "db", "blastdb", "nodes.dmp", "index.tsv.gz",
+                tier="hpc", threads=None, verbose=False,
+            )
+        build_cmd = build_calls[0]
+        idx = build_cmd.index("--threads")
+        assert build_cmd[idx + 1] == "4"
 
     def test_raises_if_krakenuniq_build_not_on_path(self, tmp_path):
         fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
@@ -800,6 +966,89 @@ class TestBuildKrakenDb:
                 )
         assert not any("--clean" in c for c in run_calls), \
             "must not clean up (destroy evidence) after a detected mapping failure"
+
+
+class TestExistingBuildDirectoryGuard:
+    """Regression tests for the real gap found 2026-09-12: with
+    auto_name_db_dir's default empty prefix/suffix,
+    generate_kraken_db_name() is fully deterministic from the NT snapshot
+    date alone, but nothing checked whether the resolved db_dir already had
+    a previous build before proceeding -- mkdir(exist_ok=True) would succeed
+    silently, seqid2taxid.map would be reopened "w" (overwriting it), and
+    krakenuniq-build --build would re-run in a directory that may already
+    hold a prior ~20-24h build."""
+
+    def test_find_existing_kraken_build_artifacts_empty_dir(self, tmp_path):
+        assert _find_existing_kraken_build_artifacts(tmp_path) == []
+
+    def test_find_existing_kraken_build_artifacts_detects_database_kdb(self, tmp_path):
+        (tmp_path / "database.kdb").write_bytes(b"x")
+        assert "database.kdb" in _find_existing_kraken_build_artifacts(tmp_path)
+
+    def test_build_kraken_db_refuses_when_db_dir_has_prior_build(self, tmp_path):
+        db_dir = tmp_path / "db"
+        db_dir.mkdir()
+        (db_dir / "database.kdb").write_bytes(b"prior build")
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted") as mock_extract:
+            with pytest.raises(ExistingBuildDirectoryError, match="database.kdb"):
+                build_kraken_db(
+                    db_dir, "blastdb", "nodes.dmp", "index.tsv.gz",
+                    tier="hpc", verbose=False,
+                )
+        mock_extract.assert_not_called()
+
+    def test_build_kraken_db_force_true_proceeds_despite_prior_build(self, tmp_path):
+        db_dir = tmp_path / "db"
+        db_dir.mkdir()
+        (db_dir / "database.kdb").write_bytes(b"prior build")
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        build_calls = []
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.load_nt_accession_index", return_value={"1234": []}), \
+             patch("fillet.dbfetch.load_taxonomy_children", return_value={}), \
+             patch("fillet.dbfetch.build_taxon_kingdom_map_from_nodes", return_value={"1234": "bacteria"}), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted", return_value=(100, {})), \
+             patch("fillet.dbfetch.compute_jellyfish_hash_size", return_value=12345), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.build_kraken_manifest", return_value=MagicMock()), \
+             patch("fillet.dbfetch._run_krakenuniq_build_live", side_effect=_make_fake_build_live(build_calls)), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)):
+            build_kraken_db(
+                db_dir, "blastdb", "nodes.dmp", "index.tsv.gz",
+                tier="hpc", force=True, verbose=False,
+            )
+        assert len(build_calls) == 1
+
+    def test_auto_name_db_dir_refuses_when_generated_dir_already_has_prior_build(self, tmp_path):
+        """The exact real scenario H3 describes: auto_name_db_dir's default
+        empty prefix/suffix makes the generated directory name fully
+        deterministic from the NT snapshot date alone -- a second run
+        against the same snapshot must not silently re-enter (and start
+        overwriting) a directory that already has a build in it."""
+        fake_usage = MagicMock(free=1_000_000 * (1024 ** 3))
+        info_result = MagicMock(returncode=0, stdout="Date: Jul 20, 2026  7:46 PM\n")
+
+        def fake_run(cmd, **kw):
+            return info_result if "-info" in cmd else MagicMock(returncode=0)
+
+        generated_dir = tmp_path / "KrakenUniq-RefKingKeep_NT2026-07-20"
+        generated_dir.mkdir(parents=True)
+        (generated_dir / "seqid2taxid.map").write_text("1234\t9606\n")
+
+        with patch("fillet.dbfetch.shutil.disk_usage", return_value=fake_usage), \
+             patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/krakenuniq-build"), \
+             patch("fillet.dbfetch.extract_sequences_tier_sorted") as mock_extract, \
+             patch("fillet.dbfetch.subprocess.run", side_effect=fake_run):
+            with pytest.raises(ExistingBuildDirectoryError, match="seqid2taxid.map"):
+                build_kraken_db(
+                    tmp_path, "blastdb/2026-07-27", "nodes.dmp", "index.tsv.gz",
+                    tier="hpc", auto_name_db_dir=True, verbose=False,
+                )
+        mock_extract.assert_not_called()
 
 
 class TestCheckBuildClassifiedSequences:

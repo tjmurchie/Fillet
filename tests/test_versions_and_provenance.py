@@ -101,6 +101,17 @@ class TestParseVersionLine:
         from fillet.versions import _parse_version_line
         assert _parse_version_line(None) is None
 
+    def test_v_prefixed_version_glued_to_digits_keeps_leading_digit(self):
+        """Discovered while adding regression coverage for the M15 seqkit
+        fix: seqkit's real output is "seqkit v2.9.0" -- the "v" is glued
+        directly to the digits with no space, so the old regex's leading
+        \\b couldn't fire between "v" and "2" (both are \\w) and silently
+        dropped the leading "2", parsing it as "9.0" instead of "2.9.0".
+        Confirmed via direct repro against the real installed seqkit before
+        fixing."""
+        from fillet.versions import _parse_version_line
+        assert _parse_version_line("seqkit v2.9.0") == "2.9.0"
+
 
 class TestLooksLikeVersion:
     def test_digit_leading_string_is_a_version(self):
@@ -170,6 +181,123 @@ class TestToolVersionFlagFallback:
         monkeypatch.setattr(versions_mod, "_run_version", lambda cmd: "USAGE")
         ver, path = versions_mod._tool_version("mystery_tool")
         assert ver == "USAGE"
+
+
+class TestSeqkitBareVersionSubcommand:
+    """M15 audit finding: _tool_version() tried --version/-version/-v in
+    turn for every tracked tool, but the real installed seqkit (v2.9.0)
+    rejects all three with "unknown flag: --version" -- the actual working
+    invocation is the bare subcommand `seqkit version` (no dash), which was
+    never tried. Confirmed via direct repro against the real installed
+    seqkit before fixing: `seqkit --version`/`-version`/`-v` all print
+    "Error: unknown flag: --version" (or -version/-v) plus a USAGE dump,
+    while `seqkit version` (bare subcommand) prints "seqkit v2.9.0"."""
+
+    def test_seqkit_falls_through_to_bare_version_subcommand(self, monkeypatch):
+        import shutil as _shutil
+        from fillet import versions as versions_mod
+        monkeypatch.setattr(_shutil, "which", lambda name: "/usr/local/bin/seqkit")
+
+        def fake_run(cmd):
+            if cmd[1] in ("--version", "-version", "-v"):
+                return "unknown flag: --version"
+            if cmd[1] == "version":
+                return "seqkit v2.9.0"
+            return None
+        monkeypatch.setattr(versions_mod, "_run_version", fake_run)
+        ver, path = versions_mod._tool_version("seqkit", extra_flags=("version",))
+        assert ver == "2.9.0"
+
+    def test_collect_versions_resolves_seqkit_via_bare_subcommand(self, monkeypatch):
+        import shutil as _shutil
+        from fillet import versions as versions_mod
+        monkeypatch.setattr(
+            _shutil, "which",
+            lambda name: ("/usr/local/bin/seqkit" if name == "seqkit" else None),
+        )
+
+        def fake_run(cmd):
+            if cmd[0] == "seqkit" and cmd[1] == "version":
+                return "seqkit v2.9.0"
+            return "unknown flag: --version"
+        monkeypatch.setattr(versions_mod, "_run_version", fake_run)
+        v = versions_mod.collect_versions()
+        assert v["seqkit"]["version"] == "2.9.0"
+
+    def test_without_the_fix_seqkit_would_report_the_error_string(self, monkeypatch):
+        """Sanity check that the pre-fix flag set (--version/-version/-v
+        only, no bare "version" subcommand) genuinely reproduces the
+        reported garbage-string bug against seqkit's real behavior."""
+        import shutil as _shutil
+        from fillet import versions as versions_mod
+        monkeypatch.setattr(_shutil, "which", lambda name: "/usr/local/bin/seqkit")
+
+        def fake_run(cmd):
+            if cmd[1] in ("--version", "-version", "-v"):
+                return "unknown flag: --version"
+            return "seqkit v2.9.0"  # only reachable via the bare subcommand
+        monkeypatch.setattr(versions_mod, "_run_version", fake_run)
+        ver, path = versions_mod._tool_version("seqkit")  # no extra_flags: pre-fix flag set
+        assert ver == "unknown flag: --version"
+
+
+class TestNcbiNtDateParsing:
+    """H2 companion fix (versions.py scope): collect_versions() previously
+    ran blastdbcmd -info through _run_version, which only returns the FIRST
+    line of output -- but the "Date:" field (the real DB snapshot date) is
+    never on the first line of real blastdbcmd -info output (confirmed
+    against a real production NT BLAST DB: line 1 is "Database: ...", the
+    Date line appears further down after a blank line), so it was silently
+    dropped and only a truncated, unparsed notes string was kept, falling
+    back to file mtime for "version". Confirmed via direct repro against a
+    real production NT BLAST DB (blastdbcmd -info's real multi-line
+    output)."""
+
+    _REAL_INFO_OUTPUT = (
+        "Database: Nucleotide collection (nt)\n"
+        "\t126,516,861 sequences; 3,871,845,567,731 total bases\n"
+        "\n"
+        "Date: Jun 10, 2026  3:01 PM\tLongest sequence: 99,996,439 bases\n"
+        "\n"
+        "BLASTDB Version: 5\n"
+    )
+
+    def test_parse_blastdb_info_date_extracts_and_normalizes_date(self):
+        from fillet.versions import _parse_blastdb_info_date
+        assert _parse_blastdb_info_date(self._REAL_INFO_OUTPUT) == "2026-06-10"
+
+    def test_parse_blastdb_info_date_none_when_missing(self):
+        from fillet.versions import _parse_blastdb_info_date
+        assert _parse_blastdb_info_date("Database: nt\nno date field here\n") is None
+        assert _parse_blastdb_info_date(None) is None
+
+    def test_run_version_would_miss_the_date_line(self):
+        """Demonstrates the root cause: _run_version only returns the first
+        line, which never contains "Date:" in real blastdbcmd -info output."""
+        first_line = self._REAL_INFO_OUTPUT.strip().splitlines()[0]
+        assert "Date:" not in first_line
+
+    def test_collect_versions_uses_parsed_date_for_ncbi_nt_version(self, monkeypatch, tmp_path):
+        from fillet import versions as versions_mod
+        # A stale/irrelevant mtime should NOT win once a real Date: is parsed.
+        nal = tmp_path / "nt.nal"
+        nal.write_text("fake")
+        monkeypatch.setattr(
+            versions_mod, "_run_full_output",
+            lambda cmd, timeout=30: self._REAL_INFO_OUTPUT,
+        )
+        v = versions_mod.collect_versions(blast_db_dir=tmp_path)
+        assert v["ncbi_nt"]["version"] == "2026-06-10"
+        assert "2026-06-10" in v["ncbi_nt"]["notes"]
+
+    def test_collect_versions_falls_back_to_mtime_when_no_date_field(self, monkeypatch, tmp_path):
+        from fillet import versions as versions_mod
+        nal = tmp_path / "nt.nal"
+        nal.write_text("fake")
+        monkeypatch.setattr(versions_mod, "_run_full_output", lambda cmd, timeout=30: None)
+        v = versions_mod.collect_versions(blast_db_dir=tmp_path)
+        # No parseable Date field available: falls back to file mtime, not "unknown".
+        assert v["ncbi_nt"]["version"] != "unknown"
 
 
 class TestVersionsMethodsParagraph:

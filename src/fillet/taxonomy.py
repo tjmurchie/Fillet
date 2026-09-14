@@ -55,7 +55,43 @@ class Taxonomy:
         # synonyms aren't retained on Taxon itself.
         self._sciname_index: Optional[Dict[str, Set[str]]] = None
         self._synonym_index: Dict[str, Set[str]] = {}
+        # old_taxid -> new_taxid remap from NCBI's merged.dmp (see from_ncbi).
+        # Only ever populated by from_ncbi() finding a sibling merged.dmp file;
+        # every other construction path (from_tsv, manual dict, etc.) leaves
+        # this empty, which makes _resolve() a pure no-op for them.
+        self._merged: Dict[str, str] = {}
         self._rebuild_children()
+
+    def _resolve(self, taxid: str) -> str:
+        """Resolve *taxid* to the taxid actually present in self.taxa,
+        following NCBI's merged.dmp old_taxid->new_taxid remap (loaded by
+        from_ncbi(), see there) when *taxid* isn't a direct hit.
+
+        A reference DB's frozen accession->taxid mapping can point at a taxid
+        NCBI has since merged into another one; without this, every taxonomy
+        lookup for that taxid (exists()/name()/rank()/parent()/lineage()/
+        descendants()) would silently fail as if the taxid were simply
+        unknown, even though merged.dmp -- sitting right there on disk from
+        the same taxonomy snapshot -- has the exact remap needed.
+
+        Returns *taxid* unchanged if it's already present in self.taxa, or if
+        no remap chain leads to a taxid that IS present (including when
+        self._merged is empty, e.g. Taxonomy built via from_tsv()/a plain
+        dict rather than from_ncbi()) -- callers still get ordinary "not
+        found" behavior for genuinely unknown/deleted taxids, just not for
+        merged-only ones.
+        """
+        if taxid in self.taxa or not self._merged:
+            return taxid
+        seen = {taxid}
+        cur = taxid
+        while cur in self._merged and cur not in self.taxa:
+            nxt = self._merged[cur]
+            if nxt in seen:  # guard against a corrupt/cyclic merge chain
+                break
+            seen.add(nxt)
+            cur = nxt
+        return cur
 
     def _rebuild_children(self) -> None:
         for t in self.taxa.values():
@@ -78,6 +114,19 @@ class Taxonomy:
         into Taxon.name, which stays scientific-name-only) so name_to_taxid()
         can match on them too. Defaults to False -- zero behavior/memory
         change for every existing caller that doesn't need name-based lookup.
+
+        Also opportunistically loads ``merged.dmp`` if it sits alongside
+        *nodes* (i.e. ``Path(nodes).parent / "merged.dmp"``) -- exactly where
+        :func:`fillet.dbfetch.download_taxonomy` extracts it, next to
+        nodes.dmp/names.dmp, from the same taxdump.tar.gz snapshot. When
+        present, its old_taxid->new_taxid remap is consulted as a fallback by
+        exists()/name()/rank()/parent()/lineage()/descendants() (see
+        _resolve()) whenever a taxid doesn't resolve directly -- so a
+        reference DB's frozen accession->taxid mapping using an
+        since-merged-away taxid still resolves correctly after a taxonomy
+        refresh, instead of being rejected as unknown. Silently skipped if
+        merged.dmp isn't present (e.g. curated/partial taxonomy directories);
+        this is a pure fallback, never required.
         """
         taxa: Dict[str, Taxon] = {}
         with open(nodes, "r", encoding="utf-8", errors="replace") as fh:
@@ -98,8 +147,20 @@ class Taxonomy:
                     taxa[taxid].name = name
                 elif load_synonyms and name_class in _SYNONYM_NAME_CLASSES and taxid in taxa:
                     synonyms.setdefault(name.lower(), set()).add(taxid)
+        merged: Dict[str, str] = {}
+        merged_path = Path(nodes).parent / "merged.dmp"
+        if merged_path.is_file():
+            with open(merged_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = [p.strip() for p in line.split("|")]
+                    if len(parts) < 2:
+                        continue
+                    old_taxid, new_taxid = parts[0], parts[1]
+                    if old_taxid and new_taxid:
+                        merged[old_taxid] = new_taxid
         tax = cls(taxa, root_taxid=root_taxid)
         tax._synonym_index = synonyms
+        tax._merged = merged
         return tax
 
     @classmethod
@@ -157,26 +218,28 @@ class Taxonomy:
             self._sciname_index = None
 
     def exists(self, taxid: str | int | None) -> bool:
-        return str(taxid) in self.taxa if taxid is not None else False
+        if taxid is None:
+            return False
+        return self._resolve(str(taxid)) in self.taxa
 
     def name(self, taxid: str | int | None) -> str:
         if taxid is None:
             return "unclassified"
-        t = self.taxa.get(str(taxid))
+        t = self.taxa.get(self._resolve(str(taxid)))
         return t.name if t else str(taxid)
 
     def rank(self, taxid: str | int | None) -> str:
-        t = self.taxa.get(str(taxid)) if taxid is not None else None
+        t = self.taxa.get(self._resolve(str(taxid))) if taxid is not None else None
         return t.rank if t else "no rank"
 
     def parent(self, taxid: str | int) -> str:
-        t = self.taxa.get(str(taxid))
+        t = self.taxa.get(self._resolve(str(taxid)))
         return t.parent if t else self.root_taxid
 
     def lineage(self, taxid: str | int | None) -> List[str]:
         if taxid is None:
             return []
-        taxid = str(taxid)
+        taxid = self._resolve(str(taxid))
         if taxid in self._lineage_cache:
             return self._lineage_cache[taxid]
         if taxid not in self.taxa:
@@ -224,10 +287,10 @@ class Taxonomy:
         return last
 
     def is_descendant(self, child: str | int, ancestor: str | int) -> bool:
-        return str(ancestor) in self.lineage(str(child))
+        return self._resolve(str(ancestor)) in self.lineage(str(child))
 
     def descendants(self, taxid: str | int) -> Iterator[str]:
-        taxid = str(taxid)
+        taxid = self._resolve(str(taxid))
         yield taxid
         for child in self.taxa.get(taxid, Taxon(taxid, taxid)).children:
             yield from self.descendants(child)

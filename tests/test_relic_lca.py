@@ -3396,6 +3396,86 @@ def test_min_composite_authenticity_respects_min_reads_flag():
     assert "9" in taxids, "Low-read taxon should not be removed by composite filter (exempt due to min_reads)"
 
 
+def test_min_composite_authenticity_exempts_pure_ancestor_passthrough_rows():
+    """Pure ancestor/LCA-passthrough rows (direct_hard_reads==0, evidence_reads==0) must be
+    exempt from the min_composite_authenticity hard filter, even though their
+    cumulative_hard_reads clears min_reads_flag (they aggregate every descendant read).
+
+    Such rows never record their own direct coverage (best_reference_breadth,
+    mean_windows_per_ref, stack_excess_score, max_per_ref_ses all stay at their
+    zero/absent defaults), so _composite_authenticity() mathematically floors at
+    ~0.31-0.50 for them regardless of how strong the real (descendant) evidence is.
+    Without an evidence_reads>0 guard -- matching the sibling stacking filters
+    (min_mean_windows_per_ref/max_per_ref_ses_filter, windows_rank_promote_threshold,
+    stack_exclusion_robustness), which all already skip evidence_reads==0 rows --
+    every such ancestor row would be silently deleted by this filter."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # 10 reads directly assigned to species Bison bison (taxid 9), spread evenly across a
+    # 500bp reference (full breadth, uniform 50bp-bin depth) so the species row itself scores
+    # a high composite_authenticity (~0.70) and survives the filter on its own merits. Its
+    # ancestors (genus Bison=8, family Bovidae=7, ...) only ever appear via cumulative
+    # propagation -- pure pass-through rows with direct_hard_reads=0 and evidence_reads=0,
+    # whose composite_authenticity floors at ~0.346 (0.31 + 0.04*post_ok with damage=0).
+    reads = [
+        ReadAssignment(f"s{i}", "s1", "9", "Bison bison", "species", 0.9, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=i * 50, best_send=i * 50 + 49, best_slen=500)
+        for i in range(10)
+    ]
+    # Threshold sits above the evidence-free ancestor floor (~0.346) but well below the
+    # species row's own real composite score (~0.696).
+    cfg = {"summary": {"min_composite_authenticity": 0.40}}
+    rows = summarize_assignments(tax, reads, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    genus_row = next((r for r in rows if r.taxid == "8" and r.sample_id == "s1"), None)
+    assert "9" in taxids, "Species row (real coverage, high composite) should survive the filter"
+    assert "8" in taxids, (
+        "Pure ancestor pass-through row (genus Bison, evidence_reads=0) should be exempt "
+        "from min_composite_authenticity despite its low floored composite score"
+    )
+    assert genus_row is not None
+    assert genus_row.direct_hard_reads == 0
+    assert genus_row.evidence_reads == 0
+    assert genus_row.cumulative_hard_reads == 10
+    assert genus_row.composite_authenticity < 0.40, (
+        "Sanity check: genus row's composite score really is below threshold -- the row "
+        "must survive because it is exempt, not because it happens to score high enough"
+    )
+
+
+def test_min_composite_authenticity_still_applies_to_direct_reads_missing_coordinates():
+    """The ancestor-row exemption above is keyed on evidence_reads == 0, but a REAL direct
+    detection (direct_hard_reads > 0, i.e. not an LCA-ancestor passthrough) can also have
+    evidence_reads == 0 if none of its hits carry usable subject coordinates (no
+    best_subject_id/best_sstart/best_send) -- evidence_reads is derived purely from those
+    coordinates, independently of direct_hard_reads. Such a row must NOT get the same free
+    pass as a genuine ancestor row: it is real (possibly low-quality) evidence, not tree
+    structure, and its floored composite score (no coverage/breadth/SES signal available)
+    must still be checked against min_composite_authenticity like any other direct call."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # 10 reads assigned directly to species Bison bison (taxid 9) with NO best_subject_id/
+    # best_sstart/best_send -- has_coords is False for every read, so evidence_reads floors
+    # at 0 for taxid 9 even though direct_hard_reads == 10 (a real, non-ancestor detection).
+    reads = [
+        ReadAssignment(f"s{i}", "s1", "9", "Bison bison", "species", 0.9, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison bison", 100, 99, 1.0)
+        for i in range(10)
+    ]
+    cfg = {"summary": {"min_composite_authenticity": 0.40, "min_direct_reads_for_output": 1}}
+    log: dict = {}
+    rows = summarize_assignments(tax, reads, config=cfg, filter_removal_log=log)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    species_row_removed = ("s1", "9") in log
+    assert species_row_removed, (
+        "A direct detection lacking subject coordinates (evidence_reads==0, but "
+        "direct_hard_reads>0) must still be subject to min_composite_authenticity -- it is "
+        "not a pure ancestor/LCA-passthrough row and must not silently reuse that exemption"
+    )
+    assert "9" not in taxids
+
+
 def test_effective_ref_length_sums_accession_lengths():
     """effective_ref_length accumulates slen from all references."""
     from fillet.relic_lca import ReadAssignment, summarize_assignments
@@ -4986,6 +5066,85 @@ def test_summarize_authenticity_tier2():
                                  config={"summary": {"min_direct_reads_for_output": 1}})
     row = next(r for r in rows if r.taxid == "9")
     assert row.authenticity_tier == 2
+
+
+def test_authenticity_tier_blocked_from_tier1_by_stacking_warning():
+    """A stacking FP (all reads piled on one locus, stack_concentration >= max_top_locus,
+    i.e. the same signature that sets stacked_locus_warning in row.flags) must not reach
+    authenticity_tier 1 -- the GUI's highest-confidence badge -- even when it has enough
+    independent evidence lines (damage, breadth, posterior, pal_support) to have qualified
+    for Tier 1 under the raw evidence-line count alone. The fix reuses stacked_locus_warning/
+    high_ses_warning already computed earlier in this same function (into row.flags) rather
+    than recomputing stack_concentration/stack_excess_score/mean_windows_per_ref logic here,
+    so the two independent FP-detection signals (evidence-line tiering vs. stacking flags)
+    agree instead of contradicting each other."""
+    tax = _make_syn_taxonomy()
+    # 5 reads, all at the identical position on the same reference → stack_concentration=1.0
+    # (>= default max_top_locus_fraction=0.80) and cumulative_hard_reads=5 (>= min_reads_flag=3)
+    # → stacked_locus_warning fires. damage=0.10 (>=_dmg_tier1=0.05), breadth=50/1000=0.05
+    # (>=_min_breadth=0.05), posterior=1.0 (>=_min_posterior=0.75), plus pal_support via the
+    # palynology_taxa match below → n=4 evidence lines, which under the OLD logic alone
+    # (n>=4 and damage>=_dmg_tier1) reaches Tier 1.
+    reads = [
+        _ra(f"r{i}", "9", "Bison bison", damage_score=0.10,
+            subject_id="REF_A", sstart=1, send=50, slen=1000)
+        for i in range(5)
+    ]
+    rows = summarize_assignments(
+        tax, reads,
+        config={"summary": {"min_direct_reads_for_output": 1}},
+        palynology_taxa={"Bison bison"},
+    )
+    row = next(r for r in rows if r.taxid == "9")
+    # Sanity checks: this really is the stacking-FP scenario the fix targets.
+    assert row.stack_concentration >= 0.80
+    assert "stacked_locus_warning" in row.flags
+    assert row.n_support_lines >= 4
+    assert row.mean_damage_score >= 0.05
+    assert row.authenticity_tier != 1, (
+        "Stacking-flagged row must not reach Tier 1 (GUI's highest-confidence badge) "
+        "even though it has enough evidence lines to otherwise qualify"
+    )
+    assert row.authenticity_tier == 2
+
+
+def test_authenticity_tier1_reachable_at_exact_evidence_and_damage_boundary():
+    """Positive-path counterpart to test_authenticity_tier_blocked_from_tier1_by_stacking_warning:
+    a genuinely spread (non-stacked) taxon sitting EXACTLY at the n>=4 / damage>=_dmg_tier1 /
+    breadth>=_min_breadth boundaries (not comfortably above them) must still reach Tier 1. This
+    guards against the has_stacking_warning gate (or an off-by-one in any of the >= comparisons)
+    being accidentally tightened into a > comparison, or the evidence-line count being computed
+    one line short/long -- neither of which the "blocked from Tier 1" test alone can catch, since
+    it only exercises the case where Tier 1 must NOT be reached."""
+    tax = _make_syn_taxonomy()
+    # 5 reads spread across 5 distinct 500bp-apart, non-overlapping 50bp windows on ONE
+    # reference (slen=5000) -> best_reference_breadth = 250/5000 = 0.05 exactly (== _min_breadth),
+    # mean_windows_per_ref = 5.0 (>= 3, so high_ses_warning's low-windows clause never fires),
+    # stack_concentration = 1/5 = 0.2 (well under max_top_locus_fraction=0.80, so
+    # stacked_locus_warning never fires) and stack_excess_score = (1*5000)/(5*50) = 20.0 (well
+    # under the 2000 high_ses_warning threshold) -- i.e. genuinely not a stacking FP.
+    reads = [
+        _ra(f"r{i}", "9", "Bison bison", damage_score=0.05,
+            subject_id="REF_A", sstart=i * 500 + 1, send=i * 500 + 50, slen=5000)
+        for i in range(5)
+    ]
+    rows = summarize_assignments(
+        tax, reads,
+        config={"summary": {"min_direct_reads_for_output": 1}},
+        palynology_taxa={"Bison bison"},
+    )
+    row = next(r for r in rows if r.taxid == "9")
+    # Sanity checks: this really sits at the boundary, not comfortably inside it, and really
+    # is not the stacking-FP scenario the sibling test targets.
+    assert row.n_support_lines == 4
+    assert row.mean_damage_score == pytest.approx(0.05)
+    assert row.best_reference_breadth == pytest.approx(0.05)
+    assert "stacked_locus_warning" not in row.flags
+    assert "high_ses_warning" not in row.flags
+    assert row.authenticity_tier == 1, (
+        "A genuinely spread, non-stacked taxon sitting exactly at the n>=4/damage>=_dmg_tier1 "
+        "boundary must still reach Tier 1 -- the >= comparisons must remain inclusive"
+    )
 
 
 # ---------------------------------------------------------------------------

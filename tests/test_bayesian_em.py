@@ -111,6 +111,38 @@ def test_emit_unaligned_supported_for_both_em_iterations_branches():
         assert seqs == {}, f"sequences must be consumed (em_iterations={em_iterations})"
 
 
+def test_classify_groups_with_em_normalizes_list_shaped_sequences():
+    """Regression guard (M2): cmd_classify's --query-fasta loads sequences via
+    read_fasta_records_multi(), which always returns the collision-safe
+    ``{read_id: [seq, ...]}`` shape. Before adopting
+    _normalize_sequence_pool()/_pop_next_sequence() (matching the base
+    RelicLCAClassifier), a list value here was bound directly to
+    ``sequence`` -- read_sequence ended up holding the raw list instead of
+    the nucleotide string, and read_len=len(sequence) silently returned the
+    LIST length (1) instead of the true sequence length."""
+    tax = _make_taxonomy()
+    clf = _make_classifier(tax)
+    true_seq = "ACGTACGTAC"  # length 10
+    sequences = {"r1": [true_seq]}  # collision-safe list shape
+
+    for em_iterations in (0, 1):
+        seqs = dict(sequences)
+        result = clf.classify_groups_with_em(
+            [("r1", [_hit("9", 120)])], "s1",
+            sequences=seqs, em_iterations=em_iterations,
+        )
+        assert len(result) == 1
+        a = result[0]
+        assert a.read_sequence == true_seq, (
+            f"read_sequence must be the string itself, not a list "
+            f"(em_iterations={em_iterations}); got {a.read_sequence!r}"
+        )
+        assert a.read_len == len(true_seq), (
+            f"read_len must be the true nucleotide length, not the list "
+            f"length (em_iterations={em_iterations}); got {a.read_len!r}"
+        )
+
+
 # ---------------------------------------------------------------------------
 # 2. Dirichlet shrinkage suppresses a low-count spurious taxon
 # ---------------------------------------------------------------------------
@@ -252,6 +284,38 @@ def test_damage_log_lr_zero_without_alignment_strings():
     assert llr == 0.0
 
 
+def test_damage_log_lr_uses_most_specific_ancestor_rate():
+    """Regression guard (M3): with BOTH the species (9) and its family (7,
+    Bovidae) present in the rate map at different rates, the species' own
+    (most specific) rate must win, not the broader family rate. Taxonomy
+    .ancestors() returns root-first order (['1',...,'7','8','9'] for taxid 9),
+    so a naive un-reversed walk finds '7' before '9' and would use the
+    family's rate instead -- matching relic_lca.py's already-fixed
+    _taxon_damage_log_lr and its test_uses_most_specific_ancestor_rate."""
+    tax = _make_taxonomy()
+    clf = _make_classifier(tax, damage_weight=0.3)
+    h = _make_damaged_hit("9", ct_fraction=0.8)
+    anc_map = {"9": tax.ancestors("9", include_self=True)}
+
+    clf._current_damage_rates = {("s1", "9"): 0.9, ("s1", "7"): 0.05}
+    clf._current_sample_id = "s1"
+    llr_species_rate = clf._damage_log_lr(h, anc_map)
+
+    clf._current_damage_rates = {("s1", "9"): 0.05, ("s1", "7"): 0.9}
+    llr_if_family_rate_used = clf._damage_log_lr(h, anc_map)
+
+    clf._current_damage_rates = None
+    clf._current_sample_id = ""
+
+    # These must differ (0.9 vs 0.05 as the effective rate) -- if the walk
+    # direction were wrong, both configurations would collapse onto whichever
+    # rate belongs to whichever ancestor is found first via the WRONG order,
+    # making the two calls above return the SAME value regardless of which
+    # taxid holds which rate.
+    assert llr_species_rate != pytest.approx(llr_if_family_rate_used)
+    assert llr_species_rate > llr_if_family_rate_used
+
+
 def test_damage_weight_zero_unchanged():
     """With damage_weight=0, results must match a second run with same settings."""
     tax = _make_taxonomy()
@@ -270,9 +334,9 @@ def test_damage_weight_zero_unchanged():
 # 4. estimate_taxon_damage_rates
 # ---------------------------------------------------------------------------
 
-def _make_assignment(taxid, posterior, ct_5p, sample_id="s1"):
+def _make_assignment(taxid, posterior, ct_5p, sample_id="s1", read_id="r", computable=True):
     return ReadAssignment(
-        read_id="r",
+        read_id=read_id,
         sample_id=sample_id,
         assigned_taxid=taxid,
         assigned_name="X",
@@ -290,6 +354,7 @@ def _make_assignment(taxid, posterior, ct_5p, sample_id="s1"):
         best_qcov=1.0,
         damage_ct_5p=ct_5p,
         damage_score=ct_5p,
+        damage_computable=computable,
     )
 
 
@@ -324,6 +389,33 @@ def test_estimate_damage_rates_low_posterior_excluded():
         _make_assignment("9", 0.30, 0.90),  # low posterior — must not count
         _make_assignment("9", 0.25, 0.80),
         _make_assignment("9", 0.10, 0.70),
+    ]
+    rates = estimate_taxon_damage_rates(assignments, "s1", min_reads=5)
+    assert ("s1", "9") not in rates
+
+
+def test_estimate_damage_rates_unbiased_includes_zero_damage_reads():
+    """Regression guard (L1): excluding damage_computable zero-damage reads from
+    both the qualifying count and the mean biases the rate estimate upward. 1
+    read at ct5p=0.7 + 9 reads at ct5p=0.0, all damage_computable=True (the
+    default) -> the mean must be 0.07, not 0.7 (which is what the old code
+    produced by silently dropping every ct5p==0.0 read from BOTH the count and
+    the sum via the `a.damage_ct_5p <= 0.0` exclusion)."""
+    assignments = [_make_assignment("9", 0.90, 0.7, read_id="r1")] + [
+        _make_assignment("9", 0.90, 0.0, read_id=f"r{i}") for i in range(2, 11)
+    ]
+    rates = estimate_taxon_damage_rates(assignments, "s1", min_reads=5)
+    assert ("s1", "9") in rates
+    assert rates[("s1", "9")] == pytest.approx(0.07, abs=0.005)
+
+
+def test_estimate_damage_rates_excludes_non_computable_reads():
+    """damage_computable=False reads must never contribute, even with a
+    positive damage_ct_5p value (e.g. a stale/bogus value from an upstream
+    bug) -- only qseq/sseq-derived, genuinely computable reads may count."""
+    assignments = [
+        _make_assignment("9", 0.95, 0.20, read_id=f"r{i}", computable=False)
+        for i in range(5)
     ]
     rates = estimate_taxon_damage_rates(assignments, "s1", min_reads=5)
     assert ("s1", "9") not in rates

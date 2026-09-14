@@ -270,6 +270,27 @@ class TestBatchmetaNewColumns:
         s = self._load_row(tmp_path, is_control="FALSE", control_type="", library_id="L1")
         assert s["sample_type"] == "sample"
 
+    @pytest.mark.parametrize("control_type,expected_sample_type", [
+        ("field_negative", "field_blank"),
+        ("lab_negative_extraction", "extraction_blank"),
+        ("lab_negative_library", "library_blank"),
+        ("lab_negative_indexing", "library_blank"),
+        ("lab_negative_pcr", "library_blank"),
+        ("field_positive", "positive_ctrl"),
+        ("lab_positive", "positive_ctrl"),
+    ])
+    def test_sample_type_inferred_for_all_documented_control_types(
+        self, tmp_path, control_type, expected_sample_type
+    ):
+        """All 7 CONTROL_TYPES values must map to their correct sample_type --
+        previously lab_negative_indexing, lab_negative_pcr, and field_positive
+        fell through to the generic is_control=TRUE default of
+        'extraction_blank', silently turning a positive-spike control
+        (field_positive) into a negative blank."""
+        s = self._load_row(tmp_path, is_control="TRUE",
+                           control_type=control_type, library_id="L1")
+        assert s["sample_type"] == expected_sample_type
+
     def test_get_merged_groups_groups_by_name(self, tmp_path):
         import csv
         rows = [
@@ -552,6 +573,150 @@ class TestSampleRegionalTaxaOverride:
 
         assert p1 == p2
         assert p1 is not None
+
+
+class TestSynthesizeSampleSheetFromBatchMetadata:
+    """H9: batch.py previously made zero functional use of is_control/
+    control_type/sample_type from parsed batch metadata -- the ONLY thing
+    that actually fed relic_lca.py's blank-fraction contamination machinery
+    (sample_roles/negative_samples) was a separate, optional --sample-sheet
+    CLI flag with a DIFFERENT vocabulary, making FILLET_MANUAL.md's claim
+    ("labelling controls in the metadata sheet is sufficient") false whenever
+    --sample-sheet was omitted. Fix: synthesize a sample_roles-equivalent
+    sheet from the parsed batch metadata's already-normalized `sample_type`
+    field (batchmeta.py's own _CONTROL_TYPE_TO_SAMPLE_TYPE/_infer_sample_type)
+    and reconcile it with relic_lca.py's FIXED recognized literal vocabulary
+    ({"negative", "neg", "blank", "control_negative", "extraction_blank",
+    "library_blank"})."""
+
+    # ── Unit tests: the vocabulary-reconciliation helper ─────────────────────
+
+    def test_extraction_blank_maps_to_itself(self):
+        from fillet.batch import _relic_role_for_batch_sample
+        assert _relic_role_for_batch_sample({"sample_type": "extraction_blank"}) == "extraction_blank"
+
+    def test_library_blank_maps_to_itself(self):
+        from fillet.batch import _relic_role_for_batch_sample
+        assert _relic_role_for_batch_sample({"sample_type": "library_blank"}) == "library_blank"
+
+    def test_field_blank_maps_to_negative_synonym(self):
+        """relic_lca.py has no literal 'field_blank' in its recognized set --
+        must map to the closest recognized synonym instead of being dropped."""
+        from fillet.batch import _relic_role_for_batch_sample
+        assert _relic_role_for_batch_sample({"sample_type": "field_blank"}) == "negative"
+
+    def test_positive_ctrl_is_not_mapped_into_the_negative_recognized_set(self):
+        """A positive control must NEVER be treated as a blank/negative --
+        doing so would corrupt blank_fraction for every co-batched sample."""
+        from fillet.batch import _relic_role_for_batch_sample
+        role = _relic_role_for_batch_sample({"sample_type": "positive_ctrl"})
+        assert role is not None
+        recognized_negative = {"negative", "neg", "blank", "control_negative", "extraction_blank", "library_blank"}
+        assert role.lower() not in recognized_negative
+
+    def test_ordinary_sample_types_return_none(self):
+        from fillet.batch import _relic_role_for_batch_sample
+        for st in ["sample", "bone", "coprolite", "sediment", ""]:
+            assert _relic_role_for_batch_sample({"sample_type": st}) is None
+
+    def test_fallback_to_raw_is_control_when_sample_type_absent(self):
+        from fillet.batch import _relic_role_for_batch_sample
+        assert _relic_role_for_batch_sample({"is_control": True}) == "negative"
+        assert _relic_role_for_batch_sample({}) is None
+
+    # ── Unit tests: the sheet-writer ─────────────────────────────────────────
+
+    def test_writes_tsv_rows_only_for_control_samples(self, tmp_path):
+        from fillet.batch import _synthesize_sample_sheet_from_batch_metadata
+
+        samples = [
+            {"library_id": "lib1", "sample_type": "sample"},
+            {"library_id": "blank1", "sample_type": "extraction_blank"},
+            {"library_id": "blank2", "sample_type": "library_blank"},
+        ]
+        path = _synthesize_sample_sheet_from_batch_metadata(samples, tmp_path)
+        assert path is not None
+        content = path.read_text()
+        assert "blank1\textraction_blank" in content
+        assert "blank2\tlibrary_blank" in content
+        assert "lib1" not in content
+
+    def test_returns_none_when_no_sample_has_a_control_designation(self, tmp_path):
+        from fillet.batch import _synthesize_sample_sheet_from_batch_metadata
+
+        samples = [{"library_id": "lib1", "sample_type": "sample"}]
+        assert _synthesize_sample_sheet_from_batch_metadata(samples, tmp_path) is None
+
+    def test_synthesized_sheet_round_trips_to_relics_recognized_vocabulary(self, tmp_path):
+        """End-to-end vocab check: read the synthesized file back through the
+        EXACT functions cmd_classify itself uses (io.read_sample_sheet +
+        cli._sample_roles) and confirm the resulting role strings are ones
+        relic_lca.py's own negative_samples check actually recognizes."""
+        from fillet.batch import _synthesize_sample_sheet_from_batch_metadata
+        from fillet.io import read_sample_sheet
+        from fillet.cli import _sample_roles
+
+        samples = [
+            {"library_id": "extract_blank_1", "sample_type": "extraction_blank"},
+            {"library_id": "lib_blank_1", "sample_type": "library_blank"},
+            {"library_id": "field_blank_1", "sample_type": "field_blank"},
+            {"library_id": "pos_ctrl_1", "sample_type": "positive_ctrl"},
+            {"library_id": "real_sample_1", "sample_type": "bone"},
+        ]
+        path = _synthesize_sample_sheet_from_batch_metadata(samples, tmp_path)
+        roles = _sample_roles(read_sample_sheet(str(path)))
+
+        recognized_negative = {"negative", "neg", "blank", "control_negative", "extraction_blank", "library_blank"}
+        assert roles["extract_blank_1"].lower() in recognized_negative
+        assert roles["lib_blank_1"].lower() in recognized_negative
+        assert roles["field_blank_1"].lower() in recognized_negative
+        assert roles["pos_ctrl_1"].lower() not in recognized_negative
+        assert "real_sample_1" not in roles
+
+    # ── Integration tests: run_pipeline() actually wires this in ────────────
+
+    def _run_until_batchstats(self, tmp_path, samples, **kwargs):
+        """Drive run_pipeline() just far enough to observe whether the
+        synthesis step fired, using BatchStats(...) (unconditionally
+        constructed right after the injection point, before any real
+        pipeline/screening/DB-build work) as a deterministic stopping point."""
+        import fillet.batch as batch_mod
+
+        with patch.object(batch_mod, "BatchStats", side_effect=RuntimeError("REACHED_BATCHSTATS")):
+            with pytest.raises(RuntimeError, match="REACHED_BATCHSTATS"):
+                batch_mod.run_pipeline(
+                    samples,
+                    outdir=str(tmp_path / "out"),
+                    nodes_path=str(tmp_path / "nodes.dmp"),
+                    **kwargs,
+                )
+
+    def test_run_pipeline_synthesizes_sheet_when_none_given_and_controls_present(self, tmp_path):
+        samples = [
+            {"library_id": "lib1", "r1_path": "r1.fastq.gz", "sample_type": "sample"},
+            {"library_id": "blank1", "r1_path": "r2.fastq.gz", "sample_type": "extraction_blank"},
+        ]
+        self._run_until_batchstats(tmp_path, samples)
+        auto_sheet = tmp_path / "out" / "Metadata" / "batch_sample_roles.auto.tsv"
+        assert auto_sheet.exists()
+        content = auto_sheet.read_text()
+        assert "blank1\textraction_blank" in content
+        assert "lib1" not in content
+
+    def test_run_pipeline_does_not_synthesize_when_sample_sheet_explicitly_given(self, tmp_path):
+        samples = [{"library_id": "blank1", "r1_path": "r1.fastq.gz", "sample_type": "extraction_blank"}]
+        explicit = tmp_path / "explicit_sheet.tsv"
+        explicit.write_text("sample_id\trole\nblank1\tnegative\n")
+
+        self._run_until_batchstats(tmp_path, samples, sample_sheet=str(explicit))
+        auto_sheet = tmp_path / "out" / "Metadata" / "batch_sample_roles.auto.tsv"
+        assert not auto_sheet.exists(), "an explicit --sample-sheet must never be overridden by auto-synthesis"
+
+    def test_run_pipeline_no_synthesis_when_metadata_has_no_controls(self, tmp_path):
+        samples = [{"library_id": "lib1", "r1_path": "r1.fastq.gz", "sample_type": "bone"}]
+        self._run_until_batchstats(tmp_path, samples)
+        auto_sheet = tmp_path / "out" / "Metadata" / "batch_sample_roles.auto.tsv"
+        assert not auto_sheet.exists()
 
 
 class TestValidateSampleOptions:
@@ -1299,6 +1464,57 @@ class TestCLISkipBuildIfExists:
         assert paired_count == set_phase_count, (
             f"{set_phase_count - paired_count} of {set_phase_count} set_phase() call sites "
             "have no adjacent tracker.start_step(...) call"
+        )
+
+
+class TestNoMergeAlsoSkipsFltmergeBlock:
+    """M9: --no-merge (merge_at_end=False) previously only gated the final
+    batch-level .fltcomp comparison-file step; the separate, MORE expensive
+    merged-replicate (.fltmerge) reclassification block (merge_mafs() + a
+    full run_metagenome_pipeline(from_stage="classify") pass per replicate
+    group) was gated only by `if merged_groups and n_complete > 0`,
+    independent of merge_at_end -- so --no-merge did not skip the expensive
+    part its own help text ("Skip merging all SQLite outputs at the end")
+    implies it does. Static source check, same reasoning as this file's
+    pre-existing test_merged_replicate_fltmerge_path_uses_an_imported_name
+    (TestCLISkipBuildIfExists, just above): mocking the full per-sample
+    pipeline plus a completed 2+-sample merged_sample group to drive this
+    one gate condition at runtime is disproportionate to what's a boolean-
+    gating bug."""
+
+    def test_fltmerge_block_gate_includes_merge_at_end(self):
+        import ast
+        import inspect
+        import fillet.batch as batch_mod
+
+        source = inspect.getsource(batch_mod.run_pipeline)
+        tree = ast.parse(source)
+        func_def = tree.body[0]
+        assert isinstance(func_def, ast.FunctionDef)
+
+        found_assign = False
+        gate_if = None
+        for stmt in func_def.body:
+            if found_assign and isinstance(stmt, ast.If):
+                gate_if = stmt
+                break
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == "merged_groups"
+            ):
+                found_assign = True
+        assert gate_if is not None, (
+            "could not locate the merged_groups gate `if` statement right after "
+            "`merged_groups = get_merged_groups(samples)` -- the .fltmerge block "
+            "may have moved/changed shape"
+        )
+        gate_names = {n.id for n in ast.walk(gate_if.test) if isinstance(n, ast.Name)}
+        assert "merge_at_end" in gate_names, (
+            f"merged-replicate (.fltmerge) block's gate condition does not "
+            f"reference merge_at_end -- --no-merge would not skip it; "
+            f"gate names found: {gate_names}"
         )
 
 
@@ -2106,6 +2322,127 @@ class TestBuildSharedDbAnchorPull:
             )
         mock_dropped.assert_not_called()
         mock_pull.assert_not_called()
+
+
+class TestBuildSharedDbExcludesCustomRefTaxids:
+    """H5: the default `fillet batch` shared-DB build path never excluded
+    custom-ref-covered taxids from NT extraction -- metagenome.py's
+    per-library path (run_metagenome_pipeline) already does this correctly
+    (its own "Exclude taxids already covered by custom refs from NT
+    extraction" comment/logic), but custom_ref_taxid_map was accepted as a
+    run_pipeline()/run_batch_pipeline() parameter and never threaded into
+    _build_shared_db() at all, and _build_shared_db() itself never excluded
+    even custom_ref_fastas-covered taxids (which it DID already receive)."""
+
+    def _nodes(self, tmp_path):
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n2\t|\t1\t|\tno rank\t|\n")
+        return nodes
+
+    def _common_patches(self, captured_taxids):
+        from unittest.mock import patch
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None, **kwargs):
+            captured_taxids.append(set(taxids))
+            Path(output_fasta).write_text(">NC_001.1|taxid:2\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        return [
+            patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract),
+            patch("fillet.builddb.filter_reference_sequences",
+                  return_value={"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                                "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}),
+            patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "animals", "2": "animals"}),
+            patch("fillet.builddb.build_last_db", return_value=None),
+            patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1", "2"}, 0)),
+            patch("fillet.builddb.expand_taxids", return_value={"1", "2"}),
+            patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001),
+            patch("fillet.builddb._available_ram_gb", return_value=1000.0),
+        ]
+
+    def test_custom_ref_taxid_map_excludes_taxids_from_nt_extraction(self, tmp_path):
+        from fillet.batch import _build_shared_db
+        from contextlib import ExitStack
+
+        taxid_map = tmp_path / "custom_taxids.txt"
+        taxid_map.write_text("1\n")
+
+        captured_taxids = []
+        with ExitStack() as stack:
+            for p in self._common_patches(captured_taxids):
+                stack.enter_context(p)
+            _build_shared_db(
+                all_raw_taxids={"1", "2"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                custom_ref_taxid_map=taxid_map,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+            )
+
+        assert len(captured_taxids) == 1
+        assert captured_taxids[0] == {"2"}, (
+            f"taxid 1 (listed in --custom-ref-taxid-map) must be excluded from NT "
+            f"extraction; got {captured_taxids[0]!r}"
+        )
+
+    def test_custom_ref_fastas_excludes_taxids_from_nt_extraction(self, tmp_path):
+        """custom_ref_fastas was already threaded into _build_shared_db before
+        this fix, but the taxids it covers were never excluded from NT
+        extraction either -- only custom_ref_taxid_map was untouched end to
+        end. Confirm the FASTA-derived exclusion path works too."""
+        from fillet.batch import _build_shared_db
+        from contextlib import ExitStack
+        from unittest.mock import patch
+
+        custom_fasta = tmp_path / "custom_ref.fa"
+        custom_fasta.write_text(">custom_seq|taxid:1\n" + "ACGT" * 100 + "\n")
+
+        captured_taxids = []
+        with ExitStack() as stack:
+            for p in self._common_patches(captured_taxids):
+                stack.enter_context(p)
+            stack.enter_context(
+                patch("fillet.builddb.extract_taxids_from_fasta", return_value={"1"})
+            )
+            stack.enter_context(patch("fillet.metagenome._append_fasta", return_value=1))
+            _build_shared_db(
+                all_raw_taxids={"1", "2"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=[custom_fasta],
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+            )
+
+        assert len(captured_taxids) == 1
+        assert captured_taxids[0] == {"2"}, (
+            f"taxid 1 (covered by --custom-ref-fasta) must be excluded from NT "
+            f"extraction; got {captured_taxids[0]!r}"
+        )
+
+    def test_no_exclusion_when_neither_custom_ref_option_given(self, tmp_path):
+        from fillet.batch import _build_shared_db
+        from contextlib import ExitStack
+
+        captured_taxids = []
+        with ExitStack() as stack:
+            for p in self._common_patches(captured_taxids):
+                stack.enter_context(p)
+            _build_shared_db(
+                all_raw_taxids={"1", "2"},
+                nodes_path=self._nodes(tmp_path),
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+            )
+
+        assert captured_taxids[0] == {"1", "2"}
 
 
 class TestBuildSharedDbResumeStillChecksUniqWeight:
@@ -3244,6 +3581,298 @@ class TestBuildSharedDbCuration:
         assert uniweight_calls[0].get("diversity_rank") == "order"
 
 
+class TestBuildSharedDbMasksChloroplastIR:
+    """_build_shared_db() is always a flat/monolithic (never chunked) build --
+    the same shape as run_metagenome_pipeline()'s legacy --no-chunked-db path,
+    which was fixed to pass mask_cp_ir=(taxon_kingdoms is not None) into
+    filter_reference_sequences() (chloroplast inverted-repeat masking; see
+    mask_chloroplast_ir's own docstring for why an unmasked IR duplicate causes
+    cross-taxon FPs). _build_shared_db() builds the exact same taxon_kingdoms
+    map but never threaded it into its own filter_reference_sequences() call --
+    this is the default `fillet batch` shared-DB build path (use_shared_db=True),
+    so every default batch run silently built chloroplast references with the
+    IR left in."""
+
+    def test_build_shared_db_passes_mask_cp_ir_to_filter_reference_sequences(self, tmp_path):
+        from fillet.batch import _build_shared_db
+        from unittest.mock import patch
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n")
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None, **kwargs):
+            Path(output_fasta).write_text(">NC_001.1|taxid:1\n" + "ACGT" * 100 + "\n")
+            return 1, {}
+
+        filter_calls = []
+
+        def fake_filter(fasta_path, verbose=False, **kwargs):
+            filter_calls.append(kwargs)
+            return {"n_in": 1, "n_out": 1, "n_removed_adapter": 0,
+                    "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}
+
+        with patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences", side_effect=fake_filter), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value={"1": "plants"}), \
+             patch("fillet.builddb.build_last_db", return_value=None), \
+             patch("fillet.builddb.filter_seeds_by_rank", return_value=({"1"}, 0)), \
+             patch("fillet.builddb.expand_taxids", return_value={"1"}), \
+             patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=0.001), \
+             patch("fillet.builddb._available_ram_gb", return_value=1000.0):
+            _build_shared_db(
+                all_raw_taxids={"1"},
+                nodes_path=nodes,
+                blast_db_dir=tmp_path / "blast",
+                custom_ref_fastas=None,
+                shared_db_prefix=tmp_path / "shared" / "batch_shared",
+                threads=4,
+                verbose=False,
+            )
+
+        assert len(filter_calls) == 1, "filter_reference_sequences must be called exactly once"
+        assert filter_calls[0].get("mask_cp_ir") is True, (
+            "_build_shared_db must pass mask_cp_ir=True (taxon_kingdoms is always built here) "
+            f"to filter_reference_sequences; got kwargs={filter_calls[0]!r}"
+        )
+
+
+class TestCombinedCpIrMaskingCustomRefExclusionRamCapAndH8Bookkeeping:
+    """New-angle combined-interaction check (2026-09-14): four separate fixes
+    landed on _build_shared_db()/run_pipeline() across this engagement --
+    (a) cp-IR masking (mask_cp_ir=(taxon_kingdoms is not None), see
+    TestBuildSharedDbMasksChloroplastIR), (b) H5's custom_ref_taxid_map
+    exclusion from NT extraction (TestBuildSharedDbExcludesCustomRefTaxids),
+    (c) the RAM-cap rescale/reactive re-extraction safety net
+    (TestBuildSharedDbProactiveMemoryCap /
+    test_build_shared_db_uniweight_after_lastdb_cap_no_extra_extraction), and
+    (d) H8's live-TUI weight bookkeeping (TestRunPipeline*GlobalDisplay*) --
+    each independently verified in isolation elsewhere in this file. This
+    drives ONE real run_pipeline() call (not 4 separate isolated tests) where
+    all four trigger conditions hold simultaneously: a --custom-ref-taxid-map
+    that excludes a taxid that is ALSO a plant taxon (so cp-IR masking's own
+    taxon_kingdoms map is genuinely populated with plant entries), a raw
+    taxid union (one already-resumed/cached sample + one freshly-screened
+    sample) large enough that the mocked RAM estimate forces the reactive
+    re-extraction path, and a genuinely mixed --resume batch (one sample
+    already complete, one fresh) so H8's weight bookkeeping runs through
+    both its resume-skip and its real-completion branches in the same
+    invocation. Only the low-level fillet.builddb extraction/filtering
+    primitives are mocked (same pattern as every other _build_shared_db unit
+    test above) -- _build_shared_db() and run_pipeline() themselves run for
+    real, so the actual composed control flow is what's under test."""
+
+    def test_all_four_fixes_hold_together_in_one_real_run_pipeline_call(self, tmp_path):
+        import fillet.batch as batch_mod
+        from fillet.batch_display import LiveBatchDisplay as RealLiveBatchDisplay
+
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        (outdir / "shared_last_db").mkdir(parents=True, exist_ok=True)
+
+        # --- custom_ref_taxid_map: excludes taxid "20" (a plant taxon) from
+        # NT extraction -- H5's fix under test.
+        taxid_map = tmp_path / "custom_taxids.txt"
+        taxid_map.write_text("20\n", encoding="utf-8")
+
+        # --- Sample 1: genuinely resumed & fully complete (H8's resume-skip
+        # branches, both Phase 1 and Phase 3) -- its cached screening taxids
+        # feed the shared-DB build's candidate set, INCLUDING the taxid the
+        # custom-ref map is about to exclude.
+        taxids_done = tmp_path / "lib_done.screen_taxids.txt"
+        taxids_done.write_text("20\n21\n22\n", encoding="utf-8")
+        query_done = tmp_path / "lib_done.dedup.fasta"
+        query_done.write_text(">r1\nACGT\n", encoding="utf-8")
+
+        progress = BatchProgress(outdir / "batch_progress.json")
+        progress.set_status(
+            "lib_done", "screened",
+            preprocessed_query=str(query_done),
+            taxids_file=str(taxids_done),
+            preprocess_stats={"raw_reads": 100, "after_dedup": 90},
+            screener_unclassified_fraction=0.1,
+            screened_at="2026-09-01T00:00:00",
+        )
+        progress.set_status("lib_done", "running", started_at="2026-09-01T00:05:00")
+        progress.set_status("lib_done", "complete", completed_at="2026-09-01T00:10:00",
+                             sqlite="lib_done.sqlite")
+        r1_done = tmp_path / "lib_done.r1.fastq.gz"
+        r1_done.write_bytes(b"x" * 500)
+
+        # --- Sample 2: fresh, screened for real (via a mock) in THIS
+        # invocation -- contributes the rest of the candidate taxid set.
+        r1_fresh = tmp_path / "lib_fresh.r1.fastq.gz"
+        r1_fresh.write_bytes(b"x" * 900)
+
+        FRESH_TAXIDS = {"23", "24", "25", "26", "27", "28", "29", "30", "31", "32"}
+
+        def fake_screen(**kwargs):
+            q = tmp_path / "lib_fresh.fresh_dedup.fasta"
+            q.write_text(">r1\nACGT\n", encoding="utf-8")
+            return {
+                "query": str(q),
+                "raw_taxids": set(FRESH_TAXIDS),
+                "preprocess_stats": {"raw_reads": 100, "after_dedup": 90},
+                "screener_unclassified_fraction": 0.05,
+            }
+
+        def fake_align_classify(sample, cfg, **kwargs):
+            sid = kwargs.get("sample_id")
+            return {
+                "library_id": sid,
+                "reads_assigned": 42,
+                "taxa_with_reads": 3,
+                "reads_unassigned": 8,
+                "pct_assigned": 84.0,
+                "mean_damage_score": 0.1,
+                "sqlite_path": str(tmp_path / f"{sid}.sqlite"),
+            }
+
+        samples = [
+            {"library_id": "lib_done", "r1_path": str(r1_done)},
+            {"library_id": "lib_fresh", "r1_path": str(r1_fresh)},
+        ]
+
+        # --- Kingdom map: "20" (the excluded taxon) plus several others are
+        # plants (cp-IR masking's real-world trigger population); the rest
+        # are animals. This dict is keyed by every candidate taxid, but only
+        # the post-exclusion subset ever actually reaches
+        # build_taxon_kingdom_map_from_nodes (checked below via the captured
+        # extraction-call taxid sets).
+        KINGDOMS = {
+            "20": "plants", "21": "plants", "22": "animals",
+            "23": "plants", "24": "plants", "25": "plants",
+            "26": "plants", "27": "plants", "28": "animals",
+            "29": "animals", "30": "animals", "31": "animals", "32": "animals",
+        }
+
+        extract_taxid_calls = []
+        filter_calls = []
+
+        def fake_extract(taxids, blast_db_dir, output_fasta, max_seqs_per_taxon=None, **kwargs):
+            call_taxids = set(taxids)
+            extract_taxid_calls.append(call_taxids)
+            out = Path(output_fasta)
+            if len(extract_taxid_calls) == 1:
+                # Oversized first pass (forces the RAM-cap reactive re-extraction
+                # below via the mocked estimate_lastdb_memory_gb/_available_ram_gb).
+                lines = []
+                sorted_taxids = sorted(call_taxids)
+                for i in range(300):
+                    tax = sorted_taxids[i % len(sorted_taxids)]
+                    lines.append(f">BULK_{i:04d}|taxid:{tax}\n{'ACGT' * 25}\n")
+                out.write_text("".join(lines))
+                return 300, {}
+            else:
+                # Reactive re-extraction: one real, uniquely-sized reference
+                # sequence per surviving taxid.
+                lines = []
+                for idx, tax in enumerate(sorted(call_taxids)):
+                    seq = "ACGT" * (100 + idx)
+                    lines.append(f">ACC_{tax}.1|taxid:{tax}\n{seq}\n")
+                out.write_text("".join(lines))
+                return len(call_taxids), {}
+
+        def fake_filter_ref_seqs(fasta_path, **kwargs):
+            text = Path(fasta_path).read_text()
+            filter_calls.append({"kwargs": kwargs, "text": text})
+            n = text.count(">")
+            return {"n_in": n, "n_out": n, "n_removed_adapter": 0,
+                    "n_removed_complexity": 0, "n_removed_n": 0, "n_removed_length": 0}
+
+        captured: dict = {}
+
+        def _make_real_display(*args, **kwargs):
+            kwargs["verbose"] = False
+            inst = RealLiveBatchDisplay(*args, **kwargs)
+            captured["instance"] = inst
+            return inst
+
+        with patch.object(batch_mod, "LiveBatchDisplay", side_effect=_make_real_display), \
+             patch.object(batch_mod, "run_screening_phase", side_effect=fake_screen), \
+             patch.object(batch_mod, "run_sample_align_classify", side_effect=fake_align_classify), \
+             patch("fillet.builddb.extract_sequences_tier_sorted", side_effect=fake_extract), \
+             patch("fillet.builddb.filter_reference_sequences", side_effect=fake_filter_ref_seqs), \
+             patch("fillet.builddb.build_taxon_kingdom_map_from_nodes", return_value=KINGDOMS), \
+             patch("fillet.builddb.build_last_db", return_value=None), \
+             patch("fillet.builddb.filter_seeds_by_rank",
+                   side_effect=lambda seeds, nodes_path, rank: (set(seeds), 0)), \
+             patch("fillet.builddb.expand_taxids", side_effect=lambda seeds, nodes_path: set(seeds)), \
+             patch("fillet.builddb.estimate_lastdb_memory_gb", return_value=9000.0), \
+             patch("fillet.builddb._available_ram_gb", return_value=500.0):
+            batch_mod.run_pipeline(
+                samples,
+                outdir=str(outdir),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+                blast_db_dir=str(tmp_path / "blastdb"),
+                custom_ref_taxid_map=str(taxid_map),
+                use_shared_db=True,
+                resume=True,
+                verbose=False,
+                stop_on_error=False,
+                no_uniweight=True,
+            )
+
+        # ── (c) RAM-cap reactive re-extraction actually fired ──────────────
+        assert len(extract_taxid_calls) == 2, (
+            f"expected exactly 2 extraction calls (initial + RAM-cap reactive "
+            f"re-extraction); got {len(extract_taxid_calls)}"
+        )
+
+        # ── (b) H5 custom-ref exclusion held on BOTH extraction passes,
+        # including the reactive re-extraction (the crux of the interaction
+        # check: does the reactive path re-derive the taxid set from
+        # scratch, potentially re-including "20", or does it correctly reuse
+        # the already-excluded set computed once, up front?) ──────────────
+        for i, call_taxids in enumerate(extract_taxid_calls):
+            assert "20" not in call_taxids, (
+                f"custom_ref_taxid_map-excluded taxid '20' leaked into "
+                f"extraction call #{i + 1} ({sorted(call_taxids)}) -- the "
+                f"RAM-cap reactive re-extraction must reuse the same "
+                f"already-excluded taxid set, not re-derive it"
+            )
+        expected_remaining = ({"20", "21", "22"} | FRESH_TAXIDS) - {"20"}
+        assert extract_taxid_calls[1] == expected_remaining, (
+            f"the reactive re-extraction's final taxid set "
+            f"{sorted(extract_taxid_calls[1])} must equal the full candidate "
+            f"union minus the excluded taxid, expected {sorted(expected_remaining)}"
+        )
+
+        # ── (a) cp-IR masking applies to the POST-reactive-extraction
+        # content (not the discarded first pass), exactly once ───────────
+        assert len(filter_calls) == 1, "filter_reference_sequences must run exactly once"
+        assert filter_calls[0]["kwargs"].get("mask_cp_ir") is True, (
+            "mask_cp_ir must still be True in this combined scenario "
+            f"(taxon_kingdoms is populated); got {filter_calls[0]['kwargs']!r}"
+        )
+        assert "BULK_" not in filter_calls[0]["text"], (
+            "filter_reference_sequences must see the REACTIVE re-extraction's "
+            "output, not the discarded oversized first pass"
+        )
+        assert "taxid:20" not in filter_calls[0]["text"], (
+            "the excluded taxid must not resurface in the final filtered FASTA"
+        )
+
+        # ── (d) H8 weight bookkeeping still reaches 100% in this more
+        # complex combined scenario (resumed-complete sample + fresh sample,
+        # shared-DB mode == n_samples * 2 global slots) ───────────────────
+        disp = captured.get("instance")
+        assert disp is not None, "LiveBatchDisplay was never constructed by run_pipeline()"
+        assert disp._global_n == len(samples) * 2, (
+            "sanity check: shared-DB mode's global_total must be n_samples*2"
+        )
+        assert disp._global_done == disp._global_n, (
+            f"H8: the live TUI's global bar must reach 100% "
+            f"({disp._global_done}/{disp._global_n}) in this combined scenario -- "
+            "a resumed-complete sample alongside a fresh sample, with the shared "
+            "DB build itself running the full extraction/exclusion/RAM-cap/cp-IR "
+            "stack for real"
+        )
+        assert disp._phase_done == disp._phase_n_samples, (
+            f"the final phase's own bar ({disp._phase_done}/{disp._phase_n_samples}) "
+            "must also reach 100%"
+        )
+
+
 class TestRunPipelineFullParitySignature:
     """Pipeline/TUI unification Phase B 'full parity' (2026-07-14, Tyler's
     explicit AskUserQuestion choice over a narrower MVP): cmd_metagenome's
@@ -3511,6 +4140,466 @@ class TestRunPipelineResumeReusesScreeningWhenStatusIsRunning:
             "resume=True must reuse cached screening for a sample left "
             "status='running' by an interrupted Phase 3, not re-screen it "
             "from scratch when valid cached taxids/query files still exist on disk"
+        )
+
+
+class TestRunPipelineResumeReusesScreeningWhenStatusIsFailed:
+    """M8: the Phase-1 resume-reload check only fired for cur_status in
+    ("screened", "running", "complete") -- not "failed" -- so a sample that
+    failed during Phase 3 (align/classify) AFTER Phase 1 screening completed
+    fine got its already-completed screening silently redone from scratch on
+    --resume, even though BatchProgress.set_status() merges kwargs into the
+    existing record rather than replacing it, so screened_at/
+    preprocessed_query/taxids_file/preprocess_stats all survive a later
+    set_status(lib_id, "failed", ...) call intact -- same underlying
+    mechanism as the pre-existing "running" fix just above this class."""
+
+    def test_resume_reuses_screening_when_status_is_failed_with_valid_cache(self, tmp_path):
+        import fillet.batch as batch_mod
+        from fillet.batch import BatchProgress
+
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        taxids_file = tmp_path / "lib1.screen_taxids.txt"
+        taxids_file.write_text("9606\n", encoding="utf-8")
+        query_file = tmp_path / "lib1.dedup.fasta"
+        query_file.write_text(">r1\nACGT\n", encoding="utf-8")
+
+        # Simulate exactly what a Phase-3 (align/classify) failure leaves
+        # behind after Phase 1 screening genuinely completed fine: status
+        # flipped to "failed", but the screening-phase fields (written by
+        # Phase 1 just before Phase 3 began and failed) are all still present
+        # and valid.
+        progress = BatchProgress(outdir / "batch_progress.json")
+        progress.set_status(
+            "lib1", "screened",
+            preprocessed_query=str(query_file),
+            taxids_file=str(taxids_file),
+            preprocess_stats={"raw_reads": 100},
+            screener_unclassified_fraction=0.1,
+            screened_at="2026-09-10T15:29:52",
+        )
+        progress.set_status("lib1", "failed", error="alignment crashed", failed_at="2026-09-10T16:02:11")
+
+        screen_called = {"value": False}
+
+        def fake_screen(**kwargs):
+            screen_called["value"] = True
+            return {"query": str(query_file), "raw_taxids": {"9606"},
+                    "preprocess_stats": {}, "screener_unclassified_fraction": None}
+
+        def fake_classify(**kwargs):
+            return {"library_id": kwargs.get("sample_id")}
+
+        sample = {"library_id": "lib1", "r1_path": str(tmp_path / "r1.fastq.gz")}
+
+        with patch.object(batch_mod, "run_screening_phase", fake_screen), \
+             patch.object(batch_mod, "run_metagenome_pipeline", fake_classify), \
+             patch.object(batch_mod, "_build_shared_db", return_value={"shared_db_prefix": str(tmp_path / "db")}):
+            try:
+                batch_mod.run_pipeline(
+                    [sample],
+                    outdir=str(outdir),
+                    nodes_path=str(tmp_path / "nodes.dmp"),
+                    blast_db_dir=str(tmp_path / "blastdb"),
+                    use_shared_db=True,
+                    resume=True,
+                    verbose=False,
+                )
+            except Exception:
+                pass  # only care whether Phase 1 re-screened or reused the cache
+
+        assert not screen_called["value"], (
+            "resume=True must reuse cached screening for a sample left "
+            "status='failed' by a Phase-3 crash, not re-screen it from "
+            "scratch when valid cached taxids/query files still exist on disk"
+        )
+
+
+class TestRunPipelineResumeSkipResolvesLiveDisplayBookkeeping:
+    """H8: LiveBatchDisplay's denominators (_global_n/_phase_n_samples/
+    _weight_total) are fixed at the FULL batch size regardless of --resume,
+    but the 3 resume-skip branches (shared-DB Phase 1, shared-DB Phase 3,
+    legacy per-library mode) used to only bump a local `n_complete` counter
+    and `continue` -- never calling display.sample_done()/sample_failed() --
+    so the live TUI's numerator could never catch up to the denominator,
+    leaving the footer stuck below 100% for the rest of an otherwise-
+    successful --resume run. Covers the shared-DB Phase 1 skip branch
+    specifically (the other 2 use the identical call, added in the same fix)."""
+
+    def test_resume_skip_of_a_complete_sample_calls_sample_done_with_its_weight(self, tmp_path):
+        import fillet.batch as batch_mod
+        from fillet.batch import BatchProgress
+
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        BatchProgress(outdir / "batch_progress.json").set_status("lib1", "complete")
+
+        r1 = tmp_path / "r1.fastq.gz"
+        r1.write_bytes(b"x" * 1234)  # real, nonzero size so _sample_weights picks it up
+        sample = {"library_id": "lib1", "r1_path": str(r1)}
+
+        display_instance = MagicMock()
+        with patch.object(batch_mod, "LiveBatchDisplay", return_value=display_instance), \
+             patch.object(batch_mod, "run_screening_phase", side_effect=AssertionError("must not re-screen a resume-skipped complete sample")), \
+             patch.object(batch_mod, "_build_shared_db", return_value={"shared_db_prefix": str(tmp_path / "db")}):
+            try:
+                batch_mod.run_pipeline(
+                    [sample],
+                    outdir=str(outdir),
+                    nodes_path=str(tmp_path / "nodes.dmp"),
+                    blast_db_dir=str(tmp_path / "blastdb"),
+                    use_shared_db=True,
+                    resume=True,
+                    verbose=False,
+                )
+            except Exception:
+                pass  # only care whether the skip branch resolved the display bookkeeping
+
+        done_calls = [c for c in display_instance.sample_done.call_args_list if c.args[:1] == ("lib1",)]
+        assert done_calls, (
+            "resume-skipping an already-complete sample must still call "
+            "display.sample_done() (or sample_failed()) so the live TUI's "
+            "numerator can catch up to its full-batch-size denominator"
+        )
+        assert done_calls[0].kwargs.get("weight") == 1234.0, (
+            "the skip branch must pass the sample's own known weight (from "
+            "the same weights dict given to set_sample_weights()), not omit "
+            "it -- omitting it would credit _active_weight instead, which "
+            "was never accrued for a sample that skipped Phase 1 entirely"
+        )
+
+
+class TestRunPipelineGlobalDisplayReachesFullBatchSizeAcrossMixedOutcomes:
+    """H8 comprehensive re-verification (2026-09-12): the class above
+    (TestRunPipelineResumeSkipResolvesLiveDisplayBookkeeping) builds an
+    UNREALISTIC BatchProgress record -- a bare set_status("lib1", "complete")
+    with no merged screening-phase fields -- which only exercises Phase 1's
+    RARE cache-missing fallback branch (`if resume and cur_status ==
+    "complete":`), not the DOMINANT real-world path (`if resume and
+    cur_status in ("screened", "running", "complete", "failed"):`, which
+    reuses a genuinely valid on-disk cache -- the case that actually fires
+    on any real --resume run, since BatchProgress.set_status() merges
+    kwargs into the existing record rather than replacing it, so a
+    "complete" sample's screening-phase fields always survive). Breaking
+    either of the other 2 already-patched call sites (shared-DB Phase 3,
+    legacy per-library mode) also left that older test green, i.e. zero
+    real regression coverage for them.
+
+    This test instead builds BatchProgress records via the SAME realistic
+    2-step set_status() merge pattern as
+    TestRunPipelineResumeReusesScreeningWhenStatusIsRunning/
+    ...WhenStatusIsFailed above, runs one REAL run_pipeline() call across a
+    genuinely mixed batch (a resumed-and-fully-complete sample, a sample
+    whose Phase 1 screening genuinely fails in THIS invocation, and two
+    fresh samples that do real work through both phases), with a REAL
+    LiveBatchDisplay instance (not a MagicMock) wired in via
+    LiveBatchDisplay's own constructor -- verbose=False so no TTY/thread
+    side effects -- and asserts on the AGGREGATE outcome
+    (_global_done == _global_n, i.e. the footer's global bar genuinely
+    reaches 100%) rather than on whether some individual mocked call
+    happened with particular kwargs."""
+
+    def test_global_done_reaches_global_n_across_resumed_complete_failed_and_fresh_samples(self, tmp_path):
+        import fillet.batch as batch_mod
+        from fillet.batch import BatchProgress
+        from fillet.batch_display import LiveBatchDisplay as RealLiveBatchDisplay
+
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        # --- Sample 1: genuinely resumed, fully complete -- built via the
+        # same realistic 3-step set_status() merge (screened -> running ->
+        # complete) a true Phase-1-then-Phase-3 run leaves behind.
+        taxids_complete = tmp_path / "lib_complete.screen_taxids.txt"
+        taxids_complete.write_text("9606\n", encoding="utf-8")
+        query_complete = tmp_path / "lib_complete.dedup.fasta"
+        query_complete.write_text(">r1\nACGT\n", encoding="utf-8")
+
+        progress = BatchProgress(outdir / "batch_progress.json")
+        progress.set_status(
+            "lib_complete", "screened",
+            preprocessed_query=str(query_complete),
+            taxids_file=str(taxids_complete),
+            preprocess_stats={"raw_reads": 100, "after_dedup": 90},
+            screener_unclassified_fraction=0.1,
+            screened_at="2026-09-01T00:00:00",
+        )
+        progress.set_status("lib_complete", "running", started_at="2026-09-01T00:05:00")
+        progress.set_status("lib_complete", "complete", completed_at="2026-09-01T00:10:00",
+                             sqlite="lib_complete.sqlite")
+
+        r1_complete = tmp_path / "lib_complete.r1.fastq.gz"
+        r1_complete.write_bytes(b"x" * 500)
+
+        # --- Sample 2: no prior progress record -- screening genuinely
+        # fails in THIS invocation (fresh, not resume-specific).
+        r1_failscreen = tmp_path / "lib_failscreen.r1.fastq.gz"
+        r1_failscreen.write_bytes(b"x" * 700)
+
+        # --- Samples 3/4: fresh, do real (mocked) work through both phases.
+        r1_fresh1 = tmp_path / "lib_fresh1.r1.fastq.gz"
+        r1_fresh1.write_bytes(b"x" * 900)
+        r1_fresh2 = tmp_path / "lib_fresh2.r1.fastq.gz"
+        r1_fresh2.write_bytes(b"x" * 1100)
+
+        samples = [
+            {"library_id": "lib_complete", "r1_path": str(r1_complete)},
+            {"library_id": "lib_failscreen", "r1_path": str(r1_failscreen)},
+            {"library_id": "lib_fresh1", "r1_path": str(r1_fresh1)},
+            {"library_id": "lib_fresh2", "r1_path": str(r1_fresh2)},
+        ]
+
+        def fake_screen(**kwargs):
+            sid = kwargs.get("sample_id")
+            if sid == "lib_failscreen":
+                raise RuntimeError("simulated KrakenUniq screening crash")
+            q = tmp_path / f"{sid}.fresh_dedup.fasta"
+            q.write_text(">r1\nACGT\n", encoding="utf-8")
+            return {
+                "query": str(q),
+                "raw_taxids": {"9606"},
+                "preprocess_stats": {"raw_reads": 100, "after_dedup": 90},
+                "screener_unclassified_fraction": 0.05,
+            }
+
+        def fake_align_classify(sample, cfg, **kwargs):
+            sid = kwargs.get("sample_id")
+            return {
+                "library_id": sid,
+                "reads_assigned": 42,
+                "taxa_with_reads": 3,
+                "reads_unassigned": 8,
+                "pct_assigned": 84.0,
+                "mean_damage_score": 0.1,
+                "sqlite_path": str(tmp_path / f"{sid}.sqlite"),
+            }
+
+        # Real code writes batch_union_taxids.txt straight into shared_last_db/
+        # right after _build_shared_db() returns -- normally that dir is
+        # created by the (here-mocked-out) real DB build itself.
+        (outdir / "shared_last_db").mkdir(parents=True, exist_ok=True)
+
+        captured: dict = {}
+
+        def _make_real_display(*args, **kwargs):
+            kwargs["verbose"] = False  # no TTY / bg-thread side effects in a test
+            inst = RealLiveBatchDisplay(*args, **kwargs)
+            captured["instance"] = inst
+            return inst
+
+        with patch.object(batch_mod, "LiveBatchDisplay", side_effect=_make_real_display), \
+             patch.object(batch_mod, "run_screening_phase", side_effect=fake_screen), \
+             patch.object(batch_mod, "run_sample_align_classify", side_effect=fake_align_classify), \
+             patch.object(batch_mod, "_build_shared_db", return_value={
+                 "shared_db_prefix": str(tmp_path / "db" / "batch_shared"),
+                 "n_sequences": 10, "taxids_expanded": 20,
+             }):
+            batch_mod.run_pipeline(
+                samples,
+                outdir=str(outdir),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+                blast_db_dir=str(tmp_path / "blastdb"),
+                use_shared_db=True,
+                resume=True,
+                verbose=False,
+                stop_on_error=False,
+            )
+
+        disp = captured.get("instance")
+        assert disp is not None, "LiveBatchDisplay was never constructed by run_pipeline()"
+        assert disp._global_n == len(samples) * 2, (
+            "sanity check: shared-DB mode's global_total must be n_samples*2"
+        )
+        assert disp._global_done == disp._global_n, (
+            "H8: the live TUI's global bar must reach 100% "
+            f"({disp._global_done}/{disp._global_n}) across a realistic mix of "
+            "resumed-complete, screening-failed, and fresh samples -- if this "
+            "fails, some skip/gap branch in run_pipeline() is once again "
+            "failing to resolve one of its two (Phase 1 + Phase 3) global "
+            "slots per sample"
+        )
+        # Each phase's OWN mini-bar must also fully drain by the time the
+        # whole batch finishes (not just the cross-phase global counter).
+        assert disp._phase_done == disp._phase_n_samples, (
+            f"the final phase's own bar ({disp._phase_done}/{disp._phase_n_samples}) "
+            "must also reach 100%"
+        )
+
+
+class TestRunPipelineSharedDbAllSamplesResumeSkippedReachesFullBatchSize:
+    """H8 re-audit (2026-09-14): TestRunPipelineGlobalDisplayReachesFullBatchSizeAcrossMixedOutcomes
+    covers a MIXED batch (one resumed-complete sample alongside a
+    screening-failure and two fresh samples) -- it does not check the
+    all-resume-skipped edge case (every sample already complete from a prior
+    invocation, none freshly processed in this one) specifically. In that
+    case Phase 1's cache-reuse branch is the ONLY branch that ever fires
+    (never the fresh-screening path, never Phase 3's own real align+classify
+    call), so it's worth confirming directly that _global_done still reaches
+    _global_n (2 * n_samples in shared-DB mode) rather than silently relying
+    on the mixed test's partial coverage of the same branch."""
+
+    def test_global_done_reaches_global_n_when_every_sample_is_resume_skipped(self, tmp_path):
+        import fillet.batch as batch_mod
+        from fillet.batch import BatchProgress
+        from fillet.batch_display import LiveBatchDisplay as RealLiveBatchDisplay
+
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        (outdir / "shared_last_db").mkdir(parents=True, exist_ok=True)
+
+        progress = BatchProgress(outdir / "batch_progress.json")
+        samples = []
+        for i in range(2):
+            lib_id = f"lib{i}"
+            taxids_file = tmp_path / f"{lib_id}.screen_taxids.txt"
+            taxids_file.write_text("9606\n", encoding="utf-8")
+            query_file = tmp_path / f"{lib_id}.dedup.fasta"
+            query_file.write_text(">r1\nACGT\n", encoding="utf-8")
+            progress.set_status(
+                lib_id, "screened",
+                preprocessed_query=str(query_file),
+                taxids_file=str(taxids_file),
+                preprocess_stats={"raw_reads": 100, "after_dedup": 90},
+                screener_unclassified_fraction=0.1,
+                screened_at="2026-09-01T00:00:00",
+            )
+            progress.set_status(lib_id, "running", started_at="2026-09-01T00:05:00")
+            progress.set_status(lib_id, "complete", completed_at="2026-09-01T00:10:00",
+                                 sqlite=f"{lib_id}.sqlite")
+            r1 = tmp_path / f"{lib_id}.r1.fastq.gz"
+            r1.write_bytes(b"x" * (100 * (i + 1)))
+            samples.append({"library_id": lib_id, "r1_path": str(r1)})
+
+        captured: dict = {}
+
+        def _make_real_display(*args, **kwargs):
+            kwargs["verbose"] = False
+            inst = RealLiveBatchDisplay(*args, **kwargs)
+            captured["instance"] = inst
+            return inst
+
+        with patch.object(batch_mod, "LiveBatchDisplay", side_effect=_make_real_display), \
+             patch.object(batch_mod, "run_screening_phase",
+                          side_effect=AssertionError("must not re-screen any resume-skipped sample")), \
+             patch.object(batch_mod, "run_sample_align_classify",
+                          side_effect=AssertionError("must not re-classify any resume-skipped sample")), \
+             patch.object(batch_mod, "_build_shared_db", return_value={
+                 "shared_db_prefix": str(tmp_path / "db" / "batch_shared"),
+                 "n_sequences": 10, "taxids_expanded": 20,
+             }):
+            batch_mod.run_pipeline(
+                samples,
+                outdir=str(outdir),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+                blast_db_dir=str(tmp_path / "blastdb"),
+                use_shared_db=True,
+                resume=True,
+                verbose=False,
+                stop_on_error=False,
+            )
+
+        disp = captured.get("instance")
+        assert disp is not None, "LiveBatchDisplay was never constructed by run_pipeline()"
+        assert disp._global_n == len(samples) * 2, (
+            "sanity check: shared-DB mode's global_total must be n_samples*2"
+        )
+        assert disp._global_done == disp._global_n, (
+            "H8 all-skip edge case: with every sample already complete (none "
+            "freshly processed), the live TUI's global bar must still reach "
+            f"100% ({disp._global_done}/{disp._global_n})"
+        )
+        assert disp._phase_done == disp._phase_n_samples, (
+            f"the final phase's own bar ({disp._phase_done}/{disp._phase_n_samples}) "
+            "must also reach 100% when every sample is resume-skipped"
+        )
+
+
+class TestRunPipelineLegacyModeGlobalDisplayReachesFullBatchSizeOnResumeSkip:
+    """H8 re-audit (2026-09-14): TestRunPipelineGlobalDisplayReachesFullBatchSizeAcrossMixedOutcomes
+    and TestRunPipelineResumeSkipResolvesLiveDisplayBookkeeping both only ever
+    exercise run_pipeline()'s shared-DB (use_shared_db=True) code path -- the
+    legacy/per-library mode's OWN resume-skip call site (`if resume and
+    progress.status(lib_id) == "complete": ... display.sample_done(lib_id,
+    0.0, weight=_sample_weights.get(lib_id))`, the branch just above the
+    per-library loop's real run_sample_align_classify() call) was never
+    actually driven through a real run_pipeline() invocation by any existing
+    test -- test_batch_display_eta.py's own 'already complete' test drives
+    LiveBatchDisplay.sample_done() directly, which only verifies the display
+    class's own weight semantics in isolation, not that batch.py's legacy-mode
+    call site actually invokes it correctly. A regression here (e.g. losing
+    the weight= kwarg, or the whole display.sample_done() call, on this one
+    branch specifically) would have gone undetected by the rest of this
+    engagement's H8 coverage."""
+
+    def test_global_done_reaches_global_n_with_one_resumed_and_one_fresh_sample(self, tmp_path):
+        import fillet.batch as batch_mod
+        from fillet.batch import BatchProgress
+        from fillet.batch_display import LiveBatchDisplay as RealLiveBatchDisplay
+
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        # Sample 1: already complete from a prior invocation (legacy mode's
+        # resume check is a flat status=="complete" test -- no cache-reload
+        # nuance like the shared-DB Phase 1 loop has).
+        BatchProgress(outdir / "batch_progress.json").set_status(
+            "lib_complete", "complete", completed_at="2026-09-01T00:10:00",
+        )
+        r1_complete = tmp_path / "lib_complete.r1.fastq.gz"
+        r1_complete.write_bytes(b"x" * 777)  # real, nonzero size for the weight assertion
+
+        # Sample 2: fresh, does real (mocked) work through the single legacy
+        # full-pipeline phase.
+        r1_fresh = tmp_path / "lib_fresh.r1.fastq.gz"
+        r1_fresh.write_bytes(b"x" * 333)
+
+        samples = [
+            {"library_id": "lib_complete", "r1_path": str(r1_complete)},
+            {"library_id": "lib_fresh", "r1_path": str(r1_fresh)},
+        ]
+
+        def fake_align_classify(sample, cfg, **kwargs):
+            sid = kwargs.get("sample_id")
+            return {
+                "library_id": sid,
+                "reads_assigned": 10,
+                "taxa_with_reads": 1,
+                "sqlite_path": str(tmp_path / f"{sid}.sqlite"),
+            }
+
+        captured: dict = {}
+
+        def _make_real_display(*args, **kwargs):
+            kwargs["verbose"] = False
+            inst = RealLiveBatchDisplay(*args, **kwargs)
+            captured["instance"] = inst
+            return inst
+
+        with patch.object(batch_mod, "LiveBatchDisplay", side_effect=_make_real_display), \
+             patch.object(batch_mod, "run_sample_align_classify", side_effect=fake_align_classify):
+            batch_mod.run_pipeline(
+                samples,
+                outdir=str(outdir),
+                nodes_path=str(tmp_path / "nodes.dmp"),
+                use_shared_db=False,
+                resume=True,
+                verbose=False,
+                stop_on_error=False,
+            )
+
+        disp = captured.get("instance")
+        assert disp is not None, "LiveBatchDisplay was never constructed by run_pipeline()"
+        assert disp._global_n == len(samples), (
+            "sanity check: legacy/per-library mode's global_total must be n_samples (not *2)"
+        )
+        assert disp._global_done == disp._global_n, (
+            "legacy-mode resume-skip must still resolve its global display slot -- "
+            f"got {disp._global_done}/{disp._global_n}"
+        )
+        assert disp._phase_done == disp._phase_n_samples, (
+            f"the single legacy-mode phase's own bar ({disp._phase_done}/"
+            f"{disp._phase_n_samples}) must also reach 100%"
         )
 
 

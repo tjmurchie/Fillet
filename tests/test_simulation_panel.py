@@ -306,3 +306,60 @@ class TestLoadingSignals:
         assert "Loading" in panel._text.toPlainText()
         panel._worker.wait(2000)
         QApplication.processEvents()
+
+
+class TestReentrantRefreshDoesNotOrphanAWorker:
+    """SimulationBreakdownPanel._refresh() has the exact same reentrancy shape
+    as AssemblyPanel._refresh() (see test_assembly_panel.py's
+    TestReentrantRefreshDoesNotOrphanOrMisfileAWorker): an isRunning() guard,
+    then a QApplication.processEvents() call (there so "Loading..." can
+    paint), and only THEN self._worker = _LoadWorker(...). A reentrant
+    _refresh() call landing inside that processEvents() pump -- e.g. a queued
+    Refresh click or sample-combo change -- sees self._worker still at its
+    OLD (pre-dispatch) value, passes the guard, and dispatches its own
+    worker; when the OUTER call resumes it overwrites self._worker with ITS
+    OWN new worker, dropping the only reference to the inner call's worker.
+    With no strong-ref list (pre-fix), that can abort the whole process with
+    "QThread: Destroyed while thread is still running" if the orphaned
+    worker is still actually running when garbage collected. Fix: a
+    self._workers strong-ref list (mirrors AssemblyPanel's self._workers)."""
+
+    def test_reentrant_refresh_does_not_orphan_the_superseded_worker(self, tmp_path, monkeypatch):
+        from qtpy.QtWidgets import QApplication as _QApp
+
+        panel = SimulationBreakdownPanel()
+        panel._db_path = str(tmp_path / "nonexistent.fillet")
+        panel._sample_combo.addItem("A")
+        panel._sample_combo.addItem("B")
+
+        real_process_events = _QApp.processEvents
+        state = {"reentered": False}
+
+        def _reentrant_process_events(*a, **k):
+            # Simulate a queued Refresh/sample-combo-change landing during
+            # this exact processEvents() pump, before the outer _refresh()
+            # call has reassigned self._worker for its own dispatch.
+            if not state["reentered"]:
+                state["reentered"] = True
+                panel._sample_combo.setCurrentText("B")
+                panel._refresh()
+            return real_process_events(*a, **k)
+
+        monkeypatch.setattr(_QApp, "processEvents", _reentrant_process_events)
+        panel._sample_combo.setCurrentText("A")
+        panel._refresh()  # pre-fix: could abort with "QThread: Destroyed..."
+        monkeypatch.setattr(_QApp, "processEvents", real_process_events)
+
+        # self._workers must exist (the strong-ref list itself is the fix)
+        # and must hold on to whichever worker(s) haven't reported back yet.
+        assert hasattr(panel, "_workers")
+        assert panel._worker is not None
+        panel._worker.wait(2000)
+        for worker in list(panel._workers):
+            worker.wait(2000)
+        for _ in range(5):
+            QApplication.processEvents()
+
+        # Both dispatches must have actually completed and cleaned themselves
+        # out of the strong-ref list -- nothing left orphaned/stuck.
+        assert panel._workers == []

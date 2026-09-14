@@ -13,8 +13,3 @@ dependencies:
   - krakenuniq=1.0
   - kraken2>=2.1
   - samtools>=1.18
-  # Python dependencies
-  - pip:
-    - tacklebox-fillet[xlsx]
-    # Optional GUI (Linux only; requires PyQt5 due to harfbuzz/freetype conflict on some servers)
-    # - tacklebox-fillet[gui]

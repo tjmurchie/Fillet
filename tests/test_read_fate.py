@@ -208,6 +208,45 @@ def test_status_to_fate_em_lift_to_real_taxon_still_counts_as_assigned():
 
 
 # ──────────────────────────────────────────────────────────────
+# read_fate: FATE_LABELS vocabulary (L6 audit finding)
+# ──────────────────────────────────────────────────────────────
+
+def test_fate_labels_has_no_dead_with_alignments_or_novel_reads_entries():
+    """with_alignments and novel_reads were declared in FATE_LABELS but no
+    code path ever produced or read either key: _status_to_fate() only ever
+    emits "no_alignments" for the LAST-alignment stage (never
+    "with_alignments"), and the real "novel" concept lives under the
+    differently-named report.totals["novel"] key computed in _build_report()
+    (both real display sites -- format_fate_table()'s "NOVEL / UNKNOWN" line
+    and read_fate_panel.py -- read totals["novel"] directly and hardcode
+    their own literal label instead of looking anything up in FATE_LABELS).
+    The vocabulary should only contain the 17 fate keys some code path
+    actually produces or consumes."""
+    assert "with_alignments" not in FATE_LABELS
+    assert "novel_reads" not in FATE_LABELS
+    assert len(FATE_LABELS) == 17
+
+
+def test_fate_labels_covers_every_status_to_fate_output():
+    """Every fate key _status_to_fate() can actually return must have a
+    label registered in FATE_LABELS -- guards against the vocabulary and the
+    real producer (_status_to_fate) drifting apart in either direction."""
+    sample_statuses = [
+        "assigned",
+        "assigned;em_coherence_lift:unclassified",
+        "assigned;em_coherence_lift:unclassified(lca_too_broad:Mammalia)",
+        "assigned;rank_cap:unclassified(Bison bison@species)",
+        "unclassified:no_candidate_hits",
+        "unclassified:no_alignment",
+        "unclassified:contaminant",
+        "",
+        "garbage_status",
+    ]
+    produced = {_status_to_fate(s) for s in sample_statuses}
+    assert produced <= set(FATE_LABELS)
+
+
+# ──────────────────────────────────────────────────────────────
 # read_fate: _build_report
 # ──────────────────────────────────────────────────────────────
 
@@ -1008,6 +1047,25 @@ def test_read_plausibility_audit_missing_db_raises(tmp_path):
     from fillet.viewer_sqlite import read_plausibility_audit
     with pytest.raises(FileNotFoundError):
         read_plausibility_audit(str(tmp_path / "ghost.fillet"))
+
+def test_read_plausibility_audit_path_with_hash_and_space(tmp_path):
+    """A .fillet path containing '#' (SQLite's URI-fragment delimiter) or a space
+    must round-trip correctly -- an unescaped f"file:{path}?mode=ro" URI silently
+    truncates at the '#' instead of raising, which previously made this open the
+    wrong file/state rather than a clear error."""
+    from fillet.viewer_sqlite import write_plausibility_audit, read_plausibility_audit
+    odd_dir = tmp_path / "site #7 (weird name)"
+    odd_dir.mkdir()
+    p = str(odd_dir / "test.fillet")
+    _make_fillet_db(p)
+    write_plausibility_audit(p, [
+        {"sample_id": "S1", "taxid": "9904", "name": "Bos gaurus",
+         "plausibility_category": "eco_implausibility_flag", "weight": 0.5,
+         "composite_before": 0.49, "composite_after": 0.245, "suppressed": True},
+    ])
+    rows = read_plausibility_audit(p)
+    assert len(rows) == 1
+    assert rows[0]["taxid"] == "9904"
 
 
 # ──────────────────────────────────────────────────────────────

@@ -18,13 +18,59 @@ def _run_version(cmd: List[str]) -> Optional[str]:
         return None
 
 
-def _parse_version_line(raw: Optional[str]) -> Optional[str]:
-    """Extract a version number like 2.1.0 (or a bare build number like
-    LAST's "1650" -- no decimal point) from a free-form version string."""
+def _run_full_output(cmd: List[str], timeout: int = 30) -> Optional[str]:
+    """Run *cmd* and return its FULL combined stdout/stderr text, or None on
+    failure. Unlike ``_run_version`` (which only returns the first line --
+    fine for single-line ``--version`` banners), this is for multi-line
+    output such as ``blastdbcmd -info``, where the field of interest (the
+    ``Date:`` line) is not on the first line."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = (r.stdout or r.stderr or "").strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def _parse_blastdb_info_date(raw: Optional[str]) -> Optional[str]:
+    """Extract the ``Date:`` field from ``blastdbcmd -info`` output and
+    normalize it to ``YYYY-MM-DD``, e.g. from a line such as::
+
+        Date: Jun 10, 2026  3:01 PM\tLongest sequence: 99,996,439 bases
+
+    Returns None if no ``Date:`` field is found. Falls back to the raw
+    matched text (unparsed) if the date doesn't match the expected
+    "Mon D, YYYY" format blastdbcmd emits.
+    """
     if not raw:
         return None
     import re
-    m = re.search(r"\b(\d+(?:\.\d+)*(?:[+~\-][\w\.]*)?)\b", raw)
+    m = re.search(r"Date:\s*([A-Za-z]{3,9}\s+\d{1,2},\s*\d{4})", raw)
+    if not m:
+        return None
+    date_text = m.group(1).strip()
+    try:
+        from datetime import datetime
+        dt = datetime.strptime(date_text, "%b %d, %Y")
+        return dt.strftime("%Y-%m-%d")
+    except ValueError:
+        return date_text
+
+
+def _parse_version_line(raw: Optional[str]) -> Optional[str]:
+    """Extract a version number like 2.1.0 (or a bare build number like
+    LAST's "1650" -- no decimal point) from a free-form version string.
+
+    Tolerates a semver-style "v" glued directly onto the digits with no
+    space (e.g. seqkit's real ``seqkit v2.9.0``) -- without the optional
+    ``v?`` here, ``\\b`` can't fire between a letter and a digit (both are
+    ``\\w``), so the leading major-version digit got silently dropped and
+    "v2.9.0" parsed as "9.0" instead of "2.9.0".
+    """
+    if not raw:
+        return None
+    import re
+    m = re.search(r"\bv?(\d+(?:\.\d+)*(?:[+~\-][\w\.]*)?)\b", raw)
     return m.group(1) if m else raw[:60]
 
 
@@ -35,13 +81,19 @@ def _looks_like_version(ver: Optional[str]) -> bool:
     return bool(ver) and ver[0].isdigit()
 
 
-def _tool_version(name: str, *extra_args: str) -> Tuple[str, str]:
+def _tool_version(name: str, *extra_args: str, extra_flags: Tuple[str, ...] = ()) -> Tuple[str, str]:
     """Return (version_string, full_path) for an external tool.
 
     Tries --version, then -version (the flag BLAST+ tools require --
     blastdbcmd/blastn only understand the single-dash form; --version
     prints a USAGE banner instead of erroring, so a plain "did we get any
-    output" check can't tell the difference), then -v. Accepts the first
+    output" check can't tell the difference), then -v, then any tool-specific
+    *extra_flags* appended by the caller (e.g. seqkit's bare "version"
+    subcommand -- seqkit rejects all of --version/-version/-v with "unknown
+    flag", and its own version subcommand takes no leading dash at all, so
+    it's passed as an extra flag rather than a new code path: the invocation
+    built below, ``[name, flag] + extra_args``, already produces the correct
+    bare ``seqkit version`` form when flag="version"). Accepts the first
     attempt whose output actually parses as a version number rather than
     the first non-empty output, so a USAGE dump doesn't get misreported.
     """
@@ -50,7 +102,7 @@ def _tool_version(name: str, *extra_args: str) -> Tuple[str, str]:
     if path is None:
         return "not found", ""
     fallback_raw = None
-    for flag in ("--version", "-version", "-v"):
+    for flag in ("--version", "-version", "-v") + tuple(extra_flags):
         raw = _run_version([name, flag] + list(extra_args))
         if fallback_raw is None:
             fallback_raw = raw
@@ -111,9 +163,16 @@ def collect_versions(
         ver, path = _tool_version(tool)
         out[tool] = {"version": ver, "path": path}
 
-    for tool in ("fastp", "seqkit", "blastdbcmd", "blastn"):
+    for tool in ("fastp", "blastdbcmd", "blastn"):
         ver, path = _tool_version(tool)
         out[tool] = {"version": ver, "path": path}
+
+    # seqkit rejects --version/-version/-v ("unknown flag: --version" on the
+    # real installed v2.9.0) -- its only working invocation is the bare
+    # subcommand `seqkit version` (no leading dash), so it's special-cased
+    # via extra_flags rather than relying on the generic dash-flag list.
+    ver, path = _tool_version("seqkit", extra_flags=("version",))
+    out["seqkit"] = {"version": ver, "path": path}
 
     # ── Python packages ──────────────────────────────────────────────────────
     for pkg in ("PyQt6", "qtpy", "openpyxl", "numpy", "scipy"):
@@ -130,13 +189,18 @@ def collect_versions(
 
     if blast_db_dir:
         nt_path = Path(blast_db_dir) / "nt"
-        raw = _run_version(["blastdbcmd", "-db", str(nt_path), "-info"])
+        # Use _run_full_output (not _run_version, which only returns the
+        # FIRST line) because blastdbcmd -info's "Date:" field -- the real
+        # DB build/snapshot date -- is never on the first line of output.
+        raw = _run_full_output(["blastdbcmd", "-db", str(nt_path), "-info"])
+        db_date = _parse_blastdb_info_date(raw)
         mtime = _file_mtime_iso(str(nt_path) + ".nal") or _file_mtime_iso(str(nt_path) + ".nia")
-        ver = mtime or "unknown"
+        ver = db_date or mtime or "unknown"
+        notes = f"blastdbcmd -info Date: {db_date}" if db_date else (raw or "")[:120]
         out["ncbi_nt"] = {
             "version": ver,
             "path": str(blast_db_dir),
-            "notes": (raw or "")[:120],
+            "notes": notes,
         }
 
     if kraken_db:

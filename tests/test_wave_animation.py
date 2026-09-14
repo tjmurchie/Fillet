@@ -1496,6 +1496,87 @@ class TestPhaseTransitionRebasesSpawnTimers:
         )
 
 
+class TestPhaseTransitionRebasesFlashesAndGameTimers:
+    """L5: catch_marks/score_flashes' "expire" entries and the hidden minigame's
+    own game_t0/crashed_until/throw_ready_at timers use the identical
+    absolute-elapsed-expiry pattern as the spawn timers above (TestPhase
+    TransitionRebasesSpawnTimers), but were left out of that original rebase
+    fix. Left un-rebased, a stale OLD phase's large elapsed value leaves each of
+    these stuck relative to the new phase's near-zero elapsed: catch/score
+    flashes would never clear (rendered for as long as the previous phase ran),
+    the "alive" HUD clock would freeze at 0, and a pending post-crash respawn
+    countdown would never resolve. Cosmetic-only (decorative TUI easter egg)."""
+
+    def test_catch_marks_and_score_flashes_cleared_on_phase_change(self):
+        st = _reset_anim()
+        bd._wave_grid(90, 1000.0, phase=1)
+        st.catch_marks = [(10.0, 2, 1000.3)]
+        st.score_flashes = [("+1", 32, 1001.0)]
+
+        bd._wave_grid(90, 5.0, phase=2)
+
+        # Without the fix these expire values (~1000/1001) would stay far in the
+        # future relative to the new phase's elapsed (5.0), so the filters
+        # `m[2] > elapsed` / `f[2] > elapsed` would never drop them -- the
+        # flashes would render stuck on screen for as long as the new phase
+        # takes to reach elapsed=1000+.
+        assert st.catch_marks == []
+        assert st.score_flashes == []
+
+    def test_game_t0_rebases_on_phase_change(self):
+        st = _reset_anim()
+        bd._wave_grid(90, 1000.0, phase=1)
+        st.game_t0 = 990.0   # the current life began near the end of a long phase 1
+
+        bd._wave_grid(90, 5.0, phase=2)
+
+        # Without the fix, alive = last_elapsed(5.0) - game_t0(990.0) would be
+        # deeply negative (clamped to 0 by max(0.0, ...)) -- the "alive" HUD
+        # clock frozen at 0 until the new phase's elapsed reaches ~990.
+        assert st.game_t0 == 5.0
+
+    def test_throw_ready_at_rebases_on_phase_change(self):
+        st = _reset_anim()
+        bd._wave_grid(90, 1000.0, phase=1)
+        st.throw_ready_at = 1002.0   # a throw cooldown was pending in phase 1
+
+        bd._wave_grid(90, 5.0, phase=2)
+
+        # Without the fix, elapsed(5.0) < throw_ready_at(1002.0) would stay True
+        # for a very long time -- the HUD's "(reloading)" cooldown indicator
+        # stuck on even though the real cooldown duration long since elapsed.
+        assert st.throw_ready_at == 5.0
+
+    def test_crashed_until_resolves_instead_of_staying_stuck_on_phase_change(self):
+        st = _reset_anim()
+        bd._wave_grid(90, 1000.0, phase=1)
+        st.game_on = True
+        st.boat_manual = 40.0
+        st.crashed_until = 1003.0   # mid post-crash respawn countdown in phase 1
+
+        bd._wave_grid(90, 5.0, phase=2)
+
+        # Without the fix, crashed_until would still read 1003.0 -- far in the
+        # future relative to the new phase's elapsed (5.0) -- so `elapsed >=
+        # crashed_until` stays False and the wreck/death-banner view is stuck
+        # showing until the new phase's elapsed reaches ~1003. With the fix,
+        # crashed_until rebases to the new phase's elapsed and the pending
+        # respawn resolves within this same frame.
+        assert not st.crashed_until
+        assert st.game_on is False
+
+    def test_crashed_until_not_disturbed_when_inactive(self):
+        st = _reset_anim()
+        bd._wave_grid(90, 1000.0, phase=1)
+        assert st.crashed_until == 0.0   # sanity: not crashed
+
+        bd._wave_grid(90, 5.0, phase=2)
+
+        # Must stay falsy -- rebasing an inactive 0.0 sentinel to a nonzero
+        # elapsed value would fabricate a spurious "crashed" state out of thin air.
+        assert st.crashed_until == 0.0
+
+
 class TestWaveDisableSwitch:
     """FILLET_NO_WAVE (via the module-level _WAVE_DISABLED flag) must fully suppress
     the wave panel — some terminal multiplexers (GNU screen in particular) have buggy

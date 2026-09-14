@@ -560,6 +560,148 @@ class TestSecondRoundMissingMetricsAggregation:
         assert survival["35"] == 10
 
 
+class TestBestSubjectIdColumnRoundTrip:
+    """C1 audit finding: assembly_readiness.py's _load_primary_accessions()
+    used to have to json.loads() EVERY read_assignment.payload_json row
+    (~6.7KB each) just to pull out best_subject_id -- measured at 228s of a
+    265s total runtime against a real production DB. write_viewer_sqlite()
+    must now also persist best_subject_id as its own indexed column,
+    populated directly from the in-memory ReadAssignment (not re-parsed from
+    anything), so a reader that only needs this field can do a plain column
+    scan instead."""
+
+    def test_persisted_as_own_column_not_just_inside_payload_json(self, tmp_path):
+        tax = _make_tax()
+        a = _assignment("2", read_id="r1")
+        a.best_subject_id = "NC_012345.1"
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [a], [])
+        con = sqlite3.connect(str(db_path))
+        con.row_factory = sqlite3.Row
+        row = con.execute(
+            "SELECT best_subject_id FROM read_assignment WHERE read_id='r1'"
+        ).fetchone()
+        con.close()
+        assert row["best_subject_id"] == "NC_012345.1"
+
+    def test_column_exists_in_schema_with_an_index(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])
+        con = sqlite3.connect(str(db_path))
+        cols = {r[1] for r in con.execute("PRAGMA table_info(read_assignment)").fetchall()}
+        indexes = {r[1] for r in con.execute("PRAGMA index_list(read_assignment)").fetchall()}
+        con.close()
+        assert "best_subject_id" in cols
+        assert any("best_subject" in idx_name for idx_name in indexes)
+
+    def test_empty_best_subject_id_persists_as_empty_not_null(self, tmp_path):
+        # An unclassified/no-hit read's best_subject_id is "" on the
+        # ReadAssignment itself -- confirm the column round-trips that as
+        # given rather than silently coercing it to NULL.
+        tax = _make_tax()
+        a = _assignment("2", read_id="r1")
+        a.best_subject_id = ""
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [a], [])
+        con = sqlite3.connect(str(db_path))
+        con.row_factory = sqlite3.Row
+        row = con.execute(
+            "SELECT best_subject_id FROM read_assignment WHERE read_id='r1'"
+        ).fetchone()
+        con.close()
+        assert row["best_subject_id"] == ""
+
+
+class TestEcoImplausibilityOrganelleGapRollup:
+    """M17 audit finding: eco_implausibility_flag/weight and
+    organelle_gap_flag/weight are written per-sample into metrics_json (see
+    write_viewer_sqlite() above) but payload()'s cross-sample aggregation
+    never rolled them up onto the top-level node metrics, so a GUI panel
+    reading the node's metrics directly (auth_panel.py) could never see the
+    ecological-implausibility warning -- only tree_graphics.py's LayoutNode
+    could, via its own separate by_sample fallback."""
+
+    def test_flags_roll_up_true_if_any_sample_flagged(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+                           eco_implausibility_flag=False, organelle_gap_flag=False)
+        s2 = TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+                           eco_implausibility_flag=True, eco_implausibility_weight=0.3,
+                           organelle_gap_flag=True, organelle_gap_weight=0.6)
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["eco_implausibility_flag"] is True
+        assert m["organelle_gap_flag"] is True
+
+    def test_weights_take_the_worst_case_minimum_across_samples(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+                           eco_implausibility_flag=True, eco_implausibility_weight=0.8,
+                           organelle_gap_flag=True, organelle_gap_weight=0.9)
+        s2 = TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+                           eco_implausibility_flag=True, eco_implausibility_weight=0.2,
+                           organelle_gap_flag=True, organelle_gap_weight=0.4)
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["eco_implausibility_weight"] == pytest.approx(0.2)
+        assert m["organelle_gap_weight"] == pytest.approx(0.4)
+
+    def test_never_flagged_leaves_top_level_key_absent(self, tmp_path):
+        tax = _make_tax()
+        s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S1")
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [s1])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert not m.get("eco_implausibility_flag")
+        assert not m.get("organelle_gap_flag")
+
+
+class TestMeanHitUniquenessRoundTrip:
+    """M18 audit finding: mean_hit_uniqueness is a declared _TAXON_METRICS_FIELDS
+    reducer field and IS populated on TaxonSummary, but write_viewer_sqlite()'s
+    per-sample metrics dict never included it, so ViewerDB.taxon_metrics()
+    always round-tripped it as 0.0 (read as "worst case" uniqueness) instead of
+    the real value -- and even the "genuinely no data" fallback should read
+    1.0 (best case / no reason to distrust the hit), not the generic 0.0."""
+
+    def test_round_trips_through_metrics_json_instead_of_always_zero(self, tmp_path):
+        tax = _make_tax()
+        summary = _taxon_summary("2", mean_hit_uniqueness=0.42)
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [summary])
+        db = ViewerDB(db_path)
+        m = db.taxon_metrics("2")
+        assert m["mean_hit_uniqueness"] == pytest.approx(0.42)
+
+    def test_empty_values_default_to_one_not_zero(self, tmp_path):
+        # Simulate an older .fillet DB whose summary rows predate this field
+        # entirely (metrics_json never had the key at all).
+        import json as _json
+        tax = _make_tax()
+        summary = _taxon_summary("2", mean_hit_uniqueness=0.42)
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [summary])
+        con = sqlite3.connect(str(db_path))
+        row = con.execute("SELECT metrics_json FROM summary WHERE taxid='2'").fetchone()
+        metrics = _json.loads(row[0])
+        del metrics["mean_hit_uniqueness"]
+        con.execute("UPDATE summary SET metrics_json=? WHERE taxid='2'",
+                    (_json.dumps(metrics),))
+        con.commit()
+        con.close()
+        db = ViewerDB(db_path)
+        m = db.taxon_metrics("2")
+        assert m["mean_hit_uniqueness"] == pytest.approx(1.0)
+
+
 class TestReadsChunkingDoesNotDropLaterChunks:
     """ViewerDB.reads() must not silently skip later 990-taxid chunks when
     the requested top-N spans more descendant taxids than fit in 2 chunks."""

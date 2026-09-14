@@ -178,6 +178,72 @@ class TestDisplayWeightAccounting:
         assert "Overall" in line and "(rough)" in line
 
 
+class TestSampleDoneResumeSkipResolution:
+    """Regression coverage for H8: batch.py's n_samples/global_total are
+    always the FULL batch sample count, never filtered down to 'still
+    pending' on a --resume run (see e.g. LiveBatchDisplay(n_samples, ...)
+    and set_phase(..., n_samples=n_samples) in batch.py, both always passed
+    the whole-batch count). A sample that a resume-skip branch resolves as
+    'already complete' (from a PRIOR invocation) never goes through
+    sample_starting() in THIS run -- there's no real work, hence no
+    _active_weight set for it. sample_done() must still be usable as the
+    'already-complete' resolution call for such a sample, correctly
+    advancing both the count-based bars and the weighted-ETA bookkeeping, or
+    the denominator (fixed, full-batch) can never be caught by the numerator
+    (only ever incremented for samples this run actually touches), leaving
+    the footer/ETA permanently stuck below 100% for the rest of an
+    otherwise-successful run."""
+
+    def test_resume_skipped_sample_reaches_full_completion_via_weight_override(self):
+        # 3-sample batch; "b" was already completed by a prior invocation, so
+        # this run's resume-skip branch never calls sample_starting("b") --
+        # it has no real elapsed time or tracked active weight to report, but
+        # DOES know b's own weight (from the same full-batch weights dict
+        # passed to set_sample_weights()).
+        disp = LiveBatchDisplay(n_samples=3, global_total=3, verbose=False)
+        disp.set_sample_weights({"a": 100.0, "b": 300.0, "c": 200.0})
+        disp.set_phase(1, 1, "Full", n_samples=3)
+        assert disp._weight_total == 600.0
+
+        disp.sample_done("b", elapsed=0.0, weight=300.0)
+        assert disp._phase_done == 1
+        assert disp._global_done == 1
+        assert disp._weight_done == 300.0
+        assert disp._active_weight == 0.0   # untouched by the override
+
+        disp.sample_starting(1, "a")
+        disp.sample_done("a", elapsed=10.0)
+        disp.sample_starting(3, "c")
+        disp.sample_done("c", elapsed=20.0)
+
+        # Numerator fully catches the (full-batch, unfiltered-by-resume)
+        # denominator -- the footer reaches 100%, not stuck below it.
+        assert disp._phase_done == 3
+        assert disp._global_done == disp._global_n == 3
+        # Weight bookkeeping also fully resolved -- the phase ETA correctly
+        # reports "done" rather than perpetually claiming time remains for
+        # work that was actually already complete before this run started.
+        assert disp._weight_done == disp._weight_total == 600.0
+        stage_line = next(l for l in disp._build_footer_lines(160) if "Stage" in l)
+        assert "3/3" in stage_line
+        assert "ETA:" not in stage_line
+
+    def test_weight_override_does_not_disturb_active_weight_of_a_concurrently_tracked_sample(self):
+        # A resume-skip resolution call for one lib_id must not clobber the
+        # bookkeeping of a genuinely in-progress sample being tracked
+        # separately.
+        disp = LiveBatchDisplay(n_samples=2, global_total=2, verbose=False)
+        disp.set_sample_weights({"a": 100.0, "b": 300.0})
+        disp.set_phase(1, 1, "Full", n_samples=2)
+        disp.sample_starting(1, "a")
+        assert disp._active_weight == 100.0
+        disp.sample_done("b", elapsed=0.0, weight=300.0)   # resolve "b" (already complete)
+        assert disp._active_weight == 100.0   # "a" still active, untouched
+        disp.sample_done("a", elapsed=5.0)
+        assert disp._weight_done == 400.0
+        assert disp._global_done == 2
+
+
 class TestStageIndexMatchesLog:
     """The footer 'Stage' row must show the 1-indexed sample being worked on
     (matching the scrolling log's '[idx/n]'), not the completed count — otherwise

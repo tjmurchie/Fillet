@@ -65,7 +65,13 @@ All notable changes to Fillet are documented here.
     sequences and ~34% less bp, a genuine Pareto improvement, not a size-vs-sensitivity trade-off;
     and `bacteria_nuclear_chrom_cap_override` (a lower nuclear-genome cap specifically for
     bacteria/archaea, which are only ~14% of the screening library's sequence count but ~85% of
-    its total bp under the normal `nuclear_chrom_cap=3`).
+    its total bp under the normal `nuclear_chrom_cap=3`). **Follow-on fix (2026-09-11):**
+    `_BARCODE_PATTERNS` only recognized 18 patterns while `_BARCODE_KW`'s broader
+    eligibility keyword set already accepted several more real loci (ND2, D-loop/control region,
+    and spelled-out synonym forms — rDNA, "ribulose", "maturase K", "tRNA-Leu", "internal
+    transcribed spacer") — these fell through `_cap_key()` into one shared unrecognized-locus
+    bucket, defeating `barcode_per_locus_cap`'s whole point (distinct loci silently competing for
+    one slot again). Now recognized as their own distinct locus keys.
   - **`--no-work-on-disk`.** `build_kraken_db()` had hardcoded `krakenuniq-build --work-on-disk`
     unconditionally, carried over from an OOM crash history at the abandoned ~22TB unshrunk
     full-NT scale but never validated at the much smaller `--max-db-size`-capped tiers this tool
@@ -101,6 +107,12 @@ All notable changes to Fillet are documented here.
     new ID date just because the build reran. Also fixes a real bug from the immediately
     preceding `work_on_disk` change: `build_kraken_manifest()`'s
     `build_parameters["work_on_disk"]` was hardcoded `True` regardless of the actual value used.
+    **Second fix, found via a follow-on audit of this same manifest tooling:**
+    `build_kraken_manifest()` is only ever called after `krakenuniq-build --clean` has already
+    deleted `seqid2taxid.map`, so fingerprinting that file at manifest-write time always recorded
+    `exists: false` — identically for a healthy build and for the catastrophic all-unclassified
+    build this fingerprint exists to help diagnose. `build_kraken_db()` now captures the
+    fingerprint before `--clean` runs and passes it through (`seqid2taxid_fingerprint` param).
   Each of the four additions above landed with its own new/updated tests across
   `builddb.py`/`dbfetch.py`/`manifest.py`/`cli.py`; full suite green throughout. Documented in
   full in `FILLET_MANUAL.md` §6.10–§6.11 and `README.md`'s "Getting Fillet Ready" section.
@@ -131,9 +143,10 @@ All notable changes to Fillet are documented here.
   with zero representation (caps total anchors per dropped seed, not per descendant taxon, after
   an earlier per-taxon-cap design was caught via real-data validation pulling 35,000+ sequences
   for a single dropped seed). Now wired into opt-in (off by default) `--anchor-pull`/
-  `--anchor-pull-max-per-seed`/`--anchor-pull-max-descendants` flags on `fillet batch` and
-  `fillet metagenome` (both route through `batch.py`'s shared `run_pipeline()` DB-build engine;
-  `batch-metagenome`'s separate engine isn't wired yet). Defaults (`max_anchors_per_seed=8`,
+  `--anchor-pull-max-per-seed`/`--anchor-pull-max-descendants` flags on `fillet batch` only —
+  it requires the shared/group reference-database build that only `fillet batch` performs, and is
+  not supported by the single-sample `fillet metagenome` path or by `batch-metagenome` (a hard
+  error if passed to either). Defaults (`max_anchors_per_seed=8`,
   `max_descendants=100_000`) are grounded in one real production-scale spot check
   (Ontario/Crawford, 2026-09-04): 54.1% correct-clade recovery of previously-orphaned reads,
   12.1% cross-clade contamination — a real but narrow-scope data point, not yet broadly
@@ -221,7 +234,12 @@ All notable changes to Fillet are documented here.
   first place. Validated against real `krakenuniq-build`/`classify` binaries (not just mocked
   subprocess calls): a tiny 3-sequence library now reports "0 sequences unclassified (0.00%)" at
   build time, and a real classification of a read correctly resolves to its source taxid. 29
-  new/updated tests, full suite 4,396 passed. See `FILLET_MANUAL.md` §6.10.4.
+  new/updated tests, full suite 4,396 passed. See `FILLET_MANUAL.md` §6.10.4. **Follow-on fix,
+  found via a later audit of this same guardrail:** `_check_build_classified_sequences()` summed
+  `database.report.tsv`'s clade-cumulative `reads` column (col. 2) instead of the exclusive
+  `taxReads` column (col. 3) — most reads get counted again at every ancestor rank up to "root",
+  inflating `total_reads` ~19.8x on a real production report, so the 1%-unclassified guardrail
+  above only actually tripped above ~17% real failure. Now sums `taxReads`.
 - **`fillet build-kraken-db`'s `--clean` step left a ~730GB stale intermediate on disk.**
   `krakenuniq-build --clean` does not remove `database0.kdb` (the pre-finalization copy of
   `database.kdb`) — confirmed via `stat` on a real production build that it survives as a
@@ -274,6 +292,20 @@ All notable changes to Fillet are documented here.
   (`_consensus_qpos_refbase_map`, `_consensus_damage_adjusted_bitscore`), and their dedicated
   regression tests were removed rather than left as disabled dead code. **Not recommended**
   if anyone considers resurrecting this from git history without new evidence.
+
+### Docs
+
+- **README's flagship benchmark table reworked and re-sourced.** Fillet's own row was stale,
+  Phase 10-era (TAS 0.918, recall 0.935, 870,520 classified reads); replaced with Phase 14's real
+  `garg_up_bac_euk_damage` final-gated result (TAS 0.896, TAS-FN 0.721, recall 0.907, divergence
+  0.012). All 6 rows (Fillet, MEGAN, aMeta-MALT, HoLi, MALT, Kraken2) are now sourced consistently
+  from `taxonomic_accuracy_score.py`'s own `classifier_tas_summary.csv` — previously only Fillet's
+  row used this, and the other classifiers' rows had drifted from it (HoLi's TAS in particular was
+  stale at +0.305 vs. the real −0.140 for this scenario). Table columns switched to
+  TAS/TAS-FN/Recall/Divergence with a direction (higher/lower is better) explained for each, and a
+  simplified version of `fig5_simulated_read_fate.png` (external classifiers unchanged, only the
+  current Fillet Phase 14 final-gated variant kept) added below the table as
+  `docs/assets/simulated_read_fate_phase14.png`.
 
 ## [0.10.5] — 2026-08-19
 

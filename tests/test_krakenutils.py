@@ -653,6 +653,81 @@ class TestScreenReadsTrackReadFate:
                 )
         assert not (outdir / "s1.kraken2.per_read.tsv.gz").exists()
 
+    def test_krakenuniq_temp_file_cleaned_up_on_screener_failure(self, tmp_path):
+        """A crashed/incompatible screener binary must not leak the raw
+        per-read *.ku_output.tsv temp file into outdir -- it previously did,
+        since cleanup only ran after a successful run_krakenuniq() call."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        with patch("fillet.krakenutils.find_screener", return_value=(str(tmp_path / "krakenuniq"), "krakenuniq")):
+            with patch("fillet.krakenutils.run_krakenuniq", side_effect=RuntimeError("boom")):
+                with pytest.raises(RuntimeError):
+                    screen_reads(
+                        query=tmp_path / "reads.fa", db=tmp_path / "db",
+                        outdir=outdir, sample_id="s1", track_read_fate=True,
+                    )
+        assert not list(outdir.glob("*.ku_output.tsv"))
+
+    def test_kraken2_temp_file_cleaned_up_on_screener_failure(self, tmp_path):
+        """Same leak-on-failure fix as the krakenuniq test above, kraken2 branch."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        with patch("fillet.krakenutils.find_screener", return_value=(str(tmp_path / "kraken2"), "kraken2")):
+            with patch("fillet.krakenutils.run_kraken2", side_effect=RuntimeError("boom")):
+                with pytest.raises(RuntimeError):
+                    screen_reads(
+                        query=tmp_path / "reads.fa", db=tmp_path / "db",
+                        outdir=outdir, sample_id="s1", track_read_fate=True,
+                    )
+        assert not list(outdir.glob("*.kraken2_output.tsv"))
+
+    def test_krakenuniq_temp_file_cleaned_up_when_report_parsing_fails(self, tmp_path):
+        """The try/finally must cover report parsing too, not just the run_krakenuniq()
+        call -- run_krakenuniq() succeeds (and writes the raw per-read temp file) here,
+        and parse_krakenuniq_report() is what raises, to prove cleanup isn't tied to
+        where in the try body the failure happens to occur."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        def _write_ku(**kwargs):
+            kwargs["report_path"].write_text(REPORT_HEADER + SCIURIDAE_ROW, encoding="utf-8")
+            if kwargs.get("output_path"):
+                Path(kwargs["output_path"]).write_text(
+                    "C\tread1\t55153\t100\t55153:5\nU\tread2\t0\t80\t0:0\n"
+                )
+
+        with patch("fillet.krakenutils.find_screener", return_value=(str(tmp_path / "krakenuniq"), "krakenuniq")):
+            with patch("fillet.krakenutils.run_krakenuniq", side_effect=_write_ku):
+                with patch("fillet.krakenutils.parse_krakenuniq_report", side_effect=RuntimeError("boom")):
+                    with pytest.raises(RuntimeError):
+                        screen_reads(
+                            query=tmp_path / "reads.fa", db=tmp_path / "db",
+                            outdir=outdir, sample_id="s1", track_read_fate=True,
+                        )
+        assert not list(outdir.glob("*.ku_output.tsv"))
+
+    def test_kraken2_temp_file_cleaned_up_when_report_parsing_fails(self, tmp_path):
+        """Same as the krakenuniq report-parsing test above, kraken2 branch."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+
+        def _write_k2(**kwargs):
+            kwargs["report_path"].write_text(K2_HEADER + K2_BISON_ROW, encoding="utf-8")
+            if kwargs.get("output_path"):
+                Path(kwargs["output_path"]).write_text("C\tread1\t9180\t100\t9180:20\n")
+
+        with patch("fillet.krakenutils.find_screener", return_value=(str(tmp_path / "kraken2"), "kraken2")):
+            with patch("fillet.krakenutils.run_kraken2", side_effect=_write_k2):
+                with patch("fillet.krakenutils.parse_kraken2_report", side_effect=RuntimeError("boom")):
+                    with pytest.raises(RuntimeError):
+                        screen_reads(
+                            query=tmp_path / "reads.fa", db=tmp_path / "db",
+                            outdir=outdir, sample_id="s1", track_read_fate=True,
+                        )
+        assert not list(outdir.glob("*.kraken2_output.tsv"))
+
 
 # ── _write_screened_out_reads ─────────────────────────────────────────────────
 

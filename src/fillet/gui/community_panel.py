@@ -1632,6 +1632,19 @@ class CommunityAnalysisPanel(QWidget):
         self._envfit_field: str = "None"
         self._stats_metric: str = ""
         self._stats_worker: Optional[_StatsWorker] = None
+        # Keeps a strong ref to a superseded-but-still-running _StatsWorker
+        # until it actually finishes. _start_stats() is re-entered by its own
+        # debounce timer whenever grouping/samples/n_perm change again while a
+        # PERMANOVA/ANOSIM run (n_perm defaults to 999) is still in flight --
+        # the previous `if isRunning(): quit(); wait(500)` was not sufficient
+        # (run() never starts a Qt event loop, so quit() is a no-op, and a
+        # real permutation test routinely takes longer than 500ms), so
+        # self._stats_worker got reassigned to the new worker while the old
+        # one was still actually running. With no other reference kept, Python
+        # would drop the old worker right there, and Qt aborts with "QThread:
+        # Destroyed while thread is still running" the moment it's garbage
+        # collected (same bug class as assembly_panel's _LoadWorker/_workers).
+        self._retiring_stats_workers: List[_StatsWorker] = []
         self._debounce = QTimer()
         self._debounce.setSingleShot(True)
         self._debounce.timeout.connect(self._update_all_slots)
@@ -2210,9 +2223,25 @@ class CommunityAnalysisPanel(QWidget):
         self._stats_anosim.setText("ANOSIM: computing…")
         self._stats_betadisper.setText("betadisper: computing…")
 
-        if self._stats_worker and self._stats_worker.isRunning():
-            self._stats_worker.quit()
-            self._stats_worker.wait(500)
+        if self._stats_worker is not None and self._stats_worker.isRunning():
+            old = self._stats_worker
+            self._stats_worker = None
+            # Disconnect so the superseded run's (possibly much later) result
+            # can't clobber the new run's output once it lands.
+            try:
+                old.result_ready.disconnect(self._on_stats_result)
+            except (TypeError, RuntimeError):
+                pass
+            # Still a no-op (see the __init__ comment: run() never starts a Qt
+            # event loop for quit() to act on) -- left in harmlessly from the
+            # pre-fix code. The actual fix is the retiring-list + finished-
+            # signal wiring below, not this call.
+            old.quit()
+            self._retiring_stats_workers.append(old)
+            old.finished.connect(
+                lambda o=old: self._retiring_stats_workers.remove(o)
+                if o in self._retiring_stats_workers else None
+            )
 
         self._stats_worker = _StatsWorker(D, groups, n_perm)
         self._stats_worker.result_ready.connect(self._on_stats_result)

@@ -360,24 +360,31 @@ def screen_reads(
                 ku_output_tmp = Path(_tmp_fh.name)
         else:
             ku_output_tmp = None
-        run_krakenuniq(
-            query=query, db=db, report_path=report_path,
-            log_path=log_path, threads=threads, binary=binary,
-            output_path=ku_output_tmp,
-        )
-        taxids = parse_krakenuniq_report(
-            report_path, min_reads=min_reads, min_unique_kmers=min_unique_kmers,
-            max_dup_rate=max_dup_rate,
-        )
-        if ku_output_tmp and ku_output_tmp.exists():
-            if track_dropped_reads:
-                dropped_path = outdir / f"{sample_id}.ku_screened_out.tsv"
-                _write_screened_out_reads(ku_output_tmp, taxids, dropped_path)
-            if track_read_fate:
-                per_read_path = outdir / f"{sample_id}.krakenuniq.per_read.tsv.gz"
-                with open(ku_output_tmp, "rb") as _src, gzip.open(per_read_path, "wb") as _dst:
-                    shutil.copyfileobj(_src, _dst)
-            ku_output_tmp.unlink(missing_ok=True)
+        try:
+            run_krakenuniq(
+                query=query, db=db, report_path=report_path,
+                log_path=log_path, threads=threads, binary=binary,
+                output_path=ku_output_tmp,
+            )
+            taxids = parse_krakenuniq_report(
+                report_path, min_reads=min_reads, min_unique_kmers=min_unique_kmers,
+                max_dup_rate=max_dup_rate,
+            )
+            if ku_output_tmp and ku_output_tmp.exists():
+                if track_dropped_reads:
+                    dropped_path = outdir / f"{sample_id}.ku_screened_out.tsv"
+                    _write_screened_out_reads(ku_output_tmp, taxids, dropped_path)
+                if track_read_fate:
+                    per_read_path = outdir / f"{sample_id}.krakenuniq.per_read.tsv.gz"
+                    with open(ku_output_tmp, "rb") as _src, gzip.open(per_read_path, "wb") as _dst:
+                        shutil.copyfileobj(_src, _dst)
+        finally:
+            # Always clean up the raw per-read temp file, even when run_krakenuniq()
+            # or report parsing raises (e.g. a crashed/incompatible screener binary) --
+            # without this, a failed run leaks a *.ku_output.tsv temp file into outdir
+            # on every failure, silently accumulating across retries/batch runs.
+            if ku_output_tmp is not None:
+                ku_output_tmp.unlink(missing_ok=True)
     else:
         if track_read_fate:
             with tempfile.NamedTemporaryFile(
@@ -386,16 +393,20 @@ def screen_reads(
                 k2_output_tmp = Path(_tmp_fh.name)
         else:
             k2_output_tmp = None
-        run_kraken2(
-            query=query, db=db, report_path=report_path,
-            log_path=log_path, threads=threads, binary=binary,
-            output_path=k2_output_tmp,
-        )
-        taxids = parse_kraken2_report(report_path, min_reads=min_reads)
-        if k2_output_tmp and k2_output_tmp.exists():
-            per_read_path = outdir / f"{sample_id}.kraken2.per_read.tsv.gz"
-            with open(k2_output_tmp, "rb") as _src, gzip.open(per_read_path, "wb") as _dst:
-                shutil.copyfileobj(_src, _dst)
-            k2_output_tmp.unlink(missing_ok=True)
+        try:
+            run_kraken2(
+                query=query, db=db, report_path=report_path,
+                log_path=log_path, threads=threads, binary=binary,
+                output_path=k2_output_tmp,
+            )
+            taxids = parse_kraken2_report(report_path, min_reads=min_reads)
+            if k2_output_tmp and k2_output_tmp.exists():
+                per_read_path = outdir / f"{sample_id}.kraken2.per_read.tsv.gz"
+                with open(k2_output_tmp, "rb") as _src, gzip.open(per_read_path, "wb") as _dst:
+                    shutil.copyfileobj(_src, _dst)
+        finally:
+            # Same leak-on-failure fix as the krakenuniq branch above.
+            if k2_output_tmp is not None:
+                k2_output_tmp.unlink(missing_ok=True)
 
     return taxids, report_path, tool, dropped_path

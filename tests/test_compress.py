@@ -1,6 +1,8 @@
 """Tests for fillet.compress — compress/decompress CLI engine."""
 from __future__ import annotations
 
+import builtins
+import io
 import json
 import os
 import sqlite3
@@ -10,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import fillet.compress as fc
 from fillet.compress import (
     FORMATS,
     DEFAULT_FORMAT,
@@ -21,6 +24,7 @@ from fillet.compress import (
     read_metadata,
     _original_name_from_archive,
     _db_entry_name,
+    _safe_extract_path,
 )
 
 
@@ -90,6 +94,25 @@ def large_db_path(tmp_path):
     # Padding blob table
     con.execute("CREATE TABLE _pad (data BLOB)")
     con.execute("INSERT INTO _pad VALUES (?)", (b"x" * 100_000,))
+    con.commit()
+    con.close()
+    return str(p)
+
+
+@pytest.fixture
+def large_incompressible_db_path(tmp_path):
+    """Like large_db_path, but the padding is random (not repeated 'x'
+    bytes) so zstd can't collapse it into a single small write -- needed so
+    an interrupted-write test actually gets multiple real write() calls to
+    fail partway through, instead of the whole stream fitting in one flush."""
+    p = tmp_path / "big_random.fillet"
+    con = sqlite3.connect(str(p))
+    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("INSERT INTO meta VALUES ('schema_version', '5')")
+    con.execute("INSERT INTO meta VALUES ('samples', '[\"S1\"]')")
+    con.execute("CREATE TABLE summary (taxid TEXT, sample_id TEXT, metrics_json TEXT)")
+    con.execute("CREATE TABLE _pad (data BLOB)")
+    con.execute("INSERT INTO _pad VALUES (?)", (os.urandom(600_000),))
     con.commit()
     con.close()
     return str(p)
@@ -333,6 +356,186 @@ def test_db_entry_name():
 
 
 # ──────────────────────────────────────────────────────────────
+# M16: atomic temp-file-then-rename on interrupted writes
+#
+# None of the 4 real write paths (_compress_zip, _compress_zst,
+# _decompress_zip, _decompress_zst) used to write directly to the final
+# destination path. An interruption (Ctrl-C, disk-full, host crash) partway
+# through therefore used to leave a truncated/corrupt file at the exact
+# path callers expect to be valid. These tests inject a failure partway
+# through the underlying file object's .write() calls (simulating exactly
+# that kind of interruption) and assert the final destination is left
+# exactly as it was before the call -- never a partial/corrupt file.
+# ──────────────────────────────────────────────────────────────
+
+def _wrap_write_to_fail(file_obj, fail_after):
+    """Patch file_obj.write so the (fail_after + 1)-th call raises, letting
+    the first `fail_after` calls through untouched (so genuine partial
+    content really does land on disk before the simulated interruption)."""
+    state = {"n": 0}
+    real_write = file_obj.write
+
+    def failing_write(data):
+        state["n"] += 1
+        if state["n"] > fail_after:
+            raise OSError("simulated interrupted write (disk full / crash)")
+        return real_write(data)
+
+    file_obj.write = failing_write
+
+
+def _make_failing_open(real_open, target_path, fail_after):
+    """Return a stand-in for `open`/`io.open`: a file opened at exactly
+    `target_path` in a write-capable mode gets its .write() patched via
+    `_wrap_write_to_fail`; every other open() call passes through untouched."""
+    target_path = os.path.abspath(str(target_path))
+
+    def patched(path, mode="r", *args, **kwargs):
+        f = real_open(path, mode, *args, **kwargs)
+        if os.path.abspath(str(path)) == target_path and any(c in mode for c in "wax"):
+            _wrap_write_to_fail(f, fail_after)
+        return f
+
+    return patched
+
+
+def test_compress_zip_interrupted_write_leaves_dst_untouched(db_path, tmp_path, monkeypatch):
+    """_compress_zip writes the container via zipfile, which opens the file
+    through io.open (not the builtins.open compress.py itself calls)."""
+    out = tmp_path / "out.zip"
+    out.write_bytes(b"OLD VALID ZIP CONTENT")
+    tmp_name = str(out) + ".fillet_tmp"
+
+    real_io_open = io.open
+    monkeypatch.setattr(io, "open", _make_failing_open(real_io_open, tmp_name, fail_after=2))
+
+    with pytest.raises(OSError, match="simulated interrupted write"):
+        compress(db_path, dst=str(out), fmt="zip", level=1)
+
+    # Final destination must be untouched -- never overwritten with a
+    # partial/corrupt archive.
+    assert out.read_bytes() == b"OLD VALID ZIP CONTENT"
+    # The temp file must be cleaned up, not left lingering.
+    assert not os.path.exists(tmp_name)
+
+
+def test_compress_zst_interrupted_write_leaves_dst_untouched(large_incompressible_db_path, tmp_path, monkeypatch):
+    """_compress_zst opens its output file directly via builtins.open."""
+    out = tmp_path / "out.zst"
+    out.write_bytes(b"OLD VALID ZST CONTENT")
+    tmp_name = str(out) + ".fillet_tmp"
+
+    real_open = builtins.open
+    monkeypatch.setattr(builtins, "open", _make_failing_open(real_open, tmp_name, fail_after=2))
+
+    with pytest.raises(OSError, match="simulated interrupted write"):
+        compress(large_incompressible_db_path, dst=str(out), fmt="zst", level=1)
+
+    assert out.read_bytes() == b"OLD VALID ZST CONTENT"
+    assert not os.path.exists(tmp_name)
+
+
+def test_decompress_zip_interrupted_write_leaves_dst_untouched(large_db_path, tmp_path, monkeypatch):
+    """_decompress_zip extracts the db entry directly via builtins.open."""
+    archive = str(tmp_path / "arch.zip")
+    compress(large_db_path, dst=archive, fmt="zip", level=1)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out_path = out_dir / os.path.basename(large_db_path)
+    out_path.write_bytes(b"OLD VALID DB CONTENT")
+    tmp_name = str(out_path) + ".fillet_tmp"
+
+    # Shrink the chunk size so the copy loop takes several iterations,
+    # proving genuine partial content lands in the temp file before the
+    # simulated interruption (not just a zero-byte file).
+    monkeypatch.setattr(fc, "_CHUNK", 65536)
+    real_open = builtins.open
+    monkeypatch.setattr(builtins, "open", _make_failing_open(real_open, tmp_name, fail_after=1))
+
+    with pytest.raises(OSError, match="simulated interrupted write"):
+        fc._decompress_zip(archive, str(out_dir), None)
+
+    assert out_path.read_bytes() == b"OLD VALID DB CONTENT"
+    assert not os.path.exists(tmp_name)
+
+
+def test_decompress_zst_interrupted_write_leaves_dst_untouched(large_db_path, tmp_path, monkeypatch):
+    """_decompress_zst streams straight into a file opened via builtins.open.
+
+    Exercises the private helper directly rather than the public decompress()
+    dispatcher: detect_format()'s zst magic-byte check is byte-order-reversed
+    (a separate, pre-existing bug unrelated to this fix -- see status notes),
+    so decompress() never actually reaches the zst branch for a real zst
+    archive. That is out of scope for this task; _decompress_zst itself is
+    the write path M16 is about, and is fully exercised here regardless.
+    """
+    # For zst archives, _original_name_from_archive() has no stored entry
+    # name to fall back on, so it derives the restored filename purely by
+    # stripping ".zst" off the ARCHIVE's own basename (not the original db
+    # path). The archive must therefore be named "<original>.zst" here --
+    # matching the real default naming used by compress() itself
+    # (src + ".zst") -- so the derived out_path actually lands at
+    # out_dir/<basename(large_db_path)>, matching where the interrupted
+    # write below is targeted. (An earlier, arbitrarily-named "arch.zst"
+    # caused the derived out_path to be out_dir/"arch" instead, so the
+    # failing-write patch below never intercepted the real write target
+    # and the test silently exercised nothing.)
+    archive = str(tmp_path / (os.path.basename(large_db_path) + ".zst"))
+    compress(large_db_path, dst=archive, fmt="zst", level=1)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out_path = out_dir / os.path.basename(large_db_path)
+    out_path.write_bytes(b"OLD VALID DB CONTENT")
+    tmp_name = str(out_path) + ".fillet_tmp"
+
+    monkeypatch.setattr(fc, "_CHUNK", 65536)
+    real_open = builtins.open
+    monkeypatch.setattr(builtins, "open", _make_failing_open(real_open, tmp_name, fail_after=1))
+
+    with pytest.raises(OSError, match="simulated interrupted write"):
+        fc._decompress_zst(archive, str(out_dir), None)
+
+    assert out_path.read_bytes() == b"OLD VALID DB CONTENT"
+    assert not os.path.exists(tmp_name)
+
+
+def test_decompress_to_path_interrupted_write_leaves_dst_untouched(large_db_path, tmp_path, monkeypatch):
+    """_decompress_to_path (dst is a full file path, not a directory) must
+    inherit the same guarantee via the now-atomic _decompress_zip/_decompress_zst."""
+    archive = str(tmp_path / "arch.zip")
+    compress(large_db_path, dst=archive, fmt="zip", level=1)
+
+    # dst_path's directory must be separate from large_db_path's own directory
+    # (tmp_path): _decompress_to_path extracts to out_dir/<original name>
+    # before renaming onto dst_path, and if that intermediate path collided
+    # with tmp_path/<original name> it would alias the still-present
+    # ORIGINAL source db file itself (large_db_path lives at exactly that
+    # path), making an "the intermediate was never created" assertion
+    # meaningless -- the file would already exist regardless of this fix.
+    dst_dir = tmp_path / "explicit"
+    dst_dir.mkdir()
+    dst_path = dst_dir / "explicit_name.fillet"
+    dst_path.write_bytes(b"OLD VALID DB CONTENT")
+    # The extractor writes to out_dir/<original name>, then _decompress_to_path
+    # renames it onto dst_path -- the interruption happens at that inner stage.
+    inner_out = dst_dir / os.path.basename(large_db_path)
+    tmp_name = str(inner_out) + ".fillet_tmp"
+
+    monkeypatch.setattr(fc, "_CHUNK", 65536)
+    real_open = builtins.open
+    monkeypatch.setattr(builtins, "open", _make_failing_open(real_open, tmp_name, fail_after=1))
+
+    with pytest.raises(OSError, match="simulated interrupted write"):
+        decompress(archive, dst=str(dst_path))
+
+    assert dst_path.read_bytes() == b"OLD VALID DB CONTENT"
+    assert not os.path.exists(tmp_name)
+    assert not inner_out.exists()
+
+
+# ──────────────────────────────────────────────────────────────
 # CLI smoke tests (via main())
 # ──────────────────────────────────────────────────────────────
 
@@ -384,3 +587,84 @@ def test_cli_compress_outdir(db_path, tmp_path):
     assert rc == 0
     expected = Path(out_dir) / (Path(db_path).name + ".zip")
     assert expected.exists()
+
+
+# ──────────────────────────────────────────────────────────────
+# Security: "Zip Slip" path-traversal via a crafted archive entry name.
+#
+# `decompress()` is a documented entry point for archives a user did not
+# necessarily produce themselves (`fillet decompress` on a .fillet.zip
+# handed over by a collaborator, per the module docstring's cross-platform
+# sharing use case). `_decompress_zip()` bypasses ZipFile.extract()'s own
+# entry-name sanitization to stream with progress reporting, so a crafted
+# or malformed entry name must be rejected explicitly instead of being
+# joined onto out_dir unchecked.
+# ──────────────────────────────────────────────────────────────
+
+def test_safe_extract_path_rejects_relative_traversal(tmp_path):
+    out_dir = str(tmp_path / "out")
+    os.makedirs(out_dir)
+    with pytest.raises(ValueError, match="Refusing to extract"):
+        _safe_extract_path(out_dir, "../escaped.txt")
+
+
+def test_safe_extract_path_rejects_absolute_path(tmp_path):
+    out_dir = str(tmp_path / "out")
+    os.makedirs(out_dir)
+    with pytest.raises(ValueError, match="Refusing to extract"):
+        _safe_extract_path(out_dir, str(tmp_path / "escaped.txt"))
+
+
+def test_safe_extract_path_rejects_dotdot_alone(tmp_path):
+    out_dir = str(tmp_path / "out")
+    os.makedirs(out_dir)
+    with pytest.raises(ValueError, match="Refusing to extract"):
+        _safe_extract_path(out_dir, "..")
+
+
+def test_safe_extract_path_allows_plain_filename(tmp_path):
+    out_dir = str(tmp_path / "out")
+    os.makedirs(out_dir)
+    result = _safe_extract_path(out_dir, "sample.fillet")
+    assert result == str(Path(out_dir) / "sample.fillet")
+
+
+def test_decompress_zip_rejects_traversal_entry_and_does_not_escape(tmp_path):
+    """A crafted archive whose database entry is named e.g.
+    "../escaped.txt" must not be able to write outside the requested
+    output directory -- reproduces before the fix by asserting the escape
+    target is never created, regardless of which exception (if any) is
+    raised."""
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    escape_target = tmp_path / "escaped.txt"
+
+    archive = tmp_path / "malicious.fillet.zip"
+    with zipfile.ZipFile(str(archive), "w") as zf:
+        zf.writestr("metadata.json", json.dumps({"fillet_version": "x"}))
+        zf.writestr("../escaped.txt", b"PWNED CONTENT via relative zip-slip\n")
+
+    with pytest.raises(ValueError, match="Refusing to extract"):
+        decompress(str(archive), dst=str(out_dir))
+
+    assert not escape_target.exists()
+    assert not (out_dir / "escaped.txt").exists()
+
+
+def test_decompress_zip_rejects_absolute_entry_and_does_not_escape(tmp_path):
+    """A crafted archive whose database entry is an absolute path must not
+    be able to redirect the write there (os.path.join(out_dir, abs_path)
+    otherwise silently discards out_dir entirely)."""
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    escape_target = tmp_path / "escaped_absolute.txt"
+
+    archive = tmp_path / "malicious_absolute.fillet.zip"
+    with zipfile.ZipFile(str(archive), "w") as zf:
+        zf.writestr("metadata.json", json.dumps({"fillet_version": "x"}))
+        zf.writestr(str(escape_target), b"PWNED CONTENT via absolute zip-slip\n")
+
+    with pytest.raises(ValueError, match="Refusing to extract"):
+        decompress(str(archive), dst=str(out_dir))
+
+    assert not escape_target.exists()

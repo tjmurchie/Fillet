@@ -256,6 +256,16 @@ class TestRead2Tax:
             lines = fh.readlines()
         assert len(lines) == 1  # header only
 
+    def test_creates_nonexistent_outdir(self, tmp_path):
+        """write_read2tax must create outdir itself, matching its siblings
+        (write_metamerge_tables/write_megan_wide/write_holi_compat) -- it used
+        to assume the directory already existed and crashed with
+        FileNotFoundError when called standalone against a fresh path."""
+        outdir = tmp_path / "fresh" / "nested"
+        assert not outdir.exists()
+        write_read2tax(outdir, [_make_read("r1", "9", "Bison bison", "species")])
+        assert (outdir / "fillet_read2tax.tsv").exists()
+
 
 # ---------------------------------------------------------------------------
 # write_krona_like
@@ -322,6 +332,17 @@ class TestKronaLike:
             rows = list(csv.DictReader(fh, delimiter="\t"))
         samples = {r["sample_id"] for r in rows}
         assert samples == {"s1", "s2"}
+
+    def test_creates_nonexistent_outdir(self, tmp_path):
+        """write_krona_like must create outdir itself, matching its siblings
+        (write_metamerge_tables/write_megan_wide/write_holi_compat) -- it used
+        to assume the directory already existed and crashed with
+        FileNotFoundError when called standalone against a fresh path."""
+        tax = _make_krona_taxonomy()
+        outdir = tmp_path / "fresh" / "nested"
+        assert not outdir.exists()
+        write_krona_like(outdir, [_make_read("r1", "9", "Bison bison", "species")], tax)
+        assert (outdir / "fillet_lineage_counts.tsv").exists()
 
 
 # ---------------------------------------------------------------------------
