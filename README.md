@@ -4,7 +4,7 @@
 
 # TackleBox: Fillet
 
-*(pronounced "fill-eh" 🇨🇦)*
+*(pronounced "fill-eh" ![Canada](https://shields.io))*
 
 **RELIC-LCA metagenomics pipeline and interactive browser for ancient environmental DNA**
 
@@ -41,7 +41,7 @@ Custom Oligonucleotide Pools for Enrichment) ties all of that together into a ma
 for replicability and iterability.
 
 But what do you do with your immense catch of "DNA fish" using this toolset? That's where Fillet
-(pronounced "fill-eh" 🇨🇦) comes in. Fillet is like a sashimi chef, carefully inspecting and
+(pronounced "fill-eh") comes in. Fillet is like a sashimi chef, carefully inspecting and
 slicing your "DNA fish" into meaningful pieces of information, with built-in confidence
 thresholds to tell you how much you can trust any call. Fillet takes care to ensure that DNA
 damage, database completeness, and other forms of bias and error are considered at every step,
