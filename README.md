@@ -4,7 +4,7 @@
 
 # TackleBox: Fillet
 
-*(pronounced "fill-eh" <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMCAxMCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjkiIHZhbGlnbj0ibWlkZGxlIj48cGF0aCBmaWxsPSIjRkYwMDAwIiBkPSJNMCAwaDIwdjEwSDB6Ii8+PHBhdGggZmlsbD0iI0ZGRkZGRiIgZD0iTTUgMGgxMHYxMEg1eiIvPjxwYXRoIGZpbGw9IiNGRjAwMDAiIGQ9Ik0xMCAyLjFsLjQgMS4yLjgudjdWNGwuNi0uMmwtLjYtLjNMMTAgMWwtLjYuOGwtLjYuM2wtLjYuMmwuNnYtLjdsLjgudS0xLjJ6Ii8+PC9zdmc+" width="18" valign="middle" alt="Canada flag">)*
+*(pronounced "fill-eh"🍁)*
 
 **RELIC-LCA metagenomics pipeline and interactive browser for ancient environmental DNA**
 
@@ -25,10 +25,10 @@ treats alignment evidence as continuous rather than binary, retaining damaged au
 while a multi-stage gating system prevents the false-positive inflation that a simple threshold
 reduction would cause.
 
-At the Hakai Institute's Ancient DNA Lab (Biodiversity Genomics division), we like to think of what we do as
+At Hakai's Ancient DNA Lab (Biodiversity Genomics division), we like to think of what we do as
 fishing for DNA. We're trying to pull out the small fraction of target DNA we're interested in
-from a sea of possibilities. TackleBox is the suite of tools we've developed to help with that
-targeted approach.
+from a sea of possible "DNA fish" (kind of like a fishing permit that only allows us to catch
+specific species). TackleBox is the suite of tools we've developed to help with that targeted approach.
 
 FlyGuide helps you understand and research your target "fish" through whole-ecosystem
 species-list pulls of occurrence data (GBIF, Neotoma, and others), while also pulling all
@@ -40,8 +40,8 @@ metagenomes, built from the ground up for in-house RNA bait transcription. Palae
 Custom Oligonucleotide Pools for Enrichment) ties all of that together into a manifest pipeline
 for replicability and iterability.
 
-But what do you do with your immense catch of "DNA fish" using this toolset? That's where Fillet
-(pronounced "fill-eh") comes in. Fillet is like a sashimi chef, carefully inspecting and
+But what do you do with your immense catch of "DNA fish" using the TackleBox toolset? That's where Fillet
+(pronounced "fill-eh"🍁) comes in. Fillet is like a sashimi chef, carefully inspecting and
 slicing your "DNA fish" into meaningful pieces of information, with built-in confidence
 thresholds to tell you how much you can trust any call. Fillet takes care to ensure that DNA
 damage, database completeness, and other forms of bias and error are considered at every step,
