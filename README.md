@@ -4,6 +4,8 @@
 
 # TackleBox: Fillet
 
+*(pronounced "fill-eh" 🇨🇦)*
+
 **RELIC-LCA metagenomics pipeline and interactive browser for ancient environmental DNA**
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
@@ -22,6 +24,32 @@ driving false-positive classifications. The RELIC-LCA algorithm
 treats alignment evidence as continuous rather than binary, retaining damaged authentic reads
 while a multi-stage gating system prevents the false-positive inflation that a simple threshold
 reduction would cause.
+
+At the Hakai Institute's Ancient DNA Lab (Biodiversity Genomics division), we like to think of what we do as
+fishing for DNA. We're trying to pull out the small fraction of target DNA we're interested in
+from a sea of possibilities. TackleBox is the suite of tools we've developed to help with that
+targeted approach.
+
+FlyGuide helps you understand and research your target "fish" through whole-ecosystem
+species-list pulls of occurrence data (GBIF, Neotoma, and others), while also pulling all
+available sequence data for your targets from NCBI for your genomic-scales of interest. Spinner
+helps you filter those immense numbers of reference sequences to spin out noise, contamination,
+and off-target sequences for bait capture or reference database builds. FlyForge filters further
+and helps build the baits needed for massively complex RNA-bait hybridization capture of
+metagenomes, built from the ground up for in-house RNA bait transcription. PalaeoSCOPE (Scalable
+Custom Oligonucleotide Pools for Enrichment) ties all of that together into a manifest pipeline
+for replicability and iterability.
+
+But what do you do with your immense catch of "DNA fish" using this toolset? That's where Fillet
+(pronounced "fill-eh" 🇨🇦) comes in. Fillet is like a sashimi chef, carefully inspecting and
+slicing your "DNA fish" into meaningful pieces of information, with built-in confidence
+thresholds to tell you how much you can trust any call. Fillet takes care to ensure that DNA
+damage, database completeness, and other forms of bias and error are considered at every step,
+and that brittle LCA parameters don't force a classification when a sequence truly is best placed
+at a higher taxonomic rank. That's all paired with a full GUI system to allow for data
+exploration, exportation, sharing, and replicability. Fillet is built around a kind of
+computational mekiki (目利き): knowing not just what you've caught, but what you can confidently
+put on the plate.
 
 **Benchmark results (most complex scenario — Yukon simulated bacteria + eukaryotes + ancient damage):**
 
