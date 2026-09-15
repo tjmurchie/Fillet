@@ -4,7 +4,7 @@
 
 # TackleBox: Fillet
 
-*(pronounced "fill-eh" ![Canada](https://shields.io))*
+*(pronounced "fill-eh" <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMCAxMCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjkiIHZhbGlnbj0ibWlkZGxlIj48cGF0aCBmaWxsPSIjRkYwMDAwIiBkPSJNMCAwaDIwdjEwSDB6Ii8+PHBhdGggZmlsbD0iI0ZGRkZGRiIgZD0iTTUgMGgxMHYxMEg1eiIvPjxwYXRoIGZpbGw9IiNGRjAwMDAiIGQ9Ik0xMCAyLjFsLjQgMS4yLjgudjdWNGwuNi0uMmwtLjYtLjNMMTAgMWwtLjYuOGwtLjYuM2wtLjYuMmwuNnYtLjdsLjgudS0xLjJ6Ii8+PC9zdmc+" width="18" valign="middle" alt="Canada flag">)*
 
 **RELIC-LCA metagenomics pipeline and interactive browser for ancient environmental DNA**
 
