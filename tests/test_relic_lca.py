@@ -7740,11 +7740,21 @@ class TestSubfamilyDiversityDampening:
         unaffected, since nothing here dampens family or coarser ranks."""
         from fillet.io import Hit
         tax = _make_muntiacinae_vs_cervinae_taxonomy()
+        # NOTE: unlike the family-tier test's fixture, these ranks sit inside the SAME
+        # family (siblings under Cervidae, not under the order) -- the existing
+        # coherence/cross-clade machinery does not discount same-family sibling hits the
+        # way it discounts cross-family ones, so (confirmed empirically while writing this
+        # test) fully-symmetric per-hit inputs give every hit an IDENTICAL raw score here,
+        # and "top + alpha*rest" can mathematically never make a multi-genus sum drop below
+        # its own best-supported genus's un-dampened score -- there must be a genuine
+        # per-hit quality edge for the minority side to ever overtake, exactly mirroring the
+        # real WEurope case (true lineage scores objectively better per-hit, but is
+        # outnumbered). Modest, realistic bitscore/pident edge for Cervinae's one hit below.
         hits = [
-            Hit(read_id="r1", subject_id="s1", taxid="312", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
-            Hit(read_id="r1", subject_id="s2", taxid="322", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
-            Hit(read_id="r1", subject_id="s3", taxid="324", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
-            Hit(read_id="r1", subject_id="s4", taxid="326", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s1", taxid="312", bitscore=100.0, evalue=1e-5, pident=99.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid="322", bitscore=90.0,  evalue=1e-4, pident=95.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid="324", bitscore=90.0,  evalue=1e-4, pident=95.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s4", taxid="326", bitscore=90.0,  evalue=1e-4, pident=95.0, aln_len=80),
         ]
         cfg_off = load_config(None)
         clf_off = SmartLCAClassifier(tax, cfg_off)
@@ -7844,10 +7854,15 @@ class TestSubfamilyDiversityDampening:
             "404": Taxon("404", "403", "species", "Capra hircus"),
         }
         tax = Taxonomy(taxa)
+        # Cervinae's one hit needs a modest per-hit quality edge over Muntiacinae's two --
+        # see the standalone subfamily test's own note: same-family sibling hits aren't
+        # discounted by the existing coherence machinery the way cross-family ones are, so
+        # fully-symmetric inputs can never let a minority genus overtake a dampened majority
+        # (dampening only ever reduces, never reverses, the extra genera's contribution).
         hits = [
-            Hit(read_id="r1", subject_id="s1", taxid="312", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
-            Hit(read_id="r1", subject_id="s2", taxid="322", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
-            Hit(read_id="r1", subject_id="s3", taxid="324", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s1", taxid="312", bitscore=100.0, evalue=1e-5, pident=99.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid="322", bitscore=90.0,  evalue=1e-4, pident=95.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid="324", bitscore=90.0,  evalue=1e-4, pident=95.0, aln_len=80),
             Hit(read_id="r1", subject_id="s4", taxid="402", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
             Hit(read_id="r1", subject_id="s5", taxid="404", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
         ]
