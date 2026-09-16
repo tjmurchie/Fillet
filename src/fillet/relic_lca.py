@@ -1083,6 +1083,25 @@ class RelicLCAClassifier:
         # depth, so a shallower-but-correct call loses some depth credit even though nothing
         # became wrong.
         self._entropy_pullup_enabled    = bool(a.get("entropy_pullup_enabled", True))
+        # Length-weighted pullup (opt-in, default no-op): continuously tighten the
+        # per-rank entropy threshold for reads shorter than length_pullup_reference_bp,
+        # so entropy_pullup (above) triggers more readily -- and pulls to a safer rank
+        # -- the shorter a read is, scaling smoothly to zero effect at/above the
+        # reference length. Deliberately reuses entropy_pullup's own mechanism/walk
+        # rather than a second, separate length-based rank-walk: real Phase14 data
+        # shows the length effect and the entropy effect are correlated (short reads
+        # tend toward higher entropy) but not identical (a small minority of very short
+        # reads still have low entropy and resolve cleanly), so scaling the EXISTING
+        # entropy gate by length -- rather than a hard min-length cutoff -- lets a
+        # short-but-genuinely-unambiguous read keep its specific call while a
+        # short-and-ambiguous one gets pulled up sooner than it would on entropy alone.
+        # length_pullup_alpha=0.0 (default): _length_pullup_factor() always returns 1.0,
+        # thresholds are completely unchanged -- exact no-op, byte-for-byte identical to
+        # today's behavior. reference_bp=70.0 matches _base_score's existing qlen=70
+        # reference point (the same "typical informative read length" already used
+        # elsewhere in this scoring pipeline), not a new arbitrary constant.
+        self._length_pullup_alpha       = float(a.get("length_pullup_alpha", 0.0))
+        self._length_pullup_reference_bp = float(a.get("length_pullup_reference_bp", 70.0))
         # Sample-coherence lift: after EM, reads assigned to taxa with very low sample
         # support relative to the dominant clade are lifted to their common ancestor with
         # the dominant taxon (or to unclassified if the LCA is at/above order level).
@@ -2133,13 +2152,34 @@ class RelicLCAClassifier:
         sec = max(siblings, key=lambda c: node_support.get(c, 0.0))
         return sec, (node_support.get(sec, 0.0) / total if total else 0.0)
 
-    def _entropy_threshold_for_rank(self, rank: str) -> Optional[float]:
-        return {
+    def _length_pullup_factor(self, read_len: Optional[float]) -> float:
+        """Return the multiplier applied to an entropy-pullup threshold for a
+        read of *read_len* bp. 1.0 (no adjustment) when length_pullup_alpha=0.0
+        (default), read_len is unknown, or read_len is at/above
+        length_pullup_reference_bp. Below the reference length, scales down
+        linearly to (1 - length_pullup_alpha) at read_len=0, clamped so alpha=1.0
+        is the most aggressive setting possible (thresholds never go negative).
+        """
+        if self._length_pullup_alpha <= 0.0 or read_len is None or read_len < 0:
+            return 1.0
+        ref = self._length_pullup_reference_bp
+        if ref <= 0 or read_len >= ref:
+            return 1.0
+        shortfall_frac = (ref - read_len) / ref  # in (0, 1]
+        return 1.0 - min(1.0, self._length_pullup_alpha) * shortfall_frac
+
+    def _entropy_threshold_for_rank(
+        self, rank: str, read_len: Optional[float] = None,
+    ) -> Optional[float]:
+        base = {
             "species": self._max_entropy_species,
             "genus": self._max_entropy_genus,
             "family": self._max_entropy_family,
             "order": self._max_entropy_order,
         }.get(rank)
+        if base is None:
+            return None
+        return base * self._length_pullup_factor(read_len)
 
     def _entropy_pool_key(self, taxid: str) -> str:
         """Return the species-rank ancestor of *taxid* for entropy pooling, or
@@ -2149,7 +2189,7 @@ class RelicLCAClassifier:
         return sp if sp else taxid
 
     def _apply_entropy_pullup(
-        self, assigned: str, rank: str, ent: float,
+        self, assigned: str, rank: str, ent: float, read_len: Optional[float] = None,
     ) -> Tuple[str, str, bool]:
         """Pull the call up to the parent rank when the accepted rank's own hit-
         distribution entropy exceeds its threshold (repeating until the new
@@ -2163,11 +2203,15 @@ class RelicLCAClassifier:
         congeneric species/genera scoring similarly) -- confidently naming one
         specific sibling is less defensible than reporting the shared ancestor
         both/all of them agree on.
+
+        *read_len*, when length_pullup_alpha > 0, continuously tightens each
+        rank's threshold for shorter reads (see _length_pullup_factor) -- a
+        no-op at the default alpha=0.0.
         """
         original = assigned
         seen: Set[str] = set()
         while True:
-            thresh = self._entropy_threshold_for_rank(rank)
+            thresh = self._entropy_threshold_for_rank(rank, read_len)
             if thresh is None or ent <= thresh:
                 break
             if assigned in seen:
@@ -2408,12 +2452,16 @@ class RelicLCAClassifier:
             status += ";high_entropy_family"
         if rank == "order" and ent > self._max_entropy_order:
             status += ";high_entropy_order"
+        best = candidates[0]
+        read_len = len(sequence) if sequence else best.qlen
         # Act on the high-entropy signal instead of only tagging it: when the read's
         # evidence is too spread across sibling taxa to trust the accepted rank,
         # pull the call up to the (safer) parent rank rather than confidently
         # naming one specific sister taxon out of several similarly-scoring ones.
+        # read_len feeds the opt-in length-weighted tightening (see
+        # _length_pullup_factor) -- a no-op at the default length_pullup_alpha=0.0.
         if self._entropy_pullup_enabled:
-            assigned, rank, pulled_up = self._apply_entropy_pullup(assigned, rank, ent)
+            assigned, rank, pulled_up = self._apply_entropy_pullup(assigned, rank, ent, read_len)
             if pulled_up:
                 post = node_support.get(assigned, 0.0) / total if total else 0.0
                 sec, sec_post = self._second_path_info(assigned, node_support, total)
@@ -2423,8 +2471,6 @@ class RelicLCAClassifier:
             status += f";{chimera_tag}"
         if em_refined:
             status += ";em_refined"
-        best = candidates[0]
-        read_len = len(sequence) if sequence else best.qlen
         # Compute aDNA damage from best-scoring hit that has qseq/sseq
         damage_n_term = self._damage_n_term
         ct_5p, ga_3p, dmg, dmg_computable = _best_hit_damage(candidates, n_term=damage_n_term)

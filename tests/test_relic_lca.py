@@ -5418,6 +5418,101 @@ def test_entropy_pullup_recomputes_posterior_and_second_path():
     assert result.second_path_taxid == ""
 
 
+class TestLengthWeightedPullup:
+    """Opt-in continuous length-based tightening of entropy_pullup's own
+    per-rank thresholds (length_pullup_alpha, default 0.0 = exact no-op)."""
+
+    def test_default_alpha_is_zero_and_factor_is_always_1(self):
+        tax = _tax((1, 1, "root", "root"))
+        clf = SmartLCAClassifier(tax, {})
+        assert clf._length_pullup_alpha == pytest.approx(0.0)
+        assert clf._length_pullup_factor(10) == pytest.approx(1.0)
+        assert clf._length_pullup_factor(1000) == pytest.approx(1.0)
+        assert clf._length_pullup_factor(None) == pytest.approx(1.0)
+        assert clf._length_pullup_factor(0) == pytest.approx(1.0)
+
+    def test_factor_scales_linearly_below_reference_and_is_noop_at_or_above_it(self):
+        tax = _tax((1, 1, "root", "root"))
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"length_pullup_alpha": 0.4, "length_pullup_reference_bp": 70.0}}
+        )
+        assert clf._length_pullup_factor(70.0) == pytest.approx(1.0)
+        assert clf._length_pullup_factor(100.0) == pytest.approx(1.0)  # above reference: still a no-op
+        assert clf._length_pullup_factor(35.0) == pytest.approx(1.0 - 0.4 * 0.5)  # halfway shortfall
+        assert clf._length_pullup_factor(0.0) == pytest.approx(1.0 - 0.4)
+        assert clf._length_pullup_factor(None) == pytest.approx(1.0)  # unknown length: no-op
+
+    def test_alpha_clamped_to_1_so_thresholds_never_go_negative(self):
+        tax = _tax((1, 1, "root", "root"))
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"length_pullup_alpha": 5.0, "length_pullup_reference_bp": 70.0}}
+        )
+        assert clf._length_pullup_factor(0.0) == pytest.approx(0.0)
+        assert clf._entropy_threshold_for_rank("genus", 0.0) == pytest.approx(0.0)
+
+    def test_length_weighted_pullup_pulls_up_short_read_that_entropy_alone_would_not(self):
+        """A 4-way species tie under one genus has ent=log2(4)=2.0, below the
+        default max_entropy_for_genus=2.20 -- entropy alone does NOT pull this
+        up. With length_pullup_alpha>0 and a short (35bp) read, the effective
+        genus threshold tightens to 2.20*(1-0.3*0.5)=1.87 < 2.0, triggering the
+        pullup; the IDENTICAL evidence at full (100bp) length is unaffected."""
+        tax = _tax(
+            (1, 1, "root",    "root"),
+            (2, 1, "order",   "TestOrder"),
+            (3, 2, "family",  "TestFamily"),
+            (4, 3, "genus",   "TestGenus"),
+            (5, 4, "species", "SpeciesA"),
+            (6, 4, "species", "SpeciesB"),
+            (7, 4, "species", "SpeciesC"),
+            (8, 4, "species", "SpeciesD"),
+        )
+        short_hits = [_h("r1", t, qlen=35) for t in (5, 6, 7, 8)]
+        long_hits = [_h("r1", t, qlen=100) for t in (5, 6, 7, 8)]
+
+        clf_noalpha = SmartLCAClassifier(tax, {})
+        clf_noalpha._entropy_pullup_enabled = True
+        baseline = clf_noalpha.classify_read("r1", short_hits, sample_id="s1")
+        assert baseline.assigned_rank == "genus"
+        assert "entropy_pullup" not in baseline.status
+
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"length_pullup_alpha": 0.3, "length_pullup_reference_bp": 70.0}}
+        )
+        clf._entropy_pullup_enabled = True
+        result_short = clf.classify_read("r1", short_hits, sample_id="s1")
+        assert result_short.assigned_rank == "family"
+        assert "entropy_pullup:genus->family" in result_short.status
+
+        result_long = clf.classify_read("r1", long_hits, sample_id="s1")
+        assert result_long.assigned_rank == "genus"
+        assert "entropy_pullup" not in result_long.status
+
+    def test_length_pullup_default_off_is_exact_noop_regardless_of_read_length(self):
+        """Regression guard: at the shipped default (alpha=0.0), read length has
+        zero effect on entropy_pullup's threshold/behavior for any length."""
+        tax = _tax(
+            (1, 1, "root",    "root"),
+            (2, 1, "order",   "TestOrder"),
+            (3, 2, "family",  "TestFamily"),
+            (4, 3, "genus",   "TestGenus"),
+            (5, 4, "species", "SpeciesA"),
+            (6, 4, "species", "SpeciesB"),
+            (7, 4, "species", "SpeciesC"),
+            (8, 4, "species", "SpeciesD"),
+        )
+        clf = SmartLCAClassifier(tax, {})
+        clf._entropy_pullup_enabled = True
+        result_short = clf.classify_read(
+            "r1", [_h("r1", t, qlen=20) for t in (5, 6, 7, 8)], sample_id="s1"
+        )
+        result_long = clf.classify_read(
+            "r1", [_h("r1", t, qlen=200) for t in (5, 6, 7, 8)], sample_id="s1"
+        )
+        assert result_short.assigned_rank == result_long.assigned_rank == "genus"
+        assert "entropy_pullup" not in result_short.status
+        assert "entropy_pullup" not in result_long.status
+
+
 # ---------------------------------------------------------------------------
 # _detect_chimeric_segments edge cases (lines 904, 936, 943)
 # ---------------------------------------------------------------------------
