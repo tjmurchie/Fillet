@@ -146,6 +146,20 @@ def test_detect_format_zip(db_path, tmp_path):
     assert detect_format(out) == "zip"
 
 
+def test_detect_format_zst(db_path, tmp_path):
+    # Real regression: detect_format()'s zst magic-byte check used to compare
+    # against the reversed byte order (b"\xfd\x2f\xb5\x28" instead of the
+    # correct little-endian b"\x28\xb5\x2f\xfd"), so it could never recognize
+    # a real zst archive -- decompress()'s format dispatch would raise
+    # "Unknown archive format" on every real .zst file. Confirmed against an
+    # actual zstd frame's first 4 bytes, not just the spec.
+    out = str(tmp_path / "out.zst")
+    compress(db_path, dst=out, fmt="zst", level=1)
+    with open(out, "rb") as f:
+        assert f.read(4) == b"\x28\xb5\x2f\xfd"
+    assert detect_format(out) == "zst"
+
+
 def test_detect_format_unknown_on_sqlite(db_path):
     # Raw SQLite starts with "SQLi", not zip or zst magic
     assert detect_format(db_path) == "unknown"
@@ -464,11 +478,14 @@ def test_decompress_zst_interrupted_write_leaves_dst_untouched(large_db_path, tm
     """_decompress_zst streams straight into a file opened via builtins.open.
 
     Exercises the private helper directly rather than the public decompress()
-    dispatcher: detect_format()'s zst magic-byte check is byte-order-reversed
-    (a separate, pre-existing bug unrelated to this fix -- see status notes),
-    so decompress() never actually reaches the zst branch for a real zst
-    archive. That is out of scope for this task; _decompress_zst itself is
-    the write path M16 is about, and is fully exercised here regardless.
+    dispatcher for simplicity/isolation (the M16 atomic-write path this test
+    targets lives in _decompress_zst itself). detect_format()'s zst
+    magic-byte check was byte-order-reversed until it was fixed (see
+    test_detect_format_zst) -- that bug is now fixed, so decompress() does
+    reach this same code path for a real zst archive too, but this test
+    still exercises the helper directly rather than switching to the public
+    dispatcher, to keep this test focused on M16's write-interruption
+    behavior alone.
     """
     # For zst archives, _original_name_from_archive() has no stored entry
     # name to fall back on, so it derives the restored filename purely by

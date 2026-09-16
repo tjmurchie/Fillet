@@ -170,7 +170,7 @@ def detect_format(path: str) -> str:
             magic = f.read(4)
         if magic[:4] == b"PK\x03\x04":
             return "zip"
-        if magic[:4] == b"\xfd\x2f\xb5\x28":   # zstd magic
+        if magic[:4] == b"\x28\xb5\x2f\xfd":   # zstd magic (little-endian 0xFD2FB528)
             return "zst"
         if magic[:4] in (b"\x1f\x8b\x08\x00",  # gzip
                          b"\x1f\x8b\x08\x08"):

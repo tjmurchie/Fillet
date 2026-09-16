@@ -984,12 +984,48 @@ class RelicLCAClassifier:
         # cannot silently regress animal (or any other kingdom's) calls.
         _family_cap_kingdoms_raw = f.get("family_cap_kingdoms", ["plants"])
         self._family_cap_kingdoms = frozenset(_family_cap_kingdoms_raw)
+        # Family-level lineage-support diversity dampening (item 22 exploration, 2026-09-15).
+        # Distinct from max_hits_per_family above: that mechanism DROPS candidate hits outright
+        # once a family's hit count exceeds the cap -- exactly the mechanism that regressed
+        # Megaloceros giganteus (+1,195% FP) when tried on animals, because dropping a real
+        # hit can discard genuine supporting evidence and flip a correct conservative call to a
+        # wrong sibling (see the comment above). This mechanism never drops anything -- it only
+        # DAMPENS how much a family-level (or higher) ancestor's summed lineage_support benefits
+        # from having MANY DISTINCT GENERA each contribute their own (already genus-capped) hit,
+        # vs. genuinely concentrated support from one genus. At alpha=1.0 (default) this is an
+        # exact no-op, mathematically identical to today's plain sum -- see
+        # `_dampened_genus_sum()`. Lower alpha reduces (never zeros, never drops evidence) the
+        # marginal contribution of the 2nd/3rd/... distinct genus under the same family ancestor.
+        # Opt-in: default 1.0 = current shipped behaviour, unchanged. Scoped by kingdom exactly
+        # like family_cap_kingdoms, since only tested against real WEurope animal data so far.
+        self._family_diversity_dampening_alpha = float(f.get("family_diversity_dampening_alpha", 1.0))
+        _family_dampening_kingdoms_raw = f.get("family_dampening_kingdoms", ["animals"])
+        self._family_dampening_kingdoms = frozenset(_family_dampening_kingdoms_raw)
+        # Subfamily-level lineage-support diversity dampening (2026-09-16, follow-up to the
+        # family-tier mechanism above). Same surgical-replace design, one rank deeper: targets
+        # the case a family-tier fix cannot reach by construction -- two SUBFAMILIES competing
+        # as siblings within the same family (e.g. WEurope's Muntiacinae outscoring the true
+        # Cervinae within Cervidae), which the family-tier mechanism never even looks at since
+        # it only ever rewrites node[family_taxid], not node[subfamily_taxid]. Unlike
+        # genus/family, "subfamily" has no entry in _RANK_LEVEL (see that dict's own comment) --
+        # _subfamily_ancestor() therefore does an EXACT rank match, not a level-threshold walk,
+        # and returns None for a lineage with no subfamily-rank node at all (nothing to dampen).
+        # At alpha=1.0 (default) this is an exact no-op, identical in structure to the
+        # family-tier default. Opt-in, kingdom-scoped the same way, default off pending real
+        # validation (only tested against WEurope animal data so far, same caveat as the
+        # family-tier mechanism).
+        self._subfamily_diversity_dampening_alpha = float(f.get("subfamily_diversity_dampening_alpha", 1.0))
+        _subfamily_dampening_kingdoms_raw = f.get("subfamily_dampening_kingdoms", ["animals"])
+        self._subfamily_dampening_kingdoms = frozenset(_subfamily_dampening_kingdoms_raw)
         # Per-instance cache for genus-ancestor lookups (populated lazily during classification).
         if not hasattr(self, "_genus_cache"):
             self._genus_cache: Dict[str, str] = {}
         # Per-instance cache for family-ancestor lookups (populated lazily during classification).
         if not hasattr(self, "_family_cache"):
             self._family_cache: Dict[str, str] = {}
+        # Per-instance cache for subfamily-ancestor lookups (populated lazily during classification).
+        if not hasattr(self, "_subfamily_cache"):
+            self._subfamily_cache: Dict[str, Optional[str]] = {}
         # Per-instance cache for family-kingdom-in-scope lookups (populated lazily).
         if not hasattr(self, "_family_kingdom_in_scope_cache"):
             self._family_kingdom_in_scope_cache: Dict[str, bool] = {}
@@ -1240,6 +1276,33 @@ class RelicLCAClassifier:
                 result = anc
                 break
         self._family_cache[taxid] = result
+        return result
+
+    def _subfamily_ancestor(self, taxid: str) -> Optional[str]:
+        """Return the subfamily-rank ancestor of *taxid*, or ``None`` if no
+        ancestor (including *taxid* itself) is ranked exactly ``"subfamily"``.
+        Results are cached per-instance.
+
+        Unlike :meth:`_genus_ancestor`/:meth:`_family_ancestor`, this is an
+        EXACT rank match, not a ``_RANK_LEVEL`` threshold walk -- "subfamily"
+        has no entry in ``_RANK_LEVEL`` (it sits between genus and family with
+        no assigned numeric level; see that dict's own comment), so a
+        threshold walk would silently skip over it the same way it already
+        intentionally skips tribe/subgenus/etc. A lineage with no subfamily
+        rank at all (common -- many families have no subfamily subdivision,
+        or NCBI taxonomy simply doesn't record one) correctly returns
+        ``None``, distinct from "self" or "family" -- callers must treat
+        ``None`` as "not applicable here", not as a taxid.
+        """
+        if taxid in self._subfamily_cache:
+            return self._subfamily_cache[taxid]
+        ancs = self.taxonomy.ancestors(taxid, include_self=True)  # root → leaf order
+        result: Optional[str] = None
+        for anc in ancs:
+            if self.taxonomy.rank(anc) == "subfamily":
+                result = anc
+                break
+        self._subfamily_cache[taxid] = result
         return result
 
     def _hit_reject_reason(self, h: Hit) -> str:
@@ -1939,9 +2002,93 @@ class RelicLCAClassifier:
         score_by_taxid: Dict[str, float] = {}
         for i, h in enumerate(hits):
             score_by_taxid[h.taxid] = score_by_taxid.get(h.taxid, 0.0) + scores[i]
+        if self._family_diversity_dampening_alpha >= 1.0 and self._subfamily_diversity_dampening_alpha >= 1.0:
+            # Fast path: mathematically identical to the original plain-sum behaviour.
+            # Both dampening tiers must be at their no-op default for this shortcut to be
+            # valid -- either one alone being <1.0 needs the full path below.
+            for taxid, s in score_by_taxid.items():
+                for anc in anc_map[taxid]:
+                    node[anc] = node.get(anc, 0.0) + s
+            return node, total
+        # Item 22 exploration (2026-09-15): first compute the exact same plain-sum propagation
+        # as the alpha=1.0 fast path above -- this is the correct base for EVERY node, including
+        # family ranks. Dampening then SURGICALLY REPLACES (never adds to) only the specific
+        # node[[family_taxid]] entries for in-scope, multi-genus families, leaving every other
+        # ancestor -- finer (genus/species) AND coarser (order/class/kingdom/root) -- untouched.
+        #
+        # Two earlier, broken designs were tried and rejected against real Phase 14 WEurope data
+        # before landing on this one (kept here so the reasoning isn't lost):
+        # 1. Dampening every ancestor at-or-above family: caused calls to regress all the way to
+        #    "root"/a near-useless superorder like "Boreoeutheria" instead of a reasonable
+        #    conservative call, because it broke the invariant that `_walk_tree()`'s posterior/
+        #    margin thresholds implicitly rely on: node_support summed across ANY node's children
+        #    (all the way up to root) must equal `total` exactly when nothing is being
+        #    down-weighted globally. Dampening a coarser ancestor's total removes real mass from
+        #    the tree without a matching change to `total`, so an otherwise-unambiguous read's
+        #    very first root-level threshold check could fail.
+        # 2. Propagating a dampened PER-FAMILY total upward to coarser ancestors (instead of each
+        #    individual taxid's raw score): same underlying problem -- still breaks the
+        #    root-mass-equals-total invariant, just one level removed.
+        # This version breaks neither: node[root]/node[order]/etc. are always the full, undamped
+        # sum (identical to alpha=1.0), so a read's ability to descend AT ALL is completely
+        # unaffected by dampening. Only the specific comparison `_walk_tree()` makes BETWEEN
+        # sibling families (e.g. Cervidae's node value vs Bovidae's, as children of their shared
+        # parent) is rebalanced.
         for taxid, s in score_by_taxid.items():
             for anc in anc_map[taxid]:
                 node[anc] = node.get(anc, 0.0) + s
+        if self._family_diversity_dampening_alpha < 1.0:
+            alpha = self._family_diversity_dampening_alpha
+            family_genus_scores: Dict[str, Dict[str, float]] = {}
+            fam_in_scope_cache: Dict[str, bool] = {}
+            for taxid, s in score_by_taxid.items():
+                fam = self._family_ancestor(taxid)
+                if fam not in anc_map[taxid]:
+                    continue  # no recognized family rank in this lineage -- nothing to dampen
+                in_scope = fam_in_scope_cache.get(fam)
+                if in_scope is None:
+                    in_scope = _taxon_kingdom(fam, self.taxonomy) in self._family_dampening_kingdoms
+                    fam_in_scope_cache[fam] = in_scope
+                if not in_scope:
+                    continue
+                genus = self._genus_ancestor(taxid)
+                bucket = family_genus_scores.setdefault(fam, {})
+                bucket[genus] = bucket.get(genus, 0.0) + s
+            for fam, genus_scores in family_genus_scores.items():
+                if len(genus_scores) < 2:
+                    continue  # only one genus contributing -- plain sum already correct, no-op
+                sorted_scores = sorted(genus_scores.values(), reverse=True)
+                node[fam] = sorted_scores[0] + alpha * sum(sorted_scores[1:])
+        if self._subfamily_diversity_dampening_alpha < 1.0:
+            # Mirrors the family-tier block above exactly, one rank deeper (2026-09-16, the
+            # Muntiacinae/Cervinae-within-Cervidae follow-up). Uses the SAME raw score_by_taxid
+            # grouping as the family-tier block, not its (already-rewritten) node[fam] output --
+            # keeps the two tiers independent/composable, since they only ever write DIFFERENT
+            # node keys (a subfamily taxid is never also a family taxid) and neither depends on
+            # the other's result. Only in-lineage taxa with a real subfamily-rank ancestor
+            # participate (_subfamily_ancestor returns None otherwise) -- most non-Cervidae-like
+            # families have no subfamily subdivision at all and are correctly untouched.
+            sf_alpha = self._subfamily_diversity_dampening_alpha
+            subfamily_genus_scores: Dict[str, Dict[str, float]] = {}
+            sf_in_scope_cache: Dict[str, bool] = {}
+            for taxid, s in score_by_taxid.items():
+                subfam = self._subfamily_ancestor(taxid)
+                if subfam is None or subfam not in anc_map[taxid]:
+                    continue  # no subfamily rank in this lineage -- nothing to dampen
+                in_scope = sf_in_scope_cache.get(subfam)
+                if in_scope is None:
+                    in_scope = _taxon_kingdom(subfam, self.taxonomy) in self._subfamily_dampening_kingdoms
+                    sf_in_scope_cache[subfam] = in_scope
+                if not in_scope:
+                    continue
+                genus = self._genus_ancestor(taxid)
+                bucket = subfamily_genus_scores.setdefault(subfam, {})
+                bucket[genus] = bucket.get(genus, 0.0) + s
+            for subfam, genus_scores in subfamily_genus_scores.items():
+                if len(genus_scores) < 2:
+                    continue  # only one genus contributing -- plain sum already correct, no-op
+                sorted_scores = sorted(genus_scores.values(), reverse=True)
+                node[subfam] = sorted_scores[0] + sf_alpha * sum(sorted_scores[1:])
         return node, total
 
     def _threshold_for_rank(self, rank: str) -> float:

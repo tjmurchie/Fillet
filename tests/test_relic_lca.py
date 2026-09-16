@@ -7512,3 +7512,356 @@ class TestSummarizeAssignmentsCoverageDensity:
         )
         row = next(r for r in rows if r.taxid == "900")
         assert row.eco_implausibility_flag is False
+
+
+# ---------------------------------------------------------------------------
+# Item 22 exploration (2026-09-15): family-level lineage-support diversity
+# dampening -- mirrors the real WEurope Megaloceros(Cervidae)-vs-Ovis/Capra/
+# Rupicapra(Bovidae) case: the true lineage scores better per-hit but the
+# wrong lineage has more distinct genera each contributing their own
+# already-genus-capped hit, and _node_support()'s plain per-taxid sum lets
+# raw genus COUNT outvote per-hit QUALITY once pooled at the family ancestor.
+# ---------------------------------------------------------------------------
+
+def _make_cervid_vs_bovid_taxonomy():
+    from fillet.taxonomy import Taxon, Taxonomy
+    taxa = {
+        "1":   Taxon("1",   "1",   "no rank", "root"),
+        "33208": Taxon("33208", "1",   "kingdom", "Metazoa"),   # real Animalia anchor taxid
+        "100": Taxon("100", "33208", "class",   "Mammalia"),
+        "200": Taxon("200", "100", "order",   "Artiodactyla"),
+        "300": Taxon("300", "200", "family",  "Cervidae"),
+        "301": Taxon("301", "300", "genus",   "Megaloceros"),
+        "302": Taxon("302", "301", "species", "Megaloceros giganteus"),
+        "400": Taxon("400", "200", "family",  "Bovidae"),
+        "401": Taxon("401", "400", "genus",   "Ovis"),
+        "402": Taxon("402", "401", "species", "Ovis aries"),
+        "403": Taxon("403", "400", "genus",   "Capra"),
+        "404": Taxon("404", "403", "species", "Capra hircus"),
+        "405": Taxon("405", "400", "genus",   "Rupicapra"),
+        "406": Taxon("406", "405", "species", "Rupicapra rupicapra"),
+    }
+    return Taxonomy(taxa)
+
+
+class TestFamilyDiversityDampeningItem22:
+    def test_default_alpha_is_1_and_is_an_exact_no_op(self):
+        """alpha=1.0 (the shipped default) must be mathematically identical to
+        the plain-sum behaviour that existed before this change -- the safety
+        anchor this whole mechanism is built on."""
+        from fillet.io import Hit
+        tax = _make_cervid_vs_bovid_taxonomy()
+        cfg = load_config(None)
+        clf = SmartLCAClassifier(tax, cfg)
+        assert clf._family_diversity_dampening_alpha == pytest.approx(1.0)
+        hits = [
+            Hit(read_id="r1", subject_id="s1", taxid="302", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid="402", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid="404", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s4", taxid="406", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+        ]
+        scores, anc_map = clf._score_hits(hits)
+        node_sup, total = clf._node_support(hits, scores, anc_map)
+        # Hand-computed plain sum (what pre-dampening code always did):
+        score_by_taxid = {}
+        for h, s in zip(hits, scores):
+            score_by_taxid[h.taxid] = score_by_taxid.get(h.taxid, 0.0) + s
+        expected = {}
+        for taxid, s in score_by_taxid.items():
+            for anc in anc_map[taxid]:
+                expected[anc] = expected.get(anc, 0.0) + s
+        assert node_sup == pytest.approx(expected)
+
+    def test_dampening_lets_better_supported_single_genus_family_beat_more_numerous_family(self):
+        """The real bug: with dampening OFF (alpha=1.0, default), Bovidae's 3
+        genera collectively outscore Cervidae's 1 genus even though
+        Megaloceros (Cervidae) has the single best per-hit score. With
+        dampening ON (alpha<1.0), Cervidae must catch up or overtake."""
+        from fillet.io import Hit
+        tax = _make_cervid_vs_bovid_taxonomy()
+        hits = [
+            Hit(read_id="r1", subject_id="s1", taxid="302", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid="402", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid="404", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s4", taxid="406", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+        ]
+
+        cfg_off = load_config(None)
+        clf_off = SmartLCAClassifier(tax, cfg_off)
+        scores_off, anc_map_off = clf_off._score_hits(hits)
+        node_off, _ = clf_off._node_support(hits, scores_off, anc_map_off)
+        # Confirms the bug is real and reproducible under today's shipped default.
+        assert node_off["400"] > node_off["300"], (
+            "Sanity check failed: Bovidae (400) should out-sum Cervidae (300) "
+            "under plain (undampened) summation, or this test isn't exercising the real bug."
+        )
+
+        cfg_on = load_config(None)
+        cfg_on.setdefault("hit_filters", {})["family_diversity_dampening_alpha"] = 0.25
+        cfg_on["hit_filters"]["family_dampening_kingdoms"] = ["animals"]
+        clf_on = SmartLCAClassifier(tax, cfg_on)
+        assert clf_on._family_diversity_dampening_alpha == pytest.approx(0.25)
+        scores_on, anc_map_on = clf_on._score_hits(hits)
+        node_on, _ = clf_on._node_support(hits, scores_on, anc_map_on)
+        assert node_on["300"] > node_on["400"], (
+            "Dampening should let Cervidae (single best-supported genus) beat "
+            "Bovidae (more genera, each individually weaker) once enabled."
+        )
+        # No evidence is ever discarded -- every individual taxid's own species-level
+        # score is completely unaffected by family-level dampening.
+        assert node_on["302"] == pytest.approx(node_off["302"])
+        assert node_on["402"] == pytest.approx(node_off["402"])
+
+    def test_dampening_does_not_flip_result_when_multi_genus_family_is_genuinely_stronger(self):
+        """Dampening must be proportional, not a blunt 'fewer genera always
+        wins' rule -- if Bovidae's genera are each substantially better
+        supported (not just more numerous), Bovidae should still win even
+        with dampening enabled."""
+        from fillet.io import Hit
+        tax = _make_cervid_vs_bovid_taxonomy()
+        hits = [
+            Hit(read_id="r1", subject_id="s1", taxid="302", bitscore=60.0,  evalue=1e-3, pident=85.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid="402", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid="404", bitscore=99.0,  evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s4", taxid="406", bitscore=98.0,  evalue=1e-5, pident=97.0, aln_len=80),
+        ]
+        cfg_on = load_config(None)
+        cfg_on.setdefault("hit_filters", {})["family_diversity_dampening_alpha"] = 0.25
+        cfg_on["hit_filters"]["family_dampening_kingdoms"] = ["animals"]
+        clf_on = SmartLCAClassifier(tax, cfg_on)
+        scores_on, anc_map_on = clf_on._score_hits(hits)
+        node_on, _ = clf_on._node_support(hits, scores_on, anc_map_on)
+        assert node_on["400"] > node_on["300"], (
+            "A genuinely much-better-supported multi-genus family must still "
+            "win -- dampening should rebalance vote-counting, not override real evidence."
+        )
+
+    def test_dampening_scoped_by_kingdom_bypasses_families_outside_scope(self):
+        """family_dampening_kingdoms defaults to ['animals'] -- a plant family
+        (or any kingdom not in scope) must bypass the mechanism entirely,
+        exactly like family_cap_kingdoms does for max_hits_per_family."""
+        from fillet.io import Hit
+        tax = _make_cervid_vs_bovid_taxonomy()
+        cfg = load_config(None)
+        cfg.setdefault("hit_filters", {})["family_diversity_dampening_alpha"] = 0.25
+        cfg["hit_filters"]["family_dampening_kingdoms"] = ["plants"]  # animals NOT in scope
+        clf = SmartLCAClassifier(tax, cfg)
+        hits = [
+            Hit(read_id="r1", subject_id="s1", taxid="302", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid="402", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid="404", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s4", taxid="406", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+        ]
+        scores, anc_map = clf._score_hits(hits)
+        node_sup, _ = clf._node_support(hits, scores, anc_map)
+        # Bovidae still wins -- dampening never applied since "animals" isn't in scope.
+        assert node_sup["400"] > node_sup["300"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-16 follow-up: subfamily-level lineage-support diversity dampening.
+# Mirrors the family-tier mechanism above one rank deeper -- the real WEurope
+# residual Track A traced is Muntiacinae (3 genera) outscoring the true
+# Cervinae (1 genus) as SIBLING SUBFAMILIES within the same family (Cervidae),
+# which the family-tier fix cannot reach since it only ever rewrites
+# node[family_taxid], never node[subfamily_taxid].
+# ---------------------------------------------------------------------------
+
+def _make_muntiacinae_vs_cervinae_taxonomy():
+    from fillet.taxonomy import Taxon, Taxonomy
+    taxa = {
+        "1":   Taxon("1",   "1",   "no rank", "root"),
+        "33208": Taxon("33208", "1",   "kingdom", "Metazoa"),
+        "100": Taxon("100", "33208", "class",   "Mammalia"),
+        "200": Taxon("200", "100", "order",   "Artiodactyla"),
+        "300": Taxon("300", "200", "family",  "Cervidae"),
+        "310": Taxon("310", "300", "subfamily", "Cervinae"),
+        "311": Taxon("311", "310", "genus",   "Megaloceros"),
+        "312": Taxon("312", "311", "species", "Megaloceros giganteus"),
+        "320": Taxon("320", "300", "subfamily", "Muntiacinae"),
+        "321": Taxon("321", "320", "genus",   "Muntiacus"),
+        "322": Taxon("322", "321", "species", "Muntiacus reevesi"),
+        "323": Taxon("323", "320", "genus",   "Elaphodus"),
+        "324": Taxon("324", "323", "species", "Elaphodus cephalophus"),
+        "325": Taxon("325", "320", "genus",   "MuntGenus3"),
+        "326": Taxon("326", "325", "species", "MuntGenus3 sp."),
+    }
+    return Taxonomy(taxa)
+
+
+class TestSubfamilyDiversityDampening:
+    def test_subfamily_ancestor_exact_rank_match_and_none_when_absent(self):
+        """_subfamily_ancestor() must do an EXACT rank match (unlike
+        genus/family's level-threshold walk), and return None -- not the
+        taxid, not the family -- for a lineage with no subfamily rank."""
+        tax = _make_muntiacinae_vs_cervinae_taxonomy()
+        cfg = load_config(None)
+        clf = SmartLCAClassifier(tax, cfg)
+        assert clf._subfamily_ancestor("312") == "310"  # species -> Cervinae
+        assert clf._subfamily_ancestor("311") == "310"  # genus -> Cervinae
+        assert clf._subfamily_ancestor("310") == "310"  # self
+        # The original cervid-vs-bovid fixture has NO subfamily rank anywhere.
+        tax_no_subfam = _make_cervid_vs_bovid_taxonomy()
+        clf2 = SmartLCAClassifier(tax_no_subfam, cfg)
+        assert clf2._subfamily_ancestor("302") is None
+        assert clf2._subfamily_ancestor("300") is None
+
+    def test_default_alpha_is_1_and_is_an_exact_no_op(self):
+        """Same safety anchor as the family-tier default: alpha=1.0 (shipped
+        default) must be byte-for-byte identical to plain-sum propagation."""
+        from fillet.io import Hit
+        tax = _make_muntiacinae_vs_cervinae_taxonomy()
+        cfg = load_config(None)
+        clf = SmartLCAClassifier(tax, cfg)
+        assert clf._subfamily_diversity_dampening_alpha == pytest.approx(1.0)
+        hits = [
+            Hit(read_id="r1", subject_id="s1", taxid="312", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid="322", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid="324", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s4", taxid="326", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+        ]
+        scores, anc_map = clf._score_hits(hits)
+        node_sup, total = clf._node_support(hits, scores, anc_map)
+        score_by_taxid = {}
+        for h, s in zip(hits, scores):
+            score_by_taxid[h.taxid] = score_by_taxid.get(h.taxid, 0.0) + s
+        expected = {}
+        for taxid, s in score_by_taxid.items():
+            for anc in anc_map[taxid]:
+                expected[anc] = expected.get(anc, 0.0) + s
+        assert node_sup == pytest.approx(expected)
+
+    def test_dampening_lets_better_supported_single_genus_subfamily_beat_more_numerous_subfamily(self):
+        """The real WEurope mechanism: with dampening OFF, Muntiacinae's 3
+        genera collectively outscore Cervinae's 1 genus even though
+        Megaloceros (Cervinae) has the single best per-hit score. With
+        subfamily dampening ON, Cervinae must catch up or overtake -- and
+        the parent family-level node (Cervidae, 300) must be COMPLETELY
+        unaffected, since nothing here dampens family or coarser ranks."""
+        from fillet.io import Hit
+        tax = _make_muntiacinae_vs_cervinae_taxonomy()
+        hits = [
+            Hit(read_id="r1", subject_id="s1", taxid="312", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid="322", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid="324", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s4", taxid="326", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+        ]
+        cfg_off = load_config(None)
+        clf_off = SmartLCAClassifier(tax, cfg_off)
+        scores_off, anc_map_off = clf_off._score_hits(hits)
+        node_off, total_off = clf_off._node_support(hits, scores_off, anc_map_off)
+        assert node_off["320"] > node_off["310"], (
+            "Sanity check failed: Muntiacinae (320) should out-sum Cervinae (310) "
+            "under plain summation, or this test isn't exercising the real bug."
+        )
+
+        cfg_on = load_config(None)
+        cfg_on.setdefault("hit_filters", {})["subfamily_diversity_dampening_alpha"] = 0.25
+        cfg_on["hit_filters"]["subfamily_dampening_kingdoms"] = ["animals"]
+        clf_on = SmartLCAClassifier(tax, cfg_on)
+        assert clf_on._subfamily_diversity_dampening_alpha == pytest.approx(0.25)
+        scores_on, anc_map_on = clf_on._score_hits(hits)
+        node_on, total_on = clf_on._node_support(hits, scores_on, anc_map_on)
+        assert node_on["310"] > node_on["320"], (
+            "Subfamily dampening should let Cervinae (single best-supported genus) "
+            "beat Muntiacinae (more genera, each individually weaker) once enabled."
+        )
+        # The shared parent family node, and total, are completely unaffected --
+        # this tier only ever rewrites node[subfamily_taxid].
+        assert node_on["300"] == pytest.approx(node_off["300"])
+        assert total_on == pytest.approx(total_off)
+        # No evidence is ever discarded at the species level either.
+        assert node_on["312"] == pytest.approx(node_off["312"])
+        assert node_on["322"] == pytest.approx(node_off["322"])
+
+    def test_dampening_does_not_flip_result_when_multi_genus_subfamily_is_genuinely_stronger(self):
+        """Proportional, not a blunt rule: if Muntiacinae's genera are each
+        substantially better supported (not just more numerous), Muntiacinae
+        should still win even with dampening enabled."""
+        from fillet.io import Hit
+        tax = _make_muntiacinae_vs_cervinae_taxonomy()
+        hits = [
+            Hit(read_id="r1", subject_id="s1", taxid="312", bitscore=60.0,  evalue=1e-3, pident=85.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid="322", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid="324", bitscore=99.0,  evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s4", taxid="326", bitscore=98.0,  evalue=1e-5, pident=97.0, aln_len=80),
+        ]
+        cfg_on = load_config(None)
+        cfg_on.setdefault("hit_filters", {})["subfamily_diversity_dampening_alpha"] = 0.25
+        cfg_on["hit_filters"]["subfamily_dampening_kingdoms"] = ["animals"]
+        clf_on = SmartLCAClassifier(tax, cfg_on)
+        scores_on, anc_map_on = clf_on._score_hits(hits)
+        node_on, _ = clf_on._node_support(hits, scores_on, anc_map_on)
+        assert node_on["320"] > node_on["310"], (
+            "A genuinely much-better-supported multi-genus subfamily must still win."
+        )
+
+    def test_dampening_scoped_by_kingdom_bypasses_subfamilies_outside_scope(self):
+        """subfamily_dampening_kingdoms defaults to ['animals'] -- a
+        kingdom not in scope must bypass the mechanism entirely."""
+        from fillet.io import Hit
+        tax = _make_muntiacinae_vs_cervinae_taxonomy()
+        cfg = load_config(None)
+        cfg.setdefault("hit_filters", {})["subfamily_diversity_dampening_alpha"] = 0.25
+        cfg["hit_filters"]["subfamily_dampening_kingdoms"] = ["plants"]  # animals NOT in scope
+        clf = SmartLCAClassifier(tax, cfg)
+        hits = [
+            Hit(read_id="r1", subject_id="s1", taxid="312", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid="322", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid="324", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s4", taxid="326", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+        ]
+        scores, anc_map = clf._score_hits(hits)
+        node_sup, _ = clf._node_support(hits, scores, anc_map)
+        assert node_sup["320"] > node_sup["310"]
+
+    def test_family_and_subfamily_dampening_compose_independently(self):
+        """Both tiers active at once must not interfere with each other --
+        each only ever rewrites its own tier's node keys. Combine the
+        cervid-vs-bovid family scenario with a subfamily split inside
+        Cervidae itself, confirm both roll up correctly to a coherent,
+        undamped root/total."""
+        from fillet.io import Hit
+        from fillet.taxonomy import Taxon, Taxonomy
+        taxa = {
+            "1":   Taxon("1",   "1",   "no rank", "root"),
+            "33208": Taxon("33208", "1",   "kingdom", "Metazoa"),
+            "100": Taxon("100", "33208", "class",   "Mammalia"),
+            "200": Taxon("200", "100", "order",   "Artiodactyla"),
+            "300": Taxon("300", "200", "family",  "Cervidae"),
+            "310": Taxon("310", "300", "subfamily", "Cervinae"),
+            "311": Taxon("311", "310", "genus",   "Megaloceros"),
+            "312": Taxon("312", "311", "species", "Megaloceros giganteus"),
+            "320": Taxon("320", "300", "subfamily", "Muntiacinae"),
+            "321": Taxon("321", "320", "genus",   "Muntiacus"),
+            "322": Taxon("322", "321", "species", "Muntiacus reevesi"),
+            "323": Taxon("323", "320", "genus",   "Elaphodus"),
+            "324": Taxon("324", "323", "species", "Elaphodus cephalophus"),
+            "400": Taxon("400", "200", "family",  "Bovidae"),
+            "401": Taxon("401", "400", "genus",   "Ovis"),
+            "402": Taxon("402", "401", "species", "Ovis aries"),
+            "403": Taxon("403", "400", "genus",   "Capra"),
+            "404": Taxon("404", "403", "species", "Capra hircus"),
+        }
+        tax = Taxonomy(taxa)
+        hits = [
+            Hit(read_id="r1", subject_id="s1", taxid="312", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid="322", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid="324", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s4", taxid="402", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s5", taxid="404", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+        ]
+        cfg = load_config(None)
+        cfg.setdefault("hit_filters", {})["family_diversity_dampening_alpha"] = 0.25
+        cfg["hit_filters"]["family_dampening_kingdoms"] = ["animals"]
+        cfg["hit_filters"]["subfamily_diversity_dampening_alpha"] = 0.25
+        cfg["hit_filters"]["subfamily_dampening_kingdoms"] = ["animals"]
+        clf = SmartLCAClassifier(tax, cfg)
+        scores, anc_map = clf._score_hits(hits)
+        node_sup, total = clf._node_support(hits, scores, anc_map)
+        # Subfamily tier: Cervinae (1 genus) should beat Muntiacinae (2 genera).
+        assert node_sup["310"] > node_sup["320"]
+        # Root mass invariant: node[root] must equal the full undamped total,
+        # exactly like the family-only tests already establish -- both tiers
+        # combined must not leak or fabricate mass anywhere.
+        assert node_sup["1"] == pytest.approx(total)

@@ -463,6 +463,8 @@ def _build_shared_db(
     anchor_pull: bool = False,
     anchor_pull_max_per_seed: int = 8,
     anchor_pull_max_descendants: int = 100_000,
+    organelle_cap_override: Optional[int] = None,
+    organelle_diversity_n_override: Optional[int] = None,
     substage_cb=None,  # optional callable(label: str) to update TUI footer substage
 ) -> Dict[str, Any]:
     """Expand taxids from all samples, run kingdom-aware tiered extraction once, build shared lastdb.
@@ -737,6 +739,21 @@ def _build_shared_db(
                                 f"(override with --max-seqs-per-taxon)", flush=True,
                             )
 
+                # User-facing organelle_cap/organelle_diversity_n override (CLI:
+                # --organelle-cap/--organelle-diversity-n). None (both) = exactly today's
+                # resolution, no behavior change. Computed once and reused for BOTH
+                # extract_sequences_tier_sorted() calls below (fetch step) and the
+                # diversity-select step further down, so a single CLI override is applied
+                # consistently across the whole build rather than only affecting one step.
+                _ref_mode_override = None
+                if organelle_cap_override is not None or organelle_diversity_n_override is not None:
+                    _base_for_override = _REF_MODES.get(ref_mode, _REF_MODES["full"]) if ref_mode else _REF_MODES["full"]
+                    _ref_mode_override = dataclasses.replace(
+                        _base_for_override,
+                        organelle_cap_override=organelle_cap_override,
+                        organelle_diversity_n_override=organelle_diversity_n_override,
+                    )
+
                 if verbose:
                     print("     Extracting tier-sorted references (this is the slow step) ...", flush=True)
                 if substage_cb:
@@ -755,6 +772,7 @@ def _build_shared_db(
                     blast_db_dir=str(blast_db_dir),
                     output_fasta=fasta_path,
                     ref_mode=ref_mode,
+                    ref_mode_override=_ref_mode_override,
                     max_seqs_per_taxon=_eff_max_seqs,
                     verbose=False,
                     index_path=_nt_index_path,
@@ -795,6 +813,7 @@ def _build_shared_db(
                             blast_db_dir=str(blast_db_dir),
                             output_fasta=fasta_path,
                             ref_mode=ref_mode,
+                            ref_mode_override=_ref_mode_override,
                             max_seqs_per_taxon=auto_cap,
                             verbose=False,
                             index_path=_nt_index_path,
@@ -804,14 +823,25 @@ def _build_shared_db(
                         _effective_cap = auto_cap
 
                 # Organelle haplotype diversity-select (per-kingdom organelle_diversity_n).
-                # A no-op (and skipped entirely, no FASTA read/write) under every currently-
-                # shipped config -- every kingdom's organelle_diversity_n is 0 today. Additive
-                # plumbing so a future config change actually takes effect on this (non-chunked)
-                # build path too, mirroring the chunked path's own equivalent step in
-                # builddb.py's _build_one_chunk() and the existing mini-DB path
-                # (build_clade_mini_db()'s step 2b).
+                # STALE COMMENT CORRECTED 2026-09-15 -- this was accurate only before
+                # _KINGDOM_REF_CONFIG_VERSION was bumped to 3 (2026-08-19): the "animals"
+                # branch of get_kingdom_ref_config() now ships organelle_diversity_n=8 (not
+                # 0), so for any real batch containing animal taxa this block DOES run and
+                # DOES rewrite fasta_path (confirmed against real production data: WEurope's
+                # actual Phase14 combined FASTA logged "Organelle diversity-select: removed
+                # 1,261 redundant haplotype sequence(s)." and its own Megaloceros giganteus
+                # entries show exactly 8 diversity-selected mitogenomes, matching the fix).
+                # Plants/fungi/eukaryota/bacteria/archaea/viruses still resolve to 0 under
+                # every currently-shipped config (only the opt-in
+                # test_plant_fungi_organelle_diversity preset changes that for plants/fungi),
+                # so this is a real no-op for those kingdoms specifically, not universally.
+                # Mirrors the chunked path's own equivalent step in builddb.py's
+                # _build_one_chunk() and the existing mini-DB path (build_clade_mini_db()'s
+                # step 2b).
                 if n_nt_seqs > 0 and fasta_path.exists() and fasta_path.stat().st_size > 0:
-                    _base_ref_config = _REF_MODES.get(ref_mode, _REF_MODES["full"]) if ref_mode else _REF_MODES["full"]
+                    _base_ref_config = _ref_mode_override or (
+                        _REF_MODES.get(ref_mode, _REF_MODES["full"]) if ref_mode else _REF_MODES["full"]
+                    )
                     _diversity_targets = resolve_organelle_diversity_targets(taxon_kingdoms, _base_ref_config)
                     _flat_diversity_n = _base_ref_config.organelle_diversity_n if not taxon_kingdoms else 0
                     if _diversity_targets or _flat_diversity_n > 0:

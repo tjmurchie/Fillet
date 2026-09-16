@@ -1350,6 +1350,21 @@ class RefModeConfig:
     # organelle_cap becomes the fetch pool; organelle_diversity_n is the keep target.
     # Silently clamped to organelle_cap when larger.
     organelle_diversity_n: int = 0
+    # User-facing overrides for organelle_cap/organelle_diversity_n (CLI:
+    # --organelle-cap/--organelle-diversity-n), None (default) = no override,
+    # every kingdom keeps its own hardcoded tuning exactly as before. When set,
+    # get_kingdom_ref_config() applies them ONLY to kingdoms that already have
+    # diversity-select active (resolved organelle_diversity_n > 0 under the
+    # kingdom's own branch -- currently "animals", or plants/fungi when
+    # test_plant_fungi_organelle_diversity is set) -- this raises/lowers an
+    # ALREADY-active knob rather than switching diversity-select on for a
+    # kingdom that doesn't have it (bacteria/archaea/viruses always have
+    # organelle_cap=0 and are unaffected regardless of this override, by
+    # design -- see _apply_organelle_cap_override()). Read only by
+    # get_kingdom_ref_config(); a bare RefModeConfig used directly (not
+    # passed through that function) ignores these fields entirely.
+    organelle_cap_override: Optional[int] = None
+    organelle_diversity_n_override: Optional[int] = None
     # Per-kingdom override for the "mito_partial" near-complete length floor
     # (see _PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH's comment above
     # classify_sequence_tier()). 0 (default) = no override -- rely entirely on
@@ -5477,6 +5492,31 @@ def build_taxon_kingdom_map_from_nodes(
 _KINGDOM_REF_CONFIG_VERSION = 3
 
 
+def _apply_organelle_cap_override(config: "RefModeConfig", base_config: "RefModeConfig") -> "RefModeConfig":
+    """Apply *base_config*'s ``organelle_cap_override``/``organelle_diversity_n_override``
+    (see their own docstrings) to a freshly-resolved per-kingdom *config*, in place, then
+    return it.
+
+    No-op (returns *config* unchanged) unless BOTH ``organelle_cap_override`` is set AND
+    *config* already has diversity-select active (``organelle_diversity_n > 0``) -- this is
+    what confines the override to "raise/lower an already-active knob" rather than switching
+    diversity-select on for a kingdom that doesn't have it (see the field's own docstring for
+    the full rationale). ``organelle_diversity_n_override`` is clamped to the new
+    ``organelle_cap`` when larger, mirroring ``organelle_diversity_n``'s own existing
+    "silently clamped to organelle_cap when larger" contract.
+    """
+    if base_config.organelle_cap_override is None or config.organelle_diversity_n <= 0:
+        return config
+    config.organelle_cap = base_config.organelle_cap_override
+    if base_config.organelle_diversity_n_override is not None:
+        config.organelle_diversity_n = min(
+            base_config.organelle_diversity_n_override, config.organelle_cap
+        )
+    elif config.organelle_diversity_n > config.organelle_cap:
+        config.organelle_diversity_n = config.organelle_cap
+    return config
+
+
 def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefModeConfig":
     """Return a per-kingdom :class:`RefModeConfig` for taxon-specific reference selection.
 
@@ -5485,10 +5525,15 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
 
     Returns *base_config* unchanged when *kingdom* is ``"unknown"`` or
     unrecognised — safe fallback for edge cases (viruses-of-eukaryotes, etc.).
+
+    If *base_config* has ``organelle_cap_override`` set, it is applied to the
+    resolved per-kingdom config via :func:`_apply_organelle_cap_override` --
+    see that function and the field's own docstring for exactly when this does
+    and doesn't take effect.
     """
     if kingdom in ("bacteria", "archaea"):
         # Complete genomes (Tier 2), 16S barcodes; no organelles (prokaryotes lack them)
-        return RefModeConfig(
+        return _apply_organelle_cap_override(RefModeConfig(
             name=f"kingdom-{kingdom}",
             organelle_cap=0,
             # nuclear_chrom_cap: normally 3 real representative genomes per taxon;
@@ -5503,7 +5548,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             predicted_cap=0,
             nuclear_chrom_max_length=15_000_000,  # bacteria ≤10 Mb; safety margin
             barcode_per_locus_cap=base_config.barcode_per_locus_cap,
-        )
+        ), base_config)
     if kingdom == "animals":
         # Mitochondrial genomes + CO1/cytb barcodes; nuclear chromosomes hard-excluded:
         # conserved nuclear loci cause cross-order FPs (squirrel reads → human nuclear).
@@ -5522,7 +5567,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
         # investigation, 2026-08-19) to recover the true simulated accession that the old
         # organelle_cap=3 excluded. Same final reference-DB size class as raising organelle_cap
         # to 8-15 outright, but selects for diversity rather than just length.
-        return RefModeConfig(
+        return _apply_organelle_cap_override(RefModeConfig(
             name="kingdom-animals",
             organelle_cap=15,
             organelle_diversity_n=8,
@@ -5547,7 +5592,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             # a future config change re-opens this tier.
             genbank_long_max_length=5_000_000,
             barcode_per_locus_cap=base_config.barcode_per_locus_cap,
-        )
+        ), base_config)
     if kingdom == "plants":
         # Chloroplast + mt genomes; nuclear chromosomes HARD-EXCLUDED.
         # Root cause of Triticodae/Triticeae FP: Carex reads hit wheat nuclear
@@ -5556,7 +5601,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
         # plastid_max_length=200_000: cp genomes 100-200 kb; rejects oversized chimeras.
         # organelle_max_length=2_000_000: plant mt can reach ~2 Mb (normal); hard cap
         # on clearly anomalous sequences.
-        return RefModeConfig(
+        return _apply_organelle_cap_override(RefModeConfig(
             name="kingdom-plants",
             # include_plant_mito: real plant shotgun mito signal is small
             # overall but is the single largest category within it (see the
@@ -5599,12 +5644,12 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             # clears the much smaller animal-derived floor.
             mito_partial_min_length=_PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH,
             barcode_per_locus_cap=base_config.barcode_per_locus_cap,
-        )
+        ), base_config)
     if kingdom == "fungi":
         # ITS-primary; nuclear chromosomes excluded; higher barcode cap for ITS diversity
         # organelle_max_length=200_000: fungal mt is typically 20-100 kb; ceiling rejects
         # clear outliers (chimeric assemblies, misannotated nuclear sequences).
-        return RefModeConfig(
+        return _apply_organelle_cap_override(RefModeConfig(
             name="kingdom-fungi",
             # organelle_cap: fetch pool for fungal mt genomes (secondary signal; ITS
             # barcode is primary). Flat 2 (unvalidated -- same length-then-RefSeq-priority
@@ -5623,10 +5668,10 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             organelle_max_length=200_000,
             genbank_long_max_length=5_000_000,
             barcode_per_locus_cap=base_config.barcode_per_locus_cap,
-        )
+        ), base_config)
     if kingdom == "eukaryota":
         # Other eukaryotes / protists: 18S-primary
-        return RefModeConfig(
+        return _apply_organelle_cap_override(RefModeConfig(
             name="kingdom-protists",
             organelle_cap=2,
             nuclear_chrom_cap=0,
@@ -5636,9 +5681,9 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             predicted_cap=0,
             genbank_long_max_length=5_000_000,
             barcode_per_locus_cap=base_config.barcode_per_locus_cap,
-        )
+        ), base_config)
     if kingdom == "viruses":
-        return RefModeConfig(
+        return _apply_organelle_cap_override(RefModeConfig(
             name="kingdom-viruses",
             organelle_cap=0,
             nuclear_chrom_cap=3,      # complete viral genomes
@@ -5647,7 +5692,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             genbank_long_cap=5,
             predicted_cap=0,
             barcode_per_locus_cap=base_config.barcode_per_locus_cap,
-        )
+        ), base_config)
     # Unknown / unrecognised → return base config unchanged (safe fallback)
     return base_config
 
@@ -5661,13 +5706,21 @@ def resolve_organelle_diversity_targets(
     per-taxon kingdom map and the base ref-mode config.
 
     Only taxa whose resolved per-kingdom config (:func:`get_kingdom_ref_config`)
-    has ``organelle_diversity_n > 0`` are included -- this keeps the returned
-    dict empty (and therefore the diversity-select pass a correct, cheap no-op)
-    under every currently-shipped config, where every kingdom's
-    `organelle_diversity_n` is 0. Callers should skip calling
-    `diversify_organelles_per_taxon` entirely when this returns an empty dict,
-    to avoid the FASTA read/write overhead for a pass that would remove
-    nothing.
+    has ``organelle_diversity_n > 0`` are included. STALE DOCSTRING CORRECTED
+    2026-09-15: this dict is NOT empty under every currently-shipped config --
+    `get_kingdom_ref_config()`'s "animals" branch has shipped
+    ``organelle_diversity_n=8`` since ``_KINGDOM_REF_CONFIG_VERSION`` was bumped
+    to 3 (2026-08-19), so any taxon set containing animal taxids returns a real,
+    non-empty dict (confirmed against real production data -- WEurope's Phase14
+    combined FASTA logs "removed 1,261 redundant haplotype sequence(s)" and
+    holds exactly 8 diversity-selected Megaloceros giganteus mitogenomes). It IS
+    still empty for a taxon set containing only kingdoms that resolve to 0
+    (bacteria/archaea/viruses always; plants/fungi/eukaryota unless the opt-in
+    `test_plant_fungi_organelle_diversity` preset is used). Callers should still
+    skip calling `diversify_organelles_per_taxon` entirely when this returns an
+    empty dict, to avoid the FASTA read/write overhead for a pass that would
+    remove nothing -- that guidance remains correct, only the "always empty"
+    framing was wrong.
 
     Returns {} if *taxon_kingdoms* is None (caller has no per-taxon kingdom
     map -- e.g. a single global `ref_mode`/`base_config` applies to every
