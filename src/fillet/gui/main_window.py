@@ -26,6 +26,17 @@ from qtpy.QtGui import (
 )
 from qtpy.QtCore import Qt, QSize, QRect, QPoint, QSettings, Signal, QTimer, QUrl, QObject, QThread, QEvent
 
+from fillet.sim_colors import (
+    SIM_FP_MODERATE_SPECIES as _FP_MODERATE_SPECIES_HEX,
+    SIM_FP_MODERATE_ANCESTRAL as _FP_MODERATE_ANCESTRAL_HEX,
+    SIM_FP_SEVERE_SPECIES as _FP_SEVERE_SPECIES_HEX,
+    SIM_FP_SEVERE_ANCESTRAL as _FP_SEVERE_ANCESTRAL_HEX,
+    SIM_TP_EXACT as _TP_EXACT_HEX,
+    SIM_TP_CONSERVATIVE as _TP_CONSERVATIVE_HEX,
+    SIM_PTP as _PTP_HEX,
+    SIM_NEAR_TP as _NEAR_TP_HEX,
+)
+
 
 # ─── Colour scheme ────────────────────────────────────────────────────────────
 C_BG      = QColor("#0d1220")   # deep navy — logo background
@@ -80,12 +91,12 @@ C_PURPLE  = QColor("#20c0b0")   # logo teal (right DNA strand / teal fish)
 #   unclassified: unchanged, reuses the existing C_DIM ("no evidence" grey) --
 #     deliberately exempt from the chroma-floor check like a status/structural
 #     color, not a real categorical competitor for hue-identity space.
-SIM_TP_EXACT         = QColor("#36af88")   # brightest/most saturated green -- exact species match
-SIM_TP_CONSERVATIVE  = QColor("#1f936d")   # mid green -- true taxon below species, call stops at parent species
-SIM_PTP              = QColor("#097250")   # darkest/most desaturated green -- correct ancestor call
-SIM_NEAR_TP          = QColor("#6baa08")   # distinct yellow-green hue -- right genus, wrong species
-SIM_FP_MODERATE      = QColor("#a86e00")   # orange -- off-lineage, same order/class (alias of _SPECIES below)
-SIM_FP_SEVERE        = QColor("#b40005")   # red -- genuinely wrong, different phylum/kingdom (alias of _SPECIES below)
+SIM_TP_EXACT         = QColor(_TP_EXACT_HEX)         # brightest/most saturated green -- exact species match
+SIM_TP_CONSERVATIVE  = QColor(_TP_CONSERVATIVE_HEX)  # mid green -- true taxon below species, call stops at parent species
+SIM_PTP              = QColor(_PTP_HEX)              # darkest/most desaturated green -- correct ancestor call
+SIM_NEAR_TP          = QColor(_NEAR_TP_HEX)          # distinct yellow-green hue -- right genus, wrong species
+SIM_FP_MODERATE      = QColor(_FP_MODERATE_SPECIES_HEX)   # orange -- off-lineage, same order/class (alias of _SPECIES below)
+SIM_FP_SEVERE        = QColor(_FP_SEVERE_SPECIES_HEX)     # red -- genuinely wrong, different phylum/kingdom (alias of _SPECIES below)
 # Call-specificity sub-split of FP_moderate/FP_severe (fp_specificity()): does the
 # CALL ITSELF make a concrete organism claim (species-rank) or a vague one
 # (ancestor-rank)? Species = darker/more saturated step of the same hue as its
@@ -94,10 +105,10 @@ SIM_FP_SEVERE        = QColor("#b40005")   # red -- genuinely wrong, different p
 # specific organism). Both consumers of this split (simulation_explorer.py's
 # Scorecard, and item 18 #1's tree-coloring mode via _SIM_CATEGORY_COLORS
 # below) key off these same four values now.
-SIM_FP_MODERATE_SPECIES   = QColor("#a86e00")
-SIM_FP_MODERATE_ANCESTRAL = QColor("#cba55b")
-SIM_FP_SEVERE_SPECIES     = QColor("#b40005")
-SIM_FP_SEVERE_ANCESTRAL   = QColor("#dc6366")
+SIM_FP_MODERATE_SPECIES   = QColor(_FP_MODERATE_SPECIES_HEX)
+SIM_FP_MODERATE_ANCESTRAL = QColor(_FP_MODERATE_ANCESTRAL_HEX)
+SIM_FP_SEVERE_SPECIES     = QColor(_FP_SEVERE_SPECIES_HEX)
+SIM_FP_SEVERE_ANCESTRAL   = QColor(_FP_SEVERE_ANCESTRAL_HEX)
 SIM_TN           = QColor("#4c53a8")   # blue-violet -- correctly-recognized PCR duplicate, deliberately outside the TP/FP hue spectrum
 SIM_UNCLASSIFIED = C_DIM               # no call reached this read at all
 
@@ -3091,10 +3102,13 @@ class SoftwareVersionsPanel(QWidget):
         layout.addLayout(btns)
 
         self._versions: dict = {}
+        self._db_manifests: dict = {}
         self._methods_text: str = ""
 
     def load_from_meta(self, meta: dict) -> None:
-        """Populate from .fillet meta table (key 'versions_json')."""
+        """Populate from .fillet meta table (key 'versions_json', and, when
+        present -- Manifest Phase 2 -- 'nt_db_manifest_json'/
+        'kraken_db_manifest_json' for reference-DB build provenance)."""
         import json as _json
         from fillet import __version__ as cur_ver
         raw = meta.get("versions_json")
@@ -3103,6 +3117,19 @@ class SoftwareVersionsPanel(QWidget):
                 self._versions = _json.loads(raw)
             except Exception:
                 self._versions = {}
+
+        self._db_manifests = {}
+        for key, label in (("nt_db_manifest_json", "nt_db"), ("kraken_db_manifest_json", "kraken_db")):
+            raw_manifest = meta.get(key)
+            if not raw_manifest:
+                continue
+            try:
+                parsed = _json.loads(raw_manifest)
+            except Exception:
+                continue
+            if isinstance(parsed, dict):
+                self._db_manifests[label] = parsed
+
         if not self._versions:
             self._refresh_live()
             return
@@ -3129,6 +3156,7 @@ class SoftwareVersionsPanel(QWidget):
     def _populate_table(self, versions: dict) -> None:
         from fillet.versions import versions_as_rows, versions_methods_paragraph
         rows = versions_as_rows(versions)
+        rows.extend(self._db_manifest_rows())
         self._methods_text = versions_methods_paragraph(versions)
         self._table.setRowCount(len(rows))
         from qtpy.QtWidgets import QTableWidgetItem
@@ -3138,6 +3166,30 @@ class SoftwareVersionsPanel(QWidget):
             notes = row["notes"] or row["path"]
             self._table.setItem(r, 2, QTableWidgetItem(notes))
         self._table.resizeRowsToContents()
+
+    def _db_manifest_rows(self) -> list:
+        """Reference-DB build-provenance rows (Manifest Phase 2), appended
+        after the regular software/tool version rows -- {} when no manifest
+        was found for either DB at classification time (older DB, or one
+        built outside Fillet's own tooling), which is a normal, silent case."""
+        labels = {"nt_db": "NT BLAST DB", "kraken_db": "KrakenUniq DB"}
+        rows = []
+        for key, label in labels.items():
+            m = self._db_manifests.get(key)
+            if not m:
+                continue
+            snapshot_date = (m.get("source") or {}).get("nt_snapshot_date") or ""
+            notes_bits = [b for b in (
+                f"snapshot: {snapshot_date}" if snapshot_date else "",
+                f"built: {m.get('created_at', '')[:10]}",
+            ) if b]
+            rows.append({
+                "component": label,
+                "version": m.get("build_id", "(unknown build)"),
+                "notes": ", ".join(notes_bits),
+                "path": "",
+            })
+        return rows
 
     def _export_tsv(self) -> None:
         from qtpy.QtWidgets import QFileDialog

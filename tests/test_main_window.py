@@ -32,6 +32,7 @@ from fillet.gui.main_window import (  # noqa: E402
     _support_color,
     _open_file_with_path_bar,
     _TerminalLogWindow,
+    SoftwareVersionsPanel,
 )
 
 
@@ -39,6 +40,73 @@ from fillet.gui.main_window import (  # noqa: E402
 def _qapp():
     app = QApplication.instance() or QApplication([])
     yield app
+
+
+class TestSoftwareVersionsPanelReferenceDbManifests:
+    """Manifest Phase 2: reference-DB build-provenance rows appended to the
+    Software/Versions panel's table (`main_window.py::SoftwareVersionsPanel`),
+    sourced from the .fillet meta table's nt_db_manifest_json/
+    kraken_db_manifest_json keys (viewer_sqlite.py)."""
+
+    def test_absent_by_default(self):
+        panel = SoftwareVersionsPanel()
+        panel.load_from_meta({"versions_json": '{"fillet": {"version": "0.10.5"}}'})
+        assert panel._db_manifests == {}
+        assert panel._db_manifest_rows() == []
+
+    def test_nt_db_manifest_appended_as_row(self):
+        panel = SoftwareVersionsPanel()
+        import json
+        nt_manifest = json.dumps({
+            "build_id": "FILLET-NT-2026-06-11-aaaa1111",
+            "created_at": "2026-06-11T08:00:00+00:00",
+            "source": {"nt_snapshot_date": "2026-06-11"},
+        })
+        panel.load_from_meta({
+            "versions_json": '{"fillet": {"version": "0.10.5"}}',
+            "nt_db_manifest_json": nt_manifest,
+        })
+        rows = panel._db_manifest_rows()
+        assert len(rows) == 1
+        assert rows[0]["component"] == "NT BLAST DB"
+        assert rows[0]["version"] == "FILLET-NT-2026-06-11-aaaa1111"
+        assert "snapshot: 2026-06-11" in rows[0]["notes"]
+
+    def test_both_manifests_appended(self):
+        panel = SoftwareVersionsPanel()
+        import json
+        panel.load_from_meta({
+            "versions_json": '{"fillet": {"version": "0.10.5"}}',
+            "nt_db_manifest_json": json.dumps({"build_id": "FILLET-NT-x", "created_at": "2026-06-11"}),
+            "kraken_db_manifest_json": json.dumps({"build_id": "FILLET-KRAKEN-y", "created_at": "2026-07-20"}),
+        })
+        rows = panel._db_manifest_rows()
+        components = {r["component"] for r in rows}
+        assert components == {"NT BLAST DB", "KrakenUniq DB"}
+
+    def test_corrupt_manifest_json_ignored_not_crashed(self):
+        panel = SoftwareVersionsPanel()
+        panel.load_from_meta({
+            "versions_json": '{"fillet": {"version": "0.10.5"}}',
+            "nt_db_manifest_json": "{not valid json",
+        })
+        assert panel._db_manifest_rows() == []
+
+    def test_populate_table_includes_manifest_rows(self):
+        panel = SoftwareVersionsPanel()
+        import json
+        panel.load_from_meta({
+            "versions_json": '{"fillet": {"version": "0.10.5"}}',
+            "nt_db_manifest_json": json.dumps({"build_id": "FILLET-NT-x", "created_at": "2026-06-11"}),
+        })
+        # _populate_table is called internally by load_from_meta(); confirm
+        # the real QTableWidget ended up with the extra row, not just that
+        # _db_manifest_rows() alone returns the right data.
+        found = any(
+            panel._table.item(r, 0) and panel._table.item(r, 0).text() == "NT BLAST DB"
+            for r in range(panel._table.rowCount())
+        )
+        assert found
 
 
 class TestDetailPanelTierZero:
