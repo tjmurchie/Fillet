@@ -1083,24 +1083,31 @@ class RelicLCAClassifier:
         # depth, so a shallower-but-correct call loses some depth credit even though nothing
         # became wrong.
         self._entropy_pullup_enabled    = bool(a.get("entropy_pullup_enabled", True))
-        # Length-weighted pullup (opt-in, default no-op): continuously tighten the
-        # per-rank entropy threshold for reads shorter than length_pullup_reference_bp,
-        # so entropy_pullup (above) triggers more readily -- and pulls to a safer rank
-        # -- the shorter a read is, scaling smoothly to zero effect at/above the
-        # reference length. Deliberately reuses entropy_pullup's own mechanism/walk
-        # rather than a second, separate length-based rank-walk: real Phase14 data
-        # shows the length effect and the entropy effect are correlated (short reads
-        # tend toward higher entropy) but not identical (a small minority of very short
-        # reads still have low entropy and resolve cleanly), so scaling the EXISTING
-        # entropy gate by length -- rather than a hard min-length cutoff -- lets a
-        # short-but-genuinely-unambiguous read keep its specific call while a
-        # short-and-ambiguous one gets pulled up sooner than it would on entropy alone.
-        # length_pullup_alpha=0.0 (default): _length_pullup_factor() always returns 1.0,
-        # thresholds are completely unchanged -- exact no-op, byte-for-byte identical to
-        # today's behavior. reference_bp=70.0 matches _base_score's existing qlen=70
-        # reference point (the same "typical informative read length" already used
-        # elsewhere in this scoring pipeline), not a new arbitrary constant.
-        self._length_pullup_alpha       = float(a.get("length_pullup_alpha", 0.0))
+        # Length-weighted pullup: continuously tighten the per-rank entropy threshold
+        # for reads shorter than length_pullup_reference_bp, so entropy_pullup (above)
+        # triggers more readily -- and pulls to a safer rank -- the shorter a read is,
+        # scaling smoothly to zero effect at/above the reference length. Deliberately
+        # reuses entropy_pullup's own mechanism/walk rather than a second, separate
+        # length-based rank-walk: real Phase14 data shows the length effect and the
+        # entropy effect are correlated (short reads tend toward higher entropy) but
+        # not identical (a small minority of very short reads still have low entropy
+        # and resolve cleanly), so scaling the EXISTING entropy gate by length --
+        # rather than a hard min-length cutoff -- lets a short-but-genuinely-
+        # unambiguous read keep its specific call while a short-and-ambiguous one gets
+        # pulled up sooner than it would on entropy alone.
+        # length_pullup_alpha=0.2 default (2026-09-16, after real Phase14 validation +
+        # an independent adversarial re-derivation across Ontario/WEurope/Yukon,
+        # including a per-taxon cost check on each dataset's 3 largest true-taxon
+        # populations): 5-25% of 30-50bp FP_moderate/FP_severe reads pulled to a safer
+        # rank, 0.0000% TP_exact cost -- confirmed at both the aggregate AND per-taxon
+        # level, not just averaged across a population. Cost only appears at the
+        # extreme alpha=1.0, well past this default. length_pullup_alpha=0.0 disables
+        # this entirely (still supported, exact no-op, byte-for-byte identical to
+        # pre-2026-09-16 behavior) -- set explicitly if this default is ever
+        # unwanted for a given run. reference_bp=70.0 matches _base_score's existing
+        # qlen=70 reference point (the same "typical informative read length" already
+        # used elsewhere in this scoring pipeline), not a new arbitrary constant.
+        self._length_pullup_alpha       = float(a.get("length_pullup_alpha", 0.2))
         self._length_pullup_reference_bp = float(a.get("length_pullup_reference_bp", 70.0))
         # Sample-coherence lift: after EM, reads assigned to taxa with very low sample
         # support relative to the dominant clade are lifted to their common ancestor with

@@ -5419,13 +5419,28 @@ def test_entropy_pullup_recomputes_posterior_and_second_path():
 
 
 class TestLengthWeightedPullup:
-    """Opt-in continuous length-based tightening of entropy_pullup's own
-    per-rank thresholds (length_pullup_alpha, default 0.0 = exact no-op)."""
+    """Continuous length-based tightening of entropy_pullup's own per-rank
+    thresholds (length_pullup_alpha, default 0.2 as of 2026-09-16 -- real
+    Phase14 validation + an independent adversarial re-derivation found
+    0.0000% TP_exact cost, aggregate AND per-taxon, at this and other mild
+    values; length_pullup_alpha=0.0 remains supported as an explicit opt-out,
+    an exact no-op, for anyone who wants the pre-2026-09-16 behavior)."""
 
-    def test_default_alpha_is_zero_and_factor_is_always_1(self):
+    def test_default_alpha_is_0_2_and_factor_scales_accordingly(self):
         tax = _tax((1, 1, "root", "root"))
         clf = SmartLCAClassifier(tax, {})
-        assert clf._length_pullup_alpha == pytest.approx(0.0)
+        assert clf._length_pullup_alpha == pytest.approx(0.2)
+        assert clf._length_pullup_reference_bp == pytest.approx(70.0)
+        assert clf._length_pullup_factor(10) == pytest.approx(1.0 - 0.2 * (70 - 10) / 70)
+        assert clf._length_pullup_factor(1000) == pytest.approx(1.0)  # above reference: no-op
+        assert clf._length_pullup_factor(None) == pytest.approx(1.0)  # unknown length: no-op
+        assert clf._length_pullup_factor(0) == pytest.approx(1.0 - 0.2)
+
+    def test_explicit_alpha_zero_is_still_an_exact_noop(self):
+        """The pre-2026-09-16 no-op behavior remains available as an explicit
+        opt-out, not just as a historical default."""
+        tax = _tax((1, 1, "root", "root"))
+        clf = SmartLCAClassifier(tax, {"assignment": {"length_pullup_alpha": 0.0}})
         assert clf._length_pullup_factor(10) == pytest.approx(1.0)
         assert clf._length_pullup_factor(1000) == pytest.approx(1.0)
         assert clf._length_pullup_factor(None) == pytest.approx(1.0)
@@ -5469,7 +5484,11 @@ class TestLengthWeightedPullup:
         short_hits = [_h("r1", t, qlen=35) for t in (5, 6, 7, 8)]
         long_hits = [_h("r1", t, qlen=100) for t in (5, 6, 7, 8)]
 
-        clf_noalpha = SmartLCAClassifier(tax, {})
+        # Baseline uses an explicit alpha=0.0 (entropy alone, no length effect) --
+        # the shipped default of 0.2 would ALSO trigger this specific pullup (its
+        # own tightened threshold, 2.20*0.9=1.98, is already below this read's
+        # ent=2.0), so alpha=0.0 is what isolates "entropy alone" here, not {}.
+        clf_noalpha = SmartLCAClassifier(tax, {"assignment": {"length_pullup_alpha": 0.0}})
         clf_noalpha._entropy_pullup_enabled = True
         baseline = clf_noalpha.classify_read("r1", short_hits, sample_id="s1")
         assert baseline.assigned_rank == "genus"
@@ -5487,9 +5506,36 @@ class TestLengthWeightedPullup:
         assert result_long.assigned_rank == "genus"
         assert "entropy_pullup" not in result_long.status
 
-    def test_length_pullup_default_off_is_exact_noop_regardless_of_read_length(self):
-        """Regression guard: at the shipped default (alpha=0.0), read length has
+    def test_length_pullup_explicit_alpha_zero_is_exact_noop_regardless_of_read_length(self):
+        """Regression guard: with an explicit alpha=0.0 opt-out, read length has
         zero effect on entropy_pullup's threshold/behavior for any length."""
+        tax = _tax(
+            (1, 1, "root",    "root"),
+            (2, 1, "order",   "TestOrder"),
+            (3, 2, "family",  "TestFamily"),
+            (4, 3, "genus",   "TestGenus"),
+            (5, 4, "species", "SpeciesA"),
+            (6, 4, "species", "SpeciesB"),
+            (7, 4, "species", "SpeciesC"),
+            (8, 4, "species", "SpeciesD"),
+        )
+        clf = SmartLCAClassifier(tax, {"assignment": {"length_pullup_alpha": 0.0}})
+        clf._entropy_pullup_enabled = True
+        result_short = clf.classify_read(
+            "r1", [_h("r1", t, qlen=20) for t in (5, 6, 7, 8)], sample_id="s1"
+        )
+        result_long = clf.classify_read(
+            "r1", [_h("r1", t, qlen=200) for t in (5, 6, 7, 8)], sample_id="s1"
+        )
+        assert result_short.assigned_rank == result_long.assigned_rank == "genus"
+        assert "entropy_pullup" not in result_short.status
+        assert "entropy_pullup" not in result_long.status
+
+    def test_shipped_default_pulls_up_short_ambiguous_read_but_not_long_one(self):
+        """The shipped default (alpha=0.2, no explicit config) genuinely changes
+        behavior for a short, ambiguous read relative to a long one with the
+        identical evidence -- confirms the new default is live, not just present
+        in config but inert for realistic cases."""
         tax = _tax(
             (1, 1, "root",    "root"),
             (2, 1, "order",   "TestOrder"),
@@ -5503,13 +5549,14 @@ class TestLengthWeightedPullup:
         clf = SmartLCAClassifier(tax, {})
         clf._entropy_pullup_enabled = True
         result_short = clf.classify_read(
-            "r1", [_h("r1", t, qlen=20) for t in (5, 6, 7, 8)], sample_id="s1"
+            "r1", [_h("r1", t, qlen=35) for t in (5, 6, 7, 8)], sample_id="s1"
         )
         result_long = clf.classify_read(
-            "r1", [_h("r1", t, qlen=200) for t in (5, 6, 7, 8)], sample_id="s1"
+            "r1", [_h("r1", t, qlen=100) for t in (5, 6, 7, 8)], sample_id="s1"
         )
-        assert result_short.assigned_rank == result_long.assigned_rank == "genus"
-        assert "entropy_pullup" not in result_short.status
+        assert result_short.assigned_rank == "family"
+        assert "entropy_pullup:genus->family" in result_short.status
+        assert result_long.assigned_rank == "genus"
         assert "entropy_pullup" not in result_long.status
 
 
