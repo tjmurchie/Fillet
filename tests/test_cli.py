@@ -377,6 +377,34 @@ class TestPlantMitoExclusionRefModeChoice:
         assert "organelles-nuclear-no-plant-mito" in action.choices
 
 
+_ORGANELLE_CAP_TEST_MINIMAL_ARGV = {
+    "metagenome": ["--query", "q.fa", "--sample-id", "s1", "--outdir", "/out", "--nodes", "n.dmp"],
+    "batch": ["--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp"],
+}
+
+
+class TestOrganelleCapOverrideCliFlags:
+    """2026-09-16: --organelle-cap/--organelle-diversity-n (user-customizable
+    organelle_cap/organelle_diversity_n, current shipped values as default,
+    Tyler's ask) must exist on the two production build commands and default
+    to None (no behavior change) when not passed."""
+
+    @pytest.mark.parametrize("command", ["metagenome", "batch"])
+    def test_flags_default_to_none(self, command):
+        ns = _parse([command] + _ORGANELLE_CAP_TEST_MINIMAL_ARGV[command])
+        assert ns.organelle_cap_override is None
+        assert ns.organelle_diversity_n_override is None
+
+    @pytest.mark.parametrize("command", ["metagenome", "batch"])
+    def test_flags_parse_to_correct_dest_and_type(self, command):
+        ns = _parse(
+            [command] + _ORGANELLE_CAP_TEST_MINIMAL_ARGV[command]
+            + ["--organelle-cap", "30", "--organelle-diversity-n", "12"]
+        )
+        assert ns.organelle_cap_override == 30
+        assert ns.organelle_diversity_n_override == 12
+
+
 class TestResolveUniweightForClassify:
     def test_disabled_returns_none(self):
         args = argparse.Namespace(no_uniweight=True)

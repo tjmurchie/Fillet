@@ -1023,6 +1023,33 @@ Example:
         ),
     )
     met_clf.add_argument(
+        "--organelle-cap", type=int, default=None, dest="organelle_cap_override", metavar="N",
+        help=(
+            "Override the organelle-genome fetch-pool cap for kingdoms that already have "
+            "diversity-selection active (currently animals; default 15, keeping 8 diverse "
+            "haplotypes). Raising this helps recover the true reference for species with many "
+            "near-identical mitogenome depositions (e.g. Megaloceros giganteus, ~20 real "
+            "GenBank mitogenomes) that a lower cap's length-based tie-break can arbitrarily "
+            "exclude -- see the manual for a worked example. Does NOT turn on diversity-"
+            "selection for a kingdom that doesn't already have it (bacteria/archaea/viruses/"
+            "plants/fungi by default) -- it only raises/lowers an already-active cap. 30 is a "
+            "reasonable increase to try (see --organelle-diversity-n and the manual for cost "
+            "context: roughly a few extra minutes of lastdb build time at WEurope's real scale)."
+        ),
+    )
+    met_clf.add_argument(
+        "--organelle-diversity-n", type=int, default=None, dest="organelle_diversity_n_override",
+        metavar="N",
+        help=(
+            "Override the organelle diversity-select keep target paired with --organelle-cap "
+            "(default 8 for animals). Silently clamped to --organelle-cap when larger. 10-15 is "
+            "a reasonable increase to try alongside --organelle-cap 30. Won't help every "
+            "species -- some heavily-sequenced species (e.g. Alces alces, ~288 real reference "
+            "depositions) need a much higher cap than 30 to reach their true accession; this "
+            "setting is not a substitute for reference-completeness limits of that scale."
+        ),
+    )
+    met_clf.add_argument(
         "--nt-index", default=None, dest="nt_index", metavar="FILE",
         help=(
             "Path to a pre-built NT accession index (nt_accession_index.tsv.gz) "
@@ -2329,6 +2356,18 @@ Example run:
                  "organelles-nuclear-no-plant-mito"],
         help="Two-pass tier-sorted reference selection mode [default: full]. See 'fillet metagenome --help'.",
     )
+    bt_db.add_argument(
+        "--organelle-cap", type=int, default=None, dest="organelle_cap_override", metavar="N",
+        help="Override the organelle fetch-pool cap for kingdoms with diversity-selection "
+             "active (default 15/animals). 30 is a reasonable increase. See 'fillet metagenome "
+             "--help' for the full rationale.",
+    )
+    bt_db.add_argument(
+        "--organelle-diversity-n", type=int, default=None, dest="organelle_diversity_n_override",
+        metavar="N",
+        help="Override the organelle diversity-select keep target paired with --organelle-cap "
+             "(default 8/animals). 10-15 is a reasonable increase alongside --organelle-cap 30.",
+    )
     bt_db.add_argument("--no-curate-refs", action="store_true", dest="no_curate_refs",
                        help="Disable reference curation (length, N-content, deduplication) [default: enabled]")
     bt_db.add_argument("--min-ref-length", type=int, default=300, dest="min_ref_length",
@@ -2666,8 +2705,18 @@ def _run_inline_simulation_scoring(
     # built from `assignments` here would silently keep only one of them.
     # `assignments` is already fully in memory, so iterating it twice (once
     # to resolve accessions, once to score) costs nothing extra.
+    #
+    # Third element: reuses the EXACT SAME "{sample_id}::{read_id}::{i}"
+    # formula, over this SAME `assignments` list in this SAME order, that
+    # write_viewer_sqlite()'s read_assignment-writing loop independently
+    # computes for this row -- guarantees the two tables agree on read_key
+    # for the same physical read (see ReadScore.source_key's docstring for
+    # why this used to silently diverge).
     def _assignment_pairs():
-        return ((a.read_id, (a.assigned_taxid or None)) for a in assignments)
+        return (
+            (a.read_id, (a.assigned_taxid or None), f"{a.sample_id}::{a.read_id}::{i}")
+            for i, a in enumerate(assignments, start=1)
+        )
 
     try:
         sim_result = score_simulation_from_read_rows(
@@ -2695,8 +2744,12 @@ def _run_inline_simulation_scoring(
 
     def _final_pairs():
         return (
-            (a.read_id, (_final_cache[(a.sample_id, a.assigned_taxid)][0] or None))
-            for a in assignments
+            (
+                a.read_id,
+                (_final_cache[(a.sample_id, a.assigned_taxid)][0] or None),
+                f"{a.sample_id}::{a.read_id}::{i}",
+            )
+            for i, a in enumerate(assignments, start=1)
         )
 
     try:
@@ -3218,6 +3271,21 @@ def cmd_classify(args: argparse.Namespace) -> int:
         _sim_read_rows, _sim_taxon_rows, _sim_metadata = (
             sim_rows_for_db if sim_rows_for_db else (None, None, None)
         )
+        _nt_db_manifest = None
+        _kraken_db_manifest = None
+        try:
+            from .manifest import load_manifest
+            _blast_db_dir_arg = getattr(args, "blast_db_dir", None)
+            if _blast_db_dir_arg:
+                _nt_db_manifest = load_manifest(_blast_db_dir_arg)
+            _kraken_db_arg = getattr(args, "kraken_db", None)
+            if _kraken_db_arg:
+                _kraken_db_manifest = load_manifest(_kraken_db_arg)
+        except Exception:
+            # Provenance is a nice-to-have, never a reason to fail a real
+            # classification run -- same posture as manifest.py's own
+            # load_manifest(), belt-and-braces here at the call site too.
+            pass
         write_viewer_sqlite(sqlite_path, tax, assignments, summaries,
                             nodes_dmp_path=getattr(args, "nodes", None),
                             deconvolution_rows=deconv_rows or None,
@@ -3225,7 +3293,9 @@ def cmd_classify(args: argparse.Namespace) -> int:
                             simulation_sample_id=args.prefix,
                             simulation_read_rows=_sim_read_rows,
                             simulation_taxon_rows=_sim_taxon_rows,
-                            simulation_metadata=_sim_metadata)
+                            simulation_metadata=_sim_metadata,
+                            nt_db_manifest=_nt_db_manifest,
+                            kraken_db_manifest=_kraken_db_manifest)
         if _plausibility_audit_log:
             write_plausibility_audit(sqlite_path, _plausibility_audit_log)
 
@@ -3731,6 +3801,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
         eco_cache_dir=getattr(args, "eco_cache_dir", None),
         config=getattr(args, "config", None),
         ref_mode=getattr(args, "ref_mode", "full"),
+        organelle_cap_override=getattr(args, "organelle_cap_override", None),
+        organelle_diversity_n_override=getattr(args, "organelle_diversity_n_override", None),
         mode=getattr(args, "mode", "auto"),
         em_iterations=getattr(args, "em_iterations", 1),
         no_deconvolve=getattr(args, "no_deconvolve", False),
@@ -3956,6 +4028,8 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         max_ref_n_fraction=getattr(args, 'max_ref_n_fraction', 0.5),
         ref_scope=getattr(args, 'ref_scope', 'all'),
         ref_mode=getattr(args, 'ref_mode', 'full'),
+        organelle_cap_override=getattr(args, "organelle_cap_override", None),
+        organelle_diversity_n_override=getattr(args, "organelle_diversity_n_override", None),
         nt_index_path=getattr(args, 'nt_index', None),
         custom_ref_taxid_map=getattr(args, 'custom_ref_taxid_map', None),
         dedup_similarity=getattr(args, 'dedup_similarity', 0.90),

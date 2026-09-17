@@ -766,6 +766,19 @@ class ReadScore:
     # fp_specificity() above. Optional field, defaults to None so existing
     # keyword-arg ReadScore(...) construction call sites don't need to change.
     fp_specificity: Optional[str] = None
+    # The SAME read_key this physical read was (or will be) given in the
+    # `read_assignment` table, when the caller has one available -- lets
+    # viewer_sqlite.py's simulation_truth writer reuse it verbatim instead of
+    # recomputing an independent positional index (see that module's
+    # _write_simulation_tables() for why: two independently-enumerated
+    # INSERT loops over lists that can differ in length/order -- e.g.
+    # score_simulation_from_read_rows() filters out rows with no resolvable
+    # ground truth, write_viewer_sqlite()'s read_assignment loop does not --
+    # silently produced non-matching read_key values for the same physical
+    # read across the two tables). None for populations with no corresponding
+    # read_assignment row to match at all (e.g. score_dedup_dropped_as_tn's
+    # PCR-duplicate reads, dropped before classification ever ran).
+    source_key: Optional[str] = None
 
 
 def categorize_call(
@@ -1029,9 +1042,9 @@ def load_called_taxids_from_fillet_db(
 def iter_fillet_db_read_pairs(
     sqlite_path: str | Path,
     sample_id: Optional[str] = None,
-) -> Iterator[Tuple[str, Optional[str]]]:
-    """Stream ``(read_id, assigned_taxid)`` once per ROW of an ALREADY-
-    resolved raw SQLite ``.fillet`` file's ``read_assignment`` table.
+) -> Iterator[Tuple[str, Optional[str], str]]:
+    """Stream ``(read_id, assigned_taxid, read_key)`` once per ROW of an
+    ALREADY-resolved raw SQLite ``.fillet`` file's ``read_assignment`` table.
 
     Unlike :func:`load_called_taxids_from_fillet_db`, *sqlite_path* must
     already be a plain SQLite file, NOT a zip-container ``.fillet`` -- a
@@ -1042,21 +1055,28 @@ def iter_fillet_db_read_pairs(
     and re-extracting a zip container on every pass would be wasteful I/O
     for no benefit -- extract once, stream many times.
 
+    The third element is ``read_assignment``'s own real ``read_key`` for this
+    exact row -- retrofitting simulation results into this SAME database
+    (:func:`~fillet.viewer_sqlite.write_simulation_results_to_db`) reuses it
+    verbatim as ``simulation_truth.read_key``, guaranteeing a match by
+    construction rather than recomputing an independent index that could
+    silently diverge (see :attr:`ReadScore.source_key`'s docstring).
+
     Does not deduplicate by read_id -- see
     :func:`load_called_taxids_from_fillet_db` if a collapsed random-access
     dict is what's actually wanted.
     """
     import sqlite3
 
-    sql = "SELECT read_id, assigned_taxid FROM read_assignment"
+    sql = "SELECT read_id, assigned_taxid, read_key FROM read_assignment"
     params: List[str] = []
     if sample_id is not None:
         sql += " WHERE sample_id = ?"
         params.append(sample_id)
     con = sqlite3.connect(str(sqlite_path))
     try:
-        for read_id, assigned_taxid in con.execute(sql, params):
-            yield read_id, (assigned_taxid or None)
+        for read_id, assigned_taxid, read_key in con.execute(sql, params):
+            yield read_id, (assigned_taxid or None), read_key
     finally:
         con.close()
 
@@ -1213,7 +1233,8 @@ def score_simulation_from_read_rows(
     reads relative to the original FASTA -- see the read-fate ledger work).
 
     *pairs_provider* is a zero-argument callable returning a FRESH iterator
-    of ``(read_id, assigned_taxid)`` pairs each time it's called (e.g.
+    of ``(read_id, assigned_taxid)`` pairs, or ``(read_id, assigned_taxid,
+    source_key)`` triples, each time it's called (e.g.
     ``lambda: iter_read_assignment_pairs(tsv_path)`` or
     ``lambda: iter_fillet_db_read_pairs(sqlite_path, sample_id)``) -- called
     exactly twice (once to collect the accession set, once to score), so the
@@ -1221,7 +1242,13 @@ def score_simulation_from_read_rows(
     tens-of-millions-of-row inputs. For an already-in-memory sequence (e.g.
     the inline ``--simulation`` pipeline hook's own ``assignments`` list),
     a trivial generator expression works fine as the provider -- iterating an
-    in-memory list twice is cheap.
+    in-memory list twice is cheap. The optional third element, when present,
+    is carried straight through to each :class:`ReadScore`'s ``source_key``
+    -- pass the SAME ``read_key`` (or an equivalent stable per-physical-read
+    identifier) this row will get/already has in ``read_assignment`` so
+    viewer_sqlite.py's simulation_truth writer can reuse it verbatim; omit it
+    (plain 2-tuples) when there is no corresponding read_assignment row to
+    match (e.g. score_dedup_dropped_as_tn's PCR-duplicate population).
 
     A row whose read_id doesn't match the ART/gargammel accession convention,
     or whose accession doesn't resolve to a taxid, is excluded from
@@ -1242,7 +1269,8 @@ def score_simulation_from_read_rows(
     accessions: Set[str] = set()
     seen_ids: Set[str] = set()
     n_rows = 0
-    for read_id, _called in pairs_provider():
+    for _pair in pairs_provider():
+        read_id = _pair[0]
         n_rows += 1
         seen_ids.add(read_id)
         acc = parse_accession_from_read_id(read_id)
@@ -1256,7 +1284,9 @@ def score_simulation_from_read_rows(
     )
 
     scores: List[ReadScore] = []
-    for read_id, called_taxid in pairs_provider():
+    for _pair in pairs_provider():
+        read_id, called_taxid = _pair[0], _pair[1]
+        source_key = _pair[2] if len(_pair) > 2 else None
         acc = parse_accession_from_read_id(read_id)
         true_taxid = acc_to_taxid.get(acc) if acc else None
         if true_taxid is None:
@@ -1266,6 +1296,7 @@ def score_simulation_from_read_rows(
             read_id=read_id, true_taxid=true_taxid, called_taxid=called_taxid,
             category=category, lineage_recall=recall, lineage_divergence=divergence, tas=tas,
             fp_specificity=fp_specificity(category, called_taxid, taxonomy),
+            source_key=source_key,
         ))
 
     if extra_scores:
@@ -1386,6 +1417,13 @@ def read_scores_to_rows(scores: Sequence[ReadScore]) -> List[Dict[str, object]]:
             "lineage_divergence": f"{s.lineage_divergence:.6g}",
             "tas": f"{s.tas:.6g}",
             "fp_specificity": s.fp_specificity or "",
+            # Internal only -- consumed by viewer_sqlite.py's simulation_truth
+            # writer to build a read_key that actually matches read_assignment
+            # (see ReadScore.source_key's docstring). Not part of any TSV
+            # writer's explicit fieldnames list, so write_tsv()'s
+            # extrasaction="ignore" silently drops it from *.simulation_reads.tsv
+            # -- deliberate, this key has no meaning outside this one process.
+            "source_key": s.source_key,
         }
         for s in scores
     ]

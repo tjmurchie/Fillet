@@ -195,31 +195,49 @@ def _write_simulation_tables(
     callers) -- a no-op if both row lists are empty/None.
     """
     if read_rows:
-        # read_key includes the row's own positional index (enumerate), NOT
-        # just f"{sample_id}::{read_id}" -- high-read-depth ART/gargammel
-        # simulations can legitimately produce many `read_rows` entries that
-        # share the same read_id (see simulation.py's
-        # score_simulation_from_read_rows docstring); since read_key is this
-        # table's PRIMARY KEY, an index-free key would silently collapse
-        # those rows back down to one via INSERT OR REPLACE, reintroducing
-        # the exact undercount the row-preserving scoring path exists to fix,
-        # just at the SQLite-persistence step instead of at scoring time.
-        # Matches the same "append an index" pattern write_viewer_sqlite()'s
-        # own read_assignment table already uses for its read_key.
+        # read_key: reuse r["source_key"] when the caller supplied one
+        # (simulation.py's ReadScore.source_key, threaded through by
+        # read_scores_to_rows()) -- this is the SAME read_key the matching
+        # read_assignment row already has/will get, so a later JOIN on
+        # read_key between simulation_truth and read_assignment for the same
+        # physical read actually matches. FIXED 2026-09-16: this table used
+        # to build read_key from its OWN independent positional index
+        # (enumerate(read_rows)), which diverges from read_assignment's own
+        # independent index whenever the two source lists differ in
+        # length/order/filtering -- which they always do in practice,
+        # because score_simulation_from_read_rows() drops any row with no
+        # resolvable ground-truth accession, while read_assignment's writer
+        # keeps every row. Confirmed on real data: only ~34% of a real
+        # WEurope .fillet's simulation_truth rows matched read_assignment via
+        # the old scheme. A `::{i}` positional-index fallback (still, not a
+        # plain f"{sample_id}::{read_id}") is kept ONLY for rows with no
+        # source_key at all (e.g. score_dedup_dropped_as_tn's PCR-duplicate
+        # population, which never had a read_assignment row to match in the
+        # first place -- see ReadScore.source_key's docstring) -- multiple
+        # physical reads can still legitimately share a read_id there, and an
+        # index-free key would silently collapse them via INSERT OR REPLACE,
+        # reintroducing the exact undercount the row-preserving scoring path
+        # exists to fix, just at the SQLite-persistence step instead of at
+        # scoring time.
+        _fallback_i = 0
+        _rows_out = []
+        for r in read_rows:
+            _key = r.get("source_key")
+            if not _key:
+                _fallback_i += 1
+                _key = f"{sample_id}::{r['read_id']}::nomatch::{_fallback_i}"
+            _rows_out.append((
+                _key, r["read_id"], sample_id,
+                r["true_taxid"], r["called_taxid"], r["category"],
+                float(r["lineage_recall"]), float(r["lineage_divergence"]), float(r["tas"]),
+                r.get("fp_specificity") or None,
+            ))
         cur.executemany(
             """INSERT OR REPLACE INTO simulation_truth
             (read_key, read_id, sample_id, true_taxid, called_taxid, category,
              lineage_recall, lineage_divergence, tas, fp_specificity)
             VALUES(?,?,?,?,?,?,?,?,?,?)""",
-            [
-                (
-                    f"{sample_id}::{r['read_id']}::{i}", r["read_id"], sample_id,
-                    r["true_taxid"], r["called_taxid"], r["category"],
-                    float(r["lineage_recall"]), float(r["lineage_divergence"]), float(r["tas"]),
-                    r.get("fp_specificity") or None,
-                )
-                for i, r in enumerate(read_rows, start=1)
-            ],
+            _rows_out,
         )
     if taxon_rows:
         cur.executemany(
@@ -397,6 +415,8 @@ def write_viewer_sqlite(
     simulation_read_rows: Optional[List[Dict]] = None,
     simulation_taxon_rows: Optional[List[Dict]] = None,
     simulation_metadata: Optional[Dict[str, str]] = None,
+    nt_db_manifest: Optional[Dict] = None,
+    kraken_db_manifest: Optional[Dict] = None,
 ) -> None:
     """Write an SQLite-backed Fillet viewer database.
 
@@ -569,6 +589,16 @@ def write_viewer_sqlite(
         meta_rows.append(("run_config", _j(run_config)))
     if simulation_metadata:
         meta_rows.append(("simulation_metadata_json", _j(simulation_metadata)))
+    # Manifest Phase 2 (build-provenance GUI tie-in): if the caller resolved a
+    # fillet_manifest.json (Phase 1, manifest.py) alongside the NT BLAST DB
+    # and/or KrakenUniq screening DB actually used for this run, persist it
+    # here so the GUI can show which DB build(s) produced these results.
+    # Absent (older DB predating Phase 1, or one built outside Fillet's own
+    # tooling) is a normal, silent no-op -- never required.
+    if nt_db_manifest:
+        meta_rows.append(("nt_db_manifest_json", _j(nt_db_manifest)))
+    if kraken_db_manifest:
+        meta_rows.append(("kraken_db_manifest_json", _j(kraken_db_manifest)))
     try:
         from .versions import collect_versions
         _vers = collect_versions(nodes_dmp_path=nodes_dmp_path)
@@ -1178,6 +1208,28 @@ class ViewerDB:
         except (ValueError, TypeError):
             return {}
         return parsed if isinstance(parsed, dict) else {}
+
+    def reference_db_manifests(self) -> Dict[str, Dict]:
+        """Build-provenance manifests for the reference DB(s) used to produce
+        this .fillet file's classifications (Manifest Phase 2), keyed
+        ``"nt_db"``/``"kraken_db"`` -- either or both absent (an older DB
+        predating Phase 1, or one built outside Fillet's own tooling) is
+        normal, not an error; returns {} in that case. Purely descriptive,
+        like :meth:`simulation_metadata` -- never affects classification.
+        """
+        out: Dict[str, Dict] = {}
+        raw = self.meta()
+        for key, out_key in (("nt_db_manifest_json", "nt_db"), ("kraken_db_manifest_json", "kraken_db")):
+            val = raw.get(key)
+            if not val:
+                continue
+            try:
+                parsed = json.loads(val)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, dict):
+                out[out_key] = parsed
+        return out
 
     def simulation_summary(self, sample_id: Optional[str] = None) -> Dict[str, Dict[str, object]]:
         """Per-true-taxon simulation grading, aggregated across samples unless

@@ -2445,6 +2445,93 @@ class TestSelectAccessionsByTier:
         bacteria_cfg = get_kingdom_ref_config("bacteria", base)
         assert bacteria_cfg.organelle_cap == 0
 
+    def test_organelle_cap_override_none_is_exact_no_op(self):
+        """2026-09-16: organelle_cap_override/organelle_diversity_n_override default to
+        None on every shipped preset -- resolving any kingdom must be byte-for-byte
+        identical to before this feature existed."""
+        base = _REF_MODES["organelles-nuclear"]
+        assert base.organelle_cap_override is None
+        assert base.organelle_diversity_n_override is None
+        animals_cfg = get_kingdom_ref_config("animals", base)
+        assert animals_cfg.organelle_cap == 15
+        assert animals_cfg.organelle_diversity_n == 8
+        plants_cfg = get_kingdom_ref_config("plants", base)
+        assert plants_cfg.organelle_cap == 2
+        assert plants_cfg.organelle_diversity_n == 0
+        bacteria_cfg = get_kingdom_ref_config("bacteria", base)
+        assert bacteria_cfg.organelle_cap == 0
+
+    def test_organelle_cap_override_raises_animals_cap_and_diversity_n(self):
+        """--organelle-cap/--organelle-diversity-n (Tyler's 2026-09-16 ask): raising
+        both must actually change the resolved animals config, mirroring the
+        30/10-15 example documented in the manual/README."""
+        base = replace(
+            _REF_MODES["organelles-nuclear"],
+            organelle_cap_override=30,
+            organelle_diversity_n_override=12,
+        )
+        animals_cfg = get_kingdom_ref_config("animals", base)
+        assert animals_cfg.organelle_cap == 30
+        assert animals_cfg.organelle_diversity_n == 12
+
+    def test_organelle_cap_override_clamps_diversity_n_to_new_cap(self):
+        """organelle_diversity_n_override larger than organelle_cap_override must be
+        silently clamped, mirroring organelle_diversity_n's own existing
+        "clamped to organelle_cap when larger" contract."""
+        base = replace(
+            _REF_MODES["organelles-nuclear"],
+            organelle_cap_override=10,
+            organelle_diversity_n_override=50,
+        )
+        animals_cfg = get_kingdom_ref_config("animals", base)
+        assert animals_cfg.organelle_cap == 10
+        assert animals_cfg.organelle_diversity_n == 10
+
+    def test_organelle_cap_override_cap_only_keeps_existing_diversity_n_clamped(self):
+        """Setting only organelle_cap_override (diversity_n_override left None) must
+        still clamp the kingdom's OWN existing organelle_diversity_n down if the new,
+        smaller cap would otherwise leave it inconsistent (cap < diversity_n)."""
+        base = replace(_REF_MODES["organelles-nuclear"], organelle_cap_override=5)
+        animals_cfg = get_kingdom_ref_config("animals", base)
+        assert animals_cfg.organelle_cap == 5
+        assert animals_cfg.organelle_diversity_n == 5  # clamped down from the default 8
+
+    def test_organelle_cap_override_does_not_activate_kingdoms_without_diversity_select(self):
+        """The override must only raise/lower an ALREADY-active knob, never switch
+        diversity-selection on for a kingdom that doesn't have it under the given
+        preset (bacteria/archaea/viruses always; plants/fungi under the plain
+        "organelles-nuclear" preset, which ships organelle_diversity_n=0 for both)."""
+        base = replace(
+            _REF_MODES["organelles-nuclear"],
+            organelle_cap_override=30,
+            organelle_diversity_n_override=15,
+        )
+        bacteria_cfg = get_kingdom_ref_config("bacteria", base)
+        assert bacteria_cfg.organelle_cap == 0
+        assert bacteria_cfg.organelle_diversity_n == 0
+        viruses_cfg = get_kingdom_ref_config("viruses", base)
+        assert viruses_cfg.organelle_cap == 0
+        plants_cfg = get_kingdom_ref_config("plants", base)
+        assert plants_cfg.organelle_cap == 2  # unchanged -- diversity_n was already 0
+        assert plants_cfg.organelle_diversity_n == 0
+
+    def test_organelle_cap_override_reaches_plants_fungi_when_their_own_diversity_test_is_also_on(self):
+        """When a caller ALSO opts into test_plant_fungi_organelle_diversity (so plants/
+        fungi already have diversity-select active under that preset), the override
+        DOES apply to them too -- confirms the "already active" gate is per-kingdom-
+        resolved-state, not a hardcoded animals-only allowlist."""
+        base = replace(
+            _REF_MODES["organelles-nuclear-plant-fungi-diversity-test"],
+            organelle_cap_override=20,
+            organelle_diversity_n_override=9,
+        )
+        plants_cfg = get_kingdom_ref_config("plants", base)
+        assert plants_cfg.organelle_cap == 20
+        assert plants_cfg.organelle_diversity_n == 9
+        fungi_cfg = get_kingdom_ref_config("fungi", base)
+        assert fungi_cfg.organelle_cap == 20
+        assert fungi_cfg.organelle_diversity_n == 9
+
     def test_diversity_test_preset_selects_more_diverse_plastids_end_to_end(self, tmp_path):
         """With the diversity-test preset, 15 near-tied chloroplast candidates for one
         taxon fetch a deeper pool (12, vs the shipped preset's 3) and then

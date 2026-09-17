@@ -830,11 +830,11 @@ class TestCoverageAllSubjectsUntruncated:
 # ── Phase D: --simulation persistence (simulation_truth/simulation_summary) ─
 
 def _sim_read_row(read_id, true_taxid, called_taxid, category="TP_exact",
-                   recall=1.0, divergence=0.0, tas=1.0, fp_specificity=None):
+                   recall=1.0, divergence=0.0, tas=1.0, fp_specificity=None, source_key=None):
     return {
         "read_id": read_id, "true_taxid": true_taxid, "called_taxid": called_taxid,
         "category": category, "lineage_recall": recall, "lineage_divergence": divergence, "tas": tas,
-        "fp_specificity": fp_specificity,
+        "fp_specificity": fp_specificity, "source_key": source_key,
     }
 
 
@@ -930,6 +930,66 @@ class TestWriteViewerSqliteWithSimulationRows:
         assert db.simulation_reads_count() == 3
         cats = sorted(r["category"] for r in reads)
         assert cats == ["FP_severe", "TP_exact", "unclassified"]
+
+
+class TestSimulationTruthReadKeyMatchesReadAssignment:
+    """Regression test for the 2026-09-16 read_key mismatch bug: simulation_truth's
+    read_key used to be built from its OWN independent positional index over
+    `simulation_read_rows`, while read_assignment's read_key is built from a
+    SEPARATE independent positional index over `assignments` -- these diverge
+    whenever the two lists differ in length/order, which happens in real
+    production whenever any row is filtered out of simulation scoring (e.g. no
+    resolvable ground-truth accession) but still gets a read_assignment row.
+    Confirmed on real data: only ~34% of a real WEurope .fillet's
+    simulation_truth rows matched read_assignment via the old scheme. The fix:
+    simulation.py threads read_assignment's own read_key through as
+    ReadScore.source_key / read_scores_to_rows()'s "source_key" field, and
+    viewer_sqlite.py's simulation_truth writer reuses it verbatim instead of
+    recomputing an index."""
+
+    def test_read_key_matches_across_tables_when_simulation_rows_are_a_filtered_subset(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        sample_id = "S1"
+        # 3 assignments -- read_assignment's writer will independently enumerate
+        # these 1-indexed: r1->key "S1::r1::1", r2->"S1::r2::2", r3->"S1::r3::3".
+        assignments = [
+            _assignment("2", sid=sample_id, read_id="r1"),
+            _assignment("2", sid=sample_id, read_id="r2"),
+            _assignment("2", sid=sample_id, read_id="r3"),
+        ]
+        # Simulation scoring "filters out" r2 (e.g. no resolvable ground-truth
+        # accession) -- exactly like score_simulation_from_read_rows() really
+        # does. The surviving rows carry the SAME source_key their assignment
+        # got from read_assignment's own (unfiltered, 1-indexed) enumeration --
+        # crucially r3's source_key uses index 3, NOT 2 (its position within
+        # this filtered 2-row list), which is exactly what a naive local
+        # re-enumeration would have gotten wrong.
+        read_rows = [
+            _sim_read_row("r1", "2", "2", source_key=f"{sample_id}::r1::1"),
+            _sim_read_row("r3", "2", "0", category="unclassified", recall=0.0, tas=0.0,
+                          source_key=f"{sample_id}::r3::3"),
+        ]
+        taxon_rows = [_sim_taxon_row("2", n_simulated=2, n_TP_exact=1, n_unclassified=1)]
+        write_viewer_sqlite(
+            db_path, tax, assignments, [],
+            simulation_sample_id=sample_id, simulation_read_rows=read_rows,
+            simulation_taxon_rows=taxon_rows,
+        )
+        con = sqlite3.connect(str(db_path))
+        try:
+            joined = con.execute(
+                "SELECT st.read_id FROM simulation_truth st "
+                "JOIN read_assignment ra ON ra.read_key = st.read_key "
+                "ORDER BY st.read_id"
+            ).fetchall()
+        finally:
+            con.close()
+        # Both surviving simulation_truth rows must join to their OWN matching
+        # read_assignment row by read_key -- this is the assertion that would
+        # have failed under the old bug (r3's old-scheme read_key would have
+        # been "S1::r3::2", not matching read_assignment's real "S1::r3::3").
+        assert [r[0] for r in joined] == ["r1", "r3"]
 
 
 class TestSimulationSummaryFiltersAndAggregation:
@@ -1547,6 +1607,39 @@ class TestSimulationMetadataPersistence:
         write_viewer_sqlite(db_path, tax, [_assignment("2")], [], simulation_metadata={})
         db = ViewerDB(db_path)
         assert db.simulation_metadata() == {}
+
+    def test_reference_db_manifests_absent_by_default(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, [_assignment("2")], [])
+        db = ViewerDB(db_path)
+        assert db.reference_db_manifests() == {}
+
+    def test_reference_db_manifests_written_and_queryable(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        nt_manifest = {"build_id": "FILLET-NT-2026-06-11-aaaa1111", "artifact_type": "nt_blastdb"}
+        kraken_manifest = {"build_id": "FILLET-KRAKEN-2026-07-20-bbbb2222", "artifact_type": "krakenuniq_db"}
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            nt_db_manifest=nt_manifest, kraken_db_manifest=kraken_manifest,
+        )
+        db = ViewerDB(db_path)
+        manifests = db.reference_db_manifests()
+        assert manifests["nt_db"]["build_id"] == "FILLET-NT-2026-06-11-aaaa1111"
+        assert manifests["kraken_db"]["build_id"] == "FILLET-KRAKEN-2026-07-20-bbbb2222"
+
+    def test_reference_db_manifests_only_one_present(self, tmp_path):
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax, [_assignment("2")], [],
+            nt_db_manifest={"build_id": "FILLET-NT-x"},
+        )
+        db = ViewerDB(db_path)
+        manifests = db.reference_db_manifests()
+        assert "nt_db" in manifests
+        assert "kraken_db" not in manifests
 
     def test_retrofit_into_existing_db(self, tmp_path):
         tax = _make_tax()

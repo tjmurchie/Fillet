@@ -1070,6 +1070,7 @@ class TestScoreReadsAndAggregate:
             "lineage_divergence": "0",
             "tas": "1",
             "fp_specificity": "",
+            "source_key": None,
         }]
 
         by_taxon = summarize_by_true_taxon(scores, taxonomy)
@@ -1443,12 +1444,27 @@ class TestIterFilletDbReadPairs:
     def test_streams_all_rows_including_colliding_ids(self, tmp_path):
         db = self._make_db(tmp_path, [("r1", "s1", "111"), ("r1", "s1", "222"), ("r2", "s1", "0")])
         pairs = list(iter_fillet_db_read_pairs(db))
-        assert pairs == [("r1", "111"), ("r1", "222"), ("r2", "0")]
+        assert pairs == [("r1", "111", "key0"), ("r1", "222", "key1"), ("r2", "0", "key2")]
 
     def test_filters_by_sample_id(self, tmp_path):
         db = self._make_db(tmp_path, [("r1", "s1", "111"), ("r2", "s2", "222")])
         pairs = list(iter_fillet_db_read_pairs(db, sample_id="s1"))
-        assert pairs == [("r1", "111")]
+        assert pairs == [("r1", "111", "key0")]
+
+    def test_read_key_matches_read_assignment_for_same_physical_read(self, tmp_path):
+        """The whole point of the 3rd element: it IS read_assignment's own
+        read_key for this row, so a caller retrofitting simulation results
+        into this same DB can reuse it verbatim and get a real cross-table
+        match -- not an independently-recomputed index that can diverge (see
+        ReadScore.source_key's docstring for the bug this guards against)."""
+        db = self._make_db(tmp_path, [("r1", "s1", "111"), ("r2", "s1", "222")])
+        con = sqlite3.connect(db)
+        try:
+            real_keys = dict(con.execute("SELECT read_id, read_key FROM read_assignment"))
+        finally:
+            con.close()
+        for read_id, _assigned, read_key in iter_fillet_db_read_pairs(db):
+            assert read_key == real_keys[read_id]
 
 
 class TestIterDedupDroppedIds:

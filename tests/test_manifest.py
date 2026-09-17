@@ -200,6 +200,35 @@ class TestBuildManifest:
         assert data["exclusions_applied"] == ["a", "b"]
 
 
+class TestLoadManifest:
+    def test_round_trips_a_written_manifest(self, tmp_path):
+        from fillet.manifest import load_manifest
+        manifest = BuildManifest(
+            build_id="FILLET-KRAKEN-2026-09-03-abcd1234",
+            artifact_type="krakenuniq_db",
+            created_at="2026-09-03T12:00:00+00:00",
+            fillet_version="0.10.5",
+        )
+        manifest.write(tmp_path)
+        loaded = load_manifest(tmp_path)
+        assert loaded is not None
+        assert loaded["build_id"] == "FILLET-KRAKEN-2026-09-03-abcd1234"
+        assert loaded["artifact_type"] == "krakenuniq_db"
+
+    def test_returns_none_for_missing_manifest(self, tmp_path):
+        from fillet.manifest import load_manifest
+        assert load_manifest(tmp_path) is None
+
+    def test_returns_none_for_nonexistent_dir(self):
+        from fillet.manifest import load_manifest
+        assert load_manifest("/nonexistent/path/hopefully") is None
+
+    def test_returns_none_for_corrupt_json(self, tmp_path):
+        from fillet.manifest import load_manifest
+        (tmp_path / MANIFEST_FILENAME).write_text("{not valid json")
+        assert load_manifest(tmp_path) is None
+
+
 class TestBuildNtManifest:
     def test_basic_fields(self, tmp_path):
         with patch("fillet.manifest.collect_versions", return_value={

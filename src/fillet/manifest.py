@@ -165,6 +165,28 @@ def get_nt_snapshot_date(blast_db_dir: str | Path, db_name: str = "nt") -> str:
     )
 
 
+def load_manifest(db_dir: str | Path) -> Optional[Dict[str, Any]]:
+    """Read back a :func:`MANIFEST_FILENAME` sidecar from *db_dir*, if present.
+
+    Returns the raw parsed JSON dict (not reconstructed as a
+    :class:`BuildManifest` instance -- callers so far only need to read
+    fields back out, e.g. for display or persistence elsewhere, not to
+    reconstruct/re-serialize a manifest), or ``None`` if *db_dir* doesn't
+    exist, has no manifest sidecar (e.g. an older DB built before Phase 1
+    shipped, or one built by hand outside Fillet's own tooling), or the file
+    is present but unparseable. Never raises -- a missing/corrupt manifest
+    should mean "no provenance recorded", not a crash for the caller (e.g.
+    classification should proceed identically whether or not this succeeds).
+    """
+    try:
+        path = Path(db_dir) / MANIFEST_FILENAME
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def generate_kraken_db_name(nt_snapshot_date: str, prefix: str = "", suffix: str = "") -> str:
     """Human-facing, filesystem-safe name for a KrakenUniq screening DB build.
 
