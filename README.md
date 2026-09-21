@@ -10,8 +10,8 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Python ≥3.10](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/tests-4584%20passing-brightgreen)](#tests)
-[![Version](https://img.shields.io/badge/version-0.10.5-orange)](CHANGELOG.md)
+[![Tests](https://img.shields.io/badge/tests-4823%20passing-brightgreen)](#tests)
+[![Version](https://img.shields.io/badge/version-1.0.0-orange)](CHANGELOG.md)
 
 Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite of targeted
 ancient DNA research tools developed at the [Hakai Institute](https://www.hakai.org/).

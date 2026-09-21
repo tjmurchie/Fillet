@@ -4,6 +4,8 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-09-21
+
 ### Added
 
 - **`fillet download-nt` now auto-fetches NCBI's taxonomy dump too, and prints a ready-to-run
