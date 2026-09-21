@@ -2906,6 +2906,131 @@ _FASTA_SINGLE = f""">ACC001|taxid:9999
 _FASTA_EMPTY = ""
 
 
+class TestBarcodePerLocusCapOverride:
+    """2026-09-16: --barcode-per-locus-cap (user-customizable
+    barcode_per_locus_cap for plants/fungi specifically), added after real-data
+    analysis (WEurope Phase14 top-FP-contributor investigation, Calluna
+    vulgaris -- see project memory for the full real-accession-pool writeup)
+    found the flat barcode_cap total silently drops rbcL in favor of a
+    redundant matK deposition for plant taxa whose real NT pool is mostly
+    short, multi-locus marker sequences. Unlike organelle_cap_override (gated
+    to kingdoms that already have organelle diversity-select active), this
+    override is DELIBERATELY scoped by get_kingdom_ref_config() to plants/fungi
+    ONLY -- bacteria/archaea/animals/eukaryota/viruses must be provably
+    unaffected, since enabling this globally was never validated for them."""
+
+    def test_override_none_is_exact_no_op(self):
+        """Default None on every shipped preset -- resolving any kingdom must
+        be byte-for-byte identical to before this feature existed."""
+        base = _REF_MODES["organelles-nuclear"]
+        assert base.barcode_per_locus_cap_override is None
+        assert get_kingdom_ref_config("plants", base).barcode_per_locus_cap == 0
+        assert get_kingdom_ref_config("fungi", base).barcode_per_locus_cap == 0
+        assert get_kingdom_ref_config("animals", base).barcode_per_locus_cap == 0
+        assert get_kingdom_ref_config("bacteria", base).barcode_per_locus_cap == 0
+
+    def test_override_activates_for_plants(self):
+        """Setting barcode_per_locus_cap_override=1 on a real classification
+        preset ("organelles-nuclear", which ships barcode_per_locus_cap=0)
+        must actually change the resolved plants config -- the real fix
+        Tyler asked to validate."""
+        base = replace(_REF_MODES["organelles-nuclear"], barcode_per_locus_cap_override=1)
+        assert get_kingdom_ref_config("plants", base).barcode_per_locus_cap == 1
+
+    def test_override_activates_for_fungi(self):
+        base = replace(_REF_MODES["organelles-nuclear"], barcode_per_locus_cap_override=1)
+        assert get_kingdom_ref_config("fungi", base).barcode_per_locus_cap == 1
+
+    @pytest.mark.parametrize("kingdom", ["animals", "bacteria", "archaea", "eukaryota", "viruses"])
+    def test_override_does_not_affect_other_kingdoms(self, kingdom):
+        """The override is scoped to plants/fungi ONLY -- every other kingdom
+        must keep reading base_config.barcode_per_locus_cap directly,
+        completely unaffected by this field, no matter its value."""
+        base = replace(_REF_MODES["organelles-nuclear"], barcode_per_locus_cap_override=1)
+        assert get_kingdom_ref_config(kingdom, base).barcode_per_locus_cap == 0
+
+    def test_override_falls_back_to_base_value_when_unset(self):
+        """When barcode_per_locus_cap_override is left None, plants/fungi must
+        still fall back to base_config.barcode_per_locus_cap unchanged (e.g.
+        "kraken-screening", which already ships barcode_per_locus_cap=1 for a
+        different purpose) -- confirms the fallback path, not just the None
+        case on a preset that was already 0."""
+        base = _REF_MODES["kraken-screening"]
+        assert base.barcode_per_locus_cap_override is None
+        assert get_kingdom_ref_config("plants", base).barcode_per_locus_cap == 1
+        assert get_kingdom_ref_config("fungi", base).barcode_per_locus_cap == 1
+
+    def test_override_explicit_zero_takes_precedence_over_nonzero_base(self):
+        """Edge case: an explicit 0 override (distinct from None) must win over
+        a preset's own nonzero barcode_per_locus_cap -- 0 is a valid,
+        deliberate value, not treated the same as "unset"."""
+        base = replace(_REF_MODES["kraken-screening"], barcode_per_locus_cap_override=0)
+        assert get_kingdom_ref_config("plants", base).barcode_per_locus_cap == 0
+        assert get_kingdom_ref_config("fungi", base).barcode_per_locus_cap == 0
+        # Unaffected kingdoms still see the preset's own nonzero value --
+        # confirms the override truly only reaches plants/fungi, even when
+        # explicitly set to a "falsy" value that could otherwise be confused
+        # with "no override" if the scoping logic were wrong.
+        assert get_kingdom_ref_config("bacteria", base).barcode_per_locus_cap == 1
+
+    def test_override_does_not_change_organelle_cap_or_other_fields(self):
+        """Setting barcode_per_locus_cap_override must not perturb any other
+        resolved field for plants (e.g. plastid_cap, organelle_diversity_n) --
+        this is a narrowly-scoped, single-field override."""
+        base = _REF_MODES["organelles-nuclear"]
+        base_plants = get_kingdom_ref_config("plants", base)
+        overridden = replace(base, barcode_per_locus_cap_override=1)
+        overridden_plants = get_kingdom_ref_config("plants", overridden)
+        assert overridden_plants.barcode_per_locus_cap == 1
+        assert overridden_plants.plastid_cap == base_plants.plastid_cap
+        assert overridden_plants.organelle_cap == base_plants.organelle_cap
+        assert overridden_plants.organelle_diversity_n == base_plants.organelle_diversity_n
+        assert overridden_plants.barcode_cap == base_plants.barcode_cap
+
+    def test_recovers_rbcl_end_to_end_calluna_style(self):
+        """Real-world shape confirmed against Calluna vulgaris's actual NT pool
+        (2026-09-16 diagnostic, see project memory): 6 near-duplicate matK
+        depositions (longer) crowd out a single rbcL deposition (shorter)
+        under the shipped flat barcode_cap=5 -- rbcL is dropped entirely, not
+        just deprioritized. barcode_per_locus_cap_override=1 recovers it by
+        capping matK to 1 candidate, freeing a slot for rbcL. Run through the
+        real pipeline steps (classify_sequence_tier + select_accessions_by_tier
+        via get_kingdom_ref_config), not just checked against raw config
+        numbers -- mirrors test_diversity_test_preset_selects_more_diverse_
+        plastids_end_to_end's own style above."""
+        records = []
+        for i in range(6):
+            acc = f"MK{i:06d}.1"
+            length = 850 + i  # all longer than the single rbcL record below
+            tier, sub = classify_sequence_tier(acc, length, "Calluna vulgaris matK gene, partial cds")
+            records.append(SequenceMetadata(accession=acc, taxid="13385", length=length,
+                                             title="Calluna vulgaris matK gene, partial cds",
+                                             tier=tier, subtype=sub))
+        rbcl_tier, rbcl_sub = classify_sequence_tier(
+            "RB000001.1", 800, "Calluna vulgaris rbcL gene, partial cds")
+        records.append(SequenceMetadata(accession="RB000001.1", taxid="13385", length=800,
+                                         title="Calluna vulgaris rbcL gene, partial cds",
+                                         tier=rbcl_tier, subtype=rbcl_sub))
+
+        shipped_cfg = get_kingdom_ref_config("plants", _REF_MODES["organelles-nuclear"])
+        shipped_selected = select_accessions_by_tier(records, shipped_cfg)
+        assert "RB000001.1" not in shipped_selected, (
+            "Shipped preset: flat barcode_cap=5 fills all slots with the 5 longest "
+            "matK records, dropping rbcL entirely -- the real, confirmed bug."
+        )
+
+        fixed_base = replace(_REF_MODES["organelles-nuclear"], barcode_per_locus_cap_override=1)
+        fixed_cfg = get_kingdom_ref_config("plants", fixed_base)
+        fixed_selected = select_accessions_by_tier(records, fixed_cfg)
+        assert "RB000001.1" in fixed_selected, (
+            "barcode_per_locus_cap_override=1: rbcL recovered once matK is capped "
+            "to one candidate per locus instead of hogging the whole flat budget."
+        )
+        assert any(acc.startswith("MK") for acc in fixed_selected), (
+            "matK isn't excluded either -- both loci coexist, which is the point."
+        )
+
+
 class TestSelectAccessionsByTierPerLocusBarcode:
     """barcode_per_locus_cap (opt-in, default 0/off): caps barcode-tier
     candidates per distinct locus type (via _classify_barcode_locus()) instead

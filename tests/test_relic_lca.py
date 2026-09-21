@@ -2223,6 +2223,66 @@ def test_damage_mode_auto_does_not_flag_modern_sample():
     )
 
 
+def test_udg_full_forces_ancient_despite_no_measured_damage():
+    """udg_treatment='full' bypasses the 'auto' measured-mean_damage_score threshold
+    entirely (feature_udg_treatment_plan_2026-09-17.md) -- a full-UDG sample's real
+    damage signal is chemically masked, so the reverse of
+    test_damage_mode_auto_does_not_flag_modern_sample's premise applies: even a
+    sample with literally zero measured damage must still end up marked ancient."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("damage", {})["damage_mode"] = "auto"
+    cfg["damage"]["ancient_damage_threshold"] = 0.05
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # Same zero-damage hits as the modern-sample test above.
+    qseq = "ACGTACGTACGTACGTACGTACGTACGTAC"  # 30 bp
+    groups = [
+        (f"r{i}", [Hit(f"r{i}", "acc_9", "9", 200.0, 1e-20, 100.0, len(qseq), 1, len(qseq),
+                       len(qseq) + 5, 0.91, qseq=qseq, sseq=qseq)])
+        for i in range(10)
+    ]
+    clf.classify_groups_with_em(
+        iter(groups), sample_id="udg_full_modern_looking", em_iterations=1,
+        udg_treatment="full",
+    )
+
+    assert "udg_full_modern_looking" in clf._ancient_samples, (
+        "udg_treatment='full' must force ancient regardless of measured damage"
+    )
+
+
+def test_udg_none_and_unknown_do_not_force_ancient():
+    """'none'/'unknown' must behave exactly like omitting udg_treatment entirely --
+    no forced-ancient override (decision 2: 'unknown' == 'none', zero scoring change)."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+    cfg = load_config(None)
+    cfg.setdefault("damage", {})["damage_mode"] = "auto"
+    cfg["damage"]["ancient_damage_threshold"] = 0.05
+    clf = SmartLCAClassifier(tax, cfg)
+
+    qseq = "ACGTACGTACGTACGTACGTACGTACGTAC"  # 30 bp
+    groups_a = [
+        (f"a{i}", [Hit(f"a{i}", "acc_9", "9", 200.0, 1e-20, 100.0, len(qseq), 1, len(qseq),
+                       len(qseq) + 5, 0.91, qseq=qseq, sseq=qseq)])
+        for i in range(10)
+    ]
+    groups_b = [
+        (f"b{i}", [Hit(f"b{i}", "acc_9", "9", 200.0, 1e-20, 100.0, len(qseq), 1, len(qseq),
+                       len(qseq) + 5, 0.91, qseq=qseq, sseq=qseq)])
+        for i in range(10)
+    ]
+    clf.classify_groups_with_em(iter(groups_a), sample_id="s_none", em_iterations=1, udg_treatment="none")
+    clf.classify_groups_with_em(iter(groups_b), sample_id="s_unknown", em_iterations=1, udg_treatment="unknown")
+
+    assert "s_none" not in clf._ancient_samples
+    assert "s_unknown" not in clf._ancient_samples
+
+
 # ---------------------------------------------------------------------------
 # Damage-adjusted bitscore candidate filtering tests
 # ---------------------------------------------------------------------------
@@ -4032,6 +4092,164 @@ def test_composite_authenticity_damage_weight_default_unchanged():
         "damage_weight=1.0 must match the default (no-arg) call"
 
 
+# ---------------------------------------------------------------------------
+# composite_authenticity udg_treatment tests (feature_udg_treatment_plan_2026-09-17.md)
+# ---------------------------------------------------------------------------
+
+def _udg_test_row(**overrides):
+    from fillet.relic_lca import TaxonSummary
+    defaults = dict(
+        taxid="400", name="FakeFungus sp.", rank="species", sample_id="s1",
+        direct_hard_reads=5, cumulative_hard_reads=5, evidence_reads=5,
+        mean_damage_score=1.0,        # high diluted-mean damage
+        best_reference_breadth=0.2,   # low breadth, so redistribution is detectable
+        mean_windows_per_ref=1.0, coverage_gini=0.5,
+        stack_excess_score=1.0, max_per_ref_ses=1.0,
+        mean_posterior=0.8,
+    )
+    defaults.update(overrides)
+    return TaxonSummary(**defaults)
+
+
+def test_composite_authenticity_udg_none_and_unknown_identical_to_default():
+    """Zero-behavior-change requirement: 'none'/'unknown'/no-arg must all agree exactly,
+    even when the (unused for these values) udg weight overrides are supplied."""
+    from fillet.relic_lca import _composite_authenticity
+    row = _udg_test_row()
+
+    base = _composite_authenticity(row, damage_weight=1.0)
+    none_explicit = _composite_authenticity(row, damage_weight=1.0, udg_treatment="none")
+    unknown = _composite_authenticity(row, damage_weight=1.0, udg_treatment="unknown")
+    # Weight overrides must be IGNORED for none/unknown (gated on udg_treatment, not on
+    # whether the weight value itself happens to be set).
+    none_with_weights = _composite_authenticity(
+        row, damage_weight=1.0, udg_treatment="none",
+        udg_full_damage_weight=0.1, udg_partial_damage_weight=0.5,
+    )
+    assert base == none_explicit == unknown == none_with_weights
+
+
+def test_composite_authenticity_udg_full_noop_when_weight_unset():
+    """Matches the actual shipped default_config.toml today (both udg weight keys
+    commented out/unset): udg_treatment='full' with no weight override supplied must
+    produce IDENTICAL output to 'none' -- the mechanism exists but the numeric default
+    is deliberately not shipped yet (plan decision 1)."""
+    from fillet.relic_lca import _composite_authenticity
+    row = _udg_test_row()
+
+    none_score = _composite_authenticity(row, damage_weight=1.0, udg_treatment="none")
+    full_unset = _composite_authenticity(
+        row, damage_weight=1.0, udg_treatment="full", udg_full_damage_weight=None,
+    )
+    assert none_score == full_unset
+
+
+def test_composite_authenticity_udg_partial_noop_when_weight_unset_for_weighting():
+    """Same no-op guarantee as above for 'partial' -- BUT dmg_ok's field-selection
+    switch (peak vs. diluted mean) is independent of the weight config and still
+    applies (see next test); this test isolates just the weight side using a row
+    whose diluted mean and peak fields happen to agree, so the field-selection switch
+    is not itself visible here."""
+    from fillet.relic_lca import _composite_authenticity
+    row = _udg_test_row(mean_damage_score=0.5, max_terminus_ct_5p=0.5, max_terminus_ga_3p=0.5)
+
+    none_score = _composite_authenticity(row, damage_weight=1.0, udg_treatment="none")
+    partial_unset = _composite_authenticity(
+        row, damage_weight=1.0, udg_treatment="partial", udg_partial_damage_weight=None,
+    )
+    assert none_score == partial_unset
+
+
+def test_composite_authenticity_udg_full_downweights_when_configured():
+    """Mirrors test_composite_authenticity_damage_weight_reduces_score_when_damage_exceeds_breadth,
+    but via the udg_treatment='full' trigger + composite_damage_weight_udg_full instead of
+    the kingdom-based trigger."""
+    from fillet.relic_lca import _composite_authenticity
+    row = _udg_test_row()
+
+    score_none = _composite_authenticity(row, damage_weight=1.0, udg_treatment="none")
+    score_full = _composite_authenticity(
+        row, damage_weight=1.0, udg_treatment="full", udg_full_damage_weight=0.1,
+    )
+    assert score_full < score_none, (
+        "A configured udg_full down-weight must reduce the composite score when "
+        "damage > breadth, same direction as the existing kingdom-based mechanism"
+    )
+
+
+def test_composite_authenticity_udg_partial_downweights_less_than_full():
+    """'full' gets a much stronger down-weight than 'partial' (plan Design 2) -- given
+    the SAME configured weight value, full's near-zero-signal framing plus its
+    stronger intended default should still resolve to <= partial's score once real
+    defaults are set; here we just confirm partial's own down-weight direction and
+    that, weight-for-weight, a smaller (more conservative) configured value pulls the
+    score down further than a larger one."""
+    from fillet.relic_lca import _composite_authenticity
+    # Peak terminus fields set to match mean_damage_score, so dmg_ok is identical
+    # (1.0) regardless of whether "none" (mean) or "partial" (peak) field-selection
+    # applies -- isolates the WEIGHT mechanism from the field-selection mechanism
+    # (covered separately by test_composite_authenticity_udg_partial_prefers_peak_
+    # terminus_fields below).
+    row = _udg_test_row(max_terminus_ct_5p=1.0, max_terminus_ga_3p=1.0)
+
+    score_none = _composite_authenticity(row, damage_weight=1.0, udg_treatment="none")
+    score_partial_mild = _composite_authenticity(
+        row, damage_weight=1.0, udg_treatment="partial", udg_partial_damage_weight=0.7,
+    )
+    score_partial_strong = _composite_authenticity(
+        row, damage_weight=1.0, udg_treatment="partial", udg_partial_damage_weight=0.1,
+    )
+    assert score_partial_mild < score_none
+    assert score_partial_strong < score_partial_mild, (
+        "A smaller configured udg_partial weight must down-weight more than a larger one"
+    )
+
+
+def test_composite_authenticity_udg_partial_prefers_peak_terminus_fields():
+    """Design 2/partial (a): dmg_ok should read the peak (non-diluted) terminus fields,
+    not the diluted mean_damage_score, when udg_treatment=='partial' -- reuses existing
+    data, no new math. Construct a row where the diluted mean is near-zero (masked by
+    averaging) but the peak fields show real signal, and confirm 'partial' scores
+    higher than 'none' would from the same row (opposite direction of the down-weight
+    tests above, which use a row where mean and peak fields agree)."""
+    from fillet.relic_lca import _composite_authenticity
+    row = _udg_test_row(
+        mean_damage_score=0.001,        # diluted mean: looks like almost no damage
+        max_terminus_ct_5p=0.9, max_terminus_ga_3p=0.9,  # peak: real signal
+        best_reference_breadth=0.9,     # high breadth so the damage term's direction
+                                          # (not the breadth redistribution) drives the
+                                          # difference between these two calls
+    )
+    score_none = _composite_authenticity(row, damage_weight=1.0, udg_treatment="none")
+    score_partial = _composite_authenticity(row, damage_weight=1.0, udg_treatment="partial")
+    assert score_partial > score_none, (
+        "'partial' must read the peak terminus fields (real signal) instead of the "
+        "diluted mean_damage_score (near-zero) for the damage term"
+    )
+
+
+def test_composite_authenticity_udg_multiplicative_with_kingdom_weight():
+    """A taxon hit by BOTH the kingdom-based (fungi/eukaryota) down-weight AND a
+    udg_treatment down-weight must end up at least as conservative as either alone
+    (multiplicative combination, not a replace) -- see _composite_authenticity()
+    docstring."""
+    from fillet.relic_lca import _composite_authenticity
+    row = _udg_test_row()
+
+    kingdom_only = _composite_authenticity(row, damage_weight=0.3, udg_treatment="none")
+    udg_only = _composite_authenticity(
+        row, damage_weight=1.0, udg_treatment="full", udg_full_damage_weight=0.3,
+    )
+    both = _composite_authenticity(
+        row, damage_weight=0.3, udg_treatment="full", udg_full_damage_weight=0.3,
+    )
+    # kingdom_only and udg_only apply the same net 0.3 factor via different routes and
+    # should agree; "both" compounds to ~0.09 and must be lower than either alone.
+    assert kingdom_only == pytest.approx(udg_only)
+    assert both < kingdom_only
+    assert both < udg_only
+
+
 def test_composite_authenticity_kingdom_aware_via_summarize_assignments():
     """summarize_assignments applies low damage weight to fungi when composite_damage_weight_fungi is set."""
     from fillet.relic_lca import summarize_assignments
@@ -4062,6 +4280,54 @@ def test_composite_authenticity_kingdom_aware_via_summarize_assignments():
         "Fungus composite score must differ between damage_weight=0.3 and 1.0"
     assert abs(bac_score_reduced - bac_score_full) < 1e-9, \
         "Bacterium composite score must be unaffected by composite_damage_weight_fungi"
+
+
+def test_composite_authenticity_udg_sample_udg_treatment_dict_via_summarize_assignments():
+    """End-to-end per-sample threading: sample_udg_treatment={sample_id: treatment} in
+    summarize_assignments(), same per-sample-dict convention as sample_roles/
+    fossil_taxa_by_sample. Two samples, identical bacterium data, differing only in
+    which sample is recorded as udg_treatment='full'."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+
+    def _bac_read(read_id, sample_id):
+        return ReadAssignment(
+            read_id, sample_id, "100", "FakeBacterium sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "100", "FakeBacterium sp.", 100, 99, 1.0,
+            best_subject_id="BAC_ACC", best_sstart=1, best_send=50, best_slen=1200,
+        )
+
+    assignments = (
+        [_bac_read(f"udg_{i}", "udg_full_sample") for i in range(10)]
+        + [_bac_read(f"none_{i}", "no_udg_sample") for i in range(10)]
+    )
+
+    cfg = {"damage": {"composite_damage_weight_udg_full": 0.1}}
+    sample_udg_treatment = {"udg_full_sample": "full"}  # no_udg_sample defaults to "none"
+
+    rows = {
+        (r.sample_id, r.taxid): r
+        for r in summarize_assignments(
+            tax, assignments, config=cfg, sample_udg_treatment=sample_udg_treatment,
+        )
+    }
+
+    udg_score = rows[("udg_full_sample", "100")].composite_authenticity
+    none_score = rows[("no_udg_sample", "100")].composite_authenticity
+
+    assert udg_score != none_score, (
+        "sample_udg_treatment must actually change scoring for the sample it names"
+    )
+
+    # Sanity: omitting sample_udg_treatment entirely (backward compat) must reproduce
+    # the "none" result for both samples.
+    rows_no_dict = {
+        (r.sample_id, r.taxid): r
+        for r in summarize_assignments(tax, assignments, config=cfg)
+    }
+    assert rows_no_dict[("udg_full_sample", "100")].composite_authenticity == pytest.approx(none_score)
+    assert rows_no_dict[("no_udg_sample", "100")].composite_authenticity == pytest.approx(none_score)
 
 
 # ---------------------------------------------------------------------------

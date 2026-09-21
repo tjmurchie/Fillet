@@ -8,6 +8,7 @@ import os
 import sqlite3
 import tempfile
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Dict
 
@@ -197,6 +198,281 @@ class TestValidateBatchMetadata:
         s = self._sample(tmp_path, r1_path="/nonexistent/r1.fastq.gz")
         errs = validate_batch_metadata([s])
         assert any("not found" in e for e in errs)
+
+
+class TestBatchmetaUdgTreatment:
+    """udg_treatment: none | full | partial | unknown, default "none".
+
+    "none" is the required default so every pre-existing batch_metadata.tsv
+    file (none of which have this column) keeps parsing/scoring identically
+    -- this is the critical backward-compatibility case.
+    """
+
+    def _base_row(self) -> dict:
+        return {
+            "library_id": "Lib1",
+            "sample_id": "S1",
+            "platform": "NextSeq1000",
+            "r1_path": "/data/r1.fastq.gz",
+        }
+
+    @pytest.mark.parametrize("value", ["none", "full", "partial", "unknown"])
+    def test_valid_values_parse_and_normalize_lowercase(self, tmp_path, value):
+        p = _write_tsv(tmp_path, [{**self._base_row(), "udg_treatment": value}])
+        samples = load_batch_metadata(p)
+        assert samples[0]["udg_treatment"] == value.lower()
+
+    @pytest.mark.parametrize("value", ["FULL", "Partial", "UnKnown", "NONE"])
+    def test_mixed_case_values_normalize_lowercase(self, tmp_path, value):
+        p = _write_tsv(tmp_path, [{**self._base_row(), "udg_treatment": value}])
+        samples = load_batch_metadata(p)
+        assert samples[0]["udg_treatment"] == value.lower()
+
+    def test_column_absent_defaults_to_none(self, tmp_path):
+        """Critical backward-compat case: a metadata file with no udg_treatment
+        column at all (every existing production sheet) must still load fine
+        and default every sample's udg_treatment to "none"."""
+        p = _write_tsv(tmp_path, [self._base_row()])
+        samples = load_batch_metadata(p)
+        assert "udg_treatment" not in _read_csv_header(p)
+        assert samples[0]["udg_treatment"] == "none"
+
+    def test_blank_value_defaults_to_none(self, tmp_path):
+        p = _write_tsv(tmp_path, [{**self._base_row(), "udg_treatment": ""}])
+        samples = load_batch_metadata(p)
+        assert samples[0]["udg_treatment"] == "none"
+
+    def test_multi_sample_file_without_column_all_default(self, tmp_path):
+        rows = [
+            {**self._base_row(), "library_id": "Lib1"},
+            {**self._base_row(), "library_id": "Lib2"},
+            {**self._base_row(), "library_id": "Lib3"},
+        ]
+        p = _write_tsv(tmp_path, rows)
+        samples = load_batch_metadata(p)
+        assert len(samples) == 3
+        assert all(s["udg_treatment"] == "none" for s in samples)
+
+    def test_validate_accepts_all_valid_values(self, tmp_path):
+        r1 = tmp_path / "r1.fastq.gz"
+        r1.write_bytes(b"")
+        for value in ("none", "full", "partial", "unknown"):
+            s = {
+                "library_id": "Lib1", "r1_path": str(r1), "r2_path": None,
+                "bam_path": None, "platform": "MiSeq", "is_control": False,
+                "control_type": None, "udg_treatment": value,
+            }
+            errs = validate_batch_metadata([s])
+            assert errs == [], f"unexpected errors for udg_treatment={value!r}: {errs}"
+
+    def test_validate_rejects_invalid_value_with_clear_message(self, tmp_path):
+        r1 = tmp_path / "r1.fastq.gz"
+        r1.write_bytes(b"")
+        s = {
+            "library_id": "Lib1", "r1_path": str(r1), "r2_path": None,
+            "bam_path": None, "platform": "MiSeq", "is_control": False,
+            "control_type": None, "udg_treatment": "half",
+        }
+        errs = validate_batch_metadata([s])
+        assert any("unknown udg_treatment" in e and "half" in e for e in errs)
+
+    def test_validate_defaults_missing_key_to_none_no_error(self, tmp_path):
+        """A sample dict with no udg_treatment key at all (e.g. produced by
+        code predating this feature) must not raise a validation error."""
+        r1 = tmp_path / "r1.fastq.gz"
+        r1.write_bytes(b"")
+        s = {
+            "library_id": "Lib1", "r1_path": str(r1), "r2_path": None,
+            "bam_path": None, "platform": "MiSeq", "is_control": False,
+            "control_type": None,
+        }
+        errs = validate_batch_metadata([s])
+        assert errs == []
+
+    def test_template_includes_udg_treatment_column(self, tmp_path):
+        p = tmp_path / "template.tsv"
+        write_metadata_template(p, use_excel=False)
+        header = p.read_text(encoding="utf-8").splitlines()[0]
+        assert "udg_treatment" in header
+
+
+def _read_csv_header(path: Path) -> list[str]:
+    with path.open("r", encoding="utf-8") as fh:
+        return next(csv.reader(fh, delimiter="\t"))
+
+
+class TestBatchmetaSkipFlags:
+    """skip_adapter_trim/skip_merge/skip_dedup (dataset on-ramps feature,
+    feature_dataset_onramps_plan_2026-09-17.md Design 1): 3 independent
+    per-step Stage-0 preprocessing skip flags. Each must behave as False
+    when the column is absent/blank -- the critical backward-compat case,
+    since no existing batch_metadata.tsv file in this project has these
+    columns. Internally tri-state (None=absent/blank, True/False=explicit)
+    so validate_batch_metadata()'s bam_path guardrail can tell "absent"
+    apart from "explicitly FALSE" -- None is falsy everywhere it matters,
+    so this is still "default False" in every practical sense."""
+
+    _COLS = ("skip_adapter_trim", "skip_merge", "skip_dedup")
+
+    def _base_row(self) -> dict:
+        return {
+            "library_id": "Lib1",
+            "sample_id": "S1",
+            "platform": "NextSeq1000",
+            "r1_path": "/data/r1.fastq.gz",
+        }
+
+    @pytest.mark.parametrize("col", _COLS)
+    def test_column_absent_defaults_falsy(self, tmp_path, col):
+        p = _write_tsv(tmp_path, [self._base_row()])
+        samples = load_batch_metadata(p)
+        assert col not in _read_csv_header(p)
+        assert not samples[0][col]
+
+    @pytest.mark.parametrize("col", _COLS)
+    def test_blank_value_defaults_falsy(self, tmp_path, col):
+        p = _write_tsv(tmp_path, [{**self._base_row(), col: ""}])
+        samples = load_batch_metadata(p)
+        assert not samples[0][col]
+
+    @pytest.mark.parametrize("col", _COLS)
+    @pytest.mark.parametrize("value", ["TRUE", "true", "Yes", "1", "t"])
+    def test_true_ish_values_parse_true(self, tmp_path, col, value):
+        p = _write_tsv(tmp_path, [{**self._base_row(), col: value}])
+        samples = load_batch_metadata(p)
+        assert samples[0][col] is True
+
+    @pytest.mark.parametrize("col", _COLS)
+    @pytest.mark.parametrize("value", ["FALSE", "false", "No", "0", "f"])
+    def test_false_ish_values_parse_false(self, tmp_path, col, value):
+        p = _write_tsv(tmp_path, [{**self._base_row(), col: value}])
+        samples = load_batch_metadata(p)
+        assert samples[0][col] is False
+
+    def test_flags_independently_togglable(self, tmp_path):
+        p = _write_tsv(tmp_path, [{
+            **self._base_row(),
+            "skip_adapter_trim": "TRUE",
+            "skip_merge": "FALSE",
+            # skip_dedup column omitted entirely
+        }])
+        samples = load_batch_metadata(p)
+        assert samples[0]["skip_adapter_trim"] is True
+        assert samples[0]["skip_merge"] is False
+        assert not samples[0]["skip_dedup"]
+
+    def test_multi_sample_file_without_columns_all_default_falsy(self, tmp_path):
+        rows = [
+            {**self._base_row(), "library_id": "Lib1"},
+            {**self._base_row(), "library_id": "Lib2"},
+        ]
+        p = _write_tsv(tmp_path, rows)
+        samples = load_batch_metadata(p)
+        assert len(samples) == 2
+        for s in samples:
+            for col in self._COLS:
+                assert not s[col]
+
+    def test_template_includes_all_3_skip_columns(self, tmp_path):
+        p = tmp_path / "template.tsv"
+        write_metadata_template(p, use_excel=False)
+        header = p.read_text(encoding="utf-8").splitlines()[0]
+        for col in self._COLS:
+            assert col in header
+
+    # -- validate_batch_metadata(): bool coercion + BAM guardrail ---------
+
+    def _valid_sample(self, tmp_path, **overrides) -> dict:
+        r1 = tmp_path / "r1.fastq.gz"
+        r1.write_bytes(b"")
+        s: dict[str, Any] = {
+            "library_id": "Lib1",
+            "r1_path": str(r1),
+            "r2_path": None,
+            "bam_path": None,
+            "platform": "MiSeq",
+            "is_control": False,
+            "control_type": None,
+        }
+        s.update(overrides)
+        return s
+
+    def test_validate_accepts_sample_with_no_skip_keys(self, tmp_path):
+        errs = validate_batch_metadata([self._valid_sample(tmp_path)])
+        assert errs == []
+
+    @pytest.mark.parametrize("col", _COLS)
+    @pytest.mark.parametrize("value", [True, False, None])
+    def test_validate_accepts_explicit_true_false_none(self, tmp_path, col, value):
+        s = self._valid_sample(tmp_path, **{col: value})
+        errs = validate_batch_metadata([s])
+        assert errs == [], f"unexpected errors for {col}={value!r}: {errs}"
+
+    @pytest.mark.parametrize("col", _COLS)
+    def test_validate_rejects_garbage_value_with_clear_message(self, tmp_path, col):
+        s = self._valid_sample(tmp_path, **{col: "half"})
+        errs = validate_batch_metadata([s])
+        assert any(col in e and "TRUE/FALSE" in e and "half" in e for e in errs), errs
+
+    def test_bam_row_explicit_false_warns(self, tmp_path):
+        bam = tmp_path / "lib.bam"
+        bam.write_bytes(b"")
+        s = self._valid_sample(
+            tmp_path, r1_path="", bam_path=str(bam), skip_adapter_trim=False,
+        )
+        with pytest.warns(UserWarning, match="bam_path"):
+            errs = validate_batch_metadata([s])
+        assert errs == []
+
+    def test_bam_row_multiple_explicit_false_warns_once_mentions_all(self, tmp_path):
+        bam = tmp_path / "lib.bam"
+        bam.write_bytes(b"")
+        s = self._valid_sample(
+            tmp_path, r1_path="", bam_path=str(bam),
+            skip_adapter_trim=False, skip_merge=False, skip_dedup=False,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            errs = validate_batch_metadata([s])
+        assert errs == []
+        relevant = [w for w in caught if "bam_path" in str(w.message)]
+        assert len(relevant) == 1, caught
+        msg = str(relevant[0].message)
+        for col in self._COLS:
+            assert col in msg
+
+    def test_bam_row_flags_simply_absent_does_not_warn(self, tmp_path):
+        """Critical: a BAM row that never mentions the 3 skip columns at
+        all (every real BAM-only metadata file today) must NOT warn --
+        only an explicit FALSE should."""
+        bam = tmp_path / "lib.bam"
+        bam.write_bytes(b"")
+        s = self._valid_sample(tmp_path, r1_path="", bam_path=str(bam))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            errs = validate_batch_metadata([s])
+        assert errs == []
+        assert not any("bam_path" in str(w.message) for w in caught)
+
+    def test_bam_row_explicit_true_does_not_warn(self, tmp_path):
+        bam = tmp_path / "lib.bam"
+        bam.write_bytes(b"")
+        s = self._valid_sample(
+            tmp_path, r1_path="", bam_path=str(bam), skip_adapter_trim=True,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            errs = validate_batch_metadata([s])
+        assert errs == []
+        assert not any("bam_path" in str(w.message) for w in caught)
+
+    def test_non_bam_row_explicit_false_does_not_warn(self, tmp_path):
+        s = self._valid_sample(tmp_path, skip_adapter_trim=False)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            errs = validate_batch_metadata([s])
+        assert errs == []
+        assert len(caught) == 0
 
 
 class TestWriteMetadataTemplate:

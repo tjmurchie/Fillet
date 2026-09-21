@@ -97,6 +97,57 @@ class TestDamageSpokePeakBased:
         assert zone_for(values[DAMAGE_INDEX]) == "green"
 
 
+class TestUdgTreatmentDamageSpoke:
+    """udg_treatment param (feature_udg_treatment_plan_2026-09-17.md, Design 2/full)."""
+
+    _HIGH_DAMAGE_METRICS = {
+        "max_terminus_ct_5p": 0.12, "max_terminus_ga_3p": 0.12,
+        "mean_damage_score": 0.06,
+    }
+
+    def test_full_returns_nan_instead_of_real_value(self):
+        import math
+        values = metrics_to_values(self._HIGH_DAMAGE_METRICS, udg_treatment="full")
+        assert math.isnan(values[DAMAGE_INDEX]), (
+            "udg_treatment='full' must replace the Damage spoke with NaN, even when "
+            "the stored fields show real-looking damage -- metadata-driven only, not "
+            "conditioned on what the data happens to show"
+        )
+        # every other spoke must be completely unaffected
+        others_full = values[COVERAGE_INDEX:]
+        others_default = metrics_to_values(self._HIGH_DAMAGE_METRICS)[COVERAGE_INDEX:]
+        assert others_full == others_default
+
+    def test_full_with_zero_damage_fields_still_nan(self):
+        # Not data-dependent: even a taxon with NO damage signal at all still gets NaN
+        # for "full", not a real 0.0 (which would look like a legitimate red flag).
+        import math
+        values = metrics_to_values({}, udg_treatment="full")
+        assert math.isnan(values[DAMAGE_INDEX])
+
+    def test_partial_does_not_get_nan_and_keeps_peak_based_value(self):
+        # "partial" intentionally keeps a real value (design: a narrow but real signal
+        # survives) -- identical to the default peak-terminus-field behavior, since
+        # metrics_to_values() already prefers peak fields unconditionally.
+        values_partial = metrics_to_values(self._HIGH_DAMAGE_METRICS, udg_treatment="partial")
+        values_default = metrics_to_values(self._HIGH_DAMAGE_METRICS)
+        assert values_partial[DAMAGE_INDEX] == pytest.approx(values_default[DAMAGE_INDEX])
+        assert values_partial[DAMAGE_INDEX] == pytest.approx(1.0)
+
+    def test_unknown_and_none_and_default_are_all_identical(self):
+        # Decision 2: "unknown" is scoring-neutral, strictly identical to "none".
+        base = metrics_to_values(self._HIGH_DAMAGE_METRICS)
+        none_explicit = metrics_to_values(self._HIGH_DAMAGE_METRICS, udg_treatment="none")
+        unknown = metrics_to_values(self._HIGH_DAMAGE_METRICS, udg_treatment="unknown")
+        assert base == none_explicit == unknown
+
+    def test_backward_compat_call_without_udg_treatment_arg(self):
+        # Callers written before this feature existed (positional/keyword, no
+        # udg_treatment at all) must be byte-for-byte unaffected.
+        assert metrics_to_values({"terminus_ct_5p": 0.05, "terminus_ga_3p": 0.05}) == \
+            pytest.approx([0.5, 0.5, 0.0, 0.0, 1.0, 1.0, 0.0])
+
+
 class TestIdentitySpokeQcovDiscount:
     def test_full_coverage_no_discount(self):
         full = metrics_to_values({"mean_pident": 98.0, "mean_qcov": 1.0})

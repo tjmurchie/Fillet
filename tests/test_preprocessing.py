@@ -716,6 +716,63 @@ class TestRunFastp:
         assert log.exists()
         assert "fastp" in log.read_text()
 
+    # ── dataset-onramps plan: skip_adapter_trim / skip_merge ────────────────
+
+    def test_skip_adapter_trim_pe_uses_disable_flag(self, tmp_path):
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            merged, ur1, ur2 = run_fastp(
+                r1=tmp_path / "r1.fastq.gz", r2=tmp_path / "r2.fastq.gz",
+                outdir=tmp_path / "out", prefix="samp", skip_adapter_trim=True,
+            )
+        cmd = mock_cc.call_args[0][0]
+        assert "--disable_adapter_trimming" in cmd
+        assert "--adapter_sequence" not in cmd
+        assert "--adapter_sequence_r2" not in cmd
+        assert merged is not None   # merge still happens (skip_merge not set)
+
+    def test_skip_adapter_trim_se_uses_disable_flag(self, tmp_path):
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            run_fastp(
+                r1=tmp_path / "r1.fastq.gz", r2=None,
+                outdir=tmp_path / "out", prefix="samp", skip_adapter_trim=True,
+            )
+        cmd = mock_cc.call_args[0][0]
+        assert "--disable_adapter_trimming" in cmd
+        assert "--adapter_sequence" not in cmd
+
+    def test_no_skip_flags_keeps_adapter_sequence(self, tmp_path):
+        """Backward-compat: default (skip_adapter_trim=False) unchanged."""
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            run_fastp(tmp_path / "r1.fastq.gz", None, tmp_path / "out", "samp")
+        cmd = mock_cc.call_args[0][0]
+        assert "--adapter_sequence" in cmd
+        assert "--disable_adapter_trimming" not in cmd
+
+    def test_skip_merge_pe_omits_merge_args_and_returns_none(self, tmp_path):
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            merged, ur1, ur2 = run_fastp(
+                r1=tmp_path / "r1.fastq.gz", r2=tmp_path / "r2.fastq.gz",
+                outdir=tmp_path / "out", prefix="samp", skip_merge=True,
+            )
+        cmd = mock_cc.call_args[0][0]
+        assert "--merge" not in cmd
+        assert "--merged_out" not in cmd
+        assert merged is None
+        assert ur1 is not None and ur2 is not None
+        assert "--out1" in cmd and "--out2" in cmd
+
+    def test_skip_adapter_trim_and_skip_merge_combined(self, tmp_path):
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            merged, ur1, ur2 = run_fastp(
+                r1=tmp_path / "r1.fastq.gz", r2=tmp_path / "r2.fastq.gz",
+                outdir=tmp_path / "out", prefix="samp",
+                skip_adapter_trim=True, skip_merge=True,
+            )
+        cmd = mock_cc.call_args[0][0]
+        assert "--disable_adapter_trimming" in cmd
+        assert "--merge" not in cmd
+        assert merged is None
+
 
 # ── run_adapterremoval ────────────────────────────────────────────────────────
 
@@ -759,6 +816,53 @@ class TestRunAdapterRemoval:
             run_adapterremoval(tmp_path / "r1.fq", None, outdir, "s", log_path=log)
         assert log.exists()
         assert "AdapterRemoval" in log.read_text()
+
+    # ── dataset-onramps plan: skip_adapter_trim / skip_merge ────────────────
+
+    def test_skip_adapter_trim_omits_adapter_args(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            run_adapterremoval(
+                r1=tmp_path / "r1.fq", r2=tmp_path / "r2.fq",
+                outdir=outdir, prefix="samp", skip_adapter_trim=True,
+            )
+        cmd = mock_cc.call_args[0][0]
+        assert "--adapter1" not in cmd
+        assert "--adapter2" not in cmd
+
+    def test_no_skip_flags_keeps_adapter_args(self, tmp_path):
+        """Backward-compat: default (skip_adapter_trim=False) unchanged."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            run_adapterremoval(tmp_path / "r1.fq", None, outdir, "samp")
+        cmd = mock_cc.call_args[0][0]
+        assert "--adapter1" in cmd
+
+    def test_skip_merge_omits_collapse_and_returns_none_merged(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        with patch("fillet.preprocessing.subprocess.check_call") as mock_cc:
+            merged, p1, p2 = run_adapterremoval(
+                r1=tmp_path / "r1.fq", r2=tmp_path / "r2.fq",
+                outdir=outdir, prefix="samp", skip_merge=True,
+            )
+        cmd = mock_cc.call_args[0][0]
+        assert "--collapse" not in cmd
+        assert merged is None
+
+    def test_skip_merge_se_has_no_effect(self, tmp_path):
+        """--collapse never applies to SE anyway; skip_merge must not break SE."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        with patch("fillet.preprocessing.subprocess.check_call"):
+            merged, p1, p2 = run_adapterremoval(
+                r1=tmp_path / "r1.fq", r2=None,
+                outdir=outdir, prefix="samp", skip_merge=True,
+            )
+        assert p1 is None and p2 is None
+        assert "truncated" in str(merged)
 
 
 # ── preprocess_reads ──────────────────────────────────────────────────────────
@@ -1030,6 +1134,242 @@ class TestPreprocessReads:
         assert stats.get("ar2_discarded_path") == str(discarded)
         # Discarded reads are correctly-excluded reads, never appended to output.
         assert "discarded1" not in {name for name, _ in read_fasta(fasta)}
+
+
+# ── preprocess_reads: skip_adapter_trim/skip_merge/skip_dedup (dataset-onramps
+#    plan, Track B) ────────────────────────────────────────────────────────
+
+class TestPreprocessReadsSkipFlags:
+    def _make_fastq_gz(self, path: Path, records: list[tuple[str, str]]) -> None:
+        with gzip.open(path, "wt", encoding="utf-8") as f:
+            for name, seq in records:
+                f.write(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n")
+
+    def test_skip_adapter_trim_alone_threads_into_fastp(self, tmp_path):
+        """skip_adapter_trim=True (skip_merge left default False) still calls
+        fastp normally (merge still happens) but with skip_adapter_trim=True
+        passed through."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30)])
+        captured = {}
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            captured.update(kwargs)
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp) as mock_fastp:
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq", r2=tmp_path / "r2.fq",
+                    dedup=False, adapter_check=False, skip_adapter_trim=True,
+                )
+        mock_fastp.assert_called_once()
+        assert captured["skip_adapter_trim"] is True
+        assert captured["skip_merge"] is False
+        assert stats.get("adapter_trim_skipped") is True
+        assert "merge_skipped" not in stats
+
+    def test_skip_merge_alone_threads_into_fastp_and_labels_stats(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        unmerged_r1 = outdir / "s.unmerged_r1.fastq.gz"
+        unmerged_r2 = outdir / "s.unmerged_r2.fastq.gz"
+        self._make_fastq_gz(unmerged_r1, [("u1", "A" * 30)])
+        self._make_fastq_gz(unmerged_r2, [("u2", "T" * 30)])
+        captured = {}
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            captured.update(kwargs)
+            return None, unmerged_r1, unmerged_r2   # skip_merge -> no merged bucket
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp) as mock_fastp:
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq", r2=tmp_path / "r2.fq",
+                    dedup=False, adapter_check=False, skip_merge=True,
+                )
+        mock_fastp.assert_called_once()
+        assert captured["skip_merge"] is True
+        assert captured["skip_adapter_trim"] is False
+        assert stats.get("merge_skipped") is True
+        assert "adapter_trim_skipped" not in stats
+        assert stats["merged_reads"] == 0
+        assert stats["after_trim"] == 2
+        # trimmed_fasta must exist and hold both unmerged reads (mate-suffixed)
+        names = {n for n, _ in read_fasta(fasta)}
+        assert names == {"u1/1", "u2/2"}
+
+    def test_both_flags_true_short_circuits_pe(self, tmp_path):
+        """The optimization: skip_adapter_trim AND skip_merge both True for a
+        FASTQ (PE) sample must bypass find_preprocessor/run_fastp/
+        run_adapterremoval entirely -- straight fastq_to_fasta, same
+        treatment the BAM path already gets."""
+        outdir = tmp_path / "out"
+        r1 = tmp_path / "r1.fastq.gz"
+        r2 = tmp_path / "r2.fastq.gz"
+        self._make_fastq_gz(r1, [("PAIR1 1:N:0:X", "A" * 30)])
+        self._make_fastq_gz(r2, [("PAIR1 2:N:0:X", "T" * 30)])
+
+        with patch("fillet.preprocessing.find_preprocessor") as mock_find:
+            with patch("fillet.preprocessing.run_fastp") as mock_fastp:
+                with patch("fillet.preprocessing.run_adapterremoval") as mock_ar:
+                    fasta, stats = preprocess_reads(
+                        outdir, "s", r1=r1, r2=r2,
+                        dedup=False, adapter_check=False,
+                        skip_adapter_trim=True, skip_merge=True,
+                    )
+        mock_find.assert_not_called()
+        mock_fastp.assert_not_called()
+        mock_ar.assert_not_called()
+        assert stats["adapter_trim_skipped"] is True
+        assert stats["merge_skipped"] is True
+        assert stats["after_trim"] == 2
+        names = {n for n, _ in read_fasta(fasta)}
+        assert names == {"PAIR1/1", "PAIR1/2"}
+
+    def test_both_flags_true_short_circuits_single_end(self, tmp_path):
+        outdir = tmp_path / "out"
+        r1 = tmp_path / "r1.fastq.gz"
+        self._make_fastq_gz(r1, [("se1", "A" * 30)])
+
+        with patch("fillet.preprocessing.run_fastp") as mock_fastp:
+            with patch("fillet.preprocessing.run_adapterremoval") as mock_ar:
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=r1,
+                    dedup=False, adapter_check=False,
+                    skip_adapter_trim=True, skip_merge=True,
+                )
+        mock_fastp.assert_not_called()
+        mock_ar.assert_not_called()
+        assert stats["merged_reads"] == 1
+        assert "unmerged_reads" not in stats
+        assert stats["after_trim"] == 1
+
+    def test_skip_dedup_true_dedup_fasta_not_called(self, tmp_path):
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30), ("r2", "A" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                with patch("fillet.preprocessing.dedup_fasta") as mock_dedup:
+                    fasta, stats = preprocess_reads(
+                        outdir, "s", r1=tmp_path / "r1.fq",
+                        dedup=True, adapter_check=False, skip_dedup=True,
+                    )
+        mock_dedup.assert_not_called()
+        assert stats.get("dedup_skipped") is True
+        assert fasta.name == "s.trimmed.fasta"   # not deduped -- final == work fasta
+
+    def test_skip_dedup_false_dedup_true_still_dedups(self, tmp_path):
+        """Backward-compat: skip_dedup=False (default) with dedup=True still
+        dedups exactly as before, no dedup_skipped key."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30), ("r2", "A" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=True, adapter_check=False,
+                )
+        assert "dedup_skipped" not in stats
+        assert stats["after_dedup"] == 1   # r1/r2 are exact dups -> 1 unique
+        assert fasta.name == "s.dedup.fasta"
+
+    @pytest.mark.parametrize("skip_adapter_trim,skip_merge,skip_dedup", [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, True, False),
+        (True, True, True),
+    ])
+    def test_filter_adapters_fasta_always_runs_regardless_of_flags(
+        self, tmp_path, skip_adapter_trim, skip_merge, skip_dedup,
+    ):
+        outdir = tmp_path / "out"
+        r1 = tmp_path / "r1.fastq.gz"
+        r2 = tmp_path / "r2.fastq.gz"
+        self._make_fastq_gz(r1, [("p 1:N:0:X", "A" * 30)])
+        self._make_fastq_gz(r2, [("p 2:N:0:X", "T" * 30)])
+        merged_fq = tmp_path / "premade.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("m1", "A" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                with patch("fillet.preprocessing.filter_adapters_fasta",
+                           wraps=pp.filter_adapters_fasta) as mock_filter:
+                    fasta, stats = preprocess_reads(
+                        outdir, "s", r1=r1, r2=r2,
+                        adapter_check=True,
+                        skip_adapter_trim=skip_adapter_trim,
+                        skip_merge=skip_merge, skip_dedup=skip_dedup,
+                    )
+        mock_filter.assert_called_once()
+        assert "after_adapter_check" in stats
+
+    def test_all_flags_default_false_no_new_stats_keys(self, tmp_path):
+        """Backward-compat: default skip_* (all False) must not introduce any
+        of the 3 new stats keys -- byte-for-byte identical to pre-change
+        behavior."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        merged_fq = outdir / "s.merged.fastq.gz"
+        self._make_fastq_gz(merged_fq, [("r1", "A" * 30)])
+
+        def fake_fastp(r1, r2, outdir, prefix, **kwargs):
+            return merged_fq, None, None
+
+        with patch("fillet.preprocessing.find_preprocessor",
+                   return_value=("/usr/bin/fastp", "fastp")):
+            with patch("fillet.preprocessing.run_fastp", side_effect=fake_fastp):
+                fasta, stats = preprocess_reads(
+                    outdir, "s", r1=tmp_path / "r1.fq",
+                    dedup=True, adapter_check=True,
+                )
+        for key in ("adapter_trim_skipped", "merge_skipped", "dedup_skipped"):
+            assert key not in stats
+
+    def test_bam_path_unaffected_by_skip_adapter_trim_and_merge(self, tmp_path):
+        """BAM input structurally never runs fastp/AdapterRemoval2 -- passing
+        skip_adapter_trim/skip_merge=True must have zero effect (no crash, no
+        change in behavior); skip_dedup still applies since dedup_fasta() is
+        a shared final step, not tool-specific."""
+        outdir = tmp_path / "out"
+        outdir.mkdir()
+        raw = outdir / "s.from_bam.fasta"
+        raw.write_text(">r1\n" + "A" * 30 + "\n")
+        with patch("fillet.preprocessing.bam_to_fasta", return_value=1):
+            with patch("fillet.preprocessing.dedup_fasta") as mock_dedup:
+                fasta, stats = preprocess_reads(
+                    outdir, "s", bam=tmp_path / "test.bam",
+                    adapter_check=False,
+                    skip_adapter_trim=True, skip_merge=True, skip_dedup=True,
+                )
+        mock_dedup.assert_not_called()
+        assert stats["raw_reads"] == 1
+        assert stats["after_trim"] == 1
+        assert stats.get("dedup_skipped") is True
 
 
 # ── preprocess_reads: track_read_fate (read-fate ledger plan, Phase 3) ──────

@@ -1437,6 +1437,26 @@ class RefModeConfig:
     # per bacterial/archaeal taxon costs essentially nothing for screening
     # purposes while capturing most of the achievable bp reduction.
     bacteria_nuclear_chrom_cap_override: int = 0
+    # User-facing override for barcode_per_locus_cap (CLI: --barcode-per-locus-cap).
+    # None (default) = no override -- every ref_mode keeps its own shipped
+    # barcode_per_locus_cap value (0/off for every real classification preset;
+    # only "kraken-screening" ships 1). Unlike organelle_cap_override (gated to
+    # kingdoms that already have organelle diversity-select active), this override
+    # is scoped by get_kingdom_ref_config() to the "plants" and "fungi" branches
+    # ONLY -- bacteria/archaea/animals/eukaryota/viruses keep reading
+    # barcode_per_locus_cap directly and are unaffected regardless of this field.
+    # Added 2026-09-16 after real-data analysis (WEurope Phase14 top-FP-contributor
+    # investigation, Calluna vulgaris -- see project memory for the full
+    # real-accession-pool writeup) found the flat barcode_cap total silently drops
+    # rbcL in favor of a redundant 3rd/4th/5th matK deposition for plant taxa whose
+    # real NT pool is mostly short, multi-locus marker sequences rather than
+    # organelle-genome-scale assemblies. barcode_per_locus_cap itself was already
+    # built (2026-09-06) and already threads unconditionally through every kingdom
+    # branch for kraken-screening's benefit, so exposing it here needed no new
+    # selection logic -- only an opt-in way to give a real classification-DB build
+    # a nonzero value for plants/fungi specifically, without touching bacteria/
+    # animals/eukaryota/viruses' existing (unvalidated-for-this-purpose) behavior.
+    barcode_per_locus_cap_override: Optional[int] = None
 
 
 _REF_MODES: Dict[str, "RefModeConfig"] = {
@@ -1601,6 +1621,26 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
     # (plastid_cap=3) untouched. Every other kingdom (animals, fungi,
     # bacteria, etc.) is unaffected -- include_plant_mito only has an effect
     # inside that one branch.
+    #
+    # NOT RECOMMENDED (validated 2026-09-17, Phase 15 vs Phase 15.5 A/B test,
+    # see project_pending_decisions.md item 25 / V0.9-Phase15.5-PlantMitoTest/
+    # phase15_vs_15.5_comparison.md): excluding plant mitochondrial references
+    # measurably INCREASES false positives -- by 22.6% in aggregate, 99.6% of
+    # that increase concentrated in plant taxa -- even in samples with NO true
+    # plant mitochondrial reads at all (confirmed: the test sample's plant
+    # ground truth was 100% chloroplast/plastid). Mechanism (confirmed with
+    # direct read-level evidence, not just inference): plant mitochondrial
+    # genomes routinely carry "promiscuous DNA" -- chloroplast-derived sequence
+    # horizontally/intracellularly transferred into the mitochondrial genome.
+    # A genuinely chloroplast-origin read can therefore also hit a plant
+    # mitochondrial reference from a related species; that competing hit is
+    # what pulls Fillet's LCA up to a safe, vague-but-correct rank (e.g. family/
+    # order level) instead of committing to one specific (and often wrong)
+    # species. Remove the mito references and that dampening disappears, so the
+    # same reads resolve confidently and incorrectly. This is why
+    # include_plant_mito defaults to True everywhere (see RefModeConfig above)
+    # and why this preset exists only as an explicit opt-in, never a default --
+    # do not flip that default without new, contradicting validation data.
     "organelles-nuclear-no-plant-mito": RefModeConfig(
         name="organelles-nuclear-no-plant-mito",
         organelle_cap=3,
@@ -5643,7 +5683,15 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             # plant mitogenome can't pass as "near-complete" just because it
             # clears the much smaller animal-derived floor.
             mito_partial_min_length=_PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH,
-            barcode_per_locus_cap=base_config.barcode_per_locus_cap,
+            # barcode_per_locus_cap_override (see its own docstring): plants is one of
+            # the two kingdoms this override is scoped to. None (default) = fall back
+            # to base_config.barcode_per_locus_cap unchanged, exactly like every other
+            # kingdom.
+            barcode_per_locus_cap=(
+                base_config.barcode_per_locus_cap_override
+                if base_config.barcode_per_locus_cap_override is not None
+                else base_config.barcode_per_locus_cap
+            ),
         ), base_config)
     if kingdom == "fungi":
         # ITS-primary; nuclear chromosomes excluded; higher barcode cap for ITS diversity
@@ -5667,7 +5715,15 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             predicted_cap=0,
             organelle_max_length=200_000,
             genbank_long_max_length=5_000_000,
-            barcode_per_locus_cap=base_config.barcode_per_locus_cap,
+            # barcode_per_locus_cap_override (see its own docstring): fungi is the
+            # other kingdom this override is scoped to. None (default) = fall back to
+            # base_config.barcode_per_locus_cap unchanged, exactly like every other
+            # kingdom.
+            barcode_per_locus_cap=(
+                base_config.barcode_per_locus_cap_override
+                if base_config.barcode_per_locus_cap_override is not None
+                else base_config.barcode_per_locus_cap
+            ),
         ), base_config)
     if kingdom == "eukaryota":
         # Other eukaryotes / protists: 18S-primary

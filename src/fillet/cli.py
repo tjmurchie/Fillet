@@ -1013,7 +1013,16 @@ Example:
             "large eukaryote chromosomes. "
             "organelles-nuclear-no-plant-mito: identical to organelles-nuclear except "
             "plant mitochondrial references are excluded (plant chloroplast references "
-            "are unaffected; other kingdoms are unaffected). "
+            "are unaffected; other kingdoms are unaffected). NOT RECOMMENDED -- validated "
+            "2026-09-17 to measurably INCREASE false positives in plant taxa (+22.6% "
+            "aggregate FP), even in samples with no true plant-mitochondrial reads at all, "
+            "because plant mitochondrial genomes commonly carry chloroplast-derived "
+            "'promiscuous DNA' that lets a genuine chloroplast read also hit a related "
+            "species' plant-mito reference; that competing hit is what keeps Fillet's LCA "
+            "at a safe higher rank instead of committing to one wrong species. Kept only as "
+            "an explicit opt-in for cases needing to test/exclude plant-mito coverage "
+            "specifically, never recommended as a default. See project docs / "
+            "phase15_vs_15.5_comparison.md for the full validation. "
             "Scaffold/unplaced contigs are excluded in all modes. "
             "'full': all tiers with per-type sub-caps (best for complex samples). "
             "'organelles-markers': organelle genomes + barcode markers only "
@@ -1047,6 +1056,22 @@ Example:
             "species -- some heavily-sequenced species (e.g. Alces alces, ~288 real reference "
             "depositions) need a much higher cap than 30 to reach their true accession; this "
             "setting is not a substitute for reference-completeness limits of that scale."
+        ),
+    )
+    met_clf.add_argument(
+        "--barcode-per-locus-cap", type=int, default=None, dest="barcode_per_locus_cap_override",
+        metavar="N",
+        help=(
+            "Override the barcode (Tier 4) per-DISTINCT-LOCUS cap for plants/fungi "
+            "specifically (bacteria/archaea/animals/eukaryota/viruses are unaffected -- "
+            "see the manual for why this is scoped to plants/fungi only). Default: unset, "
+            "keeps today's flat barcode_cap total-across-loci behavior. Setting 1 spreads "
+            "barcode selection across distinct marker loci (rbcL, matK, ITS, trnL, etc.) "
+            "instead of letting near-duplicate depositions of a single locus (e.g. matK) "
+            "crowd out other loci entirely -- see the manual for a worked Calluna vulgaris "
+            "example. This is the same barcode_per_locus_cap mechanism already used "
+            "internally for KrakenUniq screening-DB builds, exposed here for real "
+            "classification-DB builds."
         ),
     )
     met_clf.add_argument(
@@ -2368,6 +2393,14 @@ Example run:
         help="Override the organelle diversity-select keep target paired with --organelle-cap "
              "(default 8/animals). 10-15 is a reasonable increase alongside --organelle-cap 30.",
     )
+    bt_db.add_argument(
+        "--barcode-per-locus-cap", type=int, default=None, dest="barcode_per_locus_cap_override",
+        metavar="N",
+        help="Override the barcode per-distinct-locus cap for plants/fungi specifically "
+             "(other kingdoms unaffected). Default: unset, keeps today's flat barcode_cap "
+             "total-across-loci behavior. See 'fillet metagenome --help' for the full "
+             "rationale.",
+    )
     bt_db.add_argument("--no-curate-refs", action="store_true", dest="no_curate_refs",
                        help="Disable reference curation (length, N-content, deduplication) [default: enabled]")
     bt_db.add_argument("--min-ref-length", type=int, default=300, dest="min_ref_length",
@@ -2931,6 +2964,14 @@ def cmd_classify(args: argparse.Namespace) -> int:
             )
     contaminants = read_contaminants(getattr(args, "contaminants_file", None))
     palynology_taxa = read_support_table(getattr(args, "palynology_table", None))
+    # Per-sample override (injected by batch for UDG library-prep treatment --
+    # see feature_udg_treatment_plan_2026-09-17.md). Always defined (unlike
+    # __fossil_taxa_override__ below, "none" is itself the valid default value,
+    # not a sentinel for "not supplied"): a bare `fillet classify` invocation
+    # that never goes through run_metagenome_pipeline() simply has no such
+    # attribute on args, so this getattr() falls back to "none" -- identical to
+    # current behavior for every existing caller.
+    _udg_treatment_override = getattr(args, "__udg_treatment_override__", None) or "none"
     # Per-sample override (injected by batch for site/age-resolved fossil support)
     _fos_override = getattr(args, "__fossil_taxa_override__", None)
     if _fos_override is not None:
@@ -3071,6 +3112,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         sample_assignments = clf.classify_groups_with_em(
             groups, sample_id=sid, sequences=seqs, em_iterations=em_iterations,
             emit_unaligned=_emit_unaligned_this_sample,
+            udg_treatment=_udg_treatment_override,
         )
         assignments.extend(sample_assignments)
         if args.verbose and not live_display_active:
@@ -3108,6 +3150,13 @@ def cmd_classify(args: argparse.Namespace) -> int:
         _fossil_taxa_by_sample = None
         _fos_evidence_by_sample = None
 
+    # Per-sample UDG-treatment dict for summarize_assignments() -- same
+    # uniform-value-across-sample_ids convention as _fossil_taxa_by_sample above
+    # (this cmd_classify invocation's sample_ids all share one
+    # __udg_treatment_override__, set once per run_metagenome_pipeline() call,
+    # which is always a single sample in the batch-driven pipeline).
+    _sample_udg_treatment = {sid: _udg_treatment_override for sid in sample_ids}
+
     if tracker is not None:
         tracker.start_step("Summarize + deconvolve")
 
@@ -3128,6 +3177,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         organelle_index=_or_index,
         plausibility_audit_log=_plausibility_audit_log,
         coverage_density=_coverage_density,
+        sample_udg_treatment=_sample_udg_treatment,
     )
     if dirichlet_alpha > 0.0 or damage_weight > 0.0:
         from .relic_lca_bayes import annotate_dirichlet_ci, estimate_taxon_damage_rates
@@ -3803,6 +3853,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         ref_mode=getattr(args, "ref_mode", "full"),
         organelle_cap_override=getattr(args, "organelle_cap_override", None),
         organelle_diversity_n_override=getattr(args, "organelle_diversity_n_override", None),
+        barcode_per_locus_cap_override=getattr(args, "barcode_per_locus_cap_override", None),
         mode=getattr(args, "mode", "auto"),
         em_iterations=getattr(args, "em_iterations", 1),
         no_deconvolve=getattr(args, "no_deconvolve", False),
@@ -4030,6 +4081,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         ref_mode=getattr(args, 'ref_mode', 'full'),
         organelle_cap_override=getattr(args, "organelle_cap_override", None),
         organelle_diversity_n_override=getattr(args, "organelle_diversity_n_override", None),
+        barcode_per_locus_cap_override=getattr(args, "barcode_per_locus_cap_override", None),
         nt_index_path=getattr(args, 'nt_index', None),
         custom_ref_taxid_map=getattr(args, 'custom_ref_taxid_map', None),
         dedup_similarity=getattr(args, 'dedup_similarity', 0.90),

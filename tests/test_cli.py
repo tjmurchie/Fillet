@@ -405,6 +405,36 @@ class TestOrganelleCapOverrideCliFlags:
         assert ns.organelle_diversity_n_override == 12
 
 
+class TestBarcodePerLocusCapOverrideCliFlags:
+    """2026-09-16: --barcode-per-locus-cap (plants/fungi-specific
+    barcode_per_locus_cap override, Tyler's "do 3 now before v1" ask -- see
+    project memory for the real Calluna vulgaris rbcL-recovery writeup) must
+    exist on the two production build commands and default to None (no
+    behavior change) when not passed, mirroring
+    TestOrganelleCapOverrideCliFlags's own pattern above."""
+
+    @pytest.mark.parametrize("command", ["metagenome", "batch"])
+    def test_flag_defaults_to_none(self, command):
+        ns = _parse([command] + _ORGANELLE_CAP_TEST_MINIMAL_ARGV[command])
+        assert ns.barcode_per_locus_cap_override is None
+
+    @pytest.mark.parametrize("command", ["metagenome", "batch"])
+    def test_flag_parses_to_correct_dest_and_type(self, command):
+        ns = _parse(
+            [command] + _ORGANELLE_CAP_TEST_MINIMAL_ARGV[command]
+            + ["--barcode-per-locus-cap", "1"]
+        )
+        assert ns.barcode_per_locus_cap_override == 1
+
+    def test_flag_not_present_on_batch_metagenome(self):
+        """batch-metagenome is a separate, more limited pipeline engine that
+        doesn't support --organelle-cap either (documented scope limit) --
+        --barcode-per-locus-cap follows the same precedent."""
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        dests = {a.dest for a in subparsers["batch-metagenome"]._actions}
+        assert "barcode_per_locus_cap_override" not in dests
+
+
 class TestResolveUniweightForClassify:
     def test_disabled_returns_none(self):
         args = argparse.Namespace(no_uniweight=True)
@@ -1362,3 +1392,111 @@ class TestDeconvolveIndexWithoutDbWarns:
         captured = capsys.readouterr()
         assert "no effect without --db" not in captured.err
         assert "Mini-DB enrichment: ON" in captured.out
+
+
+class TestUdgTreatmentCliWiring:
+    """UDG-treatment feature (feature_udg_treatment_plan_2026-09-17.md), final
+    plumbing layer: cmd_classify reads args.__udg_treatment_override__
+    (injected by run_metagenome_pipeline/run_sample_align_classify from a
+    batch-metadata sample's udg_treatment field -- see metagenome.py) and
+    threads it into both RelicLCAClassifier.classify_groups_with_em() (single
+    string -- called once per sample/library) and summarize_assignments()
+    (per-sample dict, same convention as sample_roles/fossil_taxa_by_sample).
+    Wraps (not replaces) the real implementations so this exercises the actual
+    end-to-end call, not a mocked stand-in -- and rc==0 confirms neither
+    function rejects the new kwarg."""
+
+    def _args(self, tmp_path, extra=()):
+        from fillet.cli import build_parser
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n9606\t|\t1\t|\tspecies\t|\n")
+        names = tmp_path / "names.dmp"
+        names.write_text(
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n"
+            "9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n"
+        )
+        acc2taxid = tmp_path / "acc2taxid.tsv"
+        acc2taxid.write_text("ACC1\t9606\n")
+        blast_hits = tmp_path / "hits.tsv"
+        blast_hits.write_text("read1\tACC1\t100.0\t50\t0\t0\t1\t50\t1\t50\t1e-30\t95.0\n")
+        outdir = tmp_path / "out"
+        parser = build_parser()
+        return parser.parse_args([
+            "classify", "--input", str(blast_hits), "--outdir", str(outdir),
+            "--nodes", str(nodes), "--names", str(names),
+            "--acc2taxid", str(acc2taxid),
+            "--no-viewer", "--no-deconvolve", "--no-supplementary-report",
+            "--no-damage-plots", "--em-iterations", "0",
+            *extra,
+        ])
+
+    def _run_with_capture(self, args):
+        from unittest.mock import patch
+        import fillet.cli as cli_mod
+        from fillet.relic_lca import RelicLCAClassifier
+        from fillet.relic_lca_bayes import BayesianRelicLCAClassifier
+
+        captured = {}
+        orig_classify = RelicLCAClassifier.classify_groups_with_em
+        orig_bayes_classify = BayesianRelicLCAClassifier.classify_groups_with_em
+        orig_summarize = cli_mod.summarize_assignments
+
+        def spy_classify(self, *a, **kw):
+            captured["udg_treatment"] = kw.get("udg_treatment")
+            return orig_classify(self, *a, **kw)
+
+        def spy_bayes_classify(self, *a, **kw):
+            captured["udg_treatment"] = kw.get("udg_treatment")
+            return orig_bayes_classify(self, *a, **kw)
+
+        def spy_summarize(*a, **kw):
+            captured["sample_udg_treatment"] = kw.get("sample_udg_treatment")
+            return orig_summarize(*a, **kw)
+
+        with patch.object(RelicLCAClassifier, "classify_groups_with_em", spy_classify), \
+             patch.object(BayesianRelicLCAClassifier, "classify_groups_with_em", spy_bayes_classify), \
+             patch.object(cli_mod, "summarize_assignments", spy_summarize):
+            rc = cli_mod.cmd_classify(args)
+        return rc, captured
+
+    def test_override_full_reaches_classify_and_summarize(self, tmp_path):
+        """A sample carrying udg_treatment="full" (as injected by the batch
+        pipeline) must reach classify_groups_with_em() as a plain string and
+        summarize_assignments() as a {sample_id: "full"} dict."""
+        args = self._args(tmp_path)
+        args.__udg_treatment_override__ = "full"
+        rc, captured = self._run_with_capture(args)
+
+        assert rc == 0
+        assert captured["udg_treatment"] == "full"
+        assert captured["sample_udg_treatment"]
+        assert set(captured["sample_udg_treatment"].values()) == {"full"}
+
+    def test_no_override_attribute_defaults_to_none_everywhere(self, tmp_path):
+        """Critical backward-compat case: a bare parsed args Namespace (as
+        every pre-existing caller of cmd_classify produces -- nothing sets
+        __udg_treatment_override__ unless run through the batch pipeline)
+        must resolve to "none" at both call sites, identical to behavior
+        before this feature existed."""
+        args = self._args(tmp_path)  # no __udg_treatment_override__ set at all
+        rc, captured = self._run_with_capture(args)
+
+        assert rc == 0
+        assert captured["udg_treatment"] == "none"
+        assert captured["sample_udg_treatment"]
+        assert set(captured["sample_udg_treatment"].values()) == {"none"}
+
+    def test_bayesian_branch_accepts_udg_treatment_override(self, tmp_path):
+        """Regression test: cmd_classify calls clf.classify_groups_with_em()
+        polymorphically -- when --damage-weight/--dirichlet-alpha select
+        BayesianRelicLCAClassifier (relic_lca_bayes.py), its own
+        classify_groups_with_em() override must also accept udg_treatment
+        (added alongside this plumbing) or every such call would TypeError
+        the moment cmd_classify started passing the new kwarg unconditionally."""
+        args = self._args(tmp_path, extra=["--damage-weight", "0.3"])
+        args.__udg_treatment_override__ = "full"
+        rc, captured = self._run_with_capture(args)
+
+        assert rc == 0
+        assert captured["udg_treatment"] == "full"

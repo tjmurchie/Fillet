@@ -2802,6 +2802,62 @@ class TestRunScreeningPhase:
         mock_preprocess.assert_called_once()
         assert result["query"] == str(preprocessed)
 
+    def test_skip_flags_forwarded_to_preprocess_reads(self, tmp_path, monkeypatch):
+        """Dataset-onramps feature (feature_dataset_onramps_plan_2026-09-17.md):
+        run_screening_phase's own skip_adapter_trim/skip_merge/skip_dedup
+        params -- batch.py's Phase 1 shared-DB screening call site -- must
+        reach preprocess_reads()."""
+        from fillet.metagenome import run_screening_phase
+        preprocessed = tmp_path / "preprocessed.fasta"
+        preprocessed.write_text(">r1\nACGT\n")
+        mock_preprocess = MagicMock(return_value=(
+            preprocessed,
+            {"after_trim": 100, "after_dedup": 90, "after_adapter_check": 90},
+        ))
+        monkeypatch.setattr("fillet.preprocessing.preprocess_reads", mock_preprocess)
+        monkeypatch.setattr(
+            "fillet.preprocessing.find_preprocessor",
+            MagicMock(return_value=("/usr/bin/fastp", "fastp")),
+        )
+        taxid_file = tmp_path / "taxids.txt"
+        taxid_file.write_text("9606\n")
+        run_screening_phase(
+            fastq_r1=tmp_path / "r1.fq", sample_id="s1",
+            outdir=tmp_path / "out", taxid_file=taxid_file, verbose=False,
+            skip_adapter_trim=True, skip_merge=True, skip_dedup=True,
+        )
+        call_kwargs = mock_preprocess.call_args.kwargs
+        assert call_kwargs["skip_adapter_trim"] is True
+        assert call_kwargs["skip_merge"] is True
+        assert call_kwargs["skip_dedup"] is True
+
+    def test_skip_flags_default_false_backward_compat(self, tmp_path, monkeypatch):
+        """Backward compat: no skip_* kwargs passed at all (every pre-existing
+        call site) must still produce the exact same preprocess_reads() call
+        as before this feature existed -- all 3 flags False."""
+        from fillet.metagenome import run_screening_phase
+        preprocessed = tmp_path / "preprocessed.fasta"
+        preprocessed.write_text(">r1\nACGT\n")
+        mock_preprocess = MagicMock(return_value=(
+            preprocessed,
+            {"after_trim": 100, "after_dedup": 90, "after_adapter_check": 90},
+        ))
+        monkeypatch.setattr("fillet.preprocessing.preprocess_reads", mock_preprocess)
+        monkeypatch.setattr(
+            "fillet.preprocessing.find_preprocessor",
+            MagicMock(return_value=("/usr/bin/fastp", "fastp")),
+        )
+        taxid_file = tmp_path / "taxids.txt"
+        taxid_file.write_text("9606\n")
+        run_screening_phase(
+            fastq_r1=tmp_path / "r1.fq", sample_id="s1",
+            outdir=tmp_path / "out", taxid_file=taxid_file, verbose=False,
+        )
+        call_kwargs = mock_preprocess.call_args.kwargs
+        assert call_kwargs["skip_adapter_trim"] is False
+        assert call_kwargs["skip_merge"] is False
+        assert call_kwargs["skip_dedup"] is False
+
 
 # ---------------------------------------------------------------------------
 # _open_fasta with gzip
@@ -4762,6 +4818,230 @@ class TestAlignClassifyConfigAndAdapter:
         assert cfg2.kraken_db is None
         assert cfg2.nodes_path == "n.dmp"
         assert cfg.kraken_db == "/data/krakendb"  # original untouched
+
+    def test_adapter_reads_udg_treatment_from_sample_dict(self):
+        """UDG-treatment feature (feature_udg_treatment_plan_2026-09-17.md):
+        `sample` is the adapter's first positional arg specifically so callers
+        can add a new per-sample override key without touching any of the
+        adapter's 3 call sites (see its docstring). udg_treatment is the first
+        such key -- pulled straight off the batch-metadata sample dict here
+        and forwarded to run_metagenome_pipeline()'s own udg_treatment param."""
+        from unittest.mock import patch
+        import fillet.metagenome as mm
+        from fillet.metagenome import AlignClassifyConfig, run_sample_align_classify
+
+        captured = {}
+
+        def fake(**kwargs):
+            captured.update(kwargs)
+            return {"ok": True}
+
+        cfg = AlignClassifyConfig()
+        with patch.object(mm, "run_metagenome_pipeline", fake):
+            run_sample_align_classify(
+                {"library_id": "L1", "udg_treatment": "full"}, cfg,
+                query="q.fasta", sample_id="L1", outdir="/tmp/out",
+                last_db_prefix="/tmp/db", threads=4,
+            )
+        assert captured["udg_treatment"] == "full"
+
+    def test_adapter_defaults_udg_treatment_to_none_when_key_absent(self):
+        """Critical backward-compat case: a sample dict from a batch_metadata.tsv
+        with no udg_treatment column at all (or any hand-built sample dict
+        predating this feature) must still resolve to "none" -- byte-for-byte
+        the same value run_metagenome_pipeline()'s own default already produces,
+        so nothing changes for any existing caller/dataset."""
+        from unittest.mock import patch
+        import fillet.metagenome as mm
+        from fillet.metagenome import AlignClassifyConfig, run_sample_align_classify
+
+        captured = {}
+
+        def fake(**kwargs):
+            captured.update(kwargs)
+            return {"ok": True}
+
+        cfg = AlignClassifyConfig()
+        with patch.object(mm, "run_metagenome_pipeline", fake):
+            run_sample_align_classify(
+                {"library_id": "L1"}, cfg,  # no "udg_treatment" key at all
+                query="q.fasta", sample_id="L1", outdir="/tmp/out",
+                last_db_prefix="/tmp/db", threads=4,
+            )
+        assert captured["udg_treatment"] == "none"
+
+    def test_adapter_reads_skip_flags_from_sample_dict(self):
+        """Dataset-onramps feature (feature_dataset_onramps_plan_2026-09-17.md):
+        skip_adapter_trim/skip_merge/skip_dedup are read straight off the
+        batch-metadata sample dict the same way udg_treatment is (see above),
+        `or False` normalizing load_batch_metadata()'s tri-state None/True/
+        False to the plain bool run_metagenome_pipeline() expects."""
+        from unittest.mock import patch
+        import fillet.metagenome as mm
+        from fillet.metagenome import AlignClassifyConfig, run_sample_align_classify
+
+        captured = {}
+
+        def fake(**kwargs):
+            captured.update(kwargs)
+            return {"ok": True}
+
+        cfg = AlignClassifyConfig()
+        with patch.object(mm, "run_metagenome_pipeline", fake):
+            run_sample_align_classify(
+                {
+                    "library_id": "L1",
+                    "skip_adapter_trim": True,
+                    "skip_merge": True,
+                    "skip_dedup": True,
+                }, cfg,
+                query="q.fasta", sample_id="L1", outdir="/tmp/out",
+                last_db_prefix="/tmp/db", threads=4,
+            )
+        assert captured["skip_adapter_trim"] is True
+        assert captured["skip_merge"] is True
+        assert captured["skip_dedup"] is True
+
+    def test_adapter_defaults_skip_flags_to_false_when_key_absent(self):
+        """Critical backward-compat case: a sample dict with no skip_* columns
+        at all (every pre-existing batch_metadata.tsv/hand-built sample dict)
+        must resolve to plain False -- byte-for-byte the same value
+        run_metagenome_pipeline()'s own default already produces."""
+        from unittest.mock import patch
+        import fillet.metagenome as mm
+        from fillet.metagenome import AlignClassifyConfig, run_sample_align_classify
+
+        captured = {}
+
+        def fake(**kwargs):
+            captured.update(kwargs)
+            return {"ok": True}
+
+        cfg = AlignClassifyConfig()
+        with patch.object(mm, "run_metagenome_pipeline", fake):
+            run_sample_align_classify(
+                {"library_id": "L1"}, cfg,  # no skip_* keys at all
+                query="q.fasta", sample_id="L1", outdir="/tmp/out",
+                last_db_prefix="/tmp/db", threads=4,
+            )
+        assert captured["skip_adapter_trim"] is False
+        assert captured["skip_merge"] is False
+        assert captured["skip_dedup"] is False
+
+    def test_adapter_normalizes_tristate_none_to_false(self):
+        """load_batch_metadata() returns skip_* as tri-state None (blank cell,
+        column present) -- must normalize to False too, not leak None through
+        to run_metagenome_pipeline()/preprocess_reads() as a truthy-looking
+        non-bool value."""
+        from unittest.mock import patch
+        import fillet.metagenome as mm
+        from fillet.metagenome import AlignClassifyConfig, run_sample_align_classify
+
+        captured = {}
+
+        def fake(**kwargs):
+            captured.update(kwargs)
+            return {"ok": True}
+
+        cfg = AlignClassifyConfig()
+        with patch.object(mm, "run_metagenome_pipeline", fake):
+            run_sample_align_classify(
+                {
+                    "library_id": "L1",
+                    "skip_adapter_trim": None,
+                    "skip_merge": None,
+                    "skip_dedup": None,
+                }, cfg,
+                query="q.fasta", sample_id="L1", outdir="/tmp/out",
+                last_db_prefix="/tmp/db", threads=4,
+            )
+        assert captured["skip_adapter_trim"] is False
+        assert captured["skip_merge"] is False
+        assert captured["skip_dedup"] is False
+
+
+class TestUdgTreatmentPipelineWiring:
+    """UDG-treatment feature: run_metagenome_pipeline's udg_treatment param
+    must reach cmd_classify via classify_args.__udg_treatment_override__ --
+    same dunder-override convention already used for fossil_taxa_override
+    (see run_metagenome_pipeline's own comment there)."""
+
+    def test_udg_treatment_passed_to_classify_args(
+        self, tmp_path, pipeline_kwargs, monkeypatch,
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**{**pipeline_kwargs, "udg_treatment": "full"})
+
+        classify_args = mocks["classify"].call_args[0][0]
+        assert getattr(classify_args, "__udg_treatment_override__", None) == "full"
+
+    def test_udg_treatment_defaults_to_none(
+        self, tmp_path, pipeline_kwargs, monkeypatch,
+    ):
+        """Backward compat: a caller that never passes udg_treatment at all
+        (every pre-existing call site, before this feature existed) must still
+        produce the exact same "none" override -- a scoring no-op end to end."""
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**pipeline_kwargs)  # no udg_treatment kwarg
+
+        classify_args = mocks["classify"].call_args[0][0]
+        assert getattr(classify_args, "__udg_treatment_override__", None) == "none"
+
+
+class TestDatasetOnrampsSkipFlagsPipelineWiring:
+    """Dataset-onramps feature (feature_dataset_onramps_plan_2026-09-17.md):
+    run_metagenome_pipeline's skip_adapter_trim/skip_merge/skip_dedup params
+    must reach preprocess_reads() -- the actual Stage 0 call -- when a
+    fastq_r1 input (not a directly-supplied query) triggers do_preprocess."""
+
+    def _fastq_pipeline_kwargs(self, pipeline_kwargs, tmp_path):
+        kwargs = dict(pipeline_kwargs)
+        kwargs["query"] = None
+        kwargs["fastq_r1"] = str(tmp_path / "r1.fastq.gz")
+        return kwargs
+
+    def test_skip_flags_reach_preprocess_reads(
+        self, tmp_path, pipeline_kwargs, monkeypatch,
+    ):
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**{
+            **self._fastq_pipeline_kwargs(pipeline_kwargs, tmp_path),
+            "skip_adapter_trim": True,
+            "skip_merge": True,
+            "skip_dedup": True,
+        })
+
+        call_kwargs = mocks["preprocess_reads"].call_args.kwargs
+        assert call_kwargs["skip_adapter_trim"] is True
+        assert call_kwargs["skip_merge"] is True
+        assert call_kwargs["skip_dedup"] is True
+
+    def test_skip_flags_default_false_backward_compat(
+        self, tmp_path, pipeline_kwargs, monkeypatch,
+    ):
+        """Backward compat: a caller that never passes any skip_* kwarg at
+        all (every pre-existing call site, before this feature existed) must
+        still produce the exact same preprocess_reads() call as before --
+        all 3 flags False, a scoring/behavior no-op end to end."""
+        mocks = _make_mocks(tmp_path)
+        _apply_mocks(monkeypatch, mocks)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**self._fastq_pipeline_kwargs(pipeline_kwargs, tmp_path))
+
+        call_kwargs = mocks["preprocess_reads"].call_args.kwargs
+        assert call_kwargs["skip_adapter_trim"] is False
+        assert call_kwargs["skip_merge"] is False
+        assert call_kwargs["skip_dedup"] is False
 
 
 class TestPhase3NowRespectsAdapterCheckFlag:

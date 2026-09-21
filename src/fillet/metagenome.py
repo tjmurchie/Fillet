@@ -447,6 +447,14 @@ def run_screening_phase(
     dedup: bool = True,
     adapter_check: bool = True,
     poly_g_trim: bool = False,
+    # ── Per-sample dataset-onramps skip flags (injected by batch from
+    # load_batch_metadata()'s skip_adapter_trim/skip_merge/skip_dedup columns)
+    # -- see feature_dataset_onramps_plan_2026-09-17.md. Each defaults False,
+    # matching preprocess_reads()'s own bool-typed parameters (zero behavior
+    # change for every existing sample without these columns).
+    skip_adapter_trim: bool = False,
+    skip_merge: bool = False,
+    skip_dedup: bool = False,
     query: Optional[str | Path] = None,
     sample_id: str,
     outdir: str | Path,
@@ -522,6 +530,9 @@ def run_screening_phase(
             log_path=prep_log,
             track_dropped_reads=track_dropped_reads,
             track_read_fate=track_read_fate,
+            skip_adapter_trim=skip_adapter_trim,
+            skip_merge=skip_merge,
+            skip_dedup=skip_dedup,
         )
         query = preprocessed_fasta
         result["preprocess_stats"] = prep_stats
@@ -607,6 +618,14 @@ def run_metagenome_pipeline(
     read_ledger: str = "off",
     read_ledger_format: str = "csv.gz",
     read_ledger_in_db: bool = False,
+    # ── Per-sample dataset-onramps skip flags (injected by batch from
+    # load_batch_metadata()'s skip_adapter_trim/skip_merge/skip_dedup columns)
+    # -- see feature_dataset_onramps_plan_2026-09-17.md. Each defaults False,
+    # matching preprocess_reads()'s own bool-typed parameters (zero behavior
+    # change for every existing sample without these columns).
+    skip_adapter_trim: bool = False,
+    skip_merge: bool = False,
+    skip_dedup: bool = False,
     # ── Step-into controls ───────────────────────────────────────────────────
     from_stage: Optional[str] = None,   # "screen"|"build-db"|"align"|"classify"
     maf_path: Optional[str | Path] = None,  # explicit MAF when from_stage="classify"
@@ -699,6 +718,12 @@ def run_metagenome_pipeline(
     # ── Per-sample fossil support (site/age-resolved, injected by batch) ──────
     fossil_taxa_override: Optional[Set[str]] = None,
     fos_evidence_texts_override: Optional[List[str]] = None,
+    # ── Per-sample UDG (uracil-DNA glycosylase) library-prep treatment
+    # (injected by batch from load_batch_metadata()'s udg_treatment column) --
+    # see feature_udg_treatment_plan_2026-09-17.md. "none" (default) is itself
+    # a valid, backward-compatible value, not a sentinel for "not supplied" --
+    # unlike fossil_taxa_override there is no separate file-based fallback path.
+    udg_treatment: str = "none",
     # ── Per-sample ecological plausibility (site/age-resolved, injected by
     # batch -- see plausibility.build_sample_plausibility()) ─────────────────
     regional_taxa_override: Optional[str | Path] = None,
@@ -984,6 +1009,9 @@ def run_metagenome_pipeline(
                 log_path=prep_log,
                 track_dropped_reads=track_dropped_reads,
                 track_read_fate=track_read_fate,
+                skip_adapter_trim=skip_adapter_trim,
+                skip_merge=skip_merge,
+                skip_dedup=skip_dedup,
             )
 
         query = preprocessed_fasta
@@ -1928,6 +1956,11 @@ def run_metagenome_pipeline(
     if fossil_taxa_override is not None:
         classify_args.__fossil_taxa_override__ = fossil_taxa_override
         classify_args.__fos_evidence_texts_override__ = fos_evidence_texts_override or []
+    # Inject per-sample UDG treatment so cmd_classify can thread it into
+    # classify_groups_with_em()/summarize_assignments() -- always set (never
+    # conditional), since "none" is itself the valid default value, not merely
+    # "not supplied" (see udg_treatment parameter docstring above).
+    classify_args.__udg_treatment_override__ = udg_treatment
     # Apply LCA overrides from the caller (e.g. CLI flags passed through cmd_metagenome).
     # Values not in lca_overrides (or None values) fall back to config/TOML defaults.
     _overrides = lca_overrides or {}
@@ -2333,11 +2366,24 @@ def run_sample_align_classify(
     Phase 3 (BatchSamplesDisplay, slot-indexed concurrent state) have
     incompatible per-sample event APIs that can't be unified here without a
     genuine multi-slot LiveBatchDisplay (deferred, separate future work).
-    `sample` itself is currently unused by the adapter body (every value it
-    could supply is already passed explicitly by the caller) -- kept as the
-    first positional argument so callers can extend it later (e.g. reading
-    a new per-sample override key) without changing every call site's
-    argument order.
+    `sample` supplies values directly today: udg_treatment (Track A/B/C's
+    UDG-treatment feature, see feature_udg_treatment_plan_2026-09-17.md) is read
+    straight off the batch-metadata sample dict here and forwarded to
+    run_metagenome_pipeline()'s own udg_treatment parameter, rather than being
+    added as yet another explicit keyword argument at all 3 call sites -- this
+    is exactly the extensibility `sample` was kept around for (see below).
+    skip_adapter_trim/skip_merge/skip_dedup (dataset-onramps plan, see
+    feature_dataset_onramps_plan_2026-09-17.md) are read the same way, `or
+    False` normalizing load_batch_metadata()'s tri-state None/True/False to
+    the plain bool run_metagenome_pipeline()/preprocess_reads() expect. This
+    only has a real effect for the legacy per-library call site (this
+    adapter's other caller supplies an already-preprocessed `query`, so Stage
+    0 never runs there regardless of these flags -- see run_screening_phase(),
+    which is where that path's own skip_* forwarding lives instead).
+    Otherwise unused by the adapter body (every other value it could supply is
+    already passed explicitly by the caller) -- kept as the first positional
+    argument so callers can extend it later (e.g. reading a new per-sample
+    override key) without changing every call site's argument order.
 
     *regional_taxa_override*: per-sample ecological-plausibility table path
     (see plausibility.build_sample_plausibility()), taking precedence over
@@ -2371,6 +2417,10 @@ def run_sample_align_classify(
         regional_taxa_override=regional_taxa_override,
         lca_overrides=lca_overrides,
         stage_callback=stage_callback,
+        udg_treatment=sample.get("udg_treatment", "none"),
+        skip_adapter_trim=sample.get("skip_adapter_trim") or False,
+        skip_merge=sample.get("skip_merge") or False,
+        skip_dedup=sample.get("skip_dedup") or False,
         **kwargs,
     )
 

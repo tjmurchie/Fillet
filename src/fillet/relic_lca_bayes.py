@@ -319,6 +319,7 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
         sequences: Optional[Dict[str, Any]] = None,
         em_iterations: int = 1,
         emit_unaligned: bool = False,
+        udg_treatment: str = "none",
     ) -> List[ReadAssignment]:
         """EM with Dirichlet shrinkage (Option 1) and damage likelihood (Option 2).
 
@@ -331,9 +332,25 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
         emit_unaligned: see RelicLCAClassifier.classify_groups_with_em() --
         same pop-from-`sequences` consumption and unclassified:no_alignment
         rows for reads that never appear in `groups` at all.
+
+        udg_treatment: accepted for call-site parity with the base classifier's
+        classify_groups_with_em() (cmd_classify calls whichever classifier variant
+        is active identically -- see feature_udg_treatment_plan_2026-09-17.md).
+        Only the "full" case has any effect here: it pre-populates
+        self._ancient_samples (inherited from RelicLCAClassifier) before the
+        first read is classified, same as the base implementation, so
+        classify_read()'s is_ancient check sees this sample as ancient under
+        "auto" damage_mode. This experimental classifier does not otherwise
+        implement any UDG-specific damage-rate adjustment (Option 2's damage
+        likelihood is a separate, unrelated mechanism) -- consistent with its
+        existing documented gaps (no UniqWeight/barcode-index support, no
+        post-EM coherence-lift/rank-cap cleanup). Default "none" is a no-op,
+        identical to omitting the argument entirely.
         """
         pool = _normalize_sequence_pool(sequences)
         em_reclass_threshold = self._em_reclass_threshold
+        if udg_treatment == "full":
+            self._ancient_samples.add(sample_id)
 
         if em_iterations <= 0:
             if emit_unaligned:

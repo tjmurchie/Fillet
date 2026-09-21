@@ -172,6 +172,33 @@ damage_mode = "auto"
 # exceeds this value (across classified reads) are treated as ancient.
 ancient_damage_threshold = 0.05
 
+# UDG (uracil-DNA glycosylase) treatment awareness (feature_udg_treatment_plan_2026-09-17.md).
+# udg_treatment ("none"/"full"/"partial"/"unknown") is per-sample metadata sourced from
+# batch_metadata.tsv, NOT auto-detected from damage-curve shape -- these keys only take
+# effect for a sample whose recorded udg_treatment is "full" or "partial"; "none"/"unknown"
+# are always a no-op (identical to pre-UDG-awareness behavior).
+# Terminal bases carrying real signal for partial-UDG libraries -- partial UDG's real
+# deamination signal is confined to the terminal-most 1-2 bases, unlike n_terminal_bases'
+# full 5-bp window above. Reserved for a future compute_read_damage() window-narrowing pass;
+# NOT YET CONSUMED anywhere -- the current partial-UDG composite-score path
+# (relic_lca._composite_authenticity) instead reuses the already-computed
+# max_terminus_ct_5p/max_terminus_ga_3p peak fields directly and needs no new window.
+udg_partial_terminal_bases = 1
+# Scale the damage component of composite_authenticity for full-UDG-treated samples --
+# same down-weight-and-shift-to-breadth mechanism as composite_damage_weight_fungi above.
+# PROVISIONAL -- left commented out (unset) pending real SC-14/PHP-1 matched-pair validation
+# data (feature_udg_treatment_plan_2026-09-17.md decision 1). Do NOT uncomment with a guessed
+# number -- absent/unset is read as None (a deliberate no-op inside _composite_authenticity),
+# NOT as a validated "0.0" or "1.0". Expected to end up substantially SMALLER than
+# composite_damage_weight_udg_partial below once real data sets both (full UDG masks the
+# signal almost entirely; partial leaves a narrower but real one).
+# composite_damage_weight_udg_full = <TBD, pending validation>
+# Scale the damage component of composite_authenticity for partial-UDG-treated samples.
+# PROVISIONAL -- same status as composite_damage_weight_udg_full immediately above: left
+# commented out (unset/None) pending real validation data, do NOT uncomment with a guessed
+# number.
+# composite_damage_weight_udg_partial = <TBD, pending validation>
+
 # Per-taxon damage-likelihood scoring [experimental, off by default]. Multiplies a
 # candidate hit's score by exp(w * llr), where llr compares that specific hit's own
 # terminal C→T damage pattern against its taxon's own estimated ancient rate vs. a

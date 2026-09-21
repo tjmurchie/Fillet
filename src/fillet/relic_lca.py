@@ -2362,6 +2362,10 @@ class RelicLCAClassifier:
         self._apply_barcode_weights(hits, locus_diversity=locus_diversity, sample_id=sample_id)
         # Determine antiquity before candidate filtering so that damage-adjusted
         # bitscores can be used to widen the candidate set for ancient reads.
+        # _ancient_samples may be pre-populated for a sample before its first read
+        # even reaches this method -- see classify_groups_with_em()'s udg_treatment
+        # "full" override, which forces this branch True regardless of measured
+        # mean_damage_score.
         is_ancient = (
             self._damage_mode == "ancient"
             or (self._damage_mode == "auto" and sample_id in self._ancient_samples)
@@ -2606,8 +2610,21 @@ class RelicLCAClassifier:
         sequences: Optional[Dict[str, Any]] = None,
         em_iterations: int = 1,
         emit_unaligned: bool = False,
+        udg_treatment: str = "none",
     ) -> List[ReadAssignment]:
         """Classify reads with optional sample-level EM support refinement.
+
+        udg_treatment: "none"/"full"/"partial"/"unknown" (default "none"; "unknown" is
+        a no-op here, identical to "none" -- see
+        feature_udg_treatment_plan_2026-09-17.md decision 2). When "full", this sample
+        is unconditionally marked ancient (added to ``self._ancient_samples``) before
+        the first read is classified, bypassing the "auto" damage_mode's own
+        measured-mean_damage_score threshold below entirely -- a full-UDG sample's real
+        damage signal is chemically masked, so that auto-detector's premise ("low
+        measured damage means probably modern") is specifically false for this case.
+        No effect when ``self._damage_mode`` is explicitly "modern" (an explicit user
+        override still wins -- see the ``is_ancient`` check in ``classify_read()``,
+        which only consults ``self._ancient_samples`` under "auto").
 
         EM pass logic (1-2 iterations recommended):
         1. First-pass classification (streaming — one read at a time).
@@ -2643,6 +2660,16 @@ class RelicLCAClassifier:
         """
         pool = _normalize_sequence_pool(sequences)
         em_reclass_threshold = self._em_reclass_threshold
+
+        # UDG-full override (feature_udg_treatment_plan_2026-09-17): pre-populate
+        # _ancient_samples BEFORE any read is classified, so is_ancient in
+        # classify_read() (candidate-hit widening) AND the "auto" measured-threshold
+        # check below both already see this sample as ancient -- the latter's guard is
+        # `sample_id not in self._ancient_samples`, so having already added it here
+        # means that block is skipped entirely (never re-evaluated, never overwritten).
+        # No-op for udg_treatment in {"none", "partial", "unknown"}.
+        if udg_treatment == "full":
+            self._ancient_samples.add(sample_id)
 
         if em_iterations <= 0:
             # Pure streaming — no EM, lowest possible memory footprint.
@@ -2685,6 +2712,11 @@ class RelicLCAClassifier:
         # Compute mean damage score across first-pass assigned reads; if the sample
         # is ancient (mean_damage > threshold), mark it so the EM pass uses
         # damage-corrected pident for re-classification.
+        # udg_treatment=="full" already added sample_id to _ancient_samples above,
+        # before the first pass even ran -- this measured-threshold check is skipped
+        # entirely for such a sample (never re-evaluated, never overwritten), which is
+        # the intended bypass: a full-UDG sample's real damage signal is masked, so
+        # "measured mean_damage_score is low" is not evidence it's actually modern.
         if self._damage_mode == "auto" and sample_id not in self._ancient_samples:
             damage_vals = [a.damage_score for a in assignments if a.assigned_taxid != "0" and a.damage_computable]
             if damage_vals and (sum(damage_vals) / len(damage_vals)) > self._ancient_damage_threshold:
@@ -2977,7 +3009,13 @@ def _gini_sparse(nonzero_vals: List[float], n_total: int) -> float:
     return (2.0 * weighted) / (n_total * total) - (n_total + 1.0) / n_total
 
 
-def _composite_authenticity(row: "TaxonSummary", damage_weight: float = 1.0) -> float:
+def _composite_authenticity(
+    row: "TaxonSummary",
+    damage_weight: float = 1.0,
+    udg_treatment: str = "none",
+    udg_full_damage_weight: Optional[float] = None,
+    udg_partial_damage_weight: Optional[float] = None,
+) -> float:
     """Composite authenticity score (0-1, higher = more likely a genuine TP).
 
     Combines: posterior (LCA fit), coverage_gini (uniformity), stack_excess_score
@@ -2987,6 +3025,29 @@ def _composite_authenticity(row: "TaxonSummary", damage_weight: float = 1.0) -> 
     ``damage_weight`` scales the damage component (0.0–1.0). For short-reference
     kingdoms (fungi ITS, protist 18S) the damage signal is unreliable with <10 reads
     on a ~1 kb reference; set damage_weight≈0.3 and the freed weight shifts to breadth.
+
+    ``udg_treatment`` ("none"/"full"/"partial"/"unknown", default "none"; "unknown" is
+    handled IDENTICALLY to "none" -- deliberately zero scoring change, see
+    feature_udg_treatment_plan_2026-09-17.md decision 2). UDG (uracil-DNA glycosylase)
+    library prep chemically repairs the C->T/G->A deamination signal this function's
+    damage term is built on, for reasons unrelated to authenticity:
+    - "partial": real signal survives only at the terminal-most base, where the
+      diluted 5-position ``mean_damage_score`` average would nearly zero it out. The
+      damage term instead reads the taxon's existing peak, non-diluted
+      ``max_terminus_ct_5p``/``max_terminus_ga_3p`` fields (same ct/ga-mean
+      combination ``mean_damage_score`` itself uses, just applied to the peak rather
+      than the diluted per-read value -- reuses already-computed data, no new math).
+    - "full": signal is masked almost entirely, so a low damage_score is not evidence
+      of anything. ``damage_weight`` is further scaled by ``udg_full_damage_weight``/
+      ``udg_partial_damage_weight`` when that provisional config value has actually
+      been set (``composite_damage_weight_udg_full``/``_udg_partial`` in
+      default_config.toml -- both default to unset/None pending real SC-14/PHP-1
+      validation data; when unset this is a no-op). The scaling is MULTIPLICATIVE
+      against the incoming ``damage_weight`` (which may already carry an unrelated
+      kingdom-based down-weight, e.g. fungi/eukaryota) rather than a replacement, so a
+      taxon hit by both triggers ends up at least as conservatively weighted as either
+      alone. The freed weight shifts onto ``breadth_ok`` via the same mechanism already
+      used for the fungi/eukaryota case below.
     """
     import math
 
@@ -3002,8 +3063,12 @@ def _composite_authenticity(row: "TaxonSummary", damage_weight: float = 1.0) -> 
     # Posterior (0-1).
     post_ok = clamp(row.mean_posterior)
 
-    # Damage — aDNA authenticity marker.
-    dmg_ok = clamp(row.mean_damage_score)
+    # Damage — aDNA authenticity marker. udg_treatment=="partial": prefer the peak,
+    # non-diluted terminus fields over the diluted mean_damage_score -- see docstring.
+    if udg_treatment == "partial":
+        dmg_ok = clamp((row.max_terminus_ct_5p + row.max_terminus_ga_3p) / 2.0)
+    else:
+        dmg_ok = clamp(row.mean_damage_score)
 
     # Statistical support: saturates at ~10 000 reads.
     reads_ok = clamp(math.log10(max(row.evidence_reads, 1)) / 4.0)
@@ -3019,6 +3084,16 @@ def _composite_authenticity(row: "TaxonSummary", damage_weight: float = 1.0) -> 
     # damage raised 0.07→0.15 (strong TP discriminant, AUROC=0.60); freed weight
     # shifts to breadth which is the top discriminant.
     _dmg_w = clamp(damage_weight)
+    # UDG down-weight -- same "damage signal structurally unreliable" rationale as the
+    # fungi/eukaryota short-reference case above, reusing the identical mechanism.
+    # Multiplicative (not a replace) against the incoming damage_weight -- see
+    # docstring. No-op (byte-for-byte identical output) whenever udg_treatment is
+    # "none"/"unknown" (the default), and also a no-op for "full"/"partial" until the
+    # corresponding config value is actually set (both default to None/unset).
+    if udg_treatment == "full" and udg_full_damage_weight is not None:
+        _dmg_w *= clamp(udg_full_damage_weight)
+    elif udg_treatment == "partial" and udg_partial_damage_weight is not None:
+        _dmg_w *= clamp(udg_partial_damage_weight)
     _breadth_w = 0.29 + 0.15 * (1.0 - _dmg_w)
 
     # Weighted sum. This weighting separates TP/FP taxa with AUROC 0.71 (vs. 0.54
@@ -3236,8 +3311,18 @@ def summarize_assignments(
     organelle_index: Optional["object"] = None,
     plausibility_audit_log: Optional[List[Dict[str, Any]]] = None,
     coverage_density: Optional[Dict[str, Dict[str, float]]] = None,
+    sample_udg_treatment: Optional[Dict[str, str]] = None,
 ) -> List[TaxonSummary]:
     """Aggregate per-read assignments into per-taxon summary rows.
+
+    sample_udg_treatment: optional {sample_id: udg_treatment} mapping, same
+    per-sample-dict convention as ``sample_roles``/``fossil_taxa_by_sample`` above.
+    Values are one of "none"/"full"/"partial"/"unknown" (see
+    feature_udg_treatment_plan_2026-09-17.md); any sample_id missing from this dict,
+    or the dict itself being omitted, defaults to "none" -- zero behavior change.
+    "unknown" is treated identically to "none" here (scoring-neutral by design; it
+    only matters for reporting/GUI caveats elsewhere). Feeds
+    ``_composite_authenticity()``'s ``udg_treatment`` argument below.
 
     organelle_index: optional ``io.OrganelleRefIndex`` (auto-discovered
     alongside a shared LAST DB, same pattern as ``barcode_index``/
@@ -3285,6 +3370,7 @@ def summarize_assignments(
     ``eco_checked`` as kingdom-only.
     """
     sample_roles = sample_roles or {}
+    sample_udg_treatment = sample_udg_treatment or {}
     config = config or {}
     contaminants = contaminants or set()
     regional_taxa = regional_taxa or {}
@@ -3534,6 +3620,7 @@ def summarize_assignments(
         )
 
     summary_cfg = config.get("summary", {}) if config else {}
+    damage_cfg = config.get("damage", {}) if config else {}
     # Pre-compute kingdom for each unique taxid in rows.  Used for:
     # (1) composite_authenticity damage weight scaling per kingdom, and
     # (2) stacking/SES filter gating (filters only safe for bacteria/archaea).
@@ -3546,6 +3633,14 @@ def summarize_assignments(
     # For short-reference kingdoms (fungi/ITS, protist/18S) the damage signal is unreliable
     # with few reads on a ~1 kb reference — down-weight damage and up-weight breadth instead.
     _composite_dmg_w_fungi = float(summary_cfg.get("composite_damage_weight_fungi", 1.0))
+    # UDG down-weight config -- deliberately left unset (None) in default_config.toml
+    # pending real SC-14/PHP-1 matched-pair validation data (feature_udg_treatment_plan
+    # decision 1); a None here is a no-op inside _composite_authenticity(), NOT treated
+    # as 0.0. Do not confuse an absent/None key with a validated "no down-weight" value.
+    _udg_full_w_raw = damage_cfg.get("composite_damage_weight_udg_full")
+    _composite_dmg_w_udg_full = float(_udg_full_w_raw) if _udg_full_w_raw is not None else None
+    _udg_partial_w_raw = damage_cfg.get("composite_damage_weight_udg_partial")
+    _composite_dmg_w_udg_partial = float(_udg_partial_w_raw) if _udg_partial_w_raw is not None else None
     # enable_organelle_gap_filter: EXPERIMENTAL, default off -- multiplies
     # composite_authenticity by organelle_gap_weight (see organelle_locus.py).
     # Only affects a row when organelle_gap_flag actually fired (all 4
@@ -3581,7 +3676,18 @@ def summarize_assignments(
     for (_sid, _tid), row in rows.items():
         _kdom = _row_kingdoms.get(_tid, "unknown")
         _dmg_w = _composite_dmg_w_fungi if _kdom in _SHORT_REF_KINGDOMS else 1.0
-        row.composite_authenticity = _composite_authenticity(row, damage_weight=_dmg_w)
+        # "unknown" is deliberately treated identically to "none" here (see
+        # sample_udg_treatment docstring above) -- .get() default already covers both,
+        # since neither string matches the "full"/"partial" branches inside
+        # _composite_authenticity().
+        _udg = sample_udg_treatment.get(_sid, "none")
+        row.composite_authenticity = _composite_authenticity(
+            row,
+            damage_weight=_dmg_w,
+            udg_treatment=_udg,
+            udg_full_damage_weight=_composite_dmg_w_udg_full,
+            udg_partial_damage_weight=_composite_dmg_w_udg_partial,
+        )
         _composite_before = row.composite_authenticity
         if _enable_organelle_gap and row.organelle_gap_flag:
             row.composite_authenticity *= row.organelle_gap_weight

@@ -465,6 +465,7 @@ def _build_shared_db(
     anchor_pull_max_descendants: int = 100_000,
     organelle_cap_override: Optional[int] = None,
     organelle_diversity_n_override: Optional[int] = None,
+    barcode_per_locus_cap_override: Optional[int] = None,
     substage_cb=None,  # optional callable(label: str) to update TUI footer substage
 ) -> Dict[str, Any]:
     """Expand taxids from all samples, run kingdom-aware tiered extraction once, build shared lastdb.
@@ -739,19 +740,25 @@ def _build_shared_db(
                                 f"(override with --max-seqs-per-taxon)", flush=True,
                             )
 
-                # User-facing organelle_cap/organelle_diversity_n override (CLI:
-                # --organelle-cap/--organelle-diversity-n). None (both) = exactly today's
-                # resolution, no behavior change. Computed once and reused for BOTH
+                # User-facing organelle_cap/organelle_diversity_n/barcode_per_locus_cap
+                # override (CLI: --organelle-cap/--organelle-diversity-n/
+                # --barcode-per-locus-cap). None (all) = exactly today's resolution, no
+                # behavior change. Computed once and reused for BOTH
                 # extract_sequences_tier_sorted() calls below (fetch step) and the
                 # diversity-select step further down, so a single CLI override is applied
                 # consistently across the whole build rather than only affecting one step.
                 _ref_mode_override = None
-                if organelle_cap_override is not None or organelle_diversity_n_override is not None:
+                if (
+                    organelle_cap_override is not None
+                    or organelle_diversity_n_override is not None
+                    or barcode_per_locus_cap_override is not None
+                ):
                     _base_for_override = _REF_MODES.get(ref_mode, _REF_MODES["full"]) if ref_mode else _REF_MODES["full"]
                     _ref_mode_override = dataclasses.replace(
                         _base_for_override,
                         organelle_cap_override=organelle_cap_override,
                         organelle_diversity_n_override=organelle_diversity_n_override,
+                        barcode_per_locus_cap_override=barcode_per_locus_cap_override,
                     )
 
                 if verbose:
@@ -1323,6 +1330,7 @@ def run_pipeline(
     ref_mode: str = "full",
     organelle_cap_override: Optional[int] = None,
     organelle_diversity_n_override: Optional[int] = None,
+    barcode_per_locus_cap_override: Optional[int] = None,
     mode: str = "auto",
     em_iterations: int = 1,
     dirichlet_alpha: float = 0.0,
@@ -1892,6 +1900,13 @@ def run_pipeline(
                     dedup=dedup,
                     adapter_check=adapter_check,
                     poly_g_trim=sample_poly_g,
+                    # Per-sample dataset-onramps skip flags (tri-state None/
+                    # True/False from load_batch_metadata() -- `or False`
+                    # normalizes to the plain bool preprocess_reads() expects;
+                    # see feature_dataset_onramps_plan_2026-09-17.md).
+                    skip_adapter_trim=sample.get("skip_adapter_trim") or False,
+                    skip_merge=sample.get("skip_merge") or False,
+                    skip_dedup=sample.get("skip_dedup") or False,
                     sample_id=lib_id,
                     outdir=outdir,
                     kraken_db=kraken_db,
@@ -2007,6 +2022,7 @@ def run_pipeline(
             anchor_pull_max_descendants=anchor_pull_max_descendants,
             organelle_cap_override=organelle_cap_override,
             organelle_diversity_n_override=organelle_diversity_n_override,
+            barcode_per_locus_cap_override=barcode_per_locus_cap_override,
             substage_cb=functools.partial(_bench_substage_cb, display, tracker),
         )
 
@@ -2718,6 +2734,7 @@ def run_batch_pipeline(
     ref_mode: str = "full",
     organelle_cap_override: Optional[int] = None,
     organelle_diversity_n_override: Optional[int] = None,
+    barcode_per_locus_cap_override: Optional[int] = None,
     mode: str = "auto",
     em_iterations: int = 1,
     dirichlet_alpha: float = 0.0,
@@ -2841,6 +2858,7 @@ def run_batch_pipeline(
         ref_mode=ref_mode,
         organelle_cap_override=organelle_cap_override,
         organelle_diversity_n_override=organelle_diversity_n_override,
+        barcode_per_locus_cap_override=barcode_per_locus_cap_override,
         mode=mode,
         em_iterations=em_iterations,
         dirichlet_alpha=dirichlet_alpha,

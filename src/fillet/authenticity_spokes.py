@@ -113,7 +113,9 @@ def relic_score_from_metrics(m: dict) -> float:
     return max(0.0, min(1.0, comp / 0.6))
 
 
-def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[float]:
+def metrics_to_values(
+    m: dict, terminus_ct: Optional[float] = None, udg_treatment: str = "none"
+) -> List[float]:
     """Convert a node metrics dict (TaxonSummary field names, e.g. from
     dataclasses.asdict() or a metrics_json blob) to 7 normalised [0, 1] spoke
     values, in SPOKE_NAMES order.
@@ -123,6 +125,23 @@ def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[floa
     peak terminal rate (max_terminus_ct_5p/max_terminus_ga_3p) if present,
     else falls back to the older 5-position-average fields, else
     mean_damage_score.
+
+    udg_treatment: "none"/"full"/"partial"/"unknown" (default "none"; "unknown" is a
+    no-op here, identical to "none" -- see feature_udg_treatment_plan_2026-09-17.md
+    decision 2). When "full", the Damage spoke value is replaced with ``float("nan")``
+    instead of whatever the real (near-zero, chemically-masked) damage rate happens to
+    compute to -- a full-UDG sample's low damage number looks visually identical to a
+    modern contaminant otherwise, which is misleading. NaN (not None) is used
+    deliberately: this function's contract is a plain ``List[float]`` and NaN is a
+    valid float, so callers doing arithmetic on the returned list don't get a
+    TypeError merely from passing udg_treatment through; a caller that wants to render
+    this spoke as a neutral "N/A" state (rather than the worst/red zone -- NaN
+    comparisons are always False, so ``zone_for(float('nan'))`` currently falls
+    through to "red") must check ``math.isnan()`` BEFORE calling ``zone_for()``/
+    plotting it -- not handled inside this module; see spider_widget.py/
+    damage_panel.py. "partial" intentionally does NOT get this treatment (a real,
+    if narrow, signal survives) -- it already benefits from the existing
+    peak-terminus-field preference below with no further change needed.
     """
     m = m or {}
     rank = m.get("rank")
@@ -182,6 +201,13 @@ def metrics_to_values(m: dict, terminus_ct: Optional[float] = None) -> List[floa
         v_dmg = max(0.0, min(1.0, peak_avg / 0.10))
     else:
         v_dmg = min(dmg / 0.05, 1.0)
+    if udg_treatment == "full":
+        # Overrides whatever was just computed above, unconditionally -- deliberately
+        # not data-dependent (metadata-driven only, per plan decision 3): even a taxon
+        # whose stored fields happen to show nonzero peak damage still gets the
+        # sentinel, because for a full-UDG library any such reading is not
+        # trustworthy evidence either way. See docstring for why NaN, not None.
+        v_dmg = float("nan")
 
     # Coverage: see module docstring.
     v_breadth   = max(0.0, min(1.0, breadth))

@@ -4011,6 +4011,136 @@ class TestRunPipelineTrackDroppedReadsForwardedToScreening:
         assert captured.get("taxid_file") == str(tmp_path / "taxids.txt")
 
 
+class TestRunPipelineSkipFlagsForwardedToScreening:
+    """Dataset-onramps feature (feature_dataset_onramps_plan_2026-09-17.md):
+    a sample's skip_adapter_trim/skip_merge/skip_dedup metadata columns
+    (tri-state None/True/False from load_batch_metadata()) must reach Phase
+    1's run_screening_phase() call, normalized to plain bool via `or False`
+    -- mirrors the track_dropped_reads forwarding fix above at the same
+    call site."""
+
+    def test_skip_flags_forwarded_when_true(self, tmp_path):
+        import fillet.batch as batch_mod
+
+        captured = {}
+
+        def fake_screen(**kwargs):
+            captured.update(kwargs)
+            return {"query": str(tmp_path / "q.fasta"), "raw_taxids": {"9606"},
+                    "preprocess_stats": {}, "screener_unclassified_fraction": None}
+
+        def fake_classify(**kwargs):
+            return {"library_id": kwargs.get("sample_id")}
+
+        sample = {
+            "library_id": "lib1",
+            "r1_path": str(tmp_path / "r1.fastq.gz"),
+            "skip_adapter_trim": True,
+            "skip_merge": True,
+            "skip_dedup": True,
+        }
+
+        with patch.object(batch_mod, "run_screening_phase", fake_screen), \
+             patch.object(batch_mod, "run_metagenome_pipeline", fake_classify), \
+             patch.object(batch_mod, "_build_shared_db", return_value={"shared_db_prefix": str(tmp_path / "db")}):
+            try:
+                batch_mod.run_pipeline(
+                    [sample],
+                    outdir=str(tmp_path / "out"),
+                    nodes_path=str(tmp_path / "nodes.dmp"),
+                    blast_db_dir=str(tmp_path / "blastdb"),
+                    use_shared_db=True,
+                    verbose=False,
+                )
+            except Exception:
+                pass  # only care that Phase 1's screening call got the kwargs
+
+        assert captured.get("skip_adapter_trim") is True
+        assert captured.get("skip_merge") is True
+        assert captured.get("skip_dedup") is True
+
+    def test_skip_flags_default_false_when_columns_absent(self, tmp_path):
+        """Critical backward-compat case: a sample dict/metadata file with
+        NONE of the 3 skip_* columns at all must forward plain False for
+        each -- byte-for-byte the same run_screening_phase() call as before
+        this feature existed."""
+        import fillet.batch as batch_mod
+
+        captured = {}
+
+        def fake_screen(**kwargs):
+            captured.update(kwargs)
+            return {"query": str(tmp_path / "q.fasta"), "raw_taxids": {"9606"},
+                    "preprocess_stats": {}, "screener_unclassified_fraction": None}
+
+        def fake_classify(**kwargs):
+            return {"library_id": kwargs.get("sample_id")}
+
+        sample = {"library_id": "lib1", "r1_path": str(tmp_path / "r1.fastq.gz")}
+
+        with patch.object(batch_mod, "run_screening_phase", fake_screen), \
+             patch.object(batch_mod, "run_metagenome_pipeline", fake_classify), \
+             patch.object(batch_mod, "_build_shared_db", return_value={"shared_db_prefix": str(tmp_path / "db")}):
+            try:
+                batch_mod.run_pipeline(
+                    [sample],
+                    outdir=str(tmp_path / "out"),
+                    nodes_path=str(tmp_path / "nodes.dmp"),
+                    blast_db_dir=str(tmp_path / "blastdb"),
+                    use_shared_db=True,
+                    verbose=False,
+                )
+            except Exception:
+                pass
+
+        assert captured.get("skip_adapter_trim") is False
+        assert captured.get("skip_merge") is False
+        assert captured.get("skip_dedup") is False
+
+    def test_skip_flags_tristate_none_normalizes_to_false(self, tmp_path):
+        """load_batch_metadata() returns skip_* as tri-state None for a
+        blank cell (column present, value empty) -- must still normalize to
+        False, not leak None through to run_screening_phase()."""
+        import fillet.batch as batch_mod
+
+        captured = {}
+
+        def fake_screen(**kwargs):
+            captured.update(kwargs)
+            return {"query": str(tmp_path / "q.fasta"), "raw_taxids": {"9606"},
+                    "preprocess_stats": {}, "screener_unclassified_fraction": None}
+
+        def fake_classify(**kwargs):
+            return {"library_id": kwargs.get("sample_id")}
+
+        sample = {
+            "library_id": "lib1",
+            "r1_path": str(tmp_path / "r1.fastq.gz"),
+            "skip_adapter_trim": None,
+            "skip_merge": None,
+            "skip_dedup": None,
+        }
+
+        with patch.object(batch_mod, "run_screening_phase", fake_screen), \
+             patch.object(batch_mod, "run_metagenome_pipeline", fake_classify), \
+             patch.object(batch_mod, "_build_shared_db", return_value={"shared_db_prefix": str(tmp_path / "db")}):
+            try:
+                batch_mod.run_pipeline(
+                    [sample],
+                    outdir=str(tmp_path / "out"),
+                    nodes_path=str(tmp_path / "nodes.dmp"),
+                    blast_db_dir=str(tmp_path / "blastdb"),
+                    use_shared_db=True,
+                    verbose=False,
+                )
+            except Exception:
+                pass
+
+        assert captured.get("skip_adapter_trim") is False
+        assert captured.get("skip_merge") is False
+        assert captured.get("skip_dedup") is False
+
+
 class TestRunPipelineNoResumeStillScreensPreviouslyCompleteSamples:
     """Independent-audit finding (2026-07-15, pre-existing since 2026-06-19):
     Phase 1's own "already complete" skip check (`if cur_status == "complete":

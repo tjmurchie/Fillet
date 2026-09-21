@@ -192,6 +192,39 @@ All notable changes to Fillet are documented here.
   the convention already used in the offline comparison figures — a second, non-colour-dependent
   channel for categories otherwise easy to mistake for a similarly-shaded neighbour.
 
+- **UDG-treatment-aware authenticity scoring.** New `udg_treatment` batch-metadata column
+  (`none`/`full`/`partial`/`unknown`, default `unknown`, a true no-op for every existing dataset
+  that doesn't set it) lets a library declare its uracil-DNA-glycosylase library-prep treatment so
+  damage-based authenticity scoring can account for it correctly. `full`-UDG libraries (damage
+  repaired at read termini) bypass `damage_mode` auto-detection and report the Damage spoke as
+  `NaN` rather than a misleadingly-low score (GUI spoke-rendering for the NaN case deliberately
+  deferred, not yet wired up); `partial`-UDG libraries prefer whichever damage-peak field remains
+  informative after partial repair, and the composite-authenticity score's weights are
+  redistributed accordingly for both `full` and `partial`. 10 new tests in `test_relic_lca.py`.
+
+- **Dataset on-ramps: per-library skip flags for adapter-trim/merge/dedup.** Three independent
+  tri-state batch-metadata flags — `skip_adapter_trim`, `skip_merge`, `skip_dedup` — let a batch
+  row start further along the preprocessing pipeline for data that's already been
+  trimmed/merged/deduplicated upstream (e.g. published datasets distributed post-processing),
+  instead of requiring a workaround. All three default to `False` (existing behavior unchanged
+  unless explicitly opted in). When both `skip_adapter_trim` and `skip_merge` are set,
+  preprocessing short-circuits straight to the merged-read step rather than invoking
+  fastp/AdapterRemoval2 needlessly. A guardrail warns when a BAM input is combined with an
+  explicit `False` skip flag, since BAM inputs are typically already processed. 33 new tests
+  across `test_batch.py`, `test_metagenome.py`, `test_preprocessing.py`.
+
+- **`--barcode-per-locus-cap` CLI override for plant/fungi reference-DB building**, mirroring the
+  existing `--organelle-cap`/`--organelle-diversity-n` pattern (`builddb.py`, `cli.py`). Opt-in
+  only — defaults to unset/off for both the base `barcode_per_locus_cap` setting and its CLI
+  override, with no code path that enables it implicitly. Built to test whether capping reference
+  redundancy per DNA barcode/locus (matK, rbcL, trnL, ITS, etc.) would reduce plant false-positive
+  rates; a real production-scale WEurope validation run subsequently showed enabling it at
+  `cap=1` causes a net +10.86% region-wide plant false-positive regression despite helping one
+  flagship taxon in isolation — **left off by default on the strength of that result**, the flag
+  itself kept as opt-in infrastructure in case a gentler cap value is validated later. 30 new
+  tests across `test_builddb.py`/`test_cli.py` (`TestBarcodePerLocusCapOverride*`,
+  `TestSelectAccessionsByTierPerLocusBarcode`, `TestKrakenScreeningRefMode`).
+
 ### Changed
 
 - **Sim-mode tree color palette re-derived from scratch** (via OKLab/CVD/contrast validation
@@ -306,6 +339,13 @@ All notable changes to Fillet are documented here.
   simplified version of `fig5_simulated_read_fate.png` (external classifiers unchanged, only the
   current Fillet Phase 14 final-gated variant kept) added below the table as
   `docs/assets/simulated_read_fate_phase14.png`.
+
+- **Documented why plant-mitochondrial references stay included by default**
+  (`include_plant_mito=True`, unchanged) in `builddb.py`, `cli.py`, `FILLET_MANUAL.md`, and
+  `README.md`. Real read-level investigation confirmed the mechanism: a competing plant-mito LCA
+  hit keeps ambiguous chloroplast-origin reads pinned at a safe, higher taxonomic rank; excluding
+  plant-mito removes that competing hit and measurably increases plant false positives. Not a
+  behavior change — this codifies and explains a default that was already correct.
 
 ## [0.10.5] — 2026-08-19
 

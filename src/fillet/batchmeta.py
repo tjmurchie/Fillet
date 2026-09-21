@@ -26,6 +26,10 @@ Schema (column names are case-insensitive):
     control_type       — field_negative | lab_negative_extraction |
                          lab_negative_library | lab_negative_indexing |
                          lab_negative_pcr | field_positive | lab_positive
+    udg_treatment      — none | full | partial | unknown (default "none");
+                         UDG (uracil-DNA glycosylase) library prep treatment.
+                         "unknown" is treated identically to "none" for scoring
+                         purposes (conservative default, no signal assumed).
 
   Grouping / metadata:
     batch_id           — sequencing batch identifier
@@ -60,10 +64,25 @@ Schema (column names are case-insensitive):
 
   Pipeline control:
     include            — TRUE | FALSE (FALSE rows are skipped; default TRUE)
+    skip_adapter_trim  — TRUE | FALSE (default FALSE if blank/absent); skip
+                         fastp/AdapterRemoval2 adapter-trimming for this
+                         FASTQ sample (e.g. already adapter-trimmed
+                         externally). No effect for bam_path rows -- BAM
+                         input never runs fastp/AdapterRemoval2 regardless
+                         of any of these 3 flags.
+    skip_merge         — TRUE | FALSE (default FALSE); skip PE read merging
+                         (fastp --merge / AdapterRemoval2 --collapse) --
+                         reads stay as unmerged R1/R2 pairs. No effect for
+                         bam_path rows.
+    skip_dedup         — TRUE | FALSE (default FALSE); skip the separate
+                         duplicate-read removal step. Independently
+                         togglable from the other two. No effect for
+                         bam_path rows.
 """
 from __future__ import annotations
 
 import csv
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 
@@ -145,6 +164,44 @@ def _normalise_bool(val: str) -> bool:
     return str(val).strip().lower() in ("true", "yes", "1", "t", "y")
 
 
+# Recognized TRUE/FALSE-ish tokens for the skip_adapter_trim/skip_merge/
+# skip_dedup columns. Same truthy vocabulary as _normalise_bool's; an
+# explicit falsy set is added (rather than reusing _normalise_bool's
+# "anything else is False" leniency) because these 3 columns need to tell
+# "explicitly FALSE" apart from "absent/blank" -- see _parse_skip_flag().
+_SKIP_FLAG_TRUE_TOKENS = frozenset({"true", "yes", "1", "t", "y"})
+_SKIP_FLAG_FALSE_TOKENS = frozenset({"false", "no", "0", "f", "n"})
+_SKIP_FLAG_COLUMNS = ("skip_adapter_trim", "skip_merge", "skip_dedup")
+
+
+def _parse_skip_flag(raw: str) -> Any:
+    """Tri-state parse for skip_adapter_trim/skip_merge/skip_dedup.
+
+    Returns:
+      - None  if raw is blank (column absent from the sheet, or present but
+        empty) -- behaves as False everywhere it's consumed downstream.
+      - True/False for a recognized TRUE/FALSE-ish token.
+      - the original raw string, unchanged, for anything else (garbage) --
+        lets validate_batch_metadata() raise a clear error instead of
+        silently (and wrongly) defaulting it to False.
+
+    None vs. False is a real, load-bearing distinction (not just an
+    implementation detail): validate_batch_metadata()'s BAM guardrail warns
+    only when a flag is explicitly FALSE in the source file, never when
+    it's simply absent -- collapsing both to plain False at parse time
+    (the way is_control/include do) would make that impossible.
+    """
+    v = str(raw).strip()
+    if not v:
+        return None
+    lv = v.lower()
+    if lv in _SKIP_FLAG_TRUE_TOKENS:
+        return True
+    if lv in _SKIP_FLAG_FALSE_TOKENS:
+        return False
+    return raw
+
+
 def _normalise_col(name: str) -> str:
     return name.strip().lower().replace(" ", "_").replace("-", "_")
 
@@ -203,6 +260,12 @@ _VALID_SAMPLE_TYPES = frozenset({
     # Specific sample material types (treated as 'sample' for pipeline purposes)
     "coprolite", "sediment", "peat", "dental_calculus", "bone", "permafrost",
 })
+
+# UDG (uracil-DNA glycosylase) library-prep treatment. "unknown" is deliberately
+# scored identically to "none" -- not recorded is not the same as "confirmed no
+# treatment", but this project's default posture is to never silently relax
+# damage-based authentication rigor just because treatment wasn't recorded.
+_VALID_UDG_TREATMENTS = frozenset({"none", "full", "partial", "unknown"})
 
 
 def _infer_sample_type(is_control: str, control_type: str) -> str:
@@ -270,6 +333,7 @@ def load_batch_metadata(path: str | Path) -> List[Dict[str, Any]]:
             "material_type": row.get("material_type", "").strip().lower() or "other",
             "is_control": _normalise_bool(row.get("is_control", "FALSE")),
             "control_type": row.get("control_type", "").strip().lower() or None,
+            "udg_treatment": row.get("udg_treatment", "").strip().lower() or "none",
 
             # Metadata. age_bp/country also accept the site_country/age_years_bp
             # spelling -- a real, established alternate convention (every sheet
@@ -316,6 +380,18 @@ def load_batch_metadata(path: str | Path) -> List[Dict[str, Any]]:
                 _normalise_bool(row["skip_build_db"])
                 if row.get("skip_build_db", "").strip() else None
             ),
+
+            # Per-step Stage-0 preprocessing skip flags (dataset on-ramps
+            # feature) -- each independently togglable, tri-state parsed
+            # (None=absent/blank, True/False=explicit) via _parse_skip_flag()
+            # rather than plain-bool _normalise_bool() so validate_batch_
+            # metadata() can tell "absent" apart from "explicitly FALSE"
+            # (needed for its bam_path guardrail) and flag genuine garbage
+            # values instead of silently treating them as False. A row with
+            # none of these behaves exactly as before this feature.
+            "skip_adapter_trim": _parse_skip_flag(row.get("skip_adapter_trim", "")),
+            "skip_merge": _parse_skip_flag(row.get("skip_merge", "")),
+            "skip_dedup": _parse_skip_flag(row.get("skip_dedup", "")),
         }
 
         # Derive material_category if not explicit
@@ -374,6 +450,48 @@ def validate_batch_metadata(samples: List[Dict[str, Any]]) -> List[str]:
                 f"(valid: {', '.join(sorted(_VALID_SAMPLE_TYPES))})"
             )
 
+        # udg_treatment must be a known value if explicit (case-insensitive)
+        ut_raw = s.get("udg_treatment", "none")
+        ut = str(ut_raw).strip().lower() if ut_raw else "none"
+        if ut and ut not in _VALID_UDG_TREATMENTS:
+            errors.append(
+                f"{lid}: unknown udg_treatment '{ut_raw}' "
+                f"(valid: {', '.join(sorted(_VALID_UDG_TREATMENTS))})"
+            )
+
+        # skip_adapter_trim/skip_merge/skip_dedup: must coerce to a real
+        # bool (or be absent/None) -- a garbage value from _parse_skip_flag()
+        # comes through unchanged as the original raw string, not silently
+        # defaulted to False, so it's caught here with a clear message.
+        _explicit_false_flags = []
+        for _col in _SKIP_FLAG_COLUMNS:
+            _v = s.get(_col)
+            if _v is None:
+                continue
+            if not isinstance(_v, bool):
+                errors.append(
+                    f"{lid}: {_col} must be TRUE/FALSE (got {_v!r})"
+                )
+                continue
+            if _v is False:
+                _explicit_false_flags.append(_col)
+
+        # BAM guardrail: BAM input never runs fastp/AdapterRemoval2 (see
+        # preprocess_reads()), so these 3 flags structurally have no effect
+        # for a bam_path row. An explicit FALSE (present in the source file
+        # with a real FALSE value, not merely absent) suggests the user
+        # believes setting it to FALSE will force re-trimming, which it
+        # can't -- worth a warning, not a hard error (absent/blank flags on
+        # a BAM row are the normal, expected case and must NOT warn).
+        if s.get("bam_path") and _explicit_false_flags:
+            warnings.warn(
+                f"{lid}: bam_path is set but {', '.join(_explicit_false_flags)} "
+                f"{'is' if len(_explicit_false_flags) == 1 else 'are'} explicitly "
+                f"FALSE -- BAM input never runs fastp/AdapterRemoval2 regardless "
+                f"of these flags; they have no effect for bam_path rows.",
+                stacklevel=2,
+            )
+
     # merged_sample: no library can appear in two different groups (impossible
     # since it's a single column per row, but validate for cross-library consistency)
     merged_groups: Dict[str, str] = {}  # lib_id → merged_sample name
@@ -419,6 +537,7 @@ _TEMPLATE_DESCRIPTIONS: Dict[str, str] = {
     "material_category": "discrete | mixed | environmental (auto-derived if blank)",
     "is_control":        "TRUE if this is a control library",
     "control_type":      "field_negative | lab_negative_extraction | lab_positive …",
+    "udg_treatment":     "none | full | partial | unknown — UDG library-prep treatment (default none)",
     "sample_type":       "sample | coprolite | sediment | peat | dental_calculus | bone | permafrost | extraction_blank | library_blank | field_blank | positive_ctrl (auto-derived if blank)",
     "merged_sample":     "Name of the merged group this library belongs to (blank = not merged)",
     "age_BP":            "Estimated age in years before present",
@@ -434,6 +553,9 @@ _TEMPLATE_DESCRIPTIONS: Dict[str, str] = {
     "eco_precision":     "precise | site | local | region — how well is lat/lon known? (default site)",
     "eco_radius_km":     "Exact search radius in km, overrides eco_precision if set",
     "eco_taxa":          "Comma-separated taxa groups for ecological plausibility (default animals,plants)",
+    "skip_adapter_trim": "TRUE/FALSE — skip fastp/AdapterRemoval2 adapter-trimming (already-trimmed FASTQ); no effect for BAM input (default FALSE)",
+    "skip_merge":        "TRUE/FALSE — skip PE read merging (already-merged FASTQ); no effect for BAM input (default FALSE)",
+    "skip_dedup":        "TRUE/FALSE — skip duplicate-read removal (already-deduped FASTQ); no effect for BAM input (default FALSE)",
     "include":           "TRUE/FALSE — FALSE rows are skipped by the pipeline",
 }
 
@@ -442,11 +564,11 @@ _TEMPLATE_HEADERS = [
     "platform", "sequencing_type", "library_type",
     "r1_path", "r2_path",
     "sample_age_type", "material_type", "material_category",
-    "is_control", "control_type", "sample_type", "merged_sample",
+    "is_control", "control_type", "udg_treatment", "sample_type", "merged_sample",
     "age_BP", "age_uncertainty", "site_name", "context",
     "latitude", "longitude", "country", "region",
     "eco_precision", "eco_radius_km", "eco_taxa",
-    "group", "notes", "include",
+    "group", "notes", "skip_adapter_trim", "skip_merge", "skip_dedup", "include",
 ]
 
 _TEMPLATE_EXAMPLE: Dict[str, str] = {
@@ -463,6 +585,7 @@ _TEMPLATE_EXAMPLE: Dict[str, str] = {
     "material_category": "environmental",
     "is_control": "FALSE",
     "control_type": "",
+    "udg_treatment": "none",
     "sample_type": "sample",
     "merged_sample": "",
     "age_BP": "15000",
@@ -478,6 +601,9 @@ _TEMPLATE_EXAMPLE: Dict[str, str] = {
     "eco_taxa": "animals,plants",
     "group": "Pleistocene",
     "notes": "Example row — delete before use",
+    "skip_adapter_trim": "FALSE",
+    "skip_merge": "FALSE",
+    "skip_dedup": "FALSE",
     "include": "TRUE",
 }
 

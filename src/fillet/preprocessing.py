@@ -363,7 +363,9 @@ def run_fastp(
     log_path: Optional[str | Path] = None,
     binary: str = "fastp",
     failed_out: Optional[str | Path] = None,
-) -> Tuple[Path, Optional[Path], Optional[Path]]:
+    skip_adapter_trim: bool = False,
+    skip_merge: bool = False,
+) -> Tuple[Optional[Path], Optional[Path], Optional[Path]]:
     """Run fastp with PE merging (if r2 given).
 
     Returns (merged_fq, unmerged_r1, unmerged_r2).  For PE input, reads that
@@ -380,32 +382,47 @@ def run_fastp(
         (matching prior behavior exactly) and is omitted entirely for SE
         input when not given (also matching prior behavior) -- this is a
         pure wiring change, not a new default.
+    skip_adapter_trim : pass fastp's own --disable_adapter_trimming instead
+        of --adapter_sequence(_r2) -- for input already adapter-trimmed by an
+        external pipeline (dataset-onramps plan). Quality trimming/merging is
+        unaffected.
+    skip_merge : for PE input, omit --merge/--merged_out entirely -- reads
+        are written only via --out1/--out2 (i.e. ALL reads become "unmerged"
+        R1/R2 pairs, not just non-overlapping ones). merged_fq is returned as
+        None in this case (there is no merged bucket at all). No effect for
+        SE input, which never merges.
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    merged_fq = outdir / f"{prefix}.merged.fastq.gz"
+    merged_fq: Optional[Path] = outdir / f"{prefix}.merged.fastq.gz"
     json_out = outdir / f"{prefix}.fastp.json"
     html_out = outdir / f"{prefix}.fastp.html"
 
     cmd = [
         binary,
         "--in1", str(r1),
-        "--adapter_sequence", _ADAPTER1,
         "--length_required", str(min_length),
         "--thread", str(threads),
         "--json", str(json_out),
         "--html", str(html_out),
         "--disable_quality_filtering",   # length filter is primary; quality is handled by aDNA train file
     ]
+    if skip_adapter_trim:
+        cmd.append("--disable_adapter_trimming")
+    else:
+        cmd += ["--adapter_sequence", _ADAPTER1]
 
     if r2:
         unmerged_r1 = outdir / f"{prefix}.unmerged_r1.fastq.gz"
         unmerged_r2 = outdir / f"{prefix}.unmerged_r2.fastq.gz"
+        cmd += ["--in2", str(r2)]
+        if not skip_adapter_trim:
+            cmd += ["--adapter_sequence_r2", _ADAPTER2]
+        if skip_merge:
+            merged_fq = None   # no merge attempted -- everything is unmerged R1/R2
+        else:
+            cmd += ["--merge", "--merged_out", str(merged_fq)]
         cmd += [
-            "--in2", str(r2),
-            "--adapter_sequence_r2", _ADAPTER2,
-            "--merge",
-            "--merged_out", str(merged_fq),
             "--out1", str(unmerged_r1),
             "--out2", str(unmerged_r2),
             "--failed_out", str(failed_out) if failed_out else "/dev/null",
@@ -469,12 +486,23 @@ def run_adapterremoval(
     threads: int = 16,
     log_path: Optional[str | Path] = None,
     binary: str = "AdapterRemoval",
-) -> Tuple[Path, Optional[Path], Optional[Path]]:
+    skip_adapter_trim: bool = False,
+    skip_merge: bool = False,
+) -> Tuple[Optional[Path], Optional[Path], Optional[Path]]:
     """Run AdapterRemoval2 with aDNA paired-end collapse settings.
 
     Returns (merged_fq, pair1_fq, pair2_fq).  For PE input, non-overlapping
     pairs are returned as pair1_fq / pair2_fq so callers can include them.
     For SE input, the last two elements are None.
+
+    skip_adapter_trim : omit --adapter1/--adapter2 entirely (quality
+        trimming/collapsing still run) -- for input already adapter-trimmed
+        by an external pipeline (dataset-onramps plan).
+    skip_merge : omit --collapse for PE input -- AdapterRemoval2 then never
+        attempts to overlap-merge pairs; its normal --pair1/--pair2 truncated
+        output holds ALL trimmed reads (not just non-overlapping ones), and
+        no .collapsed*.gz files are produced. merged_fq is returned as None
+        in this case. No effect for SE input, which never collapses.
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -484,18 +512,19 @@ def run_adapterremoval(
         binary,
         "--file1", str(r1),
         "--basename", str(base),
-        "--adapter1", _ADAPTER1,
         "--gzip",
         "--minlength", str(min_length),
         "--trimqualities",
         "--threads", str(threads),
     ]
+    if not skip_adapter_trim:
+        cmd += ["--adapter1", _ADAPTER1]
     if r2:
-        cmd += [
-            "--file2", str(r2),
-            "--adapter2", _ADAPTER2,
-            "--collapse",          # merge overlapping PE reads
-        ]
+        cmd += ["--file2", str(r2)]
+        if not skip_adapter_trim:
+            cmd += ["--adapter2", _ADAPTER2]
+        if not skip_merge:
+            cmd += ["--collapse"]          # merge overlapping PE reads
 
     if log_path:
         with open(log_path, "a", encoding="utf-8") as log:
@@ -506,6 +535,12 @@ def run_adapterremoval(
         subprocess.check_call(cmd)
 
     if r2:
+        pair1 = outdir / f"{prefix}.pair1.truncated.gz"
+        pair2 = outdir / f"{prefix}.pair2.truncated.gz"
+        if skip_merge:
+            # No --collapse was requested -- there is no collapsed/merged
+            # bucket at all; pair1/pair2 truncated hold ALL trimmed reads.
+            return None, pair1 if pair1.exists() else None, pair2 if pair2.exists() else None
         # AdapterRemoval2 names: {basename}.collapsed.gz + {basename}.collapsed.truncated.gz
         # Combine both into one merged file
         merged_fq = outdir / f"{prefix}.merged.fastq.gz"
@@ -516,8 +551,6 @@ def run_adapterremoval(
                     with gzip.open(p, "rb") as src:
                         shutil.copyfileobj(src, out)
         # Non-overlapping pairs
-        pair1 = outdir / f"{prefix}.pair1.truncated.gz"
-        pair2 = outdir / f"{prefix}.pair2.truncated.gz"
         return merged_fq, pair1 if pair1.exists() else None, pair2 if pair2.exists() else None
     else:
         return outdir / f"{prefix}.truncated.gz", None, None
@@ -540,6 +573,9 @@ def preprocess_reads(
     log_path: Optional[str | Path] = None,
     track_dropped_reads: bool = False,
     track_read_fate: bool = False,
+    skip_adapter_trim: bool = False,
+    skip_merge: bool = False,
+    skip_dedup: bool = False,
 ) -> Tuple[Path, dict]:
     """Full preprocessing pipeline: raw input → clean FASTA for Fillet.
 
@@ -559,11 +595,39 @@ def preprocess_reads(
         mismatches), dedup_fasta's widened dropped TSV (duplicate_of +
         sequence), and a per-read origin TSV recording which source file
         (merged/R1/R2/singleton) each read in the final FASTA came from.
+    skip_adapter_trim : per-sample dataset-onramps flag (batch_metadata.tsv
+        column of the same name) -- the FASTQ is already adapter-trimmed by
+        an external pipeline. Passes fastp's --disable_adapter_trimming, or
+        omits AdapterRemoval2's --adapter1/--adapter2. No effect for BAM
+        input (bam is never re-trimmed regardless of this flag). Default
+        False is byte-for-byte identical to pre-existing behavior.
+    skip_merge : per-sample dataset-onramps flag -- the FASTQ's PE reads are
+        already merged/collapsed externally (or the caller wants them kept
+        as unmerged pairs). Omits fastp's --merge/--merged_out or
+        AdapterRemoval2's --collapse; all reads are then handled through the
+        same "unmerged pairs kept" bucket this funnel already has for
+        non-overlapping reads. No effect for BAM input or single-end FASTQ
+        (neither ever merges). Default False is byte-for-byte identical to
+        pre-existing behavior.
+    skip_dedup : per-sample dataset-onramps flag -- the FASTA is already
+        deduplicated externally. Skips the dedup_fasta() call (combines with
+        the pre-existing `dedup` toggle: the step runs only if `dedup=True`
+        AND `skip_dedup=False`). filter_adapters_fasta() (adapter-remnant
+        safety net) always still runs regardless of any of these 3 flags.
+        Default False is byte-for-byte identical to pre-existing behavior.
+
+    When both skip_adapter_trim and skip_merge are True for FASTQ (non-BAM)
+    input, fastp/AdapterRemoval2 are not invoked at all -- the FASTQ(s) are
+    converted straight to FASTA, the same treatment BAM input already gets
+    (avoids a wasteful no-op subprocess call for fully pre-processed input).
 
     Returns
     -------
     (fasta_path, stats_dict)  where stats_dict has keys:
-        raw_reads, after_trim, after_adapter_check, after_dedup
+        raw_reads, after_trim, after_adapter_check, after_dedup, and
+        (only when the corresponding flag is True) adapter_trim_skipped,
+        merge_skipped, dedup_skipped -- so a skipped stage's unchanged count
+        is never mistaken for evidence that real processing happened.
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -587,8 +651,39 @@ def preprocess_reads(
         stats["after_trim"] = n
         work_fasta = raw_fasta
 
+    elif r1 is not None and skip_adapter_trim and skip_merge:
+        # Path 2a: fully pre-processed FASTQ (dataset-onramps plan) -- both
+        # adapter-trim and merge are already done externally, so fastp/
+        # AdapterRemoval2 would be a wasteful no-op subprocess call. Convert
+        # straight to FASTA, the same treatment BAM input already gets above.
+        trimmed_fasta = outdir / f"{prefix}.trimmed.fasta"
+        if r2 is not None:
+            n_r1 = fastq_to_fasta(
+                r1, trimmed_fasta, min_length=min_length, mate_suffix="/1",
+                origin_path=origin_path, origin_mate="R1",
+            )
+            n_r2 = fastq_to_fasta(
+                r2, trimmed_fasta, min_length=min_length, append=True,
+                mate_suffix="/2",
+                origin_path=origin_path, origin_mate="R2",
+            )
+            n_total = n_r1 + n_r2
+            stats["merged_reads"] = 0
+            stats["unmerged_reads"] = n_total
+        else:
+            n_total = fastq_to_fasta(
+                r1, trimmed_fasta, min_length=min_length,
+                origin_path=origin_path, origin_mate="merged",
+            )
+            stats["merged_reads"] = n_total
+        stats["raw_reads"] = n_total
+        stats["after_trim"] = n_total
+        stats["adapter_trim_skipped"] = True
+        stats["merge_skipped"] = True
+        work_fasta = trimmed_fasta
+
     elif r1 is not None:
-        # Path 2: FASTQ → trim/merge → FASTQ → FASTA
+        # Path 2b: FASTQ → trim/merge → FASTQ → FASTA
         binary, tool_name = find_preprocessor(tool)
 
         fastp_stats: dict = {}
@@ -601,6 +696,8 @@ def preprocess_reads(
                 poly_g_trim=poly_g_trim,
                 log_path=log_path, binary=binary,
                 failed_out=failed_out,
+                skip_adapter_trim=skip_adapter_trim,
+                skip_merge=skip_merge,
             )
             # fastp's JSON carries the pre-trim counts the file-based counting can't see.
             fastp_stats = _parse_fastp_stats(outdir / f"{prefix}.fastp.json")
@@ -612,6 +709,8 @@ def preprocess_reads(
                 r1=r1, r2=r2, outdir=outdir, prefix=prefix,
                 min_length=min_length, threads=threads,
                 log_path=log_path, binary=binary,
+                skip_adapter_trim=skip_adapter_trim,
+                skip_merge=skip_merge,
             )
             # AdapterRemoval2 always writes these two alongside collapsed/
             # pair1/pair2 -- record their paths (free, already on disk;
@@ -625,10 +724,17 @@ def preprocess_reads(
                 singleton_fq = None
 
         trimmed_fasta = outdir / f"{prefix}.trimmed.fasta"
-        n_trimmed = fastq_to_fasta(
-            merged_fq, trimmed_fasta, min_length=min_length,
-            origin_path=origin_path, origin_mate="merged",
-        )
+        n_trimmed = 0
+        if merged_fq is not None:
+            n_trimmed = fastq_to_fasta(
+                merged_fq, trimmed_fasta, min_length=min_length,
+                origin_path=origin_path, origin_mate="merged",
+            )
+        else:
+            # skip_merge=True -- no merged bucket was ever produced. Ensure
+            # trimmed_fasta exists even in the (unusual) case that the
+            # unmerged/singleton loops below also write nothing.
+            trimmed_fasta.touch()
 
         # Append non-overlapping reads — they still carry taxonomic signal.
         # mate_suffix disambiguates R1 from R2 in the shared FASTA -- real
@@ -668,6 +774,10 @@ def preprocess_reads(
             stats["unmerged_reads"] = n_unmerged
         if n_singleton:
             stats["singleton_reads"] = n_singleton
+        if skip_adapter_trim:
+            stats["adapter_trim_skipped"] = True
+        if skip_merge:
+            stats["merge_skipped"] = True
         work_fasta = trimmed_fasta
 
     else:
@@ -686,8 +796,11 @@ def preprocess_reads(
     else:
         stats["after_adapter_check"] = stats.get("after_trim")
 
-    # Exact-sequence deduplication
-    if dedup:
+    # Exact-sequence deduplication (combines the pre-existing `dedup` toggle
+    # with the per-sample `skip_dedup` dataset-onramps flag -- the step runs
+    # only if both agree it should; default skip_dedup=False leaves `dedup`
+    # in sole control, unchanged from before this flag existed).
+    if dedup and not skip_dedup:
         dedup_fasta_path = outdir / f"{prefix}.dedup.fasta"
         dropped_path = outdir / f"{prefix}.dedup_dropped.txt" if track_dropped_reads else None
         dropped_tsv_path = outdir / f"{prefix}.dedup_dropped.tsv" if track_read_fate else None
@@ -705,6 +818,8 @@ def preprocess_reads(
     else:
         stats["after_dedup"] = stats.get("after_adapter_check")
         stats["dedup_dropped"] = 0
+        if skip_dedup:
+            stats["dedup_skipped"] = True
         final_fasta = work_fasta
 
     if origin_path is not None:
