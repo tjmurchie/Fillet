@@ -6,6 +6,20 @@ All notable changes to Fillet are documented here.
 
 ## [1.0.0] — 2026-09-21
 
+**This release is the end point of Fillet's classifier-tuning/optimization arc, not just the
+three opt-in features listed below.** Every major RELIC-LCA mechanism has, by this point, been
+built, production-validated against real and simulated data, and settled at a decided value
+rather than left provisional: UniWeight, TAS scoring, length-weighted entropy pullup
+(`length_pullup_alpha=0.2`), organelle-cap/diversity-n reference selection, family/subfamily-tier
+hit-diversity dampening, composite-authenticity scoring, ecological plausibility via GBIF/palaeo
+cross-referencing, the read-fate ledger, and the plant-mitochondrial-inclusion default. The three
+new bundles below (UDG-treatment scoring, dataset on-ramps, barcode-per-locus-cap) are the last
+items in that same validation stream — including a real negative result (barcode-per-locus-cap,
+rejected after a production-scale test showed it regresses plant false positives), which is as
+much a part of "settled" as the mechanisms that were kept. From v1.0.0 forward, further work
+shifts from tuning the core algorithm to running and validating it against real, held-out
+datasets at production scale.
+
 ### Added
 
 - **`fillet download-nt` now auto-fetches NCBI's taxonomy dump too, and prints a ready-to-run
