@@ -283,22 +283,67 @@ def test_taxon_summary_damage_fields_populated():
             "r1", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,
             "9", "Bison bison", 200.0, 99.0, 1.0,
             damage_ct_5p=0.8, damage_ga_3p=0.6, damage_score=0.7,
-            damage_computable=True,
+            damage_computable=True, damage_ct_denom=4, damage_ga_denom=5,
         ),
         ReadAssignment(
             "r2", "s1", "9", "Bison bison", "species", 0.85, 0.1, "assigned", "", 2, 2,
             "9", "Bison bison", 180.0, 97.0, 1.0,
             damage_ct_5p=0.4, damage_ga_3p=0.2, damage_score=0.3,
-            damage_computable=True,
+            damage_computable=True, damage_ct_denom=5, damage_ga_denom=5,
         ),
     ]
     summaries = summarize_assignments(tax, assignments, config=cfg)
     bison = [s for s in summaries if s.taxid == "9" and s.sample_id == "s1"][0]
     assert bison.mean_damage_score == pytest.approx(0.5, abs=0.01)
+    # max_damage_score only counts reads with enough terminal C/G evidence on
+    # BOTH termini (damage_ct_denom/damage_ga_denom >= _MIN_DAMAGE_PEAK_EVIDENCE)
+    # -- both reads here have sufficient evidence, so r1's higher score wins.
     assert bison.max_damage_score == pytest.approx(0.7, abs=0.01)
     # Terminus CT/GA are 5-pos-average rates accumulated across reads
     assert bison.terminus_ct_5p == pytest.approx(0.6, abs=0.01)  # mean(0.8, 0.4)
     assert bison.terminus_ga_3p == pytest.approx(0.4, abs=0.01)  # mean(0.6, 0.2)
+
+
+def test_max_damage_score_ignores_low_evidence_single_read_noise():
+    """A single read whose damage_score comes from a tiny terminal-window
+    denominator (e.g. 1/1 = "100% damage") must not inflate max_damage_score.
+
+    Regression test for a real bug: on a genuinely undamaged simulated sample,
+    reads with only 1-2 reference-C/G observations in their 5-position terminal
+    window produced damage_score values of 0.5-0.75 from pure sampling noise
+    (a single incidental terminal mismatch), making max_damage_score look like
+    strong aDNA damage was present when the true per-position rate was ~0.03%.
+    """
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
+    assignments = [
+        # Low-evidence read: ct_denom=1, ga_denom=2 -- exactly the kind of
+        # single-observation coin flip that caused the real bug.
+        ReadAssignment(
+            "r1", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,
+            "9", "Bison bison", 200.0, 99.0, 1.0,
+            damage_ct_5p=1.0, damage_ga_3p=0.5, damage_score=0.75,
+            damage_computable=True, damage_ct_denom=1, damage_ga_denom=2,
+        ),
+        # Well-evidenced, genuinely low-damage read.
+        ReadAssignment(
+            "r2", "s1", "9", "Bison bison", "species", 0.85, 0.1, "assigned", "", 2, 2,
+            "9", "Bison bison", 180.0, 97.0, 1.0,
+            damage_ct_5p=0.0, damage_ga_3p=0.0, damage_score=0.0,
+            damage_computable=True, damage_ct_denom=4, damage_ga_denom=4,
+        ),
+    ]
+    summaries = summarize_assignments(tax, assignments, config=cfg)
+    bison = [s for s in summaries if s.taxid == "9" and s.sample_id == "s1"][0]
+    # mean_damage_score still includes the noisy read (dilution is the correct
+    # protection for the mean -- see the "no selection bias" comment in
+    # summarize_assignments).
+    assert bison.mean_damage_score == pytest.approx(0.375, abs=0.01)
+    # max_damage_score must NOT pick up the low-evidence 0.75 -- only r2's
+    # well-evidenced (if low) score is eligible.
+    assert bison.max_damage_score == pytest.approx(0.0, abs=0.01)
 
 
 def test_terminus_ct_not_populated_when_not_computable():
@@ -1219,9 +1264,10 @@ def test_best_hit_damage_returns_computable_when_qseq_present():
     h.qseq = "TAAAACCCCC"  # C→T at position 1
     h.sseq = "CAAAACCCCC"
     h.sstrand = "plus"
-    ct, ga, dmg, computable = _best_hit_damage([h], n_term=5)
+    ct, ga, dmg, computable, ct_denom, ga_denom = _best_hit_damage([h], n_term=5)
     assert computable is True
     assert ct == pytest.approx(1.0)  # 1 C at pos1, ref=C, query=T
+    assert ct_denom == 1
 
 
 def test_best_hit_damage_returns_not_computable_when_no_qseq():
@@ -1232,17 +1278,21 @@ def test_best_hit_damage_returns_not_computable_when_no_qseq():
         bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10,
     )
     # No qseq/sseq attributes set
-    ct, ga, dmg, computable = _best_hit_damage([h], n_term=5)
+    ct, ga, dmg, computable, ct_denom, ga_denom = _best_hit_damage([h], n_term=5)
     assert computable is False
     assert ct == 0.0
     assert dmg == 0.0
+    assert ct_denom == 0
+    assert ga_denom == 0
 
 
 def test_best_hit_damage_empty_hits():
     from fillet.relic_lca import _best_hit_damage
-    ct, ga, dmg, computable = _best_hit_damage([])
+    ct, ga, dmg, computable, ct_denom, ga_denom = _best_hit_damage([])
     assert computable is False
     assert ct == 0.0
+    assert ct_denom == 0
+    assert ga_denom == 0
 
 
 def test_best_hit_damage_uses_first_hit_with_qseq():
@@ -1256,7 +1306,7 @@ def test_best_hit_damage_uses_first_hit_with_qseq():
     h2.qseq = "ACGTACGT"
     h2.sseq = "ACGTACGT"
     h2.sstrand = "plus"
-    ct, ga, dmg, computable = _best_hit_damage([h1, h2])
+    ct, ga, dmg, computable, ct_denom, ga_denom = _best_hit_damage([h1, h2])
     assert computable is True
 
 

@@ -355,6 +355,11 @@ class ReadAssignment:
     damage_ga_3p: float = 0.0   # G→A rate at 3' terminus
     damage_score: float = 0.0   # combined damage score (mean of above)
     damage_computable: bool = False  # True when qseq/sseq was present — needed for unbiased mean
+    # Number of terminal reference-C/reference-G observations damage_ct_5p/damage_ga_3p were each
+    # computed from (see _terminal_evidence_counts). Used only to gate max_damage_score reporting
+    # against small-denominator noise -- NOT consumed by any classification/tier decision.
+    damage_ct_denom: int = 0
+    damage_ga_denom: int = 0
     # EM refinement flag
     em_refined: int = 0         # 1 if this assignment was updated by EM pass
     # Experimental Bayesian fields (populated by BayesianRelicLCAClassifier only)
@@ -733,6 +738,12 @@ def compute_damage_pattern(
     return {"ct_5p": ct_rates, "ga_3p": ga_rates, "n_reads": n_reads}
 
 
+# Minimum terminal reference-C (or reference-G) observations EACH terminus needs,
+# independently, before a read's damage_score is trusted to update a taxon's
+# reported max_damage_score. See its use in the summary-aggregation loop.
+_MIN_DAMAGE_PEAK_EVIDENCE = 3
+
+
 def compute_read_damage(
     qseq: str,
     sseq: str,
@@ -785,17 +796,40 @@ def compute_read_damage(
     return ct_rate, ga_rate, combined
 
 
-def _best_hit_damage(hits: List[Hit], n_term: int = 5) -> Tuple[float, float, float, bool]:
+def _terminal_evidence_counts(qseq: str, sseq: str, n_term: int = 5) -> Tuple[int, int]:
+    """Count terminal reference-C/reference-G observations behind compute_read_damage's rates.
+
+    Mirrors compute_read_damage's own pairing/windowing exactly, so the counts
+    describe the same positions its ct_rate/ga_rate were computed from. A rate
+    computed from a denom of 1 (e.g. 1/1 = 100%) is not a trustworthy percentage
+    -- see its use in the taxon-summary max_damage_score aggregation.
+    """
+    if not qseq or not sseq or len(qseq) != len(sseq):
+        return 0, 0
+    q = qseq.upper()
+    s = sseq.upper()
+    pairs = [(qi, si) for qi, si in zip(q, s) if qi != '-' and si != '-']
+    if not pairs:
+        return 0, 0
+    ct_denom = sum(1 for _q, _s in pairs[:n_term] if _s == 'C')
+    ga_denom = sum(1 for _q, _s in pairs[-n_term:] if _s == 'G')
+    return ct_denom, ga_denom
+
+
+def _best_hit_damage(hits: List[Hit], n_term: int = 5) -> Tuple[float, float, float, bool, int, int]:
     """Compute damage from the best hit that has qseq/sseq available.
 
-    Returns (ct_5p, ga_3p, combined, computable) where computable=True means
-    qseq was present and the rates are trustworthy (even if all zero).
+    Returns (ct_5p, ga_3p, combined, computable, ct_denom, ga_denom) where
+    computable=True means qseq was present and the rates are trustworthy
+    (even if all zero), and ct_denom/ga_denom are the number of terminal
+    reference-C/reference-G observations each rate was computed from.
     """
     for h in hits:
         if h.qseq and h.sseq:
             ct, ga, dmg = compute_read_damage(h.qseq, h.sseq, strand=h.sstrand or "plus", n_term=n_term)
-            return ct, ga, dmg, True
-    return 0.0, 0.0, 0.0, False
+            ct_denom, ga_denom = _terminal_evidence_counts(h.qseq, h.sseq, n_term=n_term)
+            return ct, ga, dmg, True, ct_denom, ga_denom
+    return 0.0, 0.0, 0.0, False, 0, 0
 
 
 def _normalize_sequence_pool(sequences: Optional[Dict[str, Any]]) -> Dict[str, List[str]]:
@@ -2484,7 +2518,9 @@ class RelicLCAClassifier:
             status += ";em_refined"
         # Compute aDNA damage from best-scoring hit that has qseq/sseq
         damage_n_term = self._damage_n_term
-        ct_5p, ga_3p, dmg, dmg_computable = _best_hit_damage(candidates, n_term=damage_n_term)
+        ct_5p, ga_3p, dmg, dmg_computable, dmg_ct_denom, dmg_ga_denom = _best_hit_damage(
+            candidates, n_term=damage_n_term
+        )
         # Posterior-weighted mean uniqueness across candidate hits.
         # Reflects the average uniqueness of the alignments that drove this assignment.
         _uq_num = sum(scores[i] * candidates[i].uniqueness_weight for i in range(len(candidates)))
@@ -2545,6 +2581,8 @@ class RelicLCAClassifier:
             damage_ga_3p=ga_3p,
             damage_score=dmg,
             damage_computable=dmg_computable,
+            damage_ct_denom=dmg_ct_denom,
+            damage_ga_denom=dmg_ga_denom,
             damage_log_lr=_dmg_llr,
             em_refined=int(em_refined),
             mean_hit_uniqueness=mean_uq,
@@ -3470,9 +3508,25 @@ def summarize_assignments(
             if dmg_available:
                 cum_dmg_sum[akey] = cum_dmg_sum.get(akey, 0.0) + a.damage_score
                 cum_dmg_cnt[akey] = cum_dmg_cnt.get(akey, 0) + 1
-                d = a.damage_score
-                if d > cum_dmg_max.get(akey, 0.0):
-                    cum_dmg_max[akey] = d
+                # Only let a read's damage_score pull up the taxon's reported peak
+                # (max_damage_score) if BOTH terminal windows independently had
+                # enough reference-C/reference-G observations to make their rates
+                # meaningful. A rate from a denom of 1-2 is close to a coin flip
+                # (e.g. 1/1 = "100% damage", 1/2 = "50% damage") -- validated
+                # against real demo data that requiring only a combined/one-sided
+                # minimum still let single-observation coin flips dominate
+                # max_damage_score (0.5-0.75 on a genuinely undamaged simulated
+                # sample); requiring BOTH sides independently >= the threshold
+                # dropped that same sample's false peak to 0.333 from a single
+                # rare coincidence (vs. 0.75 before, and vs. hundreds of reads
+                # triggering the old unconditional max). mean_damage_score is
+                # unaffected -- it's already correctly diluted by averaging over
+                # many reads.
+                if (a.damage_ct_denom >= _MIN_DAMAGE_PEAK_EVIDENCE
+                        and a.damage_ga_denom >= _MIN_DAMAGE_PEAK_EVIDENCE):
+                    d = a.damage_score
+                    if d > cum_dmg_max.get(akey, 0.0):
+                        cum_dmg_max[akey] = d
                 cum_ct_sum[akey] = cum_ct_sum.get(akey, 0.0) + a.damage_ct_5p
                 cum_ga_sum[akey] = cum_ga_sum.get(akey, 0.0) + a.damage_ga_3p
                 if a.damage_ct_5p > cum_ct_max.get(akey, 0.0):
