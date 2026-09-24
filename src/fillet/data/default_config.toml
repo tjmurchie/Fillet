@@ -141,6 +141,14 @@ min_direct_reads_for_output = 5
 min_best_reference_breadth_for_confident_call = 0.0
 # Warn when most reads pile onto one narrow locus/bin.
 max_top_locus_fraction = 0.80
+# Soft rank-promotion: taxa with mean_windows_per_ref below this threshold have their
+# direct reads zeroed so reads float up to the nearest surviving ancestor with broader
+# genomic coverage, instead of being hard-removed. Default 1.2 (promoted from a
+# long-validated production override used in every real phase run since early in the
+# project's history -- see CHANGELOG): evidence shows ~60-66% of affected reads land
+# on a true-positive ancestor, and no ground-truth taxa are affected at threshold <=1.5.
+# Set to 0.0 to fully restore the old disabled behavior.
+windows_rank_promote_threshold = 1.2
 # Remove NCBI taxonomy bucket nodes from output: "X (in: Y)", "uncultured X",
 # "environmental samples", "unclassified sequences", etc. These are never informative
 # target taxa and their removal cannot cause false negatives.
