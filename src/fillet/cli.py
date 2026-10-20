@@ -5806,6 +5806,13 @@ def cmd_decompress(args: argparse.Namespace) -> int:
         # Determine destination path
         dst_arg = args.output if (args.output and idx == 1) else None
         dst_dir = args.outdir
+        if dst_dir and not dst_arg:
+            # decompress() treats a non-existent `dst` as a literal FILE path
+            # (compress.py's `elif os.path.isdir(dst)` check), not a directory
+            # to create -- so a brand-new --outdir would make every archive in
+            # this batch extract onto and overwrite the same single path. Create
+            # it up front, matching cmd_compress's existing --outdir handling.
+            Path(dst_dir).mkdir(parents=True, exist_ok=True)
 
         # Check if output would overwrite
         if dst_arg:

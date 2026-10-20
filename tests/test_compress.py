@@ -587,6 +587,36 @@ def test_cli_decompress_roundtrip(db_path, tmp_path):
     assert restored[0].read_bytes() == Path(db_path).read_bytes()
 
 
+def test_cli_decompress_creates_new_outdir(tmp_path):
+    """2026-10 audit finding: decompress() treats a non-existent `dst` as a
+    literal FILE path (unlike compress(), which always mkdir's --outdir).
+    Decompressing a BATCH of archives into a brand-new --outdir (the
+    documented example invocation) used to make every archive extract onto
+    the same single misnamed path, each clobbering the last -- only the
+    final archive's content survived. cmd_decompress must create --outdir
+    up front, exactly like cmd_compress already does."""
+    from fillet.cli import main
+
+    db1 = tmp_path / "one.fillet"
+    db2 = tmp_path / "two.fillet"
+    _make_fillet_db(str(db1), samples=["SampleA"])
+    _make_fillet_db(str(db2), samples=["SampleB"])
+    arch1 = str(tmp_path / "one.fillet.zip")
+    arch2 = str(tmp_path / "two.fillet.zip")
+    assert main(["compress", str(db1), "--output", arch1]) == 0
+    assert main(["compress", str(db2), "--output", arch2]) == 0
+
+    out_dir = tmp_path / "brand_new_outdir"
+    assert not out_dir.exists()  # the bug only triggers when --outdir is new
+    rc = main(["decompress", arch1, arch2, "--outdir", str(out_dir)])
+    assert rc == 0
+    assert out_dir.is_dir()
+    restored = sorted(p.name for p in out_dir.glob("*.fillet"))
+    assert restored == ["one.fillet", "two.fillet"]
+    assert (out_dir / "one.fillet").read_bytes() == db1.read_bytes()
+    assert (out_dir / "two.fillet").read_bytes() == db2.read_bytes()
+
+
 def test_cli_compress_overwrite_guard(db_path, tmp_path):
     from fillet.cli import main
     out = str(tmp_path / "result.zip")
