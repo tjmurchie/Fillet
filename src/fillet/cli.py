@@ -1432,6 +1432,10 @@ Example:
         "--exclude-samples", nargs="+", metavar="SAMPLE",
         help="Exclude these sample IDs from the merged output.",
     )
+    mg.add_argument(
+        "--overwrite", action="store_true", default=False,
+        help="Allow --output to overwrite an existing file (default: refuse).",
+    )
 
     # ── batch-status ───────────────────────────────────────────────────────────
     bs = sub.add_parser(
@@ -5954,6 +5958,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .viewer_sqlite import merge_viewer_dbs
         if len(args.input) < 2:
             print("Error: --input requires at least two databases.", file=__import__("sys").stderr)
+            return 1
+        _out_resolved = Path(args.output).resolve()
+        _in_resolved = [Path(p).resolve() for p in args.input]
+        if _out_resolved in _in_resolved:
+            print(
+                f"Error: --output ({args.output}) is the same file as one of the --input "
+                f"databases. merge_viewer_dbs() deletes --output before reading any input, "
+                f"so this would destroy that source database. Choose a different --output path.",
+                file=__import__("sys").stderr,
+            )
+            return 1
+        if _out_resolved.exists() and not getattr(args, "overwrite", False):
+            print(
+                f"Error: --output ({args.output}) already exists. Use --overwrite to replace it.",
+                file=__import__("sys").stderr,
+            )
             return 1
         print(f"Merging {len(args.input)} databases → {args.output}", file=__import__("sys").stderr)
         result = merge_viewer_dbs(

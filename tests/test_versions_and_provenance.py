@@ -588,3 +588,92 @@ class TestExportUnassigned:
         cmd_export_unassigned(args)
         after = set(glob.glob(str(Path(tempfile.gettempdir()) / "*fillet_tmp.db")))
         assert after == before  # no leftover extracted temp DB
+
+
+# ── merge CLI overwrite guard ─────────────────────────────────────────────────
+# 2026-10 audit finding: `fillet merge -i a.fillet b.fillet -o a.fillet` unlinked
+# `a.fillet` (via merge_viewer_dbs's unconditional overwrite) BEFORE reading any
+# input, then "succeeded" having read zero rows from the now-empty output file --
+# irrecoverable, silent loss of a source database reported as a successful merge.
+# Even a non-overlapping `-o` pointing at any pre-existing file was destroyed with
+# no prompt. This is now a hard pre-flight check in main()'s merge branch, before
+# merge_viewer_dbs is ever called.
+
+class TestCliMergeOverwriteGuard:
+    def _make_db(self, path: Path, sample: str = "S1") -> None:
+        from fillet.relic_lca import ReadAssignment
+        from fillet.taxonomy import Taxon, Taxonomy
+        from fillet.viewer_sqlite import write_viewer_sqlite
+        tax = Taxonomy(
+            {"1": Taxon(taxid="1", parent="1", rank="root", name="root")},
+            root_taxid="1",
+        )
+        a = ReadAssignment(
+            read_id="r1", sample_id=sample,
+            assigned_taxid="1", assigned_name="root", assigned_rank="root",
+            posterior=0.5, entropy=0.0, status="assigned", reason="",
+            n_hits_raw=1, n_hits_used=1,
+            best_hit_taxid="1", best_hit_name="root",
+            best_bitscore=10.0, best_pident=90.0, best_qcov=0.5,
+        )
+        write_viewer_sqlite(path, tax, [a], [])
+
+    def test_refuses_when_output_equals_an_input(self, tmp_path):
+        from fillet.cli import main
+        a = tmp_path / "a.fillet"
+        b = tmp_path / "b.fillet"
+        self._make_db(a, "S1")
+        self._make_db(b, "S2")
+        before = a.read_bytes()
+        rc = main(["merge", "-i", str(a), str(b), "-o", str(a)])
+        assert rc == 1
+        assert a.read_bytes() == before  # source untouched
+
+    def test_refuses_when_output_equals_an_input_even_with_overwrite(self, tmp_path):
+        """--overwrite must NOT bypass the input/output-identity refusal --
+        there is no legitimate reason to ever allow this, overwrite or not."""
+        from fillet.cli import main
+        a = tmp_path / "a.fillet"
+        b = tmp_path / "b.fillet"
+        self._make_db(a, "S1")
+        self._make_db(b, "S2")
+        before = a.read_bytes()
+        rc = main(["merge", "-i", str(a), str(b), "-o", str(a), "--overwrite"])
+        assert rc == 1
+        assert a.read_bytes() == before
+
+    def test_refuses_when_output_exists_without_overwrite_flag(self, tmp_path):
+        from fillet.cli import main
+        a = tmp_path / "a.fillet"
+        b = tmp_path / "b.fillet"
+        out = tmp_path / "out.fillet"
+        self._make_db(a, "S1")
+        self._make_db(b, "S2")
+        out.write_bytes(b"not a real db, just needs to exist")
+        before = out.read_bytes()
+        rc = main(["merge", "-i", str(a), str(b), "-o", str(out)])
+        assert rc == 1
+        assert out.read_bytes() == before  # pre-existing unrelated file untouched
+
+    def test_overwrite_flag_allows_replacing_existing_output(self, tmp_path):
+        from fillet.cli import main
+        a = tmp_path / "a.fillet"
+        b = tmp_path / "b.fillet"
+        out = tmp_path / "out.fillet"
+        self._make_db(a, "S1")
+        self._make_db(b, "S2")
+        out.write_bytes(b"stale placeholder")
+        rc = main(["merge", "-i", str(a), str(b), "-o", str(out), "--overwrite"])
+        assert rc == 0
+        assert out.read_bytes() != b"stale placeholder"
+
+    def test_succeeds_when_output_is_new(self, tmp_path):
+        from fillet.cli import main
+        a = tmp_path / "a.fillet"
+        b = tmp_path / "b.fillet"
+        out = tmp_path / "merged.fillet"
+        self._make_db(a, "S1")
+        self._make_db(b, "S2")
+        rc = main(["merge", "-i", str(a), str(b), "-o", str(out)])
+        assert rc == 0
+        assert out.exists()
