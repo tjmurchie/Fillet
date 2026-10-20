@@ -460,10 +460,21 @@ class TestExportUnassigned:
         )
         rows = [
             ("S1:r1", "r1", "S1", "9606", "Homo sapiens", "species", 0.95, 0.1, "assigned", "", 100, "ACGT", "{}"),
-            ("S1:r2", "r2", "S1", "", "", "", 0.0, 1.0, "no_hits", "no_blast_hits", 80, "TTTT", "{}"),
-            ("S1:r3", "r3", "S1", "", "", "", 0.0, 1.0, "lca_broad", "lca_above_rank_cap", 90, "CCCC",
+            # assigned_taxid "0" is the real sentinel relic_lca.py writes for every
+            # genuinely unclassified read (see viewer_sqlite.py's own
+            # __unclassified__ virtual-branch test) -- this is what the export
+            # filter now keys on, not the `status` string.
+            ("S1:r2", "r2", "S1", "0", "", "", 0.0, 1.0, "no_hits", "no_blast_hits", 80, "TTTT", "{}"),
+            ("S1:r3", "r3", "S1", "0", "", "", 0.0, 1.0, "lca_broad", "lca_above_rank_cap", 90, "CCCC",
              _json.dumps({"top_hits": [{"accession": "NC_001.1", "bitscore": 150.0, "identity": 0.95,
                                         "taxid": "9606", "taxname": "Homo sapiens"}]})),
+            # Real production reads carry quality-annotation tags appended to a
+            # SUCCESSFULLY classified status (e.g. "assigned;conflicted_cross_clade"),
+            # not a different enum value -- this row regression-tests that such a
+            # read is correctly treated as ASSIGNED, not exported as unassigned
+            # (the bug: a naive `status != 'assigned'` filter wrongly matched it).
+            ("S1:r4", "r4", "S1", "9607", "Mus musculus", "species", 0.70, 1.2,
+             "assigned;conflicted_cross_clade", "", 85, "GGGG", "{}"),
         ]
         con.executemany("INSERT INTO read_assignment VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         con.commit()
@@ -491,6 +502,13 @@ class TestExportUnassigned:
         cmd_export_unassigned(args)
         content = out.read_text()
         assert "r1" not in content  # assigned read should not appear
+        # Regression test: a successfully classified read whose status carries a
+        # quality-annotation tag (e.g. "assigned;conflicted_cross_clade") must also
+        # be excluded -- it is NOT unassigned, it is assigned with an annotation.
+        # Confirmed against real production data during the 2026-10 audit: this
+        # exact pattern made export-unassigned emit ~99.7% successfully-classified
+        # reads as if unassigned.
+        assert "r4" not in content
 
     def test_status_filter(self, tmp_path):
         import argparse

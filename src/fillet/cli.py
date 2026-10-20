@@ -5080,7 +5080,15 @@ def cmd_export_unassigned(args: argparse.Namespace) -> int:
     con = sqlite3.connect(sqlite_path)
     con.row_factory = sqlite3.Row
 
-    where_clauses = ["status != 'assigned'"]
+    # A read is genuinely unassigned/unclassified iff assigned_taxid == "0" (the
+    # sentinel relic_lca.py writes for every unclassified read -- see
+    # viewer_sqlite.py's own __unclassified__ virtual-branch logic for the same
+    # test). `status` is NOT an enum: a successfully classified read's status
+    # starts at "assigned" and then has quality-annotation tags appended
+    # (";conflicted_cross_clade", ";em_refined", ";high_entropy_*", etc.), so a
+    # naive `status != 'assigned'` test wrongly matches every annotated-but-
+    # classified read as well.
+    where_clauses = ["assigned_taxid = '0'"]
     params = []
     if filter_statuses:
         placeholders = ",".join("?" * len(filter_statuses))

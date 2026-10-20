@@ -422,8 +422,10 @@ class TestExportUnassignedIntegration:
         )
         rows = [
             ("S1:r1", "r1", "S1", "9606", "Homo sapiens", "species", 0.95, 0.1, "assigned", "", 100, "ACGT", "{}"),
-            ("S1:r2", "r2", "S1", "", "", "", 0.0, 1.0, "no_hits", "no_blast_hits", 80, "TTTT", "{}"),
-            ("S1:r3", "r3", "S1", "", "", "", 0.0, 1.0, "em_demoted", "low_posterior", 90, "CCCC", "{}"),
+            # assigned_taxid "0" is the real sentinel relic_lca.py writes for every
+            # genuinely unclassified read; the export filter keys on this, not `status`.
+            ("S1:r2", "r2", "S1", "0", "", "", 0.0, 1.0, "no_hits", "no_blast_hits", 80, "TTTT", "{}"),
+            ("S1:r3", "r3", "S1", "0", "", "", 0.0, 1.0, "em_demoted", "low_posterior", 90, "CCCC", "{}"),
         ]
         con.executemany("INSERT INTO read_assignment VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         con.commit()
