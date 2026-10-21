@@ -315,6 +315,32 @@ class TestMetagenomeTaxonomyTsvHelpTextNotAFalseAlternative:
         assert self._action("nodes").required is True
 
 
+class TestBatchAndMetagenomeFlagsAllHaveHelpText:
+    """2026-10 audit finding (chunk 36-38): 25 `fillet batch` flags and 15
+    `fillet metagenome` flags were defined via bare add_argument() calls with
+    no help= kwarg at all -- rendering as either no --help entry or a bare
+    flag name with no description. Driven directly off the real parser
+    (every action with option_strings must have non-empty help), not a
+    hand-compiled list, so this can't silently regress if a future flag is
+    added the same way."""
+
+    def test_every_batch_flag_has_help_text(self):
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        missing = [
+            a.option_strings[0] for a in subparsers["batch"]._actions
+            if a.option_strings and not a.help
+        ]
+        assert missing == []
+
+    def test_every_metagenome_flag_has_help_text(self):
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        missing = [
+            a.option_strings[0] for a in subparsers["metagenome"]._actions
+            if a.option_strings and not a.help
+        ]
+        assert missing == []
+
+
 class TestLoadTaxWarnsOnStaleNodesDmp:
     """Found 2026-08-24: every completed Phase 13 region + LBL-1p-Shg-current used a
     ~1-year-stale taxonomy dump because a launch script hardcoded a stale path -- the
@@ -1252,6 +1278,56 @@ class TestBatchParityFlags:
         assert kw["max_kraken_dup_rate"] == 0.3
 
 
+class TestBatchThreadsPerSampleWarnsItHasNoEffect:
+    """2026-10 audit finding (chunk 36-38): `fillet batch --threads-per-sample`
+    is accepted with detailed help text promising real per-sample concurrency
+    (matching the sibling `batch-metagenome` subcommand, which genuinely has
+    it), but run_batch_pipeline()/batch.py has NO concurrency machinery at
+    all -- cmd_batch() never even reads args.threads_per_sample. A user
+    relying on the documented behavior (e.g. --threads 128
+    --threads-per-sample 16, expecting 8 parallel samples x 16 threads) would
+    silently get 128 threads on ONE sample at a time instead -- an
+    operationally dangerous silent mismatch given this project's own past
+    host-load-crisis history. cmd_batch() now warns loudly (even under -y,
+    the exact non-interactive case most likely to hide this) instead of
+    silently doing the wrong thing."""
+
+    def _base_argv(self, **extra):
+        argv = [
+            "batch", "--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp", "--yes",
+        ]
+        for k, v in extra.items():
+            argv.append(k)
+            if v is not True:
+                argv.append(str(v))
+        return argv
+
+    def test_warns_when_threads_per_sample_implies_real_parallelism(self, capsys):
+        from unittest.mock import patch
+        from fillet import cli as cli_module
+
+        args = _parse(self._base_argv(**{"--threads": 128, "--threads-per-sample": 16}))
+        with patch("fillet.batch.run_batch_pipeline"):
+            cli_module.cmd_batch(args)
+        err = capsys.readouterr().err
+        assert "no concurrency support" in err
+        assert "sequentially" in err
+        assert "batch-metagenome" in err
+
+    def test_no_warning_when_threads_per_sample_implies_no_parallelism(self, capsys):
+        from unittest.mock import patch
+        from fillet import cli as cli_module
+
+        # threads // threads_per_sample == 1 here -- the implied parallelism
+        # (1 sample at a time) already matches the real sequential behavior,
+        # so nothing is actually being silently violated.
+        args = _parse(self._base_argv(**{"--threads": 16, "--threads-per-sample": 16}))
+        with patch("fillet.batch.run_batch_pipeline"):
+            cli_module.cmd_batch(args)
+        err = capsys.readouterr().err
+        assert "no concurrency support" not in err
+
+
 class TestQuickLcaOverrideFlagsHaveHelpText:
     """M12: 41 of the 42 'quick RELIC-LCA override' flags rendered with zero
     help text in --help output because add_lca_override_args() only set
@@ -1304,6 +1380,108 @@ class TestQuickLcaOverrideFlagsHaveHelpText:
                 assert action.help, f"{action.option_strings[0]} has no help text"
                 checked += 1
         assert checked == len(flag_names)
+
+
+class TestQuickLcaHelpDefaultsMatchDefaultConfigToml:
+    """2026-10 audit finding (chunk 36-38): 6 _QUICK_LCA_HELP entries claimed
+    "library default: X = no filter" where X is relic_lca.py's own bare
+    internal fallback -- technically true about the CODE-level default, but
+    misleading about what a user actually experiences, since every real CLI
+    invocation loads default_config.toml first (via load_config(None)), which
+    sets a DIFFERENT, usually stricter value. Driven directly off the real
+    parsed TOML (not a hardcoded second copy of the numbers) so this can't
+    silently drift out of sync again if default_config.toml ever changes."""
+
+    def test_six_previously_wrong_defaults_now_state_the_real_effective_value(self):
+        from fillet.cli import _QUICK_LCA_HELP
+        from fillet.config import load_config
+
+        cfg = load_config(None)
+        cases = [
+            ("min_bitscore", "hit_filters"),
+            ("max_evalue", "hit_filters"),
+            ("min_aln_len", "hit_filters"),
+            ("min_pident", "hit_filters"),
+            ("min_read_len", "hit_filters"),
+            ("regional_prior", "weights"),
+        ]
+        for key, section in cases:
+            real_value = cfg[section][key]
+            help_text = _QUICK_LCA_HELP[key]
+            # Accept either Python's str() formatting or TOML-style scientific
+            # notation (str(1e-05) == "1e-05", but default_config.toml itself
+            # literally reads "1e-5", and a human-written help string would
+            # naturally match the TOML's own notation) -- both represent the
+            # identical value, this just avoids a spurious failure over float
+            # repr style (e.g. exponent zero-padding).
+            import re as _re
+            candidates = {str(real_value)}
+            if isinstance(real_value, float) and real_value != 0:
+                candidates.add(f"{real_value:g}")
+                candidates.add(_re.sub(r"e([+-])0*(\d)", r"e\1\2", f"{real_value:g}"))
+            assert any(c in help_text for c in candidates), (
+                f"{key}: default_config.toml's real value {real_value!r} not "
+                f"mentioned in its help text: {help_text!r}"
+            )
+            # Must also name default_config.toml explicitly, not just the number
+            # (a coincidental number match without the explanatory context
+            # would still mislead a user about WHY the real behavior differs
+            # from the stated library/code default).
+            assert "default_config.toml" in help_text
+
+
+class TestMetagenomeStage2FlagsFiledUnderStage2Heading:
+    """2026-10 audit finding (chunk 36-38): 12 `fillet metagenome` flags were
+    filed under the "Stage 4: RELIC-LCA classification" --help group, even
+    though they're all reference-selection/curation/DB-build concerns
+    (Stage 2) -- several even SAID SO in their own help text (e.g. --names:
+    "required... for the DB-build/taxid-expansion stage"). Purely a --help
+    display fix: argparse groups don't affect parsing, dest/choices/defaults
+    are unchanged, only which heading each flag's entry renders under."""
+
+    _MOVED_FLAGS = [
+        "--names", "--no-curate-refs", "--min-ref-length", "--max-ref-n-fraction",
+        "--ref-scope", "--ref-mode", "--organelle-cap", "--organelle-diversity-n",
+        "--barcode-per-locus-cap", "--nt-index", "--custom-ref-taxid-map",
+        "--max-seqs-per-taxon", "--dedup-similarity",
+    ]
+
+    def _metagenome_parser(self):
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        return subparsers["metagenome"]
+
+    def test_moved_flags_are_now_under_stage_2_not_stage_4(self):
+        met = self._metagenome_parser()
+        for flag in self._MOVED_FLAGS:
+            action = next(a for a in met._actions if flag in a.option_strings)
+            assert action.container.title == "Stage 2: Subset LAST database", (
+                f"{flag} is filed under {action.container.title!r}, expected Stage 2"
+            )
+
+    def test_moved_flags_still_parse_with_unchanged_dest_and_default(self):
+        met = self._metagenome_parser()
+        args = met.parse_args([
+            "--sample-id", "x", "--outdir", "o", "--nodes", "n.dmp",
+            "--names", "nm.dmp", "--ref-mode", "full", "--min-ref-length", "500",
+            "--dedup-similarity", "0.75",
+        ])
+        assert args.names == "nm.dmp"
+        assert args.ref_mode == "full"
+        assert args.min_ref_length == 500
+        assert args.dedup_similarity == 0.75
+        # Defaults for flags not passed must be unchanged by the move.
+        assert args.ref_scope == "all"
+        assert args.no_curate_refs is False
+
+    def test_taxonomy_tsv_and_classification_flags_remain_under_stage_4(self):
+        # Regression guard: the move must not have accidentally pulled a
+        # genuinely Stage-4 flag along with it.
+        met = self._metagenome_parser()
+        for flag in ("--taxonomy-tsv", "--em-iterations", "--mini-db", "--uniqueness-index"):
+            action = next(a for a in met._actions if flag in a.option_strings)
+            assert action.container.title == "Stage 4: RELIC-LCA classification", (
+                f"{flag} is filed under {action.container.title!r}, expected Stage 4"
+            )
 
 
 class TestDeconvolveIndexWithoutDbWarns:

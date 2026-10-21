@@ -221,12 +221,12 @@ _QUICK_LCA_CLI_DEFAULTS: Dict[str, Any] = {
 # / summarize_assignments config-reading code) -- keep in sync if those change.
 _QUICK_LCA_HELP: Dict[str, str] = {
     # hit_filters
-    "min_bitscore": "Minimum LAST/BLAST bitscore for a hit to be kept before RELIC-LCA classification (library default: 0 = no filter).",
-    "max_evalue": "Maximum e-value for a hit to be kept (library default: effectively unlimited, ~1e99 = no filter).",
-    "min_aln_len": "Minimum alignment length (bp) for a hit to be kept (library default: 0 = no filter).",
-    "min_pident": "Minimum percent identity for a hit to be kept (library default: 0 = no filter).",
+    "min_bitscore": "Minimum LAST/BLAST bitscore for a hit to be kept before RELIC-LCA classification (library/code default: 0 = no filter, but default_config.toml sets 40.0, so real-world behavior is always the 40.0 floor unless explicitly overridden).",
+    "max_evalue": "Maximum e-value for a hit to be kept (library/code default: effectively unlimited, ~1e99 = no filter, but default_config.toml sets 1e-5, a strict filter, so real-world behavior is always 1e-5 unless explicitly overridden).",
+    "min_aln_len": "Minimum alignment length (bp) for a hit to be kept (library/code default: 0 = no filter, but default_config.toml sets 24, so real-world behavior is always the 24bp floor unless explicitly overridden).",
+    "min_pident": "Minimum percent identity for a hit to be kept (library/code default: 0 = no filter, but default_config.toml sets 80.0, so real-world behavior is always the 80.0 floor unless explicitly overridden).",
     "min_qcov": "Minimum query coverage (fraction of read length aligned) for a hit to be kept (library default: 0.0 = no filter).",
-    "min_read_len": "Minimum read length (bp) for a read to be classified (library default: 0 = no filter).",
+    "min_read_len": "Minimum read length (bp) for a read to be classified (library/code default: 0 = no filter, but default_config.toml sets 24, so real-world behavior is always the 24bp floor unless explicitly overridden).",
     "max_read_len": "Maximum read length (bp) for a read to be classified; 0 = no limit (library default: 0).",
     "top_bitscore_fraction": "Keep only hits within this fraction of each read's best bitscore (library default: 0.80).",
     "max_hits_per_read": "Maximum number of candidate hits kept per read after filtering (library default: 5000).",
@@ -265,7 +265,7 @@ _QUICK_LCA_HELP: Dict[str, str] = {
     "damage_mode": "Damage-aware scoring mode: 'ancient' always applies the taxon-damage-likelihood weighting, 'auto' (library default) applies it only to samples auto-detected as ancient, anything else disables it.",
     "taxon_damage_likelihood_weight": "Weight applied to the per-taxon damage-likelihood-ratio term during scoring (library default: 0.0 = disabled).",
     # weights
-    "regional_prior": "Weight applied to the regional ecological-plausibility prior from --regional-taxa during scoring (library default: 0.0 = disabled).",
+    "regional_prior": "Weight applied to the regional ecological-plausibility prior from --regional-taxa during scoring (library/code default: 0.0 = disabled, but default_config.toml sets 0.5, so real-world behavior always applies this weight whenever --regional-taxa data is also supplied, unless explicitly overridden).",
 }
 
 
@@ -765,9 +765,11 @@ Example:
     met_input.add_argument("--bam", metavar="FILE.bam",
                            help="BAM file from nf-core/eager or BWA — reads extracted via samtools. "
                                 "No re-trimming: BAM reads are assumed to be already processed by eager.")
-    met.add_argument("--sample-id", required=True)
-    met.add_argument("--outdir", required=True)
-    met.add_argument("--threads", type=int, default=_DEFAULT_THREADS)
+    met.add_argument("--sample-id", required=True, help="Sample identifier (used in output filenames).")
+    met.add_argument("--outdir", required=True, help="Output directory for this sample's pipeline run.")
+    met.add_argument("--threads", type=int, default=_DEFAULT_THREADS,
+                     help=f"Total CPU thread budget for this sample (default: {_DEFAULT_THREADS} = 80%% "
+                          f"of available CPUs).")
 
     met_resume = met.add_argument_group("Step-into / resume controls")
     met_resume.add_argument(
@@ -898,92 +900,23 @@ Example:
     met_db.add_argument("--no-keep-chunk-mafs", dest="keep_chunk_mafs", action="store_false", default=True,
                         help="Delete per-chunk MAF files after merging (saves disk, loses resumability).")
 
-    met_align = met.add_argument_group("Stage 3: LAST alignment")
-    met_align.add_argument("--last-train-file", metavar="FILE",
-                           help="LAST training file (last-train output) — strongly recommended for aDNA.")
-    met_align.add_argument("--last-min-score", type=int, metavar="N", dest="last_min_score",
-                           help="Minimum lastal gapped alignment score (-e). Lower values recover "
-                                "damaged alignments that fall below LAST's auto threshold. "
-                                "Recommended for ancient DNA: 150–180. Default: LAST automatic.")
-    met_align.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
-                           help="Max initial seed matches per query position (-m). LAST's own "
-                                "default is 10; Fillet defaults to 1000 (as of the Phase13 "
-                                "--last-m investigation) since LAST's default silently excludes "
-                                "a read's own correct-species candidate at conserved loci shared "
-                                "by many congeners before it ever reaches classification — "
-                                "confirmed on real Phase13 data to cut region-wide false-positive "
-                                "burden by roughly 70 to 85 percent, with no TAS/recall cost in "
-                                "the clearer case. Pass --last-m 10 to restore LAST's original "
-                                "behavior. Raising further (10000+) for genuinely small reference "
-                                "sets (e.g. organelles-only) may help more; not validated for "
-                                "larger DBs.")
-    met_align.add_argument("--last-threads", type=int, metavar="N",
-                           help="Threads for lastal (default: --threads).")
-    met_align.add_argument("--evalue", default="1e-5")
-    met_align.add_argument("--max-target-seqs", type=int, default=2000)
-    met_align.add_argument("--chunk-size", type=int, default=50000, metavar="N",
-                           help="Reads per alignment chunk (default: 50000).")
-    met_align.add_argument("--resume", action="store_true", default=True,
-                           help="Resume from completed alignment chunks (default: on).")
-    met_align.add_argument("--no-resume", dest="resume", action="store_false",
-                           help="Rerun all alignment chunks from scratch.")
-
-    met_clf = met.add_argument_group("Stage 4: RELIC-LCA classification")
-    met_clf.add_argument("--names", metavar="NAMES_DMP",
-                         help="NCBI names.dmp (required alongside --nodes, above, for the "
-                              "DB-build/taxid-expansion stage; --taxonomy-tsv below does not "
-                              "substitute for --nodes/--names here -- see its own help text).")
-    met_clf.add_argument("--taxonomy-tsv", metavar="FILE",
-                         help="Optional curated taxonomy TSV consulted alongside --nodes/--names "
-                              "for classification. NOT an alternative to --nodes: --nodes is "
-                              "required (above, in Stage 2) for the DB-build/taxid-expansion "
-                              "stage that this single-sample pipeline always runs, unlike a "
-                              "standalone 'fillet classify' run.")
-    met_clf.add_argument("--root-taxid", default="1")
-    met_clf.add_argument("--sample-sheet", metavar="FILE")
-    met_clf.add_argument("--regional-taxa", metavar="FILE")
-    met_clf.add_argument("--config", metavar="TOML",
-                         help="Optional TOML config overriding RELIC-LCA defaults.")
-    met_clf.add_argument("--em-iterations", type=int, default=1)
-    met_clf.add_argument("--dirichlet-alpha", type=float, default=0.0, dest="dirichlet_alpha",
-                         metavar="ALPHA",
-                         help="[Experimental] Dirichlet pseudocount for EM shrinkage (default: 0.0 = off).")
-    met_clf.add_argument("--damage-weight", type=float, default=0.0, dest="damage_weight",
-                         metavar="W",
-                         help="[Experimental] Damage likelihood weight (default: 0.0 = off). Requires LAST output.")
-    met_clf.add_argument("--no-deconvolve", action="store_true", dest="no_deconvolve",
-                         help="Skip within-clade Bayesian deconvolution step.")
-    met_clf.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report",
-                         help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx (written "
-                              "by default alongside taxon_summary.tsv).")
-    add_simulation_args(met_clf)
-    add_benchmark_args(met_clf)
-    add_read_ledger_args(met_clf)
-    met_clf.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
-                         help="Skip auto-generating mapDamage-style smile+FLD plots for the top "
-                              "authenticated taxa (written by default to {prefix}_damage_plots.pdf/.png).")
-    met_clf.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n", metavar="N")
-    met_clf.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER")
-    met_clf.add_argument("--mini-db", action="store_true", dest="mini_db",
-                         help="Enable per-clade mini-DB enrichment during deconvolution. "
-                              "Recommended for bone samples with high endogenous content. "
-                              "Default: off. Use 'fillet deconvolve' for after-action deconvolution.")
-    met_clf.add_argument("--max-clade-seqs", type=int, default=5000, dest="max_clade_seqs_per_taxon",
-                         metavar="N",
-                         help="Max sequences/taxon for deconvolution mini-DBs (default: 5000).")
-    met_clf.add_argument("--max-clade-db-mb", type=float, default=50.0, dest="max_clade_db_mb",
-                         help="Max FASTA size (MB) per mini-DB before diversity subsampling [default: 50]")
-    met_clf.add_argument("--mini-db-timeout-min", type=float, default=30.0, dest="mini_db_timeout_min",
-                         help="Max minutes for mini-DB lastdb build; 0=no limit [default: 30]")
-    met_clf.add_argument("--max-parallel-mini-dbs", type=int, default=1, dest="max_parallel_mini_dbs",
-                         help="Mini-DBs to build in parallel [default: 1]")
-    met_clf.add_argument("--no-curate-refs", action="store_true", dest="no_curate_refs",
-                         help="Disable reference curation (length, N-content, deduplication) [default: enabled]")
-    met_clf.add_argument("--min-ref-length", type=int, default=300, dest="min_ref_length",
-                         help="Minimum reference sequence length in bp; sequences shorter than this are excluded during extraction and curation (default: 300; prevents 107 bp predicted ncRNA from consuming alignment DB slots ahead of mitochondrial genomes and mRNA)")
-    met_clf.add_argument("--max-ref-n-fraction", type=float, default=0.5, dest="max_ref_n_fraction",
-                         help="Maximum fraction of N/ambiguous bases in a reference sequence [default: 0.5]")
-    met_clf.add_argument(
+    # The following flags are reference-selection/curation/DB-build concerns
+    # (Stage 2), not classification (Stage 4) -- moved here 2026-10 after an
+    # audit finding they'd been misfiled under the "Stage 4: RELIC-LCA
+    # classification" --help heading since met_clf's creation. Purely a
+    # --help display reorganization (argparse groups don't affect parsing
+    # at all), dest names/choices/defaults unchanged.
+    met_db.add_argument("--names", metavar="NAMES_DMP",
+                        help="NCBI names.dmp (required alongside --nodes, above, for the "
+                             "DB-build/taxid-expansion stage; --taxonomy-tsv below does not "
+                             "substitute for --nodes/--names here -- see its own help text).")
+    met_db.add_argument("--no-curate-refs", action="store_true", dest="no_curate_refs",
+                        help="Disable reference curation (length, N-content, deduplication) [default: enabled]")
+    met_db.add_argument("--min-ref-length", type=int, default=300, dest="min_ref_length",
+                        help="Minimum reference sequence length in bp; sequences shorter than this are excluded during extraction and curation (default: 300; prevents 107 bp predicted ncRNA from consuming alignment DB slots ahead of mitochondrial genomes and mRNA)")
+    met_db.add_argument("--max-ref-n-fraction", type=float, default=0.5, dest="max_ref_n_fraction",
+                        help="Maximum fraction of N/ambiguous bases in a reference sequence [default: 0.5]")
+    met_db.add_argument(
         "--ref-scope", default="all", dest="ref_scope",
         choices=["all", "organelle", "markers", "organelle+markers"],
         help=(
@@ -995,7 +928,7 @@ Example:
             "Superseded by --ref-mode when that option is specified."
         ),
     )
-    met_clf.add_argument(
+    met_db.add_argument(
         "--ref-mode", default="full", dest="ref_mode",
         choices=["full", "organelles-markers", "organelles-only", "organelles-nuclear",
                  "organelles-nuclear-no-plant-mito"],
@@ -1031,7 +964,7 @@ Example:
             "When --ref-mode is set, it replaces --ref-scope filtering."
         ),
     )
-    met_clf.add_argument(
+    met_db.add_argument(
         "--organelle-cap", type=int, default=None, dest="organelle_cap_override", metavar="N",
         help=(
             "Override the organelle-genome fetch-pool cap for kingdoms that already have "
@@ -1046,7 +979,7 @@ Example:
             "context: roughly a few extra minutes of lastdb build time at WEurope's real scale)."
         ),
     )
-    met_clf.add_argument(
+    met_db.add_argument(
         "--organelle-diversity-n", type=int, default=None, dest="organelle_diversity_n_override",
         metavar="N",
         help=(
@@ -1058,7 +991,7 @@ Example:
             "setting is not a substitute for reference-completeness limits of that scale."
         ),
     )
-    met_clf.add_argument(
+    met_db.add_argument(
         "--barcode-per-locus-cap", type=int, default=None, dest="barcode_per_locus_cap_override",
         metavar="N",
         help=(
@@ -1074,7 +1007,7 @@ Example:
             "classification-DB builds."
         ),
     )
-    met_clf.add_argument(
+    met_db.add_argument(
         "--nt-index", default=None, dest="nt_index", metavar="FILE",
         help=(
             "Path to a pre-built NT accession index (nt_accession_index.tsv.gz) "
@@ -1083,7 +1016,7 @@ Example:
             "for repeated DB builds against the same NT version. Optional."
         ),
     )
-    met_clf.add_argument(
+    met_db.add_argument(
         "--custom-ref-taxid-map", default=None, dest="custom_ref_taxid_map", metavar="FILE",
         help=(
             "File listing taxids present in --custom-ref-fasta (one per line). "
@@ -1091,21 +1024,116 @@ Example:
             "Not needed when custom FASTA headers contain taxid= or |taxid: tags."
         ),
     )
-    met_clf.add_argument("--max-seqs-per-taxon", type=int, default=None, dest="max_seqs_per_taxon",
-                         metavar="N",
-                         help="Cap sequences extracted per taxon when building the subset LAST DB. "
-                              "Prevents memory blowout on taxa with thousands of NT entries. "
-                              "Default: auto (set based on available RAM). Use 0 to disable the cap.")
-    met_clf.add_argument(
+    met_db.add_argument("--max-seqs-per-taxon", type=int, default=None, dest="max_seqs_per_taxon",
+                        metavar="N",
+                        help="Cap sequences extracted per taxon when building the subset LAST DB. "
+                             "Prevents memory blowout on taxa with thousands of NT entries. "
+                             "Default: auto (set based on available RAM). Use 0 to disable the cap.")
+    met_db.add_argument(
         "--dedup-similarity", default=0.90, type=float, dest="dedup_similarity",
         metavar="FLOAT",
         help="Sourmash Jaccard similarity threshold for removing near-duplicate reference "
              "sequences within each taxid (0–1, default 0.90). Only active with --ref-mode. "
              "Set to 1.0 to disable.",
     )
-    met_clf.add_argument("--max-viewer-reads", type=int, default=5000)
-    met_clf.add_argument("--no-viewer", action="store_true")
-    met_clf.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false", default=True)
+
+    met_align = met.add_argument_group("Stage 3: LAST alignment")
+    met_align.add_argument("--last-train-file", metavar="FILE",
+                           help="LAST training file (last-train output) — strongly recommended for aDNA.")
+    met_align.add_argument("--last-min-score", type=int, metavar="N", dest="last_min_score",
+                           help="Minimum lastal gapped alignment score (-e). Lower values recover "
+                                "damaged alignments that fall below LAST's auto threshold. "
+                                "Recommended for ancient DNA: 150–180. Default: LAST automatic.")
+    met_align.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
+                           help="Max initial seed matches per query position (-m). LAST's own "
+                                "default is 10; Fillet defaults to 1000 (as of the Phase13 "
+                                "--last-m investigation) since LAST's default silently excludes "
+                                "a read's own correct-species candidate at conserved loci shared "
+                                "by many congeners before it ever reaches classification — "
+                                "confirmed on real Phase13 data to cut region-wide false-positive "
+                                "burden by roughly 70 to 85 percent, with no TAS/recall cost in "
+                                "the clearer case. Pass --last-m 10 to restore LAST's original "
+                                "behavior. Raising further (10000+) for genuinely small reference "
+                                "sets (e.g. organelles-only) may help more; not validated for "
+                                "larger DBs.")
+    met_align.add_argument("--last-threads", type=int, metavar="N",
+                           help="Threads for lastal (default: --threads).")
+    met_align.add_argument("--evalue", default="1e-5",
+                           help="Maximum BLASTN e-value threshold (default: 1e-5). Only applies when "
+                                "the BLAST aligner is used instead of LAST (the default) -- has no "
+                                "effect on a real LAST alignment run.")
+    met_align.add_argument("--max-target-seqs", type=int, default=2000,
+                           help="Maximum number of reference hits kept per read during alignment "
+                                "(default: 2000). Applies to both the BLAST aligner (BLASTN's own "
+                                "-max_target_seqs) and LAST's tabular output (capped post-conversion).")
+    met_align.add_argument("--chunk-size", type=int, default=50000, metavar="N",
+                           help="Reads per alignment chunk (default: 50000).")
+    met_align.add_argument("--resume", action="store_true", default=True,
+                           help="Resume from completed alignment chunks (default: on).")
+    met_align.add_argument("--no-resume", dest="resume", action="store_false",
+                           help="Rerun all alignment chunks from scratch.")
+
+    met_clf = met.add_argument_group("Stage 4: RELIC-LCA classification")
+    met_clf.add_argument("--taxonomy-tsv", metavar="FILE",
+                         help="Optional curated taxonomy TSV consulted alongside --nodes/--names "
+                              "for classification. NOT an alternative to --nodes: --nodes is "
+                              "required (above, in Stage 2) for the DB-build/taxid-expansion "
+                              "stage that this single-sample pipeline always runs, unlike a "
+                              "standalone 'fillet classify' run.")
+    met_clf.add_argument("--root-taxid", default="1",
+                         help="Taxid to treat as the root of the taxonomy tree (default: 1, the real "
+                              "NCBI root). Rarely changed.")
+    met_clf.add_argument("--sample-sheet", metavar="FILE",
+                         help="Optional CSV/TSV/XLSX with sample_id and role: sample, negative, "
+                              "positive, environmental.")
+    met_clf.add_argument("--regional-taxa", metavar="FILE",
+                         help="Optional CSV/TSV/XLSX regional taxa/prior table keyed by taxid or name.")
+    met_clf.add_argument("--config", metavar="TOML",
+                         help="Optional TOML config overriding RELIC-LCA defaults.")
+    met_clf.add_argument("--em-iterations", type=int, default=1,
+                         help="Number of sample-level EM refinement passes (default: 1). Set to 0 to "
+                              "disable. EM redistributes ambiguous reads toward taxa already "
+                              "supported by other reads in the same sample.")
+    met_clf.add_argument("--dirichlet-alpha", type=float, default=0.0, dest="dirichlet_alpha",
+                         metavar="ALPHA",
+                         help="[Experimental] Dirichlet pseudocount for EM shrinkage (default: 0.0 = off).")
+    met_clf.add_argument("--damage-weight", type=float, default=0.0, dest="damage_weight",
+                         metavar="W",
+                         help="[Experimental] Damage likelihood weight (default: 0.0 = off). Requires LAST output.")
+    met_clf.add_argument("--no-deconvolve", action="store_true", dest="no_deconvolve",
+                         help="Skip within-clade Bayesian deconvolution step.")
+    met_clf.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report",
+                         help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx (written "
+                              "by default alongside taxon_summary.tsv).")
+    add_simulation_args(met_clf)
+    add_benchmark_args(met_clf)
+    add_read_ledger_args(met_clf)
+    met_clf.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
+                         help="Skip auto-generating mapDamage-style smile+FLD plots for the top "
+                              "authenticated taxa (written by default to {prefix}_damage_plots.pdf/.png).")
+    met_clf.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n", metavar="N",
+                         help="Number of top taxa to plot (default: 20).")
+    met_clf.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER",
+                         help="Only plot taxa with authenticity_tier <= TIER (default: 3).")
+    met_clf.add_argument("--mini-db", action="store_true", dest="mini_db",
+                         help="Enable per-clade mini-DB enrichment during deconvolution. "
+                              "Recommended for bone samples with high endogenous content. "
+                              "Default: off. Use 'fillet deconvolve' for after-action deconvolution.")
+    met_clf.add_argument("--max-clade-seqs", type=int, default=5000, dest="max_clade_seqs_per_taxon",
+                         metavar="N",
+                         help="Max sequences/taxon for deconvolution mini-DBs (default: 5000).")
+    met_clf.add_argument("--max-clade-db-mb", type=float, default=50.0, dest="max_clade_db_mb",
+                         help="Max FASTA size (MB) per mini-DB before diversity subsampling [default: 50]")
+    met_clf.add_argument("--mini-db-timeout-min", type=float, default=30.0, dest="mini_db_timeout_min",
+                         help="Max minutes for mini-DB lastdb build; 0=no limit [default: 30]")
+    met_clf.add_argument("--max-parallel-mini-dbs", type=int, default=1, dest="max_parallel_mini_dbs",
+                         help="Mini-DBs to build in parallel [default: 1]")
+    met_clf.add_argument("--max-viewer-reads", type=int, default=5000,
+                         help="Max read examples embedded in standalone HTML viewer (default: 5000).")
+    met_clf.add_argument("--no-viewer", action="store_true",
+                         help="Skip HTML viewer generation.")
+    met_clf.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false", default=True,
+                         help="Skip writing the .fillet SQLite viewer database.")
     met_clf.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
         help="SQLite order-diversity uniqueness index built by "
@@ -1124,7 +1152,8 @@ Example:
         "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true",
         help="Disable UniqWeight. Enabled by default.",
     )
-    met_clf.add_argument("--verbose", "-v", action="store_true", default=True)
+    met_clf.add_argument("--verbose", "-v", action="store_true", default=True,
+                         help="Print per-stage progress and summary tables (default: on).")
     met_clf.add_argument("--yes", "-y", action="store_true",
                          help="Skip the settings confirmation prompt.")
     met_clf.add_argument(
@@ -2315,7 +2344,8 @@ Example run:
                          "Example: --threads 128 --threads-per-sample 16 → 8 parallel samples × 16t.")
     bt.add_argument("--resume", action="store_true", default=True,
                     help="Skip already-complete samples (default: on).")
-    bt.add_argument("--no-resume", dest="resume", action="store_false")
+    bt.add_argument("--no-resume", dest="resume", action="store_false",
+                    help="Rerun every sample from scratch, ignoring any already-complete output.")
     bt.add_argument("--stop-on-error", action="store_true",
                     help="Halt batch on first failure (default: continue and log error).")
     bt.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt.")
@@ -2323,21 +2353,33 @@ Example run:
                     help="Build a separate LAST database per library instead of one shared DB per batch.")
 
     bt_screen = bt.add_argument_group("Stage 1: Taxonomic screening")
-    bt_screen.add_argument("--kraken-db", metavar="DIR")
-    bt_screen.add_argument("--screener", choices=["auto", "krakenuniq", "kraken2"], default="auto")
-    bt_screen.add_argument("--min-kraken-reads", type=int, default=5, metavar="N")
-    bt_screen.add_argument("--min-kraken-unique-kmers", type=int, default=50, metavar="N")
-    bt_screen.add_argument("--max-kraken-dup-rate", type=float, default=None, metavar="X")
+    bt_screen.add_argument("--kraken-db", metavar="DIR",
+                           help="KrakenUniq or Kraken2 database directory. Required unless --taxid-file is given.")
+    bt_screen.add_argument("--screener", choices=["auto", "krakenuniq", "kraken2"], default="auto",
+                           help="Screening tool (default: auto, prefers krakenuniq).")
+    bt_screen.add_argument("--min-kraken-reads", type=int, default=5, metavar="N",
+                           help="Min reads for a taxon to be included (default: 5).")
+    bt_screen.add_argument("--min-kraken-unique-kmers", type=int, default=50, metavar="N",
+                           help="Min unique k-mers (KrakenUniq only; default: 50). Filters conserved-sequence "
+                                "false positives — taxa found only via a handful of repeated k-mers shared "
+                                "across distant lineages.")
+    bt_screen.add_argument("--max-kraken-dup-rate", type=float, default=None, metavar="X",
+                           help="Max k-mer duplication rate (KrakenUniq only; default: no limit). "
+                                "Rejects taxa whose k-mers are highly repetitive (e.g. >20 means each "
+                                "unique k-mer was seen 20+ times on average).")
 
     bt_db = bt.add_argument_group("Stage 2: Subset LAST database")
     bt_db.add_argument("--nodes", required=False, metavar="NODES_DMP",
                        help="NCBI taxonomy nodes.dmp (required).")
-    bt_db.add_argument("--blast-db-dir", metavar="DIR")
+    bt_db.add_argument("--blast-db-dir", metavar="DIR",
+                       help="Directory containing NCBI NT BLAST+ database volumes (sets BLASTDB env). "
+                            "Required unless --skip-build-db and pre-built per-sample DBs already exist.")
     bt_db.add_argument("--custom-ref-fasta", nargs="+", metavar="FASTA",
                        help="Custom reference FASTAs (FlyGuide/Spinner) merged into every sample's LAST DB.")
     bt_db.add_argument("--last-db-prefix-base", metavar="DIR",
                        help="Base directory for per-sample LAST DBs. Default: OUTDIR/shared_last_db/")
-    bt_db.add_argument("--skip-build-db", action="store_true")
+    bt_db.add_argument("--skip-build-db", action="store_true",
+                       help="Skip DB build if a LAST DB already exists at the per-sample prefix.")
     bt_db.add_argument("--skip-db-healthcheck", dest="skip_db_healthcheck", action="store_true",
                        default=False,
                        help="Skip the automatic BLAST DB integrity pre-flight check (default: check runs). "
@@ -2445,9 +2487,16 @@ Example run:
     bt_align.add_argument("--last-min-score", type=int, default=None, metavar="N", dest="last_min_score",
                           help="Minimum gapped alignment score for LAST (-e). "
                                "Use 150 with --damage-mode ancient to tighten specificity.")
-    bt_align.add_argument("--evalue", default="1e-5")
-    bt_align.add_argument("--max-target-seqs", type=int, default=2000)
-    bt_align.add_argument("--chunk-size", type=int, default=50000, metavar="N")
+    bt_align.add_argument("--evalue", default="1e-5",
+                          help="Maximum BLASTN e-value threshold (default: 1e-5). Only applies when "
+                               "the BLAST aligner is used instead of LAST (the default) -- has no "
+                               "effect on a real LAST alignment run.")
+    bt_align.add_argument("--max-target-seqs", type=int, default=2000,
+                          help="Maximum number of reference hits kept per read during alignment "
+                               "(default: 2000). Applies to both the BLAST aligner (BLASTN's own "
+                               "-max_target_seqs) and LAST's tabular output (capped post-conversion).")
+    bt_align.add_argument("--chunk-size", type=int, default=50000, metavar="N",
+                          help="Reads per alignment chunk (default: 50000).")
 
     bt_clf = bt.add_argument_group("Stage 4: Classification")
     bt_clf.add_argument(
@@ -2455,9 +2504,14 @@ Example run:
         choices=["auto", "bacteria-genome", "animal-mito", "plant-chloroplast", "fungi-its", "mixed"],
         help="Classification mode profile (default: auto). See 'fillet classify --help'.",
     )
-    bt_clf.add_argument("--names", metavar="NAMES_DMP")
-    bt_clf.add_argument("--taxonomy-tsv", metavar="FILE")
-    bt_clf.add_argument("--root-taxid", default="1")
+    bt_clf.add_argument("--names", metavar="NAMES_DMP",
+                        help="NCBI names.dmp (required alongside --nodes).")
+    bt_clf.add_argument("--taxonomy-tsv", metavar="FILE",
+                        help="Optional curated taxonomy TSV consulted alongside --nodes/--names "
+                             "for classification. NOT an alternative to --nodes.")
+    bt_clf.add_argument("--root-taxid", default="1",
+                        help="Taxid to treat as the root of the taxonomy tree (default: 1, the real "
+                             "NCBI root). Rarely changed.")
     bt_clf.add_argument("--sample-sheet", metavar="FILE",
                         help="Fillet sample sheet (roles/groups). Defaults to batch metadata roles.")
     bt_clf.add_argument("--regional-taxa", metavar="FILE",
@@ -2487,11 +2541,19 @@ Example run:
         help="Fossil occurrence TSV with columns taxid/taxname/evidence_type/notes. "
              "Applied to all samples in the batch. Matched records gain fos_support=True.",
     )
-    bt_clf.add_argument("--config", metavar="TOML")
-    bt_clf.add_argument("--em-iterations", type=int, default=1)
-    bt_clf.add_argument("--max-viewer-reads", type=int, default=5000)
-    bt_clf.add_argument("--no-viewer", action="store_true", dest="no_viewer")
-    bt_clf.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false", default=True)
+    bt_clf.add_argument("--config", metavar="TOML",
+                        help="Optional TOML config overriding RELIC-LCA defaults.")
+    bt_clf.add_argument("--em-iterations", type=int, default=1,
+                        help="Number of sample-level EM refinement passes (default: 1). Set to 0 to "
+                             "disable. EM redistributes ambiguous reads toward taxa already "
+                             "supported by other reads in the same sample.")
+    bt_clf.add_argument("--max-viewer-reads", type=int, default=5000,
+                        help="Max read examples embedded in each sample's standalone HTML viewer "
+                             "(default: 5000).")
+    bt_clf.add_argument("--no-viewer", action="store_true", dest="no_viewer",
+                        help="Skip per-sample HTML viewer generation.")
+    bt_clf.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false", default=True,
+                        help="Skip writing each sample's .fillet SQLite viewer database.")
     bt_clf.add_argument("--no-deconvolve", action="store_true", dest="no_deconvolve",
                         help="Skip within-clade Bayesian deconvolution step.")
     bt_clf.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report",
@@ -2503,8 +2565,10 @@ Example run:
     bt_clf.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
                         help="Skip auto-generating mapDamage-style smile+FLD plots per sample "
                              "(written by default to {prefix}_damage_plots.pdf/.png).")
-    bt_clf.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n", metavar="N")
-    bt_clf.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER")
+    bt_clf.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n", metavar="N",
+                        help="Number of top taxa to plot per sample (default: 20).")
+    bt_clf.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER",
+                        help="Only plot taxa with authenticity_tier <= TIER (default: 3).")
     bt_clf.add_argument("--mini-db", action="store_true", dest="mini_db",
                         help="Enable per-clade mini-DB enrichment during deconvolution. "
                              "Recommended for bone samples with high endogenous content. "
@@ -2550,13 +2614,17 @@ Example run:
     add_lca_override_args(bt)
 
     bt_prep = bt.add_argument_group("Stage 0: Preprocessing")
-    bt_prep.add_argument("--min-length", type=int, default=24, metavar="N")
-    bt_prep.add_argument("--no-dedup", dest="dedup", action="store_false", default=True)
-    bt_prep.add_argument("--no-adapter-check", dest="adapter_check", action="store_false", default=True)
+    bt_prep.add_argument("--min-length", type=int, default=24, metavar="N",
+                         help="Minimum read length after trimming (default: 24 bp).")
+    bt_prep.add_argument("--no-dedup", dest="dedup", action="store_false", default=True,
+                         help="Skip exact-sequence deduplication.")
+    bt_prep.add_argument("--no-adapter-check", dest="adapter_check", action="store_false", default=True,
+                         help="Skip extra Hamming-1 adapter remnant filter.")
     bt_prep.add_argument("--track-dropped-reads", dest="track_dropped_reads",
                          action="store_true", default=False,
                          help="Write per-read name files for dedup and KU screening drops.")
-    bt_prep.add_argument("--preprocess-tool", choices=["auto", "fastp", "AdapterRemoval"], default="auto")
+    bt_prep.add_argument("--preprocess-tool", choices=["auto", "fastp", "AdapterRemoval"], default="auto",
+                         help="Trimming/merging tool (default: auto, prefers fastp).")
 
     bt_out = bt.add_argument_group("Output & logging")
     bt_out.add_argument(
@@ -3775,6 +3843,32 @@ def cmd_batch(args: argparse.Namespace) -> int:
     if not getattr(args, "nodes", None):
         print("Error: --nodes (NCBI nodes.dmp) is required", file=sys.stderr)
         return 1
+
+    # 2026-10 audit finding: --threads-per-sample is accepted (with detailed
+    # help text promising real per-sample concurrency, matching the sibling
+    # `batch-metagenome` subcommand) but run_batch_pipeline()/batch.py has NO
+    # concurrency machinery at all -- every sample runs strictly
+    # sequentially, always using the FULL --threads count. A user relying on
+    # the documented behavior (e.g. --threads 128 --threads-per-sample 16
+    # expecting 8 samples x 16 threads) would silently get 128 threads on
+    # ONE sample at a time instead -- an operationally dangerous silent
+    # mismatch given this project's own past host-load-crisis history.
+    # Surfaced as a loud warning (prints even under -y/--yes, the exact
+    # non-interactive case most likely to hide this) rather than fixing it
+    # silently, since implementing real concurrency here is a feature build,
+    # not a one-line fix -- see `batch-metagenome`'s own real implementation
+    # if that's what's actually wanted.
+    _tps = getattr(args, "threads_per_sample", None)
+    if _tps and args.threads // _tps > 1:
+        print(
+            f"Warning: --threads-per-sample {_tps} implies "
+            f"{args.threads // _tps} parallel samples, but 'fillet batch' has no "
+            f"concurrency support -- every sample runs sequentially using the "
+            f"full --threads {args.threads}. --threads-per-sample has NO effect "
+            f"here. Use 'fillet batch-metagenome' for real per-sample "
+            f"concurrency.",
+            file=sys.stderr,
+        )
 
     if not getattr(args, "yes", False):
         from .batchmeta import load_batch_metadata
