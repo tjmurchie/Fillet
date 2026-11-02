@@ -1864,6 +1864,13 @@ class RelicLCAClassifier:
         self._cross_clade_tie_broad_unclassified = bool(
             a.get("cross_clade_tie_broad_unclassified", True)
         )
+        # Raise a call to the LCA with the best raw hit's taxon when that hit lies
+        # outside the called lineage and scores >= the best hit inside it (plus the
+        # margin). Default off.
+        self._outside_best_hit_floor = bool(a.get("outside_best_hit_floor", False))
+        self._outside_best_hit_floor_margin = max(
+            0.0, float(a.get("outside_best_hit_floor_min_score_margin", 0.0))
+        )
         # RELIC-LCA holistic-fix Cluster 5: EM lineage prior rank ceiling. The EM pass
         # (classify_groups_with_em, below) gives every ancestor of an assigned read --
         # including root -- a flat +0.5*posterior addition to its sample "support", and
@@ -4174,6 +4181,46 @@ class RelicLCAClassifier:
             status += f";cross_clade_tie:unclassified(lca_too_broad:{self.taxonomy.name(assigned)})"
             assigned = "0"
             rank = "no rank"
+        if self._outside_best_hit_floor and assigned not in ("0", ""):
+            # Uniqueness weights and summed per-taxon scores can let the weighted
+            # winner sit in a lineage that does not contain the read's strongest raw
+            # alignment. When the best hit outside the call scores at least as well
+            # as the best hit inside it (plus the configured margin), the call is
+            # not supported over the outside taxon: raise it to their LCA.
+            _in_best = None
+            _out_best = None
+            _out_scores: Dict[str, float] = {}
+            for h in candidates:
+                if assigned in anc_map.get(h.taxid, ()):
+                    if _in_best is None or h.bitscore > _in_best:
+                        _in_best = h.bitscore
+                else:
+                    if h.bitscore > _out_scores.get(h.taxid, float("-inf")):
+                        _out_scores[h.taxid] = h.bitscore
+                    if _out_best is None or h.bitscore > _out_best:
+                        _out_best = h.bitscore
+            if (
+                _out_best is not None
+                and (_in_best is None or _out_best + 1e-9 >= _in_best + self._outside_best_hit_floor_margin)
+            ):
+                # Every outside taxon tied for the best outside score takes part, so the
+                # result does not depend on hit order.
+                _tied_out = sorted(t for t, sc in _out_scores.items() if sc >= _out_best - 1e-9)
+                _floor_node = self.taxonomy.lca([assigned] + _tied_out) or self.taxonomy.root_taxid
+                if _floor_node != assigned:
+                    assigned = _floor_node
+                    rank = self.taxonomy.rank(assigned)
+                    post = node_support.get(assigned, 0.0) / total if total else 0.0
+                    sec, sec_post = self._second_path_info(assigned, node_support, total)
+                    if (
+                        assigned == self.taxonomy.root_taxid
+                        or _RANK_LEVEL.get(rank, -1) >= _RANK_LEVEL["domain"]
+                    ):
+                        status += f";outside_best_hit_floor:unclassified(lca_too_broad:{self.taxonomy.name(assigned)})"
+                        assigned = "0"
+                        rank = "no rank"
+                    else:
+                        status += f";outside_best_hit_floor:{self.taxonomy.name(assigned)}"
         chimera_tag = self._detect_chimeric_segments(candidates)
         if chimera_tag:
             status += f";{chimera_tag}"

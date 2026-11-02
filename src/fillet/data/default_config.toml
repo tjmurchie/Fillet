@@ -295,6 +295,16 @@ walk_posterior_tolerance = 0.0
 # cross-domain ties are affected; reads unresolved below a broad node for other reasons
 # are still reported at that node (see the manual's Known Limitations).
 cross_clade_tie_broad_unclassified = true
+# After the walk and entropy pullup: if the read's best raw alignment lies OUTSIDE
+# the called lineage and scores >= the best alignment inside it (plus the margin
+# below), raise the call to the LCA of the called node and the best-outside hit's
+# taxon (unclassified, lca_too_broad, if that LCA is root/domain-level). Targets
+# confident calls whose weighted winner differs from the strongest raw hit.
+# Default off (opt-in).
+outside_best_hit_floor = false
+# Bitscore margin the outside hit must exceed the best inside hit by before the
+# floor applies (0.0 = a tie or better triggers it).
+outside_best_hit_floor_min_score_margin = 0.0
 # EM pass: only re-classify reads whose initial posterior is below this threshold
 # (or that are flagged conflicted). Set to 1.0 to re-classify everything.
 em_reclass_posterior_threshold = 0.80
