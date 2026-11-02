@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import sys
+import tempfile
 
 import pytest
 
@@ -12,6 +14,56 @@ import pytest
 # test fixtures. setdefault() so an explicit override (e.g. deliberately
 # watching a GUI test run interactively) still works.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+# The GUI persists state through QSettings("TackleBox", "Fillet"), which on
+# Linux resolves to $XDG_CONFIG_HOME/TackleBox/Fillet.conf. Point it at a
+# throwaway directory before any test can import Qt, so a GUI test that saves
+# a toolbar filter or a last-used directory never changes what the real
+# application restores on its next launch. Unconditional (not setdefault):
+# a developer's own XDG_CONFIG_HOME is exactly what must not be touched.
+_QT_CONFIG_PREFIX = "fillet_tests_qt_config_"
+_SESSION_QT_CONFIG_DIR = tempfile.mkdtemp(prefix=_QT_CONFIG_PREFIX)
+os.environ["XDG_CONFIG_HOME"] = _SESSION_QT_CONFIG_DIR
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Remove the session config dir created above -- only that exact
+    directory, and only if it still looks like the one mkdtemp() made."""
+    import shutil
+
+    path = _SESSION_QT_CONFIG_DIR
+    if (
+        os.path.basename(path).startswith(_QT_CONFIG_PREFIX)
+        and os.path.dirname(path) == tempfile.gettempdir()
+        and os.path.isdir(path)
+        and not os.path.islink(path)
+    ):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _point_qsettings_at(directory: str) -> None:
+    """Redirect QSettings' user-scope storage, but only once Qt is already
+    loaded -- importing Qt here would slow down every non-GUI test."""
+    if "qtpy.QtCore" not in sys.modules:
+        return
+    from qtpy.QtCore import QSettings
+
+    # Qt caches the user-scope path the first time any QSettings is built, so
+    # changing XDG_CONFIG_HOME afterwards has no effect; setPath() does.
+    for fmt in (QSettings.NativeFormat, QSettings.IniFormat):
+        QSettings.setPath(fmt, QSettings.UserScope, directory)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_qt_settings(tmp_path_factory, monkeypatch):
+    """Every test gets its own empty QSettings store, so persisted GUI state
+    can neither leak into the user's real config nor between tests. Kept out
+    of tmp_path so tests that inspect their own tmp_path see only their files."""
+    config_dir = tmp_path_factory.mktemp("qt_config")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_dir))
+    _point_qsettings_at(str(config_dir))
+    yield
+    _point_qsettings_at(_SESSION_QT_CONFIG_DIR)
 
 
 @pytest.fixture(autouse=True)
