@@ -48,6 +48,25 @@ _ZONE_SOLID: Dict[str, QColor] = {
     "red":          QColor(224, 56, 56),
 }
 
+# Neutral "not applicable / unmeasurable" colour and placeholder radius, used
+# whenever a spoke value is float("nan") (see authenticity_spokes.metrics_to_
+# values's own docstring: the Damage spoke's udg_treatment=="full" sentinel
+# and the Coverage spoke's evidence_reads==0 sentinel both use this same NaN
+# convention). Deliberately NOT one of the 5 real zone colours (red/orange/
+# yellow/yellow_green/green) -- a NaN spoke is not "bad" (which is what an
+# unhandled NaN previously rendered as, via max(0.025, nan) == 0.025 pinning
+# the radius to the near-zero floor, and zone_for(nan) falling through to
+# "red") or "good"; it genuinely has no measurement to show. Rendered at a
+# fixed mid-radius (distinct from both the near-zero floor and a real mapped
+# value) in a flat grey so it reads at a glance as "N/A", not as data.
+_C_NA = QColor(124, 138, 152)
+_NA_RADIUS_FRAC = 0.5
+
+
+def _is_na(v: float) -> bool:
+    return isinstance(v, float) and math.isnan(v)
+
+
 _TIER_PALETTE: Dict[int, QColor] = {
     1: QColor("#50b840"),   # Tier 1 — Fillet green
     2: QColor("#3498e0"),   # Tier 2 — blue
@@ -75,6 +94,10 @@ def _zone_name(v: float) -> str:
 
 def _zone_fill(v: float) -> QColor:
     """Semi-transparent wedge fill colour for a spoke value."""
+    if _is_na(v):
+        c = QColor(_C_NA)
+        c.setAlpha(52)
+        return c
     c = QColor(_ZONE_SOLID[_zone_name(v)])
     c.setAlpha(52)
     return c
@@ -82,7 +105,24 @@ def _zone_fill(v: float) -> QColor:
 
 def _zone_solid(v: float) -> QColor:
     """Fully-opaque zone colour (tip dots, RELIC Score ring/text)."""
+    if _is_na(v):
+        return _C_NA
     return _ZONE_SOLID[_zone_name(v)]
+
+
+def _spoke_radius_frac(v: float) -> float:
+    """Fraction of R to draw a spoke's data-polygon vertex/tip dot at.
+
+    NaN ("not applicable/unmeasurable" -- see authenticity_spokes.metrics_to_
+    values's docstring) gets a FIXED neutral radius, not the near-zero floor
+    a raw ``max(0.025, v)`` would silently collapse it to (NaN comparisons
+    are always False, so max() with a NaN argument just returns the floor
+    unchanged -- visually indistinguishable from "genuinely near-zero
+    evidence", which is the opposite of "unmeasurable").
+    """
+    if _is_na(v):
+        return _NA_RADIUS_FRAC
+    return max(0.025, v)
 
 
 # ── spoke definitions ─────────────────────────────────────────────────────────
@@ -192,7 +232,7 @@ _RINGS = [0.2, 0.4, 0.6, 0.8, 1.00]
 # dependency) so damage_plots.py's static authentication panel can reuse the
 # exact same formulas without pulling in qtpy. Re-exported here so existing
 # callers of gui.spider_widget.metrics_to_values are unaffected.
-from ..authenticity_spokes import metrics_to_values, relic_score_from_metrics  # noqa: E402
+from ..authenticity_spokes import metrics_to_values, relic_score_from_metrics, worst_sample_tier_and_badge  # noqa: E402
 
 
 # ── main widget ───────────────────────────────────────────────────────────────
@@ -255,10 +295,8 @@ class SpiderGraphWidget(QWidget):
         self._relic_score = relic_score_from_metrics(metrics)
         self._tier   = (metrics or {}).get("authenticity_tier")
         if self._tier is None:
-            by_s = (metrics or {}).get("by_sample") or {}
-            tier_vals = [int(sm.get("authenticity_tier")) for sm in by_s.values()
-                         if (sm or {}).get("authenticity_tier") is not None]
-            self._tier = min(tier_vals) if tier_vals else None
+            # Worst tier across samples, same rule as the payload rollup.
+            self._tier, _ = worst_sample_tier_and_badge((metrics or {}).get("by_sample") or {})
         self._label  = label
         self._multi  = False
         self.repaint()
@@ -269,7 +307,19 @@ class SpiderGraphWidget(QWidget):
             return
         all_v = [metrics_to_values(m or {}) for m in metrics_list]
         n = len(all_v)
-        self._values = [sum(v[i] for v in all_v) / n for i in range(N_SPOKES)]
+        # Per-spoke average, skipping NaN ("not applicable/unmeasurable" --
+        # e.g. a coordinate-free row's Coverage spoke, or a full-UDG row's
+        # Damage spoke) inputs rather than letting them poison the whole
+        # group's average via ordinary float arithmetic (nan + x == nan for
+        # any x, so a single N/A node used to blank that spoke for the ENTIRE
+        # multi-selection, silently hiding every other node's real value).
+        # If every node in the selection is N/A for a given spoke, the
+        # average is legitimately N/A too -- reported as NaN, which the paint
+        # path below already renders as the neutral "N/A" state.
+        self._values = []
+        for i in range(N_SPOKES):
+            vals_i = [v[i] for v in all_v if not _is_na(v[i])]
+            self._values.append(sum(vals_i) / len(vals_i) if vals_i else float("nan"))
         self._relic_score = sum(relic_score_from_metrics(m or {}) for m in metrics_list) / n
         self._tier   = None
         self._label  = f"{n} taxa · avg"
@@ -362,14 +412,19 @@ class SpiderGraphWidget(QWidget):
 
         # ── data polygon ─────────────────────────────────────────────────────
         if self._values:
-            tier     = self._tier or 0
-            base_col = _TIER_PALETTE.get(tier, _DEFAULT_FILL)
+            # `self._tier or 0` would coerce a real `None` (multi-selection,
+            # see set_nodes()) into the literal int 0 -- a REAL dict key
+            # (tier 0 = rejected/red), not a miss that falls through to
+            # _DEFAULT_FILL. Pass None straight through instead, matching the
+            # already-correct pattern used for the single-selection tier badge
+            # a few lines below (`_TIER_PALETTE.get(self._tier, _DEFAULT_FILL)`).
+            base_col = _TIER_PALETTE.get(self._tier, _DEFAULT_FILL)
             fill_col = QColor(base_col); fill_col.setAlpha(28)
             edge_col = QColor(base_col); edge_col.setAlpha(200)
 
             poly = QPolygonF()
             for i, v in enumerate(self._values):
-                r_v = max(0.025, v) * R
+                r_v = _spoke_radius_frac(v) * R
                 ax, ay = _spoke_xy(cx, cy, r_v, i)
                 poly.append(QPointF(ax, ay))
             poly.append(poly[0])
@@ -381,7 +436,7 @@ class SpiderGraphWidget(QWidget):
             # tip dots — each coloured by its own zone
             p.setPen(Qt.NoPen)
             for i, v in enumerate(self._values):
-                r_v = max(0.025, v) * R
+                r_v = _spoke_radius_frac(v) * R
                 ax, ay = _spoke_xy(cx, cy, r_v, i)
                 p.setBrush(QBrush(_zone_solid(v)))
                 p.drawEllipse(QPointF(ax, ay), 3.0, 3.0)

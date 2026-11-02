@@ -213,3 +213,26 @@ class TestWeightedGroupAverage:
         assert ct_avg == pytest.approx([0.6])
         assert ga_avg == pytest.approx([0.6])
         assert total_reads == 0
+
+
+class TestExportPngReportsFailure:
+    """QPixmap.save() returns False instead of raising, so an ignored result
+    meant a failed export looked like a success."""
+
+    def test_ui_export_warns_when_the_png_cannot_be_written(self, tmp_path, monkeypatch):
+        from fillet.gui.damage_panel import DamagePanel
+        panel = DamagePanel()
+        panel.resize(400, 300)
+        bad_path = str(tmp_path / "does_not_exist_dir" / "out.png")
+        monkeypatch.setattr(
+            "qtpy.QtWidgets.QFileDialog.getSaveFileName", lambda *a, **kw: (bad_path, ""),
+        )
+        warnings = []
+        monkeypatch.setattr(
+            "qtpy.QtWidgets.QMessageBox.warning", lambda *a, **kw: warnings.append(a),
+        )
+        try:
+            panel._export_png()
+            assert warnings, "expected a warning dialog when the PNG export fails"
+        finally:
+            panel.deleteLater()

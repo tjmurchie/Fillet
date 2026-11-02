@@ -26,6 +26,7 @@ from qtpy.QtGui import (
 )
 from qtpy.QtCore import Qt, QSize, QRect, QPoint, QSettings, Signal, QTimer, QUrl, QObject, QThread, QEvent
 
+from fillet.authenticity_spokes import worst_sample_tier_and_badge
 from fillet.sim_colors import (
     SIM_FP_MODERATE_SPECIES as _FP_MODERATE_SPECIES_HEX,
     SIM_FP_MODERATE_ANCESTRAL as _FP_MODERATE_ANCESTRAL_HEX,
@@ -843,9 +844,42 @@ class TaxonDetailPanel(QWidget):
         outer.addWidget(self._scroll, 1)
 
         # Spider graph — authenticity radar chart (updates on each node selection)
+        _spider_hdr_row = QHBoxLayout()
+        _spider_hdr_row.setContentsMargins(0, 2, 0, 0)
+        _spider_hdr_row.setSpacing(4)
+        _spider_hdr_row.addStretch()
+        self._spider_refresh_btn = QPushButton("↻ Refresh chart")
+        self._spider_refresh_btn.setFlat(True)
+        self._spider_refresh_btn.setFixedHeight(18)
+        self._spider_refresh_btn.setStyleSheet(
+            "color: #7890a0; font-size: 8pt; text-align: right; padding: 0;"
+        )
+        self._spider_refresh_btn.setToolTip(
+            "Re-render this panel (spider chart + metrics above) for the last "
+            "selected taxon/taxa. Use this if a plot stops updating after a lot "
+            "of rapid clicking/view switching."
+        )
+        self._spider_refresh_btn.clicked.connect(self._refresh_display)
+        _spider_hdr_row.addWidget(self._spider_refresh_btn)
+        outer.addLayout(_spider_hdr_row)
+
         from .spider_widget import SpiderGraphWidget
         self._spider = SpiderGraphWidget()
         outer.addWidget(self._spider)
+
+        # Cache of the last real show_node()/show_multi_nodes() call, so the
+        # refresh button above can replay it without needing fresh data from
+        # the main window (band-aid for 2026-09-22: after enough rapid
+        # clicking/view-switching, this panel and/or the Inspector panels can
+        # stop updating on new selections -- see main_window.py's
+        # _on_node_selected_impl / coverage_panel.py, damage_panel.py,
+        # alignment_panel.py for the suspected root cause, a likely thread
+        # pile-up under rapid re-selection against a large/NFS-hosted .fillet
+        # file. This button is a manual escape hatch, not a fix for that.)
+        self._last_show_mode: Optional[str] = None   # "single" | "multi" | None
+        self._last_shown_node: Optional[dict] = None
+        self._last_shown_lineage: Optional[List[dict]] = None
+        self._last_shown_multi_nodes: Optional[List[dict]] = None
 
         # Notes section — collapsible single-line header with ▶/▼ expand arrow
         notes_hdr_row = QHBoxLayout()
@@ -998,6 +1032,9 @@ class TaxonDetailPanel(QWidget):
     # ── main rebuild ───────────────────────────────────────────────────────────
 
     def show_node(self, node: dict, lineage: List[dict] = None) -> None:
+        self._last_show_mode = "single"
+        self._last_shown_node = node
+        self._last_shown_lineage = lineage
         self._ensure_notes_enabled()
         name = node.get("name") or node.get("taxid") or "?"
         rank = node.get("rank") or "no rank"
@@ -1118,24 +1155,24 @@ class TaxonDetailPanel(QWidget):
 
         # ── Damage (only if > 0) ──────────────────────────────────────────────
         _raw_tier = m.get("authenticity_tier")
+        auth_badge = str(m.get("authenticity_badge") or "")
         if _raw_tier is None:
-            _tier_vals = [
-                int((sm or {}).get("authenticity_tier"))
-                for sm in by_sample.values()
+            # Same worst-sample rule as the tree, spider chart and payload
+            # rollup (tier 0 "Rejected" counts as the worst), with the badge
+            # taken from that sample.
+            _raw_tier, _sample_badge = worst_sample_tier_and_badge(by_sample)
+            if not auth_badge:
+                auth_badge = _sample_badge
+        elif not auth_badge:
+            _, auth_badge = worst_sample_tier_and_badge({
+                sid: sm for sid, sm in by_sample.items()
                 if (sm or {}).get("authenticity_tier") is not None
-            ]
-            _raw_tier = min(_tier_vals) if _tier_vals else None
+                and int(sm["authenticity_tier"]) == int(_raw_tier)
+            })
         # Keep auth_tier as Optional[int] -- tier 0 ("Rejected") is a real,
         # meaningful classification (relic_lca.py), not an absence of data,
         # so it must stay distinguishable from "no tier assessed at all".
         auth_tier = int(_raw_tier) if _raw_tier is not None else None
-        auth_badge = str(m.get("authenticity_badge") or "")
-        if not auth_badge and auth_tier is not None:
-            for _sm in by_sample.values():
-                _b = (_sm or {}).get("authenticity_badge") or ""
-                if _b:
-                    auth_badge = str(_b)
-                    break
         rpm = float(m.get("reads_per_million") or 0)
         rel_ab = float(m.get("relative_abundance") or 0)
         eco = bool(m.get("eco_support"))
@@ -1420,6 +1457,8 @@ class TaxonDetailPanel(QWidget):
 
     def show_multi_nodes(self, nodes: List[dict]) -> None:
         """Show aggregate stats for multiple selected taxa."""
+        self._last_show_mode = "multi"
+        self._last_shown_multi_nodes = nodes
         n = len(nodes)
         self._title.setText(f"{n} taxa selected")
         self._notes_taxid = ""
@@ -1508,6 +1547,10 @@ class TaxonDetailPanel(QWidget):
 
     def clear(self) -> None:
         """Reset panel to 'No selection' state."""
+        self._last_show_mode = None
+        self._last_shown_node = None
+        self._last_shown_lineage = None
+        self._last_shown_multi_nodes = None
         self._title.setText("No selection")
         self._breadcrumb.setText("")
         self._breadcrumb.setVisible(False)
@@ -1522,6 +1565,17 @@ class TaxonDetailPanel(QWidget):
         inner = QWidget()
         self._scroll.setWidget(inner)
         self._inner = inner
+
+    def _refresh_display(self) -> None:
+        """Manually re-render the panel (spider + metrics) from the last real
+        selection. Band-aid escape hatch for 2026-09-22's reported case where
+        this panel stops updating on new tree clicks after heavy rapid
+        clicking/view-switching -- does not fix the underlying cause, just
+        gives a way to force a fresh render without re-clicking the taxon."""
+        if self._last_show_mode == "single" and self._last_shown_node is not None:
+            self.show_node(self._last_shown_node, lineage=self._last_shown_lineage)
+        elif self._last_show_mode == "multi" and self._last_shown_multi_nodes is not None:
+            self.show_multi_nodes(self._last_shown_multi_nodes)
 
 
 # ─── Sample metadata dialog ───────────────────────────────────────────────────
@@ -2498,10 +2552,12 @@ class BookmarkPanel(QWidget):
         if any(b["taxid"] == taxid for b in self._bookmarks):
             return
         self._bookmarks.append({"taxid": taxid, "name": name})
+        _gui_log.info("Bookmark added: %s (taxid=%s)", name, taxid)
         self._save()
         self._rebuild()
 
     def _clear_all(self) -> None:
+        _gui_log.info("Bookmarks cleared: %d removed", len(self._bookmarks))
         self._bookmarks.clear()
         self._save()
         self._rebuild()
@@ -2509,6 +2565,7 @@ class BookmarkPanel(QWidget):
     def _on_double_click(self, item: QListWidgetItem) -> None:
         taxid = item.data(Qt.UserRole)
         if taxid:
+            _gui_log.info("Bookmark navigate: taxid=%s", taxid)
             self.navigate_requested.emit(taxid)
 
     def _show_context_menu(self, pos) -> None:
@@ -2526,6 +2583,7 @@ class BookmarkPanel(QWidget):
         menu.exec(self._list.viewport().mapToGlobal(pos))
 
     def _remove(self, taxid: str) -> None:
+        _gui_log.info("Bookmark removed: taxid=%s", taxid)
         self._bookmarks = [b for b in self._bookmarks if b["taxid"] != taxid]
         self._save()
         self._rebuild()
@@ -3663,6 +3721,13 @@ class TaxaDataTable(QWidget):
     def load(self, tree: dict, samples: List[str]) -> None:
         self._nodes = []
         _collect_nodes(tree, self._nodes)
+        # Virtual/pseudo-taxon nodes (__unclassified__ etc.) have no real
+        # taxid, no NCBI entry, and their cumulative/column-total semantics
+        # don't apply the same way as a real taxon -- without this filter
+        # they appeared as real taxa rows (counted toward totals, exported
+        # to CSV, offered a dead NCBI link, dominating the colour gradient
+        # since they're typically the largest single bucket).
+        self._nodes = [n for n in self._nodes if not n.get("is_virtual_node")]
         self._render()
 
     def set_min_reads(self, min_reads: int) -> None:
@@ -4606,6 +4671,7 @@ class _TerminalLogWindow(QWidget):
     def show_startup_banner(self, version: str, log_path: str) -> None:
         """Emit the startup banner. Called once from app.py after window creation."""
         import datetime as _dt
+        import os as _os
         import sys
         import platform
         try:
@@ -4622,6 +4688,7 @@ class _TerminalLogWindow(QWidget):
             crash_note = f"  ({len(_crashes)} crash report(s) in ~/.fillet/crashes/)" if _crashes else ""
         except Exception:
             crash_note = ""
+        pid = _os.getpid()
 
         lines = [
             self._divider(),
@@ -4629,6 +4696,7 @@ class _TerminalLogWindow(QWidget):
             f'<span style="color:#7890a0;"> — aDNA Metagenomics Classifier &amp; Browser</span>',
             self._kv("  Session ", ts),
             self._kv("  Log     ", short_log),
+            self._kv("  PID     ", str(pid)),
             self._kv("  Python  ", sys.version.split()[0]),
             self._kv("  Qt      ", qt_ver),
             self._kv("  Platform", platform.platform()),
@@ -4639,6 +4707,11 @@ class _TerminalLogWindow(QWidget):
                     f'  <span style="color:#c8a010;">{_html.escape(crash_note)}</span>'
                     if crash_note else ""
                 ),
+            ),
+            self._info_html(
+                f"If this window ever freezes and won't close (Ctrl+C / close button "
+                f"unresponsive), from another terminal run:  kill {pid}"
+                f"   (or: pkill -f 'fillet gui')"
             ),
         ]
         for h in lines:
@@ -5271,6 +5344,7 @@ class _BottomInspectorBar(QWidget):
         super().__init__(parent)
         self._expanded = False
         self._pending  = True    # tabs not yet loaded
+        self._loaded_name = ""   # name of the taxon/selection actually shown in the panels
         self._build_ui()
 
     def set_panels(self, aln, cov, dmg, auth=None) -> None:
@@ -5338,6 +5412,17 @@ class _BottomInspectorBar(QWidget):
         )
         hlay.addWidget(self._reads_lbl)
 
+        self._stale_lbl = QLabel("⚠ showing a different selection — click Refresh")
+        self._stale_lbl.setStyleSheet(
+            "color: #c8a010; font-size: 8pt; font-weight: bold; background: transparent;"
+        )
+        self._stale_lbl.setToolTip(
+            "The panels below are showing a taxon you're no longer selected on. "
+            "Click Refresh to reload them for the current selection."
+        )
+        self._stale_lbl.hide()
+        hlay.addWidget(self._stale_lbl)
+
         hlay.addStretch()
 
         _btn_ss = (
@@ -5346,6 +5431,13 @@ class _BottomInspectorBar(QWidget):
             "  font-size: 8pt; padding: 2px 8px; }"
             "QPushButton:hover { background: #224060; }"
             "QPushButton:disabled { color: #3a5060; border-color: #2a4060; background: #131a28; }"
+        )
+        self._btn_ss = _btn_ss
+        self._btn_stale_ss = (
+            "QPushButton { background: #4a3a10; color: #f0c840; "
+            "  border: 1px solid #c8a010; border-radius: 3px; "
+            "  font-size: 8pt; font-weight: bold; padding: 2px 8px; }"
+            "QPushButton:hover { background: #5a4818; }"
         )
         load_lbl = QLabel("Load:")
         load_lbl.setStyleSheet("color: #7890a0; font-size: 8pt;")
@@ -5431,12 +5523,28 @@ class _BottomInspectorBar(QWidget):
         self._cov_btn.setEnabled(enabled)
         self._dmg_btn.setEnabled(enabled)
         self._load_btn.setEnabled(enabled)
-        self._load_btn.setText("All ▼")
         self._pending = True
+        self._refresh_stale_state(name)
+
+    def _refresh_stale_state(self, name: str) -> None:
+        """Show a prominent Refresh affordance when the panels are showing a
+        different taxon than the one currently selected (tabs already loaded
+        once, selection has since moved on without a fresh Load click)."""
+        is_stale = bool(self._loaded_name) and bool(name) and name != self._loaded_name and self._expanded
+        self._stale_lbl.setVisible(is_stale)
+        if is_stale:
+            self._load_btn.setText("↻ Refresh to current selection")
+            self._load_btn.setStyleSheet(self._btn_stale_ss)
+        else:
+            self._load_btn.setText("All ↺" if self._loaded_name else "All ▼")
+            self._load_btn.setStyleSheet(self._btn_ss)
 
     def mark_loaded(self) -> None:
         """Call after panels have been populated to update button and show tabs."""
+        self._loaded_name = self._name_lbl.text()
+        self._stale_lbl.hide()
         self._load_btn.setText("All ↺")
+        self._load_btn.setStyleSheet(self._btn_ss)
         self._pending = False
         self._tabs.show()
         if not self._expanded:
@@ -5452,6 +5560,9 @@ class _BottomInspectorBar(QWidget):
         self._dmg_btn.setEnabled(False)
         self._load_btn.setEnabled(False)
         self._load_btn.setText("All ▼")
+        self._load_btn.setStyleSheet(self._btn_ss)
+        self._stale_lbl.hide()
+        self._loaded_name = ""
         self._pending = True
         self._tabs.hide()
         self._expanded = False
@@ -5853,7 +5964,14 @@ class FilletMainWindow(QMainWindow):
         self._act_dark_taxa_view.triggered.connect(lambda: self._switch_view("dark_taxa"))
         vm.addAction(self._act_list)
         vm.addAction(self._act_tree)
-        vm.addAction(self._act_krona)
+        # Krona view detached from the GUI for v1 (2026-10-21, Tyler: "low
+        # priority... detach for now until we have capacity/interest later
+        # to get streamlined"). self._act_krona is still constructed above
+        # (so _switch_view's existing checked-state-sync code keeps working
+        # unmodified) but deliberately never added to this menu, so a user
+        # has no way to reach it. KronaPanel/_krona_panel/_switch_view's own
+        # "krona" handling are all left fully intact for a future re-attach
+        # -- see project_gui_features_detached_for_v1.md.
         vm.addAction(self._act_data)
         vm.addAction(self._act_analyze_view)
         vm.addAction(self._act_dark_taxa_view)
@@ -6192,7 +6310,9 @@ class FilletMainWindow(QMainWindow):
         for label, mode in [
             ("Tree",      "tree"),
             ("☰ List",    "list"),
-            ("◑ Krona",   "krona"),
+            # Krona view detached from the GUI for v1 -- see the matching
+            # comment above vm.addAction(self._act_data) and
+            # project_gui_features_detached_for_v1.md. ("◑ Krona", "krona")
             ("⊞ Data",    "data"),
             ("Analyze",   "analyze"),
             ("◫ Batch",   "batch"),
@@ -6205,7 +6325,6 @@ class FilletMainWindow(QMainWindow):
             "Switch the main view.\n"
             "Tree — phylogenetic dendrogram\n"
             "List — sortable top-taxa table\n"
-            "Krona — radial sunburst chart\n"
             "Data — full metrics spreadsheet\n"
             "Analyze — interactive charts & statistics\n"
             "Batch — batch pipeline monitor\n"
@@ -6707,6 +6826,12 @@ class FilletMainWindow(QMainWindow):
         self._inspect_dock = QDockWidget("Inspector", self)
         self._inspect_dock.setObjectName("dock_inspector")
         self._inspect_dock.setAllowedAreas(Qt.BottomDockWidgetArea)
+        # No DockWidgetFloatable: this dock must never be torn off into its own
+        # window (it can be dragged to a second monitor and then fail to
+        # reattach on the next launch, appearing lost/detached).
+        self._inspect_dock.setFeatures(
+            QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetMovable
+        )
         self._inspect_dock.setWidget(self._bottom_bar)
         self._inspect_dock.setTitleBarWidget(QWidget())   # hide the default title bar
         self.addDockWidget(Qt.BottomDockWidgetArea, self._inspect_dock)
@@ -7169,6 +7294,7 @@ class FilletMainWindow(QMainWindow):
         taxids, name = self._get_inspector_taxids()
         if not taxids or self._db is None:
             return
+        _gui_log.info("Inspector: Load All requested for %s (%d taxid(s))", name, len(taxids))
         # NOT "or None" -- an explicit empty selection ("user unchecked every
         # sample") must stay a real [], distinct from None ("no filter
         # active"/untouched, which is_none() in the panels below also treats
@@ -7256,6 +7382,7 @@ class FilletMainWindow(QMainWindow):
             return
         if not self._confirm_load("Alignment panel"):
             return
+        _gui_log.info("Inspector: Alignment load requested for %s (%d taxid(s))", name, len(taxids))
         # NOT "or None" -- an explicit empty selection ("user unchecked every
         # sample") must stay a real [], distinct from None ("no filter
         # active"/untouched, which is_none() in the panels below also treats
@@ -7276,6 +7403,7 @@ class FilletMainWindow(QMainWindow):
             return
         if not self._confirm_load("Coverage panel"):
             return
+        _gui_log.info("Inspector: Coverage load requested for %s (%d taxid(s))", name, len(taxids))
         # NOT "or None" -- an explicit empty selection ("user unchecked every
         # sample") must stay a real [], distinct from None ("no filter
         # active"/untouched, which is_none() in the panels below also treats
@@ -7295,6 +7423,7 @@ class FilletMainWindow(QMainWindow):
         taxids, name = self._get_inspector_taxids()
         if not taxids or self._db is None:
             return
+        _gui_log.info("Inspector: Damage load requested for %s (%d taxid(s))", name, len(taxids))
         # NOT "or None" -- an explicit empty selection ("user unchecked every
         # sample") must stay a real [], distinct from None ("no filter
         # active"/untouched, which is_none() in the panels below also treats
@@ -7342,6 +7471,12 @@ class FilletMainWindow(QMainWindow):
                 return
             nodes: list = []
             _collect_nodes(self._tree_data, nodes)
+            # Virtual/pseudo-taxon nodes (__unclassified__ etc.) are
+            # typically the single largest bucket by reads, so without this
+            # filter they routinely won the "top N" cut and leaked their
+            # synthetic taxid into the real multi-selection (and from there
+            # into TSV export / saved-selection persistence).
+            nodes = [nd for nd in nodes if not nd.get("is_virtual_node")]
             nodes.sort(key=lambda nd: int((nd.get("metrics") or {}).get("hard_reads") or 0),
                        reverse=True)
             top = [str(nd.get("taxid", "")) for nd in nodes[:n] if nd.get("taxid")]
@@ -7355,7 +7490,9 @@ class FilletMainWindow(QMainWindow):
 
         act_all = menu.addAction("Select all visible nodes")
         act_all.triggered.connect(lambda: (
-            self._tree_widget.set_multi_selection(list(self._node_map.keys()))
+            self._tree_widget.set_multi_selection([
+                tid for tid, nd in self._node_map.items() if not nd.get("is_virtual_node")
+            ])
             if self._node_map else None
         ))
 
@@ -8431,7 +8568,6 @@ class FilletMainWindow(QMainWindow):
             ("", "Views"),
             ("Toolbar: List",       "Filtered top-taxa table (sortable, rank-filtered)"),
             ("Toolbar: Tree",       "Interactive taxonomy tree (cladogram / dendrogram)"),
-            ("Toolbar: Krona",      "Radial sunburst chart (click to zoom)"),
             ("Toolbar: Data",       "Full metrics spreadsheet — all taxa, all columns"),
             ("Toolbar: Batch",      "Live batch progress monitor"),
             ("View → Damage pattern","Show / hide damage frequency dock"),
@@ -8449,10 +8585,6 @@ class FilletMainWindow(QMainWindow):
             ("Middle-drag",         "Pan"),
             ("Double-click node",   "Toggle collapse"),
             ("Right-click node",    "Show in List view / mark / extract / NCBI / re-run"),
-            ("", "Krona sunburst"),
-            ("Alt+Left  /  Backspace", "Navigate back"),
-            ("Esc  /  Home",        "Return to root"),
-            ("Ctrl+Scroll",         "Zoom"),
             ("", "Toolbar options"),
             ("Node scale combo",    "Switch tree node sizing: √ Sqrt / Lin / Log"),
             ("Layout combo",        "Switch tree layout: Cladogram / Dendrogram (right-aligned leaves)"),
@@ -8460,7 +8592,6 @@ class FilletMainWindow(QMainWindow):
             ("? Tips button",       "Toggle hover explanations in the detail panel"),
             ("Settings button",     "Open Settings dialog (defaults, paths, display)"),
             ("PNG/SVG (toolbar)",   "Export tree view as PNG or SVG"),
-            ("PNG/SVG (Krona nav)", "Export Krona chart as PNG or SVG"),
             ("PNG/SVG (Damage)",    "Export damage plot as PNG or SVG"),
         ]
 
@@ -8566,11 +8697,19 @@ class FilletMainWindow(QMainWindow):
 
     # ── Drag-and-drop ──────────────────────────────────────────────────────────
 
+    # Every real database extension this app actually opens (see the
+    # QFileDialog filter strings used elsewhere in this class: "Fillet viewer
+    # (*.fillet *.fltcomp *.fltmerge *.viewer.sqlite *.sqlite)"). Drag-and-drop
+    # previously only recognised bare ".sqlite", rejecting the project's own
+    # real .fillet/.fltcomp/.fltmerge files -- while the welcome page's own
+    # text explicitly says "Drop a .fillet file here".
+    _DRAG_DROP_DB_EXTENSIONS = (".fillet", ".fltcomp", ".fltmerge", ".viewer.sqlite", ".sqlite")
+
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 p = url.toLocalFile().lower()
-                if p.endswith(".sqlite") or p.endswith(".fillet_project.json"):
+                if p.endswith(self._DRAG_DROP_DB_EXTENSIONS) or p.endswith(".fillet_project.json"):
                     event.acceptProposedAction()
                     return
 
@@ -8583,7 +8722,7 @@ class FilletMainWindow(QMainWindow):
             if pl.endswith(".fillet_project.json") or (pl.endswith(".json") and "project" in pl):
                 self.open_project_path(path)
                 break
-            if pl.endswith(".sqlite"):
+            if pl.endswith(self._DRAG_DROP_DB_EXTENSIONS):
                 self.open_db(path)
                 break
 
@@ -8827,7 +8966,13 @@ class FilletMainWindow(QMainWindow):
 
     def _preset_authenticated(self) -> None:
         """Show only taxa with tier 1–2 evidence (reads≥10, damage≥0.05, support=confident)."""
-        self._support_combo.setCurrentIndex(1)   # Confident (≥10 reads)
+        # _support_combo's real item order (see its addItem() calls): 0=All,
+        # 1=minimal (>=3 reads), 2=low (>=10 reads), 3=Moderate, 4=Confident,
+        # 5=High, 6=Flagged -- index 1 is "minimal", the WEAKEST real filter,
+        # not "Confident" as this preset's own comment claimed. A preset
+        # literally named "Authenticated taxa" was removing the authenticity
+        # gate it claims to apply.
+        self._support_combo.setCurrentIndex(4)   # Confident
         self._min_reads_spin.setValue(10)
         self._min_damage_spin.setValue(0.05)
         self._status_label.setText("Preset: Authenticated (reads≥10, damage≥0.05, confident support)")
@@ -8841,7 +8986,10 @@ class FilletMainWindow(QMainWindow):
 
     def _preset_flagged(self) -> None:
         """Show only taxa that have at least one quality flag."""
-        self._support_combo.setCurrentIndex(3)   # Flagged only
+        # See _preset_authenticated()'s comment for the real combo order --
+        # index 3 is "Moderate", nearly disjoint from the real "Flagged"
+        # entry at index 6.
+        self._support_combo.setCurrentIndex(6)   # Flagged
         self._min_reads_spin.setValue(0)
         self._min_damage_spin.setValue(0.0)
         self._status_label.setText("Preset: Flagged taxa only")
@@ -8897,6 +9045,7 @@ class FilletMainWindow(QMainWindow):
             self, "Choose folder for chart export", "",
         )
         if folder:
+            _gui_log.info("Exporting all charts to: %s", folder)
             self._analysis_panel.export_all_charts(folder)
             QMessageBox.information(
                 self, "Export complete",
@@ -9596,9 +9745,13 @@ class FilletMainWindow(QMainWindow):
         min_rank_idx = _rank_idx(rank)
         nodes: List[dict] = []
         _collect_nodes(self._tree_data, nodes)
+        # Virtual/pseudo-taxon nodes (__unclassified__ etc.) have no real
+        # taxid and aren't a real taxonomic rank -- excluded here, matching
+        # TaxaDataTable's own virtual-node filtering.
         rows = [
             n for n in nodes
-            if int((n.get("metrics") or {}).get("hard_reads") or 0) > 0
+            if not n.get("is_virtual_node")
+            and int((n.get("metrics") or {}).get("hard_reads") or 0) > 0
             and (rank == "all" or _rank_idx(n.get("rank") or "") >= min_rank_idx)
         ]
         rows.sort(key=lambda n: float((n.get("metrics") or {}).get("weighted_reads") or 0), reverse=True)
@@ -9635,8 +9788,27 @@ class FilletMainWindow(QMainWindow):
         import time
         nodes: List[dict] = []
         _collect_nodes(self._tree_data, nodes)
-        rows = [n for n in nodes if int((n.get("metrics") or {}).get("hard_reads") or 0) > 0]
-        rows.sort(key=lambda n: float((n.get("metrics") or {}).get("hard_reads") or 0), reverse=True)
+        # Virtual/pseudo-taxon nodes (__unclassified__ etc.) have no
+        # per-sample by_sample breakdown, so they always contributed a
+        # phantom all-zero-data observation row (a real "taxon" in the BIOM
+        # table's own metadata with zero actual matrix entries) -- excluded
+        # here, matching TaxaDataTable's own virtual-node filtering.
+        #
+        # direct_hard_reads (reads assigned ONLY to this node, not rolled up
+        # from descendants), not hard_reads (cumulative -- relic_lca.py
+        # rolls every read's count up to EVERY ancestor of its assigned
+        # taxid): BIOM is a strict external format (QIIME2/phyloseq) whose
+        # own matrix-sum-equals-total-reads invariant real consumers rely
+        # on -- using the cumulative field here counted one read once per
+        # taxonomic rank in its lineage (confirmed: 900 exported "reads" for
+        # 300 real reads measured), inflating totals and double-counting a
+        # read's contribution at every ancestor level simultaneously.
+        rows = [
+            n for n in nodes
+            if not n.get("is_virtual_node")
+            and int((n.get("metrics") or {}).get("direct_hard_reads") or 0) > 0
+        ]
+        rows.sort(key=lambda n: float((n.get("metrics") or {}).get("direct_hard_reads") or 0), reverse=True)
         samples = self._samples or []
         obs_ids = [str(n.get("taxid") or n.get("name") or i) for i, n in enumerate(rows)]
         obs_meta = [
@@ -9648,7 +9820,7 @@ class FilletMainWindow(QMainWindow):
         for r_idx, n in enumerate(rows):
             by_sample = (n.get("metrics") or {}).get("by_sample") or {}
             for s_idx, sid in enumerate(samples):
-                val = int((by_sample.get(sid) or {}).get("hard_reads") or 0)
+                val = int((by_sample.get(sid) or {}).get("direct_hard_reads") or 0)
                 if val > 0:
                     data.append([r_idx, s_idx, val])
         biom = {
@@ -9670,6 +9842,7 @@ class FilletMainWindow(QMainWindow):
 
     def export_html_report(self) -> None:
         """Generate a self-contained HTML summary report."""
+        from .tree_graphics import _AUTH_TIER_COLORS
         if self._tree_data is None:
             QMessageBox.information(self, "No data", "Open a database first.")
             return
@@ -9682,7 +9855,11 @@ class FilletMainWindow(QMainWindow):
         self._settings.setValue("mainWindow/lastSaveDir", str(Path(path).parent))
         nodes: List[dict] = []
         _collect_nodes(self._tree_data, nodes)
-        rows = [n for n in nodes if int((n.get("metrics") or {}).get("hard_reads") or 0) > 0]
+        # Virtual/pseudo-taxon nodes (__unclassified__ etc.) have no real
+        # taxid and no NCBI entry -- excluded here, matching TaxaDataTable's
+        # own virtual-node filtering.
+        rows = [n for n in nodes if not n.get("is_virtual_node")
+                and int((n.get("metrics") or {}).get("hard_reads") or 0) > 0]
         rows.sort(key=lambda n: float((n.get("metrics") or {}).get("hard_reads") or 0), reverse=True)
         samples = self._samples or []
         total_reads = int((self._tree_data.get("metrics") or {}).get("hard_reads") or 0)
@@ -9704,9 +9881,17 @@ class FilletMainWindow(QMainWindow):
             tier = m.get("authenticity_tier")
             flags = "; ".join(n.get("flags") or [])
             pct = f"{reads / total_reads * 100:.2f}%" if total_reads > 0 else ""
-            tier_td = f'<td style="color:#50b840;">{badge}</td>' if tier == 1 else \
-                      f'<td style="color:#3498e0;">{badge}</td>' if tier == 2 else \
-                      f'<td style="color:#c8a010;">{badge}</td>' if tier is not None else "<td></td>"
+            # Previously a hand-written 3-way ternary that only distinguished
+            # tier 1 (green) and tier 2 (blue), lumping every other real tier
+            # (0/3/4/5) into the same gold used for tier 3 -- so a Tier 0
+            # ("Rejected") taxon rendered in the SAME colour as a genuinely
+            # confident Tier 3/4 one, instead of the canonical red everywhere
+            # else in the app uses for Tier 0. Use the real canonical palette
+            # directly so this can't drift out of sync again.
+            if tier in _AUTH_TIER_COLORS:
+                tier_td = f'<td style="color:{_AUTH_TIER_COLORS[tier].name()};">{badge}</td>'
+            else:
+                tier_td = "<td></td>"
             flag_td = f'<td style="color:#e08028;">{flags}</td>' if flags else "<td></td>"
             return (f"<tr><td>{n.get('name')}</td><td>{n.get('rank')}</td>"
                     f"<td>{reads:,}</td><td>{pct}</td><td>{wt:.1f}</td>"
@@ -9941,10 +10126,33 @@ tr:hover{{background:#131a28}}
         # a stale "closed" preference shouldn't persist across launches.
         self._detail_dock.setVisible(True)
         self._act_detail_dock.setChecked(True)
+        # The Inspector dock must never end up floating — restoreState() restores
+        # a dock's floating flag/geometry straight from the saved byte stream,
+        # bypassing the DockWidgetFloatable feature check above. A state saved
+        # before floating was disabled (or a second monitor that's since been
+        # disconnected) could otherwise leave it detached and effectively lost.
+        if self._inspect_dock.isFloating():
+            self._inspect_dock.setFloating(False)
+            self.addDockWidget(Qt.BottomDockWidgetArea, self._inspect_dock)
 
     def closeEvent(self, event) -> None:
         self._settings.setValue("mainWindow/geometry", self.saveGeometry())
         self._settings.setValue("mainWindow/state", self.saveState(3))
         self._save_toolbar_settings()
         self.log_window.force_close()
+        # ViewerDB.close() removes its zip-extracted temp file (see its own
+        # docstring); ViewerDB.__del__ falls back to the same close(), but a
+        # QMainWindow holding a ViewerDB via Qt-parented signal connections is
+        # exactly the kind of reference cycle CPython's GC doesn't promptly
+        # collect, so every zip-container .fillet ever opened was leaking its
+        # full extracted temp DB permanently rather than being cleaned up here.
+        # An unhandled exception inside a Qt event-handler callback aborts the
+        # whole process rather than raising normally, so guard defensively
+        # (self._db is occasionally a lightweight stand-in elsewhere, not
+        # always a real ViewerDB).
+        if self._db is not None and hasattr(self._db, "close"):
+            try:
+                self._db.close()
+            except Exception:
+                pass
         super().closeEvent(event)

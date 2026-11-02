@@ -6,9 +6,12 @@ checklist with drag-reorder (evolutionary order by default, MetaMerge-style).
 """
 from __future__ import annotations
 
+import logging as _logging
 import math
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
+
+_gui_log = _logging.getLogger("fillet.gui.actions")
 
 from qtpy.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QSplitter,
@@ -176,7 +179,24 @@ _DARK_STYLE = {
 
 # ─── Data helpers ─────────────────────────────────────────────────────────────
 
-def _walk_tree(node: dict, out: list, include_internal: bool = False) -> None:
+_KINGDOM_RANKS = {"kingdom", "superkingdom", "domain"}
+
+
+def _walk_tree(node: dict, out: list, include_internal: bool = False,
+                _kingdom: Optional[str] = None) -> None:
+    """Flatten the tree into `out`, tagging each node with `_inferred_kingdom`:
+    the name of the nearest ancestor (or self) whose rank is kingdom/
+    superkingdom/domain (e.g. Bacteria, Archaea, Viruses, Eukaryota is too
+    broad on its own -- most Eukaryota-rank children resolve to a more
+    specific kingdom like Metazoa/Viridiplantae/Fungi further down, which
+    this correctly picks up since a deeper match overrides an inherited one).
+    Not an NCBI-authoritative kingdom assignment (some lineages have no clean
+    single kingdom-rank ancestor, e.g. some protist/incertae-sedis groups) --
+    good enough for a coarse UI filter, not a taxonomic claim."""
+    rank = (node.get("rank") or "").lower()
+    if rank in _KINGDOM_RANKS:
+        _kingdom = node.get("name") or _kingdom
+    node["_inferred_kingdom"] = _kingdom
     children = node.get("children") or []
     if not children:
         out.append(node)
@@ -184,7 +204,7 @@ def _walk_tree(node: dict, out: list, include_internal: bool = False) -> None:
         if include_internal:
             out.append(node)
         for c in children:
-            _walk_tree(c, out, include_internal)
+            _walk_tree(c, out, include_internal, _kingdom)
 
 
 def _node_reads(node: dict) -> int:
@@ -202,11 +222,18 @@ def _node_damage(node: dict) -> float:
 
 
 def _node_breadth(node: dict) -> float:
+    # best_reference_breadth is the real TaxonSummary/metrics_json field
+    # (relic_lca.py); breadth_of_coverage is a legacy/no-producer key kept only
+    # as a fallback for consistency with auth_panel.py's own
+    # best_reference_breadth-then-breadth_of_coverage lookup order.
     m = node.get("metrics") or {}
-    b = float(m.get("breadth_of_coverage") or 0)
+    b = float(m.get("best_reference_breadth") or m.get("breadth_of_coverage") or 0)
     if b == 0:
         by_s = m.get("by_sample") or {}
-        vals = [float((sm or {}).get("breadth_of_coverage") or 0) for sm in by_s.values()]
+        vals = [
+            float((sm or {}).get("best_reference_breadth") or (sm or {}).get("breadth_of_coverage") or 0)
+            for sm in by_s.values()
+        ]
         b = sum(vals) / len(vals) if vals else 0.0
     return b
 
@@ -234,6 +261,24 @@ def _node_damage_by_sample(node: dict, samples: List[str]) -> Dict[str, float]:
     m = node.get("metrics") or {}
     by_s = m.get("by_sample") or {}
     return {sid: float((by_s.get(sid) or {}).get("mean_damage_score") or 0) for sid in samples}
+
+
+def _drop_virtual_nodes(nodes: List[dict]) -> List[dict]:
+    """Filter out virtual/pseudo-taxon nodes (__unclassified__ etc.) for chart
+    types that fundamentally need a real per-sample breakdown.
+
+    2026-10 audit finding: viewer_sqlite._build_virtual_nodes() emits
+    virtual-node metrics with NO by_sample key at all, so _node_by_sample()
+    always returns 0 for every sample -- a virtual node with, say, 500,000
+    real "no hits" reads silently showed as 0 in the Heatmap/PCoA/any other
+    chart built from _build_matrix(), while Bar/Pie/Rank-Abundance (which
+    read the node's top-level hard_reads directly, not by_sample) correctly
+    showed the real total -- the SAME data disagreeing by orders of
+    magnitude depending only on which chart type was selected. A fabricated
+    per-sample split would be worse (inventing data this bucket doesn't
+    actually have), so these chart types simply exclude virtual nodes
+    rather than showing a misleading 0."""
+    return [n for n in nodes if not n.get("is_virtual_node")]
 
 
 def _build_matrix(nodes: List[dict], samples: List[str]):
@@ -378,7 +423,11 @@ def _build_export_rows(nodes: List[dict], samples: List[str]) -> Tuple[List[str]
     active node: taxon-level aggregates plus per-sample reads_<sid> AND
     dmg_<sid> columns (the latter needed for the "Sample Damage" chart's R
     export to use each sample's OWN damage distribution rather than the
-    taxon-level aggregate)."""
+    taxon-level aggregate).
+
+    Virtual nodes are omitted: they have no per-sample breakdown, so their
+    reads_<sid> columns would all be 0 next to a non-zero reads_total."""
+    nodes = _drop_virtual_nodes(nodes)
     _, mat = _build_matrix(nodes, samples)
     header = (
         ["taxon", "taxid", "rank", "tier", "damage", "breadth", "posterior", "reads_total"]
@@ -819,6 +868,8 @@ class _TaxaSelector(QWidget):
         self._original_order: List[dict] = []
         self._auto_taxids: List[str] = []
         self._mode = "auto"
+        self._search_text: str = ""
+        self._kingdom_filter: str = "__all__"
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -845,6 +896,38 @@ class _TaxaSelector(QWidget):
         self._search.setFixedHeight(22)
         self._search.textChanged.connect(self._on_search)
         lay.addWidget(self._search)
+
+        # Kingdom + zero-read filters (2026-09-22: with hundreds/thousands of
+        # taxa in a dataset, most of which have no supported reads and show
+        # greyed-out, finding the handful that actually matter meant scrolling
+        # through a wall of noise -- these two filters cut that down.)
+        filt_row = QHBoxLayout()
+        filt_row.setSpacing(3)
+        kingdom_lbl = QLabel("Kingdom:")
+        kingdom_lbl.setStyleSheet("color: #7890a0; font-size: 8pt;")
+        filt_row.addWidget(kingdom_lbl)
+        self._kingdom_combo = QComboBox()
+        self._kingdom_combo.setFixedHeight(20)
+        self._kingdom_combo.addItem("All", "__all__")
+        self._kingdom_combo.setToolTip(
+            "Show only taxa under this kingdom/superkingdom/domain (inferred "
+            "from each taxon's own lineage in this file -- not a fixed list, "
+            "only kingdoms actually present in this dataset are offered)."
+        )
+        self._kingdom_combo.currentIndexChanged.connect(self._on_kingdom_filter_changed)
+        filt_row.addWidget(self._kingdom_combo, 1)
+        lay.addLayout(filt_row)
+
+        self._hide_zero_reads_chk = QCheckBox("Hide unsupported (0 reads) taxa")
+        self._hide_zero_reads_chk.setChecked(True)
+        self._hide_zero_reads_chk.setStyleSheet("font-size: 8pt;")
+        self._hide_zero_reads_chk.setToolTip(
+            "Most taxa in a large dataset have zero confirmed reads and show "
+            "greyed-out here -- checked by default so the list only shows taxa "
+            "with something to actually plot. Uncheck to see everything."
+        )
+        self._hide_zero_reads_chk.toggled.connect(self._on_hide_zero_changed)
+        lay.addWidget(self._hide_zero_reads_chk)
 
         # List — drag-reorder + multi-select enabled
         self._list = QListWidget()
@@ -940,12 +1023,57 @@ class _TaxaSelector(QWidget):
         ]
 
     def _on_search(self, text: str) -> None:
-        text = text.lower().strip()
+        self._search_text = text.lower().strip()
+        self._apply_filters()
+
+    def _on_kingdom_filter_changed(self) -> None:
+        self._kingdom_filter = self._kingdom_combo.currentData()
+        _gui_log.info("Analyze: taxa kingdom filter → %s", self._kingdom_filter)
+        self._apply_filters()
+
+    def _on_hide_zero_changed(self, checked: bool) -> None:
+        _gui_log.info("Analyze: hide-unsupported-taxa filter → %s", checked)
+        self._apply_filters()
+
+    def _apply_filters(self) -> None:
+        """Single source of truth for which rows are visible: composes the
+        search text, kingdom, and hide-zero-reads filters together (each one
+        narrows the list further, they're not mutually exclusive modes)."""
+        hide_zero = self._hide_zero_reads_chk.isChecked()
         for i in range(self._list.count()):
             item = self._list.item(i)
-            if item:
-                name = (item.data(Qt.UserRole + 1) or {}).get("name", "").lower()
-                item.setHidden(bool(text) and text not in name)
+            if not item:
+                continue
+            meta = item.data(Qt.UserRole + 1) or {}
+            name = (meta.get("name") or "").lower()
+            reads = int(meta.get("reads") or 0)
+            kingdom = ((meta.get("node") or {}).get("_inferred_kingdom")) or "Unclassified"
+            hidden = False
+            if self._search_text and self._search_text not in name:
+                hidden = True
+            if hide_zero and reads <= 0:
+                hidden = True
+            if self._kingdom_filter != "__all__" and kingdom != self._kingdom_filter:
+                hidden = True
+            item.setHidden(hidden)
+
+    def _rebuild_kingdom_combo(self, nodes: List[dict]) -> None:
+        """Repopulate the kingdom combo's choices from what's actually present
+        in this dataset (not a fixed guessed list), preserving the current
+        selection if it's still a valid choice."""
+        kingdoms = sorted({
+            (node.get("_inferred_kingdom") or "Unclassified") for node in nodes
+        })
+        prev = self._kingdom_filter
+        self._kingdom_combo.blockSignals(True)
+        self._kingdom_combo.clear()
+        self._kingdom_combo.addItem("All", "__all__")
+        for k in kingdoms:
+            self._kingdom_combo.addItem(k, k)
+        idx = self._kingdom_combo.findData(prev)
+        self._kingdom_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._kingdom_filter = self._kingdom_combo.currentData()
+        self._kingdom_combo.blockSignals(False)
 
     def _on_item_changed(self, _item) -> None:
         # Auto-switch to custom checklist mode when user explicitly ticks/unticks a taxon
@@ -954,6 +1082,11 @@ class _TaxaSelector(QWidget):
             self._mode_combo.setCurrentIndex(1)   # "Custom checklist"
             self._mode_combo.blockSignals(False)
             self._mode = "custom"
+        checked = self._checked_set()
+        _gui_log.info(
+            "Analyze: taxa selection changed → %d taxon/taxa checked (mode=%s)",
+            len(checked), self._mode,
+        )
         self.changed.emit()
 
     def _select_all(self) -> None:
@@ -987,6 +1120,7 @@ class _TaxaSelector(QWidget):
         self._populate_list(nodes, None)
 
     def _populate_list(self, nodes: List[dict], checked_tids: Optional[set]) -> None:
+        self._rebuild_kingdom_combo(nodes)
         self._list.blockSignals(True)
         self._list.clear()
         for node in nodes:
@@ -1027,6 +1161,7 @@ class _TaxaSelector(QWidget):
             item.setCheckState(check)
             self._list.addItem(item)
         self._list.blockSignals(False)
+        self._apply_filters()
 
     def set_auto_taxids(self, taxids: List[str]) -> None:
         self._auto_taxids = [str(t) for t in taxids]
@@ -1148,6 +1283,14 @@ class _SampleSelector(QWidget):
         lay.addLayout(btn_row)
 
     def _on_item_changed(self, _item) -> None:
+        checked = [
+            self._list.item(i).text()
+            for i in range(self._list.count())
+            if self._list.item(i) and self._list.item(i).checkState() == Qt.Checked
+        ]
+        _gui_log.info(
+            "Analyze: sample selection changed → %d sample(s) checked", len(checked),
+        )
         self.changed.emit()
 
     def _select_all(self) -> None:
@@ -2322,6 +2465,7 @@ class AnalysisPanel(QWidget):
         if not name:
             return
         self._current_chart = name
+        _gui_log.info("Analyze: switching to view: %s", name)
         builder = self._opts_builders.get(name)
         if builder:
             builder(self)
@@ -2502,6 +2646,9 @@ class AnalysisPanel(QWidget):
         import numpy as np
         from matplotlib.gridspec import GridSpec
 
+        nodes = _drop_virtual_nodes(nodes)
+        if not nodes:
+            return
         show_tier = getattr(self, "_hm_tier", None)
         show_tier = show_tier.isChecked() if show_tier else True
         log_scale = getattr(self, "_hm_scale", None)
@@ -2602,7 +2749,7 @@ class AnalysisPanel(QWidget):
         global_scale = getattr(self, '_global_scale', 'Linear')
 
         # Respect list order; only cap if more than max_t
-        disp_nodes = nodes[:max_t]
+        disp_nodes = _drop_virtual_nodes(nodes)[:max_t]
         names, mat = _build_matrix(disp_nodes, samples)
         data = mat.astype(float)
         if proportional:
@@ -2644,6 +2791,7 @@ class AnalysisPanel(QWidget):
 
     def _render_bubble(self, nodes, samples, sample_colors) -> None:
         import numpy as np
+        from ..authenticity_spokes import tier_rank
         log_sc = getattr(self, "_bb_log", None)
         log_sc = log_sc.isChecked() if log_sc else False
         by_tier = getattr(self, "_bb_color_tier", None)
@@ -2655,6 +2803,7 @@ class AnalysisPanel(QWidget):
         fs = getattr(self, '_global_font_size', 9)
         global_scale = getattr(self, '_global_scale', 'Linear')
 
+        nodes = _drop_virtual_nodes(nodes)
         names, mat = _build_matrix(nodes, samples)
         data = mat.astype(float)
         if log_sc or global_scale == 'Log':
@@ -2696,11 +2845,12 @@ class AnalysisPanel(QWidget):
         ax.set_title("Bubble plot — read counts")
         ax.grid(True, alpha=0.12)
         if by_tier and show_support and show_legend:
-            for tier, col in sorted(_TIER_COLORS.items()):
+            for tier, col in sorted(_TIER_COLORS.items(), key=lambda kv: tier_rank(kv[0])):
                 ax.scatter([], [], c=col, label=f"{_TIER_SHAPES[tier]} T{tier}", s=30)
             ax.legend(fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536", edgecolor="#2c3a4a")
 
     def _render_bar(self, nodes, samples, sample_colors) -> None:
+        from ..authenticity_spokes import tier_rank
         log_sc = getattr(self, "_bar_log", None)
         log_sc = log_sc.isChecked() if log_sc else False
         color_mode = getattr(self, "_bar_color", None)
@@ -2780,7 +2930,7 @@ class AnalysisPanel(QWidget):
                             f" {r:,}", va="center", fontsize=max(4, fs - 3),
                             color="#e6edf3", alpha=0.8)
         if show_legend and color_mode == "By tier":
-            for tier, col in sorted(_TIER_COLORS.items()):
+            for tier, col in sorted(_TIER_COLORS.items(), key=lambda kv: tier_rank(kv[0])):
                 ax.barh([], [], color=col, label=f"{_TIER_SHAPES[tier]} {_TIER_LABELS[tier]}" if show_support else _TIER_LABELS[tier])
             ax.legend(fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536",
                       edgecolor="#2c3a4a", loc="lower right")
@@ -2871,6 +3021,7 @@ class AnalysisPanel(QWidget):
                     ha="center", va="center", transform=ax.transAxes, color="#7890a0")
             ax.set_axis_off()
             return
+        nodes = _drop_virtual_nodes(nodes)
         _, mat = _build_matrix(nodes, samples)
         dist_name = getattr(self, "_pcoa_dist", None)
         dist_name = dist_name.currentText() if dist_name else "Bray-Curtis"
@@ -2929,7 +3080,7 @@ class AnalysisPanel(QWidget):
         fs = getattr(self, '_global_font_size', 9)
 
         show_lbl = show_lbl_opt and show_labels
-        _, mat = _build_matrix(nodes, samples)
+        _, mat = _build_matrix(_drop_virtual_nodes(nodes), samples)
         X = mat.T.astype(float)
         X -= X.mean(axis=0)
         col_std = X.std(axis=0)
@@ -2970,7 +3121,7 @@ class AnalysisPanel(QWidget):
         fs = getattr(self, '_global_font_size', 9)
         global_scale = getattr(self, '_global_scale', 'Linear')
 
-        _, mat = _build_matrix(nodes, samples)
+        _, mat = _build_matrix(_drop_virtual_nodes(nodes), samples)
         metric_fn = {
             "Shannon H′": _shannon,
             "Simpson 1-D": _simpson,
@@ -3006,7 +3157,7 @@ class AnalysisPanel(QWidget):
         fs = getattr(self, '_global_font_size', 9)
         global_scale = getattr(self, '_global_scale', 'Linear')
 
-        _, mat = _build_matrix(nodes, samples)
+        _, mat = _build_matrix(_drop_virtual_nodes(nodes), samples)
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
         col_list = list(sample_colors.values())
@@ -3031,7 +3182,7 @@ class AnalysisPanel(QWidget):
         method = method.currentText() if method else "Pearson"
         show_v = getattr(self, "_corr_annot", None)
         show_v = show_v.isChecked() if show_v else True
-        _, mat = _build_matrix(nodes, samples)
+        _, mat = _build_matrix(_drop_virtual_nodes(nodes), samples)
         n = len(samples)
         R = [[0.0] * n for _ in range(n)]
         for i in range(n):
@@ -3069,6 +3220,7 @@ class AnalysisPanel(QWidget):
                             fontsize=max(4, fs - 3), color="white")
 
     def _render_scatter(self, nodes, samples, sample_colors) -> None:
+        from ..authenticity_spokes import tier_rank
         x_met = getattr(self, "_sc_x", None)
         x_met = x_met.currentText() if x_met else "reads"
         y_met = getattr(self, "_sc_y", None)
@@ -3120,7 +3272,7 @@ class AnalysisPanel(QWidget):
         ax.set_title(f"Scatter: {x_met} vs {y_met}")
         ax.grid(True, alpha=0.12)
         if show_legend and color_mode == "Colour by tier":
-            for tier, col in sorted(_TIER_COLORS.items()):
+            for tier, col in sorted(_TIER_COLORS.items(), key=lambda kv: tier_rank(kv[0])):
                 label = f"{_TIER_SHAPES[tier]} T{tier}" if show_support else f"T{tier}"
                 ax.scatter([], [], c=col, label=label, s=25)
             ax.legend(fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536", edgecolor="#2c3a4a")
@@ -3131,6 +3283,7 @@ class AnalysisPanel(QWidget):
         plot_type = plot_type.currentText() if plot_type else "Box"
         metric = getattr(self, "_box_metric", None)
         metric = metric.currentText() if metric else "reads"
+        nodes = _drop_virtual_nodes(nodes)
         _, mat = _build_matrix(nodes, samples)
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
@@ -3172,6 +3325,7 @@ class AnalysisPanel(QWidget):
         ax.grid(axis="y", alpha=0.15)
 
     def _render_dmg_reads(self, nodes, samples, sample_colors) -> None:
+        from ..authenticity_spokes import tier_rank
         color_mode = getattr(self, "_dmr_color", None)
         color_mode = color_mode.currentText() if color_mode else "By tier"
         top_n = getattr(self, "_dmr_top", None)
@@ -3216,12 +3370,13 @@ class AnalysisPanel(QWidget):
                             xytext=(4, 3), fontsize=max(4, fs - 3), color="#c0ccd8", alpha=0.85)
         if show_legend:
             if color_mode == "By tier" and show_support:
-                for tier, col in sorted(_TIER_COLORS.items()):
+                for tier, col in sorted(_TIER_COLORS.items(), key=lambda kv: tier_rank(kv[0])):
                     ax.scatter([], [], c=col, label=f"{_TIER_SHAPES[tier]} {_TIER_LABELS[tier]}", s=25)
             ax.legend(fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536",
                       edgecolor="#2c3a4a", loc="upper right")
 
     def _render_dmg_breadth(self, nodes, samples, sample_colors) -> None:
+        from ..authenticity_spokes import tier_rank
         color_mode = getattr(self, "_dmb_color", None)
         color_mode = color_mode.currentText() if color_mode else "By tier"
         show_lbl = getattr(self, "_dmb_labels", None)
@@ -3261,15 +3416,16 @@ class AnalysisPanel(QWidget):
                 ax.annotate(nm[:20], (x, y), textcoords="offset points",
                             xytext=(4, 3), fontsize=max(4, fs - 3), color="#c0ccd8", alpha=0.85)
         if show_legend and color_mode == "By tier":
-            for tier, col in sorted(_TIER_COLORS.items()):
+            for tier, col in sorted(_TIER_COLORS.items(), key=lambda kv: tier_rank(kv[0])):
                 label = f"{_TIER_SHAPES[tier]} {_TIER_LABELS[tier]}" if show_support else _TIER_LABELS[tier]
                 ax.scatter([], [], c=col, label=label, s=25)
             ax.legend(fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536", edgecolor="#2c3a4a")
 
     def _render_tier_summary(self, nodes, samples, sample_colors) -> None:
+        from ..authenticity_spokes import tier_rank
         stacked = getattr(self, "_tier_stacked", None)
         stacked = stacked.isChecked() if stacked else False
-        all_tiers = sorted(_TIER_COLORS.keys())
+        all_tiers = sorted(_TIER_COLORS.keys(), key=tier_rank)
 
         # Global options
         show_legend = getattr(self, '_global_show_legend', True)

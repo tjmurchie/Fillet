@@ -182,6 +182,138 @@ class TestVirtualNodeSurvivesSupportFilter:
         assert len(virtual_branch.children) == 1
         assert virtual_branch.children[0].taxid == "__no_hits__"
 
+    def test_virtual_branch_survives_real_production_selected_samples_pruning(self):
+        """2026-10 audit finding: the test above calls _build_layout_tree with
+        selected_samples=None (the default) -- but selected_samples() only
+        ever returns None for a zero-sample file, so EVERY real production
+        load passes an explicit sample list, which this test didn't cover.
+        viewer_sqlite._build_virtual_nodes() emits virtual-node metrics with
+        NO by_sample key at all (confirmed directly in that function); when
+        selected_samples is a real list, node.by_sample filters the (empty)
+        by_sample_raw dict to {}, so node.reads became 0 and the unrelated
+        read-based prune ("if node.reads == 0 and not node.children") a few
+        lines below silently deleted the whole virtual branch -- a SEPARATE,
+        earlier pruning site than _node_passes_support's own is_virtual_node
+        bypass, which never even got reached."""
+        data = {
+            "taxid": "1", "name": "root", "rank": "no rank",
+            "metrics": {"hard_reads": 500, "by_sample": {"S1": {"hard_reads": 500}}},
+            "children": [
+                {
+                    # Real production shape: no "by_sample" key at all.
+                    "taxid": "__unclassified__", "name": "Unclassified & Excluded",
+                    "rank": "virtual", "is_virtual_node": True,
+                    "metrics": {"hard_reads": 5, "weighted_reads": 0.0, "direct_hard_reads": 5},
+                    "children": [
+                        {
+                            "taxid": "__no_hits__", "name": "No alignments",
+                            "rank": "virtual", "is_virtual_node": True,
+                            "metrics": {"hard_reads": 5, "weighted_reads": 0.0, "direct_hard_reads": 5},
+                            "children": [],
+                        },
+                    ],
+                },
+                {
+                    "taxid": "9", "name": "Real taxon", "rank": "species",
+                    "metrics": {"hard_reads": 500, "by_sample": {"S1": {"hard_reads": 500}}},
+                    "children": [],
+                },
+            ],
+        }
+        root = _build_layout_tree(data, selected_samples=["S1"], support_filter="all")
+        assert root is not None
+        child_taxids = {c.taxid for c in root.children}
+        assert "__unclassified__" in child_taxids, "virtual branch was pruned with a real selected_samples list"
+        assert "9" in child_taxids
+        virtual_branch = next(c for c in root.children if c.taxid == "__unclassified__")
+        assert len(virtual_branch.children) == 1
+        assert virtual_branch.children[0].taxid == "__no_hits__"
+        assert virtual_branch.reads == 5  # full count shown, not scoped to selected_samples
+
+
+class TestTierZeroDoesNotBypassSupportFilters:
+    """2026-10 audit finding (chunk 30): _node_passes_support()'s tier check
+    was `tier > lvl["tier"]` -- tier 0 ("flagged"/rejected, relic_lca.py's
+    worst classification) is numerically SMALLER than every real threshold
+    (3/4/5), so it always satisfied this comparison and passed "Confident"/
+    "High" filters real tier 4/5 taxa correctly failed. Fixed with an
+    explicit tier==0 check, while preserving the "all"/"minimal"/"low"
+    presets' own lvl["tier"]==99 "no tier constraint" sentinel."""
+
+    def _node(self, tier, reads=100, damage=0.5, posterior=0.95):
+        data = {
+            "taxid": "9", "name": "Flagged taxon", "rank": "species",
+            "flags": [], "children": [],
+            "metrics": {
+                "hard_reads": reads, "authenticity_tier": tier,
+                "mean_damage_score": damage, "mean_posterior": posterior,
+                "by_sample": {},
+            },
+        }
+        return _LayoutNode(data, depth=1, parent=None)
+
+    @pytest.mark.parametrize("sf", ["moderate", "confident", "high"])
+    def test_tier_zero_fails_real_confidence_thresholds(self, sf):
+        node = self._node(tier=0)
+        assert _node_passes_support(node, sf) is False
+
+    @pytest.mark.parametrize("sf", ["all", "minimal", "low"])
+    def test_tier_zero_still_passes_no_tier_constraint_presets(self, sf):
+        # These presets deliberately impose no tier floor at all (lvl["tier"]
+        # == 99) -- a flagged taxon must still show up under "All"/"Minimal"/
+        # "Low", same as any other taxon meeting their (lower) read bar.
+        node = self._node(tier=0)
+        assert _node_passes_support(node, sf) is True
+
+    def test_real_tier_one_still_passes_confident(self):
+        # Regression guard: the fix must not weaken real tier filtering.
+        node = self._node(tier=1)
+        assert _node_passes_support(node, "confident") is True
+
+    def test_real_tier_five_still_fails_confident(self):
+        node = self._node(tier=5)
+        assert _node_passes_support(node, "confident") is False
+
+
+class TestLayoutNodeTierFallbackIsWorstWins:
+    """_LayoutNode.__init__'s per-sample tier fallback (used when a node's
+    aggregate metrics have no top-level authenticity_tier) picks the WORST
+    sample's tier, ranked by tier_rank() so flagged tier 0 is the worst."""
+
+    def _node_with_by_sample_tiers(self, tiers_by_sample):
+        data = {
+            "taxid": "9", "name": "Test", "rank": "species", "flags": [], "children": [],
+            "metrics": {
+                "by_sample": {
+                    sid: {"authenticity_tier": t} for sid, t in tiers_by_sample.items()
+                },
+            },
+        }
+        return _LayoutNode(data, depth=0, parent=None)
+
+    def test_flagged_tier_in_any_sample_wins(self):
+        node = self._node_with_by_sample_tiers({"S1": 1, "S2": 0})
+        assert node.authenticity_tier == 0
+
+    def test_all_flagged_stays_flagged(self):
+        node = self._node_with_by_sample_tiers({"S1": 0, "S2": 0})
+        assert node.authenticity_tier == 0
+
+    def test_weakest_real_tier_wins_when_none_is_flagged(self):
+        node = self._node_with_by_sample_tiers({"S1": 2, "S2": 5, "S3": 1})
+        assert node.authenticity_tier == 5
+
+    def test_badge_comes_from_the_worst_sample(self):
+        data = {
+            "taxid": "9", "name": "Test", "rank": "species", "flags": [], "children": [],
+            "metrics": {"by_sample": {
+                "S1": {"authenticity_tier": 1, "authenticity_badge": "best"},
+                "S2": {"authenticity_tier": 4, "authenticity_badge": "weak"},
+            }},
+        }
+        node = _LayoutNode(data, depth=0, parent=None)
+        assert (node.authenticity_tier, node.authenticity_badge) == (4, "weak")
+
 
 class TestSimulationColorMode:
     """Phase E: 'colour by simulation truth' -- _LayoutNode picks up the
@@ -327,6 +459,48 @@ class TestSpiderNodeTierColours:
             item._draw_spider_node(painter, r=10.0)
             outer_border_pen = painter.setPen.call_args_list[-1].args[0]
             assert outer_border_pen.color().name() == _AUTH_TIER_COLORS[tier].darker(130).name()
+
+
+class TestSpiderNodeNaNRadiusIsNeutralNotTheFloor:
+    """Round-2 fix (2026-09-24): _draw_spider_node's data-polygon radius
+    mapping (max(0.05, v) * r) silently collapsed a NaN spoke value ("not
+    applicable/unmeasurable" -- see authenticity_spokes.metrics_to_values's
+    docstring, e.g. Coverage on a coordinate-free ancestor-only row) to the
+    near-zero floor, since every comparison against NaN is False. That made
+    the mini tree-node spider glyph visually pinch in at that vertex exactly
+    as if the evidence were genuinely near-zero, the opposite of
+    "unmeasurable". Confirms the fix: a NaN spoke now draws at a FIXED
+    neutral radius (shared with spider_widget.py's own NA constant), distinct
+    from the old floor."""
+
+    def _polygon_vertex_radii(self, item, r=10.0):
+        import math as _math
+        painter = MagicMock()
+        item._draw_spider_node(painter, r=r)
+        # The data polygon is the LAST drawPolygon() call (after the 3 web
+        # ring polygons drawn earlier in the same method).
+        poly = painter.drawPolygon.call_args_list[-1].args[0]
+        return [_math.hypot(poly[i].x(), poly[i].y()) for i in range(len(poly) - 1)]
+
+    def test_nan_spoke_uses_the_neutral_na_radius_not_the_old_floor(self):
+        from fillet.gui.tree_graphics import _SPIDER_NA_RADIUS_FRAC
+
+        item = _spider_node_item(tier=1)
+        item._spider_vals = [float("nan"), 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        radii = self._polygon_vertex_radii(item, r=10.0)
+        assert radii[0] == pytest.approx(_SPIDER_NA_RADIUS_FRAC * 10.0)
+        assert radii[0] != pytest.approx(0.05 * 10.0), (
+            "a NaN spoke must not render at the old near-zero floor radius"
+        )
+
+    def test_real_values_unaffected_by_the_nan_handling(self):
+        item = _spider_node_item(tier=1)
+        item._spider_vals = [0.0, 0.3, 0.7, 1.0, 0.5, 0.5, 0.5]
+        radii = self._polygon_vertex_radii(item, r=10.0)
+        assert radii[0] == pytest.approx(0.05 * 10.0)  # floor still applies to real 0.0
+        assert radii[1] == pytest.approx(0.3 * 10.0)
+        assert radii[2] == pytest.approx(0.7 * 10.0)
+        assert radii[3] == pytest.approx(1.0 * 10.0)
 
 
 class TestEcoSupportBadge:

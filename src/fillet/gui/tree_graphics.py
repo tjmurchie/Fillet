@@ -25,6 +25,9 @@ from qtpy.QtGui import (
 from qtpy.QtCore import Qt, QPointF, QRect, QRectF, QUrl, Signal, QTimeLine, QTimer
 
 from .spider_widget import metrics_to_values as _spider_metrics_to_values
+from .spider_widget import _is_na as _spider_is_na
+from .spider_widget import _NA_RADIUS_FRAC as _SPIDER_NA_RADIUS_FRAC
+from ..authenticity_spokes import worst_sample_tier_and_badge
 from .main_window import (
     C_BORDER, C_DIM, C_GREEN, C_YELLOW, C_ORANGE, C_RED,
     C_TREE_BG, C_TREE_DIM,
@@ -101,21 +104,11 @@ class _LayoutNode:
         _top_tier = m.get("authenticity_tier")
         _top_badge = str(m.get("authenticity_badge") or "")
         if _top_tier is None:
-            # Fall back to minimum tier across samples (same logic as spider widget)
-            _by_s = m.get("by_sample") or {}
-            _tier_vals = [
-                int((sm or {}).get("authenticity_tier"))
-                for sm in _by_s.values()
-                if (sm or {}).get("authenticity_tier") is not None
-            ]
-            _top_tier = min(_tier_vals) if _tier_vals else None
-            # Badge fallback: pick badge from the sample with the min tier
-            if _top_tier is not None and not _top_badge:
-                for _sm in _by_s.values():
-                    _b = (_sm or {}).get("authenticity_badge") or ""
-                    if _b:
-                        _top_badge = str(_b)
-                        break
+            # Fall back to the worst tier across samples (same rule as the
+            # payload rollup and spider widget) and that sample's badge.
+            _top_tier, _sample_badge = worst_sample_tier_and_badge(m.get("by_sample") or {})
+            if not _top_badge:
+                _top_badge = _sample_badge
         self.authenticity_tier: Optional[int] = (
             int(_top_tier) if _top_tier is not None else None
         )
@@ -276,7 +269,18 @@ def _build_layout_tree(
 
     # Compute per-sample reads filtered to selected_samples
     by_sample_raw = (data.get("metrics") or {}).get("by_sample") or {}
-    if selected_samples is not None:
+    # viewer_sqlite._build_virtual_nodes() emits virtual-node (__unclassified__
+    # etc.) metrics with NO by_sample breakdown at all -- filtering an empty
+    # dict to selected_samples always yields {}, so node.reads became 0 and
+    # the read-based prune below ("if node.reads == 0 and not node.children")
+    # silently deleted the whole virtual branch whenever selected_samples was
+    # given (i.e. every real production load -- selected_samples() only
+    # returns None for a zero-sample file). Virtual nodes are synthetic
+    # cross-cutting bookkeeping categories, not real per-sample taxa, so (same
+    # as _node_passes_support's existing is_virtual_node bypass a few hundred
+    # lines below) they're exempt from sample-selection scoping entirely and
+    # always show their full count.
+    if selected_samples is not None and not node.is_virtual_node:
         node.by_sample = {
             sid: int((m or {}).get("hard_reads") or 0)
             for sid, m in by_sample_raw.items()
@@ -491,8 +495,19 @@ def _node_passes_support(node: "_LayoutNode", sf: str) -> bool:
     if node.reads < lvl["reads"]:
         return False
     tier = node.authenticity_tier
-    if tier is not None and tier > lvl["tier"]:
-        return False
+    if tier is not None:
+        # lvl["tier"] == 99 ("all"/"minimal"/"low"/"flagged" presets) is a
+        # deliberate "no tier constraint at all" sentinel -- those presets
+        # must keep showing tier-0 (flagged/rejected) taxa same as anything
+        # else. For a REAL threshold (moderate/confident/high), tier 0 is
+        # the WORST classification and must never satisfy it, even though
+        # 0 < lvl["tier"] numerically -- a raw `tier > lvl["tier"]`
+        # comparison let tier-0 taxa pass "Confident"/"High" filters that
+        # real tier 4/5 taxa correctly fail.
+        if lvl["tier"] < 99 and tier == 0:
+            return False
+        if tier > lvl["tier"]:
+            return False
     # For damage/posterior: pass if EITHER metric meets threshold (OR logic),
     # or if the threshold is 0 (no constraint).
     dmg_ok = (lvl["damage"] == 0) or (node.mean_damage >= lvl["damage"])
@@ -740,11 +755,19 @@ class _NodeItem(QGraphicsEllipseItem):
             a = -math.pi / 2 + 2 * math.pi * i / n
             painter.drawLine(QPointF(0, 0), QPointF(r * math.cos(a), r * math.sin(a)))
 
-        # Data polygon
+        # Data polygon. NaN spoke values ("not applicable/unmeasurable" -- see
+        # authenticity_spokes.metrics_to_values's docstring, e.g. Coverage on
+        # a coordinate-free row) get a FIXED neutral radius instead of
+        # max(0.05, v), which silently collapses to the near-zero floor for
+        # NaN (comparisons against NaN are always False) -- visually
+        # indistinguishable from "genuinely near-zero evidence", the opposite
+        # of "unmeasurable". Reuses spider_widget's own NA radius constant so
+        # the mini tree glyph and the full spider chart agree on what "N/A"
+        # looks like.
         poly = QPolygonF()
         for i, v in enumerate(self._spider_vals):
             a   = -math.pi / 2 + 2 * math.pi * i / n
-            r_v = max(0.05, v) * r
+            r_v = (_SPIDER_NA_RADIUS_FRAC if _spider_is_na(v) else max(0.05, v)) * r
             poly.append(QPointF(r_v * math.cos(a), r_v * math.sin(a)))
         poly.append(poly[0])
         painter.setBrush(QBrush(fill_col))

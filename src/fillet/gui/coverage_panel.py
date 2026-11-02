@@ -150,6 +150,29 @@ class _CovWorker(QObject):
         self._db_path = db_path
         self._taxids = taxids
         self._selected = selected_samples
+        self.db_con = None            # set once run() opens its own sqlite connection
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """Abort this worker's in-flight query, if any, right now.
+
+        sqlite3.Connection.interrupt() is documented as safe to call from a
+        different thread than the one executing the query -- unlike
+        QThread.requestInterruption() (which nothing in db.reads()/db.coverage()
+        ever polls for), this actually stops a long-running SQL query
+        mid-flight instead of letting it run to completion in the background
+        while a newer load for the same panel has already started (2026-09-22:
+        this was the real cause of "coverage loads fine but alignment/damage
+        go slow/stuck" after rapid re-selection -- concurrent orphaned queries
+        piling up against the same large/NFS-hosted .fillet file).
+        """
+        self._cancelled = True
+        con = self.db_con
+        if con is not None:
+            try:
+                con.interrupt()
+            except Exception:
+                pass
 
     def run(self) -> None:
         import logging
@@ -158,6 +181,7 @@ class _CovWorker(QObject):
         try:
             from ..viewer_sqlite import ViewerDB
             db = ViewerDB(self._db_path)
+            self.db_con = db.con
             try:
                 self.progress.emit(0, 4)
                 # None = no filter active (show everything); [] = the user
@@ -218,6 +242,12 @@ class _CovWorker(QObject):
             finally:
                 db.con.close()
         except Exception as exc:
+            if self._cancelled:
+                # Expected: cancel() called interrupt() on our own connection to
+                # abort this query for a newer selection -- not a real error,
+                # stay quiet (no error signal, no scary message on screen).
+                _log.debug("_CovWorker cancelled (interrupted) for taxids=%s", self._taxids)
+                return
             import traceback as _tb
             _log.error("_CovWorker error: %s\n%s", exc, _tb.format_exc())
             self.error.emit(str(exc))
@@ -354,6 +384,19 @@ class CoverageGraphicsView(QGraphicsView):
         self._last_subjects = subjects
         self._last_taxon_name = taxon_name
         self._scene.clear()
+        # 2026-09-22 fix (real freeze reproduced live via py-spy on a running
+        # session, not guessed): QGraphicsScene's default index method
+        # (BspTreeIndex) incrementally rebuilds its spatial index on EVERY
+        # single addItem() call. A taxon whose reads concentrate on a small
+        # number of loci (typical for aDNA -- a handful of conserved
+        # mitochondrial regions) can mean thousands of per-read interval
+        # rectangles added one at a time below, which made the BSP index
+        # itself the real bottleneck -- not the interval count alone, and not
+        # anything in this session's earlier worker-cancellation fix (that
+        # code path had already finished; this hang is 100% inside synchronous
+        # main-thread drawing). NoIndex during the bulk add, restored after,
+        # is Qt's own documented fix for exactly this pattern.
+        self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
         if not subjects:
             lbl = QGraphicsTextItem("No coverage data\n(requires inspection-format BLAST)")
             lbl.setDefaultTextColor(C_DIM)
@@ -361,6 +404,7 @@ class CoverageGraphicsView(QGraphicsView):
             self._scene.addItem(lbl)
             self.fitInView(self._scene.itemsBoundingRect().adjusted(-10, -10, 10, 10),
                            Qt.KeepAspectRatio)
+            self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
             return
 
         # Use the longest reference as the scale baseline
@@ -388,6 +432,11 @@ class CoverageGraphicsView(QGraphicsView):
         # Draw grid lines from axis down through all rows
         self._draw_grid_lines(tick_xs, total_h)
 
+        # Restore normal spatial indexing now that bulk-add is done -- scene
+        # is effectively static after this (view-only), so BspTreeIndex is
+        # back to being a net win for any hit-testing/selection Qt does.
+        self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
+
         # Fit width only — preserve natural row height (no vertical squish)
         vp_w = self.viewport().width()
         if vp_w > 0 and scene_w > 0:
@@ -402,11 +451,16 @@ class CoverageGraphicsView(QGraphicsView):
     ) -> None:
         """Overlay view: show coverage tracks for multiple nodes, separated by colored headers."""
         self._scene.clear()
+        # See load_coverage()'s matching comment -- same BSP-index-per-addItem
+        # bulk-insert fix, same reasoning (this overlay view can add even more
+        # items cumulatively across groups).
+        self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
         if not groups:
             lbl = QGraphicsTextItem("No coverage data")
             lbl.setDefaultTextColor(C_DIM)
             lbl.setFont(QFont("Segoe UI", 10))
             self._scene.addItem(lbl)
+            self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
             return
 
         # Compute global max_slen across all groups
@@ -468,6 +522,7 @@ class CoverageGraphicsView(QGraphicsView):
         total_h = y + 10
         self._scene.setSceneRect(QRectF(0, 0, scene_w, total_h))
         self._draw_grid_lines(tick_xs, total_h)
+        self._scene.setItemIndexMethod(QGraphicsScene.BspTreeIndex)
         vp_w = self.viewport().width()
         if vp_w > 0 and scene_w > 0:
             self.resetTransform()
@@ -844,6 +899,13 @@ class CoveragePanel(QWidget):
         self._worker: Optional[_CovWorker] = None
         self._overlay_loader: Optional[_CovOverlayLoader] = None
         self._node_metrics: dict = {}
+        # Graveyard: hold references to threads being cancelled/shut down until
+        # they actually emit finished. Without this, dropping the reference to
+        # a thread that hasn't fully stopped yet can let Python GC destroy the
+        # QThread wrapper while the OS thread is still running ("QThread:
+        # Destroyed while thread is still running"), or just silently leak an
+        # orphaned thread with no way to track/cancel it further.
+        self._thread_graveyard: list = []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -978,9 +1040,13 @@ class CoveragePanel(QWidget):
 
         try:
             if self._thread is not None and self._thread.isRunning():
+                if self._worker is not None:
+                    self._worker.cancel()   # aborts the in-flight SQL query now, not eventually
                 self._thread.requestInterruption()
                 self._thread.quit()
                 self._thread.wait(300)
+                if self._thread.isRunning():
+                    self._keep_until_done(self._thread)
         except RuntimeError:
             pass
         self._thread = None
@@ -1014,6 +1080,25 @@ class CoveragePanel(QWidget):
     def _clear_thread(self) -> None:
         self._thread = None
         self._worker = None
+
+    def _keep_until_done(self, thread: Optional[QThread]) -> None:
+        """Park a still-running thread in the graveyard so Python won't GC it
+        before it actually finishes (see the graveyard comment in __init__)."""
+        if thread is None:
+            return
+        try:
+            if not thread.isRunning():
+                return
+        except RuntimeError:
+            return
+        self._thread_graveyard.append(thread)
+
+        def _release(_t=thread):
+            try:
+                self._thread_graveyard.remove(_t)
+            except ValueError:
+                pass
+        thread.finished.connect(_release)
 
     def load_overlay(
         self,
@@ -1200,7 +1285,7 @@ class CoveragePanel(QWidget):
         self.load_finished.emit()
 
     def _export_png(self) -> None:
-        from qtpy.QtWidgets import QFileDialog
+        from qtpy.QtWidgets import QFileDialog, QMessageBox
         from qtpy.QtGui import QPixmap, QPainter
         path, _ = QFileDialog.getSaveFileName(
             self, "Export coverage tracks as PNG or SVG", "coverage_tracks.png",
@@ -1221,7 +1306,10 @@ class CoveragePanel(QWidget):
             painter.setRenderHint(QPainter.Antialiasing)
             scene.render(painter, source=rect)
             painter.end()
-            pm.save(path)
+            # QPixmap.save() reports failure (unwritable dir, disk full) by
+            # returning False, not by raising.
+            if not pm.save(path):
+                QMessageBox.warning(self, "Export failed", f"Could not save PNG to:\n{path}")
 
     def export_png(self, path: str) -> None:
         """Public API for programmatic PNG export."""
@@ -1236,4 +1324,5 @@ class CoveragePanel(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         scene.render(painter, source=rect)
         painter.end()
-        pm.save(path)
+        if not pm.save(path):
+            raise OSError(f"Failed to save coverage PNG export to: {path}")

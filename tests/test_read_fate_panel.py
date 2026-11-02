@@ -71,6 +71,34 @@ class TestSummaryStripDoesNotCrash:
         assert "200" in panel._lbl_assigned.text()
 
 
+class TestPercentColumnsAreActuallyPercentages:
+    """2026-10 audit finding: pct_of_input/pct_of_stage are documented,
+    library-wide, as a 0-1 FRACTION (read_fate.py's ReadFateLine docstring),
+    and every other consumer (JSON/TSV/text-format export) multiplies by 100
+    before display -- this table's "% of input"/"% of stage" columns didn't,
+    so the same underlying 0.9 fraction that the summary strip correctly
+    showed as "90.0%" read as "0.9%" in this table, one row below."""
+
+    def test_pct_of_input_column_shows_the_real_percentage(self):
+        panel = ReadFatePanel()
+        panel._populate_table([_make_report()])
+        # Row 0 is the "assigned" line: pct_of_input=0.9 -> must read "90.0%".
+        assert panel._table.item(0, 4).text() == "90.0%"
+
+    def test_pct_of_stage_column_shows_the_real_percentage(self):
+        panel = ReadFatePanel()
+        panel._populate_table([_make_report()])
+        assert panel._table.item(0, 5).text() == "90.0%"
+
+    def test_small_fraction_does_not_read_as_near_zero(self):
+        """The row with pct_of_input=0.02 must read '2.0%', not '0.0%'
+        (which .1f-formatting a bare 0.02 without *100 would have produced)."""
+        panel = ReadFatePanel()
+        panel._populate_table([_make_report()])
+        # Row 2 is the "unclassified_no_hits" line: pct_of_input=0.02.
+        assert panel._table.item(2, 4).text() == "2.0%"
+
+
 class TestFateColorsMatchRealFateStrings:
     """Every real ReadFateLine.fate string read_fate.py can produce must have
     a color entry, or table rows silently fall back to one indistinguishable

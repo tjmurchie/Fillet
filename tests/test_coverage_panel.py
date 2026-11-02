@@ -288,3 +288,47 @@ class TestCanonicalStackingMetricsSurfaced:
             panel.load_overlay([("GroupA", "#ff0000", ["9606"])], fake_db)
         assert panel._canon_metrics_label.isHidden()
         assert panel._node_metrics == {}
+
+
+class TestExportPngReportsFailure:
+    """QPixmap.save() returns False instead of raising, so an ignored result
+    meant a failed export looked like a success."""
+
+    def _panel(self):
+        from fillet.gui.coverage_panel import CoveragePanel
+        panel = CoveragePanel()
+        panel._view._scene.addRect(0, 0, 100, 50)
+        return panel
+
+    def test_export_png_raises_on_an_unwritable_path(self, tmp_path):
+        panel = self._panel()
+        try:
+            with pytest.raises(OSError):
+                panel.export_png(str(tmp_path / "does_not_exist_dir" / "out.png"))
+        finally:
+            panel.deleteLater()
+
+    def test_export_png_writes_a_real_path(self, tmp_path):
+        panel = self._panel()
+        try:
+            out = tmp_path / "out.png"
+            panel.export_png(str(out))
+            assert out.exists()
+        finally:
+            panel.deleteLater()
+
+    def test_ui_export_warns_when_the_png_cannot_be_written(self, tmp_path, monkeypatch):
+        panel = self._panel()
+        bad_path = str(tmp_path / "does_not_exist_dir" / "out.png")
+        monkeypatch.setattr(
+            "qtpy.QtWidgets.QFileDialog.getSaveFileName", lambda *a, **kw: (bad_path, ""),
+        )
+        warnings = []
+        monkeypatch.setattr(
+            "qtpy.QtWidgets.QMessageBox.warning", lambda *a, **kw: warnings.append(a),
+        )
+        try:
+            panel._export_png()
+            assert warnings, "expected a warning dialog when the PNG export fails"
+        finally:
+            panel.deleteLater()

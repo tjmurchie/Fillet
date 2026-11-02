@@ -138,6 +138,54 @@ class TestDetailPanelTierZero:
         assert "Authenticity" not in panel._field_labels
 
 
+class TestDetailPanelPerSampleTierFallback:
+    """With no top-level tier, the detail panel shows the WORST per-sample
+    tier (tier 0 "Rejected" counts as the worst) and the badge of the sample
+    that holds it, so a taxon flagged in any sample never looks clean."""
+
+    def _authenticity_text(self, panel):
+        from qtpy.QtWidgets import QLabel
+        texts = [lbl.text() for lbl in panel.findChildren(QLabel) if "tier " in lbl.text()]
+        assert len(texts) == 1, texts
+        return texts[0]
+
+    def test_a_rejected_sample_wins_over_a_real_tier(self):
+        panel = TaxonDetailPanel()
+        node = {
+            "taxid": "4", "name": "Mixed", "rank": "species",
+            "metrics": {"by_sample": {
+                "S1": {"authenticity_tier": 2, "authenticity_badge": "●"},
+                "S2": {"authenticity_tier": 0, "authenticity_badge": "✕"},
+            }},
+        }
+        panel.show_node(node)
+        assert self._authenticity_text(panel) == "✕  tier 0"
+
+    def test_weakest_real_tier_wins_with_its_own_badge(self):
+        panel = TaxonDetailPanel()
+        node = {
+            "taxid": "4", "name": "Mixed", "rank": "species",
+            "metrics": {"by_sample": {
+                "S1": {"authenticity_tier": 4, "authenticity_badge": "◇"},
+                "S2": {"authenticity_tier": 1, "authenticity_badge": "★"},
+            }},
+        }
+        panel.show_node(node)
+        assert self._authenticity_text(panel) == "◇  tier 4"
+
+    def test_tree_node_uses_the_same_rule(self):
+        from fillet.gui.tree_graphics import _LayoutNode
+        node = _LayoutNode({
+            "taxid": "4", "name": "Mixed", "rank": "species",
+            "metrics": {"by_sample": {
+                "S1": {"authenticity_tier": 3, "authenticity_badge": "◆"},
+                "S2": {"authenticity_tier": 1, "authenticity_badge": "★"},
+            }},
+        }, depth=0)
+        assert node.authenticity_tier == 3
+        assert node.authenticity_badge == "◆"
+
+
 class TestDetailPanelSimulationSection:
     """Phase E: 'Simulation Ground Truth' detail-panel section (main_window.py's
     TaxonDetailPanel.show_node()), populated straight from the simulation_* fields
@@ -210,6 +258,127 @@ class TestDataTableTierFormat:
         table = TaxaDataTable()
         display, numeric = self._tier_cell(table, {})
         assert display == ""
+
+
+class TestDataTableLoadExcludesVirtualNodes:
+    """2026-10 audit finding: TaxaDataTable.load() -> _collect_nodes()
+    flattened the WHOLE tree with no virtual-node awareness at all, so
+    __unclassified__/__no_hits__ pseudo-taxa appeared as real taxa rows --
+    counted toward totals, exported to CSV, offered a dead NCBI link (no
+    real taxid), and (being typically the single largest bucket) dominating
+    the colour gradient so every real taxon rendered at the base colour."""
+
+    def _tree_with_virtual_branch(self):
+        return {
+            "taxid": "1", "name": "root", "rank": "no rank",
+            "metrics": {"hard_reads": 600},
+            "children": [
+                {
+                    "taxid": "__unclassified__", "name": "Unclassified & Excluded",
+                    "rank": "virtual", "is_virtual_node": True,
+                    "metrics": {"hard_reads": 500, "weighted_reads": 0.0, "direct_hard_reads": 500},
+                    "children": [
+                        {
+                            "taxid": "__no_hits__", "name": "No alignments",
+                            "rank": "virtual", "is_virtual_node": True,
+                            "metrics": {"hard_reads": 500, "weighted_reads": 0.0, "direct_hard_reads": 500},
+                            "children": [],
+                        },
+                    ],
+                },
+                {
+                    "taxid": "9", "name": "Real taxon", "rank": "species",
+                    "metrics": {"hard_reads": 100}, "children": [],
+                },
+            ],
+        }
+
+    def test_load_excludes_virtual_nodes_from_self_nodes(self):
+        table = TaxaDataTable()
+        table.load(self._tree_with_virtual_branch(), ["S1"])
+        taxids = {n.get("taxid") for n in table._nodes}
+        assert "9" in taxids
+        assert "1" in taxids  # the root itself is a real node, kept
+        assert "__unclassified__" not in taxids
+        assert "__no_hits__" not in taxids
+
+    def test_rendered_rows_never_include_a_virtual_taxid(self):
+        table = TaxaDataTable()
+        table.load(self._tree_with_virtual_branch(), ["S1"])
+        for row in range(table._table.rowCount()):
+            item0 = table._table.item(row, 0)
+            stashed = item0.data(Qt.UserRole + 1)
+            assert not stashed.get("is_virtual_node")
+
+
+class TestSelectionMenuExcludesVirtualNodes:
+    """2026-10 audit finding: _show_selection_menu()'s "Select top N by
+    reads" and "Select all visible nodes" actions both leaked virtual/
+    pseudo-taxon taxids (__unclassified__ etc.) into the real multi-
+    selection -- __unclassified__ is typically the single LARGEST bucket by
+    reads, so it routinely won the "top N" cut, and from there flowed into
+    TSV export / saved-selection persistence. A separate code path from
+    selection_panel.py's own already-fixed "Top N by reads" quick-select
+    tool (item 18/20 earlier this session)."""
+
+    def _tree_with_virtual_branch(self):
+        return {
+            "taxid": "1", "name": "root", "rank": "no rank",
+            "metrics": {"hard_reads": 600},
+            "children": [
+                {
+                    "taxid": "__unclassified__", "name": "Unclassified & Excluded",
+                    "rank": "virtual", "is_virtual_node": True,
+                    "metrics": {"hard_reads": 500, "weighted_reads": 0.0, "direct_hard_reads": 500},
+                    "children": [],
+                },
+                {
+                    "taxid": "9", "name": "Real taxon", "rank": "species",
+                    "metrics": {"hard_reads": 100}, "children": [],
+                },
+            ],
+        }
+
+    def _trigger_menu_action(self, win, monkeypatch, action_text):
+        from qtpy.QtWidgets import QMenu
+
+        captured = {}
+        orig_add_action = QMenu.addAction
+
+        def _spy_add_action(self_menu, text, *a, **kw):
+            act = orig_add_action(self_menu, text, *a, **kw)
+            captured[text] = act
+            return act
+
+        monkeypatch.setattr(QMenu, "addAction", _spy_add_action)
+        monkeypatch.setattr(QMenu, "exec", lambda *a, **kw: None)
+
+        win._show_selection_menu()
+        captured[action_text].trigger()
+
+    def test_select_top_n_excludes_virtual_node(self, monkeypatch):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            win._tree_data = self._tree_with_virtual_branch()
+            self._trigger_menu_action(win, monkeypatch, "Select top 10 by reads")
+            assert "__unclassified__" not in win._tree_widget._multi_selected_taxids
+            assert "9" in win._tree_widget._multi_selected_taxids
+        finally:
+            win.close()
+
+    def test_select_all_visible_excludes_virtual_node(self, monkeypatch):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            tree = self._tree_with_virtual_branch()
+            win._node_map = {}
+            win._build_lineage_map(tree, [])
+            self._trigger_menu_action(win, monkeypatch, "Select all visible nodes")
+            assert "__unclassified__" not in win._tree_widget._multi_selected_taxids
+            assert "9" in win._tree_widget._multi_selected_taxids
+        finally:
+            win.close()
 
 
 class TestDataTableRenderPerformanceFix:
@@ -341,6 +510,82 @@ class TestSupportColorDeadFlag:
         red = _support_color(["low_read_support"], 5)
         result = _support_color(["phylo_isolated"], 150)
         assert result.name() != red.name()
+
+
+class TestFilterPresetsUseCorrectComboIndex:
+    """2026-10 audit finding: _support_combo's real item order (its own
+    addItem() calls) is 0=All, 1='≥3 reads', 2='≥10 reads', 3=Moderate,
+    4=Confident, 5=High, 6=Flagged. _preset_authenticated() set index 1
+    (the WEAKEST real filter, '≥3 reads') while its own comment claimed
+    'Confident (≥10 reads)' -- a preset literally named 'Authenticated taxa'
+    removed the authenticity gate it claims to apply. _preset_flagged() set
+    index 3 ('Moderate') while claiming 'Flagged only' -- the real 'Flagged'
+    entry is index 6."""
+
+    def test_preset_authenticated_selects_confident_not_minimal(self):
+        from fillet.gui.main_window import FilletMainWindow
+
+        win = FilletMainWindow()
+        try:
+            win._preset_authenticated()
+            assert win._support_combo.currentText() == "Confident"
+            assert win._support_combo.currentData() == "confident"
+        finally:
+            win.close()
+            win.deleteLater()
+
+    def test_preset_flagged_selects_flagged_not_moderate(self):
+        from fillet.gui.main_window import FilletMainWindow
+
+        win = FilletMainWindow()
+        try:
+            win._preset_flagged()
+            assert win._support_combo.currentText() == "Flagged"
+            assert win._support_combo.currentData() == "flagged"
+        finally:
+            win.close()
+            win.deleteLater()
+
+
+class TestCloseEventClosesZipContainerTempFile:
+    """2026-10 audit finding: closeEvent() never called self._db.close(), so
+    every zip-container .fillet ever opened leaked its full extracted temp
+    SQLite file permanently. ViewerDB.__del__ falls back to the same close(),
+    but a QMainWindow holding a ViewerDB via Qt-parented signal connections
+    is exactly the kind of reference cycle CPython's GC doesn't promptly
+    collect, so relying on __del__ wasn't actually working in practice."""
+
+    def test_close_removes_the_extracted_zip_temp_file(self, tmp_path):
+        import sqlite3
+        from fillet.gui.main_window import FilletMainWindow
+        from fillet.viewer_sqlite import ViewerDB, _wrap_sqlite_in_zip
+
+        sqlite_db = tmp_path / "sample.fillet"
+        con = sqlite3.connect(str(sqlite_db))
+        con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+        con.execute("INSERT INTO meta VALUES ('samples', '[]')")
+        con.commit()
+        con.close()
+
+        zip_db = tmp_path / "zipped.fillet"
+        _wrap_sqlite_in_zip(sqlite_db, zip_db)
+
+        db = ViewerDB(str(zip_db))
+        # The connection's own real file path IS the extracted temp file --
+        # ask SQLite directly rather than reaching into a private attribute.
+        temp_path = Path(db.con.execute("PRAGMA database_list").fetchone()[2])
+        assert temp_path.exists()
+
+        win = FilletMainWindow()
+        win._db = db
+        try:
+            win.close()
+            assert not temp_path.exists(), (
+                "closeEvent() must clean up the extracted zip temp file via "
+                "self._db.close(), not leave it behind"
+            )
+        finally:
+            win.deleteLater()
 
 
 class TestOpenFileDialogPasteFilterNoNameError:
@@ -1209,6 +1454,51 @@ class TestSwitchViewResyncsAnalyzeTabSelection:
         m._analysis_panel.set_selection.assert_not_called()
 
 
+class TestKronaViewDetachedFromGui:
+    """2026-10-21, Tyler: "let's detach krona for now... remove from the GUI
+    for now until we have capacity/interest later to get streamlined" --
+    v1 scope reduction, not a bug fix. KronaPanel/_krona_panel/_switch_view's
+    own "krona" handling are all left fully intact (per Tyler's "leave the
+    code in place for future updates") -- only the 2 user-facing entry
+    points (View menu action, View-mode toolbar combo) were removed, so a
+    user has no way to reach it. See
+    project_gui_features_detached_for_v1.md for the running list of
+    similarly-detached features."""
+
+    def test_krona_not_in_view_mode_combo(self):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            labels = [win._view_mode_combo.itemText(i) for i in range(win._view_mode_combo.count())]
+            modes = [win._view_mode_combo.itemData(i) for i in range(win._view_mode_combo.count())]
+            assert not any("Krona" in lbl for lbl in labels)
+            assert "krona" not in modes
+        finally:
+            win.close()
+
+    def test_krona_action_not_in_view_menu(self):
+        from qtpy.QtWidgets import QMenu
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            view_menu = next(m for m in win.menuBar().findChildren(QMenu) if m.title() == "&View")
+            assert win._act_krona not in view_menu.actions()
+        finally:
+            win.close()
+
+    def test_krona_panel_and_switch_view_handling_still_intact(self):
+        # The underlying implementation must survive untouched for a future
+        # re-attach -- only the UI entry points were removed.
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            assert hasattr(win, "_krona_panel")
+            from fillet.gui.krona_panel import KronaPanel
+            assert isinstance(win._krona_panel, KronaPanel)
+        finally:
+            win.close()
+
+
 def _write_dark_taxon_db(path, rows):
     import sqlite3
     con = sqlite3.connect(str(path))
@@ -1354,6 +1644,84 @@ class TestDarkTaxaMovedFromDockToViewStack:
             win.close()
 
 
+class TestDragDropAcceptsRealFileExtensions:
+    """2026-10 audit finding: dragEnterEvent()/dropEvent() only recognised a
+    bare ".sqlite" extension, rejecting the project's own real database
+    extensions (.fillet/.fltcomp/.fltmerge/.viewer.sqlite -- see the
+    QFileDialog filter strings used elsewhere in this same class), while the
+    welcome page's own text explicitly says "Drop a .fillet file here"."""
+
+    class _StubUrl:
+        def __init__(self, path: str):
+            self._path = path
+
+        def toLocalFile(self) -> str:
+            return self._path
+
+    class _StubMimeData:
+        def __init__(self, paths):
+            self._urls = [TestDragDropAcceptsRealFileExtensions._StubUrl(p) for p in paths]
+
+        def hasUrls(self) -> bool:
+            return bool(self._urls)
+
+        def urls(self):
+            return self._urls
+
+    class _StubDragEvent:
+        def __init__(self, paths):
+            self._mime = TestDragDropAcceptsRealFileExtensions._StubMimeData(paths)
+            self.accepted = False
+
+        def mimeData(self):
+            return self._mime
+
+        def acceptProposedAction(self):
+            self.accepted = True
+
+    def test_drag_enter_accepts_dot_fillet(self, tmp_path):
+        from fillet.gui.main_window import FilletMainWindow
+
+        win = FilletMainWindow()
+        try:
+            f = tmp_path / "sample.fillet"
+            f.write_bytes(b"x")
+            event = self._StubDragEvent([str(f)])
+            win.dragEnterEvent(event)
+            assert event.accepted, ".fillet must be accepted by drag-enter"
+        finally:
+            win.close()
+
+    def test_drag_enter_accepts_fltcomp_and_fltmerge(self, tmp_path):
+        from fillet.gui.main_window import FilletMainWindow
+
+        win = FilletMainWindow()
+        try:
+            for ext in (".fltcomp", ".fltmerge"):
+                f = tmp_path / f"sample{ext}"
+                f.write_bytes(b"x")
+                event = self._StubDragEvent([str(f)])
+                win.dragEnterEvent(event)
+                assert event.accepted, f"{ext} must be accepted by drag-enter"
+        finally:
+            win.close()
+
+    def test_drop_opens_dot_fillet(self, tmp_path, monkeypatch):
+        from fillet.gui.main_window import FilletMainWindow
+
+        win = FilletMainWindow()
+        try:
+            f = tmp_path / "sample.fillet"
+            f.write_bytes(b"x")
+            opened = []
+            monkeypatch.setattr(win, "open_db", lambda p: opened.append(p))
+            event = self._StubDragEvent([str(f)])
+            win.dropEvent(event)
+            assert opened == [str(f)], "dropping a .fillet file must call open_db()"
+        finally:
+            win.close()
+
+
 class TestSimulationExplorerGateAndOpen:
     """Item 7 Stage A wiring: the 'Simulation Explorer…' action must be
     enabled only for files with real --simulation ground-truth data, and
@@ -1434,3 +1802,166 @@ class TestSimulationExplorerGateAndOpen:
         main_window_mod.FilletMainWindow._open_simulation_explorer(m)
         assert len(created_windows) == 1
         assert created_windows[0].set_db.call_count == 2
+
+
+class TestExportHtmlReportUsesCanonicalTierColors:
+    """2026-10 audit finding: export_html_report()'s own hand-written 3-way
+    ternary only distinguished tier 1 (green) and tier 2 (blue), lumping
+    every other real tier (0/3/4/5) into the same gold used for tier 3 -- a
+    Tier 0 ("Rejected") taxon rendered in the SAME colour as a genuinely
+    confident Tier 3/4 one, instead of the canonical red tree_graphics.py's
+    _AUTH_TIER_COLORS (and every other tier-colour consumer in the GUI)
+    already uses for Tier 0."""
+
+    def _make_tree(self):
+        return {
+            "name": "root", "rank": "no rank",
+            "metrics": {"hard_reads": 1000},
+            "children": [
+                {"name": "RejectedTaxon", "rank": "species",
+                 "metrics": {"hard_reads": 100, "authenticity_tier": 0,
+                             "authenticity_badge": "✕"}},
+                {"name": "ConfidentTaxon", "rank": "species",
+                 "metrics": {"hard_reads": 200, "authenticity_tier": 1,
+                             "authenticity_badge": "●"}},
+            ],
+        }
+
+    def test_tier_0_renders_canonical_red_not_gold(self, tmp_path, monkeypatch):
+        from fillet.gui.main_window import FilletMainWindow
+        from fillet.gui.tree_graphics import _AUTH_TIER_COLORS
+
+        win = FilletMainWindow()
+        try:
+            win._tree_data = self._make_tree()
+            win._samples = ["S1"]
+            win._merged_sources = [str(tmp_path / "sample.fillet")]
+            out_path = tmp_path / "report.html"
+            monkeypatch.setattr(
+                "fillet.gui.main_window.QFileDialog.getSaveFileName",
+                lambda *a, **kw: (str(out_path), ""),
+            )
+            # export_html_report() ends with a real modal QMessageBox.information()
+            # confirming the export -- must be mocked or it blocks waiting for a
+            # click that will never come in a headless/offscreen test.
+            monkeypatch.setattr("fillet.gui.main_window.QMessageBox.information", lambda *a, **kw: None)
+            win.export_html_report()
+
+            html = out_path.read_text(encoding="utf-8")
+            red = _AUTH_TIER_COLORS[0].name()
+            gold = _AUTH_TIER_COLORS[3].name()
+            assert red == "#e03838"
+            assert f'style="color:{red};">✕' in html, (
+                "Tier 0 (Rejected) must render in the canonical red, not gold"
+            )
+            # The old bug's symptom: tier 0's cell literally used tier 3's
+            # gold colour string. Make sure that specific wrong pairing is gone.
+            assert f'style="color:{gold};">✕' not in html
+        finally:
+            win.close()
+            win.deleteLater()
+
+
+class TestExportFunctionsExcludeVirtualNodes:
+    """2026-10 audit finding: export_biom/export_csv/export_html_report all
+    included virtual/pseudo-taxon nodes (__unclassified__ etc.) as if real
+    -- none of the 3 checked is_virtual_node. BIOM export emitted a real
+    observation ID for __unclassified__ with zero data-matrix entries (a
+    phantom all-zero taxon for QIIME2/phyloseq consumers, since virtual
+    nodes have no by_sample breakdown). Separately (same 3 exporters): all
+    summed CUMULATIVE per-ancestor hard_reads with no dedup, so one read
+    counted once per taxonomic rank in its lineage (900 exported "reads"
+    for 300 real reads measured) -- fixed for BIOM specifically (a strict
+    external format whose matrix-sum-equals-total-reads invariant real
+    consumers rely on) by using direct_hard_reads instead."""
+
+    def _tree_with_virtual_branch(self):
+        return {
+            "name": "root", "rank": "no rank", "taxid": "1",
+            "metrics": {"hard_reads": 600, "direct_hard_reads": 0},
+            "children": [
+                {
+                    "taxid": "__unclassified__", "name": "Unclassified & Excluded",
+                    "rank": "virtual", "is_virtual_node": True,
+                    "metrics": {"hard_reads": 500, "weighted_reads": 0.0, "direct_hard_reads": 500},
+                    "children": [],
+                },
+                {
+                    "taxid": "9", "name": "Real taxon", "rank": "species",
+                    "metrics": {
+                        "hard_reads": 100, "direct_hard_reads": 100, "weighted_reads": 90.0,
+                        "by_sample": {"S1": {"hard_reads": 100, "direct_hard_reads": 100}},
+                    },
+                    "children": [],
+                },
+            ],
+        }
+
+    def test_export_biom_excludes_virtual_node_and_uses_direct_reads(self, tmp_path, monkeypatch):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            win._tree_data = self._tree_with_virtual_branch()
+            win._samples = ["S1"]
+            out_path = tmp_path / "out.biom"
+            monkeypatch.setattr(
+                "fillet.gui.main_window.QFileDialog.getSaveFileName",
+                lambda *a, **kw: (str(out_path), ""),
+            )
+            monkeypatch.setattr("fillet.gui.main_window.QMessageBox.information", lambda *a, **kw: None)
+            win.export_biom()
+
+            import json
+            biom = json.loads(out_path.read_text(encoding="utf-8"))
+            obs_ids = [r["id"] for r in biom["rows"]]
+            assert "__unclassified__" not in obs_ids
+            assert "9" in obs_ids
+            assert biom["shape"] == [1, 1]
+            assert biom["data"] == [[0, 0, 100]]
+        finally:
+            win.close()
+            win.deleteLater()
+
+    def test_export_csv_excludes_virtual_node(self, tmp_path, monkeypatch):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            win._tree_data = self._tree_with_virtual_branch()
+            win._samples = ["S1"]
+            win._rank_combo = SimpleNamespace(currentText=lambda: "all")
+            out_path = tmp_path / "out.csv"
+            monkeypatch.setattr(
+                "fillet.gui.main_window.QFileDialog.getSaveFileName",
+                lambda *a, **kw: (str(out_path), ""),
+            )
+            monkeypatch.setattr("fillet.gui.main_window.QMessageBox.information", lambda *a, **kw: None)
+            win.export_csv()
+
+            text = out_path.read_text(encoding="utf-8")
+            assert "__unclassified__" not in text
+            assert "Real taxon" in text
+        finally:
+            win.close()
+            win.deleteLater()
+
+    def test_export_html_report_excludes_virtual_node(self, tmp_path, monkeypatch):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            win._tree_data = self._tree_with_virtual_branch()
+            win._samples = ["S1"]
+            win._merged_sources = [str(tmp_path / "sample.fillet")]
+            out_path = tmp_path / "report.html"
+            monkeypatch.setattr(
+                "fillet.gui.main_window.QFileDialog.getSaveFileName",
+                lambda *a, **kw: (str(out_path), ""),
+            )
+            monkeypatch.setattr("fillet.gui.main_window.QMessageBox.information", lambda *a, **kw: None)
+            win.export_html_report()
+
+            html = out_path.read_text(encoding="utf-8")
+            assert "Unclassified" not in html
+            assert "Real taxon" in html
+        finally:
+            win.close()
+            win.deleteLater()

@@ -389,6 +389,8 @@ class RunAnalysisDialog(QDialog):
         self._em_iterations.setToolTip(
             "EM refinement passes. 1 = one pass (default, good for most).\n"
             "0 = disabled (use for very large files >1 GB to avoid memory issues).\n"
+            "Damage-aware scoring is unaffected either way -- it runs via a bounded\n"
+            "pre-pass antiquity probe independent of this setting.\n"
         )
         lca_form.addRow("EM iterations:", self._em_iterations)
 

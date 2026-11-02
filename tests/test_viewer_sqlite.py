@@ -376,6 +376,63 @@ class TestRemainingMissingMetricsAggregation:
         m = _find_node(db.payload()["tree"], "2")["metrics"]
         assert m["stacking_status"] == "stacking_fp"
 
+    def test_authenticity_tier_rollup_is_worst_wins_with_flagged_tier_zero_worst(self, tmp_path):
+        """The cross-sample rollup keeps the WORST tier (same direction as
+        confidence_tier). Tier 0 ("flagged"/rejected, relic_lca.py's `if
+        flagged: t = 0` override) is the worst classification even though it
+        is numerically smallest, so one sample's flagged tier 0 wins over a
+        tier 1 from another sample, and the badge comes with it."""
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            authenticity_tier=1, authenticity_badge="Confident",
+        )
+        s2 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+            authenticity_tier=0, authenticity_badge="Flagged",
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["authenticity_tier"] == 0
+        assert m["authenticity_badge"] == "Flagged"
+
+    def test_authenticity_tier_rollup_takes_the_weakest_real_tier_and_its_badge(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            authenticity_tier=4, authenticity_badge="Weak",
+        )
+        s2 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+            authenticity_tier=1, authenticity_badge="Confident",
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert (m["authenticity_tier"], m["authenticity_badge"]) == (4, "Weak")
+
+    def test_authenticity_tier_falls_back_to_zero_only_when_only_value(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            authenticity_tier=0, authenticity_badge="Flagged",
+        )
+        s2 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+            authenticity_tier=0, authenticity_badge="Flagged",
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["authenticity_tier"] == 0
+
 
 class TestTopChildSoftCallLcaAnnotationRoundTrip:
     """relic_lca.py computes top_child_name/top_child_fraction (the tree's

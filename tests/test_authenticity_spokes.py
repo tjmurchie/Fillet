@@ -12,7 +12,7 @@ import pytest
 
 from fillet.authenticity_spokes import (
     SPOKE_NAMES, SPOKE_SHORT, metrics_to_values, zone_for,
-    identity_to_spoke_value, relic_score_from_metrics,
+    identity_to_spoke_value, relic_score_from_metrics, tier_rank,
 )
 
 DAMAGE_INDEX = 0
@@ -22,6 +22,32 @@ READS_INDEX = 3
 BLANK_INDEX = 4
 ROBUSTNESS_INDEX = 5
 IDENTITY_INDEX = 6
+
+
+class TestWorstSampleTierAndBadge:
+    """Cross-sample tier roll-up is worst-wins (like confidence_tier), with
+    flagged tier 0 the worst and the badge taken from the winning sample."""
+
+    def test_flagged_sample_wins(self):
+        from fillet.authenticity_spokes import worst_sample_tier_and_badge
+        assert worst_sample_tier_and_badge({
+            "S1": {"authenticity_tier": 1, "authenticity_badge": "A"},
+            "S2": {"authenticity_tier": 0, "authenticity_badge": "F"},
+        }) == (0, "F")
+
+    def test_weakest_real_tier_and_its_badge(self):
+        from fillet.authenticity_spokes import worst_sample_tier_and_badge
+        assert worst_sample_tier_and_badge({
+            "S1": {"authenticity_tier": 5, "authenticity_badge": "E"},
+            "S2": {"authenticity_tier": 2, "authenticity_badge": "B"},
+        }) == (5, "E")
+
+    def test_samples_without_a_tier_are_ignored(self):
+        from fillet.authenticity_spokes import worst_sample_tier_and_badge
+        assert worst_sample_tier_and_badge({
+            "BLANK": {}, "S1": {"authenticity_tier": 2, "authenticity_badge": "B"},
+        }) == (2, "B")
+        assert worst_sample_tier_and_badge({"BLANK": {}}) == (None, "")
 
 
 class TestMetricsToValues:
@@ -346,3 +372,29 @@ class TestRelicScoreFromMetrics:
 
     def test_empty_metrics_returns_zero(self):
         assert relic_score_from_metrics({}) == 0.0
+
+
+class TestTierRank:
+    """2026-10 audit finding (chunk 30, recurring across tree_graphics.py,
+    spider_widget.py, viewer_sqlite.py): tier 0 ("flagged"/rejected, set by
+    relic_lca.py's `if flagged: t = 0` override) is the WORST authenticity
+    classification, not numerically "better than" tiers 1-5 just because 0
+    is the smallest tier number. Comparing raw tier ints directly let
+    tier-0 taxa win min()-across-samples aggregation or pass support
+    filters real tier 4/5 taxa correctly failed."""
+
+    def test_real_tiers_rank_in_natural_order(self):
+        assert tier_rank(1) < tier_rank(2) < tier_rank(3) < tier_rank(4) < tier_rank(5)
+
+    def test_tier_zero_ranks_worse_than_every_real_tier(self):
+        for t in (1, 2, 3, 4, 5):
+            assert tier_rank(0) > tier_rank(t)
+
+    def test_none_ranks_worse_than_every_real_tier(self):
+        for t in (0, 1, 2, 3, 4, 5):
+            assert tier_rank(None) >= tier_rank(t)
+
+    def test_min_with_tier_rank_key_prefers_real_tier_over_zero(self):
+        assert min([0, 1], key=tier_rank) == 1
+        assert min([5, 0], key=tier_rank) == 5  # even the weakest real tier beats flagged
+        assert min([0], key=tier_rank) == 0  # falls back to 0 only when it's the only option

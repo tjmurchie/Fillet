@@ -43,7 +43,7 @@ class _SNode:
     """Lightweight sunburst node with cached angle assignments."""
 
     __slots__ = ("data", "depth", "children", "reads", "taxid", "name", "flags",
-                 "start_deg", "span_deg", "by_sample")
+                 "start_deg", "span_deg", "by_sample", "is_virtual_node")
 
     def __init__(self, data: dict, depth: int = 0):
         self.data   = data
@@ -52,6 +52,7 @@ class _SNode:
         self.taxid  = str(data.get("taxid") or "")
         self.name   = data.get("name") or data.get("taxid") or "?"
         self.flags  = data.get("flags") or []
+        self.is_virtual_node = bool(data.get("is_virtual_node"))
         self.by_sample: Dict[str, int] = {
             sid: int((m or {}).get("hard_reads") or 0)
             for sid, m in ((data.get("metrics") or {}).get("by_sample") or {}).items()
@@ -67,7 +68,16 @@ def _build_snodes(
     selected_samples: Optional[List[str]] = None,
 ) -> Optional[_SNode]:
     node = _SNode(data, depth)
-    if selected_samples is not None:
+    # viewer_sqlite._build_virtual_nodes() emits virtual-node (__unclassified__
+    # etc.) metrics with NO by_sample breakdown at all -- summing an empty
+    # by_sample dict always gives 0, so node.reads became 0 and the prune
+    # below silently deleted the whole virtual branch whenever selected_samples
+    # was given (i.e. every real production load -- selected_samples() only
+    # returns None for a zero-sample file). Virtual nodes are synthetic
+    # cross-cutting bookkeeping categories, not real per-sample taxa, so
+    # they're exempt from sample-selection scoping entirely (same convention
+    # as tree_graphics.py's _build_layout_tree).
+    if selected_samples is not None and not data.get("is_virtual_node"):
         node.reads = sum(
             v for k, v in node.by_sample.items() if k in selected_samples
         )
@@ -78,6 +88,23 @@ def _build_snodes(
     if node.reads == 0 and not node.children:
         return None
     return node
+
+
+def _snode_support_color(node: _SNode) -> QColor:
+    """_support_color(), but virtual/pseudo-taxon nodes (__unclassified__
+    etc.) never get a real confidence colour.
+
+    2026-10 audit finding: _support_color()'s heuristic ("no flags + many
+    reads = high support") has no concept of virtual nodes -- a real
+    production "No alignments" bucket with, say, 500,000 reads and no flags
+    set painted bright GREEN ("high support"), the exact opposite of what it
+    represents (zero real classification confidence). Uses the same neutral
+    C_BORDER already used for the genuinely-no-data (reads<=0) case, since a
+    virtual bucket isn't a confidence-scored taxon at all, not just a weak one.
+    """
+    if node.is_virtual_node:
+        return C_BORDER
+    return _support_color(node.flags, node.reads)
 
 
 def _subtree_reads(node: _SNode) -> int:
@@ -103,8 +130,24 @@ def _subtree_reads(node: _SNode) -> int:
 def _assign_angles(node: _SNode, start: float, span: float) -> None:
     node.start_deg = start
     node.span_deg  = span
-    total = sum(_subtree_reads(c) for c in node.children)
-    if total == 0 or not node.children:
+    if not node.children:
+        return
+    # The denominator must be the node's OWN full cumulative total
+    # (_subtree_reads(node), i.e. node.reads), not just the sum of its
+    # children's totals. node.reads already includes any reads assigned
+    # directly to this node (an LCA-collapsed/ambiguous call that never
+    # resolved to a specific child) in addition to every child's subtree --
+    # using only the children's sum as the denominator silently gave the
+    # children's arcs the node's ENTIRE angular span regardless of how much
+    # of the node's real total they actually represent. With only one child
+    # and substantial direct-to-parent reads, that child's arc filled the
+    # full 360 degrees of the parent's span, structurally overstating its
+    # true species-level resolution. max() guards against the (should-never-
+    # happen, per relic_lca.py's rollup invariant) case of children summing
+    # to more than the parent, which would otherwise overflow the parent's
+    # own allotted span.
+    total = max(_subtree_reads(node), sum(_subtree_reads(c) for c in node.children))
+    if total == 0:
         return
     angle = start
     for child in node.children:
@@ -252,7 +295,7 @@ class KronaGraphicsView(QGraphicsView):
 
         # Centre circle (current root)
         cr = _CENTER_R
-        color = _support_color(self._current_root.flags, self._current_root.reads)
+        color = _snode_support_color(self._current_root)
         centre = QGraphicsEllipseItem(-cr, -cr, cr * 2, cr * 2)
         centre.setBrush(QBrush(color))
         centre.setPen(QPen(C_BG, 1))
@@ -283,7 +326,7 @@ class KronaGraphicsView(QGraphicsView):
         for child in node.children:
             if child.span_deg < _MIN_ANGLE:
                 continue
-            color = _support_color(child.flags, child.reads)
+            color = _snode_support_color(child)
             path = self._annulus_path(inner_r, outer_r, child.start_deg, child.span_deg)
             arc = _ArcItem(child, path, color)
             arc.setToolTip(self._tooltip(child))
@@ -588,7 +631,7 @@ class KronaPanel(QWidget):
             self.show_in_tree_requested.emit(self._last_taxid)
 
     def _export_png(self) -> None:
-        from qtpy.QtWidgets import QFileDialog
+        from qtpy.QtWidgets import QFileDialog, QMessageBox
         from qtpy.QtGui import QPixmap
         path, _ = QFileDialog.getSaveFileName(
             self, "Export Krona chart as PNG or SVG", "krona_chart.png",
@@ -609,7 +652,12 @@ class KronaPanel(QWidget):
             painter.setRenderHint(QPainter.Antialiasing)
             scene.render(painter, source=rect)
             painter.end()
-            pm.save(path)
+            # QPixmap.save() returns False on failure (bad path, unwritable
+            # dir, disk full) rather than raising -- previously discarded,
+            # so a failed export silently wrote no file (or an empty/blank
+            # one) with no indication to the user that anything went wrong.
+            if not pm.save(path):
+                QMessageBox.warning(self, "Export failed", f"Could not save PNG to:\n{path}")
 
     def export_png(self, path: str) -> None:
         """Public API for programmatic PNG export."""
@@ -624,4 +672,8 @@ class KronaPanel(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         scene.render(painter, source=rect)
         painter.end()
-        pm.save(path)
+        # See _export_png()'s comment -- save() returns False rather than
+        # raising, so a programmatic caller needs an explicit signal that
+        # the export actually failed, not a silent no-op.
+        if not pm.save(path):
+            raise OSError(f"Failed to save Krona PNG export to: {path}")

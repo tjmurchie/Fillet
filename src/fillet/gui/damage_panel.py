@@ -82,6 +82,21 @@ class _DmgWorker(QObject):
         self._selected = selected_samples
         self._limit = limit
         self._max_desc = _MAX_DESCENDANTS if limit is not None else _MAX_DESCENDANTS_FULL
+        self.db_con = None            # set once run() opens its own sqlite connection
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """Abort this worker's in-flight query, if any, right now -- see the
+        matching docstring on coverage_panel.py's _CovWorker.cancel() for the
+        full 2026-09-22 rationale (sqlite3.Connection.interrupt() actually
+        stops a running query, unlike QThread.requestInterruption() alone)."""
+        self._cancelled = True
+        con = self.db_con
+        if con is not None:
+            try:
+                con.interrupt()
+            except Exception:
+                pass
 
     def run(self) -> None:
         import logging
@@ -92,6 +107,7 @@ class _DmgWorker(QObject):
             from ..viewer_sqlite import ViewerDB
             from ..relic_lca import compute_damage_pattern
             db = ViewerDB(self._db_path)
+            self.db_con = db.con
             try:
                 self.progress.emit(0, 3)
                 # None = no filter active (show everything); [] = the user
@@ -144,8 +160,11 @@ class _DmgWorker(QObject):
                     alignments = []
                     for r in reads_list:
                         for hit in (r.get("hits") or []):
-                            q = hit.get("qseq") or ""
-                            s = hit.get("sseq") or ""
+                            # Prefer recovered/extended columns (RELIC-LCA holistic-fix,
+                            # Cluster 3 soft-clip recovery) when present -- see
+                            # viewer_sqlite.py's damage_pattern() for the same pattern.
+                            q = hit.get("qseq_ext") or hit.get("qseq") or ""
+                            s = hit.get("sseq_ext") or hit.get("sseq") or ""
                             if q and s:
                                 alignments.append((q, s))
                                 break
@@ -183,6 +202,9 @@ class _DmgWorker(QObject):
             finally:
                 db.con.close()
         except Exception as exc:
+            if self._cancelled:
+                _log.debug("_DmgWorker cancelled (interrupted) for taxids=%s", self._taxids)
+                return
             import traceback as _tb
             _log.error("_DmgWorker error: %s\n%s", exc, _tb.format_exc())
             self.error.emit(str(exc))
@@ -491,17 +513,28 @@ class _DamagePlot(QWidget):
         for px, pw in [(ct_x0, ct_w), (ga_x0, ga_w), (fld_x0, fld_w)]:
             p.fillRect(QRectF(px, _MARGIN_T, pw, plot_h), QBrush(self._pb))
 
+        # 2026-09-22 fix: this used to short-circuit here with "No per-position
+        # damage data (requires --outfmt 6 with qseq sseq)" whenever every
+        # position's rate rounded to exactly 0 -- but that wording claims the
+        # underlying alignment data is missing/malformed, which is a real,
+        # separate condition from "the data IS there, it just shows no
+        # damage" (this preview's read sample may also just be too small to
+        # catch a rare individual damaged read that a taxon's own summary
+        # max_damage_score, computed across ALL reads, already found -- see
+        # the spider chart's Damage spoke, which deliberately shows peak, not
+        # mean, for exactly that reason). Falling through to the normal
+        # drawing path below now correctly renders a real flat line at 0%
+        # instead of hiding the chart behind misleading text.
         if not has_damage:
             p.setPen(QPen(self._pa))
-            p.setFont(QFont("Segoe UI", max(1, int(9 * self._font_scale))))
-            p.drawText(QRectF(ct_x0, _MARGIN_T, ct_w + _PANEL_GAP + ga_w, plot_h),
-                       Qt.AlignCenter,
-                       "No per-position damage data\n"
-                       "(requires --outfmt 6 with qseq sseq)")
-            # Still draw FLD if available
-            self._draw_fld_panel(p, fld_x0, fld_w, plot_h, base_y)
-            self._draw_axes_labels(p, ct_x0, ga_x0, fld_x0, ct_w, ga_w, fld_w, base_y, plot_h, 0.02)
-            return
+            p.setFont(QFont("Segoe UI", max(1, int(7.5 * self._font_scale))))
+            p.drawText(
+                QRectF(ct_x0, _MARGIN_T, ct_w + _PANEL_GAP + ga_w, 14),
+                Qt.AlignLeft | Qt.AlignTop,
+                "  No damage detected in the reads analyzed here (flat 0% below) — "
+                "this may be a preview subset; see this taxon's Damage spoke/summary "
+                "score for the full-dataset peak.",
+            )
 
         # ── Compute y_max for damage panels ──────────────────────────────────
         max_rate = _MIN_Y_DMG
@@ -1181,6 +1214,8 @@ class DamagePanel(QWidget):
         self._timeout_timer.stop()
         try:
             if self._thread is not None and self._thread.isRunning():
+                if self._worker is not None:
+                    self._worker.cancel()   # aborts the in-flight SQL query now, not eventually
                 self._thread.requestInterruption()
                 self._thread.quit()
                 self._thread.wait(500)   # short wait — don't block UI
@@ -1478,4 +1513,8 @@ class DamagePanel(QWidget):
             _render_scene_to_svg(scene, scene.sceneRect(), path)
         else:
             pm = self._plot.render_to_pixmap()
-            pm.save(path)
+            # QPixmap.save() reports failure (unwritable dir, disk full) by
+            # returning False, not by raising.
+            if not pm.save(path):
+                from qtpy.QtWidgets import QMessageBox
+                QMessageBox.warning(self, "Export failed", f"Could not save PNG to:\n{path}")

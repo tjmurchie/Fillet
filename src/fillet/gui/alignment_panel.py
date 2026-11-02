@@ -27,43 +27,34 @@ _LENGTH_SLIDER_MAX_DEFAULT = 150
 def _compute_damage_pattern(reads: List[dict], n_pos: int = 15) -> Optional[dict]:
     """Compute per-position C→T / G→A rates (mapDamage-style) from loaded reads.
 
-    Denominators are C-positions (5') and G-positions (3') only, matching the
-    relic_lca.compute_damage_pattern() implementation.
+    Thin wrapper around ``relic_lca.compute_damage_pattern`` -- this used to be a
+    full, independent reimplementation of the same aligned-pairs/windowing logic
+    (confirmed byte-for-byte equivalent by the RELIC-LCA holistic-fix Cluster 3
+    investigation, which flagged the duplication as a real, pre-existing
+    code-quality issue). Refactored to call the shared implementation directly so
+    there is only one place this logic can drift, and so this panel picks up
+    soft-clip-recovered damage data (``qseq_ext``/``sseq_ext``, when present) the
+    same way ``viewer_sqlite.py`` and ``gui/damage_panel.py`` already do, instead of
+    needing a second fix here.
+
+    Preserves this function's own ``None``-when-no-usable-reads contract (its
+    existing tests rely on it), unlike ``relic_lca.compute_damage_pattern`` itself,
+    which returns an all-zero-rate dict with ``n_reads=0`` in that case.
     """
-    ct_counts = [0] * n_pos   # C→T observations
-    ct_denoms = [0] * n_pos   # C observations (reference C at 5' pos i)
-    ga_counts = [0] * n_pos   # G→A observations
-    ga_denoms = [0] * n_pos   # G observations (reference G at 3' pos i)
-    n_reads = 0
+    from ..relic_lca import compute_damage_pattern as _shared_compute_damage_pattern
+
+    alignments: List[tuple] = []
     for r in reads:
         for hit in (r.get("hits") or []):
-            qseq = (hit.get("qseq") or "").upper()
-            sseq = (hit.get("sseq") or "").upper()
-            if not qseq or not sseq or len(qseq) != len(sseq):
-                continue
-            # Strip gap positions (match relic_lca behaviour)
-            pairs = [(qi, si) for qi, si in zip(qseq, sseq) if qi != "-" and si != "-"]
-            if not pairs:
-                continue
-            n_reads += 1
-            # 5' C→T: positions 1..n_pos from 5' end (gap-stripped)
-            for pos_idx, (qi, si) in enumerate(pairs[:n_pos]):
-                if si == "C":
-                    ct_denoms[pos_idx] += 1
-                    if qi == "T":
-                        ct_counts[pos_idx] += 1
-            # 3' G→A: positions 1..n_pos from 3' end (gap-stripped)
-            for pos_idx, (qi, si) in enumerate(reversed(pairs[-n_pos:])):
-                if si == "G":
-                    ga_denoms[pos_idx] += 1
-                    if qi == "A":
-                        ga_counts[pos_idx] += 1
-            break  # best hit only
-    if n_reads == 0:
+            qseq = hit.get("qseq_ext") or hit.get("qseq") or ""
+            sseq = hit.get("sseq_ext") or hit.get("sseq") or ""
+            if qseq and sseq:
+                alignments.append((qseq, sseq))
+                break  # best hit only
+    pattern = _shared_compute_damage_pattern(alignments, n_pos=n_pos)
+    if pattern["n_reads"] == 0:
         return None
-    ct_rates = [c / d if d > 0 else 0.0 for c, d in zip(ct_counts, ct_denoms)]
-    ga_rates = [c / d if d > 0 else 0.0 for c, d in zip(ga_counts, ga_denoms)]
-    return {"ct_5p": ct_rates, "ga_3p": ga_rates, "n_reads": n_reads}
+    return pattern
 
 
 def _render_damage_chart_html(pattern: dict) -> str:
@@ -245,6 +236,21 @@ class _LoadWorker(QObject):
         self._db_path = db_path
         self._taxids = taxids
         self._selected = selected_samples
+        self.db_con = None            # set once run() opens its own sqlite connection
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """Abort this worker's in-flight query, if any, right now -- see the
+        matching docstring on coverage_panel.py's _CovWorker.cancel() for the
+        full 2026-09-22 rationale (sqlite3.Connection.interrupt() actually
+        stops a running query, unlike QThread.requestInterruption() alone)."""
+        self._cancelled = True
+        con = self.db_con
+        if con is not None:
+            try:
+                con.interrupt()
+            except Exception:
+                pass
 
     def run(self) -> None:
         import logging
@@ -253,6 +259,7 @@ class _LoadWorker(QObject):
         try:
             from ..viewer_sqlite import ViewerDB
             db = ViewerDB(self._db_path)
+            self.db_con = db.con
             try:
                 self.progress.emit(0, 3)
                 # Scope the query to exactly the selected samples (SQL
@@ -272,6 +279,9 @@ class _LoadWorker(QObject):
             finally:
                 db.con.close()
         except Exception as exc:
+            if self._cancelled:
+                _log.debug("_LoadWorker cancelled (interrupted) for taxids=%s", self._taxids)
+                return
             import traceback as _tb
             _log.error("_LoadWorker error: %s\n%s", exc, _tb.format_exc())
             self.error.emit(str(exc))
@@ -474,6 +484,10 @@ class AlignmentViewerPanel(QWidget):
         self._filtered: List[dict] = []
         self._thread: Optional[QThread] = None
         self._worker: Optional[_LoadWorker] = None
+        # Graveyard: hold references to threads being cancelled/shut down until
+        # they actually emit finished -- see the matching comment in
+        # coverage_panel.py's CoveragePanel.__init__ for the full rationale.
+        self._thread_graveyard: list = []
         self._taxon_name: str = ""
         self._min_damage_filter: float = 0.0
         self._db = None   # set by load_reads; used by find_by_id
@@ -672,13 +686,19 @@ class AlignmentViewerPanel(QWidget):
         self._reads = []
         self._filtered = []
 
-        # Cancel any running thread (requestInterruption so the worker can exit its
-        # query loop; short wait only — don't block the UI thread)
+        # Cancel any running thread: interrupt() aborts its in-flight SQL query
+        # right now (requestInterruption() alone is never polled by db.reads(),
+        # so the old query would otherwise keep running to completion in the
+        # background even after a newer selection's load has already started).
         try:
             if self._thread is not None and self._thread.isRunning():
+                if self._worker is not None:
+                    self._worker.cancel()
                 self._thread.requestInterruption()
                 self._thread.quit()
                 self._thread.wait(300)
+                if self._thread.isRunning():
+                    self._keep_until_done(self._thread)
         except RuntimeError:
             pass
         self._thread = None
@@ -703,6 +723,25 @@ class AlignmentViewerPanel(QWidget):
     def _clear_thread(self) -> None:
         self._thread = None
         self._worker = None
+
+    def _keep_until_done(self, thread: Optional[QThread]) -> None:
+        """Park a still-running thread in the graveyard so Python won't GC it
+        before it actually finishes (see the graveyard comment in __init__)."""
+        if thread is None:
+            return
+        try:
+            if not thread.isRunning():
+                return
+        except RuntimeError:
+            return
+        self._thread_graveyard.append(thread)
+
+        def _release(_t=thread):
+            try:
+                self._thread_graveyard.remove(_t)
+            except ValueError:
+                pass
+        thread.finished.connect(_release)
 
     def set_taxon_metrics(self, metrics: dict) -> None:
         """Update the taxon-level fragment-length summary (median/min/max, cutoff-survival

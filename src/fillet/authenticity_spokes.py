@@ -37,7 +37,7 @@ Design notes:
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 SPOKE_NAMES: List[str] = [
     "Damage", "Coverage", "Posterior", "Reads", "Blank ctrl", "Robustness", "Identity",
@@ -60,6 +60,47 @@ def zone_for(v: float) -> str:
     if v >= 0.2:
         return "orange"
     return "red"
+
+
+def tier_rank(tier: Optional[int]) -> float:
+    """Map an authenticity_tier (1=best ... 5=weakest real evidence, 0=
+    flagged/rejected -- see relic_lca.py's summarize_assignments(): `if
+    flagged: t = 0`, an override that preempts the normal 1-5 evidence
+    scoring) to an ordinal rank where SMALLER is always better.
+
+    Tier 0 is NOT "better than" tiers 1-5 just because 0 is numerically
+    smallest -- it's the worst possible classification. Comparing raw tier
+    numbers directly (0 < 1 < ... < 5) silently lets a flagged/rejected tier
+    win any "pick the best/lowest tier across samples" aggregation, or pass
+    any "tier <= threshold" support filter meant to admit only confident
+    calls. Use this wherever tiers are compared/min()'d/sorted, instead of
+    the raw tier value -- this exact bug recurred independently in
+    tree_graphics.py, spider_widget.py, and viewer_sqlite.py before being
+    consolidated here.
+    """
+    if tier is None:
+        return float("inf")
+    return float("inf") if tier == 0 else float(tier)
+
+
+def worst_sample_tier_and_badge(by_sample: Mapping[str, Any]) -> Tuple[Optional[int], str]:
+    """Worst authenticity tier across a node's per-sample metrics (ranked by
+    tier_rank(), so tier 0 = flagged/rejected is the worst) and the badge of
+    a sample holding THAT tier. Worst-wins, like confidence_tier, so a taxon
+    flagged or weak in any sample never shows another sample's better tier.
+    The badge is derived from the tier, so taking it from whichever sample
+    happens to come first could pair one sample's tier with another's badge.
+    Samples without a tier (e.g. blank controls) are ignored."""
+    tiers = [
+        (int(sm["authenticity_tier"]), str(sm.get("authenticity_badge") or ""))
+        for sm in (s or {} for s in by_sample.values())
+        if sm.get("authenticity_tier") is not None
+    ]
+    if not tiers:
+        return None, ""
+    worst = max((t for t, _ in tiers), key=tier_rank)
+    badge = next((b for t, b in tiers if t == worst and b), "")
+    return worst, badge
 
 
 # Entropy-pullup ceilings per rank (relic_lca.py's RelicLCAClassifier defaults:

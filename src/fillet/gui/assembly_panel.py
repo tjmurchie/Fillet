@@ -69,6 +69,34 @@ _COLUMNS = [
     ("Notes",          "tier_reason",              200, Qt.AlignLeft),
 ]
 
+# Columns whose values are real numbers, not text -- used by _NumericTreeItem
+# below to sort numerically instead of lexicographically ('1000' < '9' as
+# strings), defeating this panel's main use case (finding the best assembly
+# candidates by depth/breadth/read count). Same bug class, same fix pattern
+# (a QTreeWidgetItem.__lt__ override comparing a stashed UserRole numeric
+# value) already proven in main_window.py's TaxaDataTable._render()/
+# _NumericItem for the equivalent QTableWidget case.
+_NUMERIC_COLUMNS = frozenset(
+    i for i, (_, attr, _, _) in enumerate(_COLUMNS)
+    if attr in ("direct_reads", "est_depth", "est_breadth_pct",
+                "n_covered_windows", "stack_concentration", "composite_authenticity")
+)
+
+
+class _NumericTreeItem(QTreeWidgetItem):
+    """QTreeWidgetItem that sorts numeric columns (see _NUMERIC_COLUMNS)
+    using their stashed Qt.UserRole value instead of lexicographic text."""
+
+    def __lt__(self, other: QTreeWidgetItem) -> bool:
+        tree = self.treeWidget()
+        col = tree.sortColumn() if tree is not None else 0
+        if col in _NUMERIC_COLUMNS:
+            try:
+                return float(self.data(col, Qt.UserRole) or 0) < float(other.data(col, Qt.UserRole) or 0)
+            except (ValueError, TypeError):
+                pass
+        return super().__lt__(other)
+
 # Header tooltips, one per column above.
 _COLUMN_TOOLTIPS: Dict[str, str] = {
     "Taxon": "Taxon name this candidate refers to.",
@@ -535,6 +563,8 @@ class AssemblyPanel(QWidget):
 
             item.setText(col, text)
             item.setTextAlignment(col, align | Qt.AlignVCenter)
+            if col in _NUMERIC_COLUMNS:
+                item.setData(col, Qt.UserRole, val if val is not None else 0)
 
             # Tier column: colored badge, tooltip = this candidate's REAL
             # reason for its tier (not generic boilerplate -- tier_reason is
@@ -579,7 +609,7 @@ class AssemblyPanel(QWidget):
 
         taxon_col = [i for i, (_, attr, _, _) in enumerate(_COLUMNS) if attr == "taxon_name"][0]
         for cand in candidates:
-            item = QTreeWidgetItem(self._table)
+            item = _NumericTreeItem(self._table)
             self._populate_tree_item(item, cand)
             # Species candidate's own taxid, for the lazy genus/family fetch on
             # expand -- distinct from the lineage sub-rows' own data below.
@@ -659,7 +689,7 @@ class AssemblyPanel(QWidget):
             for level_name, cand in (("genus", stats.get("genus")), ("family", stats.get("family"))):
                 if cand is None:
                     continue
-                child = QTreeWidgetItem()
+                child = _NumericTreeItem()
                 self._populate_tree_item(child, cand)
                 child.setText(taxon_col, f"↳ {level_name.title()}: {cand.taxon_name}")
                 child.setData(taxon_col, Qt.UserRole, cand.taxon_id)

@@ -35,6 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
+from .authenticity_spokes import tier_rank
 from .relic_lca import ReadAssignment, TaxonSummary, compute_damage_pattern
 from .taxonomy import Taxonomy
 from .viewer import _blank_metrics
@@ -1925,11 +1926,16 @@ class ViewerDB:
                     for ck, cv in lcs.items():
                         cur_lcs[ck] = cur_lcs.get(ck, 0) + cv
                     m["length_cutoff_survival"] = json.dumps(cur_lcs, separators=(",", ":"))
-            # Best (lowest numbered) authenticity tier across samples
+            # Worst authenticity tier across samples (same direction as
+            # confidence_tier below), so a taxon flagged or weak in any sample
+            # never shows the better tier of another. Ranked via tier_rank():
+            # tier 0 (flagged/rejected) is the worst, not numerically the best.
+            # Samples with no tier (e.g. blank controls) do not take part.
+            # The badge travels with the winning sample's tier.
             tier = metrics.get("authenticity_tier")
             if tier is not None:
                 cur_tier = m.get("authenticity_tier")
-                if cur_tier is None or int(tier) < int(cur_tier):
+                if cur_tier is None or tier_rank(int(tier)) > tier_rank(int(cur_tier)):
                     m["authenticity_tier"] = int(tier)
                     m["authenticity_badge"] = metrics.get("authenticity_badge") or ""
             # Soft-call LCA annotation (top_child_name/top_child_fraction): a linked

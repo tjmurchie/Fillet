@@ -351,8 +351,14 @@ class ReadFatePanel(QWidget):
                 line.fate,
                 f"{prefix}{line.label}",
                 str(line.count),
-                f"{line.pct_of_input:.1f}%" if line.pct_of_input is not None else "—",
-                f"{line.pct_of_stage:.1f}%" if line.pct_of_stage is not None else "—",
+                # pct_of_input/pct_of_stage are documented, library-wide as a
+                # 0-1 FRACTION (read_fate.py:159-160) -- every other consumer
+                # (JSON/TSV/text-format export, read_fate.py:183-184/327/350-351)
+                # multiplies by 100 before display; this table was missing that,
+                # so the same underlying data read "60.0%" in the summary strip
+                # and "0.6%" one row below in this table.
+                f"{line.pct_of_input * 100:.1f}%" if line.pct_of_input is not None else "—",
+                f"{line.pct_of_stage * 100:.1f}%" if line.pct_of_stage is not None else "—",
                 line.note or "",
             ]
 

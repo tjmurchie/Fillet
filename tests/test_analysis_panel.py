@@ -20,6 +20,7 @@ from qtpy.QtWidgets import QApplication  # noqa: E402
 
 from fillet.gui.analysis_panel import (  # noqa: E402
     AnalysisPanel,
+    _node_breadth,
     _node_tier,
     _TIER_COLORS,
     _TaxaSelector,
@@ -27,7 +28,10 @@ from fillet.gui.analysis_panel import (  # noqa: E402
     _build_r_script,
     _build_export_rows,
     _R_CHART_BODIES,
+    _build_matrix,
+    _drop_virtual_nodes,
 )
+from fillet.authenticity_spokes import tier_rank
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -47,6 +51,41 @@ class TestNodeTier:
 
     def test_missing_tier_returns_none(self):
         assert _node_tier({"metrics": {}}) is None
+
+
+class TestNodeBreadth:
+    """_node_breadth previously read ONLY "breadth_of_coverage", a key no
+    producer ever writes (the real TaxonSummary/metrics_json field is
+    best_reference_breadth -- see gui/auth_panel.py's own
+    best_reference_breadth-then-breadth_of_coverage lookup order, already
+    correct) -- always silently returned 0.0 for real data."""
+
+    def test_reads_real_best_reference_breadth_key(self):
+        node = {"metrics": {"best_reference_breadth": 0.72}}
+        assert _node_breadth(node) == pytest.approx(0.72)
+
+    def test_best_reference_breadth_takes_priority_over_legacy_key(self):
+        node = {"metrics": {"best_reference_breadth": 0.72, "breadth_of_coverage": 0.10}}
+        assert _node_breadth(node) == pytest.approx(0.72)
+
+    def test_falls_back_to_legacy_key_when_real_key_absent(self):
+        node = {"metrics": {"breadth_of_coverage": 0.55}}
+        assert _node_breadth(node) == pytest.approx(0.55)
+
+    def test_missing_both_keys_returns_zero(self):
+        assert _node_breadth({"metrics": {}}) == 0.0
+
+    def test_falls_back_to_by_sample_average_when_top_level_zero(self):
+        node = {
+            "metrics": {
+                "best_reference_breadth": 0.0,
+                "by_sample": {
+                    "S1": {"best_reference_breadth": 0.4},
+                    "S2": {"best_reference_breadth": 0.8},
+                },
+            },
+        }
+        assert _node_breadth(node) == pytest.approx(0.6)
 
 
 class TestTierColorForNode:
@@ -110,8 +149,164 @@ class TestRenderTierSummaryExcludesMissingTierData:
         node_no_tier = {"taxid": "2", "name": "Unassessed", "metrics": {}}
         panel._render_tier_summary([node_tier0, node_no_tier], ["S1"], {})
         ax = panel._fig.axes[0]
-        tier0_bar_height = ax.patches[0].get_height()
+        # Bars are drawn in tier_rank() order (1,2,3,4,5,0) -- tier 0 is last,
+        # not first, since the 2026-10 sort-order fix (see
+        # TestTierColorsSortOrderUsesTierRank).
+        tier0_bar_height = ax.patches[-1].get_height()
         assert tier0_bar_height == 1
+
+
+class TestTierColorsSortOrderUsesTierRank:
+    """2026-10 audit finding: several legend/axis-building sites did
+    `sorted(_TIER_COLORS.items())`/`sorted(_TIER_COLORS.keys())` -- a raw
+    numeric sort puts tier 0 ("Rejected", the WORST classification) FIRST,
+    ahead of "T1 Excellent", instead of last where a best-to-worst legend
+    should put it. Fixed via tier_rank() as the sort key."""
+
+    def test_sorted_items_puts_tier_zero_last(self):
+        ordered = [t for t, _ in sorted(_TIER_COLORS.items(), key=lambda kv: tier_rank(kv[0]))]
+        assert ordered == [1, 2, 3, 4, 5, 0]
+
+    def test_sorted_keys_puts_tier_zero_last(self):
+        ordered = sorted(_TIER_COLORS.keys(), key=tier_rank)
+        assert ordered == [1, 2, 3, 4, 5, 0]
+
+    def test_bubble_legend_lists_tier_zero_last(self):
+        """Exercises a real legend call site rather than re-deriving the sort."""
+        from matplotlib.figure import Figure
+        panel = AnalysisPanel()
+        panel._fig = Figure(figsize=(6, 4))
+        nodes = [{
+            "taxid": "9", "name": "Taxon9", "rank": "species",
+            "metrics": {"by_sample": {"S1": {"hard_reads": 10}}, "authenticity_tier": 1},
+        }]
+        panel._render_bubble(nodes, ["S1"], {"S1": "#111"})
+        legend = panel._fig.axes[0].get_legend()
+        assert legend is not None
+        tiers = [t.get_text().rsplit("T", 1)[-1] for t in legend.get_texts()]
+        assert tiers == ["1", "2", "3", "4", "5", "0"]
+
+
+class TestVirtualNodesExcludedFromPerSampleCharts:
+    """2026-10 audit finding: _node_by_sample() reads metrics["by_sample"],
+    which viewer_sqlite._build_virtual_nodes() never populates for virtual
+    nodes (__unclassified__ etc.) -- so a virtual node with, say, 500,000
+    real "no hits" reads silently became an all-zero row/column in any
+    chart built from _build_matrix() (Heatmap, PCoA), while Bar/Pie/Rank-
+    Abundance (reading top-level hard_reads directly) correctly showed the
+    real total -- the SAME underlying data disagreeing by orders of
+    magnitude depending only on which chart type was selected."""
+
+    def _real_node(self, taxid, by_sample):
+        return {
+            "taxid": taxid, "name": f"Taxon{taxid}", "rank": "species",
+            "metrics": {"by_sample": by_sample},
+        }
+
+    def _virtual_node(self, taxid="__unclassified__", hard_reads=500_000):
+        return {
+            "taxid": taxid, "name": "Unclassified & Excluded", "rank": "virtual",
+            "is_virtual_node": True,
+            "metrics": {"hard_reads": hard_reads, "weighted_reads": 0.0,
+                        "direct_hard_reads": hard_reads},
+        }
+
+    def test_drop_virtual_nodes_removes_only_virtual_entries(self):
+        real = self._real_node("9", {"S1": {"hard_reads": 10}})
+        virtual = self._virtual_node()
+        filtered = _drop_virtual_nodes([real, virtual])
+        assert filtered == [real]
+
+    def test_build_matrix_excludes_virtual_node_after_filtering(self):
+        real = self._real_node("9", {"S1": {"hard_reads": 10}, "S2": {"hard_reads": 5}})
+        virtual = self._virtual_node()
+        nodes = _drop_virtual_nodes([real, virtual])
+        names, mat = _build_matrix(nodes, ["S1", "S2"])
+        assert names == ["Taxon9"]
+        assert mat.shape == (1, 2)
+        assert list(mat[0]) == [10, 5]
+
+    def test_render_heatmap_omits_virtual_node_row(self):
+        from matplotlib.figure import Figure
+        panel = AnalysisPanel()
+        panel._fig = Figure(figsize=(6, 4))
+        real = self._real_node("9", {"S1": {"hard_reads": 10}})
+        virtual = self._virtual_node()
+        panel._render_heatmap([real, virtual], ["S1"], {})
+        # Find the axes actually holding the imshow -- a tier-strip axes and
+        # a colorbar axes are also created, and their relative order isn't
+        # the point of this test.
+        img_axes = [ax for ax in panel._fig.axes if ax.images]
+        assert len(img_axes) == 1
+        data = img_axes[0].images[0].get_array()
+        assert data.shape[0] == 1  # only the real taxon's row, virtual node excluded
+
+    def test_render_pcoa_omits_virtual_node_from_its_matrix(self, monkeypatch):
+        from matplotlib.figure import Figure
+        import fillet.gui.analysis_panel as ap
+
+        seen_rows = []
+        real_build_matrix = ap._build_matrix
+
+        def _spy(nodes, samples):
+            names, mat = real_build_matrix(nodes, samples)
+            seen_rows.append(list(names))
+            return names, mat
+
+        monkeypatch.setattr(ap, "_build_matrix", _spy)
+        panel = AnalysisPanel()
+        panel._fig = Figure(figsize=(6, 4))
+        nodes = [
+            self._real_node("9", {"S1": {"hard_reads": 10}, "S2": {"hard_reads": 5}, "S3": {"hard_reads": 1}}),
+            self._real_node("10", {"S1": {"hard_reads": 1}, "S2": {"hard_reads": 8}, "S3": {"hard_reads": 3}}),
+            self._virtual_node(),
+        ]
+        panel._render_pcoa(nodes, ["S1", "S2", "S3"], {"S1": "#111", "S2": "#222", "S3": "#333"})
+        assert panel._fig.axes  # rendered without raising
+        assert seen_rows == [["Taxon9", "Taxon10"]]
+
+    @pytest.mark.parametrize("renderer", [
+        "_render_stacked_bar", "_render_bubble", "_render_pca", "_render_alpha",
+        "_render_rarefaction", "_render_sample_corr", "_render_box_violin",
+    ])
+    def test_every_matrix_chart_omits_virtual_node(self, monkeypatch, renderer):
+        from matplotlib.figure import Figure
+        import fillet.gui.analysis_panel as ap
+
+        seen_rows = []
+        real_build_matrix = ap._build_matrix
+
+        def _spy(nodes, samples):
+            names, mat = real_build_matrix(nodes, samples)
+            seen_rows.append(list(names))
+            return names, mat
+
+        monkeypatch.setattr(ap, "_build_matrix", _spy)
+        panel = AnalysisPanel()
+        panel._fig = Figure(figsize=(6, 4))
+        nodes = [
+            self._real_node("9", {"S1": {"hard_reads": 10}, "S2": {"hard_reads": 5}, "S3": {"hard_reads": 1}}),
+            self._virtual_node(),
+            self._real_node("10", {"S1": {"hard_reads": 1}, "S2": {"hard_reads": 8}, "S3": {"hard_reads": 3}}),
+        ]
+        getattr(panel, renderer)(nodes, ["S1", "S2", "S3"], {"S1": "#111", "S2": "#222", "S3": "#333"})
+        assert seen_rows == [["Taxon9", "Taxon10"]]
+
+    def test_export_rows_omit_virtual_node(self):
+        from fillet.gui.analysis_panel import _build_export_rows
+        real = self._real_node("9", {"S1": {"hard_reads": 10}})
+        header, rows = _build_export_rows([real, self._virtual_node()], ["S1"])
+        assert [r[0] for r in rows] == ["Taxon9"]
+        assert rows[0][header.index("reads_S1")] == 10
+
+    def test_bar_chart_still_shows_virtual_node(self):
+        from matplotlib.figure import Figure
+        panel = AnalysisPanel()
+        panel._fig = Figure(figsize=(6, 4))
+        real = self._real_node("9", {"S1": {"hard_reads": 10}})
+        panel._render_bar([real, self._virtual_node()], ["S1"], {"S1": "#111"})
+        labels = [t.get_text() for t in panel._fig.axes[0].get_yticklabels()]
+        assert any("Unclassified" in lbl for lbl in labels)
 
 
 def _taxa_nodes(*taxids):
@@ -291,7 +486,7 @@ class TestRScriptsActuallyRunInR:
             "taxid": "1", "name": "TaxonA", "rank": "species",
             "metrics": {
                 "authenticity_tier": 2, "hard_reads": 500,
-                "mean_damage_score": 0.12, "breadth_of_coverage": 0.85,
+                "mean_damage_score": 0.12, "best_reference_breadth": 0.85,
                 "posterior_probability": 0.95,
                 "by_sample": {
                     "S1": {"hard_reads": 200, "mean_damage_score": 0.10},
@@ -304,7 +499,7 @@ class TestRScriptsActuallyRunInR:
             "taxid": "2", "name": "TaxonB", "rank": "species",
             "metrics": {
                 "authenticity_tier": 1, "hard_reads": 300,
-                "mean_damage_score": 0.18, "breadth_of_coverage": 0.60,
+                "mean_damage_score": 0.18, "best_reference_breadth": 0.60,
                 "posterior_probability": 0.80,
                 "by_sample": {
                     "S1": {"hard_reads": 100, "mean_damage_score": 0.20},

@@ -622,3 +622,50 @@ class TestReentrantRefreshDoesNotOrphanOrMisfileAWorker:
             "sample B's own results must be cached under key 'B', not mis-filed under "
             "whichever sample_id happened to be current when its finished signal arrived"
         )
+
+
+class TestNumericColumnsSortNumerically:
+    """2026-10 audit finding: all 6 numeric columns (direct reads, est.
+    depth, est. breadth%, windows, stack concentration, composite
+    authenticity) sorted lexicographically as text ('1000' < '9' as
+    strings), defeating this panel's main use case -- finding the best
+    assembly candidates by read count/depth/breadth. Same bug class and same
+    fix (a QTreeWidgetItem.__lt__ override comparing a stashed numeric
+    value) already proven in main_window.py's TaxaDataTable/_NumericItem for
+    the equivalent QTableWidget case."""
+
+    def _col(self, attr):
+        from fillet.gui.assembly_panel import _COLUMNS
+        return [i for i, (_, a, _, _) in enumerate(_COLUMNS) if a == attr][0]
+
+    def test_direct_reads_sorts_numerically_not_lexicographically(self):
+        from qtpy.QtCore import Qt as _Qt
+        panel = AssemblyPanel()
+        # Lexicographically "1000" < "9" < "90" -- numerically 9 < 90 < 1000.
+        cands = [
+            _candidate(taxon_name="Nine", direct_reads=9),
+            _candidate(taxon_name="Ninety", direct_reads=90),
+            _candidate(taxon_name="Thousand", direct_reads=1000),
+        ]
+        panel._populate_table(cands)
+        col = self._col("direct_reads")
+        panel._table.sortByColumn(col, _Qt.AscendingOrder)
+        order = [panel._table.topLevelItem(i).text(0) for i in range(3)]
+        assert order == ["Nine", "Ninety", "Thousand"], (
+            f"expected ascending numeric order by direct_reads, got {order} "
+            f"-- lexicographic string sort would give ['Thousand', 'Nine', 'Ninety']"
+        )
+
+    def test_composite_authenticity_float_column_sorts_numerically(self):
+        from qtpy.QtCore import Qt as _Qt
+        panel = AssemblyPanel()
+        cands = [
+            _candidate(taxon_name="Low", composite_authenticity=0.05),
+            _candidate(taxon_name="Mid", composite_authenticity=0.5),
+            _candidate(taxon_name="High", composite_authenticity=0.9),
+        ]
+        panel._populate_table(cands)
+        col = self._col("composite_authenticity")
+        panel._table.sortByColumn(col, _Qt.AscendingOrder)
+        order = [panel._table.topLevelItem(i).text(0) for i in range(3)]
+        assert order == ["Low", "Mid", "High"]

@@ -338,31 +338,42 @@ class SelectionPanel(QWidget):
     def _emit_taxids(self, taxids: List[str]) -> None:
         self.selection_changed.emit(taxids)
 
+    def _real_nodes(self) -> List[tuple]:
+        """(taxid, node) pairs excluding virtual/pseudo-taxon nodes (the
+        __unclassified__ branch and its children, root passthrough rows, etc.
+        -- is_virtual_node is set at tree-build time, viewer_sqlite.py, and is
+        the same flag tree_graphics.py checks throughout). Quick-selects are
+        "select these taxa" actions; the virtual buckets roll up huge read
+        totals and would otherwise dominate every read-based selection."""
+        return [(tid, nd) for tid, nd in self._node_map.items() if not nd.get("is_virtual_node")]
+
     def _qs_all(self) -> None:
-        self._emit_taxids(list(self._node_map.keys()))
+        self._emit_taxids([tid for tid, _ in self._real_nodes()])
 
     def _qs_leaves(self) -> None:
-        ids = [tid for tid, nd in self._node_map.items()
+        ids = [tid for tid, nd in self._real_nodes()
                if not (nd.get("children") or [])]
         self._emit_taxids(ids)
 
     def _qs_direct_reads(self) -> None:
-        ids = [tid for tid, nd in self._node_map.items()
+        ids = [tid for tid, nd in self._real_nodes()
                if int((nd.get("metrics") or {}).get("direct_hard_reads") or 0) > 0]
         self._emit_taxids(ids)
 
     def _qs_clade_reads(self) -> None:
-        ids = [tid for tid, nd in self._node_map.items()
+        ids = [tid for tid, nd in self._real_nodes()
                if int((nd.get("metrics") or {}).get("hard_reads") or 0) > 0]
         self._emit_taxids(ids)
 
     def _qs_invert(self) -> None:
         current_set = set(self._current_taxids)
-        inverted = [tid for tid in self._node_map if tid not in current_set]
+        inverted = [tid for tid, _ in self._real_nodes() if tid not in current_set]
         self._emit_taxids(inverted)
 
     def _qs_top_n(self, n: int) -> None:
-        nodes = list(self._node_map.items())
+        # Without the virtual filter "Top N by reads" on real aDNA data
+        # returned almost entirely pseudo-nodes instead of real taxa.
+        nodes = self._real_nodes()
         nodes.sort(key=lambda kv: int((kv[1].get("metrics") or {}).get("hard_reads") or 0),
                    reverse=True)
         self._emit_taxids([tid for tid, _ in nodes[:n]])
@@ -377,6 +388,6 @@ class SelectionPanel(QWidget):
             threshold = int(self._min_reads_edit.text())
         except ValueError:
             return
-        ids = [tid for tid, nd in self._node_map.items()
+        ids = [tid for tid, nd in self._real_nodes()
                if int((nd.get("metrics") or {}).get("hard_reads") or 0) >= threshold]
         self._emit_taxids(ids)
