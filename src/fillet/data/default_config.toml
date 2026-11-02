@@ -368,6 +368,35 @@ max_top_locus_fraction = 0.80
 # on a true-positive ancestor, and no ground-truth taxa are affected at threshold <=1.5.
 # Set to 0.0 to fully restore the old disabled behavior.
 windows_rank_promote_threshold = 1.2
+# Composite-gate eligibility of windows-capped rows (ON by default; set false to
+# restore the previous output). A row whose direct reads were zeroed by windows_rank_promote_threshold
+# above is today exempt from min_composite_authenticity (only rows with direct reads
+# are judged). On broad internal nodes the cap is incidental (about one read per
+# accession), so such rows escape the gate. When true, a capped row is still judged
+# if it is an unranked clade ("clade"/"no rank", never the root; switch with
+# windows_capped_composite_unranked) or if its cumulative reads are below
+# windows_capped_composite_min_support_fraction of the sample's classified reads;
+# capped rows with a named rank and real support stay as passthrough rungs.
+# Measured on 4 simulated regions (Patagonia/Ontario/Yukon/WEurope) with the
+# validated hybrid_above_genus leafguard config: FP reads -43 / -7 / -544 / -192,
+# TP_exact unchanged, 0 new FP, 0 correct species/genus/family/order/class rows
+# lost; 13 correct unranked clades no longer reported (e.g. asterids, rosids,
+# Spermatophyta, lamiids, Mesangiospermae), ~7.9k correct reads one rank shallower.
+# Default CLI mode (composite_version 1 @ 0.20): -604 FP reads in total.
+# Why on: it was the only safeguard variant of the windows-capped-row gate that kept about
+# two thirds of the FP cut while losing no correct named-rank rows (judging every capped
+# row also deleted correct Poaceae/Asteraceae/Carnivora rows). End to end, gate alone,
+# FP % of all reads (Patagonia/Ontario/Yukon/WEurope) .877/.100/.467/.356 (audit-fixed
+# code without the gate) -> .870/.099/.412/.335 (audit-fixed code plus the gate); on top of (a)+(c) it takes
+# FP reads from 6417/731/4312/3054 to 6363/724/3781/2611. Turning it off restores
+# correct unranked clades (e.g. asterids, rosids) at the price of those FPs.
+# _unranked = false judges only low-support capped rows (named-rank and unranked clades
+# with real support pass through); _min_support_fraction raises or lowers the
+# low-support cut (larger = more capped rows judged = more FP removed, more correct
+# internal rows lost). Neither sub-knob was swept beyond the shipped values.
+windows_capped_composite_gate = true
+windows_capped_composite_unranked = true
+windows_capped_composite_min_support_fraction = 0.001
 # Remove NCBI taxonomy bucket nodes from output: "X (in: Y)", "uncultured X",
 # "environmental samples", "unclassified sequences", etc. These are never informative
 # target taxa and their removal cannot cause false negatives.

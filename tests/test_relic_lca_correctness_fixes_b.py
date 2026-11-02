@@ -871,3 +871,151 @@ class TestCrossCladeTieBroadDemotion:
         hits = [_hit(9913, 100), _hit(562, 99)]
         assert on.classify_read("t", hits, sample_id="s").assigned_taxid == \
             off.classify_read("t", hits, sample_id="s").assigned_taxid
+
+
+# ---------------------------------------------------------------------------
+# Windows-capped rows and the composite gate (default off)
+# ---------------------------------------------------------------------------
+
+def _gate_taxonomy():
+    return Taxonomy({t: Taxon(t, p, r, n) for t, p, r, n in [
+        ("1", "1", "no rank", "root"),
+        ("131567", "1", "cellular root", "cellular organisms"),
+        ("2759", "131567", "domain", "Eukaryota"),
+        ("100", "2759", "clade", "Cladeia"),
+        ("200", "100", "family", "Famidae"),
+        ("300", "200", "genus", "Genusa"),
+        ("400", "300", "species", "Genusa specia"),
+    ]}, root_taxid="1")
+
+
+def _gate_read(rid, sample, taxid, name, rank, acc, sstart):
+    return ReadAssignment(
+        rid, sample, taxid, name, rank, 0.95, 0.1, "assigned", "", 2, 2,
+        taxid, name, 200.0, 99.0, 1.0,
+        best_subject_id=acc, best_sstart=sstart, best_send=sstart + 49, best_slen=5000,
+    )
+
+
+def _gate_reads(sample="s1", n_species=50, capped_taxid="100", n_capped=10):
+    names = {"100": ("Cladeia", "clade"), "200": ("Famidae", "family"), "1": ("root", "no rank")}
+    reads = [_gate_read(f"{sample}sp{i}", sample, "400", "Genusa specia", "species",
+                        f"ACC{sample}sp{i % 5}", 50 * (i // 5) * 2)
+             for i in range(n_species)]
+    name, rank = names[capped_taxid]
+    # One read per accession: mean_windows_per_ref = 1.0 < 1.2, so the row is
+    # windows-capped (direct reads zeroed) -- the "incidental" cap on a broad node.
+    reads += [_gate_read(f"{sample}c{capped_taxid}_{i}", sample, capped_taxid, name, rank,
+                         f"ACC{sample}c{capped_taxid}_{i}", 100) for i in range(n_capped)]
+    return reads
+
+
+def _gate_run(reads, _shipped_defaults=False, **summary):
+    from fillet.config import load_config
+
+    cfg = load_config(None)
+    if not _shipped_defaults:
+        # Legacy behaviour made explicit: the gate is on in the shipped config.
+        cfg["summary"]["windows_capped_composite_gate"] = False
+    # 0.12: above the capped rows' v1 (~0.09), below the spread species' (~0.19).
+    cfg["summary"].update({"min_composite_authenticity": 0.12, "min_direct_reads_for_output": 1})
+    cfg["summary"].update(summary)
+    log: dict = {}
+    rows = summarize_assignments(_gate_taxonomy(), reads, config=cfg, filter_removal_log=log)
+    return {(r.sample_id, r.taxid): r for r in rows}, log
+
+
+class TestWindowsCappedCompositeGate:
+    def test_fixture_rows_are_capped_and_low_composite(self):
+        rows, _ = _gate_run(_gate_reads())
+        clade = rows[("s1", "100")]
+        assert clade.windows_capped and clade.direct_hard_reads == 0
+        assert clade.composite_authenticity < 0.12
+        assert rows[("s1", "400")].composite_authenticity >= 0.12
+
+    def test_gate_off_keeps_capped_rows(self):
+        rows, log = _gate_run(_gate_reads())
+        assert ("s1", "100") in rows
+        assert ("s1", "100") not in log
+
+    def test_gate_is_on_by_default(self):
+        from fillet.config import load_config
+
+        summary = load_config(None)["summary"]
+        assert summary["windows_capped_composite_gate"] is True
+        assert summary["windows_capped_composite_unranked"] is True
+        assert summary["windows_capped_composite_min_support_fraction"] == 0.001
+        rows, _ = _gate_run(_gate_reads(), _shipped_defaults=True)
+        assert ("s1", "100") not in rows
+
+    def test_gate_off_explicit_is_byte_identical(self):
+        from dataclasses import asdict
+
+        a, la = _gate_run(_gate_reads())
+        b, lb = _gate_run(_gate_reads(), windows_capped_composite_gate=False,
+                          windows_capped_composite_unranked=True,
+                          windows_capped_composite_min_support_fraction=0.5)
+        assert la == lb
+        assert {k: asdict(v) for k, v in a.items()} == {k: asdict(v) for k, v in b.items()}
+
+    def test_capped_unranked_clade_is_judged(self):
+        rows, log = _gate_run(_gate_reads(), windows_capped_composite_gate=True)
+        assert ("s1", "100") not in rows
+        assert log[("s1", "100")] == "min_composite_authenticity"
+        assert ("s1", "400") in rows  # its live descendant is untouched
+
+    @pytest.mark.parametrize("mode,reason", [
+        ("hybrid", "min_composite_authenticity_hybrid_v1"),
+        ("hybrid_above_genus", "min_composite_authenticity_hybrid_v1"),
+    ])
+    def test_gate_applies_in_hybrid_modes(self, mode, reason):
+        off, log_off = _gate_run(_gate_reads(), composite_version=mode,
+                                 min_composite_authenticity_v2=0.01)
+        on, log_on = _gate_run(_gate_reads(), composite_version=mode,
+                               min_composite_authenticity_v2=0.01,
+                               windows_capped_composite_gate=True)
+        assert ("s1", "100") in off
+        assert log_on.get(("s1", "100")) == reason
+
+    def test_unranked_sub_knob_off(self):
+        rows, log = _gate_run(_gate_reads(), windows_capped_composite_gate=True,
+                              windows_capped_composite_unranked=False)
+        assert ("s1", "100") in rows
+
+    def test_capped_named_rank_with_large_support_is_kept(self):
+        rows, log = _gate_run(_gate_reads(capped_taxid="200"), windows_capped_composite_gate=True)
+        fam = rows[("s1", "200")]
+        assert fam.windows_capped and fam.direct_hard_reads == 0
+        assert ("s1", "200") not in log
+
+    def test_capped_named_rank_with_tiny_support_is_judged(self):
+        # A capped family with 10 reads in a sample of 210 classified reads: below
+        # a 0.1 support fraction, so it is judged (and its v1 is low).
+        rows, log = _gate_run(_gate_reads(capped_taxid="200", n_species=0, n_capped=10)
+                              + _gate_reads(sample="s1", n_species=0, capped_taxid="100", n_capped=0)
+                              + [_gate_read(f"bulk{i}", "s1", "2759", "Eukaryota", "domain",
+                                            f"ACCbulk{i % 40}", 60 * (i // 40)) for i in range(200)],
+                              windows_capped_composite_gate=True,
+                              windows_capped_composite_min_support_fraction=0.1)
+        # family cum 10 < 0.1 x 210 classified reads -> judged and removed.
+        assert ("s1", "200") not in rows
+        assert log[("s1", "200")] == "min_composite_authenticity"
+
+    def test_capped_root_is_never_judged(self):
+        rows, log = _gate_run(_gate_reads(capped_taxid="1"), windows_capped_composite_gate=True)
+        assert ("s1", "1") not in log
+
+    def test_support_fraction_is_per_sample(self):
+        # Same capped family (cumulative 60 incl. its species) in two samples; s1
+        # has 800 extra classified reads, s2 none. With fraction 0.1: s1 threshold
+        # 86 -> family judged and removed; s2 threshold 6 -> kept as passthrough.
+        bulk = [_gate_read(f"bulk{i}", "s1", "2759", "Eukaryota", "domain",
+                           f"ACCbulk{i % 40}", 60 * (i // 40)) for i in range(800)]
+        reads = (_gate_reads("s1", capped_taxid="200") + bulk
+                 + _gate_reads("s2", capped_taxid="200"))
+        rows, log = _gate_run(reads, windows_capped_composite_gate=True,
+                              windows_capped_composite_min_support_fraction=0.1)
+        assert log.get(("s1", "200")) == "min_composite_authenticity"
+        assert ("s2", "200") not in log
+        assert ("s2", "200") in rows
+

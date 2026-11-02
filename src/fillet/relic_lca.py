@@ -6309,6 +6309,38 @@ def summarize_assignments(
     min_comp_hard = float(summary_cfg.get("min_composite_authenticity", 0.0))
     min_comp_v2 = float(summary_cfg.get("min_composite_authenticity_v2", 0.0))
 
+    # Composite-gate eligibility. A row is judged only if it has direct reads of its
+    # own -- except, when windows_capped_composite_gate is on, a windows-capped row
+    # (direct reads zeroed by windows_rank_promote_threshold) that is either an
+    # unranked clade (not the root) or carries less than
+    # windows_capped_composite_min_support_fraction of its sample's classified reads.
+    # On such broad internal rows the windows cap is incidental (about one read per
+    # accession), so without this they escape the gate entirely; named-rank capped
+    # rows with real support stay passthrough rungs, so no family/order is lost.
+    capped_gate = bool(summary_cfg.get("windows_capped_composite_gate", True))
+    capped_unranked = bool(summary_cfg.get("windows_capped_composite_unranked", True))
+    capped_min_frac = float(summary_cfg.get("windows_capped_composite_min_support_fraction", 0.001))
+    # Per-sample classified-read total = the root's cumulative count, taken from
+    # the pre-filter accumulator so earlier row deletions cannot shrink it.
+    _sample_classified: Dict[str, int] = {}
+    if capped_gate:
+        for (_sid, _), _cnt in cum_hard.items():
+            if _cnt > _sample_classified.get(_sid, 0):
+                _sample_classified[_sid] = _cnt
+
+    def _composite_eligible(row: "TaxonSummary") -> bool:
+        if row.direct_hard_reads > 0:
+            return True
+        if not (capped_gate and row.windows_capped):
+            return False
+        if (
+            capped_unranked
+            and row.taxid != taxonomy.root_taxid
+            and taxonomy.rank(row.taxid) in ("clade", "no rank")
+        ):
+            return True
+        return row.cumulative_hard_reads < capped_min_frac * _sample_classified.get(row.sample_id, 0)
+
     def _cancel_orphaning_removals(sample_id: str, removed_sets: List[Set[str]]) -> None:
         # No-orphan guard, shared by every composite-filter mode: cancel ANY pending
         # removal (in place, across every set in removed_sets) that would leave its
@@ -6421,7 +6453,7 @@ def summarize_assignments(
         v1_low_by_key: Dict[Tuple[str, str], bool] = {}
         live_after_v1_by_sample: Dict[str, Set[str]] = defaultdict(set)
         for k, row in rows.items():
-            if not (row.cumulative_hard_reads >= min_reads_flag and row.direct_hard_reads > 0):
+            if not (row.cumulative_hard_reads >= min_reads_flag and _composite_eligible(row)):
                 continue
             v1_low = row.composite_authenticity < min_comp_hard
             v1_low_by_key[k] = v1_low
@@ -6465,7 +6497,7 @@ def summarize_assignments(
 
         comp_low: Dict[str, str] = {}
         for k, row in rows.items():
-            if not (row.cumulative_hard_reads >= min_reads_flag and row.direct_hard_reads > 0):
+            if not (row.cumulative_hard_reads >= min_reads_flag and _composite_eligible(row)):
                 continue
             sample_id, taxid = k
             v1_low = taxid in v1_removed_by_sample.get(sample_id, ())
@@ -6493,7 +6525,7 @@ def summarize_assignments(
         # indirectly from the raw composite scores instead of reading it directly).
         comp_low: Dict[str, str] = {}
         for k, row in rows.items():
-            if not (row.cumulative_hard_reads >= min_reads_flag and row.direct_hard_reads > 0):
+            if not (row.cumulative_hard_reads >= min_reads_flag and _composite_eligible(row)):
                 continue
             v1_low = row.composite_authenticity < min_comp_hard
             v2_low = row.composite_authenticity_v2 < min_comp_v2
@@ -6521,7 +6553,7 @@ def summarize_assignments(
             k for k, row in rows.items()
             if row.composite_authenticity < min_comp_hard
             and row.cumulative_hard_reads >= min_reads_flag
-            and row.direct_hard_reads > 0
+            and _composite_eligible(row)
         ]
         v1_removed_by_sample: Dict[str, Set[str]] = defaultdict(set)
         for sample_id, taxid in comp_low_keys:

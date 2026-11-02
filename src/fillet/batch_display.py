@@ -2167,6 +2167,10 @@ def print_lca_settings(config_path: Optional[str],
     DEFAULTS["windows_rank_promote_threshold"] = base_summary.get("windows_rank_promote_threshold", 1.2)
     DEFAULTS["min_direct_reads_for_output"] = base_summary.get("min_direct_reads_for_output", 5)
     DEFAULTS["em_iterations"] = 1
+    DEFAULTS["windows_capped_composite_gate"] = bool(base_summary.get("windows_capped_composite_gate", True))
+    DEFAULTS["windows_capped_composite_unranked"] = bool(base_summary.get("windows_capped_composite_unranked", True))
+    DEFAULTS["windows_capped_composite_min_support_fraction"] = float(
+        base_summary.get("windows_capped_composite_min_support_fraction", 0.001))
 
     def _row(label: str, value: Any, default: Any, note: str = "") -> None:
         val_str = str(value)
@@ -2450,6 +2454,18 @@ def print_lca_settings(config_path: Optional[str],
          DEFAULTS["min_composite_authenticity"],
          f"ACTIVE — taxa scoring below {min_auth:g} on the composite score below are suppressed"
          if min_auth > 0 else "disabled (0.0 = off) — every taxon passes this filter regardless of score")
+    _cap_gate = bool(summary_cfg.get("windows_capped_composite_gate", True))
+    _row("windows_capped_composite_gate", _cap_gate, DEFAULTS["windows_capped_composite_gate"],
+         "ACTIVE — windows-capped unranked clades / tiny-support rows are judged by the composite gate"
+         if _cap_gate else "off — windows-capped rows (direct reads promoted) skip the composite gate")
+    _row("windows_capped_composite_unranked",
+         bool(summary_cfg.get("windows_capped_composite_unranked", True)),
+         DEFAULTS["windows_capped_composite_unranked"],
+         "with the gate on: judge capped unranked clades (never the root)")
+    _row("windows_capped_composite_min_support_fraction",
+         float(summary_cfg.get("windows_capped_composite_min_support_fraction", 0.001)),
+         DEFAULTS["windows_capped_composite_min_support_fraction"],
+         "with the gate on: judge capped rows below this share of the sample's classified reads")
     _row("suppress_unclassified_nodes",
          bool(summary_cfg.get("suppress_unclassified_nodes", False)),
          DEFAULTS["suppress_unclassified_nodes"])
