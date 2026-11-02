@@ -1679,6 +1679,20 @@ Example:
         "--threads", type=int, default=_DEFAULT_THREADS,
         help="Threads for the --stage alignment/screening classify pass (default: %(default)s).",
     )
+    mg.add_argument(
+        "--allow-mixed-settings", action="store_true", default=False,
+        help="For --stage alignment/screening: proceed even when the source samples were run "
+             "with different settings (LAST -m/-e, --ref-mode, e-value, reference/Kraken "
+             "databases, config, classification thresholds). By default the merge refuses and "
+             "names each differing parameter. The merge otherwise inherits the sources' "
+             "common settings; with this flag the disagreeing ones come from --settings-from, "
+             "or from the CLI defaults if that is not given.",
+    )
+    mg.add_argument(
+        "--settings-from", metavar="SAMPLE", default=None,
+        help="With --allow-mixed-settings: take the disagreeing settings from this source "
+             "sample ID instead of the CLI defaults.",
+    )
 
     # ── batch-status ───────────────────────────────────────────────────────────
     bs = sub.add_parser(
@@ -6486,9 +6500,10 @@ def _cmd_merge_alignment_stage(args: argparse.Namespace) -> int:
         info = _detect_sample_info(path, samples[0])
         if not info.config_found:
             print(
-                f"Error: no pipeline_runtime.json found for {path} (sample {samples[0]!r}) "
-                f"-- --stage alignment needs the original run's recorded MAF/query-FASTA "
-                f"paths and can't proceed without it.",
+                f"Error: no run artefacts found for {path} (sample {samples[0]!r}). Looked for "
+                f"RunData/{samples[0]}/ next to the Libraries folder, then a pipeline_runtime.json "
+                f"naming this sample beside the .fillet or one folder up. --stage alignment needs "
+                f"the original run's MAF/query-FASTA and can't proceed without them.",
                 file=sys.stderr,
             )
             return 1
@@ -6523,6 +6538,8 @@ def _cmd_merge_alignment_stage(args: argparse.Namespace) -> int:
             sources, merged_name, outdir, nodes_path=nodes_path, names_path=args.names,
             threads=getattr(args, "threads", _DEFAULT_THREADS), verbose=True,
             output_path=out_path, overwrite=getattr(args, "overwrite", False),
+            allow_mixed_settings=getattr(args, "allow_mixed_settings", False),
+            settings_from=getattr(args, "settings_from", None),
         )
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -6584,9 +6601,10 @@ def _cmd_merge_screening_stage(args: argparse.Namespace) -> int:
         info = _detect_sample_info(path, samples[0])
         if not info.config_found:
             print(
-                f"Error: no pipeline_runtime.json found for {path} (sample {samples[0]!r}) "
-                f"-- --stage screening needs the original run's recorded preprocessed-query "
-                f"path and can't proceed without it.",
+                f"Error: no run artefacts found for {path} (sample {samples[0]!r}). Looked for "
+                f"RunData/{samples[0]}/ next to the Libraries folder, then a pipeline_runtime.json "
+                f"naming this sample beside the .fillet or one folder up. --stage screening needs "
+                f"the original run's preprocessed query and can't proceed without it.",
                 file=sys.stderr,
             )
             return 1
@@ -6607,22 +6625,11 @@ def _cmd_merge_screening_stage(args: argparse.Namespace) -> int:
         )
         return 1
 
-    kraken_db = args.kraken_db or next((i.kraken_db for i in infos if i.kraken_db), None)
-    if not kraken_db:
-        print(
-            "Error: --kraken-db not given and could not be auto-discovered from any "
-            "selected sample's own pipeline_params. Pass --kraken-db explicitly.",
-            file=sys.stderr,
-        )
-        return 1
-    blast_db_dir = args.blast_db_dir or next((i.blast_db_dir for i in infos if i.blast_db_dir), None)
-    if not blast_db_dir:
-        print(
-            "Error: --blast-db-dir not given and could not be auto-discovered from any "
-            "selected sample's own pipeline_params. Pass --blast-db-dir explicitly.",
-            file=sys.stderr,
-        )
-        return 1
+    # --kraken-db/--blast-db-dir win when given; otherwise each source's own
+    # recorded value is inherited (and a disagreement between sources refused)
+    # inside merge_samples_at_screening_stage().
+    kraken_db = args.kraken_db
+    blast_db_dir = args.blast_db_dir
 
     out_path = Path(args.output)
     merged_name = out_path.stem if out_path.suffix == ".fillet" else out_path.name
@@ -6639,6 +6646,8 @@ def _cmd_merge_screening_stage(args: argparse.Namespace) -> int:
             kraken_db=kraken_db, blast_db_dir=blast_db_dir,
             threads=getattr(args, "threads", _DEFAULT_THREADS), verbose=True,
             output_path=out_path, overwrite=getattr(args, "overwrite", False),
+            allow_mixed_settings=getattr(args, "allow_mixed_settings", False),
+            settings_from=getattr(args, "settings_from", None),
         )
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

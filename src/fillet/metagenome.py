@@ -31,13 +31,15 @@ hardware.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import sqlite3
+import sys
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -342,6 +344,20 @@ def _load_taxids_from_file(path: str | Path) -> Set[str]:
             if t and not t.startswith("#"):
                 taxids.add(t)
     return taxids
+
+
+def _file_sha256(path: Optional[str | Path]) -> str:
+    """Hex SHA-256 of *path*'s content, or "" if it is unset or unreadable."""
+    if not path:
+        return ""
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        return h.hexdigest()
+    except OSError:
+        return ""
 
 
 def _db_exists(prefix: Path) -> bool:
@@ -2042,11 +2058,27 @@ def run_metagenome_pipeline(
                 "from_stage": str(from_stage or ""),
                 "kraken_db": str(kraken_db or ""),
                 # LAST alignment settings
-                "last_min_score": str(getattr(classify_args, "last_min_score", "") or ""),
-                "last_m": str(getattr(classify_args, "last_m", "") or ""),
-                "last_train_file": str(getattr(classify_args, "last_train_file", "") or ""),
+                # Read from this function's own arguments: classify_args never
+                # carries the alignment/reference settings, so they used to be
+                # recorded blank, which made a later merge unable to inherit them.
+                "last_min_score": str(last_min_score) if last_min_score is not None else "",
+                "last_m": str(last_m) if last_m is not None else "",
+                "last_train_file": str(last_train_file or ""),
                 "mode": str(getattr(classify_args, "mode", "") or ""),
-                "ref_mode": str(getattr(classify_args, "ref_mode", "") or ""),
+                "ref_mode": str(ref_mode or ""),
+                "ref_scope": str(ref_scope or ""),
+                "max_hsps": str(max_hsps),
+                "max_target_seqs": str(max_target_seqs),
+                "dedup_similarity": str(dedup_similarity),
+                "curate_refs": str(bool(curate_refs)),
+                "max_ref_n_fraction": str(max_ref_n_fraction),
+                "min_ref_length": str(min_ref_length),
+                "screener": str(screener or ""),
+                "min_kraken_reads": str(min_kraken_reads),
+                "min_kraken_unique_kmers": str(min_kraken_unique_kmers),
+                "max_kraken_dup_rate": str(max_kraken_dup_rate) if max_kraken_dup_rate is not None else "",
+                "config_path": str(config or ""),
+                "config_sha256": _file_sha256(config),
                 # Soft caps / algorithmic flags
                 "cross_clade_graduated": str(not bool(getattr(classify_args, "cross_clade_graduated_off", False))),
                 "genus_soft_cap_tbf": str(getattr(classify_args, "genus_soft_cap_tbf", "") or ""),
@@ -2524,8 +2556,12 @@ class _SampleInfo:
     kraken_db: Optional[str] = None
     outdir: Optional[str] = None
     maf_path: Optional[str] = None
-    config_found: bool = False      # pipeline_runtime.json exists
+    config_found: bool = False      # this sample's own run artefacts were located
     maf_exists: bool = False        # MAF file exists on disk
+    # This sample's own recorded run settings (see read_recorded_run_settings)
+    # and where each value came from.
+    settings: Dict[str, Optional[str]] = field(default_factory=dict)
+    settings_sources: Dict[str, str] = field(default_factory=dict)
 
     def to_merge_source(self) -> "MergeSampleSource":
         """Adapt to the narrower shape merge_samples_at_alignment_stage()
@@ -2544,6 +2580,7 @@ class _SampleInfo:
             sample_id=self.sample_id, maf_path=self.maf_path, query_fasta_path=self.query,
             last_db_prefix=self.last_db_prefix, blast_db_dir=self.blast_db_dir,
             fillet_path=self.db_path,
+            recorded_settings=dict(self.settings), settings_sources=dict(self.settings_sources),
         )
 
     def to_screening_merge_source(self) -> "ScreeningMergeSampleSource":
@@ -2559,6 +2596,7 @@ class _SampleInfo:
             )
         return ScreeningMergeSampleSource(
             sample_id=self.sample_id, query_fasta_path=self.query, fillet_path=self.db_path,
+            recorded_settings=dict(self.settings), settings_sources=dict(self.settings_sources),
         )
 
 
@@ -2572,37 +2610,329 @@ def _detect_sample_info(db_path: str, sample_id: str) -> _SampleInfo:
         sqlite_dir / "pipeline_runtime.json",
         sqlite_dir.parent / "pipeline_runtime.json",
     ]
+    # A batch folder has ONE pipeline_runtime.json shared by all its samples
+    # (the last sample to start wins), so its "config" block is only trusted
+    # for this sample when it names this sample; the per-sample artefacts
+    # (the .fillet's own pipeline_params, RunData/<sample_id>/...) are the
+    # canonical source.
+    runtime_cfg: Dict[str, Any] = {}
+    runtime_matched = False
     for candidate in candidates:
         if candidate.exists():
             try:
                 runtime = json.loads(candidate.read_text(encoding="utf-8"))
                 cfg = runtime.get("config") or {}
                 if cfg.get("sample_id") == sample_id or not cfg.get("sample_id"):
-                    info.blast_db_dir   = cfg.get("blast_db_dir")
-                    info.last_db_prefix = cfg.get("last_db_prefix")
-                    info.fastq_r1       = cfg.get("fastq_r1")
-                    info.fastq_r2       = cfg.get("fastq_r2")
-                    info.bam            = cfg.get("bam")
-                    info.query          = cfg.get("query")
-                    info.kraken_db      = cfg.get("kraken_db")
-                    info.outdir         = cfg.get("outdir") or str(sqlite_dir)
-                    info.maf_path       = cfg.get("maf_path") or str(
-                        Path(info.outdir) / f"{sample_id}.last.maf"
-                    )
-                    info.config_found   = True
+                    runtime_cfg = cfg
+                    runtime_matched = True
                     break
             except Exception:
                 pass
+
+    run_root = sqlite_dir.parent
+    rundata = run_root / _DIR_RUNDATA / sample_id
+    canonical_maf = rundata / "alignment" / f"{sample_id}.last.maf"
+    canonical_query = rundata / "preprocessing" / f"{sample_id}.dedup.fasta"
+
+    info.settings, info.settings_sources = read_recorded_run_settings(
+        db_path, runtime_cfg if runtime_matched else None
+    )
+    info.blast_db_dir = info.settings.get("blast_db_dir")
+    info.last_db_prefix = info.settings.get("last_db_prefix")
+    info.kraken_db = info.settings.get("kraken_db")
+
+    if runtime_matched:
+        info.fastq_r1 = runtime_cfg.get("fastq_r1")
+        info.fastq_r2 = runtime_cfg.get("fastq_r2")
+        info.bam = runtime_cfg.get("bam")
+        info.query = runtime_cfg.get("query")
+        info.outdir = runtime_cfg.get("outdir") or str(sqlite_dir)
+        info.maf_path = runtime_cfg.get("maf_path") or str(Path(info.outdir) / f"{sample_id}.last.maf")
+    if canonical_query.exists() and not (info.query and Path(info.query).exists()):
+        info.query = str(canonical_query)
+    if canonical_maf.exists() and not (info.maf_path and Path(info.maf_path).exists()):
+        info.maf_path = str(canonical_maf)
+    info.config_found = runtime_matched or rundata.is_dir()
 
     if not info.config_found:
         # Guess outdir + MAF from SQLite location and sample_id
         info.outdir   = str(sqlite_dir)
         info.maf_path = str(sqlite_dir / f"{sample_id}.last.maf")
+    elif not info.outdir:
+        info.outdir = str(run_root)
+    if info.maf_path is None and info.config_found:
+        info.maf_path = str(canonical_maf)
 
     if info.maf_path:
         info.maf_exists = Path(info.maf_path).exists()
 
     return info
+
+
+# ---------------------------------------------------------------------------
+# Settings inheritance for the alignment-/screening-stage merges.
+#
+# A merged run has no command line of its own, so it must take its settings
+# from the source runs. Each source's own recorded parameters are read, and
+# the merge refuses when the sources disagree on anything that changes
+# alignment, screening or classification results.
+# ---------------------------------------------------------------------------
+
+_MERGE_PATH_KEYS = frozenset({
+    "last_db_prefix", "blast_db_dir", "kraken_db", "nodes_path", "names_path",
+    "last_train_file", "config_path",
+})
+_MERGE_HASH_KEYS = frozenset({"config_sha256"})
+# Reference/alignment settings (compared in both stages).
+_MERGE_ALIGN_KEYS = (
+    "last_db_prefix", "blast_db_dir", "last_m", "last_min_score",
+    "last_train_file", "evalue", "max_target_seqs", "max_hsps", "ref_mode", "ref_scope",
+    "dedup_similarity", "curate_refs", "max_ref_n_fraction", "min_ref_length", "mode",
+)
+_MERGE_SCREEN_KEYS = (
+    "kraken_db", "screener", "min_kraken_reads", "min_kraken_unique_kmers", "max_kraken_dup_rate",
+)
+_MERGE_CLASSIFY_KEYS = ("em_iterations", "root_taxid", "config_sha256")
+# The screening-stage merge always builds a fresh LAST DB, so a source's own
+# subset-DB prefix is neither compared nor inherited there.
+_MERGE_SCREENING_IGNORED = frozenset({"last_db_prefix"})
+
+# What the CLI would use for a setting no source recorded.
+STAGE_MERGE_DEFAULTS: Dict[str, str] = {
+    "last_m": "1000", "ref_mode": "organelles-prokaryotes", "ref_scope": "all",
+    "evalue": "1e-5", "max_target_seqs": "2000", "max_hsps": "1",
+    "dedup_similarity": "0.9", "curate_refs": "True", "max_ref_n_fraction": "0.5",
+    "min_ref_length": "300", "mode": "auto", "screener": "auto",
+    "min_kraken_reads": "5", "min_kraken_unique_kmers": "50",
+    "em_iterations": "1", "root_taxid": "1",
+}
+
+
+def _merge_lca_keys() -> tuple:
+    from .cli import QUICK_LCA_FLAGS
+    return tuple(k for _f, _s, k, _c in QUICK_LCA_FLAGS)
+
+
+def stage_merge_setting_keys(stage: str) -> tuple:
+    """The settings a merge at *stage* ('alignment' or 'screening') compares
+    across sources and inherits."""
+    keys = list(_MERGE_ALIGN_KEYS)
+    if stage == "screening":
+        keys = [k for k in keys if k not in _MERGE_SCREENING_IGNORED]
+    keys += _MERGE_SCREEN_KEYS + _MERGE_CLASSIFY_KEYS + _merge_lca_keys()
+    seen: Set[str] = set()
+    return tuple(k for k in keys if not (k in seen or seen.add(k)))
+
+
+def _clean_setting(key: str, value: Any) -> Optional[str]:
+    """Recorded value -> clean string, or None when blank/unrecorded."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if s in ("", "None", "none", "null"):
+        return None
+    if key in _MERGE_PATH_KEYS:
+        return os.path.normpath(s)
+    return s
+
+
+def _setting_cmp_key(key: str, value: Optional[str]) -> Optional[str]:
+    """Canonical form for equality (1000 == 1000.0, 1e-5 == 1e-05)."""
+    if value is None:
+        return None
+    if key in _MERGE_PATH_KEYS or key in _MERGE_HASH_KEYS:
+        return value
+    try:
+        return repr(float(value))
+    except ValueError:
+        return value.lower()
+
+
+def read_recorded_run_settings(
+    db_path: str | Path, runtime_cfg: Optional[Dict[str, Any]] = None,
+) -> tuple:
+    """Return (settings, sources) for one source sample.
+
+    Primary source: the sample's own ``.fillet`` ``pipeline_params`` table
+    (classify stage), which belongs to that sample alone. *runtime_cfg* (the
+    ``config`` block of a pipeline_runtime.json) is a fallback for database/
+    path settings only and must be passed only when it is unambiguously this
+    sample's. A value that is absent or blank is None. *sources* maps each
+    recorded key to where it came from.
+    """
+    keys = set(stage_merge_setting_keys("alignment")) | set(stage_merge_setting_keys("screening")) | {
+        "names_path", "config_path",
+    }
+    settings: Dict[str, Optional[str]] = {k: None for k in keys}
+    sources: Dict[str, str] = {}
+    try:
+        con = sqlite3.connect(str(db_path))
+        try:
+            rows = con.execute(
+                "SELECT param_key, param_value FROM pipeline_params WHERE stage = ?", ("classify",)
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        rows = []
+    for k, v in rows:
+        if k in settings:
+            cleaned = _clean_setting(k, v)
+            if cleaned is not None:
+                settings[k] = cleaned
+                sources[k] = "pipeline_params"
+    for k in ("blast_db_dir", "last_db_prefix", "kraken_db"):
+        if settings.get(k) is None and runtime_cfg:
+            cleaned = _clean_setting(k, runtime_cfg.get(k))
+            if cleaned is not None:
+                settings[k] = cleaned
+                sources[k] = "pipeline_runtime.json"
+    return settings, sources
+
+
+def resolve_stage_merge_settings(
+    sources_settings: Dict[str, Dict[str, Optional[str]]],
+    stage: str,
+    explicit: Optional[Dict[str, Any]] = None,
+    allow_mixed: bool = False,
+    settings_from: Optional[str] = None,
+) -> tuple:
+    """Decide the settings a stage merge runs with.
+
+    *sources_settings* maps sample_id -> that sample's recorded settings.
+    Returns (settings, provenance): a dict of the chosen value per setting
+    (only those with a value) and how each was chosen. Order of precedence:
+    caller *explicit* values; the value every source recorded; else, for
+    a setting no source recorded, the CLI default (STAGE_MERGE_DEFAULTS).
+    A source that did not record a setting is treated as unknown: it never
+    conflicts with a recorded value, which is used instead (and the
+    unrecorded sources are listed in the provenance). When sources record
+    different values
+    a ValueError names each parameter and each source's value, unless
+    *allow_mixed*: then the disagreeing settings come from the source named
+    by *settings_from*, or from the CLI defaults when none is named.
+    """
+    explicit = {k: v for k, v in (explicit or {}).items() if v not in (None, "")}
+    sample_ids = list(sources_settings)
+    if settings_from is not None and not allow_mixed:
+        raise ValueError(
+            "--settings-from only applies together with --allow-mixed-settings; "
+            "add --allow-mixed-settings or drop --settings-from."
+        )
+    if settings_from is not None and settings_from not in sources_settings:
+        raise ValueError(
+            f"--settings-from {settings_from!r} is not one of the merged samples: {sample_ids}"
+        )
+    settings: Dict[str, str] = {}
+    provenance: Dict[str, str] = {}
+    conflicts: List[str] = []
+    for key in stage_merge_setting_keys(stage):
+        if key in explicit:
+            settings[key] = str(explicit[key])
+            provenance[key] = "explicit"
+            continue
+        per_source = {sid: _clean_setting(key, sources_settings[sid].get(key)) for sid in sample_ids}
+        # An unrecorded value is unknown, not a disagreement: it must not
+        # conflict with a recorded one (legacy sources record nothing).
+        distinct = {_setting_cmp_key(key, v) for v in per_source.values() if v is not None}
+        if len(distinct) > 1:
+            shown = ", ".join(f"{sid}={v if v is not None else '<not recorded>'}" for sid, v in per_source.items())
+            if not allow_mixed:
+                conflicts.append(f"{key}: {shown}")
+                continue
+            if settings_from is not None:
+                chosen = per_source[settings_from]
+                provenance[key] = f"mixed-settings override: taken from {settings_from} ({shown})"
+            else:
+                chosen = None
+                provenance[key] = f"mixed-settings override: defaults used ({shown})"
+            if chosen is None and key in STAGE_MERGE_DEFAULTS:
+                chosen = STAGE_MERGE_DEFAULTS[key]
+            if chosen is not None:
+                settings[key] = chosen
+            continue
+        value = next((v for v in per_source.values() if v is not None), None)
+        if value is not None:
+            settings[key] = value
+            unrecorded = [sid for sid, v in per_source.items() if v is None]
+            if unrecorded:
+                provenance[key] = (
+                    f"inherited (recorded by {len(sample_ids) - len(unrecorded)} of "
+                    f"{len(sample_ids)} sources; not recorded by: {', '.join(unrecorded)})"
+                )
+            else:
+                provenance[key] = f"inherited (identical in all {len(sample_ids)} sources)"
+        elif key in STAGE_MERGE_DEFAULTS:
+            settings[key] = STAGE_MERGE_DEFAULTS[key]
+            provenance[key] = "CLI default (not recorded by any source)"
+    # The config file is inherited by path; sources may keep identical copies
+    # in different places, so only a differing content hash (compared above)
+    # or, when no hash was recorded, a differing path is a disagreement.
+    if "config_path" not in explicit:
+        paths = {sid: _clean_setting("config_path", sources_settings[sid].get("config_path")) for sid in sample_ids}
+        distinct_paths = {p for p in paths.values() if p is not None}
+        if len(distinct_paths) > 1 and "config_sha256" not in settings:
+            shown = ", ".join(f"{sid}={p if p is not None else '<not recorded>'}" for sid, p in paths.items())
+            if not allow_mixed:
+                conflicts.append(f"config_path: {shown}")
+        if distinct_paths:
+            pick = settings_from if (settings_from and paths.get(settings_from)) else next(
+                sid for sid in sample_ids if paths[sid] is not None
+            )
+            settings["config_path"] = paths[pick]
+            provenance["config_path"] = f"inherited from {pick}"
+    else:
+        settings["config_path"] = str(explicit["config_path"])
+        provenance["config_path"] = "explicit"
+    if conflicts:
+        raise ValueError(
+            "Cannot merge: the source samples were run with different settings for parameters "
+            "that change the results:\n  " + "\n  ".join(conflicts)
+            + "\nRe-run the sources with identical settings, or explicitly accept mixed settings "
+            "(CLI: --allow-mixed-settings, optionally --settings-from SAMPLE to take the "
+            "disagreeing values from one source instead of the defaults)."
+        )
+    return settings, provenance
+
+
+def stage_merge_setting_conflicts(infos: List[Any], stage: str) -> List[str]:
+    """One "parameter: sample=value, ..." line per setting the *infos*
+    (_SampleInfo objects) disagree on for a merge at *stage*; empty when they
+    all agree. Uses exactly the resolution the merge itself applies."""
+    try:
+        resolve_stage_merge_settings({i.sample_id: dict(i.settings) for i in infos}, stage)
+    except ValueError as exc:
+        return [ln.strip() for ln in str(exc).splitlines() if ln.startswith("  ")]
+    return []
+
+
+def _settings_to_pipeline_kwargs(settings: Dict[str, str]) -> tuple:
+    """Split resolved settings into (AlignClassifyConfig kwargs, lca_overrides)."""
+    def _bool(v: str) -> bool:
+        return str(v).strip().lower() in ("1", "true", "yes")
+
+    casters: Dict[str, Callable] = {
+        "last_m": int, "last_min_score": int, "max_target_seqs": int, "max_hsps": int,
+        "dedup_similarity": float, "curate_refs": _bool, "max_ref_n_fraction": float,
+        "min_ref_length": int, "min_kraken_reads": int, "min_kraken_unique_kmers": int,
+        "max_kraken_dup_rate": float, "em_iterations": int,
+    }
+    plain = (
+        "last_train_file", "evalue", "ref_mode", "ref_scope", "mode", "screener",
+        "root_taxid", "kraken_db", "blast_db_dir",
+    )
+    kwargs: Dict[str, Any] = {}
+    for key in plain + tuple(casters):
+        if key in settings:
+            kwargs[key] = casters[key](settings[key]) if key in casters else settings[key]
+    if settings.get("config_path"):
+        kwargs["config"] = settings["config_path"]
+    from .cli import QUICK_LCA_FLAGS
+    lca: Dict[str, Any] = {}
+    for _flag, _section, key, caster in QUICK_LCA_FLAGS:
+        if key in settings:
+            lca[key] = caster(settings[key])
+    return kwargs, lca
 
 
 def _read_nodes_path_from_pipeline_params(db_path: str) -> Optional[str]:
@@ -2659,6 +2989,10 @@ class MergeSampleSource:
     # The source's own .fillet, when known -- only used to refuse an output
     # path that would overwrite it.
     fillet_path: Optional[str | Path] = None
+    # This sample's own recorded run settings (see read_recorded_run_settings);
+    # settings_sources says where each value was read from.
+    recorded_settings: Optional[Dict[str, Optional[str]]] = None
+    settings_sources: Optional[Dict[str, str]] = None
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -2748,9 +3082,91 @@ def _prepare_stage_merge(
     return work_dir, final_path
 
 
-def _finish_stage_merge(result: Optional[Dict[str, Any]], final_path: Path, work_dir: Path) -> Dict[str, Any]:
+def _resolve_stage_merge(
+    stage: str,
+    sources: List[Any],
+    explicit: Dict[str, Any],
+    allow_mixed_settings: bool,
+    settings_from: Optional[str],
+) -> tuple:
+    """Resolve the settings a stage merge runs with from its sources.
+
+    Returns (settings, provenance, config_kwargs, lca_overrides); see
+    resolve_stage_merge_settings(). Sources built without recorded settings
+    (hand-made MergeSampleSource objects) still contribute their
+    last_db_prefix/blast_db_dir fields.
+    """
+    per_source: Dict[str, Dict[str, Optional[str]]] = {}
+    for s in sources:
+        rec = dict(getattr(s, "recorded_settings", None) or {})
+        for k in ("last_db_prefix", "blast_db_dir"):
+            if rec.get(k) is None and getattr(s, k, None):
+                rec[k] = str(getattr(s, k))
+        per_source[s.sample_id] = rec
+    settings, provenance = resolve_stage_merge_settings(
+        per_source, stage, explicit=explicit,
+        allow_mixed=allow_mixed_settings, settings_from=settings_from,
+    )
+    cfg_path = settings.get("config_path")
+    if cfg_path and not Path(cfg_path).is_file():
+        raise ValueError(
+            f"The config file the source run(s) used no longer exists: {cfg_path}. A merge "
+            "cannot reproduce their classification settings without it; restore the file."
+        )
+    if cfg_path and provenance.get("config_path") != "explicit":
+        recorded_sha = settings.get("config_sha256")
+        current_sha = _file_sha256(cfg_path)
+        if recorded_sha and current_sha != recorded_sha:
+            if not allow_mixed_settings:
+                raise ValueError(
+                    f"The config file {cfg_path} was modified after the source run(s) used it: "
+                    f"recorded sha256 {recorded_sha}, current sha256 {current_sha}. Restore the "
+                    "original file, or accept the edited one with --allow-mixed-settings."
+                )
+            provenance["config_sha256"] = (
+                f"mixed-settings override: edited config accepted (recorded {recorded_sha}, "
+                f"current {current_sha})"
+            )
+        if current_sha:
+            settings["config_sha256"] = current_sha
+    train = settings.get("last_train_file")
+    if train and provenance.get("last_train_file") != "explicit" and not Path(train).is_file():
+        raise ValueError(
+            f"The LAST training file the source run(s) used no longer exists: {train}. "
+            "Restore it, or re-run the sources with an available training file."
+        )
+    kwargs, lca = _settings_to_pipeline_kwargs(settings)
+    return settings, provenance, kwargs, lca
+
+
+def _record_stage_merge_settings(
+    fillet_path: Path, stage: str, sample_ids: List[str], settings: Dict[str, str],
+    provenance: Dict[str, str], allow_mixed_settings: bool, settings_from: Optional[str],
+) -> None:
+    """Write the merge's inherited settings and where each came from into the
+    merged .fillet's pipeline_params so the result can be reproduced."""
+    from .viewer_sqlite import write_pipeline_params
+    info = dict(settings)
+    if "config_path" in settings:
+        info["config_sha256"] = _file_sha256(settings["config_path"]) or info.get("config_sha256") or ""
+    write_pipeline_params(fillet_path, "merge_inherited", info)
+    write_pipeline_params(fillet_path, "merge_provenance", provenance)
+    write_pipeline_params(fillet_path, "merge", {
+        "merge_stage": stage,
+        "source_samples": json.dumps(sample_ids),
+        "allow_mixed_settings": str(bool(allow_mixed_settings)),
+        "settings_from": settings_from or "",
+    })
+
+
+def _finish_stage_merge(
+    result: Optional[Dict[str, Any]], final_path: Path, work_dir: Path,
+    record: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Move the pipeline's .fillet from the working folder to *final_path*
-    and make the returned paths point at where the file really is."""
+    and make the returned paths point at where the file really is. *record*
+    (keyword arguments of _record_stage_merge_settings, minus the path) is
+    written into the moved database."""
     result = dict(result or {})
     produced = result.get("fillet_path") or result.get("sqlite_path")
     if not produced or not Path(produced).exists():
@@ -2764,6 +3180,12 @@ def _finish_stage_merge(result: Optional[Dict[str, Any]], final_path: Path, work
     result["sqlite_path"] = str(final_path)
     result["fillet_path"] = str(final_path)
     result["merge_work_dir"] = str(work_dir)
+    if record:
+        try:
+            _record_stage_merge_settings(final_path, **record)
+        except Exception as exc:
+            print(f"Warning: could not record the merge's inherited settings in {final_path}: {exc}",
+                  file=sys.stderr)
     return result
 
 
@@ -2780,9 +3202,20 @@ def merge_samples_at_alignment_stage(
     stage_callback: Optional[Callable] = None,
     output_path: Optional[str | Path] = None,
     overwrite: bool = False,
+    allow_mixed_settings: bool = False,
+    settings_from: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Pool 2+ samples' already-finished alignment output into one new
     combined pseudo-sample and classify it ONCE.
+
+    Settings are inherited from the sources' own recorded run parameters
+    (see resolve_stage_merge_settings): identical settings are used as-is and
+    recorded, with their provenance, in the merged database's pipeline_params;
+    sources that disagree on any setting that changes alignment, screening or
+    classification make this raise ValueError naming the parameter and each
+    source's value, unless *allow_mixed_settings* is set (the disagreeing
+    settings then come from the source named by *settings_from*, else from
+    the CLI defaults). *lca_overrides* given by the caller win over both.
 
     Each source sample must already have been independently preprocessed
     and screened (it has its own finished `.last.maf` + preprocessed query
@@ -2862,7 +3295,13 @@ def merge_samples_at_alignment_stage(
     # only applies whatever is explicitly in lca_overrides, since it bypasses
     # argparse's own default-filling entirely. Caller-supplied overrides win.
     from .cli import _QUICK_LCA_CLI_DEFAULTS
+    settings, provenance, _cfg_kwargs, _inherited_lca = _resolve_stage_merge(
+        "alignment", sources, {}, allow_mixed_settings, settings_from,
+    )
+    settings["nodes_path"] = str(nodes_path)
+    provenance["nodes_path"] = "explicit"
     _effective_lca_overrides = dict(_QUICK_LCA_CLI_DEFAULTS)
+    _effective_lca_overrides.update(_inherited_lca)
     _effective_lca_overrides.update(lca_overrides or {})
 
     sample_ids = [s.sample_id for s in sources]
@@ -2888,7 +3327,8 @@ def merge_samples_at_alignment_stage(
     cfg = AlignClassifyConfig(
         nodes_path=nodes_path,
         names_path=names_path,
-        blast_db_dir=next((s.blast_db_dir for s in sources if s.blast_db_dir), None),
+        **{**_cfg_kwargs, "blast_db_dir": _cfg_kwargs.get("blast_db_dir")
+           or next((s.blast_db_dir for s in sources if s.blast_db_dir), None)},
     )
     result = run_sample_align_classify(
         sample={"sample_id": merged_name},
@@ -2896,7 +3336,7 @@ def merge_samples_at_alignment_stage(
         query=merged_fasta,
         sample_id=merged_name,
         outdir=work_dir,
-        last_db_prefix=next(iter(last_db_prefixes), None),
+        last_db_prefix=next(iter(last_db_prefixes), None) or settings.get("last_db_prefix"),
         threads=threads,
         last_threads=last_threads,
         verbose=verbose,
@@ -2905,7 +3345,10 @@ def merge_samples_at_alignment_stage(
         lca_overrides=_effective_lca_overrides,
         stage_callback=stage_callback,
     )
-    return _finish_stage_merge(result, final_path, work_dir)
+    return _finish_stage_merge(result, final_path, work_dir, record=dict(
+        stage="alignment", sample_ids=sample_ids, settings=settings, provenance=provenance,
+        allow_mixed_settings=allow_mixed_settings, settings_from=settings_from,
+    ))
 
 
 @dataclass
@@ -2915,6 +3358,8 @@ class ScreeningMergeSampleSource:
     query_fasta_path: str | Path
     # See MergeSampleSource.fillet_path.
     fillet_path: Optional[str | Path] = None
+    recorded_settings: Optional[Dict[str, Optional[str]]] = None
+    settings_sources: Optional[Dict[str, str]] = None
 
 
 def merge_samples_at_screening_stage(
@@ -2922,10 +3367,10 @@ def merge_samples_at_screening_stage(
     merged_name: str,
     outdir: str | Path,
     nodes_path: str | Path,
-    kraken_db: str | Path,
-    blast_db_dir: str | Path,
+    kraken_db: Optional[str | Path] = None,
+    blast_db_dir: Optional[str | Path] = None,
     names_path: Optional[str] = None,
-    screener: str = "auto",
+    screener: Optional[str] = None,
     threads: int = 16,
     last_threads: Optional[int] = None,
     verbose: bool = True,
@@ -2933,10 +3378,24 @@ def merge_samples_at_screening_stage(
     stage_callback: Optional[Callable] = None,
     output_path: Optional[str | Path] = None,
     overwrite: bool = False,
+    allow_mixed_settings: bool = False,
+    settings_from: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Pool 2+ samples' already-preprocessed (but not yet screened) query
     reads into one new combined pseudo-sample, then screen+align+classify
     the pool ONCE via --from-stage screen.
+
+    Every setting not passed explicitly (*kraken_db*, *blast_db_dir*,
+    *screener*, *lca_overrides*) is inherited from the sources' own recorded
+    run parameters -- LAST -m/-e/score settings, ref_mode, e-value, caps,
+    config file, thresholds -- so the pooled pool is aligned the way the
+    sources were, not with library defaults. Sources that disagree on a
+    setting that changes alignment, screening or classification make this
+    raise ValueError naming the parameter and each source's value, unless
+    *allow_mixed_settings* is set (disagreeing settings then come from the
+    source named by *settings_from*, else from the CLI defaults). The
+    inherited settings and their provenance are recorded in the merged
+    database's pipeline_params.
 
     Each source sample must already have been independently preprocessed
     (adapter-trimmed/merged/deduplicated) -- this does NOT re-run
@@ -2986,7 +3445,21 @@ def merge_samples_at_screening_stage(
     # lca_overrides=None must still behave like a real CLI invocation -- see
     # the matching comment in merge_samples_at_alignment_stage().
     from .cli import _QUICK_LCA_CLI_DEFAULTS
+    settings, provenance, _cfg_kwargs, _inherited_lca = _resolve_stage_merge(
+        "screening", sources,
+        {"kraken_db": kraken_db and str(kraken_db), "blast_db_dir": blast_db_dir and str(blast_db_dir),
+         "screener": screener},
+        allow_mixed_settings, settings_from,
+    )
+    for _needed, _flag in (("kraken_db", "--kraken-db"), ("blast_db_dir", "--blast-db-dir")):
+        if not settings.get(_needed):
+            raise ValueError(
+                f"No {_needed} given and none recorded by the source samples; pass {_flag}."
+            )
+    settings["nodes_path"] = str(nodes_path)
+    provenance["nodes_path"] = "explicit"
     _effective_lca_overrides = dict(_QUICK_LCA_CLI_DEFAULTS)
+    _effective_lca_overrides.update(_inherited_lca)
     _effective_lca_overrides.update(lca_overrides or {})
 
     sample_ids = [s.sample_id for s in sources]
@@ -3004,13 +3477,7 @@ def merge_samples_at_screening_stage(
         [s.query_fasta_path for s in sources], merged_fasta, sample_ids=sample_ids, verbose=verbose,
     )
 
-    cfg = AlignClassifyConfig(
-        nodes_path=nodes_path,
-        names_path=names_path,
-        blast_db_dir=blast_db_dir,
-        kraken_db=kraken_db,
-        screener=screener,
-    )
+    cfg = AlignClassifyConfig(nodes_path=nodes_path, names_path=names_path, **_cfg_kwargs)
     result = run_sample_align_classify(
         sample={"sample_id": merged_name},
         cfg=cfg,
@@ -3026,7 +3493,10 @@ def merge_samples_at_screening_stage(
         lca_overrides=_effective_lca_overrides,
         stage_callback=stage_callback,
     )
-    return _finish_stage_merge(result, final_path, work_dir)
+    return _finish_stage_merge(result, final_path, work_dir, record=dict(
+        stage="screening", sample_ids=sample_ids, settings=settings, provenance=provenance,
+        allow_mixed_settings=allow_mixed_settings, settings_from=settings_from,
+    ))
 
 
 def run_batch_metagenome_pipeline(

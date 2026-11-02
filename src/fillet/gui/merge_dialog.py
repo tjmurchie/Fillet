@@ -64,6 +64,7 @@ from ..metagenome import (  # noqa: E402
     _detect_sample_info,
     _read_nodes_path_from_pipeline_params,
     _discover_nodes_path,
+    stage_merge_setting_conflicts,
 )
 
 # _cli_default_classifier_config moved to cli.py (2026-10) -- it already
@@ -83,27 +84,36 @@ def _analyse_compatibility(infos: List[_SampleInfo]) -> Tuple[str, str, str]:
     if not infos:
         return "unknown", _C_DIM, "No samples selected."
 
-    dbs = [i.blast_db_dir for i in infos if i.blast_db_dir]
-    if not dbs:
-        return "unknown", _C_DIM, (
-            "Reference database path unknown — no pipeline_runtime.json found.\n"
-            "Classification merge always works. Alignment merge may fail if databases differ."
-        )
-
-    unique_dbs = set(dbs)
     # merge_samples_at_alignment_stage() refuses differing LAST DB prefixes
-    # even when the BLAST DB dir matches (every standalone run builds its own
-    # per-sample subset LAST DB), so judge alignment compatibility the same way.
+    # whatever else is known (every standalone run builds its own per-sample
+    # subset LAST DB), so judge alignment compatibility the same way, before
+    # and independently of the BLAST DB directory.
     prefixes = {str(i.last_db_prefix) for i in infos if i.last_db_prefix}
-    if len(unique_dbs) == 1 and len(prefixes) > 1:
+    if len(prefixes) > 1:
         prefix_list = "\n".join(f"  • {p}" for p in sorted(prefixes))
         return "warn", _C_AMBER, (
             f"Samples were aligned against different LAST databases:\n{prefix_list}\n\n"
             "Alignment merge is not possible — use Classification, Screening or FASTQ stage."
         )
+
+    dbs = [i.blast_db_dir for i in infos if i.blast_db_dir]
+    if not dbs:
+        return "unknown", _C_DIM, (
+            "Reference database path unknown — no recorded run settings found.\n"
+            "Classification merge always works. Alignment merge may fail if databases differ."
+        )
+
+    unique_dbs = set(dbs)
     if len(unique_dbs) == 1:
         db = next(iter(unique_dbs))
-        return "ok", _C_GREEN, f"All samples used the same reference database:\n  {db}"
+        msg = f"All samples used the same reference database:\n  {db}"
+        conflicts = stage_merge_setting_conflicts(infos, "alignment")
+        if conflicts:
+            msg += (
+                "\n\nThe samples were run with different settings (a merge will ask "
+                "before proceeding):\n" + "\n".join(f"  • {c}" for c in conflicts)
+            )
+        return "ok", _C_GREEN, msg
 
     db_list = "\n".join(f"  • {d}" for d in sorted(unique_dbs))
     return "warn", _C_AMBER, (
@@ -301,7 +311,8 @@ class _AlignMergeWorker(QThread):
 
     def __init__(self, sample_infos: List[_SampleInfo], merged_name: str,
                  out_path: str, nodes_path: str,
-                 names_path: Optional[str] = None, threads: int = 16):
+                 names_path: Optional[str] = None, threads: int = 16,
+                 allow_mixed_settings: bool = False):
         super().__init__()
         self._infos       = sample_infos
         self._merged_name = merged_name
@@ -309,6 +320,7 @@ class _AlignMergeWorker(QThread):
         self._nodes_path  = nodes_path
         self._names_path  = names_path
         self._threads     = threads
+        self._allow_mixed = allow_mixed_settings
 
     def run(self) -> None:
         try:
@@ -339,6 +351,7 @@ class _AlignMergeWorker(QThread):
                 threads=self._threads, verbose=False,
                 stage_callback=self.progress.emit,
                 output_path=out_path, overwrite=True,
+                allow_mixed_settings=self._allow_mixed,
             )
         except (ValueError, RuntimeError, OSError) as exc:
             self.error.emit(str(exc))
@@ -371,9 +384,12 @@ class _ScreeningMergeWorker(QThread):
     error    = Signal(str)
 
     def __init__(self, sample_infos: List[_SampleInfo], merged_name: str,
-                 out_path: str, nodes_path: str, kraken_db: str, blast_db_dir: str,
-                 names_path: Optional[str] = None, threads: int = 16):
+                 out_path: str, nodes_path: str,
+                 kraken_db: Optional[str], blast_db_dir: Optional[str],
+                 names_path: Optional[str] = None, threads: int = 16,
+                 allow_mixed_settings: bool = False):
         super().__init__()
+        self._allow_mixed  = allow_mixed_settings
         self._infos        = sample_infos
         self._merged_name  = merged_name
         self._out_path     = out_path
@@ -412,6 +428,7 @@ class _ScreeningMergeWorker(QThread):
                 threads=self._threads, verbose=False,
                 stage_callback=self.progress.emit,
                 output_path=out_path, overwrite=True,
+                allow_mixed_settings=self._allow_mixed,
             )
         except (ValueError, RuntimeError, OSError) as exc:
             self.error.emit(str(exc))
@@ -856,15 +873,35 @@ class MergeWizardDialog(QDialog):
             if reply != QMessageBox.Yes:
                 return
 
+        allow_mixed = False
+        if stage in (_STAGE_ALIGN, _STAGE_SCREENING):
+            conflicts = stage_merge_setting_conflicts(
+                selected, "alignment" if stage == _STAGE_ALIGN else "screening"
+            )
+            if conflicts:
+                reply = QMessageBox.question(
+                    self, "Samples were run with different settings",
+                    "These samples were run with different settings for parameters that "
+                    "change the results:\n\n" + "\n".join(f"  • {c}" for c in conflicts)
+                    + "\n\nA merge normally inherits the sources' common settings. Proceed "
+                    "anyway? Each disagreeing setting will use the default value, except "
+                    "the screening and reference database folders, which you will be "
+                    "asked to choose.",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    return
+                allow_mixed = True
+
         self._run_btn.setEnabled(False)
         self._log.clear()
         self._progress.setRange(0, 0)
         self._progress.setVisible(True)
 
         if stage == _STAGE_ALIGN:
-            self._run_align(selected, merged_name, out_path)
+            self._run_align(selected, merged_name, out_path, allow_mixed)
         elif stage == _STAGE_SCREENING:
-            self._run_screening(selected, merged_name, out_path)
+            self._run_screening(selected, merged_name, out_path, allow_mixed)
         else:
             self._run_classify(selected, merged_name, out_path)
 
@@ -880,7 +917,8 @@ class MergeWizardDialog(QDialog):
         self._worker.error.connect(self._on_error)
         self._worker.start()
 
-    def _run_align(self, infos: List[_SampleInfo], merged_name: str, out_path: str) -> None:
+    def _run_align(self, infos: List[_SampleInfo], merged_name: str, out_path: str,
+                   allow_mixed: bool = False) -> None:
         # Need nodes_path for taxonomy -- try auto-discovery from each
         # sample's own pipeline_params (recorded by the original pipeline
         # run) before falling back to a manual file picker.
@@ -905,13 +943,15 @@ class MergeWizardDialog(QDialog):
             merged_name  = merged_name,
             out_path     = out_path,
             nodes_path   = nodes_path,
+            allow_mixed_settings = allow_mixed,
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.done.connect(self._on_done)
         self._worker.error.connect(self._on_error)
         self._worker.start()
 
-    def _run_screening(self, infos: List[_SampleInfo], merged_name: str, out_path: str) -> None:
+    def _run_screening(self, infos: List[_SampleInfo], merged_name: str, out_path: str,
+                       allow_mixed: bool = False) -> None:
         # Same nodes.dmp auto-discovery as _run_align().
         nodes_path = _discover_nodes_path(infos)
         if not nodes_path:
@@ -928,10 +968,13 @@ class MergeWizardDialog(QDialog):
 
         # Unlike alignment-stage merge, sources need not share a prior
         # reference database -- screening/alignment run fresh against
-        # whichever DB is chosen here. Best-effort auto-discover from the
-        # first selected sample's own provenance, else ask.
-        kraken_db = next((i.kraken_db for i in infos if i.kraken_db), None)
-        if not kraken_db:
+        # whichever DB is chosen here. Taken from the sources when they all
+        # recorded the same one; left None when they disagree (the merge then
+        # refuses, or applies the user's mixed-settings confirmation); only
+        # asked for when none recorded one.
+        recorded_kraken = {i.kraken_db for i in infos if i.kraken_db}
+        kraken_db = next(iter(recorded_kraken)) if len(recorded_kraken) == 1 else None
+        if not recorded_kraken or (len(recorded_kraken) > 1 and allow_mixed):
             kraken_db = QFileDialog.getExistingDirectory(
                 self, "Locate the KrakenUniq/Kraken2 screening database",
             )
@@ -941,8 +984,9 @@ class MergeWizardDialog(QDialog):
                 self._progress.setVisible(False)
                 return
 
-        blast_db_dir = next((i.blast_db_dir for i in infos if i.blast_db_dir), None)
-        if not blast_db_dir:
+        recorded_blast = {i.blast_db_dir for i in infos if i.blast_db_dir}
+        blast_db_dir = next(iter(recorded_blast)) if len(recorded_blast) == 1 else None
+        if not recorded_blast or (len(recorded_blast) > 1 and allow_mixed):
             blast_db_dir = QFileDialog.getExistingDirectory(
                 self, "Locate the BLAST NT database directory",
             )
@@ -959,6 +1003,7 @@ class MergeWizardDialog(QDialog):
             nodes_path    = nodes_path,
             kraken_db     = kraken_db,
             blast_db_dir  = blast_db_dir,
+            allow_mixed_settings = allow_mixed,
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.done.connect(self._on_done)
