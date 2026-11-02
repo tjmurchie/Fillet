@@ -118,6 +118,29 @@ def test_old_payload_without_breakdown_keeps_totals_but_not_for_an_empty_selecti
     assert none is None or _layout_child(none, "__unclassified__") is None
 
 
+def test_duplicate_sample_takes_only_the_first_sources_reads(tmp_path):
+    """First occurrence wins for the whole sample: the losing source's reads
+    must not be copied alongside, or the read table would disagree with the
+    summary and the cached counts."""
+    from fillet.viewer_sqlite import merge_viewer_dbs, write_viewer_sqlite
+
+    tax = Taxonomy({"1": Taxon(taxid="1", parent="1", rank="root", name="root")}, root_taxid="1")
+    a = tmp_path / "a.fillet"
+    b = tmp_path / "b.fillet"
+    write_viewer_sqlite(a, tax, [_read(f"a{i}", "S2", "unclassified:no_candidate_hits") for i in range(2)], [])
+    write_viewer_sqlite(b, tax, [_read(f"b{i}", "S2", "unclassified:no_candidate_hits") for i in range(5)], [])
+    out = tmp_path / "m.fillet"
+    result = merge_viewer_dbs([a, b], out)
+    assert result["conflicts"] == ["S2"]
+    con = sqlite3.connect(str(out))
+    n_reads = con.execute("SELECT COUNT(*) FROM read_assignment WHERE sample_id='S2'").fetchone()[0]
+    cached = json.loads(con.execute(
+        "SELECT value FROM meta WHERE key='virtual_branch_counts'").fetchone()[0])
+    con.close()
+    assert n_reads == 2
+    assert cached["no_hits"] == 2
+
+
 def test_merged_database_keeps_per_sample_virtual_counts(db_path, tmp_path):
     from fillet.viewer_sqlite import merge_viewer_dbs
 

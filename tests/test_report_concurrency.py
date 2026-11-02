@@ -236,3 +236,26 @@ def test_a_failed_write_leaves_the_previous_file_intact(tmp_path, monkeypatch):
         report.write_read2tax(tmp_path, [_asg("S2", i) for i in range(100)])
     assert (tmp_path / "fillet_read2tax.tsv").read_bytes() == before
     assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_debris_from_a_killed_writer_is_cleaned_but_nothing_else(tmp_path):
+    import os
+    import time
+    from fillet.report import write_read2tax
+
+    stale = tmp_path / ".fillet_read2tax.tsv.ab12cd.tmp"
+    fresh = tmp_path / ".fillet_read2tax.tsv.ef34gh.tmp"
+    other_tmp = tmp_path / ".fillet_damage.csv.ij56kl.tmp"
+    unrelated = tmp_path / "notes.tmp"
+    for p in (stale, fresh, other_tmp, unrelated):
+        p.write_text("x", encoding="utf-8")
+    old = time.time() - 600
+    for p in (stale, other_tmp, unrelated):
+        os.utime(p, (old, old))
+
+    write_read2tax(tmp_path, [_asg("S1", i) for i in range(3)])
+
+    assert not stale.exists()
+    assert fresh.exists()        # may belong to a live writer
+    assert other_tmp.exists()    # another file's debris, cleaned when that file is written
+    assert unrelated.exists()

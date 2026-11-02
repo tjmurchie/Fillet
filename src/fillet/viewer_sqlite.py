@@ -2694,6 +2694,13 @@ def merge_viewer_dbs(
                 else:
                     _vbc_safe = False  # older source file, no cache to sum
 
+        # A sample already taken from an earlier source is skipped here
+        # entirely (first occurrence wins, as documented), not just for the
+        # summary/key-colliding rows -- otherwise its reads from both sources
+        # would sit side by side in read_assignment while the summary and the
+        # cached counts describe only the first.
+        active_samples = set(_registered_here)
+
         # taxon — INSERT OR IGNORE so the first DB's taxonomy wins for conflicts
         out_cur.executemany(
             "INSERT OR IGNORE INTO taxon(taxid, parent_taxid, name, rank) VALUES(?,?,?,?)",

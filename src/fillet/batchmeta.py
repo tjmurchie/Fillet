@@ -84,7 +84,7 @@ from __future__ import annotations
 import csv
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 # ---------------------------------------------------------------------------
 # Platform definitions
@@ -413,6 +413,33 @@ def load_batch_metadata(path: str | Path) -> List[Dict[str, Any]]:
 # Validation
 # ---------------------------------------------------------------------------
 
+def sample_id_folder_problem(sample_id: Any) -> Optional[str]:
+    """Why *sample_id* cannot be used as a per-sample folder/file name, or
+    None if it can. Sample IDs become RunData/<id>/, Analyses/<id>/ and
+    Libraries/<id>.fillet, so a separator would nest them, '..' or a leading
+    '.' would escape or hide them, and control characters break paths."""
+    s = "" if sample_id is None else str(sample_id)
+    if not s.strip():
+        return "it is empty"
+    if "/" in s or "\\" in s:
+        return "it contains a path separator ('/' or '\\')"
+    if s.startswith("."):
+        return "it starts with '.' (would be hidden, or '..' would leave the output folder)"
+    if any(ord(c) < 32 or ord(c) == 127 for c in s):
+        return "it contains control characters"
+    return None
+
+
+def sample_id_errors(sample_ids: List[Any], label: str = "sample ID") -> List[str]:
+    """One error string per sample ID that cannot be used as a folder name."""
+    errors = []
+    for sid in sample_ids:
+        problem = sample_id_folder_problem(sid)
+        if problem:
+            errors.append(f"{label} {sid!r} cannot be used as a folder name: {problem}")
+    return errors
+
+
 def validate_batch_metadata(samples: List[Dict[str, Any]]) -> List[str]:
     """Validate a list of sample dicts. Returns a list of error strings (empty = OK)."""
     errors: List[str] = []
@@ -420,6 +447,9 @@ def validate_batch_metadata(samples: List[Dict[str, Any]]) -> List[str]:
 
     for s in samples:
         lid = s["library_id"]
+        errors.extend(sample_id_errors([lid], "library_id"))
+        if s.get("merged_sample"):
+            errors.extend(sample_id_errors([s["merged_sample"]], "merged_sample"))
         if lid in seen_ids:
             errors.append(f"Duplicate library_id: {lid}")
         seen_ids.add(lid)

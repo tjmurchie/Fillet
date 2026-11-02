@@ -32,13 +32,15 @@ def _run_sample(outdir: Path, nodes: str, sid: str, reads, defer=False):
     from fillet.metagenome import run_metagenome_pipeline
 
     maf, fasta = _inputs(outdir.parent / "inputs", sid, reads)
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
         run_metagenome_pipeline(
             query=str(fasta), sample_id=sid, outdir=outdir, nodes_path=nodes,
             names_path=str(Path(nodes).parent / "names.dmp"), last_db_prefix="/db/nt",
             from_stage="classify", maf_path=str(maf), threads=1, verbose=False,
             defer_combined_exports=defer,
         )
+    return log.getvalue()
 
 
 def _read2tax_samples(path: Path) -> dict:
@@ -76,6 +78,43 @@ def test_deferred_runs_write_only_per_sample_files_until_the_rebuild(tmp_path):
     assert not (run / "fillet_read2tax.tsv").exists()
     rebuild_combined_exports(run)
     assert _read2tax_samples(run / "fillet_read2tax.tsv") == {"S1": 1, "S2": 1}
+
+
+def test_export_failure_does_not_lose_a_classified_sample(tmp_path, monkeypatch, capsys):
+    import errno
+
+    import fillet.report as report
+
+    def _no_space(*a, **kw):
+        raise OSError(errno.ENOSPC, "No space left on device", "fillet_read2tax.tsv")
+
+    monkeypatch.setattr(report, "write_sample_exports", _no_space)
+    nodes = _write_taxdump(tmp_path)
+    run = tmp_path / "batch"
+    log = _run_sample(run, nodes, "S1", ["a1", "a2"])
+    assert (run / "Libraries" / "S1.fillet").exists()
+    assert "could not write" in log and "fillet_read2tax.tsv" in log
+
+
+def test_plain_classify_export_failure_still_writes_the_database(tmp_path, monkeypatch, capsys):
+    import errno
+
+    import fillet.cli as cli_mod
+
+    def _no_lock(*a, **kw):
+        raise OSError(errno.ENOLCK, "No locks available", str(tmp_path / "flat" / ".fillet_exports.lock"))
+
+    monkeypatch.setattr(cli_mod, "write_read2tax", _no_lock)
+    nodes = _write_taxdump(tmp_path)
+    maf, _ = _inputs(tmp_path / "inputs", "S1", ["a1", "a2"])
+    out = tmp_path / "flat"
+    rc = cli_mod.main([
+        "classify", "--input", str(maf), "--sample-id", "S1", "--nodes", nodes,
+        "--names", str(Path(nodes).parent / "names.dmp"), "--outdir", str(out), "--prefix", "S1",
+    ])
+    assert rc == 0
+    assert (out / "S1.fillet").exists()
+    assert ".fillet_exports.lock" in capsys.readouterr().err
 
 
 def test_plain_classify_keeps_its_flat_layout(tmp_path):

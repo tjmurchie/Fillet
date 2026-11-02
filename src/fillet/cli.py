@@ -3617,22 +3617,33 @@ def cmd_classify(args: argparse.Namespace) -> int:
             ["sample_id", "taxid", "name", "plausibility_category", "weight",
              "composite_before", "composite_after", "suppressed"],
         )
-    if analyses_outdir.resolve() != outdir.resolve():
-        # Pipeline run: outdir is a run/batch folder shared by many samples
-        # (possibly classified concurrently), so this sample's exports go in
-        # its own Analyses/<sample>/ folder and the top-level run-wide files
-        # are rebuilt from those folders under a lock -- or once at the end
-        # of the batch, when the caller defers it.
-        from .report import rebuild_combined_exports, write_sample_exports
-        write_sample_exports(analyses_outdir, sample_ids, summaries, assignments, tax, lock_dir=outdir)
-        if not getattr(args, "defer_combined_exports", False):
-            rebuild_combined_exports(outdir, analyses_outdir.parent)
-    else:
-        write_metamerge_tables(outdir, summaries, sample_ids=sample_ids)
-        write_megan_wide(outdir, summaries, sample_ids=sample_ids)
-        write_holi_compat(outdir, summaries, taxonomy=tax, sample_ids=sample_ids)
-        write_read2tax(outdir, assignments, sample_ids=sample_ids)
-        write_krona_like(outdir, assignments, tax, sample_ids=sample_ids)
+    # The interop exports are secondary outputs: a file-system problem with
+    # them (no space, no lock support, permissions) is reported but must not
+    # throw away a fully classified sample before its .fillet is written.
+    try:
+        if analyses_outdir.resolve() != outdir.resolve():
+            # Pipeline run: outdir is a run/batch folder shared by many samples
+            # (possibly classified concurrently), so this sample's exports go in
+            # its own Analyses/<sample>/ folder and the top-level run-wide files
+            # are rebuilt from those folders under a lock -- or once at the end
+            # of the batch, when the caller defers it.
+            from .report import rebuild_combined_exports, write_sample_exports
+            write_sample_exports(analyses_outdir, sample_ids, summaries, assignments, tax, lock_dir=outdir)
+            if not getattr(args, "defer_combined_exports", False):
+                rebuild_combined_exports(outdir, analyses_outdir.parent)
+        else:
+            write_metamerge_tables(outdir, summaries, sample_ids=sample_ids)
+            write_megan_wide(outdir, summaries, sample_ids=sample_ids)
+            write_holi_compat(outdir, summaries, taxonomy=tax, sample_ids=sample_ids)
+            write_read2tax(outdir, assignments, sample_ids=sample_ids)
+            write_krona_like(outdir, assignments, tax, sample_ids=sample_ids)
+    except OSError as exc:
+        print(
+            f"[Fillet] Warning: could not write the MetaMerge/MEGAN/read2tax export files "
+            f"({exc.filename or outdir}): {exc}. Classification results and the .fillet "
+            f"database are unaffected; re-run to regenerate the exports.",
+            file=sys.stderr,
+        )
 
     # --simulation: grade this run's own calls against ART/gargammel ground truth
     # (opt-in, off by default -- see 'fillet score-simulation' for the standalone
@@ -4283,7 +4294,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
             return 1
 
     from .batch import run_batch_pipeline
-    run_batch_pipeline(
+    batch_result = run_batch_pipeline(
         metadata_path=args.metadata,
         outdir=args.outdir,
         # Unlike the sibling metagenome/batch-metagenome commands (which both
@@ -4391,13 +4402,21 @@ def cmd_batch(args: argparse.Namespace) -> int:
         write_output_readme(args.outdir)
     except OSError:
         pass  # purely descriptive index file -- never block a real run over it
+    # A failed replicate-group merge does not stop the batch, but the run as a
+    # whole must not look successful to a script or scheduler.
+    if (batch_result or {}).get("merged_group_errors"):
+        return 1
     return 0
 
 
 def cmd_metagenome(args: argparse.Namespace) -> int:
     """Stage-by-stage metagenomics pipeline with nice progress display."""
     from .batch import run_pipeline
-    from .batchmeta import is_two_color_platform
+    from .batchmeta import is_two_color_platform, sample_id_errors
+
+    for _err in sample_id_errors([args.sample_id], "--sample-id"):
+        print(f"Error: {_err}", file=sys.stderr)
+        return 1
 
     # Validate input: need exactly one of --query, --fastq-r1, or --bam
     # (unless --from-stage is used, in which case --query may be auto-discovered)
@@ -4871,6 +4890,12 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
 
     if not samples:
         print("Error: no samples found in sample sheet", file=sys.stderr)
+        return 1
+    from .batchmeta import sample_id_errors
+    _sid_errors = sample_id_errors([s.get("sample_id") for s in samples], "sample_id")
+    if _sid_errors:
+        for _err in _sid_errors:
+            print(f"Error: {_err}", file=sys.stderr)
         return 1
 
     groups = {}

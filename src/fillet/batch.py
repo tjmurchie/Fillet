@@ -97,6 +97,27 @@ def _rebuild_run_exports(outdir: Path, verbose: bool) -> None:
         print(f"  !  Could not rebuild run-wide export files in {outdir}: {exc}", file=sys.stderr)
 
 
+def _discard_failed_group_outputs(outdir: Path, group_name: str, verbose: bool) -> None:
+    """After a replicate-group merge fails, remove what it may have left
+    half-made: the un-renamed Libraries/<group>.fillet (a successful merge
+    always renames it to .fltmerge) and the group's export sidecar, whose
+    presence would make every later rebuild fold the failed group's rows
+    into the run-wide files. Then rebuild those files without it."""
+    from .metagenome import FILLET_EXT, _DIR_ANALYSES, _DIR_LIBRARIES
+    from .report import SAMPLES_SIDECAR
+    for stale in (
+        Path(outdir) / _DIR_LIBRARIES / f"{group_name}{FILLET_EXT}",
+        Path(outdir) / _DIR_ANALYSES / group_name / SAMPLES_SIDECAR,
+    ):
+        try:
+            stale.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"  !  Could not remove {stale}: {exc}", file=sys.stderr)
+    _rebuild_run_exports(Path(outdir), verbose)
+
+
 # ---------------------------------------------------------------------------
 # Log file tee-stream — writes stdout to a file (ANSI codes stripped for file)
 # ---------------------------------------------------------------------------
@@ -1492,6 +1513,20 @@ def run_pipeline(
             _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
             raise ValueError(f"{len(errors)} metadata error(s) — fix before running batch")
 
+    # Sample and replicate-group IDs become folder/file names -- check them
+    # for every batch, not only sheet-loaded ones, before any work starts.
+    from .batchmeta import sample_id_errors
+    _id_errors = sample_id_errors([s.get("library_id") for s in samples], "library_id")
+    _id_errors += sample_id_errors(
+        sorted({s["merged_sample"] for s in samples if s.get("merged_sample")}), "merged_sample",
+    )
+    if _id_errors:
+        print("\n  Sample ID errors:", file=sys.stderr)
+        for e in _id_errors:
+            print(f"    ✗  {e}", file=sys.stderr)
+        _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
+        raise ValueError(f"{len(_id_errors)} sample ID error(s) — fix before running batch")
+
     # Per-sample stage-override validation (from_stage/maf_path/taxid_file/
     # last_db_prefix/skip_build_db) -- runs regardless of metadata_path, since
     # an ad-hoc in-memory sample (e.g. fillet metagenome) can carry these keys
@@ -2570,6 +2605,7 @@ def run_pipeline(
                 # be mistaken for a successful group merge.
                 merged_group_errors[group_name] = str(exc)
                 print(f"  !  Merged group '{group_name}' failed: {exc}", file=sys.stderr)
+                _discard_failed_group_outputs(outdir, group_name, verbose)
 
     # ── Batch-level comparison (.fltcomp) ────────────────────────────────────
     # Base filename for both comparison files below: an explicit --comparison-name
@@ -2677,6 +2713,23 @@ def run_pipeline(
             merged_sqlite=merged_sqlite,
             config_path=config,
         )
+
+    # Failed replicate-group merges: on stdout (which --log-file tees) whether
+    # or not verbose, and in batch_run_log.txt, so they cannot be missed
+    # among the mid-run stderr output.
+    if merged_group_errors:
+        lines = [f"Merged-replicate groups FAILED ({len(merged_group_errors)}):"]
+        lines += [f"  {g}: {err}" for g, err in sorted(merged_group_errors.items())]
+        print()
+        for line in lines:
+            print(f"  !  {line}")
+        print()
+        if batch_bookkeeping:
+            try:
+                with open(outdir / "batch_run_log.txt", "a", encoding="utf-8") as _rl:
+                    _rl.write("\n" + "\n".join(lines) + "\n")
+            except OSError:
+                pass
 
     # ── Restore stdout / close log file ──────────────────────────────────────
     if _log_fh is not None:

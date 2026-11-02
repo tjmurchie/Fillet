@@ -1586,8 +1586,67 @@ class TestReplicateGroupMergeRefusesMissingMaf:
         group_pipeline.assert_not_called()
         assert "G1" in result["merged_group_errors"]
         assert "lib2.last.maf" in result["merged_group_errors"]["G1"]
-        assert "Merged group 'G1' failed" in capsys.readouterr().err
+        captured = capsys.readouterr()
+        assert "Merged group 'G1' failed" in captured.err
         assert not (tmp_path / "out" / "Libraries" / "G1.fltmerge").exists()
+        # Also in the final summary on stdout (what --log-file captures) and
+        # in batch_run_log.txt, not only mid-run on stderr.
+        assert "Merged-replicate groups FAILED" in captured.out
+        assert "G1" in (tmp_path / "out" / "batch_run_log.txt").read_text(encoding="utf-8")
+
+    def test_group_failing_after_classify_leaves_no_half_made_outputs(self, tmp_path):
+        import fillet.batch as batch_mod
+
+        mafs = {}
+        for lib in ("lib1", "lib2"):
+            p = tmp_path / f"{lib}.last.maf"
+            p.write_text("a score=1\ns ref 0 4 + 10 ACGT\ns r1 0 4 + 4 ACGT\n\n", encoding="utf-8")
+            mafs[lib] = str(p)
+        out = tmp_path / "out"
+
+        def _fake_sample(sample, cfg, **kw):
+            return {"maf_path": mafs[kw["sample_id"]], "reads_assigned": 1, "taxa_with_reads": 1}
+
+        def _group_pipeline_dies_after_classify(**kw):
+            (out / "Libraries").mkdir(parents=True, exist_ok=True)
+            (out / "Libraries" / "G1.fillet").write_text("partial", encoding="utf-8")
+            (out / "Analyses" / "G1").mkdir(parents=True, exist_ok=True)
+            (out / "Analyses" / "G1" / "fillet_exports.samples").write_text("G1\n", encoding="utf-8")
+            raise RuntimeError("provenance write failed")
+
+        samples = [
+            {"library_id": "lib1", "r1_path": "r1.fastq.gz", "merged_sample": "G1"},
+            {"library_id": "lib2", "r1_path": "r2.fastq.gz", "merged_sample": "G1"},
+        ]
+        with patch.object(batch_mod, "run_sample_align_classify", side_effect=_fake_sample), \
+                patch.object(batch_mod, "run_metagenome_pipeline", side_effect=_group_pipeline_dies_after_classify):
+            result = batch_mod.run_pipeline(
+                samples, outdir=str(out), nodes_path=str(tmp_path / "nodes.dmp"),
+                use_shared_db=False, yes=True, verbose=False, merge_at_end=True,
+            )
+
+        assert "provenance write failed" in result["merged_group_errors"]["G1"]
+        assert not (out / "Libraries" / "G1.fillet").exists()
+        assert not (out / "Analyses" / "G1" / "fillet_exports.samples").exists()
+
+
+class TestCmdBatchExitCodeReflectsGroupMergeFailures:
+    def _args(self, tmp_path):
+        from fillet.cli import build_parser
+        return build_parser().parse_args([
+            "batch", "--metadata", "m.xlsx", "--outdir", str(tmp_path / "out"),
+            "--nodes", "n.dmp", "--yes",
+        ])
+
+    def test_nonzero_when_a_group_merge_failed(self, tmp_path):
+        from fillet import cli
+        with patch("fillet.batch.run_batch_pipeline", return_value={"merged_group_errors": {"G1": "x"}}):
+            assert cli.cmd_batch(self._args(tmp_path)) == 1
+
+    def test_zero_when_all_group_merges_succeeded(self, tmp_path):
+        from fillet import cli
+        with patch("fillet.batch.run_batch_pipeline", return_value={"merged_group_errors": {}}):
+            assert cli.cmd_batch(self._args(tmp_path)) == 0
 
 
 class TestBenchmarkSubStageCallbacks:

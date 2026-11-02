@@ -137,10 +137,38 @@ def exports_lock(directory: str | Path) -> Iterator[None]:
             held[key] = 0
 
 
+_STALE_TEMP_AGE_SEC = 60.0
+
+
+def _remove_stale_temp_files(path: Path) -> None:
+    import fnmatch
+    import time
+
+    pattern = f".{path.name}.*.tmp"
+    cutoff = time.time() - _STALE_TEMP_AGE_SEC
+    try:
+        entries = list(os.scandir(path.parent))
+    except OSError:
+        return
+    for entry in entries:
+        if not fnmatch.fnmatchcase(entry.name, pattern):
+            continue
+        try:
+            if entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                os.unlink(entry.path)
+        except OSError:
+            pass
+
+
 @contextlib.contextmanager
 def _atomic_text_writer(path: Path) -> Iterator:
     """Write to a temp file beside *path* and os.replace() it in only after
-    the whole file is written, so a crash never leaves a truncated export."""
+    the whole file is written, so a crash never leaves a truncated export.
+
+    Callers hold exports_lock(), so no other writer of *path* is active: a
+    temp file of this exact naming left more than a minute ago can only be
+    debris from a killed writer, and is removed. Nothing else is touched."""
+    _remove_stale_temp_files(path)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         os.chmod(tmp, 0o666 & ~_UMASK)
@@ -434,12 +462,13 @@ def write_sample_exports(
 def _per_sample_export_dirs(samples_root: Path) -> List[Tuple[Path, Set[str]]]:
     if not samples_root.is_dir():
         return []
+    # Recursive, so a per-sample folder nested deeper than one level is not
+    # silently left out of the run-wide files.
     found = []
-    for d in sorted(p for p in samples_root.iterdir() if p.is_dir()):
-        sidecar = d / SAMPLES_SIDECAR
+    for sidecar in sorted(samples_root.rglob(SAMPLES_SIDECAR)):
         if sidecar.is_file():
             ids = {line.strip() for line in sidecar.read_text(encoding="utf-8").splitlines() if line.strip()}
-            found.append((d, ids))
+            found.append((sidecar.parent, ids))
     return found
 
 

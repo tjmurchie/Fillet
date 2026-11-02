@@ -770,6 +770,10 @@ def run_metagenome_pipeline(
         sources) that are appended to the NT extraction before running lastdb.
         Useful for local/regional taxa not well-represented in NT.
     """
+    from .batchmeta import sample_id_errors
+    _sid_errors = sample_id_errors([sample_id])
+    if _sid_errors:
+        raise ValueError(_sid_errors[0])
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     _dirs = _SampleDirs(outdir, sample_id)
@@ -3129,6 +3133,11 @@ def run_batch_metagenome_pipeline(
 
     The shared DBs are written to ``shared_db_outdir/<group_id>/``.
     """
+    # Sample IDs become folder names; reject unusable ones before any work.
+    from .batchmeta import sample_id_errors
+    _sid_errors = sample_id_errors([s.get("sample_id") for s in samples])
+    if _sid_errors:
+        raise ValueError("; ".join(_sid_errors))
     shared_db_outdir = Path(shared_db_outdir)
     shared_db_outdir.mkdir(parents=True, exist_ok=True)
 
