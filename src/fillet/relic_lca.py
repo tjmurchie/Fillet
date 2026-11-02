@@ -543,7 +543,11 @@ class TaxonSummary:
     # weights were renormalised to compensate -- flags that this row's v2 score
     # rests on fewer independent signals than a fully-measured row.
     composite_partial: bool = False
-    # aDNA damage summary
+    # aDNA damage summary. mean_damage_score is the mean of per-read
+    # compute_read_damage scores, which count a terminus with no reference C/G as
+    # a 0.0 rate (see compute_read_damage): it runs ~0.7x the pooled terminal rate
+    # (terminus_ct_5p/ga_3p) on real data and the shortfall is GC-dependent, so
+    # values are not comparable across taxa of different GC content.
     mean_damage_score: float = 0.0
     max_damage_score: float = 0.0
     # Terminus-specific deamination rates, pooled across every read reaching
@@ -1180,6 +1184,14 @@ def compute_read_damage(
     strand: 'plus' or 'minus' — BLAST already reverse-complements minus-strand
             query sequences, so the 5'/3' orientation is preserved in both cases
     n_term: Number of terminal positions to examine (default 5)
+
+    Known downward bias (left in place on purpose): a terminus with no reference
+    C (5') or G (3') in its window scores 0.0 rather than "unmeasured", and
+    combined_score averages both termini regardless. The bias is the probability
+    of an unmeasurable terminus, so it depends on GC content (about -44% at GC 0.30,
+    -14% at GC 0.65 in synthetic tests) and averages ~0.7x the pooled terminal rate
+    on real data. Correcting it was measured to lift several near-threshold FP
+    taxa over the v1 composite gate, since mean_damage_score feeds that gate.
     """
     if not qseq or not sseq or len(qseq) != len(sseq):
         return 0.0, 0.0, 0.0
@@ -1880,6 +1892,11 @@ class RelicLCAClassifier:
         self._damage_n_term             = int(d.get("n_terminal_bases", 5))
         # Damage-aware scoring: "auto", "ancient", or "modern".
         self._damage_mode               = str(d.get("damage_mode", "auto"))
+        # Compared against the sample's mean per-read damage_score. On LAST aligned-
+        # only damage that mean spans ~0.0015 (undamaged simulations) to ~0.015-0.045
+        # (damaged), so 0.05 sits above the measured range and "auto" behaves as
+        # "modern" on such data; ~0.005 is the cut that separates them (see
+        # default_config.toml). Re-derive it if damage recovery is enabled.
         self._ancient_damage_threshold  = float(d.get("ancient_damage_threshold", 0.05))
         # Bounded pre-pass antiquity probe (RELIC-LCA holistic-fix, Cluster 3): under
         # "auto" damage_mode, classify the first antiquity_probe_reads reads to decide
@@ -4516,9 +4533,12 @@ class RelicLCAClassifier:
         # of this fix that WAS gated that way: gargammel's batch output is not
         # randomly ordered -- reads from a low-damage source can dominate the FIRST
         # antiquity_probe_reads (50,000) entries while damage is concentrated later in
-        # the stream, so the bounded probe's own mean (1.8% in that real case) stayed
-        # under ancient_damage_threshold even though the WHOLE sample's mean (33.2%)
-        # was well above it. Pre-Cluster-3 code never had this failure mode, because it
+        # the stream, so the bounded probe's own mean can sit below the WHOLE sample's
+        # mean (stored garg_up_damage output: first 50k reads 0.0255 vs whole run
+        # 0.0366 -- both below the 0.05 default threshold with aligned-only damage, so
+        # on that data the outcome happens not to differ; an earlier "33.2% whole-
+        # sample mean" figure is not reproducible from the stored output).
+        # Pre-Cluster-3 code never had this failure mode, because it
         # always computed the mean over the ENTIRE first pass, never a prefix. Without
         # this safety net, the probe's own narrower view could make a sample LESS
         # damage-aware than pre-Cluster-3 code, not just "not more" -- a real
@@ -4930,8 +4950,12 @@ def _composite_authenticity(
     per_ref_ses_ok = clamp(1.0 / max(row.max_per_ref_ses, 1.0))
 
     # Damage weight scaling: freed weight (1 − damage_weight) × 0.15 shifts to breadth.
-    # damage raised 0.07→0.15 (strong TP discriminant, AUROC=0.60); freed weight
-    # shifts to breadth which is the top discriminant.
+    # The damage term's 0.15 budget is mostly unrealised: dmg_ok is the raw
+    # mean_damage_score (~0.03-0.05 on real LAST data), so the term adds a near-
+    # constant +0.004 to +0.007 (~2-3% of its budget) and works as an offset, not a
+    # discriminant (species-level AUROC ~0.60 among candidates reaching the gate).
+    # Left raw on purpose: rescaling it to use its full weight was measured to admit
+    # 59-242 extra species FPs over 4 validation regions for +13-27 TPs.
     _dmg_w = clamp(damage_weight)
     # UDG down-weight -- same "damage signal structurally unreliable" rationale as the
     # fungi/eukaryota short-reference case above, reusing the identical mechanism.
@@ -4946,9 +4970,10 @@ def _composite_authenticity(
     _breadth_w = 0.29 + 0.15 * (1.0 - _dmg_w)
 
     # Weighted sum. This weighting separates TP/FP taxa with AUROC 0.71 (vs. 0.54
-    # for a uniform baseline); breadth + reads + damage are the top discriminants,
-    # while posterior and SES are inversely correlated (FPs often have high
-    # posterior/low SES from single-locus stacking).
+    # for a uniform baseline); breadth + reads are the top discriminants (damage
+    # contributes only the near-constant offset described above), while posterior
+    # and SES are inversely correlated (FPs often have high posterior/low SES from
+    # single-locus stacking).
     return clamp(
         0.04 * post_ok
         + 0.03 * windows_ok
@@ -5679,6 +5704,23 @@ def summarize_assignments(
     _taxids_by_sample: Dict[str, List[str]] = {}
     for (_s, _t) in rows:
         _taxids_by_sample.setdefault(_s, []).append(_t)
+
+    def _pooled_confident(skey: Tuple[str, str], alpha: float) -> Tuple[bool, bool]:
+        # A terminus counts as confidently damaged only with at least
+        # _MIN_DAMAGE_PEAK_EVIDENCE observations (the same floor max_damage_score
+        # uses) AND an exact binomial excess over the node's own interior background
+        # at *alpha*. Without the floor a single 1/1 C->T observation is a "100%" peak.
+        cd, gd = cum_ct_denom.get(skey, 0), cum_ga_denom.get(skey, 0)
+        okc = cd >= _MIN_DAMAGE_PEAK_EVIDENCE and _exact_damage_pvalue(
+            cum_ct_count.get(skey, 0), cd,
+            _shrunk_background_rate(cum_ct_interior_count.get(skey, 0), cum_ct_interior_denom.get(skey, 0)),
+        ) < alpha
+        okg = gd >= _MIN_DAMAGE_PEAK_EVIDENCE and _exact_damage_pvalue(
+            cum_ga_count.get(skey, 0), gd,
+            _shrunk_background_rate(cum_ga_interior_count.get(skey, 0), cum_ga_interior_denom.get(skey, 0)),
+        ) < alpha
+        return okc, okg
+
     for _sample, _taxids in _taxids_by_sample.items():
         for _tid in taxonomy.sort_deepest_first(_taxids):
             _key = (_sample, _tid)
@@ -5693,18 +5735,7 @@ def summarize_assignments(
 
             _ct_d = cum_ct_denom.get(_key, 0)
             _ga_d = cum_ga_denom.get(_key, 0)
-            _ct_p0 = _shrunk_background_rate(
-                cum_ct_interior_count.get(_key, 0), cum_ct_interior_denom.get(_key, 0)
-            )
-            _ga_p0 = _shrunk_background_rate(
-                cum_ga_interior_count.get(_key, 0), cum_ga_interior_denom.get(_key, 0)
-            )
-            _ct_confident = _ct_d > 0 and _exact_damage_pvalue(
-                cum_ct_count.get(_key, 0), _ct_d, _ct_p0
-            ) < _alpha
-            _ga_confident = _ga_d > 0 and _exact_damage_pvalue(
-                cum_ga_count.get(_key, 0), _ga_d, _ga_p0
-            ) < _alpha
+            _ct_confident, _ga_confident = _pooled_confident(_key, _alpha)
 
             # best: (combined, ct_rate, ga_rate, source_taxid, source_name) or None.
             best: Optional[Tuple[float, float, float, str, str]] = None
@@ -5725,10 +5756,18 @@ def summarize_assignments(
                 _crow = rows.get((_sample, _c))
                 if _crow is None or not _crow.damage_peak_source_taxid:
                     continue
-                _child_combined = (_crow.max_terminus_ct_5p + _crow.max_terminus_ga_3p) / 2.0
+                # A child's peak passed the CHILD's Sidak alpha; this node's own breadth
+                # (d2) sets its own, usually stricter, alpha, so the source must be
+                # re-tested at THIS node's alpha before the peak is inherited.
+                _rc, _rg = _pooled_confident((_sample, _crow.damage_peak_source_taxid), _alpha)
+                _cct = _crow.max_terminus_ct_5p if _rc else 0.0
+                _cga = _crow.max_terminus_ga_3p if _rg else 0.0
+                if _cct == 0.0 and _cga == 0.0:
+                    continue
+                _child_combined = (_cct + _cga) / 2.0
                 if best is None or _child_combined > best[0]:
                     best = (
-                        _child_combined, _crow.max_terminus_ct_5p, _crow.max_terminus_ga_3p,
+                        _child_combined, _cct, _cga,
                         _crow.damage_peak_source_taxid, _crow.damage_peak_source_name,
                     )
             if best is not None:

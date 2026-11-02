@@ -284,6 +284,13 @@ n_terminal_bases = 5
 damage_mode = "auto"
 # Mean damage score threshold for auto-detection. Samples whose mean_damage_score
 # exceeds this value (across classified reads) are treated as ancient.
+# Measured range of that mean with LAST aligned-only damage (damage.recovery off;
+# 16 simulated libraries): ~0.0015-0.0018 undamaged, ~0.015-0.045 damaged. 0.05 is
+# therefore above the whole range, so "auto" never selects ancient on such data and
+# effectively means "modern". If auto should separate damaged from undamaged
+# libraries, ~0.005 is the cut the data supports (switching the damage-aware
+# branches on was measured to be FP-neutral, about -0.1% exact-rank calls). Re-derive
+# the cut if damage.recovery is enabled (scale rises ~1.7-1.9x).
 ancient_damage_threshold = 0.05
 # Bounded pre-pass antiquity probe (RELIC-LCA holistic-fix, Cluster 3): under
 # damage_mode="auto", the first antiquity_probe_reads reads are classified and used

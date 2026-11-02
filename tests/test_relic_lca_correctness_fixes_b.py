@@ -543,3 +543,77 @@ class TestBayesEmReadIdCollision:
         collided = _bayes_em_run(_background() + pair("dup", "dup"))
         unique = _bayes_em_run(_background() + pair("dup_a", "dup_b"))
         assert [_key_fields(a) for a in collided] == [_key_fields(a) for a in unique]
+
+
+# ---------------------------------------------------------------------------
+# Attributed damage peak: evidence floor + re-test at the inheriting node's alpha
+# ---------------------------------------------------------------------------
+
+def _peak_taxonomy():
+    return Taxonomy({
+        "1": Taxon("1", "1", "no rank", "root"),
+        "2": Taxon("2", "1", "family", "Famidae"),
+        "3": Taxon("3", "2", "genus", "Damagus"),
+        "4": Taxon("4", "3", "species", "Damagus antiquus"),
+        "5": Taxon("5", "2", "genus", "Cleanus"),
+        "6": Taxon("6", "5", "species", "Cleanus modernus"),
+    })
+
+
+def _dmg_read(rid, taxid, name, ct_count, ct_denom, sstart):
+    return ReadAssignment(
+        rid, "s1", taxid, name, "species", 0.9, 0.1, "assigned", "", 2, 2,
+        taxid, name, 200.0, 99.0, 1.0,
+        best_subject_id=f"ACC{taxid}", best_sstart=sstart, best_send=sstart + 49, best_slen=50000,
+        damage_ct_5p=ct_count / ct_denom if ct_denom else 0.0, damage_ga_3p=0.0,
+        damage_score=0.0, damage_computable=True,
+        damage_ct_denom=ct_denom, damage_ga_denom=0,
+        damage_ct_count=ct_count, damage_ga_count=0,
+    )
+
+
+def _peak_rows(reads):
+    from fillet.config import load_config
+
+    cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
+    return {r.taxid: r for r in summarize_assignments(_peak_taxonomy(), reads, config=cfg)}
+
+
+class TestDamagePeakEvidenceFloorAndRetest:
+    def test_thin_terminus_is_not_a_saturated_peak(self):
+        # 2/2 C->T clears alpha (p=0.0004 vs background 0.02) but is only two
+        # observations: below the evidence floor, so no 1.0 peak anywhere.
+        rows = _peak_rows([_dmg_read("t1", "4", "Damagus antiquus", 1, 1, 100),
+                           _dmg_read("t2", "4", "Damagus antiquus", 1, 1, 900)])
+        for taxid in ("4", "3", "2"):
+            assert rows[taxid].max_terminus_ct_5p == 0.0, taxid
+            assert rows[taxid].damage_peak_source_taxid == "", taxid
+
+    def _marginal_plus_sibling(self, damaged_count):
+        # Species 4: 4 reads, 20 C->T observations, `damaged_count` damaged.
+        # Species 6 (sibling genus): 4 undamaged reads, so family 2 has two
+        # equal children (d2 ~ 2, Sidak alpha ~ 0.005) while genus 3 has one.
+        reads = []
+        for i in range(4):
+            reads.append(_dmg_read(f"d{i}", "4", "Damagus antiquus",
+                                   (damaged_count // 4) + (1 if i < damaged_count % 4 else 0),
+                                   5, 100 + 600 * i))
+            reads.append(_dmg_read(f"c{i}", "6", "Cleanus modernus", 0, 0, 100 + 600 * i))
+        return _peak_rows(reads)
+
+    def test_child_peak_not_inherited_where_it_fails_parent_alpha(self):
+        # 3/20 vs background 0.02: p ~ 0.0071 -- passes alpha 0.01 at the species
+        # and its single-child genus, fails the family's ~0.005.
+        rows = self._marginal_plus_sibling(3)
+        assert rows["2"].damage_breadth_d2 > 1.5
+        assert rows["4"].max_terminus_ct_5p == pytest.approx(0.15)
+        assert rows["3"].max_terminus_ct_5p == pytest.approx(0.15)
+        assert rows["2"].max_terminus_ct_5p == 0.0
+        assert rows["2"].damage_peak_source_taxid == ""
+
+    def test_strong_peak_still_propagates(self):
+        rows = self._marginal_plus_sibling(16)
+        for taxid in ("4", "3", "2"):
+            assert rows[taxid].max_terminus_ct_5p == pytest.approx(0.8), taxid
+            assert rows[taxid].damage_peak_source_taxid != "", taxid
