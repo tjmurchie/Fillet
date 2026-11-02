@@ -2430,9 +2430,29 @@ def merge_viewer_dbs(
     Args:
         zip_container: If True, write the merged output as a zip .fillet container.
 
+    Raises ValueError, before anything is deleted, if *output_path* is one of
+    the inputs (same file by path, symlink or hardlink).
+
     Returns a dict: ``{"samples": [...], "conflicts": [...], "n_sources": N}``
     """
     output_path = Path(output_path)
+    # The existing output is unlinked before any input is read, so an output
+    # that is also an input would be destroyed. Every caller (CLI, GUI save,
+    # batch) relies on this check living here rather than in each of them.
+    _out_resolved = output_path.resolve()
+    for p in input_paths:
+        p = Path(p)
+        same = p.resolve() == _out_resolved
+        if not same and output_path.exists() and p.exists():
+            try:
+                same = os.path.samefile(p, output_path)
+            except OSError:
+                same = False
+        if same:
+            raise ValueError(
+                f"The merge output {output_path} is the same file as input {p}; writing it "
+                f"would destroy that input. Choose a different output path."
+            )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
         output_path.unlink()

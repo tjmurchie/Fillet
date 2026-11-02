@@ -820,6 +820,56 @@ class TestMergeDialogNoDatabaseGuard:
             win.deleteLater()
 
 
+class TestSaveMergedDbNeverOverwritesASource:
+    """Saving the combined view over one of the databases it was built from
+    used to delete that source before reading it (data loss, reported as a
+    success). It must show an error and leave the source intact."""
+
+    def test_saving_over_a_source_shows_an_error_and_keeps_the_source(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from fillet.gui.main_window import FilletMainWindow
+        from fillet.relic_lca import ReadAssignment
+        from fillet.taxonomy import Taxon, Taxonomy
+        from fillet.viewer_sqlite import write_viewer_sqlite
+
+        tax = Taxonomy({"1": Taxon(taxid="1", parent="1", rank="root", name="root")}, root_taxid="1")
+        paths = []
+        for sid in ("S_A", "S_B"):
+            a = ReadAssignment(
+                read_id="r1", sample_id=sid, assigned_taxid="1", assigned_name="root",
+                assigned_rank="root", posterior=0.5, entropy=0.0, status="assigned", reason="",
+                n_hits_raw=1, n_hits_used=1, best_hit_taxid="1", best_hit_name="root",
+                best_bitscore=10.0, best_pident=90.0, best_qcov=0.5,
+            )
+            p = tmp_path / f"{sid}.fillet"
+            write_viewer_sqlite(p, tax, [a], [])
+            paths.append(str(p))
+        before = Path(paths[0]).read_bytes()
+
+        win = FilletMainWindow()
+        try:
+            win._db = MagicMock()
+            win._merged_sources = list(paths)
+            monkeypatch.setattr(
+                "fillet.gui.main_window.QFileDialog.getSaveFileName",
+                lambda *a, **k: (paths[0], ""),
+            )
+            errors, infos = [], []
+            monkeypatch.setattr("fillet.gui.main_window.QMessageBox.critical", lambda *a, **k: errors.append(a))
+            monkeypatch.setattr("fillet.gui.main_window.QMessageBox.information", lambda *a, **k: infos.append(a))
+
+            win.save_merged_db()
+
+            assert errors and "same file" in errors[0][-1]
+            assert not infos
+            assert Path(paths[0]).read_bytes() == before
+        finally:
+            win._db = None
+            win.close()
+            win.deleteLater()
+
+
 class TestReclassifySubtreeDialogDisabled:
     """2026-07-10 audit finding (project_experimental_or_dormant_features.md
     item 4): ReclassifySubtreeDialog has never worked -- it never uses the

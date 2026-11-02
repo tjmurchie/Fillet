@@ -1656,6 +1656,32 @@ class TestViewerSqliteCoverageGaps:
         assert "meta" in tables
         con.close()
 
+    @pytest.mark.parametrize("spelling", ["same", "dot", "symlink", "hardlink"])
+    def test_merge_viewer_dbs_refuses_an_output_that_is_an_input(self, tmp_path, spelling):
+        """The output is unlinked before any input is read, so an output that
+        is also an input must be refused before anything is deleted."""
+        import os
+        from fillet.viewer_sqlite import write_viewer_sqlite, merge_viewer_dbs
+        tax = _mini_tax()
+        db1 = tmp_path / "a.sqlite"
+        db2 = tmp_path / "b.sqlite"
+        write_viewer_sqlite(db1, tax, [_mini_assignment(sample_id="sA")], [_mini_summary(sample_id="sA")])
+        write_viewer_sqlite(db2, tax, [_mini_assignment(sample_id="sB")], [_mini_summary(sample_id="sB")])
+        before = db1.read_bytes()
+        if spelling == "same":
+            out = db1
+        elif spelling == "dot":
+            out = f"{tmp_path}/./a.sqlite"
+        elif spelling == "symlink":
+            out = tmp_path / "link.sqlite"
+            out.symlink_to(db1)
+        else:
+            out = tmp_path / "hard.sqlite"
+            os.link(db1, out)
+        with pytest.raises(ValueError, match="same file as input"):
+            merge_viewer_dbs([db1, db2], out)
+        assert db1.read_bytes() == before
+
     def test_merge_viewer_dbs_select_samples(self, tmp_path):
         """Line 613: select_samples filters which samples are included."""
         from fillet.viewer_sqlite import write_viewer_sqlite, merge_viewer_dbs, ViewerDB
