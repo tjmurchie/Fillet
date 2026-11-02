@@ -4725,6 +4725,14 @@ def cmd_workflow(args: argparse.Namespace) -> int:
         em_iterations=getattr(args, "em_iterations", 1),
         uniqueness_index=getattr(args, "uniqueness_index", None),
         no_uniweight=getattr(args, "no_uniweight", False),
+        # Mode profile, LCA toggles and DB locations must reach cmd_classify
+        # exactly as they would via `fillet classify`; last_db_prefix/
+        # blast_db_dir also drive UniqWeight and barcode/locus auto-discovery.
+        mode=getattr(args, "mode", "auto"),
+        suppress_unclassified_nodes=getattr(args, "suppress_unclassified_nodes", False),
+        cross_clade_graduated_off=getattr(args, "cross_clade_graduated_off", False),
+        last_db_prefix=getattr(args, "last_db_prefix", None),
+        blast_db_dir=getattr(args, "blast_db_dir", None),
     )
     # transfer quick LCA override attributes
     for _flag, _section, key, _caster in QUICK_LCA_FLAGS:
@@ -4988,6 +4996,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         benchmark=getattr(args, "benchmark", False),
         benchmark_output=getattr(args, "benchmark_output", None),
         skip_db_healthcheck=bool(getattr(args, "skip_db_healthcheck", False)),
+        mode=getattr(args, "mode", "auto"),
     )
     # Each sample sheet row can point at its own outdir (shared_db_outdir is
     # only the group DB location) -- write one README per distinct outdir

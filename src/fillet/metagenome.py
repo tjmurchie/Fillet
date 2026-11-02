@@ -3110,6 +3110,7 @@ def run_batch_metagenome_pipeline(
     benchmark: bool = False,
     benchmark_output: Optional[str | Path] = None,
     skip_db_healthcheck: bool = False,
+    mode: str = "auto",
 ) -> None:
     """Run the metagenomics pipeline for multiple samples sharing one LAST DB per group.
 
@@ -3207,8 +3208,8 @@ def run_batch_metagenome_pipeline(
     # ~55-70-kwarg run_metagenome_pipeline(...) calls (Phase 2's first-sample
     # build-db, Phase 3's per-remaining-sample align). Screening-only fields
     # (kraken_db, screener, min_kraken_reads, min_kraken_unique_kmers,
-    # max_kraken_dup_rate, preprocess_tool, min_length, dedup, adapter_check,
-    # mode) are deliberately left at the dataclass's own defaults -- this
+    # max_kraken_dup_rate, preprocess_tool, min_length, dedup, adapter_check)
+    # are deliberately left at the dataclass's own defaults -- this
     # function has no CLI-level control over them at all (absent from its
     # own signature above), and neither of its 2 call sites passes them
     # either (screening's already done by Phase 1's own direct
@@ -3277,6 +3278,7 @@ def run_batch_metagenome_pipeline(
         keep_chunk_mafs=keep_chunk_mafs,
         min_ref_length=min_ref_length,
         skip_db_healthcheck=skip_db_healthcheck,
+        mode=mode,
         # Samples may share an outdir and run concurrently: each writes its
         # own per-sample exports, and the shared run-wide files are rebuilt
         # once per outdir after Phase 3 (see the end of this function).
