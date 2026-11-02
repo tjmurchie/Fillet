@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
-from typing import Any, Dict, Generator, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Generator, Iterable, List, Optional, Sequence, Tuple, get_args, get_origin, get_type_hints
 import sys
 import time
 
@@ -984,7 +984,7 @@ Example:
             "organelles-prokaryotes-no-plant-mito: identical to organelles-prokaryotes except "
             "plant mitochondrial references are excluded (plant chloroplast references "
             "are unaffected; other kingdoms are unaffected). NOT RECOMMENDED -- validated "
-            "2026-09-17 to measurably INCREASE false positives in plant taxa (+22.6% "
+            "2026-09-17 to measurably INCREASE false positives in plant taxa (+22.6%% "
             "aggregate FP), even in samples with no true plant-mitochondrial reads at all, "
             "because plant mitochondrial genomes commonly carry chloroplast-derived "
             "'promiscuous DNA' that lets a genuine chloroplast read also hit a related "
@@ -3565,29 +3565,55 @@ def _read_tsv(path: str) -> List[Dict[str, str]]:
         return list(csv.DictReader(fh, delimiter="\t"))
 
 
+def _coerce_tsv_value(raw: object, hint: object) -> object:
+    """Coerce one raw TSV string to the type declared by *hint* (a resolved
+    typing hint from get_type_hints(), e.g. bool/int/float/str/Optional[int]).
+
+    Used by _coerce_row_for_dataclass() below -- see its docstring for why
+    this is type-driven rather than a hand-maintained allowlist of which
+    fields to coerce.
+    """
+    origin = get_origin(hint)
+    if origin is not None:  # Optional[X] == Union[X, None]
+        args = [a for a in get_args(hint) if a is not type(None)]
+        if raw in ("", None, "None") and type(None) in get_args(hint):
+            return None
+        return _coerce_tsv_value(raw, args[0]) if args else raw
+    if hint is bool:
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in {"true", "1", "yes"}
+    if hint is int:
+        return int(float(raw)) if raw not in ("", None) else 0
+    if hint is float:
+        return float(raw) if raw not in ("", None) else 0.0
+    return raw if raw is not None else ""  # str (or anything else): pass through
+
+
+def _coerce_row_for_dataclass(cls: type, r: Dict[str, str]) -> Dict[str, object]:
+    """Coerce every field in TSV row *r* to the real type *cls* (a
+    @dataclass) declares for it.
+
+    2026-10 audit finding: the previous implementation coerced only a
+    hand-picked allowlist of fields, leaving every OTHER field -- including
+    every bool field -- as a raw TSV string. Python's bool("False") == True,
+    so every implausibility/suspicion flag `fillet view`/`fillet deconvolve`
+    displayed read as True regardless of its real value, and numeric
+    comparisons/sorts on the 50+ un-coerced float/int fields crashed or
+    silently compared lexicographically ("10" < "9" as strings). Driving
+    coercion from the dataclass's own declared types instead means this
+    cannot drift out of sync again if fields are added/renamed.
+    """
+    hints = get_type_hints(cls)
+    return {name: _coerce_tsv_value(r.get(name, ""), hint) for name, hint in hints.items()}
+
+
 def _coerce_assignment_row(r: Dict[str, str]) -> ReadAssignment:
-    fields = ReadAssignment.__dataclass_fields__
-    out = {k: r.get(k, "") for k in fields}
-    for k in ["posterior", "entropy", "best_bitscore", "best_pident", "second_path_posterior",
-              "damage_ct_5p", "damage_ga_3p", "damage_score"]:
-        out[k] = float(out.get(k) or 0)
-    for k in ["n_hits_raw", "n_hits_used", "best_aln_len", "em_refined"]:
-        out[k] = int(float(out.get(k) or 0))
-    for k in ["best_qcov"]:
-        out[k] = None if out.get(k) in {"", "None", None} else float(out.get(k))
-    for k in ["read_len", "best_qstart", "best_qend", "best_sstart", "best_send", "best_slen"]:
-        out[k] = None if out.get(k) in {"", "None", None} else int(float(out.get(k)))
-    return ReadAssignment(**out)
+    return ReadAssignment(**_coerce_row_for_dataclass(ReadAssignment, r))
 
 
 def _coerce_summary_row(r: Dict[str, str]) -> TaxonSummary:
-    fields = TaxonSummary.__dataclass_fields__
-    out = {k: r.get(k, "") for k in fields}
-    for k in ["direct_hard_reads", "cumulative_hard_reads", "conflicted_reads", "evidence_reads", "unique_references", "max_stack_depth", "min_frag_len", "max_frag_len"]:
-        out[k] = int(float(out.get(k) or 0))
-    for k in ["direct_weighted_reads", "cumulative_weighted_reads", "mean_posterior", "negative_weighted_reads", "blank_fraction", "best_reference_breadth", "mean_reference_breadth", "top_locus_fraction", "mean_damage_score", "max_damage_score", "top_child_fraction", "median_frag_len", "frac_reads_24_30bp"]:
-        out[k] = float(out.get(k) or 0)
-    return TaxonSummary(**out)
+    return TaxonSummary(**_coerce_row_for_dataclass(TaxonSummary, r))
 
 
 def cmd_view(args: argparse.Namespace) -> int:
@@ -4015,6 +4041,13 @@ def cmd_batch(args: argparse.Namespace) -> int:
     run_batch_pipeline(
         metadata_path=args.metadata,
         outdir=args.outdir,
+        # Unlike the sibling metagenome/batch-metagenome commands (which both
+        # forward this), cmd_batch never passed its own -y/--yes through to
+        # the pipeline -- so a non-interactive "fillet batch -y" run (e.g.
+        # inside a screen session, this project's own standing convention)
+        # could still block indefinitely at an un-timed interactive
+        # per-library memory-preflight prompt deeper in the pipeline.
+        yes=getattr(args, "yes", False),
         lca_overrides={
             **{key: getattr(args, key, None) for _f, _s, key, _c in QUICK_LCA_FLAGS},
             "suppress_unclassified_nodes": getattr(args, "suppress_unclassified_nodes", False),
@@ -4152,6 +4185,32 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
             "here would be silently ignored (no anchor-pull would run), so this is "
             "a hard error instead. Use 'fillet batch' if you need anchor-pull -- "
             "'fillet batch-metagenome' does not support it either.",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Same root cause and same fix pattern as the --anchor-pull guard just
+    # above: --organelle-cap/--organelle-diversity-n/--barcode-per-locus-cap
+    # are only consumed inside _build_shared_db()'s `if use_shared_db:`
+    # branch in batch.py -- `fillet metagenome` always calls run_pipeline()
+    # with use_shared_db=False, so these would otherwise be silently ignored
+    # rather than doing what their help text promises.
+    _shared_db_only_flags = [
+        ("--organelle-cap", "organelle_cap_override"),
+        ("--organelle-diversity-n", "organelle_diversity_n_override"),
+        ("--barcode-per-locus-cap", "barcode_per_locus_cap_override"),
+    ]
+    _passed_shared_db_only = [
+        flag for flag, dest in _shared_db_only_flags
+        if getattr(args, dest, None) is not None
+    ]
+    if _passed_shared_db_only:
+        print(
+            f"Error: {', '.join(_passed_shared_db_only)} {'is' if len(_passed_shared_db_only) == 1 else 'are'} "
+            f"not supported by 'fillet metagenome' -- {'it' if len(_passed_shared_db_only) == 1 else 'they'} only "
+            f"work on the shared-DB build path used by 'fillet batch'. Passing "
+            f"{'it' if len(_passed_shared_db_only) == 1 else 'them'} here would be silently ignored, so this is "
+            f"a hard error instead. Use 'fillet batch' if you need this.",
             file=sys.stderr,
         )
         return 1

@@ -420,6 +420,30 @@ class TestMetagenomeTaxonomyTsvHelpTextNotAFalseAlternative:
         assert self._action("nodes").required is True
 
 
+class TestHelpTextDoesNotLeakInternalsViaUnescapedPercent:
+    """2026-10 audit finding: `metagenome --help`'s --ref-mode text contained a
+    literal, unescaped `%` (in "+22.6% aggregate FP"). argparse's HelpFormatter
+    applies %-style substitution to help strings, and a `%` not followed by a
+    valid format spec doesn't raise -- it silently leaks ~2KB of the action's
+    own internals (option_strings/dest/default/choices/etc., via `ascii(vars(
+    action))`) into the rendered --help output instead of the intended prose,
+    truncating the real explanation mid-sentence."""
+
+    def test_metagenome_help_does_not_leak_action_internals(self):
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        help_text = subparsers["metagenome"].format_help()
+        assert "option_strings" not in help_text
+        assert "'dest':" not in help_text
+        assert "aggregate FP" in help_text  # the real prose must still render
+
+    def test_no_subcommand_help_leaks_action_internals(self):
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        for name, sub in subparsers.items():
+            help_text = sub.format_help()
+            assert "option_strings" not in help_text, f"{name} --help leaks action internals"
+            assert "'dest':" not in help_text, f"{name} --help leaks action internals"
+
+
 class TestBatchAndMetagenomeFlagsAllHaveHelpText:
     """2026-10 audit finding (chunk 36-38): 25 `fillet batch` flags and 15
     `fillet metagenome` flags were defined via bare add_argument() calls with
@@ -1014,6 +1038,66 @@ class TestAnchorPullFlags:
             cli_module.cmd_metagenome(args)
         assert mock_run.call_count == 1
         assert mock_run.call_args.kwargs["anchor_pull"] is False
+
+    def test_metagenome_organelle_cap_is_a_hard_error_not_a_silent_no_op(self):
+        """2026-10 audit finding: --organelle-cap/--organelle-diversity-n/
+        --barcode-per-locus-cap are only consumed inside _build_shared_db()'s
+        `if use_shared_db:` branch (batch.py) -- same root cause as the
+        --anchor-pull guard above. 'fillet metagenome' always calls
+        run_pipeline() with use_shared_db=False, so these were silently
+        ignored rather than doing what their help text promises. Now a hard
+        error, matching the --anchor-pull precedent."""
+        from unittest.mock import patch
+
+        args = _parse([
+            "metagenome", "--query", "q.fa", "--sample-id", "s1", "--outdir", "/out",
+            "--nodes", "n.dmp", "--organelle-cap", "30", "--yes",
+        ])
+        with patch("fillet.batch.run_pipeline") as mock_run:
+            from fillet import cli as cli_module
+            rc = cli_module.cmd_metagenome(args)
+        assert rc == 1
+        assert mock_run.call_count == 0
+
+    def test_metagenome_organelle_diversity_n_is_also_a_hard_error(self):
+        from unittest.mock import patch
+
+        args = _parse([
+            "metagenome", "--query", "q.fa", "--sample-id", "s1", "--outdir", "/out",
+            "--nodes", "n.dmp", "--organelle-diversity-n", "12", "--yes",
+        ])
+        with patch("fillet.batch.run_pipeline") as mock_run:
+            from fillet import cli as cli_module
+            rc = cli_module.cmd_metagenome(args)
+        assert rc == 1
+        assert mock_run.call_count == 0
+
+    def test_metagenome_barcode_per_locus_cap_is_also_a_hard_error(self):
+        from unittest.mock import patch
+
+        args = _parse([
+            "metagenome", "--query", "q.fa", "--sample-id", "s1", "--outdir", "/out",
+            "--nodes", "n.dmp", "--barcode-per-locus-cap", "4", "--yes",
+        ])
+        with patch("fillet.batch.run_pipeline") as mock_run:
+            from fillet import cli as cli_module
+            rc = cli_module.cmd_metagenome(args)
+        assert rc == 1
+        assert mock_run.call_count == 0
+
+    def test_metagenome_without_organelle_flags_still_calls_run_pipeline(self):
+        """Sanity check: the new hard-error guard must not fire for ordinary
+        runs that never pass any of the three shared-DB-only flags."""
+        from unittest.mock import patch
+
+        args = _parse([
+            "metagenome", "--query", "q.fa", "--sample-id", "s1", "--outdir", "/out",
+            "--nodes", "n.dmp", "--yes",
+        ])
+        with patch("fillet.batch.run_pipeline") as mock_run:
+            from fillet import cli as cli_module
+            cli_module.cmd_metagenome(args)
+        assert mock_run.call_count == 1
 
 
 class TestAnalysesOutdirRouting:

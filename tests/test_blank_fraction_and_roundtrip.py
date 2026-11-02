@@ -296,6 +296,99 @@ class TestCoerceSummaryRow:
         assert reloaded.cumulative_weighted_reads == pytest.approx(0.0)
 
 
+class TestCoerceRowBoolAndFullFieldCoverage:
+    """2026-10 audit finding: the previous coercion functions only explicitly
+    handled a hand-picked allowlist of fields -- every other field, including
+    every bool (TaxonSummary: 9, ReadAssignment: 2), round-tripped as a raw
+    TSV string. Python's bool("False") == True, so every implausibility/
+    suspicion flag `fillet view`/`fillet deconvolve` displayed would read as
+    True regardless of its real value, and arithmetic/comparisons on the 35+
+    un-coerced float fields (e.g. composite_authenticity) crashed with
+    TypeError or silently compared lexicographically. These tests cover
+    EVERY field via dataclasses.fields(), not just a hand-picked few, so a
+    future regression to an incomplete allowlist would be caught."""
+
+    def test_false_bool_summary_field_does_not_invert_to_true(self):
+        from fillet.relic_lca import summaries_to_rows, TaxonSummary
+        from fillet.cli import _coerce_summary_row
+
+        s = TaxonSummary(
+            taxid="9", name="Bison bison", rank="species", sample_id="s1",
+            eco_support=False, eco_implausibility_flag=True,
+        )
+        row_dict = summaries_to_rows([s])[0]
+        str_row = {k: str(v) for k, v in row_dict.items()}
+        reloaded = _coerce_summary_row(str_row)
+
+        assert reloaded.eco_support is False
+        assert reloaded.eco_implausibility_flag is True
+
+    def test_false_bool_assignment_field_does_not_invert_to_true(self):
+        from fillet.relic_lca import assignments_to_rows
+        from fillet.cli import _coerce_assignment_row
+
+        a = _make_assignment("r1", "s1", "9")
+        a.damage_computable = False
+        a.is_barcode_dominant = True
+
+        row_dict = assignments_to_rows([a])[0]
+        str_row = {k: str(v) for k, v in row_dict.items()}
+        reloaded = _coerce_assignment_row(str_row)
+
+        assert reloaded.damage_computable is False
+        assert reloaded.is_barcode_dominant is True
+
+    def test_every_taxon_summary_field_round_trips_to_its_real_type(self):
+        import dataclasses
+        from fillet.relic_lca import summaries_to_rows, TaxonSummary
+        from fillet.cli import _coerce_summary_row
+
+        s = TaxonSummary(
+            taxid="9", name="Bison bison", rank="species", sample_id="s1",
+            cumulative_hard_reads=10, cumulative_weighted_reads=9.5,
+            composite_authenticity=0.847293, mean_posterior=0.95,
+            eco_support=True, coverage_terms_available=False,
+        )
+        row_dict = summaries_to_rows([s])[0]
+        str_row = {k: str(v) for k, v in row_dict.items()}
+        reloaded = _coerce_summary_row(str_row)
+
+        for f in dataclasses.fields(TaxonSummary):
+            original = getattr(s, f.name)
+            got = getattr(reloaded, f.name)
+            assert type(got) is type(original), (
+                f"{f.name}: expected a {type(original).__name__}, got a {type(got).__name__} ({got!r})"
+            )
+        # Specifically confirm a previously-uncoerced float field is real, not
+        # a string -- the actual crash symptom (comparing a string to a
+        # float raises TypeError; sorting compares lexicographically).
+        assert reloaded.composite_authenticity == pytest.approx(0.847293)
+        assert reloaded.composite_authenticity > 0.5  # would raise TypeError if still a str
+
+    def test_every_read_assignment_field_round_trips_to_its_real_type(self):
+        import dataclasses
+        from fillet.relic_lca import assignments_to_rows
+        from fillet.cli import _coerce_assignment_row
+
+        a = _make_assignment("r1", "s1", "9", damage=0.6)
+        a.damage_computable = True
+        a.mean_hit_uniqueness = 0.42
+        row_dict = assignments_to_rows([a])[0]
+        str_row = {k: str(v) for k, v in row_dict.items()}
+        reloaded = _coerce_assignment_row(str_row)
+
+        for f in dataclasses.fields(a):
+            original = getattr(a, f.name)
+            if original is None:
+                continue  # Optional fields -- covered by the dedicated None test above
+            got = getattr(reloaded, f.name)
+            assert type(got) is type(original), (
+                f"{f.name}: expected a {type(original).__name__}, got a {type(got).__name__} ({got!r})"
+            )
+        assert reloaded.mean_hit_uniqueness == pytest.approx(0.42)
+        assert reloaded.mean_hit_uniqueness > 0.1  # would raise TypeError if still a str
+
+
 def test_em_zero_streams_without_materializing():
     """With em_iterations=0, classify_groups_with_em should accept a plain generator."""
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")

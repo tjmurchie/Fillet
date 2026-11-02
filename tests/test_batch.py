@@ -1247,6 +1247,42 @@ class TestCLISkipBuildIfExists:
         assert captured.get("benchmark") is False
         assert captured.get("benchmark_output") is None
 
+    def test_cmd_batch_forwards_yes_to_run_batch_pipeline(self, tmp_path):
+        """2026-10 audit finding: unlike the sibling cmd_metagenome/
+        cmd_batch_metagenome (which both forward their own -y/--yes), cmd_batch
+        never passed `yes=` to run_batch_pipeline at all -- so a non-interactive
+        `fillet batch -y` run (e.g. inside a screen session, this project's own
+        standing convention) could still block indefinitely at an un-timed
+        interactive per-library memory-preflight prompt deeper in the pipeline,
+        with the bug going unnoticed because the ONE prompt cmd_batch itself
+        owns (the metadata-summary confirmation above) was correctly gated."""
+        import fillet.cli as cli_mod
+        from fillet.cli import build_parser
+
+        captured: dict = {}
+
+        def fake_pipeline(**kwargs):
+            captured.update(kwargs)
+
+        meta = tmp_path / "meta.tsv"
+        meta.write_text("library_id\tr1_path\n")
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "batch", "--metadata", str(meta), "--outdir", str(tmp_path),
+            "--nodes", str(tmp_path / "nodes.dmp"), "--yes",
+        ])
+
+        with patch("fillet.batch.run_batch_pipeline", fake_pipeline):
+            try:
+                cli_mod.cmd_batch(args)
+            except Exception:
+                pass
+
+        assert captured.get("yes") is True, (
+            "cmd_batch must forward --yes through to run_batch_pipeline"
+        )
+
     def test_run_batch_pipeline_forwards_lca_overrides_to_metagenome_pipeline(self):
         """Every per-sample align+classify call site inside run_pipeline (the
         shared-DB path and per-library-DB path -- both now via the shared
