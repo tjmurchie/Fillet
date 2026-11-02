@@ -50,6 +50,13 @@ from .manifest import (
 
 log = logging.getLogger("fillet.dbfetch")
 
+# Matches a directory basename that looks like a YYYY-MM-DD date, used only
+# to decide whether an --outdir name is a plausible candidate for the
+# real-vs-named snapshot date mismatch warning in _print_nt_snapshot_date_info
+# below -- a non-date-shaped custom directory name (e.g. "my_nt_copy") is
+# left alone rather than flagged, since there's nothing to compare it to.
+_DATE_SHAPED_DIRNAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
 
 # ---------------------------------------------------------------------------
 # Shared TUI helpers for the two DB-prep commands
@@ -242,9 +249,14 @@ def download_nt(
     (:func:`download_taxonomy`) so a user gets everything ``fillet
     build-kraken-db`` needs from one command instead of juggling multiple
     manual/separate downloads and an unverified assumption that the NT
-    download succeeded cleanly. Prints a ready-to-run ``fillet
-    build-kraken-db`` command with real paths filled in at the end (see
-    ``taxonomy_outdir``/``skip_taxonomy`` below to control the taxonomy step).
+    download succeeded cleanly. Prints the real NT snapshot date resolved for
+    this download (see :func:`fillet.manifest.get_nt_snapshot_date` -- never
+    trusted from ``outdir``'s name or from today's calendar date), with a
+    WARNING if ``outdir``'s own basename looks date-shaped but doesn't match
+    it (see :func:`_print_nt_snapshot_date_info`), followed by a ready-to-run
+    ``fillet build-kraken-db`` command with real paths filled in at the end
+    (see ``taxonomy_outdir``/``skip_taxonomy`` below to control the taxonomy
+    step).
 
     ``taxonomy_outdir`` (default: ``{outdir}/taxonomy``): where the taxonomy
     dump is extracted, via :func:`download_taxonomy` with ``no_date_subdir=True``
@@ -385,6 +397,7 @@ def download_nt(
         display.stop()
 
     if verbose:
+        _print_nt_snapshot_date_info(outdir, manifest.source.get("nt_snapshot_date"))
         _print_download_nt_next_steps(
             outdir, accession_index_path=accession_index_path, taxonomy=taxonomy,
         )
@@ -397,6 +410,44 @@ def download_nt(
         "manifest": manifest,
         "manifest_path": manifest_path,
     }
+
+
+def _print_nt_snapshot_date_info(outdir: Path, nt_snapshot_date: Optional[str]) -> None:
+    """Print the real NT snapshot date this download resolved (from the BLAST
+    DB's own `blastdbcmd -info` metadata, via :func:`fillet.manifest.build_nt_manifest`
+    / :func:`fillet.manifest.get_nt_snapshot_date` -- never trusted from
+    --outdir's name or from today's calendar date), and warn if --outdir's own
+    basename looks date-shaped but doesn't match it.
+
+    This is the exact human-error pattern that produced a real production
+    directory named `2026-07-27` whose snapshot was actually dated `Jul 20,
+    2026` -- see FILLET_MANUAL.md's build-manifest section (`FILLET-KRAKEN-*`
+    example) for the full incident. Print/warn only -- never renames or
+    otherwise touches the directory; a multi-day, ~700GB download may already
+    be referenced by other in-flight processes under its current path.
+    """
+    if nt_snapshot_date is None:
+        print("Real NT snapshot date: unresolved (see the NOTE above) -- "
+              "fillet_manifest.json's build_id uses the build date instead.")
+        return
+
+    print(f"Real NT snapshot date (from BLAST DB metadata): {nt_snapshot_date}")
+
+    dir_name = Path(outdir).name
+    if _DATE_SHAPED_DIRNAME_RE.match(dir_name) and dir_name != nt_snapshot_date:
+        print(
+            f"WARNING: this download's real NT snapshot date is "
+            f"{nt_snapshot_date}, but the output directory is named "
+            f"'{dir_name}' -- these differ. Future fillet commands that "
+            f"reference this path by name won't be wrong (the data itself is "
+            f"correct), but if you want the directory name to reflect the "
+            f"real snapshot date for clarity, consider renaming it (e.g. "
+            f"`mv {outdir} {Path(outdir).parent / nt_snapshot_date}`) -- the "
+            f"actual Fillet database itself does not need to be at any "
+            f"particular path, but a mismatched name is a common human "
+            f"error, exactly like the FILLET-KRAKEN-* example already "
+            f"documented in FILLET_MANUAL.md."
+        )
 
 
 def _print_download_nt_next_steps(

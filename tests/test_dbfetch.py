@@ -24,6 +24,7 @@ from fillet.dbfetch import (
     _find_existing_kraken_build_artifacts,
     _parse_kraken_build_chunk,
     _print_download_nt_next_steps,
+    _print_nt_snapshot_date_info,
     _run_krakenuniq_build_live,
     compute_jellyfish_hash_size,
     resolve_kraken_build_tier,
@@ -217,6 +218,41 @@ class TestDownloadNt:
             download_nt(tmp_path, verbose=False, taxonomy_outdir=custom_dir)
         assert mock_taxonomy.call_args[0][0] == custom_dir
 
+    def test_verbose_prints_real_snapshot_date_info_with_resolved_date(self, tmp_path):
+        """download_nt() must surface the real NT snapshot date it already
+        computes internally (via build_nt_manifest -> get_nt_snapshot_date)
+        for the manifest -- not just bury it inside build_id. Verifies the
+        wiring (real value from manifest.source passed through) rather than
+        re-testing _print_nt_snapshot_date_info's own print/warn logic,
+        which TestPrintNtSnapshotDateInfo below covers directly."""
+        fake_manifest = MagicMock()
+        fake_manifest.source = {"nt_snapshot_date": "2026-07-20"}
+        taxonomy_result = {"nodes_path": tmp_path / "taxonomy" / "nodes.dmp"}
+        with patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/update_blastdb.pl"), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)), \
+             patch("fillet.dbfetch.build_nt_accession_index"), \
+             patch("fillet.dbfetch.check_blast_db_integrity", return_value={"passed": True}), \
+             patch("fillet.dbfetch.format_db_healthcheck_report", return_value="report"), \
+             patch("fillet.dbfetch.download_taxonomy", return_value=taxonomy_result), \
+             patch("fillet.dbfetch.build_nt_manifest", return_value=fake_manifest), \
+             patch("fillet.dbfetch._print_nt_snapshot_date_info") as mock_print_info:
+            download_nt(tmp_path, verbose=True)
+        mock_print_info.assert_called_once_with(tmp_path, "2026-07-20")
+
+    def test_non_verbose_does_not_print_snapshot_date_info(self, tmp_path):
+        fake_manifest = MagicMock()
+        fake_manifest.source = {"nt_snapshot_date": "2026-07-20"}
+        with patch("fillet.dbfetch.shutil.which", return_value="/usr/bin/update_blastdb.pl"), \
+             patch("fillet.dbfetch.subprocess.run", return_value=MagicMock(returncode=0)), \
+             patch("fillet.dbfetch.build_nt_accession_index"), \
+             patch("fillet.dbfetch.check_blast_db_integrity", return_value={"passed": True}), \
+             patch("fillet.dbfetch.format_db_healthcheck_report", return_value="report"), \
+             patch("fillet.dbfetch.download_taxonomy", return_value={"nodes_path": tmp_path / "taxonomy" / "nodes.dmp"}), \
+             patch("fillet.dbfetch.build_nt_manifest", return_value=fake_manifest), \
+             patch("fillet.dbfetch._print_nt_snapshot_date_info") as mock_print_info:
+            download_nt(tmp_path, verbose=False)
+        mock_print_info.assert_not_called()
+
 
 class TestDownloadTaxonomy:
     def test_downloads_and_extracts_expected_files(self, tmp_path):
@@ -313,6 +349,58 @@ class TestPrintDownloadNtNextSteps:
         out = capsys.readouterr().out
         assert "--skip-taxonomy" in out or "update-taxonomy" in out
         assert "--skip-index" in out or "build-nt-index" in out
+
+
+class TestPrintNtSnapshotDateInfo:
+    """Real bug this fixes: download_nt() already computed the real NT
+    snapshot date internally (via build_nt_manifest -> get_nt_snapshot_date)
+    but never surfaced it clearly to the operator -- it was buried inside an
+    opaque build_id string, so a directory literally named 2026-07-27 (whose
+    real snapshot was Jul 20, 2026) went unnoticed. This is print/warn only;
+    it must never rename or otherwise touch the directory."""
+
+    def test_prints_real_snapshot_date_line(self, tmp_path, capsys):
+        outdir = tmp_path / "my_nt_copy"
+        _print_nt_snapshot_date_info(outdir, "2026-07-20")
+        out = capsys.readouterr().out
+        assert "Real NT snapshot date (from BLAST DB metadata): 2026-07-20" in out
+
+    def test_warns_when_date_shaped_dirname_mismatches_real_date(self, tmp_path, capsys):
+        # The exact real-world incident: a directory named 2026-07-27 whose
+        # real embedded snapshot date was actually 2026-07-20.
+        outdir = tmp_path / "2026-07-27"
+        _print_nt_snapshot_date_info(outdir, "2026-07-20")
+        out = capsys.readouterr().out
+        assert "WARNING" in out
+        assert "2026-07-20" in out
+        assert "2026-07-27" in out
+        assert "mv " in out  # suggested rename, never executed
+        # Must never actually perform the rename it suggests.
+        assert outdir.name == "2026-07-27"
+
+    def test_no_warning_when_date_shaped_dirname_matches_real_date(self, tmp_path, capsys):
+        outdir = tmp_path / "2026-07-20"
+        _print_nt_snapshot_date_info(outdir, "2026-07-20")
+        out = capsys.readouterr().out
+        assert "WARNING" not in out
+        assert "Real NT snapshot date (from BLAST DB metadata): 2026-07-20" in out
+
+    def test_no_warning_when_dirname_is_not_date_shaped(self, tmp_path, capsys):
+        outdir = tmp_path / "my_nt_copy"
+        _print_nt_snapshot_date_info(outdir, "2026-07-20")
+        out = capsys.readouterr().out
+        assert "WARNING" not in out
+        assert "Real NT snapshot date (from BLAST DB metadata): 2026-07-20" in out
+
+    def test_unresolved_snapshot_date_prints_note_and_never_warns(self, tmp_path, capsys):
+        # Even a date-shaped dirname must not trigger the mismatch warning
+        # when there's nothing real to compare it against.
+        outdir = tmp_path / "2026-07-27"
+        _print_nt_snapshot_date_info(outdir, None)
+        out = capsys.readouterr().out
+        assert "unresolved" in out
+        assert "WARNING" not in out
+        assert "Real NT snapshot date (from BLAST DB metadata)" not in out
 
 
 class TestBuildNtIndexStandalone:

@@ -215,7 +215,12 @@ it doesn't) instead of running silently for hours.
 #    it never looks inside --blast-db-dir for them on its own.
 fillet download-nt --outdir /data/blast/nt
 #    Finishes by printing a ready-to-run `fillet build-kraken-db` command with every path
-#    already filled in -- copy that instead of retyping step 3's paths by hand.
+#    already filled in -- copy that instead of retyping step 3's paths by hand. It also
+#    prints the REAL NT snapshot date, resolved from the BLAST DB's own metadata -- never
+#    trust today's calendar date or a directory name for this; NCBI's snapshot metadata can
+#    lag by several days (a confirmed real case: a directory named 2026-07-27 actually held
+#    a Jul 20, 2026 snapshot). If you want a self-documenting --outdir name, rename it to the
+#    date download-nt prints, not the date you started the download on.
 
 # 2. OPTIONAL -- only if you skipped taxonomy above, or want a separate/shared taxonomy
 #    directory reused across multiple NT downloads instead of a fresh copy each time.

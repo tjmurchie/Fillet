@@ -208,6 +208,15 @@ tool reports them, honest elapsed-time-only where it genuinely can't.
 fillet download-nt --outdir /data/ncbi-nt/2026-09-07
 ```
 
+**Don't assume the date you start the download on is the snapshot's real date.** The
+`2026-09-07` above is illustrative, not authoritative — NCBI's underlying NT snapshot metadata
+can lag the calendar date by several days (see the confirmed `2026-07-27`-vs-`Jul 20, 2026` case
+in Workflow B below). `download-nt` already resolves the real snapshot date from the BLAST DB's
+own metadata (never from `--outdir`'s name or from today's date) and prints it clearly when it
+finishes — e.g. `Real NT snapshot date (from BLAST DB metadata): 2026-08-31` — plus a WARNING if
+`--outdir`'s own basename looks date-shaped but doesn't match. Use the printed real date, not
+today's, if you want a self-documenting directory name.
+
 Already maintain a separate, shared taxonomy directory reused across multiple NT downloads
 instead of a fresh copy each time? Pass `--skip-taxonomy` (and run `fillet update-taxonomy`
 yourself whenever you actually need a refresh) or `--taxonomy-outdir DIR` to redirect where this
