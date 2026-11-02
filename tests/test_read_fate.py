@@ -789,20 +789,25 @@ def test_final_classification_reconstructs_cumulative_hard_reads_via_ancestor_in
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
 
-    def _mk(rid, taxid, name, rank):
+    def _mk(rid, taxid, name, rank, sstart=1):
         return ReadAssignment(rid, "s1", taxid, name, rank, 1.0, 0.0, "assigned", "",
                                1, 1, taxid, name, 100, 99, 1.0,
-                               best_subject_id=f"ACC_{taxid}", best_sstart=1, best_send=50, best_slen=5000)
+                               best_subject_id=f"ACC_{taxid}", best_sstart=sstart, best_send=sstart + 49,
+                               best_slen=5000)
 
     assignments = []
     # species "9" (Bison bison): only 3 direct reads -- below default threshold (5), gets filtered
+    # by min_direct_reads_for_output regardless of window spread, so these stay stacked (sstart=1).
     assignments += [_mk(f"sp{i}", "9", "Bison bison", "species") for i in range(3)]
-    # genus "8" (Bison): 6 direct reads of its own -- survives independently
-    assignments += [_mk(f"ge{i}", "8", "Bison", "genus") for i in range(6)]
+    # genus "8" (Bison): 6 direct reads of its own, spread across distinct windows (mean_windows_per_ref
+    # > windows_rank_promote_threshold's default 1.2) -- survives independently on real evidence, not
+    # accidentally soft-promoted/cascade-removed as an artifact of every read landing in one window.
+    assignments += [_mk(f"ge{i}", "8", "Bison", "genus", sstart=i * 200) for i in range(6)]
     # taxonomically distant species "13" (Tursiops truncatus, under a different
     # order/family entirely) sharing class Mammalia ("5") as a common ancestor
-    # with Bison's lineage -- 6 direct reads, survives independently
-    assignments += [_mk(f"do{i}", "13", "Tursiops truncatus", "species") for i in range(6)]
+    # with Bison's lineage -- 6 direct reads spread across distinct windows for the same
+    # reason as genus "8" above -- survives independently.
+    assignments += [_mk(f"do{i}", "13", "Tursiops truncatus", "species", sstart=i * 200) for i in range(6)]
 
     filter_removal_log: dict = {}
     rows = summarize_assignments(tax, assignments, config=cfg, filter_removal_log=filter_removal_log)

@@ -1003,7 +1003,11 @@ class TestEukStakingFilter:
     def test_disabled_when_zero(self):
         """Stacked plant taxon is NOT removed when filter explicitly set to 0.0 (opt-out)."""
         asgns = [_stacked_assignment("4073", read_id=f"r{i}") for i in range(10)]
-        cfg = {"summary": {"max_stack_concentration_filter_eukaryotes": "0.0"}}
+        # windows_rank_promote_threshold explicitly disabled (default 1.2) -- it also covers
+        # _EUK_STACKING_KINGDOMS (plants), and this test is specifically about
+        # max_stack_concentration_filter_eukaryotes's own opt-out, not soft rank promotion.
+        cfg = {"summary": {"max_stack_concentration_filter_eukaryotes": "0.0",
+                           "windows_rank_promote_threshold": 0.0}}
         summaries = summarize_assignments(self.plant_tax, asgns, config=cfg)
         taxids = {s.taxid for s in summaries if s.sample_id == "S1"}
         assert "4073" in taxids
@@ -1119,10 +1123,12 @@ class TestSingleReferenceSpeciesFlag:
     def test_flag_set_when_one_ref(self):
         """Species with one unique reference (and position data) gets single_reference_species."""
         # Must use positioned assignment so unique_references is counted.
-        # Disable euk stacking filter (default 0.93) so the stacked animal taxon survives
+        # Disable euk stacking filter (default 0.93) AND windows_rank_promote_threshold (default
+        # 1.2, also covers _EUK_STACKING_KINGDOMS) so the stacked animal taxon survives
         # long enough for the flag to be inspected — we're testing flag logic, not the filter.
         asgns = [_stacked_assignment("9904", read_id=f"r{i}") for i in range(5)]
-        cfg = {"summary": {"max_stack_concentration_filter_eukaryotes": "0.0"}}
+        cfg = {"summary": {"max_stack_concentration_filter_eukaryotes": "0.0",
+                           "windows_rank_promote_threshold": 0.0}}
         summaries = summarize_assignments(TAX, asgns, config=cfg)
         row = next((s for s in summaries if s.taxid == "9904" and s.sample_id == "S1"), None)
         assert row is not None
@@ -1159,10 +1165,12 @@ class TestSingleReferenceSpeciesFlag:
 
     def test_hard_filter_disabled_by_default(self):
         """Default config keeps single-reference species when euk stacking filter is off."""
-        # Isolate min_unique_references behaviour: disable euk stacking filter so the
-        # stacked animal taxon is only removed if min_unique_references_for_species fires.
+        # Isolate min_unique_references behaviour: disable euk stacking filter AND
+        # windows_rank_promote_threshold (default 1.2, also covers _EUK_STACKING_KINGDOMS)
+        # so the stacked animal taxon is only removed if min_unique_references_for_species fires.
         asgns = [_stacked_assignment("9904", read_id=f"r{i}") for i in range(5)]
-        cfg = {"summary": {"max_stack_concentration_filter_eukaryotes": "0.0"}}
+        cfg = {"summary": {"max_stack_concentration_filter_eukaryotes": "0.0",
+                           "windows_rank_promote_threshold": 0.0}}
         summaries = summarize_assignments(TAX, asgns, config=cfg)
         taxids = {s.taxid for s in summaries if s.sample_id == "S1"}
         assert "9904" in taxids

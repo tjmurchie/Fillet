@@ -2164,7 +2164,7 @@ def print_lca_settings(config_path: Optional[str],
         "min_confident_read_fraction":                      1.0,
     }
     DEFAULTS = {k: base_summary.get(k, v) for k, v in _CODE_FALLBACKS.items()}
-    DEFAULTS["windows_rank_promote_threshold"] = base_summary.get("windows_rank_promote_threshold", 0.0)
+    DEFAULTS["windows_rank_promote_threshold"] = base_summary.get("windows_rank_promote_threshold", 1.2)
     DEFAULTS["min_direct_reads_for_output"] = base_summary.get("min_direct_reads_for_output", 5)
     DEFAULTS["em_iterations"] = 1
 
@@ -2383,7 +2383,7 @@ def print_lca_settings(config_path: Optional[str],
     print("  Post-classification output filters")
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
 
-    win_promote = float(summary_cfg.get("windows_rank_promote_threshold", 0.0))
+    win_promote = float(summary_cfg.get("windows_rank_promote_threshold", 1.2))
     if win_promote > 0:
         _win_note = (f"ACTIVE — taxa averaging fewer than {win_promote:g} covered windows "
                       f"per reference have their direct reads promoted to the nearest "

@@ -415,6 +415,10 @@ def test_summary_coverage_breadth_and_stacking_metrics_with_slen():
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
     cfg["summary"]["min_direct_reads_for_output"] = 1
+    # Isolate metric computation from windows_rank_promote_threshold (default 1.2): these
+    # 3 reads cluster in a single ~50bp window (mean_windows_per_ref < 1.2), which would
+    # otherwise get soft-promoted (direct reads zeroed) before the metrics below can be read.
+    cfg["summary"]["windows_rank_promote_threshold"] = 0.0
     assignments = [
         ReadAssignment("r1", "sample_A", "9", "Bison bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison bison", 100, 99, 1.0, best_subject_id="BISON_ACC", best_sstart=1, best_send=50, best_slen=1000),
         ReadAssignment("r2", "sample_A", "9", "Bison bison", "species", 1.0, 0.0, "assigned", "", 1, 1, "9", "Bison bison", 100, 99, 1.0, best_subject_id="BISON_ACC", best_sstart=41, best_send=90, best_slen=1000),
@@ -447,8 +451,11 @@ def test_stack_concentration_hard_filter_removes_stacked_taxon():
         ReadAssignment("r10", "s1", "13", "Dolphin", "species", 1.0, 0.0, "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0, best_subject_id="ACC2", best_sstart=4000, best_send=4050, best_slen=5000),
     ]
 
-    # Without filter: both taxa present
-    cfg_off = {"summary": {"max_stack_concentration_filter": 1.01}}
+    # Without filter: both taxa present. windows_rank_promote_threshold explicitly disabled
+    # (default 1.2) to isolate this test to max_stack_concentration_filter alone -- Bison's
+    # 5 reads all sit in the same 50bp window (mean_windows_per_ref=1.0 < 1.2) and would
+    # otherwise also be soft-promoted/removed by that separate mechanism.
+    cfg_off = {"summary": {"max_stack_concentration_filter": 1.01, "windows_rank_promote_threshold": 0.0}}
     rows_off = summarize_assignments(tax, stacked_assignments, config=cfg_off)
     taxids_off = {r.taxid for r in rows_off if r.sample_id == "s1"}
     assert "9" in taxids_off
@@ -459,7 +466,7 @@ def test_stack_concentration_hard_filter_removes_stacked_taxon():
     assert bison_row.stack_concentration >= 0.9, f"Bison stk={bison_row.stack_concentration}"
 
     # With filter at 0.50: stacked Bison (stk=1.0) removed; dolphin (stk<0.3) kept
-    cfg_on = {"summary": {"max_stack_concentration_filter": 0.50}}
+    cfg_on = {"summary": {"max_stack_concentration_filter": 0.50, "windows_rank_promote_threshold": 0.0}}
     rows_on = summarize_assignments(tax, stacked_assignments, config=cfg_on)
     taxids_on = {r.taxid for r in rows_on if r.sample_id == "s1"}
     assert "9" not in taxids_on, "Stacked taxon should be removed by hard filter"
@@ -478,6 +485,9 @@ def test_stack_concentration_hard_filter_disabled_by_default():
     ]
     cfg = load_config(None)  # max_stack_concentration_filter not set → 1.01 = disabled
     cfg["summary"]["min_direct_reads_for_output"] = 1
+    # Isolate from windows_rank_promote_threshold (separately defaults to 1.2, enabled) --
+    # this test is specifically about max_stack_concentration_filter's own default being inert.
+    cfg["summary"]["windows_rank_promote_threshold"] = 0.0
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
     assert "9" in taxids, "Default config must not filter any taxa"
@@ -3261,6 +3271,10 @@ def test_stack_excess_score_high_for_stacked():
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
+    # Isolate from windows_rank_promote_threshold (default 1.2): all reads sit in one
+    # window (mean_windows_per_ref=1.0), which would otherwise get soft-promoted/removed
+    # before stack_excess_score can be inspected below.
+    cfg["summary"]["windows_rank_promote_threshold"] = 0.0
     # All 10 reads at same 50bp position on a 5000bp reference
     # Expected uniform: 10 * 50 / 5000 = 0.1 reads/window → SES = 10/0.1 = 100
     stacked = [
@@ -3296,6 +3310,8 @@ def test_coverage_gini_high_for_stacked():
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
+    # Isolate from windows_rank_promote_threshold (default 1.2) -- see the SES test above.
+    cfg["summary"]["windows_rank_promote_threshold"] = 0.0
     stacked = [
         ReadAssignment(f"r{i}", "s1", "9", "Bison", "species", 1.0, 0.0,
                        "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
@@ -3328,6 +3344,10 @@ def test_composite_authenticity_higher_for_spread_than_stacked():
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
+    # Isolate from windows_rank_promote_threshold (default 1.2): Bison's reads sit in a
+    # single window (mean_windows_per_ref=1.0) and would otherwise be soft-promoted/removed
+    # before its composite_authenticity can be compared against Dolphin's below.
+    cfg["summary"]["windows_rank_promote_threshold"] = 0.0
     # Stacked: Bison (taxid 9), all reads at one locus
     stacked = [
         ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 0.6, 0.0,
@@ -3369,8 +3389,11 @@ def test_min_composite_authenticity_hard_filter_removes_low_scoring_taxon():
                        best_subject_id="ACC2", best_sstart=i*500, best_send=i*500+49, best_slen=5000)
         for i in range(10)
     ]
-    # Filter disabled (default): both taxa present
-    cfg_off = {"summary": {"min_composite_authenticity": 0.0}}
+    # Filter disabled (default): both taxa present. windows_rank_promote_threshold explicitly
+    # disabled (default 1.2) to isolate this test to min_composite_authenticity alone -- Bison's
+    # reads sit in a single window (mean_windows_per_ref=1.0 < 1.2) and would otherwise also be
+    # soft-promoted/removed by that separate mechanism.
+    cfg_off = {"summary": {"min_composite_authenticity": 0.0, "windows_rank_promote_threshold": 0.0}}
     rows_off = summarize_assignments(tax, stacked + spread, config=cfg_off)
     taxids_off = {r.taxid for r in rows_off if r.sample_id == "s1"}
     assert "9" in taxids_off, "Bison should be present when filter is disabled"
@@ -3378,7 +3401,7 @@ def test_min_composite_authenticity_hard_filter_removes_low_scoring_taxon():
 
     # Bison composite ≈ 0.075; Dolphin composite ≈ 0.156; threshold 0.10 separates them cleanly
     # (Phase 2 calibrated weights: breadth+reads dominant; damage=0 here lowers both vs old weights)
-    cfg_on = {"summary": {"min_composite_authenticity": 0.10}}
+    cfg_on = {"summary": {"min_composite_authenticity": 0.10, "windows_rank_promote_threshold": 0.0}}
     rows_on = summarize_assignments(tax, stacked + spread, config=cfg_on)
     taxids_on = {r.taxid for r in rows_on if r.sample_id == "s1"}
     assert "9" not in taxids_on, "Stacked (low-composite) Bison should be removed by filter"
@@ -3404,7 +3427,9 @@ def test_filter_removal_log_records_which_filter_removed_a_taxon():
         for i in range(10)
     ]
     log: dict = {}
-    cfg = {"summary": {"min_composite_authenticity": 0.10}}
+    # windows_rank_promote_threshold explicitly disabled (default 1.2) so Bison's removal is
+    # attributable to min_composite_authenticity alone, not the separate soft-promotion path.
+    cfg = {"summary": {"min_composite_authenticity": 0.10, "windows_rank_promote_threshold": 0.0}}
     summarize_assignments(tax, stacked + spread, config=cfg, filter_removal_log=log)
     assert log.get(("s1", "9")) == "min_composite_authenticity"
     assert ("s1", "13") not in log  # Dolphin survived -- not logged as removed
@@ -3432,6 +3457,9 @@ def test_min_composite_authenticity_disabled_by_default():
         for i in range(10)
     ]
     cfg = load_config(None)
+    # Isolate from windows_rank_promote_threshold (separately defaults to 1.2, enabled) --
+    # this test is specifically about min_composite_authenticity's own default being inert.
+    cfg["summary"]["windows_rank_promote_threshold"] = 0.0
     rows = summarize_assignments(tax, stacked, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
     assert "9" in taxids, "Stacked taxon should survive when filter is at default 0.0"
@@ -3561,6 +3589,10 @@ def test_n_covered_windows_stacked_vs_spread():
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
+    # Isolate from windows_rank_promote_threshold (default 1.2): Bison's single covered
+    # window (mean_windows_per_ref=1.0) would otherwise be soft-promoted/removed before
+    # n_covered_windows/mean_windows_per_ref can be inspected below.
+    cfg["summary"]["windows_rank_promote_threshold"] = 0.0
     # Bison: 10 reads all at one 50bp window on a 5000bp reference → 1 covered window
     stacked = [
         ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 1.0, 0.0,
@@ -3690,8 +3722,12 @@ def test_stk_filter_bypassed_for_eukaryotes():
 
     # Disable both the bacteria stk filter AND the euk stk filter so both are present.
     # (euk stk filter default is 0.93, which would otherwise remove the stacked animal)
+    # Also disable windows_rank_promote_threshold (default 1.2): it covers BOTH
+    # _STACKING_FILTER_KINGDOMS and _EUK_STACKING_KINGDOMS, so the stacked animal
+    # (mean_windows_per_ref=1.0) would otherwise be soft-promoted/removed by it too.
     cfg_off = {"summary": {"max_stack_concentration_filter": 1.01,
-                           "max_stack_concentration_filter_eukaryotes": "0.0"}}
+                           "max_stack_concentration_filter_eukaryotes": "0.0",
+                           "windows_rank_promote_threshold": 0.0}}
     rows_off = summarize_assignments(tax, assignments, config=cfg_off)
     taxids_off = {r.taxid for r in rows_off if r.sample_id == "s1"}
     assert "100" in taxids_off and "200" in taxids_off
@@ -3699,7 +3735,8 @@ def test_stk_filter_bypassed_for_eukaryotes():
     # With bacteria stk filter on at 0.50 (euk filter still off): bacterium removed, eukaryote survives.
     # This tests that _STACKING_FILTER_KINGDOMS correctly exempts eukaryotes from the bacteria filter.
     cfg_on = {"summary": {"max_stack_concentration_filter": 0.50,
-                          "max_stack_concentration_filter_eukaryotes": "0.0"}}
+                          "max_stack_concentration_filter_eukaryotes": "0.0",
+                          "windows_rank_promote_threshold": 0.0}}
     rows_on = summarize_assignments(tax, assignments, config=cfg_on)
     taxids_on = {r.taxid for r in rows_on if r.sample_id == "s1"}
     assert "100" not in taxids_on, "Bacterium with high stk should be removed by stk filter"
@@ -3748,10 +3785,12 @@ def test_ses_combined_filter_bypassed_for_eukaryotes():
 
     # ses_combined_filter=1.0 is very low; with 10 reads on a 5000bp ref all in 1 window,
     # SES = (10 * 5000) / (10 * 50) = 100 >> 1.0. mean_windows_per_ref = 1 < 5.
-    # Also disable the euk stacking filter (default 0.93) so the stacked animal survives
+    # Also disable the euk stacking filter (default 0.93) AND windows_rank_promote_threshold
+    # (default 1.2, also covers _EUK_STACKING_KINGDOMS) so the stacked animal survives
     # to let us test the SES filter's eukaryote exemption independently.
     cfg = {"summary": {"ses_combined_filter": 1.0, "ses_combined_max_windows_per_ref": 5.0,
-                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+                       "max_stack_concentration_filter_eukaryotes": "0.0",
+                       "windows_rank_promote_threshold": 0.0}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
 
@@ -3799,10 +3838,12 @@ def test_min_windows_per_ref_filter_bypassed_for_eukaryotes():
             best_subject_id="ANI_ACC", best_sstart=1, best_send=50, best_slen=5000,
         ))
 
-    # Disable euk stacking filter (default 0.93) so the stacked animal survives to test
+    # Disable euk stacking filter (default 0.93) AND windows_rank_promote_threshold (default
+    # 1.2, also covers _EUK_STACKING_KINGDOMS) so the stacked animal survives to test
     # that min_mean_windows_per_ref independently exempts eukaryotes.
     cfg = {"summary": {"min_mean_windows_per_ref": 5.0,
-                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+                       "max_stack_concentration_filter_eukaryotes": "0.0",
+                       "windows_rank_promote_threshold": 0.0}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
 
@@ -3831,10 +3872,12 @@ def test_global_ses_filter_bypassed_for_eukaryotes():
         ))
 
     # SES = (10 * 5000) / (10 * 50) = 100; threshold=10 removes bacteria; eukaryotes bypass.
-    # Disable euk stacking filter (default 0.93) so the stacked animal survives to test
+    # Disable euk stacking filter (default 0.93) AND windows_rank_promote_threshold (default
+    # 1.2, also covers _EUK_STACKING_KINGDOMS) so the stacked animal survives to test
     # that max_stack_excess_score_filter independently exempts eukaryotes.
     cfg = {"summary": {"max_stack_excess_score_filter": 10.0,
-                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+                       "max_stack_concentration_filter_eukaryotes": "0.0",
+                       "windows_rank_promote_threshold": 0.0}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
 
@@ -3954,11 +3997,13 @@ def test_stk_filter_bypassed_for_protist_eukaryota():
         )
         for i in range(5)
     ]
-    # Disable euk stacking filter (default 0.93) to isolate the test: we want to verify that
+    # Disable euk stacking filter (default 0.93) AND windows_rank_promote_threshold (default
+    # 1.2, also covers _EUK_STACKING_KINGDOMS) to isolate the test: we want to verify that
     # the bacteria stk filter (max_stack_concentration_filter) exempts eukaryota, not that
     # the euk-specific filter also exempts them (it doesn't — that's the whole point of it).
     cfg = {"summary": {"max_stack_concentration_filter": 0.50,
-                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+                       "max_stack_concentration_filter_eukaryotes": "0.0",
+                       "windows_rank_promote_threshold": 0.0}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
     assert "700" in taxids, \
@@ -3987,8 +4032,12 @@ def test_fungi_min_reads_filter_removes_low_count_fungi():
         + [_make_read(f"bac_{i}", "100", "FakeBacterium sp.", "2", "BAC_ACC") for i in range(3)]
     )
 
+    # windows_rank_promote_threshold explicitly disabled (default 1.2) -- both fixtures'
+    # reads sit in a single window (mean_windows_per_ref=1.0) and this test is specifically
+    # isolating min_reads_fungi vs. the global min-reads floor, not soft rank promotion.
     cfg = {"summary": {"min_reads_fungi": 5, "min_cumulative_reads_for_confident_call": 3,
-                       "min_direct_reads_for_output": 1}}
+                       "min_direct_reads_for_output": 1,
+                       "windows_rank_promote_threshold": 0.0}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
 
@@ -4005,7 +4054,8 @@ def test_fungi_min_reads_filter_keeps_sufficient_fungi():
     assignments = [_make_read(f"fun_{i}", "400", "FakeFungus sp.", "4751", "ITS_ACC") for i in range(6)]
 
     cfg = {"summary": {"min_reads_fungi": 5, "min_cumulative_reads_for_confident_call": 3,
-                       "max_stack_concentration_filter_eukaryotes": "0.0"}}
+                       "max_stack_concentration_filter_eukaryotes": "0.0",
+                       "windows_rank_promote_threshold": 0.0}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
 
@@ -4024,7 +4074,8 @@ def test_fungi_min_reads_filter_disabled_by_default():
     # No min_reads_fungi key → filter does not apply beyond global min_reads
     cfg = {"summary": {"min_cumulative_reads_for_confident_call": 1,
                        "max_stack_concentration_filter_eukaryotes": "0.0",
-                       "min_direct_reads_for_output": 1}}
+                       "min_direct_reads_for_output": 1,
+                       "windows_rank_promote_threshold": 0.0}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
 
@@ -4041,7 +4092,8 @@ def test_fungi_min_reads_filter_disabled_when_zero():
 
     cfg = {"summary": {"min_reads_fungi": 0, "min_cumulative_reads_for_confident_call": 1,
                        "max_stack_concentration_filter_eukaryotes": "0.0",
-                       "min_direct_reads_for_output": 1}}
+                       "min_direct_reads_for_output": 1,
+                       "windows_rank_promote_threshold": 0.0}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
 
@@ -4263,10 +4315,15 @@ def test_composite_authenticity_kingdom_aware_via_summarize_assignments():
         + [_make_read(f"bac_{i}", "100", "FakeBacterium sp.", "2", "BAC_ACC") for i in range(10)]
     )
 
+    # windows_rank_promote_threshold explicitly disabled (default 1.2) -- both fixtures'
+    # reads sit in a single window (mean_windows_per_ref=1.0) and this test is specifically
+    # about composite_damage_weight_fungi, not soft rank promotion.
     cfg_reduced = {"summary": {"composite_damage_weight_fungi": 0.3,
-                               "max_stack_concentration_filter_eukaryotes": "0.0"}}
+                               "max_stack_concentration_filter_eukaryotes": "0.0",
+                               "windows_rank_promote_threshold": 0.0}}
     cfg_full    = {"summary": {"composite_damage_weight_fungi": 1.0,
-                               "max_stack_concentration_filter_eukaryotes": "0.0"}}
+                               "max_stack_concentration_filter_eukaryotes": "0.0",
+                               "windows_rank_promote_threshold": 0.0}}
 
     rows_reduced = {r.taxid: r for r in summarize_assignments(tax, assignments, config=cfg_reduced) if r.sample_id == "s1"}
     rows_full    = {r.taxid: r for r in summarize_assignments(tax, assignments, config=cfg_full)    if r.sample_id == "s1"}
@@ -4303,7 +4360,11 @@ def test_composite_authenticity_udg_sample_udg_treatment_dict_via_summarize_assi
         + [_bac_read(f"none_{i}", "no_udg_sample") for i in range(10)]
     )
 
-    cfg = {"damage": {"composite_damage_weight_udg_full": 0.1}}
+    # windows_rank_promote_threshold explicitly disabled (default 1.2) -- both samples'
+    # reads sit in a single window (mean_windows_per_ref=1.0) and this test is specifically
+    # about UDG-treatment damage weighting, not soft rank promotion.
+    cfg = {"damage": {"composite_damage_weight_udg_full": 0.1},
+           "summary": {"windows_rank_promote_threshold": 0.0}}
     sample_udg_treatment = {"udg_full_sample": "full"}  # no_udg_sample defaults to "none"
 
     rows = {
@@ -5311,8 +5372,12 @@ def test_summarize_low_reference_breadth_flag():
         _ra(f"r{i}", "9", "Bison bison", sstart=1, send=50, slen=1000)
         for i in range(3)
     ]
+    # windows_rank_promote_threshold explicitly disabled (default 1.2) -- all 3 reads sit
+    # in a single window (mean_windows_per_ref=1.0) and this test is specifically about
+    # the low_reference_breadth flag, not soft rank promotion.
     cfg = {"summary": {"min_best_reference_breadth_for_confident_call": 0.10,
-                       "min_direct_reads_for_output": 1}}
+                       "min_direct_reads_for_output": 1,
+                       "windows_rank_promote_threshold": 0.0}}
     rows = summarize_assignments(tax, assignments, config=cfg)
     row = next(r for r in rows if r.taxid == "9")
     assert "low_reference_breadth" in row.flags
@@ -5328,8 +5393,12 @@ def test_summarize_authenticity_tier2():
             sstart=1, send=50, slen=1000)
         for i in range(3)
     ]
+    # windows_rank_promote_threshold explicitly disabled (default 1.2) -- reads sit in a
+    # single window (mean_windows_per_ref=1.0) and this test is specifically about
+    # authenticity-tier evidence-line counting, not soft rank promotion.
     rows = summarize_assignments(tax, assignments,
-                                 config={"summary": {"min_direct_reads_for_output": 1}})
+                                 config={"summary": {"min_direct_reads_for_output": 1,
+                                                      "windows_rank_promote_threshold": 0.0}})
     row = next(r for r in rows if r.taxid == "9")
     assert row.authenticity_tier == 2
 
@@ -5356,9 +5425,14 @@ def test_authenticity_tier_blocked_from_tier1_by_stacking_warning():
             subject_id="REF_A", sstart=1, send=50, slen=1000)
         for i in range(5)
     ]
+    # windows_rank_promote_threshold explicitly disabled (default 1.2) -- this test's whole
+    # point is to check that the OTHER stacking-detection path (stacked_locus_warning, an
+    # existing row.flags entry) blocks Tier 1, not to have soft rank promotion pre-emptively
+    # zero/remove the row before that logic even runs.
     rows = summarize_assignments(
         tax, reads,
-        config={"summary": {"min_direct_reads_for_output": 1}},
+        config={"summary": {"min_direct_reads_for_output": 1,
+                             "windows_rank_promote_threshold": 0.0}},
         palynology_taxa={"Bison bison"},
     )
     row = next(r for r in rows if r.taxid == "9")
@@ -6214,6 +6288,10 @@ def test_stack_exclusion_disabled_by_default():
     from fillet.relic_lca import summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     cfg = load_config(None)
+    # Isolate from windows_rank_promote_threshold (default 1.2) -- these reads sit in a
+    # single window (mean_windows_per_ref=1.0) and this test is specifically about
+    # stack_exclusion_enabled defaulting to off, not soft rank promotion.
+    cfg["summary"]["windows_rank_promote_threshold"] = 0.0
     # 10 reads all piled at [0, 49] on a 10000bp genome → stk≈1.0
     reads = [_ra_cov(f"r{i}", "9", "Bison bison", "GENOME", 0, 49, 10000) for i in range(10)]
     result = summarize_assignments(tax, reads, config=cfg)
@@ -6265,8 +6343,11 @@ def test_stack_exclusion_flags_short_reference():
     from fillet.relic_lca import summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     # slen=500 < stack_exclusion_min_ref_length=1000 → stacking_status=short_reference_unassessable.
+    # windows_rank_promote_threshold explicitly disabled (default 1.2) -- reads sit in a single
+    # window (mean_windows_per_ref=1.0) and this test is specifically about the short-reference
+    # exemption, not soft rank promotion.
     reads = [_ra_cov(f"r{i}", "9", "Bison bison", "BARCODE", 0, 49, 500) for i in range(10)]
-    cfg = {"summary": {"stack_exclusion_enabled": True}}
+    cfg = {"summary": {"stack_exclusion_enabled": True, "windows_rank_promote_threshold": 0.0}}
     result = summarize_assignments(tax, reads, config=cfg)
     bison = next((r for r in result if r.taxid == "9"), None)
     assert bison is not None, "Short-ref taxon must not be removed"
@@ -6492,8 +6573,14 @@ def test_windows_promote_not_triggered_below_threshold():
     assert not dolphin_row.windows_capped, "windows_capped should be False when mean_wins > threshold"
 
 
-def test_windows_promote_disabled_by_default():
-    """windows_rank_promote_threshold defaults to 0.0 (off); stacking taxa are kept."""
+def test_windows_promote_enabled_by_default():
+    """windows_rank_promote_threshold defaults to 1.2 (promoted from a long-validated
+    production override -- see CHANGELOG); stacking taxa are promoted/removed even
+    when the caller's config never mentions this key at all. Evidence (documented in
+    relic_lca.py next to the fallback): ~60-66% of affected reads land at a TP
+    ancestor, no ground-truth taxa affected at threshold <=1.5. No config override
+    needed here -- this is the classifier's own default behavior, mirroring
+    test_entropy_pullup_enabled_by_default's pattern for its own default-True key."""
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     # Stacking reads — NOT promoted when threshold is at default 0.0
     bison_reads = [_ra_stacking(f"b{i}", "9", "Bison bison", sstart=0) for i in range(10)]
@@ -6571,7 +6658,12 @@ def test_cascade_cleanup_fires_for_max_stack_concentration_filter_alone():
             "max_stack_concentration_filter_eukaryotes": 0.0,
             # Enables ONLY max_stack_concentration_filter -- one of the 4 filters that
             # were missing from _hard_filter_active. windows_rank_promote_threshold
-            # (already correctly included pre-fix) stays at its default 0.0/disabled.
+            # (already correctly included pre-fix) now defaults to 1.2 (enabled) rather
+            # than 0.0, so it must be explicitly disabled here to keep this test isolated
+            # to max_stack_concentration_filter alone -- otherwise the soft-promotion
+            # path would also remove taxid 9 (mean_wins=1.0 < 1.2) and this test would
+            # pass even if the max_stack_concentration_filter fix under test were reverted.
+            "windows_rank_promote_threshold": 0.0,
             "max_stack_concentration_filter": 0.5,
         }
     }
@@ -6789,8 +6881,14 @@ class TestSummarizeAssignmentsOrganelleFields:
         # reads across 100 bins would be expected to occupy ~39 distinct bins.
         reads = [_ra_organelle(f"d{i}", 1000, 5000) for i in range(50)]
         idx = OrganelleRefIndex({"ACC1": ("mito", 5000)})
+        # windows_rank_promote_threshold explicitly disabled (default 1.2) -- all 50 reads
+        # sit in one window (mean_windows_per_ref=1.0) and this test is specifically about
+        # organelle_read_fraction/organelle_coverage_ratio/organelle_locus_weight, not soft
+        # rank promotion (which would otherwise zero/remove this row first).
         rows = summarize_assignments(
-            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}}, organelle_index=idx,
+            tax, reads,
+            config={"summary": {"min_direct_reads_for_output": 1, "windows_rank_promote_threshold": 0.0}},
+            organelle_index=idx,
         )
         dolphin = next(r for r in rows if r.taxid == "13" and r.sample_id == "s1")
         assert dolphin.organelle_read_fraction == 1.0
@@ -6860,15 +6958,21 @@ class TestSummarizeAssignmentsOrganelleGapFilter:
         gate in this project (UniWeight, entropy pullup, etc.)."""
         tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
         reads, idx = self._dasycercus_like_reads()
+        # windows_rank_promote_threshold explicitly disabled (default 1.2) -- the dasycercus-like
+        # fixture's reads sit in one window (mean_windows_per_ref=1.0) and this test is
+        # specifically about enable_organelle_gap_filter defaulting to off, not soft rank promotion.
         rows_off = summarize_assignments(
-            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}}, organelle_index=idx,
+            tax, reads,
+            config={"summary": {"min_direct_reads_for_output": 1, "windows_rank_promote_threshold": 0.0}},
+            organelle_index=idx,
         )
         dolphin_off = next(r for r in rows_off if r.taxid == "13" and r.sample_id == "s1")
         assert dolphin_off.organelle_gap_flag is True
         assert dolphin_off.organelle_gap_weight < 0.3
 
         rows_baseline = summarize_assignments(
-            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}},
+            tax, reads,
+            config={"summary": {"min_direct_reads_for_output": 1, "windows_rank_promote_threshold": 0.0}},
         )
         dolphin_baseline = next(r for r in rows_baseline if r.taxid == "13" and r.sample_id == "s1")
         assert dolphin_off.composite_authenticity == pytest.approx(dolphin_baseline.composite_authenticity)
@@ -6876,8 +6980,12 @@ class TestSummarizeAssignmentsOrganelleGapFilter:
     def test_enabling_filter_reduces_composite_authenticity_when_gate_fires(self):
         tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
         reads, idx = self._dasycercus_like_reads()
-        cfg_off = {"summary": {"min_direct_reads_for_output": 1}}
-        cfg_on = {"summary": {"min_direct_reads_for_output": 1, "enable_organelle_gap_filter": True}}
+        # windows_rank_promote_threshold explicitly disabled (default 1.2) -- the dasycercus-like
+        # fixture's reads sit in one window (mean_windows_per_ref=1.0) and this test is
+        # specifically about enable_organelle_gap_filter, not soft rank promotion.
+        cfg_off = {"summary": {"min_direct_reads_for_output": 1, "windows_rank_promote_threshold": 0.0}}
+        cfg_on = {"summary": {"min_direct_reads_for_output": 1, "enable_organelle_gap_filter": True,
+                              "windows_rank_promote_threshold": 0.0}}
         rows_off = summarize_assignments(tax, reads, config=cfg_off, organelle_index=idx)
         rows_on = summarize_assignments(tax, reads, config=cfg_on, organelle_index=idx)
         dolphin_off = next(r for r in rows_off if r.taxid == "13" and r.sample_id == "s1")
@@ -6917,8 +7025,13 @@ class TestPlausibilityAuditLog:
         tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
         reads, idx = self._dasycercus_like_reads()
         audit_log = []
+        # windows_rank_promote_threshold explicitly disabled (default 1.2) -- the dasycercus-like
+        # fixture's reads sit in one window (mean_windows_per_ref=1.0) and would otherwise be
+        # soft-promoted/removed independently of the organelle-gap-filter gate this test isolates,
+        # which would wrongly flip entry["suppressed"] to True for an unrelated reason.
         summarize_assignments(
-            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}},
+            tax, reads,
+            config={"summary": {"min_direct_reads_for_output": 1, "windows_rank_promote_threshold": 0.0}},
             organelle_index=idx, plausibility_audit_log=audit_log,
         )
         entry = next(e for e in audit_log if e["taxid"] == "13" and e["sample_id"] == "s1")
@@ -6972,8 +7085,13 @@ class TestPlausibilityAuditLog:
         """Not passing plausibility_audit_log at all must not raise or change behavior."""
         tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
         reads, idx = self._dasycercus_like_reads()
+        # windows_rank_promote_threshold explicitly disabled (default 1.2) -- the dasycercus-like
+        # fixture's reads sit in one window (mean_windows_per_ref=1.0) and this test is
+        # specifically about plausibility_audit_log being optional, not soft rank promotion.
         rows = summarize_assignments(
-            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}}, organelle_index=idx,
+            tax, reads,
+            config={"summary": {"min_direct_reads_for_output": 1, "windows_rank_promote_threshold": 0.0}},
+            organelle_index=idx,
         )
         assert any(r.taxid == "13" for r in rows)
 
@@ -6982,7 +7100,11 @@ def test_min_direct_reads_one_disables_filter():
     """Setting min_direct_reads_for_output=1 lets through any taxon with ≥1 direct read."""
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     bison_reads = [_ra_direct("b1", "9", "Bison bison")]
-    cfg = {"summary": {"min_direct_reads_for_output": 1, "min_cumulative_reads_for_confident_call": 1}}
+    # windows_rank_promote_threshold explicitly disabled (default 1.2) -- a single read is
+    # trivially its own single window (mean_windows_per_ref=1.0) and this test is specifically
+    # about min_direct_reads_for_output, not soft rank promotion.
+    cfg = {"summary": {"min_direct_reads_for_output": 1, "min_cumulative_reads_for_confident_call": 1,
+                       "windows_rank_promote_threshold": 0.0}}
     rows = summarize_assignments(tax, bison_reads, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
     assert "9" in taxids, "Single-read Bison should survive when threshold=1"
