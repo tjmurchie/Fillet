@@ -394,7 +394,7 @@ sample's classification pass.
 | `--blast-db-dir` | (required) | Directory containing NCBI NT BLAST+ database files. |
 | `--last-m` | **1000** (LAST's own default is 10) | Max seed matches per query position. LAST's low default was found to silently exclude a read's own correct-species candidate at conserved loci shared by many congeners — confirmed on real Phase13 benchmark data to cut region-wide false positives ~70–85% (see the manual's §7.9 for the full rationale). Pass `--last-m 10` to restore LAST's original behavior. |
 | `--last-min-score` | LAST automatic | Minimum LAST alignment score. Recommended for ancient DNA: 150–180. |
-| `--min-composite-authenticity` | **0.20** | Post-classification filter: remove taxa with composite authenticity < X. Applied by default on every CLI command (`classify`, `metagenome`, `batch`, `batch-metagenome`). Override with `--min-composite-authenticity 0` to disable. |
+| `--min-composite-authenticity` | **0.20** | Post-classification filter: remove taxa with composite authenticity < X. Applied by default on every CLI command (`classify`, `metagenome`, `batch`, `batch-metagenome`). Override with `--min-composite-authenticity 0` to disable. The assignment-stage defaults (`assignment_package_b` rules a/c on, `windows_capped_composite_gate` on) and their opt-ins (`unconfigured_rank_entropy_ceiling`, `entropy_pullup_cap_at_lca`, ...) are config keys, not flags; the manual's section 15.6 table "Opt-in and non-default settings" lists each one with its measured effect (simulated data only). |
 | `--from-stage` | (stage 0) | Resume from `screen`, `build-db`, `align`, or `classify`. |
 | `--skip-db-healthcheck` | off | Skip the automatic `fillet check-db` pre-flight integrity check before building a reference database. Not recommended — only useful if the DB was already verified through other means. |
 | `--em-iterations` | 1 | EM refinement iterations. Use 0 for streaming mode (files > 1 GB). |
@@ -612,6 +612,10 @@ A `blank_fraction` near 0 means the taxon is absent from negative controls — c
 with genuine environmental signal. A `blank_fraction` near 1 means the taxon appears as
 strongly in the blank as in the sample — almost certainly contamination. Values between
 0.1 and 0.5 are flagged as "borderline" and carry reduced composite authenticity scores.
+A second, depth-normalised rule (`blank_rate_ratio`, the taxon's per-library-read rate in the
+pooled blanks over its rate in the sample) also sends a taxon to tier 0 at or above
+`[summary] blank_rate_ratio_reject` (default 3.0, guarded by `blank_rate_ratio_min_blank_reads`);
+both are uncalibrated heuristics and 0 disables them. Blank-control rows themselves are tier 5.
 
 The blank fraction is displayed as one of the seven spokes on the spider chart (inverted:
 high spoke = low contamination risk) as **Blank ctrl**.
@@ -684,7 +688,7 @@ ecological/palynological/fossil-record support:
 | 3 — Moderate authenticity | ◆ (gold) | ≥2 evidence lines |
 | 4 — Marginal authenticity | ▲ (orange) | 1 evidence line |
 | 5 — Minimal evidence | ○ (blue-grey) | 0 evidence lines |
-| 0 — Not authenticated / flagged | ✕ (red) | Manually marked contaminant, or blank_fraction > 0.5 |
+| 0 — Not authenticated / flagged | ✕ (red) | Manually marked contaminant, blank_fraction > 0.5, or blank_rate_ratio at or above its threshold |
 
 A separate 3-level `confidence_tier` (HIGH/MEDIUM/LOW) summarises raw evidence *quality*
 (read count, stacking, window breadth) independently of the tier/badge system above.

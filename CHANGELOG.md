@@ -4,6 +4,87 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+- **Fixed: `--mode` now reaches the per-sample pipelines of `fillet batch-metagenome` and
+  `fillet workflow`.** Previously the classification parameter profile was dropped on the way
+  to each sample. `fillet workflow` also now passes the LCA toggles
+  (`suppress_unclassified_nodes`, `cross_clade_graduated_off`) and `last_db_prefix` to its
+  classify step and auto-discovers the same sidecar files as `fillet classify` (`uniqueness.db`,
+  `barcode_index.tsv`, gene-loci table, organelle reference).
+- **Changed: negative controls (blanks) are judged by a count rule plus a depth-normalised rate
+  rule.** `blank_fraction` stays count-based. Two new `TaxonSummary` fields, `blank_rate_ratio`
+  (per-library-read rate in the pooled blanks divided by the rate in the sample; 0.0 without
+  blanks) and `is_negative_control`, are added. A taxon is Tier 0 when `blank_fraction > 0.5`, or
+  when the pooled blank weighted reads reach `[summary] blank_rate_ratio_min_blank_reads` (3.0)
+  and `blank_rate_ratio >= [summary] blank_rate_ratio_reject` (3.0). Both thresholds are
+  uncalibrated heuristics (no validation run has blanks); 0 disables either. Blank-control rows
+  themselves are now tier 5 (badge ○, pch 1), and the GUI multi-sample tier roll-up skips
+  negative-control samples.
+- **Fixed: per-sample ecological plausibility.** Built-in range boxes spanning 90 degrees of
+  longitude or more, or 60 degrees of latitude or more, are skipped (neutral weight; 174 of
+  33,298 extents). The bundled palaeo database is used only when `include_palaeo` is on and the
+  sample age exceeds 500 years (a sample with no `age_BP` skips it; `fillet batch` warns once).
+  Synthetic genus rows are neutral and never confirm a taxon, the merged GBIF table
+  (`_merged_gbif.csv`) is the one selected, the regional prior no longer leaks to family/order
+  when no genus ancestor exists, and `genus_only_neutral` rows are not counted as confirmed.
+- **Added: stage-merge settings inheritance (`fillet merge --stage alignment|screening` and the
+  GUI merge dialog).** Each source sample's recorded settings are resolved as explicit value >
+  all sources agree > CLI default. If the sources disagree on a recorded value the merge refuses
+  and names the parameter and each source's value; `--allow-mixed-settings` overrides this and
+  `--settings-from SAMPLE` picks which source supplies the disagreeing values (an error without
+  `--allow-mixed-settings`). A LAST database prefix mismatch can never be overridden, and a
+  changed config sha256 is refused. The provenance is recorded in the merged `pipeline_params`
+  (`merge_inherited`, `merge_provenance`, `merge`). Kraken DB, BLAST DB dir and screener are now
+  optional for the screening stage (inherited). The classify stage now actually records
+  `last_m`, `last_min_score`, `last_train_file`, `ref_mode` and more in `pipeline_params`
+  (these were blank before; runs made earlier count as unrecorded).
+- **Added (opt-in): `[assignment] outside_best_hit_floor` (default false) and
+  `outside_best_hit_floor_min_score_margin` (default 0.0).** When on, a read whose best raw
+  alignment lies outside the called lineage and scores at least the best inside hit plus the
+  margin is raised to the order-independent LCA of the called node and all best outside hits;
+  a root- or domain-level result becomes unclassified (`lca_too_broad`). On 1/8-read slices
+  (pass 1, current defaults) FP reads fall from 3525 to 2484 (Patagonia), 449 to 304 (Ontario),
+  1513 to 897 (Yukon) and 1375 to 788 (WEurope) with no correct read becoming FP, at a cost of
+  85 / 197 / 491 / 456 exact species calls (TP_exact) at margin 0; margin 5.0 keeps about 40-60%
+  of the FP gain with about no TP_exact loss. End-to-end validation results are pending and will
+  be added.
+- **Changed: Package B assignment rules are on by default (`assignment_package_b = true`).**
+  The switch now enables exactly three rules: the posterior-threshold ladder for unconfigured
+  ranks (`unconfigured_rank_threshold_ladder`), skipping the entropy pull-up when every candidate
+  shares one genus (`entropy_pullup_skip_single_genus`), and its named-rank restriction
+  (`entropy_pullup_skip_single_genus_named_only`). The entropy-ceiling ladder
+  (`unconfigured_rank_entropy_ceiling`, with `entropy_ceiling_ladder_cap_at_order`) and
+  `entropy_pullup_cap_at_lca` are no longer implied by the switch and remain explicit opt-ins:
+  the ceiling ladder was measured to cut FPs in some regions but to cause a thin-reference
+  regression in others (not recommended), and the LCA cap only adds FPs. Previously the switch
+  defaulted to false and implied the ceiling ladder.
+- **Changed: windows-capped rows are judged by the composite gate by default
+  (`windows_capped_composite_gate = true`).** A row whose direct reads were zeroed by
+  `windows_rank_promote_threshold` is now judged by `min_composite_authenticity` if it is an
+  unranked clade (not the root) or holds under 0.1% of the sample's classified reads; capped
+  rows with a named rank and real support are unchanged. Set `windows_capped_composite_gate =
+  false`, `assignment_package_b = false` and `cross_clade_tie_broad_unclassified = false`
+  (flipped to true in the same release, see below) to restore the previous output exactly.
+- **Measured effect of the two default changes (4 simulated regions with ground truth, end to
+  end, vs the previous defaults).** Both arms ran the benchmark configuration, which is the
+  default scoring settings plus `composite_version = "hybrid_above_genus"` (0.50 / 0.35),
+  `ref_taxid_mode = "max"` and `genus_evidence_alpha = 0.25`, none of which is a code default. FP reads as a percentage of all reads, Patagonia / Ontario /
+  Yukon / WEurope: .878 / .116 / .498 / .356 to .776 / .083 / .388 / .280 (-11.6% / -16.5% /
+  -17.0% / -21.4% vs the audit-fixed baseline). Mean TAS +.0066 / +.0288 / +.0207 / +.0198;
+  recall +.0065 / +.0285 / +.0206 / +.0197; mean lineage divergence slightly lower in all four
+  regions. 20 / 5 / 19 / 24 correct reads become FP and exact species-level calls (TP_exact)
+  are lost on 5 / 6 / 8 / 16 reads. See "How the default scoring settings were derived" in
+  FILLET_MANUAL.md.
+- **Fixed: `composite_damage_weight_fungi` documentation was inverted.** Lowering the weight
+  raises the v1 composite (by about 0.105 x (breadth - damage)) and so makes fungal/protist taxa
+  pass the gate more easily; the earlier advice to use 0.3 is withdrawn. The weight applies to
+  the whole fungi/eukaryota bucket. The manual now has an "Opt-in and non-default settings"
+  table (section 15.6) with tested effects and recommendations for each opt-in, and a reason
+  for each default. All validation is on simulated data only.
+- **Changed: exact cross-domain evidence ties are reported as unclassified.** A read whose
+  evidence is a cross-clade plurality tie and whose call would land at root, a top-level
+  container or a domain is reported as unclassified (`lca_too_broad`) instead
+  (`cross_clade_tie_broad_unclassified`, default true).
+
 - **Changed: batch interop exports are per-sample, with run-wide copies rebuilt safely.**
   Pipeline runs (`fillet metagenome`, `batch`, `batch-metagenome`) now write each sample's
   `fillet_metamerge_input.tsv`, `fillet_megan_counts.tsv`, `fillet_damage.csv`,
@@ -93,7 +174,7 @@ All notable changes to Fillet are documented here.
   at all for `damage_mode = "auto"` samples; now it means only that the ambiguous-read EM
   refinement pass is skipped.
 
-- **New (opt-in): unranked-node descent-threshold look-down (RELIC-LCA holistic-fix
+- **New (on in the shipped default_config.toml; code fallback off): unranked-node descent-threshold look-down (RELIC-LCA holistic-fix
   Cluster 4).** An unranked taxonomy node (NCBI `"no rank"`/`"clade"` nodes such as
   Boreoeutheria, Eutheria, Glires -- real, common clades, not edge cases) had no entry in the
   per-rank posterior thresholds, so it silently fell back to `min_node_posterior` (0.65) --
@@ -104,7 +185,7 @@ All notable changes to Fillet are documented here.
   (`max_entropy_for_species/genus/family/order`): it returned `None` for an unranked rank, and
   the pullup loop broke unconditionally on `None` -- so a call that landed on, or got pulled up
   into, an unranked node could never be pulled up any further. New
-  `[assignment] unranked_threshold_lookdown_enabled` key (default `false`): when set, resolves
+  `[assignment] unranked_threshold_lookdown_enabled` key (`true` in the shipped `default_config.toml`, which the CLI loads; the code fallback when the key is absent is `false`): when set, resolves
   an unranked node's effective posterior threshold AND entropy-pullup ceiling by walking DOWN
   the max-support child chain (the same selection `_walk_tree` itself uses to choose a read's
   next descent step) until reaching a rank with a real configured threshold, instead of the
@@ -122,10 +203,10 @@ All notable changes to Fillet are documented here.
   below only bounds the classifier's own `_apply_entropy_pullup` walk -- `summarize_assignments`
   still resolves the GUI's Robustness-spoke ceiling uncapped. When the cap feature is enabled with
   a finite rescue budget, the classifier and GUI can disagree on what an unranked call is graded
-  against for reads where the cap actually bites. Both are default-off, so this has zero effect on
-  any currently-shipped behavior; flagged here so it isn't silently assumed fixed.)** Off by
-  default -- a real behavior change to a
-  currently-live, tuned mechanism; ships opt-in for the first A/B. Real-data validation (Yukon/
+  against for reads where the cap actually bites; flagged here so it isn't silently assumed
+  fixed.)** The look-down flag ships `true` in `default_config.toml` (the code fallback for a
+  config that omits the key is `false`) -- a real behavior change to a currently-live, tuned
+  mechanism. Real-data validation (Yukon/
   Ontario/WEurope) showed the fix reduces the count of reads whose final call lands on an
   unranked node substantially (e.g. 70% on one real scenario), redistributing cleanly to the
   real ranked ancestors above/below.
@@ -175,7 +256,7 @@ All notable changes to Fillet are documented here.
   Implemented and self-validated on real data; independent dual-model adversarial review (Opus +
   Fable, the standard bar every other cluster in this engagement has gone through) landed
   **CONFIRMED WITH CAVEATS** -- code is mechanically correct, strictly better than the uncapped
-  version on every metric, ships default-off with zero current risk; the caveats above are about
+  version on every metric; the caveats above are about
   the mechanism characterization, not the code's correctness.
 
 - **Renamed the `"organelles-nuclear"` `--ref-mode` preset (and its 2 derived variants,

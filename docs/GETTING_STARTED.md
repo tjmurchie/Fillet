@@ -1441,6 +1441,15 @@ to pass it unless you want a different threshold. Override at classification tim
 For environmental samples with little damage (modern DNA, very fresh sediment), set
 `--composite-damage-weight-fungi 0` and consider omitting the damage component.
 
+### Default scoring settings and opt-in switches
+
+The shipped defaults (Package B assignment rules on, windows-capped composite gate on,
+cross-domain-tie demotion on) were derived on four simulated regions with ground truth;
+see FILLET_MANUAL.md section 15.6 ("How the Default Scoring Settings Were Derived") and
+its table "Opt-in and non-default settings" for what each opt-in does, what was measured
+for it, and whether it is recommended. Do not enable the entropy-ceiling ladder or the
+LCA cap without reading that table first. Validation was on simulated data only.
+
 ### Stack concentration filter
 
 `stack_concentration` measures what fraction of reads pile onto a single reference window.
