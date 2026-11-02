@@ -49,6 +49,16 @@ class TestWorstSampleTierAndBadge:
         }) == (2, "B")
         assert worst_sample_tier_and_badge({"BLANK": {}}) == (None, "")
 
+    def test_negative_control_samples_are_ignored(self):
+        from fillet.authenticity_spokes import worst_sample_tier_and_badge
+        assert worst_sample_tier_and_badge({
+            "BLANK": {"authenticity_tier": 0, "authenticity_badge": "F", "is_negative_control": True},
+            "S1": {"authenticity_tier": 2, "authenticity_badge": "B"},
+        }) == (2, "B")
+        assert worst_sample_tier_and_badge({
+            "BLANK": {"authenticity_tier": 5, "authenticity_badge": "E", "is_negative_control": True},
+        }) == (None, "")
+
 
 class TestMetricsToValues:
     def test_returns_seven_values_in_spoke_order(self):

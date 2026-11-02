@@ -399,6 +399,24 @@ class TestRemainingMissingMetricsAggregation:
         assert m["authenticity_tier"] == 0
         assert m["authenticity_badge"] == "Flagged"
 
+    def test_authenticity_tier_rollup_excludes_negative_control_samples(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="B1")]
+        s1 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            authenticity_tier=2, authenticity_badge="Good",
+        )
+        blank = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="B1",
+            authenticity_tier=5, authenticity_badge="Weak", is_negative_control=True,
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, blank])
+        m = _find_node(ViewerDB(db_path).payload()["tree"], "2")["metrics"]
+        assert (m["authenticity_tier"], m["authenticity_badge"]) == (2, "Good")
+        # the blank sample keeps its own per-sample tier for display
+        assert m["by_sample"]["B1"]["authenticity_tier"] == 5
+
     def test_authenticity_tier_rollup_takes_the_weakest_real_tier_and_its_badge(self, tmp_path):
         tax = _make_tax()
         asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]

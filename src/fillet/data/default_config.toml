@@ -418,10 +418,25 @@ incongruent_with_dominant_dominant_factor = 10
 # Minimum fraction of total sample direct reads a family must have to count as "dominant".
 # Prevents rare off-target families from self-qualifying and flagging legitimate low-count taxa.
 incongruent_dominant_fraction = 0.01
-# Scale the damage component of composite_authenticity for fungi and eukaryota.
-# 1.0 = standard weighting; 0.3 = down-weight damage, shift weight to breadth/coverage.
-# Use 0.3 for fungi ITS / protist 18S runs where 1–5 reads on a ~1 kb reference cannot
-# produce a statistically reliable damage estimate. Requires Phase 2 calibration.
+# Tier-0 rejection when a taxon's per-library-read rate in the pooled negative controls
+# is at least this multiple of its rate in the sample (blank_rate_ratio). Catches a
+# shallow, heavily-enriched blank that the count-based blank_fraction (> 0.5) misses.
+# A conservative heuristic, NOT calibrated on real data (no validation run has blanks).
+# 0 disables. Only active when negative controls are supplied.
+blank_rate_ratio_reject = 3.0
+# The ratio rule above only applies when the taxon's pooled weighted reads in the
+# negative controls are >= this, so chance single-read enrichment in a tiny blank
+# cannot reject a taxon. 0 disables the guard.
+blank_rate_ratio_min_blank_reads = 3.0
+# Scale the damage component of composite_authenticity for the fungi/"eukaryota"
+# bucket (this includes protists, not only fungi). 1.0 = standard weighting (default:
+# no calibration supports a different value). Lowering the weight moves weight from the
+# damage term to breadth/coverage, which RAISES the v1 composite by about
+# +0.105 x (breadth - damage) for a row whose breadth exceeds its damage score, so
+# fungal/protist taxa pass min_composite_authenticity more easily (measured +0.002 to
+# +0.081 on a realistic fungal row, breadth 0.05-0.8). Lowering it is therefore
+# FP-permissive, not a safeguard for short-reference runs. Not validated on any
+# simulated region; leave at 1.0 unless you have calibrated it on your own data.
 composite_damage_weight_fungi = 1.0
 
 [damage]

@@ -464,7 +464,15 @@ class TaxonSummary:
     mean_posterior: float = 0.0
     conflicted_reads: int = 0
     negative_weighted_reads: float = 0.0
+    # blank-weighted reads / (blank + sample weighted reads): a count share.
+    # Negative-control rows themselves get tier 5 / badge "○" / pch 1.
     blank_fraction: float = 0.0
+    # Per-library-read rate of the taxon in the pooled blanks divided by its rate in
+    # this sample (raw count ratio when a library size is unknown); 0.0 when there are
+    # no blanks or the taxon is absent from them; capped at 1e9 so it stays finite.
+    blank_rate_ratio: float = 0.0
+    # True for rows of a negative-control sample; multi-sample tier roll-ups skip them.
+    is_negative_control: bool = False
     evidence_reads: int = 0
     unique_references: int = 0
     best_reference_breadth: float = 0.0
@@ -6746,6 +6754,16 @@ def summarize_assignments(
             if clade:
                 dominant_clades.setdefault(sample, set()).add(clade)
 
+    # blank_rate_ratio compares per-library-read rates so a shallow blank that is heavily
+    # enriched per sequenced read is not mistaken for "clean" by the count-based
+    # blank_fraction. Library size per sample is the same denominator used for
+    # reads_per_million (user-supplied depth, else every read seen in that sample's
+    # assignments); the blank side is pooled across all negative samples. If either
+    # depth is unknown the ratio falls back to raw counts.
+    _RATIO_CAP = 1e9
+    _neg_depth_total = sum(
+        (sample_depths.get(s) or _total_reads_per_sample.get(s, 0)) for s in negative_samples
+    )
     for row in rows.values():
         neg = neg_by_tax.get(row.taxid, 0.0)
         row.negative_weighted_reads = neg
@@ -6753,6 +6771,18 @@ def summarize_assignments(
         _row_depth = sample_depths.get(row.sample_id) or _total_reads_per_sample.get(row.sample_id, 0)
         denom = row.cumulative_weighted_reads + neg
         row.blank_fraction = neg / denom if denom > 0 else 0.0
+        if neg > 0 and _neg_depth_total > 0 and _row_depth > 0:
+            _neg_rate = neg / _neg_depth_total
+            _row_rate = row.cumulative_weighted_reads / _row_depth
+        else:
+            _neg_rate = neg
+            _row_rate = row.cumulative_weighted_reads
+        if neg > 0 and negative_samples:
+            row.blank_rate_ratio = (
+                min(_neg_rate / _row_rate, _RATIO_CAP) if _row_rate > 0 else _RATIO_CAP
+            )
+        else:
+            row.blank_rate_ratio = 0.0
         flags = []
         if neg > 0 and row.sample_id not in negative_samples:
             flags.append("negative_control_overlap")
@@ -6837,11 +6867,19 @@ def summarize_assignments(
     _min_breadth = float(_auth_cfg.get("min_breadth", 0.05))
     _min_posterior = float(_auth_cfg.get("min_posterior", 0.75))
     _max_blank = float(_auth_cfg.get("max_blank_fraction", 0.10))
+    _ratio_reject = float(summary_cfg.get("blank_rate_ratio_reject", 3.0))
+    _ratio_min_blank = float(summary_cfg.get("blank_rate_ratio_min_blank_reads", 3.0))
     _badges = {1: "★", 2: "●", 3: "◆", 4: "▲", 5: "○", 0: "✕"}
     _pch    = {1: 8,   2: 16,  3: 18,  4: 17,  5: 1,  0: 4}
 
     for row in rows.values():
         if row.sample_id in negative_samples:
+            # Blank rows are not detections to be graded: give them the neutral
+            # weakest-evidence tier (5) with its documented badge/symbol rather than the
+            # dataclass defaults, which read as tier 0 "rejected" with an undocumented pch.
+            row.authenticity_tier = 5
+            row.authenticity_badge = _badges[5]
+            row.authenticity_tier_pch = _pch[5]
             continue
         # Check eco/pal/fos support by taxid, name, or ancestors. regional_taxa/
         # palynology_taxa/fossil_taxa are keyed by NAME when the source table has no
@@ -6888,7 +6926,15 @@ def summarize_assignments(
         ]
         n = sum(ev)
         row.n_support_lines = n
-        flagged = "user_contaminant" in row.flags or row.blank_fraction > 0.5
+        flagged = (
+            "user_contaminant" in row.flags
+            or row.blank_fraction > 0.5
+            or (
+                _ratio_reject > 0
+                and row.negative_weighted_reads >= _ratio_min_blank
+                and row.blank_rate_ratio >= _ratio_reject
+            )
+        )
         # Reuse the stacking warning flags already computed in the flags-assembly loop
         # above (stacked_locus_warning/high_ses_warning) rather than recomputing them
         # from stack_concentration/stack_excess_score/mean_windows_per_ref here. Without

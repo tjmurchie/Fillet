@@ -666,6 +666,8 @@ def write_viewer_sqlite(
             "conflicted_reads": s.conflicted_reads,
             "negative_weighted_reads": s.negative_weighted_reads,
             "blank_fraction": s.blank_fraction,
+            "blank_rate_ratio": getattr(s, "blank_rate_ratio", 0.0),
+            "is_negative_control": bool(getattr(s, "is_negative_control", False)),
             "evidence_reads": s.evidence_reads,
             "unique_references": s.unique_references,
             "best_reference_breadth": s.best_reference_breadth,
@@ -2000,7 +2002,7 @@ class ViewerDB:
             # Samples with no tier (e.g. blank controls) do not take part.
             # The badge travels with the winning sample's tier.
             tier = metrics.get("authenticity_tier")
-            if tier is not None:
+            if tier is not None and not metrics.get("is_negative_control"):
                 cur_tier = m.get("authenticity_tier")
                 if cur_tier is None or tier_rank(int(tier)) > tier_rank(int(cur_tier)):
                     m["authenticity_tier"] = int(tier)

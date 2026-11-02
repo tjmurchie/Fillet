@@ -122,9 +122,10 @@ class TestBlankFraction:
         rows = [s for s in summaries if s.sample_id == "sample1" and s.taxid == taxid]
         assert rows, "Expected summary row"
         row = rows[0]
-        # Verify blank fraction formula: neg / (sample_cum + neg)
         assert row.negative_weighted_reads == pytest.approx(0.6, abs=0.05)
-        assert row.blank_fraction == pytest.approx(0.6 / (row.cumulative_weighted_reads + 0.6), abs=0.01)
+        assert row.blank_fraction == pytest.approx(0.6 / 3.3, abs=0.01)
+        # per-read rates differ (blank 0.6/1 read vs sample 2.7/3 reads)
+        assert row.blank_rate_ratio == pytest.approx(0.6 / (row.cumulative_weighted_reads / 3), abs=0.01)
 
 
 # ---------------------------------------------------------------------------
@@ -404,6 +405,7 @@ class TestCoerceRowBoolAndFullFieldCoverage:
             cumulative_hard_reads=10, cumulative_weighted_reads=9.5,
             composite_authenticity=0.847293, mean_posterior=0.95,
             eco_support=True, coverage_terms_available=False,
+            blank_rate_ratio=2.5,
         )
         row_dict = summaries_to_rows([s])[0]
         str_row = {k: str(v) for k, v in row_dict.items()}
@@ -420,6 +422,7 @@ class TestCoerceRowBoolAndFullFieldCoverage:
         # float raises TypeError; sorting compares lexicographically).
         assert reloaded.composite_authenticity == pytest.approx(0.847293)
         assert reloaded.composite_authenticity > 0.5  # would raise TypeError if still a str
+        assert reloaded.blank_rate_ratio == pytest.approx(2.5)
 
     def test_every_read_assignment_field_round_trips_to_its_real_type(self):
         import dataclasses

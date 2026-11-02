@@ -90,11 +90,12 @@ def worst_sample_tier_and_badge(by_sample: Mapping[str, Any]) -> Tuple[Optional[
     flagged or weak in any sample never shows another sample's better tier.
     The badge is derived from the tier, so taking it from whichever sample
     happens to come first could pair one sample's tier with another's badge.
-    Samples without a tier (e.g. blank controls) are ignored."""
+    Samples without a tier, and negative-control samples (flagged
+    is_negative_control), are ignored."""
     tiers = [
         (int(sm["authenticity_tier"]), str(sm.get("authenticity_badge") or ""))
         for sm in (s or {} for s in by_sample.values())
-        if sm.get("authenticity_tier") is not None
+        if sm.get("authenticity_tier") is not None and not sm.get("is_negative_control")
     ]
     if not tiers:
         return None, ""
