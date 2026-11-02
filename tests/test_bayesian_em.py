@@ -690,8 +690,10 @@ def test_classify_groups_with_em_actually_changed_branch():
     clf._w_em = 5.0
     clf._em_reclass_threshold = 1.1
     # r1 conflicts between taxid 9 (Bovidae) and 13 (Delphinidae) → LCA = Mammalia (5)
-    # r2..r49 strongly support taxid 9 → large em_support for Bison bison lineage
-    hits_r1 = [_hit("9", 120), _hit("13", 120)]
+    # r2..r49 strongly support taxid 9 → large em_support for Bison bison lineage.
+    # A near (not exact) tie: an exact cross-clade tie is deliberately held at its LCA
+    # through EM (weights.cross_clade_tie_symmetric), so it would not exercise this path.
+    hits_r1 = [_hit("9", 120), _hit("13", 119)]
     groups = [("r1", hits_r1)] + [
         (f"r{i}", [_hit("9", 200, read_id=f"r{i}")])
         for i in range(2, 50)

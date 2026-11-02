@@ -384,7 +384,10 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
 
         # ── First pass (identical to base) ───────────────────────────────────
         assignments: List[ReadAssignment] = []
-        ambiguous_hits: Dict[str, List[Hit]] = {}
+        # Keyed by stream ordinal (index in `assignments`), not read_id: physical reads
+        # sharing a read_id must each be re-classified with their OWN hits (same as
+        # the parent class).
+        ambiguous_hits: Dict[int, List[Hit]] = {}
 
         for rid, hits in groups:
             seq = _pop_next_sequence(pool, rid)
@@ -394,7 +397,7 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
                 a.assigned_taxid != "0"
                 and (a.posterior < em_reclass_threshold or "conflicted" in a.status)
             ):
-                ambiguous_hits[rid] = hits
+                ambiguous_hits[len(assignments) - 1] = hits
 
         if emit_unaligned:
             assignments.extend(
@@ -404,6 +407,15 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
             pool.clear()
             if sequences is not None:
                 sequences.clear()
+
+        # Cross-clade ties found on prior-free evidence keep their LCA floor through
+        # EM re-classification (see the parent classify_groups_with_em).
+        tie_floored = set()
+        if em_iterations > 0 and self._cross_clade_tie_symmetric:
+            tie_floored = {
+                i for i, hits in ambiguous_hits.items()
+                if self._prior_free_cross_clade_tie(hits, sample_id)
+            }
 
         # ── EM iterations ────────────────────────────────────────────────────
         for _iter in range(em_iterations):
@@ -433,8 +445,8 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
 
             try:
                 new_assignments: List[ReadAssignment] = []
-                for a in assignments:
-                    hits = ambiguous_hits.get(a.read_id)
+                for i, a in enumerate(assignments):
+                    hits = ambiguous_hits.get(i)
                     if hits is not None:
                         refined = self.classify_read(
                             a.read_id,
@@ -443,6 +455,7 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
                             sequence=a.read_sequence or "",
                             em_support=em_support,
                             em_refined=False,
+                            force_tie_floor=i in tie_floored,
                         )
                         actually_changed = (
                             refined.assigned_taxid != a.assigned_taxid
@@ -466,9 +479,9 @@ class BayesianRelicLCAClassifier(RelicLCAClassifier):
 
             if _iter < em_iterations - 1:
                 ambiguous_hits = {
-                    a.read_id: ambiguous_hits[a.read_id]
-                    for a in assignments
-                    if a.read_id in ambiguous_hits
+                    i: ambiguous_hits[i]
+                    for i, a in enumerate(assignments)
+                    if i in ambiguous_hits
                     and a.assigned_taxid != "0"
                     and (a.posterior < em_reclass_threshold or "conflicted" in a.status)
                 }

@@ -6585,7 +6585,8 @@ def test_node_support_two_hits_same_ancestor():
 # ---------------------------------------------------------------------------
 
 def test_regional_prior_bad_weight_returns_default():
-    """Non-parseable weight string → return default 1.25."""
+    """Non-parseable weight string → neutral 1.0 (same fail-safe as _database_prior),
+    never a boost."""
     from fillet.io import Hit
     tax = _make_3level_taxonomy()
     cfg = load_config(None)
@@ -6594,7 +6595,7 @@ def test_regional_prior_bad_weight_returns_default():
     h = Hit(read_id="r1", subject_id="ref1", taxid="9",
             bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
     result = clf._regional_prior(h)
-    assert result == pytest.approx(1.25)
+    assert result == pytest.approx(1.0)
 
 
 def test_database_prior_no_weight_key_returns_one():
@@ -6825,12 +6826,14 @@ def test_classify_groups_em_actually_changed_base_class():
     clf._em_reclass_threshold = 1.1  # force all reads ambiguous
     clf._w_em = 5.0                   # amplify EM so support changes assignment
     # r1 conflicts 9 (Bovidae) vs 13 (Delphinidae) → first-pass: Mammalia
-    # many reads for "9" → EM support → re-classifies to "9"
+    # many reads for "9" → EM support → re-classifies to "9". A near (not exact)
+    # tie: an exact cross-clade tie is deliberately held at its LCA through EM
+    # (weights.cross_clade_tie_symmetric), so it would not exercise this path.
     hits_r1 = [
         Hit(read_id="r1", subject_id="ref_9", taxid="9",
             bitscore=120.0, evalue=1e-20, pident=95.0, aln_len=50, qlen=50),
         Hit(read_id="r1", subject_id="ref_13", taxid="13",
-            bitscore=120.0, evalue=1e-20, pident=95.0, aln_len=50, qlen=50),
+            bitscore=119.0, evalue=1e-20, pident=95.0, aln_len=50, qlen=50),
     ]
     groups = [("r1", hits_r1)] + [
         (f"r{i}", [Hit(read_id=f"r{i}", subject_id="ref_9", taxid="9",

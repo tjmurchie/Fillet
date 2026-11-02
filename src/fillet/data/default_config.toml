@@ -14,8 +14,10 @@ min_read_len = 24
 # 0 disables a maximum read length filter.
 max_read_len = 0
 # Keep candidate hits near the best hit, but do not let this become the LCA decision itself.
-# 0.95 mirrors MEGAN's top-10% filter, preventing spurious cross-clade hits from
-# contaminating the posterior (e.g. fish hits at 82% of a squirrel bitscore).
+# Hits scoring below this fraction of the read's best bitscore are dropped. For reference,
+# MEGAN's default top-percent of 10 corresponds to 0.90; the shipped 0.80 keeps a wider
+# candidate set (e.g. a fish hit at 82% of a squirrel bitscore survives here) and leaves
+# down-weighting such hits to the scoring (cross-clade suppression, quality factors).
 top_bitscore_fraction = 0.80
 max_hits_per_read = 5000
 # Limit retained hits per unique taxon ID to reduce reference-database representation
@@ -28,19 +30,46 @@ bitscore = 1.0
 query_coverage = 0.85
 identity = 0.65
 alignment_length = 0.30
+# Multiplies every hit of a read by the same read-length factor, so it cancels when
+# support is normalised: it does not change which node a read is assigned to or its
+# posterior (beyond floating-point rounding).
 read_length = 0.20
+# Only changes scores when a read's candidates span more than one top-level lineage
+# (e.g. Bacteria vs Eukaryota); for candidates sharing a domain every hit's coherence
+# is 1.0 and this weight has no effect.
 taxonomic_coherence = 0.60
 regional_prior = 0.5
+# habitat_prior and control_penalty are not read by any code (no effect).
 habitat_prior = 0.15
 control_penalty = 0.80
 isolated_hit_penalty = 0.45
-# Multiply score of hits whose LCA with the best hit is above order rank.
-# This suppresses cross-clade contaminants (e.g. fish in a squirrel sample) that
-# survive the top_bitscore_fraction filter due to conserved regions.
+# Cross-clade suppression (default graduated mode, cross_clade_graduated = true): every
+# candidate hit is multiplied by a factor set by the rank of its LCA with the plurality-
+# winner taxid -- same family 1.00; cross-family within an order 0.60 (e.g. dolphin vs
+# bovid -> Artiodactyla); cross-order within a class 0.25 (e.g. bat vs squirrel ->
+# Mammalia, Rodentia vs Lagomorpha); cross-class within a phylum 0.08 (e.g. mammal vs
+# bird or fish); cross-phylum and beyond 0.02. This suppresses cross-clade contaminants
+# (e.g. fish in a squirrel sample) that survive top_bitscore_fraction via conserved regions.
+#
+# cross_clade_hit_penalty and cross_clade_rank_threshold below are ONLY read when
+# cross_clade_graduated = false (flat mode): a hit whose LCA rank level is strictly above
+# the threshold gets the flat penalty. With 23 (phylum) that penalises only cross-phylum
+# and wider pairs (e.g. mammal vs insect); fish-vs-mammal (LCA at phylum level),
+# bat-vs-squirrel and dolphin-vs-bovid are not penalised in flat mode.
 cross_clade_hit_penalty = 0.25
-# LCA rank level above which a hit is considered cross-clade (vs the plurality-winner taxid).
-# 23 = phylum: penalises fish-vs-mammal but not bat-vs-squirrel or dolphin-vs-bovid.
 cross_clade_rank_threshold = 23
+# When several candidate taxids tie exactly for the plurality score, none of them is
+# used to suppress the others (each keeps factor 1.0; every other taxid gets the most
+# lenient factor over the tied references), so an evidence tie between e.g. a mammal
+# and a bird stays ambiguous and resolves to their LCA instead of a confident call on
+# whichever side's taxid sorts higher as a string. Such a read is also never assigned
+# below the LCA of all its candidate taxa (with nothing suppressed, the clade with more
+# references would otherwise win). No effect when there is no tie, or when the tied
+# taxids would not have suppressed each other (e.g. same family).
+# false = legacy single-winner behaviour.
+cross_clade_tie_symmetric = true
+# Only applied through a reference-metadata table (per-reference weights), which no
+# CLI/pipeline entry point currently supplies -- so this has no effect in practice.
 database_weight = 0.40
 # EM support: boost hits to taxa already supported by other reads in the same sample.
 # Set to 0 to disable. Effective only when --em-iterations >= 1.
@@ -104,6 +133,11 @@ prefer_stable_ancestor = true
 min_posterior_species = 0.78
 min_posterior_genus = 0.72
 min_posterior_family = 0.66
+# Built into the classifier (not set here) and overridable the same way:
+# min_posterior_order = 0.85 and min_posterior_superorder = 0.90 -- deliberately
+# stricter than species/genus/family to resist NT-coverage artefacts at high ranks.
+# Any named rank with no min_posterior_<rank> entry (class, phylum, tribe, ...) uses
+# min_node_posterior; unranked nodes are covered by unranked_threshold_lookdown_enabled.
 # RELIC-LCA holistic-fix, Cluster 4: an UNRANKED taxonomy node (NCBI "no rank"/"clade"
 # nodes such as Boreoeutheria, Eutheria, Glires -- real, common clades, not edge cases)
 # has no entry in the per-rank posterior thresholds above, so it silently falls back to
@@ -156,12 +190,13 @@ em_reclass_posterior_threshold = 0.80
 # the max() _base_score takes over a hit's ancestor chain for essentially every
 # hit in a real multi-organism sample (no single taxon holds >=50% of the total) --
 # the prior becomes a sample-wide constant, identical across every candidate for a
-# read, with zero effect on which one wins. It has never once been live in any
-# multi-organism baseline this project has produced. Bounding to "genus" or
+# read, with zero effect on which one wins -- unbounded, it was never live in any
+# multi-organism baseline this project produced. Bounding to "genus" or
 # "family" means support only becomes non-uniform -- and only starts to matter --
 # where a read's candidates straddle different families/genera, the case this
-# prior exists for. Default "" = disabled/legacy (exact byte-identical no-op) --
-# an unrecognized value is treated the same as disabled, not an error. Even at
+# prior exists for. "" = disabled/legacy (unbounded; also the in-code fallback when
+# this key is absent) -- an unrecognized value is treated the same as disabled, not
+# an error. The shipped value below is "genus", so the bounded prior is live. Even at
 # "family", support within one speciose family can still be in the thousands, so
 # the effect remains substantially damped there, not fully restored -- validate
 # "genus" alongside "family", not family alone. See Cluster 5 of the RELIC-LCA
