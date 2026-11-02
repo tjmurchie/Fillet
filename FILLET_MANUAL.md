@@ -79,6 +79,7 @@
    - 8.12 Step 10: UniqWeight in the Classification Step
    - 8.13 Step 11: Blank/Negative Control Integration
    - 8.14 The Giraffe Example: LCA Pulling at Different Levels
+   - 8.15 Post-hoc Soft-Clip Damage Recovery (opt-in)
 
 9. [Stage 5 — Authenticity Assessment and Tiering](#9-authenticity-assessment)
    - 9.1 Why Authenticity Matters Beyond FP/FN Rates
@@ -497,7 +498,7 @@ Every extracted NT accession is assigned to one of eight priority tiers (nine co
 
 After tier classification, Fillet applies **per-taxon, per-tier caps** — the maximum number of accessions from each tier that any single taxon can contribute to the database. These caps exist because database representation is highly unequal: *Escherichia coli* has >50,000 deposited genomes; a rare fungal species may have 2. Without caps, abundant taxa dominate alignment statistics.
 
-The caps are specific to each kingdom and are controlled by a `RefModeConfig` object returned by `get_kingdom_ref_config()` in `builddb.py`. The defaults below reflect the **mixed-metagenomics mode** (`--mode mixed`, `--ref-mode organelles-nuclear`):
+The caps are specific to each kingdom and are controlled by a `RefModeConfig` object returned by `get_kingdom_ref_config()` in `builddb.py`. The defaults below reflect the **mixed-metagenomics mode** (`--mode mixed`, `--ref-mode organelles-prokaryotes`):
 
 | Kingdom | Tier 1 organelle cap | Tier 1 plastid cap (plants) | Tier 2 nuclear chrom cap | Tier 4 barcode cap | Tier 5 GenBank long cap | Notes |
 |---|---|---|---|---|---|---|
@@ -516,7 +517,7 @@ The caps are specific to each kingdom and are controlled by a `RefModeConfig` ob
 
 **Note on the Tier-5 closure and the near-complete tier:** since Tier 5 is fully closed for animals/plants, a real organelle genome that gets misclassified out of Tier 1 (e.g. a near-complete mitogenome titled "partial genome") would otherwise have **no fallback channel into the database at all** — this is exactly the gap the `mito_partial`/`plastid_partial` tier above closes. If you're working with a taxon that still seems to be missing an organelle reference you know exists in NT, check its title wording and length against the thresholds in the tier table above before assuming the sequence simply isn't retrievable.
 
-**Why animal nuclear chromosomes are excluded:** Animal nuclear genomes contain thousands of conserved multi-copy regions (pseudogenes, satellite repeats, segmental duplications) that generate stacking false positives identical to NUMTs. In the `organelles` reference mode, excluding nuclear chromosomes loses almost no true-positive signal because the target loci (mtDNA) are already covered by organellar sequences. In `organelles-nuclear` mode, this exclusion is maintained to prevent cascading cross-species false positives.
+**Why animal nuclear chromosomes are excluded:** Animal nuclear genomes contain thousands of conserved multi-copy regions (pseudogenes, satellite repeats, segmental duplications) that generate stacking false positives identical to NUMTs. In the `organelles` reference mode, excluding nuclear chromosomes loses almost no true-positive signal because the target loci (mtDNA) are already covered by organellar sequences. In `organelles-prokaryotes` mode, this exclusion is maintained to prevent cascading cross-species false positives.
 
 **Why plant nuclear chromosomes are excluded:** Conserved plastid gene sequences (particularly *rbcL*, *matK*, and intergenic tRNA regions) are embedded in many plant nuclear genomes as transposed copies. Because Fillet's benchmark scenarios confirmed that including plant nuclear chromosomes does not help recover true-positive plant detections but generates hundreds of false-positive plant-family assignments, the cap is set to 0 unconditionally for plants.
 
@@ -617,7 +618,7 @@ In this case the NUMT and the reindeer mitogenome share a conserved block. The r
 
 1. **Organelle-only reference mode** (`--ref-mode organelles-only`): Only include cp/mt sequences in the reference database. Nuclear NUMTs are typically not in the organellar reference set unless someone deposited them as organellar by mistake.
 
-2. **In `organelles-nuclear` mode**: Plant nuclear chromosomes are excluded; animal nuclear chromosomes are included but NUMT-derived cross-species hits produce a characteristic signature (Gini coefficient near 0, Stack Excess Score near 0, typically mapping to a single short region). The `mean_windows_per_ref` metric is particularly diagnostic: a genuine mitochondrial alignment covers many distinct 50 bp windows across the reference; a NUMT alignment stacks in one location.
+2. **In `organelles-prokaryotes` mode**: Plant nuclear chromosomes are excluded; animal nuclear chromosomes are included but NUMT-derived cross-species hits produce a characteristic signature (Gini coefficient near 0, Stack Excess Score near 0, typically mapping to a single short region). The `mean_windows_per_ref` metric is particularly diagnostic: a genuine mitochondrial alignment covers many distinct 50 bp windows across the reference; a NUMT alignment stacks in one location.
 
 3. **The blank control integration**: Genuine NUMTs from the host organism will appear in negative control libraries (which contain host DNA but not environmental target organisms). Their blank fraction will be high.
 
@@ -814,7 +815,7 @@ unfixable biological gap.
 
 | Parameter | Default | Explanation |
 |---|---|---|
-| `--ref-mode` | `full` | Reference set to build. Choices: `full` (all tiers with per-type sub-caps, the actual default), `organelles-nuclear` (organelle + capped nuclear, recommended for mixed bacteria+eukaryote aDNA), `organelles-only` (cp/mt only, fastest), `organelles-markers` (organelles + barcode markers only). There is no separate `bacteria-genome` choice for `--ref-mode` — bacteria-vs-eukaryote behavior is controlled per-kingdom inside each of the four modes above, not by a dedicated ref-mode value. |
+| `--ref-mode` | `organelles-prokaryotes` | Reference set to build. Choices: `organelles-prokaryotes` (organelle + capped nuclear, recommended for mixed bacteria+eukaryote aDNA, the actual default), `full` (all tiers with per-type sub-caps), `organelles-only` (cp/mt only, fastest), `organelles-markers` (organelles + barcode markers only). There is no separate `bacteria-genome` choice for `--ref-mode` — bacteria-vs-eukaryote behavior is controlled per-kingdom inside each of the four modes above, not by a dedicated ref-mode value. |
 | `--organelle-cap` | unset (`None`) | Override the diversity-selected organelle fetch-pool cap (currently animals only; default 15). `30` is a reasonable increase to try (~1.5–3.5 extra minutes of `lastdb` build time at WEurope's real scale) — see §6.3.1's "Per-Kingdom Sequence Caps" for the full rationale and its limits. |
 | `--organelle-diversity-n` | unset (`None`) | Override the paired diversity-select keep target (default 8 for animals; clamped to `--organelle-cap` if larger). `10`–`15` is a reasonable pairing with `--organelle-cap 30`. |
 | `--mode` | `auto` (no profile applied) | Classification parameter profile. Choices: `auto`, `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`, `mixed`. `mixed` is recommended for most aDNA work but is not the literal default. |
@@ -1409,9 +1410,9 @@ RELIC addresses all of these through a pipeline of progressively more stringent 
 
 Before scoring, hits that clearly cannot represent genuine biological signal are removed:
 
-- **Minimum bitscore**: Hits below the threshold (default: controlled by `--last-min-score`) are discarded.
-- **Minimum percent identity** (`--min-pident`, default: 70%): Alignments with less than 70% identical bases are too divergent to represent real organisms in most databases.
-- **Minimum alignment length** (`--min-aln-len`, default: 20 bp): Sub-20 bp alignments are too short to carry taxonomic information.
+- **Minimum bitscore** (`--min-bitscore`, default: 40.0): Hits below the threshold are discarded. This is separate from `--last-min-score`, which is LAST's own alignment-score cutoff applied during alignment.
+- **Minimum percent identity** (`--min-pident`, default: 80%): Alignments with less than 80% identical bases are too divergent to represent real organisms in most databases.
+- **Minimum alignment length** (`--min-aln-len`, default: 24 bp): Sub-24 bp alignments are too short to carry taxonomic information.
 - **Maximum taxid rank** (`--rank-cap`): Assignments above the "class" rank (default) are treated as unclassified. A read that aligns only to highly conserved sequences found across all Eukaryota cannot be informatively assigned below "Eukaryota" and is labelled `__lca_broad__`.
 
 These filters are implemented in `_hit_passes()` in `relic_lca.py`:
@@ -1474,13 +1475,17 @@ Without this penalty, the fish and frog hits would pull the LCA upward to Verteb
 
 Two related parameters prevent a single over-represented genus from dominating the classifier:
 
-**`max_hits_per_genus = 1` (default):** Within any genus, only the single highest-scoring hit is retained as a candidate. This collapses multi-species genera (e.g., *Epinephelus*, a genus of grouper fish with hundreds of deposited sequences) to their single best representative. Without this filter, a genus with 500 reference sequences contributes 500 hits to the scoring, dwarfing genera with 2 references, creating massive database bias.
+**`max_hits_per_genus = 1` (default):** Taken alone, this rule's own selection step retains only the single highest-scoring hit per genus. **In practice, at default settings, it does NOT collapse a multi-species genus (e.g., *Epinephelus*, a genus of grouper fish with hundreds of deposited sequences) down to one representative** — the very next rule, `genus_soft_cap_tbf` (below), re-admits every OTHER same-genus hit whose score is within `genus_soft_cap_tbf_fraction` of that best hit, and at its default value this condition is a tautology that is *always* true for anything that already cleared Step 1's top-level filter (Section 8.2) — see the tautology explanation and worked example below, where *Bison bison* AND *Bison bonasus* (the same genus) both survive as candidates, not just the higher-scoring one. What this hard cap DOES still do: for a genus with many low-scoring off-target sequences that fail Step 1's filter outright (e.g. a distant *Epinephelus* congener with no real signal for this read), those sequences are excluded — but by Step 1's filter, the same as any other off-target hit, not distinctively by this rule. A genus with 500 reference sequences does NOT contribute 500 hits to the scoring regardless of this cap, since Step 1's own top-level filter already discards anything far below the read's best bitscore before genus-level comparison is ever reached.
 
-**`genus_soft_cap_tbf = True` (default):** The "soft cap with top-bitscore fraction" rule. After selecting the best hit per genus, Fillet applies a broader inclusion rule: any species hit within 90% of the best bitscore for the entire read is retained, even if multiple species within the same genus qualify. This prevents the soft cap from discarding true positives when two closely related species (within the same genus) both have genuine signal.
+**`genus_soft_cap_tbf = True` (default):** The "soft cap with top-bitscore fraction" rule. After selecting the best hit per genus, Fillet applies a broader inclusion rule: any species hit within `genus_soft_cap_tbf_fraction` of the best bitscore *within that genus* is retained, even if multiple species within the same genus qualify (bypassing `max_hits_per_genus`'s hard cap). This is meant to prevent the soft cap from discarding true positives when two closely related species (within the same genus) both have genuine signal.
 
-The practical effect: if a read aligns to *Bison bison* (bitscore 120) and *Bison bonasus* (bitscore 115), both are retained (115/120 = 95.8% > 90% threshold). Their combined signal pulls the LCA to *Bison* genus — the correct resolution when both are plausible. However, *Bison priscus* at bitscore 60 would be excluded (60/120 = 50% < 90%), preventing low-quality hits from muddying the genus-level signal.
+**`genus_soft_cap_tbf_fraction` (default: same value as `top_bitscore_fraction`, currently 0.80):** the threshold the rule above compares against.
 
-**Consistent bitscore basis:** For ancient reads, the 90% threshold above is computed on the *same* bitscore basis as Step 1's top-level candidate filter (Section 8.2) — the damage-adjusted bitscore for ancient reads (Section 8.3), raw bitscore otherwise. Both comparisons use one `rank_score` computed once per read; downstream per-hit scoring (Section 8.6) still uses raw bitscore regardless. Keeping the two comparisons on a consistent basis matters specifically for ancient reads: a true-source species whose raw bitscore is suppressed by real terminal damage needs to be compared against competing species on the same damage-adjusted basis it was admitted to the candidate set on. Comparing it against an undamaged sister species on raw bitscore instead would produce a confidently wrong species call to the sister species, rather than the correct genus-level LCA pull.
+**This rule is currently a mathematical tautology and has never excluded a single hit in any shipped run** (an earlier version of this manual claimed a fixed 90% threshold and a worked example where a low-scoring hit gets excluded by *this* rule — both were inaccurate). The reason: every hit that survives Step 1's top-level candidate filter (Section 8.2) already satisfies `rank_score(h) >= max_bits_overall * top_bitscore_fraction`, and a genus's own best score (`genus_best_bits`) can never exceed `max_bits_overall` by definition — so `rank_score(h) >= genus_best_bits * top_bitscore_fraction` is *guaranteed* true for every surviving candidate whenever `genus_soft_cap_tbf_fraction` equals `top_bitscore_fraction` (the default). In other words, at its default value this rule can never be the reason a hit is excluded: anything that would fail it already failed Step 1's filter first. `genus_soft_cap_tbf_fraction` exists as its own independent key specifically so this can be changed in the future (e.g. set stricter than `top_bitscore_fraction`, mirroring how `max_hits_per_family`'s own `family_soft_cap_tbf_fraction` already uses an independent, stricter 0.95 default) without silently changing today's behavior — at its default it is a byte-identical no-op.
+
+Worked example (illustrating the ACTUAL mechanism -- Step 1's filter, not this rule): a read aligns to *Bison bison* (bitscore 120), *Bison bonasus* (bitscore 115), and *Bison priscus* (bitscore 60), with `top_bitscore_fraction = 0.80` (default). *B. priscus* (60/120 = 50%) fails Step 1's top-level filter (`>= 96`) and never reaches genus-level comparison at all -- it is excluded there, not by the genus soft cap. *B. bison* and *B. bonasus* both pass Step 1 (120 and 115 both `>= 96`), so both are already `candidates` by the time the genus soft cap runs, and the soft cap's own comparison (tautologically true, per above) has no further effect on either of them.
+
+**Consistent bitscore basis:** For ancient reads, the genus soft-cap comparison above (`genus_soft_cap_tbf_fraction`, default 0.80 — not the 90% figure the earlier, now-corrected version of this section used to claim) is computed on the *same* bitscore basis as Step 1's top-level candidate filter (Section 8.2) — the damage-adjusted bitscore for ancient reads (Section 8.3), raw bitscore otherwise. Both comparisons use one `rank_score` computed once per read; downstream per-hit scoring (Section 8.6) still uses raw bitscore regardless. Keeping the two comparisons on a consistent basis matters specifically for ancient reads: a true-source species whose raw bitscore is suppressed by real terminal damage needs to be compared against competing species on the same damage-adjusted basis it was admitted to the candidate set on. Comparing it against an undamaged sister species on raw bitscore instead would produce a confidently wrong species call to the sister species, rather than the correct genus-level LCA pull.
 
 ### 8.6 Step 5: Per-Hit Scoring (_base_score)
 
@@ -1568,7 +1573,7 @@ In Fillet's context, the "missing information" is which taxon each ambiguous rea
 
 Without EM, those 50 ambiguous reads might be split between mammoth and elephant, reducing mammouth's apparent read count and potentially mis-assigning reads. With EM (`em_iterations = 1`, the default), they are correctly recovered.
 
-**`em_iterations = 0`:** Setting EM iterations to zero disables the EM step entirely and processes reads in a single streaming pass without materialising them in memory. This is appropriate for very large files (> 1 GB of reads) where memory is a constraint. Classification quality is slightly lower but memory usage drops dramatically.
+**`em_iterations = 0`:** Setting EM iterations to zero disables the EM refinement step entirely and processes reads in a single streaming pass without materialising them in memory. This is appropriate for very large files (> 1 GB of reads) where memory is a constraint. What you lose is only the EM refinement itself -- ambiguous reads no longer get a second look informed by the sample's dominant taxa, so a handful of genuinely tied/ambiguous reads may resolve less confidently than with `em_iterations = 1`. As of the RELIC-LCA holistic fix (Cluster 3), you do **not** lose damage-aware scoring: under `damage_mode = "auto"`, a bounded pre-pass antiquity probe (`[damage] antiquity_probe_reads`, default 50,000) decides the sample's antiquity from its first reads and applies damage-aware scoring (candidate widening, damage-corrected identity, the damage-adjusted quality factor) to every read in the sample regardless of `em_iterations` -- this used to not be true: before this fix, `em_iterations = 0` meant antiquity was never detected at all, so an ancient sample classified this way got no damage correction whatsoever, not just "slightly lower quality."
 
 ### 8.10 Step 8: Lowest Common Ancestor (LCA) Resolution
 
@@ -1586,6 +1591,12 @@ For each node N in the taxonomy tree (leaf to root):
 The `min_node_posterior` threshold (0.65 default) means: a node must have at least 65% of the read's total probability mass to be the assigned taxon. If no node reaches this threshold (possible if hits are scattered across many distantly related lineages), the read is assigned to the LCA of all candidates.
 
 **Rank-specific thresholds:** Deeper taxonomic levels (species, genus) require higher confidence than higher levels (family, order). RELIC applies slightly stricter thresholds at species level (configurable per rank with `--min-posterior-<rank>`). This prevents over-specific assignments at fine taxonomic scales where database gaps and conserved sequences create ambiguity.
+
+**Unranked nodes (opt-in fix, RELIC-LCA holistic-fix Cluster 4):** NCBI's taxonomy contains real, common `"no rank"`/`"clade"` nodes with no rank name at all -- Boreoeutheria, Eutheria, and Glires are typical examples sitting between class and superorder in the placental-mammal lineage. These have no entry in the per-rank threshold table above, so by default they fall back to the loose `min_node_posterior` (0.65) -- looser than the superorder-ranked node directly beneath them (0.90). This means descending INTO a broad unranked ancestor is, by default, *easier* than descending into the specific ranked node below it, a real and previously undocumented contributor to false calls at broad, uninformative clades. Setting `[assignment] unranked_threshold_lookdown_enabled = true` (default `false`) resolves an unranked node's effective threshold instead by walking DOWN the max-support child chain -- the same rule `_walk_tree` itself uses to pick a read's next descent step -- until reaching a rank with a real configured threshold, and using that rank's (stricter) value. The same look-down applies to the entropy-pullup ceiling (§8.9-adjacent `max_entropy_for_*` mechanism): previously, a call landing on an unranked node could never be pulled up further regardless of entropy, since the ceiling lookup returned no value there and the pullup loop stopped unconditionally. This is scoped precisely to genuinely unranked nodes -- a real, named rank that simply has no configured threshold (class, phylum, tribe, subgenus, suborder, etc.) is untouched, matching this mechanism's pre-existing deliberate scope elsewhere. The GUI's Robustness spoke (spider chart) resolves the same way via a `TaxonSummary.unranked_effective_rank` field, so the classifier and the GUI agree on what an unranked call is being graded against. **(Caveat, 2026-10-05: this parity holds for the base look-down mechanism; the cumulative-rescue cap described next only bounds the classifier's own pullup walk, not the GUI's `summarize_assignments` resolution -- see that paragraph's correction note.)**
+
+**Cumulative-rescue cap (post-review refinement, 2026-10-05):** some lineages (several plant clades, notably) have long consecutive runs of unranked ancestors with no ranked stop before class (e.g. Mesangiospermae -> eudicots -> Gunneridae -> Pentapetalae -> rosids -> fabids, 6 steps) -- left unbounded, the entropy-pullup look-down above can resolve the same loose rank's ceiling at every one of those steps and cascade the walk all the way to class, at a real TAS cost concentrated on exactly those taxa. `[assignment] unranked_threshold_lookdown_max_pullup_rescues` (default `2`, no effect when the flag above is `false`) bounds how many unranked-rank rescues the pullup walk will resolve a substitute ceiling for, per walk, before reverting to the pre-Cluster-4 "stop here" behavior. This only bounds the entropy-pullup walk, not the posterior-descent gate described above. Real-data validation (Yukon/Ontario/WEurope) found zero TP_exact change and effectively zero FP-count change anywhere vs. the uncapped version, while recovering roughly half to two-thirds of the TAS cost on the documented affected WEurope taxa.
+
+**Correction, post independent dual-model adversarial review (2026-10-05):** the original wording above claimed the cap "naturally" doesn't affect mammal chains and called the budget "CONSECUTIVE." Both are wrong, confirmed from the real production taxdump and real read-level data, not just theory. The counter is **cumulative per walk** (`unranked_rescues_used` never resets when the walk passes a ranked node), not a true consecutive-run counter. And the real mammal lineage Boreoeutheria -> Eutheria -> Theria -> Mammalia is **3** consecutive unranked steps -- one more than the default budget of 2 -- so the cap genuinely truncates it, stopping at Theria instead of reaching Mammalia. 96.7% of the real Yukon reads whose call changed under this refinement are exactly this mammal truncation, not a plant-specific effect; the "mammal recovery" mentioned elsewhere in this section for *Urocitellus parryii* **is** this truncation. The cap is also rank-agnostic, not mammal/plant-specific -- a real Ontario bacterial read (true *Pseudomonas* sp.) was found where the cap cuts off a correct pullup entered from family rank. None of the validated TP_exact/FP/TAS numbers above changed; only this mechanism description was corrected. A follow-up cap-sweep (0/1/2/3) on WEurope was run to check whether `2` remains the best default -- see the project's own engagement records for the result, since a lower cap may both clear more NCBI "unclassified &lt;genus&gt;" placeholder bins and recover more plant TAS.
 
 **Margin requirement:** An additional `min_posterior_margin` (default 0.10) requires that the winning node's posterior exceeds the second-best competing assignment by at least 10 percentage points. This prevents assignments where two competing taxa have nearly identical support (e.g., 0.38 vs. 0.35 — both below threshold, and assigning either would be misleading).
 
@@ -1661,6 +1672,156 @@ The LCA of all three (including okapi) is family Giraffidae (posterior 1.00). Bu
 **What would best-hit do?** Assign to *G. camelopardalis* with no uncertainty expressed, even though *G. tippelskirchi* was nearly as good. This would give a misleadingly precise but potentially wrong species-level call.
 
 **What would naive LCA do (without posteriors)?** MEGAN's default LCA assigns to the LCA of *all* hits above a bitscore threshold. If okapi is above the threshold, the read is pulled all the way to Giraffidae family — too conservative. Fillet's posterior-weighted LCA pulls only as high as needed to exceed the threshold, preserving genus-level resolution.
+
+### 8.15 Post-hoc Soft-Clip Damage Recovery (opt-in)
+
+**Source file:** `src/fillet/damage_recovery.py`, wired into `relic_lca.py`'s
+`_best_hit_damage`/`_hit_details`/streaming loops.
+
+**The problem it fixes.** LAST's local alignment, combined with Fillet's aDNA-trained
+scoring matrix, makes it structurally near-impossible for the first 1–3 aligned positions
+of a hit to contain a mismatch — a property of Smith-Waterman local alignment itself, not
+a bug. In practice this means a read's real terminal deamination damage (the C→T/G→A
+substitutions Section 7.5's damage-aware matrix is built to reward) is very often
+soft-clipped *out* of the alignment before Fillet ever sees it, so every damage-reporting
+consumer under-reports terminal damage for reads with a clipped terminus.
+
+**The fix.** When enabled, Fillet reconstructs the clipped columns after alignment,
+strictly for damage *assessment* — never for classification. It uses two things already
+available at classification time:
+
+- the read's own original (untrimmed) sequence, and
+- the true flanking reference bases, fetched via `blastdbcmd -entry_batch` against a real
+  NCBI NT BLAST+ database (**not** the Fillet-built LAST subset database used for
+  alignment — a separate, full NT BLAST+ copy must be available on disk).
+
+The recovered (extended) query/subject strings are fed into the damage-scoring functions
+(`compute_read_damage`, `compute_damage_pattern`, the interior-window background estimate)
+in place of the aligned-only strings. **Production alignment itself — `lastal`, the aDNA
+scoring matrix, and the classification/candidate-selection code paths — is never touched
+or re-run.** The GUI's Damage panel, damage plots, and the SQLite viewer all pick up the
+recovered values automatically (stored as `qseq_ext`/`sseq_ext` alongside the original
+`qseq`/`sseq` in `alignment_evidence_json`, falling back to the original values when
+recovery didn't apply to a given hit).
+
+**Two safety mechanisms** guard against manufacturing false damage signal from clips that
+aren't really deamination:
+
+1. **Length cap** (`max_clip_recover`, default = `n_terminal_bases`, i.e. 5). A clip is
+   recovered in full if its length is within the cap, or not recovered at all if it
+   exceeds it — a binary per-side decision, not a partial window. Real-data measurement
+   found 1–3bp clips are 2–4x damage-enriched, while ≥6bp clips are not more enriched than
+   background. The cap's real effect on real production data: measured ≥6bp clips still
+   have a *low* non-damage mismatch rate against their true reference flank (0.00–0.036,
+   not the ~0.5 a genuine adapter/chimeric tail would show) — so on this data, long clips
+   mostly carry real homology/damage signal, not junk. The cap is kept anyway as the
+   conservative choice: it trades away some real signal in exchange for protection against
+   the cases (e.g. residual library adapter) where a long clip is *not* real homology.
+2. **Identity sanity check** (`max_other_mismatches`, default 1). A recovered flank is
+   only trusted if it has no more than this many non-damage-explained mismatches (anything
+   other than ref-C/query-T at the 5′ end, ref-G/query-A at the 3′ end) against the true
+   reference flank; otherwise it's dropped and that side falls back to aligned-only.
+
+**Known limitation — short adapter remnants.** Neither mechanism reliably catches a 1–3bp
+adapter/library remnant that survived upstream trimming: the identity check is *provably*
+vacuous at a 1bp recovered clip (a single base can have at most one mismatch, so the check
+can never fire), and 1bp is also the single most common recovered clip length (~30% of
+recovered sides on real data). This is not unique to Fillet — it matches known practice
+for other post-hoc aDNA damage tools — but it means upstream adapter trimming (`fastp` or
+equivalent, see Section 4.1) is load-bearing for this feature's accuracy on **real**
+(non-simulated) data. Simulated validation data generated without adapters at all (e.g.
+gargammel output) cannot exercise or reveal this failure mode.
+
+**Completeness.** Not every flank request resolves — roughly 6–7% do not on real
+production data, almost entirely because the requested accession resolves to an
+unrelated/wrong record (or fails to resolve at all), a real, separate NT BLAST+ database
+integrity issue that Fillet's own defline/range/strand/length checks correctly detect and
+reject (see below) rather than silently accepting. NCBI NT's own deduplication of
+byte-identical sequences under one shared record (several accessions merged onto one OID)
+is *not* a meaningful contributor to this residual rate: Fillet parses the actual returned
+range and strand directly off the record's primary defline token and matches it exactly
+against every pending secondary-accession request's own requested range/strand, which
+resolves this class essentially completely — measured 100% of the merged-identical-class
+requests still unresolved on two independent real production slices (66/66 total,
+individually verified against independent whole-sequence ground truth). Pass `--verbose`
+to a classify run with recovery enabled to see the per-sample resolution rate
+(`damage-recovery flank resolution N/M requests (P%)`) — a DB-path misconfiguration or an
+NT-snapshot mismatch that silently drops this rate to near-zero would otherwise look
+identical to "recovery is on and working."
+
+**A real, but correctly rejected, database risk.** `blastdbcmd` can occasionally resolve a
+requested accession to a completely unrelated record (a real, observed behavior of the
+underlying NT BLAST+ database — not something Fillet can fix from this side). Fillet's own
+defensive checks (defline must exactly match the requested accession *and* range, and the
+returned sequence length must exactly match the requested range length) correctly detect
+and reject this class of mis-resolution before it can ever be spliced into a damage
+estimate; no case of it has been observed to slip past this fix.
+
+**What this changes for a real, ancient/damaged sample.** This feature is scoped to damage
+*assessment*, but that does not make its effect "reporting-only" in every sense:
+
+- Recovering previously-clipped-out damage signal can correctly move a sample's whole-
+  sample `mean_damage_score` across the `ancient_damage_threshold` (default 0.05), flipping
+  `is_ancient` from `False` to `True`. When that happens, the pre-existing (unmodified by
+  this feature) antiquity-aware candidate-widening and damage-corrected-pident logic
+  activates for the first time on that sample, which measurably reassigns a real minority
+  of reads — roughly 1.5–3% across several independently-tested real slices of real
+  damaged production data (Yukon garg_up_damage, 3 different regions of the same file).
+- Independently of `is_ancient`, a taxon's `composite_authenticity` score can cross the
+  `min_composite_authenticity` output floor once its damage evidence is correctly
+  recovered — causing a previously-filtered/invisible taxon to newly appear in a run's
+  final output, even with candidate-widening switched off entirely.
+
+Both of these are intended, correct consequences of fixing an under-reporting bug — not
+defects — but they mean this feature is not purely cosmetic on a genuinely ancient sample.
+
+**How large is the real-world effect?** It varies — knife-edge-close cases are common, not
+the exception. Independent real-data testing (multiple slices of the same production
+Yukon dataset) found mean-damage-score increases ranging from roughly 1.3x to 5x depending
+on which reads were sampled, with the post-recovery value landing anywhere from just below
+to a few percent above the antiquity threshold. One region of the same file flipped
+`is_ancient` when tested at one sample size and did *not* flip when tested at a smaller
+sub-sample of the same region. **There is no fixed multiplier and no guaranteed direction
+for a given sample** — recovery reliably restores lost damage signal, but whether that
+signal crosses a given downstream threshold (antiquity, composite-authenticity floor, or
+an authenticity-tier evidence-line boundary — see Section 9.3) depends entirely on how
+close that specific sample already was to it and exactly which reads / how much of the
+file were sampled.
+
+Deliberately not documented here: an exact multiplier or crossing-margin tied to one
+specific named slice/byte-offset/sample-size combination, as if it were a fixed,
+reproducible property of that slice. Near a knife-edge threshold this is fragile enough
+that two independent, careful attempts to re-measure what was intended to be the exact
+same slice against the exact same code have, in practice, reached opposite `is_ancient`
+conclusions (most consistent with a transient measurement/environment artifact, not a real
+code or configuration difference — see `damage_recovery.py`'s module docstring for the
+investigation). That disagreement is itself informative: treat this feature's real-world
+effect as genuinely sample-composition-dependent, not as a citable fixed number for any one
+region of any one file.
+
+**Authenticity-tier movement mechanism.** When a taxon's authenticity tier moves after
+enabling recovery (e.g. tier 4 → 3, or tier 3 → 2), this is driven by `mean_damage_score`
+crossing the tier-2 evidence-line threshold (`authenticity.damage_tier2`, default 0.02),
+which adds one line to that taxon's `n_support_lines` count — which then crosses the
+`n_support_lines` count boundary for tiers 3/2 (see Section 9.3). It is generally **not**
+the tier-1 gate's own `damage_tier1=0.05` threshold, which additionally requires
+`n_support_lines >= 4` and is reached far less often.
+
+**Configuration** (`[damage.recovery]` in a config TOML; all keys optional):
+
+```toml
+[damage.recovery]
+# blastdb_dir = "/path/to/ncbi-nt-aDNA/blastdb/2026-06-11"  # unset = feature disabled
+db_name = "nt"                # BLAST+ database name (matches builddb.py's default)
+max_clip_recover = 5          # defaults to n_terminal_bases when unset
+max_other_mismatches = 1
+batch_size = 20000
+blastdbcmd_timeout_sec = 180.0
+```
+
+Unset `blastdb_dir` (the shipped default) leaves this feature fully off — a structural,
+not just empirically-observed, no-op: every streaming call site keeps its original,
+untouched per-read code path when no recoverer is configured.
 
 ---
 
@@ -1939,6 +2100,33 @@ produced by `fillet batch`/`fillet merge`); `Benchmarks/` is performance/accurac
 comparison output (resource benchmarking, simulation/TAS scoring across classifier
 methods) — never a library merge itself.
 
+**Interop exports (per-sample and run-wide).** Each sample also writes its own
+copy of the five interop exports — `fillet_metamerge_input.tsv`,
+`fillet_megan_counts.tsv`, `fillet_damage.csv`, `fillet_read2tax.tsv`,
+`fillet_lineage_counts.tsv` — into `Analyses/<sample>/`, together with
+`fillet_exports.samples` (the sample ID(s) that folder covers). The same five
+names at the top of `{outdir}` are run-wide copies rebuilt from every
+`Analyses/` folder that has a `fillet_exports.samples` file: once at the end of
+`fillet batch`/`fillet batch-metagenome`, or after the sample for a single
+`fillet metagenome` run. Updates are serialised by `{outdir}/.fillet_exports.lock`
+(threads and processes), streamed, and swapped in atomically, so concurrent
+samples cannot lose or corrupt rows; left-over `.fillet_*.tmp` files from a
+killed writer are cleaned up on the next write.
+
+The run-wide files accumulate: they cover every sample with a per-sample export
+folder in that output directory, including earlier runs into the same folder and
+replicate-group pseudo-samples. A re-run that now yields no rows for a sample
+removes that sample's old rows; a renamed or dropped sample stays until its
+`Analyses/<sample>/` folder (or just its `fillet_exports.samples`) is removed; a
+failed replicate-group merge removes its own sidecar and partial `.fillet`. Rows
+in a run-wide file for samples with no per-sample folder (written by older
+versions) are kept. Sample and replicate-group IDs are folder names, so IDs that
+are empty, contain `/` or `\`, start with `.`, or contain control characters are
+rejected before a run starts. A plain `fillet classify -o DIR` still writes the
+five files straight into `DIR`, merging by sample ID. If writing the exports
+fails (disk full, no lock support, permissions), a warning names the file and the
+sample's classification and `.fillet` are still written.
+
 Pre-v0.9 runs have a flat layout (all files directly under `{outdir}/{sample_id}/`).
 Older v0.9 runs (predating the `Libraries/Batched-Compare/`+`Libraries/Merged-Replicates/`
 nesting and the `Analyses/<sample>/`/`Benchmarks/` moves) have `Comparisons/`/
@@ -1986,6 +2174,15 @@ fillet gui
 fillet gui path/to/Libraries/sample.fillet
 fillet gui path/to/comparison.fltcomp   # multi-sample view
 ```
+
+**Running over SSH on a remote/headless server**: the GUI needs a display to render to. If Fillet
+is installed on a remote server (the common case for a shared analysis machine) and you're
+connecting from a terminal, reconnect with X11 forwarding enabled — `ssh -X user@host` (or `-Y` for
+trusted forwarding) — before running `fillet gui`. Without `-X`/`-Y`, the GUI will fail to launch
+with a Qt "could not connect to display" error, since there's no local display to attach to. An
+already-open terminal session started without `-X` cannot be upgraded in place; reconnect with the
+flag set. (Alternatively, run headless via Xvfb — see Installation — but that has no visible window,
+useful mainly for automated screenshot/export workflows, not interactive use.)
 
 ### 11.2 The Taxonomy Tree Panel
 
@@ -2197,6 +2394,10 @@ fillet merge --input sample_a.viewer.sqlite sample_b.viewer.sqlite --output merg
 
 `--input`/`-i` and `--output`/`-o` are both required flags — the input files are not accepted as bare positional arguments.
 
+`fillet merge` refuses to replace an existing `--output` file unless `--overwrite` is passed, so a re-run script that writes to the same output path needs `--overwrite`. It always refuses an `--output` that is one of the `--input` files (including the same file reached through a symlink or hardlink), even with `--overwrite`, because the merge would otherwise delete that input before reading it.
+
+`--stage alignment` and `--stage screening` reclassify the pooled evidence of the inputs instead of concatenating them (see `fillet merge --help`). For these stages `--output` is written as a new single-sample `.fillet` whose sample ID is the `--output` file name (it must differ from every input sample ID), the pipeline's working files go in a new `<name>_merge_work` folder beside it, and no source run is modified.
+
 `fillet merge` uses `INSERT OR IGNORE` semantics: the first database's taxonomy wins for any conflicting taxid. This means the database loaded first defines the canonical taxonomic tree for the merged file. The order of input files matters for consistency across multiple merge operations.
 
 ### 12.2 `fillet batch-metagenome`
@@ -2233,7 +2434,7 @@ The `--methods` output is a ready-to-paste paragraph for the Methods section of 
 
 ### 12.4 `fillet export-unassigned`
 
-Exports all unclassified reads from a `.fillet` database as a TSV file.
+Exports all unclassified reads (assigned taxid `0`) from a `.fillet` database as a TSV file. Reads that were classified but carry extra annotation tags in their status (e.g. `assigned;conflicted_cross_clade`) are not exported.
 
 ```bash
 fillet export-unassigned sample.fillet                        # all unassigned reads → stdout
@@ -2243,7 +2444,7 @@ fillet export-unassigned sample.fillet --max-reads 10000      # cap output size
 
 Output columns: `read_id`, `sample_id`, `status`, `reason`, `read_len`, `top_hit_accession`, `top_hit_bitscore`, `top_hit_identity`, `top_hit_taxid`, `top_hit_taxname`, `read_sequence`.
 
-**`--status` filtering**: `--status` does an exact match against the raw `read_assignment.status` column. The two simple values are `assigned` (excluded by default already, since this command only exports non-`assigned` reads) and `unclassified:no_candidate_hits` (no hit passed filtering). Everything else is a semicolon-appended compound string with dynamic content baked in — e.g. `assigned;conflicted_cross_clade`, `assigned;em_coherence_lift:unclassified(lca_too_broad:TAXON_NAME)`, `assigned;rank_cap:unclassified(TAXON_NAME@rank)` — which makes `--status` impractical to use directly for most outcomes besides the no-candidate-hits case. In practice, omit `--status` (as in the examples above) and inspect the `status` column in the output instead.
+**`--status` filtering**: `--status` does an exact match against the raw `read_assignment.status` column, applied on top of the assigned-taxid-`0` filter. The simple values an exported read can have are `unclassified:no_alignment` (the read had no alignment at all) and `unclassified:no_candidate_hits` (it aligned, but no hit passed filtering). The other unclassified outcomes are semicolon-appended compound strings with dynamic content baked in — e.g. `assigned;em_coherence_lift:unclassified(lca_too_broad:TAXON_NAME)`, `assigned;rank_cap:unclassified(TAXON_NAME@rank)` — which makes `--status` impractical to use directly for most outcomes besides those two. In practice, omit `--status` (as in the examples above) and inspect the `status` column in the output instead.
 
 ### 12.5 `fillet migrate-output`
 
@@ -2282,7 +2483,9 @@ The tradeoff: the shared database may be larger than any individual database, an
 
 ### 12.7 Parallel Sample Processing (`--threads-per-sample`)
 
-Fillet automatically parallelises across samples during Phase 3 (alignment + classification) using a thread budget model. The key option is `--threads-per-sample` (default: 16):
+`fillet batch` processes samples sequentially: each sample runs on its own with the full `--threads` budget, and `--threads-per-sample` has no effect there (a warning is printed if it is given). Concurrent samples are a `fillet batch-metagenome` feature, described in the rest of this section.
+
+`fillet batch-metagenome` parallelises across samples during Phase 3 (alignment + classification) using a thread budget model. The key option is `--threads-per-sample` (default: 16, minimum 4):
 
 ```
 parallel_samples = floor(--threads ÷ --threads-per-sample)
@@ -2297,8 +2500,8 @@ threads_each     = floor(--threads ÷ parallel_samples)
 |-------|-----------------|
 | Phase 1 — preprocessing (fastp, dedup) | All threads, sequential per sample |
 | Phase 1 — screening (KrakenUniq/Kraken2) | All threads, sequential per sample |
-| Phase 2 — RefKing DB build (`lastdb`, `blastdbcmd`) | All threads (shared DB built once) |
-| Phase 3 — alignment + classification | Split: `floor(N ÷ tps)` parallel samples × `floor(N ÷ slots)` threads each |
+| Phase 2 — RefKing DB build (`lastdb`, `blastdbcmd`) | All threads (one shared DB per `group_id`, one group at a time; the group's first sample is aligned and classified here) |
+| Phase 3 — alignment + classification of the remaining samples | Split: `floor(N ÷ tps)` parallel samples × `floor(N ÷ slots)` threads each |
 
 **Why this split?** `lastdb` and `blastdbcmd` scale linearly to 100+ threads. `lastal` shows diminishing returns above ~32 threads per sample because alignment is memory-bandwidth bound. It is therefore faster to run N/32 samples in parallel than to give one sample all threads.
 
@@ -2701,19 +2904,21 @@ fillet metagenome
                              (Fillet default; LAST's own default is 10 -- pass --last-m 10 to
                              restore it). See section 7.9 for the full rationale. Raising
                              further (10000+) may help small organelle-only/marker-only DBs.
-  --ref-mode {full,organelles-markers,organelles-only,organelles-nuclear}
-                             Reference selection strategy (default: full). organelles-nuclear
-                             is recommended for mixed bacteria+eukaryote aDNA/sedaDNA.
+  --ref-mode {full,organelles-markers,organelles-only,organelles-prokaryotes}
+                             Reference selection strategy (default: organelles-prokaryotes).
+                             organelles-prokaryotes is recommended for mixed bacteria+eukaryote
+                             aDNA/sedaDNA.
   --mode {auto,bacteria-genome,animal-mito,plant-chloroplast,fungi-its,mixed}
                              Classification parameter profile (default: auto = no profile, use
                              TOML config/explicit CLI flags only). `mixed` is recommended for
                              most aDNA work but is NOT the literal default.
   --min-kraken-unique-kmers N  KrakenUniq min unique k-mers per taxon (default: 50)
   --min-pident FLOAT        Quick RELIC-LCA override: min % identity for LAST hits. CLI default
-                             is unset (None = no override); the underlying RELIC-LCA base config
-                             default is 0 (no identity filter) unless a --mode profile sets one.
+                             is unset (None = no override); the effective default is 80.0 from
+                             default_config.toml, which every run loads (the classifier's own
+                             code fallback, 0, applies only if that key is removed).
   --min-aln-len INT         Quick RELIC-LCA override: min alignment length in bp. CLI default is
-                             unset; underlying base config default is 0.
+                             unset; the effective default is 24 from default_config.toml.
   --top-bitscore-fraction FLOAT  Quick RELIC-LCA override: fraction of top bitscore retained in
                              the candidate set. CLI default is unset; underlying base config
                              default is 0.80.
@@ -2743,19 +2948,19 @@ fillet metagenome
                              need to audit what was removed before classification.
 ```
 
-**`fillet batch` accepts the same reference/alignment/classification flags.** `--ref-mode`, `--last-m`, `--last-min-score`, `--mode`, and the full "quick RELIC-LCA overrides" group (`--min-composite-authenticity`, `--max-stack-concentration-filter`, `--min-bitscore`, `--min-pident`, `--min-qcov`, and the rest of the flags listed above from `--min-pident` through `--ses-combined-max-windows`) are all available on `fillet batch` as well — they apply to the shared DB build and to every sample's classification pass. Run `fillet batch --help` for the exact current flag list. For mixed bacteria+eukaryote aDNA samples, `--ref-mode organelles-nuclear` is the recommended setting for batch runs, same as for single-sample `fillet metagenome`.
+**`fillet batch` accepts the same reference/alignment/classification flags.** `--ref-mode`, `--last-m`, `--last-min-score`, `--mode`, and the full "quick RELIC-LCA overrides" group (`--min-composite-authenticity`, `--max-stack-concentration-filter`, `--min-bitscore`, `--min-pident`, `--min-qcov`, and the rest of the flags listed above from `--min-pident` through `--ses-combined-max-windows`) are all available on `fillet batch` as well — they apply to the shared DB build and to every sample's classification pass. Run `fillet batch --help` for the exact current flag list. For mixed bacteria+eukaryote aDNA samples, `--ref-mode organelles-prokaryotes` is the recommended setting for batch runs, same as for single-sample `fillet metagenome`.
 
 ### Key Parameter Decisions Explained
 
-**`--ref-mode organelles-only` vs `organelles-nuclear`**
+**`--ref-mode organelles-only` vs `organelles-prokaryotes`**
 
 Use `organelles-only` for macroorganism detection (animals, plants, fungi) when you only care about detecting the organism, not characterising its nuclear genome. This is the fastest option and avoids most NUMT-related false positives.
 
-Use `organelles-nuclear` when you need nuclear-level detection (e.g., detecting plant nuclear diversity, characterising bacterial pangenomes) or when the target organisms have poorly represented organellar genomes in NT. This mode produces more false positives from NUMTs and conserved nuclear loci; the stack concentration filter and authenticity tier system help manage these.
+Use `organelles-prokaryotes` when you need nuclear-level detection (e.g., detecting plant nuclear diversity, characterising bacterial pangenomes) or when the target organisms have poorly represented organellar genomes in NT. This mode produces more false positives from NUMTs and conserved nuclear loci; the stack concentration filter and authenticity tier system help manage these.
 
-**`--ref-mode organelles-nuclear-no-plant-mito`: NOT recommended, even for chloroplast-only samples**
+**`--ref-mode organelles-prokaryotes-no-plant-mito`: NOT recommended, even for chloroplast-only samples**
 
-This preset (identical to `organelles-nuclear` except plant mitochondrial references are dropped from the reference DB; plant chloroplast/plastid selection is unaffected) exists as an opt-in option but is **not recommended and is not the default** — plant mitochondrial references stay included by default (`RefModeConfig.include_plant_mito` defaults to `True`) in every other ref-mode.
+This preset (identical to `organelles-prokaryotes` except plant mitochondrial references are dropped from the reference DB; plant chloroplast/plastid selection is unaffected) exists as an opt-in option but is **not recommended and is not the default** — plant mitochondrial references stay included by default (`RefModeConfig.include_plant_mito` defaults to `True`) in every other ref-mode.
 
 A controlled A/B validation (Phase 15 vs. Phase 15.5, same library, same ground truth, only this flag changed — see `project_pending_decisions.md` item 25 / `V0.9-Phase15.5-PlantMitoTest/phase15_vs_15.5_comparison.md` for the full writeup) found that excluding plant-mito **increases** total false positives by 22.6%, with 99.6% of that increase concentrated in plant taxa — even though the test sample's plant ground truth was **100% chloroplast-derived, with zero true plant-mitochondrial reads present**. This is not intuitive (why would removing an unused reference category hurt anything?), and the mechanism was confirmed directly at the read level, not just inferred:
 
@@ -2827,7 +3032,7 @@ Requires a species-level call to be supported by at least N distinct reference a
 
 The most persistent source of false positives in the Fillet Nuclear pipeline is plant chloroplast genes with extensive cross-species conservation: *rbcL*, *matK*, and intergenic tRNA regions. These sequences are so conserved that a read from *Carex* grass (genuine TP) and from *Triticum* wheat (FP) may be essentially identical for a 50 bp read. No amount of per-alignment weighting (UniqWeight), stacking filters, or posterior thresholds can separate them because there is no statistical difference between the alignments.
 
-**Mitigation:** Use `--ref-mode organelles-only` in plant-rich settings; this limits the reference set to organellar sequences, which have more taxon-specific variation than nuclear conserved loci. In `organelles-nuclear` mode, plant nuclear chromosomes are already excluded (`nuclear_chrom_cap=0` for plants). The remaining FPs come from conserved cp/mt positions; these require deeper upstream filtering at the database curation stage.
+**Mitigation:** Use `--ref-mode organelles-only` in plant-rich settings; this limits the reference set to organellar sequences, which have more taxon-specific variation than nuclear conserved loci. In `organelles-prokaryotes` mode, plant nuclear chromosomes are already excluded (`nuclear_chrom_cap=0` for plants). The remaining FPs come from conserved cp/mt positions; these require deeper upstream filtering at the database curation stage.
 
 ### 15.2 NUMTs and Cross-Species Mitochondrial Hits
 

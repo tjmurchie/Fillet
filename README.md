@@ -124,7 +124,7 @@ fillet metagenome \
     --names      /path/to/ncbi_taxonomy/names.dmp \
     --kraken-db  /path/to/kraken_db/ \
     --blast-db-dir /path/to/ncbi_nt/ \
-    --ref-mode   organelles-nuclear \
+    --ref-mode   organelles-prokaryotes \
     --mode       mixed \
     --damage-mode ancient \
     --threads    16
@@ -385,11 +385,11 @@ sample's classification pass.
 
 | Option | Default | Description |
 |---|---|---|
-| `--ref-mode` | `full` | Reference selection strategy. `full` (default): all NT sequences for screened taxids. `organelles-nuclear`: organelle + capped nuclear sequences (recommended for sedaDNA, and for mixed bacteria+eukaryote aDNA batches). `organelles-only`: organelle sequences only. `organelles-markers`: organelles + marker genes. `organelles-nuclear-no-plant-mito` exists but is **not recommended** — validated to increase plant-taxon false positives even in chloroplast-only samples (plant mito references act as an ambiguity dampener via cross-hitting related species' embedded chloroplast-derived sequence; see the manual's §"Key Parameter Decisions Explained"). Plant mitochondrial references are included by default everywhere else. |
+| `--ref-mode` | `organelles-prokaryotes` | Reference selection strategy. `organelles-prokaryotes` (default): organelle + capped prokaryote whole-genome sequences (recommended for sedaDNA, and for mixed bacteria+eukaryote aDNA batches). `full`: all NT sequences for screened taxids. `organelles-only`: organelle sequences only. `organelles-markers`: organelles + marker genes. `organelles-prokaryotes-no-plant-mito` exists but is **not recommended** — validated to increase plant-taxon false positives even in chloroplast-only samples (plant mito references act as an ambiguity dampener via cross-hitting related species' embedded chloroplast-derived sequence; see the manual's §"Key Parameter Decisions Explained"). Plant mitochondrial references are included by default everywhere else. |
 | `--organelle-cap` / `--organelle-diversity-n` | unset (kingdom defaults, e.g. 15/8 for animals) | Override the diversity-selected organelle reference fetch-pool/keep-target caps (see the manual's §6.3.1 for the full per-kingdom cap table). `--organelle-cap 30 --organelle-diversity-n 10-15` is a reasonable increase to try if a species-of-interest is losing reference accessions to length-based tie-breaks — measured at only ~1.5–3.5 extra minutes of `lastdb` build time on a real production DB. Won't rescue every species (some, like moose/*Alces alces*, have reference depositions deep enough to need a much higher cap). |
 | `--mode` | `auto` | Classification parameter set. `auto` (default): no profile, uses TOML config/explicit CLI flags only. `mixed` (recommended for most aDNA work): multi-kingdom noise-node suppression. Also: `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`. |
 | `--damage-mode` | `auto` | `ancient`: apply aDNA-trained substitution matrix. `modern`: standard matrix. `auto`: detect from damage statistics. |
-| `--threads` | 80% of CPUs (min 4) | Total CPU thread budget. Default reserves ≥20% of CPUs for other users on shared servers. In batch mode, automatically split across parallel samples (see [Parallelisation](#parallelisation)). |
+| `--threads` | 80% of CPUs (min 4) | Total CPU thread budget. Default reserves ≥20% of CPUs for other users on shared servers. `fillet batch` runs samples one at a time, each with all N threads; `fillet batch-metagenome` splits its align + classify phase across parallel samples (see [Parallelisation](#parallelisation)). |
 | `--kraken-db` | (required) | Path to KrakenUniq/Kraken2 database directory. |
 | `--blast-db-dir` | (required) | Directory containing NCBI NT BLAST+ database files. |
 | `--last-m` | **1000** (LAST's own default is 10) | Max seed matches per query position. LAST's low default was found to silently exclude a read's own correct-species candidate at conserved loci shared by many congeners — confirmed on real Phase13 benchmark data to cut region-wide false positives ~70–85% (see the manual's §7.9 for the full rationale). Pass `--last-m 10` to restore LAST's original behavior. |
@@ -398,7 +398,7 @@ sample's classification pass.
 | `--from-stage` | (stage 0) | Resume from `screen`, `build-db`, `align`, or `classify`. |
 | `--skip-db-healthcheck` | off | Skip the automatic `fillet check-db` pre-flight integrity check before building a reference database. Not recommended — only useful if the DB was already verified through other means. |
 | `--em-iterations` | 1 | EM refinement iterations. Use 0 for streaming mode (files > 1 GB). |
-| `--threads-per-sample` | 16 | (batch only) Minimum threads per sample; controls how many samples run in parallel. See [Parallelisation](#parallelisation). |
+| `--threads-per-sample` | 16 (`batch-metagenome`) | (`batch-metagenome` only) Minimum threads per sample; controls how many samples run in parallel. Has no effect on `fillet batch`, which always runs samples sequentially (a warning is printed if it is given there). See [Parallelisation](#parallelisation). |
 
 Full option reference: `fillet metagenome --help` / `fillet batch --help`
 
@@ -462,15 +462,18 @@ related species in the same family.
 
 Two mechanisms prevent over-representation of single over-sequenced genera:
 
-**Genus soft-cap**: Both the true positive species *and* any sister-FP species within 90%
-of the genus-best bitscore survive hit filtering. This ensures the LCA is pulled to the
+**Genus soft-cap**: Both the true positive species *and* any sister-FP species within
+`genus_soft_cap_tbf_fraction` (default 0.80, the same value as `top_bitscore_fraction`) of
+the genus-best bitscore survive hit filtering. This ensures the LCA is pulled to the
 genus level (the correct ancestor) rather than to a false-positive species whose hit happens
 to edge out the true species by a small margin.
 
-**`max_hits_per_genus=1`** (default): Within any genus, only the single best-scoring hit
-per read is retained. This prevents genera with many sequenced species in NT (e.g., fish
-genera with 50+ assemblies) from dominating the weight distribution and pulling the LCA
-down to incorrect nodes.
+**`max_hits_per_genus=1`** (default): Taken alone, this rule's own selection step retains
+only the single best-scoring hit per genus. In practice, at default settings, it does NOT
+collapse a multi-species genus to one representative — the genus soft-cap above re-admits
+every other same-genus hit that already survived candidate filtering, which is a
+mathematical tautology at its default fraction (see `FILLET_MANUAL.md` section 8.5 for the
+full derivation and a worked example).
 
 ### Stage 5 — Bayesian LCA descent with two-condition gate
 
@@ -503,7 +506,9 @@ and is demoted to `__em_demoted__` in the virtual unclassified branch. This is t
 mechanism by which Fillet suppresses low-count false positives that survive the LCA gate.
 
 For files > 1 GB, use `--em-iterations 0` to run in streaming mode (no EM; reads processed
-once without materialising the full hit set in memory).
+once without materialising the full hit set in memory). Damage-aware scoring under
+`damage_mode = "auto"` is unaffected either way — it runs via a bounded pre-pass antiquity
+probe independent of `em_iterations` (see `[damage] antiquity_probe_reads` in the manual).
 
 ### Stage 7 — DNA damage-aware alignment (aDNA substitution matrix)
 
@@ -523,6 +528,20 @@ After classification, Fillet computes per-taxon damage statistics independently:
   reads assigned to the taxon
 
 These are displayed as the characteristic "smile plot" in the GUI's Damage panel.
+
+**Optional: post-hoc soft-clip damage recovery.** LAST's local alignment structurally
+cannot place a mismatch in a hit's first 1-3 aligned positions, so real terminal damage
+there is often soft-clipped out before Fillet ever sees it. Setting
+`[damage.recovery].blastdb_dir` to a real NCBI NT BLAST+ database (off by default)
+reconstructs those clipped columns for damage *assessment* only, using the read's own
+sequence plus a `blastdbcmd`-fetched true reference flank — the underlying alignment and
+scoring mechanism itself is never re-run or modified. That is not the same as "zero
+classification risk", though: when recovering previously-clipped damage signal correctly
+flips a sample's `is_ancient` decision, the (untouched) antiquity-aware candidate-widening
+logic activates for the first time on that sample and does reassign a real minority of
+reads — an intended, correct consequence of fixing an under-reporting bug, not a
+side-effect to avoid. See FILLET_MANUAL.md Section 8.15 for the safety mechanisms, known
+limitations, and configuration keys.
 
 ### Stage 8 — UniqWeight: per-alignment uniqueness weighting
 
@@ -720,7 +739,7 @@ rules ensure each kingdom is represented by its most informative reference seque
   margin above typical genome size); short amplicons (≤ 1,500 bp) excluded. Complete genomes
   are preferred because they provide full-genome breadth evidence, enabling stacking detection.
 - **Eukaryotes (animals)**: mitochondrial genomes only (`--ref-mode organelles-only`) or
-  mitochondria + nuclear chromosomes up to a length ceiling (`--ref-mode organelles-nuclear`).
+  mitochondria + nuclear chromosomes up to a length ceiling (`--ref-mode organelles-prokaryotes`).
   Mitochondria are always included as they provide the richest ancient DNA signal for animals.
 - **Plants**: chloroplast genomes only (`nuclear_chrom_cap=0`). Plant nuclear chromosomes
   are excluded because conserved nuclear loci (rbcL, matK, intergenic tRNAs) are shared
@@ -739,7 +758,7 @@ against this shared LAST DB. This is the recommended approach because:
 - The shared DB automatically contains the union of all relevant taxa across the whole study,
   so cross-sample comparisons are on equal footing.
 - Memory usage is reduced: the shared LAST DB is loaded into OS page cache once and reused
-  across all samples in parallel during Phase 3.
+  by every sample's alignment (including the concurrent samples of `batch-metagenome`).
 
 The shared DB is stored in `RunData/shared_last_db/` under the batch output directory and is
 reused on `--resume` restarts.
@@ -789,9 +808,25 @@ v0.9 output uses a structured folder layout under `{outdir}`:
 | `Analyses/{prefix}/{prefix}.read_assignments.tsv` | Per-read TSV: assigned taxid, posterior, entropy, damage scores, EM refinement flag |
 | `Analyses/{prefix}/{prefix}.viewer.html` | Standalone HTML viewer (embedded data, no server needed) |
 | `Analyses/{prefix}/{prefix}.read_ledger.csv.gz` | Per-read fate ledger (`--read-ledger compact\|full`): one row per input read, preprocessing → screening → alignment → hit filtering → RELIC-LCA → post-classification, with the exact stage/decision/reason for its outcome. Can also be built after the fact for an already-completed run via `fillet read-fate --rebuild-ledger` — see `FILLET_MANUAL.md` §13.4.1 |
+| `Analyses/{prefix}/fillet_*.tsv`, `fillet_damage.csv` | This sample's own copy of the five interop exports (MetaMerge input, MEGAN counts, damage CSV, read2tax, lineage counts) |
+| `Analyses/{prefix}/fillet_exports.samples` | Which sample ID(s) that folder's exports cover (lets a re-run with zero rows clear the sample's old rows) |
+| `fillet_metamerge_input.tsv`, `fillet_megan_counts.tsv`, `fillet_damage.csv`, `fillet_read2tax.tsv`, `fillet_lineage_counts.tsv` | Run-wide copies, rebuilt from every `Analyses/*/` folder that has a `fillet_exports.samples` file (once at the end of a batch) |
+| `.fillet_exports.lock` | Lock file serialising updates of the run-wide exports across threads and processes; safe to ignore |
 | `Metadata/` | Batch metadata spreadsheets and plausibility tables |
 | `Benchmarks/` | Benchmark CSV/dashboard (`--benchmark`) + simulation/TAS cross-classifier comparison output |
 | `pipeline_runtime.json` | Machine-readable stage timing and read counts |
+
+The run-wide export files describe every sample that has a per-sample export
+folder in that output directory, including samples from earlier runs into the
+same folder and replicate-group pseudo-samples (whose rows sit alongside their
+member libraries). A sample that is renamed or dropped keeps appearing until its
+`Analyses/<sample>/` folder (or its `fillet_exports.samples` file) is removed. A
+replicate-group merge that fails removes its own sidecar so it is not folded in.
+Rows written by older versions for samples without a per-sample folder are kept.
+Sample IDs are used as folder names, so IDs that are empty, contain `/` or `\`,
+start with `.`, or contain control characters are rejected up front.
+A plain `fillet classify -o DIR` keeps writing the five files directly into
+`DIR` (merging by sample ID).
 
 ---
 
@@ -839,12 +874,17 @@ fillet gui results/Libraries/Batched-Compare/batch.fltcomp
 
 ## Parallelisation
 
-Fillet automatically parallelises across samples during the alignment and classification
-phase of a batch run, using your total thread budget optimally.
+`fillet batch` processes samples sequentially: every phase works on one sample at a time
+using the full `--threads` budget, and `--threads-per-sample` has no effect there (a warning
+is printed if it is given).
+
+`fillet batch-metagenome` parallelises across samples during its alignment and
+classification phase, using your total thread budget optimally. The rest of this section
+describes `batch-metagenome`.
 
 ### How thread splitting works
 
-The key option is `--threads-per-sample` (default: 16). Given a total thread budget of N:
+The key option is `--threads-per-sample` (default: 16, minimum 4). Given a total thread budget of N:
 
 ```
 parallel_samples = floor(N ÷ threads_per_sample)
@@ -865,12 +905,12 @@ to each sample, so effective `threads_each` is always ≥ `threads_per_sample`.
 
 ### Phases and thread usage
 
-| Batch phase | What runs | Thread usage |
+| `batch-metagenome` phase | What runs | Thread usage |
 |---|---|---|
 | Phase 1 — preprocessing | fastp adapter trim + dedup (sequential per sample) | All N threads, one sample at a time |
 | Phase 1 — screening | KrakenUniq / Kraken2 (sequential per sample) | All N threads, one sample at a time |
-| Phase 2 — DB build | RefKing LAST DB via `lastdb` + `blastdbcmd` (shared DB built once) | All N threads |
-| Phase 3 — align + classify | `lastal` + RELIC-LCA (parallel across samples) | Split: `floor(N ÷ tps)` samples × `floor(N ÷ slots)` threads |
+| Phase 2 — DB build | RefKing LAST DB via `lastdb` + `blastdbcmd` (one shared DB per `group_id`, one group at a time; the group's first sample is aligned and classified here) | All N threads |
+| Phase 3 — align + classify | `lastal` + RELIC-LCA for the remaining samples (parallel across samples) | Split: `floor(N ÷ tps)` samples × `floor(N ÷ slots)` threads |
 
 Phases 1 and 2 use all threads on one task at a time because `lastdb`, `blastdbcmd`,
 and KrakenUniq each scale well to 100+ threads. Phase 3 splits the budget because LAST

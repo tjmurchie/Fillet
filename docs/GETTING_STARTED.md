@@ -72,6 +72,12 @@ pip install -e ".[gui]"
 ```
 
 > **GUI on Linux servers**: PyQt6 conflicts with system harfbuzz on RHEL/Rocky 9.
+
+> **Connecting over SSH?** The GUI needs a display to render to. Reconnect with X11 forwarding
+> enabled -- `ssh -X user@host` (or `-Y` for trusted forwarding) -- before running `fillet gui`.
+> Without it, the GUI fails to launch with a Qt "could not connect to display" error. An
+> already-open SSH session started without `-X` can't be upgraded in place; reconnect with the
+> flag set.
 > Install via conda instead, which bundles compatible Qt5 libraries:
 > ```bash
 > conda install -n fillet pyqt    # installs PyQt5
@@ -290,13 +296,13 @@ Fillet auto-enables `--poly-g-trim` for these platforms.
 
 | Mode | What goes in the DB | Use when |
 |------|---------------------|----------|
-| `organelles-nuclear` | Organelle genomes + capped nuclear chromosomes (max 15 Mb per taxid); admits complete bacterial/archaeal genomes | Mixed community with bacteria + eukaryotes (**recommended for most sedaDNA/aDNA work**) |
+| `organelles-prokaryotes` | Organelle genomes + capped nuclear chromosomes (max 15 Mb per taxid); admits complete bacterial/archaeal genomes | Mixed community with bacteria + eukaryotes (**recommended for most sedaDNA/aDNA work — default**) |
 | `organelles-only` | Organelle sequences only (all kingdoms) | Samples dominated by eukaryotes; faster DB build |
 | `organelles-markers` | Organelle sequences + marker genes (16S, ITS, COI, rbcL) | Shallow community profiling or marker-enriched libraries |
-| `full` | All NT sequences for screened taxids (**default**) | Maximum sensitivity; slower DB build |
+| `full` | All NT sequences for screened taxids | Maximum sensitivity; slower DB build |
 
 ```bash
---ref-mode organelles-nuclear    # recommended for most aDNA work (not the default — full is)
+--ref-mode organelles-prokaryotes    # recommended for most aDNA work (and the default)
 ```
 
 ### Classification mode
@@ -332,11 +338,12 @@ Damage-corrected scoring reduces the penalty for C→T and G→A terminal mismat
 
 # EM iterations (expectation-maximisation read disambiguation):
 --em-iterations 1        # default; sufficient for most samples
---em-iterations 0        # disable EM entirely (use for files > 1 GB — saves memory)
+--em-iterations 0        # disable the ambiguous-read refinement pass (use for files > 1 GB —
+                          # saves memory). Damage-aware scoring is unaffected either way.
 
 # Ecological/regional prior (see Section 8):
 --regional-taxa  plausibility/site_taxa.tsv
---regional-prior-weight 1.0    # default weight
+--regional-prior-weight 0.5    # default weight
 
 # Negative/blank controls (in the metadata sheet — see Section 4):
 # blank_fraction and quality flags are computed automatically from the control_type column
@@ -511,14 +518,14 @@ classification pass. Run `fillet batch --help` for the full current list.
 
 ```bash
 # Reference mode for the shared DB (recommended for mixed bacteria+eukaryote aDNA samples):
---ref-mode organelles-nuclear   # kingdom-aware tiered extraction: organelles + barcode markers
+--ref-mode organelles-prokaryotes   # kingdom-aware tiered extraction: organelles + barcode markers
                                  # for animals/plants/fungi (no nuclear chromosomes), complete
                                  # genomes for bacteria/archaea. Also: full | organelles-markers
                                  # | organelles-only
 
 # Classification mode profile:
---mode mixed                    # default; also: bacteria-genome | animal-mito |
-                                 # plant-chloroplast | fungi-its | auto
+--mode mixed                    # recommended (default: auto = no profile); also:
+                                 # bacteria-genome | animal-mito | plant-chloroplast | fungi-its
 
 # LAST alignment tuning:
 --last-m 1000                   # default (LAST's own default is 10); confirmed on real Phase13
@@ -528,13 +535,15 @@ classification pass. Run `fillet batch --help` for the full current list.
 --last-min-score 150            # recommended for ancient DNA
 
 # Cap sequences per taxon in the shared DB (prevents RAM overflow on large batches):
---max-seqs-per-taxon 6          # default; auto-applied if FASTA would exceed available RAM
+--max-seqs-per-taxon 6          # example; default is unset = auto (a cap is chosen from
+                                 # available RAM when the FASTA would otherwise not fit)
 
 # Parallel chunk processing:
 --parallel-chunks 4             # build/align 4 DB chunks simultaneously (default: 1)
 
-# Threads per sample (during classification, which is per-sample):
---threads-per-sample 8          # default: all --threads divided equally
+# fillet batch runs samples one at a time, each with the full --threads budget.
+# --threads-per-sample has no effect here (a warning is printed if given); it only
+# applies to fillet batch-metagenome, which runs samples concurrently (default: 16).
 
 # Skip merging all SQLite outputs at the end:
 --no-merge                      # skip if you want to merge manually later
@@ -1279,6 +1288,10 @@ separate columns in the top taxa table and as separate pie segments in tree node
 > **Merge order matters**: the first database's taxonomy is authoritative. Put your highest-quality
 > or most recent run first.
 
+> **Existing output files**: `fillet merge` refuses to replace an existing `--output` file unless
+> you add `--overwrite` (so re-run scripts that reuse the same output path need it). It always
+> refuses an `--output` that is also one of the `--input` files, even with `--overwrite`.
+
 In the GUI, merge is also available via **File → Merge & Rerun RELIC-LCA** (Ctrl+M) — this
 pools alignment evidence from all selected samples and runs a joint re-classification, which
 produces better LCA disambiguation than merging independent runs.
@@ -1396,8 +1409,8 @@ fillet metagenome \
 
 | Sample type | Recommended flags |
 |-------------|-------------------|
-| Sediment (Holocene–Pleistocene, mixed community) | `--ref-mode organelles-nuclear --mode mixed` |
-| Bone or tooth (high endogenous, species ID needed) | `--ref-mode organelles-nuclear --mode mixed` + `fillet deconvolve` |
+| Sediment (Holocene–Pleistocene, mixed community) | `--ref-mode organelles-prokaryotes --mode mixed` |
+| Bone or tooth (high endogenous, species ID needed) | `--ref-mode organelles-prokaryotes --mode mixed` + `fillet deconvolve` |
 | Environmental water or modern soil | `--ref-mode full --mode bacteria-genome` |
 | Organelle-only enriched library | `--ref-mode organelles-only --mode mixed` |
 
@@ -1447,7 +1460,11 @@ A value near 1.0 indicates stacking (false positive from conserved region).
 ```bash
 --em-iterations 1    # default; one EM pass, usually sufficient
 --em-iterations 3    # more passes for complex communities with many competing taxa
---em-iterations 0    # disable EM entirely — use for very large files (> 1 GB reads) to avoid memory pressure
+--em-iterations 0    # disable the ambiguous-read refinement pass — use for very large files
+                       # (> 1 GB reads) to avoid memory pressure. Damage-aware scoring
+                       # (damage_mode="auto") is unaffected: it runs via a bounded pre-pass
+                       # antiquity probe independent of em_iterations, so an ancient sample
+                       # still gets damage-corrected scoring even at --em-iterations 0.
 ```
 
 ### KrakenUniq thresholds
@@ -1600,7 +1617,7 @@ fillet metagenome --sample-id S1 --outdir results/S1 \
     --fastq-r1 S1_R1.fastq.gz --fastq-r2 S1_R2.fastq.gz \
     --nodes nodes.dmp --names names.dmp \
     --kraken-db /data/krakenuniq-nt/ --blast-db-dir /data/NCBI_NT \
-    --ref-mode organelles-nuclear --mode mixed \
+    --ref-mode organelles-prokaryotes --mode mixed \
     --threads 32 --yes
 
 # Batch:

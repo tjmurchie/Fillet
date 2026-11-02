@@ -97,6 +97,12 @@ pip install -e ".[xlsx]"
 pip install -e ".[gui]"
 ```
 
+> **Connecting over SSH to a remote/headless server?** The GUI needs a display to render to.
+> Reconnect with X11 forwarding enabled -- `ssh -X user@host` (or `-Y` for trusted forwarding) --
+> before running `fillet gui`. Without it, the GUI fails to launch with a Qt "could not connect to
+> display" error. An already-open SSH session started without `-X` can't be upgraded in place;
+> reconnect with the flag set.
+
 ### GUI Dependencies
 
 The GUI requires `PyQt5` on most Linux servers. `PyQt6` conflicts with system harfbuzz/freetype

@@ -4,6 +4,259 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+- **Changed: batch interop exports are per-sample, with run-wide copies rebuilt safely.**
+  Pipeline runs (`fillet metagenome`, `batch`, `batch-metagenome`) now write each sample's
+  `fillet_metamerge_input.tsv`, `fillet_megan_counts.tsv`, `fillet_damage.csv`,
+  `fillet_read2tax.tsv` and `fillet_lineage_counts.tsv` into `Analyses/<sample>/`, plus a
+  `fillet_exports.samples` file naming the sample(s) covered. The top-level files of the same
+  names are rebuilt from those folders (once at the end of a batch) under
+  `<outdir>/.fillet_exports.lock`, streamed and swapped in atomically, so concurrent samples
+  (`batch-metagenome`'s thread pool, or separate runs into one folder) can no longer lose or
+  corrupt rows. A re-run that yields no rows for a sample now removes its old rows. The
+  run-wide files accumulate every sample with a per-sample folder in that directory (earlier
+  runs and replicate-group pseudo-samples included); remove a sample's
+  `fillet_exports.samples` to drop it. A plain `fillet classify -o DIR` keeps its flat layout.
+  An export write failure is now a warning that names the file; the sample's `.fillet` is
+  still written.
+- **Changed: cross-sample authenticity tier shows the WORST sample (was the best).** The tree,
+  detail panel, spider chart and multi-sample payload now roll a taxon's `authenticity_tier`
+  up worst-wins, like `confidence_tier`, with flagged tier 0 the worst and the badge taken from
+  that sample. A taxon flagged in any sample no longer displays another sample's better tier,
+  and tier-based support filters become correspondingly stricter.
+- **Changed: the "Unclassified & Excluded" branch respects the sample selection.** Its counts
+  are now stored per sample, so the tree and Krona views show only the selected samples'
+  unclassified reads (none when no sample is selected). Files written before this change
+  still show all-sample totals.
+- **Fixed: replicate-group merges.** A missing member MAF now fails the group (no `.fltmerge`
+  with fewer replicates than it names); failures are listed in the final batch summary and
+  `batch_run_log.txt`, `fillet batch` exits non-zero, and a group that fails part-way leaves
+  no partial `.fillet` or export sidecar behind.
+- **Fixed: sample IDs are validated as folder names.** Empty IDs, IDs with `/` or `\`, IDs
+  starting with `.`, and IDs with control characters are rejected before a run starts.
+- **Fixed: `merge_viewer_dbs` with a duplicate sample ID** now takes that sample's reads only
+  from the first source, matching its summary rows ("first occurrence wins").
+- **New (opt-in): post-hoc soft-clip damage recovery (RELIC-LCA holistic-fix Cluster 3).**
+  LAST's local alignment structurally cannot place a mismatch in the first 1-3 aligned
+  positions of a hit, so real terminal deamination damage at those positions is very often
+  soft-clipped out of the alignment before Fillet ever sees it, under-reporting terminal
+  damage for reads with a clipped terminus. When `[damage.recovery].blastdb_dir` is set to
+  a real NCBI NT BLAST+ database, Fillet now reconstructs the clipped columns after
+  alignment (original read sequence + `blastdbcmd`-fetched true reference flank) and feeds
+  them into damage-*assessment* only (`compute_read_damage`/`compute_damage_pattern`/the
+  GUI Damage panel/damage plots/SQLite viewer) -- alignment and classification/candidate-
+  selection code paths are never touched. Guarded by a length cap (`max_clip_recover`,
+  default 5bp, binary per-side) and an identity sanity check (`max_other_mismatches`,
+  default 1) against manufacturing false damage signal from non-damage clips (adapter/
+  chimeric tails, reference mis-resolution). Off by default (structural no-op when
+  `blastdb_dir` is unset); pass `--verbose` to see the per-sample flank-resolution rate.
+  See FILLET_MANUAL.md Section 8.15 for full detail, known limitations (short 1-3bp adapter
+  remnants are not reliably caught by either safety mechanism -- upstream adapter trimming
+  is load-bearing for this feature's accuracy on real, non-simulated data), and the
+  corrected real-world effect characterization (recovery reliably restores lost damage
+  signal; whether that crosses a given downstream threshold -- antiquity detection,
+  composite-authenticity floor, authenticity-tier evidence lines -- depends on how close a
+  specific sample already was to it, with no fixed multiplier or guaranteed direction).
+- **Damage-aware scoring now reaches pass-1 reads (RELIC-LCA holistic-fix Cluster 3).**
+  `em_iterations` defaults to 1 (not 0) at every CLI entry point, so EM refinement itself was
+  already live -- but under `damage_mode = "auto"`, antiquity used to be decided only AFTER an
+  entire first pass had already scored every read non-damage-aware, and EM's ambiguous-read
+  reclassification never revisits confident reads -- so a sample's non-ambiguous, high-confidence
+  reads never got damage-corrected identity, candidate widening, or the quality-factor term below,
+  even in a genuinely ancient sample. Fixed with a bounded pre-pass antiquity probe: the first
+  `[damage] antiquity_probe_reads` reads (default 50,000) are classified and used to decide the
+  sample's antiquity; if it flips ancient, those same reads are reclassified a second time with
+  damage-aware scoring active, then the remainder of the sample streams through already
+  damage-aware from the start. Memory/CPU cost stays bounded by this read count regardless of
+  total sample size. Wired into both `classify_groups` and `classify_groups_with_em`, so
+  `--em-iterations 0` (pure streaming, previously not damage-aware at all under `"auto"`) is now
+  damage-aware too -- it only loses the ambiguous-read EM refinement pass, not damage awareness.
+  Set `antiquity_probe_reads = 0` to fully restore the pre-fix legacy behavior (decide only after
+  the whole first pass).
+- **Fixed a bias against damage-rescued reads in the absolute-quality-factor term.** When a
+  sample is ancient, `_absolute_quality_factor`'s bitscore-quality-band lookup now uses the same
+  damage-adjusted bitscore already used to widen the ancient candidate set, instead of the raw
+  pre-adjustment bitscore -- previously, a damage-rescued read (e.g. raw bitscore 40, damage
+  -adjusted 56) still ate the steep low-bitscore quality penalty as if its identity evidence were
+  still being judged pre-correction, while an undamaged competitor naturally scoring 52 raw (no
+  adjustment applies) did not. New `[damage] damage_adjusted_quality_factor` key, default `true`
+  (only ever affects reads in a sample the antiquity probe above has flagged ancient).
+- **Settled the beacon fix's (see 2026-09 damage-spoke work below) interior-window start position**
+  at real aligned position 11, not the previous default of 6 (immediately after the 5-base terminal
+  window) nor the alternative of 16 -- measured directly against real gargammel `*_damage` MAF
+  alignment data: position 6 was still 20-25x the true background substitution rate measured on an
+  undamaged control, position 11 reduces that to ~10-11x (most of the available gain), and position
+  16's marginal further reduction (~7-8x) comes at the cost of the interior window overlapping the
+  opposite terminal window for reads at this project's real 24bp minimum-alignment-length floor.
+  New `_DAMAGE_INTERIOR_START = 11` constant in `relic_lca.py`.
+- Corrected CLI help/manual text for `--em-iterations 0` that previously described it as
+  "classification quality is slightly lower" -- before this fix, it meant no damage-aware scoring
+  at all for `damage_mode = "auto"` samples; now it means only that the ambiguous-read EM
+  refinement pass is skipped.
+
+- **New (opt-in): unranked-node descent-threshold look-down (RELIC-LCA holistic-fix
+  Cluster 4).** An unranked taxonomy node (NCBI `"no rank"`/`"clade"` nodes such as
+  Boreoeutheria, Eutheria, Glires -- real, common clades, not edge cases) had no entry in the
+  per-rank posterior thresholds, so it silently fell back to `min_node_posterior` (0.65) --
+  looser than the superorder/order-ranked node directly beneath it (0.85-0.90). That made
+  descending INTO a broad unranked ancestor easier than descending into the specific ranked
+  node below it, a real, previously-unidentified contributor to the documented Boreoeutheria
+  false-positive class. The same problem affected the entropy-pullup ceiling lookup
+  (`max_entropy_for_species/genus/family/order`): it returned `None` for an unranked rank, and
+  the pullup loop broke unconditionally on `None` -- so a call that landed on, or got pulled up
+  into, an unranked node could never be pulled up any further. New
+  `[assignment] unranked_threshold_lookdown_enabled` key (default `false`): when set, resolves
+  an unranked node's effective posterior threshold AND entropy-pullup ceiling by walking DOWN
+  the max-support child chain (the same selection `_walk_tree` itself uses to choose a read's
+  next descent step) until reaching a rank with a real configured threshold, instead of the
+  loose default / a dead stop. Deliberately looks DOWN, not UP to the nearest ranked ancestor --
+  walking up from Boreoeutheria reaches Mammalia (class), which also has no configured
+  threshold, and falls back to the exact same loose default this fix removes. Scoped precisely
+  to genuinely unranked nodes (`"no rank"`/`"clade"`) -- a real, named rank that simply has no
+  configured threshold (class/phylum/tribe/subgenus/suborder/etc) is a pre-existing, deliberate
+  scope boundary elsewhere in this module and is untouched by this fix. The GUI's Robustness
+  spoke entropy-ceiling constant (`authenticity_spokes.py`) resolves the same way via a new
+  `unranked_effective_rank` field on `TaxonSummary` (populated by `summarize_assignments` from
+  the per-taxon dominant-descendant chain), so the classifier and the GUI agree on what an
+  unranked call is being graded against. **(Caveat added 2026-10-05, post-review: this parity
+  claim holds for THIS lookdown mechanism as shipped here, but the consecutive-rescue cap added
+  below only bounds the classifier's own `_apply_entropy_pullup` walk -- `summarize_assignments`
+  still resolves the GUI's Robustness-spoke ceiling uncapped. When the cap feature is enabled with
+  a finite rescue budget, the classifier and GUI can disagree on what an unranked call is graded
+  against for reads where the cap actually bites. Both are default-off, so this has zero effect on
+  any currently-shipped behavior; flagged here so it isn't silently assumed fixed.)** Off by
+  default -- a real behavior change to a
+  currently-live, tuned mechanism; ships opt-in for the first A/B. Real-data validation (Yukon/
+  Ontario/WEurope) showed the fix reduces the count of reads whose final call lands on an
+  unranked node substantially (e.g. 70% on one real scenario), redistributing cleanly to the
+  real ranked ancestors above/below.
+
+  **Post-review refinement (2026-10-05): cumulative-rescue cap for the entropy-pullup
+  look-down.** Adversarial review found that on real WEurope data, plant lineages with long
+  consecutive runs of unranked ancestors and no ranked stop before class (e.g.
+  Mesangiospermae -> eudicots -> Gunneridae -> Pentapetalae -> rosids -> fabids, 6 steps) could
+  have the entropy-pullup walk cascade all the way to class rank, at a real TAS cost
+  concentrated on those specific taxa (up to -0.26 mean TAS on individual broadleaf-tree taxa).
+  New `[assignment] unranked_threshold_lookdown_max_pullup_rescues` key (default `2`, no effect
+  when the flag above is off) bounds how many unranked-rank rescues the pullup walk will resolve
+  a substitute ceiling for, per walk, before reverting to the pre-fix "stop here" behavior --
+  does not touch the posterior-descent gate (`_threshold_for_rank`, responsible for this
+  cluster's Boreoeutheria-class benefit), only the entropy-pullup walk.
+
+  **Correction (2026-10-05, post independent dual-model adversarial review -- see below):** two
+  claims in the original version of this entry were wrong and are corrected here rather than
+  silently edited away. (1) The counter the cap enforces (`unranked_rescues_used`) is
+  **cumulative per walk, not "consecutive"** -- it never resets when the walk passes a ranked
+  node, so a lineage with unranked ranks interleaved with ranked ones can exhaust the budget
+  differently than a true consecutive-run counter would. (2) **The real mammal lineage is NOT
+  "essentially unaffected" by the default cap of 2.** In the production NCBI taxdump,
+  Boreoeutheria -> Eutheria -> Theria -> Mammalia is 3 consecutive unranked steps -- one more
+  than the default budget. The cap truncates this real chain at Theria (vs. reaching Mammalia
+  uncapped). Read-level re-derivation found 96.7% of Yukon's real reads whose final call changed
+  under this refinement are exactly this Mammalia -> Theria truncation on mammal taxa, not a
+  plant-specific effect as the original framing implied -- i.e. the refinement's dominant
+  measured real-data effect on Yukon is on mammals, and the originally-reported "smaller recovery
+  on Urocitellus parryii" **is** this truncation, not a separate, additional mammal-targeted
+  benefit. Scope is also rank-agnostic, not mammal/plant-specific: a real Ontario bacterial read
+  (true *Pseudomonas* sp.) was found where the cap cuts off a pullup entered from family rank,
+  reverting a correct pTP call to FP_moderate -- one read, but a genuine counterexample to any
+  "supra-ordinal/plant-only" framing. None of this changes the validated numeric results below
+  (TP_exact/FP counts, TAS recovery) -- those were independently re-derived from raw data and
+  confirmed accurate by both reviewers; only the mechanism narrative was wrong. See the
+  engagement's memory file for the full adversarial-review writeup and the follow-up cap-sweep
+  (0/1/2/3) run on WEurope to determine whether `2` remains the best default.
+
+  Re-validated on the same 3 real datasets: zero TP_exact change and zero/near-zero FP count
+  change anywhere vs. the uncapped mechanism (including on every taxon individually checked),
+  while recovering roughly half to two-thirds of the TAS cost on the documented affected
+  WEurope taxa (e.g. Quercus robur -0.2548 -> -0.0950, Calluna vulgaris -0.0737 -> -0.0259). The
+  unranked-node-call-count reduction is correspondingly less dramatic than the uncapped version
+  (both reviewers had already flagged this specific metric as "structurally guaranteed to
+  improve" regardless of real accuracy, so a smaller reduction here is not itself a regression).
+  Implemented and self-validated on real data; independent dual-model adversarial review (Opus +
+  Fable, the standard bar every other cluster in this engagement has gone through) landed
+  **CONFIRMED WITH CAVEATS** -- code is mechanically correct, strictly better than the uncapped
+  version on every metric, ships default-off with zero current risk; the caveats above are about
+  the mechanism characterization, not the code's correctness.
+
+- **Renamed the `"organelles-nuclear"` `--ref-mode` preset (and its 2 derived variants,
+  `"organelles-nuclear-no-plant-mito"` and `"organelles-nuclear-plant-fungi-diversity-test"`) to
+  `"organelles-prokaryotes"` / `"organelles-prokaryotes-no-plant-mito"` /
+  `"organelles-prokaryotes-plant-fungi-diversity-test"`.** The old name was misleading: "nuclear"
+  referred to prokaryote (bacteria/archaea) whole-genome inclusion via `nuclear_chrom_cap=1`, not
+  eukaryotic nuclear DNA — no preset ever includes animal/plant/fungi nuclear DNA, since
+  `get_kingdom_ref_config()` hard-overrides `nuclear_chrom_cap=0` for every eukaryote kingdom
+  regardless of the base preset. Also made `"organelles-prokaryotes"` the new default `--ref-mode`
+  across all subcommands that expose it (`metagenome`, `batch-metagenome`, `batch`), replacing
+  `full`. This is confirmed behaviorally safe — `full` and the renamed preset are byte-identical
+  for every taxon with a resolvable kingdom, since all 7 real kingdom branches hard-override every
+  capacity field regardless of base preset; they only differ for the rare "unknown"-kingdom
+  fallback — and consistent with this project's own real-world usage (17 of 18 historical scripts
+  that ever set `--ref-mode` explicitly chose this preset; none ever chose `full`). Updated ~100
+  references across `builddb.py`, `cli.py`, `mode_profiles.py`, and 8 test files (~110 test
+  assertions/fixtures total).
+
+- **Promoted `windows_rank_promote_threshold`'s default from `0.0` (disabled) to `1.2`.** This
+  soft rank-promotion setting (`[summary]` config; zeroes the direct reads of taxa whose
+  mean-windows-per-reference coverage is below the threshold so those reads float up to the
+  nearest surviving ancestor instead of being hard-removed) has been used at `1.2` via an
+  explicit `--config`/`config.toml` override in every real production phase run in this project's
+  history, continuously since early in the project ("Phase 6") through Phase 13-16. The evidence
+  for `1.2` was already documented in `relic_lca.py`'s own code comment: ~60-66% of affected reads
+  land at a true-positive ancestor (e.g. Eukaryota) rather than vanishing or landing on an FP
+  ancestor, and no ground-truth taxa are affected at threshold ≤ 1.5 (it sits safely below where
+  genuine broad-LCA taxa such as Rodentia naturally fall, ~1.4-1.5). A full custom `--config`
+  override is no longer required to get this validated behavior — it is now the library default.
+  Pass `--windows-rank-promote-threshold 0` (or set `windows_rank_promote_threshold = 0.0` in a
+  `--config` TOML's `[summary]` section) to fully restore the old disabled behavior.
+
+- **`fillet merge` no longer overwrites files silently (behaviour change for re-run scripts).**
+  `fillet merge -o` used to delete an existing `--output` before reading the inputs, so
+  `-o` naming one of the `--input` files destroyed that input and still reported success. It now
+  refuses an existing `--output` unless the new `--overwrite` flag is passed, and always refuses an
+  `--output` that is one of the inputs (same path, symlink or hardlink), even with `--overwrite`.
+  The same input/output check now lives in `merge_viewer_dbs()` itself, so the GUI's "Save
+  combined database" can no longer overwrite a source file either.
+- **`fillet merge --stage alignment|screening` writes to the path you asked for.** The merged
+  `.fillet` used to end up in `Libraries/<name>.fillet` under the output folder while the command
+  (and the GUI merge wizard) reported success for `--output`; a merge into a source run's folder
+  could also modify that run's own `.fillet` and `pipeline_runtime.json`. The pipeline now runs in
+  its own `<name>_merge_work` folder beside `--output`, the result is moved to `--output`, and no
+  source run is modified. The merge also stops with an error when a source MAF or query FASTA is
+  missing (previously that sample was silently left out), when two inputs share a sample ID, or when
+  the merged name equals a source sample ID. The GUI merge wizard no longer offers the Alignment
+  stage for samples aligned against different LAST databases (it always failed for them).
+- **`fillet export-unassigned` exports only genuinely unclassified reads.** It selected reads whose
+  status was not exactly `assigned`, but classified reads carry appended annotation tags (e.g.
+  `assigned;em_refined`), so on real data about 99% of the exported rows were classified reads. It
+  now exports reads with assigned taxid `0`.
+- **`fillet decompress --outdir` with a new folder no longer collapses a batch onto one file.**
+  The folder is now created first, so each archive is restored under its own name. For both
+  `fillet compress` and `fillet decompress`, an `--outdir` that names an existing file is now a
+  clear error instead of a traceback.
+- **`fillet batch --no-shared-db` refuses `--anchor-pull`, `--organelle-cap`,
+  `--organelle-diversity-n` and `--barcode-per-locus-cap`.** Those only act on the shared-DB build,
+  so with `--no-shared-db` they were silently ignored. `fillet metagenome --help` now says the same
+  three overrides are unsupported there (they were already a hard error).
+- **CLI help corrections.** `fillet batch --threads-per-sample` has no effect (`fillet batch` runs
+  samples sequentially with the full `--threads`); it now defaults to unset and warns only when
+  given. Help defaults for `--min-bitscore`, `--max-evalue`, `--min-aln-len`, `--min-pident`,
+  `--min-read-len`, `--regional-prior-weight` and `--min-posterior-species/genus/family` now state
+  the effective `default_config.toml` values. `--evalue` and `--max-target-seqs` on `metagenome`,
+  `batch` and `batch-metagenome` now say what they actually do there (the pipeline always aligns
+  with LAST and keeps MAF output: `--evalue` has no effect, and `--max-target-seqs` only caps
+  alignments per read when chunked-DB MAFs are merged). Flags that had no help text on `batch`,
+  `metagenome`, `batch-metagenome`, `workflow`, `run-align` and `run-blast` now have it, and the
+  reference-selection flags of `fillet metagenome` are listed under the Stage 2 heading. The README,
+  manual and Getting Started guide no longer describe per-sample concurrency for `fillet batch`.
+- **GUI fixes.** The `__unclassified__` virtual branch, which has no per-sample breakdown, is now
+  left out of every per-sample matrix chart (stacked bar, bubble, PCA, alpha diversity, rarefaction,
+  sample correlation, box/violin, alongside the heatmap and PCoA) and of the Analysis CSV/R export,
+  where it showed as all-zero rows; Bar, Pie and Rank-abundance still show it. The selection
+  panel's quick-select actions no longer pick the virtual nodes. The taxon detail panel ranks
+  per-sample authenticity tiers the same way as the tree (tier 0 "Rejected" no longer wins over a
+  real tier), and the tree and detail panel show the badge of the sample holding the winning tier.
+  Coverage and Damage PNG exports now report a failed save instead of failing silently.
+
 ## [1.0.0] — 2026-09-21
 
 **This release is the end point of Fillet's classifier-tuning/optimization arc, not just the
@@ -193,7 +446,7 @@ datasets at production scale.
   evidence within animal families — a structurally different mechanism (redundant same-study
   accessions vs. real biological ambiguity). Scoped via `family_cap_kingdoms` (default: plants
   only) so the cap can't touch kingdoms where it hasn't been validated.
-- **Opt-in `"organelles-nuclear-no-plant-mito"` `--ref-mode` preset** to exclude plant
+- **Opt-in `"organelles-prokaryotes-no-plant-mito"` `--ref-mode` preset** to exclude plant
   mitochondrial references (`RefModeConfig.include_plant_mito`, default `True`, read only by the
   plants branch of `get_kingdom_ref_config()`; renamed 2026-09-11 from `exclude_plant_mito`
   default `False` — same behavior, inclusion-framed name/default to match the decision it encodes).
@@ -648,7 +901,7 @@ See below for the full itemized list.
 
 **`fillet batch`: quick RELIC-LCA overrides (including the 0.20 composite-authenticity default) were silently inert (2026-07-08)**
 - `fillet batch` now correctly applies `_QUICK_LCA_CLI_DEFAULTS` (`min_composite_authenticity = 0.20`) and the rest of the "quick RELIC-LCA overrides" group. Previously these CLI defaults were only wired up for `classify`/`metagenome`/`batch-metagenome`; every `fillet batch` run classified with `min_composite_authenticity=0.0` (and other override defaults inert) regardless of what the CLI help implied.
-- `fillet batch` also gained the full set of flags this fix now makes meaningful: `--ref-mode {full,organelles-markers,organelles-only,organelles-nuclear}`, `--last-m`, `--last-min-score`, `--mode {auto,bacteria-genome,animal-mito,plant-chloroplast,fungi-its,mixed}`, and the complete "quick RELIC-LCA overrides" argument group (previously only available on `fillet metagenome`/`fillet batch-metagenome`).
+- `fillet batch` also gained the full set of flags this fix now makes meaningful: `--ref-mode {full,organelles-markers,organelles-only,organelles-prokaryotes}`, `--last-m`, `--last-min-score`, `--mode {auto,bacteria-genome,animal-mito,plant-chloroplast,fungi-its,mixed}`, and the complete "quick RELIC-LCA overrides" argument group (previously only available on `fillet metagenome`/`fillet batch-metagenome`).
 
 **`fillet batch`: shared-DB build never used kingdom-aware tiered reference extraction**
 - `_build_shared_db()` (`batch.py`) now calls `extract_sequences_tier_sorted()` with a per-kingdom override (`get_kingdom_ref_config()`) — animals/plants/fungi/other-eukaryotes get organelle genomes + barcode markers only (zero nuclear chromosomes), bacteria/archaea still get complete genomes — instead of pulling flat, untiered, kingdom-agnostic full-genome references for every candidate taxon. `--ref-mode` now controls the shared-DB build the same way it controls single-sample `fillet metagenome` builds.
@@ -753,7 +1006,7 @@ private repository (`tjmurchie/fillet`) while remaining conceptually part of the
 
 **Key v0.9.0 features:**
 - RELIC-LCA classifier with Phase 1 algorithmic improvements (see below)
-- RefKing-RELIC kingdom-partitioned reference DB (organelles-nuclear mode validated)
+- RefKing-RELIC kingdom-partitioned reference DB (organelles-prokaryotes mode validated)
 - Complete 5-stage metagenomics pipeline (FASTQ → screen → subset DB → align → classify)
 - Multi-proxy composite authenticity scoring
 - Full Qt desktop GUI with 8 panels and virtual unclassified branch
@@ -781,7 +1034,7 @@ private repository (`tjmurchie/fillet`) while remaining conceptually part of the
 
 **DB builder: per-kingdom reference filtering (`builddb.py`)**
 - `RefModeConfig` dataclass: per-type reference caps (`organelle_cap`, `nuclear_chrom_cap`, `barcode_cap`), sequence count limits, and taxonomy nodes path
-- `get_kingdom_ref_config()`: returns kingdom-specific `RefModeConfig` overrides — animals and plants receive `nuclear_chrom_cap=0` (hard nuclear chromosome exclusion) in `organelles-nuclear` mode; prevents NUMT/conserved-nuclear hits from entering the reference DB
+- `get_kingdom_ref_config()`: returns kingdom-specific `RefModeConfig` overrides — animals and plants receive `nuclear_chrom_cap=0` (hard nuclear chromosome exclusion) in `organelles-prokaryotes` mode; prevents NUMT/conserved-nuclear hits from entering the reference DB
 - `select_accessions_by_tier()`: applies per-kingdom config when `nodes_path` is supplied; calls `build_taxon_kingdom_map_from_nodes()` to resolve kingdom per expanded taxid
 - Upper-length ceilings: `organelle_max_length`, `plastid_max_length`, `barcode_max_length` fields in `RefModeConfig`; animals mt ≤20 kb (blocks NUMTs), plants cp ≤200 kb, plants mt ≤2 Mb, fungi mt ≤200 kb; `_max_len()` helper selects the applicable ceiling per sequence type
 

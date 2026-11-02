@@ -36,8 +36,8 @@ For each read:
 2. Apply minimal quality filters: minimum bitscore, minimum identity, minimum query coverage.
 3. Score each hit on continuous features:
    - bitscore relative to best hit in this read's landscape
-   - genus soft-cap: both TP and sister-FP species within 90% of genus-best bitscore survive (prevents premature LCA escalation)
-   - `max_hits_per_genus=1` (default): collapse multi-species genera to best hit, prevents domination by over-represented genera
+   - genus soft-cap: both TP and sister-FP species within `genus_soft_cap_tbf_fraction` (default 0.80) of genus-best bitscore survive (prevents premature LCA escalation)
+   - `max_hits_per_genus=1` (default): taken alone would collapse multi-species genera to the best hit, but at default settings the soft-cap rule above re-admits every other same-genus hit that already survived candidate filtering (a mathematical tautology at its default fraction -- see FILLET_MANUAL.md section 8.5), so no real collapse happens in practice
    - cross-clade graduated penalty (`cross_clade_graduated=True`): ≤family=1.0, ≤order=0.60, ≤class=0.25, ≤phylum=0.08, >phylum=0.02
    - query coverage, percent identity, alignment length
    - regional/ecological prior weight
