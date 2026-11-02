@@ -62,22 +62,23 @@ class _SNode:
         self.children: List[_SNode] = []
 
 
+def _scope_to_samples(data: dict, selected_samples: List[str]) -> bool:
+    from .tree_graphics import node_scopes_to_samples
+    return node_scopes_to_samples(data, selected_samples)
+
+
 def _build_snodes(
     data: dict,
     depth: int = 0,
     selected_samples: Optional[List[str]] = None,
 ) -> Optional[_SNode]:
     node = _SNode(data, depth)
-    # viewer_sqlite._build_virtual_nodes() emits virtual-node (__unclassified__
-    # etc.) metrics with NO by_sample breakdown at all -- summing an empty
-    # by_sample dict always gives 0, so node.reads became 0 and the prune
-    # below silently deleted the whole virtual branch whenever selected_samples
-    # was given (i.e. every real production load -- selected_samples() only
-    # returns None for a zero-sample file). Virtual nodes are synthetic
-    # cross-cutting bookkeeping categories, not real per-sample taxa, so
-    # they're exempt from sample-selection scoping entirely (same convention
-    # as tree_graphics.py's _build_layout_tree).
-    if selected_samples is not None and not data.get("is_virtual_node"):
+    # Virtual (__unclassified__ etc.) nodes carry a per-sample breakdown like
+    # real taxa and are scoped the same way. Only files written before that
+    # breakdown existed lack it; those keep showing the all-sample total
+    # unless no sample is selected at all (same rule as tree_graphics.py's
+    # _build_layout_tree).
+    if selected_samples is not None and _scope_to_samples(data, selected_samples):
         node.reads = sum(
             v for k, v in node.by_sample.items() if k in selected_samples
         )

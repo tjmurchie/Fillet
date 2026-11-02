@@ -1792,11 +1792,30 @@ class TestViewerSqliteCoverageGaps:
         db1 = tmp_path / "a.sqlite"
         write_viewer_sqlite(db1, tax, [a1, a2], [])
 
+        import json
+        import sqlite3
+
+        # Per-sample cache: the kept sample's own count is carried over exactly.
         out = tmp_path / "merged.sqlite"
         merge_viewer_dbs([db1], out, select_samples=["sA"])  # excludes sB
-
-        import sqlite3
         con = sqlite3.connect(str(out))
+        row = con.execute("SELECT value FROM meta WHERE key='virtual_branch_counts'").fetchone()
+        con.close()
+        cached = json.loads(row[0])
+        assert cached["no_hits"] == 1
+        assert set(cached["by_sample"]) == {"sA"}
+
+        # Totals-only cache (older files): a partial filter must not sum it in.
+        con = sqlite3.connect(str(db1))
+        con.execute(
+            "UPDATE meta SET value=? WHERE key='virtual_branch_counts'",
+            (json.dumps({"no_hits": 2, "em_demoted": 0, "lca_broad": 0, "rank_capped": 0}),),
+        )
+        con.commit()
+        con.close()
+        out2 = tmp_path / "merged2.sqlite"
+        merge_viewer_dbs([db1], out2, select_samples=["sA"])
+        con = sqlite3.connect(str(out2))
         row = con.execute("SELECT value FROM meta WHERE key='virtual_branch_counts'").fetchone()
         con.close()
         assert row is None, (

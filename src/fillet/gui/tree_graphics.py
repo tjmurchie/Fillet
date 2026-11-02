@@ -248,6 +248,19 @@ def _layout_subtree_taxids(node: "_LayoutNode") -> List[str]:
     return result
 
 
+def node_scopes_to_samples(data: dict, selected_samples: List[str]) -> bool:
+    """Whether a payload node's reads should be restricted to
+    *selected_samples*. Real taxa always are. Virtual (__unclassified__ etc.)
+    nodes are too when they carry a per-sample breakdown; files written
+    before that breakdown existed have only all-sample totals, which are
+    shown as-is -- except with no sample selected, where nothing is."""
+    if not data.get("is_virtual_node"):
+        return True
+    if not selected_samples:
+        return True
+    return "by_sample" in (data.get("metrics") or {})
+
+
 def _build_layout_tree(
     data: dict,
     depth: int = 0,
@@ -269,24 +282,18 @@ def _build_layout_tree(
 
     # Compute per-sample reads filtered to selected_samples
     by_sample_raw = (data.get("metrics") or {}).get("by_sample") or {}
-    # viewer_sqlite._build_virtual_nodes() emits virtual-node (__unclassified__
-    # etc.) metrics with NO by_sample breakdown at all -- filtering an empty
-    # dict to selected_samples always yields {}, so node.reads became 0 and
-    # the read-based prune below ("if node.reads == 0 and not node.children")
-    # silently deleted the whole virtual branch whenever selected_samples was
-    # given (i.e. every real production load -- selected_samples() only
-    # returns None for a zero-sample file). Virtual nodes are synthetic
-    # cross-cutting bookkeeping categories, not real per-sample taxa, so (same
-    # as _node_passes_support's existing is_virtual_node bypass a few hundred
-    # lines below) they're exempt from sample-selection scoping entirely and
-    # always show their full count.
-    if selected_samples is not None and not node.is_virtual_node:
+    if selected_samples is not None and node_scopes_to_samples(data, selected_samples):
         node.by_sample = {
             sid: int((m or {}).get("hard_reads") or 0)
             for sid, m in by_sample_raw.items()
             if sid in selected_samples
         }
         node.reads = sum(node.by_sample.values())
+        if node.is_virtual_node:
+            node.direct_reads = sum(
+                int((m or {}).get("direct_hard_reads") or 0)
+                for sid, m in by_sample_raw.items() if sid in selected_samples
+            )
     else:
         node.by_sample = {
             sid: int((m or {}).get("hard_reads") or 0)

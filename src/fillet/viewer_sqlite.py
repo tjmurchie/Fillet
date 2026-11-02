@@ -897,19 +897,20 @@ def write_viewer_sqlite(
 
     # Cache virtual branch counts from Python (no SQL scan needed at load time).
     # Count from the assignments list we already have in memory.
-    _vbc: Dict[str, int] = {"no_hits": 0, "em_demoted": 0, "lca_broad": 0, "rank_capped": 0}
+    # Per-sample counts too, so the branch can be scoped to a sample subset
+    # like any real taxon instead of always showing every sample's total.
+    _vbc: Dict[str, object] = {k: 0 for k in _VBC_CATEGORIES}
+    _vbc_by_sample: Dict[str, Dict[str, int]] = {}
     for _a in assignments:
         if _a.assigned_taxid != "0":
             continue
-        _st = _a.status or ""
-        if _st.startswith("unclassified:no_candidate_hits"):
-            _vbc["no_hits"] += 1
-        elif "em_coherence_lift:unclassified" in _st and "lca_too_broad" not in _st:
-            _vbc["em_demoted"] += 1
-        elif "lca_too_broad" in _st:
-            _vbc["lca_broad"] += 1
-        elif "rank_cap:unclassified" in _st:
-            _vbc["rank_capped"] += 1
+        _cat = _virtual_category_for_status(_a.status or "")
+        if _cat is None:
+            continue
+        _vbc[_cat] += 1
+        _per = _vbc_by_sample.setdefault(str(_a.sample_id), {k: 0 for k in _VBC_CATEGORIES})
+        _per[_cat] += 1
+    _vbc["by_sample"] = _vbc_by_sample
     cur.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
                 ("virtual_branch_counts", _j(_vbc)))
 
@@ -990,6 +991,22 @@ _VIRTUAL_TOOLTIPS: Dict[str, str] = {
 }
 
 
+_VBC_CATEGORIES = ("no_hits", "em_demoted", "lca_broad", "rank_capped")
+
+
+def _virtual_category_for_status(status: str) -> Optional[str]:
+    """Which unclassified sub-branch an assigned_taxid='0' read belongs to."""
+    if status.startswith("unclassified:no_candidate_hits"):
+        return "no_hits"
+    if "em_coherence_lift:unclassified" in status and "lca_too_broad" not in status:
+        return "em_demoted"
+    if "lca_too_broad" in status:
+        return "lca_broad"
+    if "rank_cap:unclassified" in status:
+        return "rank_capped"
+    return None
+
+
 def _build_virtual_branch(
     con: sqlite3.Connection,
     meta: Optional[Dict[str, str]] = None,
@@ -1015,19 +1032,31 @@ def _build_virtual_branch(
                 n_rank_capped = int(_c.get("rank_capped", 0))
                 # Contaminants are user-flagged at runtime; query is cheap (summary only)
                 n_contaminants = 0
+                contam_by_sample: Dict[str, int] = {}
                 try:
-                    contam_rows = con.execute(
-                        "SELECT COUNT(*) FROM summary WHERE flags LIKE '%user_contaminant%'"
-                    ).fetchone()
-                    n_contaminants = int(contam_rows[0]) if contam_rows else 0
+                    for _sid, _n in con.execute(
+                        "SELECT sample_id, COUNT(*) FROM summary "
+                        "WHERE flags LIKE '%user_contaminant%' GROUP BY sample_id"
+                    ).fetchall():
+                        contam_by_sample[str(_sid)] = int(_n)
+                    n_contaminants = sum(contam_by_sample.values())
                 except Exception:
                     pass
                 total_unclassified = n_no_hits + n_em_demoted + n_lca_broad + n_rank_capped
                 if total_unclassified == 0 and n_contaminants == 0:
                     return None
+                by_sample = None
+                if isinstance(_c.get("by_sample"), dict):
+                    by_sample = {
+                        str(sid): {k: int((per or {}).get(k, 0)) for k in _VBC_CATEGORIES}
+                        for sid, per in _c["by_sample"].items()
+                    }
+                    for sid, n in contam_by_sample.items():
+                        by_sample.setdefault(sid, {k: 0 for k in _VBC_CATEGORIES})["contaminants"] = n
                 # Skip building contaminant detail nodes — just use the total
                 return _build_virtual_nodes(
-                    n_no_hits, n_em_demoted, n_lca_broad, n_rank_capped, n_contaminants
+                    n_no_hits, n_em_demoted, n_lca_broad, n_rank_capped, n_contaminants,
+                    by_sample=by_sample,
                 )
             except Exception:
                 pass  # fall through to SQL path
@@ -1049,31 +1078,45 @@ def _build_virtual_branch(
     except Exception:
         return None
 
-    def _count(where: str) -> int:
+    by_sample: Dict[str, Dict[str, int]] = {}
+
+    def _count(category: str, where: str) -> int:
         try:
-            row = con.execute(f"SELECT COUNT(*) FROM read_assignment WHERE {where}").fetchone()
-            return int(row[0]) if row else 0
+            rows = con.execute(
+                f"SELECT sample_id, COUNT(*) FROM read_assignment WHERE {where} GROUP BY sample_id"
+            ).fetchall()
         except Exception:
             return 0
+        total = 0
+        for sid, n in rows:
+            by_sample.setdefault(str(sid), {})[category] = int(n)
+            total += int(n)
+        return total
 
-    n_no_hits     = _count("assigned_taxid='0' AND status LIKE 'unclassified:no_candidate_hits%'")
+    n_no_hits     = _count("no_hits", "assigned_taxid='0' AND status LIKE 'unclassified:no_candidate_hits%'")
     n_em_demoted  = _count(
+        "em_demoted",
         "assigned_taxid='0' AND status LIKE '%em_coherence_lift:unclassified'"
-        " AND status NOT LIKE '%lca_too_broad%'"
+        " AND status NOT LIKE '%lca_too_broad%'",
     )
-    n_lca_broad   = _count("assigned_taxid='0' AND status LIKE '%lca_too_broad%'")
-    n_rank_capped = _count("assigned_taxid='0' AND status LIKE '%rank_cap:unclassified%'")
+    n_lca_broad   = _count("lca_broad", "assigned_taxid='0' AND status LIKE '%lca_too_broad%'")
+    n_rank_capped = _count("rank_capped", "assigned_taxid='0' AND status LIKE '%rank_cap:unclassified%'")
 
     # Contaminant taxa: user_contaminant flag in the summary flags column
     try:
         contam_rows = con.execute(
-            "SELECT s.taxid, COUNT(ra.read_key) as n "
+            "SELECT s.sample_id, COUNT(ra.read_key) as n "
             "FROM summary s "
             "LEFT JOIN read_assignment ra ON ra.assigned_taxid = s.taxid "
+            "AND ra.sample_id = s.sample_id "
             "WHERE s.flags LIKE '%user_contaminant%' "
-            "GROUP BY s.taxid"
+            "GROUP BY s.sample_id"
         ).fetchall()
-        n_contaminants = sum(int(r["n"] or 0) for r in contam_rows)
+        n_contaminants = 0
+        for r in contam_rows:
+            n = int(r[1] or 0)
+            n_contaminants += n
+            by_sample.setdefault(str(r[0]), {})["contaminants"] = n
     except Exception:
         n_contaminants = 0
 
@@ -1081,7 +1124,9 @@ def _build_virtual_branch(
     if total_unclassified == 0 and n_contaminants == 0:
         return None
 
-    return _build_virtual_nodes(n_no_hits, n_em_demoted, n_lca_broad, n_rank_capped, n_contaminants)
+    return _build_virtual_nodes(
+        n_no_hits, n_em_demoted, n_lca_broad, n_rank_capped, n_contaminants, by_sample=by_sample,
+    )
 
 
 def _build_virtual_nodes(
@@ -1090,14 +1135,36 @@ def _build_virtual_nodes(
     n_lca_broad: int,
     n_rank_capped: int,
     n_contaminants: int,
+    by_sample: Optional[Dict[str, Dict[str, int]]] = None,
 ) -> Optional[Dict[str, object]]:
-    """Assemble the virtual __unclassified__ tree node from pre-computed counts."""
+    """Assemble the virtual __unclassified__ tree node from pre-computed counts.
+
+    *by_sample* ({sample_id: {category: count}}) adds a per-sample breakdown
+    to every node's metrics, as real taxa have, so views scoped to a sample
+    subset count only those samples. Older files without it get no
+    breakdown and the views fall back to the totals.
+    """
     total_unclassified = n_no_hits + n_em_demoted + n_lca_broad + n_rank_capped
     if total_unclassified == 0 and n_contaminants == 0:
         return None
 
+    def _per_sample(categories) -> Optional[Dict[str, Dict[str, int]]]:
+        if by_sample is None:
+            return None
+        out = {}
+        for sid, per in by_sample.items():
+            n = sum(int((per or {}).get(c, 0)) for c in categories)
+            if n:
+                out[sid] = {"hard_reads": n, "direct_hard_reads": n}
+        return out
+
     def _vnode(taxid: str, name: str, category: str, hard_reads: int,
-               children: Optional[List] = None) -> Dict[str, object]:
+               children: Optional[List] = None, categories=None) -> Dict[str, object]:
+        metrics: Dict[str, object] = {"hard_reads": hard_reads, "weighted_reads": 0.0,
+                                      "direct_hard_reads": hard_reads}
+        per = _per_sample(categories or (category,))
+        if per is not None:
+            metrics["by_sample"] = per
         return {
             "taxid": taxid,
             "name": name,
@@ -1105,8 +1172,7 @@ def _build_virtual_nodes(
             "is_virtual_node": True,
             "virtual_category": category,
             "virtual_tooltip": _VIRTUAL_TOOLTIPS.get(category, ""),
-            "metrics": {"hard_reads": hard_reads, "weighted_reads": 0.0,
-                        "direct_hard_reads": hard_reads},
+            "metrics": metrics,
             "flags": [],
             "children": children or [],
         }
@@ -1124,6 +1190,7 @@ def _build_virtual_nodes(
         "root",
         total_unclassified,
         children=children,
+        categories=_VBC_CATEGORIES,
     )
 
 
@@ -2564,6 +2631,8 @@ def merge_viewer_dbs(
     # (falls back to today's SQL-scan behavior, never a wrong number).
     _vbc_keys = ("no_hits", "em_demoted", "lca_broad", "rank_capped")
     _merged_vbc: Dict[str, int] = {k: 0 for k in _vbc_keys}
+    _merged_vbc_by_sample: Dict[str, Dict[str, int]] = {}
+    _vbc_has_by_sample = True
     _vbc_safe = True
 
     for i, src_path in enumerate(input_paths):
@@ -2581,30 +2650,49 @@ def merge_viewer_dbs(
         if exclude_samples:
             src_samples = [s for s in src_samples if s not in exclude_samples]
 
+        _registered_here: List[str] = []
         for sid in src_samples:
             if sid not in seen_samples:
                 all_samples.append(sid)
                 seen_samples.add(sid)
+                _registered_here.append(sid)
             else:
                 conflicts.append(sid)
-                _vbc_safe = False
 
         # The set of sample IDs that passed the filter for this source DB
         active_samples: Set[str] = set(src_samples)
 
-        if active_samples != _src_samples_full:
-            _vbc_safe = False  # partial filter -- source's cached total no longer applies
-        if _vbc_safe:
-            _src_vbc_json = meta.get("virtual_branch_counts")
-            if _src_vbc_json:
-                try:
-                    _src_vbc = json.loads(_src_vbc_json)
+        # A source with per-sample cached counts can be summed exactly for the
+        # samples actually taken from it (filters and first-wins conflicts
+        # included); an older source with totals only is safe to add just
+        # when all of its samples are taken.
+        try:
+            _src_vbc = json.loads(meta.get("virtual_branch_counts") or "null")
+        except Exception:
+            _src_vbc = None
+        _src_by_sample = _src_vbc.get("by_sample") if isinstance(_src_vbc, dict) else None
+        if _vbc_safe and isinstance(_src_by_sample, dict):
+            try:
+                for sid in _registered_here:
+                    _per = _src_by_sample.get(sid) or {}
+                    _merged_vbc_by_sample[sid] = {k: int(_per.get(k, 0)) for k in _vbc_keys}
                     for k in _vbc_keys:
-                        _merged_vbc[k] += int(_src_vbc.get(k, 0))
-                except Exception:
-                    _vbc_safe = False
-            else:
-                _vbc_safe = False  # older source file, no cache to sum
+                        _merged_vbc[k] += _merged_vbc_by_sample[sid][k]
+            except Exception:
+                _vbc_safe = False
+        else:
+            _vbc_has_by_sample = False
+            if active_samples != _src_samples_full or len(_registered_here) != len(src_samples):
+                _vbc_safe = False  # partial filter -- source's cached total no longer applies
+            if _vbc_safe:
+                if isinstance(_src_vbc, dict):
+                    try:
+                        for k in _vbc_keys:
+                            _merged_vbc[k] += int(_src_vbc.get(k, 0))
+                    except Exception:
+                        _vbc_safe = False
+                else:
+                    _vbc_safe = False  # older source file, no cache to sum
 
         # taxon — INSERT OR IGNORE so the first DB's taxonomy wins for conflicts
         out_cur.executemany(
@@ -2724,7 +2812,10 @@ def merge_viewer_dbs(
         ("merged_sources", json.dumps([str(p) for p in input_paths])),
     ]
     if _vbc_safe:
-        _meta_inserts.append(("virtual_branch_counts", json.dumps(_merged_vbc)))
+        _vbc_out: Dict[str, object] = dict(_merged_vbc)
+        if _vbc_has_by_sample:
+            _vbc_out["by_sample"] = _merged_vbc_by_sample
+        _meta_inserts.append(("virtual_branch_counts", json.dumps(_vbc_out)))
     out_cur.executemany(
         "INSERT INTO meta(key, value) VALUES(?,?)",
         _meta_inserts,
