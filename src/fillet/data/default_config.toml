@@ -183,8 +183,8 @@ unranked_threshold_lookdown_enabled = true
 # chosen to comfortably cover the mammal unranked chains this cluster targets
 # (documented as 1-3 consecutive unranked steps) while cutting the much longer
 # plant chains short before they reach class. No effect at all when
-# unranked_threshold_lookdown_enabled=false (the code fallback when the key is absent;
-# the value shipped in this file is true).
+# unranked_threshold_lookdown_enabled=false (the code fallback when the key is absent
+# is true, matching the value shipped in this file).
 unranked_threshold_lookdown_max_pullup_rescues = 2
 # "Package B" assignment-stage calibration (ON by default). assignment_package_b =
 # true switches on exactly (a), (c) and the (c') named-rank restriction below. The

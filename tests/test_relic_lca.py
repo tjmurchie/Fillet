@@ -6688,11 +6688,14 @@ class TestSummarizeAssignmentsUnrankedEffectiveRank:
             (9, 8, "species",    "Marmota monax"),
         )
 
-    def test_disabled_by_default_leaves_field_empty(self):
+    def test_explicitly_disabled_leaves_field_empty(self):
         tax = self._tax_with_unranked_chain()
         reads = [_ra("r1", "9", "Marmota monax")]
         rows = summarize_assignments(
-            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}},
+            tax, reads, config={
+                "summary": {"min_direct_reads_for_output": 1},
+                "assignment": {"unranked_threshold_lookdown_enabled": False},
+            },
         )
         by_tid = {r.taxid: r for r in rows}
         assert by_tid["3"].unranked_effective_rank == ""
@@ -7387,7 +7390,7 @@ class TestLengthWeightedPullup:
 
 # ---------------------------------------------------------------------------
 # RELIC-LCA holistic-fix Cluster 4: unranked-node descent-threshold look-down.
-# Ships behind assignment.unranked_threshold_lookdown_enabled (default False).
+# Ships behind assignment.unranked_threshold_lookdown_enabled (default True).
 # ---------------------------------------------------------------------------
 
 def _unranked_chain_taxonomy():
@@ -7464,9 +7467,16 @@ class TestLookdownRank:
 class TestThresholdForRankUnrankedLookdown:
     """RelicLCAClassifier._threshold_for_rank's Cluster 4 look-down branch."""
 
-    def test_disabled_by_default(self):
+    def test_enabled_by_default(self):
         tax = _unranked_chain_taxonomy()
         clf = SmartLCAClassifier(tax, {})
+        assert clf._unranked_lookdown_enabled is True
+
+    def test_explicitly_disabled(self):
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": False}}
+        )
         assert clf._unranked_lookdown_enabled is False
 
     def test_disabled_is_exact_noop_even_with_taxid_and_node_support_supplied(self):
@@ -7474,7 +7484,9 @@ class TestThresholdForRankUnrankedLookdown:
         original 1-arg call -- confirms this is a true no-op when disabled,
         not merely 'usually behaves the same'."""
         tax = _unranked_chain_taxonomy()
-        clf = SmartLCAClassifier(tax, {})
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": False}}
+        )
         node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
         t_with_args = clf._threshold_for_rank("no rank", taxid="4", node_support=node_support)
         t_without_args = clf._threshold_for_rank("no rank")
@@ -7532,7 +7544,9 @@ class TestWalkTreeUnrankedLookdownIntegration:
         }
         total = 1.0
 
-        clf_off = SmartLCAClassifier(tax, {})
+        clf_off = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": False}}
+        )
         assigned_off, *_ = clf_off._walk_tree(node_support, total, diversity_boosts={})
         assert assigned_off == "4"  # lands ON the unranked Boreoeutheria node -- the bug
 
@@ -7549,7 +7563,9 @@ class TestWalkTreeUnrankedLookdownIntegration:
         tax = _unranked_chain_taxonomy()
         node_support = {t: 1.0 for t in ["2", "11", "3", "4", "5", "6", "7", "8", "9"]}
         total = 1.0
-        clf_off = SmartLCAClassifier(tax, {})
+        clf_off = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": False}}
+        )
         clf_on = SmartLCAClassifier(
             tax, {"assignment": {"unranked_threshold_lookdown_enabled": True}}
         )
@@ -7565,7 +7581,9 @@ class TestEntropyThresholdForRankUnrankedLookdown:
 
     def test_disabled_returns_none_for_unranked_rank(self):
         tax = _unranked_chain_taxonomy()
-        clf = SmartLCAClassifier(tax, {})
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": False}}
+        )
         node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
         assert clf._entropy_threshold_for_rank(
             "no rank", taxid="4", node_support=node_support,
@@ -7604,7 +7622,9 @@ class TestApplyEntropyPullupUnrankedLookdown:
 
     def test_stuck_at_unranked_node_when_disabled(self):
         tax = _unranked_chain_taxonomy()
-        clf = SmartLCAClassifier(tax, {})
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": False}}
+        )
         node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
         assigned, rank, pulled_up = clf._apply_entropy_pullup(
             "4", "no rank", ent=10.0, node_support=node_support,
@@ -7796,12 +7816,15 @@ class TestApplyEntropyPullupConsecutiveRescueCap:
 
     def test_cap_has_no_effect_when_lookdown_disabled(self):
         """Exact no-op check: with unranked_threshold_lookdown_enabled=False
-        (the shipped default), the cap value is irrelevant -- pullup must
+        (explicitly set), the cap value is irrelevant -- pullup must
         stay stuck at the first unranked node exactly as it always has,
         regardless of what the cap is set to."""
         tax = _long_unranked_chain_taxonomy()
         clf = SmartLCAClassifier(
-            tax, {"assignment": {"unranked_threshold_lookdown_max_pullup_rescues": 100}},
+            tax, {"assignment": {
+                "unranked_threshold_lookdown_enabled": False,
+                "unranked_threshold_lookdown_max_pullup_rescues": 100,
+            }},
         )
         assigned, rank, pulled_up = clf._apply_entropy_pullup(
             "6", "no rank", ent=5.0, node_support=self._NODE_SUPPORT,

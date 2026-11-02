@@ -1806,7 +1806,7 @@ class RelicLCAClassifier:
         # this key for the full mechanism/rationale. Default false = byte-identical
         # no-op (both _threshold_for_rank and _entropy_threshold_for_rank keep their
         # pre-Cluster-4 behavior when this is off).
-        self._unranked_lookdown_enabled = bool(a.get("unranked_threshold_lookdown_enabled", False))
+        self._unranked_lookdown_enabled = bool(a.get("unranked_threshold_lookdown_enabled", True))
         # Cluster 4 refinement (post-review, 2026-10-05): see
         # _apply_entropy_pullup's own docstring for the mechanism this bounds.
         # CORRECTED 2026-10-05 (post independent Opus+Fable adversarial review):
@@ -5977,7 +5977,7 @@ def summarize_assignments(
     damage_cfg = config.get("damage", {}) if config else {}
     assignment_cfg = config.get("assignment", {}) if config else {}
     _unranked_lookdown_enabled = bool(
-        assignment_cfg.get("unranked_threshold_lookdown_enabled", False)
+        assignment_cfg.get("unranked_threshold_lookdown_enabled", True)
     )
     # GUI/classifier parity (fixed 2026-10-06): the classifier's own look-down walk
     # (RelicLCAClassifier._apply_entropy_pullup) stops once

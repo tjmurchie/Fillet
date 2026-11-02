@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use Fillet, please cite it using the metadata below. If you use the bundled aDNA-trained LAST substitution matrix, please also cite the reference in preferred-citation/references below."
+message: "If you use Fillet, please cite it using the metadata below. If you use the Fillet KrakenUniq NT database, please also cite the reference in references below."
 type: software
 title: Fillet
 version: 1.0.0
@@ -33,6 +33,4 @@ references:
     year: 2022
     doi: 10.17044/scilifelab.20205504.v2
     notes: >-
-      Source of the aDNA-trained LAST substitution matrix
-      (nt_adna_deamination_aware.train) bundled with Fillet, derived within
-      an NBIS/SciLifeLab long-term support project.
+      Prebuilt KrakenUniq database based on full NCBI NT (NBIS/SciLifeLab).

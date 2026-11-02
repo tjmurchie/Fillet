@@ -174,7 +174,7 @@ All notable changes to Fillet are documented here.
   at all for `damage_mode = "auto"` samples; now it means only that the ambiguous-read EM
   refinement pass is skipped.
 
-- **New (on in the shipped default_config.toml; code fallback off): unranked-node descent-threshold look-down (RELIC-LCA holistic-fix
+- **New (on by default, in both the shipped default_config.toml and the code fallback): unranked-node descent-threshold look-down (RELIC-LCA holistic-fix
   Cluster 4).** An unranked taxonomy node (NCBI `"no rank"`/`"clade"` nodes such as
   Boreoeutheria, Eutheria, Glires -- real, common clades, not edge cases) had no entry in the
   per-rank posterior thresholds, so it silently fell back to `min_node_posterior` (0.65) --
@@ -185,7 +185,7 @@ All notable changes to Fillet are documented here.
   (`max_entropy_for_species/genus/family/order`): it returned `None` for an unranked rank, and
   the pullup loop broke unconditionally on `None` -- so a call that landed on, or got pulled up
   into, an unranked node could never be pulled up any further. New
-  `[assignment] unranked_threshold_lookdown_enabled` key (`true` in the shipped `default_config.toml`, which the CLI loads; the code fallback when the key is absent is `false`): when set, resolves
+  `[assignment] unranked_threshold_lookdown_enabled` key (`true` in the shipped `default_config.toml`, which the CLI loads, and also the code fallback when the key is absent): when set, resolves
   an unranked node's effective posterior threshold AND entropy-pullup ceiling by walking DOWN
   the max-support child chain (the same selection `_walk_tree` itself uses to choose a read's
   next descent step) until reaching a rank with a real configured threshold, instead of the
@@ -204,8 +204,8 @@ All notable changes to Fillet are documented here.
   still resolves the GUI's Robustness-spoke ceiling uncapped. When the cap feature is enabled with
   a finite rescue budget, the classifier and GUI can disagree on what an unranked call is graded
   against for reads where the cap actually bites; flagged here so it isn't silently assumed
-  fixed.)** The look-down flag ships `true` in `default_config.toml` (the code fallback for a
-  config that omits the key is `false`) -- a real behavior change to a currently-live, tuned
+  fixed.)** The look-down flag ships `true` in `default_config.toml` (and is the code fallback for a
+  config that omits the key) -- a real behavior change to a currently-live, tuned
   mechanism. Real-data validation (Yukon/
   Ontario/WEurope) showed the fix reduces the count of reads whose final call lands on an
   unranked node substantially (e.g. 70% on one real scenario), redistributing cleanly to the
@@ -650,11 +650,12 @@ datasets at production scale.
   visibly distort the merged curve. Both now weight by each contributing sample/taxon's own read
   count, with a plain-average fallback when no sample in a group has a usable count. Regression
   tests with hand-computed expected values confirm both fixes.
-- Misattributed citation for the aDNA-trained LAST substitution matrix
-  (`nt_adna_deamination_aware.train`) removed from `README.md`/`docs/PAPER_DRAFT.md` — it was
-  incorrectly tied to an unrelated KrakenUniq database paper (a citation/attribution mixup, not
-  intentional). The matrix was generated via `last-train` on real ancient DNA data and refined
-  during Fillet development; docs now say so directly. No functional change.
+- Misattributed citation for the LAST substitution matrix
+  (`nt_adna_deamination_aware.train`) removed from `README.md`, `CITATION.cff` and the
+  manuscript drafts — it was incorrectly tied to an unrelated KrakenUniq database paper. The
+  matrix is a custom substitution matrix developed for Fillet, a hand-edited derivative of
+  `nt_adna_aggressive.train` with the C→T/G→A penalties manually reduced, and is no longer
+  described as trained on ancient DNA. No functional change.
 
 ### Removed
 

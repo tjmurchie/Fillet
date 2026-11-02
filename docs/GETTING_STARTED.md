@@ -161,8 +161,8 @@ fillet update-taxonomy --outdir /data/taxonomy
 # Creates /data/taxonomy/YYYY-MM-DD/nodes.dmp and names.dmp
 
 # Pass per-run (match the actual dated subfolder the download above created):
---nodes /data/taxonomy/2026-03-31/nodes.dmp \
---names /data/taxonomy/2026-03-31/names.dmp
+--nodes /data/taxonomy/2026-06-11/nodes.dmp \
+--names /data/taxonomy/2026-06-11/names.dmp
 ```
 
 ### Screening database (KrakenUniq or Kraken2)
@@ -260,8 +260,8 @@ fillet metagenome \
     --outdir      results/MySample \
     --fastq-r1    /data/MySample_R1.fastq.gz \
     --fastq-r2    /data/MySample_R2.fastq.gz \
-    --nodes       /data/taxonomy/2026-03-31/nodes.dmp \
-    --names       /data/taxonomy/2026-03-31/names.dmp \
+    --nodes       /data/taxonomy/2026-06-11/nodes.dmp \
+    --names       /data/taxonomy/2026-06-11/names.dmp \
     --kraken-db   /data/krakenuniq-nt/ \
     --blast-db-dir /data/NCBI_NT \
     --threads     32 \
@@ -388,8 +388,8 @@ fillet metagenome \
     --query       results/MySample/RunData/MySample/preprocessing/MySample.dedup.fasta \
     --maf         results/MySample/RunData/MySample/alignment/MySample.last.maf \
     --from-stage  classify \
-    --nodes /data/taxonomy/2026-03-31/nodes.dmp \
-    --names /data/taxonomy/2026-03-31/names.dmp \
+    --nodes /data/taxonomy/2026-06-11/nodes.dmp \
+    --names /data/taxonomy/2026-06-11/names.dmp \
     --min-composite-authenticity 0.25 \
     --yes
 ```
@@ -492,8 +492,8 @@ Fillet computes per-taxon `blank_fraction` (contamination fraction) across the b
 fillet batch \
     --metadata    batch_metadata.xlsx \
     --outdir      results/batch1 \
-    --nodes       /data/taxonomy/2026-03-31/nodes.dmp \
-    --names       /data/taxonomy/2026-03-31/names.dmp \
+    --nodes       /data/taxonomy/2026-06-11/nodes.dmp \
+    --names       /data/taxonomy/2026-06-11/names.dmp \
     --kraken-db   /data/krakenuniq-nt/ \
     --blast-db-dir /data/NCBI_NT \
     --threads     64 \
@@ -1044,8 +1044,8 @@ To run it after the fact:
 ```bash
 fillet deconvolve \
     --sample-dir results/MySample \
-    --nodes /data/taxonomy/2026-03-31/nodes.dmp \
-    --names /data/taxonomy/2026-03-31/names.dmp \
+    --nodes /data/taxonomy/2026-06-11/nodes.dmp \
+    --names /data/taxonomy/2026-06-11/names.dmp \
     --db /data/NCBI_NT \
     --threads 32
 ```
@@ -1059,8 +1059,8 @@ fillet deconvolve \
     --sample-dir results/MySample \
     --clades "Bison" "Ursus" \
     --sensitivity thorough \
-    --nodes /data/taxonomy/2026-03-31/nodes.dmp \
-    --names /data/taxonomy/2026-03-31/names.dmp \
+    --nodes /data/taxonomy/2026-06-11/nodes.dmp \
+    --names /data/taxonomy/2026-06-11/names.dmp \
     --db /data/NCBI_NT \
     --threads 32
 ```
@@ -1248,7 +1248,7 @@ fillet versions
 
 # Generate a ready-to-paste methods paragraph:
 fillet versions --methods \
-    --nodes /data/taxonomy/2026-03-31/nodes.dmp \
+    --nodes /data/taxonomy/2026-06-11/nodes.dmp \
     --blast-db-dir /data/NCBI_NT \
     --kraken-db /data/krakenuniq-nt
 
