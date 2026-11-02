@@ -729,6 +729,10 @@ def run_metagenome_pipeline(
     # ── Per-sample ecological plausibility (site/age-resolved, injected by
     # batch -- see plausibility.build_sample_plausibility()) ─────────────────
     regional_taxa_override: Optional[str | Path] = None,
+    # ── Run-wide exports: a batch caller sets this and rebuilds the shared
+    # top-level export files once at the end (report.rebuild_combined_exports)
+    # instead of after every sample.
+    defer_combined_exports: bool = False,
     # ── Display ───────────────────────────────────────────────────────────────
     verbose: bool = True,
     stage_callback: Optional[Any] = None,
@@ -1912,6 +1916,7 @@ def run_metagenome_pipeline(
         # read_assignments/taxon_summary/viewer/.fillet stay put (see
         # cmd_classify's analyses_outdir handling in cli.py).
         analyses_outdir=str(_sample_analyses_dir),
+        defer_combined_exports=defer_combined_exports,
         prefix=sample_id,
         max_viewer_reads=max_viewer_reads,
         no_viewer=no_viewer,
@@ -2387,6 +2392,9 @@ class AlignClassifyConfig:
     min_kraken_unique_kmers: int = 50
     max_kraken_dup_rate: Optional[float] = None
     skip_db_healthcheck: bool = False
+    # Batch callers set True and call report.rebuild_combined_exports() once
+    # per output folder after all samples finish.
+    defer_combined_exports: bool = False
 
 
 def run_sample_align_classify(
@@ -3260,6 +3268,10 @@ def run_batch_metagenome_pipeline(
         keep_chunk_mafs=keep_chunk_mafs,
         min_ref_length=min_ref_length,
         skip_db_healthcheck=skip_db_healthcheck,
+        # Samples may share an outdir and run concurrently: each writes its
+        # own per-sample exports, and the shared run-wide files are rebuilt
+        # once per outdir after Phase 3 (see the end of this function).
+        defer_combined_exports=True,
     )
 
     # Wave-footer TUI for Phase 1/2's sequential work -- mirrors run_pipeline's
@@ -3564,6 +3576,14 @@ def run_batch_metagenome_pipeline(
         # errors-list raise below) -- per-sample failures inside _run_one
         # never escape this try, so this is the one place that needs it.
         _finalize_bench()
+        # Per-sample exports were written as each sample finished; build the
+        # shared run-wide files once, covering whichever samples completed.
+        from .report import rebuild_combined_exports
+        for _outdir in sorted({str(s["outdir"]) for s in samples if s.get("outdir")}):
+            try:
+                rebuild_combined_exports(_outdir)
+            except Exception as exc:  # noqa: BLE001
+                errors.append((f"run-wide exports in {_outdir}", exc))
 
     if errors:
         msg = "\n".join(f"  {sid}: {exc}" for sid, exc in errors)

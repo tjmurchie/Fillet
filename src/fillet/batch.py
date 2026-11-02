@@ -85,6 +85,18 @@ from .metagenome import (
 )
 
 
+def _rebuild_run_exports(outdir: Path, verbose: bool) -> None:
+    """Rebuild the batch folder's shared run-wide export files from the
+    per-sample exports under Analyses/. Per-sample classification defers
+    this (defer_combined_exports) so it runs once, not once per sample."""
+    from .report import rebuild_combined_exports
+    try:
+        rebuild_combined_exports(outdir)
+    except Exception as exc:  # noqa: BLE001
+        # The per-sample exports are intact; only the run-wide copy is stale.
+        print(f"  !  Could not rebuild run-wide export files in {outdir}: {exc}", file=sys.stderr)
+
+
 # ---------------------------------------------------------------------------
 # Log file tee-stream — writes stdout to a file (ANSI codes stripped for file)
 # ---------------------------------------------------------------------------
@@ -1727,6 +1739,10 @@ def run_pipeline(
         min_kraken_reads=min_kraken_reads,
         min_kraken_unique_kmers=min_kraken_unique_kmers,
         max_kraken_dup_rate=max_kraken_dup_rate,
+        # Every sample shares this batch folder: per-sample exports are
+        # written as each sample finishes and the run-wide files are rebuilt
+        # once afterwards (_rebuild_run_exports).
+        defer_combined_exports=True,
     )
     # Phase 3 (shared-DB align+classify) always supplies an already-
     # preprocessed FASTA directly and has already screened via Phase 1 --
@@ -1973,6 +1989,7 @@ def run_pipeline(
                     print(f"  ✗  {lib_id}  screening FAILED: {exc}", file=sys.stderr)
                 display.sample_failed(lib_id)
                 if stop_on_error:
+                    _rebuild_run_exports(outdir, verbose)
                     display.stop()
                     _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
@@ -2242,6 +2259,7 @@ def run_pipeline(
                     print(f"  └─ ✗  {lib_id}  FAILED: {exc}", file=sys.stderr)
                 display.sample_failed(lib_id)
                 if stop_on_error:
+                    _rebuild_run_exports(outdir, verbose)
                     display.stop()
                     _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
@@ -2420,12 +2438,17 @@ def run_pipeline(
                     print(f"  └─ ✗  {lib_id}  FAILED: {exc}", file=sys.stderr)
                 display.sample_failed(lib_id)
                 if stop_on_error:
+                    _rebuild_run_exports(outdir, verbose)
                     display.stop()
                     _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
 
             if batch_bookkeeping:
                 _write_batch_stats(stats, outdir, stats_json)
+
+    # Each sample wrote its own exports under Analyses/<sample>/; assemble the
+    # shared run-wide files once now that every sample has finished.
+    _rebuild_run_exports(outdir, verbose)
 
     # ── Merged-replicate files (.fltmerge) ───────────────────────────────────
     # M9: this block used to run independent of merge_at_end (--no-merge),

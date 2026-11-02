@@ -3617,11 +3617,22 @@ def cmd_classify(args: argparse.Namespace) -> int:
             ["sample_id", "taxid", "name", "plausibility_category", "weight",
              "composite_before", "composite_after", "suppressed"],
         )
-    write_metamerge_tables(outdir, summaries)
-    write_megan_wide(outdir, summaries)
-    write_holi_compat(outdir, summaries, taxonomy=tax)
-    write_read2tax(outdir, assignments)
-    write_krona_like(outdir, assignments, tax)
+    if analyses_outdir.resolve() != outdir.resolve():
+        # Pipeline run: outdir is a run/batch folder shared by many samples
+        # (possibly classified concurrently), so this sample's exports go in
+        # its own Analyses/<sample>/ folder and the top-level run-wide files
+        # are rebuilt from those folders under a lock -- or once at the end
+        # of the batch, when the caller defers it.
+        from .report import rebuild_combined_exports, write_sample_exports
+        write_sample_exports(analyses_outdir, sample_ids, summaries, assignments, tax, lock_dir=outdir)
+        if not getattr(args, "defer_combined_exports", False):
+            rebuild_combined_exports(outdir, analyses_outdir.parent)
+    else:
+        write_metamerge_tables(outdir, summaries, sample_ids=sample_ids)
+        write_megan_wide(outdir, summaries, sample_ids=sample_ids)
+        write_holi_compat(outdir, summaries, taxonomy=tax, sample_ids=sample_ids)
+        write_read2tax(outdir, assignments, sample_ids=sample_ids)
+        write_krona_like(outdir, assignments, tax, sample_ids=sample_ids)
 
     # --simulation: grade this run's own calls against ART/gargammel ground truth
     # (opt-in, off by default -- see 'fillet score-simulation' for the standalone
