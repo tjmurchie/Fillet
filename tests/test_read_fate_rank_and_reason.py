@@ -21,7 +21,7 @@ from fillet.read_fate import (
     hit_filter_reason_column_present,
 )
 
-COLUMNS = ["status", "assigned_rank", "n_hits_raw", "best_bitscore",
+COLUMNS = ["status", "assigned_taxid", "assigned_rank", "n_hits_raw", "best_bitscore",
            "best_aln_len", "best_pident", "best_qcov", "read_len"]
 
 
@@ -67,6 +67,24 @@ class TestRankDistributionFromTsv:
         _write_tsv(p, [{"status": "unclassified:no_candidate_hits", "n_hits_raw": ""}])
         result = rank_distribution_from_tsv(p)
         assert result["not_aligned"] == 1
+
+    def test_demoted_reads_count_as_not_assigned(self, tmp_path):
+        # Post-walk demotions keep a leading "assigned" status token but carry
+        # assigned_taxid "0"; they must not be bucketed by their "no rank" label.
+        p = tmp_path / "a.read_assignments.tsv"
+        _write_tsv(p, [
+            {"status": "assigned;conflicted_cross_clade;cross_clade_tie:unclassified(lca_too_broad:cellular organisms)",
+             "assigned_taxid": "0", "assigned_rank": "no rank", "n_hits_raw": 4},
+            {"status": "assigned;em_coherence_lift:unclassified(lca_too_broad:Mammalia)",
+             "assigned_taxid": "0", "assigned_rank": "no rank", "n_hits_raw": 4},
+            {"status": "assigned;rank_cap:unclassified", "assigned_taxid": "0",
+             "assigned_rank": "no rank", "n_hits_raw": 4},
+            {"status": "assigned", "assigned_taxid": "9913", "assigned_rank": "species", "n_hits_raw": 4},
+        ])
+        result = rank_distribution_from_tsv(p)
+        assert result["not_assigned"] == 3
+        assert result["order_or_above"] == 0
+        assert result["species"] == 1
 
     def test_unrecognised_rank_falls_back_to_order_or_above(self, tmp_path):
         p = tmp_path / "a.read_assignments.tsv"

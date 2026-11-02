@@ -1388,7 +1388,12 @@ def rank_distribution_from_tsv(tsv_path: str | Path) -> Dict[str, int]:
         reader = csv.DictReader(fh, delimiter="\t")
         for row in reader:
             status = (row.get("status") or "").lower()
-            if status.startswith("assigned"):
+            # A read demoted to unclassified after the walk (EM coherence lift,
+            # rank cap, cross-clade tie at root/domain) keeps its leading
+            # "assigned" status token, so test the taxid first.
+            if (row.get("assigned_taxid") or "") == "0":
+                bucket = "not_aligned" if (_read_int(row, "n_hits_raw") or 0) <= 0 else "not_assigned"
+            elif status.startswith("assigned"):
                 bucket = _rank_bucket(row.get("assigned_rank"))
             elif (_read_int(row, "n_hits_raw") or 0) <= 0:
                 bucket = "not_aligned"

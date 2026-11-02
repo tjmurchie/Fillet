@@ -66,7 +66,12 @@ cross_clade_rank_threshold = 23
 # below the LCA of all its candidate taxa (with nothing suppressed, the clade with more
 # references would otherwise win). No effect when there is no tie, or when the tied
 # taxids would not have suppressed each other (e.g. same family).
-# false = legacy single-winner behaviour.
+# false = legacy single-winner behaviour. Default true because the legacy rule manufactured
+# a confident call (posterior 0.93-0.98) on whichever side of an exact tie sorted higher as a
+# string; with the symmetric rule such reads resolve to the candidates' LCA. Validated on the
+# 4 simulated regions as part of the audit-fixed baseline (FP % of all reads .878/.116/.498/
+# .356 -> .877/.100/.467/.356, Patagonia/Ontario/Yukon/WEurope; simulated data only). Set
+# false only to reproduce older results; it only adds confident FPs on tie reads.
 cross_clade_tie_symmetric = true
 # Only applied through a reference-metadata table (per-reference weights), which no
 # CLI/pipeline entry point currently supplies -- so this has no effect in practice.
@@ -156,7 +161,7 @@ min_posterior_family = 0.66
 # dead stop. Deliberately looks DOWN, not UP to the nearest ranked ancestor -- walking
 # up from Boreoeutheria reaches Mammalia (class), which also has no configured
 # threshold, and falls back to the exact same loose default this is meant to fix.
-# Default: true (2026-10-06, Tyler's sign-off) -- validated final-gated across Yukon/
+# Default: true -- validated final-gated across Yukon/
 # Ontario/WEurope with the max_pullup_rescues=2 cap below: real FP_severe reduction in
 # every region (Yukon -42/Ontario -1,323/WEurope -156) at a small, bounded TAS cost
 # (largest in WEurope, +0.008 TAS available at cap=0 but at a much bigger FP cost --
@@ -178,8 +183,118 @@ unranked_threshold_lookdown_enabled = true
 # chosen to comfortably cover the mammal unranked chains this cluster targets
 # (documented as 1-3 consecutive unranked steps) while cutting the much longer
 # plant chains short before they reach class. No effect at all when
-# unranked_threshold_lookdown_enabled=false (the shipped default).
+# unranked_threshold_lookdown_enabled=false (the code fallback when the key is absent;
+# the value shipped in this file is true).
 unranked_threshold_lookdown_max_pullup_rescues = 2
+# "Package B" assignment-stage calibration (ON by default). assignment_package_b =
+# true switches on exactly (a), (c) and the (c') named-rank restriction below. The
+# entropy-ceiling ladder (b), its order cap (b') and (d) are NOT implied by the
+# switch and must be set explicitly: (b) was measured to help in some regions but to
+# create a thin-reference regression in others (not recommended), and (d) only adds
+# FPs. Any individual key set explicitly overrides the package value (they are left
+# commented out here so the switch alone takes effect). Set
+# assignment_package_b = false (with windows_capped_composite_gate = false in
+# [summary] and cross_clade_tie_broad_unclassified = false) to restore the
+# previous output exactly.
+# Terminology: "default scoring settings" are the values shipped in this file and the
+# code defaults. The "benchmark configuration" used for the numbers below is those
+# defaults plus three settings that are NOT defaults: composite_version =
+# "hybrid_above_genus" (thresholds 0.50 internal / 0.35 leaf), ref_taxid_mode = "max"
+# and genus_evidence_alpha = 0.25 (all supplied via --config / the benchmark config).
+# Measured end to end (full EM, report level) on 4 simulated regions with ground
+# truth (Patagonia / Ontario / Yukon / WEurope), this package plus the windows-capped
+# composite gate in [summary], under the benchmark configuration, vs the previous defaults:
+#   FP reads as % of all reads .878 / .116 / .498 / .356 -> .776 / .083 / .388 / .280
+#   (-11.6% / -16.5% / -17.0% / -21.4% vs the audit-fixed baseline); mean TAS
+#   +.0066 / +.0288 / +.0207 / +.0198; recall +.0065 / +.0285 / +.0206 / +.0197;
+#   mean lineage divergence slightly lower in all four; 20 / 5 / 19 / 24 correct
+#   reads become FP; TP_exact lost on 5 / 6 / 8 / 16 reads.
+# Single-rule evidence, pass-1 read level on a 1/8 read sample, (a)+(b)+(c) vs the
+# previous defaults (b included, which the shipped package no longer does):
+#   FP reads -15.4% / -5.5% / -23.6% / -38.1%; TP_exact unchanged; 2 / 4 / 9 / 9
+#   reads become FP while 561 / 29 / 390 / 580 stop being FP.
+#   Per level the drop is entirely wrong FAMILY/higher calls (FP_family
+#   1316->719, 42->25, 499->101, 733->138) while wrong GENUS calls RISE slightly
+#   (FP_genus 389->405, 66->74, 223->245, 136->160; FP_species unchanged): part of
+#   the gain is a shift toward more-specific wrong calls, e.g. a read whose
+#   candidates all share one wrong genus is no longer pulled up (c).
+assignment_package_b = true
+# (a) Posterior-threshold ladder: a named rank strictly between species and order
+# with no min_posterior_<rank> entry takes the nearest FINER configured rank's
+# threshold (subgenus/section/species group -> min_posterior_species; subtribe/
+# tribe/subfamily -> min_posterior_genus; superfamily/infraorder/suborder ->
+# min_posterior_family) instead of the flat min_node_posterior, so an intermediate
+# rank is never easier to enter than the rank below it (e.g. Carex subgen.
+# Vignea). Infraspecific ranks and everything above order are unchanged.
+# Alone: FP -1.5% to -8.9%, 0 new FP, TP_exact unchanged.
+# unconfigured_rank_threshold_ladder = false
+# (b) Entropy-ceiling ladder: a named rank at or below order with no
+# max_entropy_for_<rank> (tribe, subfamily, subgenus, suborder, subspecies, ...)
+# takes the nearest COARSER configured ceiling instead of stopping the pullup.
+# Above order still stops. Without (d) the pullup can then climb several ranks
+# (e.g. Cervinae -> Laurasiatheria): coarser correct calls, but fewer FPs.
+# Explicit opt-in, NOT implied by assignment_package_b and not recommended: its effect
+# is region-dependent, and it was measured to create a thin-reference regression
+# (reads from taxa with few references land on broad nodes that pass the gate).
+# End-to-end single-rule results vs the audit-fixed baseline (simulated data):
+#   WEurope: strongest single FP reducer (3278 -> about 1817 FP reads, -1461, only 28
+#     correct reads become FP) but mean TAS about -0.02.
+#   Patagonia: FP 7196 -> 6667 (-529) but 1744 correct reads become FP (2273 FP become
+#     correct); thin-reference plant reads (Drimys, Festuca, Chusquea, Araucaria) are
+#     raw-assigned to thin-reference eudicot nodes, removed by the composite gate and
+#     re-attached to Gunneridae instead of Euphyllophyta, because (b) lets tribe/
+#     subfamily reads (Rhodoreae, Poinae, Poeae...) be pulled up onto Gunneridae and so
+#     populate it with passing reads.
+# Enable only after checking a region with sparse references; otherwise leave off.
+# unconfigured_rank_entropy_ceiling = false
+# (b') Restriction of (b), not implied by assignment_package_b: a pullup that only
+# started because (b) gave an unconfigured rank a ceiling stops at order, never
+# entering an unranked clade or a rank above order. Without it (b) carries former
+# tribe/subfamily calls up onto broad clades (e.g. Rhodoreae -> Gunneridae); those
+# nodes then pass the authenticity gate and become the landing spot for gate-
+# filtered reads from thin-reference taxa, turning a correct coarse lift
+# (Euphyllophyta) into a wrong finer one. No effect unless (b) is on.
+# Measured on slices: keeps about 91-92% of (b)'s FP cut, but it did NOT remove the
+# end-to-end Patagonia regression described under (b), so it is not a fix for it.
+# entropy_ceiling_ladder_cap_at_order = false
+# (c) Skip the entropy pullup when every candidate taxon shares one genus (the
+# spread is within-genus, not ambiguity). Alone: +2 to +9 FP per ~100k reads,
+# recovers ~2-3 ranks on 5-15k reads per ~100k (e.g. Bacilli -> Bacillus).
+# entropy_pullup_skip_single_genus = false
+# (c') Restriction of (c), implied by assignment_package_b: only skip the
+# pullup when the walk stopped on a NAMED rank; a call on an unranked clade is
+# still pulled up. Patagonia 1/8 slice: the skip's extra lineage divergence is
+# almost entirely reads left on unranked clades (posterior < 1); keeping the
+# named-rank skips retains ~84% of its TAS gain. No effect unless (c) is on.
+# Why the default is on: without it (c) gives somewhat more TAS and recall but +1% to
+# +9% mean lineage divergence (Patagonia 0.01063 -> 0.01155-0.01178 in end-to-end arms
+# vs 0.01052 with it); with it divergence is slightly below the baseline in all four
+# regions. Set false for the larger TAS/recall gain at the cost of that divergence.
+# entropy_pullup_skip_single_genus_named_only = true
+# (d) Never let the entropy pullup climb above the candidates' own LCA. Explicit
+# opt-in only. It buys rank depth and nothing else: on top of (a)+(b)+(c) it adds
+# 30 / 5 / 75 / 73 FP reads (+1% / +1% / +6% / +8%; none removed, TP_exact
+# unchanged) while keeping ~1.7k / 3.7k / 16k / 29k correct reads at deeper ranks
+# per 1/8 sample. When the true taxon is absent from the references the
+# candidates' LCA is itself off-lineage, so capping there keeps the wrong call.
+# entropy_pullup_cap_at_lca = false
+# Floating-point tolerance for the walk's posterior >= threshold test: a node
+# holding all of a read's support has posterior 1.0 only up to rounding, so with a
+# threshold boosted to exactly 1.0 entry was decided by summation order. 0.0 =
+# exact comparison (default). Opt-in: 1e-12 was measured on the 4-region
+# calibration slice (~454k reads) to make ~66 correct calls one or more ranks
+# deeper but also to add 3 FP (bird reads previously stuck at Eukaryota by
+# rounding descending to Mammalia), so it is left off under the FP-first rule.
+walk_posterior_tolerance = 0.0
+# A read whose evidence is a cross-clade plurality tie (weights.
+# cross_clade_tie_symmetric) and whose call lands at root, a top-level container
+# (cellular organisms) or a domain is reported as unclassified (lca_too_broad)
+# instead of as that node. false = keep such calls as assigned. Default true because a
+# root/domain call at posterior 1.0 carries no taxonomic information and reads as a
+# confident assignment; reporting it as unclassified is the honest outcome. Only exact
+# cross-domain ties are affected; reads unresolved below a broad node for other reasons
+# are still reported at that node (see the manual's Known Limitations).
+cross_clade_tie_broad_unclassified = true
 # EM pass: only re-classify reads whose initial posterior is below this threshold
 # (or that are flagged conflicted). Set to 1.0 to re-classify everything.
 em_reclass_posterior_threshold = 0.80
@@ -204,7 +319,7 @@ em_reclass_posterior_threshold = 0.80
 # MODERATE-HIGH: a dominant contaminant, e.g. Bos/Homo, in a multi-organism real
 # sample could absorb ambiguous congeners it shouldn't -- this is why the stop
 # rule for validation is any FP_severe increase on a multi-organism scenario).
-# Default: "genus" (2026-10-06, Tyler's sign-off) -- genus beat family beat legacy on
+# Default: "genus" -- genus beat family beat legacy on
 # EVERY metric (TP_exact/FP_moderate/FP_severe/TAS) in all 3 validated regions
 # (Yukon/Ontario/WEurope), no exceptions, no tradeoff curve to weigh. Caveat: all the
 # FP_severe improvement is in the harmless ancestral-FP_severe bucket -- species-level

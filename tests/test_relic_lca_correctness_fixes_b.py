@@ -293,6 +293,23 @@ class TestCrossCladeTieSymmetric:
         assert _call(on, mus)[0] == _call(on, bos)[0] == "Amniota"
         assert _call(off, mus)[0] != _call(off, bos)[0]
 
+    def test_bos_ecoli_tie_without_class_diversity_boost(self, tie_taxonomy):
+        on = _tie_classifier(tie_taxonomy, True, hit_diversity_alpha=0.0)
+        off = _tie_classifier(tie_taxonomy, False, hit_diversity_alpha=0.0)
+        hits = [_hit(9913, 100), _hit(562, 100)]
+        assert _call(off, hits) == ("Bos taurus", pytest.approx(1 / 1.02, abs=1e-3))
+        # A cross-domain tie floors at cellular organisms, which is then reported
+        # as unclassified (lca_too_broad) by default ...
+        a = on.classify_read("t", hits, sample_id="s")
+        assert a.assigned_taxid == "0"
+        assert "lca_too_broad" in a.status
+        # ... or kept as the floor node when that demotion is switched off.
+        keep = _tie_classifier(tie_taxonomy, True, hit_diversity_alpha=0.0)
+        keep._cross_clade_tie_broad_unclassified = False
+        name, post = _call(keep, hits)
+        assert name == "cellular organisms"
+        assert post == pytest.approx(1.0)
+
     @pytest.mark.parametrize("mode", ["sum", "max"])
     def test_hit_order_does_not_matter(self, tie_taxonomy, mode):
         clf = _tie_classifier(tie_taxonomy, True, ref_taxid_mode=mode)
@@ -617,3 +634,240 @@ class TestDamagePeakEvidenceFloorAndRetest:
         for taxid in ("4", "3", "2"):
             assert rows[taxid].max_terminus_ct_5p == pytest.approx(0.8), taxid
             assert rows[taxid].damage_peak_source_taxid != "", taxid
+
+
+# ---------------------------------------------------------------------------
+# Package B assignment knobs (default off) + walk tolerance + broad tie demotion
+# ---------------------------------------------------------------------------
+
+def _sedge_taxonomy():
+    nodes = [
+        ("1", "1", "no rank", "root"),
+        ("131567", "1", "cellular root", "cellular organisms"),
+        ("2759", "131567", "domain", "Eukaryota"),
+        ("33090", "2759", "kingdom", "Viridiplantae"),
+        ("4447", "33090", "order", "Poales"),
+        ("4609", "4447", "family", "Cyperaceae"),
+        ("421234", "4609", "subfamily", "Cyperoideae"),
+        ("1489447", "421234", "tribe", "Cariceae"),
+        ("13394", "1489447", "genus", "Carex"),
+        ("1765984", "13394", "subgenus", "Vignea"),
+        ("1765983", "13394", "subgenus", "Carex subgen. Carex"),
+        ("1489448", "421234", "tribe", "Scirpeae"),
+        ("13399", "1489448", "genus", "Scirpus"),
+        ("13400", "13399", "species", "Scirpus sylvaticus"),
+    ]
+    for i in range(7):
+        nodes.append((f"9000{i}", "1765984", "species", f"Carex vignea sp{i}"))
+    for i in range(3):
+        nodes.append((f"9100{i}", "1765983", "species", f"Carex carex sp{i}"))
+    for i in range(6):
+        nodes.append((f"9200{i}", "13399", "species", f"Scirpus sp{i}"))
+    return Taxonomy({t: Taxon(t, p, r, n) for t, p, r, n in nodes}, root_taxid="1")
+
+
+def _sedge_classifier(_shipped_defaults=False, **assignment):
+    from fillet.config import load_config
+    from fillet.relic_lca import RelicLCAClassifier
+
+    cfg = load_config(None)
+    if not _shipped_defaults:
+        # Legacy behaviour made explicit: the package switch is on in the shipped config.
+        cfg["assignment"]["assignment_package_b"] = False
+    cfg["assignment"].update(assignment)
+    return RelicLCAClassifier(_sedge_taxonomy(), cfg)
+
+
+_VIGNEA_HITS = [(f"9000{i}", 100) for i in range(7)] + [(f"9100{i}", 100) for i in range(3)]
+
+
+class TestPackageBKnobs:
+    def test_shipped_defaults_enable_a_and_c_only(self):
+        clf = _sedge_classifier(_shipped_defaults=True)
+        assert clf._rank_threshold_ladder
+        assert clf._pullup_skip_single_genus
+        assert clf._skip_single_genus_named_only
+        assert not clf._rank_entropy_ceiling_ladder
+        assert not clf._ladder_ceiling_cap_at_order
+        assert not clf._pullup_cap_at_lca
+
+    def test_package_off_disables_everything(self):
+        clf = _sedge_classifier()
+        assert not clf._rank_threshold_ladder
+        assert not clf._rank_entropy_ceiling_ladder
+        assert not clf._pullup_skip_single_genus
+        assert not clf._skip_single_genus_named_only
+        assert not clf._pullup_cap_at_lca
+
+    def test_unset_switch_in_bare_config_defaults_on(self):
+        from fillet.relic_lca import RelicLCAClassifier
+
+        from fillet.config import load_config
+        full = load_config(None)
+        full["assignment"].pop("assignment_package_b")
+        clf = RelicLCAClassifier(_sedge_taxonomy(), full)
+        assert clf._rank_threshold_ladder and clf._pullup_skip_single_genus
+
+    def test_package_switch_enables_ac_but_not_b_or_the_lca_cap(self):
+        clf = _sedge_classifier(assignment_package_b=True)
+        assert clf._rank_threshold_ladder and clf._pullup_skip_single_genus
+        assert clf._skip_single_genus_named_only
+        assert not clf._rank_entropy_ceiling_ladder  # region-dependent; explicit opt-in only
+        assert not clf._pullup_cap_at_lca  # FP-adding; explicit opt-in only
+        capped = _sedge_classifier(assignment_package_b=True, entropy_pullup_cap_at_lca=True)
+        assert capped._pullup_cap_at_lca
+
+    def test_individual_key_overrides_package_switch(self):
+        clf = _sedge_classifier(assignment_package_b=True, entropy_pullup_skip_single_genus=False)
+        assert not clf._pullup_skip_single_genus
+        assert clf._rank_threshold_ladder
+
+    def test_threshold_ladder_values(self):
+        off = _sedge_classifier()
+        on = _sedge_classifier(unconfigured_rank_threshold_ladder=True)
+        sp, ge, fa = on._rank_thresholds["species"], on._rank_thresholds["genus"], on._rank_thresholds["family"]
+        for rank, expected in (("subgenus", sp), ("section", sp), ("species group", sp),
+                               ("subtribe", ge), ("tribe", ge), ("subfamily", ge),
+                               ("superfamily", fa), ("infraorder", fa), ("suborder", fa)):
+            assert off._threshold_for_rank(rank) == off._min_node_posterior, rank
+            assert on._threshold_for_rank(rank) == expected, rank
+        for rank in ("subspecies", "strain", "class", "phylum", "kingdom", "infraclass"):
+            assert on._threshold_for_rank(rank) == on._min_node_posterior, rank
+        # Configured ranks are untouched.
+        assert on._threshold_for_rank("order") == off._threshold_for_rank("order")
+
+    def test_threshold_ladder_follows_configured_values(self):
+        on = _sedge_classifier(unconfigured_rank_threshold_ladder=True, min_posterior_genus=0.81)
+        assert on._threshold_for_rank("tribe") == 0.81
+
+    @pytest.mark.parametrize("ladder", [False, True])
+    def test_unguarded_subgenus_vignea(self, ladder):
+        # 70% of support sits in subgenus Vignea: enough for the flat 0.65 floor,
+        # not for the species floor (0.78) the ladder gives a subgenus.
+        clf = _sedge_classifier(unconfigured_rank_threshold_ladder=ladder, entropy_pullup_enabled=False)
+        a = clf.classify_read("r", [_hit(t, b, sstart=1000 + 10 * i) for i, (t, b) in enumerate(_VIGNEA_HITS)],
+                              sample_id="s")
+        assert a.assigned_name == ("Carex" if ladder else "Vignea")
+
+    def test_entropy_ceiling_ladder_values(self):
+        off = _sedge_classifier()
+        on = _sedge_classifier(unconfigured_rank_entropy_ceiling=True)
+        for rank in ("tribe", "subfamily", "subgenus", "suborder", "subspecies"):
+            assert off._entropy_threshold_for_rank(rank) is None, rank
+        assert on._entropy_threshold_for_rank("subspecies") == on._max_entropy_species
+        assert on._entropy_threshold_for_rank("subgenus") == on._max_entropy_genus
+        assert on._entropy_threshold_for_rank("tribe") == on._max_entropy_family
+        assert on._entropy_threshold_for_rank("subfamily") == on._max_entropy_family
+        assert on._entropy_threshold_for_rank("suborder") == on._max_entropy_order
+        for rank in ("superorder", "class", "no rank", "clade"):
+            assert on._entropy_threshold_for_rank(rank) is None, rank
+
+    @pytest.mark.parametrize("cap", [False, True])
+    def test_pullup_cap_at_candidate_lca(self, cap):
+        clf = _sedge_classifier(entropy_pullup_cap_at_lca=cap)
+        # Genus call with entropy far above its ceiling; candidates' LCA = Carex.
+        assigned, _rank, _pulled = clf._apply_entropy_pullup(
+            "13394", "genus", 99.0, candidate_lca="13394")
+        assert assigned == ("13394" if cap else "1489447")
+
+    @pytest.mark.parametrize("skip", [False, True])
+    def test_skip_pullup_when_all_candidates_share_one_genus(self, skip):
+        # Six Scirpus species, equal support: unanimous at genus, but the species-
+        # pooled entropy (log2 6 = 2.6 bits) exceeds the genus ceiling (2.2).
+        clf = _sedge_classifier(entropy_pullup_skip_single_genus=skip)
+        a = clf.classify_read("r", [_hit(f"9200{i}", 100, sstart=1000 + 10 * i) for i in range(6)],
+                              sample_id="s")
+        if skip:
+            assert a.assigned_name == "Scirpus"
+            assert "entropy_pullup" not in a.status
+        else:
+            assert a.assigned_name == "Scirpeae"
+            assert "entropy_pullup" in a.status
+
+    def test_skip_does_not_apply_across_genera(self):
+        clf = _sedge_classifier(entropy_pullup_skip_single_genus=True)
+        hits = [_hit(t, 100, sstart=1000 + 10 * i) for i, (t, _b) in enumerate(_VIGNEA_HITS)] + [_hit("13400", 100)]
+        off = _sedge_classifier()
+        assert clf.classify_read("r", hits, sample_id="s").assigned_taxid == \
+            off.classify_read("r", hits, sample_id="s").assigned_taxid
+
+    @pytest.mark.parametrize("hits_spec", [
+        _VIGNEA_HITS,
+        [("90000", 100)],
+        [("90000", 100), ("13400", 95)],
+        [("90000", 100), ("91000", 99), ("13400", 60)],
+    ])
+    def test_all_knobs_off_is_byte_identical_to_explicit_off(self, hits_spec):
+        from dataclasses import asdict
+
+        hits = [_hit(t, b, sstart=1000 + 10 * i) for i, (t, b) in enumerate(hits_spec)]
+        default = _sedge_classifier()
+        explicit = _sedge_classifier(assignment_package_b=False, unconfigured_rank_threshold_ladder=False,
+                                     unconfigured_rank_entropy_ceiling=False,
+                                     entropy_pullup_skip_single_genus=False, entropy_pullup_cap_at_lca=False)
+        assert asdict(default.classify_read("r", hits, sample_id="s")) == asdict(
+            explicit.classify_read("r", hits, sample_id="s"))
+
+
+class TestWalkPosteriorTolerance:
+    def _walk(self, tolerance, post):
+        clf = _sedge_classifier(walk_posterior_tolerance=tolerance)
+        # Child posterior a hair under 1.0 against a threshold boosted to exactly 1.0.
+        clf._threshold_for_rank = lambda *a, **k: 1.0
+        ns = {"1": 1.0, "131567": 1.0, "2759": post}
+        return clf._walk_tree(ns, 1.0)[0]
+
+    def test_default_is_exact_comparison(self):
+        assert _sedge_classifier()._walk_posterior_tolerance == 0.0
+
+    def test_rounding_noise_no_longer_blocks_unanimous_descent(self):
+        assert self._walk(1e-12, 0.9999999999999998) == "2759"
+
+    def test_zero_tolerance_is_legacy(self):
+        assert self._walk(0.0, 0.9999999999999998) == "131567"
+
+    def test_tolerance_is_only_float_slack(self):
+        assert self._walk(1e-12, 0.9999) == "131567"
+
+
+class TestCrossCladeTieBroadDemotion:
+    def test_cross_domain_tie_is_unclassified_lca_broad(self, tie_taxonomy):
+        from fillet.read_fate import _status_to_fate
+        from fillet.viewer import _build_virtual_branch_from_assignments
+
+        clf = _tie_classifier(tie_taxonomy, True)
+        a = clf.classify_read("t", [_hit(9913, 100), _hit(562, 100)], sample_id="s")
+        assert a.assigned_taxid == "0"
+        assert a.assigned_name == "unclassified"
+        assert a.assigned_rank == "no rank"
+        assert "lca_too_broad" in a.status
+        assert _status_to_fate(a.status) == "unclassified_lca_broad"
+        branch = _build_virtual_branch_from_assignments([a])
+        assert branch is not None and "LCA too broad" in str(branch)
+
+    def test_domain_level_floor_is_demoted(self, tie_taxonomy):
+        # Animal (Bos) vs a bacterium-free eukaryote-wide tie is not in this fixture,
+        # so emulate a domain floor directly: Bos vs Gallus vs E. coli all tie.
+        clf = _tie_classifier(tie_taxonomy, True)
+        a = clf.classify_read("t", [_hit(9913, 100), _hit(9031, 100), _hit(562, 100)], sample_id="s")
+        assert a.assigned_taxid == "0"
+
+    def test_sub_domain_floor_is_kept(self, tie_taxonomy):
+        clf = _tie_classifier(tie_taxonomy, True)
+        a = clf.classify_read("t", [_hit(9913, 100), _hit(9031, 100)], sample_id="s")
+        assert a.assigned_name == "Amniota"
+
+    def test_knob_off_keeps_node(self, tie_taxonomy):
+        clf = _tie_classifier(tie_taxonomy, True)
+        clf._cross_clade_tie_broad_unclassified = False
+        a = clf.classify_read("t", [_hit(9913, 100), _hit(562, 100)], sample_id="s")
+        assert a.assigned_taxid != "0"
+
+    def test_non_tie_root_level_call_untouched(self, tie_taxonomy):
+        # A cross-domain read WITHOUT an exact tie is not affected by this rule.
+        on = _tie_classifier(tie_taxonomy, True)
+        off = _tie_classifier(tie_taxonomy, True)
+        off._cross_clade_tie_broad_unclassified = False
+        hits = [_hit(9913, 100), _hit(562, 99)]
+        assert on.classify_read("t", hits, sample_id="s").assigned_taxid == \
+            off.classify_read("t", hits, sample_id="s").assigned_taxid

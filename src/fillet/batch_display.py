@@ -2349,6 +2349,41 @@ def print_lca_settings(config_path: Optional[str],
          float(base_assignment.get("max_entropy_for_family", 3.00)), "same idea, family→order")
     _row("max_entropy_for_order", float(assignment_cfg.get("max_entropy_for_order", 3.50)),
          float(base_assignment.get("max_entropy_for_order", 3.50)), "same idea, order→class")
+    _pkg_b = bool(assignment_cfg.get("assignment_package_b", True))
+    _base_pkg_b = bool(base_assignment.get("assignment_package_b", True))
+    _row("assignment_package_b", _pkg_b, _base_pkg_b,
+         "convenience switch: default for the ladder and single-genus-skip keys below (not the entropy-ceiling ladder or LCA cap)")
+    for _key, _note, _implied in (
+        ("unconfigured_rank_threshold_ladder", "unconfigured ranks species..order take the next finer rank's posterior floor", True),
+        ("unconfigured_rank_entropy_ceiling", "unconfigured ranks <=order take the next coarser rank's entropy ceiling (explicit opt-in; region-dependent, not recommended)", False),
+        ("entropy_pullup_skip_single_genus", "no entropy pullup when all candidates share one genus", True),
+    ):
+        _row(_key, bool(assignment_cfg.get(_key, _pkg_b and _implied)),
+             bool(base_assignment.get(_key, _base_pkg_b and _implied)), _note)
+    _row("entropy_pullup_skip_single_genus_named_only",
+         bool(assignment_cfg.get("entropy_pullup_skip_single_genus_named_only", _pkg_b)),
+         bool(base_assignment.get("entropy_pullup_skip_single_genus_named_only", _base_pkg_b)),
+         "single-genus pullup skip only when the walk stopped on a named rank (restricts entropy_pullup_skip_single_genus)")
+    _row("entropy_ceiling_ladder_cap_at_order", bool(assignment_cfg.get("entropy_ceiling_ladder_cap_at_order", False)),
+         bool(base_assignment.get("entropy_ceiling_ladder_cap_at_order", False)),
+         "ladder-started entropy pullups stop at order (restricts unconfigured_rank_entropy_ceiling)")
+    _row("entropy_pullup_cap_at_lca", bool(assignment_cfg.get("entropy_pullup_cap_at_lca", False)),
+         bool(base_assignment.get("entropy_pullup_cap_at_lca", False)),
+         "entropy pullup never climbs above the candidates' LCA (opt-in; adds FPs)")
+    _row("walk_posterior_tolerance", float(assignment_cfg.get("walk_posterior_tolerance", 0.0)),
+         float(base_assignment.get("walk_posterior_tolerance", 0.0)),
+         "float slack for posterior >= threshold in the tree walk")
+    _row("cross_clade_tie_broad_unclassified",
+         bool(assignment_cfg.get("cross_clade_tie_broad_unclassified", True)),
+         bool(base_assignment.get("cross_clade_tie_broad_unclassified", True)),
+         "cross-clade ties resolved only at root/domain -> unclassified (lca_too_broad)")
+    _row("outside_best_hit_floor", bool(assignment_cfg.get("outside_best_hit_floor", False)),
+         bool(base_assignment.get("outside_best_hit_floor", False)),
+         "raise a call to the LCA with the best raw hit's taxon when that hit is outside the called lineage and scores >= the best inside hit (opt-in)")
+    _row("outside_best_hit_floor_min_score_margin",
+         float(assignment_cfg.get("outside_best_hit_floor_min_score_margin", 0.0)),
+         float(base_assignment.get("outside_best_hit_floor_min_score_margin", 0.0)),
+         "bitscore margin the outside hit must beat the inside one by")
     max_rank_lvl = int(assignment_cfg.get("max_assignment_rank_level", 0))
     _row("max_assignment_rank_level", max_rank_lvl,
          int(base_assignment.get("max_assignment_rank_level", 0)),

@@ -1816,6 +1816,54 @@ class RelicLCAClassifier:
         self._unranked_lookdown_max_pullup_rescues = max(
             0, int(a.get("unranked_threshold_lookdown_max_pullup_rescues", 2))
         )
+        # "Package B" assignment-stage calibration knobs (see default_config.toml
+        # [assignment] for the measured effect). The convenience switch
+        # assignment_package_b (default on) supplies the default for rules (a), (c)
+        # and the (c) named-rank restriction; an explicitly set individual key always
+        # wins. The entropy-ceiling ladder (b), its order cap and
+        # entropy_pullup_cap_at_lca (d) are NOT implied by the switch: (b) helps in
+        # some regions but creates a thin-reference regression in others, and (d)
+        # only adds FPs (it buys rank depth), so both stay explicit opt-ins.
+        _pkg_b = bool(a.get("assignment_package_b", True))
+        self._rank_threshold_ladder = bool(a.get("unconfigured_rank_threshold_ladder", _pkg_b))
+        self._rank_entropy_ceiling_ladder = bool(a.get("unconfigured_rank_entropy_ceiling", False))
+        self._pullup_skip_single_genus = bool(a.get("entropy_pullup_skip_single_genus", _pkg_b))
+        self._pullup_cap_at_lca = bool(a.get("entropy_pullup_cap_at_lca", False))
+        # Restrictions on the Package B rules above; the order cap is default-off and
+        # inert unless (b) is on, the named-rank restriction follows the switch and is
+        # inert unless (c) is on.
+        self._ladder_ceiling_cap_at_order = bool(a.get("entropy_ceiling_ladder_cap_at_order", False))
+        self._skip_single_genus_named_only = bool(
+            a.get("entropy_pullup_skip_single_genus_named_only", _pkg_b)
+        )
+        # Ladder tables, by builddb's full NCBI rank-level table: (level, value) for
+        # every configured posterior threshold / entropy ceiling, finest first.
+        from .builddb import _RANK_LEVEL as _FULL_RANK_LEVEL
+        self._full_rank_level = _FULL_RANK_LEVEL
+        self._threshold_ladder: List[Tuple[int, float]] = sorted(
+            (_FULL_RANK_LEVEL[r.replace("_", " ")], v)
+            for r, v in self._rank_thresholds.items()
+            if r.replace("_", " ") in _FULL_RANK_LEVEL
+        )
+        self._entropy_ladder: List[Tuple[int, float]] = [
+            (_FULL_RANK_LEVEL["species"], self._max_entropy_species),
+            (_FULL_RANK_LEVEL["genus"], self._max_entropy_genus),
+            (_FULL_RANK_LEVEL["family"], self._max_entropy_family),
+            (_FULL_RANK_LEVEL["order"], self._max_entropy_order),
+        ]
+        # Floating-point tolerance for the walk's posterior-vs-threshold test. A node
+        # holding all of a read's support has posterior 1.0 only up to rounding
+        # (e.g. 0.9999999999999998), so when diversity boosts lift a threshold to
+        # exactly 1.0 whether the walk enters it was decided by summation order.
+        # Default 0.0 (exact comparison): a 1e-12 slack was measured to add a few
+        # FPs (see default_config.toml), so it is opt-in.
+        self._walk_posterior_tolerance = max(0.0, float(a.get("walk_posterior_tolerance", 0.0)))
+        # A read whose evidence is a cross-clade plurality tie (see _score_hits) and
+        # whose call therefore lands at root / a top-level container / a domain is
+        # reported as unclassified (lca_too_broad) instead of as that node.
+        self._cross_clade_tie_broad_unclassified = bool(
+            a.get("cross_clade_tie_broad_unclassified", True)
+        )
         # RELIC-LCA holistic-fix Cluster 5: EM lineage prior rank ceiling. The EM pass
         # (classify_groups_with_em, below) gives every ancestor of an assigned read --
         # including root -- a flat +0.5*posterior addition to its sample "support", and
@@ -3477,6 +3525,21 @@ class RelicLCAClassifier:
             resolved = self._lookdown_rank(taxid, node_support, self._rank_thresholds)
             if resolved is not None:
                 return self._rank_thresholds[resolved]
+        if self._rank_threshold_ladder:
+            # Named ranks strictly between species and order with no configured
+            # threshold (subgenus/section/species group, subtribe/tribe/subfamily,
+            # superfamily/infraorder/suborder) take the nearest FINER configured
+            # rank's threshold, so e.g. a tribe is never easier to enter than the
+            # genus beneath it. Infraspecific ranks and everything above order keep
+            # the flat min_node_posterior.
+            level = self._full_rank_level.get(rank)
+            if (
+                level is not None
+                and self._full_rank_level["species"] < level < self._full_rank_level["order"]
+            ):
+                finer = [v for lvl, v in self._threshold_ladder if lvl <= level]
+                if finer:
+                    return finer[-1]
         return self._min_node_posterior
 
     def _walk_tree(self, node_support: Dict[str, float], total: float, diversity_boosts: Optional[Dict[str, float]] = None, floor_taxid: Optional[str] = None) -> Tuple[str, float, str, float, str]:
@@ -3513,7 +3576,7 @@ class RelicLCAClassifier:
                     f"{self.taxonomy.name(floor_taxid)}"
                 )
                 break
-            if best_post >= thresh and margin >= margin_min:
+            if best_post + self._walk_posterior_tolerance >= thresh and margin >= margin_min:
                 cur = best
                 reason_bits.append(f"descended to {self.taxonomy.name(cur)} ({best_post:.3f}; margin {margin:.3f})")
             else:
@@ -3613,6 +3676,16 @@ class RelicLCAClassifier:
                 resolved = self._lookdown_rank(taxid, node_support, entropy_map)
                 if resolved is not None:
                     base = entropy_map[resolved]
+            elif self._rank_entropy_ceiling_ladder and not _is_unranked_rank(rank):
+                # A named rank at or below order with no configured ceiling (e.g.
+                # tribe, subfamily, subgenus, suborder, subspecies) takes the
+                # ceiling of the nearest COARSER configured rank instead of
+                # stopping the pullup. Above order still stops, as before.
+                level = self._full_rank_level.get(rank)
+                if level is not None:
+                    coarser = [v for lvl, v in self._entropy_ladder if lvl >= level]
+                    if coarser:
+                        base = coarser[0]
             if base is None:
                 return None
         return base * self._length_pullup_factor(read_len)
@@ -3631,6 +3704,7 @@ class RelicLCAClassifier:
         ent: float,
         read_len: Optional[float] = None,
         node_support: Optional[Dict[str, float]] = None,
+        candidate_lca: Optional[str] = None,
     ) -> Tuple[str, str, bool]:
         """Pull the call up to the parent rank when the accepted rank's own hit-
         distribution entropy exceeds its threshold (repeating until the new
@@ -3638,7 +3712,12 @@ class RelicLCAClassifier:
         tribe/superorder -- those are left as-is, matching the pre-existing
         per-rank threshold set used by the (formerly cosmetic) high_entropy_*
         status tags -- UNLESS unranked_threshold_lookdown_enabled resolves a
-        substitute ceiling for it, see _entropy_threshold_for_rank).
+        substitute ceiling for an unranked node, or unconfigured_rank_entropy_ceiling
+        gives a named rank at or below order (tribe, subfamily, subgenus, ...) the
+        nearest coarser configured ceiling; see _entropy_threshold_for_rank).
+
+        *candidate_lca*, with entropy_pullup_cap_at_lca on, stops the walk once it
+        reaches the candidates' own LCA (or is already above it).
 
         Rationale: high entropy at a rank means the read's evidence is spread
         thinly across multiple sibling taxa at that rank (e.g. several
@@ -3687,6 +3766,16 @@ class RelicLCAClassifier:
         seen: Set[str] = set()
         unranked_rescues_used = 0
         max_rescues = self._unranked_lookdown_max_pullup_rescues
+        lca_cap_lineage = (
+            frozenset(self.taxonomy.ancestors(candidate_lca, include_self=True))
+            if self._pullup_cap_at_lca and candidate_lca else None
+        )
+        ladder_capped = (
+            self._rank_entropy_ceiling_ladder
+            and self._ladder_ceiling_cap_at_order
+            and rank not in ("species", "genus", "family", "order")
+            and not _is_unranked_rank(rank)
+        )
         while True:
             allow_rescue = unranked_rescues_used < max_rescues
             thresh = self._entropy_threshold_for_rank(
@@ -3703,9 +3792,22 @@ class RelicLCAClassifier:
             if assigned in seen:
                 break  # defensive: never loop on a taxonomy cycle
             seen.add(assigned)
+            if lca_cap_lineage is not None and assigned in lca_cap_lineage:
+                # entropy_pullup_cap_at_lca: never climb above the candidates' own
+                # LCA -- once there, every candidate is already covered.
+                break
             parent = self.taxonomy.parent(assigned)
             if not parent or parent == assigned:
                 break
+            if ladder_capped:
+                # A walk that only started because the ladder gave an unconfigured
+                # rank a ceiling stops at order: carrying it further up through
+                # unranked clades piles former tribe/subfamily calls onto broad
+                # nodes, which then become the landing spot for every read the
+                # authenticity gate later lifts.
+                _plvl = self._full_rank_level.get(self.taxonomy.rank(parent))
+                if _plvl is None or _plvl > self._full_rank_level["order"]:
+                    break
             assigned = parent
             rank = self.taxonomy.rank(assigned)
         return assigned, rank, assigned != original
@@ -4035,14 +4137,43 @@ class RelicLCAClassifier:
         # naming one specific sister taxon out of several similarly-scoring ones.
         # read_len feeds the opt-in length-weighted tightening (see
         # _length_pullup_factor) -- a no-op at the default length_pullup_alpha=0.0.
-        if self._entropy_pullup_enabled:
+        skip_pullup = False
+        if self._pullup_skip_single_genus:
+            # entropy_pullup_skip_single_genus: when every candidate shares one genus
+            # the spread is within-genus diversity, not cross-clade ambiguity -- the
+            # global species-pooled entropy would otherwise park unanimous reads
+            # several ranks above their genus.
+            _genera = {self.taxonomy.ranked_ancestor(t, ["genus"]) for t in unique_taxids}
+            skip_pullup = len(_genera) == 1 and None not in _genera
+            if skip_pullup and self._skip_single_genus_named_only and _is_unranked_rank(rank):
+                # An unranked clade call is one the read's evidence only partly
+                # supports (posterior < 1); keeping it is where the skip's wrong
+                # finer calls come from, while named-rank stops are safe to keep.
+                skip_pullup = False
+        if self._entropy_pullup_enabled and not skip_pullup:
             assigned, rank, pulled_up = self._apply_entropy_pullup(
                 assigned, rank, ent, read_len, node_support=node_support,
+                candidate_lca=lca if lca != "0" else None,
             )
             if pulled_up:
                 post = node_support.get(assigned, 0.0) / total if total else 0.0
                 sec, sec_post = self._second_path_info(assigned, node_support, total)
                 status += f";entropy_pullup:{original_rank}->{rank}"
+        if (
+            tie_floor is not None
+            and self._cross_clade_tie_broad_unclassified
+            and (
+                assigned == self.taxonomy.root_taxid
+                or _RANK_LEVEL.get(self.taxonomy.rank(assigned), -1) >= _RANK_LEVEL["domain"]
+            )
+        ):
+            # A cross-clade tie resolved only at root / a top-level container / a
+            # domain carries no usable taxonomic information: report it through
+            # the same lca_too_broad route as the EM coherence lift, so read-fate,
+            # the viewer's unclassified branch and summaries count it there.
+            status += f";cross_clade_tie:unclassified(lca_too_broad:{self.taxonomy.name(assigned)})"
+            assigned = "0"
+            rank = "no rank"
         chimera_tag = self._detect_chimeric_segments(candidates)
         if chimera_tag:
             status += f";{chimera_tag}"
@@ -4080,7 +4211,7 @@ class RelicLCAClassifier:
             read_id=read_id,
             sample_id=sample_id,
             assigned_taxid=assigned,
-            assigned_name=self.taxonomy.name(assigned),
+            assigned_name="unclassified" if assigned == "0" else self.taxonomy.name(assigned),
             assigned_rank=rank,
             posterior=post,
             entropy=ent,
@@ -6539,6 +6670,8 @@ def summarize_assignments(
     for row in rows.values():
         neg = neg_by_tax.get(row.taxid, 0.0)
         row.negative_weighted_reads = neg
+        row.is_negative_control = row.sample_id in negative_samples
+        _row_depth = sample_depths.get(row.sample_id) or _total_reads_per_sample.get(row.sample_id, 0)
         denom = row.cumulative_weighted_reads + neg
         row.blank_fraction = neg / denom if denom > 0 else 0.0
         flags = []

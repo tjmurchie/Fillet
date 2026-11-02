@@ -7116,7 +7116,8 @@ def test_entropy_pullup_promotes_genus_call_to_family():
         (6, 4, "species", "SpeciesB"),
         (7, 4, "species", "SpeciesC"),
     )
-    clf = SmartLCAClassifier(tax, {})
+    # Single-genus skip (Package B) off explicitly: this test is about the pullup itself.
+    clf = SmartLCAClassifier(tax, {"assignment": {"assignment_package_b": False}})
     clf._entropy_pullup_enabled = True  # explicit for clarity -- also the default now
     clf._max_entropy_genus = 0.5  # ent=log2(3)≈1.585 > 0.5 → pullup fires
     result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6), _h("r1", 7)], sample_id="s1")
@@ -7138,7 +7139,7 @@ def test_entropy_pullup_climbs_multiple_ranks_when_all_thresholds_exceeded():
         (6, 4, "species", "SpeciesB"),
         (7, 4, "species", "SpeciesC"),
     )
-    clf = SmartLCAClassifier(tax, {})
+    clf = SmartLCAClassifier(tax, {"assignment": {"assignment_package_b": False}})
     clf._entropy_pullup_enabled = True  # explicit for clarity -- also the default now
     # Original walk stops at genus (3-way species tie). Setting genus AND family
     # thresholds below the observed entropy (log2(3)≈1.585) forces two
@@ -7169,7 +7170,7 @@ def test_entropy_pullup_enabled_by_default():
         (6, 4, "species", "SpeciesB"),
         (7, 4, "species", "SpeciesC"),
     )
-    clf = SmartLCAClassifier(tax, {})
+    clf = SmartLCAClassifier(tax, {"assignment": {"assignment_package_b": False}})
     clf._max_entropy_genus = 0.5  # ent=log2(3)≈1.585 > 0.5 → pullup fires
     result = clf.classify_read("r1", [_h("r1", 5), _h("r1", 6), _h("r1", 7)], sample_id="s1")
     assert result.assigned_taxid == "3"
@@ -7316,7 +7317,8 @@ class TestLengthWeightedPullup:
         assert "entropy_pullup" not in baseline.status
 
         clf = SmartLCAClassifier(
-            tax, {"assignment": {"length_pullup_alpha": 0.3, "length_pullup_reference_bp": 70.0}}
+            tax, {"assignment": {"length_pullup_alpha": 0.3, "length_pullup_reference_bp": 70.0,
+                                 "assignment_package_b": False}}
         )
         clf._entropy_pullup_enabled = True
         result_short = clf.classify_read("r1", short_hits, sample_id="s1")
@@ -7367,7 +7369,7 @@ class TestLengthWeightedPullup:
             (7, 4, "species", "SpeciesC"),
             (8, 4, "species", "SpeciesD"),
         )
-        clf = SmartLCAClassifier(tax, {})
+        clf = SmartLCAClassifier(tax, {"assignment": {"assignment_package_b": False}})
         clf._entropy_pullup_enabled = True
         result_short = clf.classify_read(
             "r1", [_h("r1", t, qlen=35) for t in (5, 6, 7, 8)], sample_id="s1"
