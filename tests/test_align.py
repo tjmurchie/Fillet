@@ -19,6 +19,8 @@ from fillet.align import (
     iter_fasta_chunks,
     format_hms,
     run_chunked_alignment,
+    merge_mafs,
+    merge_query_fastas,
 )
 
 
@@ -827,3 +829,233 @@ def test_run_chunked_last_tab_maf_convert_failure(tmp_path):
                         aligner="last", query=q, output=out, workdir=tmp_path,
                         last_db_prefix="/db/nt", last_output_format="tab", verbose=False,
                     )
+
+
+# ── merge_mafs / merge_query_fastas ─────────────────────────────────────────
+# Direct unit coverage (previously only exercised indirectly via GUI/pipeline
+# integration tests). merge_query_fastas is new -- built for the
+# alignment-boundary multi-sample merge feature, which pools each selected
+# sample's already-finished MAF (via merge_mafs, which prefixes query read
+# IDs "<sample_id>:<original_id>" to prevent cross-library collisions) and
+# re-classifies once on the combined evidence (fillet metagenome
+# --from-stage classify). That classify stage also needs a matching
+# preprocessed query FASTA for its own read-sequence lookups (damage
+# detection, read-length fallback) -- merge_query_fastas is the FASTA-side
+# counterpart, and the two functions' outputs MUST agree on read-ID
+# prefixing for a merged run to classify real reads rather than silently
+# finding no matching sequence for anything.
+
+_SAMPLE1_MAF = """\
+a score=100
+s ref.1 0 50 + 100 ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT
+s r1 0 50 + 50 ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT
+q r1 0 50 + 50 IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII
+p 0 50 + 50 IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII
+
+"""
+
+_SAMPLE2_MAF = """\
+a score=90
+s ref.1 0 48 + 100 TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT
+s r1 0 48 + 48 TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT
+
+"""
+
+
+class TestMergeMafsReadIdPrefixing:
+    def test_query_read_id_is_prefixed_with_sample_id(self, tmp_path):
+        maf1 = tmp_path / "s1.last.maf"
+        maf1.write_text(_SAMPLE1_MAF, encoding="utf-8")
+        out = tmp_path / "merged.maf"
+
+        merge_mafs([maf1], out, sample_ids=["S1"])
+
+        text = out.read_text(encoding="utf-8")
+        assert "S1:r1" in text
+        assert "ref.1" in text and "S1:ref.1" not in text  # reference line untouched
+
+    def test_two_samples_sharing_a_read_id_do_not_collide(self, tmp_path):
+        maf1 = tmp_path / "s1.last.maf"
+        maf2 = tmp_path / "s2.last.maf"
+        maf1.write_text(_SAMPLE1_MAF, encoding="utf-8")
+        maf2.write_text(_SAMPLE2_MAF, encoding="utf-8")
+        out = tmp_path / "merged.maf"
+
+        merge_mafs([maf1, maf2], out, sample_ids=["S1", "S2"])
+
+        text = out.read_text(encoding="utf-8")
+        assert "S1:r1" in text
+        assert "S2:r1" in text
+        # Both blocks present, distinguishable by their prefixed read id --
+        # a bare "r1" with no sample prefix would mean the collision wasn't
+        # prevented.
+        assert text.count("S1:r1") == 1
+        assert text.count("S2:r1") == 1
+
+    def test_missing_source_file_raises_by_default(self, tmp_path):
+        out = tmp_path / "merged.maf"
+        with pytest.raises(FileNotFoundError, match="does_not_exist.maf"):
+            merge_mafs([tmp_path / "does_not_exist.maf"], out, sample_ids=["S1"])
+        assert not out.exists()
+
+    def test_missing_source_file_is_skipped_when_missing_ok(self, tmp_path):
+        out = tmp_path / "merged.maf"
+        merge_mafs([tmp_path / "does_not_exist.maf"], out, sample_ids=["S1"], missing_ok=True)
+        assert out.exists()  # header written, no crash
+
+
+class TestMergeQueryFastas:
+    def test_read_id_is_prefixed_matching_merge_mafs_convention(self, tmp_path):
+        fasta1 = tmp_path / "s1.dedup.fasta"
+        fasta1.write_text(">r1\nACGTACGTACGT\n>r2\nTTTTGGGGCCCC\n", encoding="utf-8")
+        out = tmp_path / "merged.fasta"
+
+        merge_query_fastas([fasta1], out, sample_ids=["S1"])
+
+        text = out.read_text(encoding="utf-8")
+        assert text.startswith(">S1:r1\n")
+        assert ">S1:r2\n" in text
+        # Sequence lines themselves must be untouched.
+        assert "ACGTACGTACGT" in text
+        assert "TTTTGGGGCCCC" in text
+
+    def test_two_samples_sharing_a_read_id_do_not_collide(self, tmp_path):
+        fasta1 = tmp_path / "s1.dedup.fasta"
+        fasta2 = tmp_path / "s2.dedup.fasta"
+        fasta1.write_text(">r1\nACGT\n", encoding="utf-8")
+        fasta2.write_text(">r1\nTTTT\n", encoding="utf-8")
+        out = tmp_path / "merged.fasta"
+
+        merge_query_fastas([fasta1, fasta2], out, sample_ids=["S1", "S2"])
+
+        text = out.read_text(encoding="utf-8")
+        assert ">S1:r1\nACGT\n" in text
+        assert ">S2:r1\nTTTT\n" in text
+
+    def test_header_description_after_first_token_is_preserved(self, tmp_path):
+        """Only the read-ID token (before the first whitespace) is prefixed --
+        any description text after it is real FASTA metadata, not part of
+        the ID, and must survive unprefixed/untouched."""
+        fasta1 = tmp_path / "s1.dedup.fasta"
+        fasta1.write_text(">r1 length=45 extra info\nACGT\n", encoding="utf-8")
+        out = tmp_path / "merged.fasta"
+
+        merge_query_fastas([fasta1], out, sample_ids=["S1"])
+
+        text = out.read_text(encoding="utf-8")
+        assert text.startswith(">S1:r1 length=45 extra info\n")
+
+    def test_multiline_sequence_records_are_preserved(self, tmp_path):
+        fasta1 = tmp_path / "s1.dedup.fasta"
+        fasta1.write_text(">r1\nACGT\nACGT\nACGT\n", encoding="utf-8")
+        out = tmp_path / "merged.fasta"
+
+        merge_query_fastas([fasta1], out, sample_ids=["S1"])
+
+        text = out.read_text(encoding="utf-8")
+        assert text == ">S1:r1\nACGT\nACGT\nACGT\n"
+
+    def test_missing_source_file_raises_by_default(self, tmp_path):
+        fasta1 = tmp_path / "s1.dedup.fasta"
+        fasta1.write_text(">r1\nACGT\n", encoding="utf-8")
+        out = tmp_path / "merged.fasta"
+        with pytest.raises(FileNotFoundError, match="does_not_exist.fasta"):
+            merge_query_fastas(
+                [fasta1, tmp_path / "does_not_exist.fasta"], out, sample_ids=["S1", "S2"],
+            )
+        assert not out.exists()
+
+    def test_missing_source_file_is_skipped_when_missing_ok(self, tmp_path):
+        out = tmp_path / "merged.fasta"
+        merge_query_fastas(
+            [tmp_path / "does_not_exist.fasta"], out, sample_ids=["S1"], missing_ok=True,
+        )
+        assert out.exists()
+
+    def test_source_without_trailing_newline_does_not_glue_next_header(self, tmp_path):
+        fasta1 = tmp_path / "s1.dedup.fasta"
+        fasta2 = tmp_path / "s2.dedup.fasta"
+        fasta1.write_text(">r1\nACGT", encoding="utf-8")
+        fasta2.write_text(">r1\nTTTT\n", encoding="utf-8")
+        out = tmp_path / "merged.fasta"
+
+        merge_query_fastas([fasta1, fasta2], out, sample_ids=["S1", "S2"])
+
+        assert out.read_text(encoding="utf-8") == ">S1:r1\nACGT\n>S2:r1\nTTTT\n"
+
+    def test_gzipped_input_is_read_correctly(self, tmp_path):
+        import gzip as _gzip
+        fasta1 = tmp_path / "s1.dedup.fasta.gz"
+        with _gzip.open(fasta1, "wt", encoding="utf-8") as fh:
+            fh.write(">r1\nACGT\n")
+        out = tmp_path / "merged.fasta"
+
+        merge_query_fastas([fasta1], out, sample_ids=["S1"])
+
+        assert out.read_text(encoding="utf-8") == ">S1:r1\nACGT\n"
+
+    def test_agrees_with_merge_mafs_read_id_prefix_for_the_same_sample_ids(self, tmp_path):
+        """The correctness property this function exists for: given the
+        SAME sample_ids list passed to both functions, a read ID that
+        appears in both a sample's MAF and its FASTA must come out
+        identically prefixed in both merged outputs, so the classify
+        stage's sequence-pool lookup actually finds a match."""
+        maf1 = tmp_path / "s1.last.maf"
+        maf1.write_text(_SAMPLE1_MAF, encoding="utf-8")
+        fasta1 = tmp_path / "s1.dedup.fasta"
+        fasta1.write_text(">r1\nACGTACGTACGT\n", encoding="utf-8")
+
+        merged_maf = tmp_path / "merged.maf"
+        merged_fasta = tmp_path / "merged.fasta"
+        merge_mafs([maf1], merged_maf, sample_ids=["S1"])
+        merge_query_fastas([fasta1], merged_fasta, sample_ids=["S1"])
+
+        assert "S1:r1" in merged_maf.read_text(encoding="utf-8")
+        assert ">S1:r1\n" in merged_fasta.read_text(encoding="utf-8")
+
+
+class TestMergeOutputPathCollisionGuard:
+    """Both functions open output_path in truncating "w" mode, THEN read each
+    source afterward in the same pass. If output_path resolves to the same
+    file as one of the sources (e.g. merging back into the same directory the
+    sources already live in, using an output name that collides with one of
+    them), opening it for writing destroys that source before it's ever
+    read -- a real, reachable workflow (the multi-sample merge feature's own
+    output path is free text, not constrained away from a source's
+    directory). Both functions must refuse outright rather than risk it."""
+
+    def test_merge_mafs_refuses_when_output_equals_a_source(self, tmp_path):
+        colliding = tmp_path / "s1.last.maf"
+        original = "REAL SOURCE ALIGNMENT DATA, must survive untouched"
+        colliding.write_text(original, encoding="utf-8")
+
+        with pytest.raises(ValueError, match="same file as source"):
+            merge_mafs([colliding], colliding, sample_ids=["S1"])
+
+        assert colliding.read_text(encoding="utf-8") == original
+
+    def test_merge_query_fastas_refuses_when_output_equals_a_source(self, tmp_path):
+        colliding = tmp_path / "s1.dedup.fasta"
+        original = ">r1\nACGTACGTACGT\n"
+        colliding.write_text(original, encoding="utf-8")
+
+        with pytest.raises(ValueError, match="same file as source"):
+            merge_query_fastas([colliding], colliding, sample_ids=["S1"])
+
+        assert colliding.read_text(encoding="utf-8") == original
+
+    def test_merge_mafs_allows_a_fresh_output_path(self, tmp_path):
+        maf1 = tmp_path / "s1.last.maf"
+        maf1.write_text(_SAMPLE1_MAF, encoding="utf-8")
+        out = tmp_path / "merged.maf"  # distinct from any source -- must not raise
+
+        merge_mafs([maf1], out, sample_ids=["S1"])
+        assert out.exists()
+
+    def test_merge_query_fastas_allows_a_fresh_output_path(self, tmp_path):
+        fasta1 = tmp_path / "s1.dedup.fasta"
+        fasta1.write_text(">r1\nACGT\n", encoding="utf-8")
+        out = tmp_path / "merged.fasta"  # distinct from any source -- must not raise
+
+        merge_query_fastas([fasta1], out, sample_ids=["S1"])
+        assert out.exists()

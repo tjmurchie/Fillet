@@ -1016,12 +1016,13 @@ s read001   0 10 + 10  ACGT ACGT AC
         assert content.count("a score=") == 3
 
     def test_merge_skips_missing_file(self, tmp_path):
+        # Skipping a missing source is opt-in (missing_ok=True); the default raises.
         a = tmp_path / "a.maf"
         self._write_maf(a, self._MAF_A)
         missing = tmp_path / "missing.maf"
         out = tmp_path / "merged.maf"
         from fillet.align import merge_mafs
-        merge_mafs([a, missing], out, sample_ids=["sA", "sMissing"])
+        merge_mafs([a, missing], out, sample_ids=["sA", "sMissing"], missing_ok=True)
         assert out.exists()
         content = out.read_text()
         assert "sA:read001" in content
@@ -1552,6 +1553,41 @@ class TestNoMergeAlsoSkipsFltmergeBlock:
             f"reference merge_at_end -- --no-merge would not skip it; "
             f"gate names found: {gate_names}"
         )
+
+
+class TestReplicateGroupMergeRefusesMissingMaf:
+    """A replicate group whose member MAF has gone missing must fail that
+    group's merge with a clear error, not produce a .fltmerge holding fewer
+    replicates than it names."""
+
+    def test_missing_member_maf_fails_the_group_and_is_reported(self, tmp_path, capsys):
+        import fillet.batch as batch_mod
+
+        good_maf = tmp_path / "lib1.last.maf"
+        good_maf.write_text("a score=1\ns ref 0 4 + 10 ACGT\ns r1 0 4 + 4 ACGT\n\n", encoding="utf-8")
+        missing_maf = tmp_path / "lib2.last.maf"
+        mafs = {"lib1": str(good_maf), "lib2": str(missing_maf)}
+
+        def _fake_sample(sample, cfg, **kw):
+            return {"maf_path": mafs[kw["sample_id"]], "reads_assigned": 1, "taxa_with_reads": 1}
+
+        samples = [
+            {"library_id": "lib1", "r1_path": "r1.fastq.gz", "merged_sample": "G1"},
+            {"library_id": "lib2", "r1_path": "r2.fastq.gz", "merged_sample": "G1"},
+        ]
+        group_pipeline = MagicMock()
+        with patch.object(batch_mod, "run_sample_align_classify", side_effect=_fake_sample), \
+                patch.object(batch_mod, "run_metagenome_pipeline", group_pipeline):
+            result = batch_mod.run_pipeline(
+                samples, outdir=str(tmp_path / "out"), nodes_path=str(tmp_path / "nodes.dmp"),
+                use_shared_db=False, yes=True, verbose=False, merge_at_end=True,
+            )
+
+        group_pipeline.assert_not_called()
+        assert "G1" in result["merged_group_errors"]
+        assert "lib2.last.maf" in result["merged_group_errors"]["G1"]
+        assert "Merged group 'G1' failed" in capsys.readouterr().err
+        assert not (tmp_path / "out" / "Libraries" / "G1.fltmerge").exists()
 
 
 class TestBenchmarkSubStageCallbacks:

@@ -47,153 +47,30 @@ _C_BLUE  = "#3498e0"
 
 _STAGE_CLASSIFY   = "classify"
 _STAGE_ALIGN      = "align"
+_STAGE_SCREENING  = "screening"
 _STAGE_FASTQ      = "fastq"
 
 
 # ── sample metadata ───────────────────────────────────────────────────────────
 
-@dataclass
-class _SampleInfo:
-    db_path: str
-    sample_id: str
-    blast_db_dir: Optional[str] = None
-    last_db_prefix: Optional[str] = None
-    fastq_r1: Optional[str] = None
-    fastq_r2: Optional[str] = None
-    bam: Optional[str] = None
-    query: Optional[str] = None
-    kraken_db: Optional[str] = None
-    outdir: Optional[str] = None
-    maf_path: Optional[str] = None
-    config_found: bool = False      # pipeline_runtime.json exists
-    maf_exists: bool = False        # MAF file exists on disk
+# _SampleInfo/_detect_sample_info/_read_nodes_path_from_pipeline_params/
+# _discover_nodes_path moved to metagenome.py (2026-10) so the CLI's own
+# multi-sample merge command and this dialog share the SAME discovery logic
+# instead of each maintaining an independent copy -- re-exported here
+# unchanged so every existing call site/import in this file and in tests
+# keeps working without modification.
+from ..metagenome import (  # noqa: E402
+    _SampleInfo,
+    _detect_sample_info,
+    _read_nodes_path_from_pipeline_params,
+    _discover_nodes_path,
+)
 
-
-def _detect_sample_info(db_path: str, sample_id: str) -> _SampleInfo:
-    """Scan for pipeline_runtime.json near the SQLite to extract run config."""
-    info = _SampleInfo(db_path=db_path, sample_id=sample_id)
-    sqlite_dir = Path(db_path).parent
-
-    # pipeline_runtime.json lives in the run outdir; .fillet is in Libraries/{sample_id}.fillet
-    candidates = [
-        sqlite_dir / "pipeline_runtime.json",
-        sqlite_dir.parent / "pipeline_runtime.json",
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            try:
-                runtime = json.loads(candidate.read_text(encoding="utf-8"))
-                cfg = runtime.get("config") or {}
-                if cfg.get("sample_id") == sample_id or not cfg.get("sample_id"):
-                    info.blast_db_dir   = cfg.get("blast_db_dir")
-                    info.last_db_prefix = cfg.get("last_db_prefix")
-                    info.fastq_r1       = cfg.get("fastq_r1")
-                    info.fastq_r2       = cfg.get("fastq_r2")
-                    info.bam            = cfg.get("bam")
-                    info.query          = cfg.get("query")
-                    info.kraken_db      = cfg.get("kraken_db")
-                    info.outdir         = cfg.get("outdir") or str(sqlite_dir)
-                    info.maf_path       = cfg.get("maf_path") or str(
-                        Path(info.outdir) / f"{sample_id}.last.maf"
-                    )
-                    info.config_found   = True
-                    break
-            except Exception:
-                pass
-
-    if not info.config_found:
-        # Guess outdir + MAF from SQLite location and sample_id
-        info.outdir   = str(sqlite_dir)
-        info.maf_path = str(sqlite_dir / f"{sample_id}.last.maf")
-
-    if info.maf_path:
-        info.maf_exists = Path(info.maf_path).exists()
-
-    return info
-
-
-# ── nodes.dmp auto-discovery ──────────────────────────────────────────────────
-
-def _read_nodes_path_from_pipeline_params(db_path: str) -> Optional[str]:
-    """Read the nodes.dmp path a sample's pipeline run used, if recorded.
-
-    ``write_pipeline_params()`` (metagenome.py) stores this under
-    stage="classify", param_key="nodes_path" in the .fillet SQLite's own
-    ``pipeline_params`` table -- a different (and more complete) source than
-    the pipeline_runtime.json "config" snapshot read by ``_detect_sample_info``
-    above, which does not include nodes_path at all.
-    """
-    try:
-        con = sqlite3.connect(db_path)
-        try:
-            row = con.execute(
-                "SELECT param_value FROM pipeline_params WHERE stage = ? AND param_key = ?",
-                ("classify", "nodes_path"),
-            ).fetchone()
-        finally:
-            con.close()
-    except Exception:
-        return None
-    if not row:
-        return None
-    value = str(row[0] or "").strip()
-    return value or None
-
-
-def _discover_nodes_path(infos: List[_SampleInfo]) -> str:
-    """Best-effort auto-discovery of the NCBI nodes.dmp path used by the
-    original pipeline run(s), so Alignment-merge doesn't force a manual file
-    picker when the provenance is already on disk.
-
-    Checks each selected sample's own ``pipeline_params`` table in turn and
-    returns the first recorded nodes_path that still exists on disk. Returns
-    "" (never raises) if none is found -- callers should fall back to a
-    manual file picker in that case.
-    """
-    for info in infos:
-        candidate = _read_nodes_path_from_pipeline_params(info.db_path)
-        if candidate and Path(candidate).exists():
-            return candidate
-    return ""
-
-
-# ── classifier config ─────────────────────────────────────────────────────────
-
-def _cli_default_classifier_config() -> Dict:
-    """Build a RelicLCAClassifier config matching a plain (no-flags) CLI run.
-
-    Every real ``fillet classify``/``metagenome``/``batch`` invocation builds
-    its config via ``load_config()`` (default_config.toml) then layers
-    ``apply_mode_profile()`` and ``apply_config_overrides()`` on top -- the
-    latter is what applies the CLI-only ``min_composite_authenticity=0.20``
-    default (relic_lca.py's own library default remains 0.0/no-filtering, and
-    default_config.toml itself has no min_composite_authenticity key at all).
-    Merge/reclassify workers previously built their RelicLCAClassifier from an
-    empty ``{}`` config, so merged output silently used the unfiltered library
-    defaults instead of matching what both source runs actually used. Reusing
-    the real CLI functions here (rather than hand-duplicating the defaults)
-    keeps this in sync if those defaults ever change.
-    """
-    import argparse
-
-    from ..cli import (
-        QUICK_LCA_FLAGS,
-        _QUICK_LCA_CLI_DEFAULTS,
-        apply_config_overrides,
-        apply_mode_profile,
-    )
-    from ..config import load_config
-
-    args = argparse.Namespace()
-    for _flag, _section, key, _caster in QUICK_LCA_FLAGS:
-        setattr(args, key, _QUICK_LCA_CLI_DEFAULTS.get(key, None))
-    args.cross_clade_graduated_off = False
-    args.suppress_unclassified_nodes = False
-
-    cfg = load_config(None)
-    cfg = apply_mode_profile(cfg, "auto")
-    cfg = apply_config_overrides(cfg, args)
-    return cfg
+# _cli_default_classifier_config moved to cli.py (2026-10) -- it already
+# imported QUICK_LCA_FLAGS/apply_mode_profile/etc. FROM cli.py, so this is
+# just moving it next to the constants/functions it's actually built from;
+# re-exported here unchanged for the same reason as above.
+from ..cli import _cli_default_classifier_config  # noqa: E402
 
 
 # ── compatibility analysis ────────────────────────────────────────────────────
@@ -214,6 +91,16 @@ def _analyse_compatibility(infos: List[_SampleInfo]) -> Tuple[str, str, str]:
         )
 
     unique_dbs = set(dbs)
+    # merge_samples_at_alignment_stage() refuses differing LAST DB prefixes
+    # even when the BLAST DB dir matches (every standalone run builds its own
+    # per-sample subset LAST DB), so judge alignment compatibility the same way.
+    prefixes = {str(i.last_db_prefix) for i in infos if i.last_db_prefix}
+    if len(unique_dbs) == 1 and len(prefixes) > 1:
+        prefix_list = "\n".join(f"  • {p}" for p in sorted(prefixes))
+        return "warn", _C_AMBER, (
+            f"Samples were aligned against different LAST databases:\n{prefix_list}\n\n"
+            "Alignment merge is not possible — use Classification, Screening or FASTQ stage."
+        )
     if len(unique_dbs) == 1:
         db = next(iter(unique_dbs))
         return "ok", _C_GREEN, f"All samples used the same reference database:\n  {db}"
@@ -223,6 +110,19 @@ def _analyse_compatibility(infos: List[_SampleInfo]) -> Tuple[str, str, str]:
         f"Samples used different reference databases:\n{db_list}\n\n"
         "Alignment merge will give incorrect results — use Classification or FASTQ stage."
     )
+
+
+def _duplicate_sample_ids(infos: List[_SampleInfo]) -> List[str]:
+    """Sample IDs occurring more than once, in first-seen order. Merged read
+    IDs are namespaced by sample ID, so two inputs sharing one would have
+    their reads fused or counted twice."""
+    seen: set = set()
+    dupes: List[str] = []
+    for info in infos:
+        if info.sample_id in seen and info.sample_id not in dupes:
+            dupes.append(info.sample_id)
+        seen.add(info.sample_id)
+    return dupes
 
 
 # ── workers ───────────────────────────────────────────────────────────────────
@@ -255,6 +155,13 @@ class _ClassifyMergeWorker(QThread):
         from ..viewer_sqlite import write_viewer_sqlite
         from ..io import Hit
 
+        dupes = _duplicate_sample_ids(self._infos)
+        if dupes:
+            self.error.emit(
+                f"Each merge input must be a different sample; repeated sample IDs: {', '.join(dupes)}"
+            )
+            return
+
         self.progress.emit("Loading alignment evidence from selected samples…")
 
         groups: Dict[str, list]  = {}
@@ -281,7 +188,18 @@ class _ClassifyMergeWorker(QThread):
             con.close()
 
             for r in rows:
-                rid = str(r["read_id"])
+                # Namespace by source sample, matching the already-established
+                # convention align.merge_mafs() uses for exactly this reason
+                # ("<sample_id>:<original_name>... so read IDs from different
+                # libraries cannot collide"). The DB's stored read_id is only
+                # unique WITHIN a sample (the schema's real primary key is the
+                # composite read_key = sample_id::read_id::i); pooling multiple
+                # samples' bare read_id values into one dict silently fuses
+                # unrelated reads that happen to share an auto-generated or
+                # simulator-derived ID (routine for this project's own
+                # gargammel/ART-simulated validation data) into one chimeric
+                # record, unioning their unrelated hit lists.
+                rid = f"{info.sample_id}:{r['read_id']}"
                 seq = str(r["read_sequence"] or "")
                 try:
                     payload = json.loads(r["payload_json"] or "{}")
@@ -296,7 +214,15 @@ class _ClassifyMergeWorker(QThread):
                             subject_id = str(h.get("subject_id") or h.get("best_subject_id") or ""),
                             taxid      = str(h.get("taxid") or "0"),
                             bitscore   = float(h.get("bitscore") or 0),
-                            evalue     = float(h.get("evalue") or 1),
+                            # `or 1` would treat a genuinely strong hit's real
+                            # evalue of 0.0 (the strongest possible value) as the
+                            # weakest placeholder 1.0, since 0.0 is falsy in
+                            # Python -- demoting exactly the merge's STRONGEST
+                            # hits to fail the real max_evalue=1e-5 filter and be
+                            # reported as unclassified:no_candidate_hits. Missing
+                            # data is represented by the key being absent/None,
+                            # not by a real 0.0, so check for that explicitly.
+                            evalue     = float(h["evalue"]) if h.get("evalue") is not None else 1.0,
                             pident     = float(h.get("pident") or 0),
                             aln_len    = int(h.get("aln_len") or h.get("length") or 0),
                             sstart     = h.get("sstart"),
@@ -357,22 +283,32 @@ class _ClassifyMergeWorker(QThread):
 
 
 class _AlignMergeWorker(QThread):
-    """Concatenate MAF files → re-run RELIC-LCA classify stage."""
+    """Pool each sample's already-aligned evidence (MAF + query FASTA) and
+    re-run RELIC-LCA classification once on the combined pool.
+
+    Thin GUI wrapper around metagenome.merge_samples_at_alignment_stage() --
+    the real work (read-ID-safe MAF/FASTA pooling, reference-DB compatibility
+    check, routing through the real pipeline's own --from-stage classify
+    entry point so UniWeight/barcode-downweight/blank-control/CLI-default LCA
+    filtering all apply exactly as they would for any other `fillet
+    metagenome` run) lives there, shared with `fillet merge --stage
+    alignment`, instead of being reimplemented here.
+    """
 
     progress = Signal(str)
     done     = Signal(str)
     error    = Signal(str)
 
     def __init__(self, sample_infos: List[_SampleInfo], merged_name: str,
-                 out_path: str, classifier_kwargs: dict,
-                 nodes_path: str, blast_db_dir: str):
+                 out_path: str, nodes_path: str,
+                 names_path: Optional[str] = None, threads: int = 16):
         super().__init__()
-        self._infos        = sample_infos
-        self._merged_name  = merged_name
-        self._out_path     = out_path
-        self._ckwargs      = classifier_kwargs
-        self._nodes_path   = nodes_path
-        self._blast_db_dir = blast_db_dir
+        self._infos       = sample_infos
+        self._merged_name = merged_name
+        self._out_path    = out_path
+        self._nodes_path  = nodes_path
+        self._names_path  = names_path
+        self._threads     = threads
 
     def run(self) -> None:
         try:
@@ -382,80 +318,105 @@ class _AlignMergeWorker(QThread):
             self.error.emit(f"{exc}\n{traceback.format_exc()}")
 
     def _run(self) -> None:
-        from ..taxonomy import Taxonomy
-        from ..io import iter_last_maf_hits
-        from ..relic_lca import RelicLCAClassifier, summarize_assignments
-        from ..viewer_sqlite import write_viewer_sqlite
+        from ..metagenome import merge_samples_at_alignment_stage
 
-        out_dir = Path(self._out_path).parent
-        merged_maf = out_dir / f"{self._merged_name}.last.maf"
+        out_path = Path(self._out_path)
+        out_dir = out_path.parent if str(out_path.parent) else Path(".")
 
-        self.progress.emit(f"Concatenating {len(self._infos)} MAF file(s)…")
-        total_bytes = 0
-        with open(merged_maf, "wb") as fout:
-            for info in self._infos:
-                maf = Path(info.maf_path)
-                if not maf.exists():
-                    self.error.emit(f"MAF file not found: {maf}")
-                    return
-                self.progress.emit(f"  + {maf.name} ({maf.stat().st_size // 1_000_000} MB)")
-                with open(maf, "rb") as fin:
-                    for chunk in iter(lambda: fin.read(8 * 1024 * 1024), b""):
-                        fout.write(chunk)
-                        total_bytes += len(chunk)
-        self.progress.emit(f"Merged MAF: {total_bytes // 1_000_000} MB → {merged_maf.name}")
+        try:
+            sources = [info.to_merge_source() for info in self._infos]
+        except ValueError as exc:
+            self.error.emit(str(exc))
+            return
 
-        self.progress.emit("Loading taxonomy…")
-        # names.dmp is required alongside nodes.dmp (Taxonomy.from_ncbi has no
-        # default/auto-lookup) -- NCBI taxdump always co-locates the two files.
-        names_path = Path(self._nodes_path).parent / "names.dmp"
-        if not names_path.exists():
-            self.error.emit(
-                f"names.dmp not found next to nodes.dmp (expected {names_path}). "
-                "Alignment merge requires both files from the same NCBI taxdump."
+        self.progress.emit(f"Merging {len(sources)} sample(s) at the alignment stage…")
+        try:
+            # overwrite=True: the dialog has already confirmed replacing an
+            # existing output file with the user.
+            result = merge_samples_at_alignment_stage(
+                sources, self._merged_name, out_dir,
+                nodes_path=self._nodes_path, names_path=self._names_path,
+                threads=self._threads, verbose=False,
+                stage_callback=self.progress.emit,
+                output_path=out_path, overwrite=True,
             )
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.error.emit(str(exc))
             return
-        taxonomy = Taxonomy.from_ncbi(self._nodes_path, str(names_path))
+        _emit_stage_merge_done(self, result)
 
-        self.progress.emit("Parsing MAF hits…")
-        groups: Dict[str, list] = {}
-        sequences: Dict[str, str] = {}
-        n_hits = 0
-        for hit in iter_last_maf_hits(str(merged_maf)):
-            groups.setdefault(hit.read_id, []).append(hit)
-            n_hits += 1
-        self.progress.emit(f"Parsed {n_hits:,} hits across {len(groups):,} reads.")
 
-        if not groups:
-            self.error.emit("No hits found in merged MAF file.")
+def _emit_stage_merge_done(worker, result: dict) -> None:
+    """Signal the path the merged .fillet really has, or an error if it is
+    missing -- never a path that nothing was written to."""
+    written = result.get("fillet_path")
+    if not written or not Path(written).exists():
+        worker.error.emit("The merge finished but no merged database was written.")
+        return
+    worker.progress.emit(f"Done — merged sample written to {written}")
+    worker.done.emit(str(written))
+
+
+class _ScreeningMergeWorker(QThread):
+    """Pool each sample's already-preprocessed (but not yet screened) query
+    FASTA and screen+align+classify the pool once from scratch.
+
+    Thin GUI wrapper around metagenome.merge_samples_at_screening_stage() --
+    unlike _AlignMergeWorker, sources need not share a prior reference
+    database, since screening/alignment are re-run fresh against whichever
+    database is given here."""
+
+    progress = Signal(str)
+    done     = Signal(str)
+    error    = Signal(str)
+
+    def __init__(self, sample_infos: List[_SampleInfo], merged_name: str,
+                 out_path: str, nodes_path: str, kraken_db: str, blast_db_dir: str,
+                 names_path: Optional[str] = None, threads: int = 16):
+        super().__init__()
+        self._infos        = sample_infos
+        self._merged_name  = merged_name
+        self._out_path     = out_path
+        self._nodes_path   = nodes_path
+        self._kraken_db    = kraken_db
+        self._blast_db_dir = blast_db_dir
+        self._names_path   = names_path
+        self._threads      = threads
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:
+            import traceback
+            self.error.emit(f"{exc}\n{traceback.format_exc()}")
+
+    def _run(self) -> None:
+        from ..metagenome import merge_samples_at_screening_stage
+
+        out_path = Path(self._out_path)
+        out_dir = out_path.parent if str(out_path.parent) else Path(".")
+
+        try:
+            sources = [info.to_screening_merge_source() for info in self._infos]
+        except ValueError as exc:
+            self.error.emit(str(exc))
             return
 
-        self.progress.emit("Running RELIC-LCA…")
-        clf = RelicLCAClassifier(taxonomy=taxonomy, config=dict(self._ckwargs))
-        assignments = clf.classify_groups_with_em(
-            iter(groups.items()),
-            sample_id     = self._merged_name,
-            sequences     = sequences,
-            em_iterations = 3,
-        )
-        self.progress.emit(f"Classified {len(assignments):,} reads → computing summaries…")
-        # config=... is required here too -- min_composite_authenticity (and every
-        # other summary-level filter) is applied inside summarize_assignments()
-        # itself, not by RelicLCAClassifier, so omitting it would silently
-        # disable the same filtering even with a correctly-built classifier config.
-        summaries = summarize_assignments(
-            taxonomy=taxonomy, assignments=assignments, config=dict(self._ckwargs),
-        )
-
-        self.progress.emit(f"Writing → {self._out_path}")
-        write_viewer_sqlite(
-            db_path     = self._out_path,
-            taxonomy    = taxonomy,
-            assignments = assignments,
-            summaries   = summaries,
-        )
-        self.progress.emit(f"Done — {len(summaries):,} taxa saved.")
-        self.done.emit(self._out_path)
+        self.progress.emit(f"Merging {len(sources)} sample(s) at the screening stage…")
+        try:
+            # overwrite=True: see _AlignMergeWorker.
+            result = merge_samples_at_screening_stage(
+                sources, self._merged_name, out_dir,
+                nodes_path=self._nodes_path, names_path=self._names_path,
+                kraken_db=self._kraken_db, blast_db_dir=self._blast_db_dir,
+                threads=self._threads, verbose=False,
+                stage_callback=self.progress.emit,
+                output_path=out_path, overwrite=True,
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.error.emit(str(exc))
+            return
+        _emit_stage_merge_done(self, result)
 
 
 # ── main wizard dialog ────────────────────────────────────────────────────────
@@ -616,6 +577,16 @@ class MergeWizardDialog(QDialog):
                 _C_AMBER,
             ),
             (
+                _STAGE_SCREENING, "Screening  (pool preprocessed reads → re-screen)",
+                "Pool each sample's already-preprocessed reads (adapter-trimmed/merged/\n"
+                "deduplicated), then screen + align + classify the pool once from scratch.\n"
+                "Samples do NOT need to share a prior reference database -- screening and\n"
+                "alignment are re-run fresh against whichever database you choose.\n"
+                "Skips only the preprocessing step, not screening/alignment.",
+                "Needs preprocessed FASTA",
+                _C_AMBER,
+            ),
+            (
                 _STAGE_FASTQ, "FASTQ / reads  (generate re-run command)",
                 "Pool raw reads and re-run the full metagenome pipeline from scratch.\n"
                 "Recommended when samples used different reference databases.\n"
@@ -729,6 +700,19 @@ class MergeWizardDialog(QDialog):
         )
         if not path:
             return
+        # Compare resolved paths against every database already listed --
+        # including the one open in the main window -- so the same file
+        # reached by a different spelling (./, .., symlink) cannot add its
+        # samples twice and double-count their evidence in the merge.
+        listed = {Path(p).resolve() for _, p, _ in self._sample_checks}
+        listed.update(Path(p).resolve() for p in self._extra_dbs)
+        if self._db is not None and getattr(self._db, "path", None):
+            listed.add(Path(self._db.path).resolve())
+        if Path(path).resolve() in listed:
+            QMessageBox.information(
+                self, "Already added", f"{Path(path).name} has already been added."
+            )
+            return
         try:
             edb    = ViewerDB(path)
             meta   = edb.meta()
@@ -737,8 +721,7 @@ class MergeWizardDialog(QDialog):
         except Exception as exc:
             QMessageBox.warning(self, "Error", f"Could not open {path}:\n{exc}")
             return
-        if path not in self._extra_dbs:
-            self._extra_dbs.append(path)
+        self._extra_dbs.append(path)
         for sid in samples:
             self._add_sample_checkbox(path, sid, check=True)
         self._refresh_compatibility()
@@ -777,6 +760,12 @@ class MergeWizardDialog(QDialog):
             f"color: {_C_DIM if not align_ok else '#a0b8c8'}; font-size: 7.5pt; background: transparent; border: none;"
         )
 
+        screening_ok = bool(selected_infos) and all(i.query for i in selected_infos)
+        self._stage_radios[_STAGE_SCREENING].setEnabled(screening_ok)
+        self._stage_labels[_STAGE_SCREENING].setStyleSheet(
+            f"color: {_C_DIM if not screening_ok else '#a0b8c8'}; font-size: 7.5pt; background: transparent; border: none;"
+        )
+
         fastq_ok = any(i.fastq_r1 or i.bam for i in selected_infos)
         self._stage_radios[_STAGE_FASTQ].setEnabled(fastq_ok)
         self._stage_labels[_STAGE_FASTQ].setStyleSheet(
@@ -787,6 +776,8 @@ class MergeWizardDialog(QDialog):
         if align_ok:
             self._stage_radios[_STAGE_ALIGN].setChecked(True)
         elif self._stage_radios[_STAGE_ALIGN].isChecked() and not align_ok:
+            self._stage_radios[_STAGE_CLASSIFY].setChecked(True)
+        if self._stage_radios[_STAGE_SCREENING].isChecked() and not screening_ok:
             self._stage_radios[_STAGE_CLASSIFY].setChecked(True)
 
     def _on_stage_toggled(self, key: str, checked: bool) -> None:
@@ -809,6 +800,14 @@ class MergeWizardDialog(QDialog):
         if not selected:
             QMessageBox.warning(self, "No samples", "Select at least one sample to merge.")
             return
+        dupes = _duplicate_sample_ids(selected)
+        if dupes:
+            QMessageBox.warning(
+                self, "Duplicate samples",
+                "These sample IDs are selected more than once (from different files):\n\n"
+                f"{', '.join(dupes)}\n\nA merge needs each sample once; uncheck the extra copies.",
+            )
+            return
 
         merged_name = self._name_edit.text().strip() or "merged"
         out_path    = self._path_edit.text().strip()
@@ -816,6 +815,8 @@ class MergeWizardDialog(QDialog):
         stage = _STAGE_CLASSIFY
         if self._stage_radios[_STAGE_ALIGN].isChecked():
             stage = _STAGE_ALIGN
+        elif self._stage_radios[_STAGE_SCREENING].isChecked():
+            stage = _STAGE_SCREENING
         elif self._stage_radios[_STAGE_FASTQ].isChecked():
             stage = _STAGE_FASTQ
 
@@ -827,6 +828,34 @@ class MergeWizardDialog(QDialog):
             QMessageBox.warning(self, "No output path", "Please specify an output file path.")
             return
 
+        # write_viewer_sqlite() unconditionally unlinks whatever already exists at
+        # out_path before writing (viewer_sqlite.py's save path), and this field is
+        # free text rather than a QFileDialog.getSaveFileName() call, so it bypasses
+        # Qt's normal save-overwrite confirmation entirely. Guard both cases
+        # explicitly: refuse outright (no override) if out_path is one of the
+        # SOURCE databases being merged -- there is no legitimate reason to ever
+        # allow that -- and require explicit confirmation for any other pre-existing
+        # output file, matching the confirmation a real save dialog would have given.
+        _out_resolved = Path(out_path).resolve()
+        _source_paths = {Path(i.db_path).resolve() for i in selected}
+        if _out_resolved in _source_paths:
+            QMessageBox.critical(
+                self, "Invalid output path",
+                f"The output path is the same as one of the selected source databases:\n\n"
+                f"{out_path}\n\n"
+                f"Writing here would destroy that source database. Choose a different "
+                f"output path.",
+            )
+            return
+        if _out_resolved.exists():
+            reply = QMessageBox.question(
+                self, "Output file exists",
+                f"{out_path}\nalready exists and will be overwritten. Continue?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
         self._run_btn.setEnabled(False)
         self._log.clear()
         self._progress.setRange(0, 0)
@@ -834,6 +863,8 @@ class MergeWizardDialog(QDialog):
 
         if stage == _STAGE_ALIGN:
             self._run_align(selected, merged_name, out_path)
+        elif stage == _STAGE_SCREENING:
+            self._run_screening(selected, merged_name, out_path)
         else:
             self._run_classify(selected, merged_name, out_path)
 
@@ -870,12 +901,64 @@ class MergeWizardDialog(QDialog):
                 return
 
         self._worker = _AlignMergeWorker(
-            sample_infos      = infos,
-            merged_name       = merged_name,
-            out_path          = out_path,
-            classifier_kwargs = _cli_default_classifier_config(),
-            nodes_path        = nodes_path,
-            blast_db_dir      = blast_db_dir,
+            sample_infos = infos,
+            merged_name  = merged_name,
+            out_path     = out_path,
+            nodes_path   = nodes_path,
+        )
+        self._worker.progress.connect(self._on_progress)
+        self._worker.done.connect(self._on_done)
+        self._worker.error.connect(self._on_error)
+        self._worker.start()
+
+    def _run_screening(self, infos: List[_SampleInfo], merged_name: str, out_path: str) -> None:
+        # Same nodes.dmp auto-discovery as _run_align().
+        nodes_path = _discover_nodes_path(infos)
+        if not nodes_path:
+            nodes_path, _ = QFileDialog.getOpenFileName(
+                self, "Locate nodes.dmp for taxonomy loading",
+                infos[0].blast_db_dir or "",
+                "nodes.dmp (nodes.dmp);;All files (*)"
+            )
+            if not nodes_path:
+                self._on_progress("Screening merge cancelled — nodes.dmp required.")
+                self._run_btn.setEnabled(True)
+                self._progress.setVisible(False)
+                return
+
+        # Unlike alignment-stage merge, sources need not share a prior
+        # reference database -- screening/alignment run fresh against
+        # whichever DB is chosen here. Best-effort auto-discover from the
+        # first selected sample's own provenance, else ask.
+        kraken_db = next((i.kraken_db for i in infos if i.kraken_db), None)
+        if not kraken_db:
+            kraken_db = QFileDialog.getExistingDirectory(
+                self, "Locate the KrakenUniq/Kraken2 screening database",
+            )
+            if not kraken_db:
+                self._on_progress("Screening merge cancelled — a screening database is required.")
+                self._run_btn.setEnabled(True)
+                self._progress.setVisible(False)
+                return
+
+        blast_db_dir = next((i.blast_db_dir for i in infos if i.blast_db_dir), None)
+        if not blast_db_dir:
+            blast_db_dir = QFileDialog.getExistingDirectory(
+                self, "Locate the BLAST NT database directory",
+            )
+            if not blast_db_dir:
+                self._on_progress("Screening merge cancelled — a reference database directory is required.")
+                self._run_btn.setEnabled(True)
+                self._progress.setVisible(False)
+                return
+
+        self._worker = _ScreeningMergeWorker(
+            sample_infos  = infos,
+            merged_name   = merged_name,
+            out_path      = out_path,
+            nodes_path    = nodes_path,
+            kraken_db     = kraken_db,
+            blast_db_dir  = blast_db_dir,
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.done.connect(self._on_done)
@@ -984,7 +1067,6 @@ class MergeWizardDialog(QDialog):
         self._progress.setValue(1)
         self._run_btn.setEnabled(True)
         self._log.append(f"\n✓ Saved: {path}")
-        self.merge_done.emit(path)
 
         reply = QMessageBox.question(
             self, "Merge complete",
@@ -992,6 +1074,13 @@ class MergeWizardDialog(QDialog):
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
+            # merge_done is what main_window._on_merge_done() listens to in
+            # order to open the merged output -- it must only fire on an actual
+            # Yes answer. Previously it fired unconditionally before this
+            # question was even shown, so main_window had already opened the
+            # merged database by the time the user saw the prompt, making "No"
+            # a no-op for its own stated purpose.
+            self.merge_done.emit(path)
             self.accept()
 
     def _on_error(self, msg: str) -> None:

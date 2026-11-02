@@ -1,8 +1,10 @@
 """Tests for fillet.versions and viewer_sqlite pipeline provenance features."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Dict
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -677,3 +679,285 @@ class TestCliMergeOverwriteGuard:
         rc = main(["merge", "-i", str(a), str(b), "-o", str(out)])
         assert rc == 0
         assert out.exists()
+
+
+def _fake_stage_merge_pipeline():
+    """Stand-in for run_metagenome_pipeline() that leaves its .fillet where
+    the real pipeline does (<outdir>/Libraries/<sample_id>.fillet)."""
+    def _fake(**kwargs):
+        lib = Path(kwargs["outdir"]) / "Libraries"
+        lib.mkdir(parents=True, exist_ok=True)
+        fillet = lib / f"{kwargs['sample_id']}.fillet"
+        fillet.write_text("fake", encoding="utf-8")
+        return {"sqlite_path": str(fillet), "fillet_path": str(fillet)}
+    return MagicMock(side_effect=_fake)
+
+
+class TestCliMergeAlignmentStage:
+    """`fillet merge --stage alignment` exposes the GUI's alignment-boundary
+    merge (pool already-aligned evidence, classify once, skip
+    re-preprocessing/re-screening) via the CLI too, sharing the SAME
+    underlying discovery/merge logic rather than a second,
+    independently-maintained implementation."""
+
+    def _make_single_sample_db(self, path: Path, sample_id: str, last_db_prefix="/db/nt") -> None:
+        from fillet.relic_lca import ReadAssignment
+        from fillet.taxonomy import Taxon, Taxonomy
+        from fillet.viewer_sqlite import write_viewer_sqlite
+        tax = Taxonomy(
+            {"1": Taxon(taxid="1", parent="1", rank="root", name="root")}, root_taxid="1",
+        )
+        a = ReadAssignment(
+            read_id="r1", sample_id=sample_id,
+            assigned_taxid="1", assigned_name="root", assigned_rank="root",
+            posterior=0.5, entropy=0.0, status="assigned", reason="",
+            n_hits_raw=1, n_hits_used=1,
+            best_hit_taxid="1", best_hit_name="root",
+            best_bitscore=10.0, best_pident=90.0, best_qcov=0.5,
+        )
+        write_viewer_sqlite(path, tax, [a], [])
+
+        outdir = path.parent
+        maf = outdir / f"{sample_id}.last.maf"
+        maf.write_text(
+            "a score=100\ns ref.1 0 10 + 100 ACGTACGTAC\ns r1 0 10 + 10 ACGTACGTAC\n\n",
+            encoding="utf-8",
+        )
+        fasta = outdir / f"{sample_id}.dedup.fasta"
+        fasta.write_text(">r1\nACGTACGTAC\n", encoding="utf-8")
+        (outdir / "pipeline_runtime.json").write_text(
+            json.dumps({
+                "config": {
+                    "sample_id": sample_id, "last_db_prefix": last_db_prefix,
+                    "blast_db_dir": None, "query": str(fasta), "maf_path": str(maf),
+                    "outdir": str(outdir),
+                }
+            }),
+            encoding="utf-8",
+        )
+
+    def test_merges_two_single_sample_dbs_at_alignment_stage(self, tmp_path, monkeypatch):
+        from fillet.cli import main
+
+        a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+        a_dir.mkdir(); b_dir.mkdir()
+        self._make_single_sample_db(a_dir / "S1.fillet", "S1")
+        self._make_single_sample_db(b_dir / "S2.fillet", "S2")
+
+        pipeline_mock = _fake_stage_merge_pipeline()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        nodes_path = tmp_path / "nodes.dmp"
+        nodes_path.write_text("", encoding="utf-8")
+        (tmp_path / "names.dmp").write_text("", encoding="utf-8")
+
+        out = tmp_path / "merged.fillet"
+        rc = main([
+            "merge", "-i", str(a_dir / "S1.fillet"), str(b_dir / "S2.fillet"),
+            "-o", str(out), "--stage", "alignment", "--nodes", str(nodes_path),
+        ])
+        assert rc == 0
+        assert out.exists()
+        pipeline_mock.assert_called_once()
+        kwargs = pipeline_mock.call_args.kwargs
+        assert kwargs.get("from_stage") == "classify"
+        assert kwargs.get("sample_id") == "merged"
+        merged_maf_text = Path(kwargs["maf_path"]).read_text(encoding="utf-8")
+        assert "S1:r1" in merged_maf_text and "S2:r1" in merged_maf_text
+
+    def test_refuses_multi_sample_input(self, tmp_path):
+        from fillet.cli import main
+        from fillet.relic_lca import ReadAssignment
+        from fillet.taxonomy import Taxon, Taxonomy
+        from fillet.viewer_sqlite import write_viewer_sqlite
+
+        tax = Taxonomy({"1": Taxon(taxid="1", parent="1", rank="root", name="root")}, root_taxid="1")
+        a1 = ReadAssignment(
+            read_id="r1", sample_id="S1", assigned_taxid="1", assigned_name="root",
+            assigned_rank="root", posterior=0.5, entropy=0.0, status="assigned", reason="",
+            n_hits_raw=1, n_hits_used=1, best_hit_taxid="1", best_hit_name="root",
+            best_bitscore=10.0, best_pident=90.0, best_qcov=0.5,
+        )
+        a2 = ReadAssignment(
+            read_id="r2", sample_id="S2", assigned_taxid="1", assigned_name="root",
+            assigned_rank="root", posterior=0.5, entropy=0.0, status="assigned", reason="",
+            n_hits_raw=1, n_hits_used=1, best_hit_taxid="1", best_hit_name="root",
+            best_bitscore=10.0, best_pident=90.0, best_qcov=0.5,
+        )
+        multi = tmp_path / "multi.fillet"
+        write_viewer_sqlite(multi, tax, [a1, a2], [])
+
+        single_dir = tmp_path / "single"
+        single_dir.mkdir()
+        self._make_single_sample_db(single_dir / "S3.fillet", "S3")
+
+        rc = main([
+            "merge", "-i", str(multi), str(single_dir / "S3.fillet"),
+            "-o", str(tmp_path / "out.fillet"), "--stage", "alignment",
+        ])
+        assert rc == 1
+
+    def test_refuses_mismatched_reference_databases(self, tmp_path, monkeypatch):
+        from fillet.cli import main
+
+        a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+        a_dir.mkdir(); b_dir.mkdir()
+        self._make_single_sample_db(a_dir / "S1.fillet", "S1", last_db_prefix="/db/nt_v1")
+        self._make_single_sample_db(b_dir / "S2.fillet", "S2", last_db_prefix="/db/nt_v2")
+
+        pipeline_mock = MagicMock(return_value={})
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        rc = main([
+            "merge", "-i", str(a_dir / "S1.fillet"), str(b_dir / "S2.fillet"),
+            "-o", str(tmp_path / "out.fillet"), "--stage", "alignment",
+        ])
+        assert rc == 1
+        pipeline_mock.assert_not_called()
+
+    def test_requires_nodes_when_not_auto_discoverable(self, tmp_path):
+        from fillet.cli import main
+
+        a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+        a_dir.mkdir(); b_dir.mkdir()
+        self._make_single_sample_db(a_dir / "S1.fillet", "S1")
+        self._make_single_sample_db(b_dir / "S2.fillet", "S2")
+        # No pipeline_params table/nodes_path recorded in these minimal DBs,
+        # so auto-discovery via _discover_nodes_path() will find nothing.
+        rc = main([
+            "merge", "-i", str(a_dir / "S1.fillet"), str(b_dir / "S2.fillet"),
+            "-o", str(tmp_path / "out.fillet"), "--stage", "alignment",
+        ])
+        assert rc == 1
+
+
+class TestCliMergeScreeningStage:
+    """`fillet merge --stage screening` exposes the GUI's screening-boundary
+    merge (pool already-preprocessed-but-not-screened query reads, screen+
+    align+classify once) via the CLI, sharing the same underlying discovery/
+    merge logic as --stage alignment."""
+
+    def _make_single_sample_db(self, path: Path, sample_id: str, kraken_db="/db/kraken", blast_db_dir="/db/nt") -> None:
+        from fillet.relic_lca import ReadAssignment
+        from fillet.taxonomy import Taxon, Taxonomy
+        from fillet.viewer_sqlite import write_viewer_sqlite
+        tax = Taxonomy(
+            {"1": Taxon(taxid="1", parent="1", rank="root", name="root")}, root_taxid="1",
+        )
+        a = ReadAssignment(
+            read_id="r1", sample_id=sample_id,
+            assigned_taxid="1", assigned_name="root", assigned_rank="root",
+            posterior=0.5, entropy=0.0, status="assigned", reason="",
+            n_hits_raw=1, n_hits_used=1,
+            best_hit_taxid="1", best_hit_name="root",
+            best_bitscore=10.0, best_pident=90.0, best_qcov=0.5,
+        )
+        write_viewer_sqlite(path, tax, [a], [])
+
+        outdir = path.parent
+        fasta = outdir / f"{sample_id}.dedup.fasta"
+        fasta.write_text(">r1\nACGTACGTAC\n", encoding="utf-8")
+        (outdir / "pipeline_runtime.json").write_text(
+            json.dumps({
+                "config": {
+                    "sample_id": sample_id, "kraken_db": kraken_db,
+                    "blast_db_dir": blast_db_dir, "query": str(fasta),
+                    "outdir": str(outdir),
+                }
+            }),
+            encoding="utf-8",
+        )
+
+    def test_merges_two_single_sample_dbs_at_screening_stage(self, tmp_path, monkeypatch):
+        from fillet.cli import main
+
+        a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+        a_dir.mkdir(); b_dir.mkdir()
+        self._make_single_sample_db(a_dir / "S1.fillet", "S1")
+        self._make_single_sample_db(b_dir / "S2.fillet", "S2")
+
+        pipeline_mock = _fake_stage_merge_pipeline()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        nodes_path = tmp_path / "nodes.dmp"
+        nodes_path.write_text("", encoding="utf-8")
+        (tmp_path / "names.dmp").write_text("", encoding="utf-8")
+
+        out = tmp_path / "merged.fillet"
+        rc = main([
+            "merge", "-i", str(a_dir / "S1.fillet"), str(b_dir / "S2.fillet"),
+            "-o", str(out), "--stage", "screening", "--nodes", str(nodes_path),
+        ])
+        assert rc == 0
+        assert out.exists()
+        pipeline_mock.assert_called_once()
+        kwargs = pipeline_mock.call_args.kwargs
+        assert kwargs.get("from_stage") == "screen"
+        assert kwargs.get("sample_id") == "merged"
+        assert str(kwargs.get("kraken_db")) == "/db/kraken"
+        assert str(kwargs.get("blast_db_dir")) == "/db/nt"
+        merged_fasta_text = Path(kwargs["query"]).read_text(encoding="utf-8")
+        assert "S1:r1" in merged_fasta_text and "S2:r1" in merged_fasta_text
+
+    def test_refuses_multi_sample_input(self, tmp_path):
+        from fillet.cli import main
+        from fillet.relic_lca import ReadAssignment
+        from fillet.taxonomy import Taxon, Taxonomy
+        from fillet.viewer_sqlite import write_viewer_sqlite
+
+        tax = Taxonomy({"1": Taxon(taxid="1", parent="1", rank="root", name="root")}, root_taxid="1")
+        a1 = ReadAssignment(
+            read_id="r1", sample_id="S1", assigned_taxid="1", assigned_name="root",
+            assigned_rank="root", posterior=0.5, entropy=0.0, status="assigned", reason="",
+            n_hits_raw=1, n_hits_used=1, best_hit_taxid="1", best_hit_name="root",
+            best_bitscore=10.0, best_pident=90.0, best_qcov=0.5,
+        )
+        a2 = ReadAssignment(
+            read_id="r2", sample_id="S2", assigned_taxid="1", assigned_name="root",
+            assigned_rank="root", posterior=0.5, entropy=0.0, status="assigned", reason="",
+            n_hits_raw=1, n_hits_used=1, best_hit_taxid="1", best_hit_name="root",
+            best_bitscore=10.0, best_pident=90.0, best_qcov=0.5,
+        )
+        multi = tmp_path / "multi.fillet"
+        write_viewer_sqlite(multi, tax, [a1, a2], [])
+
+        single_dir = tmp_path / "single"
+        single_dir.mkdir()
+        self._make_single_sample_db(single_dir / "S3.fillet", "S3")
+
+        rc = main([
+            "merge", "-i", str(multi), str(single_dir / "S3.fillet"),
+            "-o", str(tmp_path / "out.fillet"), "--stage", "screening",
+        ])
+        assert rc == 1
+
+    def test_requires_kraken_db_when_not_auto_discoverable(self, tmp_path):
+        from fillet.cli import main
+
+        a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+        a_dir.mkdir(); b_dir.mkdir()
+        self._make_single_sample_db(a_dir / "S1.fillet", "S1", kraken_db=None)
+        self._make_single_sample_db(b_dir / "S2.fillet", "S2", kraken_db=None)
+
+        nodes_path = tmp_path / "nodes.dmp"
+        nodes_path.write_text("", encoding="utf-8")
+        (tmp_path / "names.dmp").write_text("", encoding="utf-8")
+
+        rc = main([
+            "merge", "-i", str(a_dir / "S1.fillet"), str(b_dir / "S2.fillet"),
+            "-o", str(tmp_path / "out.fillet"), "--stage", "screening", "--nodes", str(nodes_path),
+        ])
+        assert rc == 1
+
+    def test_requires_nodes_when_not_auto_discoverable(self, tmp_path):
+        from fillet.cli import main
+
+        a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+        a_dir.mkdir(); b_dir.mkdir()
+        self._make_single_sample_db(a_dir / "S1.fillet", "S1")
+        self._make_single_sample_db(b_dir / "S2.fillet", "S2")
+        rc = main([
+            "merge", "-i", str(a_dir / "S1.fillet"), str(b_dir / "S2.fillet"),
+            "-o", str(tmp_path / "out.fillet"), "--stage", "screening",
+        ])
+        assert rc == 1

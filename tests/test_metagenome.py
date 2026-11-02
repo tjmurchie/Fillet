@@ -5405,3 +5405,538 @@ class TestWriteOutputReadme:
         path = write_output_readme(target)
         assert path.exists()
         assert target.is_dir()
+
+
+def _merge_pipeline_mock(extra=None):
+    """Stand-in for run_metagenome_pipeline() that leaves its .fillet where
+    the real pipeline does (<outdir>/Libraries/<sample_id>.fillet) and
+    returns that path, as the real one does."""
+    def _fake(**kwargs):
+        lib = Path(kwargs["outdir"]) / "Libraries"
+        lib.mkdir(parents=True, exist_ok=True)
+        fillet = lib / f"{kwargs['sample_id']}.fillet"
+        fillet.write_text("fake", encoding="utf-8")
+        result = {"sqlite_path": str(fillet), "fillet_path": str(fillet)}
+        result.update(extra or {})
+        return result
+    return MagicMock(side_effect=_fake)
+
+
+class TestMergeSamplesAtAlignmentStage:
+    """merge_samples_at_alignment_stage() pools 2+ already-aligned samples'
+    MAF + preprocessed query FASTA into one combined pseudo-sample and
+    classifies it ONCE via --from-stage classify, skipping re-preprocessing
+    and re-screening entirely -- faster than a FASTQ/screening-stage merge
+    since every source was already independently preprocessed+screened."""
+
+    def _make_source(self, tmp_path, sample_id, last_db_prefix="/db/nt", blast_db_dir=None):
+        from fillet.metagenome import MergeSampleSource
+
+        maf = tmp_path / f"{sample_id}.last.maf"
+        maf.write_text(
+            f"a score=100\ns ref.1 0 10 + 100 ACGTACGTAC\ns r1 0 10 + 10 ACGTACGTAC\n\n",
+            encoding="utf-8",
+        )
+        fasta = tmp_path / f"{sample_id}.dedup.fasta"
+        fasta.write_text(">r1\nACGTACGTAC\n", encoding="utf-8")
+        return MergeSampleSource(
+            sample_id=sample_id, maf_path=str(maf), query_fasta_path=str(fasta),
+            last_db_prefix=last_db_prefix, blast_db_dir=blast_db_dir,
+        )
+
+    def _touch_taxdump(self, tmp_path):
+        """A names.dmp/nodes.dmp pair that just needs to EXIST -- these tests
+        mock out run_metagenome_pipeline(), so nothing ever actually parses
+        the content."""
+        nodes = tmp_path / "taxdump" / "nodes.dmp"
+        nodes.parent.mkdir(parents=True, exist_ok=True)
+        nodes.write_text("", encoding="utf-8")
+        (nodes.parent / "names.dmp").write_text("", encoding="utf-8")
+        return str(nodes)
+
+    def test_requires_at_least_two_sources(self, tmp_path):
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        src = self._make_source(tmp_path, "S1")
+        with pytest.raises(ValueError, match="at least 2"):
+            merge_samples_at_alignment_stage(
+                [src], "merged", tmp_path / "out", nodes_path="n.dmp", verbose=False,
+            )
+
+    def test_refuses_mismatched_reference_databases(self, tmp_path):
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        src1 = self._make_source(tmp_path, "S1", last_db_prefix="/db/nt_v1")
+        src2 = self._make_source(tmp_path, "S2", last_db_prefix="/db/nt_v2")
+        with pytest.raises(ValueError, match="different reference databases"):
+            merge_samples_at_alignment_stage(
+                [src1, src2], "merged", tmp_path / "out", nodes_path="n.dmp", verbose=False,
+            )
+
+    def test_same_reference_database_is_allowed(self, tmp_path, monkeypatch):
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        pipeline_mock = _merge_pipeline_mock({"ok": True})
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        src1 = self._make_source(tmp_path, "S1", last_db_prefix="/db/nt")
+        src2 = self._make_source(tmp_path, "S2", last_db_prefix="/db/nt")
+        result = merge_samples_at_alignment_stage(
+            [src1, src2], "merged", tmp_path / "out", nodes_path=self._touch_taxdump(tmp_path), verbose=False,
+        )
+        assert result["ok"] is True
+        assert result["fillet_path"] == str(tmp_path / "out" / "merged.fillet")
+        assert (tmp_path / "out" / "merged.fillet").exists()
+        pipeline_mock.assert_called_once()
+
+    def test_merges_mafs_and_fastas_with_consistent_read_id_prefixes(self, tmp_path, monkeypatch):
+        """The correctness property this function exists for: the merged MAF
+        and merged FASTA must use the SAME read-ID prefix for each source,
+        so the classify stage's sequence-pool lookup actually finds reads."""
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        out = tmp_path / "out"
+        merge_samples_at_alignment_stage(
+            [src1, src2], "merged", out, nodes_path=self._touch_taxdump(tmp_path), verbose=False,
+        )
+
+        work = out / "merged_merge_work"
+        merged_maf_text = (work / "merged.last.maf").read_text(encoding="utf-8")
+        merged_fasta_text = (work / "merged.dedup.fasta").read_text(encoding="utf-8")
+        assert "S1:r1" in merged_maf_text and "S2:r1" in merged_maf_text
+        assert ">S1:r1\n" in merged_fasta_text and ">S2:r1\n" in merged_fasta_text
+
+    def test_calls_pipeline_with_from_stage_classify_and_merged_paths(self, tmp_path, monkeypatch):
+        """Must skip straight to classification (--from-stage classify) on
+        the merged evidence, not re-run preprocessing/screening/alignment."""
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        out = tmp_path / "out"
+        merge_samples_at_alignment_stage(
+            [src1, src2], "merged", out, nodes_path=self._touch_taxdump(tmp_path), verbose=False,
+        )
+
+        pipeline_mock.assert_called_once()
+        kwargs = pipeline_mock.call_args.kwargs
+        work = out / "merged_merge_work"
+        assert kwargs.get("from_stage") == "classify"
+        assert kwargs.get("sample_id") == "merged"
+        assert str(kwargs.get("outdir")) == str(work)
+        assert str(kwargs.get("maf_path")) == str(work / "merged.last.maf")
+        assert str(kwargs.get("query")) == str(work / "merged.dedup.fasta")
+        assert kwargs.get("last_db_prefix") == "/db/nt"
+
+    def test_falls_back_to_blast_db_dir_when_last_db_prefix_absent(self, tmp_path, monkeypatch):
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        src1 = self._make_source(tmp_path, "S1", last_db_prefix=None, blast_db_dir="/data/nt")
+        src2 = self._make_source(tmp_path, "S2", last_db_prefix=None, blast_db_dir="/data/nt")
+        merge_samples_at_alignment_stage(
+            [src1, src2], "merged", tmp_path / "out", nodes_path=self._touch_taxdump(tmp_path), verbose=False,
+        )
+        pipeline_mock.assert_called_once()
+
+    def test_refuses_mismatched_blast_db_dir_when_last_db_prefix_absent(self, tmp_path):
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        src1 = self._make_source(tmp_path, "S1", last_db_prefix=None, blast_db_dir="/data/nt_v1")
+        src2 = self._make_source(tmp_path, "S2", last_db_prefix=None, blast_db_dir="/data/nt_v2")
+        with pytest.raises(ValueError, match="different reference databases"):
+            merge_samples_at_alignment_stage(
+                [src1, src2], "merged", tmp_path / "out", nodes_path="n.dmp", verbose=False,
+            )
+
+    def test_names_dmp_auto_derived_from_nodes_path_sibling(self, tmp_path, monkeypatch):
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        nodes_path = self._touch_taxdump(tmp_path)
+        expected_names = str(Path(nodes_path).parent / "names.dmp")
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        merge_samples_at_alignment_stage(
+            [src1, src2], "merged", tmp_path / "out", nodes_path=nodes_path, verbose=False,
+        )
+        pipeline_mock.assert_called_once()
+        assert str(pipeline_mock.call_args.kwargs.get("names_path")) == expected_names
+
+    def test_missing_names_dmp_raises_clear_error_not_from_deep_inside_taxonomy(self, tmp_path):
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("", encoding="utf-8")
+        # deliberately no names.dmp written alongside it
+
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        with pytest.raises(ValueError, match="names.dmp"):
+            merge_samples_at_alignment_stage(
+                [src1, src2], "merged", tmp_path / "out", nodes_path=str(nodes), verbose=False,
+            )
+
+    def test_explicit_names_path_overrides_auto_derivation(self, tmp_path, monkeypatch):
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("", encoding="utf-8")
+        # no sibling names.dmp -- only the explicitly-passed one exists
+        explicit_names = tmp_path / "elsewhere" / "names.dmp"
+        explicit_names.parent.mkdir(parents=True, exist_ok=True)
+        explicit_names.write_text("", encoding="utf-8")
+
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        merge_samples_at_alignment_stage(
+            [src1, src2], "merged", tmp_path / "out", nodes_path=str(nodes),
+            names_path=str(explicit_names), verbose=False,
+        )
+        pipeline_mock.assert_called_once()
+
+    def test_lca_overrides_default_to_cli_floor_when_caller_passes_none(self, tmp_path, monkeypatch):
+        """run_sample_align_classify() only applies what's explicitly in
+        lca_overrides (it bypasses argparse's own default-filling entirely),
+        so lca_overrides=None must still behave like a real CLI invocation --
+        which always applies _QUICK_LCA_CLI_DEFAULTS -- not like the bare,
+        unfiltered library defaults."""
+        from fillet.cli import _QUICK_LCA_CLI_DEFAULTS
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        merge_samples_at_alignment_stage(
+            [src1, src2], "merged", tmp_path / "out",
+            nodes_path=self._touch_taxdump(tmp_path), verbose=False,
+        )
+        pipeline_mock.assert_called_once()
+        applied = pipeline_mock.call_args.kwargs.get("lca_overrides")
+        for key, val in _QUICK_LCA_CLI_DEFAULTS.items():
+            assert applied.get(key) == val
+
+    def test_lca_overrides_caller_value_wins_over_cli_floor(self, tmp_path, monkeypatch):
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        merge_samples_at_alignment_stage(
+            [src1, src2], "merged", tmp_path / "out",
+            nodes_path=self._touch_taxdump(tmp_path), verbose=False,
+            lca_overrides={"min_composite_authenticity": 0.0},
+        )
+        pipeline_mock.assert_called_once()
+        applied = pipeline_mock.call_args.kwargs.get("lca_overrides")
+        assert applied.get("min_composite_authenticity") == 0.0
+
+    # -- up-front validation and output placement -------------------------
+
+    def _run(self, tmp_path, monkeypatch, sources, **kw):
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+        kw.setdefault("merged_name", "merged")
+        result = merge_samples_at_alignment_stage(
+            sources, kw.pop("merged_name"), tmp_path / "out",
+            nodes_path=self._touch_taxdump(tmp_path), verbose=False, **kw,
+        )
+        return result, pipeline_mock
+
+    def test_missing_source_maf_is_an_error_naming_it(self, tmp_path, monkeypatch):
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        Path(src2.maf_path).unlink()
+        with pytest.raises(ValueError, match=r"S2: alignment MAF .*S2\.last\.maf"):
+            self._run(tmp_path, monkeypatch, [src1, src2])
+        assert not (tmp_path / "out").exists()
+
+    def test_missing_source_query_fasta_is_an_error(self, tmp_path, monkeypatch):
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        Path(src1.query_fasta_path).unlink()
+        with pytest.raises(ValueError, match="S1: query FASTA"):
+            self._run(tmp_path, monkeypatch, [src1, src2])
+
+    def test_duplicate_sample_ids_are_an_error_naming_them(self, tmp_path, monkeypatch):
+        src1 = self._make_source(tmp_path, "S1")
+        (tmp_path / "other").mkdir()
+        src2 = self._make_source(tmp_path / "other", "S1")
+        src3 = self._make_source(tmp_path, "S2")
+        with pytest.raises(ValueError, match="more than once: S1"):
+            self._run(tmp_path, monkeypatch, [src1, src2, src3])
+
+    def test_merged_name_equal_to_a_source_sample_is_an_error(self, tmp_path, monkeypatch):
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        with pytest.raises(ValueError, match="same as one of the source samples"):
+            self._run(tmp_path, monkeypatch, [src1, src2], merged_name="S2")
+
+    def test_output_path_equal_to_a_source_fillet_is_refused(self, tmp_path, monkeypatch):
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        source_db = tmp_path / "S1.fillet"
+        source_db.write_text("source", encoding="utf-8")
+        src1.fillet_path = str(source_db)
+        with pytest.raises(ValueError, match="one of the merge's own source files"):
+            self._run(tmp_path, monkeypatch, [src1, src2], output_path=source_db, overwrite=True)
+        assert source_db.read_text(encoding="utf-8") == "source"
+
+    def test_existing_output_needs_overwrite(self, tmp_path, monkeypatch):
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        target = tmp_path / "out" / "merged.fillet"
+        target.parent.mkdir(parents=True)
+        target.write_text("old", encoding="utf-8")
+        with pytest.raises(ValueError, match="already exists"):
+            self._run(tmp_path, monkeypatch, [src1, src2])
+        assert target.read_text(encoding="utf-8") == "old"
+        result, _ = self._run(tmp_path, monkeypatch, [src1, src2], overwrite=True)
+        assert result["fillet_path"] == str(target)
+        assert target.read_text(encoding="utf-8") == "fake"
+
+    def test_output_path_that_is_a_directory_is_refused(self, tmp_path, monkeypatch):
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        target = tmp_path / "a_dir"
+        target.mkdir()
+        with pytest.raises(ValueError, match="is a directory"):
+            self._run(tmp_path, monkeypatch, [src1, src2], output_path=target, overwrite=True)
+        assert list(target.iterdir()) == []
+
+    def test_explicit_output_path_receives_the_database(self, tmp_path, monkeypatch):
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        target = tmp_path / "elsewhere" / "pooled.fillet"
+        result, _ = self._run(tmp_path, monkeypatch, [src1, src2], output_path=target)
+        assert result["fillet_path"] == str(target)
+        assert target.exists()
+        assert result["merge_work_dir"] == str(target.parent / "merged_merge_work")
+
+    def test_a_second_merge_never_reuses_the_first_working_folder(self, tmp_path, monkeypatch):
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        first, _ = self._run(tmp_path, monkeypatch, [src1, src2])
+        second, mock2 = self._run(tmp_path, monkeypatch, [src1, src2], overwrite=True)
+        assert first["merge_work_dir"] != second["merge_work_dir"]
+        assert str(mock2.call_args.kwargs["outdir"]) == second["merge_work_dir"]
+
+    def test_pipeline_without_a_fillet_is_an_error(self, tmp_path, monkeypatch):
+        from fillet.metagenome import merge_samples_at_alignment_stage
+
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", MagicMock(return_value={}))
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        with pytest.raises(RuntimeError, match="without producing a .fillet"):
+            merge_samples_at_alignment_stage(
+                [src1, src2], "merged", tmp_path / "out",
+                nodes_path=self._touch_taxdump(tmp_path), verbose=False,
+            )
+
+
+class TestMergeSamplesAtScreeningStage:
+    """merge_samples_at_screening_stage() pools 2+ samples' already-
+    preprocessed (but not yet screened) query FASTAs into one combined
+    pseudo-sample and screens+aligns+classifies it ONCE via --from-stage
+    screen -- skips redoing the expensive, inherently per-FASTQ-library
+    preprocessing step, unlike merge_samples_at_alignment_stage() this
+    doesn't require sources to share a prior reference database since
+    screening/alignment happen fresh against whatever DB the caller gives."""
+
+    def _make_source(self, tmp_path, sample_id):
+        from fillet.metagenome import ScreeningMergeSampleSource
+
+        fasta = tmp_path / f"{sample_id}.dedup.fasta"
+        fasta.write_text(">r1\nACGTACGTAC\n", encoding="utf-8")
+        return ScreeningMergeSampleSource(sample_id=sample_id, query_fasta_path=str(fasta))
+
+    def _touch_taxdump(self, tmp_path):
+        nodes = tmp_path / "taxdump" / "nodes.dmp"
+        nodes.parent.mkdir(parents=True, exist_ok=True)
+        nodes.write_text("", encoding="utf-8")
+        (nodes.parent / "names.dmp").write_text("", encoding="utf-8")
+        return str(nodes)
+
+    def test_requires_at_least_two_sources(self, tmp_path):
+        from fillet.metagenome import merge_samples_at_screening_stage
+
+        src = self._make_source(tmp_path, "S1")
+        with pytest.raises(ValueError, match="at least 2"):
+            merge_samples_at_screening_stage(
+                [src], "merged", tmp_path / "out", nodes_path="n.dmp",
+                kraken_db="/db/kraken", blast_db_dir="/db/nt", verbose=False,
+            )
+
+    def test_names_dmp_auto_derived_from_nodes_path_sibling(self, tmp_path, monkeypatch):
+        from fillet.metagenome import merge_samples_at_screening_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        nodes_path = self._touch_taxdump(tmp_path)
+        expected_names = str(Path(nodes_path).parent / "names.dmp")
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        merge_samples_at_screening_stage(
+            [src1, src2], "merged", tmp_path / "out", nodes_path=nodes_path,
+            kraken_db="/db/kraken", blast_db_dir="/db/nt", verbose=False,
+        )
+        pipeline_mock.assert_called_once()
+        assert str(pipeline_mock.call_args.kwargs.get("names_path")) == expected_names
+
+    def test_missing_names_dmp_raises_clear_error(self, tmp_path):
+        from fillet.metagenome import merge_samples_at_screening_stage
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("", encoding="utf-8")
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        with pytest.raises(ValueError, match="names.dmp"):
+            merge_samples_at_screening_stage(
+                [src1, src2], "merged", tmp_path / "out", nodes_path=str(nodes),
+                kraken_db="/db/kraken", blast_db_dir="/db/nt", verbose=False,
+            )
+
+    def test_merges_fastas_with_consistent_read_id_prefixes(self, tmp_path, monkeypatch):
+        from fillet.metagenome import merge_samples_at_screening_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        out = tmp_path / "out"
+        merge_samples_at_screening_stage(
+            [src1, src2], "merged", out, nodes_path=self._touch_taxdump(tmp_path),
+            kraken_db="/db/kraken", blast_db_dir="/db/nt", verbose=False,
+        )
+        merged_fasta_text = (out / "merged_merge_work" / "merged.dedup.fasta").read_text(encoding="utf-8")
+        assert ">S1:r1\n" in merged_fasta_text and ">S2:r1\n" in merged_fasta_text
+
+    def test_calls_pipeline_with_from_stage_screen_and_no_prior_last_db_requirement(self, tmp_path, monkeypatch):
+        """Must resume AFTER preprocessing (--from-stage screen) on the
+        merged query, with last_db_prefix left None so the pipeline builds a
+        fresh one -- unlike alignment-stage merge, there is no existing MAF/
+        LAST DB to reuse since screening hasn't happened yet."""
+        from fillet.metagenome import merge_samples_at_screening_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        out = tmp_path / "out"
+        merge_samples_at_screening_stage(
+            [src1, src2], "merged", out, nodes_path=self._touch_taxdump(tmp_path),
+            kraken_db="/db/kraken", blast_db_dir="/db/nt", verbose=False,
+        )
+        pipeline_mock.assert_called_once()
+        kwargs = pipeline_mock.call_args.kwargs
+        assert kwargs.get("from_stage") == "screen"
+        assert kwargs.get("sample_id") == "merged"
+        assert kwargs.get("last_db_prefix") is None
+        assert str(kwargs.get("outdir")) == str(out / "merged_merge_work")
+        assert str(kwargs.get("query")) == str(out / "merged_merge_work" / "merged.dedup.fasta")
+        assert str(kwargs.get("kraken_db")) == "/db/kraken"
+        assert str(kwargs.get("blast_db_dir")) == "/db/nt"
+        # A subset LAST DB left by an earlier merge must never be reused.
+        assert kwargs.get("skip_build_if_exists") is False
+
+    def test_missing_source_fasta_and_duplicate_ids_are_errors(self, tmp_path, monkeypatch):
+        from fillet.metagenome import merge_samples_at_screening_stage
+
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", _merge_pipeline_mock())
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        kw = dict(nodes_path=self._touch_taxdump(tmp_path), kraken_db="/db/kraken",
+                  blast_db_dir="/db/nt", verbose=False)
+        with pytest.raises(ValueError, match="more than once: S1"):
+            merge_samples_at_screening_stage([src1, src1, src2], "merged", tmp_path / "out", **kw)
+        Path(src2.query_fasta_path).unlink()
+        with pytest.raises(ValueError, match="S2: query FASTA"):
+            merge_samples_at_screening_stage([src1, src2], "merged", tmp_path / "out", **kw)
+
+    def test_database_lands_at_output_path(self, tmp_path, monkeypatch):
+        from fillet.metagenome import merge_samples_at_screening_stage
+
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", _merge_pipeline_mock())
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        target = tmp_path / "res" / "pooled.fillet"
+        result = merge_samples_at_screening_stage(
+            [src1, src2], "merged", tmp_path / "out", nodes_path=self._touch_taxdump(tmp_path),
+            kraken_db="/db/kraken", blast_db_dir="/db/nt", verbose=False, output_path=target,
+        )
+        assert result["fillet_path"] == str(target)
+        assert target.exists()
+
+    def test_lca_overrides_default_to_cli_floor_when_caller_passes_none(self, tmp_path, monkeypatch):
+        from fillet.cli import _QUICK_LCA_CLI_DEFAULTS
+        from fillet.metagenome import merge_samples_at_screening_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        merge_samples_at_screening_stage(
+            [src1, src2], "merged", tmp_path / "out", nodes_path=self._touch_taxdump(tmp_path),
+            kraken_db="/db/kraken", blast_db_dir="/db/nt", verbose=False,
+        )
+        pipeline_mock.assert_called_once()
+        applied = pipeline_mock.call_args.kwargs.get("lca_overrides")
+        for key, val in _QUICK_LCA_CLI_DEFAULTS.items():
+            assert applied.get(key) == val
+
+    def test_lca_overrides_caller_value_wins_over_cli_floor(self, tmp_path, monkeypatch):
+        from fillet.metagenome import merge_samples_at_screening_stage
+
+        pipeline_mock = _merge_pipeline_mock()
+        monkeypatch.setattr("fillet.metagenome.run_metagenome_pipeline", pipeline_mock)
+
+        src1 = self._make_source(tmp_path, "S1")
+        src2 = self._make_source(tmp_path, "S2")
+        merge_samples_at_screening_stage(
+            [src1, src2], "merged", tmp_path / "out", nodes_path=self._touch_taxdump(tmp_path),
+            kraken_db="/db/kraken", blast_db_dir="/db/nt", verbose=False,
+            lca_overrides={"min_composite_authenticity": 0.0},
+        )
+        pipeline_mock.assert_called_once()
+        applied = pipeline_mock.call_args.kwargs.get("lca_overrides")
+        assert applied.get("min_composite_authenticity") == 0.0
+
+    def test_to_screening_merge_source_requires_query(self):
+        from fillet.metagenome import _SampleInfo
+
+        info = _SampleInfo(db_path="unused", sample_id="s1")
+        with pytest.raises(ValueError, match="no preprocessed query FASTA"):
+            info.to_screening_merge_source()
+
+    def test_to_screening_merge_source_happy_path(self):
+        from fillet.metagenome import _SampleInfo
+
+        info = _SampleInfo(db_path="unused", sample_id="s1", query="/data/s1.dedup.fasta")
+        src = info.to_screening_merge_source()
+        assert src.sample_id == "s1"
+        assert src.query_fasta_path == "/data/s1.dedup.fasta"

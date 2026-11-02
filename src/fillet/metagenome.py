@@ -34,13 +34,14 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
-from .align import count_fasta_records, run_chunked_alignment
+from .align import count_fasta_records, run_chunked_alignment, merge_mafs, merge_query_fastas
 from .builddb import expand_taxids, filter_seeds_by_rank, extract_sequences_tier_sorted, build_last_db
 from .progress import PipelineDisplay, BatchSamplesDisplay, hms
 from .batch_display import LiveBatchDisplay
@@ -2491,6 +2492,529 @@ def run_sample_align_classify(
         skip_dedup=sample.get("skip_dedup") or False,
         **kwargs,
     )
+
+
+@dataclass
+class _SampleInfo:
+    """A sample's auto-discovered pipeline provenance, keyed off its .fillet
+    SQLite path. Shared between the CLI (multi-sample merge) and the GUI
+    merge dialog, which used to define this independently -- moved here so
+    both call the SAME discovery logic instead of risking drift between two
+    copies."""
+    db_path: str
+    sample_id: str
+    blast_db_dir: Optional[str] = None
+    last_db_prefix: Optional[str] = None
+    fastq_r1: Optional[str] = None
+    fastq_r2: Optional[str] = None
+    bam: Optional[str] = None
+    query: Optional[str] = None
+    kraken_db: Optional[str] = None
+    outdir: Optional[str] = None
+    maf_path: Optional[str] = None
+    config_found: bool = False      # pipeline_runtime.json exists
+    maf_exists: bool = False        # MAF file exists on disk
+
+    def to_merge_source(self) -> "MergeSampleSource":
+        """Adapt to the narrower shape merge_samples_at_alignment_stage()
+        actually needs. Raises ValueError if maf_path/query were never
+        discovered (e.g. no pipeline_runtime.json found at all) -- those are
+        hard requirements for an alignment-stage merge, unlike every other
+        field here, which is best-effort."""
+        if not self.maf_path:
+            raise ValueError(f"{self.sample_id}: no MAF path discovered (maf_exists={self.maf_exists})")
+        if not self.query:
+            raise ValueError(
+                f"{self.sample_id}: no preprocessed query FASTA discovered in pipeline_runtime.json "
+                f"-- required alongside the MAF for an alignment-stage merge."
+            )
+        return MergeSampleSource(
+            sample_id=self.sample_id, maf_path=self.maf_path, query_fasta_path=self.query,
+            last_db_prefix=self.last_db_prefix, blast_db_dir=self.blast_db_dir,
+            fillet_path=self.db_path,
+        )
+
+    def to_screening_merge_source(self) -> "ScreeningMergeSampleSource":
+        """Adapt to the narrower shape merge_samples_at_screening_stage()
+        actually needs. Raises ValueError if query (the preprocessed FASTA)
+        was never discovered -- unlike an alignment-stage merge, no MAF is
+        required here since screening/alignment are re-run fresh on the
+        merged pool."""
+        if not self.query:
+            raise ValueError(
+                f"{self.sample_id}: no preprocessed query FASTA discovered in pipeline_runtime.json "
+                f"-- required for a screening-stage merge."
+            )
+        return ScreeningMergeSampleSource(
+            sample_id=self.sample_id, query_fasta_path=self.query, fillet_path=self.db_path,
+        )
+
+
+def _detect_sample_info(db_path: str, sample_id: str) -> _SampleInfo:
+    """Scan for pipeline_runtime.json near the SQLite to extract run config."""
+    info = _SampleInfo(db_path=db_path, sample_id=sample_id)
+    sqlite_dir = Path(db_path).parent
+
+    # pipeline_runtime.json lives in the run outdir; .fillet is in Libraries/{sample_id}.fillet
+    candidates = [
+        sqlite_dir / "pipeline_runtime.json",
+        sqlite_dir.parent / "pipeline_runtime.json",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            try:
+                runtime = json.loads(candidate.read_text(encoding="utf-8"))
+                cfg = runtime.get("config") or {}
+                if cfg.get("sample_id") == sample_id or not cfg.get("sample_id"):
+                    info.blast_db_dir   = cfg.get("blast_db_dir")
+                    info.last_db_prefix = cfg.get("last_db_prefix")
+                    info.fastq_r1       = cfg.get("fastq_r1")
+                    info.fastq_r2       = cfg.get("fastq_r2")
+                    info.bam            = cfg.get("bam")
+                    info.query          = cfg.get("query")
+                    info.kraken_db      = cfg.get("kraken_db")
+                    info.outdir         = cfg.get("outdir") or str(sqlite_dir)
+                    info.maf_path       = cfg.get("maf_path") or str(
+                        Path(info.outdir) / f"{sample_id}.last.maf"
+                    )
+                    info.config_found   = True
+                    break
+            except Exception:
+                pass
+
+    if not info.config_found:
+        # Guess outdir + MAF from SQLite location and sample_id
+        info.outdir   = str(sqlite_dir)
+        info.maf_path = str(sqlite_dir / f"{sample_id}.last.maf")
+
+    if info.maf_path:
+        info.maf_exists = Path(info.maf_path).exists()
+
+    return info
+
+
+def _read_nodes_path_from_pipeline_params(db_path: str) -> Optional[str]:
+    """Read the nodes.dmp path a sample's pipeline run used, if recorded.
+
+    ``write_pipeline_params()`` (this module) stores this under
+    stage="classify", param_key="nodes_path" in the .fillet SQLite's own
+    ``pipeline_params`` table -- a different (and more complete) source than
+    the pipeline_runtime.json "config" snapshot read by ``_detect_sample_info``
+    above, which does not include nodes_path at all.
+    """
+    try:
+        con = sqlite3.connect(db_path)
+        try:
+            row = con.execute(
+                "SELECT param_value FROM pipeline_params WHERE stage = ? AND param_key = ?",
+                ("classify", "nodes_path"),
+            ).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    if not row:
+        return None
+    value = str(row[0] or "").strip()
+    return value or None
+
+
+def _discover_nodes_path(infos: List[_SampleInfo]) -> str:
+    """Best-effort auto-discovery of the NCBI nodes.dmp path used by the
+    original pipeline run(s), so an alignment-stage merge doesn't force a
+    manual file picker when the provenance is already on disk.
+
+    Checks each selected sample's own ``pipeline_params`` table in turn and
+    returns the first recorded nodes_path that still exists on disk. Returns
+    "" (never raises) if none is found -- callers should fall back to a
+    manual file picker / explicit --nodes in that case.
+    """
+    for info in infos:
+        candidate = _read_nodes_path_from_pipeline_params(info.db_path)
+        if candidate and Path(candidate).exists():
+            return candidate
+    return ""
+
+
+@dataclass
+class MergeSampleSource:
+    """One source sample for merge_samples_at_alignment_stage()."""
+    sample_id: str
+    maf_path: str | Path
+    query_fasta_path: str | Path
+    last_db_prefix: Optional[str] = None
+    blast_db_dir: Optional[str] = None
+    # The source's own .fillet, when known -- only used to refuse an output
+    # path that would overwrite it.
+    fillet_path: Optional[str | Path] = None
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    """True if *a* and *b* name the same file. samefile() also catches
+    hardlinks and symlinks; resolve() equality covers paths not created yet."""
+    try:
+        if a.exists() and b.exists():
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    return a.resolve() == b.resolve()
+
+
+def _prepare_stage_merge(
+    sample_ids: List[str],
+    source_files: List[tuple],
+    protected_files: List[str | Path],
+    merged_name: str,
+    outdir: str | Path,
+    output_path: Optional[str | Path],
+    overwrite: bool,
+) -> tuple:
+    """Validate a stage merge before any work starts and pick where it runs.
+
+    *source_files* is a list of (sample_id, description, path) that must all
+    exist; *protected_files* are source files the output must never replace.
+
+    Returns (work_dir, final_path). The pipeline writes a whole run layout
+    (Libraries/, RunData/, Analyses/, pipeline_runtime.json, batch-root
+    exports) into its outdir and reuses any same-named .fillet it finds
+    there, so it must never run in a directory that holds a source run or an
+    earlier merge -- it gets a brand-new working folder next to the output,
+    and only the finished .fillet is moved to *final_path*.
+    """
+    if not merged_name or merged_name in (".", "..") or "/" in merged_name or os.sep in merged_name:
+        raise ValueError(f"Invalid merged sample name {merged_name!r}: must be a plain name, not a path.")
+
+    seen: Set[str] = set()
+    dupes: List[str] = []
+    for sid in sample_ids:
+        if sid in seen and sid not in dupes:
+            dupes.append(sid)
+        seen.add(sid)
+    if dupes:
+        raise ValueError(
+            "Each merge input must be a different sample, but these sample IDs appear more "
+            f"than once: {', '.join(dupes)}. Merging a sample with itself would count its "
+            "evidence twice."
+        )
+    if merged_name in seen:
+        raise ValueError(
+            f"The merged sample name {merged_name!r} is the same as one of the source "
+            "samples; choose a different name so the merged result cannot be confused "
+            "with, or written over, that source's files."
+        )
+
+    missing = [f"{sid}: {desc} {p}" for sid, desc, p in source_files if not p or not Path(p).exists()]
+    if missing:
+        raise ValueError(
+            "Cannot merge: these source files do not exist (a merge without them would "
+            "silently leave those samples' reads out):\n  " + "\n  ".join(missing)
+        )
+
+    outdir = Path(outdir)
+    final_path = Path(output_path) if output_path is not None else outdir / f"{merged_name}{FILLET_EXT}"
+    for src in protected_files:
+        if src and _same_file(final_path, Path(src)):
+            raise ValueError(
+                f"The output path {final_path} is one of the merge's own source files ({src}); "
+                "writing there would destroy it. Choose a different output path."
+            )
+    if final_path.is_dir():
+        raise ValueError(
+            f"The output path {final_path} is a directory; give a file path for the "
+            f"merged .fillet (e.g. {final_path / (merged_name + FILLET_EXT)})."
+        )
+    if final_path.exists() and not overwrite:
+        raise ValueError(f"The output path {final_path} already exists.")
+
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    work_dir = final_path.parent / f"{merged_name}_merge_work"
+    n = 2
+    while work_dir.exists():
+        work_dir = final_path.parent / f"{merged_name}_merge_work_{n}"
+        n += 1
+    work_dir.mkdir(parents=True)
+    return work_dir, final_path
+
+
+def _finish_stage_merge(result: Optional[Dict[str, Any]], final_path: Path, work_dir: Path) -> Dict[str, Any]:
+    """Move the pipeline's .fillet from the working folder to *final_path*
+    and make the returned paths point at where the file really is."""
+    result = dict(result or {})
+    produced = result.get("fillet_path") or result.get("sqlite_path")
+    if not produced or not Path(produced).exists():
+        raise RuntimeError(
+            f"The merge pipeline finished without producing a .fillet database "
+            f"(working folder: {work_dir})."
+        )
+    produced = Path(produced)
+    if not _same_file(produced, final_path):
+        shutil.move(str(produced), str(final_path))
+    result["sqlite_path"] = str(final_path)
+    result["fillet_path"] = str(final_path)
+    result["merge_work_dir"] = str(work_dir)
+    return result
+
+
+def merge_samples_at_alignment_stage(
+    sources: List[MergeSampleSource],
+    merged_name: str,
+    outdir: str | Path,
+    nodes_path: str | Path,
+    names_path: Optional[str] = None,
+    threads: int = 16,
+    last_threads: Optional[int] = None,
+    verbose: bool = True,
+    lca_overrides: Optional[Dict[str, Any]] = None,
+    stage_callback: Optional[Callable] = None,
+    output_path: Optional[str | Path] = None,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """Pool 2+ samples' already-finished alignment output into one new
+    combined pseudo-sample and classify it ONCE.
+
+    Each source sample must already have been independently preprocessed
+    and screened (it has its own finished `.last.maf` + preprocessed query
+    FASTA on disk) -- this does NOT re-run preprocessing or screening, which
+    is exactly what makes it faster than a FASTQ/screening-stage merge: the
+    only new work is merging the already-produced evidence and classifying
+    it once. All sources must have been aligned against the SAME reference
+    database (same `last_db_prefix`/`blast_db_dir`), or the merged MAF's
+    accession/taxid mappings would be scientifically meaningless -- this is
+    checked and raises ValueError rather than silently producing garbage.
+
+    Read IDs are namespaced "<sample_id>:<original_id>" in both the merged
+    MAF (align.merge_mafs) and the merged query FASTA
+    (align.merge_query_fastas) using the SAME explicit sample_ids list, so
+    the classify stage's own sequence-pool lookup resolves correctly and two
+    sources sharing a bare read ID (routine for coordinate-derived
+    simulated-read IDs) cannot collide or silently fuse into one record.
+
+    This calls the real run_sample_align_classify()/run_metagenome_pipeline()
+    machinery via --from-stage classify (skipping straight to classification
+    on the merged evidence), so it gets full UniWeight/barcode-downweight/
+    blank-control/flank-recovery wiring and the real LCA config application
+    for free -- the same correctness guarantee any other `fillet metagenome`
+    invocation has, rather than a parallel, independently-maintained
+    reimplementation of that wiring.
+
+    The merged database is written to *output_path* (default
+    ``<outdir>/<merged_name>.fillet``); an existing file there is only
+    replaced when *overwrite* is true. The pipeline itself runs in a new
+    ``<merged_name>_merge_work`` folder beside that output (holding the
+    merged MAF/FASTA, logs and per-run exports), so no source run's files or
+    pipeline_runtime.json are ever touched. Raises ValueError, before any
+    work starts, for duplicate source sample IDs, a merged name equal to a
+    source sample, a missing source MAF/FASTA, or an output path that is a
+    source file.
+
+    Returns the result dict run_sample_align_classify() returns, with
+    ``fillet_path``/``sqlite_path`` pointing at the final output and
+    ``merge_work_dir`` at the working folder. Raises RuntimeError if the
+    pipeline produced no .fillet.
+    """
+    if len(sources) < 2:
+        raise ValueError(
+            f"merge_samples_at_alignment_stage requires at least 2 source samples, got {len(sources)}"
+        )
+
+    last_db_prefixes = {str(s.last_db_prefix) for s in sources if s.last_db_prefix}
+    if len(last_db_prefixes) > 1:
+        raise ValueError(
+            "Cannot merge samples aligned against different reference databases "
+            f"(different --last-db-prefix): {sorted(last_db_prefixes)}"
+        )
+    blast_db_dirs = {str(s.blast_db_dir) for s in sources if s.blast_db_dir}
+    if not last_db_prefixes and len(blast_db_dirs) > 1:
+        raise ValueError(
+            "Cannot merge samples built against different reference databases "
+            f"(different --blast-db-dir): {sorted(blast_db_dirs)}"
+        )
+
+    # names.dmp has no auto-discovery inside Taxonomy.from_paths() (it raises
+    # if names is falsy even when nodes is given) -- derive the NCBI-taxdump
+    # sibling convention here so callers don't have to pass --names separately
+    # when it lives right next to nodes.dmp, which it always does in a real
+    # taxdump download.
+    if not names_path:
+        names_path = Path(nodes_path).parent / "names.dmp"
+    if not Path(names_path).exists():
+        raise ValueError(
+            f"names.dmp not found at {names_path} (expected alongside nodes.dmp -- "
+            "an NCBI taxdump always ships both files together). Pass names_path "
+            "explicitly if it lives elsewhere."
+        )
+
+    # lca_overrides=None must still behave like a real CLI invocation (which
+    # always applies _QUICK_LCA_CLI_DEFAULTS via apply_config_overrides), not
+    # like the bare, unfiltered library defaults -- run_sample_align_classify()
+    # only applies whatever is explicitly in lca_overrides, since it bypasses
+    # argparse's own default-filling entirely. Caller-supplied overrides win.
+    from .cli import _QUICK_LCA_CLI_DEFAULTS
+    _effective_lca_overrides = dict(_QUICK_LCA_CLI_DEFAULTS)
+    _effective_lca_overrides.update(lca_overrides or {})
+
+    sample_ids = [s.sample_id for s in sources]
+    work_dir, final_path = _prepare_stage_merge(
+        sample_ids,
+        [(s.sample_id, "alignment MAF", s.maf_path) for s in sources]
+        + [(s.sample_id, "query FASTA", s.query_fasta_path) for s in sources],
+        [p for s in sources for p in (s.maf_path, s.query_fasta_path, s.fillet_path)],
+        merged_name, outdir, output_path, overwrite,
+    )
+
+    if stage_callback:
+        stage_callback(f"merging {len(sources)} samples' MAF + query FASTA")
+    merged_maf = work_dir / f"{merged_name}.last.maf"
+    merged_fasta = work_dir / f"{merged_name}.dedup.fasta"
+    merge_mafs(
+        [s.maf_path for s in sources], merged_maf, sample_ids=sample_ids, verbose=verbose,
+    )
+    merge_query_fastas(
+        [s.query_fasta_path for s in sources], merged_fasta, sample_ids=sample_ids, verbose=verbose,
+    )
+
+    cfg = AlignClassifyConfig(
+        nodes_path=nodes_path,
+        names_path=names_path,
+        blast_db_dir=next((s.blast_db_dir for s in sources if s.blast_db_dir), None),
+    )
+    result = run_sample_align_classify(
+        sample={"sample_id": merged_name},
+        cfg=cfg,
+        query=merged_fasta,
+        sample_id=merged_name,
+        outdir=work_dir,
+        last_db_prefix=next(iter(last_db_prefixes), None),
+        threads=threads,
+        last_threads=last_threads,
+        verbose=verbose,
+        from_stage="classify",
+        maf_path=merged_maf,
+        lca_overrides=_effective_lca_overrides,
+        stage_callback=stage_callback,
+    )
+    return _finish_stage_merge(result, final_path, work_dir)
+
+
+@dataclass
+class ScreeningMergeSampleSource:
+    """One source sample for merge_samples_at_screening_stage()."""
+    sample_id: str
+    query_fasta_path: str | Path
+    # See MergeSampleSource.fillet_path.
+    fillet_path: Optional[str | Path] = None
+
+
+def merge_samples_at_screening_stage(
+    sources: List[ScreeningMergeSampleSource],
+    merged_name: str,
+    outdir: str | Path,
+    nodes_path: str | Path,
+    kraken_db: str | Path,
+    blast_db_dir: str | Path,
+    names_path: Optional[str] = None,
+    screener: str = "auto",
+    threads: int = 16,
+    last_threads: Optional[int] = None,
+    verbose: bool = True,
+    lca_overrides: Optional[Dict[str, Any]] = None,
+    stage_callback: Optional[Callable] = None,
+    output_path: Optional[str | Path] = None,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """Pool 2+ samples' already-preprocessed (but not yet screened) query
+    reads into one new combined pseudo-sample, then screen+align+classify
+    the pool ONCE via --from-stage screen.
+
+    Each source sample must already have been independently preprocessed
+    (adapter-trimmed/merged/deduplicated) -- this does NOT re-run
+    preprocessing, which is the expensive, inherently per-FASTQ-library step
+    this merge boundary is designed to skip redoing. Unlike
+    merge_samples_at_alignment_stage() (which pools already-produced
+    alignment evidence and is only meaningful when every source was aligned
+    against the SAME reference database), merging here happens BEFORE any
+    screening or alignment -- the merged pool is screened and aligned fresh
+    against whichever reference database the caller specifies (kraken_db/
+    blast_db_dir), so there is no cross-source reference-DB compatibility
+    check to make; last_db_prefix is always left to build fresh inside the
+    merge's own new working folder, the same as any other new `fillet
+    metagenome` run, so a subset LAST DB from an earlier merge is never reused.
+
+    Read IDs are namespaced "<sample_id>:<original_id>" in the merged query
+    FASTA (align.merge_query_fastas), matching merge_samples_at_alignment_
+    stage()'s own convention, so two sources sharing a bare read ID cannot
+    collide.
+
+    This calls the real run_sample_align_classify()/run_metagenome_pipeline()
+    machinery via --from-stage screen, so it gets full screening/alignment/
+    UniWeight/barcode-downweight/blank-control/flank-recovery wiring and the
+    real LCA config application for free -- the same correctness guarantee
+    any other `fillet metagenome` invocation has, rather than a parallel,
+    independently-maintained reimplementation of that wiring.
+
+    Output location, working folder, up-front validation and the returned
+    dict follow merge_samples_at_alignment_stage() exactly (minus the MAF).
+    """
+    if len(sources) < 2:
+        raise ValueError(
+            f"merge_samples_at_screening_stage requires at least 2 source samples, got {len(sources)}"
+        )
+
+    # names.dmp has no auto-discovery inside Taxonomy.from_paths() -- see the
+    # matching comment in merge_samples_at_alignment_stage().
+    if not names_path:
+        names_path = Path(nodes_path).parent / "names.dmp"
+    if not Path(names_path).exists():
+        raise ValueError(
+            f"names.dmp not found at {names_path} (expected alongside nodes.dmp -- "
+            "an NCBI taxdump always ships both files together). Pass names_path "
+            "explicitly if it lives elsewhere."
+        )
+
+    # lca_overrides=None must still behave like a real CLI invocation -- see
+    # the matching comment in merge_samples_at_alignment_stage().
+    from .cli import _QUICK_LCA_CLI_DEFAULTS
+    _effective_lca_overrides = dict(_QUICK_LCA_CLI_DEFAULTS)
+    _effective_lca_overrides.update(lca_overrides or {})
+
+    sample_ids = [s.sample_id for s in sources]
+    work_dir, final_path = _prepare_stage_merge(
+        sample_ids,
+        [(s.sample_id, "query FASTA", s.query_fasta_path) for s in sources],
+        [p for s in sources for p in (s.query_fasta_path, s.fillet_path)],
+        merged_name, outdir, output_path, overwrite,
+    )
+
+    if stage_callback:
+        stage_callback(f"merging {len(sources)} samples' preprocessed reads")
+    merged_fasta = work_dir / f"{merged_name}.dedup.fasta"
+    merge_query_fastas(
+        [s.query_fasta_path for s in sources], merged_fasta, sample_ids=sample_ids, verbose=verbose,
+    )
+
+    cfg = AlignClassifyConfig(
+        nodes_path=nodes_path,
+        names_path=names_path,
+        blast_db_dir=blast_db_dir,
+        kraken_db=kraken_db,
+        screener=screener,
+    )
+    result = run_sample_align_classify(
+        sample={"sample_id": merged_name},
+        cfg=cfg,
+        query=merged_fasta,
+        sample_id=merged_name,
+        outdir=work_dir,
+        last_db_prefix=None,
+        threads=threads,
+        last_threads=last_threads,
+        verbose=verbose,
+        from_stage="screen",
+        skip_build_if_exists=False,
+        lca_overrides=_effective_lca_overrides,
+        stage_callback=stage_callback,
+    )
+    return _finish_stage_merge(result, final_path, work_dir)
 
 
 def run_batch_metagenome_pipeline(

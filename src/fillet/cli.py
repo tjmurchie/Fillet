@@ -363,6 +363,39 @@ def apply_mode_profile(cfg: Dict, mode: Optional[str]) -> Dict:
     return cfg
 
 
+def _cli_default_classifier_config() -> Dict:
+    """Build a RelicLCAClassifier config matching a plain (no-flags) CLI run.
+
+    Every real ``fillet classify``/``metagenome``/``batch`` invocation builds
+    its config via ``load_config()`` (default_config.toml) then layers
+    ``apply_mode_profile()`` and ``apply_config_overrides()`` on top -- the
+    latter is what applies the CLI-only ``min_composite_authenticity=0.20``
+    default (relic_lca.py's own library default remains 0.0/no-filtering, and
+    default_config.toml itself has no min_composite_authenticity key at all).
+    Callers that build a RelicLCAClassifier outside a real CLI invocation
+    (e.g. the GUI merge dialog, or the multi-sample merge functions) need
+    this exact config, not an empty ``{}``/the bare library defaults, or
+    their output silently uses unfiltered defaults that don't match what a
+    real CLI run on the same data would have used. Reusing the real CLI
+    functions here (rather than hand-duplicating the defaults) keeps this in
+    sync if those defaults ever change.
+    """
+    import argparse as _argparse
+
+    from .config import load_config
+
+    args = _argparse.Namespace()
+    for _flag, _section, key, _caster in QUICK_LCA_FLAGS:
+        setattr(args, key, _QUICK_LCA_CLI_DEFAULTS.get(key, None))
+    args.cross_clade_graduated_off = False
+    args.suppress_unclassified_nodes = False
+
+    cfg = load_config(None)
+    cfg = apply_mode_profile(cfg, "auto")
+    cfg = apply_config_overrides(cfg, args)
+    return cfg
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="fillet",
@@ -1501,6 +1534,53 @@ Example:
     mg.add_argument(
         "--overwrite", action="store_true", default=False,
         help="Allow --output to overwrite an existing file (default: refuse).",
+    )
+    mg.add_argument(
+        "--stage", choices=["records", "alignment", "screening"], default="records",
+        help=(
+            "'records' (default): concatenate --input databases as-is, each kept as its "
+            "own distinct sample in --output -- a storage/viewing convenience, no "
+            "reclassification. "
+            "'alignment': pool each --input sample's ALREADY-ALIGNED evidence (its "
+            "existing .last.maf + preprocessed query FASTA, auto-discovered from its "
+            "pipeline_runtime.json) into ONE new combined pseudo-sample and classify it "
+            "once -- skips re-preprocessing and re-screening entirely, since every source "
+            "was already independently preprocessed+screened. Every --input must resolve "
+            "to exactly one sample and must have been aligned against the SAME reference "
+            "database. "
+            "'screening': pool each --input sample's already-PREPROCESSED (but not yet "
+            "screened) query FASTA and screen+align+classify the pool once -- skips "
+            "re-preprocessing only; screening/alignment are re-run fresh against "
+            "--kraken-db/--blast-db-dir, so sources need not share a prior reference "
+            "database. For either reclassify stage, --output is written as a fresh "
+            "single-sample .fillet (not a concatenation of the inputs) whose sample ID is "
+            "the --output file name (which must differ from every input sample ID); the "
+            "pipeline's working files go in a new <name>_merge_work folder beside it, and "
+            "no source run is modified."
+        ),
+    )
+    mg.add_argument(
+        "--nodes", metavar="NODES_DMP", default=None,
+        help="NCBI nodes.dmp, required for --stage alignment/screening (auto-discovered "
+             "from a source sample's own pipeline_params if omitted).",
+    )
+    mg.add_argument(
+        "--names", metavar="NAMES_DMP", default=None,
+        help="NCBI names.dmp, used alongside --nodes for --stage alignment/screening.",
+    )
+    mg.add_argument(
+        "--kraken-db", metavar="DIR", default=None,
+        help="KrakenUniq/Kraken2 screening DB, required for --stage screening "
+             "(auto-discovered from a source sample's own pipeline_params if omitted).",
+    )
+    mg.add_argument(
+        "--blast-db-dir", metavar="DIR", default=None,
+        help="BLAST NT database directory, required for --stage screening "
+             "(auto-discovered from a source sample's own pipeline_params if omitted).",
+    )
+    mg.add_argument(
+        "--threads", type=int, default=_DEFAULT_THREADS,
+        help="Threads for the --stage alignment/screening classify pass (default: %(default)s).",
     )
 
     # ── batch-status ───────────────────────────────────────────────────────────
@@ -6166,6 +6246,203 @@ def _normalize_negative_valued_args(argv: List[str]) -> List[str]:
     return out
 
 
+def _cmd_merge_alignment_stage(args: argparse.Namespace) -> int:
+    """`fillet merge --stage alignment` -- pool each --input sample's
+    already-aligned evidence into one new combined pseudo-sample and
+    classify it once. See metagenome.merge_samples_at_alignment_stage()'s
+    docstring for the full correctness rationale (shared read-ID namespacing,
+    reference-DB compatibility check, routing through the real pipeline's
+    own --from-stage classify entry point instead of a parallel
+    reimplementation).
+    """
+    import json as _json
+
+    from .metagenome import _detect_sample_info, _discover_nodes_path, merge_samples_at_alignment_stage
+    from .viewer_sqlite import ViewerDB
+
+    infos = []
+    for path in args.input:
+        try:
+            db = ViewerDB(path)
+            try:
+                samples = _json.loads(db.meta().get("samples", "[]"))
+            finally:
+                db.close()
+        except Exception as exc:
+            print(f"Error: could not open {path}: {exc}", file=sys.stderr)
+            return 1
+        if len(samples) != 1:
+            print(
+                f"Error: --stage alignment requires each --input to contain exactly one "
+                f"sample; {path} has {len(samples)}: {samples}. Use --stage records to "
+                f"combine multi-sample databases as-is, or point --input at single-sample "
+                f".fillet files (e.g. Libraries/<sample>.fillet).",
+                file=sys.stderr,
+            )
+            return 1
+        info = _detect_sample_info(path, samples[0])
+        if not info.config_found:
+            print(
+                f"Error: no pipeline_runtime.json found for {path} (sample {samples[0]!r}) "
+                f"-- --stage alignment needs the original run's recorded MAF/query-FASTA "
+                f"paths and can't proceed without it.",
+                file=sys.stderr,
+            )
+            return 1
+        infos.append(info)
+
+    try:
+        sources = [info.to_merge_source() for info in infos]
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    nodes_path = args.nodes or _discover_nodes_path(infos)
+    if not nodes_path:
+        print(
+            "Error: --nodes not given and could not be auto-discovered from any "
+            "selected sample's own pipeline_params. Pass --nodes explicitly.",
+            file=sys.stderr,
+        )
+        return 1
+
+    out_path = Path(args.output)
+    merged_name = out_path.stem if out_path.suffix == ".fillet" else out_path.name
+    outdir = out_path.parent if str(out_path.parent) else Path(".")
+
+    print(
+        f"Merging {len(sources)} samples at the alignment stage → {args.output} "
+        f"(sample_id={merged_name!r})",
+        file=sys.stderr,
+    )
+    try:
+        result = merge_samples_at_alignment_stage(
+            sources, merged_name, outdir, nodes_path=nodes_path, names_path=args.names,
+            threads=getattr(args, "threads", _DEFAULT_THREADS), verbose=True,
+            output_path=out_path, overwrite=getattr(args, "overwrite", False),
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return _report_stage_merge_result(result, merged_name)
+
+
+def _report_stage_merge_result(result: Dict[str, Any], merged_name: str) -> int:
+    """Report where a stage merge's .fillet really is -- and fail if it is
+    not there, rather than announcing a path nothing was written to."""
+    written = result.get("fillet_path")
+    if not written or not Path(written).exists():
+        print(
+            f"Error: the merge finished but no merged database was found"
+            f"{' at ' + str(written) if written else ''}.",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Done. Merged sample {merged_name!r} written to {written}", file=sys.stderr)
+    if result.get("merge_work_dir"):
+        print(f"Merge working files (merged MAF/FASTA, logs): {result['merge_work_dir']}", file=sys.stderr)
+    return 0
+
+
+def _cmd_merge_screening_stage(args: argparse.Namespace) -> int:
+    """`fillet merge --stage screening` -- pool each --input sample's
+    already-preprocessed (but not yet screened) query FASTA into one new
+    combined pseudo-sample and screen+align+classify it once. See
+    metagenome.merge_samples_at_screening_stage()'s docstring for the full
+    correctness rationale (shared read-ID namespacing, routing through the
+    real pipeline's own --from-stage screen entry point instead of a
+    parallel reimplementation).
+    """
+    import json as _json
+
+    from .metagenome import _detect_sample_info, _discover_nodes_path, merge_samples_at_screening_stage
+    from .viewer_sqlite import ViewerDB
+
+    infos = []
+    for path in args.input:
+        try:
+            db = ViewerDB(path)
+            try:
+                samples = _json.loads(db.meta().get("samples", "[]"))
+            finally:
+                db.close()
+        except Exception as exc:
+            print(f"Error: could not open {path}: {exc}", file=sys.stderr)
+            return 1
+        if len(samples) != 1:
+            print(
+                f"Error: --stage screening requires each --input to contain exactly one "
+                f"sample; {path} has {len(samples)}: {samples}. Use --stage records to "
+                f"combine multi-sample databases as-is, or point --input at single-sample "
+                f".fillet files (e.g. Libraries/<sample>.fillet).",
+                file=sys.stderr,
+            )
+            return 1
+        info = _detect_sample_info(path, samples[0])
+        if not info.config_found:
+            print(
+                f"Error: no pipeline_runtime.json found for {path} (sample {samples[0]!r}) "
+                f"-- --stage screening needs the original run's recorded preprocessed-query "
+                f"path and can't proceed without it.",
+                file=sys.stderr,
+            )
+            return 1
+        infos.append(info)
+
+    try:
+        sources = [info.to_screening_merge_source() for info in infos]
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    nodes_path = args.nodes or _discover_nodes_path(infos)
+    if not nodes_path:
+        print(
+            "Error: --nodes not given and could not be auto-discovered from any "
+            "selected sample's own pipeline_params. Pass --nodes explicitly.",
+            file=sys.stderr,
+        )
+        return 1
+
+    kraken_db = args.kraken_db or next((i.kraken_db for i in infos if i.kraken_db), None)
+    if not kraken_db:
+        print(
+            "Error: --kraken-db not given and could not be auto-discovered from any "
+            "selected sample's own pipeline_params. Pass --kraken-db explicitly.",
+            file=sys.stderr,
+        )
+        return 1
+    blast_db_dir = args.blast_db_dir or next((i.blast_db_dir for i in infos if i.blast_db_dir), None)
+    if not blast_db_dir:
+        print(
+            "Error: --blast-db-dir not given and could not be auto-discovered from any "
+            "selected sample's own pipeline_params. Pass --blast-db-dir explicitly.",
+            file=sys.stderr,
+        )
+        return 1
+
+    out_path = Path(args.output)
+    merged_name = out_path.stem if out_path.suffix == ".fillet" else out_path.name
+    outdir = out_path.parent if str(out_path.parent) else Path(".")
+
+    print(
+        f"Merging {len(sources)} samples at the screening stage → {args.output} "
+        f"(sample_id={merged_name!r})",
+        file=sys.stderr,
+    )
+    try:
+        result = merge_samples_at_screening_stage(
+            sources, merged_name, outdir, nodes_path=nodes_path, names_path=args.names,
+            kraken_db=kraken_db, blast_db_dir=blast_db_dir,
+            threads=getattr(args, "threads", _DEFAULT_THREADS), verbose=True,
+            output_path=out_path, overwrite=getattr(args, "overwrite", False),
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return _report_stage_merge_result(result, merged_name)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     if argv is None:
@@ -6263,6 +6540,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=__import__("sys").stderr,
             )
             return 1
+        if getattr(args, "stage", "records") == "alignment":
+            return _cmd_merge_alignment_stage(args)
+        if getattr(args, "stage", "records") == "screening":
+            return _cmd_merge_screening_stage(args)
         print(f"Merging {len(args.input)} databases → {args.output}", file=__import__("sys").stderr)
         result = merge_viewer_dbs(
             args.input, args.output,

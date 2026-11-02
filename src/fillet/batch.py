@@ -2437,6 +2437,7 @@ def run_pipeline(
     # merge_at_end too means --no-merge now genuinely skips both.
     merged_groups = get_merged_groups(samples)
     fltmerge_paths: List[str] = []
+    merged_group_errors: Dict[str, str] = {}
     if merge_at_end and merged_groups and n_complete > 0:
         from .align import merge_mafs
         results_by_lib = {r["library_id"]: r for r in results if r.get("status") == "complete"}
@@ -2464,6 +2465,9 @@ def run_pipeline(
                 print(f"  Merging {len(maf_paths_for_group)} MAFs for group '{group_name}' → {merged_maf.name}")
 
             try:
+                # A missing replicate MAF fails this group's merge outright
+                # (FileNotFoundError, reported below) rather than producing a
+                # .fltmerge that silently holds fewer replicates than it names.
                 merge_mafs(maf_paths_for_group, merged_maf,
                            sample_ids=completed_lib_ids, verbose=verbose)
 
@@ -2539,8 +2543,10 @@ def run_pipeline(
                         print(f"  ✓  {group_name}.fltmerge — {len(completed_lib_ids)} libraries merged")
 
             except Exception as exc:
-                if verbose:
-                    print(f"  !  Merged group '{group_name}' failed: {exc}", file=sys.stderr)
+                # Reported even when not verbose: a missing replicate must not
+                # be mistaken for a successful group merge.
+                merged_group_errors[group_name] = str(exc)
+                print(f"  !  Merged group '{group_name}' failed: {exc}", file=sys.stderr)
 
     # ── Batch-level comparison (.fltcomp) ────────────────────────────────────
     # Base filename for both comparison files below: an explicit --comparison-name
@@ -2664,6 +2670,7 @@ def run_pipeline(
         "n_complete": n_complete,
         "n_failed": n_failed,
         "merged_sqlite": str(merged_sqlite) if merged_sqlite else None,
+        "merged_group_errors": merged_group_errors,
         "stats_tsv": str(outdir / "batch_stats.tsv"),
         "outdir": str(outdir),
         "benchmark_csv": _bench_paths["benchmark_csv"],

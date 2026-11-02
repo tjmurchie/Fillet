@@ -384,11 +384,25 @@ def run_chunked_alignment(
     return AlignResult(output=output, chunks_total=chunks_total, chunks_done=chunks_done, resumed_chunks=resumed)
 
 
+def _raise_on_missing_sources(paths: List[str | Path], missing_ok: bool) -> None:
+    """A merge that quietly skips an absent source looks like a successful
+    N-sample merge while holding fewer samples, so absence is an error unless
+    the caller explicitly opts out."""
+    if missing_ok:
+        return
+    missing = [str(p) for p in paths if not Path(p).exists()]
+    if missing:
+        raise FileNotFoundError(
+            "Cannot merge: source file(s) not found: " + ", ".join(missing)
+        )
+
+
 def merge_mafs(
     maf_paths: List[str | Path],
     output_path: str | Path,
     sample_ids: Optional[List[str]] = None,
     verbose: bool = False,
+    missing_ok: bool = False,
 ) -> Path:
     """Merge multiple MAF alignment files into one, prefixing query read IDs.
 
@@ -399,6 +413,9 @@ def merge_mafs(
     Only ``a`` (score) and ``s`` (sequence) lines are preserved; ``q`` (quality)
     and ``p`` (probability) lines are dropped to keep the merged file compact.
 
+    A missing source raises FileNotFoundError (before the output is opened)
+    unless *missing_ok* is true, in which case it is skipped.
+
     Returns the output path.
     """
     output_path = Path(output_path)
@@ -408,6 +425,23 @@ def merge_mafs(
         sample_ids = [Path(p).stem.split(".")[0] for p in maf_paths]
     if len(sample_ids) != len(maf_paths):
         raise ValueError("sample_ids length must match maf_paths length")
+
+    # output_path is opened in truncating "w" mode below, then each source is
+    # read afterward in the same pass. If output_path resolves to the same
+    # file as one of the sources (e.g. merging back into the same directory
+    # the sources already live in, using an output name that collides with
+    # one of them), opening it for writing destroys that source before it's
+    # ever read. Refuse outright rather than risk silent data loss.
+    _resolved_out = output_path.resolve() if output_path.exists() else None
+    if _resolved_out is not None:
+        for p in maf_paths:
+            p = Path(p)
+            if p.exists() and p.resolve() == _resolved_out:
+                raise ValueError(
+                    f"Refusing to merge: output_path ({output_path}) is the same "
+                    f"file as source {p}. Choose a different output path."
+                )
+    _raise_on_missing_sources(maf_paths, missing_ok)
 
     total_blocks = 0
     _open = lambda p: gzip.open(p, "rt", encoding="utf-8") if str(p).endswith(".gz") else open(p, "r", encoding="utf-8")
@@ -457,4 +491,84 @@ def merge_mafs(
 
     if verbose:
         print(f"[merge_mafs] {total_blocks} alignment blocks → {output_path}")
+    return output_path
+
+
+def merge_query_fastas(
+    fasta_paths: List[str | Path],
+    output_path: str | Path,
+    sample_ids: Optional[List[str]] = None,
+    verbose: bool = False,
+    missing_ok: bool = False,
+) -> Path:
+    """Merge multiple preprocessed query FASTAs into one, prefixing read IDs
+    with the SAME ``<sample_id>:<original_name>`` convention merge_mafs()
+    uses for its MAF query lines -- so a read's merged FASTA header and its
+    merged-MAF query-sequence name agree, letting the classify stage's own
+    sequence-pool lookup (``--query-fasta``, used for damage detection and as
+    a fallback read-length source) resolve correctly against the already-
+    merged MAF. ``sample_ids`` should be the SAME list passed to merge_mafs()
+    for the same merge -- pass it explicitly to both calls rather than
+    relying on each function's own filename-derived default, since the two
+    defaults are not guaranteed to agree for arbitrary file naming.
+
+    Only the record header's FIRST whitespace-delimited token is treated as
+    the read ID (prefixed); any description text after it is left as-is,
+    matching FASTA convention and how aligners/BLAST readers already parse
+    headers elsewhere in this project.
+
+    Missing sources are handled as in merge_mafs() (*missing_ok*).
+    """
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if sample_ids is None:
+        sample_ids = [Path(p).stem.split(".")[0] for p in fasta_paths]
+    if len(sample_ids) != len(fasta_paths):
+        raise ValueError("sample_ids length must match fasta_paths length")
+
+    # See the matching guard in merge_mafs() above -- output_path opened in
+    # truncating "w" mode could otherwise destroy a source sharing its path.
+    _resolved_out = output_path.resolve() if output_path.exists() else None
+    if _resolved_out is not None:
+        for p in fasta_paths:
+            p = Path(p)
+            if p.exists() and p.resolve() == _resolved_out:
+                raise ValueError(
+                    f"Refusing to merge: output_path ({output_path}) is the same "
+                    f"file as source {p}. Choose a different output path."
+                )
+    _raise_on_missing_sources(fasta_paths, missing_ok)
+
+    n_records = 0
+    with open(output_path, "w", encoding="utf-8") as out:
+        for path, sid in zip(fasta_paths, sample_ids):
+            path = Path(path)
+            if not path.exists():
+                if verbose:
+                    print(f"[merge_query_fastas] skipping missing: {path}")
+                continue
+            with _open_text(path) as fh:
+                line = "\n"
+                for line in fh:
+                    if line.startswith(">"):
+                        n_records += 1
+                        rest = line[1:]
+                        if " " in rest or "\t" in rest:
+                            sep_idx = min(
+                                i for i in (rest.find(" "), rest.find("\t")) if i != -1
+                            )
+                            read_id, desc = rest[:sep_idx], rest[sep_idx:]
+                        else:
+                            read_id, desc = rest.rstrip("\n"), "\n" if rest.endswith("\n") else ""
+                        out.write(f">{sid}:{read_id}{desc}")
+                    else:
+                        out.write(line)
+                # Without this, a source whose last line lacks a newline would
+                # have the next source's first header glued onto its sequence.
+                if not line.endswith("\n"):
+                    out.write("\n")
+
+    if verbose:
+        print(f"[merge_query_fastas] {n_records} record(s) → {output_path}")
     return output_path
