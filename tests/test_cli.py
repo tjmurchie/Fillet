@@ -469,6 +469,45 @@ class TestBatchAndMetagenomeFlagsAllHaveHelpText:
         ]
         assert missing == []
 
+    @pytest.mark.parametrize("command", ["batch-metagenome", "workflow", "run-blast", "run-align"])
+    def test_every_flag_of_the_other_pipeline_commands_has_help_text(self, command):
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        missing = [
+            a.option_strings[0] for a in subparsers[command]._actions
+            if a.option_strings and not a.help
+        ]
+        assert missing == []
+
+    @pytest.mark.parametrize("command", ["metagenome", "batch", "batch-metagenome"])
+    def test_pipeline_evalue_and_max_target_seqs_help_matches_the_last_maf_path(self, command):
+        """These pipelines always align with LAST and keep MAF output, so
+        --evalue never reaches an aligner and --max-target-seqs acts only when
+        chunked-DB MAFs are merged (builddb.merge_chunked_mafs)."""
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        helps = {a.dest: a.help for a in subparsers[command]._actions}
+        assert "no effect" in helps["evalue"]
+        assert "chunked" in helps["max_target_seqs"]
+        assert "capped post-conversion" not in helps["max_target_seqs"]
+
+    def test_export_unassigned_help_matches_the_taxid_zero_filter(self):
+        """The command selects assigned_taxid = '0'; the read_assignment
+        status values are compound strings, not the viewer's category names."""
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        eu = subparsers["export-unassigned"]
+        assert "status other than 'assigned'" not in eu.description
+        assert "taxid 0" in eu.description
+        status_help = next(a.help for a in eu._actions if "--status" in a.option_strings)
+        assert "em_demoted" not in status_help
+        assert "unclassified:no_candidate_hits" in status_help
+
+    def test_batch_kraken_db_help_does_not_cite_a_flag_batch_lacks(self):
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        batch = subparsers["batch"]
+        opts = {o for a in batch._actions for o in a.option_strings}
+        assert "--taxid-file" not in opts
+        kraken_help = next(a.help for a in batch._actions if "--kraken-db" in a.option_strings)
+        assert "--taxid-file" not in kraken_help
+
 
 class TestLoadTaxWarnsOnStaleNodesDmp:
     """Found 2026-08-24: every completed Phase 13 region + LBL-1p-Shg-current used a
@@ -1099,6 +1138,45 @@ class TestAnchorPullFlags:
             cli_module.cmd_metagenome(args)
         assert mock_run.call_count == 1
 
+    @pytest.mark.parametrize("extra", [
+        ["--anchor-pull"], ["--organelle-cap", "30"],
+        ["--organelle-diversity-n", "12"], ["--barcode-per-locus-cap", "1"],
+    ])
+    def test_batch_no_shared_db_refuses_shared_db_only_flags(self, extra, capsys):
+        """The --no-shared-db per-sample path never reaches _build_shared_db(),
+        the only consumer of these flags."""
+        from unittest.mock import patch
+
+        args = _parse(
+            ["batch", "--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp",
+             "--no-shared-db", "--yes"] + extra
+        )
+        with patch("fillet.batch.run_batch_pipeline") as mock_run:
+            from fillet import cli as cli_module
+            rc = cli_module.cmd_batch(args)
+        assert rc == 1
+        assert mock_run.call_count == 0
+        assert extra[0] in capsys.readouterr().err
+
+    @pytest.mark.parametrize("no_shared", [True, False])
+    def test_batch_still_runs_when_the_combination_is_valid(self, no_shared):
+        from unittest.mock import patch
+
+        argv = ["batch", "--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp", "--yes"]
+        argv += ["--no-shared-db"] if no_shared else ["--organelle-cap", "30", "--anchor-pull"]
+        args = _parse(argv)
+        with patch("fillet.batch.run_batch_pipeline") as mock_run:
+            from fillet import cli as cli_module
+            cli_module.cmd_batch(args)
+        assert mock_run.call_count == 1
+
+    def test_metagenome_help_says_the_three_overrides_are_unsupported(self):
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        helps = {a.dest: a.help for a in subparsers["metagenome"]._actions}
+        for dest in ("organelle_cap_override", "organelle_diversity_n_override",
+                     "barcode_per_locus_cap_override"):
+            assert "NOT SUPPORTED" in helps[dest], dest
+
 
 class TestAnalysesOutdirRouting:
     """cmd_classify previously wrote damage plots/supplementary report/sim
@@ -1516,6 +1594,26 @@ class TestBatchThreadsPerSampleWarnsItHasNoEffect:
         err = capsys.readouterr().err
         assert "no concurrency support" not in err
 
+    def test_no_warning_on_a_default_run_that_never_mentions_the_flag(self, capsys, tmp_path):
+        from unittest.mock import patch
+        from fillet import cli as cli_module
+
+        argv = ["batch", "--metadata", "m.xlsx", "--outdir", str(tmp_path / "out"),
+                "--nodes", "n.dmp", "--yes", "--threads", "128"]
+        args = _parse(argv)
+        with patch("fillet.batch.run_batch_pipeline"):
+            cli_module.cmd_batch(args)
+        assert "--threads-per-sample" not in capsys.readouterr().err
+        assert args.threads_per_sample is None
+
+    def test_help_no_longer_promises_concurrency_or_a_default_of_16(self):
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        actions = {a.dest: a for a in subparsers["batch"]._actions}
+        tps_help = actions["threads_per_sample"].help
+        assert "default: 16" not in tps_help
+        assert "no effect" in tps_help.lower()
+        assert "--threads-per-sample" not in actions["threads"].help
+
 
 class TestQuickLcaOverrideFlagsHaveHelpText:
     """M12: 41 of the 42 'quick RELIC-LCA override' flags rendered with zero
@@ -1581,9 +1679,12 @@ class TestQuickLcaHelpDefaultsMatchDefaultConfigToml:
     parsed TOML (not a hardcoded second copy of the numbers) so this can't
     silently drift out of sync again if default_config.toml ever changes."""
 
-    def test_six_previously_wrong_defaults_now_state_the_real_effective_value(self):
+    def test_previously_wrong_defaults_now_state_the_real_effective_value(self):
+        import re
         from fillet.cli import _QUICK_LCA_HELP
         from fillet.config import load_config
+
+        _re_tokens = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
 
         cfg = load_config(None)
         cases = [
@@ -1593,10 +1694,16 @@ class TestQuickLcaHelpDefaultsMatchDefaultConfigToml:
             ("min_pident", "hit_filters"),
             ("min_read_len", "hit_filters"),
             ("regional_prior", "weights"),
+            ("min_posterior_species", "assignment"),
+            ("min_posterior_genus", "assignment"),
+            ("min_posterior_family", "assignment"),
         ]
         for key, section in cases:
             real_value = cfg[section][key]
             help_text = _QUICK_LCA_HELP[key]
+            # Compare whole numeric tokens, not substrings: "2" or "4" is a
+            # substring of "24", so substring matching would pass on real drift.
+            help_numbers = set(_re_tokens.findall(help_text))
             # Accept either Python's str() formatting or TOML-style scientific
             # notation (str(1e-05) == "1e-05", but default_config.toml itself
             # literally reads "1e-5", and a human-written help string would
@@ -1608,7 +1715,7 @@ class TestQuickLcaHelpDefaultsMatchDefaultConfigToml:
             if isinstance(real_value, float) and real_value != 0:
                 candidates.add(f"{real_value:g}")
                 candidates.add(_re.sub(r"e([+-])0*(\d)", r"e\1\2", f"{real_value:g}"))
-            assert any(c in help_text for c in candidates), (
+            assert candidates & help_numbers, (
                 f"{key}: default_config.toml's real value {real_value!r} not "
                 f"mentioned in its help text: {help_text!r}"
             )

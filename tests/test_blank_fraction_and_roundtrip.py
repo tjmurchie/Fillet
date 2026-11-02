@@ -295,6 +295,62 @@ class TestCoerceSummaryRow:
         assert reloaded.cumulative_hard_reads == 0
         assert reloaded.cumulative_weighted_reads == pytest.approx(0.0)
 
+    def test_absent_column_keeps_the_dataclass_default_not_zero(self):
+        """An older TSV that predates a column must load that field at its
+        dataclass default; a 1.0-default weight loaded as 0.0 would silently
+        change downstream scoring."""
+        from fillet.cli import _coerce_assignment_row, _coerce_summary_row
+        from fillet.relic_lca import TaxonSummary
+
+        reloaded = _coerce_summary_row({
+            "taxid": "9", "name": "Bison bison", "rank": "species", "sample_id": "s1",
+        })
+        defaults = TaxonSummary(taxid="9", name="Bison bison", rank="species", sample_id="s1")
+        assert reloaded.mean_hit_uniqueness == 1.0
+        assert reloaded.eco_implausibility_weight == 1.0
+        assert reloaded.locus_breakdown_json == defaults.locus_breakdown_json
+
+        a = _make_assignment("r1", "s1", "9")
+        from fillet.relic_lca import assignments_to_rows
+        row = {k: str(v) for k, v in assignments_to_rows([a])[0].items()}
+        row.pop("best_barcode_weight", None)
+        row.pop("mean_hit_uniqueness", None)
+        got = _coerce_assignment_row(row)
+        assert got.best_barcode_weight == 1.0
+        assert got.mean_hit_uniqueness == 1.0
+
+    def test_present_but_empty_column_still_coerces(self):
+        from fillet.cli import _coerce_summary_row
+
+        reloaded = _coerce_summary_row({
+            "taxid": "9", "name": "Bison bison", "rank": "species", "sample_id": "s1",
+            "cumulative_hard_reads": "", "mean_hit_uniqueness": "0.25",
+        })
+        assert reloaded.cumulative_hard_reads == 0
+        assert reloaded.mean_hit_uniqueness == pytest.approx(0.25)
+
+
+class TestCoerceRowPerformance:
+    """`fillet view`/`fillet deconvolve` coerce every TSV row; resolving the
+    dataclass type hints per row made million-row files take minutes."""
+
+    def test_twenty_thousand_rows_coerce_quickly(self):
+        import time
+        from fillet.relic_lca import summaries_to_rows, TaxonSummary
+        from fillet.cli import _coerce_summary_row
+
+        s = TaxonSummary(taxid="9", name="Bison bison", rank="species", sample_id="s1",
+                         cumulative_hard_reads=10, composite_authenticity=0.8)
+        row = {k: str(v) for k, v in summaries_to_rows([s])[0].items()}
+        _coerce_summary_row(row)  # warm-up
+        start = time.perf_counter()
+        for _ in range(20_000):
+            _coerce_summary_row(row)
+        elapsed = time.perf_counter() - start
+        # Uncached this took ~12 s on the dev host; cached, under 1 s. The
+        # bound is generous so a loaded machine does not make it flaky.
+        assert elapsed < 5.0, f"20k rows took {elapsed:.2f}s"
+
 
 class TestCoerceRowBoolAndFullFieldCoverage:
     """2026-10 audit finding: the previous coercion functions only explicitly

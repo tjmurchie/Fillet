@@ -3040,7 +3040,7 @@ def print_batch_summary(
         print("        fillet gui <path/to/library.fillet>")
     print()
     print("  2.  Compare samples (if not already done):")
-    print(f"        fillet merge {libs_dir}/*.fillet --output comparison.fltcomp")
+    print(f"        fillet merge --input {libs_dir}/*.fillet --output comparison.fltcomp")
     print()
     print("  3.  Review per-sample stats:")
     print(f"        {stats_p}")

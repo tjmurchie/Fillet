@@ -636,6 +636,21 @@ def test_cli_compress_outdir(db_path, tmp_path):
     assert expected.exists()
 
 
+@pytest.mark.parametrize("command", ["compress", "decompress"])
+def test_cli_outdir_that_is_a_file_is_a_clean_error(db_path, tmp_path, capsys, command):
+    from fillet.cli import main
+    src = db_path
+    if command == "decompress":
+        src = str(tmp_path / "arch.zip")
+        assert main(["compress", db_path, "--output", src]) == 0
+    not_a_dir = tmp_path / "taken"
+    not_a_dir.write_text("keep me")
+    rc = main([command, src, "--outdir", str(not_a_dir)])
+    assert rc == 1
+    assert "not a directory" in capsys.readouterr().err
+    assert not_a_dir.read_text() == "keep me"
+
+
 # ──────────────────────────────────────────────────────────────
 # Security: "Zip Slip" path-traversal via a crafted archive entry name.
 #

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 from pathlib import Path
 from typing import Any, Dict, Generator, Iterable, List, Optional, Sequence, Tuple, get_args, get_origin, get_type_hints
@@ -91,7 +92,9 @@ def add_taxonomy_args(p: argparse.ArgumentParser, required: bool = True) -> None
     taxgrp.add_argument("--taxonomy-tsv", help="Small/curated taxonomy TSV with columns taxid,parent_taxid,rank,name.")
     taxgrp.add_argument("--nodes", help="NCBI nodes.dmp; requires --names.")
     p.add_argument("--names", help="NCBI names.dmp when using --nodes.")
-    p.add_argument("--root-taxid", default="1")
+    p.add_argument("--root-taxid", default="1",
+                   help="Taxid to treat as the root of the taxonomy tree (default: 1, the real "
+                        "NCBI root). Rarely changed.")
 
 
 def add_simulation_args(p: argparse.ArgumentParser) -> None:
@@ -239,9 +242,9 @@ _QUICK_LCA_HELP: Dict[str, str] = {
     # assignment
     "min_node_posterior": "Minimum EM posterior probability required to accept a taxonomy node (library default: 0.65; superorder/order ranks default stricter at 0.90/0.85 unless overridden).",
     "min_posterior_margin": "Minimum posterior margin between the best and next-best candidate node for a confident call (library default: 0.10).",
-    "min_posterior_family": "Override --min-node-posterior specifically for family-rank calls (library default: unset, falls back to --min-node-posterior).",
-    "min_posterior_genus": "Override --min-node-posterior specifically for genus-rank calls (library default: unset, falls back to --min-node-posterior).",
-    "min_posterior_species": "Override --min-node-posterior specifically for species-rank calls (library default: unset, falls back to --min-node-posterior).",
+    "min_posterior_family": "Override --min-node-posterior specifically for family-rank calls (library/code default: unset, falls back to --min-node-posterior, but default_config.toml sets 0.66, so real-world behavior is always the 0.66 floor unless explicitly overridden).",
+    "min_posterior_genus": "Override --min-node-posterior specifically for genus-rank calls (library/code default: unset, falls back to --min-node-posterior, but default_config.toml sets 0.72, so real-world behavior is always the 0.72 floor unless explicitly overridden).",
+    "min_posterior_species": "Override --min-node-posterior specifically for species-rank calls (library/code default: unset, falls back to --min-node-posterior, but default_config.toml sets 0.78, so real-world behavior is always the 0.78 floor unless explicitly overridden).",
     "min_em_coherence_fraction": "After EM, lift reads assigned to taxa with sample support below this fraction of the dominant clade toward their common ancestor (library default: 0.0 = disabled).",
     "em_coherence_max_lca_level": "Maximum tree depth the --min-em-coherence-fraction sample-coherence lift is allowed to walk up (library default: 20).",
     "max_assignment_rank_level": "Demote assignments shallower than (above) this rank level to unclassified; 0 = disabled (library default: 0).",
@@ -394,6 +397,24 @@ def _cli_default_classifier_config() -> Dict:
     cfg = apply_mode_profile(cfg, "auto")
     cfg = apply_config_overrides(cfg, args)
     return cfg
+
+
+# The metagenome/batch/batch-metagenome pipelines always align with LAST and
+# keep raw MAF output (metagenome.py passes aligner="last",
+# last_output_format="maf"), so neither BLASTN's -evalue nor the
+# blasttab-path max_target_seqs cap in align.py ever applies there; the only
+# place max_target_seqs acts is builddb.merge_chunked_mafs().
+_PIPELINE_EVALUE_HELP = (
+    "BLASTN e-value threshold (default: 1e-5). This pipeline always aligns with LAST, so "
+    "the value has no effect on alignment; it is only recorded in the run's parameters. "
+    "Use --last-min-score to tighten LAST alignments."
+)
+_PIPELINE_MAX_TARGET_SEQS_HELP = (
+    "Maximum alignments kept per read (default: 2000). This pipeline keeps LAST's MAF "
+    "output, so the cap does not limit lastal itself: it applies only when the per-chunk "
+    "MAFs of a chunked LAST DB are merged (top N per read by score). With a single, "
+    "non-chunked LAST DB (e.g. --no-chunked-db) it has no effect."
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -565,19 +586,28 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--outdir", required=True)
 
     a = sub.add_parser("run-align", help="Restartable BLAST or LAST alignment wrapper with chunks, ETA, resume, and Fillet-friendly output.")
-    a.add_argument("--aligner", choices=["blast", "last"], default="blast")
+    a.add_argument("--aligner", choices=["blast", "last"], default="blast",
+                   help="Alignment engine (default: blast).")
     a.add_argument("--query", required=True, help="Input FASTA.")
     a.add_argument("--out", required=True, help="Combined output BLAST-like table.")
     a.add_argument("--workdir", help="Working directory for chunks/logs. Default: OUT.parent/fillet_align_work.")
-    a.add_argument("--threads", type=int, default=_DEFAULT_THREADS)
-    a.add_argument("--chunk-size", type=int, default=50000)
+    a.add_argument("--threads", type=int, default=_DEFAULT_THREADS,
+                   help=f"CPU threads (default: {_DEFAULT_THREADS} = 80%% of available CPUs).")
+    a.add_argument("--chunk-size", type=int, default=50000,
+                   help="Reads per alignment chunk (default: 50000).")
     a.add_argument("--resume", action="store_true", default=True, help="Resume from completed alignment chunks (default: on).")
     a.add_argument("--no-resume", dest="resume", action="store_false", help="Rerun all chunks from scratch.")
     a.add_argument("--db", help="BLAST DB basename; required for --aligner blast.")
-    a.add_argument("--task", default="blastn", choices=["blastn", "megablast"])
-    a.add_argument("--evalue", default="1e-5")
-    a.add_argument("--max-target-seqs", type=int, default=2000)
-    a.add_argument("--max-hsps", type=int, default=1)
+    a.add_argument("--task", default="blastn", choices=["blastn", "megablast"],
+                   help="BLAST task (default: blastn). BLAST only.")
+    a.add_argument("--evalue", default="1e-5",
+                   help="BLASTN e-value threshold (default: 1e-5). BLAST only; no effect with "
+                        "--aligner last.")
+    a.add_argument("--max-target-seqs", type=int, default=2000,
+                   help="Maximum hits kept per read (default: 2000). Applies to BLAST and to LAST "
+                        "tabular output; not applied with --last-output-format maf.")
+    a.add_argument("--max-hsps", type=int, default=1,
+                   help="Maximum HSPs per read-subject pair (default: 1). BLAST only.")
     a.add_argument("--with-inspection-fields", type=int, default=1, help="1 includes qlen/qcovhsp/slen/qseq/sseq/stitle/btop/sstrand for the viewer.")
     a.add_argument("--last-db-prefix", help="LAST DB prefix; required for --aligner last.")
     a.add_argument("--last-train-file", help="Optional last-train model file.")
@@ -596,39 +626,57 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Back-compatible alias. It now uses the chunked/resumable BLAST engine.
     b = sub.add_parser("run-blast", help="Restartable convenience wrapper around BLASTn/megablast that writes Fillet-friendly outfmt6.")
-    b.add_argument("--query", required=True)
-    b.add_argument("--db", required=True)
-    b.add_argument("--out", required=True)
+    b.add_argument("--query", required=True, help="Input FASTA.")
+    b.add_argument("--db", required=True, help="BLAST DB basename.")
+    b.add_argument("--out", required=True, help="Combined output outfmt6 table.")
     b.add_argument("--workdir", help="Working directory for chunks/logs. Default: OUT.parent/fillet_blast_work.")
-    b.add_argument("--task", default="blastn", choices=["blastn", "megablast"])
-    b.add_argument("--threads", type=int, default=_DEFAULT_THREADS)
-    b.add_argument("--evalue", default="1e-5")
-    b.add_argument("--max-target-seqs", type=int, default=2000)
-    b.add_argument("--max-hsps", type=int, default=1)
-    b.add_argument("--chunk-size", type=int, default=50000)
-    b.add_argument("--resume", action="store_true", default=True)
-    b.add_argument("--no-resume", dest="resume", action="store_false")
+    b.add_argument("--task", default="blastn", choices=["blastn", "megablast"],
+                   help="BLAST task (default: blastn).")
+    b.add_argument("--threads", type=int, default=_DEFAULT_THREADS,
+                   help=f"BLAST threads (default: {_DEFAULT_THREADS} = 80%% of available CPUs).")
+    b.add_argument("--evalue", default="1e-5", help="BLASTN e-value threshold (default: 1e-5).")
+    b.add_argument("--max-target-seqs", type=int, default=2000,
+                   help="Maximum hits kept per read (default: 2000).")
+    b.add_argument("--max-hsps", type=int, default=1,
+                   help="Maximum HSPs per read-subject pair (default: 1).")
+    b.add_argument("--chunk-size", type=int, default=50000,
+                   help="Reads per alignment chunk (default: 50000).")
+    b.add_argument("--resume", action="store_true", default=True,
+                   help="Resume from completed alignment chunks (default: on).")
+    b.add_argument("--no-resume", dest="resume", action="store_false",
+                   help="Rerun all chunks from scratch.")
     b.add_argument("--with-inspection-fields", dest="with_inspection_fields", action="store_true", default=True, help="Include qlen/qcovhsp/slen/qseq/sseq/stitle/btop/sstrand so the GUI can show MEGAN-like pairwise read/reference alignments. Default: on.")
     b.add_argument("--no-inspection-fields", dest="with_inspection_fields", action="store_false", help="Disable qseq/sseq/stitle/BTOP output for smaller BLAST tables.")
 
     w = sub.add_parser("workflow", help="Run restartable BLAST/LAST on FASTA and immediately classify with RELIC-LCA/viewer outputs.")
-    w.add_argument("--aligner", choices=["blast", "last"], default="blast")
+    w.add_argument("--aligner", choices=["blast", "last"], default="blast",
+                   help="Alignment engine (default: blast).")
     w.add_argument("--query", required=True, help="Input FASTA for this sample/library.")
-    w.add_argument("--sample-id", required=True)
-    w.add_argument("--outdir", required=True)
+    w.add_argument("--sample-id", required=True, help="Sample/library ID recorded in all outputs.")
+    w.add_argument("--outdir", required=True, help="Output directory (created if missing).")
     w.add_argument("--prefix", default=None, help="Output prefix. Default: sample-id.")
-    w.add_argument("--threads", type=int, default=_DEFAULT_THREADS)
-    w.add_argument("--chunk-size", type=int, default=50000)
-    w.add_argument("--resume", action="store_true", default=True)
-    w.add_argument("--no-resume", dest="resume", action="store_false")
+    w.add_argument("--threads", type=int, default=_DEFAULT_THREADS,
+                   help=f"CPU threads (default: {_DEFAULT_THREADS} = 80%% of available CPUs).")
+    w.add_argument("--chunk-size", type=int, default=50000,
+                   help="Reads per alignment chunk (default: 50000).")
+    w.add_argument("--resume", action="store_true", default=True,
+                   help="Resume from completed alignment chunks (default: on).")
+    w.add_argument("--no-resume", dest="resume", action="store_false",
+                   help="Rerun all alignment chunks from scratch.")
     w.add_argument("--db", help="BLAST DB basename; required for --aligner blast.")
-    w.add_argument("--task", default="blastn", choices=["blastn", "megablast"])
-    w.add_argument("--evalue", default="1e-5")
-    w.add_argument("--max-target-seqs", type=int, default=2000)
-    w.add_argument("--max-hsps", type=int, default=1)
+    w.add_argument("--task", default="blastn", choices=["blastn", "megablast"],
+                   help="BLAST task (default: blastn). BLAST only.")
+    w.add_argument("--evalue", default="1e-5",
+                   help="BLASTN e-value threshold (default: 1e-5). BLAST only; no effect with "
+                        "--aligner last.")
+    w.add_argument("--max-target-seqs", type=int, default=2000,
+                   help="Maximum hits kept per read (default: 2000). Applies to BLAST and to LAST "
+                        "tabular output; not applied with --last-output-format maf.")
+    w.add_argument("--max-hsps", type=int, default=1,
+                   help="Maximum HSPs per read-subject pair (default: 1). BLAST only.")
     w.add_argument("--last-db-prefix", help="LAST DB prefix; required for --aligner last.")
     w.add_argument("--last-train-file", help="Optional last-train model file.")
-    w.add_argument("--last-threads", type=int)
+    w.add_argument("--last-threads", type=int, help="LAST -P threads; default uses --threads.")
     w.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
                    help="Max initial seed matches per query position (-m). LAST's own default "
                         "is 10; Fillet defaults to 1000 (as of the Phase13 --last-m "
@@ -645,15 +693,17 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--sample-sheet", help="Optional sample/control sheet.")
     w.add_argument("--regional-taxa", help="Optional regional/ecological prior table.")
     w.add_argument("--config", help="Optional TOML config overriding defaults.")
-    w.add_argument("--max-viewer-reads", type=int, default=5000)
-    w.add_argument("--no-viewer", action="store_true")
+    w.add_argument("--max-viewer-reads", type=int, default=5000,
+                   help="Max read examples embedded in standalone HTML viewer (default: 5000).")
+    w.add_argument("--no-viewer", action="store_true", help="Skip HTML viewer generation.")
     w.add_argument("--sqlite-viewer", action="store_true", default=True, help="Write a SQLite-backed viewer database (default: on).")
-    w.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false")
+    w.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false",
+                   help="Skip writing the .fillet SQLite viewer database.")
     w.add_argument("--em-iterations", type=int, default=1, dest="em_iterations",
                    help="Number of EM refinement passes (default: 1). Set to 0 to disable "
                         "ambiguous-read refinement; damage-aware scoring is unaffected -- "
                         "see 'fillet classify --help'.")
-    w.add_argument("--verbose", action="store_true")
+    w.add_argument("--verbose", action="store_true", help="Print classification progress details.")
     w.add_argument("--yes", "-y", action="store_true", help="Skip the settings confirmation prompt and run immediately.")
     w.add_argument(
         "--mode", default="auto", dest="mode",
@@ -1046,7 +1096,9 @@ Example:
             "selection for a kingdom that doesn't already have it (bacteria/archaea/viruses/"
             "plants/fungi by default) -- it only raises/lowers an already-active cap. 30 is a "
             "reasonable increase to try (see --organelle-diversity-n and the manual for cost "
-            "context: roughly a few extra minutes of lastdb build time at WEurope's real scale)."
+            "context: roughly a few extra minutes of lastdb build time at WEurope's real scale). "
+            "NOT SUPPORTED on this single-sample 'fillet metagenome' path (hard error if "
+            "passed) -- use 'fillet batch', which builds the shared DB this override applies to."
         ),
     )
     met_db.add_argument(
@@ -1058,7 +1110,9 @@ Example:
             "a reasonable increase to try alongside --organelle-cap 30. Won't help every "
             "species -- some heavily-sequenced species (e.g. Alces alces, ~288 real reference "
             "depositions) need a much higher cap than 30 to reach their true accession; this "
-            "setting is not a substitute for reference-completeness limits of that scale."
+            "setting is not a substitute for reference-completeness limits of that scale. "
+            "NOT SUPPORTED on this single-sample 'fillet metagenome' path (hard error if "
+            "passed) -- use 'fillet batch'."
         ),
     )
     met_db.add_argument(
@@ -1074,7 +1128,8 @@ Example:
             "crowd out other loci entirely -- see the manual for a worked Calluna vulgaris "
             "example. This is the same barcode_per_locus_cap mechanism already used "
             "internally for KrakenUniq screening-DB builds, exposed here for real "
-            "classification-DB builds."
+            "classification-DB builds. NOT SUPPORTED on this single-sample 'fillet "
+            "metagenome' path (hard error if passed) -- use 'fillet batch'."
         ),
     )
     met_db.add_argument(
@@ -1128,14 +1183,9 @@ Example:
                                 "larger DBs.")
     met_align.add_argument("--last-threads", type=int, metavar="N",
                            help="Threads for lastal (default: --threads).")
-    met_align.add_argument("--evalue", default="1e-5",
-                           help="Maximum BLASTN e-value threshold (default: 1e-5). Only applies when "
-                                "the BLAST aligner is used instead of LAST (the default) -- has no "
-                                "effect on a real LAST alignment run.")
+    met_align.add_argument("--evalue", default="1e-5", help=_PIPELINE_EVALUE_HELP)
     met_align.add_argument("--max-target-seqs", type=int, default=2000,
-                           help="Maximum number of reference hits kept per read during alignment "
-                                "(default: 2000). Applies to both the BLAST aligner (BLASTN's own "
-                                "-max_target_seqs) and LAST's tabular output (capped post-conversion).")
+                           help=_PIPELINE_MAX_TARGET_SEQS_HELP)
     met_align.add_argument("--chunk-size", type=int, default=50000, metavar="N",
                            help="Reads per alignment chunk (default: 50000).")
     met_align.add_argument("--resume", action="store_true", default=True,
@@ -1286,20 +1336,51 @@ Example:
                       help="Curated taxonomy TSV, used only by the classification stage "
                            "(optional; supplements --nodes/--names, not an alternative to them).")
     bmet.add_argument("--names", help="NCBI names.dmp; required alongside --nodes.")
-    bmet.add_argument("--root-taxid", default="1")
-    bmet.add_argument("--kraken-db", metavar="DIR", dest="kraken_db")
-    bmet.add_argument("--screener", choices=["auto", "krakenuniq", "kraken2"], default="auto")
-    bmet.add_argument("--min-kraken-reads", type=int, default=5, dest="min_kraken_reads")
-    bmet.add_argument("--min-kraken-unique-kmers", type=int, default=50, dest="min_kraken_unique_kmers")
-    bmet.add_argument("--max-kraken-dup-rate", type=float, default=None, dest="max_kraken_dup_rate")
-    bmet.add_argument("--blast-db-dir", metavar="DIR", dest="blast_db_dir")
-    bmet.add_argument("--max-seed-rank", default="family", dest="max_seed_rank")
-    bmet.add_argument("--max-seqs-per-taxon", type=int, default=None, dest="max_seqs_per_taxon")
-    bmet.add_argument("--em-iterations", type=int, default=1, dest="em_iterations")
-    bmet.add_argument("--no-chunked-db", dest="chunked_db", action="store_false", default=True)
-    bmet.add_argument("--chunked-db-rank", default=None, dest="chunked_db_rank")
-    bmet.add_argument("--parallel-chunks", type=int, default=1, dest="parallel_chunks")
-    bmet.add_argument("--last-train-file", metavar="FILE", dest="last_train_file")
+    bmet.add_argument("--root-taxid", default="1",
+                      help="Taxid to treat as the root of the taxonomy tree (default: 1, the real "
+                           "NCBI root). Rarely changed.")
+    bmet.add_argument("--kraken-db", metavar="DIR", dest="kraken_db",
+                      help="KrakenUniq or Kraken2 database directory used to screen each sample. "
+                           "Required: batch-metagenome has no --taxid-file alternative (only a "
+                           "sample whose screening report from an earlier run is reused can do "
+                           "without it).")
+    bmet.add_argument("--screener", choices=["auto", "krakenuniq", "kraken2"], default="auto",
+                      help="Screening tool (default: auto, prefers krakenuniq).")
+    bmet.add_argument("--min-kraken-reads", type=int, default=5, dest="min_kraken_reads",
+                      help="Min reads for a taxon to be included (default: 5).")
+    bmet.add_argument("--min-kraken-unique-kmers", type=int, default=50, dest="min_kraken_unique_kmers",
+                      help="Min unique k-mers (KrakenUniq only; default: 50). Filters conserved-sequence "
+                           "false positives — taxa found only via a handful of repeated k-mers shared "
+                           "across distant lineages.")
+    bmet.add_argument("--max-kraken-dup-rate", type=float, default=None, dest="max_kraken_dup_rate",
+                      help="Max k-mer duplication rate (KrakenUniq only; default: no limit). "
+                           "Rejects taxa whose k-mers are highly repetitive (e.g. >20 means each "
+                           "unique k-mer was seen 20+ times on average).")
+    bmet.add_argument("--blast-db-dir", metavar="DIR", dest="blast_db_dir",
+                      help="Directory containing NCBI NT BLAST+ database volumes (sets BLASTDB env), "
+                           "used to build each group's shared LAST DB.")
+    bmet.add_argument("--max-seed-rank", default="family", dest="max_seed_rank",
+                      help="Maximum taxonomic rank allowed as a seed for DB expansion (default: family). "
+                           "Seeds above this rank (order, class, phylum, …) are dropped before BFS "
+                           "expansion to prevent a single high-rank k-mer hit from pulling in millions "
+                           "of sequences.")
+    bmet.add_argument("--max-seqs-per-taxon", type=int, default=None, dest="max_seqs_per_taxon",
+                      help="Cap sequences extracted per taxon when building each group's LAST DB. "
+                           "Default: auto (set based on available RAM).")
+    bmet.add_argument("--em-iterations", type=int, default=1, dest="em_iterations",
+                      help="Number of sample-level EM refinement passes (default: 1). Set to 0 to "
+                           "disable. EM redistributes ambiguous reads toward taxa already supported "
+                           "by other reads in the same sample.")
+    bmet.add_argument("--no-chunked-db", dest="chunked_db", action="store_false", default=True,
+                      help="Disable hierarchical chunked DB; use single monolithic LAST DB (legacy, "
+                           "consider --max-seqs-per-taxon to avoid OOM). Default: chunked on.")
+    bmet.add_argument("--chunked-db-rank", default=None, dest="chunked_db_rank",
+                      help="Force partition rank for chunked DB (e.g. family, order, class). "
+                           "Default: auto-select based on available RAM.")
+    bmet.add_argument("--parallel-chunks", type=int, default=1, dest="parallel_chunks",
+                      help="Number of chunk DBs to build / align in parallel (default: 1).")
+    bmet.add_argument("--last-train-file", metavar="FILE", dest="last_train_file",
+                      help="LAST training file (last-train output). Default: bundled nt_adna.train.")
     bmet.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
                       help="Max initial matches per query position in LAST (-m). LAST's own "
                            "default is 10; Fillet defaults to 1000 (confirmed on real Phase13 "
@@ -1310,18 +1391,30 @@ Example:
     bmet.add_argument("--last-min-score", type=int, default=None, metavar="N", dest="last_min_score",
                       help="Minimum gapped alignment score for LAST (-e). "
                            "Use 150 with --damage-mode ancient to tighten specificity.")
-    bmet.add_argument("--evalue", default="1e-5")
-    bmet.add_argument("--max-target-seqs", type=int, default=2000, dest="max_target_seqs")
-    bmet.add_argument("--chunk-size", type=int, default=50000, dest="chunk_size")
-    bmet.add_argument("--resume", action="store_true", default=True)
-    bmet.add_argument("--no-resume", dest="resume", action="store_false")
-    bmet.add_argument("--config", metavar="TOML")
-    bmet.add_argument("--no-deconvolve", action="store_true", dest="no_deconvolve")
-    bmet.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report")
+    bmet.add_argument("--evalue", default="1e-5", help=_PIPELINE_EVALUE_HELP)
+    bmet.add_argument("--max-target-seqs", type=int, default=2000, dest="max_target_seqs",
+                      help=_PIPELINE_MAX_TARGET_SEQS_HELP)
+    bmet.add_argument("--chunk-size", type=int, default=50000, dest="chunk_size",
+                      help="Reads per alignment chunk (default: 50000).")
+    bmet.add_argument("--resume", action="store_true", default=True,
+                      help="Resume from completed alignment chunks (default: on).")
+    bmet.add_argument("--no-resume", dest="resume", action="store_false",
+                      help="Rerun all alignment chunks from scratch.")
+    bmet.add_argument("--config", metavar="TOML",
+                      help="Optional TOML config overriding RELIC-LCA defaults.")
+    bmet.add_argument("--no-deconvolve", action="store_true", dest="no_deconvolve",
+                      help="Skip within-clade Bayesian deconvolution step.")
+    bmet.add_argument("--no-supplementary-report", action="store_true", dest="no_supplementary_report",
+                      help="Skip auto-generating {prefix}.supplementary_report.tsv/.xlsx per sample "
+                           "(written by default alongside taxon_summary.tsv).")
     add_simulation_args(bmet)
-    bmet.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots")
-    bmet.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n", metavar="N")
-    bmet.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER")
+    bmet.add_argument("--no-damage-plots", action="store_true", dest="no_damage_plots",
+                      help="Skip auto-generating mapDamage-style smile+FLD plots per sample (written "
+                           "by default to {prefix}_damage_plots.pdf/.png).")
+    bmet.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n", metavar="N",
+                      help="Number of top taxa to plot per sample (default: 20).")
+    bmet.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER",
+                      help="Only plot taxa with authenticity_tier <= TIER (default: 3).")
     bmet.add_argument("--mini-db", action="store_true", dest="mini_db",
                       help="Enable per-clade mini-DB enrichment during deconvolution (default: off).")
     bmet.add_argument("--max-clade-seqs", type=int, default=5000, dest="max_clade_seqs_per_taxon",
@@ -1375,8 +1468,10 @@ Example:
              "sequences within each taxid (0–1, default 0.90). Only active with --ref-mode. "
              "Set to 1.0 to disable.",
     )
-    bmet.add_argument("--no-viewer", action="store_true", dest="no_viewer")
-    bmet.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false", default=True)
+    bmet.add_argument("--no-viewer", action="store_true", dest="no_viewer",
+                      help="Skip per-sample HTML viewer generation.")
+    bmet.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false", default=True,
+                      help="Skip writing each sample's .fillet SQLite viewer database.")
     bmet.add_argument(
         "--uniqueness-index", dest="uniqueness_index", default=None, metavar="PATH",
         help="SQLite order-diversity uniqueness index built by "
@@ -1394,8 +1489,10 @@ Example:
         "--no-uniqweight", "--no-uniweight", dest="no_uniweight", action="store_true",
         help="Disable UniqWeight for all samples. Enabled by default.",
     )
-    bmet.add_argument("--yes", "-y", action="store_true")
-    bmet.add_argument("--verbose", "-v", action="store_true", default=True)
+    bmet.add_argument("--yes", "-y", action="store_true",
+                      help="Skip the confirmation prompt.")
+    bmet.add_argument("--verbose", "-v", action="store_true", default=True,
+                      help="Print per-stage progress (always on; accepted for compatibility).")
     bmet.add_argument("--regional-taxa", metavar="FILE", dest="regional_taxa",
                       help="Regional/ecological prior TSV (from 'fillet plausibility'). "
                            "Applied to all samples in the batch.")
@@ -1617,17 +1714,22 @@ Example:
         "export-unassigned",
         help="Export all unassigned/unclassified reads from a .fillet file as TSV.",
         description=(
-            "Queries the read_assignment table in a .fillet database and writes all reads "
-            "with status other than 'assigned' to a TSV file. Useful for inspecting why "
-            "reads were not classified and for LCA parameter tuning."
+            "Queries the read_assignment table in a .fillet database and writes every "
+            "unclassified read (assigned taxid 0) to a TSV file. Classified reads whose "
+            "status carries extra annotation tags (e.g. 'assigned;em_refined') are not "
+            "included. Useful for inspecting why reads were not classified and for LCA "
+            "parameter tuning."
         ),
     )
     eu.add_argument("db", metavar="FILLET_DB", help="Path to the .fillet database.")
     eu.add_argument("--output", "-o", metavar="FILE", default=None,
                     help="Output TSV file (default: stdout).")
     eu.add_argument("--status", nargs="+", metavar="STATUS", default=None,
-                    help="Filter to specific statuses: no_hits em_demoted lca_broad "
-                         "rank_capped pre_filter contaminant (default: all unassigned).")
+                    help="Keep only reads whose raw status column exactly equals one of these "
+                         "values, e.g. unclassified:no_alignment unclassified:no_candidate_hits "
+                         "(default: all unassigned). Other unclassified outcomes are compound "
+                         "strings with taxon names embedded, so omit --status and inspect the "
+                         "status column instead.")
     eu.add_argument("--sample", metavar="SAMPLE_ID", default=None,
                     help="Restrict to a single sample_id.")
     eu.add_argument("--max-reads", type=int, default=0, metavar="N",
@@ -2462,19 +2564,15 @@ Example run:
     bt.add_argument("--outdir", metavar="DIR",
                     help="Batch output directory (required unless --generate-template).")
     bt.add_argument("--threads", type=int, default=_DEFAULT_THREADS,
-                    help=f"Total CPU thread budget for the entire batch (default: {_DEFAULT_THREADS} = 80%% of available CPUs). "
-                         "Phases 1–2 (screening, DB build) use all N threads. "
-                         "Phase 3 (align + classify) auto-splits into parallel slots: "
-                         "floor(--threads ÷ --threads-per-sample) samples run simultaneously. "
-                         "Example: --threads 128 --threads-per-sample 16 → 8 samples × 16t.")
-    bt.add_argument("--threads-per-sample", type=int, default=16, dest="threads_per_sample",
+                    help=f"CPU threads for each sample (default: {_DEFAULT_THREADS} = 80%% of available CPUs). "
+                         "'fillet batch' processes samples one at a time, each using all N threads; "
+                         "use 'fillet batch-metagenome' to run several samples concurrently.")
+    bt.add_argument("--threads-per-sample", type=int, default=None, dest="threads_per_sample",
                     metavar="N",
-                    help="Minimum threads per sample during Phase 3 align+classify (default: 16). "
-                         "Controls parallelism: floor(--threads ÷ N) samples run simultaneously, "
-                         "each receiving floor(--threads ÷ slots) threads. lastal scales well to "
-                         "16–32t; values above 32 give diminishing returns. The shared LAST DB is "
-                         "read-only page cache — not duplicated per parallel sample. "
-                         "Example: --threads 128 --threads-per-sample 16 → 8 parallel samples × 16t.")
+                    help="Has no effect for 'fillet batch' (default: unset): samples always run "
+                         "sequentially with the full --threads. Accepted for command-line "
+                         "compatibility with 'fillet batch-metagenome', where it sets the per-sample "
+                         "thread count for concurrent samples; a warning is printed if it is given here.")
     bt.add_argument("--resume", action="store_true", default=True,
                     help="Skip already-complete samples (default: on).")
     bt.add_argument("--no-resume", dest="resume", action="store_false",
@@ -2483,11 +2581,15 @@ Example run:
                     help="Halt batch on first failure (default: continue and log error).")
     bt.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt.")
     bt.add_argument("--no-shared-db", dest="use_shared_db", action="store_false", default=True,
-                    help="Build a separate LAST database per library instead of one shared DB per batch.")
+                    help="Build a separate LAST database per library instead of one shared DB per batch. "
+                         "Cannot be combined with --anchor-pull, --organelle-cap, "
+                         "--organelle-diversity-n or --barcode-per-locus-cap, which only apply to the "
+                         "shared-DB build (error if combined).")
 
     bt_screen = bt.add_argument_group("Stage 1: Taxonomic screening")
     bt_screen.add_argument("--kraken-db", metavar="DIR",
-                           help="KrakenUniq or Kraken2 database directory. Required unless --taxid-file is given.")
+                           help="KrakenUniq or Kraken2 database directory. Required unless every "
+                                "library's metadata row gives a taxid_file.")
     bt_screen.add_argument("--screener", choices=["auto", "krakenuniq", "kraken2"], default="auto",
                            help="Screening tool (default: auto, prefers krakenuniq).")
     bt_screen.add_argument("--min-kraken-reads", type=int, default=5, metavar="N",
@@ -2506,7 +2608,8 @@ Example run:
                        help="NCBI taxonomy nodes.dmp (required).")
     bt_db.add_argument("--blast-db-dir", metavar="DIR",
                        help="Directory containing NCBI NT BLAST+ database volumes (sets BLASTDB env). "
-                            "Required unless --skip-build-db and pre-built per-sample DBs already exist.")
+                            "Required unless --custom-ref-fasta supplies the references, or "
+                            "--skip-build-db and pre-built per-sample DBs already exist.")
     bt_db.add_argument("--custom-ref-fasta", nargs="+", metavar="FASTA",
                        help="Custom reference FASTAs (FlyGuide/Spinner) merged into every sample's LAST DB.")
     bt_db.add_argument("--last-db-prefix-base", metavar="DIR",
@@ -2620,14 +2723,9 @@ Example run:
     bt_align.add_argument("--last-min-score", type=int, default=None, metavar="N", dest="last_min_score",
                           help="Minimum gapped alignment score for LAST (-e). "
                                "Use 150 with --damage-mode ancient to tighten specificity.")
-    bt_align.add_argument("--evalue", default="1e-5",
-                          help="Maximum BLASTN e-value threshold (default: 1e-5). Only applies when "
-                               "the BLAST aligner is used instead of LAST (the default) -- has no "
-                               "effect on a real LAST alignment run.")
+    bt_align.add_argument("--evalue", default="1e-5", help=_PIPELINE_EVALUE_HELP)
     bt_align.add_argument("--max-target-seqs", type=int, default=2000,
-                          help="Maximum number of reference hits kept per read during alignment "
-                               "(default: 2000). Applies to both the BLAST aligner (BLASTN's own "
-                               "-max_target_seqs) and LAST's tabular output (capped post-conversion).")
+                          help=_PIPELINE_MAX_TARGET_SEQS_HELP)
     bt_align.add_argument("--chunk-size", type=int, default=50000, metavar="N",
                           help="Reads per alignment chunk (default: 50000).")
 
@@ -3683,9 +3781,38 @@ def _coerce_row_for_dataclass(cls: type, r: Dict[str, str]) -> Dict[str, object]
     silently compared lexicographically ("10" < "9" as strings). Driving
     coercion from the dataclass's own declared types instead means this
     cannot drift out of sync again if fields are added/renamed.
+
+    A column absent from *r* (a TSV written before that field existed) is
+    left out so the dataclass's own default applies -- coercing it from ""
+    would turn e.g. a 1.0-default weight into 0.0. Fields with no default
+    still get the "" coercion, since the constructor needs a value.
     """
+    out: Dict[str, object] = {}
+    for name, hint, has_default in _dataclass_coercion_spec(cls):
+        if name in r:
+            out[name] = _coerce_tsv_value(r[name], hint)
+        elif not has_default:
+            out[name] = _coerce_tsv_value("", hint)
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def _dataclass_coercion_spec(cls: type) -> Tuple[Tuple[str, object, bool], ...]:
+    """(name, resolved type hint, has_default) per init field of *cls*.
+    Cached because get_type_hints() re-evaluates every annotation string on
+    each call, which dominated row coercion time for large TSVs."""
+    import dataclasses
+
     hints = get_type_hints(cls)
-    return {name: _coerce_tsv_value(r.get(name, ""), hint) for name, hint in hints.items()}
+    return tuple(
+        (
+            f.name,
+            hints[f.name],
+            f.default is not dataclasses.MISSING or f.default_factory is not dataclasses.MISSING,
+        )
+        for f in dataclasses.fields(cls)
+        if f.init
+    )
 
 
 def _coerce_assignment_row(r: Dict[str, str]) -> ReadAssignment:
@@ -4065,6 +4192,31 @@ def cmd_batch(args: argparse.Namespace) -> int:
         print("Error: --nodes (NCBI nodes.dmp) is required", file=sys.stderr)
         return 1
 
+    # These four are consumed only by _build_shared_db() in batch.py; the
+    # --no-shared-db per-sample path never reaches it, so they would be
+    # silently ignored -- same hard-error treatment as cmd_metagenome.
+    if not getattr(args, "use_shared_db", True):
+        _shared_db_only = [
+            flag for flag, dest in (
+                ("--anchor-pull", "anchor_pull"),
+                ("--organelle-cap", "organelle_cap_override"),
+                ("--organelle-diversity-n", "organelle_diversity_n_override"),
+                ("--barcode-per-locus-cap", "barcode_per_locus_cap_override"),
+            )
+            if getattr(args, dest, None) not in (None, False)
+        ]
+        if _shared_db_only:
+            print(
+                f"Error: {', '.join(_shared_db_only)} only "
+                f"{'works' if len(_shared_db_only) == 1 else 'work'} when 'fillet batch' "
+                f"builds a shared LAST DB; with --no-shared-db "
+                f"{'it' if len(_shared_db_only) == 1 else 'they'} would be silently "
+                f"ignored. Drop --no-shared-db or remove "
+                f"{'this flag' if len(_shared_db_only) == 1 else 'these flags'}.",
+                file=sys.stderr,
+            )
+            return 1
+
     # 2026-10 audit finding: --threads-per-sample is accepted (with detailed
     # help text promising real per-sample concurrency, matching the sibling
     # `batch-metagenome` subcommand) but run_batch_pipeline()/batch.py has NO
@@ -4079,8 +4231,10 @@ def cmd_batch(args: argparse.Namespace) -> int:
     # silently, since implementing real concurrency here is a feature build,
     # not a one-line fix -- see `batch-metagenome`'s own real implementation
     # if that's what's actually wanted.
+    # Defaults to None so the warning only fires for a flag the user actually
+    # typed, never on a plain default run.
     _tps = getattr(args, "threads_per_sample", None)
-    if _tps and args.threads // _tps > 1:
+    if _tps is not None and _tps > 0 and args.threads // _tps > 1:
         print(
             f"Warning: --threads-per-sample {_tps} implies "
             f"{args.threads // _tps} parallel samples, but 'fillet batch' has no "
@@ -5427,8 +5581,6 @@ def cmd_export_unassigned(args: argparse.Namespace) -> int:
         print(f"Error: {db_path} not found.", file=sys.stderr)
         return 1
 
-    # Unassigned statuses that are not 'assigned'
-    assigned_statuses = {"assigned"}
     filter_statuses = getattr(args, "status", None) or None
     sample_filter = getattr(args, "sample", None)
     max_reads = getattr(args, "max_reads", 0) or 0
@@ -6076,6 +6228,9 @@ def cmd_compress(args: argparse.Namespace) -> int:
     if args.output and args.outdir:
         print("Error: --output and --outdir are mutually exclusive.", file=sys.stderr)
         return 1
+    if args.outdir and Path(args.outdir).exists() and not Path(args.outdir).is_dir():
+        print(f"Error: --outdir exists and is not a directory: {args.outdir}", file=sys.stderr)
+        return 1
     if args.compress_fmt not in FORMATS:
         print(f"Error: unknown format '{args.compress_fmt}'. Choose: {FORMATS}", file=sys.stderr)
         return 1
@@ -6147,6 +6302,9 @@ def cmd_decompress(args: argparse.Namespace) -> int:
         return 1
     if args.output and len(inputs) > 1:
         print("Error: --output can only be used with a single input file.", file=sys.stderr)
+        return 1
+    if args.outdir and Path(args.outdir).exists() and not Path(args.outdir).is_dir():
+        print(f"Error: --outdir exists and is not a directory: {args.outdir}", file=sys.stderr)
         return 1
 
     total = len(inputs)
