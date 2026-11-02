@@ -1397,8 +1397,8 @@ class RefModeConfig:
     # (organelle_cap 3->15/diversity_n 0->8, see that branch's own comment). Read only
     # by those two kingdom branches; every other kingdom ignores this field. This
     # exists to let a caller test the animal-style fix for plants/fungi WITHOUT
-    # touching the shipped "organelles-nuclear" preset's behavior for anyone who
-    # doesn't explicitly opt in via the "organelles-nuclear-plant-fungi-diversity-test"
+    # touching the shipped "organelles-prokaryotes" preset's behavior for anyone who
+    # doesn't explicitly opt in via the "organelles-prokaryotes-plant-fungi-diversity-test"
     # preset below.
     test_plant_fungi_organelle_diversity: bool = False
     # Opt-in, default-off (0): when > 0, select_accessions_by_tier() caps
@@ -1604,8 +1604,8 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
     # in bac+euk scenarios where KU expands to hundreds of thousands of eukaryote taxids.
     # Eukaryotes in the simulation use mitochondrial/chloroplast genomes (Tier 1), so
     # they are already captured by organelle_cap without needing nuclear sequences.
-    "organelles-nuclear": RefModeConfig(
-        name="organelles-nuclear",
+    "organelles-prokaryotes": RefModeConfig(
+        name="organelles-prokaryotes",
         organelle_cap=3,
         nuclear_chrom_cap=1,
         refseq_transcript_cap=0,
@@ -1614,7 +1614,7 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         predicted_cap=0,
         nuclear_chrom_max_length=15_000_000,
     ),
-    # Identical to "organelles-nuclear" for every kingdom except plants: the
+    # Identical to "organelles-prokaryotes" for every kingdom except plants: the
     # "plants" branch of get_kingdom_ref_config() reads this preset's
     # include_plant_mito=False and drops plant mitochondrial references
     # (organelle_cap 2->0) while leaving plant chloroplast/plastid selection
@@ -1641,8 +1641,8 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
     # include_plant_mito defaults to True everywhere (see RefModeConfig above)
     # and why this preset exists only as an explicit opt-in, never a default --
     # do not flip that default without new, contradicting validation data.
-    "organelles-nuclear-no-plant-mito": RefModeConfig(
-        name="organelles-nuclear-no-plant-mito",
+    "organelles-prokaryotes-no-plant-mito": RefModeConfig(
+        name="organelles-prokaryotes-no-plant-mito",
         organelle_cap=3,
         nuclear_chrom_cap=1,
         refseq_transcript_cap=0,
@@ -1652,11 +1652,11 @@ _REF_MODES: Dict[str, "RefModeConfig"] = {
         nuclear_chrom_max_length=15_000_000,
         include_plant_mito=False,
     ),
-    # Identical to "organelles-nuclear" for every kingdom except plants and fungi: see
+    # Identical to "organelles-prokaryotes" for every kingdom except plants and fungi: see
     # RefModeConfig.test_plant_fungi_organelle_diversity's own comment. Validation-only
     # preset (WEurope Calluna investigation, 2026-08-31) -- not the shipped default.
-    "organelles-nuclear-plant-fungi-diversity-test": RefModeConfig(
-        name="organelles-nuclear-plant-fungi-diversity-test",
+    "organelles-prokaryotes-plant-fungi-diversity-test": RefModeConfig(
+        name="organelles-prokaryotes-plant-fungi-diversity-test",
         organelle_cap=3,
         nuclear_chrom_cap=1,
         refseq_transcript_cap=0,
@@ -5528,7 +5528,7 @@ def build_taxon_kingdom_map_from_nodes(
 # organelle_diversity_n 0->8 change (see get_kingdom_ref_config's "animals" branch).
 # Bumped again 2026-08-31 for the new opt-in test_plant_fungi_organelle_diversity flag
 # (plants/fungi branches; off by default, no effect on any config that doesn't
-# explicitly request the "organelles-nuclear-plant-fungi-diversity-test" preset).
+# explicitly request the "organelles-prokaryotes-plant-fungi-diversity-test" preset).
 _KINGDOM_REF_CONFIG_VERSION = 3
 
 
@@ -5647,7 +5647,7 @@ def get_kingdom_ref_config(kingdom: str, base_config: "RefModeConfig") -> "RefMo
             # overall but is the single largest category within it (see the
             # field's own docstring) -- on by default (organelle_cap=2
             # unchanged) so this is a no-op unless a caller explicitly opts
-            # out via the "organelles-nuclear-no-plant-mito" ref_mode preset.
+            # out via the "organelles-prokaryotes-no-plant-mito" ref_mode preset.
             organelle_cap=(2 if base_config.include_plant_mito else 0),  # mt genomes (plant mt: 200 kb – 2 Mb)
             # plastid_cap: fetch pool for chloroplast genomes (~120-160 kb) -- separate
             # cap, NEVER zeroed by include_plant_mito. Flat 3 (unvalidated -- same
@@ -6266,7 +6266,7 @@ def _build_one_chunk(
         # off by default) for plants/fungi as of 2026-08-31 via the
         # test_plant_fungi_organelle_diversity flag -- see those branches' own comments.
         # A no-op for every other kingdom, and for plants/fungi under the shipped
-        # "organelles-nuclear" preset, which all still ship organelle_diversity_n=0. Mirrors
+        # "organelles-prokaryotes" preset, which all still ship organelle_diversity_n=0. Mirrors
         # build_clade_mini_db()'s existing step 2b. _extraction_metadata above now includes
         # `kingdom_ref_config_version` specifically so the step-marker resume cache detects
         # this exact tuning change and re-extracts rather than silently reusing FASTA

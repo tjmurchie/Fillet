@@ -2359,7 +2359,7 @@ class TestSelectAccessionsByTier:
         (13,254 bp) but falls short of the plant-specific one (290,472 bp)
         must be rejected for a plants config -- real plant mitogenomes run
         200 kb - 2 Mb, so a ~100 kb fragment is not genuinely near-complete."""
-        config = get_kingdom_ref_config("plants", _REF_MODES["organelles-nuclear"])
+        config = get_kingdom_ref_config("plants", _REF_MODES["organelles-prokaryotes"])
         rec = self._make_rec("XX000001.1", 100_000, "Some species mitochondrion, partial genome")
         assert rec.tier == 1 and rec.subtype == "mito_partial"  # passes the generic floor
         selected = select_accessions_by_tier([rec], config)
@@ -2369,7 +2369,7 @@ class TestSelectAccessionsByTier:
         """The same fragment, long enough to clear the plant-specific floor,
         must still be selected -- this is not a blanket rejection of
         mito_partial for plants, just a stricter length re-check."""
-        config = get_kingdom_ref_config("plants", _REF_MODES["organelles-nuclear"])
+        config = get_kingdom_ref_config("plants", _REF_MODES["organelles-prokaryotes"])
         rec = self._make_rec("XX000002.1", _PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH + 1000,
                               "Some species mitochondrion, partial genome")
         selected = select_accessions_by_tier([rec], config)
@@ -2382,7 +2382,7 @@ class TestSelectAccessionsByTier:
         mito_partial_min_length. (Deliberately kept under the 20,000 bp
         animal ceiling so this test isolates the floor override, not the
         unrelated per-kingdom ceiling check.)"""
-        config = get_kingdom_ref_config("animals", _REF_MODES["organelles-nuclear"])
+        config = get_kingdom_ref_config("animals", _REF_MODES["organelles-prokaryotes"])
         rec = self._make_rec("XX000003.1", 15_000, "Some species mitochondrion, partial genome")
         selected = select_accessions_by_tier([rec], config)
         assert selected == ["XX000003.1"]
@@ -2391,20 +2391,20 @@ class TestSelectAccessionsByTier:
         """A real "complete genome"-titled plant mitochondrion (subtype
         "mito", not "mito_partial") must never be rejected by this floor,
         regardless of length -- the override only re-checks "mito_partial"."""
-        config = get_kingdom_ref_config("plants", _REF_MODES["organelles-nuclear"])
+        config = get_kingdom_ref_config("plants", _REF_MODES["organelles-prokaryotes"])
         rec = self._make_rec("NC_000001.1", 20_000, "Some species mitochondrion, complete genome")
         assert rec.subtype == "mito"
         selected = select_accessions_by_tier([rec], config)
         assert selected == ["NC_000001.1"]
 
     def test_plant_mito_exclusion_preset_drops_mito_keeps_plastid_end_to_end(self):
-        """2026-08-24: the organelles-nuclear-no-plant-mito preset, resolved
+        """2026-08-24: the organelles-prokaryotes-no-plant-mito preset, resolved
         through get_kingdom_ref_config for a plant taxon, must actually drop
         mitochondrial accessions at selection time (not just in the raw
         config numbers) while still selecting a real chloroplast accession
         for the same taxon."""
         config = get_kingdom_ref_config(
-            "plants", _REF_MODES["organelles-nuclear-no-plant-mito"]
+            "plants", _REF_MODES["organelles-prokaryotes-no-plant-mito"]
         )
         mito_rec = self._make_rec(
             "NC_000004.1", 400_000, "Some species mitochondrion, complete genome"
@@ -2415,12 +2415,12 @@ class TestSelectAccessionsByTier:
         selected = select_accessions_by_tier([mito_rec, plastid_rec], config)
         assert selected == ["NC_000005.1"]
 
-    def test_shipped_organelles_nuclear_preset_plants_fungi_diversity_off(self):
-        """The shipped "organelles-nuclear" preset must leave plants/fungi exactly as
+    def test_shipped_organelles_prokaryotes_preset_plants_fungi_diversity_off(self):
+        """The shipped "organelles-prokaryotes" preset must leave plants/fungi exactly as
         before this feature existed: plastid_cap=3, organelle_cap=2, diversity_n=0 --
         confirms adding test_plant_fungi_organelle_diversity changed nothing for any
         config that doesn't explicitly opt in (WEurope investigation, 2026-08-31)."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         plants_cfg = get_kingdom_ref_config("plants", base)
         assert plants_cfg.plastid_cap == 3
         assert plants_cfg.organelle_diversity_n == 0
@@ -2429,10 +2429,10 @@ class TestSelectAccessionsByTier:
         assert fungi_cfg.organelle_diversity_n == 0
 
     def test_diversity_test_preset_widens_plants_fungi_fetch_pool(self):
-        """The opt-in "organelles-nuclear-plant-fungi-diversity-test" preset widens the
+        """The opt-in "organelles-prokaryotes-plant-fungi-diversity-test" preset widens the
         plant plastid fetch pool and fungal mt fetch pool, mirroring the animals fix
         (organelle_cap 3->15/diversity_n 0->8) -- and must NOT touch animals/bacteria."""
-        base = _REF_MODES["organelles-nuclear-plant-fungi-diversity-test"]
+        base = _REF_MODES["organelles-prokaryotes-plant-fungi-diversity-test"]
         plants_cfg = get_kingdom_ref_config("plants", base)
         assert plants_cfg.plastid_cap == 12
         assert plants_cfg.organelle_diversity_n == 6
@@ -2449,7 +2449,7 @@ class TestSelectAccessionsByTier:
         """2026-09-16: organelle_cap_override/organelle_diversity_n_override default to
         None on every shipped preset -- resolving any kingdom must be byte-for-byte
         identical to before this feature existed."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         assert base.organelle_cap_override is None
         assert base.organelle_diversity_n_override is None
         animals_cfg = get_kingdom_ref_config("animals", base)
@@ -2466,7 +2466,7 @@ class TestSelectAccessionsByTier:
         both must actually change the resolved animals config, mirroring the
         30/10-15 example documented in the manual/README."""
         base = replace(
-            _REF_MODES["organelles-nuclear"],
+            _REF_MODES["organelles-prokaryotes"],
             organelle_cap_override=30,
             organelle_diversity_n_override=12,
         )
@@ -2479,7 +2479,7 @@ class TestSelectAccessionsByTier:
         silently clamped, mirroring organelle_diversity_n's own existing
         "clamped to organelle_cap when larger" contract."""
         base = replace(
-            _REF_MODES["organelles-nuclear"],
+            _REF_MODES["organelles-prokaryotes"],
             organelle_cap_override=10,
             organelle_diversity_n_override=50,
         )
@@ -2491,7 +2491,7 @@ class TestSelectAccessionsByTier:
         """Setting only organelle_cap_override (diversity_n_override left None) must
         still clamp the kingdom's OWN existing organelle_diversity_n down if the new,
         smaller cap would otherwise leave it inconsistent (cap < diversity_n)."""
-        base = replace(_REF_MODES["organelles-nuclear"], organelle_cap_override=5)
+        base = replace(_REF_MODES["organelles-prokaryotes"], organelle_cap_override=5)
         animals_cfg = get_kingdom_ref_config("animals", base)
         assert animals_cfg.organelle_cap == 5
         assert animals_cfg.organelle_diversity_n == 5  # clamped down from the default 8
@@ -2500,9 +2500,9 @@ class TestSelectAccessionsByTier:
         """The override must only raise/lower an ALREADY-active knob, never switch
         diversity-selection on for a kingdom that doesn't have it under the given
         preset (bacteria/archaea/viruses always; plants/fungi under the plain
-        "organelles-nuclear" preset, which ships organelle_diversity_n=0 for both)."""
+        "organelles-prokaryotes" preset, which ships organelle_diversity_n=0 for both)."""
         base = replace(
-            _REF_MODES["organelles-nuclear"],
+            _REF_MODES["organelles-prokaryotes"],
             organelle_cap_override=30,
             organelle_diversity_n_override=15,
         )
@@ -2521,7 +2521,7 @@ class TestSelectAccessionsByTier:
         DOES apply to them too -- confirms the "already active" gate is per-kingdom-
         resolved-state, not a hardcoded animals-only allowlist."""
         base = replace(
-            _REF_MODES["organelles-nuclear-plant-fungi-diversity-test"],
+            _REF_MODES["organelles-prokaryotes-plant-fungi-diversity-test"],
             organelle_cap_override=20,
             organelle_diversity_n_override=9,
         )
@@ -2552,12 +2552,12 @@ class TestSelectAccessionsByTier:
                 title="Some species chloroplast, complete genome", tier=1, subtype="plastid",
             ))
 
-        shipped_cfg = get_kingdom_ref_config("plants", _REF_MODES["organelles-nuclear"])
+        shipped_cfg = get_kingdom_ref_config("plants", _REF_MODES["organelles-prokaryotes"])
         shipped_selected = select_accessions_by_tier(records, shipped_cfg)
         assert len(shipped_selected) == 3, "Shipped preset: flat plastid_cap=3, no diversity pass"
 
         test_cfg = get_kingdom_ref_config(
-            "plants", _REF_MODES["organelles-nuclear-plant-fungi-diversity-test"]
+            "plants", _REF_MODES["organelles-prokaryotes-plant-fungi-diversity-test"]
         )
         test_fetch_pool = select_accessions_by_tier(records, test_cfg)
         assert len(test_fetch_pool) == 12, "Diversity-test preset: deeper fetch pool (plastid_cap=12)"
@@ -2638,9 +2638,9 @@ class TestSelectAccessionsByTier:
         selected = select_accessions_by_tier(records, config)
         assert "EU123456" not in selected
 
-    def test_organelles_nuclear_accepts_small_bacterial_genome(self):
-        """organelles-nuclear: complete bacterial genome (≤15 Mb) included via nuclear_chrom_cap."""
-        config = _REF_MODES["organelles-nuclear"]
+    def test_organelles_prokaryotes_accepts_small_bacterial_genome(self):
+        """organelles-prokaryotes: complete bacterial genome (≤15 Mb) included via nuclear_chrom_cap."""
+        config = _REF_MODES["organelles-prokaryotes"]
         records = [
             self._make_rec("NC_019738", 6_500_000, "Allocoleopsis franciscana PCC 7113, complete sequence"),
             self._make_rec("NZ_CP076022", 4_200_000, "Arthrobacter jiangjiafuii chromosome, complete genome"),
@@ -2650,9 +2650,9 @@ class TestSelectAccessionsByTier:
         assert "NC_019738" in selected    # Tier 2, 6.5 Mb — below 15 Mb cap, accepted
         assert "AY654321" in selected     # Tier 4 barcode
 
-    def test_organelles_nuclear_rejects_large_eukaryote_chromosome(self):
-        """organelles-nuclear: eukaryote chromosome (>15 Mb) excluded by nuclear_chrom_max_length."""
-        config = _REF_MODES["organelles-nuclear"]
+    def test_organelles_prokaryotes_rejects_large_eukaryote_chromosome(self):
+        """organelles-prokaryotes: eukaryote chromosome (>15 Mb) excluded by nuclear_chrom_max_length."""
+        config = _REF_MODES["organelles-prokaryotes"]
         records = [
             self._make_rec("NC_006608", 80_000_000, "Canis lupus familiaris chromosome 1, complete sequence"),
             self._make_rec("NC_008092", 16_735, "Canis lupus mitochondrion, complete genome"),
@@ -2661,9 +2661,9 @@ class TestSelectAccessionsByTier:
         assert "NC_006608" not in selected  # Tier 2 but 80 Mb > 15 Mb cap — excluded
         assert "NC_008092" in selected      # Tier 1 organelle — always accepted
 
-    def test_organelles_nuclear_mode_exists_in_ref_modes(self):
-        """organelles-nuclear is registered in _REF_MODES with expected caps."""
-        config = _REF_MODES["organelles-nuclear"]
+    def test_organelles_prokaryotes_mode_exists_in_ref_modes(self):
+        """organelles-prokaryotes is registered in _REF_MODES with expected caps."""
+        config = _REF_MODES["organelles-prokaryotes"]
         assert config.nuclear_chrom_cap == 1
         assert config.nuclear_chrom_max_length == 15_000_000
         assert config.organelle_cap == 3
@@ -2922,7 +2922,7 @@ class TestBarcodePerLocusCapOverride:
     def test_override_none_is_exact_no_op(self):
         """Default None on every shipped preset -- resolving any kingdom must
         be byte-for-byte identical to before this feature existed."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         assert base.barcode_per_locus_cap_override is None
         assert get_kingdom_ref_config("plants", base).barcode_per_locus_cap == 0
         assert get_kingdom_ref_config("fungi", base).barcode_per_locus_cap == 0
@@ -2931,14 +2931,14 @@ class TestBarcodePerLocusCapOverride:
 
     def test_override_activates_for_plants(self):
         """Setting barcode_per_locus_cap_override=1 on a real classification
-        preset ("organelles-nuclear", which ships barcode_per_locus_cap=0)
+        preset ("organelles-prokaryotes", which ships barcode_per_locus_cap=0)
         must actually change the resolved plants config -- the real fix
         Tyler asked to validate."""
-        base = replace(_REF_MODES["organelles-nuclear"], barcode_per_locus_cap_override=1)
+        base = replace(_REF_MODES["organelles-prokaryotes"], barcode_per_locus_cap_override=1)
         assert get_kingdom_ref_config("plants", base).barcode_per_locus_cap == 1
 
     def test_override_activates_for_fungi(self):
-        base = replace(_REF_MODES["organelles-nuclear"], barcode_per_locus_cap_override=1)
+        base = replace(_REF_MODES["organelles-prokaryotes"], barcode_per_locus_cap_override=1)
         assert get_kingdom_ref_config("fungi", base).barcode_per_locus_cap == 1
 
     @pytest.mark.parametrize("kingdom", ["animals", "bacteria", "archaea", "eukaryota", "viruses"])
@@ -2946,7 +2946,7 @@ class TestBarcodePerLocusCapOverride:
         """The override is scoped to plants/fungi ONLY -- every other kingdom
         must keep reading base_config.barcode_per_locus_cap directly,
         completely unaffected by this field, no matter its value."""
-        base = replace(_REF_MODES["organelles-nuclear"], barcode_per_locus_cap_override=1)
+        base = replace(_REF_MODES["organelles-prokaryotes"], barcode_per_locus_cap_override=1)
         assert get_kingdom_ref_config(kingdom, base).barcode_per_locus_cap == 0
 
     def test_override_falls_back_to_base_value_when_unset(self):
@@ -2977,7 +2977,7 @@ class TestBarcodePerLocusCapOverride:
         """Setting barcode_per_locus_cap_override must not perturb any other
         resolved field for plants (e.g. plastid_cap, organelle_diversity_n) --
         this is a narrowly-scoped, single-field override."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         base_plants = get_kingdom_ref_config("plants", base)
         overridden = replace(base, barcode_per_locus_cap_override=1)
         overridden_plants = get_kingdom_ref_config("plants", overridden)
@@ -3012,14 +3012,14 @@ class TestBarcodePerLocusCapOverride:
                                          title="Calluna vulgaris rbcL gene, partial cds",
                                          tier=rbcl_tier, subtype=rbcl_sub))
 
-        shipped_cfg = get_kingdom_ref_config("plants", _REF_MODES["organelles-nuclear"])
+        shipped_cfg = get_kingdom_ref_config("plants", _REF_MODES["organelles-prokaryotes"])
         shipped_selected = select_accessions_by_tier(records, shipped_cfg)
         assert "RB000001.1" not in shipped_selected, (
             "Shipped preset: flat barcode_cap=5 fills all slots with the 5 longest "
             "matK records, dropping rbcL entirely -- the real, confirmed bug."
         )
 
-        fixed_base = replace(_REF_MODES["organelles-nuclear"], barcode_per_locus_cap_override=1)
+        fixed_base = replace(_REF_MODES["organelles-prokaryotes"], barcode_per_locus_cap_override=1)
         fixed_cfg = get_kingdom_ref_config("plants", fixed_base)
         fixed_selected = select_accessions_by_tier(records, fixed_cfg)
         assert "RB000001.1" in fixed_selected, (
@@ -3482,49 +3482,49 @@ class TestKingdomAwareRefConfig:
 
     def test_plant_config_excludes_nuclear_chromosomes(self):
         """Plants must have nuclear_chrom_cap=0 (Triticodae FP fix)."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.nuclear_chrom_cap == 0
 
     def test_animal_config_excludes_nuclear_chromosomes(self):
         """Animals must have nuclear_chrom_cap=0 (conserved loci FP fix)."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("animals", base)
         assert cfg.nuclear_chrom_cap == 0
 
     def test_plant_config_has_organelle_cap(self):
         """Plants: organelle references (cp/mt) must be included."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.organelle_cap > 0 or (hasattr(cfg, "plastid_cap") and cfg.plastid_cap > 0)
 
     def test_animal_config_has_organelle_cap(self):
         """Animals: mitochondrial genomes must be included."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("animals", base)
         assert cfg.organelle_cap > 0
 
     def test_bacteria_config_includes_complete_genomes(self):
         """Bacteria: complete genomes (Tier 2) must be enabled."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("bacteria", base)
         assert cfg.nuclear_chrom_cap >= 3
 
     def test_archaea_config_includes_complete_genomes(self):
         """Archaea: same as bacteria — complete genomes (Tier 2) enabled."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("archaea", base)
         assert cfg.nuclear_chrom_cap >= 3
 
     def test_fungi_config_excludes_nuclear_chromosomes(self):
         """Fungi: ITS-primary; nuclear chromosomes excluded."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("fungi", base)
         assert cfg.nuclear_chrom_cap == 0
 
     def test_fungi_config_has_high_barcode_cap(self):
         """Fungi: ITS barcode cap must be ≥10."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("fungi", base)
         assert cfg.barcode_cap >= 10
 
@@ -3533,7 +3533,7 @@ class TestKingdomAwareRefConfig:
         mito_partial floor with the plant-specific one -- real plant
         mitogenomes (200 kb - 2 Mb) are 10-100x larger than the ~16.5 kb
         animal calibration classify_sequence_tier() itself uses."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.mito_partial_min_length == _PLANT_MITO_NEAR_COMPLETE_MIN_LENGTH
         assert cfg.mito_partial_min_length > _MITO_NEAR_COMPLETE_MIN_LENGTH
@@ -3541,56 +3541,56 @@ class TestKingdomAwareRefConfig:
     def test_animal_config_does_not_override_mito_partial_floor(self):
         """Animals rely on classify_sequence_tier()'s own (already
         animal-calibrated) floor -- no override needed."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("animals", base)
         assert cfg.mito_partial_min_length == 0
 
     def test_fungi_config_does_not_override_mito_partial_floor(self):
         """Only plants get this override -- other kingdoms are unaffected."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("fungi", base)
         assert cfg.mito_partial_min_length == 0
 
     def test_protist_config_excludes_nuclear(self):
         """Protists (other eukaryota): nuclear chromosomes excluded."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("eukaryota", base)
         assert cfg.nuclear_chrom_cap == 0
 
     def test_unknown_kingdom_returns_base_config_unchanged(self):
         """Unknown kingdom falls back to base config (no override)."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("unknown", base)
         assert cfg is base
 
     def test_viruses_config_has_genome_cap(self):
         """Viruses: complete viral genomes (nuclear_chrom_cap > 0)."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("viruses", base)
         assert cfg.nuclear_chrom_cap >= 3
         assert cfg.organelle_cap == 0  # viruses lack organelles
 
     def test_animal_config_has_organelle_max_length(self):
         """Animals: mt ceiling set to cap NUMTs and chimeric sequences (>20 kb)."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("animals", base)
         assert 0 < cfg.organelle_max_length <= 20_000
 
     def test_plant_config_has_plastid_max_length(self):
         """Plants: cp ceiling ≤200 kb (standard cp genome size)."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("plants", base)
         assert 0 < cfg.plastid_max_length <= 200_000
 
     def test_plant_config_mt_ceiling_allows_large_plant_mt(self):
         """Plants: mt ceiling ≥1 Mb (plant mt genomes can reach ~2 Mb)."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.organelle_max_length >= 1_000_000
 
     def test_fungi_config_has_organelle_max_length(self):
         """Fungi: mt ceiling set (fungal mt typically <100 kb)."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         cfg = get_kingdom_ref_config("fungi", base)
         assert 0 < cfg.organelle_max_length <= 200_000
 
@@ -3600,44 +3600,44 @@ class TestKingdomAwareRefConfig:
         """Default base config (include_plant_mito=True) must not change the
         existing plants organelle_cap -- the opt-OUT preset must be the one
         that changes behavior, not the default."""
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         assert base.include_plant_mito is True
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.organelle_cap == 2
 
     def test_plant_mito_excluded_when_opted_out(self):
         """include_plant_mito=False zeroes plants' organelle_cap (mito)."""
-        base = replace(_REF_MODES["organelles-nuclear"], include_plant_mito=False)
+        base = replace(_REF_MODES["organelles-prokaryotes"], include_plant_mito=False)
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.organelle_cap == 0
 
     def test_plant_plastid_unaffected_by_mito_exclusion(self):
         """include_plant_mito must not touch plastid_cap -- chloroplast
         selection is a deliberately separate channel."""
-        base = replace(_REF_MODES["organelles-nuclear"], include_plant_mito=False)
+        base = replace(_REF_MODES["organelles-prokaryotes"], include_plant_mito=False)
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.plastid_cap == 3
 
     def test_plant_nuclear_exclusion_unaffected_by_mito_exclusion(self):
         """include_plant_mito must not change the pre-existing
         nuclear_chrom_cap=0 plant rule."""
-        base = replace(_REF_MODES["organelles-nuclear"], include_plant_mito=False)
+        base = replace(_REF_MODES["organelles-prokaryotes"], include_plant_mito=False)
         cfg = get_kingdom_ref_config("plants", base)
         assert cfg.nuclear_chrom_cap == 0
 
     def test_animal_config_ignores_include_plant_mito(self):
         """include_plant_mito is read only by the "plants" branch -- setting
         it on the base config must not affect any other kingdom."""
-        base_on = _REF_MODES["organelles-nuclear"]
+        base_on = _REF_MODES["organelles-prokaryotes"]
         base_off = replace(base_on, include_plant_mito=False)
         assert get_kingdom_ref_config("animals", base_on).organelle_cap == \
             get_kingdom_ref_config("animals", base_off).organelle_cap
 
-    def test_organelles_nuclear_no_plant_mito_preset_registered(self):
-        """New ref_mode preset exists and matches organelles-nuclear except
+    def test_organelles_prokaryotes_no_plant_mito_preset_registered(self):
+        """New ref_mode preset exists and matches organelles-prokaryotes except
         for the one flag it exists to flip."""
-        excluded = _REF_MODES["organelles-nuclear-no-plant-mito"]
-        included = _REF_MODES["organelles-nuclear"]
+        excluded = _REF_MODES["organelles-prokaryotes-no-plant-mito"]
+        included = _REF_MODES["organelles-prokaryotes"]
         assert excluded.include_plant_mito is False
         assert included.include_plant_mito is True
         for field in ("organelle_cap", "nuclear_chrom_cap", "refseq_transcript_cap",
@@ -3645,10 +3645,10 @@ class TestKingdomAwareRefConfig:
                       "nuclear_chrom_max_length"):
             assert getattr(excluded, field) == getattr(included, field), field
 
-    def test_organelles_nuclear_no_plant_mito_preset_excludes_plant_mito_end_to_end(self):
+    def test_organelles_prokaryotes_no_plant_mito_preset_excludes_plant_mito_end_to_end(self):
         """The new preset, resolved through get_kingdom_ref_config for a plant
         taxon, actually zeroes organelle_cap (not just the raw preset field)."""
-        preset = _REF_MODES["organelles-nuclear-no-plant-mito"]
+        preset = _REF_MODES["organelles-prokaryotes-no-plant-mito"]
         cfg = get_kingdom_ref_config("plants", preset)
         assert cfg.organelle_cap == 0
         assert cfg.plastid_cap == 3
@@ -4172,7 +4172,7 @@ class TestExtractSequencesTierSorted:
                 taxids={plant_taxid},
                 blast_db_dir=str(tmp_path),
                 output_fasta=tmp_path / "out.fa",
-                ref_mode="organelles-nuclear",
+                ref_mode="organelles-prokaryotes",
                 taxon_kingdoms={plant_taxid: "plants"},
                 verbose=False,
             )
@@ -4305,7 +4305,7 @@ class TestExtractSequencesTierSorted:
                 taxids={bac_taxid},
                 blast_db_dir=str(tmp_path),
                 output_fasta=tmp_path / "out2.fa",
-                ref_mode="organelles-nuclear",
+                ref_mode="organelles-prokaryotes",
                 taxon_kingdoms={bac_taxid: "bacteria"},
                 verbose=False,
             )
@@ -4336,12 +4336,12 @@ class TestExtractSequencesTierSorted:
                 taxids={taxid},
                 blast_db_dir=str(tmp_path),
                 output_fasta=tmp_path / "out3.fa",
-                ref_mode="organelles-nuclear",
+                ref_mode="organelles-prokaryotes",
                 taxon_kingdoms=None,   # ← no per-kingdom override
                 verbose=False,
             )
 
-        # organelles-nuclear has nuclear_chrom_cap=1 (global); sequence should be included
+        # organelles-prokaryotes has nuclear_chrom_cap=1 (global); sequence should be included
         assert "CP123456.1" in selected, "Without taxon_kingdoms override, nuclear included per global config"
         assert n == 1
 
@@ -4782,7 +4782,7 @@ class TestStepMarker:
         out.write_text(">seq1\nACGT\n")
         _write_step_marker(out, {"taxid_hash": "abc123", "ref_mode": "full"})
         assert _check_step_marker(out, {"taxid_hash": "DIFFERENT", "ref_mode": "full"}) is None
-        assert _check_step_marker(out, {"taxid_hash": "abc123", "ref_mode": "organelles-nuclear"}) is None
+        assert _check_step_marker(out, {"taxid_hash": "abc123", "ref_mode": "organelles-prokaryotes"}) is None
 
     def test_extra_or_missing_metadata_keys_returns_none(self, tmp_path):
         from fillet.builddb import _write_step_marker, _check_step_marker
@@ -4835,7 +4835,7 @@ class TestBuildOneChunkExtractionMarkerResume:
         metadata = {
             "taxid_count": len(chunk.taxids),
             "taxid_hash": _hash_taxid_set(chunk.taxids),
-            "ref_mode": "organelles-nuclear",
+            "ref_mode": "organelles-prokaryotes",
             "kingdom_ref_config_version": _KINGDOM_REF_CONFIG_VERSION,
             "max_seqs_per_taxon": None,
             "min_seq_length": 0,
@@ -4851,7 +4851,7 @@ class TestBuildOneChunkExtractionMarkerResume:
              patch("fillet.builddb.build_last_db") as mock_build_last_db:
             result = _build_one_chunk(
                 chunk, "/fake/blast", 4, False,
-                ref_mode="organelles-nuclear",
+                ref_mode="organelles-prokaryotes",
             )
 
         mock_extract.assert_not_called()
@@ -4895,7 +4895,7 @@ class TestBuildOneChunkExtractionMarkerResume:
         with p1 as mock_extract_1, p2, p3, p4 as mock_build_last_db_1:
             result_1 = _build_one_chunk(
                 chunk, "/fake/blast", 4, False,
-                ref_mode="organelles-nuclear",
+                ref_mode="organelles-prokaryotes",
                 custom_ref_fastas=[custom_ref],
             )
         mock_extract_1.assert_called_once()
@@ -4914,7 +4914,7 @@ class TestBuildOneChunkExtractionMarkerResume:
         with p1 as mock_extract_2, p2, p3, p4 as mock_build_last_db_2:
             result_2 = _build_one_chunk(
                 chunk, "/fake/blast", 4, False,
-                ref_mode="organelles-nuclear",
+                ref_mode="organelles-prokaryotes",
                 custom_ref_fastas=[custom_ref],
             )
 
@@ -4950,7 +4950,7 @@ class TestBuildOneChunkExtractionMarkerResume:
              patch("fillet.builddb.build_last_db") as mock_build_last_db:
             result = _build_one_chunk(
                 chunk, "/fake/blast", 4, False,
-                ref_mode="organelles-nuclear",  # differs from marker's "full"
+                ref_mode="organelles-prokaryotes",  # differs from marker's "full"
             )
 
         mock_extract.assert_called_once()
@@ -4965,7 +4965,7 @@ class TestBuildOneChunkExtractionMarkerResume:
         chunk.fasta_path.write_text(">NC_1.1|taxid:1\n" + "ACGT" * 50 + "\n")
         metadata = {
             "taxid_count": len(chunk.taxids), "taxid_hash": _hash_taxid_set(chunk.taxids),
-            "ref_mode": "organelles-nuclear", "max_seqs_per_taxon": None, "min_seq_length": 0,
+            "ref_mode": "organelles-prokaryotes", "max_seqs_per_taxon": None, "min_seq_length": 0,
             "dedup_similarity": 0.90, "mask_cp_ir": False, "blast_db_dir": "/fake/blast",
             "custom_ref_fastas": [],
         }
@@ -4982,7 +4982,7 @@ class TestBuildOneChunkExtractionMarkerResume:
              patch("fillet.builddb.build_last_db") as mock_build_last_db:
             result = _build_one_chunk(
                 chunk, "/fake/blast", 4, False,
-                ref_mode="organelles-nuclear", force_rebuild=True,
+                ref_mode="organelles-prokaryotes", force_rebuild=True,
             )
 
         mock_extract.assert_called_once()
@@ -5000,14 +5000,14 @@ class TestBuildOneChunkExtractionMarkerResume:
         (chunk.db_prefix.parent / (chunk.db_prefix.name + ".suf")).write_text("")
         metadata = {
             "taxid_count": len(chunk.taxids), "taxid_hash": _hash_taxid_set(chunk.taxids),
-            "ref_mode": "organelles-nuclear", "max_seqs_per_taxon": None, "min_seq_length": 0,
+            "ref_mode": "organelles-prokaryotes", "max_seqs_per_taxon": None, "min_seq_length": 0,
             "dedup_similarity": 0.90, "mask_cp_ir": False, "blast_db_dir": "/fake/blast",
             "custom_ref_fastas": [],
         }
         _write_step_marker(chunk.fasta_path, metadata, result={"total_seqs": 7, "dark_taxids": {}})
 
         with patch("fillet.builddb.build_last_db") as mock_build_last_db:
-            result = _build_one_chunk(chunk, "/fake/blast", 4, False, ref_mode="organelles-nuclear")
+            result = _build_one_chunk(chunk, "/fake/blast", 4, False, ref_mode="organelles-prokaryotes")
 
         mock_build_last_db.assert_not_called()
         assert result["status"] == "skipped"
@@ -5028,7 +5028,7 @@ class TestBuildOneChunkExtractionMarkerResume:
         (chunk.db_prefix.parent / (chunk.db_prefix.name + ".prj")).write_text("")
         metadata = {
             "taxid_count": len(chunk.taxids), "taxid_hash": _hash_taxid_set(chunk.taxids),
-            "ref_mode": "organelles-nuclear",
+            "ref_mode": "organelles-prokaryotes",
             "kingdom_ref_config_version": _KINGDOM_REF_CONFIG_VERSION,
             "max_seqs_per_taxon": None, "min_seq_length": 0,
             "dedup_similarity": 0.90, "mask_cp_ir": False, "blast_db_dir": "/fake/blast",
@@ -5037,7 +5037,7 @@ class TestBuildOneChunkExtractionMarkerResume:
         _write_step_marker(chunk.fasta_path, metadata, result={"total_seqs": 7, "dark_taxids": {}})
 
         with patch("fillet.builddb.build_last_db") as mock_build_last_db:
-            result = _build_one_chunk(chunk, "/fake/blast", 4, False, ref_mode="organelles-nuclear")
+            result = _build_one_chunk(chunk, "/fake/blast", 4, False, ref_mode="organelles-prokaryotes")
 
         mock_build_last_db.assert_called_once()
         assert result["status"] == "built"
@@ -5058,7 +5058,7 @@ class TestBuildOneChunkExtractionMarkerResume:
                    return_value={"n_out": 1, "n_removed_xr": 0}), \
              patch("fillet.builddb.filter_reference_sequences", return_value={"n_out": 1}), \
              patch("fillet.builddb.build_last_db") as mock_build_last_db:
-            result = _build_one_chunk(chunk, "/fake/blast", 4, False, ref_mode="organelles-nuclear")
+            result = _build_one_chunk(chunk, "/fake/blast", 4, False, ref_mode="organelles-prokaryotes")
 
         mock_extract.assert_called_once()
         mock_build_last_db.assert_called_once()
@@ -7379,11 +7379,11 @@ class TestResolveOrganelleDiversityTargets:
 
     def test_none_taxon_kingdoms_returns_empty(self):
         from fillet.builddb import resolve_organelle_diversity_targets, _REF_MODES
-        assert resolve_organelle_diversity_targets(None, _REF_MODES["organelles-nuclear"]) == {}
+        assert resolve_organelle_diversity_targets(None, _REF_MODES["organelles-prokaryotes"]) == {}
 
     def test_empty_taxon_kingdoms_returns_empty(self):
         from fillet.builddb import resolve_organelle_diversity_targets, _REF_MODES
-        assert resolve_organelle_diversity_targets({}, _REF_MODES["organelles-nuclear"]) == {}
+        assert resolve_organelle_diversity_targets({}, _REF_MODES["organelles-prokaryotes"]) == {}
 
     def test_real_named_kingdoms_animals_active_others_inert(self):
         """animals is the one real, named kingdom with organelle_diversity_n>0
@@ -7396,7 +7396,7 @@ class TestResolveOrganelleDiversityTargets:
             "10002": "fungi", "10003": "eukaryota", "10004": "archaea",
             "10005": "viruses",
         }
-        assert resolve_organelle_diversity_targets(taxon_kingdoms, _REF_MODES["organelles-nuclear"]) == {"9999": 8}
+        assert resolve_organelle_diversity_targets(taxon_kingdoms, _REF_MODES["organelles-prokaryotes"]) == {"9999": 8}
 
     def test_unknown_kingdom_falls_back_to_base_config(self):
         """get_kingdom_ref_config() returns base_config unchanged for an

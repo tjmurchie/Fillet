@@ -929,11 +929,11 @@ Example:
         ),
     )
     met_db.add_argument(
-        "--ref-mode", default="full", dest="ref_mode",
-        choices=["full", "organelles-markers", "organelles-only", "organelles-nuclear",
-                 "organelles-nuclear-no-plant-mito"],
+        "--ref-mode", default="organelles-prokaryotes", dest="ref_mode",
+        choices=["full", "organelles-markers", "organelles-only", "organelles-prokaryotes",
+                 "organelles-prokaryotes-no-plant-mito"],
         help=(
-            "Two-pass tier-sorted reference selection mode [default: full]. "
+            "Two-pass tier-sorted reference selection mode [default: organelles-prokaryotes]. "
             "Sequences are classified into priority tiers before extraction: "
             "(1) organelle genomes (mito/chloroplast), "
             "(2) RefSeq complete chromosomes/bacterial genomes, "
@@ -941,10 +941,10 @@ Example:
             "(4) barcoding markers (COI/ITS/16S/rbcL/matK/cytb), "
             "(5) long GenBank (≥1kb), "
             "(6) predicted sequences (XM_/XR_, capped). "
-            "organelles-nuclear: like organelles-markers but adds nuclear_chrom_cap=1 "
+            "organelles-prokaryotes: like organelles-markers but adds nuclear_chrom_cap=1 "
             "with max 15 Mb — admits complete bacterial/archaeal genomes while blocking "
             "large eukaryote chromosomes. "
-            "organelles-nuclear-no-plant-mito: identical to organelles-nuclear except "
+            "organelles-prokaryotes-no-plant-mito: identical to organelles-prokaryotes except "
             "plant mitochondrial references are excluded (plant chloroplast references "
             "are unaffected; other kingdoms are unaffected). NOT RECOMMENDED -- validated "
             "2026-09-17 to measurably INCREASE false positives in plant taxa (+22.6% "
@@ -1285,10 +1285,10 @@ Example:
         help="Filter references to genomic scope after extraction [default: all]. Superseded by --ref-mode.",
     )
     bmet.add_argument(
-        "--ref-mode", default="full", dest="ref_mode",
-        choices=["full", "organelles-markers", "organelles-only", "organelles-nuclear",
-                 "organelles-nuclear-no-plant-mito"],
-        help="Two-pass tier-sorted reference selection mode [default: full]. See 'fillet metagenome --help'.",
+        "--ref-mode", default="organelles-prokaryotes", dest="ref_mode",
+        choices=["full", "organelles-markers", "organelles-only", "organelles-prokaryotes",
+                 "organelles-prokaryotes-no-plant-mito"],
+        help="Two-pass tier-sorted reference selection mode [default: organelles-prokaryotes]. See 'fillet metagenome --help'.",
     )
     bmet.add_argument(
         "--nt-index", default=None, dest="nt_index", metavar="FILE",
@@ -2422,10 +2422,10 @@ Example run:
                        help="Delete per-chunk MAF files after merging.")
 
     bt_db.add_argument(
-        "--ref-mode", default="full", dest="ref_mode",
-        choices=["full", "organelles-markers", "organelles-only", "organelles-nuclear",
-                 "organelles-nuclear-no-plant-mito"],
-        help="Two-pass tier-sorted reference selection mode [default: full]. See 'fillet metagenome --help'.",
+        "--ref-mode", default="organelles-prokaryotes", dest="ref_mode",
+        choices=["full", "organelles-markers", "organelles-only", "organelles-prokaryotes",
+                 "organelles-prokaryotes-no-plant-mito"],
+        help="Two-pass tier-sorted reference selection mode [default: organelles-prokaryotes]. See 'fillet metagenome --help'.",
     )
     bt_db.add_argument(
         "--organelle-cap", type=int, default=None, dest="organelle_cap_override", metavar="N",
@@ -3375,7 +3375,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
             top_n=getattr(args, "damage_plots_top_n", 20),
             max_tier=getattr(args, "damage_plots_max_tier", 3),
             taxonomy=tax,
-            ref_mode=getattr(args, "ref_mode", "full"),
+            ref_mode=getattr(args, "ref_mode", "organelles-prokaryotes"),
         )
         for _fmt, _paths in dmg_written.items():
             for _path in _paths:
@@ -3948,7 +3948,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         per_sample_plausibility=getattr(args, "per_sample_plausibility", True),
         eco_cache_dir=getattr(args, "eco_cache_dir", None),
         config=getattr(args, "config", None),
-        ref_mode=getattr(args, "ref_mode", "full"),
+        ref_mode=getattr(args, "ref_mode", "organelles-prokaryotes"),
         organelle_cap_override=getattr(args, "organelle_cap_override", None),
         organelle_diversity_n_override=getattr(args, "organelle_diversity_n_override", None),
         barcode_per_locus_cap_override=getattr(args, "barcode_per_locus_cap_override", None),
@@ -4176,7 +4176,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         min_ref_length=getattr(args, 'min_ref_length', 300),
         max_ref_n_fraction=getattr(args, 'max_ref_n_fraction', 0.5),
         ref_scope=getattr(args, 'ref_scope', 'all'),
-        ref_mode=getattr(args, 'ref_mode', 'full'),
+        ref_mode=getattr(args, 'ref_mode', 'organelles-prokaryotes'),
         organelle_cap_override=getattr(args, "organelle_cap_override", None),
         organelle_diversity_n_override=getattr(args, "organelle_diversity_n_override", None),
         barcode_per_locus_cap_override=getattr(args, "barcode_per_locus_cap_override", None),
@@ -4522,7 +4522,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         min_ref_length=getattr(args, 'min_ref_length', 300),
         max_ref_n_fraction=getattr(args, 'max_ref_n_fraction', 0.5),
         ref_scope=getattr(args, 'ref_scope', 'all'),
-        ref_mode=getattr(args, 'ref_mode', 'full'),
+        ref_mode=getattr(args, 'ref_mode', 'organelles-prokaryotes'),
         nt_index_path=getattr(args, 'nt_index', None),
         custom_ref_taxid_map=getattr(args, 'custom_ref_taxid_map', None),
         dedup_similarity=getattr(args, 'dedup_similarity', 0.90),

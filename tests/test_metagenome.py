@@ -2271,14 +2271,14 @@ class TestKingdomAwareNonChunkedDB:
             last_train_file="/fake/train.model",
             max_seqs_per_taxon=100,
             chunked_db=False,
-            ref_mode="organelles-nuclear",
+            ref_mode="organelles-prokaryotes",
             verbose=False,
             yes=True,
         )
 
         mocks["extract_blast"].assert_called_once()
         kw = mocks["extract_blast"].call_args[1]
-        assert kw["ref_mode"] == "organelles-nuclear"
+        assert kw["ref_mode"] == "organelles-prokaryotes"
         assert kw["taxon_kingdoms"] == {"9606": "animals", "9031": "animals", "9603": "animals"}
         mocks["filter_ref_seqs"].assert_called_once()
 
@@ -2423,7 +2423,7 @@ class TestNonChunkedDBExtractionMarkerResume:
         self, tmp_path, fasta_query, nodes_file, monkeypatch
     ):
         self._run(tmp_path, fasta_query, nodes_file, monkeypatch, self._write_fasta,
-                   ref_mode="organelles-nuclear")
+                   ref_mode="organelles-prokaryotes")
 
         mocks2 = self._run(tmp_path, fasta_query, nodes_file, monkeypatch, self._write_fasta,
                             ref_mode="full")  # differs from the first run's marker

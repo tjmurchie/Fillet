@@ -83,7 +83,7 @@ class TestAssessTaxonDirectReadsFallback:
         }
         cand = _assess_taxon(
             taxid="999", metrics=metrics, taxon_map=self._taxon_map(),
-            sample_id="s1", ref_mode="organelles-nuclear",
+            sample_id="s1", ref_mode="organelles-prokaryotes",
             thr=DEFAULT_THRESHOLDS, acc_sizes={},
         )
         # direct_reads < 1 -> excluded entirely, not reported as a 50000-read candidate
@@ -99,7 +99,7 @@ class TestAssessTaxonDirectReadsFallback:
         }
         cand = _assess_taxon(
             taxid="999", metrics=metrics, taxon_map=self._taxon_map(),
-            sample_id="s1", ref_mode="organelles-nuclear",
+            sample_id="s1", ref_mode="organelles-prokaryotes",
             thr=DEFAULT_THRESHOLDS, acc_sizes={},
         )
         assert cand is not None
@@ -123,12 +123,12 @@ class TestAssessTaxonFragmentLength:
         }
         short = _assess_taxon(
             taxid="1", metrics={**base_metrics, "median_frag_len": 35.0},
-            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-prokaryotes",
             thr=DEFAULT_THRESHOLDS, acc_sizes={},
         )
         long = _assess_taxon(
             taxid="1", metrics={**base_metrics, "median_frag_len": 120.0},
-            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-prokaryotes",
             thr=DEFAULT_THRESHOLDS, acc_sizes={},
         )
         # Same read count, different real fragment length -> different depth
@@ -140,7 +140,7 @@ class TestAssessTaxonFragmentLength:
         cand = _assess_taxon(
             taxid="1",
             metrics={"direct_weighted_reads": 100, "n_covered_windows": 10, "stack_concentration": 0.1},
-            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-prokaryotes",
             thr=DEFAULT_THRESHOLDS, acc_sizes={},
         )
         assert cand.est_depth == pytest.approx(100 * 2.0 * 60.0 / 16500, rel=1e-6)
@@ -163,7 +163,7 @@ class TestAssessTaxonBreadthWindowSize:
         cand = _assess_taxon(
             taxid="1",
             metrics={"direct_weighted_reads": 100, "n_covered_windows": 16, "stack_concentration": 0.1},
-            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-prokaryotes",
             thr=DEFAULT_THRESHOLDS, acc_sizes={},
         )
         # 16,500 bp mito genome / 50 bp windows = 330 total windows -> 16/330 ~= 4.8%
@@ -177,7 +177,7 @@ class TestAssessTaxonBreadthWindowSize:
             taxid="1",
             # 330 windows = every 50bp bin of a 16,500bp mitogenome covered
             metrics={"direct_weighted_reads": 500, "n_covered_windows": 330, "stack_concentration": 0.1},
-            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-prokaryotes",
             thr=DEFAULT_THRESHOLDS, acc_sizes={},
         )
         assert cand.est_breadth_pct == pytest.approx(100.0, rel=1e-3)
@@ -197,7 +197,7 @@ class TestAssessTaxonPrimaryAccession:
         cand = _assess_taxon(
             taxid="1",
             metrics={"direct_weighted_reads": 100, "n_covered_windows": 10, "stack_concentration": 0.1},
-            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-prokaryotes",
             thr=DEFAULT_THRESHOLDS, acc_sizes={},
             primary_acc="NC_012920.1",
         )
@@ -208,7 +208,7 @@ class TestAssessTaxonPrimaryAccession:
         cand = _assess_taxon(
             taxid="1",
             metrics={"direct_weighted_reads": 100, "n_covered_windows": 10, "stack_concentration": 0.1},
-            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-prokaryotes",
             thr=DEFAULT_THRESHOLDS, acc_sizes={},
         )
         assert cand.primary_accession is None
@@ -224,7 +224,7 @@ class TestAssessTaxonPrimaryAccession:
                 "direct_weighted_reads": 100, "n_covered_windows": 10, "stack_concentration": 0.1,
                 "top_accession": "WRONG_SOURCE", "best_subject_id": "ALSO_WRONG",
             },
-            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-nuclear",
+            taxon_map=taxon_map, sample_id="s1", ref_mode="organelles-prokaryotes",
             thr=DEFAULT_THRESHOLDS, acc_sizes={},
             primary_acc="REAL_ACCESSION.1",
         )
@@ -356,7 +356,7 @@ def _write_lineage_db(path, rows):
     con.execute("CREATE TABLE pipeline_params(param_key TEXT, param_value TEXT)")
     con.execute("CREATE TABLE read_assignment(read_key TEXT PRIMARY KEY, read_id TEXT, "
                 "sample_id TEXT, assigned_taxid TEXT, payload_json TEXT NOT NULL)")
-    con.execute("INSERT INTO pipeline_params VALUES ('ref_mode', 'organelles-nuclear')")
+    con.execute("INSERT INTO pipeline_params VALUES ('ref_mode', 'organelles-prokaryotes')")
     for taxid, name, rank, parent, reads in rows:
         con.execute("INSERT INTO taxon VALUES (?,?,?,?)", (taxid, name, rank, parent))
         if reads is not None:

@@ -2802,7 +2802,7 @@ class TestBuildSharedDbExtractionMarkerResume:
         from fillet.batch import _build_shared_db
 
         prefix = self._make_reusable_extraction(
-            tmp_path, metadata=self._make_marker_metadata(ref_mode="organelles-nuclear"),
+            tmp_path, metadata=self._make_marker_metadata(ref_mode="organelles-prokaryotes"),
         )
 
         def fake_extract(taxids, blast_db_dir, output_fasta, **kwargs):
@@ -2831,7 +2831,7 @@ class TestBuildSharedDbExtractionMarkerResume:
                 threads=4,
                 verbose=False,
                 no_uniweight=True,
-                ref_mode="full",  # differs from the marker's "organelles-nuclear"
+                ref_mode="full",  # differs from the marker's "organelles-prokaryotes"
             )
 
         mock_extract.assert_called_once()
@@ -3174,11 +3174,11 @@ class TestBuildSharedDbKingdomAwareTiering:
                 shared_db_prefix=tmp_path / "shared" / "batch_shared",
                 threads=4,
                 verbose=False,
-                ref_mode="organelles-nuclear",
+                ref_mode="organelles-prokaryotes",
             )
 
         mock_kmap.assert_called_once()
-        assert captured["ref_mode"] == "organelles-nuclear", (
+        assert captured["ref_mode"] == "organelles-prokaryotes", (
             "_build_shared_db must forward its ref_mode argument to extract_sequences_tier_sorted"
         )
         assert captured["taxon_kingdoms"] == {"1": "animals"}, (
@@ -3193,7 +3193,7 @@ class TestBuildSharedDbKingdomAwareTiering:
         for the reference database, regardless of --ref-mode."""
         from fillet.builddb import get_kingdom_ref_config, _REF_MODES
 
-        base = _REF_MODES["organelles-nuclear"]
+        base = _REF_MODES["organelles-prokaryotes"]
         for kingdom in ("animals", "plants", "fungi", "eukaryota"):
             cfg = get_kingdom_ref_config(kingdom, base)
             assert cfg.nuclear_chrom_cap == 0, (

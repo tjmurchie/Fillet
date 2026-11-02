@@ -8,7 +8,7 @@ a user TOML config or an explicit CLI flag.  Profiles are loaded via
 Mode overview
 -------------
 bacteria-genome
-    Targeted whole-genome bacterial DB (e.g. ``--ref-mode organelles-nuclear``).
+    Targeted whole-genome bacterial DB (e.g. ``--ref-mode organelles-prokaryotes``).
     Enables stk filter, SES+windows filter, min-windows, and name suppression.
     STK filter (0.10) is safe because reads spread across the whole genome
     (stk ≈ 0.001–0.05 for genuine bacteria vs 0.10–1.0 for rRNA cross-hits).

@@ -478,7 +478,7 @@ def _candidate(tier="A", primary_accession="ACC1", competitive_flag=False, compe
                taxon_name="Species A"):
     return AssemblyCandidate(
         sample_id="s1", taxon_id="9", taxon_name=taxon_name, taxon_rank="species",
-        kingdom="animals", genome_type="mito", ref_mode="organelles-nuclear",
+        kingdom="animals", genome_type="mito", ref_mode="organelles-prokaryotes",
         direct_reads=100, n_covered_windows=10, mean_windows_per_ref=10.0,
         stack_concentration=0.1, composite_authenticity=0.5, direct_conflicted_fraction=0.0,
         est_mappable_reads=200.0, est_depth=5.0, est_breadth_pct=80.0, ref_genome_size_bp=16500,

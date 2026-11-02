@@ -389,7 +389,7 @@ class TestLoadTaxWarnsOnStaleNodesDmp:
 
 
 class TestPlantMitoExclusionRefModeChoice:
-    """2026-08-24: the opt-in `organelles-nuclear-no-plant-mito` ref_mode preset
+    """2026-08-24: the opt-in `organelles-prokaryotes-no-plant-mito` ref_mode preset
     (builddb.py's RefModeConfig.include_plant_mito) needs a real --ref-mode
     choice on every subcommand that exposes --ref-mode at all, or it's
     unreachable from the CLI regardless of how correct the underlying config
@@ -400,7 +400,7 @@ class TestPlantMitoExclusionRefModeChoice:
     def test_new_preset_is_a_valid_ref_mode_choice(self, command):
         subparsers = build_parser()._subparsers._group_actions[0].choices
         action = next(a for a in subparsers[command]._actions if a.dest == "ref_mode")
-        assert "organelles-nuclear-no-plant-mito" in action.choices
+        assert "organelles-prokaryotes-no-plant-mito" in action.choices
 
 
 _ORGANELLE_CAP_TEST_MINIMAL_ARGV = {

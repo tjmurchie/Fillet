@@ -439,13 +439,13 @@ class TestRunContext:
 
     def test_write_context_json_includes_host_spec_and_run_context(self, tmp_path):
         t = ResourceTracker("ctx-test", interval_s=1.0)
-        t.set_run_context(threads=100, n_samples=1, ref_mode="organelles-nuclear")
+        t.set_run_context(threads=100, n_samples=1, ref_mode="organelles-prokaryotes")
         out = tmp_path / "ctx.json"
         t.write_context_json(out)
         import json
         payload = json.loads(out.read_text())
         assert payload["threads"] == 100
-        assert payload["ref_mode"] == "organelles-nuclear"
+        assert payload["ref_mode"] == "organelles-prokaryotes"
         assert payload["hostname"] == t.hostname
         assert payload["cpu_count_logical"] == t.cpu_count_logical
 

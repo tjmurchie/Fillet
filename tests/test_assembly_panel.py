@@ -27,7 +27,7 @@ def _qapp():
 def _candidate(**overrides):
     base = dict(
         sample_id="S1", taxon_id="1", taxon_name="Test taxon", taxon_rank="species",
-        kingdom="animals", genome_type="nuclear", ref_mode="organelles-nuclear",
+        kingdom="animals", genome_type="nuclear", ref_mode="organelles-prokaryotes",
         direct_reads=500, n_covered_windows=30, mean_windows_per_ref=1.0,
         stack_concentration=0.1, composite_authenticity=0.8, direct_conflicted_fraction=0.0,
         est_mappable_reads=500.0, est_depth=10.0, est_breadth_pct=90.0, ref_genome_size_bp=16000,
