@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use Fillet, please cite it using the metadata below. If you use the bundled aDNA-trained LAST substitution matrix, please also cite the reference in preferred-citation/references below."
 type: software
 title: Fillet
-version: 0.10.4
-date-released: "2026-08-12"
+version: 1.0.0
+date-released: "2026-09-21"
 authors:
   - given-names: Tyler
     family-names: Murchie

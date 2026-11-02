@@ -3,7 +3,7 @@
 A manifest is a small JSON sidecar recording exactly how a database artifact
 (NT BLAST DB snapshot, KrakenUniq screening DB, ...) was built: source/tool
 versions, build parameters, exclusions applied, size, and a citable build ID
--- e.g. "Fillet v0.10.5, database build FILLET-KRAKEN-2026-09-03-a3f9c1e2".
+-- e.g. "Fillet v1.0.0, database build FILLET-KRAKEN-2026-09-03-a3f9c1e2".
 
 This is Phase 1 of a two-phase reproducibility feature (build-time manifest
 generation only). Phase 2 -- tying build IDs to samples and surfacing them in
