@@ -2890,6 +2890,22 @@ fillet bait-eval MyBaits_final_baits.fa \
 
 Writes `{prefix}.bait_eval.tsv` (per-bait: both dimensions above plus raw hit counts/scores), `{prefix}.bait_eval_summary.tsv` (tier/category counts), and `{prefix}.keep_baits.fa` — a round-trip bare-bait FASTA (same header/sequence format as the input) containing only the kept tiers (`--keep-tiers`, default `target_specific borderline`), ready to feed directly into FlyForgeAudit's `opool` mode to build the final synthesizable oligo pool from the filtered panel.
 
+**Lineage severity (third dimension).** The competition margin is kingdom-level, so an off-target call *inside* the panel's own kingdom (a tapeworm, human or fish sequence on an animal panel) can never move `recommendation`. Every bait's classification call is therefore also graded by where it sits: `call_status` is `target` (the bait's own reference taxon or below), `ancestor` (above it: a low-resolution call, not an off-target one), `outside` or `unclassified`. Each `outside` call gets a `severity_tier`/`off_target_severity`, relative to the closest panel target:
+
+| Tier | Name | Call is ... |
+|------|------|-------------|
+| 1 | `bacteria_archaea` | a bacterium or archaeon (panel targets neither) — worst: prokaryotic DNA directly competes for capture in a eukaryote extract |
+| 2 | `virus` | a virus (panel targets no viruses) |
+| 3 | `non_metazoan_eukaryote` | a eukaryote in a kingdom the panel does not target (fungi, plants, protists on an animal panel; animals on a plant panel) |
+| 4 | `other_phylum` | the same kingdom as a panel target, different phylum |
+| 5 | `other_class_or_order` | the same phylum, different class or order |
+| 6 | `near_neighbour` | the same order as a panel target (including other panel members) |
+| — | `unclassified` | no call, or a taxon outside every kingdom; severity genuinely unknown |
+
+These columns (`call_status`, `severity_tier`, `off_target_severity`, `severity_escalated`, `competition_recommendation`) are appended after the original columns, and the summary gains per-tier bait counts (`severity.<tier>_<name>`) and distinct source-reference counts (`severity_refs.<tier>_<name>`). By default they are report-only: `recommendation` is exactly the competition-margin tier. `--severity-escalate-max-tier N` (default 0 = off) moves a `target_specific`/`borderline` bait whose call is tier 1..N to `off_target_risk` (so it leaves the keep-tier FASTA); `competition_recommendation` keeps the margin-only value. `3` is the recommended setting for eukaryote panels: prokaryote, virus and other-kingdom calls are clear wet-lab risks, while tiers 4-6 usually point to a mislabelled reference or a close relative and are better reviewed by hand.
+
+`fillet bait-eval-rescore BAIT_EVAL_TSV --nodes ... --names ... --outdir DIR [--bait-fasta FASTA] [--severity-escalate-max-tier N]` recomputes these columns for an existing `*.bait_eval.tsv` (from any Fillet version) using its own `assigned_taxid`/`target_taxid` columns, without re-running screening or alignment, and writes a new TSV/summary (plus a keep-tier FASTA when `--bait-fasta` is given). The input files are never modified.
+
 ---
 
 ## 14. Complete CLI Parameter Reference

@@ -53,14 +53,25 @@ meaningful (non-empty) off-target check against animals/plants/etc. Dimension B
 always scores from the RAW, unfiltered per-bait hit list straight off the LAST
 alignment — it never goes through RELIC-LCA's own hit filters/config at all, so
 :func:`bait_eval_config`'s looser tuning only affects Dimension A.
+
+Dimension C (lineage severity) closes a blind spot of Dimension B: because the
+competition check is kingdom-level, an off-target call INSIDE the panel's own kingdom
+(a tapeworm, human or fish sequence on an animal panel) can never raise a risk tier.
+:class:`LineageSeverityScorer` grades each bait's Dimension-A call by WHERE it sits
+relative to the bait's own reference lineage (``call_status``: ``target`` /
+``ancestor`` / ``outside`` / ``unclassified``) and, for ``outside`` calls, how far it is
+from the panel's target clade (``severity_tier`` 1 worst .. 6 mildest, see
+:data:`SEVERITY_TIER_NAMES`). These columns are always written. They only change the
+``recommendation`` column when ``severity_escalate_max_tier`` is set above 0 (the
+default is 0, so plain ``fillet bait-eval`` output is unchanged unless asked for).
 """
 from __future__ import annotations
 
 import copy
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .align import run_chunked_alignment
 from .io import Hit, group_hits_by_read, iter_last_maf_hits, read_fasta_lengths, write_tsv
@@ -90,6 +101,52 @@ RECOMMENDATION_TIERS = (
     "off_target_dominant",
     "target_unresolved",
 )
+
+# ── Dimension C: lineage severity vocabulary ─────────────────────────────────
+#
+# Tier numbers and names are a shared contract with PalaeoSCOPE (gap G24 and the
+# viewer's Specificity tab): keep them identical if they ever change here.
+#
+#   1 bacteria_archaea        call is Bacteria/Archaea and the panel targets neither
+#                             (worst: enriching prokaryotic DNA from a eukaryote
+#                             target extract directly costs capture capacity)
+#   2 virus                   call is a virus and the panel targets no viruses
+#   3 non_metazoan_eukaryote  call is a eukaryote in a kingdom the panel does not
+#                             target (fungi, plants, protists on an animal panel; for a
+#                             non-animal panel this also covers animals)
+#   4 other_phylum            same kingdom as a panel target, different phylum
+#   5 other_class_or_order    same phylum as a panel target, different class or order
+#   6 near_neighbour          same order as a panel target (incl. other panel members)
+#
+# 'unclassified' is reported as its own category: the call (or, rarely, the bait's
+# target) cannot be placed in the taxonomy, so its severity is genuinely unknown.
+SEVERITY_TIER_NAMES: Dict[int, str] = {
+    1: "bacteria_archaea",
+    2: "virus",
+    3: "non_metazoan_eukaryote",
+    4: "other_phylum",
+    5: "other_class_or_order",
+    6: "near_neighbour",
+}
+SEVERITY_UNCLASSIFIED = "unclassified"
+# off_target_severity value for a call that sits on the bait's own reference lineage.
+SEVERITY_NONE = "none"
+CALL_STATUSES: Tuple[str, ...] = ("target", "ancestor", "outside", "unclassified")
+
+# Fillet's own default: 0 = never let lineage severity change `recommendation`, so a
+# plain `fillet bait-eval` run writes exactly the recommendations it always did.
+# PalaeoSCOPE's adapter passes RECOMMENDED_SEVERITY_ESCALATE_MAX_TIER (3): tiers 1-3
+# (prokaryote, virus, other-kingdom eukaryote calls) are unambiguous wet-lab capture
+# risks for a eukaryote panel; tiers 4-6 are reported as flags only, because they
+# often reflect a mislabelled reference or a near relative rather than a bait that
+# will lose a capture competition, and that call needs a human.
+DEFAULT_SEVERITY_ESCALATE_MAX_TIER = 0
+RECOMMENDED_SEVERITY_ESCALATE_MAX_TIER = 3
+# Escalated baits move to the existing 'off_target_risk' tier so every downstream
+# consumer (keep-tier FASTA, PalaeoSCOPE G17/G20, viewers) handles them without any
+# new vocabulary. `competition_recommendation` keeps the Dimension-B-only value.
+SEVERITY_ESCALATION_RECOMMENDATION = "off_target_risk"
+SEVERITY_ESCALATABLE_RECOMMENDATIONS: Tuple[str, ...] = ("target_specific", "borderline")
 
 
 # ── Bait-ID parsing (ported from FlyForge.py's parse_probe_header_metadata) ──
@@ -230,6 +287,137 @@ class BaitEvalRow:
     competition_margin_fraction: Optional[float]
     matches_other_target_in_panel: bool
     recommendation: str
+    # Dimension C: lineage severity of the Dimension-A call (see SEVERITY_TIER_NAMES).
+    # Defaulted so positional construction with the original 19 fields still works.
+    call_status: str = ""
+    severity_tier: Optional[int] = None
+    off_target_severity: str = ""
+    severity_escalated: bool = False
+    # Dimension-B-only recommendation, before any lineage-severity escalation.
+    competition_recommendation: str = ""
+
+
+@dataclass(frozen=True)
+class SeverityCall:
+    call_status: str
+    severity_tier: Optional[int]
+    off_target_severity: str
+
+
+_UNCLASSIFIED_CALL = SeverityCall("unclassified", None, SEVERITY_UNCLASSIFIED)
+
+
+class LineageSeverityScorer:
+    """Grade a bait's assigned taxon against its own reference and the panel's targets.
+
+    Built once per panel from the resolved target taxids. Per-call results are cached,
+    since thousands of baits typically share a few hundred distinct calls, and every
+    lookup goes through :class:`~fillet.taxonomy.Taxonomy` (merged.dmp-aware), so a call
+    on a since-merged taxid still resolves.
+
+    Step 1, ``call_status`` relative to the bait's OWN reference taxon (falling back to
+    the whole panel target set when the bait's reference did not resolve):
+    ``target`` (the reference taxon or a descendant), ``ancestor`` (above it: a
+    low-resolution call, not an off-target one), ``outside`` or ``unclassified``.
+
+    Step 2, ``outside`` calls only, ``severity_tier`` relative to the closest panel
+    target (so a call landing on another panel member is the mildest tier). See
+    :data:`SEVERITY_TIER_NAMES` for the definitions.
+    """
+
+    def __init__(self, taxonomy: Taxonomy, target_taxids: Iterable[str]):
+        self.taxonomy = taxonomy
+        self.target_taxids: Set[str] = {
+            taxonomy._resolve(str(t)) for t in target_taxids if t and taxonomy.exists(str(t))
+        }
+        self.target_kingdoms: Set[str] = {_taxon_kingdom(t, taxonomy) for t in self.target_taxids}
+        self._order_anchors: Set[str] = set()
+        self._class_phylum_anchors: Set[str] = set()
+        for t in self.target_taxids:
+            for rank, bucket in (("order", self._order_anchors),
+                                 ("class", self._class_phylum_anchors),
+                                 ("phylum", self._class_phylum_anchors)):
+                anc = taxonomy.ranked_ancestor(t, (rank,))
+                if anc:
+                    bucket.add(anc)
+        self._tier_cache: Dict[str, Optional[int]] = {}
+        self._call_cache: Dict[Tuple[str, str], SeverityCall] = {}
+
+    def _relative_tier(self, call: str) -> Optional[int]:
+        """Severity tier of an off-lineage call vs. the closest panel target, or None
+        when the call's kingdom cannot be determined."""
+        if call in self._tier_cache:
+            return self._tier_cache[call]
+        lineage = set(self.taxonomy.lineage(call))
+        kingdom = _taxon_kingdom(call, self.taxonomy)
+        tier: Optional[int]
+        if kingdom == "unknown":
+            tier = None
+        elif kingdom not in self.target_kingdoms:
+            if kingdom in ("bacteria", "archaea"):
+                tier = 1
+            elif kingdom == "viruses":
+                tier = 2
+            else:
+                tier = 3
+        elif lineage & self._order_anchors:
+            tier = 6
+        elif lineage & self._class_phylum_anchors:
+            tier = 5
+        else:
+            tier = 4
+        self._tier_cache[call] = tier
+        return tier
+
+    def score(self, assigned_taxid: Optional[str], nominal_target_taxid: Optional[str]) -> SeverityCall:
+        tax = self.taxonomy
+        if assigned_taxid in (None, "", "0") or not tax.exists(assigned_taxid):
+            return _UNCLASSIFIED_CALL
+        call = tax._resolve(str(assigned_taxid))
+        nominal = tax._resolve(str(nominal_target_taxid)) if (
+            nominal_target_taxid and tax.exists(nominal_target_taxid)) else ""
+        key = (call, nominal)
+        cached = self._call_cache.get(key)
+        if cached is not None:
+            return cached
+
+        refs = [nominal] if nominal else sorted(self.target_taxids)
+        if not refs:
+            result = _UNCLASSIFIED_CALL
+        else:
+            call_lineage = set(tax.lineage(call))
+            if any(r in call_lineage for r in refs):
+                result = SeverityCall("target", None, SEVERITY_NONE)
+            elif any(call in set(tax.lineage(r)) for r in refs):
+                result = SeverityCall("ancestor", None, SEVERITY_NONE)
+            else:
+                tier = self._relative_tier(call)
+                if tier is None:
+                    result = _UNCLASSIFIED_CALL
+                else:
+                    result = SeverityCall("outside", tier, SEVERITY_TIER_NAMES[tier])
+        self._call_cache[key] = result
+        return result
+
+
+def escalate_recommendation(
+    competition_recommendation: str,
+    severity_tier: Optional[int],
+    max_tier: int = DEFAULT_SEVERITY_ESCALATE_MAX_TIER,
+) -> Tuple[str, bool]:
+    """Apply lineage-severity escalation to a Dimension-B recommendation.
+
+    Returns ``(recommendation, escalated)``. A bait is escalated to
+    :data:`SEVERITY_ESCALATION_RECOMMENDATION` only when ``max_tier`` > 0, its call is
+    ``outside`` with ``severity_tier <= max_tier``, and its competition recommendation
+    is one a keep-tier FASTA would normally keep (``target_specific``/``borderline``).
+    Baits already at risk, or ``target_unresolved`` (no target-panel hit at all, already
+    excluded by default), are left unchanged.
+    """
+    if (max_tier and max_tier > 0 and severity_tier is not None and severity_tier <= max_tier
+            and competition_recommendation in SEVERITY_ESCALATABLE_RECOMMENDATIONS):
+        return SEVERITY_ESCALATION_RECOMMENDATION, True
+    return competition_recommendation, False
 
 
 def _kingdom_scores(hits: List[Hit], taxonomy: Taxonomy) -> Dict[str, float]:
@@ -265,8 +453,13 @@ def evaluate_bait(
     classifier: RelicLCAClassifier,
     taxonomy: Taxonomy,
     margin_threshold: float = DEFAULT_MARGIN_THRESHOLD,
+    severity_scorer: Optional[LineageSeverityScorer] = None,
+    severity_escalate_max_tier: int = DEFAULT_SEVERITY_ESCALATE_MAX_TIER,
 ) -> BaitEvalRow:
-    """Score one bait on both dimensions from its raw NT hit list."""
+    """Score one bait on all three dimensions from its raw NT hit list.
+
+    ``severity_scorer`` should be built once per panel by the caller (it caches per
+    call); when omitted one is built from ``target_taxids`` for this bait alone."""
     # Dimension A — classify the bait exactly as a real read would be, then
     # grade the call against its own nominal target via categorize_call().
     assignment = classifier.classify_read(bait_id, hits, sample_id="bait_eval", sequence="")
@@ -292,7 +485,15 @@ def evaluate_bait(
     margin: Optional[float] = None
     if best_target_score > 0.0:
         margin = (best_target_score - best_offtarget_score) / best_target_score
-    recommendation = _recommend(best_target_score, margin, margin_threshold)
+    competition_recommendation = _recommend(best_target_score, margin, margin_threshold)
+
+    # Dimension C — lineage severity of the Dimension-A call.
+    if severity_scorer is None:
+        severity_scorer = LineageSeverityScorer(taxonomy, target_taxids)
+    sev = severity_scorer.score(assignment.assigned_taxid, nominal_target_taxid)
+    recommendation, escalated = escalate_recommendation(
+        competition_recommendation, sev.severity_tier, severity_escalate_max_tier,
+    )
 
     return BaitEvalRow(
         bait_id=bait_id,
@@ -314,6 +515,11 @@ def evaluate_bait(
         competition_margin_fraction=margin,
         matches_other_target_in_panel=matches_other_target,
         recommendation=recommendation,
+        call_status=sev.call_status,
+        severity_tier=sev.severity_tier,
+        off_target_severity=sev.off_target_severity,
+        severity_escalated=escalated,
+        competition_recommendation=competition_recommendation,
     )
 
 
@@ -387,6 +593,7 @@ def run_bait_eval(
     chunk_size: int = 50000,
     resume: bool = True,
     verbose: bool = True,
+    severity_escalate_max_tier: int = DEFAULT_SEVERITY_ESCALATE_MAX_TIER,
 ) -> List[BaitEvalRow]:
     """Run a full bait-eval pass: screen, build a subset LAST DB, align, score.
 
@@ -429,6 +636,9 @@ def run_bait_eval(
     haystack; raising ``last_m`` is a second, independent safety margin on
     top of that -- bait-eval wants broad recall of plausible competitors, not
     LAST's default recall/speed tradeoff tuned for routine read mapping.
+
+    ``severity_escalate_max_tier`` (default 0 = off): see
+    :func:`escalate_recommendation`. The lineage-severity columns are written either way.
     """
     bait_fasta = Path(bait_fasta)
     workdir = Path(workdir)
@@ -528,6 +738,7 @@ def run_bait_eval(
     )
 
     classifier = RelicLCAClassifier(taxonomy, bait_eval_config(config))
+    severity_scorer = LineageSeverityScorer(taxonomy, target_taxids)
     rows: List[BaitEvalRow] = []
     seen: Set[str] = set()
     for bait_id, hits in group_hits_by_read(iter_last_maf_hits(align_output, query_lengths=seqlens)):
@@ -543,6 +754,8 @@ def run_bait_eval(
             classifier=classifier,
             taxonomy=taxonomy,
             margin_threshold=margin_threshold,
+            severity_scorer=severity_scorer,
+            severity_escalate_max_tier=severity_escalate_max_tier,
         ))
 
     # Baits with zero NT hits at all never appear in the alignment output, so
@@ -563,6 +776,8 @@ def run_bait_eval(
             classifier=classifier,
             taxonomy=taxonomy,
             margin_threshold=margin_threshold,
+            severity_scorer=severity_scorer,
+            severity_escalate_max_tier=severity_escalate_max_tier,
         ))
 
     return rows
@@ -574,6 +789,9 @@ BAIT_EVAL_FIELDS = [
     "sim_category", "lineage_recall", "lineage_divergence", "tas",
     "n_hits_raw", "best_target_score", "best_offtarget_score", "best_offtarget_kingdom",
     "competition_margin_fraction", "matches_other_target_in_panel", "recommendation",
+    # Dimension C (appended so every pre-existing column keeps its position).
+    "call_status", "severity_tier", "off_target_severity", "severity_escalated",
+    "competition_recommendation",
 ]
 
 
@@ -602,6 +820,11 @@ def bait_eval_rows_to_dicts(rows: Sequence[BaitEvalRow]) -> List[Dict[str, objec
             ),
             "matches_other_target_in_panel": r.matches_other_target_in_panel,
             "recommendation": r.recommendation,
+            "call_status": r.call_status,
+            "severity_tier": r.severity_tier if r.severity_tier is not None else "",
+            "off_target_severity": r.off_target_severity,
+            "severity_escalated": r.severity_escalated,
+            "competition_recommendation": r.competition_recommendation or r.recommendation,
         }
         out.append(d)
     return out
@@ -616,18 +839,42 @@ def summarize_bait_eval(rows: Sequence[BaitEvalRow]) -> Dict[str, object]:
     tier and one per Dimension-A category, plus overall bait/target counts."""
     tier_counts: Dict[str, int] = {t: 0 for t in RECOMMENDATION_TIERS}
     category_counts: Dict[str, int] = {c.value: 0 for c in SimCategory}
+    call_status_counts: Dict[str, int] = {s: 0 for s in CALL_STATUSES}
+    severity_names = [SEVERITY_TIER_NAMES[t] for t in sorted(SEVERITY_TIER_NAMES)] + [SEVERITY_UNCLASSIFIED]
+    severity_counts: Dict[str, int] = {n: 0 for n in severity_names}
+    severity_refs: Dict[str, Set[str]] = {n: set() for n in severity_names}
+    n_escalated = 0
     for r in rows:
         tier_counts[r.recommendation] = tier_counts.get(r.recommendation, 0) + 1
         category_counts[r.sim_category] = category_counts.get(r.sim_category, 0) + 1
+        if r.call_status:
+            call_status_counts[r.call_status] = call_status_counts.get(r.call_status, 0) + 1
+        if r.off_target_severity in severity_counts:
+            severity_counts[r.off_target_severity] += 1
+            severity_refs[r.off_target_severity].add(r.ref_hint or r.bait_id)
+        n_escalated += int(bool(r.severity_escalated))
     return {
         "n_baits": len(rows),
         "n_target_unresolved": sum(1 for r in rows if not r.target_resolved),
         "tier_counts": tier_counts,
         "category_counts": category_counts,
+        "call_status_counts": call_status_counts,
+        "severity_counts": severity_counts,
+        "severity_ref_counts": {n: len(refs) for n, refs in severity_refs.items()},
+        "n_severity_escalated": n_escalated,
     }
 
 
+def _severity_metric_key(name: str) -> str:
+    tier = next((t for t, n in SEVERITY_TIER_NAMES.items() if n == name), None)
+    return f"{tier}_{name}" if tier is not None else name
+
+
 def write_bait_eval_summary(path: str | Path, rows: Sequence[BaitEvalRow]) -> None:
+    """Metric/value TSV. The original metrics come first, unchanged; the lineage-severity
+    metrics are appended (``call_status.*``, ``severity.<tier>_<name>`` bait counts,
+    ``severity_refs.<tier>_<name>`` distinct source-reference counts,
+    ``n_severity_escalated``)."""
     summary = summarize_bait_eval(rows)
     out_rows: List[Dict[str, object]] = [{"metric": "n_baits", "value": summary["n_baits"]},
                                           {"metric": "n_target_unresolved", "value": summary["n_target_unresolved"]}]
@@ -635,7 +882,92 @@ def write_bait_eval_summary(path: str | Path, rows: Sequence[BaitEvalRow]) -> No
         out_rows.append({"metric": f"recommendation.{tier}", "value": count})
     for cat, count in summary["category_counts"].items():
         out_rows.append({"metric": f"sim_category.{cat}", "value": count})
+    for status, count in summary["call_status_counts"].items():
+        out_rows.append({"metric": f"call_status.{status}", "value": count})
+    for name, count in summary["severity_counts"].items():
+        out_rows.append({"metric": f"severity.{_severity_metric_key(name)}", "value": count})
+    for name, count in summary["severity_ref_counts"].items():
+        out_rows.append({"metric": f"severity_refs.{_severity_metric_key(name)}", "value": count})
+    out_rows.append({"metric": "n_severity_escalated", "value": summary["n_severity_escalated"]})
     write_tsv(path, out_rows, ["metric", "value"])
+
+
+# ── Re-scoring an existing bait-eval TSV (no re-alignment) ───────────────────
+
+def _opt_float(value: str) -> Optional[float]:
+    value = (value or "").strip()
+    return float(value) if value else None
+
+
+def _as_bool(value: str) -> bool:
+    return str(value).strip().lower() in ("true", "1", "yes")
+
+
+def read_bait_eval_tsv(path: str | Path) -> List[BaitEvalRow]:
+    """Read a ``*.bait_eval.tsv`` written by :func:`write_bait_eval_tsv` (any version:
+    files written before the lineage-severity columns existed load with those fields
+    blank). Values are taken as written (already rounded)."""
+    import csv
+
+    rows: List[BaitEvalRow] = []
+    with Path(path).open("r", encoding="utf-8", newline="") as fh:
+        for d in csv.DictReader(fh, delimiter="\t"):
+            tier = (d.get("severity_tier") or "").strip()
+            rows.append(BaitEvalRow(
+                bait_id=d["bait_id"],
+                ref_hint=d.get("ref_hint") or None,
+                seqlen=int(float(d.get("seqlen") or 0)),
+                target_taxid=d.get("target_taxid") or None,
+                target_resolved=_as_bool(d.get("target_resolved", "")),
+                assigned_taxid=d.get("assigned_taxid", ""),
+                assigned_name=d.get("assigned_name", ""),
+                assigned_rank=d.get("assigned_rank", ""),
+                sim_category=d.get("sim_category", ""),
+                lineage_recall=float(d.get("lineage_recall") or 0.0),
+                lineage_divergence=float(d.get("lineage_divergence") or 0.0),
+                tas=float(d.get("tas") or 0.0),
+                n_hits_raw=int(float(d.get("n_hits_raw") or 0)),
+                best_target_score=float(d.get("best_target_score") or 0.0),
+                best_offtarget_score=float(d.get("best_offtarget_score") or 0.0),
+                best_offtarget_kingdom=d.get("best_offtarget_kingdom", ""),
+                competition_margin_fraction=_opt_float(d.get("competition_margin_fraction", "")),
+                matches_other_target_in_panel=_as_bool(d.get("matches_other_target_in_panel", "")),
+                recommendation=d.get("recommendation", ""),
+                call_status=d.get("call_status", "") or "",
+                severity_tier=int(tier) if tier else None,
+                off_target_severity=d.get("off_target_severity", "") or "",
+                severity_escalated=_as_bool(d.get("severity_escalated", "")),
+                competition_recommendation=d.get("competition_recommendation", "") or "",
+            ))
+    return rows
+
+
+def rescore_bait_eval_rows(
+    rows: Sequence[BaitEvalRow],
+    *,
+    taxonomy: Taxonomy,
+    severity_escalate_max_tier: int = DEFAULT_SEVERITY_ESCALATE_MAX_TIER,
+) -> List[BaitEvalRow]:
+    """Recompute Dimension C (and optional escalation) for already-evaluated baits.
+
+    Uses only columns a bait-eval TSV already holds: the Dimension-A call
+    (``assigned_taxid``), each bait's ``target_taxid``, and the Dimension-B
+    recommendation (``competition_recommendation`` when present, else
+    ``recommendation``). The panel target set is the distinct ``target_taxid`` values,
+    which is exactly the set :func:`run_bait_eval` scores against. No alignment is
+    re-run, so this is cheap enough to upgrade an existing run in place of a new one.
+    """
+    scorer = LineageSeverityScorer(taxonomy, {r.target_taxid for r in rows if r.target_taxid})
+    out: List[BaitEvalRow] = []
+    for r in rows:
+        base = r.competition_recommendation or r.recommendation
+        sev = scorer.score(r.assigned_taxid, r.target_taxid)
+        recommendation, escalated = escalate_recommendation(base, sev.severity_tier, severity_escalate_max_tier)
+        out.append(replace(r, call_status=sev.call_status, severity_tier=sev.severity_tier,
+                           off_target_severity=sev.off_target_severity,
+                           severity_escalated=escalated, recommendation=recommendation,
+                           competition_recommendation=base))
+    return out
 
 
 def keep_tier_fasta(bait_fasta: str | Path, rows: Sequence[BaitEvalRow], output: str | Path,

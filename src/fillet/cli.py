@@ -97,6 +97,21 @@ def add_taxonomy_args(p: argparse.ArgumentParser, required: bool = True) -> None
                         "NCBI root). Rarely changed.")
 
 
+def _add_severity_escalate_arg(p: argparse.ArgumentParser) -> None:
+    """--severity-escalate-max-tier, shared by bait-eval and bait-eval-rescore."""
+    p.add_argument(
+        "--severity-escalate-max-tier", type=int, default=0, choices=range(0, 7),
+        dest="severity_escalate_max_tier", metavar="N",
+        help="Let lineage severity tiers 1..N move a target_specific/borderline bait to "
+             "off_target_risk (default: 0 = never; the severity columns are written "
+             "either way). Tiers: 1 bacteria_archaea, 2 virus, 3 non_metazoan_eukaryote, "
+             "4 other_phylum, 5 other_class_or_order, 6 near_neighbour. 3 is the "
+             "recommended setting for eukaryote panels (prokaryote, virus and "
+             "other-kingdom eukaryote calls are clear capture risks); 4-6 usually signal a "
+             "mislabelled reference or a near relative and are better reviewed by hand.",
+    )
+
+
 def add_simulation_args(p: argparse.ArgumentParser) -> None:
     """--simulation and its supporting flags, shared by classify/metagenome/batch/bmet.
 
@@ -1949,7 +1964,36 @@ Example:
                           "target_unresolved.")
     be.add_argument("--no-keep-fasta", action="store_true", default=False, dest="no_keep_fasta",
                      help="Skip writing the round-trip keep-tier FASTA.")
+    _add_severity_escalate_arg(be)
     be.add_argument("--verbose", "-v", action="store_true", default=False)
+
+    # ── bait-eval-rescore ─────────────────────────────────────────────────────
+    br = sub.add_parser(
+        "bait-eval-rescore",
+        help="Recompute lineage severity for an existing bait-eval TSV (no re-alignment).",
+        description=(
+            "Reads an existing *.bait_eval.tsv (any Fillet version) and recomputes the "
+            "lineage-severity columns (call_status, severity_tier, off_target_severity) from "
+            "each bait's already-assigned taxon and its target taxid, optionally escalating "
+            "the recommendation (--severity-escalate-max-tier). Writes a new TSV, summary and "
+            "keep-tier FASTA under --outdir; never modifies the input files and never re-runs "
+            "screening or alignment."
+        ),
+    )
+    br.add_argument("bait_eval_tsv", metavar="BAIT_EVAL_TSV",
+                     help="Existing *.bait_eval.tsv written by 'fillet bait-eval'.")
+    add_taxonomy_args(br, required=True)
+    br.add_argument("--outdir", "-o", required=True, metavar="DIR",
+                     help="Output directory (must not be the input file's own directory "
+                          "if --prefix would collide with the input file name).")
+    br.add_argument("--prefix", default="bait_eval_rescored", metavar="PREFIX",
+                     help="Filename prefix for output files (default: bait_eval_rescored).")
+    br.add_argument("--bait-fasta", dest="bait_fasta", default=None, metavar="FASTA",
+                     help="Original bare-bait FASTA; when given, a keep-tier FASTA is written too.")
+    br.add_argument("--keep-tiers", nargs="+", default=["target_specific", "borderline"], dest="keep_tiers",
+                     metavar="TIER", help="Recommendation tiers for the keep-tier FASTA "
+                                          "(default: target_specific borderline).")
+    _add_severity_escalate_arg(br)
 
     # ── assembly-candidates ───────────────────────────────────────────────────
     ac = sub.add_parser(
@@ -5611,6 +5655,7 @@ def cmd_bait_eval(args: argparse.Namespace) -> int:
         last_min_score=args.last_min_score,
         last_m=args.last_m,
         verbose=args.verbose,
+        severity_escalate_max_tier=args.severity_escalate_max_tier,
     )
 
     report_path = outdir / f"{args.prefix}.bait_eval.tsv"
@@ -5625,6 +5670,40 @@ def cmd_bait_eval(args: argparse.Namespace) -> int:
         n_kept = keep_tier_fasta(bait_fasta, rows, keep_path, keep_tiers=args.keep_tiers)
         print(f"[Fillet] Wrote: {keep_path} ({n_kept}/{len(rows)} baits kept: {', '.join(args.keep_tiers)})")
 
+    return 0
+
+
+def cmd_bait_eval_rescore(args: argparse.Namespace) -> int:
+    """Recompute lineage severity for an existing bait-eval TSV (no re-alignment)."""
+    from .baiteval import (
+        keep_tier_fasta, read_bait_eval_tsv, rescore_bait_eval_rows,
+        write_bait_eval_summary, write_bait_eval_tsv,
+    )
+
+    src = Path(args.bait_eval_tsv)
+    if not src.is_file():
+        print(f"Error: {src} not found.", file=sys.stderr)
+        return 1
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    report_path = outdir / f"{args.prefix}.bait_eval.tsv"
+    if report_path.resolve() == src.resolve():
+        print("Error: output would overwrite the input TSV; choose another --outdir/--prefix.",
+              file=sys.stderr)
+        return 1
+
+    taxonomy = _load_tax(args)
+    rows = rescore_bait_eval_rows(read_bait_eval_tsv(src), taxonomy=taxonomy,
+                                  severity_escalate_max_tier=args.severity_escalate_max_tier)
+    summary_path = outdir / f"{args.prefix}.bait_eval_summary.tsv"
+    write_bait_eval_tsv(report_path, rows)
+    write_bait_eval_summary(summary_path, rows)
+    print(f"[Fillet] Wrote: {report_path} ({len(rows)} baits)")
+    print(f"[Fillet] Wrote: {summary_path}")
+    if args.bait_fasta:
+        keep_path = outdir / f"{args.prefix}.keep_baits.fa"
+        n_kept = keep_tier_fasta(args.bait_fasta, rows, keep_path, keep_tiers=args.keep_tiers)
+        print(f"[Fillet] Wrote: {keep_path} ({n_kept}/{len(rows)} baits kept: {', '.join(args.keep_tiers)})")
     return 0
 
 
@@ -6727,6 +6806,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_score_simulation(args)
     if args.cmd == "bait-eval":
         return cmd_bait_eval(args)
+    if args.cmd == "bait-eval-rescore":
+        return cmd_bait_eval_rescore(args)
     if args.cmd == "versions":
         return cmd_versions(args)
     if args.cmd == "migrate-output":

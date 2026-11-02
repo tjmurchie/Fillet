@@ -124,6 +124,30 @@ All notable changes to Fillet are documented here.
   starting with `.`, and IDs with control characters are rejected before a run starts.
 - **Fixed: `merge_viewer_dbs` with a duplicate sample ID** now takes that sample's reads only
   from the first source, matching its summary rows ("first occurrence wins").
+- **New: lineage-severity dimension for `fillet bait-eval` (always reported; escalation opt-in).**
+  The capture-competition check (Dimension B) is kingdom-level only: it compares the target
+  panel against every kingdom the panel does not occupy, so an off-target call inside the
+  panel's own kingdom (a tapeworm, human or fish sequence on an animal panel) could never
+  raise a risk tier. Each bait's RELIC-LCA call is now also graded against its own reference
+  lineage and the panel's targets: `call_status` (`target` / `ancestor` / `outside` /
+  `unclassified`) and, for `outside` calls, `severity_tier` + `off_target_severity` (1
+  `bacteria_archaea`, 2 `virus`, 3 `non_metazoan_eukaryote` [another eukaryote kingdom], 4
+  `other_phylum`, 5 `other_class_or_order`, 6 `near_neighbour` [same order as a panel
+  target]; `unclassified` reported as its own category). Tiers are relative to the closest
+  panel target, using the taxdump bait-eval already loads (merged.dmp-aware, cached per
+  call). New TSV columns are appended after the original 19 (`call_status`,
+  `severity_tier`, `off_target_severity`, `severity_escalated`,
+  `competition_recommendation`); the summary TSV gains `call_status.*`,
+  `severity.<tier>_<name>` (baits), `severity_refs.<tier>_<name>` (distinct source
+  references) and `n_severity_escalated` after the existing metrics.
+  **Default behaviour is unchanged**: `--severity-escalate-max-tier` defaults to 0, so
+  `recommendation` and the keep-tier FASTA are identical to before (verified on two real
+  panels, 12,520 baits: 0 recommendation changes, keep FASTAs byte-identical). Setting it to
+  N moves `target_specific`/`borderline` baits whose call is tier 1..N to `off_target_risk`
+  (`competition_recommendation` keeps the kingdom-only value); 3 is the recommended value for
+  eukaryote panels and is what PalaeoSCOPE passes. New `fillet bait-eval-rescore` recomputes
+  these columns for an existing `*.bait_eval.tsv` from its assigned taxids without re-running
+  screening or alignment (writes new files; never modifies the input).
 - **New (opt-in): post-hoc soft-clip damage recovery (RELIC-LCA holistic-fix Cluster 3).**
   LAST's local alignment structurally cannot place a mismatch in the first 1-3 aligned
   positions of a hit, so real terminal deamination damage at those positions is very often

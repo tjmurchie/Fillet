@@ -487,3 +487,312 @@ def test_run_bait_eval_end_to_end_real_pipeline(tmp_path, monkeypatch):
     assert by_id["TARGET_REF|b1|pos1-80"].best_offtarget_score == 0.0
     assert by_id["TARGET_REF|b2|pos81-160"].recommendation == "borderline"
     assert by_id["TARGET_REF|b2|pos81-160"].competition_margin_fraction == pytest.approx(0.0)
+
+
+# ---------------------------------------------------------------------------
+# Dimension C: lineage severity. Hand-built lineages using the real NCBI taxids
+# for every node, so _taxon_kingdom()'s kingdom anchors behave exactly as they do
+# against the real taxdump.
+# ---------------------------------------------------------------------------
+
+from fillet.baiteval import (  # noqa: E402
+    BAIT_EVAL_FIELDS,
+    LineageSeverityScorer,
+    SEVERITY_TIER_NAMES,
+    escalate_recommendation,
+    read_bait_eval_tsv,
+    rescore_bait_eval_rows,
+)
+
+_ORIGINAL_BAIT_EVAL_FIELDS = [
+    "bait_id", "ref_hint", "seqlen", "target_taxid", "target_resolved",
+    "assigned_taxid", "assigned_name", "assigned_rank",
+    "sim_category", "lineage_recall", "lineage_divergence", "tas",
+    "n_hits_raw", "best_target_score", "best_offtarget_score", "best_offtarget_kingdom",
+    "competition_margin_fraction", "matches_other_target_in_panel", "recommendation",
+]
+
+
+def _make_tree_of_life():
+    nodes = [
+        ("1", "1", "no rank", "root"),
+        ("131567", "1", "no rank", "cellular organisms"),
+        ("28384", "1", "no rank", "other sequences"),
+        ("2", "131567", "superkingdom", "Bacteria"),
+        ("1224", "2", "phylum", "Pseudomonadota"),
+        ("562", "1224", "species", "Escherichia coli"),
+        ("2157", "131567", "superkingdom", "Archaea"),
+        ("2158", "2157", "species", "Methanobacterium sp."),
+        ("10239", "1", "superkingdom", "Viruses"),
+        ("10240", "10239", "species", "Some poxvirus"),
+        ("2759", "131567", "superkingdom", "Eukaryota"),
+        ("4751", "2759", "kingdom", "Fungi"),
+        ("4932", "4751", "species", "Saccharomyces cerevisiae"),
+        ("33090", "2759", "kingdom", "Viridiplantae"),
+        ("3702", "33090", "species", "Arabidopsis thaliana"),
+        ("5794", "2759", "phylum", "Apicomplexa"),
+        ("5833", "5794", "species", "Plasmodium falciparum"),
+        ("33208", "2759", "kingdom", "Metazoa"),
+        ("6157", "33208", "phylum", "Platyhelminthes"),
+        ("6200", "6157", "subclass", "Eucestoda"),
+        ("6211", "6200", "species", "Echinococcus granulosus"),
+        ("7711", "33208", "phylum", "Chordata"),
+        ("7898", "7711", "class", "Actinopterygii"),
+        ("7955", "7898", "species", "Danio rerio"),
+        ("40674", "7711", "class", "Mammalia"),
+        ("9443", "40674", "order", "Primates"),
+        ("9606", "9443", "species", "Homo sapiens"),
+        ("33554", "40674", "order", "Carnivora"),
+        ("9681", "33554", "family", "Felidae"),
+        ("9689", "9681", "species", "Panthera leo"),
+        ("9688", "9681", "species", "Panthera pardus"),
+        ("9632", "33554", "family", "Ursidae"),
+        ("9644", "9632", "species", "Ursus arctos"),
+    ]
+    return Taxonomy({t: Taxon(t, p, r, n) for t, p, r, n in nodes})
+
+
+LION = "9689"
+
+
+@pytest.mark.parametrize("call, expected_tier", [
+    ("562", 1),    # bacterium
+    ("2158", 1),   # archaeon
+    ("10240", 2),  # virus
+    ("4932", 3),   # fungus
+    ("3702", 3),   # plant
+    ("5833", 3),   # protist
+    ("6211", 4),   # tapeworm: Platyhelminthes vs Chordata
+    ("6200", 4),   # Eucestoda (the real PV254351.1 call, subclass rank)
+    ("7955", 5),   # fish: Chordata, different class
+    ("9606", 5),   # human: Mammalia, different order
+    ("9644", 6),   # bear: same order (Carnivora)
+    ("9632", 6),   # Ursidae (family-level call)
+    ("9688", 6),   # sister species in the same family
+])
+def test_severity_tier_for_each_lineage(call, expected_tier):
+    scorer = LineageSeverityScorer(_make_tree_of_life(), {LION})
+    sev = scorer.score(call, LION)
+    assert sev.call_status == "outside"
+    assert sev.severity_tier == expected_tier
+    assert sev.off_target_severity == SEVERITY_TIER_NAMES[expected_tier]
+
+
+def test_severity_tier_names_are_the_shared_contract():
+    assert SEVERITY_TIER_NAMES == {
+        1: "bacteria_archaea", 2: "virus", 3: "non_metazoan_eukaryote",
+        4: "other_phylum", 5: "other_class_or_order", 6: "near_neighbour",
+    }
+
+
+def test_severity_ordering_bacteria_worst_to_same_order_mildest():
+    scorer = LineageSeverityScorer(_make_tree_of_life(), {LION})
+    tiers = [scorer.score(c, LION).severity_tier for c in ("562", "10240", "4932", "6211", "7955", "9644")]
+    assert tiers == sorted(tiers) == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.parametrize("call, status", [
+    ("9689", "target"),     # exact
+    ("9681", "ancestor"),   # Felidae: low resolution, not off-target
+    ("33554", "ancestor"),
+    ("2759", "ancestor"),   # Eukaryota
+    ("1", "ancestor"),      # root
+])
+def test_on_lineage_calls_are_not_off_target(call, status):
+    sev = LineageSeverityScorer(_make_tree_of_life(), {LION}).score(call, LION)
+    assert sev.call_status == status
+    assert sev.severity_tier is None
+    assert sev.off_target_severity == "none"
+
+
+@pytest.mark.parametrize("call", ["0", "", None, "999999999", "28384"])
+def test_unclassified_and_unplaceable_calls_are_reported_as_unclassified(call):
+    # "28384" (other sequences) exists but sits under no kingdom: severity unknown.
+    sev = LineageSeverityScorer(_make_tree_of_life(), {LION}).score(call, LION)
+    assert sev.call_status == "unclassified"
+    assert sev.severity_tier is None
+    assert sev.off_target_severity == "unclassified"
+
+
+def test_severity_is_relative_to_closest_panel_target():
+    # A human call is tier 5 for a lion-only panel, but a panel that also targets
+    # a primate makes it a same-order near neighbour of a panel member (tier 6).
+    tax = _make_tree_of_life()
+    assert LineageSeverityScorer(tax, {LION}).score("9606", LION).severity_tier == 5
+    assert LineageSeverityScorer(tax, {LION, "9443"}).score("9606", LION).severity_tier == 6
+
+
+def test_unresolved_nominal_target_falls_back_to_panel_targets():
+    tax = _make_tree_of_life()
+    scorer = LineageSeverityScorer(tax, {LION, "9644"})
+    assert scorer.score("9644", None).call_status == "target"
+    assert scorer.score("6211", None).severity_tier == 4
+
+
+def test_non_animal_panel_uses_the_same_tiers():
+    # A plant panel: a fungal call is another eukaryote kingdom (tier 3), and so is an
+    # animal call; bacteria are still the worst tier.
+    tax = _make_tree_of_life()
+    scorer = LineageSeverityScorer(tax, {"3702"})
+    assert scorer.score("4932", "3702").severity_tier == 3
+    assert scorer.score("9606", "3702").severity_tier == 3
+    assert scorer.score("562", "3702").severity_tier == 1
+
+
+def test_escalate_recommendation_rules():
+    assert escalate_recommendation("target_specific", 1, 0) == ("target_specific", False)
+    assert escalate_recommendation("target_specific", 3, 3) == ("off_target_risk", True)
+    assert escalate_recommendation("borderline", 2, 3) == ("off_target_risk", True)
+    assert escalate_recommendation("target_specific", 4, 3) == ("target_specific", False)
+    assert escalate_recommendation("target_specific", None, 6) == ("target_specific", False)
+    # Already-at-risk and no-target-hit baits are never rewritten.
+    assert escalate_recommendation("off_target_dominant", 1, 3) == ("off_target_dominant", False)
+    assert escalate_recommendation("target_unresolved", 1, 6) == ("target_unresolved", False)
+
+
+def _tapeworm_bait(max_tier=None):
+    # Mirrors the real FELIDS_PLUS PV254351.1|b1 row: the RELIC-LCA call is a
+    # tapeworm, but the only kingdom competing for the bait is the panel's own
+    # (animals), so Dimension B still says target_specific.
+    tax = _make_tree_of_life()
+    hits = [_hit("tw", "6211", 150.0), _hit("tw", LION, 60.0)]
+    kwargs = {} if max_tier is None else {"severity_escalate_max_tier": max_tier}
+    return evaluate_bait(
+        "tw", 80, hits, ref_hint="PV254351.1", nominal_target_taxid=LION,
+        target_taxids={LION}, risk_kingdoms={"bacteria", "archaea", "fungi", "plants", "eukaryota", "viruses", "unknown"},
+        classifier=_classifier(tax), taxonomy=tax, **kwargs,
+    )
+
+
+def test_tapeworm_bait_default_keeps_recommendation_but_flags_tier_4():
+    row = _tapeworm_bait()
+    assert row.assigned_taxid == "6211"
+    assert row.recommendation == "target_specific"
+    assert row.competition_recommendation == "target_specific"
+    assert row.call_status == "outside"
+    assert row.severity_tier == 4
+    assert row.off_target_severity == "other_phylum"
+    assert row.severity_escalated is False
+
+
+def test_tapeworm_bait_escalates_only_when_threshold_covers_its_tier():
+    assert _tapeworm_bait(3).recommendation == "target_specific"
+    row = _tapeworm_bait(4)
+    assert row.recommendation == "off_target_risk"
+    assert row.competition_recommendation == "target_specific"
+    assert row.severity_escalated is True
+
+
+def test_default_recommendations_unchanged_backward_compat(tmp_path):
+    # With no escalation option, every recommendation is exactly the Dimension-B
+    # value _recommend() always produced, and the original 19 TSV columns keep
+    # their names and order (new columns are appended after them).
+    tax = _make_tree_of_life()
+    risk = {"bacteria", "archaea", "fungi", "plants", "eukaryota", "viruses", "unknown"}
+    scenarios = {
+        "clean": [_hit("clean", LION, 150.0)],
+        "tied": [_hit("tied", LION, 145.0), _hit("tied", "562", 145.0)],
+        "dominant": [_hit("dominant", LION, 60.0), _hit("dominant", "562", 140.0)],
+        "tapeworm": [_hit("tapeworm", "6211", 150.0), _hit("tapeworm", LION, 60.0)],
+        "none": [],
+    }
+    rows = []
+    for bid, hits in scenarios.items():
+        row = evaluate_bait(bid, 80, hits, ref_hint="r", nominal_target_taxid=LION, target_taxids={LION},
+                            risk_kingdoms=risk, classifier=_classifier(tax), taxonomy=tax)
+        assert row.recommendation == _recommend(row.best_target_score, row.competition_margin_fraction, 0.10)
+        assert row.recommendation == row.competition_recommendation
+        assert row.severity_escalated is False
+        rows.append(row)
+    assert [r.recommendation for r in rows] == [
+        "target_specific", "borderline", "off_target_dominant", "target_specific", "target_unresolved"]
+    assert BAIT_EVAL_FIELDS[:len(_ORIGINAL_BAIT_EVAL_FIELDS)] == _ORIGINAL_BAIT_EVAL_FIELDS
+    path = tmp_path / "out.tsv"
+    write_bait_eval_tsv(path, rows)
+    header = path.read_text(encoding="utf-8").splitlines()[0].split("\t")
+    assert header[:len(_ORIGINAL_BAIT_EVAL_FIELDS)] == _ORIGINAL_BAIT_EVAL_FIELDS
+
+
+def test_summary_reports_per_tier_bait_and_reference_counts(tmp_path):
+    tax = _make_tree_of_life()
+    scorer = LineageSeverityScorer(tax, {LION})
+    calls = [("refA", "6211"), ("refA", "6211"), ("refB", "6200"), ("refC", "562"), ("refC", LION), ("refD", "0")]
+    rows = []
+    for i, (ref, call) in enumerate(calls):
+        sev = scorer.score(call, LION)
+        rows.append(BaitEvalRow(f"b{i}", ref, 80, LION, True, call, "x", "species", "pTP", 0, 0, 0, 1,
+                                100.0, 0.0, "", 1.0, False, "target_specific",
+                                sev.call_status, sev.severity_tier, sev.off_target_severity, False,
+                                "target_specific"))
+    summary = summarize_bait_eval(rows)
+    assert summary["severity_counts"]["other_phylum"] == 3
+    assert summary["severity_ref_counts"]["other_phylum"] == 2
+    assert summary["severity_counts"]["bacteria_archaea"] == 1
+    assert summary["severity_counts"]["unclassified"] == 1
+    assert summary["call_status_counts"] == {"target": 1, "ancestor": 0, "outside": 4, "unclassified": 1}
+    path = tmp_path / "summary.tsv"
+    write_bait_eval_summary(path, rows)
+    text = path.read_text(encoding="utf-8")
+    assert "severity.4_other_phylum\t3" in text
+    assert "severity_refs.4_other_phylum\t2" in text
+    assert "severity.unclassified\t1" in text
+    assert "n_severity_escalated\t0" in text
+    # The original metrics still come first, in their original order.
+    assert text.splitlines()[1] == "n_baits\t6"
+
+
+def test_rescore_old_format_tsv_without_realignment(tmp_path):
+    # An existing pre-severity bait-eval TSV (original 19 columns only).
+    old = tmp_path / "old.bait_eval.tsv"
+    lines = ["\t".join(_ORIGINAL_BAIT_EVAL_FIELDS)]
+    lines.append("\t".join(["PV1|b1|pos1-80", "PV1", "80", LION, "True", "6200", "Eucestoda", "subclass",
+                            "FP_severe", "0.2", "0.5", "-0.3", "472", "125.0", "0.0", "", "1.0", "True",
+                            "target_specific"]))
+    lines.append("\t".join(["PV1|b2|pos28-107", "PV1", "80", LION, "True", "6200", "Eucestoda", "subclass",
+                            "FP_severe", "0.2", "0.5", "-0.3", "465", "0.0", "0.0", "", "", "False",
+                            "target_unresolved"]))
+    lines.append("\t".join(["BEAR|b1|pos1-80", "BEAR", "80", "9644", "True", "562", "Escherichia coli", "species",
+                            "FP_severe", "0.0", "1.0", "-1.0", "10", "90.0", "40.0", "bacteria", "0.55", "False",
+                            "target_specific"]))
+    old.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rows = read_bait_eval_tsv(old)
+    assert rows[0].call_status == "" and rows[0].competition_margin_fraction == 1.0
+
+    tax = _make_tree_of_life()
+    default = rescore_bait_eval_rows(rows, taxonomy=tax)
+    assert [r.recommendation for r in default] == ["target_specific", "target_unresolved", "target_specific"]
+    assert [r.severity_tier for r in default] == [4, 4, 1]
+
+    escalated = rescore_bait_eval_rows(rows, taxonomy=tax, severity_escalate_max_tier=3)
+    assert [r.recommendation for r in escalated] == ["target_specific", "target_unresolved", "off_target_risk"]
+    assert escalated[2].competition_recommendation == "target_specific"
+
+    # Round trip: rescoring a rescored file is stable (uses competition_recommendation).
+    out = tmp_path / "new.bait_eval.tsv"
+    write_bait_eval_tsv(out, escalated)
+    again = rescore_bait_eval_rows(read_bait_eval_tsv(out), taxonomy=tax, severity_escalate_max_tier=0)
+    assert [r.recommendation for r in again] == ["target_specific", "target_unresolved", "target_specific"]
+
+
+def test_cli_bait_eval_rescore(tmp_path):
+    from fillet.cli import main
+
+    tax = _make_tree_of_life()
+    tax_tsv = tmp_path / "tax.tsv"
+    tax_tsv.write_text("taxid\tparent_taxid\trank\tname\n" + "".join(
+        f"{t.taxid}\t{t.parent}\t{t.rank}\t{t.name}\n" for t in tax.taxa.values()), encoding="utf-8")
+    src = tmp_path / "in.bait_eval.tsv"
+    src.write_text("\t".join(_ORIGINAL_BAIT_EVAL_FIELDS) + "\n" + "\t".join(
+        ["PV1|b1|pos1-80", "PV1", "4", LION, "True", "6200", "Eucestoda", "subclass", "FP_severe", "0.2",
+         "0.5", "-0.3", "472", "125.0", "0.0", "", "1.0", "True", "target_specific"]) + "\n", encoding="utf-8")
+    fasta = tmp_path / "baits.fa"
+    fasta.write_text(">PV1|b1|pos1-80\nACGT\n", encoding="utf-8")
+    outdir = tmp_path / "out"
+    rc = main(["bait-eval-rescore", str(src), "--taxonomy-tsv", str(tax_tsv), "--outdir", str(outdir),
+               "--prefix", "re", "--bait-fasta", str(fasta), "--severity-escalate-max-tier", "4"])
+    assert rc == 0
+    rows = read_bait_eval_tsv(outdir / "re.bait_eval.tsv")
+    assert rows[0].severity_tier == 4
+    assert rows[0].recommendation == "off_target_risk"
+    assert (outdir / "re.keep_baits.fa").read_text(encoding="utf-8") == ""
+    assert src.read_text(encoding="utf-8").count("\n") == 2  # input untouched

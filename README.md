@@ -99,7 +99,7 @@ _Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation desi
 - **Deconvolution**: `fillet deconvolve` disambiguates genus-level hits to species (or subspecies/strains) using a targeted mini-DB extension that pulls in additional references to fully resolve cases such as *Bison priscus* vs *B. bison*
 - **Assembly readiness**: `fillet assembly-candidates` tiers organisms by estimated assembly feasibility (Tier A–D + COMPETITIVE flag) with genome-type correction factors
 - **Read fate accounting**: `fillet read-fate` produces a per-stage funnel from raw input → assigned/novel/unclassified, tracking where every read lands and why
-- **Bait panel evaluation**: `fillet bait-eval` runs a FlyForge bare-bait FASTA through Fillet's real NT classifier to flag hybridization-capture baits at risk of losing capture competition to off-target kingdoms (bacteria, fungi, etc.), alongside taxonomic-distance-to-target scoring
+- **Bait panel evaluation**: `fillet bait-eval` runs a FlyForge bare-bait FASTA through Fillet's real NT classifier to flag hybridization-capture baits at risk of losing capture competition to off-target kingdoms (bacteria, fungi, etc.), alongside taxonomic-distance-to-target scoring and a lineage-severity tier for off-target calls (bacteria/archaea worst, same-order near neighbours mildest)
 - **Compression + portability**: `fillet compress/decompress` produces 8–12× smaller `.fillet.zip` / `.fillet.zst` archives for sharing; GUI opens compressed files transparently
 - **Resumable**: every stage writes checkpoint markers; interrupted runs resume from the last complete chunk
 - **Full provenance tracking**: `pipeline_params` table in every `.fillet` file; `fillet versions` generates methods-section text describing the software and run parameters used
@@ -361,6 +361,7 @@ fillet deconvolve            Re-analyse specific ambiguous clades with a targete
 fillet export-unassigned     Export unclassified reads as TSV from a .fillet file
 fillet score-simulation      Grade an existing run's calls against known ART/gargammel simulation ground truth
 fillet bait-eval             Evaluate a FlyForge bait panel's on/off-target hybridization-capture specificity
+fillet bait-eval-rescore     Recompute bait-eval lineage severity for an existing bait_eval.tsv (no re-alignment)
 fillet plausibility          Build an ecological plausibility TSV from GBIF and palaeo databases (FlyGuide integration)
 fillet merge                 Merge multiple .fillet databases into a .fltcomp comparison file
 fillet migrate-output        Migrate pre-v0.9 output directory layout to v0.9 structure
