@@ -60,32 +60,71 @@ def _assign(clf, hits):
     return clf.classify_read("t", hits, sample_id="s")
 
 
-class TestOutsideBestHitFloor:
-    def test_default_is_off(self, tax):
-        assert _clf(tax)._outside_best_hit_floor is False
-        assert "outside_best_hit_floor" not in _assign(_clf(tax), _mylodon_like()).status
+# Margin 0 isolates the floor's own logic from the default 5.0 bitscore margin.
+def _clf0(tax, **assignment):
+    return _clf(tax, outside_best_hit_floor=True,
+                outside_best_hit_floor_min_score_margin=0.0, **assignment)
 
-    def test_off_equals_explicit_false(self, tax):
-        a = _assign(_clf(tax), _mylodon_like())
-        b = _assign(_clf(tax, outside_best_hit_floor=False), _mylodon_like())
+
+def _clf_off(tax, **assignment):
+    return _clf(tax, outside_best_hit_floor=False, **assignment)
+
+
+class TestOutsideBestHitFloor:
+    def test_default_is_on_with_margin_5(self, tax):
+        c = _clf(tax)
+        assert c._outside_best_hit_floor is True
+        assert c._outside_best_hit_floor_margin == 5.0
+
+    def test_shipped_config_values(self):
+        a = load_config(None)["assignment"]
+        assert a["outside_best_hit_floor"] is True
+        assert a["outside_best_hit_floor_min_score_margin"] == 5.0
+
+    def test_bare_dict_fallback_is_on_with_margin_5(self, tax):
+        c = RelicLCAClassifier(tax, {"assignment": {}})
+        assert c._outside_best_hit_floor is True
+        assert c._outside_best_hit_floor_margin == 5.0
+
+    def test_default_floors_when_outside_hit_clears_margin(self, tax):
+        hits = [_hit("2001", 110)] + _inside_hits(99)
+        on = _assign(_clf(tax), hits)
+        assert on.assigned_taxid == "40674"
+        assert "outside_best_hit_floor:Mammalia" in on.status
+
+    def test_default_margin_keeps_call_when_outside_hit_barely_wins(self, tax):
+        # outside 100 vs inside 99: a margin of 1 is below the default 5.0
+        on = _assign(_clf(tax), _mylodon_like())
+        assert on.assigned_taxid == "9625"
+        assert "outside_best_hit_floor" not in on.status
+
+    def test_explicit_off_disables_the_floor(self, tax):
+        hits = [_hit("2001", 110)] + _inside_hits(99)
+        off = _assign(_clf_off(tax), hits)
+        assert off.assigned_taxid == "9625"
+        assert "outside_best_hit_floor" not in off.status
+
+    def test_explicit_off_ignores_margin(self, tax):
+        a = _assign(_clf_off(tax), _mylodon_like())
+        b = _assign(_clf_off(tax, outside_best_hit_floor_min_score_margin=0.0), _mylodon_like())
         assert (a.assigned_taxid, a.posterior, a.status) == (b.assigned_taxid, b.posterior, b.status)
 
     def test_floors_call_whose_best_hit_is_outside(self, tax):
-        off = _assign(_clf(tax), _mylodon_like())
+        off = _assign(_clf_off(tax), _mylodon_like())
         assert off.assigned_taxid == "9625"
-        on = _assign(_clf(tax, outside_best_hit_floor=True), _mylodon_like())
+        on = _assign(_clf0(tax), _mylodon_like())
         assert on.assigned_taxid == "40674"
         assert "outside_best_hit_floor:Mammalia" in on.status
 
     def test_exact_tie_with_outside_hit_floors(self, tax):
         hits = [_hit("2001", 99)] + _inside_hits(99)
-        on = _assign(_clf(tax, outside_best_hit_floor=True), hits)
+        on = _assign(_clf0(tax), hits)
         assert on.assigned_taxid == "40674"
 
     def test_no_effect_when_best_hit_inside(self, tax):
         hits = [_hit("1001", 100)] + _inside_hits(99, 3) + [_hit("2001", 90, 5000)]
-        off = _assign(_clf(tax), hits)
-        on = _assign(_clf(tax, outside_best_hit_floor=True), hits)
+        off = _assign(_clf_off(tax), hits)
+        on = _assign(_clf0(tax), hits)
         assert (on.assigned_taxid, on.posterior, on.status) == (off.assigned_taxid, off.posterior, off.status)
 
     def test_margin_knob(self, tax):
@@ -99,15 +138,15 @@ class TestOutsideBestHitFloor:
 
     def test_root_level_lca_is_unclassified(self, tax):
         hits = [_hit("562", 100)] + _inside_hits(99, 12)
-        assert _assign(_clf(tax), hits).assigned_taxid == "9625"
-        on = _assign(_clf(tax, outside_best_hit_floor=True), hits)
+        assert _assign(_clf_off(tax), hits).assigned_taxid == "9625"
+        on = _assign(_clf0(tax), hits)
         assert on.assigned_taxid == "0"
         assert "outside_best_hit_floor:unclassified(lca_too_broad" in on.status
 
     def test_tied_outside_hits_are_order_independent(self, tax):
         h1 = [_hit("2001", 100), _hit("562", 100, 7000)] + _inside_hits(99)
         h2 = [_hit("562", 100, 7000), _hit("2001", 100)] + _inside_hits(99)
-        c = _clf(tax, outside_best_hit_floor=True)
+        c = _clf0(tax)
         a, b = _assign(c, h1), _assign(c, h2)
         assert (a.assigned_taxid, a.status) == (b.assigned_taxid, b.status)
         # the LCA spans both tied outside taxa, so it is too broad to report
@@ -115,13 +154,13 @@ class TestOutsideBestHitFloor:
 
     def test_root_level_fallback_emits_one_floor_tag(self, tax):
         hits = [_hit("562", 100)] + _inside_hits(99, 12)
-        on = _assign(_clf(tax, outside_best_hit_floor=True), hits)
+        on = _assign(_clf0(tax), hits)
         assert on.status.count("outside_best_hit_floor") == 1
 
     def test_em_path_applies_floor(self, tax):
-        out_on = _clf(tax, outside_best_hit_floor=True).classify_groups_with_em(
+        out_on = _clf0(tax).classify_groups_with_em(
             iter([("t", _mylodon_like())]), sample_id="s", em_iterations=1)
         assert out_on[-1].assigned_taxid == "40674"
-        out_off = _clf(tax).classify_groups_with_em(
+        out_off = _clf_off(tax).classify_groups_with_em(
             iter([("t", _mylodon_like())]), sample_id="s", em_iterations=1)
         assert out_off[-1].assigned_taxid != "40674"

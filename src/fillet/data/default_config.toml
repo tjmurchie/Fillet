@@ -299,12 +299,24 @@ cross_clade_tie_broad_unclassified = true
 # the called lineage and scores >= the best alignment inside it (plus the margin
 # below), raise the call to the LCA of the called node and the best-outside hit's
 # taxon (unclassified, lca_too_broad, if that LCA is root/domain-level). Targets
-# confident calls whose weighted winner differs from the strongest raw hit.
-# Default off (opt-in).
-outside_best_hit_floor = false
+# confident calls whose weighted winner differs from the strongest raw hit. When
+# several outside hits tie for best, the LCA spans all of them, so the result does
+# not depend on hit order. Default true because a call that rests on summed weaker
+# hits while the single strongest alignment points to another lineage is the
+# commonest source of confident false positives. End to end on four simulated
+# regions (Patagonia / Ontario / Yukon / WEurope), with margin 5.0, FP reads as a
+# percentage of all reads fell .776 / .083 / .388 / .280 to .539 / .075 / .335 /
+# .151 (-31% / -10% / -14% / -46%) while only 73 / 74 / 91 / 59 exact species calls
+# (TP_exact) were lost; mean TAS and recall moved by at most 0.002 and mean lineage
+# divergence fell in all four. false = disable the floor and restore the previous
+# behaviour (outside_best_hit_floor = false).
+outside_best_hit_floor = true
 # Bitscore margin the outside hit must exceed the best inside hit by before the
-# floor applies (0.0 = a tie or better triggers it).
-outside_best_hit_floor_min_score_margin = 0.0
+# floor applies. 5.0 keeps most of the FP gain with a small loss of exact calls;
+# 0.0 (a tie or better triggers it) cut FP reads further (-50% / -21% / -34% /
+# -53%) but lost 1,249 / 1,629 / 4,173 / 4,461 exact species calls, so it is only
+# an opt-in alternative.
+outside_best_hit_floor_min_score_margin = 5.0
 # EM pass: only re-classify reads whose initial posterior is below this threshold
 # (or that are flagged conflicted). Set to 1.0 to re-classify everything.
 em_reclass_posterior_threshold = 0.80

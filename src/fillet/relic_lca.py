@@ -1877,10 +1877,11 @@ class RelicLCAClassifier:
         )
         # Raise a call to the LCA with the best raw hit's taxon when that hit lies
         # outside the called lineage and scores >= the best hit inside it (plus the
-        # margin). Default off.
-        self._outside_best_hit_floor = bool(a.get("outside_best_hit_floor", False))
+        # margin). Default on with a 5.0 bitscore margin: a margin of 0 cuts more FPs
+        # but also deletes far more correct exact calls.
+        self._outside_best_hit_floor = bool(a.get("outside_best_hit_floor", True))
         self._outside_best_hit_floor_margin = max(
-            0.0, float(a.get("outside_best_hit_floor_min_score_margin", 0.0))
+            0.0, float(a.get("outside_best_hit_floor_min_score_margin", 5.0))
         )
         # RELIC-LCA holistic-fix Cluster 5: EM lineage prior rank ceiling. The EM pass
         # (classify_groups_with_em, below) gives every ancestor of an assigned read --

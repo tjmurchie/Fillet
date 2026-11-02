@@ -37,16 +37,23 @@ All notable changes to Fillet are documented here.
   optional for the screening stage (inherited). The classify stage now actually records
   `last_m`, `last_min_score`, `last_train_file`, `ref_mode` and more in `pipeline_params`
   (these were blank before; runs made earlier count as unrecorded).
-- **Added (opt-in): `[assignment] outside_best_hit_floor` (default false) and
-  `outside_best_hit_floor_min_score_margin` (default 0.0).** When on, a read whose best raw
-  alignment lies outside the called lineage and scores at least the best inside hit plus the
-  margin is raised to the order-independent LCA of the called node and all best outside hits;
-  a root- or domain-level result becomes unclassified (`lca_too_broad`). On 1/8-read slices
-  (pass 1, current defaults) FP reads fall from 3525 to 2484 (Patagonia), 449 to 304 (Ontario),
-  1513 to 897 (Yukon) and 1375 to 788 (WEurope) with no correct read becoming FP, at a cost of
-  85 / 197 / 491 / 456 exact species calls (TP_exact) at margin 0; margin 5.0 keeps about 40-60%
-  of the FP gain with about no TP_exact loss. End-to-end validation results are pending and will
-  be added.
+- **Changed: the outside-best-hit floor is on by default (`[assignment] outside_best_hit_floor =
+  true`, `outside_best_hit_floor_min_score_margin = 5.0`).** What changes for users: a read whose
+  best raw alignment lies outside the called lineage and beats the best alignment inside it by at
+  least 5.0 bitscore is now raised to the order-independent LCA of the called node and all tied
+  best outside hits, so such reads get more conservative (coarser) calls; a root- or
+  domain-level result becomes unclassified (`lca_too_broad`). Calls whose best hit is inside the
+  called lineage, or only barely outside it, are unchanged. To disable it set
+  `outside_best_hit_floor = false` under `[assignment]`. Measured end to end on the 4 simulated
+  regions with ground truth (benchmark configuration, vs the previous defaults), FP reads as a
+  percentage of all reads, Patagonia / Ontario / Yukon / WEurope: .776 / .083 / .388 / .280 to
+  .539 / .075 / .335 / .151 (-31% / -10% / -14% / -46%). Exact species calls (TP_exact) lost
+  on 73 / 74 / 91 / 59 reads; mean TAS .9192 to .9176, .9087 to .9088, .8871 to .8871, .8817 to
+  .8809; recall .9297 to .9279, .9181 to .9181, .8961 to .8959, .8902 to .8892; mean lineage
+  divergence lower in all four (.01052 to .01030, .00939 to .00922, .00905 to .00872, .00856 to
+  .00828); correct reads becoming FP 1 / 1 / 3 / 23. Margin 0 (`outside_best_hit_floor_min_score_margin
+  = 0.0`) cut FP further (-50% / -21% / -34% / -53%) but lost 1,249 / 1,629 / 4,173 / 4,461
+  exact species calls, so it is only a documented opt-in.
 - **Changed: Package B assignment rules are on by default (`assignment_package_b = true`).**
   The switch now enables exactly three rules: the posterior-threshold ladder for unconfigured
   ranks (`unconfigured_rank_threshold_ladder`), skipping the entropy pull-up when every candidate
@@ -62,8 +69,9 @@ All notable changes to Fillet are documented here.
   `windows_rank_promote_threshold` is now judged by `min_composite_authenticity` if it is an
   unranked clade (not the root) or holds under 0.1% of the sample's classified reads; capped
   rows with a named rank and real support are unchanged. Set `windows_capped_composite_gate =
-  false`, `assignment_package_b = false` and `cross_clade_tie_broad_unclassified = false`
-  (flipped to true in the same release, see below) to restore the previous output exactly.
+  false`, `assignment_package_b = false`, `cross_clade_tie_broad_unclassified = false`
+  (flipped to true in the same release, see below) and `outside_best_hit_floor = false` (now
+  on by default, see above) to restore the previous output exactly.
 - **Measured effect of the two default changes (4 simulated regions with ground truth, end to
   end, vs the previous defaults).** Both arms ran the benchmark configuration, which is the
   default scoring settings plus `composite_version = "hybrid_above_genus"` (0.50 / 0.35),

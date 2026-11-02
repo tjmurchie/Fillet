@@ -2381,13 +2381,13 @@ def print_lca_settings(config_path: Optional[str],
          bool(assignment_cfg.get("cross_clade_tie_broad_unclassified", True)),
          bool(base_assignment.get("cross_clade_tie_broad_unclassified", True)),
          "cross-clade ties resolved only at root/domain -> unclassified (lca_too_broad)")
-    _row("outside_best_hit_floor", bool(assignment_cfg.get("outside_best_hit_floor", False)),
-         bool(base_assignment.get("outside_best_hit_floor", False)),
-         "raise a call to the LCA with the best raw hit's taxon when that hit is outside the called lineage and scores >= the best inside hit (opt-in)")
+    _row("outside_best_hit_floor", bool(assignment_cfg.get("outside_best_hit_floor", True)),
+         bool(base_assignment.get("outside_best_hit_floor", True)),
+         "raise a call to the LCA with the best raw hit's taxon when that hit is outside the called lineage and scores >= the best inside hit plus the margin")
     _row("outside_best_hit_floor_min_score_margin",
-         float(assignment_cfg.get("outside_best_hit_floor_min_score_margin", 0.0)),
-         float(base_assignment.get("outside_best_hit_floor_min_score_margin", 0.0)),
-         "bitscore margin the outside hit must beat the inside one by")
+         float(assignment_cfg.get("outside_best_hit_floor_min_score_margin", 5.0)),
+         float(base_assignment.get("outside_best_hit_floor_min_score_margin", 5.0)),
+         "bitscore margin the outside hit must beat the inside one by (0 = a tie or better triggers the floor)")
     max_rank_lvl = int(assignment_cfg.get("max_assignment_rank_level", 0))
     _row("max_assignment_rank_level", max_rank_lvl,
          int(base_assignment.get("max_assignment_rank_level", 0)),
