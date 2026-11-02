@@ -397,6 +397,36 @@ class PlausibilityConfig:
 # FlyGuide subprocess calls
 # ---------------------------------------------------------------------------
 
+_MAX_EXTENT_LON_SPAN_DEG = 90.0
+_MAX_EXTENT_LAT_SPAN_DEG = 60.0
+
+
+def _neutralise_genus_only(row: Dict[str, str]) -> None:
+    """Genus keys synthesised from a species row must not confirm or boost
+    congeners (a gaur record is no evidence for Bos taurus): weight 1.0 and a
+    category the eco-support check ignores."""
+    if row.get("_genus_only"):
+        row["weight"] = "1.0"
+        row["plausibility_category"] = "genus_only_neutral"
+
+
+def _select_palaeo_merged_csv(prefix: Path) -> Path:
+    """Deterministically pick the merged output of flyguide_palaeo_sources for
+    *prefix*: the file it actually writes (``_merged_gbif.csv``), then the
+    legacy ``_merged.csv`` name, then any other file with "merged" in its name
+    (sorted). Never falls back to a single-source file (e.g. PBDB-only), which
+    would silently drop the other sources. Returns a non-existent path when
+    nothing qualifies."""
+    for suffix in ("_merged_gbif.csv", "_merged.csv"):
+        cand = Path(f"{prefix}{suffix}")
+        if cand.exists():
+            return cand
+    others = sorted(prefix.parent.glob(f"{prefix.name}*merged*.csv"))
+    if others:
+        return others[0]
+    return Path(f"{prefix}_merged_gbif.csv")
+
+
 def _default_builtin_db_path() -> Path:
     """Packaged location for the bundled palaeo database -- same pattern as
     ``default_config.toml``'s packaged location in ``config.py``. A missing file
@@ -481,6 +511,14 @@ def _query_builtin_db(
     best_by_taxon: Dict[str, Tuple[int, Dict[str, str]]] = {}
     for rec in records:
         if rec.lat_min is not None and rec.lat_max is not None and rec.lon_min is not None and rec.lon_max is not None:
+            # A presence-extent rectangle is only a bounding box of the real range;
+            # a wide one matches any site in its latitude band (and a lon span near
+            # 360 is an antimeridian-wrapped range). Such a record cannot confirm a
+            # location, so it is left out (neutral weight) rather than boosted.
+            if (rec.lon_max - rec.lon_min) >= _MAX_EXTENT_LON_SPAN_DEG or (
+                rec.lat_max - rec.lat_min
+            ) >= _MAX_EXTENT_LAT_SPAN_DEG:
+                continue
             tier_i = _tier_for_bbox(rec.lat_min, rec.lat_max, rec.lon_min, rec.lon_max)
         elif rec.lat is not None and rec.lon is not None:
             tier_i = _tier_for_bbox(rec.lat, rec.lat, rec.lon, rec.lon)
@@ -766,7 +804,11 @@ def _load_gbif_csv(path: Path) -> Dict[str, Dict[str, str]]:
                 taxa[name] = dict(row)
             genus = (row.get("genus") or "").strip()
             if genus and genus not in taxa:
-                taxa[genus] = dict(row)
+                # A genus key derived from one species' record says nothing about
+                # its congeners: mark it so callers keep it neutral (never a boost).
+                grow = dict(row)
+                grow["_genus_only"] = "1"
+                taxa[genus] = grow
     return taxa
 
 
@@ -830,11 +872,19 @@ def generate_plausibility(
         # network outage doesn't silently disable ecological plausibility
         # entirely -- only actually writes an empty TSV if the built-in DB
         # also finds nothing (or is disabled).
-        log.warning(
-            "FlyGuide not found — set FLYGUIDE_DIR or pass flyguide_dir=. "
-            "Falling back to the bundled offline palaeo database only "
-            "(pass include_builtin_db=False to restore the old empty-TSV behavior)."
-        )
+        if cfg.include_builtin_db and cfg.include_palaeo and cfg.age_years > 500:
+            log.warning(
+                "FlyGuide not found — set FLYGUIDE_DIR or pass flyguide_dir=. "
+                "No live GBIF/palaeo queries will run; falling back to the bundled offline "
+                "palaeo database only (pass include_builtin_db=False for an empty table)."
+            )
+        else:
+            log.warning(
+                "FlyGuide not found — set FLYGUIDE_DIR or pass flyguide_dir=. "
+                "No live GBIF/palaeo queries will run, and the bundled offline database is "
+                "not used either (it requires include_palaeo=True, include_builtin_db=True "
+                "and a sample age above 500 years), so the plausibility table will be empty."
+            )
 
     cache_dir = cfg.cache_dir or str(Path.home() / ".cache" / "fillet" / "plausibility")
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
@@ -885,6 +935,7 @@ def generate_plausibility(
                                 row["weight"] = str(weight_t)
                                 row["region"] = tier_region_names[tier_i]
                                 row["period"] = period_label
+                                _neutralise_genus_only(row)
                                 all_taxa.setdefault(name, row)
 
                 # See _ECO_DENSITY_BREAKDOWN_GROUPS's comment: "animals" alone
@@ -919,12 +970,7 @@ def generate_plausibility(
                         prefix = tmp / f"palaeo_{group}_{period}_t{tier_i}"
                         ok = _run_palaeo_query(fg_dir, region_t, period, palaeo_group, prefix, cache_dir)
                         if ok:
-                            # flyguide_palaeo_sources writes <prefix>_merged.csv
-                            merged = Path(f"{prefix}_merged.csv")
-                            if not merged.exists():
-                                # Try alternative naming
-                                candidates = list(tmp.glob(f"palaeo_{group}_{period}_t{tier_i}*.csv"))
-                                merged = candidates[0] if candidates else merged
+                            merged = _select_palaeo_merged_csv(prefix)
                             rows = _load_gbif_csv(merged)
                             for name, row in rows.items():
                                 row["plausibility_source"] = "palaeo"
@@ -932,15 +978,21 @@ def generate_plausibility(
                                 row["weight"] = str(weight_t)
                                 row["region"] = region_t
                                 row["period"] = period_label
+                                _neutralise_genus_only(row)
                                 all_taxa.setdefault(name, row)
 
-    if cfg.include_builtin_db:
+    # The bundled DB is a palaeo (fossil/extinct-range) source: it is gated exactly
+    # like the live palaeo queries, so --no-palaeo and modern samples never get it.
+    if cfg.include_builtin_db and cfg.include_palaeo and cfg.age_years > 500:
         _query_builtin_db(
             cfg, tier_bboxes, tier_weights, tier_gbif_categories, tier_region_names,
             period_label, all_taxa,
         )
 
-    weights = {name: float(row.get("weight", cfg.plausible_weight)) for name, row in all_taxa.items()}
+    weights = {
+        name: float(row.get("weight", cfg.plausible_weight)) for name, row in all_taxa.items()
+        if row.get("plausibility_category") != "genus_only_neutral"
+    }
     _write_tsv(output_path, all_taxa, cfg.plausible_weight, period_label, region_name)
     _write_coverage_density(_coverage_density_path(output_path), group_density)
 
@@ -976,6 +1028,7 @@ def build_sample_plausibility(
     include_builtin_db: bool = True,
     builtin_db_path: Optional[str] = None,
     verbose: bool = False,
+    include_palaeo: bool = True,
 ) -> Path:
     """Build (or reuse a cached copy of) a plausibility table for one sample's
     origin -- the per-sample entry point behind `fillet batch`'s automatic
@@ -1011,7 +1064,8 @@ def build_sample_plausibility(
         f"{round(float(lat), 3)}", f"{round(float(lon), 3)}",
         f"{round(float(age_years), 1)}", f"{round(resolved_radius, 1)}",
         ",".join(sorted(t.lower() for t in resolved_taxa)),
-    ])
+    # "v2" retires cached tables built before the geometry/genus/palaeo-gating fixes.
+    ] + (["v2"] if include_palaeo else ["v2", "nopalaeo"]))
     key_hash = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
     out_path = cache_root / f"plaus_{key_hash}.tsv"
 
@@ -1028,6 +1082,7 @@ def build_sample_plausibility(
         flyguide_dir=flyguide_dir,
         include_builtin_db=include_builtin_db,
         builtin_db_path=builtin_db_path,
+        include_palaeo=include_palaeo,
     )
     generate_plausibility(cfg, output_path=out_path, verbose=verbose)
     return out_path

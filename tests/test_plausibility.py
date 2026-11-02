@@ -767,7 +767,7 @@ class TestBuiltinDbFallback:
             bbox=(-140.5, 63.0, -138.5, 65.0),
             flyguide_dir=str(tmp_path / "does_not_exist"),
             builtin_db_path=str(db_path),
-            include_palaeo=False,
+            age_years=20_000,  # built-in DB is gated on a palaeo-aged sample
         )
         weights = generate_plausibility(cfg, tmp_path / "plaus.tsv")
         assert weights["Ovis dalli"] == cfg.plausible_weight
@@ -838,7 +838,7 @@ class TestBuiltinDbFallback:
             bbox=(-140.5, 63.0, -138.5, 65.0),
             flyguide_dir=str(tmp_path / "does_not_exist"),
             builtin_db_path=str(db_path),
-            include_palaeo=False,
+            age_years=20_000,
         )
         weights = generate_plausibility(cfg, tmp_path / "plaus.tsv")
         assert weights["Rangifer tarandus"] == cfg.plausible_weight
@@ -865,7 +865,7 @@ class TestBuiltinDbFallback:
         cfg = PlausibilityConfig(
             bbox=(-140.5, 63.0, -138.5, 65.0),
             flyguide_dir=str(tmp_path / "does_not_exist"),
-            include_palaeo=False,
+            age_years=20_000,
         )
 
         # Order 1: broad-tier record inserted first.
@@ -931,7 +931,7 @@ class TestBuiltinDbFallback:
             bbox=wraparound_bbox,
             flyguide_dir=str(tmp_path / "does_not_exist"),
             builtin_db_path=str(db_path),
-            include_palaeo=False,
+            age_years=20_000,
         )
         weights = generate_plausibility(cfg, tmp_path / "plaus.tsv")
         assert weights.get("Rangifer tarandus") == cfg.plausible_weight

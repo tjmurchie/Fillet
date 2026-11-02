@@ -1242,6 +1242,25 @@ def _bench_substage_cb(display, tracker, label: str, watch: Optional[List[str]] 
         tracker.start_step(f"DB build: {label}", phase_tag=phase_tag)
 
 
+_AGELESS_PLAUSIBILITY_WARNED = False
+
+
+def _warn_ageless_plausibility_once() -> None:
+    """Say once per process that samples without age_BP get no bundled
+    palaeo/extinct-range database (the age gate is what keeps that source
+    from over-confirming taxa in modern samples)."""
+    global _AGELESS_PLAUSIBILITY_WARNED
+    if _AGELESS_PLAUSIBILITY_WARNED:
+        return
+    _AGELESS_PLAUSIBILITY_WARNED = True
+    print("  Warning: at least one sample has no age_BP; its ecological plausibility uses live "
+          "GBIF occurrences only. The bundled palaeo/extinct-range database (including "
+          "PHYLACINE present-natural ranges) is applied only to samples older than 500 years, "
+          "so taxa known only from it are not confirmed for these samples. Add an age_BP "
+          "column value (years before present) to the batch metadata to enable it.",
+          file=sys.stderr)
+
+
 def sample_regional_taxa_override(
     sample: Dict[str, Any],
     per_sample_plausibility: bool = True,
@@ -1279,6 +1298,8 @@ def sample_regional_taxa_override(
         age_years = float(age_bp_s) if age_bp_s else 0.0
     except (TypeError, ValueError):
         age_years = 0.0
+    if age_years <= 0.0:
+        _warn_ageless_plausibility_once()
     radius_km_s = sample.get("eco_radius_km")
     try:
         radius_km = float(radius_km_s) if radius_km_s else None

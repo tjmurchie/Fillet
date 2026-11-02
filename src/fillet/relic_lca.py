@@ -352,7 +352,10 @@ def _eco_support_from_regional(anc_and_self: "Set[str]", regional_taxa: Optional
         return False
     for k in anc_and_self & set(regional_taxa.keys()):
         category = (regional_taxa[k].get("plausibility_category") or regional_taxa[k].get("category") or "")
-        if not category.strip().lower().startswith("implausible"):
+        cat_l = category.strip().lower()
+        # genus_only_neutral rows are synthesised from one species' record and
+        # carry no evidence about congeners, so they never confirm presence.
+        if not cat_l.startswith("implausible") and not cat_l.startswith("genus_only"):
             return True
     return False
 
@@ -2409,7 +2412,14 @@ class RelicLCAClassifier:
             return 1.0
         genus_taxid = self._genus_ancestor(h.taxid)
         ancs = self.taxonomy.ancestors(h.taxid, include_self=True)  # root → leaf order
-        if genus_taxid in ancs:
+        # _genus_ancestor() falls back to the nearest COARSER ranked ancestor when the
+        # lineage has no genus; matching up to that ancestor would leak a family/
+        # order row onto the species, so such a taxon is matched on itself only.
+        genus_is_real = (
+            genus_taxid == h.taxid
+            or _RANK_LEVEL.get(self.taxonomy.rank(genus_taxid), -1) <= _RANK_LEVEL["genus"]
+        )
+        if genus_taxid in ancs and genus_is_real:
             capped = ancs[ancs.index(genus_taxid):]  # genus → ... → self
         else:
             capped = [h.taxid]

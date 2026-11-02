@@ -6200,11 +6200,11 @@ class TestRegionalPriorRankCap:
                 bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
         assert clf._regional_prior(h) == 1.0
 
-    def test_genus_missing_from_lineage_falls_back_to_nearest_coarser_group(self):
-        """Regression guard: _make_3level_taxonomy's species sit directly
-        under family (no true genus rank in that lineage) -- _genus_ancestor()
-        already documents falling back to the nearest coarser group in this
-        case, and _regional_prior() must still honor a match on that group."""
+    def test_genus_missing_from_lineage_caps_at_the_taxon_itself(self):
+        """_make_3level_taxonomy's species sit directly under family (no true
+        genus rank in that lineage). _genus_ancestor() falls back to the
+        coarser family there, but _regional_prior()'s "capped at genus" rule
+        must not leak a family row onto the species: only its own row matches."""
         from fillet.io import Hit
         tax = _make_3level_taxonomy()
         cfg = load_config(None)
@@ -6212,7 +6212,9 @@ class TestRegionalPriorRankCap:
         clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
         h = Hit(read_id="r1", subject_id="ref1", taxid="9",  # Bison bison
                 bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
-        assert clf._regional_prior(h) == pytest.approx(1.5)
+        assert clf._regional_prior(h) == 1.0
+        own = SmartLCAClassifier(tax, cfg, regional_taxa={"Bison bison": {"weight": "1.5"}})
+        assert own._regional_prior(h) == pytest.approx(1.5)
 
 
 class TestRegionalPriorDeterminism:
