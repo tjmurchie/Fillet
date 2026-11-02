@@ -27,6 +27,7 @@ from __future__ import annotations
 import csv
 import gzip
 import re
+import sys
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -1097,6 +1098,12 @@ class SimulationScoringResult:
     n_rows: int = 0
     n_distinct_read_ids: int = 0
     n_duplicate_id_rows: int = 0
+    # Only meaningfully populated when score_simulation_from_read_rows() was
+    # given query_fasta_path -- count of distinct ground-truth taxa that had
+    # at least one truly-simulated read (resolved via the query FASTA) but
+    # zero scored rows, i.e. every one of their reads failed to align and
+    # they'd otherwise be silently absent from taxon_summaries altogether.
+    n_ground_truth_taxa_with_zero_rows: int = 0
 
 
 def score_simulation(
@@ -1204,6 +1211,7 @@ def score_simulation_from_read_rows(
     manifest_path: Optional[str | Path] = None,
     source_desc: str = "read rows",
     extra_scores: Optional[Sequence[ReadScore]] = None,
+    query_fasta_path: Optional[str | Path] = None,
 ) -> SimulationScoringResult:
     """Score every ROW of a real classification output directly, without
     ever building a ``{read_id: ...}`` dict for ground truth or for called
@@ -1265,6 +1273,25 @@ def score_simulation_from_read_rows(
     ``n_duplicate_id_rows`` make the collision magnitude visible (never
     silent) -- ``n_duplicate_id_rows`` counts ROWS beyond the first for each
     read_id, not the number of colliding read_id groups.
+
+    *query_fasta_path*, if given, must be the POST-dedup query FASTA/FASTQ --
+    the file actually fed to alignment (e.g. ``<sample>.dedup.fasta``), NOT
+    gargammel/ART's raw pre-dedup output. PCR-duplicate reads are removed
+    during dedup, before this file is written, so counting from the raw file
+    instead would inflate every taxon's true-input count by its own duplicate
+    burden and badly under-report recall_of_input/mean_tas_of_input -- see
+    :func:`apply_input_read_counts`'s own docstring for the exact reasoning.
+    Read once via :func:`iter_read_ids` to count the TRUE number of reads that
+    reached alignment per taxon, independent of whether each one ever produced
+    an assignment row.
+    A row only exists here (in *pairs_provider*'s population) for a read with
+    at least one LAST alignment block; a read with zero blocks is invisible to
+    every metric above unless this is supplied. When given, this also folds
+    those same read headers' accessions into the SAME accession-resolution
+    pass as *pairs_provider*'s own accessions (not a separate resolution),
+    so a taxon whose reads 100% failed to align still gets a resolvable true
+    taxid and a real (all-zero-scored) row in ``taxon_summaries`` instead of
+    being completely absent -- see :func:`apply_input_read_counts`.
     """
     accessions: Set[str] = set()
     seen_ids: Set[str] = set()
@@ -1277,11 +1304,52 @@ def score_simulation_from_read_rows(
         if acc:
             accessions.add(acc)
     n_distinct_ids = len(seen_ids)
+    pairs_accessions = set(accessions)  # snapshot before query-fasta accessions are folded in
 
-    acc_to_taxid = resolve_accession_set(
-        accessions, nt_accession_index_path, min_resolution_fraction, source_desc,
-        manifest_path=manifest_path, taxonomy=taxonomy,
-    )
+    # Collected eagerly (not streamed) so the accession-resolution pass below
+    # sees every input-read accession too, including ones with zero rows in
+    # pairs_provider(). Input files here are per-sample simulated read sets
+    # (not the multi-GB NT database), so holding one accession string per
+    # input read in memory is the same order of magnitude as *seen_ids* above.
+    input_read_accessions: Optional[List[Optional[str]]] = None
+    if query_fasta_path is not None:
+        input_read_accessions = []
+        for read_id in iter_read_ids(query_fasta_path):
+            acc = parse_accession_from_read_id(read_id)
+            input_read_accessions.append(acc)
+            if acc:
+                accessions.add(acc)
+
+    try:
+        acc_to_taxid = resolve_accession_set(
+            accessions, nt_accession_index_path, min_resolution_fraction, source_desc,
+            manifest_path=manifest_path, taxonomy=taxonomy,
+        )
+    except ValueError:
+        if input_read_accessions is None or accessions == pairs_accessions:
+            raise
+        # The query FASTA's own accessions include every input read, not just
+        # ones that produced a scored row -- a genuinely never-aligned read
+        # can carry an accession no resolution source has ever heard of, and
+        # that's a real property of the never-aligned population, not a sign
+        # the run's ground truth is broken. Retry against just the accessions
+        # the scored rows themselves carry (the pre-existing, always-worked
+        # behavior) before giving up -- a resolution-fraction failure caused
+        # ONLY by folding in the never-aligned population must not abort
+        # scoring that would otherwise have succeeded.
+        acc_to_taxid = resolve_accession_set(
+            pairs_accessions, nt_accession_index_path, min_resolution_fraction, source_desc,
+            manifest_path=manifest_path, taxonomy=taxonomy,
+        )
+        print(
+            f"[Fillet] WARNING: {source_desc}: the query FASTA's own read accessions "
+            f"pushed the combined resolution fraction below {min_resolution_fraction:.0%} "
+            f"-- proceeding with ground truth resolved from scored rows only; the "
+            f"never-aligned-taxa/zero-row accounting this pass would have added is "
+            f"skipped for this run.",
+            file=sys.stderr,
+        )
+        input_read_accessions = None
 
     scores: List[ReadScore] = []
     for _pair in pairs_provider():
@@ -1303,6 +1371,20 @@ def score_simulation_from_read_rows(
         scores.extend(extra_scores)
 
     taxon_summaries = summarize_by_true_taxon(scores, taxonomy)
+
+    n_zero_row_taxa = 0
+    if input_read_accessions is not None:
+        n_input_by_taxid: Dict[str, int] = {}
+        for acc in input_read_accessions:
+            t = acc_to_taxid.get(acc) if acc else None
+            if t is None:
+                continue
+            n_input_by_taxid[t] = n_input_by_taxid.get(t, 0) + 1
+        n_zero_row_taxa = sum(
+            1 for t in n_input_by_taxid if taxon_summaries.get(t, TaxonSimSummary(taxid=t)).n_simulated == 0
+        )
+        apply_input_read_counts(taxon_summaries, n_input_by_taxid, taxonomy)
+
     return SimulationScoringResult(
         scores=scores,
         taxon_summaries=taxon_summaries,
@@ -1311,6 +1393,7 @@ def score_simulation_from_read_rows(
         n_rows=n_rows,
         n_distinct_read_ids=n_distinct_ids,
         n_duplicate_id_rows=max(n_rows - n_distinct_ids, 0),
+        n_ground_truth_taxa_with_zero_rows=n_zero_row_taxa,
     )
 
 
@@ -1347,6 +1430,19 @@ class TaxonSimSummary:
     # the in-app disclosure of this same distinction. Do not conflate the two.
     recall: float = 0.0
     divergence: float = 0.0    # read-weighted mean lineage_divergence
+
+    # True-input-denominator fields, populated only when a query FASTA/FASTQ was
+    # supplied (score_simulation_from_read_rows(query_fasta_path=...)) -- otherwise
+    # left at their zero defaults and ignored by every consumer. `n_simulated` above
+    # is really "reads that produced an assignment row" (a read with zero LAST
+    # alignment blocks never reaches read_assignment at all), so on data with a real
+    # never-aligned fraction, `recall`/`mean_tas` above are computed over a smaller,
+    # silently-biased population than "every read gargammel actually simulated for
+    # this taxon". These fields restate the same concepts over the TRUE input count.
+    n_input_reads: int = 0
+    n_never_aligned: int = 0   # n_input_reads - n_simulated, clamped to >= 0
+    recall_of_input: float = 0.0
+    mean_tas_of_input: float = 0.0  # == TAS-FN in README.md's existing convention
 
     _CATEGORY_FIELD = {
         SimCategory.TP_EXACT: "n_TP_exact",
@@ -1406,6 +1502,70 @@ def summarize_by_true_taxon(
     return by_taxon
 
 
+def apply_input_read_counts(
+    taxon_summaries: Dict[str, TaxonSimSummary],
+    n_input_by_taxid: Dict[str, int],
+    taxonomy: Optional[Taxonomy] = None,
+) -> None:
+    """Fold true per-taxon INPUT read counts (from a query FASTA/FASTQ, counted
+    independently of whether each read ever produced an assignment row) into
+    already-built *taxon_summaries*, populating the ``n_input_reads``/
+    ``n_never_aligned``/``recall_of_input``/``mean_tas_of_input`` fields.
+
+    A taxid present in *n_input_by_taxid* but absent from *taxon_summaries*
+    (every one of its reads failed to align, so :func:`summarize_by_true_taxon`
+    never saw a single score for it) gets a brand-new all-zero summary row
+    created here -- this is precisely the "ground-truth taxon with zero rows"
+    case: without this, such a taxon doesn't just under-report recall, it's
+    invisible from the output entirely, not even countable as a false negative.
+
+    Must be called AFTER any true-negative (dedup-dropped-as-TN) scores are
+    already folded into *taxon_summaries* -- e.g. by passing them as
+    :func:`score_simulation_from_read_rows`'s own ``extra_scores`` parameter
+    rather than appending them and rebuilding ``taxon_summaries`` afterward,
+    which would silently discard everything this function populates.
+
+    *n_input_reads* counts every read in the query FASTA/FASTQ that was
+    actually fed to alignment -- i.e. the POST-dedup population. True-negative
+    (PCR-duplicate) reads are removed from a sample DURING dedup, before that
+    FASTA is ever written, so they are never part of *n_input_reads* to begin
+    with -- ``n_TN`` and *n_input_reads* count two disjoint populations, and
+    ``n_TN`` must not be subtracted from *n_input_reads* (that population
+    was never inflated by TN reads in the first place). The population that
+    genuinely had an opportunity to align is exactly *n_input_reads* itself;
+    of the reads that DID align, ``n_simulated - n_TN`` were real alignment
+    attempts (``n_simulated`` also includes any folded-in TN scores, each of
+    which never reached alignment at all).
+
+    ``tas_sum``/``divergence_sum`` per taxon aren't retained by
+    :func:`summarize_by_true_taxon` (it only returns the already-divided
+    means), so they're reconstructed here as ``mean * eligible_scored`` --
+    exact, since Python floats keep full precision until formatted for
+    display (``taxon_summaries_to_rows()`` is the only place that rounds).
+    For a taxon with zero scored reads, ``eligible_scored`` is 0 and the
+    reconstructed sum is correctly 0 too, so no special-casing is needed.
+    """
+    for taxid, n_input in n_input_by_taxid.items():
+        summary = taxon_summaries.setdefault(taxid, TaxonSimSummary(taxid=taxid))
+        if taxonomy is not None and not summary.name:
+            summary.name = taxonomy.name(taxid)
+        summary.n_input_reads = n_input
+
+    for summary in taxon_summaries.values():
+        if not summary.n_input_reads:
+            continue
+        eligible_scored = max(summary.n_simulated - summary.n_TN, 0)
+        summary.n_never_aligned = max(summary.n_input_reads - eligible_scored, 0)
+        eligible_input = summary.n_input_reads
+        if eligible_input <= 0:
+            continue
+        tas_sum = summary.mean_tas * eligible_scored
+        summary.recall_of_input = (
+            (eligible_input - summary.n_unclassified - summary.n_never_aligned) / eligible_input
+        )
+        summary.mean_tas_of_input = tas_sum / eligible_input
+
+
 def read_scores_to_rows(scores: Sequence[ReadScore]) -> List[Dict[str, object]]:
     return [
         {
@@ -1451,6 +1611,15 @@ def taxon_summaries_to_rows(summaries: Dict[str, TaxonSimSummary]) -> List[Dict[
             "recall": f"{summary.recall:.6g}",
             "divergence": f"{summary.divergence:.6g}",
             "mean_tas": f"{summary.mean_tas:.6g}",
+            # 0/0.0 (not a blank string) when no query FASTA was supplied at scoring
+            # time -- unambiguous because n_input_reads == 0 is itself the "not
+            # populated" signal every consumer must already check before trusting
+            # recall_of_input/mean_tas_of_input (same convention as n_TN == 0 meaning
+            # "no dedup-dropped accounting done" elsewhere in this module).
+            "n_input_reads": summary.n_input_reads,
+            "n_never_aligned": summary.n_never_aligned,
+            "recall_of_input": f"{summary.recall_of_input:.6g}",
+            "mean_tas_of_input": f"{summary.mean_tas_of_input:.6g}",
         })
     rows.sort(key=lambda r: (-r["n_simulated"], r["taxid"]))
     return rows

@@ -431,6 +431,61 @@ class TestDetectFldSpike:
         import matplotlib.pyplot as plt
         plt.close(fig)
 
+    def test_spoke_panel_nan_value_renders_as_neutral_na_not_worst(self):
+        """Round-3 fix: a NaN spoke value (authenticity_spokes.metrics_to_
+        values's udg_treatment=="full" Damage sentinel, or its
+        evidence_reads==0 Coverage sentinel) must render as a neutral "N/A"
+        state -- same convention already shipped in gui/spider_widget.py/
+        tree_graphics.py -- not silently collapse to the worst (red,
+        near-zero-height) wedge. Before the fix: zone_for(nan) fell through
+        to "red", max(0.08, nan) floored the wedge height to the same
+        near-zero sliver as a real near-zero value, and the label printed
+        the raw string "nan"."""
+        from matplotlib.colors import to_rgba as _to_rgba
+        summary = _summary("9", "Bison bison", tier=1, cum_hard=10, mean_pident=98.2)
+        # Damage spoke (index 0) is NaN; the rest are real mid-range values.
+        spoke_values = [float("nan"), 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        data = {
+            "ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40],
+            "spoke_values": spoke_values,
+        }
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        ax_spoke = fig.axes[4]
+
+        labels = [t.get_text() for t in ax_spoke.texts]
+        assert "N/A" in labels, "NaN spoke's value label must read N/A, not the raw 'nan' string"
+        assert not any(lbl.lower() == "nan" for lbl in labels)
+
+        # The polar bar wedges are Rectangle patches on the axes, in spoke
+        # order -- the first one (Damage, the NaN spoke) must NOT be the
+        # near-zero MIN_WEDGE floor a real weak spoke would get, and must NOT
+        # be coloured red (the zone_for(nan) fallthrough this fix removes).
+        patches = ax_spoke.patches
+        assert len(patches) >= 1
+        na_patch = patches[0]
+        assert na_patch.get_height() > 0.3, (
+            "NaN spoke must render at the fixed neutral wedge height, not "
+            "collapse to the near-zero MIN_WEDGE floor"
+        )
+        # Compare RGB only, not the full RGBA tuple: the wedges are drawn via
+        # ax.bar(..., alpha=0.85), so every patch's actual alpha is 0.85, not
+        # to_rgba()'s default 1.0 -- comparing all 4 components would make
+        # this assertion vacuous (it can never equal a 1.0-alpha reference
+        # tuple regardless of hue, so it would still pass even if the NaN
+        # wedge really were rendered red; proven by reverting the colour fix
+        # and confirming this test still failed to catch it).
+        na_facecolor_rgb = tuple(round(c, 2) for c in na_patch.get_facecolor()[:3])
+        red_rgb = tuple(round(c, 2) for c in _to_rgba("#E03838")[:3])
+        assert na_facecolor_rgb != red_rgb, (
+            "NaN spoke must not render in the red zone colour"
+        )
+
+        # A real (non-NaN) spoke on the same chart is unaffected.
+        real_patch = patches[1]
+        assert 0.3 < real_patch.get_height() <= 1.0
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+
 
 class TestGenerateDamagePlots:
     def test_writes_pdf_and_png_for_qualifying_taxa(self, tmp_path):

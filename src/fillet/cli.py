@@ -73,6 +73,9 @@ QUICK_LCA_FLAGS = [
     ("--ses-combined-max-windows", "summary", "ses_combined_max_windows_per_ref", float),
     ("--min-reads-fungi", "summary", "min_reads_fungi", int),
     ("--min-composite-authenticity", "summary", "min_composite_authenticity", float),
+    ("--composite-version", "summary", "composite_version", str),
+    ("--min-composite-authenticity-v2", "summary", "min_composite_authenticity_v2", float),
+    ("--min-composite-authenticity-v2-leaf", "summary", "min_composite_authenticity_v2_leaf", float),
     ("--composite-damage-weight-fungi", "summary", "composite_damage_weight_fungi", float),
     ("--incongruent-dominant-fraction", "summary", "incongruent_dominant_fraction", float),
     ("--min-confident-read-fraction", "summary", "min_confident_read_fraction", float),
@@ -230,7 +233,7 @@ _QUICK_LCA_HELP: Dict[str, str] = {
     "max_read_len": "Maximum read length (bp) for a read to be classified; 0 = no limit (library default: 0).",
     "top_bitscore_fraction": "Keep only hits within this fraction of each read's best bitscore (library default: 0.80).",
     "max_hits_per_read": "Maximum number of candidate hits kept per read after filtering (library default: 5000).",
-    "max_hits_per_taxon": "Maximum hits per read kept per taxid, applied before the genus/family caps below (library default: 1).",
+    "max_hits_per_taxon": "Maximum hits per read kept per taxid, applied before the genus/family caps below; 0 = disabled (library default: 0, per default_config.toml -- the classifier's own internal fallback if this key were omitted entirely is 1, but the shipped config always sets it, so real-world behavior is always the 0/disabled default unless explicitly overridden).",
     "max_hits_per_genus": "Hard cap on hits per read kept per genus; 0 = disabled (library default: 1).",
     "max_hits_per_family": "Hard cap on hits per read kept per family; 0 = disabled (library default: 0, opt-in).",
     # assignment
@@ -261,6 +264,9 @@ _QUICK_LCA_HELP: Dict[str, str] = {
     "incongruent_dominant_fraction": "Minimum fraction of a sample's direct reads a family/order must hold to count as 'dominant' when flagging phylogenetically-incongruent low-count taxa (library default: 0.01).",
     "min_confident_read_fraction": "Hard filter at genus/species rank only: remove taxa where fewer than this fraction of direct reads are free of the conflicted_cross_clade flag (library default: 1.0 = disabled; suggested 0.15).",
     "min_direct_reads_for_output": "Suppress non-ancestor taxa called with fewer than this many direct reads from the output; ancestor/passthrough rows are always kept (library default: 5).",
+    "composite_version": "Which composite_authenticity formula gates the --min-composite-authenticity filter: '1' (library default, the only behavior before Cluster 6), 'hybrid' (opt-in: remove a taxon if EITHER v1 is below --min-composite-authenticity OR v2 is below --min-composite-authenticity-v2 -- found to also destroy some real species-level calls, not recommended), or 'hybrid_above_genus' (opt-in: same OR rule, but v2's side only fires for taxa ABOVE genus rank -- species/genus-rank taxa are governed by v1 alone, so this mode cannot destroy a species/genus-level call by construction; real-run validated on all 4 benchmark regions 2026-10-13 and 2026-10-15. Without --min-composite-authenticity-v2-leaf also set, a last-survivor ('leaf') node -- one whose deletion would make its whole real clade unreportable, not just coarsen one rung of it -- is governed by the SAME threshold as every other above-genus node, which dual Opus+Fable review found can make real family/order-level detections unreportable. Set --min-composite-authenticity-v2-leaf to a separate, stricter value to protect leaf nodes without weakening the threshold for internal nodes -- see the engagement notes for the validated 0.50/0.35 pairing). composite_authenticity_v2 is always computed and reported regardless of this setting; this flag only controls whether it ALSO gates the filter.",
+    "min_composite_authenticity_v2": "v2 threshold for 'hybrid'/'hybrid_above_genus' --composite-version modes only (ignored otherwise, including for an unrecognized --composite-version value); library default: 0.0 (both hybrid modes are a no-op without this set). Under 'hybrid_above_genus', this governs INTERNAL above-genus nodes (those with a live descendant); see --min-composite-authenticity-v2-leaf for last-survivor nodes.",
+    "min_composite_authenticity_v2_leaf": "'hybrid_above_genus' --composite-version mode only (ignored otherwise): separate, normally stricter v2 threshold for a last-survivor ('leaf') above-genus node -- one with no live descendant, where removal would make its whole real clade unreportable rather than merely coarsening that node's own reads. Library default: falls back to --min-composite-authenticity-v2 (same threshold for leaf and internal nodes) if unset. Validated pairing from Cluster 6: --min-composite-authenticity-v2 0.50 / --min-composite-authenticity-v2-leaf 0.35.",
     # damage
     "damage_mode": "Damage-aware scoring mode: 'ancient' always applies the taxon-damage-likelihood weighting, 'auto' (library default) applies it only to samples auto-detected as ancient, anything else disables it.",
     "taxon_damage_likelihood_weight": "Weight applied to the per-taxon damage-likelihood-ratio term during scoring (library default: 0.0 = disabled).",
@@ -294,6 +300,13 @@ def add_lca_override_args(p: argparse.ArgumentParser) -> None:
             )
         elif key in _QUICK_LCA_HELP:
             kwargs["help"] = _QUICK_LCA_HELP[key]
+        if key == "composite_version":
+            # A typo here (e.g. "hybrid-above-genus", trailing whitespace) would
+            # otherwise silently fall through to '1'-only behaviour deep inside
+            # summarize_assignments() with no warning, including silently ignoring
+            # --min-composite-authenticity-v2 -- found by independent adversarial
+            # review, 2026-10-13. Reject it at the CLI boundary instead.
+            kwargs["choices"] = ["1", "hybrid", "hybrid_above_genus"]
         g.add_argument(arg_name, **kwargs)
     # Boolean flag: graduated cross-clade penalty (on by default)
     g.add_argument(
@@ -392,7 +405,11 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--em-iterations", type=int, default=1, dest="em_iterations",
                    help="Number of sample-level EM refinement passes (default: 1). "
                         "Set to 0 to disable. EM redistributes ambiguous reads toward "
-                        "taxa already supported by other reads in the same sample.")
+                        "taxa already supported by other reads in the same sample. "
+                        "Damage-aware scoring (damage.damage_mode='auto') is unaffected "
+                        "either way -- it runs via a bounded pre-pass antiquity probe "
+                        "independent of em_iterations; 0 only turns off the ambiguous-read "
+                        "refinement pass, not damage awareness.")
     c.add_argument("--dirichlet-alpha", type=float, default=0.0, dest="dirichlet_alpha",
                    metavar="ALPHA",
                    help="[Experimental] Dirichlet pseudocount for EM shrinkage. "
@@ -532,6 +549,15 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--last-db-prefix", help="LAST DB prefix; required for --aligner last.")
     a.add_argument("--last-train-file", help="Optional last-train model file.")
     a.add_argument("--last-threads", type=int, help="LAST -P threads; default uses --threads.")
+    a.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
+                   help="Max initial seed matches per query position (-m). LAST's own default "
+                        "is 10; Fillet defaults to 1000 (as of the Phase13 --last-m "
+                        "investigation) since LAST's default silently excludes a read's own "
+                        "correct-species candidate at conserved loci shared by many congeners "
+                        "before it ever reaches classification — confirmed on real Phase13 data "
+                        "to cut region-wide false-positive burden by roughly 70 to 85 percent, "
+                        "with no TAS/recall cost in the clearer case. Pass --last-m 10 to "
+                        "restore LAST's original behavior.")
     a.add_argument("--last-output-format", choices=["tab", "maf"], default="tab",
                    help="'tab' (blasttab via maf-convert, default) or 'maf' (raw MAF — preserves qseq/sseq for damage detection).")
 
@@ -570,6 +596,15 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--last-db-prefix", help="LAST DB prefix; required for --aligner last.")
     w.add_argument("--last-train-file", help="Optional last-train model file.")
     w.add_argument("--last-threads", type=int)
+    w.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
+                   help="Max initial seed matches per query position (-m). LAST's own default "
+                        "is 10; Fillet defaults to 1000 (as of the Phase13 --last-m "
+                        "investigation) since LAST's default silently excludes a read's own "
+                        "correct-species candidate at conserved loci shared by many congeners "
+                        "before it ever reaches classification — confirmed on real Phase13 data "
+                        "to cut region-wide false-positive burden by roughly 70 to 85 percent, "
+                        "with no TAS/recall cost in the clearer case. Pass --last-m 10 to "
+                        "restore LAST's original behavior.")
     w.add_argument("--last-output-format", choices=["tab", "maf"], default="tab",
                    help="'tab' (blasttab via maf-convert, default) or 'maf' (raw MAF — preserves qseq/sseq for damage detection).")
     w.add_argument("--acc2taxid", help="Optional accession-to-taxid map, required/recommended for LAST.")
@@ -582,7 +617,9 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--sqlite-viewer", action="store_true", default=True, help="Write a SQLite-backed viewer database (default: on).")
     w.add_argument("--no-sqlite-viewer", dest="sqlite_viewer", action="store_false")
     w.add_argument("--em-iterations", type=int, default=1, dest="em_iterations",
-                   help="Number of EM refinement passes (default: 1). Set to 0 to disable.")
+                   help="Number of EM refinement passes (default: 1). Set to 0 to disable "
+                        "ambiguous-read refinement; damage-aware scoring is unaffected -- "
+                        "see 'fillet classify --help'.")
     w.add_argument("--verbose", action="store_true")
     w.add_argument("--yes", "-y", action="store_true", help="Skip the settings confirmation prompt and run immediately.")
     w.add_argument(
@@ -1593,6 +1630,22 @@ Example:
                           "preprocess_reads() when --track-dropped-reads was used for the "
                           "original run). When given, reads dropped as PCR duplicates are "
                           "graded as true negatives (TN) instead of counted as lost.")
+    ss.add_argument("--query-fasta", dest="sim_query_fasta", default=None, metavar="FILE",
+                     help="Optional: the POST-dedup query FASTA/FASTQ (gzip ok) this run actually "
+                          "aligned (e.g. <sample>.dedup.fasta) -- NOT gargammel/ART's raw "
+                          "pre-dedup output; PCR-duplicate reads are removed before this file is "
+                          "written, so passing the raw file instead would badly under-report "
+                          "recall_of_input/mean_tas_of_input. Without it, n_simulated/recall/"
+                          "mean_tas are computed "
+                          "only over reads that produced an assignment row -- a read with zero "
+                          "LAST alignment blocks is invisible to those metrics, which silently "
+                          "inflates recall/TAS whenever a real never-aligned fraction exists "
+                          "(common on short/variable-length simulated fragments). When given, "
+                          "adds n_input_reads/n_never_aligned/recall_of_input/mean_tas_of_input "
+                          "columns computed against the TRUE simulated read count per taxon, "
+                          "alongside (never replacing) the existing n_simulated/recall/mean_tas "
+                          "columns. Lets an already-completed run be re-scored post hoc with no "
+                          "reclassification needed.")
     ss.add_argument("--simulation-metadata", dest="sim_metadata_file", default=None, metavar="FILE",
                      help="Optional descriptive context for this simulated run (damage/"
                           "fragment-length params, read length, simulated age, tool, or any "
@@ -2798,8 +2851,8 @@ def _run_inline_simulation_scoring(
         return None
 
     from .simulation import (
-        iter_dedup_dropped_ids, read_scores_to_rows, score_dedup_dropped_as_tn,
-        score_simulation_from_read_rows, summarize_by_true_taxon, taxon_summaries_to_rows,
+        ReadScore, iter_dedup_dropped_ids, read_scores_to_rows, score_dedup_dropped_as_tn,
+        score_simulation_from_read_rows, taxon_summaries_to_rows,
     )
     min_resolution_fraction = getattr(args, "sim_min_resolution_fraction", 0.5)
 
@@ -2823,11 +2876,39 @@ def _run_inline_simulation_scoring(
             for i, a in enumerate(assignments, start=1)
         )
 
+    _query_fasta_path = args.query_fasta[0] if getattr(args, "query_fasta", None) else None
+
+    # True-negative accounting: reads dropped as PCR duplicates never reach
+    # `assignments` at all, so they're invisible to the scoring below unless
+    # explicitly folded in. Computed BEFORE scoring (not after, via a
+    # post-hoc rebuild) so score_simulation_from_read_rows's own
+    # extra_scores/query_fasta_path machinery -- the input-read-count fields,
+    # the zero-row-taxon synthesis -- sees the true-negative population from
+    # the start instead of having it silently discarded by a rebuild.
+    # Best-effort: a missing/unreadable dedup-dropped file just means no TN
+    # accounting this run, not a failure.
+    tn_scores: List["ReadScore"] = []
+    sim_dedup_dropped_path = getattr(args, "sim_dedup_dropped_path", None)
+    if sim_dedup_dropped_path:
+        try:
+            tn_scores, _n_dropped_rows, _n_dropped_distinct = score_dedup_dropped_as_tn(
+                lambda: iter_dedup_dropped_ids(sim_dedup_dropped_path), tax,
+                sim_nt_index, min_resolution_fraction=min_resolution_fraction,
+                manifest_path=sim_manifest,
+            )
+        except (FileNotFoundError, ValueError) as e:
+            print(f"[Fillet] WARNING: --simulation could not incorporate dedup-dropped "
+                  f"reads for {args.prefix} (continuing without true-negative "
+                  f"accounting): {e}", file=sys.stderr)
+            tn_scores = []
+
     try:
         sim_result = score_simulation_from_read_rows(
             _assignment_pairs, tax, sim_nt_index,
             min_resolution_fraction=min_resolution_fraction,
             manifest_path=sim_manifest, source_desc=f"{args.prefix} read assignments",
+            query_fasta_path=_query_fasta_path,
+            extra_scores=tn_scores or None,
         )
     except ValueError as e:
         print(f"[Fillet] WARNING: --simulation scoring skipped for {args.prefix}: {e}",
@@ -2862,43 +2943,16 @@ def _run_inline_simulation_scoring(
             _final_pairs, tax, sim_nt_index,
             min_resolution_fraction=min_resolution_fraction,
             manifest_path=sim_manifest, source_desc=f"{args.prefix} final classifications",
+            query_fasta_path=_query_fasta_path,
+            # Same TN population applies unchanged to the final-gated result:
+            # dropped-as-duplicate reads never reached classification at all,
+            # so there's no raw-vs-final distinction for them.
+            extra_scores=tn_scores or None,
         )
     except ValueError as e:
         sim_result_final = None
         print(f"[Fillet] WARNING: --simulation final-gated scoring skipped for "
               f"{args.prefix}: {e}", file=sys.stderr)
-
-    # True-negative accounting: reads dropped as PCR duplicates never reach
-    # `assignments` at all, so they're invisible to the scoring above. Score
-    # them (row-preserving, same principle as the main population -- the
-    # dedup-dropped file can itself contain the same read_id more than once)
-    # and fold the results in as TN rather than counting them as lost.
-    # Best-effort: a missing/unreadable dedup-dropped file just means no TN
-    # accounting this run, not a failure.
-    sim_dedup_dropped_path = getattr(args, "sim_dedup_dropped_path", None)
-    if sim_dedup_dropped_path:
-        try:
-            tn_scores, _n_dropped_rows, _n_dropped_distinct = score_dedup_dropped_as_tn(
-                lambda: iter_dedup_dropped_ids(sim_dedup_dropped_path), tax,
-                sim_nt_index, min_resolution_fraction=min_resolution_fraction,
-                manifest_path=sim_manifest,
-            )
-            if tn_scores:
-                sim_result.scores.extend(tn_scores)
-                sim_result.taxon_summaries = summarize_by_true_taxon(sim_result.scores, tax)
-                sim_result.n_scored_reads = len(sim_result.scores)
-                if sim_result_final is not None:
-                    # Same TN population applies unchanged to the final-gated
-                    # result: dropped-as-duplicate reads never reached
-                    # classification at all, so there's no raw-vs-final
-                    # distinction for them.
-                    sim_result_final.scores.extend(tn_scores)
-                    sim_result_final.taxon_summaries = summarize_by_true_taxon(sim_result_final.scores, tax)
-                    sim_result_final.n_scored_reads = len(sim_result_final.scores)
-        except (FileNotFoundError, ValueError) as e:
-            print(f"[Fillet] WARNING: --simulation could not incorporate dedup-dropped "
-                  f"reads for {args.prefix} (continuing without true-negative "
-                  f"accounting): {e}", file=sys.stderr)
 
     sim_reads_path = outdir / f"{args.prefix}.simulation_reads.tsv"
     sim_summary_path = outdir / f"{args.prefix}.simulation_summary.tsv"
@@ -2911,8 +2965,16 @@ def _run_inline_simulation_scoring(
               ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
                "n_FP_moderate", "n_FP_severe", "n_FP_moderate_species", "n_FP_moderate_ancestral",
                "n_FP_severe_species", "n_FP_severe_ancestral", "n_unclassified", "n_TN", "recall",
-               "divergence", "mean_tas"])
+               "divergence", "mean_tas", "n_input_reads", "n_never_aligned", "recall_of_input",
+               "mean_tas_of_input"])
     print(f"[Fillet] Wrote: {sim_reads_path} ({sim_result.n_scored_reads} reads) [raw, pre-filter]")
+    if sim_result.n_ground_truth_taxa_with_zero_rows:
+        print(
+            f"[Fillet] Note: {args.prefix}: {sim_result.n_ground_truth_taxa_with_zero_rows} "
+            f"ground-truth taxon/taxa had zero scored reads (100% never aligned) and would "
+            f"otherwise be absent from {sim_summary_path.name} entirely -- now present with "
+            f"n_simulated=0, n_input_reads>0.",
+        )
     print(f"[Fillet] Wrote: {sim_summary_path} ({len(sim_result.taxon_summaries)} simulated taxa) [raw, pre-filter]")
     if sim_result.n_duplicate_id_rows:
         print(
@@ -2939,7 +3001,8 @@ def _run_inline_simulation_scoring(
                   ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
                    "n_FP_moderate", "n_FP_severe", "n_FP_moderate_species", "n_FP_moderate_ancestral",
                    "n_FP_severe_species", "n_FP_severe_ancestral", "n_unclassified", "n_TN", "recall",
-                   "divergence", "mean_tas"])
+                   "divergence", "mean_tas", "n_input_reads", "n_never_aligned", "recall_of_input",
+                   "mean_tas_of_input"])
         print(f"[Fillet] Wrote: {sim_reads_final_path} ({sim_result_final.n_scored_reads} reads) [final-gated]")
         print(f"[Fillet] Wrote: {sim_summary_final_path} ({len(sim_result_final.taxon_summaries)} simulated taxa) [final-gated]")
 
@@ -3050,7 +3113,15 @@ def cmd_classify(args: argparse.Namespace) -> int:
         fossil_taxa = None  # batch-wide set not used; per-sample dict takes over
     else:
         fossil_taxa = read_support_table(getattr(args, "fossil_table", None))
-    sample_depths = _read_depth_file(getattr(args, "depth_file", None))
+    # __sample_depths_override__ (injected by run_pipeline() with the real
+    # post-dedup input read count it already computed for this sample) takes
+    # priority over --depth-file -- same in-process-value convention as
+    # __fossil_taxa_override__/__udg_treatment_override__ above, avoiding a
+    # throwaway depth-file write to disk for a value the caller already has.
+    _depths_override = getattr(args, "__sample_depths_override__", None)
+    sample_depths = _depths_override if _depths_override is not None else _read_depth_file(
+        getattr(args, "depth_file", None)
+    )
     uq_con, uq_path = _resolve_uniweight_for_classify(args, sys.argv)
     if uq_con is not None and getattr(args, "verbose", False) and not live_display_active:
         from .builddb import read_uniqueness_meta
@@ -3069,6 +3140,11 @@ def cmd_classify(args: argparse.Namespace) -> int:
     # classifier variant ran) still has a defined value to pass to
     # summarize_assignments() further down.
     _or_index = None
+    # Same "defined on both branches" convention as _or_index above -- the Bayesian
+    # classifier variant below has no damage-recovery wiring of its own (out of scope,
+    # see fillet.damage_recovery's module docstring), so this stays None on that path;
+    # the per-sample verbose logging further down needs it defined either way.
+    _flank_recoverer = None
     if dirichlet_alpha > 0.0 or damage_weight > 0.0:
         from .relic_lca_bayes import BayesianRelicLCAClassifier
         clf = BayesianRelicLCAClassifier(
@@ -3142,11 +3218,24 @@ def cmd_classify(args: argparse.Namespace) -> int:
             _or_index = OrganelleRefIndex.load(_or_tsv)
             if getattr(args, "verbose", False) and not live_display_active:
                 print(f"[Fillet] Organelle-ref index: {_or_tsv}", file=sys.stderr)
+        # Post-hoc soft-clip damage recovery (RELIC-LCA holistic-fix, Cluster 3) -- see
+        # fillet.damage_recovery's module docstring. Returns None (feature disabled,
+        # zero behavior change) unless [damage.recovery].blastdb_dir is explicitly
+        # configured; never raises even if blastdbcmd is unavailable.
+        from .damage_recovery import build_recoverer_from_config
+        _flank_recoverer = build_recoverer_from_config(cfg)
+        if _flank_recoverer is not None and args.verbose and not live_display_active:
+            print(
+                f"[Fillet] Damage recovery: blastdb={_flank_recoverer.blast_db_dir} "
+                f"db_name={_flank_recoverer.db_name} max_clip={_flank_recoverer.max_clip}",
+                file=sys.stderr,
+            )
         clf = RelicLCAClassifier(
             tax, cfg, regional_taxa=regional,
             uniqueness_index=uq_con,
             barcode_index=_bc_index,
             gene_locus_index=_gl_index,
+            flank_recoverer=_flank_recoverer,
         )
 
     inputs = list(args.input)
@@ -3181,6 +3270,15 @@ def cmd_classify(args: argparse.Namespace) -> int:
             group_hits_by_read(hits), sid, args.verbose,
             live_display_active=live_display_active,
         )
+        # Damage-recovery flank-resolution counters (fix-round item 3): n_requests/
+        # n_resolved are cumulative on the FlankRecoverer instance across every batch
+        # AND every sample processed by this one `clf`, so snapshot before/after this
+        # sample's classify call to report a per-sample delta below -- otherwise a
+        # DB-path misconfiguration or NT-snapshot mismatch that silently drops
+        # resolution to near-0% would look identical to "recovery is on and working"
+        # from the CLI's own output (see fillet.damage_recovery's module docstring).
+        _n_req_before = _flank_recoverer.n_requests if _flank_recoverer is not None else 0
+        _n_res_before = _flank_recoverer.n_resolved if _flank_recoverer is not None else 0
         sample_assignments = clf.classify_groups_with_em(
             groups, sample_id=sid, sequences=seqs, em_iterations=em_iterations,
             emit_unaligned=_emit_unaligned_this_sample,
@@ -3197,6 +3295,22 @@ def cmd_classify(args: argparse.Namespace) -> int:
             if n_dmg:
                 dmg_vals = [a.damage_score for a in sample_assignments if a.damage_score > 0]
                 print(f"[Fillet] {sid}: {n_dmg} reads have damage metrics (mean={sum(dmg_vals)/len(dmg_vals):.3f})", file=sys.stderr)
+            if _flank_recoverer is not None:
+                _n_req_delta = _flank_recoverer.n_requests - _n_req_before
+                _n_res_delta = _flank_recoverer.n_resolved - _n_res_before
+                if _n_req_delta > 0:
+                    _pct = 100.0 * _n_res_delta / _n_req_delta
+                    print(
+                        f"[Fillet] {sid}: damage-recovery flank resolution "
+                        f"{_n_res_delta}/{_n_req_delta} requests ({_pct:.1f}%)",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"[Fillet] {sid}: damage-recovery flank resolution: 0 flank "
+                        f"requests made this sample (no eligible soft-clips found)",
+                        file=sys.stderr,
+                    )
 
     # Apply manual taxon re-routing (Item 12): reassign reads at SRC taxid to DST (or parent).
     reroute_map: Dict[str, str] = {}
@@ -3532,6 +3646,7 @@ def cmd_run_align(args: argparse.Namespace) -> int:
         last_db_prefix=args.last_db_prefix,
         last_train_file=args.last_train_file,
         last_threads=args.last_threads,
+        last_m=getattr(args, 'last_m', None),
         last_output_format=getattr(args, 'last_output_format', 'tab'),
     )
     return 0
@@ -4260,6 +4375,7 @@ def cmd_workflow(args: argparse.Namespace) -> int:
         last_db_prefix=args.last_db_prefix,
         last_train_file=args.last_train_file,
         last_threads=args.last_threads,
+        last_m=getattr(args, 'last_m', None),
         last_output_format=last_fmt,
     )
     if args.aligner == 'last' and last_fmt == 'tab' and not args.acc2taxid:
@@ -4900,9 +5016,9 @@ def cmd_supplementary_report(args: argparse.Namespace) -> int:
 def cmd_score_simulation(args: argparse.Namespace) -> int:
     """Grade an existing run's classification calls against ART/gargammel simulation ground truth."""
     from .simulation import (
-        iter_dedup_dropped_ids, iter_fillet_db_read_pairs, iter_read_assignment_pairs,
+        ReadScore, iter_dedup_dropped_ids, iter_fillet_db_read_pairs, iter_read_assignment_pairs,
         read_scores_to_rows, score_dedup_dropped_as_tn, score_simulation_from_read_rows,
-        summarize_by_true_taxon, taxon_summaries_to_rows,
+        taxon_summaries_to_rows,
     )
     from .viewer_sqlite import _detect_fillet_fmt, _extract_db_from_zip
 
@@ -4954,19 +5070,15 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
         # manifest's species-name fallback tier.
         taxonomy = _load_tax(args)
 
-        try:
-            result = score_simulation_from_read_rows(
-                pairs_provider, taxonomy, args.sim_nt_index,
-                min_resolution_fraction=args.sim_min_resolution_fraction,
-                manifest_path=sim_manifest, source_desc=str(input_path),
-            )
-        except ValueError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            return 1
+        query_fasta_path = getattr(args, "sim_query_fasta", None)
 
         # Optional true-negative accounting: reads dropped as PCR duplicates
         # never reach the read_assignment population above, so they're
-        # invisible to the scoring above unless explicitly supplied here.
+        # invisible to the scoring below unless explicitly supplied here.
+        # Computed BEFORE scoring (not folded in afterward via a rebuild) so
+        # score_simulation_from_read_rows's own extra_scores/query_fasta_path
+        # machinery sees the true-negative population from the start.
+        tn_scores: List["ReadScore"] = []
         dedup_dropped_path = getattr(args, "sim_dedup_dropped_file", None)
         if dedup_dropped_path:
             try:
@@ -4975,13 +5087,21 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
                     args.sim_nt_index, min_resolution_fraction=args.sim_min_resolution_fraction,
                     manifest_path=sim_manifest,
                 )
-                if tn_scores:
-                    result.scores.extend(tn_scores)
-                    result.taxon_summaries = summarize_by_true_taxon(result.scores, taxonomy)
-                    result.n_scored_reads = len(result.scores)
             except (FileNotFoundError, ValueError) as e:
                 print(f"Error: --dedup-dropped-file: {e}", file=sys.stderr)
                 return 1
+
+        try:
+            result = score_simulation_from_read_rows(
+                pairs_provider, taxonomy, args.sim_nt_index,
+                min_resolution_fraction=args.sim_min_resolution_fraction,
+                manifest_path=sim_manifest, source_desc=str(input_path),
+                query_fasta_path=query_fasta_path,
+                extra_scores=tn_scores or None,
+            )
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
 
         out_prefix = Path(args.output) if getattr(args, "output", None) else input_path.with_suffix("")
         reads_fields = ["read_id", "true_taxid", "called_taxid", "category",
@@ -4989,7 +5109,8 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
         summary_fields = ["taxid", "name", "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
                            "n_FP_moderate", "n_FP_severe", "n_FP_moderate_species", "n_FP_moderate_ancestral",
                            "n_FP_severe_species", "n_FP_severe_ancestral", "n_unclassified", "n_TN", "recall",
-                           "divergence", "mean_tas"]
+                           "divergence", "mean_tas", "n_input_reads", "n_never_aligned", "recall_of_input",
+                           "mean_tas_of_input"]
         reads_path = Path(f"{out_prefix}.simulation_reads.tsv")
         summary_path = Path(f"{out_prefix}.simulation_summary.tsv")
         read_rows = read_scores_to_rows(result.scores)
@@ -4999,6 +5120,13 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
 
         print(f"[Fillet] Wrote: {reads_path} ({result.n_scored_reads} reads)")
         print(f"[Fillet] Wrote: {summary_path} ({len(result.taxon_summaries)} simulated taxa)")
+        if result.n_ground_truth_taxa_with_zero_rows:
+            print(
+                f"[Fillet] Note: {result.n_ground_truth_taxa_with_zero_rows} ground-truth "
+                f"taxon/taxa had zero scored reads (100% never aligned) and would otherwise be "
+                f"absent from {summary_path.name} entirely -- now present with n_simulated=0, "
+                f"n_input_reads>0."
+            )
         if result.n_duplicate_id_rows:
             print(
                 f"[Fillet] Note: {result.n_rows} read row(s), {result.n_distinct_read_ids} "

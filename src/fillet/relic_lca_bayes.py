@@ -151,11 +151,20 @@ def annotate_dirichlet_ci(
 
     result: List[TaxonSummary] = []
     for sid, group in by_sample.items():
-        total = sum(ts.cumulative_weighted_reads for ts in group)
+        # direct_weighted_reads is a true partition of this sample's reads (each
+        # read counted exactly once, at the taxon it was directly assigned to).
+        # cumulative_weighted_reads is an ANCESTOR-ROLLUP field (relic_lca.py
+        # deliberately includes every descendant's reads too, at every ancestor
+        # rank an LCA call ever landed on) -- summing it across every row in a
+        # sample double- (often 8-30x over-) counts each read once per ancestor
+        # row that also appears in `group`, badly inflating both the Dirichlet
+        # total and each taxon's own count against a compositional model that
+        # assumes counts partition the total exactly once.
+        total = sum(ts.direct_weighted_reads for ts in group)
         n_taxa = len(group)
         for ts in group:
             mean, lo, hi = compute_dirichlet_ci(
-                ts.cumulative_weighted_reads, total, n_taxa, alpha
+                ts.direct_weighted_reads, total, n_taxa, alpha
             )
             dmg = damage_rates.get((sid, ts.taxid), 0.0) if damage_rates else 0.0
             result.append(

@@ -10,6 +10,7 @@ from fillet.organelle_locus import (
     OrganelleCoverageStats,
     compute_organelle_coverage_stats,
     expected_occupied_bins,
+    expected_max_bin_depth,
     organelle_gap_weight,
     organelle_locus_weight,
     eco_implausibility_weight,
@@ -49,6 +50,32 @@ class TestExpectedOccupiedBins:
     def test_large_ratio_avoids_float_precision_issues(self):
         # x = n_reads/n_bins > 50 -- exp(-x) underflow guard path.
         assert expected_occupied_bins(1_000_000, 100) == 100.0
+
+
+class TestExpectedMaxBinDepth:
+    def test_zero_reads_or_bins(self):
+        assert expected_max_bin_depth(0, 100) == 0.0
+        assert expected_max_bin_depth(100, 0) == 0.0
+
+    def test_single_bin_all_reads_land_there(self):
+        assert expected_max_bin_depth(50, 1) == 50.0
+
+    def test_result_exceeds_mean_per_bin_load(self):
+        # The expected MAXIMUM of many bins must be strictly greater than the
+        # mean per-bin load (lambda) whenever there is more than one bin --
+        # otherwise this isn't measuring a peak at all.
+        lam = 1000 / 340
+        result = expected_max_bin_depth(1000, 340)
+        assert result > lam
+
+    def test_more_bins_gives_higher_expected_peak_at_fixed_lambda(self):
+        # Holding lambda (reads/bin) fixed but scaling up both reads and bins
+        # together increases the expected peak (more independent draws, more
+        # chance of an extreme one) -- a basic sanity check on the ln(n_bins)
+        # term's direction.
+        small = expected_max_bin_depth(100, 100)   # lambda=1, 100 bins
+        large = expected_max_bin_depth(1000, 1000)  # lambda=1, 1000 bins
+        assert large > small
 
 
 class TestComputeOrganelleCoverageStats:

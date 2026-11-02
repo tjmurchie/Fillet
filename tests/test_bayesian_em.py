@@ -467,13 +467,13 @@ def test_annotate_dirichlet_ci_populates_fields():
     # but different total read counts — more reads → narrower CI.
     summaries = [
         TaxonSummary(taxid="9", name="Bison bison", rank="species",
-                     sample_id="s_many", cumulative_weighted_reads=500.0),
+                     sample_id="s_many", cumulative_weighted_reads=500.0, direct_weighted_reads=500.0),
         TaxonSummary(taxid="10", name="Bos taurus", rank="species",
-                     sample_id="s_many", cumulative_weighted_reads=500.0),
+                     sample_id="s_many", cumulative_weighted_reads=500.0, direct_weighted_reads=500.0),
         TaxonSummary(taxid="9", name="Bison bison", rank="species",
-                     sample_id="s_few", cumulative_weighted_reads=5.0),
+                     sample_id="s_few", cumulative_weighted_reads=5.0, direct_weighted_reads=5.0),
         TaxonSummary(taxid="10", name="Bos taurus", rank="species",
-                     sample_id="s_few", cumulative_weighted_reads=5.0),
+                     sample_id="s_few", cumulative_weighted_reads=5.0, direct_weighted_reads=5.0),
     ]
     annotated = annotate_dirichlet_ci(summaries, alpha=1.0)
     assert len(annotated) == 4
@@ -495,7 +495,7 @@ def test_annotate_dirichlet_ci_attaches_damage_rates():
 
     summaries = [
         TaxonSummary(taxid="9", name="Bison bison", rank="species",
-                     sample_id="s1", cumulative_weighted_reads=50.0),
+                     sample_id="s1", cumulative_weighted_reads=50.0, direct_weighted_reads=50.0),
     ]
     damage_rates = {("s1", "9"): 0.18}
     annotated = annotate_dirichlet_ci(summaries, alpha=0.5, damage_rates=damage_rates)
@@ -508,9 +508,9 @@ def test_annotate_dirichlet_ci_alpha_zero_still_computes():
 
     summaries = [
         TaxonSummary(taxid="9", name="Bison bison", rank="species",
-                     sample_id="s1", cumulative_weighted_reads=30.0),
+                     sample_id="s1", cumulative_weighted_reads=30.0, direct_weighted_reads=30.0),
         TaxonSummary(taxid="10", name="Bos taurus", rank="species",
-                     sample_id="s1", cumulative_weighted_reads=70.0),
+                     sample_id="s1", cumulative_weighted_reads=70.0, direct_weighted_reads=70.0),
     ]
     annotated = annotate_dirichlet_ci(summaries, alpha=0.0)
     x = next(t for t in annotated if t.taxid == "9")
@@ -524,13 +524,49 @@ def test_annotate_dirichlet_ci_negative_alpha_clamped():
 
     summaries = [
         TaxonSummary(taxid="9", name="Bison bison", rank="species",
-                     sample_id="s1", cumulative_weighted_reads=80.0),
+                     sample_id="s1", cumulative_weighted_reads=80.0, direct_weighted_reads=80.0),
         TaxonSummary(taxid="10", name="Bos taurus", rank="species",
-                     sample_id="s1", cumulative_weighted_reads=20.0),
+                     sample_id="s1", cumulative_weighted_reads=20.0, direct_weighted_reads=20.0),
     ]
     annotated = annotate_dirichlet_ci(summaries, alpha=-1.0)
     assert len(annotated) == 2
     assert all(0.0 <= t.proportion_posterior_mean <= 1.0 for t in annotated)
+
+
+def test_annotate_dirichlet_ci_uses_direct_not_cumulative_weighted_reads():
+    """cumulative_weighted_reads is an ANCESTOR-ROLLUP field -- a genus row's
+    cumulative count already includes its own species child's reads. Using it
+    as the Dirichlet total/count double-counts every read once per ancestor
+    row present in the sample. direct_weighted_reads (a true partition) must
+    be used instead."""
+    from fillet.relic_lca import TaxonSummary
+
+    summaries = [
+        # Species "9" (Bison bison): 80 reads directly assigned to it.
+        TaxonSummary(taxid="9", name="Bison bison", rank="species",
+                     sample_id="s1", direct_weighted_reads=80.0, cumulative_weighted_reads=80.0),
+        # Genus "8" (Bison): its OWN direct reads are 0 (pure LCA-collapsed
+        # passthrough), but cumulative_weighted_reads rolls up its child "9"'s
+        # 80 reads too (relic_lca.py convention) -- a real ancestor-rollup row.
+        TaxonSummary(taxid="8", name="Bison", rank="genus",
+                     sample_id="s1", direct_weighted_reads=0.0, cumulative_weighted_reads=80.0),
+        # Species "10" (Bos taurus): 20 reads directly assigned, no ancestor row present.
+        TaxonSummary(taxid="10", name="Bos taurus", rank="species",
+                     sample_id="s1", direct_weighted_reads=20.0, cumulative_weighted_reads=20.0),
+    ]
+    annotated = annotate_dirichlet_ci(summaries, alpha=0.0)
+    bison_species = next(t for t in annotated if t.taxid == "9")
+    bison_genus = next(t for t in annotated if t.taxid == "8")
+    bos = next(t for t in annotated if t.taxid == "10")
+
+    # True partition: 80 + 0 + 20 = 100 reads total, NOT 80 + 80 + 20 = 180
+    # (what summing cumulative_weighted_reads across these 3 rows would give).
+    assert bison_species.proportion_posterior_mean == pytest.approx(80.0 / 100.0, rel=1e-6)
+    assert bos.proportion_posterior_mean == pytest.approx(20.0 / 100.0, rel=1e-6)
+    # The pure-passthrough ancestor row has zero DIRECT evidence of its own --
+    # must not appear to hold 80% of the sample just because its rolled-up
+    # cumulative count is high.
+    assert bison_genus.proportion_posterior_mean == pytest.approx(0.0, abs=1e-6)
 
 
 # ---------------------------------------------------------------------------

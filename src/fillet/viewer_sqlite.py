@@ -58,7 +58,15 @@ from .viewer import _blank_metrics
 # detect that (PRAGMA table_info / _table_columns()) and fall back to the old
 # payload_json-parsing method for those files, same graceful-degradation
 # contract as v5/v6.
-SCHEMA_VERSION = 7
+# v8: simulation_summary gained n_input_reads/n_never_aligned/recall_of_input/
+# mean_tas_of_input -- true-input-denominator columns computed from the
+# original query FASTA (score_simulation_from_read_rows(query_fasta_path=...)),
+# alongside (never replacing) the existing n_simulated/recall/mean_tas columns,
+# which are silently scoped to reads that produced an assignment row (a read
+# with zero LAST alignment blocks is invisible to them). Only populated when a
+# query FASTA was supplied at scoring time; 0/0.0 otherwise, same
+# graceful-degradation contract as v5/v6/v7.
+SCHEMA_VERSION = 8
 
 
 def _j(x: object) -> str:
@@ -244,8 +252,9 @@ def _write_simulation_tables(
             """INSERT OR REPLACE INTO simulation_summary
             (taxid, sample_id, name, n_simulated, n_TP_exact, n_TP_conservative, n_near_TP, n_pTP,
              n_FP_moderate, n_FP_severe, n_FP_moderate_species, n_FP_moderate_ancestral,
-             n_FP_severe_species, n_FP_severe_ancestral, n_unclassified, n_TN, recall, divergence, mean_tas)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             n_FP_severe_species, n_FP_severe_ancestral, n_unclassified, n_TN, recall, divergence, mean_tas,
+             n_input_reads, n_never_aligned, recall_of_input, mean_tas_of_input)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             [
                 (
                     r["taxid"], sample_id, r["name"],
@@ -256,6 +265,8 @@ def _write_simulation_tables(
                     int(r.get("n_FP_severe_species", 0)), int(r.get("n_FP_severe_ancestral", 0)),
                     int(r["n_unclassified"]), int(r["n_TN"]),
                     float(r["recall"]), float(r["divergence"]), float(r["mean_tas"]),
+                    int(r.get("n_input_reads", 0) or 0), int(r.get("n_never_aligned", 0) or 0),
+                    float(r.get("recall_of_input", 0.0) or 0.0), float(r.get("mean_tas_of_input", 0.0) or 0.0),
                 )
                 for r in taxon_rows
             ],
@@ -342,6 +353,10 @@ def write_simulation_results_to_db(
                 recall REAL DEFAULT 0,
                 divergence REAL DEFAULT 0,
                 mean_tas REAL DEFAULT 0,
+                n_input_reads INTEGER DEFAULT 0,
+                n_never_aligned INTEGER DEFAULT 0,
+                recall_of_input REAL DEFAULT 0,
+                mean_tas_of_input REAL DEFAULT 0,
                 PRIMARY KEY(taxid, sample_id)
             );
             CREATE INDEX IF NOT EXISTS idx_simsummary_sample ON simulation_summary(sample_id);
@@ -359,6 +374,10 @@ def write_simulation_results_to_db(
             ("n_FP_moderate_ancestral", "INTEGER DEFAULT 0"),
             ("n_FP_severe_species", "INTEGER DEFAULT 0"),
             ("n_FP_severe_ancestral", "INTEGER DEFAULT 0"),
+            ("n_input_reads", "INTEGER DEFAULT 0"),
+            ("n_never_aligned", "INTEGER DEFAULT 0"),
+            ("recall_of_input", "REAL DEFAULT 0"),
+            ("mean_tas_of_input", "REAL DEFAULT 0"),
         ]:
             try:
                 cur.execute(f"ALTER TABLE simulation_summary ADD COLUMN {_col} {_typedef}")
@@ -569,6 +588,10 @@ def write_viewer_sqlite(
             recall REAL DEFAULT 0,
             divergence REAL DEFAULT 0,
             mean_tas REAL DEFAULT 0,
+            n_input_reads INTEGER DEFAULT 0,
+            n_never_aligned INTEGER DEFAULT 0,
+            recall_of_input REAL DEFAULT 0,
+            mean_tas_of_input REAL DEFAULT 0,
             PRIMARY KEY(taxid, sample_id)
         );
         CREATE INDEX IF NOT EXISTS idx_simsummary_sample ON simulation_summary(sample_id);
@@ -653,6 +676,12 @@ def write_viewer_sqlite(
             "coverage_gini": getattr(s, "coverage_gini", 0.0),
             "stack_excess_score": getattr(s, "stack_excess_score", 0.0),
             "max_per_ref_ses": getattr(s, "max_per_ref_ses", 0.0),
+            # Scale-free counterparts (Cluster 2c) -- reporting-only, see
+            # composite_authenticity_v2 below.
+            "windows_ratio": getattr(s, "windows_ratio", 0.0),
+            "depth_ratio": getattr(s, "depth_ratio", 0.0),
+            "gini_occupied": getattr(s, "gini_occupied", 0.0),
+            "coverage_terms_available": bool(getattr(s, "coverage_terms_available", False)),
             "effective_ref_length": getattr(s, "effective_ref_length", 0),
             "non_stack_reads": getattr(s, "non_stack_reads", 0),
             "stack_excluded_breadth": getattr(s, "stack_excluded_breadth", 0.0),
@@ -674,10 +703,18 @@ def write_viewer_sqlite(
             "mean_hit_uniqueness": getattr(s, "mean_hit_uniqueness", 1.0),
             "max_terminus_ct_5p": getattr(s, "max_terminus_ct_5p", 0.0),
             "max_terminus_ga_3p": getattr(s, "max_terminus_ga_3p", 0.0),
+            "damage_breadth_d2": getattr(s, "damage_breadth_d2", 1.0),
+            "damage_peak_source_taxid": getattr(s, "damage_peak_source_taxid", "") or "",
+            "damage_peak_source_name": getattr(s, "damage_peak_source_name", "") or "",
             "direct_weighted_reads": s.direct_weighted_reads,
             "mean_windows_per_ref": getattr(s, "mean_windows_per_ref", 0.0),
             "n_covered_windows": getattr(s, "n_covered_windows", 0),
             "composite_authenticity": getattr(s, "composite_authenticity", 0.0),
+            # v2 (Cluster 2c) -- reporting-only; see pipeline_params["composite_version"]
+            # for which field is the official/gating one. Never infer "v2 is live" from
+            # this key's mere presence.
+            "composite_authenticity_v2": getattr(s, "composite_authenticity_v2", 0.0),
+            "composite_partial": bool(getattr(s, "composite_partial", False)),
             "authenticity_tier": getattr(s, "authenticity_tier", None),
             "authenticity_badge": getattr(s, "authenticity_badge", None),
             "authenticity_tier_pch": getattr(s, "authenticity_tier_pch", 0),
@@ -713,6 +750,9 @@ def write_viewer_sqlite(
             "length_cutoff_survival": getattr(s, "length_cutoff_survival", "{}"),
             "top_child_name": getattr(s, "top_child_name", "") or "",
             "top_child_fraction": getattr(s, "top_child_fraction", 0.0),
+            # RELIC-LCA holistic-fix Cluster 4, GUI parity -- see
+            # TaxonSummary.unranked_effective_rank's own docstring.
+            "unranked_effective_rank": getattr(s, "unranked_effective_rank", "") or "",
         }
         cur.execute(
             "INSERT OR REPLACE INTO summary(taxid,sample_id,metrics_json,flags) VALUES(?,?,?,?)",
@@ -1244,6 +1284,7 @@ class ViewerDB:
             "n_simulated", "n_TP_exact", "n_TP_conservative", "n_near_TP", "n_pTP",
             "n_FP_moderate", "n_FP_severe", "n_FP_moderate_species", "n_FP_moderate_ancestral",
             "n_FP_severe_species", "n_FP_severe_ancestral", "n_unclassified", "n_TN",
+            "n_input_reads", "n_never_aligned",
         ]
         # Defensive against an older .fillet file whose simulation_summary
         # table predates a column this code now expects (e.g. n_TP_conservative,
@@ -1254,6 +1295,9 @@ class ViewerDB:
         def _get(r: sqlite3.Row, c: str) -> int:
             return r[c] if c in present else 0
 
+        def _get_f(r: sqlite3.Row, c: str) -> float:
+            return float(r[c]) if c in present else 0.0
+
         if sample_id is not None:
             rows = self.con.execute(
                 "SELECT * FROM simulation_summary WHERE sample_id=?", (sample_id,)
@@ -1263,6 +1307,8 @@ class ViewerDB:
                     "name": r["name"],
                     **{c: _get(r, c) for c in count_cols},
                     "recall": r["recall"], "divergence": r["divergence"], "mean_tas": r["mean_tas"],
+                    "recall_of_input": _get_f(r, "recall_of_input"),
+                    "mean_tas_of_input": _get_f(r, "mean_tas_of_input"),
                 }
                 for r in rows
             }
@@ -1272,6 +1318,7 @@ class ViewerDB:
         agg: Dict[str, Dict[str, object]] = {}
         tas_weighted: Dict[str, float] = {}
         div_weighted: Dict[str, float] = {}
+        tas_of_input_weighted: Dict[str, float] = {}
         for r in rows:
             d = agg.setdefault(r["taxid"], {"name": r["name"], **{c: 0 for c in count_cols}})
             for c in count_cols:
@@ -1282,12 +1329,36 @@ class ViewerDB:
             row_eligible = _get(r, "n_simulated") - _get(r, "n_TN")
             tas_weighted[r["taxid"]] = tas_weighted.get(r["taxid"], 0.0) + r["mean_tas"] * row_eligible
             div_weighted[r["taxid"]] = div_weighted.get(r["taxid"], 0.0) + r["divergence"] * row_eligible
+            # mean_tas_of_input is already normalized over this row's own
+            # n_input_reads (its own eligible-input population -- TN reads are
+            # removed from a sample during dedup, before the query FASTA is ever
+            # written, so they are never part of n_input_reads to begin with and
+            # must not be subtracted from it; see apply_input_read_counts()'s own
+            # docstring). This can differ row-to-row when only some samples had a
+            # query FASTA supplied at scoring time -- reconstruct this row's own
+            # tas-of-input SUM the same way apply_input_read_counts() does, then
+            # re-weight by the AGGREGATE eligible-input population below, not this
+            # row's own.
+            row_eligible_input = _get(r, "n_input_reads")
+            if row_eligible_input > 0:
+                tas_of_input_weighted[r["taxid"]] = (
+                    tas_of_input_weighted.get(r["taxid"], 0.0) + _get_f(r, "mean_tas_of_input") * row_eligible_input
+                )
         for taxid, d in agg.items():
             n = d["n_simulated"]
             eligible = n - d["n_TN"]
             d["recall"] = (eligible - d["n_unclassified"]) / eligible if eligible > 0 else 0.0
             d["divergence"] = div_weighted[taxid] / eligible if eligible > 0 else 0.0
             d["mean_tas"] = tas_weighted[taxid] / eligible if eligible > 0 else 0.0
+            eligible_input = d["n_input_reads"]
+            if eligible_input > 0:
+                d["recall_of_input"] = (
+                    (eligible_input - d["n_unclassified"] - d["n_never_aligned"]) / eligible_input
+                )
+                d["mean_tas_of_input"] = tas_of_input_weighted.get(taxid, 0.0) / eligible_input
+            else:
+                d["recall_of_input"] = 0.0
+                d["mean_tas_of_input"] = 0.0
         return agg
 
     def _simulation_reads_where(
@@ -1462,9 +1533,31 @@ class ViewerDB:
     # agree with what the Taxon Details panel shows elsewhere in the GUI.
     _TAXON_METRICS_FIELDS: Dict[str, str] = {
         "hard_reads": "sum", "best_reference_breadth": "max", "mean_damage_score": "max",
-        "terminus_ct_5p": "max", "mean_pident": "min", "median_frag_len": "max",
+        # terminus_ct_5p: "weighted_mean", NOT "max" (beacon-fix follow-up B-3).
+        # terminus_ct_5p is itself already a pooled Sigma(count)/Sigma(denom) rate
+        # WITHIN one sample (see relic_lca.py's DamageEvidence/cum_ct_count/
+        # cum_ct_denom accumulation) -- taking a plain max ACROSS samples on top
+        # of that reintroduces the exact small-N-inflation problem the pooled
+        # estimator was built to avoid, biasing this panel toward whichever
+        # sample happened to have the thinnest evidence. The true per-sample
+        # Sigma(count)/Sigma(denom) denominator (damage_ct_denom) is never
+        # persisted into metrics_json, so a byte-identical weighted reconstruction
+        # isn't available at this reducer layer; "hard_reads" (== cumulative_hard_reads)
+        # is used as the weight instead -- it comes from the SAME per-read
+        # ancestor-propagation accumulation loop that produces cum_ct_denom (both
+        # keyed on (sample_id, ancestor_taxid), incremented together per read),
+        # so it is a real, monotonically-related, always-available proxy for
+        # "how much evidence did this sample actually contribute", not an
+        # arbitrary substitute.
+        "terminus_ct_5p": "weighted_mean", "mean_pident": "min", "median_frag_len": "max",
         "mean_hit_uniqueness": "min", "barcode_fraction": "max", "stack_concentration": "max",
         "unique_references": "max", "composite_authenticity": "max",
+    }
+    # Weight field used by the "weighted_mean" reducer above, keyed by the field
+    # being averaged (mirrors _TAXON_METRICS_EMPTY_DEFAULTS's per-field lookup
+    # style). Falls back to an unweighted mean if every row's weight is 0/absent.
+    _TAXON_METRICS_WEIGHT_FIELD: Dict[str, str] = {
+        "terminus_ct_5p": "hard_reads",
     }
     # Per-field "no data at all" fallback -- defaults to 0.0 (the generic
     # "nothing observed" value) EXCEPT where a field's own "no data" meaning
@@ -1515,15 +1608,31 @@ class ViewerDB:
         if not rows:
             return None
         agg: Dict[str, object] = {"taxid": taxid}
+        weight_field_by_target = self._TAXON_METRICS_WEIGHT_FIELD
         for field, reducer in self._TAXON_METRICS_FIELDS.items():
             values = []
+            weights = []
+            weight_field = weight_field_by_target.get(field)
             for r in rows:
                 m = json.loads(r["metrics_json"])
                 v = m.get(field)
                 if v is not None:
                     values.append(float(v))
+                    if weight_field is not None:
+                        weights.append(float(m.get(weight_field) or 0.0))
             if not values:
                 agg[field] = self._TAXON_METRICS_EMPTY_DEFAULTS.get(field, 0.0)
+            elif reducer == "weighted_mean":
+                total_w = sum(weights)
+                if total_w > 0:
+                    agg[field] = sum(v * w for v, w in zip(values, weights)) / total_w
+                else:
+                    # Every row's weight field was 0/absent (e.g. an
+                    # ancestor-only row with no cumulative_hard_reads at
+                    # all) -- fall back to a plain unweighted mean rather
+                    # than raising a ZeroDivisionError or silently
+                    # reporting 0.0 for a field that genuinely has data.
+                    agg[field] = sum(values) / len(values)
             elif reducer == "sum":
                 agg[field] = sum(values)
             elif reducer == "min":
@@ -1705,6 +1814,49 @@ class ViewerDB:
             ent = metrics.get("mean_entropy")
             if ent:
                 m["mean_entropy"] = max(float(m.get("mean_entropy") or 0), ent)
+            # damage_peak_source_taxid/_name: a linked pair (like top_child_fraction/
+            # _name below) -- attribute to whichever SAMPLE contributes the NEW
+            # cross-sample max combined terminus rate, mirroring relic_lca.py's own
+            # bottom-up peak-selection pass (which also ranks candidates by the
+            # (ct+ga)/2 combined rate), not an independent max of taxid/name against
+            # unrelated samples' values. Compared against the PRE-update aggregate
+            # (m's current max_terminus_ct_5p/ga_3p, before the max-reducer loop
+            # below folds this sample in) so "did this sample just set the new max"
+            # is answered correctly. Beacon-fix follow-up B-1: damage_breadth_d2 /
+            # damage_peak_source_taxid / damage_peak_source_name were persisted into
+            # metrics_json by write_viewer_sqlite from day one but never rolled up
+            # here, so metrics_to_values always fell back to damage_breadth_d2's
+            # neutral default (1.0) and the GUI Damage-spoke blend silently
+            # degenerated to the raw (unguarded) peak on every tree node, and the
+            # attribution tooltip had no source to show at all.
+            _dmg_src_taxid = metrics.get("damage_peak_source_taxid")
+            if _dmg_src_taxid:
+                _incoming_combined = (
+                    float(metrics.get("max_terminus_ct_5p") or 0)
+                    + float(metrics.get("max_terminus_ga_3p") or 0)
+                ) / 2.0
+                _current_combined = (
+                    float(m.get("max_terminus_ct_5p") or 0)
+                    + float(m.get("max_terminus_ga_3p") or 0)
+                ) / 2.0
+                if _incoming_combined >= _current_combined:
+                    m["damage_peak_source_taxid"] = _dmg_src_taxid
+                    m["damage_peak_source_name"] = metrics.get("damage_peak_source_name") or ""
+            # damage_breadth_d2's neutral/no-signal value is 1.0, NOT 0.0 (it is an
+            # effective-breadth count that is always >= 1 when real; see the field's
+            # own docstring in relic_lca.py) -- unlike the plain 0.0-floored fields
+            # in the loop below, so it needs its own guarded max-reduce: only update
+            # m when this sample's metrics actually carries the key (older files
+            # predating the beacon fix never wrote it into metrics_json at all), and
+            # seed the comparison at 1.0 rather than 0 so a single real sample's
+            # value of e.g. 1.0 doesn't get silently reported as if it were absent.
+            # If no sample ever carries the key, leave it OUT of m entirely so
+            # authenticity_spokes.metrics_to_values's own `.get(..., 1.0)` fallback
+            # applies -- writing a fabricated 0.0 here would make the Damage-spoke
+            # blend divide by a value smaller than any real d2 can ever be.
+            _d2 = metrics.get("damage_breadth_d2")
+            if _d2 is not None:
+                m["damage_breadth_d2"] = max(float(m.get("damage_breadth_d2") or 1.0), float(_d2))
             for k in ["mean_posterior", "blank_fraction", "best_reference_breadth",
                       "mean_reference_breadth", "top_locus_fraction",
                       "mean_damage_score", "max_damage_score", "stack_concentration",
@@ -1790,6 +1942,12 @@ class ViewerDB:
                 if float(top_frac) > float(m.get("top_child_fraction") or 0):
                     m["top_child_fraction"] = float(top_frac)
                     m["top_child_name"] = metrics.get("top_child_name") or ""
+                    # unranked_effective_rank (Cluster 4, GUI parity): travels with
+                    # the same winning sample as top_child_name above -- both are
+                    # derived from the identical top_child_taxid descent, so pairing
+                    # them with independent per-field maxes could mix a resolved
+                    # rank from one sample with a dominant-child name from another.
+                    m["unranked_effective_rank"] = metrics.get("unranked_effective_rank") or ""
             # Worst (most concerning) confidence_tier across samples: LOW beats
             # MEDIUM beats HIGH, so a taxon that's only confidently called in
             # SOME samples doesn't silently hide behind a HIGH from another.
@@ -2215,10 +2373,15 @@ class ViewerDB:
         alignments = []
         for r in reads:
             # Use damage_ct_5p/ga_3p from the top-level read fields first;
-            # extract qseq/sseq from stored hits for per-position computation
+            # extract qseq/sseq from stored hits for per-position computation.
+            # Prefer qseq_ext/sseq_ext (RELIC-LCA holistic-fix, Cluster 3 soft-clip
+            # recovery) when present -- these are the recovered/extended alignment
+            # columns and give an un-censored terminal-position damage curve; older
+            # .fillet files (or any hit recovery didn't extend) simply lack the _ext
+            # keys and fall back to the original aligned-only qseq/sseq unchanged.
             for hit in r.get("hits") or []:
-                qseq = hit.get("qseq") or ""
-                sseq = hit.get("sseq") or ""
+                qseq = hit.get("qseq_ext") or hit.get("qseq") or ""
+                sseq = hit.get("sseq_ext") or hit.get("sseq") or ""
                 if qseq and sseq:
                     alignments.append((qseq, sseq))
                     break  # use best hit only (hits ordered by bitscore)

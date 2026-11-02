@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from fillet.config import load_config
-from fillet.io import iter_blast_hits, group_hits_by_read, read_fasta_lengths, read_regional_taxa
+from fillet.io import Hit, iter_blast_hits, group_hits_by_read, read_fasta_lengths, read_regional_taxa
 from fillet.relic_lca import RelicLCAClassifier, summarize_assignments
 
 SmartLCAClassifier = RelicLCAClassifier  # local alias retained for readability during migration
@@ -277,6 +277,118 @@ def test_bovid_cluster_beats_isolated_dolphin():
     assert "conflicted" in a.status
 
 
+def test_ref_taxid_mode_max_still_beats_isolated_dolphin():
+    """ref_taxid_mode='max' (the opt-in Cluster 7 follow-up fix for reference-density-
+    asymmetry FPs) must NOT regress the bovid-vs-dolphin protection -- confirmed by
+    direct inspection this protection comes from _base_score's own identity-weighting
+    (dolphin's single hit has the highest raw bitscore of the three candidates but the
+    LOWEST computed base score, since its pident is lower), not from summing multiple
+    hits of the same taxid (this fixture has exactly one hit per taxid, so 'sum' and
+    'max' give the identical per-taxid value here)."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    cfg.setdefault("weights", {})["ref_taxid_mode"] = "max"
+    regional = read_regional_taxa(BASE / "regional_taxa.tsv")
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    hits = list(iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id="sample_A"))
+    groups = dict(group_hits_by_read(hits))
+    clf = RelicLCAClassifier(tax, cfg, regional_taxa=regional)
+    a = clf.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A")
+    assert a.assigned_taxid in {"7", "6", "5"}
+    assert a.assigned_taxid != "13"
+
+
+def test_ref_taxid_mode_defaults_to_sum_byte_identical():
+    """ref_taxid_mode left unset must give the identical result to explicit 'sum' --
+    a true no-op default, same discipline as every other Cluster 7 knob."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    regional = read_regional_taxa(BASE / "regional_taxa.tsv")
+    qlens = read_fasta_lengths(BASE / "reads.fasta")
+    hits = list(iter_blast_hits(BASE / "sample_A.outfmt6", query_lengths=qlens, sample_id="sample_A"))
+    groups = dict(group_hits_by_read(hits))
+
+    cfg_default = load_config(None)
+    cfg_explicit_sum = load_config(None)
+    cfg_explicit_sum.setdefault("weights", {})["ref_taxid_mode"] = "sum"
+
+    clf_default = RelicLCAClassifier(tax, cfg_default, regional_taxa=regional)
+    clf_sum = RelicLCAClassifier(tax, cfg_explicit_sum, regional_taxa=regional)
+    a_default = clf_default.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A")
+    a_sum = clf_sum.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A")
+    assert a_default.assigned_taxid == a_sum.assigned_taxid
+    assert a_default.status == a_sum.status
+
+
+def test_ref_taxid_mode_max_actually_changes_cross_clade_reference():
+    """The 2 tests above both use the shipped bovid-vs-dolphin fixture, which has
+    exactly one hit per taxid -- 'sum' and 'max' are mathematically identical there
+    (confirmed by direct inspection before this test existed), so neither test can
+    actually detect a broken 'max' implementation ('min' would pass both too). This
+    test uses a fixture engineered to make sum and max DIVERGE: a reference-dense
+    clade (3 accessions of the same taxid, each individually weaker) vs a reference-
+    sparse clade (1 accession with the single strongest hit) -- found via an
+    adversarial probe during Cluster 6's final review. Asserts directly on
+    _score_hits' returned per-hit scores (which cross-clade mode actually got
+    suppressed) rather than the final assigned_taxid, since in this specific
+    read-level fixture both modes still land on the same final ancestor call despite
+    the intermediate reference-taxid genuinely flipping -- the scores are the real,
+    load-bearing evidence of the behaviour change, not just classify_read's output."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    regional = read_regional_taxa(BASE / "regional_taxa.tsv")
+
+    def mk(subject_id, taxid, pident, bits, mism, qlen=100):
+        return Hit(read_id="rogue", subject_id=subject_id, taxid=taxid, bitscore=bits,
+                   evalue=1e-60, pident=pident, aln_len=qlen, qstart=1, qend=qlen, qlen=qlen,
+                   sstart=10, send=10 + qlen - 1, slen=16500, sample_id="sample_A",
+                   mismatch=mism, gapopen=0)
+
+    # 3x Bison bison @97% identity (reference-dense, each hit individually weaker) vs
+    # 1x dolphin @99% identity (reference-sparse, single strongest hit).
+    hits = (
+        [mk(f"BISON_ACC{i}", "9", 97.0, 186, 3) for i in range(3)]
+        + [mk("DOLPHIN_ACC", "13", 99.0, 193, 1)]
+    )
+
+    def scores_by_taxid(mode):
+        cfg = load_config(None)
+        cfg.setdefault("weights", {})["ref_taxid_mode"] = mode
+        clf = RelicLCAClassifier(tax, cfg, regional_taxa=regional)
+        cand = clf._candidate_hits(hits)
+        scores, _ = clf._score_hits(cand)
+        out = {}
+        for h, s in zip(cand, scores):
+            out.setdefault(h.taxid, []).append(s)
+        return out
+
+    sum_scores = scores_by_taxid("sum")
+    max_scores = scores_by_taxid("max")
+
+    # Under "sum": the 3 Bison hits' total (3x base) beats dolphin's single hit, so
+    # Bison becomes ref_taxid -- Bison hits keep their own base (same-clade, no
+    # suppression), dolphin gets cross-clade-suppressed (score << its own base).
+    assert all(s == pytest.approx(sum_scores["9"][0]) for s in sum_scores["9"])
+    assert sum_scores["13"][0] < sum_scores["9"][0], (
+        "under 'sum', the dense Bison cluster should out-vote the single dolphin hit, "
+        "suppressing dolphin's score below Bison's"
+    )
+
+    # Under "max": dolphin's single hit has the highest INDIVIDUAL base score, so
+    # dolphin becomes ref_taxid instead -- dolphin keeps its own base (reference
+    # itself, no suppression), while EVERY Bison hit now gets cross-clade-suppressed.
+    assert max_scores["13"][0] > max_scores["9"][0], (
+        "under 'max', the single strongest dolphin hit should become ref_taxid, "
+        "suppressing the (individually weaker) Bison hits below dolphin's score"
+    )
+
+    # The actual behaviour change: dolphin's score must differ materially between
+    # modes -- unsuppressed (ref_taxid) under 'max', suppressed (cross-clade) under
+    # 'sum'. This is the exact assertion the shipped fixture's tests cannot make.
+    assert max_scores["13"][0] > sum_scores["13"][0] * 2, (
+        f"ref_taxid_mode='max' did not change dolphin's cross-clade suppression as "
+        f"expected: sum={sum_scores['13'][0]:.3f} max={max_scores['13'][0]:.3f}"
+    )
+
+
 def test_mean_pident_computed_from_read_identity():
     """TaxonSummary.mean_pident (reviewer-facing 'average read identity %',
     used as the spider chart's Identity spoke) is the mean best_pident across
@@ -354,10 +466,21 @@ def test_mean_qcov_and_mean_entropy_computed_from_reads():
     assert by_taxid["7"].mean_entropy == pytest.approx(0.56)
 
 
-def test_max_terminus_rates_are_peak_not_average():
-    """max_terminus_ct_5p/ga_3p are the PEAK per-read terminal damage rate,
-    not the mean (terminus_ct_5p/terminus_ga_3p) -- a single well-preserved
-    read's real damage signal shouldn't be diluted by less-damaged reads."""
+def test_max_terminus_rates_reflect_pooled_confident_rate():
+    """max_terminus_ct_5p/ga_3p reflect a breadth-gated, statistically-tested
+    POOLED rate (Sigma count / Sigma denom across every read reaching this
+    node), not a raw per-read max -- a single exceptional read's rate can no
+    longer "shine through" unweighted at a single taxon with no further
+    taxonomic structure below it (that would reintroduce the exact
+    small-sample false-peak bug this design fixes -- see item 28 in project
+    memory). Pooling correctly WEIGHTS by each read's own evidence (denom),
+    which is why the pooled rate here differs from a plain mean of ratios.
+    Real "does a genuine sub-lineage's peak survive being reported at a
+    broader ancestor" behavior is covered separately, in
+    test_damage_breadth_d2_grows_with_heterogeneous_siblings
+    (test_damage_and_em.py), which needs real taxonomic separation (distinct
+    children), not just multiple reads at the same leaf.
+    """
     from fillet.relic_lca import ReadAssignment
 
     tax = _make_small_taxonomy()
@@ -366,15 +489,27 @@ def test_max_terminus_rates_are_peak_not_average():
                         1.0, 0.0, "assigned", "", 1, 1, "7", "Bacillus anthracis",
                         100, 95.0, 1.0,
                         damage_ct_5p=ct, damage_ga_3p=ga, damage_score=(ct + ga) / 2,
-                        damage_computable=True)
-        for i, (ct, ga) in enumerate([(0.05, 0.02), (0.22, 0.18), (0.10, 0.03)])
+                        damage_computable=True,
+                        damage_ct_denom=ct_denom, damage_ga_denom=ct_denom,
+                        damage_ct_count=ct_count, damage_ga_count=ct_count)
+        for i, (ct, ga, ct_count, ct_denom) in enumerate([
+            (0.2, 0.2, 1, 5), (0.3, 0.3, 3, 10), (0.2, 0.2, 1, 5),
+        ])
     ]
     rows = summarize_assignments(tax, assignments, config={"summary": {"min_direct_reads_for_output": 1}})
     by_taxid = {r.taxid: r for r in rows}
     row = by_taxid["7"]
-    assert row.max_terminus_ct_5p == pytest.approx(0.22)
-    assert row.max_terminus_ga_3p == pytest.approx(0.18)
-    assert row.terminus_ct_5p == pytest.approx((0.05 + 0.22 + 0.10) / 3)  # mean, for comparison
+    # Pooled: (1+3+1)/(5+10+5) = 5/20 = 0.25 -- differs from the plain mean of
+    # ratios (0.2333) because pooling weights the denom=10 read's evidence
+    # twice as heavily as either denom=5 read.
+    assert row.terminus_ct_5p == pytest.approx(0.25, abs=0.01)
+    assert row.terminus_ga_3p == pytest.approx(0.25, abs=0.01)
+    # Well-evidenced enough (20 pooled observations) to be confidently above
+    # background, so the attributed peak equals the pooled rate exactly --
+    # there is nothing else for it to be attributed to at a single leaf taxon.
+    assert row.max_terminus_ct_5p == pytest.approx(0.25, abs=0.01)
+    assert row.max_terminus_ga_3p == pytest.approx(0.25, abs=0.01)
+    assert row.damage_breadth_d2 == pytest.approx(1.0, abs=0.01)
 
 
 def test_summary_flags_negative_controls():
@@ -2294,6 +2429,313 @@ def test_udg_none_and_unknown_do_not_force_ancient():
 
 
 # ---------------------------------------------------------------------------
+# Cluster 3 (RELIC-LCA holistic-fix): bounded pre-pass antiquity probe
+# ---------------------------------------------------------------------------
+
+def _tamias_squirrel_taxonomy():
+    """Tamias (chipmunk) + Urocitellus (squirrel), same genus-level family
+    Sciuridae, different genera -- reused from
+    test_classify_read_ancient_damage_fixes_wrong_tribe_assignment's setup."""
+    from fillet.taxonomy import Taxonomy, Taxon
+    taxa = {
+        "1":  Taxon("1",  "1",  "root",         "Life"),
+        "2":  Taxon("2",  "1",  "superkingdom", "Eukaryota"),
+        "3":  Taxon("3",  "2",  "kingdom",      "Metazoa"),
+        "4":  Taxon("4",  "3",  "phylum",       "Chordata"),
+        "5":  Taxon("5",  "4",  "class",        "Mammalia"),
+        "6":  Taxon("6",  "5",  "order",        "Rodentia"),
+        "7":  Taxon("7",  "6",  "family",       "Sciuridae"),
+        "8":  Taxon("8",  "7",  "genus",        "Urocitellus"),
+        "9":  Taxon("9",  "8",  "species",      "Urocitellus parryii"),
+        "20": Taxon("20", "7",  "genus",        "Tamias"),
+        "21": Taxon("21", "20", "species",      "Tamias striatus"),
+    }
+    return Taxonomy(taxa, root_taxid="1")
+
+
+def test_antiquity_probe_detects_and_widens_candidates_at_em_iterations_zero():
+    """Structural fix (Cluster 3): before this fix, damage_mode='auto' antiquity
+    detection only ran inside classify_groups_with_em's post-first-pass block, which
+    em_iterations<=0 skips entirely by delegating straight to classify_groups() --
+    which had NO antiquity detection of its own. So a sample classified with
+    --em-iterations 0 got ZERO damage-aware scoring, ever, no matter how damaged it
+    was. With the bounded antiquity probe wired into classify_groups() too:
+      (a) the sample IS still auto-detected as ancient at em_iterations=0, and
+      (b) reads whose true-source hit is damage-suppressed below the raw-bitscore
+          candidate threshold (the Tamias/squirrel scenario) get that hit correctly
+          re-admitted via damage-adjusted bitscore -- even though these are
+          CONFIDENT, non-ambiguous reads (single surviving candidate pre-flip) that
+          old-code's EM ambiguous-read mechanism would never have revisited anyway,
+          and em_iterations=0 means there IS no EM pass at all here.
+    """
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _tamias_squirrel_taxonomy()
+
+    cfg = load_config(None)
+    cfg.setdefault("damage", {})["damage_mode"] = "auto"
+    cfg["damage"]["ancient_damage_threshold"] = 0.01
+    cfg["damage"]["bitscore_correction_per_mismatch"] = 10.0
+    cfg.setdefault("hit_filters", {})["top_bitscore_fraction"] = 0.80
+    clf = SmartLCAClassifier(tax, cfg)
+
+    # 15 single-hit, clearly-damaged reads (identical pattern to
+    # test_damage_mode_auto_detects_ancient_sample, known to drive mean damage well
+    # above a 0.01 threshold) -- these establish antiquity.
+    dmg_q = "TTTTTAGCTAGCTAGCTAGCTAGCTAGCTA"
+    dmg_s = "CCCCTAGCTAGCTAGCTAGCTAGCTAGCTA"
+    groups = [
+        (f"dmg{i}", [Hit(f"dmg{i}", "acc_9", "9", 200.0, 1e-20, 86.7, len(dmg_q), 1,
+                          len(dmg_q), len(dmg_q) + 5, 0.91, qseq=dmg_q, sseq=dmg_s)])
+        for i in range(15)
+    ]
+
+    # 5 Tamias/squirrel reads: Tamias (undamaged, raw 200, natural T at the
+    # diagnostic position) is the best-RAW-bitscore hit (so it alone drives THESE
+    # reads' own damage measurement, which is why they don't need to individually
+    # carry damage signal -- the 15 reads above already do that job for the
+    # sample-level decision). Squirrel (raw 150, damaged) sits below the pre-ancient
+    # 0.80 threshold (200*0.80=160 > 150) and is excluded until damage-adjusted
+    # (150+10=160 >= 160) admits it.
+    tamias_q   = "TACGTACGTACGTACGTACGTACGTACGT"
+    tamias_s   = "TACGTACGTACGTACGTACGTACGTACGT"
+    squirrel_q = "TACGTACGTACGTACGTACGTACGTACGT"
+    squirrel_s = "CACGTACGTACGTACGTACGTACGTACGT"  # C->T damage at pos 0
+    for i in range(5):
+        rid = f"ts{i}"
+        tamias_hit = _make_damaged_hit("21", 200.0, tamias_q, tamias_s, read_id=rid, idx=0)
+        squirrel_hit = _make_damaged_hit("9", 150.0, squirrel_q, squirrel_s, read_id=rid, idx=1)
+        groups.append((rid, [tamias_hit, squirrel_hit]))
+
+    assignments = clf.classify_groups_with_em(iter(groups), sample_id="s_probe", em_iterations=0)
+
+    assert "s_probe" in clf._ancient_samples, (
+        "em_iterations=0 must still auto-detect antiquity via the bounded probe"
+    )
+    ts_assignments = {a.read_id: a for a in assignments if a.read_id.startswith("ts")}
+    assert len(ts_assignments) == 5
+    for rid, a in ts_assignments.items():
+        assert a.assigned_taxid not in {"21", "20"}, (
+            f"{rid}: squirrel should have re-entered the candidate set via "
+            f"damage-adjusted bitscore even at em_iterations=0 (no EM pass at all); "
+            f"got {a.assigned_name} ({a.assigned_taxid})"
+        )
+
+
+def test_antiquity_probes_own_view_is_bounded_by_k():
+    """_run_bounded_antiquity_probe's OWN decision must come from ONLY the first K
+    reads it consumes -- if fed only a clean prefix (never sees the damaged remainder,
+    because the caller simply doesn't hand it more than K items), it must not flip.
+    This isolates the probe's bounded-view property from the whole-sample safety net
+    (tested separately below), which is a DIFFERENT mechanism covering a DIFFERENT
+    real-data failure mode (see that test's docstring)."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+
+    tax = _build_squirrel_fish_taxonomy()
+    clean_q = "ACGTACGTACGTACGTACGTACGTACGTAC"
+    clean_groups = [
+        (f"clean{i}", [Hit(f"clean{i}", "acc_9", "9", 200.0, 1e-20, 100.0,
+                            len(clean_q), 1, len(clean_q), len(clean_q) + 5, 0.91,
+                            qseq=clean_q, sseq=clean_q)])
+        for i in range(5)
+    ]
+    cfg = load_config(None)
+    cfg.setdefault("damage", {})["damage_mode"] = "auto"
+    cfg["damage"]["ancient_damage_threshold"] = 0.05
+    cfg["damage"]["antiquity_probe_reads"] = 5
+    clf = SmartLCAClassifier(tax, cfg)
+    pool: dict = {}
+    probe_ran, items, assignments = clf._run_bounded_antiquity_probe(
+        iter(clean_groups), pool, "s_probe_only",
+    )
+    assert probe_ran is True
+    assert len(items) == 5
+    assert "s_probe_only" not in clf._ancient_samples, (
+        "the probe's own decision, given only clean reads, must not flip -- proves "
+        "its view is genuinely bounded to what it was handed, not the whole sample"
+    )
+
+
+def test_antiquity_whole_sample_safety_net_catches_damage_the_probe_prefix_missed():
+    """Real-data regression this closes (found validating against the real Yukon
+    garg_up_damage gargammel scenario): gargammel's batch output is NOT randomly
+    ordered -- the first antiquity_probe_reads (50,000 by default) reads can be
+    dominated by a low-damage source while damage is concentrated later in the
+    stream, so the bounded probe's own narrow view can under-detect antiquity even
+    though the WHOLE sample is clearly ancient by the pre-Cluster-3 full-pass
+    standard. Without a safety net, this would make Cluster 3's fix WORSE than
+    pre-Cluster-3 code for such a sample (never damage-aware at all, vs.
+    pre-Cluster-3's "at least the EM pass catches ambiguous reads"), not just a
+    no-op. classify_groups_with_em's whole-sample safety net (a cheap mean over
+    already-computed damage_score values, no re-buffering) must catch this: even
+    when the probe's own K-prefix view misses it, the sample must still end up
+    flagged ancient by the time the full first pass completes, exactly matching
+    what pre-Cluster-3 code would have done -- so the EM pass below (which reclass-
+    ifies ambiguous reads) sees the correct antiquity state either way."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+
+    tax = _build_squirrel_fish_taxonomy()
+    clean_q = "ACGTACGTACGTACGTACGTACGTACGTAC"
+    dmg_q = "TTTTTAGCTAGCTAGCTAGCTAGCTAGCTA"
+    dmg_s = "CCCCTAGCTAGCTAGCTAGCTAGCTAGCTA"
+
+    def _groups():
+        out = [
+            (f"clean{i}", [Hit(f"clean{i}", "acc_9", "9", 200.0, 1e-20, 100.0,
+                                len(clean_q), 1, len(clean_q), len(clean_q) + 5, 0.91,
+                                qseq=clean_q, sseq=clean_q)])
+            for i in range(5)
+        ]
+        out.extend(
+            (f"dmg{i}", [Hit(f"dmg{i}", "acc_9", "9", 200.0, 1e-20, 86.7, len(dmg_q),
+                              1, len(dmg_q), len(dmg_q) + 5, 0.91, qseq=dmg_q, sseq=dmg_s)])
+            for i in range(15)
+        )
+        return out
+
+    # Probe bounded to exactly the clean prefix -- its OWN early view would miss the
+    # damage (see test_antiquity_probes_own_view_is_bounded_by_k above) -- but the
+    # safety net must still catch it once the full first pass (all 20 reads) completes.
+    cfg_bounded = load_config(None)
+    cfg_bounded.setdefault("damage", {})["damage_mode"] = "auto"
+    cfg_bounded["damage"]["ancient_damage_threshold"] = 0.05
+    cfg_bounded["damage"]["antiquity_probe_reads"] = 5
+    clf_bounded = SmartLCAClassifier(tax, cfg_bounded)
+    clf_bounded.classify_groups_with_em(iter(_groups()), sample_id="s_bounded", em_iterations=1)
+    assert "s_bounded" in clf_bounded._ancient_samples, (
+        "the whole-sample safety net must flag the sample ancient even though the "
+        "probe's own bounded prefix view (clean-only) would not have caught it"
+    )
+
+    # Probe disabled entirely (antiquity_probe_reads=0) -- the escape hatch -- must
+    # ALSO still flag ancient via the same whole-pass mean (now the only mechanism).
+    cfg_legacy = load_config(None)
+    cfg_legacy.setdefault("damage", {})["damage_mode"] = "auto"
+    cfg_legacy["damage"]["ancient_damage_threshold"] = 0.05
+    cfg_legacy["damage"]["antiquity_probe_reads"] = 0
+    clf_legacy = SmartLCAClassifier(tax, cfg_legacy)
+    clf_legacy.classify_groups_with_em(iter(_groups()), sample_id="s_legacy", em_iterations=1)
+    assert "s_legacy" in clf_legacy._ancient_samples, (
+        "with the probe disabled (antiquity_probe_reads=0), detection must fall back "
+        "to the legacy whole-first-pass mean, which DOES see the damaged tail reads"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cluster 3 (RELIC-LCA holistic-fix): _absolute_quality_factor damage-adjusted
+# bitscore fix
+# ---------------------------------------------------------------------------
+
+def test_quality_factor_uses_damage_adjusted_bitscore_when_ancient_and_enabled():
+    """Isolates the fix: holding is_ancient=True fixed in both branches (so pident/
+    id_factor are identical either way), only damage_adjusted_quality_factor changes
+    which bitscore feeds _absolute_quality_factor's bitscore-quality-band lookup.
+    Raw bitscore 40 sits below _BITSCORE_QUALITY_FLOOR=50 (steep 0.35x penalty);
+    damage-adjusted 40+20=60 clears it (1.0x) -- the fix must raise the score."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    q = "TACGTACGTACGTACGTACGTACGT"
+    s = "CACGTACGTACGTACGTACGTACGT"  # 1 C->T at 5' position 1
+
+    cfg_on = load_config(None)
+    cfg_on.setdefault("damage", {})["bitscore_correction_per_mismatch"] = 20.0
+    cfg_on["damage"]["damage_adjusted_quality_factor"] = True
+    clf_on = SmartLCAClassifier(tax, cfg_on)
+    score_on = clf_on._base_score(_make_damaged_hit("9", 40.0, q, s), max_bits=40.0, is_ancient=True)
+
+    cfg_off = load_config(None)
+    cfg_off.setdefault("damage", {})["bitscore_correction_per_mismatch"] = 20.0
+    cfg_off["damage"]["damage_adjusted_quality_factor"] = False
+    clf_off = SmartLCAClassifier(tax, cfg_off)
+    score_off = clf_off._base_score(_make_damaged_hit("9", 40.0, q, s), max_bits=40.0, is_ancient=True)
+
+    assert score_on > score_off, (
+        f"damage-adjusted bitscore (60, clears the quality floor) should score higher "
+        f"than raw (40, still under the floor) once the fix is enabled; "
+        f"on={score_on:.6f} off={score_off:.6f}"
+    )
+
+
+def test_quality_factor_fix_default_is_enabled():
+    """default_config.toml / the classifier's own default must ship this fix ON --
+    see the plan's stop-rule scoping discussion in the Cluster 3 progress log for why
+    (only ever touches is_ancient=True reads, so the byte-identical-for-modern-samples
+    stop rule holds regardless of this default)."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    clf = SmartLCAClassifier(tax, load_config(None))
+    assert clf._damage_adjusted_quality_factor is True
+
+
+def test_quality_factor_fix_never_applies_to_non_ancient_reads():
+    """Regardless of the config key, is_ancient=False must always use the raw
+    bitscore -- this is what makes the byte-identical stop rule hold by
+    construction for any sample the antiquity probe never flags ancient."""
+    from fillet.config import load_config
+    tax = _build_squirrel_fish_taxonomy()
+    q = "TACGTACGTACGTACGTACGTACGT"
+    s = "CACGTACGTACGTACGTACGTACGT"
+
+    cfg_on = load_config(None)
+    cfg_on.setdefault("damage", {})["bitscore_correction_per_mismatch"] = 20.0
+    cfg_on["damage"]["damage_adjusted_quality_factor"] = True
+    clf_on = SmartLCAClassifier(tax, cfg_on)
+    score_modern_on = clf_on._base_score(_make_damaged_hit("9", 40.0, q, s), max_bits=40.0, is_ancient=False)
+
+    cfg_off = load_config(None)
+    cfg_off.setdefault("damage", {})["bitscore_correction_per_mismatch"] = 20.0
+    cfg_off["damage"]["damage_adjusted_quality_factor"] = False
+    clf_off = SmartLCAClassifier(tax, cfg_off)
+    score_modern_off = clf_off._base_score(_make_damaged_hit("9", 40.0, q, s), max_bits=40.0, is_ancient=False)
+
+    assert score_modern_on == pytest.approx(score_modern_off), (
+        "is_ancient=False must be unaffected by damage_adjusted_quality_factor either way"
+    )
+
+
+def test_modern_sample_byte_identical_regardless_of_probe_size():
+    """Unit-level stop-rule proof (real-data proof lives in the Cluster 3 validation
+    run against the real Yukon garg_up scenario): a genuinely modern (no damage
+    anywhere) sample must produce byte-identical assignments regardless of
+    antiquity_probe_reads (50000 default, a tiny 1, or 0/disabled) -- the probe
+    itself must never introduce any difference when it (correctly) never flags the
+    sample ancient."""
+    from fillet.config import load_config
+    from fillet.io import Hit
+    tax = _build_squirrel_fish_taxonomy()
+
+    qseq = "ACGTACGTACGTACGTACGTACGTACGTAC"  # 30bp, perfect match, no damage anywhere
+    groups = [
+        (f"r{i}", [Hit(f"r{i}", "acc_9", "9", 200.0, 1e-20, 100.0, len(qseq), 1,
+                        len(qseq), len(qseq) + 5, 0.91, qseq=qseq, sseq=qseq)])
+        for i in range(30)
+    ]
+
+    results = {}
+    for probe_size in (50_000, 1, 0):
+        cfg = load_config(None)
+        cfg.setdefault("damage", {})["damage_mode"] = "auto"
+        cfg["damage"]["ancient_damage_threshold"] = 0.05
+        cfg["damage"]["antiquity_probe_reads"] = probe_size
+        clf = SmartLCAClassifier(tax, cfg)
+        assignments = clf.classify_groups_with_em(
+            iter([(rid, list(hits)) for rid, hits in groups]),
+            sample_id="s_modern", em_iterations=1,
+        )
+        results[probe_size] = sorted(
+            [(a.read_id, a.assigned_taxid, round(a.posterior, 9)) for a in assignments]
+        )
+        assert "s_modern" not in clf._ancient_samples
+
+    assert results[50_000] == results[1] == results[0], (
+        "a genuinely modern sample must be byte-identical across every "
+        "antiquity_probe_reads setting"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Damage-adjusted bitscore candidate filtering tests
 # ---------------------------------------------------------------------------
 
@@ -2652,24 +3094,63 @@ def test_genus_cap_soft_tbf_admits_tied_sister_species():
 
 
 def test_genus_cap_soft_tbf_excludes_distant_genus_member():
-    """With genus_soft_cap_tbf=True, a species clearly below tbf within its genus
-    is excluded by the hard cap even though soft tbf is active — only the best survives."""
+    """genus_soft_cap_tbf_fraction (Cluster 2f), set independently and STRICTER than
+    top_bitscore_fraction, genuinely excludes a genus member via the soft cap's own
+    comparison -- distinct from a hit simply failing Step 1's top-level filter.
+
+    A previous version of this test set top_bitscore_fraction=0.90 (not the 0.80
+    default) and relied on the excluded hit failing THAT top-level filter before it
+    ever reached genus-level comparison -- passing for the wrong reason, since at
+    genus_soft_cap_tbf_fraction's old shared-with-top_bitscore_fraction default, the
+    genus soft cap's own condition is a mathematical tautology and can never exclude
+    anything a candidate hit didn't already fail upstream (see its definition in
+    relic_lca.py and FILLET_MANUAL.md section 8.5 for the proof)."""
     tax = _build_squirrel_multisalmo_taxonomy()
     cfg = _cfg_no_caps()
     cfg["hit_filters"]["max_hits_per_genus"] = 1
     cfg["hit_filters"]["max_hits_per_taxon"] = 0
-    cfg["hit_filters"]["top_bitscore_fraction"] = 0.90
+    # top_bitscore_fraction left at its 0.80 default -- trutta (92% of genus best)
+    # comfortably passes Step 1's top-level filter and becomes a real candidate.
+    cfg["hit_filters"]["genus_soft_cap_tbf_fraction"] = 0.95  # stricter than 0.80
     clf = SmartLCAClassifier(tax, cfg)
 
-    # Salmo trutta at 440 is below 500*0.90=450 → NOT within_genus_tbf → excluded by hard cap
     hits = [
         _make_hit("13", 500.0, idx=0),   # Salmo salar — genus best
-        _make_hit("14", 440.0, idx=0),   # Salmo trutta — 88% of genus best: below 90% tbf
+        _make_hit("14", 460.0, idx=0),   # Salmo trutta — 92% of genus best: passes Step 1
+                                          # (>= 500*0.80=400) but fails the genus cap's
+                                          # own 0.95 threshold (>= 500*0.95=475).
     ]
     cands = clf._candidate_hits(hits)
     salmo_hits = [h for h in cands if h.taxid in {"13", "14"}]
-    assert len(salmo_hits) == 1, f"Distant species (88% of genus best) should be excluded; got {len(salmo_hits)}"
+    assert len(salmo_hits) == 1, f"Distant species (92% of genus best) should be excluded; got {len(salmo_hits)}"
     assert salmo_hits[0].taxid == "13"
+
+
+def test_genus_cap_soft_tbf_fraction_default_is_tautological_no_op():
+    """At its default (unset -> inherits top_bitscore_fraction's own resolved value),
+    genus_soft_cap_tbf_fraction can NEVER exclude a hit that already passed Step 1's
+    top-level filter -- confirms FILLET_MANUAL.md section 8.5's documented tautology,
+    even for a species scoring far below its genus's best hit."""
+    tax = _build_squirrel_multisalmo_taxonomy()
+    cfg = _cfg_no_caps()
+    cfg["hit_filters"]["max_hits_per_genus"] = 1
+    cfg["hit_filters"]["max_hits_per_taxon"] = 0
+    # genus_soft_cap_tbf_fraction NOT set -- exercises the real default path.
+    clf = SmartLCAClassifier(tax, cfg)
+    assert clf._genus_soft_cap_tbf_fraction == pytest.approx(clf._top_bitscore_frac)
+
+    hits = [
+        _make_hit("13", 500.0, idx=0),   # Salmo salar — genus best
+        _make_hit("14", 405.0, idx=0),   # Salmo trutta — 81% of genus best: barely
+                                          # clears Step 1's 80% floor (>= 400).
+    ]
+    cands = clf._candidate_hits(hits)
+    salmo_hits = [h for h in cands if h.taxid in {"13", "14"}]
+    assert len(salmo_hits) == 2, (
+        "A hit that passes Step 1's top-level filter must ALSO pass the default "
+        "genus soft cap -- excluding it here would mean the default is no longer "
+        "a tautological no-op, a real behavior change"
+    )
 
 
 def _build_ericaceae_multigenus_taxonomy():
@@ -3408,6 +3889,556 @@ def test_min_composite_authenticity_hard_filter_removes_low_scoring_taxon():
     assert "13" in taxids_on, "Spread (high-composite) Dolphin should survive filter"
 
 
+def _bison_dolphin_reads():
+    """Shared Cluster 6 hybrid-filter fixture: Bison v1=0.075/v2≈0.087 (stacked, both
+    formulas score it low), Dolphin v1≈0.156/v2=0.45 (spread, both score it high) --
+    exact values confirmed via direct computation, asserted in the first test below so
+    a future formula change that silently shifts these numbers fails loudly instead of
+    making the OR-logic tests below pass/fail for the wrong reason."""
+    from fillet.relic_lca import ReadAssignment
+    stacked = [
+        ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 0.6, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    spread = [
+        ReadAssignment(f"d{i}", "s1", "13", "Dolphin", "species", 0.9, 0.0,
+                       "assigned", "", 1, 1, "13", "Dolphin", 100, 99, 1.0,
+                       best_subject_id="ACC2", best_sstart=i*500, best_send=i*500+49, best_slen=5000)
+        for i in range(10)
+    ]
+    return stacked, spread
+
+
+def test_composite_version_hybrid_scores_match_known_fixture_values():
+    """Pins the exact v1/v2 scores the OR-logic tests below depend on."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    stacked, spread = _bison_dolphin_reads()
+    cfg = {"summary": {"min_composite_authenticity": 0.0, "windows_rank_promote_threshold": 0.0}}
+    rows = {r.taxid: r for r in summarize_assignments(tax, stacked + spread, config=cfg) if r.sample_id == "s1"}
+    assert rows["9"].composite_authenticity == pytest.approx(0.075, abs=1e-6)
+    assert rows["9"].composite_authenticity_v2 == pytest.approx(0.08670925659024628, abs=1e-6)
+    assert rows["13"].composite_authenticity == pytest.approx(0.156, abs=1e-6)
+    assert rows["13"].composite_authenticity_v2 == pytest.approx(0.45, abs=1e-6)
+
+
+def test_composite_version_default_is_1_hybrid_key_alone_is_a_noop():
+    """Setting min_composite_authenticity_v2 WITHOUT composite_version='hybrid' must not
+    change behaviour -- composite_version defaults to '1' (v1-only, pre-Cluster-6
+    behaviour), confirmed by both earlier design passes to be the current shipped
+    default everywhere; this must stay a true no-op for every existing caller/test."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    stacked, spread = _bison_dolphin_reads()
+    # v1 threshold alone (0.05) would NOT remove Bison (v1=0.075); a stray
+    # min_composite_authenticity_v2 (0.99, which WOULD remove Bison by v2=0.087 if
+    # hybrid mode were somehow active) must be ignored since composite_version is unset.
+    cfg = {"summary": {"min_composite_authenticity": 0.05, "min_composite_authenticity_v2": 0.99,
+                       "windows_rank_promote_threshold": 0.0}}
+    rows = summarize_assignments(tax, stacked + spread, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" in taxids, "min_composite_authenticity_v2 must be inert without composite_version='hybrid'"
+    assert "13" in taxids
+
+
+def test_composite_version_hybrid_removes_if_either_formula_says_to():
+    """composite_version='hybrid' removes a taxon if EITHER v1 < min_composite_authenticity
+    OR v2 < min_composite_authenticity_v2 -- Cluster 6's dual-reviewed finding that each
+    formula alone misses different real/spurious taxa, so a combined OR rule Pareto-beats
+    either alone."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    stacked, spread = _bison_dolphin_reads()
+
+    # v1 threshold (0.05) alone would NOT catch Bison (v1=0.075 >= 0.05) -- only the v2
+    # side of the OR (v2=0.087 < v2_threshold=0.10) removes it. Dolphin survives both
+    # (v1=0.156 >= 0.05, v2=0.45 >= 0.10).
+    cfg_v2_catches_it = {"summary": {
+        "composite_version": "hybrid",
+        "min_composite_authenticity": 0.05, "min_composite_authenticity_v2": 0.10,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    log_v2: dict = {}
+    rows = summarize_assignments(tax, stacked + spread, config=cfg_v2_catches_it, filter_removal_log=log_v2)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" not in taxids, "v2 side of the OR must be able to remove a taxon v1 alone would keep"
+    assert "13" in taxids
+    # Cluster 6 final-review fix: the removal reason must identify WHICH side of the
+    # OR fired, not a generic string indistinguishable from v1-only removals.
+    assert log_v2.get(("s1", "9")) == "min_composite_authenticity_hybrid_v2"
+
+    # Symmetric case: v2 threshold (0.05) alone would NOT catch Bison (v2=0.087 >= 0.05) --
+    # only the v1 side of the OR (v1=0.075 < v1_threshold=0.10) removes it.
+    cfg_v1_catches_it = {"summary": {
+        "composite_version": "hybrid",
+        "min_composite_authenticity": 0.10, "min_composite_authenticity_v2": 0.05,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    log_v1: dict = {}
+    rows2 = summarize_assignments(tax, stacked + spread, config=cfg_v1_catches_it, filter_removal_log=log_v1)
+    taxids2 = {r.taxid for r in rows2 if r.sample_id == "s1"}
+    assert "9" not in taxids2, "v1 side of the OR must be able to remove a taxon v2 alone would keep"
+    assert "13" in taxids2
+    assert log_v1.get(("s1", "9")) == "min_composite_authenticity_hybrid_v1"
+
+    # Both sides fire at once (thresholds high enough to catch Bison on v1 AND v2).
+    cfg_both = {"summary": {
+        "composite_version": "hybrid",
+        "min_composite_authenticity": 0.10, "min_composite_authenticity_v2": 0.10,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    log_both: dict = {}
+    rows3 = summarize_assignments(tax, stacked + spread, config=cfg_both, filter_removal_log=log_both)
+    taxids3 = {r.taxid for r in rows3 if r.sample_id == "s1"}
+    assert "9" not in taxids3
+    assert log_both.get(("s1", "9")) == "min_composite_authenticity_hybrid_both"
+
+
+def _bison_genus_and_bovidae_family_reads():
+    """Direct reads pinned at genus (Bison, taxid 8) and family (Bovidae, taxid 7) rank --
+    needed because the composite-authenticity filter only ever considers rows with
+    direct_hard_reads > 0 (see summarize_assignments), and ancestor-rollup rows produced
+    purely from _bison_dolphin_reads()'s species-level reads never satisfy that (their
+    direct_hard_reads is 0), so they'd trivially "survive" regardless of rank-restriction
+    and not actually exercise the hybrid_above_genus logic. Both groups are stacked at an
+    identical reference interval (like _bison_dolphin_reads()'s Bison group), i.e.
+    low-quality/low-breadth evidence, so both get a low v1 AND v2 composite score -- the
+    test only needs "low enough to clear a near-1.0 threshold", not a pinned exact value."""
+    from fillet.relic_lca import ReadAssignment
+    genus_reads = [
+        ReadAssignment(f"g{i}", "s1", "8", "Bison", "genus", 0.6, 0.0,
+                       "assigned", "", 1, 1, "8", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC3", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    family_reads = [
+        ReadAssignment(f"f{i}", "s1", "7", "Bovidae", "family", 0.6, 0.0,
+                       "assigned", "", 1, 1, "7", "Bovidae", 100, 99, 1.0,
+                       best_subject_id="ACC4", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    return genus_reads, family_reads
+
+
+def test_composite_version_hybrid_above_genus_protects_species_and_genus_from_v2():
+    """composite_version='hybrid_above_genus' (Cluster 6 "Mechanism A", 2026-10-13): v2's
+    OR-condition fires ONLY for taxa above genus rank -- species/genus-rank taxa are
+    governed by v1 alone, making it IMPOSSIBLE for v2 to destroy a real species call (the
+    confirmed failure mode of the unrestricted 'hybrid' mode above). v1 threshold=0
+    (disabled) isolates this test to the v2/rank-restriction behaviour specifically."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    stacked, spread = _bison_dolphin_reads()
+    genus_reads, family_reads = _bison_genus_and_bovidae_family_reads()
+    # v1 disabled; v2 threshold absurdly high (0.99) so literally every UNPROTECTED taxon
+    # (v2 score realistically always < 0.99) would be removed if the rank restriction
+    # didn't apply -- this isolates "is X exempt from v2" with no ambiguity about whether
+    # X's real v2 score happens to clear some particular threshold.
+    cfg = {"summary": {
+        "composite_version": "hybrid_above_genus",
+        "min_composite_authenticity": 0.0, "min_composite_authenticity_v2": 0.99,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    log: dict = {}
+    rows = summarize_assignments(tax, stacked + spread + genus_reads + family_reads,
+                                  config=cfg, filter_removal_log=log)
+    by_taxid = {r.taxid: r for r in rows if r.sample_id == "s1"}
+    # Bison bison (9, species) and its genus Bison (8, now WITH direct reads of its own)
+    # must survive -- protected from v2 regardless of how low their real v2 score is.
+    assert "9" in by_taxid, "species-rank taxon must be exempt from the v2 side of the OR"
+    assert "8" in by_taxid, "genus-rank taxon must be exempt from the v2 side of the OR"
+    assert ("s1", "9") not in log
+    assert ("s1", "8") not in log
+    # Dolphin (13, species) survives for the same reason.
+    assert "13" in by_taxid
+    # Family-rank Bovidae (7, ABOVE genus, now with direct reads of its own, equally
+    # low-quality/stacked as the protected genus group) must be exposed to v2 -- at
+    # threshold 0.99 essentially nothing above genus can clear it, so it must be removed.
+    assert "7" not in by_taxid, "above-genus taxon must be exposed to the v2 side of the OR"
+    assert log.get(("s1", "7")) == "min_composite_authenticity_hybrid_v2_above_genus"
+
+
+def test_composite_version_hybrid_above_genus_protects_unranked_clade_below_genus():
+    """The protection in hybrid_above_genus is lineage-aware, not a bare rank-string check:
+    an unranked ("clade"/"no rank") node sitting BELOW a genus ancestor must still be
+    treated as "at or below genus" and exempted from v2, even though its own rank string
+    is not literally "species"/"genus"/etc. Uses a small custom taxonomy (rather than the
+    examples/synthetic fixture, which has no unranked node below a genus) specifically to
+    exercise the ancestor-chain fallback branch of the rank check."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    taxa = {
+        "1": Taxon("1", "1", "no rank",  "root"),
+        "2": Taxon("2", "1", "class",    "Mammalia"),
+        "3": Taxon("3", "2", "order",    "Carnivora"),
+        "4": Taxon("4", "3", "family",   "Felidae"),
+        "5": Taxon("5", "4", "genus",    "Felis"),
+        "6": Taxon("6", "5", "no rank",  "unranked Felis clade"),
+        "7": Taxon("7", "6", "species",  "Felis catus"),
+    }
+    tax = Taxonomy(taxa)
+    # Stacked (low-quality) direct reads at the unranked node (6, below genus 5) and,
+    # for contrast, at the family node (4, above genus) -- both equally low-scoring.
+    clade_reads = [
+        ReadAssignment(f"c{i}", "s1", "6", "unranked Felis clade", "no rank", 0.6, 0.0,
+                       "assigned", "", 1, 1, "6", "unranked Felis clade", 100, 99, 1.0,
+                       best_subject_id="ACC5", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    family_reads = [
+        ReadAssignment(f"h{i}", "s1", "4", "Felidae", "family", 0.6, 0.0,
+                       "assigned", "", 1, 1, "4", "Felidae", 100, 99, 1.0,
+                       best_subject_id="ACC6", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    cfg = {"summary": {
+        "composite_version": "hybrid_above_genus",
+        "min_composite_authenticity": 0.0, "min_composite_authenticity_v2": 0.99,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    log: dict = {}
+    rows = summarize_assignments(tax, clade_reads + family_reads, config=cfg, filter_removal_log=log)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "6" in taxids, "unranked node below a genus ancestor must be exempt from v2"
+    assert ("s1", "6") not in log
+    assert "4" not in taxids, "above-genus node must still be exposed to v2"
+    assert log.get(("s1", "4")) == "min_composite_authenticity_hybrid_v2_above_genus"
+
+
+def test_composite_version_hybrid_above_genus_v1_still_unrestricted():
+    """The v1 side of the OR is NOT rank-restricted under 'hybrid_above_genus' -- v1 can
+    still remove a species/genus-rank taxon exactly as it does today (composite_version=
+    '1'/'hybrid'); only v2's side gained the rank restriction.
+
+    min_composite_authenticity_v2 must be a small POSITIVE value here, not 0.0: the whole
+    `composite_version == "hybrid_above_genus"` branch is gated on `min_comp_v2 > 0.0`
+    (see summarize_assignments), so v2=0.0 would make execution fall through to the
+    generic pre-existing v1-only fallback branch entirely -- silently testing that OLDER
+    code path instead of hybrid_above_genus's own v1 handling (same observable removal,
+    wrong reason string, no actual coverage of this branch). Caught by independent
+    adversarial review, 2026-10-13."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    stacked, spread = _bison_dolphin_reads()
+    # v1 threshold (0.10) catches Bison (v1=0.075 < 0.10); v2 threshold (0.05) is positive
+    # (keeps us inside the hybrid_above_genus branch) but never fires for Bison regardless
+    # of value since species-rank taxa are exempt from v2 entirely -- confirms v1 removal
+    # still works normally, via the hybrid_above_genus branch itself, for a species-rank
+    # taxon under this composite_version.
+    cfg = {"summary": {
+        "composite_version": "hybrid_above_genus",
+        "min_composite_authenticity": 0.10, "min_composite_authenticity_v2": 0.05,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    log: dict = {}
+    rows = summarize_assignments(tax, stacked + spread, config=cfg, filter_removal_log=log)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" not in taxids, "v1 must still be able to remove a species-rank taxon"
+    assert "13" in taxids
+    assert log.get(("s1", "9")) == "min_composite_authenticity_hybrid_v1", (
+        "must be removed via the hybrid_above_genus branch's own v1 handling, not a "
+        "fallback to the generic non-hybrid v1-only branch"
+    )
+
+
+def test_composite_version_hybrid_above_genus_leaf_tier_protects_last_survivor():
+    """2026-10-14 "last-survivor"/leaf guard: an above-genus node with NO live descendant
+    (a "leaf" of the live tree -- removing it would make its whole real lineage
+    unreportable, not just coarsen one rung of it) is evaluated against the separate,
+    stricter min_composite_authenticity_v2_leaf threshold, not the main
+    min_composite_authenticity_v2 used for internal (has-a-live-descendant) nodes.
+    Pinned Bovidae stacked-fixture v2 score = 0.08670925659024628 (same pattern as the
+    Bison species fixture, confirmed identical since the v2 formula depends on the read
+    evidence pattern, not the taxid)."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    family_reads = [
+        ReadAssignment(f"f{i}", "s1", "7", "Bovidae", "family", 0.6, 0.0,
+                       "assigned", "", 1, 1, "7", "Bovidae", 100, 99, 1.0,
+                       best_subject_id="ACC4", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    # Internal threshold (0.10) would catch Bovidae's real v2 score (0.0867) if it were
+    # evaluated as an internal node; the leaf threshold (0.05) is set BELOW that real
+    # score, so as a genuine leaf (nothing else has direct reads in this fixture)
+    # Bovidae must survive.
+    cfg = {"summary": {
+        "composite_version": "hybrid_above_genus",
+        "min_composite_authenticity": 0.0,
+        "min_composite_authenticity_v2": 0.10,
+        "min_composite_authenticity_v2_leaf": 0.05,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    log: dict = {}
+    rows = summarize_assignments(tax, family_reads, config=cfg, filter_removal_log=log)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "7" in taxids, (
+        "a last-survivor (leaf) node scoring ABOVE the leaf threshold must survive even "
+        "though its score is below the stricter internal threshold"
+    )
+    assert ("s1", "7") not in log
+
+
+def test_composite_version_hybrid_above_genus_internal_threshold_still_applies_with_live_descendant():
+    """Same real v2 score as the leaf-tier test above (0.0867), but now Bovidae has a
+    live descendant (Bison bison, a real species-rank row with its own direct reads
+    sitting underneath it in the taxonomy) -- so it is classified as an INTERNAL node,
+    not a leaf, and is evaluated against the main (less strict in this test)
+    min_composite_authenticity_v2 threshold instead. Removing Bovidae here only
+    coarsens its own direct reads -- Bison bison's own lineage stays fully reportable
+    through the surviving descendant -- so the internal threshold is allowed to be
+    stricter without risking clade loss, which is the entire point of the two-tier
+    design."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    stacked, _spread = _bison_dolphin_reads()
+    genus_reads, family_reads = _bison_genus_and_bovidae_family_reads()
+    # Same thresholds as the leaf-tier test, just swapped which one is stricter: here
+    # the INTERNAL threshold (0.10) is what's being tested, so it must actually fire
+    # against Bovidae's 0.0867 score now that Bovidae has a live descendant (Bison,
+    # taxid 9, included via `stacked`).
+    cfg = {"summary": {
+        "composite_version": "hybrid_above_genus",
+        "min_composite_authenticity": 0.0,
+        "min_composite_authenticity_v2": 0.10,
+        "min_composite_authenticity_v2_leaf": 0.05,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    log: dict = {}
+    rows = summarize_assignments(tax, stacked + family_reads, config=cfg, filter_removal_log=log)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" in taxids, "Bison (species) must survive regardless -- protected by rank"
+    assert "7" not in taxids, (
+        "Bovidae now has a live descendant (Bison), so it must be classified as "
+        "INTERNAL and evaluated against the main (here stricter) threshold, not the "
+        "leaf threshold that protected it in the previous test"
+    )
+    assert log.get(("s1", "7")) == "min_composite_authenticity_hybrid_v2_above_genus"
+
+
+def test_composite_version_hybrid_above_genus_leaf_threshold_defaults_to_main_threshold():
+    """min_composite_authenticity_v2_leaf defaults to the SAME threshold VALUE as
+    min_composite_authenticity_v2 when unset (this is NOT a byte-identical no-op vs.
+    the original pre-guard design overall -- the no-orphan guard is unconditionally
+    on and reason strings differ regardless of this key; see the orphan-guard tests
+    below for that). Confirms the leaf-vs-internal threshold split collapses back to
+    a single effective threshold for any caller that only sets
+    min_composite_authenticity_v2."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    family_reads = [
+        ReadAssignment(f"f{i}", "s1", "7", "Bovidae", "family", 0.6, 0.0,
+                       "assigned", "", 1, 1, "7", "Bovidae", 100, 99, 1.0,
+                       best_subject_id="ACC4", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    # No min_composite_authenticity_v2_leaf key at all -- Bovidae is a leaf here (no
+    # live descendant), real score 0.0867, threshold 0.10 -- must still be removed,
+    # exactly as it would be without any leaf-tier concept at all.
+    cfg = {"summary": {
+        "composite_version": "hybrid_above_genus",
+        "min_composite_authenticity": 0.0,
+        "min_composite_authenticity_v2": 0.10,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    rows = summarize_assignments(tax, family_reads, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "7" not in taxids, (
+        "with no explicit leaf threshold, a leaf node must be governed by the same "
+        "threshold as an internal node, preserving the pre-guard behaviour exactly"
+    )
+
+
+def test_composite_version_hybrid_above_genus_orphan_guard_protects_root():
+    """2026-10-14 no-orphan guard: v2 may not delete a node that would be left with NO
+    surviving ancestor row at all -- found by the re-sweep design pass to be literally
+    deleting the taxonomy ROOT in 2 of 4 real-validated regions, orphaning its reads
+    straight to unclassified. The root (taxid "1", "Life") has no ancestors whatsoever,
+    so removing it always triggers this guard regardless of threshold."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    root_reads = [
+        ReadAssignment(f"r{i}", "s1", "1", "Life", "root", 0.6, 0.0,
+                       "assigned", "", 1, 1, "1", "Life", 100, 99, 1.0,
+                       best_subject_id="ACC5", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    # Root is above genus (no genus anywhere in its own one-node lineage) and is a leaf
+    # (nothing else has direct reads) -- threshold set low enough to catch its real
+    # stacked v2 score (same pattern => same ~0.0867) if the guard did not protect it.
+    cfg = {"summary": {
+        "composite_version": "hybrid_above_genus",
+        "min_composite_authenticity": 0.0,
+        "min_composite_authenticity_v2": 0.10,
+        "min_composite_authenticity_v2_leaf": 0.10,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    log: dict = {}
+    rows = summarize_assignments(tax, root_reads, config=cfg, filter_removal_log=log)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "1" in taxids, "the no-orphan guard must prevent v2 from ever deleting the taxonomy root"
+    assert ("s1", "1") not in log
+
+
+def test_composite_version_hybrid_above_genus_orphan_guard_does_not_over_cancel_chains():
+    """2026-10-15 4th-round dual review (Opus + Fable, independently reproduced): the
+    original fixed-point-loop orphan guard snapshotted its removed-set ONCE per outer
+    pass, so a discard made mid-pass (e.g. the root, which always survives since it has
+    no ancestor rows) went unseen by nodes visited LATER in that same pass -- those
+    nodes then saw the root as still-removed in the stale snapshot and were spuriously
+    un-cancelled too, even though the root (their one live ancestor) in fact survives
+    and they should stay removed. root(1) -> Eukaryota(2) -> Metazoa(3), all with
+    direct reads scoring below the v2 threshold: only root should survive; 2 and 3 each
+    have a live ancestor (root, then root+2) to roll up to and must stay removed. The
+    buggy fixed-point version restored all three with an empty removal log."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    reads = []
+    for taxid, name, acc in [("1", "Life", "ACCX1"), ("2", "Eukaryota", "ACCX2"), ("3", "Metazoa", "ACCX3")]:
+        reads.extend(
+            ReadAssignment(f"{acc}_{i}", "s1", taxid, name, "root" if taxid == "1" else "clade", 0.6, 0.0,
+                           "assigned", "", 1, 1, taxid, name, 100, 99, 1.0,
+                           best_subject_id=acc, best_sstart=100, best_send=149, best_slen=5000)
+            for i in range(10)
+        )
+    cfg = {"summary": {
+        "composite_version": "hybrid_above_genus",
+        "min_composite_authenticity": 0.0,
+        "min_composite_authenticity_v2": 0.10,
+        "min_composite_authenticity_v2_leaf": 0.10,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    log: dict = {}
+    rows = summarize_assignments(tax, reads, config=cfg, filter_removal_log=log)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "1" in taxids, "root has no ancestor rows at all -- must always survive the guard"
+    assert "2" not in taxids, (
+        "Eukaryota has a live ancestor (root) to roll up to -- must stay removed, not be "
+        "spuriously spared by a stale same-pass snapshot"
+    )
+    assert "3" not in taxids, (
+        "Metazoa has live ancestors (root, and root alone once Eukaryota is confirmed "
+        "removed) -- must stay removed"
+    )
+    assert ("s1", "1") not in log
+    assert ("s1", "2") in log
+    assert ("s1", "3") in log
+
+
+def test_composite_version_hybrid_above_genus_orphan_guard_covers_v1_side_too():
+    """2026-10-15 4th-round review (Opus): the no-orphan guard was scoped to the v2
+    side only, so a chain removed entirely via v1 (min_composite_authenticity) could
+    still delete the taxonomy root and orphan its reads straight to unclassified --
+    verbatim the failure the guard exists to prevent, just through the unguarded side
+    of the v1/v2 OR. Confirmed live in a real-validated region (Ontario: root ->
+    cellular organisms -> Bacteria -> Pseudomonadota -> Bacillati, all v1-removed,
+    +482 unclassified reads). Here: root(1) -> Eukaryota(2) -> Metazoa(3), all scoring
+    below min_composite_authenticity (v1) with v2 disabled -- root must survive via v1
+    too, not just via v2."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    reads = []
+    for taxid, name, acc in [("1", "Life", "ACCY1"), ("2", "Eukaryota", "ACCY2"), ("3", "Metazoa", "ACCY3")]:
+        reads.extend(
+            ReadAssignment(f"{acc}_{i}", "s1", taxid, name, "root" if taxid == "1" else "clade", 0.6, 0.0,
+                           "assigned", "", 1, 1, taxid, name, 100, 99, 1.0,
+                           best_subject_id=acc, best_sstart=100, best_send=149, best_slen=5000)
+            for i in range(10)
+        )
+    cfg = {"summary": {
+        "composite_version": "hybrid_above_genus",
+        "min_composite_authenticity": 0.99,
+        # v2 must stay > 0.0 too, or `min_comp_v2 > 0.0` is False and the whole
+        # hybrid_above_genus branch (guard included) is bypassed entirely in favour
+        # of the generic ungated single-threshold v1 filter (reason "min_composite_
+        # authenticity", no guard at all) -- not what this test is exercising. Set
+        # high enough that v1 always catches first; the `continue` at the top of the
+        # v2 pass then makes v2 moot for these rows, same as the real Ontario case.
+        "min_composite_authenticity_v2": 0.99,
+        "min_composite_authenticity_v2_leaf": 0.99,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    log: dict = {}
+    rows = summarize_assignments(tax, reads, config=cfg, filter_removal_log=log)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "1" in taxids, "the no-orphan guard must protect the root via the v1 side too, not just v2"
+    assert "2" not in taxids
+    assert "3" not in taxids
+    assert ("s1", "1") not in log
+    assert log.get(("s1", "2")) == "min_composite_authenticity_hybrid_v1"
+    assert log.get(("s1", "3")) == "min_composite_authenticity_hybrid_v1"
+
+
+def test_hybrid_v2_only_removal_still_triggers_cascade_ghost_cleanup():
+    """`_hard_filter_active` must list the v2 side of hybrid/hybrid_above_genus, not just
+    min_composite_authenticity (v1) -- found by independent adversarial review,
+    2026-10-13. Without this, a run with min_composite_authenticity=0.0 that relies
+    purely on min_composite_authenticity_v2 to remove a taxon would skip cascade
+    cleanup entirely, leaving every ancestor of the removed taxon behind as a "ghost"
+    passthrough row (direct_hard_reads=0) with a stale cumulative_hard_reads count
+    pointing at reads that were just deleted as FPs."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # Bovidae (7, family, above genus) is the ONLY taxon with direct reads -- all its
+    # ancestors (Artiodactyla/Mammalia/Chordata/Metazoa/Eukaryota/Life) only appear in
+    # `rows` via cumulative-count rollup, with direct_hard_reads=0. v1 is disabled
+    # (min_composite_authenticity=0.0) so only the v2 side can remove Bovidae; all other
+    # hard filters are neutralised to isolate v2's own contribution to
+    # `_hard_filter_active` (windows_rank_promote_threshold and
+    # max_stack_concentration_filter_eukaryotes default to positive/active values,
+    # min_direct_reads_for_output defaults to 5 -- each would mask this bug on its own).
+    family_reads = [
+        ReadAssignment(f"f{i}", "s1", "7", "Bovidae", "family", 0.6, 0.0,
+                       "assigned", "", 1, 1, "7", "Bovidae", 100, 99, 1.0,
+                       best_subject_id="ACC4", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    cfg = {"summary": {
+        "composite_version": "hybrid_above_genus",
+        "min_composite_authenticity": 0.0, "min_composite_authenticity_v2": 0.99,
+        "windows_rank_promote_threshold": 0.0,
+        "max_stack_concentration_filter_eukaryotes": 0.0,
+        "min_direct_reads_for_output": 1,
+    }}
+    log: dict = {}
+    rows = summarize_assignments(tax, family_reads, config=cfg, filter_removal_log=log)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert taxids == set(), (
+        "Bovidae's v2 removal must trigger cascade cleanup of every now-orphaned "
+        f"ancestor ghost row; got leftover ghosts: {taxids}"
+    )
+    # Bovidae is the ONLY eligible row in this fixture -- it has no live descendant of
+    # its own, so the last-survivor/leaf guard (2026-10-14) correctly classifies it as
+    # a "leaf" removal, not an "internal" one (the two are only numerically identical
+    # here because min_composite_authenticity_v2_leaf was left at its default, which
+    # equals min_composite_authenticity_v2; see the dedicated leaf-guard tests for the
+    # case where the two thresholds actually differ).
+    assert log.get(("s1", "7")) == "min_composite_authenticity_hybrid_v2_above_genus_leaf"
+    for ancestor_taxid in ("1", "2", "3", "4", "5", "6"):
+        assert log.get(("s1", ancestor_taxid)) == "cascade_cleanup_orphaned_ancestor", (
+            f"ancestor {ancestor_taxid} must be cleaned up as an orphaned ghost, not "
+            "left behind with a stale cumulative count"
+        )
+
+
+def test_composite_version_hybrid_requires_v2_threshold_set():
+    """hybrid mode with min_composite_authenticity_v2 left at its 0.0 default falls back
+    to v1-only behaviour (same as composite_version='1') rather than silently removing
+    everything or erroring -- 0.0 means 'hybrid mode not really configured yet'."""
+    from fillet.relic_lca import summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    stacked, spread = _bison_dolphin_reads()
+    cfg = {"summary": {
+        "composite_version": "hybrid", "min_composite_authenticity": 0.10,
+        "windows_rank_promote_threshold": 0.0,
+    }}
+    rows = summarize_assignments(tax, stacked + spread, config=cfg)
+    taxids = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" not in taxids, "v1 alone (0.10) should still remove Bison (v1=0.075)"
+    assert "13" in taxids
+
+
 def test_filter_removal_log_records_which_filter_removed_a_taxon():
     """summarize_assignments(filter_removal_log=...) records (sample_id, taxid)
     -> filter_name for every taxon a hard filter removes, closing the read-fate
@@ -3433,6 +4464,35 @@ def test_filter_removal_log_records_which_filter_removed_a_taxon():
     summarize_assignments(tax, stacked + spread, config=cfg, filter_removal_log=log)
     assert log.get(("s1", "9")) == "min_composite_authenticity"
     assert ("s1", "13") not in log  # Dolphin survived -- not logged as removed
+
+
+def test_filter_removal_log_windows_rank_promote_not_mislabeled_cascade_cleanup():
+    """A row removed via windows_rank_promote_threshold (soft-zeroed direct reads,
+    then swept by the orphaned-ancestor cascade cleanup one step later) must be
+    logged under its REAL cause, not the generic cascade_cleanup_orphaned_ancestor
+    label meant for an unrelated genus/family passthrough node."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    # All 10 reads in the same 50bp window (mean_windows_per_ref=1.0 < default 1.2
+    # threshold) -- a species leaf with no descendants, so once its direct reads
+    # are zeroed it has nothing left to justify it as a passthrough node and the
+    # cascade cleanup sweeps it.
+    stacked = [
+        ReadAssignment(f"s{i}", "s1", "9", "Bison", "species", 0.6, 0.0,
+                       "assigned", "", 1, 1, "9", "Bison", 100, 99, 1.0,
+                       best_subject_id="ACC1", best_sstart=100, best_send=149, best_slen=5000)
+        for i in range(10)
+    ]
+    log: dict = {}
+    # windows_rank_promote_threshold left at its real default (1.2); every other
+    # filter is inert at summarize_assignments' own raw defaults, so Bison's
+    # removal is attributable to windows_rank_promote_threshold alone.
+    rows = summarize_assignments(tax, stacked, filter_removal_log=log)
+    assert ("s1", "9") not in {(r.sample_id, r.taxid) for r in rows}, \
+        "Bison must actually have been removed (test setup assumption)"
+    assert log.get(("s1", "9")) == "windows_rank_promote_threshold", (
+        f"expected windows_rank_promote_threshold, got {log.get(('s1', '9'))!r}"
+    )
 
 
 def test_filter_removal_log_none_by_default_does_not_error():
@@ -4203,7 +5263,7 @@ def test_composite_authenticity_udg_partial_noop_when_weight_unset_for_weighting
     whose diluted mean and peak fields happen to agree, so the field-selection switch
     is not itself visible here."""
     from fillet.relic_lca import _composite_authenticity
-    row = _udg_test_row(mean_damage_score=0.5, max_terminus_ct_5p=0.5, max_terminus_ga_3p=0.5)
+    row = _udg_test_row(mean_damage_score=0.5, terminus_ct_5p=0.5, terminus_ga_3p=0.5)
 
     none_score = _composite_authenticity(row, damage_weight=1.0, udg_treatment="none")
     partial_unset = _composite_authenticity(
@@ -4237,12 +5297,12 @@ def test_composite_authenticity_udg_partial_downweights_less_than_full():
     that, weight-for-weight, a smaller (more conservative) configured value pulls the
     score down further than a larger one."""
     from fillet.relic_lca import _composite_authenticity
-    # Peak terminus fields set to match mean_damage_score, so dmg_ok is identical
-    # (1.0) regardless of whether "none" (mean) or "partial" (peak) field-selection
-    # applies -- isolates the WEIGHT mechanism from the field-selection mechanism
-    # (covered separately by test_composite_authenticity_udg_partial_prefers_peak_
-    # terminus_fields below).
-    row = _udg_test_row(max_terminus_ct_5p=1.0, max_terminus_ga_3p=1.0)
+    # Pooled terminus fields set to match mean_damage_score, so dmg_ok is identical
+    # (1.0) regardless of whether "none" (mean) or "partial" (pooled terminus)
+    # field-selection applies -- isolates the WEIGHT mechanism from the
+    # field-selection mechanism (covered separately by
+    # test_composite_authenticity_udg_partial_prefers_pooled_terminus_fields below).
+    row = _udg_test_row(terminus_ct_5p=1.0, terminus_ga_3p=1.0)
 
     score_none = _composite_authenticity(row, damage_weight=1.0, udg_treatment="none")
     score_partial_mild = _composite_authenticity(
@@ -4257,17 +5317,24 @@ def test_composite_authenticity_udg_partial_downweights_less_than_full():
     )
 
 
-def test_composite_authenticity_udg_partial_prefers_peak_terminus_fields():
-    """Design 2/partial (a): dmg_ok should read the peak (non-diluted) terminus fields,
-    not the diluted mean_damage_score, when udg_treatment=='partial' -- reuses existing
-    data, no new math. Construct a row where the diluted mean is near-zero (masked by
-    averaging) but the peak fields show real signal, and confirm 'partial' scores
-    higher than 'none' would from the same row (opposite direction of the down-weight
-    tests above, which use a row where mean and peak fields agree)."""
+def test_composite_authenticity_udg_partial_prefers_pooled_terminus_fields():
+    """Design 2/partial (a): dmg_ok should read the pooled (Sigma count/Sigma denom)
+    terminus fields, not the diluted mean_damage_score, when udg_treatment=='partial'.
+    Construct a row where the diluted mean is near-zero (masked by averaging) but the
+    pooled terminus fields show real signal, and confirm 'partial' scores higher than
+    'none' would from the same row (opposite direction of the down-weight tests above,
+    which use a row where mean and pooled fields agree).
+
+    Deliberately uses terminus_ct_5p/ga_3p (the pooled rate), NOT
+    max_terminus_ct_5p/ga_3p (the breadth-gated attributed peak) -- item 28's fix
+    recalibrated this branch onto the pooled rate specifically because it is the
+    one place damage feeds a real classification-affecting filter
+    (min_composite_authenticity), so it should use the more conservative,
+    consistent-in-N estimator, not a peak."""
     from fillet.relic_lca import _composite_authenticity
     row = _udg_test_row(
         mean_damage_score=0.001,        # diluted mean: looks like almost no damage
-        max_terminus_ct_5p=0.9, max_terminus_ga_3p=0.9,  # peak: real signal
+        terminus_ct_5p=0.9, terminus_ga_3p=0.9,  # pooled: real signal
         best_reference_breadth=0.9,     # high breadth so the damage term's direction
                                           # (not the breadth redistribution) drives the
                                           # difference between these two calls
@@ -4275,7 +5342,7 @@ def test_composite_authenticity_udg_partial_prefers_peak_terminus_fields():
     score_none = _composite_authenticity(row, damage_weight=1.0, udg_treatment="none")
     score_partial = _composite_authenticity(row, damage_weight=1.0, udg_treatment="partial")
     assert score_partial > score_none, (
-        "'partial' must read the peak terminus fields (real signal) instead of the "
+        "'partial' must read the pooled terminus fields (real signal) instead of the "
         "diluted mean_damage_score (near-zero) for the damage term"
     )
 
@@ -4389,6 +5456,158 @@ def test_composite_authenticity_udg_sample_udg_treatment_dict_via_summarize_assi
     }
     assert rows_no_dict[("udg_full_sample", "100")].composite_authenticity == pytest.approx(none_score)
     assert rows_no_dict[("no_udg_sample", "100")].composite_authenticity == pytest.approx(none_score)
+
+
+# ---------------------------------------------------------------------------
+# _composite_authenticity_v2 (Cluster 2c) -- reporting-only scale-free recompute
+# ---------------------------------------------------------------------------
+
+def _v2_test_row(**overrides):
+    from fillet.relic_lca import TaxonSummary
+    defaults = dict(
+        taxid="400", name="FakeFungus sp.", rank="species", sample_id="s1",
+        direct_hard_reads=5, cumulative_hard_reads=5, evidence_reads=5,
+        mean_damage_score=0.03, terminus_ct_5p=0.10, terminus_ga_3p=0.10,
+        best_reference_breadth=0.5,
+        windows_ratio=1.0, depth_ratio=1.0, gini_occupied=0.2,
+        coverage_terms_available=True,
+        mean_posterior=0.8,
+    )
+    defaults.update(overrides)
+    return TaxonSummary(**defaults)
+
+
+def test_composite_authenticity_v2_partial_flag_matches_coverage_terms_available():
+    from fillet.relic_lca import _composite_authenticity_v2
+    available_row = _v2_test_row(coverage_terms_available=True)
+    unavailable_row = _v2_test_row(coverage_terms_available=False)
+
+    _score, partial_available = _composite_authenticity_v2(available_row)
+    _score2, partial_unavailable = _composite_authenticity_v2(unavailable_row)
+
+    assert partial_available is False
+    assert partial_unavailable is True
+
+
+def test_composite_authenticity_v2_unavailable_row_uses_only_post_dmg_reads():
+    """A coordinate-free row (coverage_terms_available=False) must score using only
+    the renormalised post/damage/reads terms, matching the manual computation."""
+    import math
+    from fillet.relic_lca import _composite_authenticity_v2
+    row = _v2_test_row(
+        coverage_terms_available=False,
+        mean_posterior=0.5, evidence_reads=5,
+        terminus_ct_5p=0.0, terminus_ga_3p=0.0, mean_damage_score=0.0,
+    )
+    score, partial = _composite_authenticity_v2(row)
+    assert partial is True
+
+    post_ok = 0.5
+    reads_ok = math.log10(5) / 4.0
+    dmg_ok = 0.0  # no terminus data, mean_damage_score=0.0 -> 0.0/0.05 = 0.0
+    total_w = 0.04 + 0.15 + 0.18
+    expected = (0.04 * post_ok + 0.15 * dmg_ok + 0.18 * reads_ok) / total_w
+    assert score == pytest.approx(expected, rel=1e-9)
+
+
+def test_composite_authenticity_v2_damage_term_uses_point_10_anchor():
+    """v2's damage term must match authenticity_spokes' /0.10 terminus anchor, not
+    v1's unanchored clamp(terminus_rate)."""
+    from fillet.relic_lca import _composite_authenticity_v2
+    # terminus rate of 0.05 -> spoke anchor gives 0.05/0.10 = 0.5, not clamp(0.05)=0.05.
+    row = _v2_test_row(terminus_ct_5p=0.05, terminus_ga_3p=0.05, mean_damage_score=0.0)
+    score_low_anchor_input, _ = _composite_authenticity_v2(row)
+    row_saturated = _v2_test_row(terminus_ct_5p=0.10, terminus_ga_3p=0.10, mean_damage_score=0.0)
+    score_saturated, _ = _composite_authenticity_v2(row_saturated)
+    # 0.10 terminus rate should already fully saturate the damage term (>= a 0.05 rate's
+    # contribution), while under v1's unanchored scheme both would contribute far less
+    # and nearly proportionally (0.05 vs 0.10), not saturate near the anchor.
+    assert score_saturated > score_low_anchor_input
+
+
+def test_composite_authenticity_v2_freed_damage_weight_renormalises_proportionally():
+    """v2.1 (Cluster 6 design-pass fix): when damage trust (_dmg_w) drops, the freed
+    0.15 weight must not simply vanish from the denominator (that was v2's own original
+    bug -- systematically under-scored any row with reduced damage trust, e.g. full-UDG
+    or a down-weighted kingdom) -- it must renormalise proportionally across whichever
+    OTHER terms still apply, the same drop-and-renormalise pattern already used for
+    coverage_terms_available=False. This replaces the original (pre-v2.1)
+    "no freed weight transfer to breadth" test, which asserted the buggy behaviour."""
+    from fillet.relic_lca import _composite_authenticity_v2
+    # Zero out every other-than-breadth term so breadth_ok is the only nonzero value;
+    # with the OLD buggy behaviour the score could never move since breadth's own
+    # weight never changed. With the fix, the score must RISE when damage_weight drops,
+    # because breadth's effective SHARE of the remaining weight increases.
+    row = _v2_test_row(
+        best_reference_breadth=1.0, mean_posterior=0.0, evidence_reads=1,
+        terminus_ct_5p=0.0, terminus_ga_3p=0.0, mean_damage_score=0.0,
+        windows_ratio=0.0, gini_occupied=1.0, depth_ratio=0.0,
+        coverage_terms_available=True,
+    )
+    score_full_dmg_w, partial_full = _composite_authenticity_v2(row, damage_weight=1.0)
+    score_low_dmg_w, partial_low = _composite_authenticity_v2(row, damage_weight=0.0)
+    assert score_full_dmg_w == pytest.approx(0.29, rel=1e-9)
+    # Denominator drops from 1.00 (all 7 weights) to 0.85 (damage's 0.15 excluded);
+    # breadth's 0.29 numerator is unchanged, so 0.29/0.85 is the exact expected value.
+    assert score_low_dmg_w == pytest.approx(0.29 / 0.85, rel=1e-9)
+    assert score_low_dmg_w > score_full_dmg_w
+    assert partial_full is False
+    assert partial_low is True  # reduced damage trust now also sets composite_partial
+
+
+def test_composite_authenticity_v2_single_occupied_window_gini_degeneracy_guard():
+    """v2.1 (Cluster 6 design-pass fix): a single occupied 50bp window trivially gives
+    gini_occupied=0.0 (nothing to be unequal against), which the raw 1.0-gini_occupied
+    formula scores as a perfect 1.0 -- indistinguishable from genuinely even coverage
+    across many bins, but actually the signature of a single-locus PCR-stacking
+    artifact. n_covered_windows<=1 must score the gini term as 0.0, not 1.0."""
+    from fillet.relic_lca import _composite_authenticity_v2
+    stacked_row = _v2_test_row(
+        gini_occupied=0.0, n_covered_windows=1,
+        windows_ratio=0.0, depth_ratio=0.0, best_reference_breadth=0.0,
+        mean_posterior=0.0, evidence_reads=1, mean_damage_score=0.0,
+        terminus_ct_5p=0.0, terminus_ga_3p=0.0,
+    )
+    genuinely_even_row = _v2_test_row(
+        gini_occupied=0.0, n_covered_windows=20,
+        windows_ratio=0.0, depth_ratio=0.0, best_reference_breadth=0.0,
+        mean_posterior=0.0, evidence_reads=1, mean_damage_score=0.0,
+        terminus_ct_5p=0.0, terminus_ga_3p=0.0,
+    )
+    stacked_score, _ = _composite_authenticity_v2(stacked_row)
+    even_score, _ = _composite_authenticity_v2(genuinely_even_row)
+    assert stacked_score == pytest.approx(0.0, abs=1e-9)
+    assert even_score == pytest.approx(0.20, rel=1e-9)  # full gini weight, nothing else nonzero
+    assert even_score > stacked_score
+
+
+def test_composite_authenticity_v2_udg_full_downweights_when_configured():
+    """Same multiplicative UDG down-weight mechanism as v1 (still a no-op by default)."""
+    from fillet.relic_lca import _composite_authenticity_v2
+    row = _v2_test_row(terminus_ct_5p=0.5, terminus_ga_3p=0.5, mean_damage_score=0.0)
+
+    score_none, _ = _composite_authenticity_v2(row, damage_weight=1.0, udg_treatment="none")
+    score_full, _ = _composite_authenticity_v2(
+        row, damage_weight=1.0, udg_treatment="full", udg_full_damage_weight=0.1,
+    )
+    assert score_full < score_none
+
+
+def test_composite_authenticity_v2_persisted_alongside_v1_via_summarize_assignments():
+    """End-to-end: summarize_assignments populates composite_authenticity_v2/
+    composite_partial on every row without changing composite_authenticity (v1)."""
+    from fillet.relic_lca import summarize_assignments
+
+    tax = _make_kingdom_taxonomy()
+    assignments = [_make_read(f"bac_{i}", "100", "FakeBacterium sp.", "2", "BAC_ACC") for i in range(10)]
+    cfg = {"summary": {"windows_rank_promote_threshold": 0.0}}
+
+    rows = {r.taxid: r for r in summarize_assignments(tax, assignments, config=cfg) if r.sample_id == "s1"}
+    row = rows["100"]
+
+    assert row.composite_authenticity_v2 != 0.0 or row.composite_authenticity == 0.0
+    assert isinstance(row.composite_partial, bool)
+    assert 0.0 <= row.composite_authenticity_v2 <= 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -4545,7 +5764,10 @@ def test_safe_int_non_numeric_returns_default():
 def test_interval_stats_empty_returns_zeros():
     from fillet.relic_lca import _interval_stats
     result = _interval_stats({})
-    assert result == (0, 0.0, 0.0, 0, 0, 0.0, 0, 0.0, 0, 0, 0, 0.0)
+    assert result == (
+        0, 0.0, 0.0, 0, 0, 0.0, 0, 0.0, 0, 0, 0, 0.0,
+        0.0, 0.0, 0.0, False,
+    )
 
 
 def test_interval_stats_single_interval_breadth():
@@ -4570,7 +5792,7 @@ def test_interval_stats_n_covered_windows_counts_distinct_50bp_bins():
     from fillet.relic_lca import _interval_stats
     # 3 reads in the same 50bp bin (0-49) → 1 window
     result = _interval_stats({"ref1": [(0, 30, 5000), (10, 40, 5000), (20, 45, 5000)]})
-    *_, n_windows, max_per_ref_ses = result
+    n_windows = result[10]
     assert n_windows == 1
 
 
@@ -4590,8 +5812,73 @@ def test_interval_stats_max_per_ref_ses_computed():
     result = _interval_stats({
         "ref1": [(0, 30, 5000)] * 10,
     })
-    *_, max_per_ref_ses = result
+    max_per_ref_ses = result[11]
     assert max_per_ref_ses == pytest.approx(100.0, rel=0.1)
+
+
+# ---------------------------------------------------------------------------
+# _interval_stats scale-free fields (Cluster 2c): windows_ratio, depth_ratio,
+# gini_occupied, coverage_terms_available
+# ---------------------------------------------------------------------------
+
+def test_interval_stats_coverage_terms_available_true_when_slen_known():
+    from fillet.relic_lca import _interval_stats
+    result = _interval_stats({"ref1": [(0, 30, 5000)]})
+    coverage_terms_available = result[15]
+    assert coverage_terms_available is True
+
+
+def test_interval_stats_coverage_terms_available_false_without_slen():
+    from fillet.relic_lca import _interval_stats
+    # slen=None -- breadth is unmeasurable, and so are the scale-free terms.
+    result = _interval_stats({"ref1": [(0, 30, None)]})
+    windows_ratio, depth_ratio, _gini_occ, coverage_terms_available = result[12:16]
+    assert coverage_terms_available is False
+    assert windows_ratio == 0.0
+    assert depth_ratio == 0.0
+
+
+def test_interval_stats_windows_ratio_near_one_for_single_read_as_expected():
+    from fillet.relic_lca import _interval_stats
+    # 1 read on a 5000bp (100-bin) reference: expected_occupied_bins(1, 100) is
+    # just under 1.0 (near-certain that 1 read occupies 1 bin), so
+    # observed(1)/expected(~0.995) should land just above 1.0.
+    result = _interval_stats({"ref1": [(0, 30, 5000)]})
+    windows_ratio = result[12]
+    assert windows_ratio == pytest.approx(1.0, abs=0.05)
+
+
+def test_interval_stats_depth_ratio_low_for_heavy_stacking():
+    from fillet.relic_lca import _interval_stats
+    # Same 10-reads-one-bin scenario as the max_per_ref_ses test above -- a
+    # textbook stacking FP fingerprint should score well BELOW 1.0.
+    result = _interval_stats({"ref1": [(0, 30, 5000)] * 10})
+    depth_ratio = result[13]
+    assert depth_ratio < 0.5
+
+
+def test_interval_stats_depth_ratio_near_one_for_spread_reads():
+    from fillet.relic_lca import _interval_stats
+    # 20 reads spread one-per-bin across a 1000bp (20-bin) reference -- as
+    # uniform as it gets, so the observed peak (1) should be close to the
+    # expected peak under random placement.
+    ivs = [(i * 50, i * 50 + 30, 1000) for i in range(20)]
+    result = _interval_stats({"ref1": ivs})
+    depth_ratio = result[13]
+    assert depth_ratio == pytest.approx(1.0, abs=0.3)
+
+
+def test_interval_stats_gini_occupied_computed_without_slen():
+    from fillet.relic_lca import _interval_stats
+    # No slen at all -- coverage_terms_available is False, but gini_occupied
+    # doesn't need a reference length (it's Gini over the OBSERVED bin counts
+    # only, no zero-padding), so it must still be a real, non-default value
+    # when depth is genuinely uneven across occupied bins.
+    ivs = [(0, 10, None)] * 9 + [(1000, 1010, None)]  # 9 reads in bin 0, 1 in bin 20
+    result = _interval_stats({"ref1": ivs})
+    _wr, _dr, gini_occupied, coverage_terms_available = result[12:16]
+    assert coverage_terms_available is False
+    assert gini_occupied > 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -4926,6 +6213,96 @@ class TestRegionalPriorRankCap:
         h = Hit(read_id="r1", subject_id="ref1", taxid="9",  # Bison bison
                 bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
         assert clf._regional_prior(h) == pytest.approx(1.5)
+
+
+class TestRegionalPriorDeterminism:
+    """2026-09-24: _regional_prior() previously matched via an unordered set,
+    so a lineage with conflicting regional_taxa rows at two ranks resolved to
+    whichever key a Python set happened to iterate first -- varying with
+    PYTHONHASHSEED. The fix walks self -> genus in explicit most-specific-
+    first order."""
+
+    def test_species_and_genus_conflict_species_always_wins(self):
+        """Cervus elaphus (species) has its own row (weight 2.0) AND its
+        genus Cervus has a different row (weight 1.25) -- the more specific
+        species-level row must always be the one used, never the genus one,
+        regardless of dict/set iteration order."""
+        from fillet.io import Hit
+        tax = _make_cervid_taxonomy()
+        cfg = load_config(None)
+        regional = {
+            "Cervus elaphus": {"weight": "2.0"},
+            "Cervus": {"weight": "1.25"},
+        }
+        clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+        h = Hit(read_id="r1", subject_id="ref1", taxid="7",  # Cervus elaphus
+                bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+        for _ in range(20):  # repeat: a real bug here is only sometimes visible per-process
+            assert clf._regional_prior(h) == pytest.approx(2.0)
+
+    def test_genus_and_species_conflict_order_independent_of_dict_construction_order(self):
+        """Same conflict as above, but with the dict's own insertion order
+        reversed (genus row inserted before species row) -- must give the
+        identical, still-species-wins result. A real bug here would only be
+        visible under one specific insertion/hash order, not both."""
+        from fillet.io import Hit
+        tax = _make_cervid_taxonomy()
+        cfg = load_config(None)
+        regional = {
+            "Cervus": {"weight": "1.25"},
+            "Cervus elaphus": {"weight": "2.0"},
+        }
+        clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+        h = Hit(read_id="r1", subject_id="ref1", taxid="7",
+                bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+        assert clf._regional_prior(h) == pytest.approx(2.0)
+
+    def test_result_identical_under_different_pythonhashseed(self):
+        """The real-world manifestation of the bug: launch two fresh
+        subprocesses with different PYTHONHASHSEED values and confirm the
+        resolved weight is bit-identical -- this is the actual mechanism
+        (set iteration order varies with the interpreter's hash seed) that
+        made the unfixed code nondeterministic across process runs."""
+        import os
+        import subprocess
+        import sys
+        import textwrap
+        script = textwrap.dedent(
+            """
+            from fillet.taxonomy import Taxon, Taxonomy
+            from fillet.relic_lca import RelicLCAClassifier as SmartLCAClassifier
+            from fillet.config import load_config
+            from fillet.io import Hit
+            taxa = {
+                "1": Taxon("1", "1", "no rank", "root"),
+                "2": Taxon("2", "1", "class", "Mammalia"),
+                "3": Taxon("3", "2", "order", "Artiodactyla"),
+                "4": Taxon("4", "3", "family", "Cervidae"),
+                "5": Taxon("5", "4", "genus", "Cervus"),
+                "7": Taxon("7", "5", "species", "Cervus elaphus"),
+            }
+            tax = Taxonomy(taxa)
+            cfg = load_config(None)
+            regional = {
+                "Cervus elaphus": {"weight": "2.0"},
+                "Cervus": {"weight": "1.25"},
+            }
+            clf = SmartLCAClassifier(tax, cfg, regional_taxa=regional)
+            h = Hit(read_id="r1", subject_id="ref1", taxid="7",
+                    bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10)
+            print(clf._regional_prior(h))
+            """
+        )
+        results = set()
+        for seed in ("0", "1", "42", "1337"):
+            env = {**os.environ, "PYTHONHASHSEED": seed}
+            out = subprocess.run(
+                [sys.executable, "-c", script], env=env, capture_output=True,
+                text=True, timeout=60, cwd=str(BASE.parent.parent),
+            )
+            assert out.returncode == 0, out.stderr
+            results.add(out.stdout.strip())
+        assert results == {"2.0"}, f"non-deterministic across PYTHONHASHSEED values: {results}"
 
 
 class TestEcoSupportFromRegional:
@@ -5287,6 +6664,107 @@ def _ra(read_id, taxid, name, sample_id="s1", posterior=1.0,
         best_send=send,
         best_slen=slen,
     )
+
+
+class TestSummarizeAssignmentsUnrankedEffectiveRank:
+    """RELIC-LCA holistic-fix Cluster 4, GUI parity:
+    TaxonSummary.unranked_effective_rank, populated by summarize_assignments
+    only when assignment.unranked_threshold_lookdown_enabled is on."""
+
+    @staticmethod
+    def _tax_with_unranked_chain():
+        return _tax(
+            (1, 1, "no rank",    "root"),
+            (2, 1, "class",      "Mammalia"),
+            (3, 2, "no rank",    "Eutheria"),
+            (4, 3, "no rank",    "Boreoeutheria"),
+            (5, 4, "superorder", "Euarchontoglires"),
+            (6, 5, "order",      "Rodentia"),
+            (7, 6, "family",     "Sciuridae"),
+            (8, 7, "genus",      "Marmota"),
+            (9, 8, "species",    "Marmota monax"),
+        )
+
+    def test_disabled_by_default_leaves_field_empty(self):
+        tax = self._tax_with_unranked_chain()
+        reads = [_ra("r1", "9", "Marmota monax")]
+        rows = summarize_assignments(
+            tax, reads, config={"summary": {"min_direct_reads_for_output": 1}},
+        )
+        by_tid = {r.taxid: r for r in rows}
+        assert by_tid["3"].unranked_effective_rank == ""
+        assert by_tid["4"].unranked_effective_rank == ""
+
+    def test_enabled_resolves_down_to_order_via_top_child_taxid_chain(self):
+        """CORRECTED 2026-10-06 (GUI/classifier parity fix): this walk is now
+        bounded by the SAME unranked_threshold_lookdown_max_pullup_rescues budget
+        RelicLCAClassifier._apply_entropy_pullup uses (default 2), counted the
+        same way this function's own pre-existing continuation condition already
+        worked -- one tick per step that doesn't land on a _ENTROPY_RANK_CEILING
+        entry (so a real-but-uncapped rank like superorder ticks the budget too,
+        not just genuinely-unranked "no rank"/"clade" nodes -- a deliberately
+        coarser, more conservative parity than replicating the classifier's exact
+        is_unranked_rank-only counting would give).
+
+        Eutheria(3) -> Boreoeutheria(4) -> Euarchontoglires(5, superorder) ->
+        Rodentia(6, order) is 3 steps from row 3, exceeding the default budget of
+        2 -- row 3 now stops BEFORE reaching order, matching the classifier's own
+        "budget exhausted, stop here" fallback (previously this walk had no such
+        bound, only a generous 40-step safety cap, so it kept going and
+        incorrectly showed "order" for row 3 too -- a real GUI/classifier
+        disagreement, now fixed). Row 4 -> Euarchontoglires -> Rodentia is only 2
+        steps, still within budget, so it resolves exactly as before."""
+        tax = self._tax_with_unranked_chain()
+        reads = [_ra("r1", "9", "Marmota monax")]
+        cfg = {
+            "summary": {"min_direct_reads_for_output": 1},
+            "assignment": {"unranked_threshold_lookdown_enabled": True},
+        }
+        rows = summarize_assignments(tax, reads, config=cfg)
+        by_tid = {r.taxid: r for r in rows}
+        assert by_tid["3"].unranked_effective_rank == ""  # budget exhausted (3 steps > default cap 2)
+        assert by_tid["4"].unranked_effective_rank == "order"  # 2 steps, within budget
+        # Real ranked rows are untouched, even ones absent from the ceiling
+        # map (class/superorder) -- only genuinely unranked rows resolve.
+        assert by_tid["2"].unranked_effective_rank == ""  # class
+        assert by_tid["5"].unranked_effective_rank == ""  # superorder
+        assert by_tid["6"].unranked_effective_rank == ""  # order itself
+        assert by_tid["9"].unranked_effective_rank == ""  # species
+
+    def test_higher_cap_lets_row3_reach_order_too(self):
+        """Load-bearing proof the new budget bound is real, not coincidentally
+        never hit: with max_pullup_rescues=3, row 3's 3-step walk to order now
+        fits, same chain as the test above."""
+        tax = self._tax_with_unranked_chain()
+        reads = [_ra("r1", "9", "Marmota monax")]
+        cfg = {
+            "summary": {"min_direct_reads_for_output": 1},
+            "assignment": {
+                "unranked_threshold_lookdown_enabled": True,
+                "unranked_threshold_lookdown_max_pullup_rescues": 3,
+            },
+        }
+        rows = summarize_assignments(tax, reads, config=cfg)
+        by_tid = {r.taxid: r for r in rows}
+        assert by_tid["3"].unranked_effective_rank == "order"
+        assert by_tid["4"].unranked_effective_rank == "order"
+
+    def test_cap_zero_resolves_nothing(self):
+        """max_pullup_rescues=0 should block every resolution, including row 4's
+        2-step walk -- the budget check fires before the first step is taken."""
+        tax = self._tax_with_unranked_chain()
+        reads = [_ra("r1", "9", "Marmota monax")]
+        cfg = {
+            "summary": {"min_direct_reads_for_output": 1},
+            "assignment": {
+                "unranked_threshold_lookdown_enabled": True,
+                "unranked_threshold_lookdown_max_pullup_rescues": 0,
+            },
+        }
+        rows = summarize_assignments(tax, reads, config=cfg)
+        by_tid = {r.taxid: r for r in rows}
+        assert by_tid["3"].unranked_effective_rank == ""
+        assert by_tid["4"].unranked_effective_rank == ""
 
 
 def test_damage_corrected_pident_all_gaps_returns_raw():
@@ -5901,6 +7379,431 @@ class TestLengthWeightedPullup:
 
 
 # ---------------------------------------------------------------------------
+# RELIC-LCA holistic-fix Cluster 4: unranked-node descent-threshold look-down.
+# Ships behind assignment.unranked_threshold_lookdown_enabled (default False).
+# ---------------------------------------------------------------------------
+
+def _unranked_chain_taxonomy():
+    """Mirrors the real NCBI lineage: Mammalia (class) -> Theria ("no rank") ->
+    Eutheria ("no rank") -> Boreoeutheria ("no rank") -> Euarchontoglires
+    (superorder, configured threshold 0.90) -> Rodentia (order, 0.85) ->
+    Sciuridae (family, 0.66) -> Marmota (genus, 0.72) -> Marmota monax
+    (species, 0.78). Plus a decoy sibling under Mammalia to exercise dilution/
+    margin at the Theria-entry step in the integration test below.
+
+    CORRECTED 2026-10-05 (post independent Opus+Fable adversarial review of the
+    Cluster 4 refinement): Theria was missing from this fixture, making it a
+    2-consecutive-unranked chain (Eutheria, Boreoeutheria) when the real taxdump
+    lineage is 3 consecutive unranked steps (Theria, Eutheria, Boreoeutheria) --
+    one more than the refinement's default rescue budget of 2. The real chain
+    IS bitten by the default cap (truncates at Theria, not Mammalia) -- see
+    TestApplyEntropyPullupConsecutiveRescueCap.test_default_cap_truncates_real_
+    mammal_chain_at_theria below, which replaces the old, incorrect
+    "unaffected_by_default_cap" test this fixture previously only partially
+    supported."""
+    return _tax(
+        (1,  1,  "no rank",    "root"),
+        (2,  1,  "class",      "Mammalia"),
+        (11, 2,  "no rank",    "Theria"),
+        (10, 2,  "no rank",    "MetatheriaDecoy"),
+        (3,  11, "no rank",    "Eutheria"),
+        (4,  3,  "no rank",    "Boreoeutheria"),
+        (5,  4,  "superorder", "Euarchontoglires"),
+        (6,  5,  "order",      "Rodentia"),
+        (7,  6,  "family",     "Sciuridae"),
+        (8,  7,  "genus",      "Marmota"),
+        (9,  8,  "species",    "Marmota monax"),
+    )
+
+
+class TestLookdownRank:
+    """RelicLCAClassifier._lookdown_rank: the shared max-support child-chain
+    walker used by both the posterior-threshold and entropy-ceiling look-downs."""
+
+    def test_walks_down_to_nearest_configured_rank(self):
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+        node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
+        # From Eutheria (3): 3 -> 4 (no rank) -> 5 (superorder, configured).
+        assert clf._lookdown_rank("3", node_support, clf._rank_thresholds) == "superorder"
+        # From Boreoeutheria (4) directly: 4 -> 5 (superorder, configured).
+        assert clf._lookdown_rank("4", node_support, clf._rank_thresholds) == "superorder"
+
+    def test_returns_none_at_dead_end(self):
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+        # No node_support entries below "3" at all -- no supported children.
+        assert clf._lookdown_rank("3", {"3": 1.0}, clf._rank_thresholds) is None
+
+    def test_picks_the_max_support_child_not_the_first(self):
+        """Two children of the unranked node, the SECOND one (by taxid) has the
+        higher support -- the walk must follow support, not taxonomy.children's
+        insertion order. Uses a bare `{}` config (matching this test file's
+        convention elsewhere), so _rank_thresholds only has its two hardcoded
+        code-level defaults (superorder/order) -- "genus" is deliberately NOT
+        configured here, to double as a control for "not every rank matches"."""
+        tax = _tax(
+            (1, 1, "no rank", "root"),
+            (2, 1, "no rank", "Eutheria"),
+            (3, 2, "genus",   "LowSupportGenus"),
+            (4, 2, "order",   "HighSupportOrder"),
+        )
+        clf = SmartLCAClassifier(tax, {})
+        node_support = {"2": 1.0, "3": 0.1, "4": 0.9}
+        resolved = clf._lookdown_rank("2", node_support, clf._rank_thresholds)
+        assert resolved == "order"  # follows "4" (higher support), not "3"
+
+
+class TestThresholdForRankUnrankedLookdown:
+    """RelicLCAClassifier._threshold_for_rank's Cluster 4 look-down branch."""
+
+    def test_disabled_by_default(self):
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+        assert clf._unranked_lookdown_enabled is False
+
+    def test_disabled_is_exact_noop_even_with_taxid_and_node_support_supplied(self):
+        """The flag being off must make the 3-arg call byte-identical to the
+        original 1-arg call -- confirms this is a true no-op when disabled,
+        not merely 'usually behaves the same'."""
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+        node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
+        t_with_args = clf._threshold_for_rank("no rank", taxid="4", node_support=node_support)
+        t_without_args = clf._threshold_for_rank("no rank")
+        assert t_with_args == t_without_args == clf._min_node_posterior
+
+    def test_enabled_resolves_superorder_threshold_for_unranked_node(self):
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": True}}
+        )
+        node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
+        t = clf._threshold_for_rank("no rank", taxid="4", node_support=node_support)
+        assert t == pytest.approx(clf._rank_thresholds["superorder"])
+        assert t == pytest.approx(0.90)
+
+    def test_enabled_does_not_affect_real_ranked_unconfigured_rank(self):
+        """Scope guard: a genuinely-ranked node that simply has no configured
+        threshold (class here) must NOT be affected even when the flag is on --
+        only genuinely unranked ('no rank'/'clade') nodes are in scope, per the
+        plan's own framing (Boreoeutheria/Eutheria/Glires-class clades, not
+        e.g. class/phylum/tribe/subgenus/suborder/infraorder/superfamily)."""
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": True}}
+        )
+        node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
+        t = clf._threshold_for_rank("class", taxid="2", node_support=node_support)
+        assert t == clf._min_node_posterior  # unchanged -- no look-down attempted
+
+    def test_enabled_falls_back_to_default_at_a_true_dead_end(self):
+        tax = _tax((1, 1, "no rank", "root"), (2, 1, "no rank", "Isolated"))
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": True}}
+        )
+        t = clf._threshold_for_rank("no rank", taxid="2", node_support={"2": 1.0})
+        assert t == clf._min_node_posterior
+
+
+class TestWalkTreeUnrankedLookdownIntegration:
+    """End-to-end _walk_tree behavior change: the plan's headline claim."""
+
+    def test_prevents_call_landing_on_unranked_node_when_enabled(self):
+        """With the fix OFF, a read's call CAN land on the unranked
+        Boreoeutheria node: the loose 0.65 default beats a 0.80 posterior that
+        the real superorder node just below it (0.90) cannot clear. With the
+        fix ON, that same posterior distribution can no longer support
+        entering Eutheria (since its look-down resolves to the SAME
+        superorder threshold via Boreoeutheria->Euarchontoglires), so the call
+        stops one level higher at the real-ranked Mammalia (class) node --
+        directly demonstrating the 'Boreoeutheria-class shrinks' claim."""
+        tax = _unranked_chain_taxonomy()
+        node_support = {
+            "2": 1.0, "11": 0.80, "3": 0.80, "10": 0.20, "4": 0.80, "5": 0.80,
+            "6": 0.80, "7": 0.80, "8": 0.80, "9": 0.80,
+        }
+        total = 1.0
+
+        clf_off = SmartLCAClassifier(tax, {})
+        assigned_off, *_ = clf_off._walk_tree(node_support, total, diversity_boosts={})
+        assert assigned_off == "4"  # lands ON the unranked Boreoeutheria node -- the bug
+
+        clf_on = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": True}}
+        )
+        assigned_on, *_ = clf_on._walk_tree(node_support, total, diversity_boosts={})
+        assert assigned_on == "2"  # stops at the real-ranked Mammalia node instead
+
+    def test_unaffected_when_posteriors_are_unambiguous(self):
+        """Sanity/no-regression check: when every step's posterior is high
+        enough to clear even the strictest resolved threshold, the fix makes
+        no difference -- it only bites in the specific dilution regime above."""
+        tax = _unranked_chain_taxonomy()
+        node_support = {t: 1.0 for t in ["2", "11", "3", "4", "5", "6", "7", "8", "9"]}
+        total = 1.0
+        clf_off = SmartLCAClassifier(tax, {})
+        clf_on = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": True}}
+        )
+        assigned_off, *_ = clf_off._walk_tree(node_support, total, diversity_boosts={})
+        assigned_on, *_ = clf_on._walk_tree(node_support, total, diversity_boosts={})
+        assert assigned_off == assigned_on == "9"
+
+
+class TestEntropyThresholdForRankUnrankedLookdown:
+    """RelicLCAClassifier._entropy_threshold_for_rank's Cluster 4 look-down
+    branch -- the second half of the bug: previously returned None
+    unconditionally for an unranked rank."""
+
+    def test_disabled_returns_none_for_unranked_rank(self):
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+        node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
+        assert clf._entropy_threshold_for_rank(
+            "no rank", taxid="4", node_support=node_support,
+        ) is None
+
+    def test_enabled_resolves_order_ceiling_via_lookdown(self):
+        """The entropy map only has species/genus/family/order (no
+        superorder) -- walking down from Boreoeutheria (4) passes straight
+        through the superorder node (5, not in this map) to Rodentia (6,
+        order, IS in this map)."""
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": True}}
+        )
+        node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
+        t = clf._entropy_threshold_for_rank("no rank", taxid="4", node_support=node_support)
+        assert t == pytest.approx(clf._max_entropy_order)
+        assert t == pytest.approx(3.50)
+
+    def test_enabled_does_not_affect_real_ranked_unconfigured_rank(self):
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": True}}
+        )
+        node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
+        assert clf._entropy_threshold_for_rank(
+            "class", taxid="2", node_support=node_support,
+        ) is None
+
+
+class TestApplyEntropyPullupUnrankedLookdown:
+    """The second half of the Cluster 4 bug, end to end: a call already
+    sitting on an unranked node can never be pulled up further under the
+    pre-Cluster-4 behavior, no matter how high its entropy, because the
+    pullup loop breaks unconditionally on a None threshold."""
+
+    def test_stuck_at_unranked_node_when_disabled(self):
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+        node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
+        assigned, rank, pulled_up = clf._apply_entropy_pullup(
+            "4", "no rank", ent=10.0, node_support=node_support,
+        )
+        assert assigned == "4"
+        assert rank == "no rank"
+        assert pulled_up is False
+
+    def test_continues_past_unranked_node_when_enabled_then_stops_at_scope_boundary(self):
+        """ent=5.0 exceeds the resolved order ceiling (3.50) at Boreoeutheria
+        (4), Eutheria (3), AND Theria (11) (all three resolve to the same
+        superorder->order chain), so the walk pulls up through all three --
+        then stops cleanly at Mammalia (2, rank='class'), a real ranked node
+        with no configured entropy ceiling and NOT itself unranked, exactly
+        the pre-existing scope boundary (tribe/superorder are 'left as-is'
+        per this method's own docstring) -- demonstrating the fix and the
+        scope guard interacting correctly in the same call chain.
+
+        The rescue-cap override below (100) is deliberate and required: this
+        test's whole point is to isolate and demonstrate the BASE look-down
+        mechanism's own behavior (added before the rescue cap existed),
+        independent of the cap feature covered separately by
+        TestApplyEntropyPullupConsecutiveRescueCap. Without overriding the
+        cap, the default of 2 would itself truncate this real 3-consecutive-
+        unranked chain at Theria before reaching Mammalia -- see
+        TestApplyEntropyPullupConsecutiveRescueCap for that (capped) case."""
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax,
+            {
+                "assignment": {
+                    "unranked_threshold_lookdown_enabled": True,
+                    "unranked_threshold_lookdown_max_pullup_rescues": 100,
+                }
+            },
+        )
+        node_support = {t: 1.0 for t in ["1", "2", "11", "3", "4", "5", "6", "7", "8", "9"]}
+        assert clf._max_entropy_order == pytest.approx(3.50)
+        assigned, rank, pulled_up = clf._apply_entropy_pullup(
+            "4", "no rank", ent=5.0, node_support=node_support,
+        )
+        assert assigned == "2"
+        assert rank == "class"
+        assert pulled_up is True
+
+    def test_enabled_but_entropy_below_resolved_ceiling_does_not_pull_up(self):
+        """Confirms the look-down feeds a REAL comparison, not an unconditional
+        pull-up whenever the flag is on."""
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": True}}
+        )
+        node_support = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}
+        assigned, rank, pulled_up = clf._apply_entropy_pullup(
+            "4", "no rank", ent=1.0, node_support=node_support,  # well below 3.50
+        )
+        assert assigned == "4"
+        assert pulled_up is False
+
+
+def _long_unranked_chain_taxonomy():
+    """4 CONSECUTIVE unranked ancestors (U1-U4) above a configured 'order'
+    node, under a real-but-unconfigured 'class' rank, under root -- mirrors
+    the documented plant-lineage shape (Mesangiospermae->eudicots->
+    Gunneridae->Pentapetalae->rosids->fabids, 6 unranked steps with no
+    ranked stop before class) at a smaller scale sufficient to exercise the
+    post-review consecutive-rescue cap. Every one of U1-U4's lookdowns
+    resolves to the SAME 'order' ceiling (the only configured rank anywhere
+    in the chain, directly below U4), so this fixture directly demonstrates
+    the real bug: a long run of unranked ancestors re-using one loose
+    ceiling at every step, rather than growing stricter as pullup climbs."""
+    return _tax(
+        (1, 1, "no rank", "root"),
+        (2, 1, "class",   "RealClass"),
+        (3, 2, "no rank", "U1"),
+        (4, 3, "no rank", "U2"),
+        (5, 4, "no rank", "U3"),
+        (6, 5, "no rank", "U4"),
+        (7, 6, "order",   "RealOrder"),
+    )
+
+
+class TestApplyEntropyPullupConsecutiveRescueCap:
+    """Post-review Cluster 4 refinement (2026-10-05): bounds how many unranked
+    ranks the entropy-pullup walk will resolve a look-down substitute ceiling
+    for, so a long run of unranked ancestors (plant lineages) can't cascade
+    the walk all the way to class the way the original, unbounded Cluster 4
+    mechanism could.
+
+    CORRECTED 2026-10-05 (post independent Opus+Fable adversarial review): the
+    budget is CUMULATIVE per walk, not a true consecutive-run counter (never
+    resets when the walk passes a ranked node) -- "CONSECUTIVE" in this class's
+    original name/docstring was imprecise. Also, contrary to this class's
+    original framing, the real mammal chain (Boreoeutheria->Eutheria->Theria->
+    Mammalia, 3 unranked steps) IS bitten by the default cap of 2 -- see
+    test_default_cap_truncates_real_mammal_chain_at_theria below, which
+    replaces the old (incorrect) "unaffected_by_default_cap" test."""
+
+    _NODE_SUPPORT = {t: 1.0 for t in ["1", "2", "3", "4", "5", "6", "7"]}
+
+    def test_default_max_pullup_rescues_is_two(self):
+        tax = _long_unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+        assert clf._unranked_lookdown_max_pullup_rescues == 2
+
+    def test_negative_cap_clamps_to_zero(self):
+        """2026-10-05 (post review): a negative value previously behaved
+        identically to 0 (silently, undocumented) -- now explicitly clamped,
+        same observable value either way, but no longer relying on an
+        unintended comparison-operator side effect."""
+        tax = _long_unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_max_pullup_rescues": -5}}
+        )
+        assert clf._unranked_lookdown_max_pullup_rescues == 0
+
+    def test_capped_walk_stops_early_on_long_unranked_chain(self):
+        """Starting at U4 (deepest unranked node, nearest RealOrder), each of
+        U4/U3 consumes one rescue (budget=2) resolving RealOrder's 3.50
+        ceiling (5.0 > 3.50, keep climbing). At U2, the budget is exhausted:
+        the look-down is suppressed, U2 is treated exactly as pre-Cluster-4
+        (nothing to check), and the walk stops there -- NOT at RealClass,
+        which is where the original uncapped mechanism would have ended up
+        (see the companion test below)."""
+        tax = _long_unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": True}}
+        )
+        assert clf._unranked_lookdown_max_pullup_rescues == 2
+        assigned, rank, pulled_up = clf._apply_entropy_pullup(
+            "6", "no rank", ent=5.0, node_support=self._NODE_SUPPORT,  # start at U4
+        )
+        assert assigned == "4"  # U2 -- stopped mid-chain, still unranked
+        assert rank == "no rank"
+        assert pulled_up is True  # did move (U4 -> U2), just not all the way up
+
+    def test_uncapped_walk_matches_original_cluster4_behavior(self):
+        """With the rescue budget raised well past the chain's length, the
+        walk behaves exactly like the original (pre-refinement) Cluster 4
+        mechanism: every unranked level gets a look-down rescue, so the walk
+        cascades all the way up to RealClass (a real rank with no configured
+        ceiling, where it stops for the pre-existing, Cluster-4-independent
+        reason -- not because of the cap). This is the behavior the
+        refinement is specifically designed to NOT allow on a long chain."""
+        tax = _long_unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax,
+            {
+                "assignment": {
+                    "unranked_threshold_lookdown_enabled": True,
+                    "unranked_threshold_lookdown_max_pullup_rescues": 100,
+                }
+            },
+        )
+        assigned, rank, pulled_up = clf._apply_entropy_pullup(
+            "6", "no rank", ent=5.0, node_support=self._NODE_SUPPORT,
+        )
+        assert assigned == "2"
+        assert rank == "class"
+        assert pulled_up is True
+
+    def test_default_cap_truncates_real_mammal_chain_at_theria(self):
+        """CORRECTED 2026-10-05 (post independent Opus+Fable adversarial
+        review): this test previously asserted the real mammal chain was
+        unaffected by the default cap=2 -- that was wrong. In the production
+        NCBI taxdump, Boreoeutheria -> Eutheria -> Theria -> Mammalia is 3
+        consecutive unranked steps, one MORE than the default rescue budget
+        of 2. Starting at Boreoeutheria (4): rescue 1 at Boreoeutheria,
+        rescue 2 at Eutheria (3) -- budget exhausted. At Theria (11), the
+        look-down is suppressed (allow_rescue=False), its entropy threshold
+        resolves to None, and the walk stops AT THERIA -- not at Mammalia
+        (class), which is where the (hypothetical, higher-cap) uncapped
+        mechanism would reach. This is the TRUE behavior of the shipped
+        default, confirmed via real-taxdump read-level re-derivation showing
+        96.7% of Yukon's reads whose call changed under this refinement are
+        exactly this Mammalia->Theria truncation on real mammal taxa."""
+        tax = _unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_enabled": True}}
+        )
+        assert clf._unranked_lookdown_max_pullup_rescues == 2
+        node_support = {t: 1.0 for t in ["1", "2", "11", "3", "4", "5", "6", "7", "8", "9"]}
+        assigned, rank, pulled_up = clf._apply_entropy_pullup(
+            "4", "no rank", ent=5.0, node_support=node_support,
+        )
+        assert assigned == "11"  # Theria -- truncated, did NOT reach Mammalia/class
+        assert rank == "no rank"
+        assert pulled_up is True  # did move (Boreoeutheria -> Theria), just not all the way
+
+    def test_cap_has_no_effect_when_lookdown_disabled(self):
+        """Exact no-op check: with unranked_threshold_lookdown_enabled=False
+        (the shipped default), the cap value is irrelevant -- pullup must
+        stay stuck at the first unranked node exactly as it always has,
+        regardless of what the cap is set to."""
+        tax = _long_unranked_chain_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"assignment": {"unranked_threshold_lookdown_max_pullup_rescues": 100}},
+        )
+        assigned, rank, pulled_up = clf._apply_entropy_pullup(
+            "6", "no rank", ent=5.0, node_support=self._NODE_SUPPORT,
+        )
+        assert assigned == "6"
+        assert pulled_up is False
+
+
+# ---------------------------------------------------------------------------
 # _detect_chimeric_segments edge cases (lines 904, 936, 943)
 # ---------------------------------------------------------------------------
 
@@ -6108,6 +8011,58 @@ def test_em_coherence_lift_normal_lift():
     assert r_out.assigned_taxid == "5"  # Mammalia
 
 
+def test_em_coherence_lift_dom_lift_txid_tie_break_order_independent():
+    """dom_lift_txid (the "dominant" taxon whose ancestor set decides where every
+    OTHER outlier read on the sample gets lifted to) previously broke an exact
+    direct-support tie on dict insertion order -- whichever dominant clade's
+    reads happened to be processed first. A real, sample-wide consequence: with
+    the old code, processing dolphin-group reads before bison-group reads (same
+    tied support) sends the SAME outlier read (taxid 7, Bovidae) to a completely
+    different, much broader LCA (Mammalia) -- and even off the tree entirely as
+    unclassified (lca_too_broad) once lca_lift's rank falls outside
+    _em_coherence_max_lca_level. Now must be identical regardless of read order."""
+    from fillet.io import Hit
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+
+    def _make_groups(order):
+        bison = [
+            (f"bison{i}", [Hit(read_id=f"bison{i}", subject_id="ref9", taxid="9",
+                                bitscore=200.0, evalue=1e-20, pident=95.0, aln_len=50)])
+            for i in range(10)
+        ]
+        dolphin = [
+            (f"dolphin{i}", [Hit(read_id=f"dolphin{i}", subject_id="ref13", taxid="13",
+                                  bitscore=200.0, evalue=1e-20, pident=95.0, aln_len=50)])
+            for i in range(10)
+        ]
+        outlier = [("r_anc", [Hit(read_id="r_anc", subject_id="ref7", taxid="7",
+                                   bitscore=100.0, evalue=1e-20, pident=95.0, aln_len=50)])]
+        parts = {"bison": bison, "dolphin": dolphin, "outlier": outlier}
+        groups = []
+        for key in order:
+            groups.extend(parts[key])
+        return groups
+
+    clf1 = SmartLCAClassifier(tax, {})
+    clf1._em_coherence_lift_fraction = 0.5
+    result1 = clf1.classify_groups_with_em(_make_groups(["bison", "dolphin", "outlier"]), "s1", em_iterations=1)
+    r_anc1 = next(r for r in result1 if r.read_id == "r_anc")
+
+    clf2 = SmartLCAClassifier(tax, {})
+    clf2._em_coherence_lift_fraction = 0.5
+    result2 = clf2.classify_groups_with_em(_make_groups(["dolphin", "bison", "outlier"]), "s1", em_iterations=1)
+    r_anc2 = next(r for r in result2 if r.read_id == "r_anc")
+
+    assert r_anc1.assigned_taxid == r_anc2.assigned_taxid, (
+        f"outlier's lift target must not depend on tied-dominant-clade read order: "
+        f"got {r_anc1.assigned_taxid!r} vs {r_anc2.assigned_taxid!r}"
+    )
+    # Sanity: taxid 7 (Bovidae) is an ancestor of taxid 9 (Bison) -- must resolve
+    # to the SAME-clade outcome (stays at/near 7), not the cross-order Mammalia
+    # demotion the old code could produce depending on iteration order.
+    assert r_anc1.assigned_taxid == "7"
+
+
 def test_em_coherence_lift_unnamed_lca_walk_self_loop():
     """Lines 1280, 1286-1287: two-unnamed-level chain → walk iterates twice, breaks at root cycle."""
     from fillet.io import Hit
@@ -6237,18 +8192,23 @@ def test_stack_excluded_stats_partial_stack():
     assert rl == 1000
 
 
-def test_stack_excluded_stats_spanning_read_covers_stacked_and_clean_bin():
+def test_stack_excluded_stats_spanning_read_follows_its_start_bin_not_full_span():
     from fillet.relic_lca import _stack_excluded_stats
-    # 5 reads at [0, 49] + 1 read at [0, 99] (spans bins 0 and 1) on 1000bp.
-    # bins: {0: 6, 1: 1}; mean=7/20=0.35; rel_threshold=1.75.
-    # Bin 0: 6 > 1.75 AND ≥3 → stacked.  Bin 1: 1 < 1.75 → clean.
-    # Spanning read covers {0, 1}; {0, 1} - {0} = {1} → non-empty → counts as non-stack.
+    # 5 reads at [0, 49] + 1 read at [0, 99] (starts in bin 0, spans into bin 1) on 1000bp.
+    # Binning is start-position-only (2026-09-24: matches _interval_stats()'s bins_50
+    # convention and organelle_locus._occupied_bins() exactly) -- the spanning read is
+    # attributed entirely to bin 0, not split across bins 0 and 1, so it shares bin 0's
+    # stacked status with the other 5 reads regardless of how far its own interval extends.
+    # bins: {0: 6} (no read STARTS in bin 1); mean=6/20=0.3; rel_threshold=1.5.
+    # Bin 0: 6 > 1.5 AND ≥3 → stacked. All 6 reads (including the spanning one) start in
+    # bin 0 → all stacked → 0 non-stack reads, 0 breadth.
     intervals = {"REF1": [
         (0, 49, 1000), (0, 49, 1000), (0, 49, 1000), (0, 49, 1000), (0, 49, 1000),
         (0, 99, 1000),
     ]}
     ns, br, rl = _stack_excluded_stats(intervals, depth_multiplier=5.0)
-    assert ns == 1
+    assert ns == 0
+    assert br == 0.0
     assert rl == 1000
 
 
@@ -6582,12 +8542,36 @@ def test_windows_promote_enabled_by_default():
     needed here -- this is the classifier's own default behavior, mirroring
     test_entropy_pullup_enabled_by_default's pattern for its own default-True key."""
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
-    # Stacking reads — NOT promoted when threshold is at default 0.0
+    # Stacking reads (mean_wins=1.0 < 1.2) — promoted at the new default threshold.
     bison_reads = [_ra_stacking(f"b{i}", "9", "Bison bison", sstart=0) for i in range(10)]
     cfg = {"summary": {"min_direct_reads_for_output": 1, "min_cumulative_reads_for_confident_call": 1}}
     rows = summarize_assignments(tax, bison_reads, config=cfg)
     taxids_out = {r.taxid for r in rows if r.sample_id == "s1"}
-    assert "9" in taxids_out, "Without windows_rank_promote_threshold, stacking taxa must NOT be removed"
+    assert "9" not in taxids_out, (
+        "With the new default windows_rank_promote_threshold=1.2 and no config override, "
+        "stacking Bison bison (mean_wins=1.0) should be promoted and removed by cascade"
+    )
+
+
+def test_windows_promote_can_be_disabled_via_explicit_zero():
+    """Passing windows_rank_promote_threshold=0.0 explicitly (the CLI/config
+    equivalent of `--windows-rank-promote-threshold 0`) fully restores the old
+    disabled behavior even though the library default is now 1.2."""
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    bison_reads = [_ra_stacking(f"b{i}", "9", "Bison bison", sstart=0) for i in range(10)]
+    cfg = {
+        "summary": {
+            "min_direct_reads_for_output": 1,
+            "min_cumulative_reads_for_confident_call": 1,
+            "windows_rank_promote_threshold": 0.0,
+        }
+    }
+    rows = summarize_assignments(tax, bison_reads, config=cfg)
+    taxids_out = {r.taxid for r in rows if r.sample_id == "s1"}
+    assert "9" in taxids_out, (
+        "With windows_rank_promote_threshold explicitly set to 0.0, stacking taxa "
+        "must NOT be removed, restoring the pre-1.2-default behavior"
+    )
 
 
 def test_windows_promote_flag_in_output():
@@ -7162,6 +9146,77 @@ class TestSizeScaledBarcodeWeight:
         assert w == pytest.approx(0.5)
 
 
+class TestBarcodeWeightUniformVsMixedCorroboration:
+    """Cluster 2f: corrects a false code-comment claim ("a read with only
+    barcode hits still gets classified but at a higher rank"). _base_score's
+    bits_factor divides by max_bits (the RAW, unweighted max bitscore among a
+    read's candidates), so a barcode_weight shared UNIFORMLY across every
+    candidate hit is a pure multiplicative constant that cancels exactly out
+    of _score_hits' normalised support ratios -- an exact algebraic no-op, not
+    even a rank shift. The downweight only has a real effect when a read's
+    hits have MIXED corroboration status (most real reads)."""
+
+    def test_uniform_barcode_weight_across_all_hits_is_an_exact_no_op(self):
+        from fillet.io import Hit
+        tax = _make_cervid_vs_bovid_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+
+        def _hits(weight):
+            return [
+                Hit(read_id="r1", subject_id="s1", taxid="302", bitscore=100.0,
+                    evalue=1e-5, pident=98.0, aln_len=80, barcode_weight=weight),
+                Hit(read_id="r1", subject_id="s2", taxid="402", bitscore=80.0,
+                    evalue=1e-5, pident=98.0, aln_len=80, barcode_weight=weight),
+            ]
+
+        scores_no_weight, anc_map = clf._score_hits(_hits(1.0))
+        scores_uniform_bc, _ = clf._score_hits(_hits(0.05))  # floor weight, applied to BOTH hits
+        node_no_weight, _ = clf._node_support(_hits(1.0), scores_no_weight, anc_map)
+        node_uniform_bc, _ = clf._node_support(_hits(0.05), scores_uniform_bc, anc_map)
+
+        # The RATIO between the two competing taxa's support (what actually drives
+        # which one wins the LCA descent) must be identical regardless of the shared
+        # barcode weight -- algebraically exact in the idealised model; rel=1e-6 here
+        # only accounts for _base_score's eps=1e-9 numerical-stability floor becoming
+        # relatively more visible once bits_factor itself is scaled down by 0.05.
+        ratio_no_weight = node_no_weight["302"] / node_no_weight["402"]
+        ratio_uniform_bc = node_uniform_bc["302"] / node_uniform_bc["402"]
+        assert ratio_no_weight == pytest.approx(ratio_uniform_bc, rel=1e-6)
+
+    def test_mixed_barcode_weight_shifts_the_outcome(self):
+        """Same two hits, but ONLY the higher-bitscore one is barcode-downweighted --
+        mixed corroboration status changes the relative ratio, unlike the uniform case."""
+        from fillet.io import Hit
+        tax = _make_cervid_vs_bovid_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+
+        hits_unweighted = [
+            Hit(read_id="r1", subject_id="s1", taxid="302", bitscore=100.0,
+                evalue=1e-5, pident=98.0, aln_len=80, barcode_weight=1.0),
+            Hit(read_id="r1", subject_id="s2", taxid="402", bitscore=80.0,
+                evalue=1e-5, pident=98.0, aln_len=80, barcode_weight=1.0),
+        ]
+        hits_mixed = [
+            Hit(read_id="r1", subject_id="s1", taxid="302", bitscore=100.0,
+                evalue=1e-5, pident=98.0, aln_len=80, barcode_weight=0.05),  # barcode hit
+            Hit(read_id="r1", subject_id="s2", taxid="402", bitscore=80.0,
+                evalue=1e-5, pident=98.0, aln_len=80, barcode_weight=1.0),   # not barcode
+        ]
+        scores_u, anc_map_u = clf._score_hits(hits_unweighted)
+        scores_m, anc_map_m = clf._score_hits(hits_mixed)
+        node_u, _ = clf._node_support(hits_unweighted, scores_u, anc_map_u)
+        node_m, _ = clf._node_support(hits_mixed, scores_m, anc_map_m)
+
+        ratio_unweighted = node_u["302"] / node_u["402"]
+        ratio_mixed = node_m["302"] / node_m["402"]
+        assert ratio_mixed != pytest.approx(ratio_unweighted, rel=1e-6), (
+            "mixed corroboration status must actually shift the relative outcome, "
+            "unlike the uniform case above"
+        )
+        # Taxon 302 (the barcode-downweighted one) must lose relative ground.
+        assert ratio_mixed < ratio_unweighted
+
+
 class TestApplyBarcodeWeights:
     def _index(self, entries):
         from fillet.io import BarcodeIndex
@@ -7216,7 +9271,8 @@ class TestApplyBarcodeWeights:
             barcode_index=self._index({"acc_short": ("rbcL", 130)}),
         )
         hit = _make_bc_hit("7", "acc_short")
-        locus_diversity = {("s1", "7"): {"genomic", "matK"}}  # 2 independent types already support taxid 7
+        # 2 independent types, each with >=1 supporting read, already support taxid 7
+        locus_diversity = {("s1", "7"): {"genomic": 1, "matK": 1}}
         clf._apply_barcode_weights([hit], locus_diversity=locus_diversity, sample_id="s1")
         assert hit.barcode_weight == 1.0
         assert hit.locus_type == "rbcL"  # raw locus fact preserved even though penalty is relaxed
@@ -7230,7 +9286,7 @@ class TestApplyBarcodeWeights:
             barcode_index=self._index({"acc_short": ("rbcL", 130)}),
         )
         hit = _make_bc_hit("7", "acc_short")
-        locus_diversity = {("s1", "7"): {"genomic"}}  # only 1 type
+        locus_diversity = {("s1", "7"): {"genomic": 1}}  # only 1 type
         clf._apply_barcode_weights([hit], locus_diversity=locus_diversity, sample_id="s1")
         assert hit.barcode_weight < 1.0
 
@@ -7242,9 +9298,54 @@ class TestApplyBarcodeWeights:
             barcode_index=self._index({"acc_short": ("rbcL", 130)}),
         )
         hit = _make_bc_hit("7", "acc_short")
-        locus_diversity = {("s1", "999"): {"genomic", "matK"}}  # unrelated taxid
+        locus_diversity = {("s1", "999"): {"genomic": 1, "matK": 1}}  # unrelated taxid
         clf._apply_barcode_weights([hit], locus_diversity=locus_diversity, sample_id="s1")
         assert hit.barcode_weight < 1.0
+
+    def test_min_reads_per_type_default_is_byte_identical_no_op(self):
+        """barcode_multi_locus_min_reads_per_type defaults to 1 -- a locus type
+        backed by exactly 1 read must still count toward min_types, same as
+        before this knob existed (a bare Set[str] membership check)."""
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"weights": {"barcode_multi_locus_min_types": 2}},
+            barcode_index=self._index({"acc_short": ("rbcL", 130)}),
+        )
+        assert clf._barcode_multi_locus_min_reads_per_type == 1
+        hit = _make_bc_hit("7", "acc_short")
+        locus_diversity = {("s1", "7"): {"genomic": 1, "matK": 1}}  # 1 read each
+        clf._apply_barcode_weights([hit], locus_diversity=locus_diversity, sample_id="s1")
+        assert hit.barcode_weight == 1.0
+
+    def test_min_reads_per_type_excludes_thinly_supported_type(self):
+        """With barcode_multi_locus_min_reads_per_type=2, a locus type backed by
+        only 1 read no longer counts toward min_types -- only 1 of the 2 types
+        qualifies, so the downweight is NOT relaxed."""
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"weights": {"barcode_multi_locus_min_types": 2,
+                               "barcode_multi_locus_min_reads_per_type": 2}},
+            barcode_index=self._index({"acc_short": ("rbcL", 130)}),
+        )
+        hit = _make_bc_hit("7", "acc_short")
+        # "matK" has only 1 supporting read -- below the new min_reads_per_type=2 floor.
+        locus_diversity = {("s1", "7"): {"genomic": 5, "matK": 1}}
+        clf._apply_barcode_weights([hit], locus_diversity=locus_diversity, sample_id="s1")
+        assert hit.barcode_weight < 1.0
+
+    def test_min_reads_per_type_admits_well_supported_types(self):
+        """With barcode_multi_locus_min_reads_per_type=2, both types clearing the
+        floor still relax the downweight normally."""
+        tax = _make_small_taxonomy()
+        clf = SmartLCAClassifier(
+            tax, {"weights": {"barcode_multi_locus_min_types": 2,
+                               "barcode_multi_locus_min_reads_per_type": 2}},
+            barcode_index=self._index({"acc_short": ("rbcL", 130)}),
+        )
+        hit = _make_bc_hit("7", "acc_short")
+        locus_diversity = {("s1", "7"): {"genomic": 5, "matK": 2}}
+        clf._apply_barcode_weights([hit], locus_diversity=locus_diversity, sample_id="s1")
+        assert hit.barcode_weight == 1.0
 
 
 class TestBarcodeIndexLengthLoad:
@@ -7555,6 +9656,208 @@ def test_short_fragment_only_does_not_downgrade_confidence_tier():
     survival = json.loads(bison_short.length_cutoff_survival)
     assert survival["24"] == 25
     assert survival["50"] == 0
+
+
+# ---------------------------------------------------------------------------
+# confidence_tier: ancestor-only inheritance / coordinate-free capping (Cluster 2d)
+# ---------------------------------------------------------------------------
+
+def test_confidence_tier_ancestor_only_row_inherits_descendant_tier():
+    """An ancestor-only row (direct_hard_reads==0, e.g. a superkingdom node whose
+    only evidence is a rolled-up species-level call below it) must inherit its
+    direct-bearing descendant's confidence_tier and be flagged tier_inherited,
+    not be scored (and capped at MEDIUM) by the ordinary per-row rules."""
+    tax = _make_kingdom_taxonomy()
+    assignments = _make_length_assignments(
+        "100", [100] * 25, sample_id="s1", subject_id="BAC_ACC", sstart_step=400, slen=50_000,
+    )
+    rows = {r.taxid: r for r in summarize_assignments(tax, assignments) if r.sample_id == "s1"}
+
+    species = rows["100"]
+    assert species.direct_hard_reads == 25
+    assert species.confidence_tier == "HIGH"
+
+    for ancestor_taxid in ("2", "1"):  # Bacteria superkingdom, root
+        ancestor = rows[ancestor_taxid]
+        assert ancestor.direct_hard_reads == 0
+        assert ancestor.confidence_tier == "HIGH", (
+            f"ancestor taxid={ancestor_taxid} must inherit its descendant's HIGH tier"
+        )
+        assert "tier_inherited" in ancestor.flags.split(";")
+
+
+def test_confidence_tier_coordinate_free_direct_row_capped_at_medium():
+    """A direct-bearing row with NO alignment coordinate data at all (evidence_reads==0)
+    must never reach HIGH, even with abundant reads -- its stack_concentration==0.0 is a
+    forced zero-denominator default, not a real 'perfectly spread, no stacking'
+    measurement. It is flagged no_coordinate_evidence and capped at MEDIUM (given enough
+    reads), not blocked from output entirely."""
+    from fillet.relic_lca import ReadAssignment
+    tax = _make_kingdom_taxonomy()
+    assignments = [
+        ReadAssignment(
+            f"nc_r{i}", "s1", "100", "FakeBacterium sp.", "species",
+            1.0, 0.0, "assigned", "", 1, 1, "100", "FakeBacterium sp.", 100.0, 99.0, 1.0,
+            read_len=100,
+            # No best_subject_id/best_sstart/best_send -> has_coords is False.
+        )
+        for i in range(15)
+    ]
+    rows = {r.taxid: r for r in summarize_assignments(tax, assignments) if r.sample_id == "s1"}
+    row = rows["100"]
+
+    assert row.direct_hard_reads == 15
+    assert row.evidence_reads == 0
+    assert row.stack_concentration == 0.0
+    assert "no_coordinate_evidence" in row.flags.split(";")
+    assert row.confidence_tier == "MEDIUM", (
+        f"a coordinate-free direct row must cap at MEDIUM regardless of read count, got {row.confidence_tier!r}"
+    )
+
+
+def test_confidence_tier_ancestor_inheritance_skips_a_hard_filtered_gap_taxon():
+    """A real gargammel damage-scenario .fillet (2026-09-24) surfaced this: a
+    hard filter can DELETE an intermediate taxon's row entirely (e.g. a genus
+    with only a handful of stacked direct reads, judged a stacking FP), while
+    its own cumulative-rollup descendants remain alive and well-supported.
+    An ancestor further up the same lineage must still inherit the best tier
+    from a species several ranks below the now-deleted taxon -- searching only
+    the deleted taxon's row (never a real "immediate child" lookup) would find
+    nothing and wrongly fall back to LOW."""
+    from fillet.taxonomy import Taxon
+    taxa = {
+        "1": Taxon("1", "1", "no rank", "root"),
+        "2": Taxon("2", "1", "superkingdom", "AncestorOnlyTarget"),
+        "3": Taxon("3", "2", "family", "WillBeHardFiltered"),
+        "4": Taxon("4", "3", "species", "WellSupportedSpecies"),
+    }
+    tax = Taxonomy(taxa)
+
+    # Taxid 3: 5 reads, all stacked at one locus -> stack_concentration=1.0,
+    # removed entirely by max_stack_concentration_filter below.
+    stacked = _make_length_assignments("3", [100] * 5, sample_id="s1", subject_id="ACC3",
+                                        sstart_step=0, slen=5000)
+    # Taxid 4: 25 reads, well spread -> HIGH tier (matches the existing
+    # well-established HIGH-tier recipe used elsewhere in this file).
+    spread = _make_length_assignments("4", [100] * 25, sample_id="s1", subject_id="ACC4",
+                                       sstart_step=400, slen=50_000)
+
+    cfg = {"summary": {"max_stack_concentration_filter": 0.5, "windows_rank_promote_threshold": 0.0}}
+    rows = {r.taxid: r for r in summarize_assignments(tax, stacked + spread, config=cfg) if r.sample_id == "s1"}
+
+    assert "3" not in rows, "taxid 3 must have actually been hard-filtered away (test setup assumption)"
+    assert rows["4"].confidence_tier == "HIGH", "test setup assumption: taxid 4 must be genuinely HIGH-tier"
+    assert rows["2"].direct_hard_reads == 0
+    assert rows["2"].confidence_tier == "HIGH", (
+        "ancestor-only taxid 2 must inherit HIGH from taxid 4, bypassing the deleted taxid 3 gap"
+    )
+    assert "tier_inherited" in rows["2"].flags.split(";")
+
+
+def test_confidence_tier_ancestor_inheritance_sees_past_a_weak_direct_bearing_intermediate():
+    """A direct-bearing intermediate rank with genuinely thin evidence of its
+    own (LOW tier) must keep that honest self-assessment for ITS OWN display,
+    but its own ancestors must still see past it to a well-supported species
+    several ranks further down -- not be capped at the weak intermediate's
+    own tier."""
+    from fillet.taxonomy import Taxon
+    taxa = {
+        "1": Taxon("1", "1", "no rank", "root"),
+        "2": Taxon("2", "1", "superkingdom", "AncestorOnlyTarget"),
+        "3": Taxon("3", "2", "family", "WeakDirectBearingIntermediate"),
+        "4": Taxon("4", "3", "species", "WellSupportedSpecies"),
+    }
+    tax = Taxonomy(taxa)
+
+    # Taxid 3: exactly 1 direct read of its own -> LOW tier (well below the
+    # reads>=3 floor for MEDIUM), but NOT hard-filtered (no filter enabled).
+    weak = _make_length_assignments("3", [100], sample_id="s1", subject_id="ACC3",
+                                     sstart_step=400, slen=50_000)
+    # Taxid 4: 25 reads, well spread -> HIGH tier.
+    spread = _make_length_assignments("4", [100] * 25, sample_id="s1", subject_id="ACC4",
+                                       sstart_step=400, slen=50_000)
+
+    # min_direct_reads_for_output explicitly disabled (default 5) -- taxid 3's
+    # single direct read must survive as a real direct-bearing row with its own
+    # genuine LOW tier, not be hard-filtered away entirely (that's the OTHER,
+    # separately-tested "gap" scenario above).
+    cfg = {"summary": {"windows_rank_promote_threshold": 0.0, "min_direct_reads_for_output": 1}}
+    rows = {r.taxid: r for r in summarize_assignments(tax, weak + spread, config=cfg) if r.sample_id == "s1"}
+
+    assert rows["3"].direct_hard_reads == 1
+    assert rows["3"].confidence_tier == "LOW", "test setup assumption: taxid 3 must be genuinely LOW-tier"
+    assert "tier_inherited" not in rows["3"].flags.split(";"), (
+        "a direct-bearing row's own tier must never be silently upgraded by a descendant"
+    )
+    assert rows["4"].confidence_tier == "HIGH"
+    assert rows["2"].direct_hard_reads == 0
+    assert rows["2"].confidence_tier == "HIGH", (
+        "ancestor-only taxid 2 must see past taxid 3's own weak LOW tier to taxid 4's HIGH evidence below it"
+    )
+
+
+def test_confidence_tier_windows_capped_row_keeps_own_tier_not_inherited():
+    """Round-2 fix (2026-09-24): windows_rank_promote (shipped default threshold=1.2)
+    zeros direct_hard_reads on a row that DOES have real evidence_reads/coverage
+    measurements -- it is NOT a true ancestor-only row. Cluster 2d's original
+    ancestor-only inheritance test was `direct_hard_reads == 0` alone, which
+    wrongly swept windows_capped rows into the inheritance pass and laundered a
+    row the pipeline's own SES/stacking detector just flagged
+    (stacked_locus_warning/high_ses_warning/windows_rank_promoted) UP to its best
+    descendant's tier -- confirmed on real data (taxid 337726, Xerinae, in a real
+    gargammel validation file: LOW -> wrongly HIGH pre-fix). A windows_capped row
+    must be scored by the normal direct rules (it has genuine
+    cumulative_hard_reads/stack_concentration/mean_windows_per_ref/flags of its
+    own) and must never pick up the tier_inherited flag."""
+    from fillet.taxonomy import Taxon
+    taxa = {
+        "1":  Taxon("1", "1", "no rank", "root"),
+        "50": Taxon("50", "1", "genus", "StackedGenus"),
+        "100": Taxon("100", "50", "species", "StackedGenus sp."),
+    }
+    tax = Taxonomy(taxa)
+
+    # Genus 50: 25 reads ALL at the same 50bp window -> mean_windows_per_ref ~= 1.0,
+    # well below the shipped windows_rank_promote_threshold=1.2 -> promoted.
+    genus_reads = _make_length_assignments("50", [100] * 25, subject_id="ACC_GENUS",
+                                            sstart_step=0, slen=50_000)
+    # Species 100: 25 reads spread across many distinct windows -> genuinely HIGH.
+    species_reads = _make_length_assignments("100", [100] * 25, subject_id="ACC_SPECIES",
+                                              sstart_step=400, slen=50_000)
+
+    cfg_promote_off = {"summary": {"windows_rank_promote_threshold": 0.0}}
+    cfg_promote_on = {"summary": {"windows_rank_promote_threshold": 1.2}}  # shipped default
+
+    rows_off = {r.taxid: r for r in summarize_assignments(tax, genus_reads + species_reads, config=cfg_promote_off)
+                if r.sample_id == "sample_A"}
+    rows_on = {r.taxid: r for r in summarize_assignments(tax, genus_reads + species_reads, config=cfg_promote_on)
+               if r.sample_id == "sample_A"}
+
+    # Setup assumptions.
+    assert rows_off["50"].windows_capped is False
+    assert rows_off["50"].direct_hard_reads == 25
+    assert rows_on["50"].windows_capped is True
+    assert rows_on["50"].direct_hard_reads == 0
+    assert rows_on["50"].evidence_reads == 25, "windows_rank_promote must NOT zero evidence_reads"
+    assert rows_on["100"].confidence_tier == "HIGH", "species child must be genuinely HIGH (unaffected)"
+
+    # The actual bug: the promoted genus row's confidence_tier must match its own
+    # honest direct-scoring result (same as the promote-OFF baseline), NOT be
+    # laundered up to the species child's HIGH via ancestor-only inheritance.
+    assert rows_on["50"].confidence_tier == rows_off["50"].confidence_tier, (
+        f"windows_capped row's tier must equal its own honest direct-scored tier "
+        f"({rows_off['50'].confidence_tier!r}), not be inherited from a descendant "
+        f"(got {rows_on['50'].confidence_tier!r})"
+    )
+    assert rows_on["50"].confidence_tier != "HIGH", (
+        "a row flagged windows_rank_promoted (a likely stacking/SES false positive) "
+        "must never display as HIGH confidence purely via descendant inheritance"
+    )
+    assert "tier_inherited" not in rows_on["50"].flags.split(";"), (
+        "a windows_capped row must not pick up tier_inherited -- it has its own "
+        "honest direct evidence, it is not a true ancestor-only passthrough"
+    )
+    assert "windows_rank_promoted" in rows_on["50"].flags.split(";")
 
 
 class TestNoCandidateHitsSurfacesBestRawHit:
@@ -8106,11 +10409,22 @@ class TestFamilyDiversityDampeningItem22:
         """The real bug: with dampening OFF (alpha=1.0, default), Bovidae's 3
         genera collectively outscore Cervidae's 1 genus even though
         Megaloceros (Cervidae) has the single best per-hit score. With
-        dampening ON (alpha<1.0), Cervidae must catch up or overtake."""
+        dampening ON (alpha<1.0), Cervidae must catch up or overtake.
+
+        Cross-clade suppression deliberately disabled here (Cluster 2e: ref_taxid
+        tie-break fix) -- this fixture spans two different families on purpose,
+        so a tied best-per-hit score would otherwise make the cross-clade
+        reference-taxid choice (a SEPARATE mechanism, now fixed to be
+        deterministic rather than dict-insertion-order-dependent) confound
+        which family "wins", instead of isolating the family-diversity-dampening
+        mechanism this test actually targets. bs302=120.0 (not tied with the
+        Bovidae hits' 100.0) makes Megaloceros's per-hit score advantage
+        explicit and unambiguous, matching this test's own docstring claim,
+        rather than relying on an unspecified tie-break."""
         from fillet.io import Hit
         tax = _make_cervid_vs_bovid_taxonomy()
         hits = [
-            Hit(read_id="r1", subject_id="s1", taxid="302", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s1", taxid="302", bitscore=120.0, evalue=1e-5, pident=98.0, aln_len=80),
             Hit(read_id="r1", subject_id="s2", taxid="402", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
             Hit(read_id="r1", subject_id="s3", taxid="404", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
             Hit(read_id="r1", subject_id="s4", taxid="406", bitscore=100.0, evalue=1e-5, pident=98.0, aln_len=80),
@@ -8118,6 +10432,8 @@ class TestFamilyDiversityDampeningItem22:
 
         cfg_off = load_config(None)
         clf_off = SmartLCAClassifier(tax, cfg_off)
+        clf_off._cross_clade_graduated = False
+        clf_off._cross_clade_rank_threshold = 99
         scores_off, anc_map_off = clf_off._score_hits(hits)
         node_off, _ = clf_off._node_support(hits, scores_off, anc_map_off)
         # Confirms the bug is real and reproducible under today's shipped default.
@@ -8130,6 +10446,8 @@ class TestFamilyDiversityDampeningItem22:
         cfg_on.setdefault("hit_filters", {})["family_diversity_dampening_alpha"] = 0.25
         cfg_on["hit_filters"]["family_dampening_kingdoms"] = ["animals"]
         clf_on = SmartLCAClassifier(tax, cfg_on)
+        clf_on._cross_clade_graduated = False
+        clf_on._cross_clade_rank_threshold = 99
         assert clf_on._family_diversity_dampening_alpha == pytest.approx(0.25)
         scores_on, anc_map_on = clf_on._score_hits(hits)
         node_on, _ = clf_on._node_support(hits, scores_on, anc_map_on)
@@ -8217,6 +10535,74 @@ def _make_muntiacinae_vs_cervinae_taxonomy():
         "326": Taxon("326", "325", "species", "MuntGenus3 sp."),
     }
     return Taxonomy(taxa)
+
+
+class TestScoreHitsRefTaxidTieBreak:
+    """_score_hits' ref_taxid (the "plurality winner" used to compute every
+    OTHER hit's cross-clade suppression on the same read) previously broke
+    exact base-score ties on dict/list insertion order -- whichever candidate
+    taxid happened to be built first for this read, not a principled choice.
+    Now breaks ties explicitly on (score, taxid)."""
+
+    def test_tied_base_scores_give_order_independent_cross_clade_weighting(self):
+        from fillet.io import Hit
+        tax = _make_cervid_vs_bovid_taxonomy()
+        cfg = load_config(None)
+        clf = SmartLCAClassifier(tax, cfg)
+
+        # "302" (Megaloceros/Cervidae) and "402" (Ovis/Bovidae) tie exactly on
+        # base score (identical bitscore/pident/aln_len, no uniqueness index
+        # loaded) but sit in different families -- whichever one wins as
+        # ref_taxid changes the LCA-based cross-clade penalty applied to "404"
+        # (Capra/Bovidae): same family as 402 -> no penalty; different family
+        # from 302 -> a real order-level penalty.
+        by_taxid = {
+            "302": Hit(read_id="r1", subject_id="s1", taxid="302", bitscore=100.0,
+                       evalue=1e-5, pident=98.0, aln_len=80),
+            "402": Hit(read_id="r1", subject_id="s2", taxid="402", bitscore=100.0,
+                       evalue=1e-5, pident=98.0, aln_len=80),
+            "404": Hit(read_id="r1", subject_id="s3", taxid="404", bitscore=90.0,
+                       evalue=1e-5, pident=95.0, aln_len=80),
+        }
+
+        def _scores_for_order(order):
+            hits = [by_taxid[t] for t in order]
+            scores, _anc_map = clf._score_hits(hits)
+            return dict(zip(order, scores))
+
+        scores_302_first = _scores_for_order(["302", "402", "404"])
+        scores_402_first = _scores_for_order(["402", "302", "404"])
+
+        assert scores_302_first["404"] == pytest.approx(scores_402_first["404"]), (
+            "hit 404's score (driven entirely by which taxid won the 302/402 tie as "
+            "ref_taxid) must not depend on which order the tied hits appear in"
+        )
+
+
+class TestSecondPathInfoTieBreak:
+    """_second_path_info's runner-up sibling (second_path_taxid, a reporting
+    field) previously broke exact support ties on taxonomy.children's
+    insertion order. Now breaks ties explicitly on (support, taxid)."""
+
+    def test_tied_sibling_support_picks_the_higher_taxid(self):
+        from fillet.taxonomy import Taxon, Taxonomy
+        taxa = {
+            "1": Taxon("1", "1", "no rank", "root"),
+            "10": Taxon("10", "1", "genus", "G"),
+            "20": Taxon("20", "10", "species", "A"),
+            "21": Taxon("21", "10", "species", "B"),
+            "22": Taxon("22", "10", "species", "C"),
+        }
+        tax = Taxonomy(taxa)
+        cfg = load_config(None)
+        clf = SmartLCAClassifier(tax, cfg)
+        assert tax.taxa["10"].children == ["20", "21", "22"], (
+            "test setup assumption: '21' would win the old insertion-order tie-break, "
+            "since it's listed before '22'"
+        )
+        # "21" and "22" tie exactly for runner-up behind "20".
+        sec, _sec_post = clf._second_path_info("20", {"20": 10.0, "21": 5.0, "22": 5.0}, total=20.0)
+        assert sec == "22"
 
 
 class TestSubfamilyDiversityDampening:
@@ -8410,3 +10796,1079 @@ class TestSubfamilyDiversityDampening:
         # exactly like the family-only tests already establish -- both tiers
         # combined must not leak or fabricate mass anywhere.
         assert node_sup["1"] == pytest.approx(total)
+
+
+# ---------------------------------------------------------------------------
+# RELIC-LCA holistic-fix Cluster 7, item 1: Component A (within-genus concave
+# evidence aggregation) + Component B (quality-aware isolated-hit-penalty
+# trigger). Design: `/tmp/cluster7_design_fable_2026-10-06.md` sections
+# 1.2/1.3/1.5. Both act on per-hit `base`/the isolated-penalty trigger inside
+# `_score_hits`, strictly upstream of node-level dampening (the mechanism
+# above) -- see that design doc's section 2 for why node-level rewrites hit a
+# structural ceiling that these two components are built to reach past.
+# ---------------------------------------------------------------------------
+
+def _make_genus_concavity_taxonomy():
+    """Muntiacinae-shaped fixture for Component A: one TRUE genus G1 (a single
+    species) vs a sister genus G2, in a sister subfamily of the same family,
+    with 12 named species -- the shape that defeats plain-sum node
+    aggregation (volume beats quality)."""
+    taxa = [
+        ("1", "1", "no rank", "root"),
+        ("33208", "1", "kingdom", "Metazoa"),
+        ("100", "33208", "class", "Mammalia"),
+        ("200", "100", "order", "Artiodactyla"),
+        ("500", "200", "family", "TestFamily"),
+        ("510", "500", "subfamily", "TrueSubfamily"),
+        ("511", "510", "genus", "G1"),
+        ("512", "511", "species", "G1 true species"),
+        ("520", "500", "subfamily", "WrongSubfamily"),
+        ("521", "520", "genus", "G2"),
+    ]
+    siblings = []
+    for i in range(12):
+        sp = f"53{i:02d}"
+        taxa.append((sp, "521", "species", f"G2 sibling species {i}"))
+        siblings.append(sp)
+    return _tax(*taxa), siblings
+
+
+class TestCluster7GenusEvidenceConcavity:
+    """Component A: within-genus concave evidence aggregation."""
+
+    def test_default_alpha_is_1_and_is_an_exact_no_op(self):
+        """Safety anchor, same discipline as the family/subfamily dampening
+        defaults above: alpha=1.0 (shipped default) must be byte-for-byte
+        identical to plain-sum propagation, and the helper must never even be
+        invoked (fast-path flag off)."""
+        from fillet.io import Hit
+        tax, siblings = _make_genus_concavity_taxonomy()
+        cfg = load_config(None)
+        clf = SmartLCAClassifier(tax, cfg)
+        assert clf._genus_evidence_alpha == pytest.approx(1.0)
+        assert clf._genus_evidence_enabled is False
+        assert clf._isolated_penalty_mode == "volume"
+        hits = [
+            Hit(read_id="r1", subject_id="s1", taxid="512", bitscore=400.0, evalue=1e-6, pident=99.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s2", taxid=siblings[0], bitscore=80.0, evalue=1e-6, pident=99.0, aln_len=80),
+            Hit(read_id="r1", subject_id="s3", taxid=siblings[1], bitscore=60.0, evalue=1e-6, pident=99.0, aln_len=80),
+        ]
+        scores, anc_map = clf._score_hits(hits)
+        node_sup, total = clf._node_support(hits, scores, anc_map)
+        score_by_taxid = {}
+        for h, s in zip(hits, scores):
+            score_by_taxid[h.taxid] = score_by_taxid.get(h.taxid, 0.0) + s
+        expected = {}
+        for taxid, s in score_by_taxid.items():
+            for anc in anc_map[taxid]:
+                expected[anc] = expected.get(anc, 0.0) + s
+        assert node_sup == pytest.approx(expected)
+
+    def test_muntiacinae_shaped_fixture_resolves_to_true_subfamily_under_fix(self):
+        """1 true species x 3 accessions under genus G1 vs 12 sibling species x
+        3 accessions each under a sister genus G2, in a sister subfamily.
+        Baseline (alpha=1.0) resolves to G2's (wrong) subfamily; with
+        Component A enabled (alpha=0.25) resolves to G1's (true) subfamily.
+
+        NOTE on magnitudes: the design brief's illustrative "~1.0 vs ~0.85"
+        base-score gap does not, worked out exactly, leave enough margin to
+        flip a 3-accession true species against 36 total competing hits (12
+        species x 3 accessions) at any safe (non-zero) alpha -- a single
+        untouched genus-top competitor at base~0.85 (3 x 0.85 = 2.55 mass) is
+        already close to the true species' 3.0, and Component A never
+        compresses a genus's own best representative (by design -- see
+        RESULT 1's rejection of per-taxid winner-take-all). That is a real,
+        expected property of the mechanism, not a test-construction error --
+        confirmed by direct computation before writing this fixture. This
+        fixture therefore uses a wider (but equally illustrative) quality gap
+        between G1 and G2 to cleanly demonstrate the mechanism, while keeping
+        the exact STRUCTURE the design brief specifies (1 species x 3
+        accessions vs 12 species x 3 accessions each, sister subfamily)."""
+        from fillet.io import Hit
+        tax, siblings = _make_genus_concavity_taxonomy()
+        hits = [
+            Hit(read_id="r1", subject_id=f"true_s{i}", taxid="512",
+                bitscore=400.0, evalue=1e-6, pident=99.0, aln_len=80)
+            for i in range(3)
+        ]
+        # Top-of-G2 species: clearly below G1, but the single member of its
+        # genus that Component A never compresses.
+        hits += [
+            Hit(read_id="r1", subject_id=f"g2top_s{i}", taxid=siblings[0],
+                bitscore=80.0, evalue=1e-6, pident=99.0, aln_len=80)
+            for i in range(3)
+        ]
+        # 11 clearly-inferior siblings, each well outside the 3% tie fraction
+        # of G2's own top (80 -> 60 is a 25% gap).
+        for sp in siblings[1:]:
+            hits += [
+                Hit(read_id="r1", subject_id=f"{sp}_s{i}", taxid=sp,
+                    bitscore=60.0, evalue=1e-6, pident=99.0, aln_len=80)
+                for i in range(3)
+            ]
+
+        cfg_off = load_config(None)
+        clf_off = SmartLCAClassifier(tax, cfg_off)
+        scores_off, anc_off = clf_off._score_hits(hits)
+        node_off, total_off = clf_off._node_support(hits, scores_off, anc_off)
+        assert node_off["520"] > node_off["510"], (
+            "Sanity check failed: the wrong (G2) subfamily should out-sum the "
+            "true (G1) subfamily under plain summation, or this test isn't "
+            "exercising the real bug."
+        )
+
+        cfg_on = load_config(None)
+        cfg_on.setdefault("weights", {})["genus_evidence_alpha"] = 0.25
+        clf_on = SmartLCAClassifier(tax, cfg_on)
+        assert clf_on._genus_evidence_alpha == pytest.approx(0.25)
+        assert clf_on._genus_evidence_enabled is True
+        scores_on, anc_on = clf_on._score_hits(hits)
+        node_on, total_on = clf_on._node_support(hits, scores_on, anc_on)
+        assert node_on["510"] > node_on["520"], (
+            "Component A should flip the comparison to the TRUE (G1) "
+            "subfamily once clearly-inferior G2 siblings are compressed."
+        )
+        # root-mass invariant must hold at both alpha settings.
+        assert node_off["1"] == pytest.approx(total_off)
+        assert node_on["1"] == pytest.approx(total_on)
+        # G1's own species-level mass is completely untouched (sole member of
+        # its genus -- Component A never touches a genus's own top
+        # representative).
+        assert node_on["512"] == pytest.approx(node_off["512"])
+        # G2's top species is untouched too (same reason, one tier down).
+        assert node_on[siblings[0]] == pytest.approx(node_off[siblings[0]])
+        # Every OTHER G2 sibling is strictly compressed relative to baseline.
+        for sp in siblings[1:]:
+            assert node_on[sp] < node_off[sp]
+
+    def test_top_of_read_tie_both_siblings_keep_full_weight(self):
+        """Two sibling species within the same genus with near-identical best
+        hits (within genus_evidence_tie_fraction). The call must stay at
+        genus level under the fix -- BOTH keep weight 1.0, never arbitrarily
+        favouring one tied candidate over the other. This read-scoped tie
+        rule is the single most load-bearing design decision in the doc: an
+        earlier naive version without it manufactured confident wrong-species
+        calls out of genuine top-of-genus ties (the Megaloceros hard-drop
+        failure shape), found via real validate-then-refine on Yukon data.
+
+        NOTE (correction-pass, 2026-10-06): this fixture has only ONE genus
+        on the read, so genus TestPanthera's own best (100) trivially IS the
+        read's global best -- the compound read-competitiveness gate (see
+        `_apply_genus_evidence_concavity`'s docstring) is therefore always
+        satisfied here and this test cannot by itself distinguish the
+        corrected compound (read-scoped) formula from the earlier buggy
+        within-genus-only one; it passes identically either way. The
+        dedicated discriminating test below,
+        `test_read_scoped_tie_distinguishes_globally_competitive_genus_from_noncompetitive_genus`,
+        is the one that actually exercises and fails under the bug."""
+        from fillet.io import Hit
+        tax = _tax(
+            ("1", "1", "no rank", "root"),
+            ("33208", "1", "kingdom", "Metazoa"),
+            ("100", "33208", "class", "Mammalia"),
+            ("200", "100", "order", "Carnivora"),
+            ("600", "200", "family", "TestFelidae"),
+            ("610", "600", "genus", "TestPanthera"),
+            ("611", "610", "species", "TestPanthera speciesA"),
+            ("612", "610", "species", "TestPanthera speciesB"),
+        )
+        hits = [
+            Hit(read_id="r1", subject_id="a1", taxid="611", bitscore=100.0, evalue=1e-6, pident=99.0, aln_len=80),
+            Hit(read_id="r1", subject_id="b1", taxid="612", bitscore=98.0, evalue=1e-6, pident=99.0, aln_len=80),
+        ]
+        cfg_off = load_config(None)
+        clf_off = SmartLCAClassifier(tax, cfg_off)
+        scores_off, anc_off = clf_off._score_hits(hits)
+        node_off, _ = clf_off._node_support(hits, scores_off, anc_off)
+
+        cfg_on = load_config(None)
+        cfg_on.setdefault("weights", {})["genus_evidence_alpha"] = 0.25
+        clf_on = SmartLCAClassifier(tax, cfg_on)
+        assert clf_on._genus_evidence_enabled is True  # guards against a silent no-op/absent feature
+        scores_on, anc_on = clf_on._score_hits(hits)
+        node_on, _ = clf_on._node_support(hits, scores_on, anc_on)
+
+        # 98 is within 3% of 100 (the genus's own best) -- both stay at f=1.0.
+        assert node_on["611"] == pytest.approx(node_off["611"])
+        assert node_on["612"] == pytest.approx(node_off["612"])
+        assert node_on["610"] == pytest.approx(node_off["610"])  # genus node too
+
+    def test_read_scoped_tie_distinguishes_globally_competitive_genus_from_noncompetitive_genus(self):
+        """Regression guard for the compound, READ-scoped tie condition
+        (fable's prototype_mechanisms.py "D" arms -- see that file's ARMS
+        dict, every "D_..." entry sets proto_group_tie_scope="read"; RESULT 4
+        in the design doc calls this read-scoped rule "the rule to ship" and
+        separately describes the simpler within-genus-only variant, "B3"
+        (proto_group_tie_scope="group"), as one that "blunts the fix").
+
+        Two genera, each with an internal near-tie between its own top taxid
+        and a sibling taxid:
+          - GenusY: its own top (y1, base=100) IS the read's global best;
+            y2 (base=99) is near-tied with y1 (within genus_evidence_tie_fraction).
+            Genus Y is competitive with the read's global best (trivially --
+            it IS the read's global best) -- BOTH y1 and y2 must keep weight
+            1.0.
+          - GenusX: its own top (x1, base=50) is near-tied with its sibling
+            x2 (base=49, within the same tie_fraction) -- so x2 passes the
+            WITHIN-GENUS half of the tie test. But genus X's own best (50) is
+            far below (50% gap, well outside the 3% tie_fraction) the read's
+            global best (100, set by genus Y) -- genus X is NOT competitive
+            on this read. x2 must therefore be COMPRESSED to alpha, not kept
+            at full weight.
+
+        This is exactly the distinction the earlier (within-genus-only, "B3"-
+        equivalent) formula got wrong: checking only "is x2 near-tied with
+        x1" (true) while never checking whether genus X itself is
+        competitive with the read's global best, it would incorrectly give
+        x2 weight 1.0. x1 (genus X's own top taxid) is NEVER compressed
+        regardless of genus X's global competitiveness -- only the non-top
+        sibling x2 is subject to the read-competitiveness gate.
+
+        Tests `_apply_genus_evidence_concavity` directly (bypassing
+        `_base_score`/coherence/cross-clade weighting entirely) so the
+        assertions isolate exactly the formula this correction pass fixes,
+        with no confound from downstream scoring machinery."""
+        from fillet.io import Hit
+        tax = _tax(
+            ("1", "1", "no rank", "root"),
+            ("33208", "1", "kingdom", "Metazoa"),
+            ("100", "33208", "class", "Mammalia"),
+            ("200", "100", "order", "Carnivora"),
+            ("900", "200", "family", "TestFamily"),
+            ("910", "900", "genus", "GenusX"),
+            ("911", "910", "species", "GenusX top"),
+            ("912", "910", "species", "GenusX nearTiedSibling"),
+            ("920", "900", "genus", "GenusY"),
+            ("921", "920", "species", "GenusY top"),
+            ("922", "920", "species", "GenusY nearTiedSibling"),
+        )
+        hits = [
+            Hit(read_id="r1", subject_id="x1", taxid="911", bitscore=50.0, evalue=1e-6, pident=99.0, aln_len=80),
+            Hit(read_id="r1", subject_id="x2", taxid="912", bitscore=49.0, evalue=1e-6, pident=99.0, aln_len=80),
+            Hit(read_id="r1", subject_id="y1", taxid="921", bitscore=100.0, evalue=1e-6, pident=99.0, aln_len=80),
+            Hit(read_id="r1", subject_id="y2", taxid="922", bitscore=99.0, evalue=1e-6, pident=99.0, aln_len=80),
+        ]
+        base = [h.bitscore for h in hits]  # use bitscore directly as a stand-in base score
+
+        cfg = load_config(None)
+        cfg.setdefault("weights", {})["genus_evidence_alpha"] = 0.25
+        cfg["weights"]["genus_evidence_tie_fraction"] = 0.03
+        clf = SmartLCAClassifier(tax, cfg)
+        assert clf._genus_evidence_enabled is True  # guards against a silent no-op/absent feature
+
+        # Sanity on the fixture's own numbers before asserting the fix's behaviour:
+        # x2/x1 = 49/50 = 0.98 >= 0.97 (within-genus tie, genus X side) and
+        # y2/y1 = 99/100 = 0.99 >= 0.97 (within-genus tie, genus Y side) -- both
+        # pass the WITHIN-GENUS half of the tie test. x1/read_best = 50/100 = 0.50,
+        # far below 0.97 -- genus X fails the READ-competitiveness half.
+        assert base[1] >= 0.97 * base[0]
+        assert base[3] >= 0.97 * base[2]
+        assert base[0] < 0.97 * base[2]
+
+        out = clf._apply_genus_evidence_concavity(hits, list(base))
+
+        # Genus X's own top taxid (x1) is never compressed.
+        assert out[0] == pytest.approx(base[0])
+        # x2: near-tied within genus X, but genus X is not competitive with the
+        # read's global best -- must be compressed to alpha (0.25).
+        assert out[1] == pytest.approx(base[1] * 0.25), (
+            "x2 should be compressed to alpha under the read-scoped compound "
+            "tie rule -- genus X (its own genus) is not competitive with the "
+            "read's global best, so the within-genus tie with x1 alone is not "
+            "enough to keep full weight. If this fails with out[1] == base[1], "
+            "the formula has regressed to the within-genus-only (buggy) rule."
+        )
+        # Genus Y's own top taxid (y1) is never compressed.
+        assert out[2] == pytest.approx(base[2])
+        # y2: near-tied within genus Y, AND genus Y is itself the read's global
+        # best -- keeps full weight.
+        assert out[3] == pytest.approx(base[3])
+
+    def test_panthera_shaped_fixture_preserves_species_call(self):
+        """A true species with 10 accessions plus 3 clearly-worse congeners in
+        the same genus. The species-level call must be PRESERVED (not
+        regressed) under the fix -- this directly guards against repeating
+        the historical Panthera onca regression (-122 TP_exact, from an
+        earlier, DIFFERENT mechanism that penalised the true species merely
+        for having ANY competitors present, regardless of quality)."""
+        from fillet.io import Hit
+        tax = _tax(
+            ("1", "1", "no rank", "root"),
+            ("33208", "1", "kingdom", "Metazoa"),
+            ("100", "33208", "class", "Mammalia"),
+            ("200", "100", "order", "Carnivora"),
+            ("700", "200", "family", "TestFelidae"),
+            ("710", "700", "genus", "TestPanthera"),
+            ("711", "710", "species", "TestPanthera onca"),
+            ("712", "710", "species", "TestPanthera congener1"),
+            ("713", "710", "species", "TestPanthera congener2"),
+            ("714", "710", "species", "TestPanthera congener3"),
+        )
+        hits = [
+            Hit(read_id="r1", subject_id=f"true_s{i}", taxid="711",
+                bitscore=100.0, evalue=1e-6, pident=99.0, aln_len=80)
+            for i in range(10)
+        ]
+        for sp in ("712", "713", "714"):
+            hits.append(Hit(read_id="r1", subject_id=f"{sp}_s1", taxid=sp,
+                             bitscore=70.0, evalue=1e-6, pident=95.0, aln_len=80))
+
+        cfg_off = load_config(None)
+        clf_off = SmartLCAClassifier(tax, cfg_off)
+        scores_off, anc_off = clf_off._score_hits(hits)
+        node_off, total_off = clf_off._node_support(hits, scores_off, anc_off)
+        assigned_off, post_off, *_ = clf_off._walk_tree(node_off, total_off, diversity_boosts={})
+        assert assigned_off == "711", "Sanity: baseline should already call the species correctly."
+
+        cfg_on = load_config(None)
+        cfg_on.setdefault("weights", {})["genus_evidence_alpha"] = 0.25
+        clf_on = SmartLCAClassifier(tax, cfg_on)
+        assert clf_on._genus_evidence_enabled is True  # guards against a silent no-op/absent feature
+        scores_on, anc_on = clf_on._score_hits(hits)
+        node_on, total_on = clf_on._node_support(hits, scores_on, anc_on)
+        assigned_on, post_on, *_ = clf_on._walk_tree(node_on, total_on, diversity_boosts={})
+        assert assigned_on == "711", (
+            "Component A must not regress a well-referenced true species -- "
+            "the historical Panthera onca regression this design explicitly "
+            "guards against."
+        )
+        # The true species' own mass is completely untouched (it is its
+        # genus's own top representative).
+        assert node_on["711"] == pytest.approx(node_off["711"])
+        # Posterior must not WORSEN under the fix (measured +29..+51 TP_exact
+        # on the real Panthera onca guard in the design doc).
+        assert post_on >= post_off - 1e-9
+
+    def test_invariant_holds_with_component_a_enabled_on_random_hits(self):
+        """node[root] == total, and sum(node[children of X]) == node[X] for
+        every internal node, must hold for a random/synthetic hit set with
+        Component A enabled at a non-default alpha -- required by
+        construction (Component A is purely multiplicative on `base`, applied
+        before any summation), but verified explicitly here rather than only
+        argued."""
+        import random
+        from fillet.io import Hit
+        tax, siblings = _make_genus_concavity_taxonomy()
+        all_taxids = ["512"] + siblings
+        rng = random.Random(20261006)
+        hits = []
+        for i in range(250):
+            taxid = rng.choice(all_taxids)
+            bitscore = rng.uniform(50.0, 400.0)
+            pident = rng.uniform(90.0, 100.0)
+            hits.append(Hit(read_id="r1", subject_id=f"acc{i}", taxid=taxid,
+                             bitscore=bitscore, evalue=1e-6, pident=pident, aln_len=80))
+
+        cfg = load_config(None)
+        cfg.setdefault("weights", {})["genus_evidence_alpha"] = 0.4
+        cfg["weights"]["genus_evidence_tie_fraction"] = 0.03
+        clf = SmartLCAClassifier(tax, cfg)
+        assert clf._genus_evidence_enabled is True
+        scores, anc_map = clf._score_hits(hits)
+        node_sup, total = clf._node_support(hits, scores, anc_map)
+
+        assert node_sup["1"] == pytest.approx(total)
+        for taxid, taxon in tax.taxa.items():
+            if not taxon.children:
+                continue  # leaf -- its own mass doesn't come from children
+            if taxid not in node_sup:
+                continue  # not reached by any hit's lineage
+            children_sum = sum(node_sup.get(c, 0.0) for c in taxon.children)
+            assert node_sup[taxid] == pytest.approx(children_sum), (
+                f"node[{taxid}] ({node_sup[taxid]}) != sum(children) ({children_sum})"
+            )
+
+
+def _make_isolated_penalty_taxonomy():
+    """TrueGenus (1 species, the read's own best hit) vs MajorityGenus (9
+    species, volume-majority but individually weaker) vs LoneWeakGenus (1
+    species, genuinely weak AND isolated) -- all siblings under one family,
+    for Component B's volume-vs-quality isolated-hit-penalty trigger."""
+    taxa = [
+        ("1", "1", "no rank", "root"),
+        ("33208", "1", "kingdom", "Metazoa"),
+        ("100", "33208", "class", "Mammalia"),
+        ("200", "100", "order", "Artiodactyla"),
+        ("800", "200", "family", "TestFamily"),
+        ("810", "800", "genus", "TrueGenus"),
+        ("811", "810", "species", "TrueGenus species"),
+        ("820", "800", "genus", "MajorityGenus"),
+        ("840", "800", "genus", "LoneWeakGenus"),
+        ("841", "840", "species", "LoneWeakGenus species"),
+    ]
+    for i in range(1, 10):
+        taxa.append((f"82{i}", "820", "species", f"MajorityGenus species {i}"))
+    return _tax(*taxa)
+
+
+class TestCluster7IsolatedPenaltyQualityMode:
+    """Component B: quality-aware isolated-hit-penalty trigger."""
+
+    def test_default_mode_is_volume(self):
+        tax = _make_isolated_penalty_taxonomy()
+        cfg = load_config(None)
+        clf = SmartLCAClassifier(tax, cfg)
+        assert clf._isolated_penalty_mode == "volume"
+        assert clf._isolated_penalty_quality_fraction == pytest.approx(0.90)
+
+    def test_quality_mode_protects_reads_own_best_hit_and_still_penalises_lone_weak_hit(self):
+        """The exact case Component B fixes: a read's own BEST hit belongs to
+        a volume-minority genus. Volume mode wrongly penalises it for being
+        outnumbered; quality mode correctly does not, since nothing needs to
+        compete with the read's own best hit -- it IS the best evidence. A
+        separate, genuinely weak lone hit in the SAME read stays penalised
+        under BOTH modes, confirming quality mode isn't simply 'never
+        penalise'."""
+        from fillet.io import Hit
+        tax = _make_isolated_penalty_taxonomy()
+        hits = [
+            Hit(read_id="r1", subject_id="true1", taxid="811", bitscore=100.0, evalue=1e-6, pident=99.0, aln_len=80),
+        ]
+        for i in range(1, 10):
+            hits.append(Hit(read_id="r1", subject_id=f"maj{i}", taxid=f"82{i}",
+                             bitscore=90.0, evalue=1e-6, pident=98.0, aln_len=80))
+        hits.append(Hit(read_id="r1", subject_id="weak1", taxid="841", bitscore=20.0, evalue=1e-3, pident=85.0, aln_len=80))
+        idx_true = next(i for i, h in enumerate(hits) if h.taxid == "811")
+        idx_weak = next(i for i, h in enumerate(hits) if h.taxid == "841")
+
+        cfg_vol = load_config(None)
+        clf_vol = SmartLCAClassifier(tax, cfg_vol)
+        scores_vol, _ = clf_vol._score_hits(hits)
+
+        cfg_q = load_config(None)
+        cfg_q.setdefault("weights", {})["isolated_penalty_mode"] = "quality"
+        clf_q = SmartLCAClassifier(tax, cfg_q)
+        assert clf_q._isolated_penalty_mode == "quality"
+        scores_q, _ = clf_q._score_hits(hits)
+
+        # The read's own best hit: quality mode must score it strictly higher
+        # than volume mode (volume mode wrongly applies the isolated-hit
+        # penalty for low parent mass share; quality mode does not, since the
+        # hit IS the read's own best evidence). Exact x(1/0.55) relationship
+        # (penalty_factor default 0.55 = max(0.05, 1 - 0.45)), since coherence
+        # and cross-clade weighting are identical between the two runs (mode
+        # only affects which hits the penalty multiplier applies to).
+        assert scores_q[idx_true] == pytest.approx(scores_vol[idx_true] / 0.55, rel=1e-6), (
+            "Quality mode should remove the wrongful isolated-hit penalty on "
+            "the read's own best hit; volume mode incorrectly applies it."
+        )
+
+        # The lone, genuinely weak hit (nothing competitive under its parent)
+        # must still be penalised in quality mode -- compare against a true
+        # unpenalised reference (isolated_hit_penalty=0) to prove the penalty
+        # actually fired, rather than merely asserting vol == quality (which
+        # could be coincidentally true if neither fired).
+        cfg_nopenalty = load_config(None)
+        cfg_nopenalty.setdefault("weights", {})["isolated_hit_penalty"] = 0.0
+        clf_nopenalty = SmartLCAClassifier(tax, cfg_nopenalty)
+        scores_nopenalty, _ = clf_nopenalty._score_hits(hits)
+        assert scores_q[idx_weak] == pytest.approx(scores_nopenalty[idx_weak] * 0.55, rel=1e-6), (
+            "The lone, genuinely weak hit must still be penalised in quality mode."
+        )
+        # And it is penalised THE SAME in both modes (volume mode already
+        # correctly penalises it too -- quality mode changes WHICH hits are
+        # isolated, not whether genuinely isolated hits stop being isolated).
+        assert scores_q[idx_weak] == pytest.approx(scores_vol[idx_weak], rel=1e-6)
+
+    def test_quality_mode_has_no_effect_outside_genus_evidence_kingdoms(self):
+        """Real validation finding (Yukon, 2026-10-06): isolated_penalty_mode=
+        "quality" had no kingdom gate, so it was silently changing bacterial
+        classifications even though genus_evidence_kingdoms=["animals"] was
+        meant to scope the WHOLE Cluster 7 fix to the animal-kingdom target
+        population. Same taxonomy shape as
+        test_quality_mode_protects_reads_own_best_hit..., but rooted under
+        Bacteria (taxid "2") instead of Metazoa -- quality mode must now be a
+        COMPLETE no-op (identical scores to volume mode on every hit),
+        proving the kingdom gate, not just "quality mode sometimes helps",
+        is what's under test."""
+        from fillet.io import Hit
+        tax = _tax(
+            ("1", "1", "no rank", "root"),
+            ("2", "1", "kingdom", "Bacteria"),
+            ("100", "2", "class", "TestBacClass"),
+            ("200", "100", "order", "TestBacOrder"),
+            ("800", "200", "family", "TestBacFamily"),
+            ("810", "800", "genus", "TrueGenus"),
+            ("811", "810", "species", "TrueGenus species"),
+            ("820", "800", "genus", "MajorityGenus"),
+            ("840", "800", "genus", "LoneWeakGenus"),
+            ("841", "840", "species", "LoneWeakGenus species"),
+            *[(f"82{i}", "820", "species", f"MajorityGenus species {i}") for i in range(1, 10)],
+        )
+        hits = [
+            Hit(read_id="r1", subject_id="true1", taxid="811", bitscore=100.0, evalue=1e-6, pident=99.0, aln_len=80),
+        ]
+        for i in range(1, 10):
+            hits.append(Hit(read_id="r1", subject_id=f"maj{i}", taxid=f"82{i}",
+                             bitscore=90.0, evalue=1e-6, pident=98.0, aln_len=80))
+        hits.append(Hit(read_id="r1", subject_id="weak1", taxid="841", bitscore=20.0, evalue=1e-3, pident=85.0, aln_len=80))
+
+        cfg_vol = load_config(None)
+        clf_vol = SmartLCAClassifier(tax, cfg_vol)
+        scores_vol, _ = clf_vol._score_hits(hits)
+
+        cfg_q = load_config(None)
+        cfg_q.setdefault("weights", {})["isolated_penalty_mode"] = "quality"
+        clf_q = SmartLCAClassifier(tax, cfg_q)
+        assert clf_q._isolated_penalty_mode == "quality"
+        scores_q, _ = clf_q._score_hits(hits)
+
+        for i in range(len(hits)):
+            assert scores_q[i] == pytest.approx(scores_vol[i], rel=1e-9), (
+                "isolated_penalty_mode='quality' must be a no-op for bacterial "
+                "(out-of-scope) taxa -- it should fall back to volume-mode "
+                "behaviour exactly like Component A does for out-of-scope kingdoms."
+            )
+
+        # Sanity: if "bacteria" is explicitly added to scope, quality mode DOES
+        # change the true-hit's score (same relationship as the in-scope test
+        # above) -- proving the kingdom gate, not something else, is what
+        # suppressed the effect above.
+        cfg_scoped = load_config(None)
+        cfg_scoped.setdefault("weights", {})["isolated_penalty_mode"] = "quality"
+        cfg_scoped["weights"]["genus_evidence_kingdoms"] = ["animals", "bacteria"]
+        clf_scoped = SmartLCAClassifier(tax, cfg_scoped)
+        scores_scoped, _ = clf_scoped._score_hits(hits)
+        idx_true = next(i for i, h in enumerate(hits) if h.taxid == "811")
+        assert scores_scoped[idx_true] == pytest.approx(scores_vol[idx_true] / 0.55, rel=1e-6)
+
+    def test_out_of_kingdom_ringer_hit_cannot_inflate_isolation_threshold(self):
+        """Real validation finding (Yukon_garg_varlen/Ontario, 2026-10-07):
+        read_best_base (the denominator of isolated_quality_threshold) was
+        computed over EVERY taxid on the read regardless of kingdom scope.
+        An out-of-kingdom "ringer" hit with a high bitscore could inflate
+        read_best_base enough that an in-scope taxid's own competitive parent
+        mass (node_best_base) no longer cleared the threshold, wrongly
+        flagging the read's own best (in-kingdom) hit as "isolated" and
+        penalising it -- even though, among its REAL (in-kingdom) peers, it
+        was never isolated at all. Same shape as
+        test_quality_mode_protects_reads_own_best_hit_and_still_penalises_lone_weak_hit,
+        with one added out-of-kingdom (bacterial) ringer hit scoring higher
+        than everything else on the read."""
+        from fillet.io import Hit
+        tax = _tax(
+            ("1", "1", "no rank", "root"),
+            ("33208", "1", "kingdom", "Metazoa"),
+            ("100", "33208", "class", "Mammalia"),
+            ("200", "100", "order", "Artiodactyla"),
+            ("800", "200", "family", "TestFamily"),
+            ("810", "800", "genus", "TrueGenus"),
+            ("811", "810", "species", "TrueGenus species"),
+            ("820", "800", "genus", "MajorityGenus"),
+            ("840", "800", "genus", "LoneWeakGenus"),
+            ("841", "840", "species", "LoneWeakGenus species"),
+            *[(f"82{i}", "820", "species", f"MajorityGenus species {i}") for i in range(1, 10)],
+            ("2", "1", "kingdom", "Bacteria"),
+            ("950", "2", "class", "RingerBacClass"),
+            ("960", "950", "order", "RingerBacOrder"),
+            ("970", "960", "family", "RingerBacFamily"),
+            ("980", "970", "genus", "RingerBacGenus"),
+            ("990", "980", "species", "RingerBac species"),
+        )
+        hits = [
+            Hit(read_id="r1", subject_id="true1", taxid="811", bitscore=100.0, evalue=1e-6, pident=99.0, aln_len=80),
+        ]
+        for i in range(1, 10):
+            hits.append(Hit(read_id="r1", subject_id=f"maj{i}", taxid=f"82{i}",
+                             bitscore=90.0, evalue=1e-6, pident=98.0, aln_len=80))
+        hits.append(Hit(read_id="r1", subject_id="weak1", taxid="841", bitscore=20.0, evalue=1e-3, pident=85.0, aln_len=80))
+        hits.append(Hit(read_id="r1", subject_id="ringer1", taxid="990", bitscore=500.0, evalue=1e-6, pident=99.0, aln_len=80))
+        idx_true = next(i for i, h in enumerate(hits) if h.taxid == "811")
+
+        cfg_vol = load_config(None)
+        clf_vol = SmartLCAClassifier(tax, cfg_vol)
+        scores_vol, _ = clf_vol._score_hits(hits)
+
+        cfg_q = load_config(None)
+        cfg_q.setdefault("weights", {})["isolated_penalty_mode"] = "quality"
+        clf_q = SmartLCAClassifier(tax, cfg_q)
+        scores_q, _ = clf_q._score_hits(hits)
+
+        # Comparing scores_q to scores_vol WITHIN the same (ringer-present) hit
+        # list cancels out the shared bits_factor rescaling the ringer's high
+        # bitscore introduces via max_bits -- isolating the one thing that
+        # should actually differ between modes: whether the isolated-hit
+        # penalty fires on the read's own best (in-kingdom) hit.
+        assert scores_q[idx_true] == pytest.approx(scores_vol[idx_true] / 0.55, rel=1e-6), (
+            "An out-of-kingdom ringer hit must not inflate read_best_base enough "
+            "to wrongly flag the read's own best in-kingdom hit as isolated "
+            "(read_best_base must be scoped to in-kingdom taxids only)."
+        )
+
+
+class TestCluster7GenusEvidenceKingdomScope:
+    """Kingdom scoping: genus_evidence_kingdoms defaults to ["animals"]."""
+
+    def test_plant_kingdom_genus_untouched_with_default_animal_only_scope(self):
+        from fillet.io import Hit
+        tax = _tax(
+            ("1", "1", "no rank", "root"),
+            ("33090", "1", "kingdom", "Viridiplantae"),
+            ("900", "33090", "order", "TestPlantOrder"),
+            ("910", "900", "family", "TestPlantFamily"),
+            ("920", "910", "genus", "TestPlantGenus"),
+            ("921", "920", "species", "TestPlantGenus top species"),
+            ("922", "920", "species", "TestPlantGenus sibling 1"),
+            ("923", "920", "species", "TestPlantGenus sibling 2"),
+            ("924", "920", "species", "TestPlantGenus sibling 3"),
+            ("925", "920", "species", "TestPlantGenus sibling 4"),
+            ("926", "920", "species", "TestPlantGenus sibling 5"),
+        )
+        siblings = ("922", "923", "924", "925", "926")
+        hits = [Hit(read_id="r1", subject_id="top1", taxid="921", bitscore=100.0, evalue=1e-6, pident=99.0, aln_len=80)]
+        for sp in siblings:
+            hits.append(Hit(read_id="r1", subject_id=f"{sp}_s1", taxid=sp, bitscore=50.0, evalue=1e-6, pident=99.0, aln_len=80))
+
+        cfg_off = load_config(None)
+        clf_off = SmartLCAClassifier(tax, cfg_off)
+        scores_off, anc_off = clf_off._score_hits(hits)
+        node_off, _ = clf_off._node_support(hits, scores_off, anc_off)
+
+        cfg_on = load_config(None)
+        cfg_on.setdefault("weights", {})["genus_evidence_alpha"] = 0.25
+        clf_on = SmartLCAClassifier(tax, cfg_on)
+        assert clf_on._genus_evidence_kingdoms == frozenset({"animals"})
+        scores_on, anc_on = clf_on._score_hits(hits)
+        node_on, _ = clf_on._node_support(hits, scores_on, anc_on)
+
+        # Entirely untouched -- plants are not in the default kingdom scope.
+        for taxid in ("920", "921", *siblings):
+            assert node_on[taxid] == pytest.approx(node_off[taxid])
+
+        # Sanity: if "plants" is explicitly added to scope, the SAME fixture
+        # DOES get compressed -- proving the kingdom gate (not some other
+        # factor) is what protected the plant genus above.
+        cfg_scoped = load_config(None)
+        cfg_scoped.setdefault("weights", {})["genus_evidence_alpha"] = 0.25
+        cfg_scoped["weights"]["genus_evidence_kingdoms"] = ["animals", "plants"]
+        clf_scoped = SmartLCAClassifier(tax, cfg_scoped)
+        scores_scoped, anc_scoped = clf_scoped._score_hits(hits)
+        node_scoped, _ = clf_scoped._node_support(hits, scores_scoped, anc_scoped)
+        for sp in siblings:
+            assert node_scoped[sp] < node_off[sp]
+
+    def test_out_of_kingdom_ringer_hit_cannot_change_in_kingdom_compression(self):
+        """Real validation finding (Yukon_garg_varlen, 2026-10-07): Q_read (the
+        read's global-best quality used by Component A's compound tie gate)
+        was computed over EVERY taxid on the read regardless of kingdom scope.
+        An out-of-kingdom "ringer" hit -- a spurious plant/bacterial alignment
+        on an otherwise clean animal read, common in short aDNA reads -- could
+        therefore inflate Q_read enough that an in-scope genus's own top no
+        longer looked "competitive with the read's global best", causing a
+        near-tied in-kingdom sibling to be wrongly compressed. That
+        compression then shrank `total` in `_score_hits`, which mechanically
+        inflated the out-of-kingdom ringer's own `support_norm` even though
+        its own `base` was never touched -- the exact mechanism behind a real
+        Urocitellus parryii (ground squirrel) read being pushed from a
+        correct "Eukaryota" call to a wrong, specific "Pentapetalae" (plant)
+        call during Cluster 7 validation.
+
+        Fixture: one animal genus G with its own top species (T_top) and one
+        near-tied sibling species (T_sib, 98% of T_top's quality -- within
+        the default 3% tie_fraction of T_top ALONE). A single out-of-kingdom
+        plant ringer hit scores even higher than T_top. T_sib's compression
+        state must be identical with and without the ringer present -- an
+        out-of-kingdom hit must never be able to change an in-kingdom
+        sibling's own tie-exemption decision.
+        """
+        from fillet.io import Hit
+        tax = _tax(
+            ("1", "1", "no rank", "root"),
+            ("33208", "1", "kingdom", "Metazoa"),
+            ("100", "33208", "class", "TestClass"),
+            ("200", "100", "order", "TestOrder"),
+            ("500", "200", "family", "TestFamily"),
+            ("600", "500", "genus", "G"),
+            ("610", "600", "species", "G top species"),
+            ("620", "600", "species", "G near-tied sibling"),
+            ("33090", "1", "kingdom", "Viridiplantae"),
+            ("900", "33090", "order", "RingerOrder"),
+            ("910", "900", "family", "RingerFamily"),
+            ("920", "910", "genus", "RingerGenus"),
+            ("930", "920", "species", "Ringer species"),
+        )
+
+        def make_hits(include_ringer):
+            hs = [
+                Hit(read_id="r1", subject_id="top1", taxid="610", bitscore=1000.0, evalue=1e-6, pident=99.0, aln_len=80),
+                Hit(read_id="r1", subject_id="sib1", taxid="620", bitscore=980.0, evalue=1e-6, pident=99.0, aln_len=80),
+            ]
+            if include_ringer:
+                hs.append(Hit(read_id="r1", subject_id="ringer1", taxid="930", bitscore=1100.0, evalue=1e-6, pident=99.0, aln_len=80))
+            return hs
+
+        cfg = load_config(None)
+        cfg.setdefault("weights", {})["genus_evidence_alpha"] = 0.25
+        clf = SmartLCAClassifier(tax, cfg)
+        assert clf._genus_evidence_kingdoms == frozenset({"animals"})
+
+        hits_with = make_hits(True)
+        scores_with, _ = clf._score_hits(hits_with)
+        idx_top_with = next(i for i, h in enumerate(hits_with) if h.taxid == "610")
+        idx_sib_with = next(i for i, h in enumerate(hits_with) if h.taxid == "620")
+        ratio_with = scores_with[idx_sib_with] / scores_with[idx_top_with]
+
+        hits_without = make_hits(False)
+        scores_without, _ = clf._score_hits(hits_without)
+        idx_top_without = next(i for i, h in enumerate(hits_without) if h.taxid == "610")
+        idx_sib_without = next(i for i, h in enumerate(hits_without) if h.taxid == "620")
+        ratio_without = scores_without[idx_sib_without] / scores_without[idx_top_without]
+
+        # Both ratios must reflect the UNCOMPRESSED 980/1000 = 0.98 relationship
+        # (near-tied sibling stays exempt), not the compressed
+        # 980/1000 * 0.25 = 0.245 relationship -- and must be identical whether
+        # or not the out-of-kingdom ringer is present on the read.
+        assert ratio_with == pytest.approx(0.98, rel=1e-6), (
+            "An out-of-kingdom ringer hit must not cause an in-kingdom near-tied "
+            "sibling to be wrongly compressed (Q_read must be scoped to in-kingdom "
+            "genera only)."
+        )
+        assert ratio_with == pytest.approx(ratio_without, rel=1e-6), (
+            "T_sib's compression state must be identical with and without the "
+            "out-of-kingdom ringer hit present."
+        )
+
+        # And the ringer's own node support must not be inflated by compression
+        # it triggered elsewhere -- total must equal the FULL (uncompressed) sum,
+        # not a total shrunk by a wrongly-compressed in-kingdom sibling.
+        node_with, total_with = clf._node_support(hits_with, scores_with, clf._score_hits(hits_with)[1])
+        expected_total = scores_with[idx_top_with] + scores_with[idx_sib_with] + scores_with[
+            next(i for i, h in enumerate(hits_with) if h.taxid == "930")
+        ]
+        assert total_with == pytest.approx(expected_total, rel=1e-6)
+
+    def test_cross_kingdom_guard_suppresses_compression_when_real_competitor_present(self):
+        """Real validation finding (Yukon_garg_varlen, 2026-10-07): Q_read-scoping alone did
+        NOT fix every cross-kingdom miscall, because some short/low-complexity reads have MANY
+        near-identical-quality hits spanning several kingdoms at once (a conserved motif, not
+        a single dominant "ringer") -- the in-kingdom-only competitive field can be just as
+        crowded as the unscoped one, so Q_read scoping alone doesn't change the tie-rule's
+        outcome. `genus_evidence_cross_kingdom_guard_fraction` addresses this directly: if a
+        real out-of-kingdom competitor exists for a genus on this read, that genus's siblings
+        are left fully unexempted, regardless of what the (purely in-kingdom) tie-rule decides.
+
+        Fixture: T_sib is NOT near-tied with T_top under the default tie_fraction (500 vs 1000,
+        nowhere close to the 97% tie-rule threshold) -- proving the guard is a SEPARATE
+        mechanism from the tie-rule, not just overlapping with it. A competitive out-of-kingdom
+        ringer (900, 90% of T_top) must suppress T_sib's compression when the guard is enabled,
+        and must have NO effect when the guard is at its default (0.0 = off)."""
+        from fillet.io import Hit
+        tax = _tax(
+            ("1", "1", "no rank", "root"),
+            ("33208", "1", "kingdom", "Metazoa"),
+            ("100", "33208", "class", "TestClass"),
+            ("200", "100", "order", "TestOrder"),
+            ("500", "200", "family", "TestFamily"),
+            ("600", "500", "genus", "G"),
+            ("610", "600", "species", "G top species"),
+            ("620", "600", "species", "G non-tied sibling"),
+            ("33090", "1", "kingdom", "Viridiplantae"),
+            ("900", "33090", "order", "RingerOrder"),
+            ("910", "900", "family", "RingerFamily"),
+            ("920", "910", "genus", "RingerGenus"),
+            ("930", "920", "species", "Ringer species"),
+        )
+        hits = [
+            Hit(read_id="r1", subject_id="top1", taxid="610", bitscore=1000.0, evalue=1e-6, pident=99.0, aln_len=80),
+            Hit(read_id="r1", subject_id="sib1", taxid="620", bitscore=500.0, evalue=1e-6, pident=99.0, aln_len=80),
+            Hit(read_id="r1", subject_id="ringer1", taxid="930", bitscore=900.0, evalue=1e-6, pident=99.0, aln_len=80),
+        ]
+        idx_top = 0
+        idx_sib = 1
+
+        cfg_off = load_config(None)
+        cfg_off.setdefault("weights", {})["genus_evidence_alpha"] = 0.25
+        clf_off = SmartLCAClassifier(tax, cfg_off)
+        assert clf_off._genus_evidence_cross_kingdom_guard_fraction == pytest.approx(0.0)
+        scores_off, _ = clf_off._score_hits(hits)
+        ratio_off = scores_off[idx_sib] / scores_off[idx_top]
+        assert ratio_off == pytest.approx(0.125, rel=1e-6), (
+            "Sanity: without the guard, T_sib is NOT near-tied (500 vs 1000) so it must be "
+            "compressed by alpha=0.25 -- 500/1000 * 0.25 = 0.125."
+        )
+
+        cfg_on = load_config(None)
+        cfg_on.setdefault("weights", {})["genus_evidence_alpha"] = 0.25
+        cfg_on["weights"]["genus_evidence_cross_kingdom_guard_fraction"] = 0.5
+        clf_on = SmartLCAClassifier(tax, cfg_on)
+        scores_on, _ = clf_on._score_hits(hits)
+        ratio_on = scores_on[idx_sib] / scores_on[idx_top]
+        assert ratio_on == pytest.approx(0.5, rel=1e-6), (
+            "With the guard enabled and a competitive out-of-kingdom hit (900, 90% of T_top's "
+            "1000) present, T_sib must NOT be compressed at all -- the guard overrides the "
+            "tie-rule's own (failing) decision for this genus."
+        )
+
+
+# ---------------------------------------------------------------------------
+# RELIC-LCA holistic-fix Cluster 5: EM lineage prior rank ceiling
+# ---------------------------------------------------------------------------
+#
+# Mechanism being fixed: classify_groups_with_em gives every ancestor of an
+# assigned read -- including root -- a flat +0.5*posterior addition to its
+# sample "support", and _base_score takes the MAX over a hit's own ancestor
+# chain when looking that support up. Root's support is therefore 0.5x the
+# WHOLE sample's posterior mass, and since no single taxon holds >=50% of a
+# real multi-organism sample, root's constant dominates the max() for
+# essentially every hit -- the prior becomes a sample-wide multiplicative
+# constant, identical across every candidate for a read, with zero effect on
+# which one wins. Bounding the ancestor lookup (and the support-building
+# walk) to ranks at or below a configurable ceiling means support only
+# becomes non-uniform -- and only starts to matter -- where a read's
+# candidates straddle different families/genera.
+
+def _cluster5_taxonomy():
+    """Synthetic multi-organism taxonomy: 2 kingdoms (A, B) simulate distinct
+    organisms in one sample; kingdom A has 2 families (FamilyA with 2 genera,
+    FamilyB with 1 genus) to test genus-vs-family ceiling granularity; a 3rd
+    kingdom (D) has an UNRANKED clade node inserted between genus and family
+    to confirm the ceiling walk doesn't mistake it for an early stop (same
+    requirement _genus_ancestor/_family_ancestor already have to meet)."""
+    return _tax(
+        ("1", "1", "no rank", "root"),
+        ("100", "1", "kingdom", "KingdomA"),
+        ("110", "100", "order", "OrderA"),
+        ("111", "110", "family", "FamilyA"),
+        ("1111", "111", "genus", "GenusA1"),
+        ("11111", "1111", "species", "SpeciesA1a"),
+        ("1112", "111", "genus", "GenusA2"),
+        ("11121", "1112", "species", "SpeciesA2a"),
+        ("112", "110", "family", "FamilyB"),
+        ("1121", "112", "genus", "GenusB1"),
+        ("11211", "1121", "species", "SpeciesB1a"),
+        ("200", "1", "kingdom", "KingdomB"),
+        ("210", "200", "order", "OrderC"),
+        ("211", "210", "family", "FamilyC"),
+        ("2111", "211", "genus", "GenusC1"),
+        ("21111", "2111", "species", "SpeciesC1a"),
+        ("300", "1", "kingdom", "KingdomD"),
+        ("310", "300", "order", "OrderD"),
+        ("311", "310", "family", "FamilyD"),
+        ("3115", "311", "no rank", "CladeD"),
+        ("3111", "3115", "genus", "GenusD1"),
+        ("31111", "3111", "species", "SpeciesD1a"),
+    )
+
+
+class TestCluster5EmLineagePriorCeiling:
+
+    def test_default_disabled_is_byte_identical_legacy_noop(self):
+        """Default config ("" ceiling): _em_lineage_prior_ceiling_level is None,
+        and the EM prior lookup still takes the OLD unbounded anc_cache path --
+        this characterizes the bug Cluster 5 fixes, and must remain reachable/
+        unchanged for anyone who hasn't opted in (same no-op discipline as
+        every other cluster in this engagement)."""
+        tax = _cluster5_taxonomy()
+        clf = SmartLCAClassifier(tax, {})
+        assert clf._em_lineage_prior_ceiling_level is None
+        # Heavy, dominant support for SpeciesA1a's whole lineage, but root's
+        # accumulated support (from a large multi-organism sample) still vastly
+        # exceeds it -- the realistic "no single taxon >=50% of the sample" case.
+        em_support = {
+            ("s1", "11111"): 3.0, ("s1", "1111"): 1.5, ("s1", "111"): 1.5,
+            ("s1", "110"): 1.5, ("s1", "100"): 1.5, ("s1", "1"): 50.0,
+            ("s1", "21111"): 0.1, ("s1", "2111"): 0.05, ("s1", "211"): 0.05,
+        }
+        h_popular = _h("rX", "11111")   # SpeciesA1a -- heavily supported lineage
+        h_rare = _h("rY", "21111")      # SpeciesC1a -- barely supported lineage
+        score_popular = clf._base_score(h_popular, max_bits=100.0, em_support=em_support, sample_id="s1")
+        score_rare = clf._base_score(h_rare, max_bits=100.0, em_support=em_support, sample_id="s1")
+        assert score_popular == pytest.approx(score_rare), (
+            "legacy/disabled behavior must still show the bug: the EM prior is "
+            "an inert sample-wide constant when root's support dominates every "
+            "hit's max() lookup regardless of its own real lineage support"
+        )
+
+    def test_family_ceiling_differentiates_by_family_popularity(self):
+        """With a family ceiling, two hits in DIFFERENT families no longer see
+        the same root-dominated constant -- the prior actually discriminates."""
+        tax = _cluster5_taxonomy()
+        clf = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": "family"}})
+        from fillet.relic_lca import _RANK_LEVEL
+        assert clf._em_lineage_prior_ceiling_level == _RANK_LEVEL["family"]
+        em_support = {
+            ("s1", "11111"): 3.0, ("s1", "1111"): 1.5, ("s1", "111"): 1.5,
+            ("s1", "110"): 1.5, ("s1", "100"): 1.5, ("s1", "1"): 50.0,
+            ("s1", "21111"): 0.1, ("s1", "2111"): 0.05, ("s1", "211"): 0.05,
+        }
+        h_popular = _h("rX", "11111")
+        h_rare = _h("rY", "21111")
+        score_popular = clf._base_score(h_popular, max_bits=100.0, em_support=em_support, sample_id="s1")
+        score_rare = clf._base_score(h_rare, max_bits=100.0, em_support=em_support, sample_id="s1")
+        assert score_popular > score_rare, (
+            "family ceiling must let a popular family's real support outweigh "
+            "a rare family's, instead of both being swamped by root's constant"
+        )
+
+    def test_genus_ceiling_differentiates_within_same_family(self):
+        """Family ceiling pools GenusA1 and GenusA2 together (same family) --
+        genus ceiling must NOT. This is the required finer-grained validation
+        arm (Opus's caveat on the original Cluster 5 audit: even a family
+        ceiling still substantially damps a speciose family's internal
+        differentiation, support within one family can be in the thousands)."""
+        tax = _cluster5_taxonomy()
+        em_support = {
+            ("s1", "11111"): 5.0, ("s1", "1111"): 5.0,   # GenusA1: lots of support
+            ("s1", "11121"): 0.1, ("s1", "1112"): 0.1,   # GenusA2: almost none
+            ("s1", "111"): 5.1,                           # FamilyA pools both
+        }
+        h_a1 = _h("rX", "11111")  # SpeciesA1a, under GenusA1
+        h_a2 = _h("rY", "11121")  # SpeciesA2a, under GenusA2, same family
+
+        clf_family = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": "family"}})
+        score_a1_fam = clf_family._base_score(h_a1, max_bits=100.0, em_support=em_support, sample_id="s1")
+        score_a2_fam = clf_family._base_score(h_a2, max_bits=100.0, em_support=em_support, sample_id="s1")
+        assert score_a1_fam == pytest.approx(score_a2_fam), (
+            "at a family ceiling, both genera under the same family share the "
+            "pooled family-level support via max() -- expected, not a bug"
+        )
+
+        clf_genus = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": "genus"}})
+        score_a1_gen = clf_genus._base_score(h_a1, max_bits=100.0, em_support=em_support, sample_id="s1")
+        score_a2_gen = clf_genus._base_score(h_a2, max_bits=100.0, em_support=em_support, sample_id="s1")
+        assert score_a1_gen > score_a2_gen, (
+            "genus ceiling must distinguish GenusA1 from GenusA2 even though "
+            "they share a family -- the required finer-grained validation arm"
+        )
+
+    def test_unrecognized_ceiling_value_treated_as_disabled(self):
+        tax = _cluster5_taxonomy()
+        clf = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": "nonsense-rank"}})
+        assert clf._em_lineage_prior_ceiling_level is None
+
+    def test_ceiling_bounded_ancestors_stops_at_first_rank_above_ceiling(self):
+        tax = _cluster5_taxonomy()
+        clf = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": "family"}})
+        ancs = clf._ceiling_bounded_ancestors("11111", include_self=True)  # SpeciesA1a
+        assert ancs == ["11111", "1111", "111"], (
+            "must include species->genus->family and STOP, excluding order/"
+            "kingdom/root entirely"
+        )
+
+    def test_ceiling_bounded_ancestors_skips_unranked_intermediate_without_false_stop(self):
+        """SpeciesD1a's real chain has an UNRANKED clade node between genus and
+        family -- the walk must not mistake it for a stop, same as
+        _genus_ancestor/_family_ancestor's own established behavior."""
+        tax = _cluster5_taxonomy()
+        clf = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": "family"}})
+        ancs = clf._ceiling_bounded_ancestors("31111", include_self=True)  # SpeciesD1a
+        assert ancs == ["31111", "3111", "3115", "311"], (
+            "unranked CladeD (3115) must be included and walked past, not "
+            "mistaken for a ceiling stop -- family (311) is the real stop"
+        )
+
+    def test_ceiling_bounded_ancestors_taxon_already_above_ceiling_returns_self_only(self):
+        tax = _cluster5_taxonomy()
+        clf = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": "family"}})
+        ancs = clf._ceiling_bounded_ancestors("100", include_self=True)  # KingdomA, coarser than family
+        assert ancs == ["100"], "already coarser than the ceiling -- nothing further to climb"
+
+    def test_ceiling_bounded_ancestors_include_self_false_excludes_leaf(self):
+        tax = _cluster5_taxonomy()
+        clf = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": "family"}})
+        with_self = clf._ceiling_bounded_ancestors("11111", include_self=True)
+        without_self = clf._ceiling_bounded_ancestors("11111", include_self=False)
+        assert without_self == with_self[1:]
+        assert "11111" not in without_self
+
+    def test_em_support_builder_respects_ceiling_end_to_end(self):
+        """Full classify_groups_with_em path: with a genus ceiling, a flood of
+        real support for GenusA1 must not leak into GenusA2's genus-level key
+        just because they share a family.
+
+        CORRECTED 2026-10-06 (Opus's adversarial review): this test's original
+        docstring claimed it "proves the SUPPORT-BUILDING walk is bounded too,
+        not only the lookup" -- that is false and has been removed. Opus proved
+        by direct counterfactual that this test cannot distinguish a bounded
+        builder from an unbounded one: both candidates here (11111, 11121) are
+        SPECIES-rank, below the genus ceiling, and a species' bounded ancestor
+        walk always reaches and stops at its own genus identically whether the
+        builder is bounded or not -- an unbounded builder would propagate the
+        exact same genus-level support here. This test is still real and
+        load-bearing (it does verify the LOOKUP side plus the end-to-end
+        pipeline wiring), it just isn't evidence about builder-bounding
+        specifically. See
+        test_build_em_support_bounds_ancestor_contribution_to_ceiling below for
+        a test that actually exercises the regime where bounded vs. unbounded
+        builder behavior diverges (a candidate AT OR ABOVE the ceiling rank)."""
+        tax = _cluster5_taxonomy()
+        clf = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": "genus"}})
+        clf._em_reclass_threshold = 1.1  # force all reads ambiguous, matching the
+        clf._w_em = 5.0                   # existing EM-prior-changes-assignment test's pattern
+        # r1: ambiguous between GenusA1-species and GenusA2-species (same family)
+        hits_r1 = [
+            _h("r1", "11111", bitscore=120.0),
+            _h("r1", "11121", bitscore=120.0),
+        ]
+        # 30 unambiguous reads flood GenusA1 with real support; none for GenusA2.
+        flood = [(f"rf{i}", [_h(f"rf{i}", "11111", bitscore=200.0)]) for i in range(30)]
+        groups = [("r1", hits_r1)] + flood
+        result = clf.classify_groups_with_em(groups, "s1", em_iterations=1)
+        r1 = next(r for r in result if r.read_id == "r1")
+        assert r1.assigned_taxid == "11111", (
+            "genus-ceiling EM support must pull the ambiguous read toward the "
+            "genus with real support -- if the LOOKUP leaked support past the "
+            "ceiling, both candidates would look equally (root-constant) "
+            "supported and this would be a coin flip/tie instead"
+        )
+
+    def test_build_em_support_bounds_ancestor_contribution_to_ceiling(self):
+        """Direct, isolated test of the support-BUILDING half of Cluster 5 --
+        the gap Opus's adversarial review found had ZERO real test coverage
+        (see the corrected docstring on test_em_support_builder_respects_
+        ceiling_end_to_end above for why that test can't catch it).
+
+        The bounded-vs-unbounded builder distinction only shows up for an
+        ancestor AT OR ABOVE the ceiling rank: with a genus ceiling, FamilyA's
+        taxid (111) is never reached by ANY descendant's bounded ancestor walk
+        (every walk under it -- from GenusA1's species 11111, from GenusA2's
+        species 11121 -- stops at its own genus, 1111 or 1112, and never
+        climbs higher), so a correctly-bounded builder must give family 111
+        exactly zero ancestor-climbed support, no matter how heavily its genus
+        descendants are flooded with real posterior mass."""
+        tax = _cluster5_taxonomy()
+        from fillet.relic_lca import ReadAssignment
+
+        def _ra(read_id, taxid, posterior=1.0):
+            return ReadAssignment(
+                read_id, "s1", taxid, "X", "species", posterior, 0.0,
+                "assigned", "", 1, 1, taxid, "X", 100.0, 99.0, 1.0,
+            )
+
+        # Heavy flood of real posterior mass for SpeciesA1a, under GenusA1 (1111),
+        # under FamilyA (111) -- the ceiling (genus) sits strictly between the
+        # flooded species and FamilyA.
+        assignments = [_ra(f"rf{i}", "11111") for i in range(10)]
+
+        clf_genus = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": "genus"}})
+        em_support_bounded = clf_genus._build_em_support(assignments, "s1")
+        assert em_support_bounded.get(("s1", "1111"), 0.0) == pytest.approx(10 * 0.5), (
+            "genus 1111 -- the ceiling rank itself, directly above the flooded "
+            "species -- must still receive the ancestor contribution"
+        )
+        assert em_support_bounded.get(("s1", "111"), 0.0) == 0.0, (
+            "family 111 is ABOVE the genus ceiling -- a correctly-bounded builder "
+            "must give it exactly ZERO ancestor-climbed support here, even though "
+            "genus 1111 directly below it is heavily flooded. This is the exact "
+            "gap Opus's review found had zero test coverage: the old end-to-end "
+            "test only ever exercised below-ceiling candidates, where bounded and "
+            "unbounded builders happen to agree."
+        )
+
+        # Load-bearing cross-check, same flood, ceiling disabled: family 111 DOES
+        # receive ancestor-climbed support when the walk isn't bounded -- confirms
+        # the zero above is the ceiling actually doing something real, not just an
+        # empty/unreachable taxonomy lookup.
+        clf_unbounded = SmartLCAClassifier(tax, {})
+        em_support_unbounded = clf_unbounded._build_em_support(assignments, "s1")
+        assert em_support_unbounded.get(("s1", "111"), 0.0) == pytest.approx(10 * 0.5), (
+            "sanity check: with the ceiling disabled, family 111 DOES receive the "
+            "full ancestor-climbed support from the same flood (same half-weight "
+            "as genus got above) -- proves the bounded case above is real bounding, "
+            "not a taxonomy/fixture artifact"
+        )
+        assert em_support_unbounded.get(("s1", "110"), 0.0) == pytest.approx(10 * 0.5), (
+            "and with no ceiling it keeps climbing past family too -- order 110 "
+            "also gets the full ancestor contribution, confirming the unbounded "
+            "path really does walk all the way up, unlike the bounded one above"
+        )

@@ -44,6 +44,7 @@ Calls:     relic_lca.py (ReadAssignment, TaxonSummary, compute_damage_pattern),
 """
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 import dataclasses
@@ -64,6 +65,29 @@ COL_ZONE = {
     "green": "#2ECC71", "yellow_green": "#8BC34A", "yellow": "#F1C40F",
     "orange": "#E67E22", "red": "#E03838",
 }
+
+# Neutral "not applicable / unmeasurable" colour, matching the SAME NaN
+# convention already shipped in gui/spider_widget.py (_C_NA = QColor(124,
+# 138, 152) == #7C8A98) -- a NaN spoke value (authenticity_spokes.
+# metrics_to_values's udg_treatment=="full" Damage sentinel, or its
+# evidence_reads==0 Coverage sentinel) is neither "bad" (zone_for(nan)
+# otherwise falls through to "red", since NaN comparisons are always False)
+# nor "good"; it genuinely has no measurement to show. Deliberately not one
+# of the 5 real zone colours in COL_ZONE, so it reads at a glance as "N/A",
+# not as data.
+COL_NA = "#7C8A98"
+
+
+def _is_na(v: float) -> bool:
+    return isinstance(v, float) and math.isnan(v)
+
+
+def _zone_color(v: float) -> str:
+    """NaN-aware zone colour for a spoke/RELIC-score value -- COL_NA for
+    NaN, else the normal COL_ZONE[zone_for(v)] lookup."""
+    if _is_na(v):
+        return COL_NA
+    return COL_ZONE[zone_for(v)]
 
 
 def _darken(hex_color: str, factor: float = 0.55) -> str:
@@ -155,14 +179,20 @@ def select_top_taxa(
 def _best_hit_qseq_sseq(assignment: ReadAssignment) -> Tuple[str, str]:
     """Extract the best hit's (qseq, sseq) from a ReadAssignment's stored
     alignment_evidence_json, mirroring viewer_sqlite.py's ViewerDB.damage_pattern()
-    (which does the same extraction from the persisted payload_json blob)."""
+    (which does the same extraction from the persisted payload_json blob).
+
+    Prefers qseq_ext/sseq_ext (RELIC-LCA holistic-fix, Cluster 3 soft-clip recovery)
+    when present -- the recovered/extended alignment columns, un-censored at the
+    terminal positions LAST's local alignment otherwise clips away. Older .fillet
+    files (or any hit recovery didn't extend) simply lack the _ext keys and this
+    falls back to the original aligned-only qseq/sseq unchanged."""
     try:
         hits = json.loads(assignment.alignment_evidence_json or "[]")
     except (json.JSONDecodeError, TypeError):
         return "", ""
     for hit in hits:
-        qseq = hit.get("qseq") or ""
-        sseq = hit.get("sseq") or ""
+        qseq = hit.get("qseq_ext") or hit.get("qseq") or ""
+        sseq = hit.get("sseq_ext") or hit.get("sseq") or ""
         if qseq and sseq:
             return qseq, sseq
     return "", ""
@@ -404,7 +434,7 @@ def _render_spoke_panel(
     if relic_score is None:
         relic_score = sum(values) / len(values) if values else 0.0
     if value_labels is None:
-        value_labels = [f"{v:.2f}" for v in values]
+        value_labels = ["N/A" if _is_na(v) else f"{v:.2f}" for v in values]
 
     n = len(values)
     step = 2 * math.pi / n
@@ -414,7 +444,7 @@ def _render_spoke_panel(
     # visually separate from the individual evidence spokes that feed it.
     # Thin relative to the wedges themselves so it doesn't crowd the
     # category labels just outside it.
-    border_color = COL_ZONE[zone_for(relic_score)]
+    border_color = _zone_color(relic_score)
     ax.spines["polar"].set_color(border_color)
     ax.spines["polar"].set_linewidth(1.5)
 
@@ -426,8 +456,17 @@ def _render_spoke_panel(
     # swallows the entire fill at very small heights (a 0.03 floor renders as
     # pure white -- edge-on-edge -- not a visible coloured sliver).
     MIN_WEDGE = 0.08
-    bar_heights = [max(MIN_WEDGE, v) for v in values]
-    bar_colors = [COL_ZONE[zone_for(v)] for v in values]
+    # NaN ("not applicable/unmeasurable" -- see authenticity_spokes.
+    # metrics_to_values's docstring) gets a FIXED neutral wedge height
+    # instead: a raw ``max(MIN_WEDGE, v)`` silently collapses NaN to the
+    # near-zero floor (NaN comparisons are always False, so max() with a NaN
+    # argument just returns MIN_WEDGE unchanged), visually indistinguishable
+    # from "genuinely near-zero evidence" -- the opposite of "unmeasurable".
+    # Matches the same neutral-radius convention already shipped for this in
+    # gui/spider_widget.py's _spoke_radius_frac()/_NA_RADIUS_FRAC.
+    NA_WEDGE_HEIGHT = 0.5
+    bar_heights = [NA_WEDGE_HEIGHT if _is_na(v) else max(MIN_WEDGE, v) for v in values]
+    bar_colors = [_zone_color(v) for v in values]
     ax.bar(angles, bar_heights, width=step, bottom=0.0, color=bar_colors,
            edgecolor="white", linewidth=1.0, align="center", zorder=3, alpha=0.85)
 
@@ -483,7 +522,7 @@ def _render_spoke_panel(
     VALUE_R = 0.62
     for ang, lbl, v in zip(angles, value_labels, values):
         txt = ax.text(ang, VALUE_R, lbl, ha="center", va="center", fontsize=6,
-                       fontweight="bold", color=_darken(COL_ZONE[zone_for(v)]),
+                       fontweight="bold", color=_darken(_zone_color(v)),
                        clip_on=False, zorder=6)
         txt.set_path_effects([patheffects.withStroke(linewidth=1.5, foreground="white")])
 
@@ -752,7 +791,8 @@ def render_damage_fld_page(
         spoke_names = list(SPOKE_NAMES[:len(spoke_values)])
         identity_idx = spoke_names.index("Identity") if "Identity" in spoke_names else None
         spoke_labels = [
-            f"{summary.mean_pident:.1f}%" if i == identity_idx else f"{v:.2f}"
+            f"{summary.mean_pident:.1f}%" if i == identity_idx
+            else ("N/A" if _is_na(v) else f"{v:.2f}")
             for i, v in enumerate(spoke_values)
         ]
         _render_spoke_panel(ax_spoke, spoke_names, spoke_values, relic_score=relic_score, value_labels=spoke_labels)

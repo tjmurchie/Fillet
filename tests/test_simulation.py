@@ -17,6 +17,8 @@ from fillet.simulation import (
     GroundTruthManifest,
     SimCategory,
     TP_LIKE_CATEGORIES,
+    TaxonSimSummary,
+    apply_input_read_counts,
     build_ground_truth_from_read_ids,
     build_ground_truth_from_reads,
     categorize_call,
@@ -1621,6 +1623,224 @@ class TestScoreSimulationFromReadRows:
         assert result.scores[0].category == SimCategory.TP_EXACT
 
 
+class TestApplyInputReadCounts:
+    """apply_input_read_counts() -- folds a TRUE per-taxon input read count
+    (from a query FASTA, counted independent of alignment) into already-built
+    taxon_summaries, without touching n_simulated/recall/mean_tas at all."""
+
+    def test_taxon_with_some_never_aligned_reads(self):
+        # 10 reads truly simulated; only 7 ever produced an assignment row
+        # (summarize_by_true_taxon already ran and gave this taxon n_simulated=7,
+        # all TP_exact, mean_tas=1.0).
+        summaries = {
+            TRUE: TaxonSimSummary(
+                taxid=TRUE, name="S1", n_simulated=7, n_TP_exact=7, mean_tas=1.0, recall=1.0,
+            ),
+        }
+        apply_input_read_counts(summaries, {TRUE: 10})
+        s = summaries[TRUE]
+        assert s.n_input_reads == 10
+        assert s.n_never_aligned == 3
+        # recall_of_input: (10 - 0 unclassified - 3 never_aligned) / 10 = 0.7
+        assert s.recall_of_input == pytest.approx(0.7)
+        # mean_tas_of_input: tas_sum (7 * 1.0 = 7) / eligible_input (10) = 0.7
+        assert s.mean_tas_of_input == pytest.approx(0.7)
+        # existing fields completely untouched
+        assert s.n_simulated == 7
+        assert s.mean_tas == 1.0
+        assert s.recall == 1.0
+
+    def test_taxon_with_zero_scored_rows_gets_new_all_zero_entry(self):
+        """The core real-data case this exists for: a taxon whose reads 100%
+        failed to align has NO entry in taxon_summaries at all (summarize_by_
+        true_taxon only ever creates an entry when it sees >=1 score) -- it
+        must not stay invisible once its true input count is known."""
+        summaries: dict = {}
+        apply_input_read_counts(summaries, {TRUE: 5}, taxonomy=None)
+        assert TRUE in summaries
+        s = summaries[TRUE]
+        assert s.n_simulated == 0
+        assert s.n_input_reads == 5
+        assert s.n_never_aligned == 5
+        assert s.recall_of_input == pytest.approx(0.0)
+        assert s.mean_tas_of_input == pytest.approx(0.0)
+
+    def test_true_negatives_are_disjoint_from_input_reads(self):
+        # TN (dedup-dropped) reads are removed from a sample BEFORE the
+        # post-dedup FASTA is written, so they can never be part of
+        # n_input_reads -- n_TN and n_input_reads count disjoint populations,
+        # unlike the old (wrong) premise that n_TN reads were a subset of
+        # n_input_reads to be subtracted back out. Here: 3 real aligned reads
+        # (all TP_exact) + 2 TN reads folded in already (n_simulated=5,
+        # n_TN=2, mean_tas=1.0 -- summarize_by_true_taxon's own mean_tas
+        # already excludes TN, matching how this fixture would look after a
+        # real score_simulation_from_read_rows(extra_scores=tn_scores) call),
+        # and the post-dedup query FASTA had 4 reads total for this taxon (3
+        # aligned + 1 that never produced an assignment row).
+        summaries = {
+            TRUE: TaxonSimSummary(taxid=TRUE, n_simulated=5, n_TN=2, mean_tas=1.0),
+        }
+        apply_input_read_counts(summaries, {TRUE: 4})
+        s = summaries[TRUE]
+        # eligible_scored = n_simulated - n_TN = 3 (the real aligned count)
+        # n_never_aligned = n_input_reads - eligible_scored = 4 - 3 = 1
+        assert s.n_never_aligned == 1
+        # eligible_input = n_input_reads (NOT n_input_reads - n_TN)
+        # recall_of_input = (4 - 0 unclassified - 1 never_aligned) / 4 = 0.75
+        assert s.recall_of_input == pytest.approx(0.75)
+        # mean_tas_of_input: tas_sum (3 * 1.0 = 3) / eligible_input (4) = 0.75
+        assert s.mean_tas_of_input == pytest.approx(0.75)
+
+    def test_taxon_not_in_input_map_is_untouched(self):
+        summaries = {
+            TRUE: TaxonSimSummary(taxid=TRUE, n_simulated=3, recall=1.0),
+        }
+        apply_input_read_counts(summaries, {})
+        s = summaries[TRUE]
+        assert s.n_input_reads == 0
+        assert s.n_never_aligned == 0
+        assert s.recall_of_input == 0.0
+
+    def test_taxonomy_backfills_name_for_new_zero_row_entry(self, taxonomy):
+        summaries: dict = {}
+        apply_input_read_counts(summaries, {TRUE: 2}, taxonomy=taxonomy)
+        assert summaries[TRUE].name == taxonomy.name(TRUE)
+
+
+def _write_query_fasta(tmp_path, read_ids, name="query.fasta"):
+    p = tmp_path / name
+    with open(p, "w", encoding="utf-8") as fh:
+        for rid in read_ids:
+            fh.write(f">{rid}\nACGT\n")
+    return p
+
+
+class TestScoreSimulationFromReadRowsWithQueryFasta:
+    """query_fasta_path integration: the real bug this closes is that a read
+    with zero LAST alignment blocks never reaches pairs_provider() at all, so
+    n_simulated/recall/mean_tas silently only ever describe the ALIGNED
+    subset. query_fasta_path independently counts the TRUE simulated
+    population from the original query file."""
+
+    def test_never_aligned_reads_reduce_recall_of_input_but_not_recall(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        # Only 2 of these 5 simulated reads ever produced an assignment row.
+        aligned_rows = [
+            ("NC_1.1:+:1:2:a/1", TRUE),
+            ("NC_1.1:+:3:4:b/1", TRUE),
+        ]
+        query_fasta = _write_query_fasta(tmp_path, [
+            "NC_1.1:+:1:2:a/1", "NC_1.1:+:3:4:b/1",
+            "NC_1.1:+:5:6:c/1", "NC_1.1:+:7:8:d/1", "NC_1.1:+:9:10:e/1",
+        ])
+        result = score_simulation_from_read_rows(
+            lambda: iter(aligned_rows), taxonomy, idx, query_fasta_path=query_fasta,
+        )
+        s = result.taxon_summaries[TRUE]
+        assert s.n_simulated == 2
+        assert s.recall == 1.0  # unchanged: 2/2 aligned reads were TP_exact
+        assert s.n_input_reads == 5
+        assert s.n_never_aligned == 3
+        assert s.recall_of_input == pytest.approx(2 / 5)
+        assert result.n_ground_truth_taxa_with_zero_rows == 0
+
+    def test_taxon_with_100pct_never_aligned_reads_gets_zero_row_entry(self, tmp_path, taxonomy):
+        never_aligned_taxid = "100003"  # Species S2, a real taxid in the fixture
+        idx = _write_gz_index(
+            tmp_path, [("NC_1.1", TRUE, "10", "a"), ("NC_2.1", never_aligned_taxid, "10", "b")],
+        )
+        # NC_2.1/S2 is fully simulated (3 reads) but NONE of them ever
+        # aligned -- absent from aligned_rows entirely.
+        aligned_rows = [("NC_1.1:+:1:2:a/1", TRUE)]
+        query_fasta = _write_query_fasta(tmp_path, [
+            "NC_1.1:+:1:2:a/1",
+            "NC_2.1:+:1:2:x/1", "NC_2.1:+:3:4:y/1", "NC_2.1:+:5:6:z/1",
+        ])
+        result = score_simulation_from_read_rows(
+            lambda: iter(aligned_rows), taxonomy, idx, query_fasta_path=query_fasta,
+        )
+        assert never_aligned_taxid in result.taxon_summaries
+        other = result.taxon_summaries[never_aligned_taxid]
+        assert other.n_simulated == 0
+        assert other.n_input_reads == 3
+        assert other.n_never_aligned == 3
+        assert other.recall_of_input == 0.0
+        assert result.n_ground_truth_taxa_with_zero_rows == 1
+
+    def test_without_query_fasta_new_fields_stay_at_zero_default(self, tmp_path, taxonomy):
+        """Backward compatibility: omitting query_fasta_path (every existing
+        caller, until each is updated) leaves the new fields at their inert
+        defaults -- no behavior change for anything that doesn't opt in."""
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        rows = [("NC_1.1:+:1:2:a/1", TRUE)]
+        result = score_simulation_from_read_rows(lambda: iter(rows), taxonomy, idx)
+        s = result.taxon_summaries[TRUE]
+        assert s.n_input_reads == 0
+        assert s.n_never_aligned == 0
+        assert s.recall_of_input == 0.0
+        assert result.n_ground_truth_taxa_with_zero_rows == 0
+
+    def test_query_fasta_resolution_failure_falls_back_to_scored_rows_only(
+        self, tmp_path, taxonomy, capsys
+    ):
+        """The graceful-degradation path (simulation.py's ValueError handler
+        around resolve_accession_set): a never-aligned read can legitimately
+        carry an accession no resolution source has ever heard of -- if
+        folding query_fasta_path's own accessions into the combined
+        resolution pass pushes the fraction below min_resolution_fraction,
+        that must NOT abort scoring that would otherwise have succeeded from
+        the scored rows alone. Only 1 of 4 combined accessions resolves here
+        (25% < the 0.5 default), but the scored-rows-only accession set
+        (just NC_1.1) resolves 100% -- the retry must succeed and silently
+        drop back to "no query_fasta_path" behavior for this taxon."""
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        aligned_rows = [("NC_1.1:+:1:2:a/1", TRUE)]
+        query_fasta = _write_query_fasta(tmp_path, [
+            "NC_1.1:+:1:2:a/1",
+            "NC_UNKNOWNX.1:+:1:2:b/1", "NC_UNKNOWNY.1:+:1:2:c/1", "NC_UNKNOWNZ.1:+:1:2:d/1",
+        ])
+
+        result = score_simulation_from_read_rows(
+            lambda: iter(aligned_rows), taxonomy, idx, query_fasta_path=query_fasta,
+        )
+
+        stderr = capsys.readouterr().err
+        assert "pushed the combined resolution fraction below" in stderr, (
+            "expected the graceful-degradation WARNING on stderr -- its absence means "
+            "the fallback branch was never actually exercised by this fixture"
+        )
+
+        s = result.taxon_summaries[TRUE]
+        # query_fasta_path's contribution was discarded on fallback -- same
+        # inert defaults as the "no query_fasta_path given at all" case.
+        assert s.n_input_reads == 0
+        assert s.n_never_aligned == 0
+        assert s.recall_of_input == 0.0
+        assert result.n_ground_truth_taxa_with_zero_rows == 0
+        # The scored row itself must still have scored normally -- the
+        # fallback must not have aborted scoring altogether.
+        assert s.n_simulated == 1
+        assert s.recall == 1.0
+
+    def test_query_fasta_resolution_failure_without_fallback_still_raises(self, tmp_path, taxonomy):
+        """Sanity check on the fallback's own guard condition: if the
+        scored-rows-only accession set ALSO fails resolution (not just the
+        combined set), there is nothing to fall back to and the ValueError
+        must propagate, not be silently swallowed."""
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        # Every aligned-row accession is itself unresolvable -- the retry
+        # against pairs_accessions alone would fail identically.
+        aligned_rows = [("NC_UNRESOLVABLE.1:+:1:2:a/1", TRUE)]
+        query_fasta = _write_query_fasta(tmp_path, [
+            "NC_UNRESOLVABLE.1:+:1:2:a/1",
+            "NC_UNKNOWNX.1:+:1:2:b/1", "NC_UNKNOWNY.1:+:1:2:c/1",
+        ])
+        with pytest.raises(ValueError, match="refusing to build ground truth"):
+            score_simulation_from_read_rows(
+                lambda: iter(aligned_rows), taxonomy, idx, query_fasta_path=query_fasta,
+            )
+
+
 class TestScoreDedupDroppedAsTn:
     """Row-preserving analogue of the ground-truth-dict + score_reads(TN)
     path, for reads dropped before classification (PCR duplicates)."""
@@ -1657,6 +1877,90 @@ class TestScoreDedupDroppedAsTn:
         missing = tmp_path / "nope.txt"
         with pytest.raises(FileNotFoundError):
             score_dedup_dropped_as_tn(lambda: iter_dedup_dropped_ids(missing), taxonomy, idx)
+
+
+class TestScoreSimulationFromReadRowsWithTnAndQueryFastaTogether:
+    """The exact combination no test covered before this fix: true-negative
+    (dedup-dropped) scores folded in via extra_scores TOGETHER with
+    query_fasta_path's input-read-count enhancement, through the SAME
+    score_simulation_from_read_rows call -- the shape every real cli.py call
+    site now uses (extra_scores computed and passed in up front, not folded
+    in afterward via a rebuild that discarded apply_input_read_counts'
+    fields). A regression here would silently zero n_input_reads/
+    n_never_aligned/recall_of_input/mean_tas_of_input again."""
+
+    def test_tn_scores_and_query_fasta_compose_correctly(self, tmp_path, taxonomy):
+        idx = _write_gz_index(tmp_path, [("NC_1.1", TRUE, "10", "a")])
+        # 3 reads aligned (all TP_exact); 2 more reads for the same taxon were
+        # dropped as PCR duplicates before dedup (never reach alignment at
+        # all, so NOT in the query FASTA below); the post-dedup query FASTA
+        # has 4 reads total for this taxon -- the 3 that aligned plus 1 that
+        # never produced an assignment row.
+        aligned_rows = [
+            ("NC_1.1:+:1:2:a/1", TRUE),
+            ("NC_1.1:+:3:4:b/1", TRUE),
+            ("NC_1.1:+:5:6:c/1", TRUE),
+        ]
+        query_fasta = _write_query_fasta(tmp_path, [
+            "NC_1.1:+:1:2:a/1", "NC_1.1:+:3:4:b/1", "NC_1.1:+:5:6:c/1",
+            "NC_1.1:+:7:8:d/1",
+        ])
+        dropped = ["NC_1.1:+:9:10:e/1", "NC_1.1:+:11:12:f/1"]
+        tn_scores, _n_rows, _n_distinct = score_dedup_dropped_as_tn(
+            lambda: iter(dropped), taxonomy, idx,
+        )
+        assert len(tn_scores) == 2
+
+        result = score_simulation_from_read_rows(
+            lambda: iter(aligned_rows), taxonomy, idx,
+            query_fasta_path=query_fasta, extra_scores=tn_scores,
+        )
+        s = result.taxon_summaries[TRUE]
+        # n_simulated includes the folded-in TN scores (3 aligned + 2 TN = 5)
+        assert s.n_simulated == 5
+        assert s.n_TN == 2
+        # recall/mean_tas (the pre-existing fields) already exclude TN via
+        # summarize_by_true_taxon's own eligible = n_simulated - n_TN.
+        assert s.recall == 1.0
+        assert s.mean_tas == pytest.approx(1.0)
+        # The fields this fix exists for must NOT be silently zeroed by the
+        # TN fold-in -- this is the exact defect the adversarial review found.
+        assert s.n_input_reads == 4
+        assert s.n_never_aligned == 1  # 4 input - (5 simulated - 2 TN) = 1
+        assert s.recall_of_input == pytest.approx(0.75)  # (4-0-1)/4
+        assert s.mean_tas_of_input == pytest.approx(0.75)  # (1.0*3)/4
+        # n_scored_reads reflects the full folded-in population.
+        assert result.n_scored_reads == len(result.scores) == 5
+
+    def test_zero_row_taxon_synthesized_even_with_tn_scores_present(self, tmp_path, taxonomy):
+        """A ground-truth taxon that is 100% never-aligned must still get a
+        synthesized zero-row entry when TN scores for a DIFFERENT taxon are
+        also being folded into the same call."""
+        never_aligned_taxid = "100003"
+        idx = _write_gz_index(
+            tmp_path, [("NC_1.1", TRUE, "10", "a"), ("NC_2.1", never_aligned_taxid, "10", "b")],
+        )
+        aligned_rows = [("NC_1.1:+:1:2:a/1", TRUE)]
+        query_fasta = _write_query_fasta(tmp_path, [
+            "NC_1.1:+:1:2:a/1",
+            "NC_2.1:+:1:2:x/1", "NC_2.1:+:3:4:y/1",
+        ])
+        dropped = ["NC_1.1:+:5:6:c/1"]
+        tn_scores, _n_rows, _n_distinct = score_dedup_dropped_as_tn(
+            lambda: iter(dropped), taxonomy, idx,
+        )
+        result = score_simulation_from_read_rows(
+            lambda: iter(aligned_rows), taxonomy, idx,
+            query_fasta_path=query_fasta, extra_scores=tn_scores,
+        )
+        assert never_aligned_taxid in result.taxon_summaries
+        other = result.taxon_summaries[never_aligned_taxid]
+        assert other.n_simulated == 0
+        assert other.n_input_reads == 2
+        assert other.n_never_aligned == 2
+        assert result.n_ground_truth_taxa_with_zero_rows == 1
+        # The TP taxon's TN score is still folded in correctly alongside it.
+        assert result.taxon_summaries[TRUE].n_TN == 1
 
 
 class TestEndToEndCollisionRecoveryFromRealFile:

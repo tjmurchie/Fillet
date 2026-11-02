@@ -2365,7 +2365,7 @@ def print_lca_settings(config_path: Optional[str],
     print(f"  {'─' * 48}  {'─' * 10}  ─────")
     dmode = str(damage_cfg.get("damage_mode", "auto"))
     _dmode_notes = {
-        "auto": "detects antiquity from first-pass damage stats (requires em_iterations>=1)",
+        "auto": "detects antiquity from a bounded pre-pass probe (antiquity_probe_reads) — works at any em_iterations",
         "ancient": "ALWAYS treats reads as ancient — corrects pident for expected deamination",
         "modern": "NEVER applies damage correction — standard raw pident scoring",
     }

@@ -120,6 +120,27 @@ class TestBuildSupplementaryRows:
         for field in SUPPLEMENTARY_REPORT_FIELDS:
             assert field in rows[0], f"missing field: {field}"
 
+    def test_damage_breadth_d2_and_peak_source_fields_carried_through(self):
+        """Beacon-fix follow-up B-4 (round 2): damage_breadth_d2/
+        damage_peak_source_taxid/damage_peak_source_name were computed and
+        stored on TaxonSummary from day one but never added to
+        _SUMMARY_FIELDS, so they never reached the supplementary report at
+        all despite being real, already-computed beacon-fix output."""
+        summary = TaxonSummary(
+            taxid="9", name="Bison bison", rank="species", sample_id="s1",
+            direct_hard_reads=10, cumulative_hard_reads=10,
+            damage_breadth_d2=2.017,
+            damage_peak_source_taxid="9", damage_peak_source_name="Bison bison",
+        )
+        rows = build_supplementary_rows([summary])
+        row = rows[0]
+        assert row["damage_breadth_d2"] == pytest.approx(2.017)
+        assert row["damage_peak_source_taxid"] == "9"
+        assert row["damage_peak_source_name"] == "Bison bison"
+        assert "damage_breadth_d2" in FIELD_NOTES
+        assert "damage_peak_source_taxid" in FIELD_NOTES
+        assert "damage_peak_source_name" in FIELD_NOTES
+
 
 class TestWriteSupplementaryReport:
     def test_writes_tsv_with_field_note_comments_and_header(self, tmp_path):

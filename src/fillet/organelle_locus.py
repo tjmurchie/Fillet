@@ -127,6 +127,29 @@ def _occupied_bins(intervals: List[Tuple[int, int]], bin_width: int) -> int:
     return len({start // bin_width for start, _end in intervals})
 
 
+def expected_max_bin_depth(n_reads: int, n_bins: int) -> float:
+    """Expected value of the MAXIMUM per-bin count if *n_reads* items land
+    independently and uniformly at random into *n_bins* bins (extreme-value
+    approximation to the classic "balls into bins" maximum load).
+
+    Uses the normal approximation to the Poisson tail: each bin's count is
+    approximately Poisson(lambda) with lambda = n_reads / n_bins, and for
+    n_bins i.i.d. draws the expected maximum concentrates near
+    ``lambda + sqrt(2 * lambda * ln(n_bins))`` (the point where
+    ``n_bins * P(X > lambda + t) ~= 1``). This is a coarse approximation for
+    small lambda / small n_bins (the true discrete maximum is then dominated
+    by boundary effects the continuous tail bound doesn't capture) -- accepted
+    here because this feeds a reporting-only scale-free ratio
+    (``relic_lca.py``'s ``depth_ratio``), not a hard classification threshold.
+    """
+    if n_bins <= 0 or n_reads <= 0:
+        return 0.0
+    if n_bins <= 1:
+        return float(n_reads)
+    lam = n_reads / n_bins
+    return lam + math.sqrt(max(0.0, 2.0 * lam * math.log(n_bins)))
+
+
 def compute_organelle_coverage_stats(
     coverage_for_taxon: Dict[str, List[Tuple[int, int, Optional[int]]]],
     organelle_index: Optional["object"],

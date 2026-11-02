@@ -923,6 +923,211 @@ class TestBatchMetagenomePipelineForwardsSimMetadataFile:
         )
 
 
+class TestBatchMetagenomePipelineForwardsAfterDedupOverride:
+    """reads_per_million's denominator plumbing (see
+    TestSampleDepthsOverrideCliWiring in test_cli.py for the consumer side):
+    both of run_batch_metagenome_pipeline's run_sample_align_classify call
+    sites skip Stage 0 (an already-screened `query` is supplied), so
+    run_metagenome_pipeline's own prep_stats stays {} and could never derive
+    after_dedup_override itself -- each call site must forward it explicitly
+    from screened[sid]["preprocess_stats"]["after_dedup"], exactly mirroring
+    how sim_dedup_dropped_path is already forwarded from the sibling
+    dedup_dropped_path key in the same dict. A call site silently missing
+    this kwarg leaves rpm's denominator falling back to assignment-row counts
+    for `fillet batch-metagenome` specifically, even though the same fix
+    already works for `fillet batch`."""
+
+    def test_every_call_site_forwards_after_dedup_override(self):
+        import ast
+        import inspect
+        import fillet.metagenome as metagenome_mod
+
+        source = inspect.getsource(metagenome_mod.run_batch_metagenome_pipeline)
+        tree = ast.parse(source)
+
+        call_sites = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Name) and node.func.id == "run_sample_align_classify")
+                or (
+                    isinstance(node.func, ast.Name) and node.func.id == "_guarded"
+                    and node.args and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == "run_sample_align_classify"
+                )
+            )
+        ]
+        assert len(call_sites) >= 2, (
+            f"expected >=2 run_sample_align_classify call sites in "
+            f"run_batch_metagenome_pipeline, found {len(call_sites)}"
+        )
+        for call in call_sites:
+            kwargs_by_name = {kw.arg: kw.value for kw in call.keywords}
+            assert "after_dedup_override" in kwargs_by_name, (
+                f"run_sample_align_classify(...) call at line {call.lineno} is missing "
+                f"after_dedup_override -- reads_per_million will silently fall back to "
+                f"assignment-row counts for this call site"
+            )
+            assert "sim_dedup_dropped_path" in kwargs_by_name, (
+                f"run_sample_align_classify(...) call at line {call.lineno} is missing "
+                f"sim_dedup_dropped_path (sanity check that the AST match itself is sound)"
+            )
+            # Should read (directly, or via an intermediate variable -- both
+            # patterns are used at the two real call sites) from the same
+            # screened[sid]["preprocess_stats"]["after_dedup"] key as its
+            # sim_dedup_dropped_path sibling reads "dedup_dropped_path" from
+            # -- not a literal None/0 that would silently no-op the override.
+            value_src = ast.unparse(kwargs_by_name["after_dedup_override"])
+            assert "after_dedup" in value_src, (
+                f"run_sample_align_classify(...) call at line {call.lineno} passes "
+                f"after_dedup_override={value_src!r}, expected it derived (directly or via an "
+                f"intermediate variable) from preprocess_stats[\"after_dedup\"] like its "
+                f"sim_dedup_dropped_path sibling"
+            )
+            if "[" in value_src:  # the direct-expression call site, not the variable-name one
+                assert "preprocess_stats" in value_src, (
+                    f"run_sample_align_classify(...) call at line {call.lineno} passes "
+                    f"after_dedup_override={value_src!r} without going through preprocess_stats"
+                )
+
+
+class TestRpmDenominatorSelfDescribes:
+    """run_metagenome_pipeline writes a "rpm_denominator" pipeline_param
+    ("input_reads" vs "assignment_rows") so a downstream consumer comparing
+    reads_per_million across files can detect a denominator mismatch instead
+    of silently comparing two different things (see the comment above its
+    write site in metagenome.py). It is derived from whether
+    classify_args.__sample_depths_override__ (set from after_dedup_override,
+    see D2 above) or classify_args.depth_file ended up populated -- confirms
+    that plumbing actually reaches this specific self-describing field, not
+    just reads_per_million's own arithmetic."""
+
+    def _write_pipeline_params_spy(self, monkeypatch):
+        spy = MagicMock(return_value=None)
+        monkeypatch.setattr("fillet.viewer_sqlite.write_pipeline_params", spy)
+        return spy
+
+    def _make_classify_create_fillet(self, tmp_path, sample_id):
+        def _side_effect(classify_args):
+            flat = tmp_path / "out" / f"{sample_id}.fillet"
+            flat.parent.mkdir(parents=True, exist_ok=True)
+            import sqlite3
+            con = sqlite3.connect(str(flat))
+            con.close()
+            return None
+        return _side_effect
+
+    def test_input_reads_when_after_dedup_override_given(
+        self, tmp_path, pipeline_kwargs, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        mocks["classify"].side_effect = self._make_classify_create_fillet(tmp_path, "test_sample")
+        _apply_mocks(monkeypatch, mocks)
+        spy = self._write_pipeline_params_spy(monkeypatch)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**pipeline_kwargs, after_dedup_override=450)
+
+        assert spy.called, "write_pipeline_params was never called (rpm_denominator write silently skipped/failed)"
+        args, kwargs = spy.call_args
+        params = args[2] if len(args) >= 3 else kwargs["params"]
+        assert params["rpm_denominator"] == "input_reads", (
+            f"expected rpm_denominator='input_reads' when after_dedup_override is set, "
+            f"got {params['rpm_denominator']!r}"
+        )
+
+    def test_assignment_rows_when_no_override_and_no_depth_file(
+        self, tmp_path, pipeline_kwargs, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        mocks["classify"].side_effect = self._make_classify_create_fillet(tmp_path, "test_sample")
+        _apply_mocks(monkeypatch, mocks)
+        spy = self._write_pipeline_params_spy(monkeypatch)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**pipeline_kwargs)
+
+        assert spy.called, "write_pipeline_params was never called (rpm_denominator write silently skipped/failed)"
+        args, kwargs = spy.call_args
+        params = args[2] if len(args) >= 3 else kwargs["params"]
+        assert params["rpm_denominator"] == "assignment_rows", (
+            f"expected rpm_denominator='assignment_rows' with no override/depth-file, "
+            f"got {params['rpm_denominator']!r}"
+        )
+
+
+class TestCompositeVersionPipelineParam:
+    """run_metagenome_pipeline writes an explicit "composite_version" pipeline_param
+    (Cluster 2c) naming which TaxonSummary field (composite_authenticity="1" vs.
+    composite_authenticity_v2="2") is the official/gating score for this file --
+    consumers must branch on this field, never on whether composite_authenticity_v2
+    happens to be populated. Currently always "1" (v2 is reporting-only)."""
+
+    def _write_pipeline_params_spy(self, monkeypatch):
+        spy = MagicMock(return_value=None)
+        monkeypatch.setattr("fillet.viewer_sqlite.write_pipeline_params", spy)
+        return spy
+
+    def _make_classify_create_fillet(self, tmp_path, sample_id):
+        def _side_effect(classify_args):
+            flat = tmp_path / "out" / f"{sample_id}.fillet"
+            flat.parent.mkdir(parents=True, exist_ok=True)
+            import sqlite3
+            con = sqlite3.connect(str(flat))
+            con.close()
+            return None
+        return _side_effect
+
+    def test_composite_version_is_1(self, tmp_path, pipeline_kwargs, monkeypatch):
+        mocks = _make_mocks(tmp_path)
+        mocks["classify"].side_effect = self._make_classify_create_fillet(tmp_path, "test_sample")
+        _apply_mocks(monkeypatch, mocks)
+        spy = self._write_pipeline_params_spy(monkeypatch)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**pipeline_kwargs)
+
+        assert spy.called, "write_pipeline_params was never called (composite_version write silently skipped/failed)"
+        args, kwargs = spy.call_args
+        params = args[2] if len(args) >= 3 else kwargs["params"]
+        assert params["composite_version"] == "1", (
+            f"expected composite_version='1' (v1 is still the gating score), got "
+            f"{params.get('composite_version')!r}"
+        )
+
+    def test_composite_version_hybrid_is_recorded_not_silently_overwritten(
+        self, tmp_path, pipeline_kwargs, monkeypatch
+    ):
+        """Found during Cluster 6's final review: composite_version was previously
+        HARDCODED to "1" at the pipeline_params write site regardless of what the
+        real run actually used -- a "hybrid" run would silently record "1" in its own
+        provenance while ALSO correctly recording min_composite_authenticity_v2
+        alongside it (that one came from the generic QUICK_LCA_FLAGS loop, which was
+        never reached for composite_version because the hardcoded key already
+        "existed" in the params dict), producing an internally inconsistent record
+        that lies about which filter actually gated the output. This asserts the
+        real run-time value is what gets written."""
+        mocks = _make_mocks(tmp_path)
+        mocks["classify"].side_effect = self._make_classify_create_fillet(tmp_path, "test_sample")
+        _apply_mocks(monkeypatch, mocks)
+        spy = self._write_pipeline_params_spy(monkeypatch)
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(
+            **pipeline_kwargs,
+            lca_overrides={"composite_version": "hybrid", "min_composite_authenticity_v2": 0.44},
+        )
+
+        assert spy.called
+        args, kwargs = spy.call_args
+        params = args[2] if len(args) >= 3 else kwargs["params"]
+        assert params["composite_version"] == "hybrid", (
+            f"a hybrid run's own provenance must record 'hybrid', not silently stay "
+            f"'1' -- got {params.get('composite_version')!r}"
+        )
+        assert params["min_composite_authenticity_v2"] == "0.44"
+
+
 # ---------------------------------------------------------------------------
 # run_batch_metagenome_pipeline tests
 # ---------------------------------------------------------------------------

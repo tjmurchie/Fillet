@@ -142,9 +142,28 @@ def metrics_to_values(
     damage_panel.py. "partial" intentionally does NOT get this treatment (a real,
     if narrow, signal survives) -- it already benefits from the existing
     peak-terminus-field preference below with no further change needed.
+
+    The Coverage spoke uses the SAME ``float("nan")`` sentinel/caller contract,
+    independent of ``udg_treatment``: a row with zero alignment coordinate data
+    (``evidence_reads == 0``) has its breadth/windows/evenness/nonstack
+    components all silently default to values that average to a misleading 0.5
+    ("moderate coverage") rather than "unmeasurable".
     """
     m = m or {}
     rank = m.get("rank")
+    # RELIC-LCA holistic-fix Cluster 4, GUI parity: an unranked node ("no rank"/
+    # "clade", e.g. Boreoeutheria) has no entry in _ENTROPY_RANK_CEILING and
+    # would otherwise grade against the flat conservative _DEFAULT_ENTROPY_CEILING
+    # below -- the same "loosest default" problem the classifier's own posterior-
+    # threshold/entropy-pullup look-down (RelicLCAClassifier._lookdown_rank) fixes.
+    # unranked_effective_rank (populated by summarize_assignments, same opt-in
+    # flag) carries the rank actually resolved by walking DOWN this row's
+    # dominant-descendant chain, so the Robustness spoke and the classifier agree
+    # on what an unranked call is being graded against. "" (absent, the default
+    # for every legacy file, every ranked row, and every row where the flag was
+    # off or no descendant resolved one) falls back to this row's own `rank`,
+    # exactly the pre-Cluster-4 behavior.
+    entropy_ceiling_rank = m.get("unranked_effective_rank") or rank
 
     # Fall back to per-sample values when the top-level aggregate is missing.
     def _best(key: str) -> float:
@@ -178,27 +197,39 @@ def metrics_to_values(
     # (its real historical default), so this one is read directly.
     uniqweight_val = float(m.get("mean_hit_uniqueness", 1.0) or 1.0)
 
-    # Damage: peak (not averaged) terminal rate, CT and GA rates averaged
-    # together. A single well-preserved read's real damage signal shouldn't
-    # be diluted by averaging in less-damaged reads across the whole taxon.
-    # Tiered fallback (best available wins): live CT override (from an
-    # on-demand per-position computation) > stored peak fields
-    # (max_terminus_ct_5p/ga_3p) > older 5-position-average fields
-    # (terminus_ct_5p/ga_3p) > mean_damage_score (oldest legacy files).
+    # Damage: pooled rate blended toward a breadth-gated, attributed peak. A
+    # narrow, taxonomically coherent lineage (damage_breadth_d2 ~= 1) reads
+    # close to its own peak; a broad, heterogeneous pool of descendants
+    # (damage_breadth_d2 >> 1) fades smoothly toward the honest pooled mean --
+    # see relic_lca.py's summarize_assignments breadth-gated attribution pass,
+    # which is what actually computes max_terminus_ct_5p/ga_3p (a confidence-
+    # gated, source-attributed value, not a raw per-read max). Older files
+    # lacking damage_breadth_d2 default to 1.0 (narrow), which reduces the
+    # blend to "use the stored peak as-is" -- the same behavior those files
+    # always had.
     # Norms: <5% -> red, ~5% -> mid-scale, >=10% -> green (0.05/0.10 human-
     # friendly cutoffs, matching mapDamage-style reporting conventions).
-    max_ct = _best("max_terminus_ct_5p")
-    max_ga = _best("max_terminus_ga_3p")
+    mean_ct = _best("terminus_ct_5p")
+    mean_ga = _best("terminus_ga_3p")
+    peak_ct = _best("max_terminus_ct_5p")
+    peak_ga = _best("max_terminus_ga_3p")
+    d2 = float(m.get("damage_breadth_d2", 1.0) or 1.0)
     if terminus_ct is not None:
+        # Live per-position override (CT only) -- bypasses the blend, matching
+        # this parameter's pre-existing contract.
         ct_component = terminus_ct
-    elif max_ct > 0:
-        ct_component = max_ct
-    else:
-        ct_component = _best("terminus_ct_5p")
-    ga_component = max_ga if max_ga > 0 else _best("terminus_ga_3p")
-    if ct_component > 0 or ga_component > 0:
-        peak_avg = (ct_component + ga_component) / 2.0
-        v_dmg = max(0.0, min(1.0, peak_avg / 0.10))
+        ga_component = peak_ga if peak_ga > 0 else mean_ga
+        if ct_component > 0 or ga_component > 0:
+            v_dmg = max(0.0, min(1.0, (ct_component + ga_component) / 2.0 / 0.10))
+        else:
+            v_dmg = min(dmg / 0.05, 1.0)
+    elif mean_ct > 0 or mean_ga > 0 or peak_ct > 0 or peak_ga > 0:
+        if peak_ct > 0 or peak_ga > 0:
+            blended_ct = mean_ct + (peak_ct - mean_ct) / d2
+            blended_ga = mean_ga + (peak_ga - mean_ga) / d2
+        else:
+            blended_ct, blended_ga = mean_ct, mean_ga
+        v_dmg = max(0.0, min(1.0, (blended_ct + blended_ga) / 2.0 / 0.10))
     else:
         v_dmg = min(dmg / 0.05, 1.0)
     if udg_treatment == "full":
@@ -215,6 +246,16 @@ def metrics_to_values(
     v_evenness  = max(0.0, min(1.0, 1.0 - gini))
     v_nonstack  = max(0.0, min(1.0, 1.0 - stack))
     v_coverage  = (v_breadth + v_windows + v_evenness + v_nonstack) / 4.0
+    # A row with NO alignment coordinate data at all (evidence_reads==0, e.g. a
+    # "coordinate-free" direct row -- see relic_lca.py's no_coordinate_evidence
+    # flag) has breadth/windows/gini/stack ALL silently defaulting to values
+    # that average out to a misleading 0.5 ("moderate coverage") above, not "no
+    # measurement possible". NaN (not None) is used deliberately here, same
+    # convention as the Damage spoke's udg_treatment=="full" sentinel below --
+    # see this function's own docstring for the isnan()-before-zone_for()
+    # caller contract.
+    if _best("evidence_reads") == 0:
+        v_coverage = float("nan")
 
     v_post    = max(0.0, min(1.0, post))
     # Reads (direct_weighted_reads) on log scale: 1 000 reads = 1.0
@@ -228,7 +269,7 @@ def metrics_to_values(
     # already-calibrated scale, not one shared number). UniqWeight's real
     # ambiguity (not-run vs. genuinely fully-unique) is a known, documented
     # limitation, not resolved here.
-    ceiling = _entropy_ceiling_for_rank(rank)
+    ceiling = _entropy_ceiling_for_rank(entropy_ceiling_rank)
     v_entropy_component = max(0.0, min(1.0, 1.0 - (entropy_val / ceiling if ceiling > 0 else 0.0)))
     v_uniq_component = max(0.0, min(1.0, uniqweight_val))
     v_robustness = (v_entropy_component + v_uniq_component) / 2.0

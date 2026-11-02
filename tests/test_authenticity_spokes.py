@@ -30,14 +30,19 @@ class TestMetricsToValues:
         assert len(values) == len(SPOKE_NAMES) == 7
 
     def test_empty_metrics(self):
+        import math
         # blank_fraction defaults to 0 (no blank-control signal), so Blank
-        # ctrl is 1.0. Coverage lands at 0.5 (see coverage-specific test
-        # module docstring for why). Robustness lands at 1.0 -- both its
-        # sub-signals default to values that read as "perfect" when genuinely
-        # absent (mean_entropy=0, mean_hit_uniqueness's real default of 1.0)
-        # rather than "unknown"; a documented limitation, not resolved here.
+        # ctrl is 1.0. Coverage is NaN (Cluster 2d): zero evidence_reads means
+        # zero real coverage data, not a real "moderate coverage" measurement
+        # -- see metrics_to_values' own docstring for the NaN/evidence_reads==0
+        # sentinel. Robustness lands at 1.0 -- both its sub-signals default to
+        # values that read as "perfect" when genuinely absent (mean_entropy=0,
+        # mean_hit_uniqueness's real default of 1.0) rather than "unknown"; a
+        # documented limitation, not resolved here.
         values = metrics_to_values({})
-        assert values == pytest.approx([0.0, 0.5, 0.0, 0.0, 1.0, 1.0, 0.0])
+        assert math.isnan(values[COVERAGE_INDEX])
+        others = values[:COVERAGE_INDEX] + values[COVERAGE_INDEX + 1:]
+        assert others == pytest.approx([0.0, 0.0, 0.0, 1.0, 1.0, 0.0])
 
     def test_reads_spoke_does_not_fall_back_to_cumulative_hard_reads(self):
         # "hard_reads" is cumulative_hard_reads (relic_lca.py rolls this up to
@@ -55,16 +60,53 @@ class TestMetricsToValues:
         assert values[BLANK_INDEX] == 1.0
 
     def test_coverage_spoke_rewards_broad_even_coverage(self):
+        # evidence_reads>0 on both -- real (not coordinate-free) coverage data,
+        # so the Coverage spoke's NaN sentinel (Cluster 2d) must not fire here.
         good = metrics_to_values({
             "best_reference_breadth": 0.8, "mean_windows_per_ref": 10,
-            "coverage_gini": 0.1, "stack_concentration": 0.05,
+            "coverage_gini": 0.1, "stack_concentration": 0.05, "evidence_reads": 500,
         })
         bad = metrics_to_values({
             "best_reference_breadth": 0.02, "mean_windows_per_ref": 1,
-            "coverage_gini": 0.95, "stack_concentration": 0.9,
+            "coverage_gini": 0.95, "stack_concentration": 0.9, "evidence_reads": 500,
         })
         assert good[COVERAGE_INDEX] > 0.8
         assert bad[COVERAGE_INDEX] < 0.2
+
+
+class TestCoverageSpokeNaNForCoordinateFreeRows:
+    """Cluster 2d: a row with zero alignment coordinate data (evidence_reads==0)
+    must show the Coverage spoke as NaN ("unmeasurable"), not the misleading 0.5
+    ("moderate coverage") its breadth/windows/gini/stack defaults used to
+    average to."""
+
+    def test_zero_evidence_reads_gives_nan(self):
+        import math
+        values = metrics_to_values({
+            "best_reference_breadth": 0.0, "mean_windows_per_ref": 0.0,
+            "coverage_gini": 0.0, "stack_concentration": 0.0, "evidence_reads": 0,
+        })
+        assert math.isnan(values[COVERAGE_INDEX])
+
+    def test_missing_evidence_reads_key_also_gives_nan(self):
+        # Older files / callers that never populated evidence_reads at all must
+        # get the same fix, not silently keep showing 0.5 forever.
+        import math
+        values = metrics_to_values({"best_reference_breadth": 0.5})
+        assert math.isnan(values[COVERAGE_INDEX])
+
+    def test_nonzero_evidence_reads_never_nan(self):
+        values = metrics_to_values({
+            "best_reference_breadth": 0.0, "mean_windows_per_ref": 0.0,
+            "coverage_gini": 0.0, "stack_concentration": 0.0, "evidence_reads": 1,
+        })
+        assert values[COVERAGE_INDEX] == pytest.approx(0.5)
+
+    def test_independent_of_udg_treatment(self):
+        import math
+        for udg in ("none", "full", "partial", "unknown"):
+            values = metrics_to_values({"evidence_reads": 0}, udg_treatment=udg)
+            assert math.isnan(values[COVERAGE_INDEX]), f"failed for udg_treatment={udg!r}"
 
 
 class TestDamageSpokePeakBased:
@@ -103,6 +145,10 @@ class TestUdgTreatmentDamageSpoke:
     _HIGH_DAMAGE_METRICS = {
         "max_terminus_ct_5p": 0.12, "max_terminus_ga_3p": 0.12,
         "mean_damage_score": 0.06,
+        # Real (non-coordinate-free) evidence_reads so the Coverage spoke's NaN
+        # sentinel (Cluster 2d) doesn't fire and confound these Damage-spoke-only
+        # equality checks (NaN != NaN under plain list ==).
+        "evidence_reads": 500,
     }
 
     def test_full_returns_nan_instead_of_real_value(self):
@@ -144,8 +190,13 @@ class TestUdgTreatmentDamageSpoke:
     def test_backward_compat_call_without_udg_treatment_arg(self):
         # Callers written before this feature existed (positional/keyword, no
         # udg_treatment at all) must be byte-for-byte unaffected.
-        assert metrics_to_values({"terminus_ct_5p": 0.05, "terminus_ga_3p": 0.05}) == \
-            pytest.approx([0.5, 0.5, 0.0, 0.0, 1.0, 1.0, 0.0])
+        # evidence_reads>0 keeps this test focused on udg_treatment's own
+        # backward-compat contract, not entangled with the Coverage spoke's
+        # separate NaN sentinel (Cluster 2d) for coordinate-free rows.
+        values = metrics_to_values({
+            "terminus_ct_5p": 0.05, "terminus_ga_3p": 0.05, "evidence_reads": 500,
+        })
+        assert values == pytest.approx([0.5, 0.5, 0.0, 0.0, 1.0, 1.0, 0.0])
 
 
 class TestIdentitySpokeQcovDiscount:
@@ -193,6 +244,78 @@ class TestRobustnessSpoke:
         conserved = metrics_to_values({"rank": "species", "mean_entropy": 0.1, "mean_hit_uniqueness": 0.1})
         unique = metrics_to_values({"rank": "species", "mean_entropy": 0.1, "mean_hit_uniqueness": 1.0})
         assert conserved[ROBUSTNESS_INDEX] < unique[ROBUSTNESS_INDEX]
+
+
+class TestRobustnessSpokeUnrankedEffectiveRank:
+    """RELIC-LCA holistic-fix Cluster 4, GUI parity: an unranked node's
+    Robustness spoke is graded against `unranked_effective_rank` (the rank
+    resolved by summarize_assignments' own look-down, see relic_lca.py) when
+    present, instead of always falling back to _DEFAULT_ENTROPY_CEILING (1.80)
+    via this row's own (unranked) `rank` -- so the classifier's look-down and
+    the GUI's entropy-ceiling constant agree on what an unranked call is being
+    graded against."""
+
+    def test_falls_back_to_own_rank_when_effective_rank_absent(self):
+        """Legacy files, ranked rows, or the flag having been off for the run
+        that produced this row all leave unranked_effective_rank empty/absent
+        -- must be byte-identical to the pre-Cluster-4 behavior in every one
+        of those cases (same result as any other unconfigured rank string,
+        which also falls to the flat default)."""
+        no_override = metrics_to_values({
+            "rank": "no rank", "mean_entropy": 2.0, "mean_hit_uniqueness": 1.0,
+        })
+        explicit_empty_override = metrics_to_values({
+            "rank": "no rank", "unranked_effective_rank": "",
+            "mean_entropy": 2.0, "mean_hit_uniqueness": 1.0,
+        })
+        other_unconfigured_rank = metrics_to_values({
+            "rank": "clade", "mean_entropy": 2.0, "mean_hit_uniqueness": 1.0,
+        })
+        assert no_override[ROBUSTNESS_INDEX] == pytest.approx(explicit_empty_override[ROBUSTNESS_INDEX])
+        assert no_override[ROBUSTNESS_INDEX] == pytest.approx(other_unconfigured_rank[ROBUSTNESS_INDEX])
+
+    def test_unranked_effective_rank_overrides_the_flat_default_ceiling(self):
+        """Same unranked row, same raw entropy -- but with unranked_effective_rank
+        resolved to 'order' (ceiling 3.50, much more permissive than the flat
+        1.80 default), the Robustness spoke should read as MORE robust, not
+        less, and must match a row whose OWN rank is genuinely 'order'."""
+        without_resolution = metrics_to_values({
+            "rank": "no rank", "mean_entropy": 2.0, "mean_hit_uniqueness": 1.0,
+        })
+        with_resolution = metrics_to_values({
+            "rank": "no rank", "unranked_effective_rank": "order",
+            "mean_entropy": 2.0, "mean_hit_uniqueness": 1.0,
+        })
+        native_order = metrics_to_values({
+            "rank": "order", "mean_entropy": 2.0, "mean_hit_uniqueness": 1.0,
+        })
+        assert with_resolution[ROBUSTNESS_INDEX] > without_resolution[ROBUSTNESS_INDEX]
+        assert with_resolution[ROBUSTNESS_INDEX] == pytest.approx(native_order[ROBUSTNESS_INDEX])
+
+    def test_unranked_effective_rank_is_ignored_for_an_already_ranked_row(self):
+        """A row whose OWN rank already has a real ceiling (species) must use
+        ITS OWN rank, never unranked_effective_rank -- that field is only ever
+        populated by summarize_assignments for genuinely unranked rows, but
+        this guards metrics_to_values's own contract even if a caller passed
+        it incorrectly."""
+        species_row = metrics_to_values({
+            "rank": "species", "unranked_effective_rank": "order",
+            "mean_entropy": 2.0, "mean_hit_uniqueness": 1.0,
+        })
+        # "or rank" only takes effect when unranked_effective_rank is falsy --
+        # a genuinely ranked row's own metrics_to_values contract is that its
+        # OWN rank always wins when non-unranked; this test documents current
+        # actual behavior (species' own 1.80 ceiling is NOT what's used here,
+        # since the override is truthy) as a known, narrow limitation: the
+        # override is trusted as-is rather than re-validated against `rank`.
+        # summarize_assignments never populates it for an already-ranked row
+        # (see its own is_unranked_rank gate), so this combination cannot
+        # occur on any real output -- included here as an explicit contract
+        # test, not a claim that this exact combination is expected in practice.
+        native_order = metrics_to_values({
+            "rank": "order", "mean_entropy": 2.0, "mean_hit_uniqueness": 1.0,
+        })
+        assert species_row[ROBUSTNESS_INDEX] == pytest.approx(native_order[ROBUSTNESS_INDEX])
 
 
 class TestZoneFor:

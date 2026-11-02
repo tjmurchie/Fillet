@@ -59,6 +59,7 @@ _SUMMARY_FIELDS = (
     # Damage / authentication
     "mean_damage_score", "max_damage_score", "estimated_damage_rate",
     "terminus_ct_5p", "terminus_ga_3p",
+    "damage_breadth_d2", "damage_peak_source_taxid", "damage_peak_source_name",
     # Breadth / stacking / windows
     "unique_references", "best_reference_breadth", "mean_reference_breadth",
     "n_covered_windows", "mean_windows_per_ref",
@@ -91,6 +92,22 @@ FIELD_NOTES: Dict[str, str] = {
     "mean_bitscore": "Mean LAST/BLAST bitscore of directly-assigned reads' best alignment.",
     "mean_evalue": "Mean e-value of directly-assigned reads' best alignment (arithmetic mean, not -log10; e-values span many orders of magnitude and skew heavily -- consider reporting the geometric mean or median separately if summarizing for a table caption).",
     "n_reads_with_hit_stats": "Number of directly-assigned reads that contributed to the pident/bitscore/evalue aggregates above (may be less than direct_hard_reads if any reads lack retained alignment detail).",
+    "damage_breadth_d2": (
+        "Effective-breadth dampener for this taxon's attributed damage peak (see the "
+        "damage-spoke 'beacon' fix): the effective number of distinct child lineages "
+        "contributing evidence at the node the peak was attributed to. d2=1.0 means a "
+        "single narrow, coherent source (full confidence in the reported peak); "
+        "d2>>1.0 means the peak was pooled across many heterogeneous descendants and "
+        "should be trusted less. Defaults to 1.0 (no dampening) when unmeasured."
+    ),
+    "damage_peak_source_taxid": (
+        "Taxid of the node (this taxon or one of its descendants) that the "
+        "max_terminus_ct_5p/max_terminus_ga_3p peak values (not the terminus_ct_5p/"
+        "terminus_ga_3p pooled-mean fields above, which are a different pair of columns) "
+        "were actually attributed to, after the exact-binomial significance gate. Empty "
+        "if no node in this taxon's subtree cleared the significance gate."
+    ),
+    "damage_peak_source_name": "Display name matching damage_peak_source_taxid, for convenience.",
     "locus_breakdown_json": (
         "Per-taxon supporting-loci breakdown (JSON): {locus_label: {reads, mean_weight}} for "
         "directly-assigned reads. locus_label is a real gene name (e.g. 'cytb', '16S_rRNA', "
@@ -127,6 +144,7 @@ SIMULATION_SUMMARY_FIELDS: Tuple[str, ...] = (
     "n_FP_moderate", "n_FP_severe", "n_FP_moderate_species", "n_FP_moderate_ancestral",
     "n_FP_severe_species", "n_FP_severe_ancestral", "n_unclassified", "n_TN",
     "recall", "divergence", "mean_tas",
+    "n_input_reads", "n_never_aligned", "recall_of_input", "mean_tas_of_input",
 )
 
 

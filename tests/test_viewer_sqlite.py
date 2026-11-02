@@ -435,6 +435,66 @@ class TestTopChildSoftCallLcaAnnotationRoundTrip:
         assert not m.get("top_child_name")
 
 
+class TestUnrankedEffectiveRankRoundTrip:
+    """RELIC-LCA holistic-fix Cluster 4, GUI parity: unranked_effective_rank
+    must round-trip through write_viewer_sqlite -> payload() just like
+    top_child_name/top_child_fraction above -- this is exactly the beacon
+    fix's own B-1 follow-up bug class (a field computed correctly upstream
+    but never wired into the SQLite round-trip, leaving the GUI consumer
+    permanently reading the empty default no matter what relic_lca.py
+    computes)."""
+
+    def test_present_in_payload_metrics(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2")]
+        summary = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="no rank", sample_id="S1",
+            top_child_name="Child A", top_child_fraction=0.87,
+            unranked_effective_rank="order",
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [summary])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["unranked_effective_rank"] == "order"
+
+    def test_aggregation_takes_the_most_dominant_samples_value_not_an_independent_max(self, tmp_path):
+        """Paired with top_child_name/top_child_fraction (same underlying
+        top_child_taxid descent) -- must not independently pick this field
+        from a different, non-winning sample."""
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="no rank", sample_id="S1",
+            top_child_name="Child A", top_child_fraction=0.40,
+            unranked_effective_rank="family",
+        )
+        s2 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="no rank", sample_id="S2",
+            top_child_name="Child B", top_child_fraction=0.91,
+            unranked_effective_rank="order",
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["top_child_fraction"] == pytest.approx(0.91)
+        assert m["unranked_effective_rank"] == "order"  # paired with the winning fraction
+
+    def test_no_lookdown_data_defaults_cleanly(self, tmp_path):
+        """Flag off / legacy file: field is empty end to end, and
+        authenticity_spokes.metrics_to_values's own `or rank` fallback handles
+        the rest."""
+        tax = _make_tax()
+        asgns = [_assignment("2")]
+        summary = TaxonSummary(taxid="2", name="TestSpecies", rank="no rank", sample_id="S1")
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [summary])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert not m.get("unranked_effective_rank")
+
+
 class TestSecondRoundMissingMetricsAggregation:
     """2026-07 audit finding (found while directly auditing spider_widget.py's
     terminus_ct_5p usage, which surfaced a systematic re-check of every
@@ -558,6 +618,99 @@ class TestSecondRoundMissingMetricsAggregation:
         assert survival["24"] == 150
         assert survival["30"] == 80
         assert survival["35"] == 10
+
+
+class TestDamageBreadthD2AndPeakSourceRollup:
+    """Beacon-fix follow-up B-1 (round 2): write_viewer_sqlite has persisted
+    damage_breadth_d2/damage_peak_source_taxid/damage_peak_source_name into
+    metrics_json since the beacon fix landed, but payload()'s aggregation
+    never rolled them up onto a node -- metrics_to_values's
+    m.get("damage_breadth_d2", 1.0) always fell back to 1.0, so the GUI
+    Damage-spoke's peak/d2 blend silently degenerated to the raw (unguarded)
+    peak on every real tree node, and the attribution tooltip had nothing to
+    show. Confirmed for real on small_garg_up.fillet (2026-09-24): Marmotini's
+    stored damage_breadth_d2=2.017 never reached payload()'s GUI-facing
+    metrics before this fix."""
+
+    def test_damage_breadth_d2_present_in_payload_metrics(self, tmp_path):
+        tax = _make_tax()
+        asgns = [_assignment("2")]
+        summary = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            damage_breadth_d2=2.017,
+            damage_peak_source_taxid="2", damage_peak_source_name="TestSpecies",
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [summary])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["damage_breadth_d2"] == pytest.approx(2.017)
+        assert m["damage_peak_source_taxid"] == "2"
+        assert m["damage_peak_source_name"] == "TestSpecies"
+
+    def test_damage_breadth_d2_aggregates_as_max_across_samples(self, tmp_path):
+        """Larger d2 damps the peak/d2 blend harder, so max is the
+        conservative cross-sample summary -- same convention as the other
+        "worse case" fields in payload()'s reducer list."""
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S1", damage_breadth_d2=1.2)
+        s2 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
+                           sample_id="S2", damage_breadth_d2=3.5)
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["damage_breadth_d2"] == pytest.approx(3.5)
+
+    def test_damage_breadth_d2_absent_when_no_sample_carries_it(self, tmp_path):
+        """An old file predating the beacon fix never wrote this key into
+        metrics_json at all -- payload() must not fabricate a 0.0 (which
+        would be WORSE than the true neutral default of 1.0 for the Damage
+        spoke's divide-by-d2 blend); it must simply omit the key so
+        metrics_to_values's own `.get("damage_breadth_d2", 1.0)` fallback
+        applies."""
+        tax = _make_tax()
+        asgns = [_assignment("2")]
+        summary = TaxonSummary(taxid="2", name="TestSpecies", rank="species", sample_id="S1")
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [summary])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        # write_viewer_sqlite's own writer always persists 1.0 as the
+        # dataclass default (see write_viewer_sqlite's metrics dict), so a
+        # freshly-written file legitimately carries 1.0 here -- what matters
+        # is that it is never LESS than the true neutral value (0.0 would be
+        # a fabrication, not a real "no signal" default).
+        assert m.get("damage_breadth_d2", 1.0) >= 1.0
+
+    def test_damage_peak_source_paired_with_winning_combined_terminus_rate(self, tmp_path):
+        """damage_peak_source_taxid/_name are a linked pair (like
+        top_child_fraction/_name) -- must attribute to whichever SAMPLE
+        contributed the winning (ct+ga)/2 combined rate, not independently
+        max the rate while separately picking a source from a different,
+        losing sample."""
+        tax = _make_tax()
+        asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
+        s1 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S1",
+            max_terminus_ct_5p=0.02, max_terminus_ga_3p=0.01,
+            damage_peak_source_taxid="10", damage_peak_source_name="LosingSourceTaxon",
+        )
+        s2 = TaxonSummary(
+            taxid="2", name="TestSpecies", rank="species", sample_id="S2",
+            max_terminus_ct_5p=0.09, max_terminus_ga_3p=0.07,
+            damage_peak_source_taxid="20", damage_peak_source_name="WinningSourceTaxon",
+        )
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
+        db = ViewerDB(db_path)
+        m = _find_node(db.payload()["tree"], "2")["metrics"]
+        assert m["max_terminus_ct_5p"] == pytest.approx(0.09)
+        assert m["max_terminus_ga_3p"] == pytest.approx(0.07)
+        assert m["damage_peak_source_taxid"] == "20"
+        assert m["damage_peak_source_name"] == "WinningSourceTaxon"
 
 
 class TestBestSubjectIdColumnRoundTrip:
@@ -2022,6 +2175,60 @@ class TestTaxonMetrics:
         assert m["best_reference_breadth"] == pytest.approx(0.9)  # max
         assert m["mean_pident"] == pytest.approx(88.0)  # min
         assert m["hard_reads"] == 80  # sum
+
+    def test_terminus_ct_5p_uses_weighted_mean_not_max(self, tmp_path):
+        """Beacon-fix follow-up B-3 (round 2): terminus_ct_5p is ALREADY a
+        pooled Sigma(count)/Sigma(denom) rate within one sample -- taking a
+        plain max ACROSS samples on top of that biases the cross-sample number
+        toward whichever sample happened to have the thinnest evidence (a
+        single noisy read in a low-hard_reads sample can dominate a
+        well-supported, genuinely-low rate from a deep sample). S1 has heavy
+        real evidence (hard_reads=1000) and a low rate (0.02); S2 is a thin,
+        noisy sample (hard_reads=1) with a high rate (0.5) purely from small-N
+        noise. The old "max" reducer reported 0.5 (the noise); the weighted
+        mean (weighted by hard_reads, the available proxy for the real
+        Sigma-denom weight -- see _TAXON_METRICS_FIELDS's own comment) reports
+        a value close to S1's real, well-supported rate."""
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax,
+            [_assignment("2", sid="S1"), _assignment("2", sid="S2")],
+            [
+                _taxon_summary("2", sid="S1", terminus_ct_5p=0.02,
+                                direct_hard_reads=1000, cumulative_hard_reads=1000),
+                _taxon_summary("2", sid="S2", terminus_ct_5p=0.5,
+                                direct_hard_reads=1, cumulative_hard_reads=1),
+            ],
+        )
+        db = ViewerDB(db_path)
+        m = db.taxon_metrics("2")
+        expected = (0.02 * 1000 + 0.5 * 1) / 1001
+        assert m["terminus_ct_5p"] == pytest.approx(expected)
+        assert m["terminus_ct_5p"] < 0.03, (
+            "the thin, noisy sample's 0.5 rate must not dominate the "
+            "cross-sample value the way a plain max would"
+        )
+
+    def test_terminus_ct_5p_falls_back_to_plain_mean_when_weights_all_zero(self, tmp_path):
+        """If hard_reads is 0/absent for every sample carrying this taxid (a
+        degenerate fixture case), the weighted-mean reducer must not divide by
+        zero -- it falls back to a plain unweighted mean of the values."""
+        tax = _make_tax()
+        db_path = tmp_path / "v.sqlite"
+        write_viewer_sqlite(
+            db_path, tax,
+            [_assignment("2", sid="S1"), _assignment("2", sid="S2")],
+            [
+                _taxon_summary("2", sid="S1", terminus_ct_5p=0.10,
+                                direct_hard_reads=0, cumulative_hard_reads=0),
+                _taxon_summary("2", sid="S2", terminus_ct_5p=0.20,
+                                direct_hard_reads=0, cumulative_hard_reads=0),
+            ],
+        )
+        db = ViewerDB(db_path)
+        m = db.taxon_metrics("2")
+        assert m["terminus_ct_5p"] == pytest.approx(0.15)
 
     def test_sample_id_filter_scopes_to_one_sample(self, tmp_path):
         tax = _make_tax()

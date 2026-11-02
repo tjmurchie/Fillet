@@ -444,6 +444,7 @@ def enrich_alignment_evidence(
     threads: int,
     workdir: Path,
     verbose: bool = False,
+    last_m: int = 1000,
 ) -> List[ReadAssignment]:
     """Re-align clade reads against mini-DB; return updated ReadAssignment list.
 
@@ -500,6 +501,7 @@ def enrich_alignment_evidence(
             chunk_size=50000,
             resume=True,
             verbose=verbose,
+            last_m=last_m,
         )
     except Exception as exc:
         if verbose:

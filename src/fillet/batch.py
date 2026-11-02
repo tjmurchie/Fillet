@@ -2104,6 +2104,13 @@ def run_pipeline(
             # lives in the cached preprocess_stats, since this call supplies
             # `query=` directly and never re-triggers Stage 0 itself.
             sim_dedup_dropped_path = screen_data.get("preprocess_stats", {}).get("dedup_dropped_path")
+            # Same situation as sim_dedup_dropped_path immediately above: this
+            # call supplies `query=` directly (Stage 0 already ran in Phase 1),
+            # so run_metagenome_pipeline's own prep_stats-derived read count
+            # would stay empty -- pass the real count through explicitly so
+            # reads_per_million doesn't silently fall back to counting
+            # assignment rows for every fillet batch run.
+            after_dedup_count = screen_data.get("preprocess_stats", {}).get("after_dedup")
             display.sample_starting(idx, lib_id)
 
             if verbose:
@@ -2147,6 +2154,7 @@ def run_pipeline(
                     sample_id=lib_id,
                     outdir=outdir,
                     sim_dedup_dropped_path=sim_dedup_dropped_path,
+                    after_dedup_override=after_dedup_count,
                     # Supply union taxid file (skip Stage 1 Kraken2)
                     taxid_file=str(union_taxid_file),
                     # Point at pre-built shared DB (skip Stage 2)

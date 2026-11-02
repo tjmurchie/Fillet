@@ -644,6 +644,58 @@ def test_enrich_alignment_evidence_merges_correctly(tmp_path):
         "read_b evidence for 9606 should remain 100 (no mini hit for r2)"
 
 
+def test_enrich_alignment_evidence_last_m_defaults_to_1000_and_is_threaded(tmp_path):
+    """enrich_alignment_evidence() had no last_m parameter at all -- its
+    run_chunked_alignment() call silently used LAST's own -m 10 default for
+    every mini-DB re-alignment, the same silent sensitivity-gap bug fixed
+    elsewhere for metagenome/batch/batch-metagenome/run-align/workflow.
+    A mini-DB is, if anything, the case MOST deserving of a high -m (it's
+    explicitly small). Fixed by adding a last_m=1000 default parameter,
+    threaded through to run_chunked_alignment()."""
+    tax = _tax()
+    read_a = ReadAssignment(
+        read_id="r1", sample_id="s1", assigned_taxid="9606",
+        assigned_name="Homo sapiens", assigned_rank="species",
+        posterior=0.9, entropy=0.1, status="assigned", reason="",
+        n_hits_raw=1, n_hits_used=1, best_hit_taxid="9606",
+        best_hit_name="Homo sapiens", best_bitscore=100.0, best_pident=95.0,
+        best_qcov=1.0, alignment_evidence_json="[]", read_sequence="ACGTACGTACGT",
+    )
+
+    def _write_dummy_maf(*args, **kwargs):
+        output = kwargs.get("output")
+        if output:
+            Path(output).parent.mkdir(parents=True, exist_ok=True)
+            Path(output).write_text("# mock maf\n", encoding="utf-8")
+
+    with patch("fillet.align.run_chunked_alignment") as mock_align, \
+         patch("fillet.io.iter_last_maf_hits", return_value=iter([])):
+        mock_align.side_effect = _write_dummy_maf
+        enrich_alignment_evidence(
+            clade_reads=[read_a],
+            mini_db_prefix=tmp_path / "mini_db",
+            query_fasta=tmp_path / "query.fa",
+            threads=2,
+            workdir=tmp_path / "work_default",
+            verbose=False,
+        )
+        assert mock_align.call_args.kwargs["last_m"] == 1000
+
+    with patch("fillet.align.run_chunked_alignment") as mock_align, \
+         patch("fillet.io.iter_last_maf_hits", return_value=iter([])):
+        mock_align.side_effect = _write_dummy_maf
+        enrich_alignment_evidence(
+            clade_reads=[read_a],
+            mini_db_prefix=tmp_path / "mini_db",
+            query_fasta=tmp_path / "query.fa",
+            threads=2,
+            workdir=tmp_path / "work_override",
+            verbose=False,
+            last_m=10,
+        )
+        assert mock_align.call_args.kwargs["last_m"] == 10
+
+
 # ── Phase 2: alignment-informed mini-DB tier selection ───────────────────────
 
 def _mock_taxonomy(is_descendant_map: dict) -> MagicMock:

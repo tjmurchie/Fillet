@@ -283,13 +283,15 @@ def test_taxon_summary_damage_fields_populated():
             "r1", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,
             "9", "Bison bison", 200.0, 99.0, 1.0,
             damage_ct_5p=0.8, damage_ga_3p=0.6, damage_score=0.7,
-            damage_computable=True, damage_ct_denom=4, damage_ga_denom=5,
+            damage_computable=True, damage_ct_denom=5, damage_ga_denom=5,
+            damage_ct_count=4, damage_ga_count=3,
         ),
         ReadAssignment(
             "r2", "s1", "9", "Bison bison", "species", 0.85, 0.1, "assigned", "", 2, 2,
             "9", "Bison bison", 180.0, 97.0, 1.0,
             damage_ct_5p=0.4, damage_ga_3p=0.2, damage_score=0.3,
             damage_computable=True, damage_ct_denom=5, damage_ga_denom=5,
+            damage_ct_count=2, damage_ga_count=1,
         ),
     ]
     summaries = summarize_assignments(tax, assignments, config=cfg)
@@ -299,9 +301,11 @@ def test_taxon_summary_damage_fields_populated():
     # BOTH termini (damage_ct_denom/damage_ga_denom >= _MIN_DAMAGE_PEAK_EVIDENCE)
     # -- both reads here have sufficient evidence, so r1's higher score wins.
     assert bison.max_damage_score == pytest.approx(0.7, abs=0.01)
-    # Terminus CT/GA are 5-pos-average rates accumulated across reads
-    assert bison.terminus_ct_5p == pytest.approx(0.6, abs=0.01)  # mean(0.8, 0.4)
-    assert bison.terminus_ga_3p == pytest.approx(0.4, abs=0.01)  # mean(0.6, 0.2)
+    # Terminus CT/GA are pooled rates (Σcount/Σdenom) across reads reaching this
+    # node -- both reads here have equal denom (5), so this happens to equal the
+    # simple mean too: (4+2)/(5+5)=0.6, (3+1)/(5+5)=0.4.
+    assert bison.terminus_ct_5p == pytest.approx(0.6, abs=0.01)
+    assert bison.terminus_ga_3p == pytest.approx(0.4, abs=0.01)
 
 
 def test_max_damage_score_ignores_low_evidence_single_read_noise():
@@ -344,6 +348,254 @@ def test_max_damage_score_ignores_low_evidence_single_read_noise():
     # max_damage_score must NOT pick up the low-evidence 0.75 -- only r2's
     # well-evidenced (if low) score is eligible.
     assert bison.max_damage_score == pytest.approx(0.0, abs=0.01)
+
+
+def test_max_terminus_peak_fields_ignore_low_evidence_single_read_noise():
+    """max_terminus_ct_5p/max_terminus_ga_3p must not be set by one low-evidence
+    read's coincidental 100% rate -- these, not max_damage_score, are what the
+    GUI spider chart's Damage spoke actually reads, so an unguarded per-read
+    max here reproduces the exact same false-peak bug d9c6b39 fixed for
+    max_damage_score, one field over (see item 28 in project memory for the
+    deeper structural version of this bug -- ancestor-rollup contamination --
+    which this pooled/breadth-gated design replaces the old evidence-floor
+    guard with).
+
+    Unlike the old per-read evidence-floor guard, this is now a real
+    statistical test: the single noisy read's count is pooled with 20
+    genuinely low-damage, well-evidenced reads, and the resulting pooled rate
+    must NOT be distinguishable from background noise (p0 falls back to
+    _DAMAGE_BACKGROUND_FALLBACK=0.02 here, since no interior-window evidence is
+    supplied) -- confirmed via the module's own exact test:
+    exact_damage_pvalue(count=1, denom=101, p0=0.02) ~= 0.87, far above the
+    default alpha=0.01, so no confident peak should be attributed anywhere.
+    """
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
+    assignments = [
+        # Low-evidence read: ct_denom=1 (a single reference-C -> "100%" CT from
+        # one incidental mismatch), ga_denom=1 likewise for GA.
+        ReadAssignment(
+            "r1", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,
+            "9", "Bison bison", 200.0, 99.0, 1.0,
+            damage_ct_5p=1.0, damage_ga_3p=1.0, damage_score=1.0,
+            damage_computable=True, damage_ct_denom=1, damage_ga_denom=1,
+            damage_ct_count=1, damage_ga_count=1,
+        ),
+    ]
+    # 20 well-evidenced, genuinely undamaged reads (0/5 each terminus).
+    for i in range(20):
+        assignments.append(ReadAssignment(
+            f"clean{i}", "s1", "9", "Bison bison", "species", 0.85, 0.1, "assigned", "", 2, 2,
+            "9", "Bison bison", 180.0, 97.0, 1.0,
+            damage_ct_5p=0.0, damage_ga_3p=0.0, damage_score=0.0,
+            damage_computable=True, damage_ct_denom=5, damage_ga_denom=5,
+            damage_ct_count=0, damage_ga_count=0,
+        ))
+    summaries = summarize_assignments(tax, assignments, config=cfg)
+    bison = [s for s in summaries if s.taxid == "9" and s.sample_id == "s1"][0]
+    # Pooled rate is tiny (1/101 ~= 0.0099) and not statistically distinguishable
+    # from background -- no confident peak anywhere in this subtree.
+    assert bison.max_terminus_ct_5p == pytest.approx(0.0, abs=1e-6)
+    assert bison.max_terminus_ga_3p == pytest.approx(0.0, abs=1e-6)
+    assert bison.damage_peak_source_taxid == ""
+
+
+def test_max_terminus_peak_fields_gate_each_terminus_independently():
+    """A pool of reads with strong, consistent CT evidence but only one thin
+    GA read should confidently attribute a CT peak while leaving GA
+    unattributed -- CT and GA must be tested independently, since one
+    terminus's evidence says nothing about the other's.
+
+    Verified via the module's own exact test:
+    exact_damage_pvalue(count=80, denom=100, p0=0.02) ~= 0 (CT: confident);
+    exact_damage_pvalue(count=1, denom=1, p0=0.02) = 0.02, above alpha=0.01
+    (GA: NOT confident -- a single observation, even a "perfect" one, cannot
+    be distinguished from background at this significance level).
+    """
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
+    assignments = [
+        # Single thin GA read (denom=1), no CT evidence of its own.
+        ReadAssignment(
+            "ga_thin", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,
+            "9", "Bison bison", 200.0, 99.0, 1.0,
+            damage_ct_5p=0.0, damage_ga_3p=1.0, damage_score=0.5,
+            damage_computable=True, damage_ct_denom=0, damage_ga_denom=1,
+            damage_ct_count=0, damage_ga_count=1,
+        ),
+    ]
+    # 20 reads with strong, consistent CT evidence (4/5 each), no GA evidence.
+    for i in range(20):
+        assignments.append(ReadAssignment(
+            f"ct_strong{i}", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,
+            "9", "Bison bison", 200.0, 99.0, 1.0,
+            damage_ct_5p=0.8, damage_ga_3p=0.0, damage_score=0.4,
+            damage_computable=True, damage_ct_denom=5, damage_ga_denom=0,
+            damage_ct_count=4, damage_ga_count=0,
+        ))
+    summaries = summarize_assignments(tax, assignments, config=cfg)
+    bison = [s for s in summaries if s.taxid == "9" and s.sample_id == "s1"][0]
+    # CT peak is confidently attributed (20 consistent, well-evidenced reads).
+    assert bison.max_terminus_ct_5p == pytest.approx(0.8, abs=0.01)
+    assert bison.damage_peak_source_taxid == "9"
+    # GA peak stays at its default 0.0 -- the only read's GA evidence (1/1) is
+    # too thin to be statistically distinguished from background.
+    assert bison.max_terminus_ga_3p == pytest.approx(0.0, abs=0.01)
+
+
+def test_damage_breadth_d2_narrow_chain_stays_near_one():
+    """A narrow, coherent lineage (every read under one species, rolling up
+    through genus -> family with nothing else contributing) should have
+    damage_breadth_d2 ~= 1.0 at every ancestor, and the confidently-damaged
+    peak should survive the rollup all the way up unattenuated -- this is
+    the "Proboscidea -> Elephantidae -> Mammuthus -> M. primigenius" case the
+    breadth-gated design exists to handle correctly (item 28)."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
+    assignments = [
+        ReadAssignment(
+            f"r{i}", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,
+            "9", "Bison bison", 200.0, 99.0, 1.0,
+            damage_ct_5p=0.8, damage_ga_3p=0.8, damage_score=0.8,
+            damage_computable=True, damage_ct_denom=5, damage_ga_denom=5,
+            damage_ct_count=4, damage_ga_count=4,
+        )
+        for i in range(20)
+    ]
+    summaries = summarize_assignments(tax, assignments, config=cfg)
+    by_taxid = {s.taxid: s for s in summaries if s.sample_id == "s1"}
+    # species 9 (leaf, no children) -> genus 8 (Bison, only child is 9) ->
+    # family 7 (Bovidae, per the fixture's other children have zero reads here).
+    for taxid in ("9", "8", "7"):
+        row = by_taxid[taxid]
+        assert row.damage_breadth_d2 == pytest.approx(1.0, abs=0.01), taxid
+        assert row.max_terminus_ct_5p == pytest.approx(0.8, abs=0.01), taxid
+        assert row.max_terminus_ga_3p == pytest.approx(0.8, abs=0.01), taxid
+        assert row.damage_peak_source_taxid != ""
+
+
+def test_damage_breadth_d2_grows_with_heterogeneous_siblings():
+    """When a broad ancestor pools reads from two comparably-sized, genuinely
+    different sibling lineages (one damaged, one not), damage_breadth_d2 at
+    that ancestor should grow above 1.0, its own pooled terminus_ct_5p/ga_3p
+    should show real dilution, but max_terminus_ct_5p/ga_3p should still
+    surface the real, undiluted signal from the damaged sub-lineage
+    (attribution, not silent loss) -- the GUI display layer (not this
+    function) is what then dampens the spoke toward the diluted mean in
+    proportion to damage_breadth_d2 (see authenticity_spokes.py)."""
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
+    assignments = [
+        ReadAssignment(
+            f"damaged{i}", "s1", "9", "Bison bison", "species", 0.9, 0.2, "assigned", "", 3, 3,
+            "9", "Bison bison", 200.0, 99.0, 1.0,
+            damage_ct_5p=0.8, damage_ga_3p=0.8, damage_score=0.8,
+            damage_computable=True, damage_ct_denom=5, damage_ga_denom=5,
+            damage_ct_count=4, damage_ga_count=4,
+        )
+        for i in range(20)
+    ] + [
+        # Sibling species (10, Bos taurus), directly under the same family (7),
+        # genuinely undamaged -- comparably-sized to the damaged group above.
+        ReadAssignment(
+            f"clean{i}", "s1", "10", "Bos taurus", "species", 0.9, 0.2, "assigned", "", 3, 3,
+            "10", "Bos taurus", 200.0, 99.0, 1.0,
+            damage_ct_5p=0.0, damage_ga_3p=0.0, damage_score=0.0,
+            damage_computable=True, damage_ct_denom=5, damage_ga_denom=5,
+            damage_ct_count=0, damage_ga_count=0,
+        )
+        for i in range(20)
+    ]
+    summaries = summarize_assignments(tax, assignments, config=cfg)
+    by_taxid = {s.taxid: s for s in summaries if s.sample_id == "s1"}
+    family = by_taxid["7"]  # Bovidae -- pools species 9 (via genus 8) and species 10
+    assert family.damage_breadth_d2 == pytest.approx(2.0, abs=0.05)
+    # Own pooled rate is genuinely diluted by the undamaged sibling.
+    assert family.terminus_ct_5p == pytest.approx(0.4, abs=0.02)
+    # But the attributed peak still surfaces the real, undiluted signal.
+    assert family.max_terminus_ct_5p == pytest.approx(0.8, abs=0.02)
+
+    # The GUI display layer (authenticity_spokes.py) is what actually applies
+    # the breadth-proportional damping between these two stored values --
+    # confirm it does, end to end, using this real row's own fields.
+    from fillet.authenticity_spokes import metrics_to_values
+    DAMAGE_INDEX = 0  # SPOKE_NAMES order, matches test_authenticity_spokes.py's convention
+    values = metrics_to_values({
+        "terminus_ct_5p": family.terminus_ct_5p, "terminus_ga_3p": family.terminus_ga_3p,
+        "max_terminus_ct_5p": family.max_terminus_ct_5p, "max_terminus_ga_3p": family.max_terminus_ga_3p,
+        "damage_breadth_d2": family.damage_breadth_d2,
+    })
+    # blended = mean + (peak-mean)/D2 = 0.4 + (0.8-0.4)/2.0 = 0.6 -> /0.10 spoke norm, clamped.
+    assert values[DAMAGE_INDEX] == pytest.approx(1.0, abs=0.01)
+
+
+def test_damage_interior_window_self_calibrates_background_rate():
+    """A taxon whose reference is genuinely divergent (elevated background
+    mismatch rate visible in the INTERIOR, non-terminal window) must not have
+    an equally-elevated terminal rate mistaken for real damage -- the
+    background rate (p0) is self-calibrated per node from that same node's
+    own interior-window evidence, not assumed to be a fixed constant.
+
+    Same terminal counts (40/80, rate=0.5) are tested twice: once WITH
+    interior evidence showing the same 0.5 background rate (should NOT be
+    confidently damaged -- the terminal rate is unremarkable against this
+    taxon's own real background), once with NO interior evidence at all
+    (falls back to the module's low fixed default, so the same terminal rate
+    now looks dramatically elevated and IS called confident) -- demonstrating
+    the self-calibration is actually doing something, not a no-op.
+    """
+    from fillet.relic_lca import ReadAssignment, summarize_assignments
+    tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
+    cfg = load_config(None)
+    cfg["summary"]["min_direct_reads_for_output"] = 1
+
+    def _make(taxid, name, with_interior):
+        return [
+            ReadAssignment(
+                f"{taxid}_{i}", "s1", taxid, name, "species", 0.9, 0.2, "assigned", "", 3, 3,
+                taxid, name, 200.0, 99.0, 1.0,
+                damage_ct_5p=0.5, damage_ga_3p=0.5, damage_score=0.5,
+                damage_computable=True, damage_ct_denom=4, damage_ga_denom=4,
+                damage_ct_count=2, damage_ga_count=2,
+                # Abundant interior evidence (denom=50/read, 1000 pooled) --
+                # large enough that _shrunk_background_rate's shrinkage toward
+                # _DAMAGE_BACKGROUND_FALLBACK (pseudo_n=10) barely moves it off
+                # the raw ~0.5 empirical rate. A thin interior denom would be
+                # a weaker test of self-calibration specifically, since
+                # shrinkage would (correctly) pull a thin estimate most of the
+                # way back to the fallback regardless of self-calibration
+                # working -- see _shrunk_background_rate's docstring.
+                **(
+                    dict(
+                        damage_ct_interior_count=25, damage_ct_interior_denom=50,
+                        damage_ga_interior_count=25, damage_ga_interior_denom=50,
+                    ) if with_interior else {}
+                ),
+            )
+            for i in range(20)
+        ]
+
+    # Species 9: real elevated background visible in the interior window too.
+    assignments = _make("9", "Bison bison", with_interior=True)
+    # Species 10: identical terminal evidence, but NO interior evidence at all.
+    assignments += _make("10", "Bos taurus", with_interior=False)
+    summaries = summarize_assignments(tax, assignments, config=cfg)
+    by_taxid = {s.taxid: s for s in summaries if s.sample_id == "s1"}
+    assert by_taxid["9"].max_terminus_ct_5p == pytest.approx(0.0, abs=0.01), (
+        "self-calibrated background (0.5) explains the terminal rate; not confident"
+    )
+    assert by_taxid["10"].max_terminus_ct_5p == pytest.approx(0.5, abs=0.01), (
+        "no interior evidence -> falls back to the low fixed default; same "
+        "terminal rate now looks confidently elevated"
+    )
 
 
 def test_terminus_ct_not_populated_when_not_computable():
@@ -1264,10 +1516,11 @@ def test_best_hit_damage_returns_computable_when_qseq_present():
     h.qseq = "TAAAACCCCC"  # C→T at position 1
     h.sseq = "CAAAACCCCC"
     h.sstrand = "plus"
-    ct, ga, dmg, computable, ct_denom, ga_denom = _best_hit_damage([h], n_term=5)
+    ct, ga, dmg, computable, evidence = _best_hit_damage([h], n_term=5)
     assert computable is True
     assert ct == pytest.approx(1.0)  # 1 C at pos1, ref=C, query=T
-    assert ct_denom == 1
+    assert evidence.ct_denom == 1
+    assert evidence.ct_count == 1
 
 
 def test_best_hit_damage_returns_not_computable_when_no_qseq():
@@ -1278,21 +1531,21 @@ def test_best_hit_damage_returns_not_computable_when_no_qseq():
         bitscore=100.0, evalue=1e-5, pident=95.0, aln_len=10,
     )
     # No qseq/sseq attributes set
-    ct, ga, dmg, computable, ct_denom, ga_denom = _best_hit_damage([h], n_term=5)
+    ct, ga, dmg, computable, evidence = _best_hit_damage([h], n_term=5)
     assert computable is False
     assert ct == 0.0
     assert dmg == 0.0
-    assert ct_denom == 0
-    assert ga_denom == 0
+    assert evidence.ct_denom == 0
+    assert evidence.ga_denom == 0
 
 
 def test_best_hit_damage_empty_hits():
     from fillet.relic_lca import _best_hit_damage
-    ct, ga, dmg, computable, ct_denom, ga_denom = _best_hit_damage([])
+    ct, ga, dmg, computable, evidence = _best_hit_damage([])
     assert computable is False
     assert ct == 0.0
-    assert ct_denom == 0
-    assert ga_denom == 0
+    assert evidence.ct_denom == 0
+    assert evidence.ga_denom == 0
 
 
 def test_best_hit_damage_uses_first_hit_with_qseq():
@@ -1306,8 +1559,118 @@ def test_best_hit_damage_uses_first_hit_with_qseq():
     h2.qseq = "ACGTACGT"
     h2.sseq = "ACGTACGT"
     h2.sstrand = "plus"
-    ct, ga, dmg, computable, ct_denom, ga_denom = _best_hit_damage([h1, h2])
+    ct, ga, dmg, computable, evidence = _best_hit_damage([h1, h2])
     assert computable is True
+
+
+# ---------------------------------------------------------------------------
+# _terminal_and_interior_counts -- interior-window start offset
+# (RELIC-LCA holistic-fix Cluster 3, plan Section 4.2: settled empirically
+# against real gargammel *_damage MAF data -- position 11, not the old
+# immediately-after-terminal-window position 6, nor position 16. See
+# _DAMAGE_INTERIOR_START's own comment in relic_lca.py for the full
+# measurement this is based on.)
+# ---------------------------------------------------------------------------
+
+def test_interior_window_default_starts_at_position_11_not_6():
+    """A mismatch at position 9 (inside the OLD interior window 6-15, outside
+    the new default 11-20) must NOT be counted as interior evidence; a
+    mismatch at position 18 (outside the old window, inside the new default)
+    MUST be counted. This is the concrete, measurable behavioural difference
+    Cluster 3's Section 4.2 fix makes."""
+    from fillet.relic_lca import _terminal_and_interior_counts, _DAMAGE_INTERIOR_START
+    assert _DAMAGE_INTERIOR_START == 11, (
+        "default changed -- update this test's expectations together with the "
+        "real-data measurement comment on _DAMAGE_INTERIOR_START"
+    )
+    sseq = "C" * 30
+    q = list(sseq)
+    q[8] = "T"   # 1-indexed position 9 (reference C -> query T)
+    q[17] = "T"  # 1-indexed position 18
+    qseq = "".join(q)
+
+    evidence = _terminal_and_interior_counts(qseq, sseq, n_term=5)
+    # Terminal window (positions 1-5) has no mismatches -- both markers are past it.
+    assert evidence.ct_count == 0
+    assert evidence.ct_denom == 5
+    # New default interior window (positions 11-20): only position 18 falls inside.
+    assert evidence.interior_ct_denom == 10
+    assert evidence.interior_ct_count == 1, (
+        "interior window should start at position 11 by default and therefore "
+        "include the marker mismatch at position 18"
+    )
+
+
+def test_interior_window_old_position_6_start_excludes_position_18_marker():
+    """Explicitly requesting the OLD start (immediately after the n_term=5
+    terminal window, i.e. position 6) must count the position-9 marker and
+    NOT the position-18 marker -- the exact mirror image of the default-11
+    test above, proving the two configurations genuinely differ."""
+    from fillet.relic_lca import _terminal_and_interior_counts
+    sseq = "C" * 30
+    q = list(sseq)
+    q[8] = "T"   # 1-indexed position 9
+    q[17] = "T"  # 1-indexed position 18
+    qseq = "".join(q)
+
+    evidence = _terminal_and_interior_counts(qseq, sseq, n_term=5, interior_start=6)
+    assert evidence.interior_ct_denom == 10
+    assert evidence.interior_ct_count == 1, (
+        "interior_start=6 (old behaviour) should include the position-9 marker"
+    )
+    # Sanity: it should NOT also count the position-18 marker (that would mean
+    # the window silently grew instead of shifting).
+    assert evidence.interior_ct_denom == 10
+
+
+def test_interior_window_3prime_symmetric_with_5prime():
+    """The 3' G->A interior window must apply the SAME start offset/length,
+    mirrored from the 3' terminus, as the 5' window does from the 5' terminus."""
+    from fillet.relic_lca import _terminal_and_interior_counts
+    n = 30
+    sseq = "G" * n
+    q = list(sseq)
+    # 3'-relative position 9 (old-window-only) -> 0-indexed from the end: n - 9
+    q[n - 9] = "A"
+    # 3'-relative position 18 (new-default-window-only) -> 0-indexed: n - 18
+    q[n - 18] = "A"
+    qseq = "".join(q)
+
+    evidence_default = _terminal_and_interior_counts(qseq, sseq, n_term=5)
+    assert evidence_default.interior_ga_denom == 10
+    assert evidence_default.interior_ga_count == 1, (
+        "3' interior window should mirror the 5' default (start at position 11) "
+        "and therefore include the 3'-relative-position-18 marker"
+    )
+
+    evidence_old = _terminal_and_interior_counts(qseq, sseq, n_term=5, interior_start=6)
+    assert evidence_old.interior_ga_denom == 10
+    assert evidence_old.interior_ga_count == 1, (
+        "3' interior window with interior_start=6 should include the "
+        "3'-relative-position-9 marker instead"
+    )
+
+
+def test_interior_window_start_guard_never_precedes_terminal_window():
+    """A caller-supplied interior_start at or before the terminal window's own
+    end (n_term) must not produce a negative-length or overlapping-with-terminal
+    interior window -- it clamps to start exactly where the terminal window ends."""
+    from fillet.relic_lca import _terminal_and_interior_counts
+    sseq = "C" * 30
+    qseq = sseq  # no mismatches anywhere; only checking window BOUNDARIES here
+    # interior_start=3 is before n_term=5 ends (position 6) -- must clamp, not crash
+    # or silently overlap the terminal window's own positions 1-5.
+    evidence = _terminal_and_interior_counts(qseq, sseq, n_term=5, interior_start=3)
+    assert evidence.interior_ct_denom == 10  # still a full 10-position window
+    # Window should start at position 6 (right after the terminal window), matching
+    # interior_start=6 explicitly -- confirm the two produce identical denom/count
+    # on a read with a marker exactly at position 6.
+    q6 = list(sseq)
+    q6[5] = "T"  # 1-indexed position 6
+    qseq6 = "".join(q6)
+    ev_clamped = _terminal_and_interior_counts(qseq6, sseq, n_term=5, interior_start=3)
+    ev_explicit6 = _terminal_and_interior_counts(qseq6, sseq, n_term=5, interior_start=6)
+    assert ev_clamped.interior_ct_count == ev_explicit6.interior_ct_count == 1
 
 
 # ---------------------------------------------------------------------------

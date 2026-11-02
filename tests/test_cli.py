@@ -39,9 +39,14 @@ class TestQuickLcaOverrideDefaults:
         subparsers = build_parser()._subparsers._group_actions[0].choices
         help_text = subparsers["classify"].format_help()
         assert "--min-composite-authenticity" in help_text
-        # Skip the first (usage-line) occurrence -- the actual help text sits
-        # under the second occurrence, in the argument-group listing below it.
-        idx = help_text.index("--min-composite-authenticity", help_text.index("--min-composite-authenticity") + 1)
+        # Match "--min-composite-authenticity " (trailing space) specifically, not
+        # "--min-composite-authenticity-v2" (a real, later-added, separate flag that
+        # contains this flag's name as a literal prefix and would otherwise satisfy a
+        # plain substring .index() search without actually being the flag in question).
+        # Skip the first (usage-line) occurrence -- the actual help text sits under the
+        # second occurrence, in the argument-group listing below it.
+        needle = "--min-composite-authenticity "
+        idx = help_text.index(needle, help_text.index(needle) + 1)
         snippet = help_text[idx:idx + 400]
         assert "0.2" in snippet
 
@@ -51,6 +56,36 @@ class TestQuickLcaOverrideDefaults:
             "--min-composite-authenticity", "0",
         ])
         assert ns.min_composite_authenticity == 0.0
+
+
+class TestCompositeVersionFlag:
+    """--composite-version (Cluster 6): a typo previously fell through silently to
+    '1'-only behaviour deep inside summarize_assignments() with no warning -- found
+    by independent adversarial review, 2026-10-13. Must be rejected at the CLI
+    boundary via argparse `choices` instead."""
+
+    @pytest.mark.parametrize("value", ["1", "hybrid", "hybrid_above_genus"])
+    def test_accepts_known_values(self, value):
+        ns = _parse([
+            "classify", "--input", "x", "--outdir", "y", "--nodes", "z",
+            "--composite-version", value,
+        ])
+        assert ns.composite_version == value
+
+    @pytest.mark.parametrize("value", [
+        "hybrid-above-genus", "Hybrid_above_genus", "hybrid ", "2", "",
+    ])
+    def test_rejects_unknown_values(self, value):
+        with pytest.raises(SystemExit):
+            _parse([
+                "classify", "--input", "x", "--outdir", "y", "--nodes", "z",
+                "--composite-version", value,
+            ])
+
+    def test_help_text_documents_hybrid_above_genus(self):
+        subparsers = build_parser()._subparsers._group_actions[0].choices
+        help_text = subparsers["classify"].format_help()
+        assert "hybrid_above_genus" in help_text
 
 
 class TestEmitUnalignedReadsFlag:
@@ -212,6 +247,76 @@ class TestWorkflowThreadsUniweightIntoClassifyArgs:
         monkeypatch.setattr(cli_mod, "cmd_classify", _fake_cmd_classify)
         assert cli_mod.cmd_workflow(ns) == 0
         assert captured["args"].no_uniweight is True
+
+
+class TestRunAlignWorkflowDefaultLastM:
+    """run-align and workflow silently ran lastal at LAST's own -m 10 default
+    (no --last-m flag existed on either parser) while metagenome/batch/
+    batch-metagenome/bait-eval all default to 1000 -- the same silent
+    sensitivity-gap bug the 2026-08-18 fix addressed for the other three
+    commands, just missed on these two. Confirmed via real production data
+    (two regions' real .last.maf files had m=10 baked in, generated via one
+    of these two commands). Fixed by adding --last-m (default 1000) to both
+    parsers and threading it through to run_chunked_alignment()."""
+
+    def test_run_align_last_m_defaults_to_1000(self, tmp_path, monkeypatch):
+        from fillet import cli as cli_mod
+
+        query = tmp_path / "x.fa"
+        query.write_text(">r1\nACGT\n")
+        ns = _parse([
+            "run-align", "--aligner", "last", "--query", str(query),
+            "--out", str(tmp_path / "out.tab"),
+            "--last-db-prefix", str(tmp_path / "db"),
+        ])
+
+        captured = {}
+        monkeypatch.setattr(
+            cli_mod, "run_chunked_alignment",
+            lambda **kw: captured.update(kw),
+        )
+        assert cli_mod.cmd_run_align(ns) == 0
+        assert captured["last_m"] == 1000
+
+    def test_run_align_last_m_explicit_override_reaches_alignment(self, tmp_path, monkeypatch):
+        from fillet import cli as cli_mod
+
+        query = tmp_path / "x.fa"
+        query.write_text(">r1\nACGT\n")
+        ns = _parse([
+            "run-align", "--aligner", "last", "--query", str(query),
+            "--out", str(tmp_path / "out.tab"),
+            "--last-db-prefix", str(tmp_path / "db"), "--last-m", "10",
+        ])
+
+        captured = {}
+        monkeypatch.setattr(
+            cli_mod, "run_chunked_alignment",
+            lambda **kw: captured.update(kw),
+        )
+        assert cli_mod.cmd_run_align(ns) == 0
+        assert captured["last_m"] == 10
+
+    def test_workflow_last_m_defaults_to_1000(self, tmp_path, monkeypatch):
+        from fillet import cli as cli_mod
+
+        query = tmp_path / "x.fa"
+        query.write_text(">r1\nACGT\n")
+        ns = _parse([
+            "workflow", "--query", str(query), "--sample-id", "s1",
+            "--outdir", str(tmp_path / "out"), "--aligner", "last",
+            "--last-db-prefix", str(tmp_path / "db"),
+            "--nodes", "z", "--names", "z2", "--yes",
+        ])
+
+        captured = {}
+        monkeypatch.setattr(
+            cli_mod, "run_chunked_alignment",
+            lambda **kw: captured.update(kw),
+        )
+        monkeypatch.setattr(cli_mod, "cmd_classify", lambda classify_args: 0)
+        assert cli_mod.cmd_workflow(ns) == 0
+        assert captured["last_m"] == 1000
 
 
 class TestBatchMetagenomeRequiresNodes:
@@ -1678,3 +1783,211 @@ class TestUdgTreatmentCliWiring:
 
         assert rc == 0
         assert captured["udg_treatment"] == "full"
+
+
+class TestSampleDepthsOverrideCliWiring:
+    """reads_per_million's denominator plumbing: cmd_classify reads
+    args.__sample_depths_override__ (injected by run_metagenome_pipeline's
+    classify_args construction, metagenome.py, from the real post-dedup input
+    read count it already computed for this sample) and threads it into
+    summarize_assignments()'s sample_depths kwarg in preference to
+    --depth-file. Without this, sample_depths silently stayed {} for every
+    batch/metagenome run (--depth-file is never set by the pipeline itself),
+    so reads_per_million fell back to counting assignment ROWS -- which
+    undercounts the true input population whenever any read never produced a
+    single alignment block (see simulation.py's matching n_never_aligned fix
+    for the same root cause on the recall/TAS side)."""
+
+    def _args(self, tmp_path, extra=()):
+        from fillet.cli import build_parser
+
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text("1\t|\t1\t|\tno rank\t|\n9606\t|\t1\t|\tspecies\t|\n")
+        names = tmp_path / "names.dmp"
+        names.write_text(
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n"
+            "9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n"
+        )
+        acc2taxid = tmp_path / "acc2taxid.tsv"
+        acc2taxid.write_text("ACC1\t9606\n")
+        blast_hits = tmp_path / "hits.tsv"
+        blast_hits.write_text("read1\tACC1\t100.0\t50\t0\t0\t1\t50\t1\t50\t1e-30\t95.0\n")
+        outdir = tmp_path / "out"
+        parser = build_parser()
+        return parser.parse_args([
+            "classify", "--input", str(blast_hits), "--outdir", str(outdir),
+            "--nodes", str(nodes), "--names", str(names),
+            "--acc2taxid", str(acc2taxid),
+            "--no-viewer", "--no-deconvolve", "--no-supplementary-report",
+            "--no-damage-plots", "--em-iterations", "0",
+            *extra,
+        ])
+
+    def _run_with_capture(self, args):
+        from unittest.mock import patch
+        import fillet.cli as cli_mod
+
+        captured = {}
+        orig_summarize = cli_mod.summarize_assignments
+
+        def spy_summarize(*a, **kw):
+            captured["sample_depths"] = kw.get("sample_depths")
+            return orig_summarize(*a, **kw)
+
+        with patch.object(cli_mod, "summarize_assignments", spy_summarize):
+            rc = cli_mod.cmd_classify(args)
+        return rc, captured
+
+    def test_override_reaches_summarize_assignments(self, tmp_path):
+        args = self._args(tmp_path)
+        args.__sample_depths_override__ = {"sample1": 2_000_000}
+        rc, captured = self._run_with_capture(args)
+
+        assert rc == 0
+        assert captured["sample_depths"] == {"sample1": 2_000_000}
+
+    def test_no_override_falls_back_to_depth_file(self, tmp_path):
+        """Critical backward-compat case: a bare parsed args Namespace (every
+        pre-existing caller, and any direct 'fillet classify' CLI invocation)
+        must behave exactly as before -- either the user's --depth-file, or
+        {} if that's also unset."""
+        args = self._args(tmp_path)  # no __sample_depths_override__ set at all
+        rc, captured = self._run_with_capture(args)
+
+        assert rc == 0
+        assert captured["sample_depths"] == {}
+
+    def test_no_override_still_honors_explicit_depth_file(self, tmp_path):
+        depth_file = tmp_path / "depths.tsv"
+        depth_file.write_text("sample_id\ttotal_reads\nsample1\t500000\n")
+        args = self._args(tmp_path, extra=["--depth-file", str(depth_file)])
+        rc, captured = self._run_with_capture(args)
+
+        assert rc == 0
+        assert captured["sample_depths"] == {"sample1": 500000}
+
+    def test_override_takes_priority_over_depth_file_when_both_set(self, tmp_path):
+        """The override represents a value the pipeline itself already
+        computed for this exact run -- it must win over a (presumably stale
+        or unrelated) --depth-file rather than being silently shadowed."""
+        depth_file = tmp_path / "depths.tsv"
+        depth_file.write_text("sample_id\ttotal_reads\nsample1\t500000\n")
+        args = self._args(tmp_path, extra=["--depth-file", str(depth_file)])
+        args.__sample_depths_override__ = {"sample1": 2_000_000}
+        rc, captured = self._run_with_capture(args)
+
+        assert rc == 0
+        assert captured["sample_depths"] == {"sample1": 2_000_000}
+
+
+class TestScoreSimulationCliCombinesQueryFastaWithDedupDroppedFile:
+    """CLI-level regression guard for the shape of bug that slipped through
+    unit-level testing entirely: score_simulation_from_read_rows(query_fasta_path=...,
+    extra_scores=...) was tested in isolation, but the real defect lived in
+    cmd_score_simulation's OWN sequencing (a post-hoc summarize_by_true_taxon()
+    rebuild after scoring, discarding everything query_fasta_path populated) --
+    invisible to any test that doesn't go through the actual CLI entry point
+    with BOTH --query-fasta and --dedup-dropped-file together, which is the
+    exact combination every real `fillet batch`/`fillet metagenome` run with
+    --track-dropped-reads produces."""
+
+    def _build_fixture(self, tmp_path):
+        nodes = tmp_path / "nodes.dmp"
+        nodes.write_text(
+            "1\t|\t1\t|\tno rank\t|\n"
+            "9605\t|\t1\t|\tgenus\t|\n"
+            "9606\t|\t9605\t|\tspecies\t|\n"
+            "9598\t|\t9605\t|\tspecies\t|\n"
+        )
+        names = tmp_path / "names.dmp"
+        names.write_text(
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n"
+            "9605\t|\tHomo\t|\t\t|\tscientific name\t|\n"
+            "9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n"
+            "9598\t|\tPan troglodytes\t|\t\t|\tscientific name\t|\n"
+        )
+        idx = tmp_path / "idx.tsv.gz"
+        import gzip
+        with gzip.open(idx, "wt") as fh:
+            fh.write("NC_1.1\t9606\t10\ta\nNC_2.1\t9598\t10\tb\n")
+
+        ra = tmp_path / "x.read_assignments.tsv"
+        ra.write_text(
+            "read_id\tsample_id\tassigned_taxid\n"
+            "NC_1.1:+:1:2:a/1\tx\t9606\n"
+            "NC_1.1:+:3:4:b/1\tx\t9606\n"
+        )
+        # Post-dedup query FASTA (what run_metagenome_pipeline actually passes):
+        # 5 reads of taxon 9606 (2 aligned above, 3 never aligned) + 3 reads of
+        # taxon 9598 (0 aligned -- the "ground-truth taxon with zero rows" case).
+        qf = tmp_path / "x.dedup.fasta"
+        qf.write_text("".join(
+            f">{rid}\nACGT\n" for rid in [
+                "NC_1.1:+:1:2:a/1", "NC_1.1:+:3:4:b/1", "NC_1.1:+:5:6:c/1",
+                "NC_1.1:+:7:8:d/1", "NC_1.1:+:9:10:e/1",
+                "NC_2.1:+:1:2:x/1", "NC_2.1:+:3:4:y/1", "NC_2.1:+:5:6:z/1",
+            ]
+        ))
+        # One PCR-duplicate of taxon 9606, dropped BEFORE alignment -- NOT in
+        # the post-dedup FASTA above, and disjoint from n_input_reads.
+        dd = tmp_path / "x.dedup_dropped.txt"
+        dd.write_text("NC_1.1:+:11:12:f/1\n")
+        return dict(nodes=nodes, names=names, idx=idx, ra=ra, qf=qf, dd=dd)
+
+    def _args(self, f, tmp_path, label, with_dedup_file):
+        parser = build_parser()
+        argv = [
+            "score-simulation", str(f["ra"]),
+            "--nt-index", str(f["idx"]),
+            "--nodes", str(f["nodes"]), "--names", str(f["names"]),
+            "--query-fasta", str(f["qf"]),
+            "--output", str(tmp_path / label),
+        ]
+        if with_dedup_file:
+            argv += ["--dedup-dropped-file", str(f["dd"])]
+        return parser.parse_args(argv)
+
+    def _rows(self, tmp_path, label):
+        import csv
+        with open(tmp_path / f"{label}.simulation_summary.tsv") as fh:
+            return {r["taxid"]: r for r in csv.DictReader(fh, delimiter="\t")}
+
+    def test_tn_fold_in_does_not_discard_query_fasta_fields(self, tmp_path):
+        from fillet.cli import cmd_score_simulation
+
+        f = self._build_fixture(tmp_path)
+
+        rc_a = cmd_score_simulation(self._args(f, tmp_path, "no_dedup_file", with_dedup_file=False))
+        rc_b = cmd_score_simulation(self._args(f, tmp_path, "with_dedup_file", with_dedup_file=True))
+        assert rc_a == 0
+        assert rc_b == 0
+
+        a = self._rows(tmp_path, "no_dedup_file")
+        b = self._rows(tmp_path, "with_dedup_file")
+
+        # Both runs must still see the SAME true input population (5 reads of
+        # 9606, 3 of 9598) and the SAME never-aligned counts -- adding a TN
+        # fold-in must not change n_input_reads/n_never_aligned/recall_of_input
+        # for either taxon (round-1's bug wiped these to 0/0.0 for every taxon
+        # the moment a dedup-dropped file was supplied).
+        for taxid in ("9606", "9598"):
+            assert taxid in b, f"taxon {taxid} vanished from output once --dedup-dropped-file was added"
+            assert b[taxid]["n_input_reads"] == a[taxid]["n_input_reads"] != "0"
+            assert b[taxid]["n_never_aligned"] == a[taxid]["n_never_aligned"]
+            assert abs(float(b[taxid]["recall_of_input"]) - float(a[taxid]["recall_of_input"])) < 1e-9
+
+        # The zero-row ground-truth taxon (9598, 3 input reads, 0 aligned) must
+        # still be present and correctly all-zero-scored, not deleted by the
+        # TN-fold-in's rebuild.
+        assert b["9598"]["n_simulated"] == "0"
+        assert b["9598"]["n_input_reads"] == "3"
+        assert b["9598"]["n_never_aligned"] == "3"
+
+        # taxon 9606: 5 post-dedup input reads, 2 aligned+scored, 1 TN (outside
+        # the post-dedup population entirely) -- n_never_aligned must be 5-2=3
+        # (the disjoint-population fix), NOT 5-2-1=2 (the old, wrong formula
+        # that treated n_TN as part of n_input_reads) and NOT stuck at 0 (the
+        # TN-wipe bug).
+        assert b["9606"]["n_TN"] == "1"
+        assert b["9606"]["n_never_aligned"] == "3"
+        assert b["9606"]["recall_of_input"] == a["9606"]["recall_of_input"] == "0.4"

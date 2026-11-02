@@ -14,8 +14,10 @@ from fillet.read_fate import (
     _status_to_fate,
     _build_report,
     _augment_with_pipeline_summary,
+    _load_fate_from_assignments,
     build_pipeline_summary,
     fate_counts_from_assignments,
+    reconcile_and_persist_classification_fates,
     format_fate_table,
     read_fate_from_sqlite,
     lookup_read_fate,
@@ -33,6 +35,7 @@ from fillet.assembly_readiness import (
     DEFAULT_THRESHOLDS,
     CORRECTION_FACTORS,
     GENOME_TYPE_SIZES,
+    _assess_taxon,
     _assign_tier,
     _genome_type_from_context,
     _kingdom_from_taxon_map,
@@ -469,6 +472,285 @@ def test_read_fate_from_sqlite_fallback_to_assignments(tmp_path):
     assert r.count("assigned") == 3  # from assignments fixture (3 assigned rows)
 
 
+def test_read_fate_from_sqlite_primary_path_reconciles_excluded_by_filter(tmp_path):
+    """Round-3 fix: the PRIMARY read_fate_summary-backed path (present on
+    EVERY pipeline-produced .fillet file -- write_read_fate_summary() in
+    viewer_sqlite.py always writes it) must agree with lookup_read_fate()/
+    export_all_read_fates() on filtered-taxon reads too, not just the
+    read_fate_summary-absent fallback (_load_fate_from_assignments, fixed in
+    round 2). read_fate_summary's own pre-aggregated 'assigned' count was
+    computed at write time, before filter_removals existed, so without this
+    fix it silently still counts both filtered reads as 'assigned'."""
+    p = tmp_path / "primary_path.fillet"
+    con = sqlite3.connect(str(p))
+    con.executescript("""
+        CREATE TABLE summary(taxid TEXT, sample_id TEXT, metrics_json TEXT NOT NULL,
+                             flags TEXT DEFAULT '', PRIMARY KEY(taxid, sample_id));
+        CREATE TABLE filter_removals(sample_id TEXT, taxid TEXT, filter_name TEXT);
+        CREATE TABLE read_assignment(
+            read_key TEXT PRIMARY KEY, read_id TEXT, sample_id TEXT,
+            assigned_taxid TEXT, assigned_name TEXT, assigned_rank TEXT,
+            posterior REAL, entropy REAL, status TEXT, reason TEXT,
+            read_len INTEGER, read_sequence TEXT, payload_json TEXT NOT NULL
+        );
+        CREATE TABLE read_fate_summary(
+            sample_id TEXT NOT NULL, stage TEXT NOT NULL, fate TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(sample_id, stage, fate)
+        );
+    """)
+    con.execute(
+        "INSERT INTO filter_removals VALUES ('S1', '337726', 'max_stack_concentration_filter')"
+    )
+    for row in [
+        ("k1", "r001", "S1", "337726", "Xerinae", "subfamily", 0.60, 0.5, "assigned", "ok", 65, None, "{}"),
+        ("k2", "r002", "S1", "337726", "Xerinae", "subfamily", 0.55, 0.6, "assigned", "ok", 60, None, "{}"),
+        ("k5", "r005", "S1", "9901", "Bison bison", "species", 0.88, 0.3, "assigned", "ok", 70, None, "{}"),
+    ]:
+        con.execute("INSERT INTO read_assignment VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+    # read_fate_summary as written at pipeline-run time, BEFORE filter_removals
+    # existed -- it (wrongly, at write time) counted all 3 reads as "assigned".
+    con.execute("INSERT INTO read_fate_summary VALUES ('S1','preprocessing','input',3)")
+    con.execute("INSERT INTO read_fate_summary VALUES ('S1','classification','assigned',3)")
+    con.commit()
+    con.close()
+
+    reports = read_fate_from_sqlite(str(p))
+    assert len(reports) == 1
+    r = reports[0]
+    assert r.source == "full"  # confirms the read_fate_summary path ran, not the fallback
+    assert r.count("excluded_by_filter") == 2, (
+        "the primary read_fate_summary-backed path must also reclassify "
+        "filtered-taxon reads as excluded_by_filter, matching lookup_read_fate"
+    )
+    assert r.count("assigned") == 1, (
+        "sum-preserving reclassification: the 2 filtered reads must move OUT "
+        "of the pre-aggregated 'assigned' count, not be double-counted"
+    )
+    assert r.count("input") == 3, "untouched preprocessing-stage count"
+
+
+def test_read_fate_from_sqlite_primary_path_unchanged_when_nothing_to_reconcile(db_path):
+    """When no filter_removals/contaminant flags exist (the common case,
+    e.g. the default db_path fixture), the primary path's read_fate_summary
+    counts must pass through completely untouched -- no spurious full
+    read_assignment rescan/rewrite when there's nothing to reconcile."""
+    reports = read_fate_from_sqlite(db_path)
+    r = reports[0]
+    assert r.count("assigned") == 600
+    assert r.count("unclassified_no_hits") == 150
+    assert r.count("unclassified_em_demoted") == 100
+
+
+def test_reconcile_and_persist_classification_fates_write_time_then_fast_read(tmp_path):
+    """Round-4 perf fix: reconcile_and_persist_classification_fates() (called
+    once at write time from metagenome.py, right after write_read_fate_summary()
+    and write_filter_removals() have both run) must persist the SAME
+    reconciled classification-stage counts _reconcile_table_classification_
+    fates() used to recompute on every single read (round 3) -- plus a
+    marker row -- so a freshly-written file's read_fate_from_sqlite() primary
+    path never has to touch read_assignment/filter_removals again. Proven
+    here the hard way: drop both tables after reconciling and confirm the
+    read path still works from the persisted counts alone."""
+    p = tmp_path / "write_time.fillet"
+    con = sqlite3.connect(str(p))
+    con.executescript("""
+        CREATE TABLE summary(taxid TEXT, sample_id TEXT, metrics_json TEXT NOT NULL,
+                             flags TEXT DEFAULT '', PRIMARY KEY(taxid, sample_id));
+        CREATE TABLE filter_removals(sample_id TEXT, taxid TEXT, filter_name TEXT);
+        CREATE TABLE read_assignment(
+            read_key TEXT PRIMARY KEY, read_id TEXT, sample_id TEXT,
+            assigned_taxid TEXT, assigned_name TEXT, assigned_rank TEXT,
+            posterior REAL, entropy REAL, status TEXT, reason TEXT,
+            read_len INTEGER, read_sequence TEXT, payload_json TEXT NOT NULL
+        );
+        CREATE TABLE read_fate_summary(
+            sample_id TEXT NOT NULL, stage TEXT NOT NULL, fate TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(sample_id, stage, fate)
+        );
+    """)
+    con.execute(
+        "INSERT INTO filter_removals VALUES ('S1', '337726', 'max_stack_concentration_filter')"
+    )
+    for row in [
+        ("k1", "r001", "S1", "337726", "Xerinae", "subfamily", 0.60, 0.5, "assigned", "ok", 65, None, "{}"),
+        ("k2", "r002", "S1", "337726", "Xerinae", "subfamily", 0.55, 0.6, "assigned", "ok", 60, None, "{}"),
+        ("k5", "r005", "S1", "9901", "Bison bison", "species", 0.88, 0.3, "assigned", "ok", 70, None, "{}"),
+    ]:
+        con.execute("INSERT INTO read_assignment VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+    # read_fate_summary as write_read_fate_summary() leaves it: raw, written
+    # BEFORE filter_removals existed -- (wrongly, at this point) 3 "assigned".
+    con.execute("INSERT INTO read_fate_summary VALUES ('S1','preprocessing','input',3)")
+    con.execute("INSERT INTO read_fate_summary VALUES ('S1','classification','assigned',3)")
+    con.commit()
+    con.close()
+
+    reconcile_and_persist_classification_fates(str(p), "S1")
+
+    # The persisted counts themselves must already be correct...
+    con = sqlite3.connect(str(p))
+    con.row_factory = sqlite3.Row
+    rows = {r["fate"]: r["count"] for r in con.execute(
+        "SELECT fate, count FROM read_fate_summary WHERE sample_id='S1'"
+    )}
+    con.close()
+    assert rows.get("excluded_by_filter") == 2
+    assert rows.get("assigned") == 1
+    assert rows.get("input") == 3, "untouched preprocessing-stage row"
+    assert rows.get("_write_time_reconciled") == 1, "marker row must be written"
+
+    # ...and read_fate_from_sqlite() must not re-derive them from
+    # read_assignment/filter_removals at all once the marker is present --
+    # patch the (expensive) reconciliation helper to blow up if it's ever
+    # called, and confirm the read path still succeeds (reading the
+    # already-correct persisted counts straight through).
+    import fillet.read_fate as _rf_mod
+
+    def _must_not_be_called(*a, **kw):
+        raise AssertionError(
+            "_reconcile_table_classification_fates must NOT run at read time "
+            "for a file carrying _WRITE_TIME_RECONCILED_MARKER"
+        )
+
+    orig = _rf_mod._reconcile_table_classification_fates
+    _rf_mod._reconcile_table_classification_fates = _must_not_be_called
+    try:
+        reports = read_fate_from_sqlite(str(p))
+    finally:
+        _rf_mod._reconcile_table_classification_fates = orig
+    assert len(reports) == 1
+    r = reports[0]
+    assert r.source == "full"
+    assert r.count("excluded_by_filter") == 2
+    assert r.count("assigned") == 1
+    assert r.count("input") == 3
+
+
+def test_reconcile_and_persist_classification_fates_noop_when_no_fate_table(tmp_path):
+    """Defensive no-op: a sample with no read_fate_summary rows at all (e.g.
+    write_read_fate_summary() itself was skipped) must not raise."""
+    p = tmp_path / "empty.fillet"
+    con = sqlite3.connect(str(p))
+    con.execute(
+        "CREATE TABLE read_fate_summary(sample_id TEXT, stage TEXT, fate TEXT, count INTEGER)"
+    )
+    con.commit()
+    con.close()
+    reconcile_and_persist_classification_fates(str(p), "S1")  # must not raise
+
+
+def test_load_fate_from_assignments_contamination_flagged_from_real_taxon_flag():
+    """The read_fate_summary-absent fallback builder must agree with
+    lookup_read_fate/export_all_read_fates -- reads assigned to a
+    user_contaminant-flagged taxon (562: r001, r002) count as
+    contamination_flagged, not assigned, and the total "assigned" count drops
+    by exactly that many (sum-preserving reclassification, not double-counting)."""
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.executescript("""
+        CREATE TABLE summary(taxid TEXT, sample_id TEXT, metrics_json TEXT NOT NULL,
+                             flags TEXT DEFAULT '', PRIMARY KEY(taxid, sample_id));
+        CREATE TABLE read_assignment(
+            read_key TEXT PRIMARY KEY, read_id TEXT, sample_id TEXT,
+            assigned_taxid TEXT, assigned_name TEXT, assigned_rank TEXT,
+            posterior REAL, entropy REAL, status TEXT, reason TEXT,
+            read_len INTEGER, read_sequence TEXT, payload_json TEXT NOT NULL
+        );
+    """)
+    con.execute("INSERT INTO summary VALUES ('562', 'S1', '{}', 'user_contaminant')")
+    for row in [
+        ("k1", "r001", "S1", "562", "Escherichia coli", "species", 0.95, 0.1, "assigned", "ok", 65, None, "{}"),
+        ("k2", "r002", "S1", "562", "Escherichia coli", "species", 0.92, 0.2, "assigned", "ok", 60, None, "{}"),
+        ("k5", "r005", "S1", "9901", "Bison bison", "species", 0.88, 0.3, "assigned", "ok", 70, None, "{}"),
+    ]:
+        con.execute("INSERT INTO read_assignment VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+    con.commit()
+
+    report = _load_fate_from_assignments(con, "S1")
+    assert report.count("contamination_flagged") == 2
+    assert report.count("assigned") == 1
+
+
+def test_load_fate_from_assignments_reconciles_excluded_by_filter():
+    """Round-2 fix: this builder must agree with lookup_read_fate/
+    export_all_read_fates on FILTERED-TAXON reads too -- a read assigned to
+    a taxon that filter_removals later removed must count as
+    excluded_by_filter, not silently fall through to _status_to_fate's plain
+    "assigned" (status alone has no way to know about a POST-classification
+    hard-filter removal). This is the actually-specified audit-item (d)
+    disagreement (filtered-taxon reads), distinct from the contamination
+    reconciliation already fixed above."""
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.executescript("""
+        CREATE TABLE summary(taxid TEXT, sample_id TEXT, metrics_json TEXT NOT NULL,
+                             flags TEXT DEFAULT '', PRIMARY KEY(taxid, sample_id));
+        CREATE TABLE filter_removals(sample_id TEXT, taxid TEXT, filter_name TEXT);
+        CREATE TABLE read_assignment(
+            read_key TEXT PRIMARY KEY, read_id TEXT, sample_id TEXT,
+            assigned_taxid TEXT, assigned_name TEXT, assigned_rank TEXT,
+            posterior REAL, entropy REAL, status TEXT, reason TEXT,
+            read_len INTEGER, read_sequence TEXT, payload_json TEXT NOT NULL
+        );
+    """)
+    con.execute(
+        "INSERT INTO filter_removals VALUES ('S1', '337726', 'max_stack_concentration_filter')"
+    )
+    for row in [
+        ("k1", "r001", "S1", "337726", "Xerinae", "subfamily", 0.60, 0.5, "assigned", "ok", 65, None, "{}"),
+        ("k2", "r002", "S1", "337726", "Xerinae", "subfamily", 0.55, 0.6, "assigned", "ok", 60, None, "{}"),
+        ("k5", "r005", "S1", "9901", "Bison bison", "species", 0.88, 0.3, "assigned", "ok", 70, None, "{}"),
+    ]:
+        con.execute("INSERT INTO read_assignment VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+    con.commit()
+
+    report = _load_fate_from_assignments(con, "S1")
+    assert report.count("excluded_by_filter") == 2, (
+        "the 2 reads assigned to a filter_removals-removed taxon must count "
+        "as excluded_by_filter, matching lookup_read_fate/export_all_read_fates"
+    )
+    assert report.count("assigned") == 1, (
+        "sum-preserving reclassification: the 2 filtered reads must move OUT "
+        "of assigned, not be double-counted"
+    )
+
+
+def test_load_fate_from_assignments_contamination_takes_priority_over_filter():
+    """When a read's taxon is BOTH filter_removals-removed AND
+    user_contaminant-flagged, contamination wins -- matching the SAME
+    priority order lookup_read_fate/export_all_read_fates already use (a
+    contaminant flag is a more specific, deliberate user signal than an
+    incidental later hard-filter removal)."""
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.executescript("""
+        CREATE TABLE summary(taxid TEXT, sample_id TEXT, metrics_json TEXT NOT NULL,
+                             flags TEXT DEFAULT '', PRIMARY KEY(taxid, sample_id));
+        CREATE TABLE filter_removals(sample_id TEXT, taxid TEXT, filter_name TEXT);
+        CREATE TABLE read_assignment(
+            read_key TEXT PRIMARY KEY, read_id TEXT, sample_id TEXT,
+            assigned_taxid TEXT, assigned_name TEXT, assigned_rank TEXT,
+            posterior REAL, entropy REAL, status TEXT, reason TEXT,
+            read_len INTEGER, read_sequence TEXT, payload_json TEXT NOT NULL
+        );
+    """)
+    con.execute("INSERT INTO summary VALUES ('562', 'S1', '{}', 'user_contaminant')")
+    con.execute(
+        "INSERT INTO filter_removals VALUES ('S1', '562', 'min_composite_authenticity')"
+    )
+    con.execute(
+        "INSERT INTO read_assignment VALUES "
+        "('k1','r001','S1','562','Escherichia coli','species',0.95,0.1,'assigned','ok',65,NULL,'{}')"
+    )
+    con.commit()
+
+    report = _load_fate_from_assignments(con, "S1")
+    assert report.count("contamination_flagged") == 1
+    assert not report.count("excluded_by_filter"), (
+        "count() returns None (not 0) for a fate never seen -- confirms the "
+        "read was NOT also double-bucketed under excluded_by_filter"
+    )
+
+
 # ──────────────────────────────────────────────────────────────
 # read_fate: lookup_read_fate (per-read search)
 # ──────────────────────────────────────────────────────────────
@@ -523,6 +805,38 @@ def test_lookup_read_fate_unaffected_taxon_not_flagged(db_path):
     assert results[0]["excluded_by_filter"] is None
 
 
+def _flag_user_contaminant(db_path, taxid, sample_id="S1"):
+    con = sqlite3.connect(db_path)
+    con.execute("UPDATE summary SET flags='user_contaminant' WHERE taxid=? AND sample_id=?",
+                (taxid, sample_id))
+    con.commit()
+    con.close()
+
+
+def test_lookup_read_fate_contamination_flagged_from_real_taxon_flag(db_path):
+    """A read whose assigned taxon carries the user_contaminant flag (summary.flags,
+    same source viewer_sqlite.py's _build_virtual_branch GUI tree already uses) must
+    resolve to contamination_flagged -- NOT the old dead read_assignment.status text
+    check (status never actually contains "contaminant")."""
+    _flag_user_contaminant(db_path, "562")
+    results = lookup_read_fate(db_path, "r001")
+    assert len(results) == 1
+    assert results[0]["fate"] == "contamination_flagged"
+
+
+def test_lookup_read_fate_contamination_takes_priority_over_excluded_by_filter(db_path):
+    """A taxon that is BOTH user_contaminant-flagged AND separately hard-removed by a
+    filter reports the more specific contamination_flagged fate, not excluded_by_filter."""
+    from fillet.viewer_sqlite import write_filter_removals
+    _flag_user_contaminant(db_path, "562")
+    write_filter_removals(db_path, [
+        {"sample_id": "S1", "taxid": "562", "filter_name": "min_composite_authenticity"},
+    ])
+    results = lookup_read_fate(db_path, "r001")
+    assert results[0]["fate"] == "contamination_flagged"
+    assert results[0]["excluded_by_filter"] is None
+
+
 # ──────────────────────────────────────────────────────────────
 # read_fate: export_all_read_fates (bulk per-read export)
 # ──────────────────────────────────────────────────────────────
@@ -560,6 +874,18 @@ def test_export_all_read_fates_filter_attribution(db_path, tmp_path):
     # r005 -> taxid 9901, untouched
     assert rows["r005"][8] == "assigned"
     assert rows["r005"][9] == ""
+
+def test_export_all_read_fates_contamination_flagged(db_path, tmp_path):
+    """Same real-flag source as lookup_read_fate -- reads assigned to a
+    user_contaminant-flagged taxon export with fate=contamination_flagged."""
+    _flag_user_contaminant(db_path, "562")
+    out = tmp_path / "fates.tsv"
+    export_all_read_fates(db_path, out)
+    rows = {line.split("\t")[0]: line.split("\t") for line in out.read_text().splitlines()[1:]}
+    assert rows["r001"][8] == "contamination_flagged"
+    assert rows["r002"][8] == "contamination_flagged"
+    # r005 -> taxid 9901, unflagged, untouched
+    assert rows["r005"][8] == "assigned"
 
 def test_export_all_read_fates_sample_filter(db_path, tmp_path):
     out = tmp_path / "fates.tsv"
@@ -1278,6 +1604,61 @@ def test_get_candidates_ref_mode_noted(db_path):
     if bison:
         # organelles mode + mito genome = no scope limitation
         assert "nuclear" not in bison.db_scope_note.lower()
+
+
+# ──────────────────────────────────────────────────────────────
+# assembly_readiness: _assess_taxon -- est_breadth_pct cross-accession scaling
+# ──────────────────────────────────────────────────────────────
+
+def _bacterium_taxon_map():
+    return {
+        "562": ("Escherichia coli", "species", "2"),
+        "2": ("Bacteria", "superkingdom", None),
+    }
+
+
+def test_assess_taxon_est_breadth_pct_scales_by_unique_references():
+    """n_covered_windows is a cross-accession SUM (relic_lca.py's own
+    mean_windows_per_ref = n_covered_windows / unique_references convention),
+    but ref_size is a SINGLE genome's size -- the expected-window budget must be
+    scaled by unique_references or a taxon whose reads are spread thinly across
+    many accessions reports the same breadth as one with the same window count
+    concentrated on a single genome."""
+    thr = _merge_thresholds(None)
+    taxon_map = _bacterium_taxon_map()
+    # 4,000,000bp bacterial genome / 50bp windows = 80,000 windows/accession.
+    # n_covered_windows=8000 -> 10% breadth on exactly 1 accession.
+    metrics_one_ref = {
+        "direct_hard_reads": 100, "n_covered_windows": 8000, "unique_references": 1,
+    }
+    cand_one_ref = _assess_taxon(
+        "562", metrics_one_ref, taxon_map, "S1", "bacteria", thr, acc_sizes={},
+    )
+    assert cand_one_ref.est_breadth_pct == pytest.approx(10.0, abs=0.1)
+
+    # SAME n_covered_windows=8000, but spread across 10 accessions -- genuinely
+    # thinner real per-accession coverage (~1% each on average), must report
+    # a lower breadth, not the same 10%.
+    metrics_ten_refs = {
+        "direct_hard_reads": 100, "n_covered_windows": 8000, "unique_references": 10,
+    }
+    cand_ten_refs = _assess_taxon(
+        "562", metrics_ten_refs, taxon_map, "S1", "bacteria", thr, acc_sizes={},
+    )
+    assert cand_ten_refs.est_breadth_pct == pytest.approx(1.0, abs=0.1)
+
+
+def test_assess_taxon_est_breadth_pct_unchanged_for_default_single_reference():
+    """unique_references missing/absent from metrics (older files, or a metrics
+    dict that never set it) must default to 1 -- byte-identical to the
+    pre-fix single-accession behavior, not silently treated as 0 accessions."""
+    thr = _merge_thresholds(None)
+    taxon_map = _bacterium_taxon_map()
+    metrics_no_unique_refs = {"direct_hard_reads": 100, "n_covered_windows": 8000}
+    cand = _assess_taxon(
+        "562", metrics_no_unique_refs, taxon_map, "S1", "bacteria", thr, acc_sizes={},
+    )
+    assert cand.est_breadth_pct == pytest.approx(10.0, abs=0.1)
 
 
 # ──────────────────────────────────────────────────────────────

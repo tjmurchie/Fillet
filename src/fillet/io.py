@@ -52,6 +52,17 @@ class Hit:
     btop: Optional[str] = None
     sstrand: Optional[str] = None
     raw: Optional[List[str]] = None
+    # The QUERY's own alignment strand ("+"/"-"): for a LAST-MAF-sourced hit, this is
+    # LAST's own q_strand (whether the read had to be reverse-complemented to align) --
+    # deliberately NOT the same thing as `sstrand` above, which for LAST hits is
+    # populated from the *reference*'s MAF strand field (virtually always "+" for a
+    # lastdb-built index) and therefore carries no query-orientation information at all.
+    # None for BLAST-tabular-sourced hits (iter_blast_hits never sets this -- that path's
+    # qseq/sseq are always already query-plus-normalized by BLAST itself, and its own
+    # `sstrand` field IS the real strand flag there). Populated only by
+    # iter_last_maf_hits; used by fillet.damage_recovery to determine which direction to
+    # walk the reference for soft-clip flank recovery (RELIC-LCA holistic-fix, Cluster 3).
+    query_strand: Optional[str] = None
     # Per-alignment uniqueness weight (set by LcaScorer when a uniqueness index is loaded).
     # 1.0 = fully unique k-mers (no downweighting); ~0.001 = conserved locus shared by many taxa.
     uniqueness_weight: float = 1.0
@@ -666,6 +677,7 @@ def iter_last_maf_hits(
             btop=None,
             sstrand=s_strand,
             raw=None,
+            query_strand=q_strand,
         )
 
         for taxid in taxid_list:

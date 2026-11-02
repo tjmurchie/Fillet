@@ -804,8 +804,19 @@ def _assess_taxon(
     # inflated est_breadth_pct by ~20x -- e.g. a taxon covering only 16 of 330 real
     # 50bp windows in a 16,500bp mitogenome (4.8% true breadth) computed 100%
     # breadth pre-fix, potentially misclassifying near-empty coverage as Tier D.
+    #
+    # n_covered_windows is summed across EVERY reference accession a taxon's reads
+    # hit (relic_lca.py's _interval_stats accumulates it per-taxon, not per-accession
+    # -- see mean_windows_per_ref = n_covered_windows / unique_references there for
+    # the same cross-accession-sum convention), while ref_size is a SINGLE genome's
+    # size (the primary accession, or a fixed per-genome-type approximation) --
+    # a mismatched numerator/denominator scope. A taxon with reads spread thinly
+    # across many accessions (e.g. 10 mitogenome deposits for the same species)
+    # would otherwise report near-100% breadth from minimal per-accession coverage.
+    # Scale the expected-window budget by unique_references to match.
+    n_refs_for_breadth = max(1, int(metrics.get("unique_references", 1) or 1))
     window_size_est = 50  # bp; must match relic_lca.py's n_covered_windows bin size
-    total_windows_est = max(1, ref_size // window_size_est)
+    total_windows_est = max(1, (ref_size // window_size_est) * n_refs_for_breadth)
     est_breadth_pct = 100.0 * min(1.0, n_windows / total_windows_est)
 
     # Tier

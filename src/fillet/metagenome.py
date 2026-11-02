@@ -686,6 +686,7 @@ def run_metagenome_pipeline(
     sim_min_resolution_fraction: float = 0.5,
     sim_dedup_dropped_path: Optional[str] = None,
     sim_metadata_file: Optional[str] = None,
+    after_dedup_override: Optional[int] = None,
     no_damage_plots: bool = False,
     damage_plots_top_n: int = 20,
     damage_plots_max_tier: int = 3,
@@ -1961,6 +1962,19 @@ def run_metagenome_pipeline(
     # conditional), since "none" is itself the valid default value, not merely
     # "not supplied" (see udg_treatment parameter docstring above).
     classify_args.__udg_treatment_override__ = udg_treatment
+    # Real post-preprocessing input read count for THIS sample -- feeds
+    # reads_per_million's denominator so it reflects the true input
+    # population rather than silently falling back to a count of assignment
+    # rows (which undercounts whenever any input read never produced a
+    # single LAST alignment block; see simulation.py's matching
+    # n_never_aligned fix for the same root cause on the recall/TAS side).
+    # `prep_stats` stays {} whenever Stage 0 was skipped (a caller -- e.g.
+    # fillet batch's shared-DB path -- already ran its own preprocessing and
+    # supplies the count directly via *after_dedup_override* instead, mirroring
+    # how *sim_dedup_dropped_path* is threaded through the same call chain).
+    _after_dedup = after_dedup_override if after_dedup_override is not None else prep_stats.get("after_dedup")
+    if _after_dedup:
+        classify_args.__sample_depths_override__ = {sample_id: _after_dedup}
     # Apply LCA overrides from the caller (e.g. CLI flags passed through cmd_metagenome).
     # Values not in lca_overrides (or None values) fall back to config/TOML defaults.
     _overrides = lca_overrides or {}
@@ -1993,6 +2007,21 @@ def run_metagenome_pipeline(
                 "fillet_version": __import__("fillet").__version__,
                 "run_timestamp": _time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "sample_id": sample_id,
+                # Which composite_authenticity field is the "official"/gating one
+                # (TaxonSummary.composite_authenticity == v1, .composite_authenticity_v2
+                # == v2, reporting-only unless composite_version="hybrid" -- see
+                # relic_lca.py's filter-gate comment). Consumers (GUI RELIC Score,
+                # filters, offline analysis) must branch on THIS field, never on
+                # whether composite_authenticity_v2 happens to be populated.
+                # Read from the real run's own classify_args (was hardcoded "1" before
+                # Cluster 6 added real composite_version wiring -- found during Cluster
+                # 6's final review: the hardcoded value silently lied about which mode
+                # actually gated a "hybrid" run's output, while min_composite_
+                # authenticity_v2 WAS correctly recorded alongside it via the
+                # QUICK_LCA_FLAGS loop below, producing an internally inconsistent
+                # provenance record). Falls back to "1" (the real library default) only
+                # if classify_args genuinely has no such attribute.
+                "composite_version": str(getattr(classify_args, "composite_version", None) or "1"),
                 "nodes_path": str(nodes_path or ""),
                 "names_path": str(names_path or ""),
                 "blast_db_dir": str(blast_db_dir or ""),
@@ -2015,6 +2044,19 @@ def run_metagenome_pipeline(
                 "damage_mode": str(getattr(classify_args, "damage_mode", "") or ""),
                 "regional_prior": str(getattr(classify_args, "regional_prior", "") or ""),
                 "regional_taxa": str(getattr(classify_args, "regional_taxa", "") or ""),
+                # Self-describes which population reads_per_million was divided
+                # by for this file -- "input_reads" (the real post-dedup count,
+                # via __sample_depths_override__/--depth-file) or
+                # "assignment_rows" (the pre-existing fallback, a silent
+                # undercount whenever any input read never produced a single
+                # LAST alignment block). Lets a downstream consumer comparing
+                # RPM across files (e.g. an offline re-score population mixing
+                # pre- and post-fix outputs) detect a denominator mismatch
+                # instead of silently comparing two different things.
+                "rpm_denominator": (
+                    "input_reads" if getattr(classify_args, "__sample_depths_override__", None)
+                    or getattr(classify_args, "depth_file", None) else "assignment_rows"
+                ),
             }
             # All QUICK_LCA_FLAGS — stores the explicitly-set value or empty string for default
             for _flag, _section, _key, _caster in QUICK_LCA_FLAGS:
@@ -2129,6 +2171,23 @@ def run_metagenome_pipeline(
                 with _removals_path.open("r", encoding="utf-8") as _fh4:
                     _removal_rows = list(_csv4.DictReader(_fh4, delimiter="\t"))
                 _wfr(sqlite_path, _removal_rows)
+        except Exception:
+            pass  # non-fatal
+
+        # ── Reconcile read_fate_summary's classification counts (write time) ──
+        # Must run AFTER both blocks above: it needs read_fate_summary's raw
+        # counts (just written) and the filter_removals SQL table (just
+        # populated, if any hard filter fired) to correctly move
+        # filtered-taxon/contaminant-flagged reads out of "assigned" and into
+        # excluded_by_filter/contamination_flagged. Doing this ONCE here,
+        # instead of on every later read_fate_from_sqlite() call, is what
+        # keeps `fillet read-fate`/the GUI panel/batch_display.py's
+        # per-.fillet scan fast -- see reconcile_and_persist_classification_
+        # fates()'s docstring in read_fate.py for the measured cost this
+        # avoids.
+        try:
+            from .read_fate import reconcile_and_persist_classification_fates as _rpcf
+            _rpcf(sqlite_path, sample_id)
         except Exception:
             pass  # non-fatal
 
@@ -2349,6 +2408,7 @@ def run_sample_align_classify(
     taxid_file: Optional[str | Path] = None,
     skip_build_if_exists: bool = True,
     sim_dedup_dropped_path: Optional[str] = None,
+    after_dedup_override: Optional[int] = None,
     fossil_taxa_override: Optional[List[str]] = None,
     fos_evidence_texts_override: Optional[List[str]] = None,
     regional_taxa_override: Optional[str | Path] = None,
@@ -2393,6 +2453,13 @@ def run_sample_align_classify(
     fossil, no in-memory dunder-attribute mechanism is needed here since this
     is just a different real file path -- generate_plausibility()'s own
     coverage-density companion-file convention keeps working unmodified).
+
+    *after_dedup_override*: the real post-preprocessing read count for this
+    sample, when the caller already ran its own preprocessing and supplies an
+    already-preprocessed `query` (Stage 0 skipped here, so
+    run_metagenome_pipeline's own `prep_stats` stays empty and could never
+    derive this itself) -- forwarded to feed reads_per_million's denominator,
+    mirroring *sim_dedup_dropped_path*'s own same-situation handling exactly.
     """
     kwargs = {f.name: getattr(cfg, f.name) for f in fields(cfg)}
     return run_metagenome_pipeline(
@@ -2412,6 +2479,7 @@ def run_sample_align_classify(
         taxid_file=taxid_file,
         skip_build_if_exists=skip_build_if_exists,
         sim_dedup_dropped_path=sim_dedup_dropped_path,
+        after_dedup_override=after_dedup_override,
         fossil_taxa_override=fossil_taxa_override,
         fos_evidence_texts_override=fos_evidence_texts_override,
         regional_taxa_override=regional_taxa_override,
@@ -2816,6 +2884,7 @@ def run_batch_metagenome_pipeline(
                     tracker.start_step(f"Phase 2 [{_gid}]: {label}", phase_tag="Build shared DB(s)")
 
             _first_sim_dedup_dropped_path = screened[fsid].get("preprocess_stats", {}).get("dedup_dropped_path")
+            _first_after_dedup = screened[fsid].get("preprocess_stats", {}).get("after_dedup")
             _first_fos_taxa, _first_fos_ev = filter_fossil_taxa_for_sample(
                 _fossil_records, first.get("site_name"), first.get("age_BP")
             ) if _fossil_records else (None, [])
@@ -2834,6 +2903,7 @@ def run_batch_metagenome_pipeline(
                     threads=threads,
                     last_threads=last_threads,
                     sim_dedup_dropped_path=_first_sim_dedup_dropped_path,
+                    after_dedup_override=_first_after_dedup,
                     fossil_taxa_override=_first_fos_taxa if _first_fos_taxa else None,
                     fos_evidence_texts_override=_first_fos_ev if _first_fos_ev else None,
                     lca_overrides=_sample_lca(first),
@@ -2927,6 +2997,7 @@ def run_batch_metagenome_pipeline(
                 threads=_actual_tps,
                 last_threads=last_threads or _actual_tps,
                 sim_dedup_dropped_path=screened[sid].get("preprocess_stats", {}).get("dedup_dropped_path"),
+                after_dedup_override=screened[sid].get("preprocess_stats", {}).get("after_dedup"),
                 fossil_taxa_override=_fos_taxa if _fos_taxa else None,
                 fos_evidence_texts_override=_fos_ev if _fos_ev else None,
                 lca_overrides=_sample_lca(s),

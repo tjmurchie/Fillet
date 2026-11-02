@@ -143,8 +143,6 @@ def _status_to_fate(status: str) -> str:
         return "unclassified_em_demoted"
     if "rank_cap" in s:
         return "unclassified_rank_capped"
-    if "contaminant" in s:
-        return "contamination_flagged"
     if s.startswith("assigned"):
         return "assigned"
     return "unclassified_other"
@@ -435,11 +433,14 @@ def lookup_read_fate(db_path: str | Path, read_id: str) -> List[Dict]:
             return []
 
         has_removals = _has_table(con, "filter_removals")
+        contaminants = _contaminant_taxids(con)
         results = []
         for r in rows:
             fate = _status_to_fate(r["status"] or "")
             excluded_by = None
-            if has_removals and r["assigned_taxid"]:
+            if (r["sample_id"], r["assigned_taxid"]) in contaminants:
+                fate = "contamination_flagged"
+            elif has_removals and r["assigned_taxid"]:
                 hit = con.execute(
                     "SELECT filter_name FROM filter_removals WHERE sample_id=? AND taxid=?",
                     (r["sample_id"], r["assigned_taxid"]),
@@ -503,6 +504,7 @@ def export_all_read_fates(
                 rparams = (sample_id,)
             for r in con.execute(rquery, rparams):
                 removed[(r["sample_id"], r["taxid"])] = r["filter_name"]
+        contaminants = _contaminant_taxids(con, sample_id)
 
         import csv as _csv
 
@@ -516,7 +518,9 @@ def export_all_read_fates(
             for r in con.execute(query, params):
                 fate = _status_to_fate(r["status"] or "")
                 excluded_by = removed.get((r["sample_id"], r["assigned_taxid"]), "")
-                if excluded_by:
+                if (r["sample_id"], r["assigned_taxid"]) in contaminants:
+                    fate = "contamination_flagged"
+                elif excluded_by:
                     fate = "excluded_by_filter"
                 writer.writerow([
                     r["read_id"], r["sample_id"], r["assigned_taxid"], r["assigned_name"],
@@ -729,23 +733,256 @@ def _has_table(con: sqlite3.Connection, name: str) -> bool:
     ).fetchone() is not None
 
 
+def _contaminant_taxids(con: sqlite3.Connection, sample_id: Optional[str] = None) -> Set[Tuple[str, str]]:
+    """(sample_id, taxid) pairs flagged user_contaminant in the summary table --
+    same "summary.flags LIKE '%user_contaminant%'" source viewer_sqlite.py's
+    _build_virtual_branch already uses for the GUI tree's contaminants branch,
+    reused here so read_fate.py's per-read builders agree with it instead of
+    relying on read_assignment.status ever containing the word "contaminant"
+    (it never does -- see _status_to_fate; contamination is a taxon-level user
+    list applied AFTER classification, not something a read's own status can
+    know about)."""
+    if not _has_table(con, "summary"):
+        return set()
+    query = "SELECT taxid, sample_id FROM summary WHERE flags LIKE '%user_contaminant%'"
+    params: tuple = ()
+    if sample_id:
+        query += " AND sample_id=?"
+        params = (sample_id,)
+    return {(r["sample_id"], r["taxid"]) for r in con.execute(query, params)}
+
+
+# Fates that only ever come out of RELIC-LCA classification (i.e. every
+# possible _status_to_fate()/contamination/filter-removal outcome for a read
+# that reached read_assignment). _reconcile_table_classification_fates()
+# below fully recomputes exactly this subset from read_assignment when a
+# reconciliation is needed; preprocessing/screening-stage keys (input,
+# dropped_*, passed_preprocessing, screen_*) have no read_assignment
+# equivalent and are always left untouched.
+_CLASSIFICATION_FATE_KEYS = frozenset({
+    "assigned", "no_alignments", "unclassified_no_hits", "unclassified_em_demoted",
+    "unclassified_lca_broad", "unclassified_rank_capped", "unclassified_other",
+    "contamination_flagged", "excluded_by_filter",
+})
+
+# Sentinel row (stored as an ordinary read_fate_summary row: stage="_meta",
+# fate=this string, count=1) marking that a sample's classification-stage
+# counts were already reconciled at WRITE time by
+# reconcile_and_persist_classification_fates() (see metagenome.py's
+# run_sample_align_classify, right after write_read_fate_summary() and
+# write_filter_removals() both run). Lets _load_fate_from_table() tell a
+# freshly-written file apart from one written before round 4 (which never
+# got this marker and still needs the read-time fallback below) without a
+# SCHEMA_VERSION bump -- same "absence degrades gracefully, no new required
+# column" convention already used elsewhere in this table (see round-4 fix
+# log / noble-dancing-beacon.md B-2 for the precedent). Not a real fate --
+# _build_report()'s classify_fates whitelist never reads this key, so it is
+# silently ignored by every existing consumer.
+_WRITE_TIME_RECONCILED_MARKER = "_write_time_reconciled"
+
+
 def _load_fate_from_table(con: sqlite3.Connection, sample_id: str) -> ReadFateReport:
     rows = con.execute(
         "SELECT stage, fate, count FROM read_fate_summary WHERE sample_id=? ORDER BY rowid",
         (sample_id,),
     ).fetchall()
     counts: Dict[str, int] = {r["fate"]: r["count"] for r in rows}
+    if _WRITE_TIME_RECONCILED_MARKER not in counts:
+        # Fallback for .fillet files written before
+        # reconcile_and_persist_classification_fates() existed (round 4) --
+        # every real .fillet on disk as of round 4 falls in this bucket, so
+        # this path must stay correct, just not fast (round 3's cost, see
+        # round-4 fix log). Files (re)written going forward carry the marker
+        # above and skip straight past this call -- zero extra query cost,
+        # matching the pre-round-3 baseline.
+        counts = _reconcile_table_classification_fates(con, sample_id, counts)
     return _build_report(sample_id, counts, source="full")
+
+
+def reconcile_and_persist_classification_fates(
+    db_path: "str | Path", sample_id: str
+) -> None:
+    """Write-time counterpart to _reconcile_table_classification_fates()
+    below -- computes the classification-stage fate breakdown ONCE, right
+    after write_read_fate_summary() and write_filter_removals() have both
+    run for this sample (see metagenome.py's run_sample_align_classify,
+    which calls this immediately after those two), and persists the
+    corrected counts back into read_fate_summary, plus the
+    _WRITE_TIME_RECONCILED_MARKER sentinel row.
+
+    This exists because round 3 fixed read_fate_summary's classification
+    counts by recomputing them on every single read_fate_from_sqlite() call
+    (_reconcile_table_classification_fates(), still below, now demoted to a
+    read-time fallback for pre-round-4 files) -- correct, but a full
+    `GROUP BY status, assigned_taxid` scan of read_assignment on every read
+    measured 38-81s on a real 14-15GB production file (round-3 review,
+    round-4 fix log), hitting `fillet read-fate`, the GUI read-fate panel,
+    and batch_display.py's per-.fillet batch-status scan. Doing the exact
+    same recomputation ONCE, here, at write time (a single pipeline run
+    already does much more I/O than this) and reading the stored result back
+    verbatim restores the pre-round-3 sub-second read path while keeping
+    round 3's correctness fix.
+
+    Ordering requirement: filter_removals must already be populated in
+    db_path (true once write_filter_removals() has run -- NOT simply once
+    the .filter_removals.tsv sidecar exists on disk, since the persisted SQL
+    table is a separate write that happens after read_fate_summary's own
+    raw/unreconciled write in the same caller). If read_fate_summary itself
+    doesn't exist yet (write_read_fate_summary() never ran, e.g. no
+    assignments), this is a silent no-op -- nothing to reconcile.
+    """
+    db_path = Path(db_path)
+    if not db_path.exists():
+        return
+    con = sqlite3.connect(str(db_path))
+    con.row_factory = sqlite3.Row
+    try:
+        if not _has_table(con, "read_fate_summary"):
+            return
+        rows = con.execute(
+            "SELECT fate, count FROM read_fate_summary WHERE sample_id=?",
+            (sample_id,),
+        ).fetchall()
+        if not rows:
+            return
+        counts: Dict[str, int] = {r["fate"]: r["count"] for r in rows}
+        reconciled = _reconcile_table_classification_fates(con, sample_id, counts)
+
+        # Clear every classification-stage row for this sample first, so a
+        # fate that reconciliation zeroed out entirely (present in the raw
+        # write, absent from `reconciled`) doesn't linger as a stale row --
+        # matches _reconcile_table_classification_fates()'s own semantics,
+        # where an absent key means 0, not "unchanged".
+        placeholders = ",".join("?" * len(_CLASSIFICATION_FATE_KEYS))
+        con.execute(
+            f"DELETE FROM read_fate_summary WHERE sample_id=? AND fate IN ({placeholders})",
+            (sample_id, *_CLASSIFICATION_FATE_KEYS),
+        )
+        upserts = [
+            (sample_id, "classification", fate, int(n))
+            for fate, n in reconciled.items()
+            if fate in _CLASSIFICATION_FATE_KEYS and n
+        ]
+        upserts.append((sample_id, "_meta", _WRITE_TIME_RECONCILED_MARKER, 1))
+        con.executemany(
+            "INSERT OR REPLACE INTO read_fate_summary(sample_id, stage, fate, count) "
+            "VALUES(?,?,?,?)",
+            upserts,
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def _reconcile_table_classification_fates(
+    con: sqlite3.Connection, sample_id: str, counts: Dict[str, int]
+) -> Dict[str, int]:
+    """Correct read_fate_summary's classification-stage counts so they agree
+    with lookup_read_fate()/export_all_read_fates() on filtered-taxon reads.
+
+    As of round 4, this is called from two places: (a)
+    reconcile_and_persist_classification_fates() above, ONCE per sample at
+    write time (the normal path for any file written going forward -- see
+    that function's docstring), and (b) _load_fate_from_table()'s read-time
+    fallback, only for samples that don't yet carry the
+    _WRITE_TIME_RECONCILED_MARKER sentinel (i.e. every .fillet file written
+    before round 4). Round 3 originally called this from (b) on every read;
+    that was correct but expensive (see reconcile_and_persist_classification_
+    fates()'s docstring for the measured cost) and is why (a) now exists.
+
+    read_fate_summary is a pre-aggregated per-fate COUNT table, populated by
+    fate_counts_from_assignments() (called from metagenome.py, persisted via
+    write_read_fate_summary() in viewer_sqlite.py), from each read's
+    classification `status` alone -- that raw write has no visibility into
+    filter_removals or the user_contaminant summary flags, both of which are
+    only known AFTER summarize_assignments() runs. So a freshly-written
+    read_fate_summary's "assigned" bucket silently includes reads whose
+    taxon was later removed by a hard filter, disagreeing with
+    lookup_read_fate() on exactly those reads, until this function (via
+    either caller above) corrects it.
+
+    This recomputes the classification-stage counts directly from
+    read_assignment (the real per-read source of truth), applying the SAME
+    contamination-first, filter-removal-second reconciliation
+    lookup_read_fate()/_load_fate_from_assignments() already use, and leaves
+    every preprocessing/screening-stage count untouched. Short-circuits
+    (returns counts unchanged) whenever there is nothing to reconcile, so a
+    file with no filter_removals/contaminant flags pays no extra query cost.
+    """
+    has_removals = _has_table(con, "filter_removals")
+    contaminants = _contaminant_taxids(con, sample_id)
+    removed: Set[Tuple[str, str]] = set()
+    if has_removals:
+        removed = {
+            (r["sample_id"], r["taxid"])
+            for r in con.execute(
+                "SELECT sample_id, taxid FROM filter_removals WHERE sample_id=?",
+                (sample_id,),
+            )
+        }
+    if not removed and not contaminants:
+        return counts
+
+    rows = con.execute(
+        "SELECT status, assigned_taxid, COUNT(*) AS n FROM read_assignment "
+        "WHERE sample_id=? GROUP BY status, assigned_taxid",
+        (sample_id,),
+    ).fetchall()
+    if not rows:
+        return counts
+
+    reconciled: Dict[str, int] = {}
+    for r in rows:
+        if (sample_id, r["assigned_taxid"]) in contaminants:
+            fate = "contamination_flagged"
+        elif r["assigned_taxid"] and (sample_id, r["assigned_taxid"]) in removed:
+            fate = "excluded_by_filter"
+        else:
+            fate = _status_to_fate(r["status"] or "")
+        reconciled[fate] = reconciled.get(fate, 0) + r["n"]
+
+    counts = dict(counts)
+    for fate in _CLASSIFICATION_FATE_KEYS:
+        counts.pop(fate, None)
+    for fate, n in reconciled.items():
+        counts[fate] = n
+    return counts
 
 
 def _load_fate_from_assignments(con: sqlite3.Connection, sample_id: str) -> ReadFateReport:
     rows = con.execute(
-        "SELECT status, COUNT(*) AS n FROM read_assignment WHERE sample_id=? GROUP BY status",
+        "SELECT status, assigned_taxid, COUNT(*) AS n FROM read_assignment "
+        "WHERE sample_id=? GROUP BY status, assigned_taxid",
         (sample_id,),
     ).fetchall()
+    contaminants = _contaminant_taxids(con, sample_id)
+    # Reconcile with lookup_read_fate()/export_all_read_fates(): a read whose
+    # taxon was later removed by a hard taxon-level filter (persisted in
+    # filter_removals) must report excluded_by_filter here too, not silently
+    # fall through to _status_to_fate("assigned")=="assigned" -- status alone
+    # has no way to know about a POST-classification filter removal, so
+    # without this check this builder and the two above disagreed on exactly
+    # the same reads (one said "assigned", the other "excluded_by_filter").
+    # Same (sample_id, taxid) source and the same contamination-takes-priority
+    # ordering already used by lookup_read_fate/export_all_read_fates, so all
+    # three builders agree.
+    removed: Set[Tuple[str, str]] = set()
+    if _has_table(con, "filter_removals"):
+        removed = {
+            (r["sample_id"], r["taxid"])
+            for r in con.execute(
+                "SELECT sample_id, taxid FROM filter_removals WHERE sample_id=?",
+                (sample_id,),
+            )
+        }
     counts: Dict[str, int] = {}
     for r in rows:
-        fate = _status_to_fate(r["status"] or "")
+        if (sample_id, r["assigned_taxid"]) in contaminants:
+            fate = "contamination_flagged"
+        elif r["assigned_taxid"] and (sample_id, r["assigned_taxid"]) in removed:
+            fate = "excluded_by_filter"
+        else:
+            fate = _status_to_fate(r["status"] or "")
         counts[fate] = counts.get(fate, 0) + r["n"]
     report = _build_report(sample_id, counts, source="classify_only")
     report.warnings.append(
@@ -803,10 +1040,28 @@ def _build_report(sample_id: str, counts: Dict[str, int], source: str) -> ReadFa
                   note="informational only; all reads still aligned against LAST DB")
 
     # ── Classification ─────────────────────────────────────────────────────────
+    # excluded_by_filter: round-2 fix -- _load_fate_from_assignments() can now
+    # populate this key (see its own filter_removals reconciliation), but
+    # without it in this whitelist the count would silently vanish from the
+    # report entirely (dropped from classify_total and never emitted as a
+    # line) rather than just being miscategorized. As of round 4, both
+    # builders agree in practice: fate_counts_from_assignments()/
+    # write_read_fate_summary() still persist the raw, filter-unaware counts
+    # at write time (status alone, no filter_removals visibility -- that
+    # part is unchanged), but metagenome.py immediately follows up with
+    # reconcile_and_persist_classification_fates() once filter_removals is
+    # populated too, which corrects the persisted read_fate_summary counts
+    # (and stamps _WRITE_TIME_RECONCILED_MARKER) before the pipeline run
+    # ends -- see that function's docstring above. _load_fate_from_table()
+    # reads those corrected counts back verbatim for any file carrying the
+    # marker, and falls back to recomputing them itself (via
+    # _reconcile_table_classification_fates()) for older files that predate
+    # this. Either way, both this whitelist and _load_fate_from_assignments()
+    # need excluded_by_filter, and both now produce it.
     classify_fates = [
         "assigned", "unclassified_no_hits", "unclassified_em_demoted",
         "unclassified_lca_broad", "unclassified_rank_capped",
-        "unclassified_other", "contamination_flagged",
+        "unclassified_other", "contamination_flagged", "excluded_by_filter",
     ]
     classify_total = sum(counts.get(f, 0) for f in classify_fates)
     if classify_total > 0:
