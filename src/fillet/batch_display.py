@@ -2171,6 +2171,10 @@ def print_lca_settings(config_path: Optional[str],
     DEFAULTS["windows_capped_composite_unranked"] = bool(base_summary.get("windows_capped_composite_unranked", True))
     DEFAULTS["windows_capped_composite_min_support_fraction"] = float(
         base_summary.get("windows_capped_composite_min_support_fraction", 0.001))
+    DEFAULTS["composite_version"] = str(base_summary.get("composite_version", "hybrid_above_genus"))
+    DEFAULTS["min_composite_authenticity_v2"] = float(base_summary.get("min_composite_authenticity_v2", 0.50))
+    DEFAULTS["min_composite_authenticity_v2_leaf"] = float(base_summary.get(
+        "min_composite_authenticity_v2_leaf", min(0.35, DEFAULTS["min_composite_authenticity_v2"])))
 
     def _row(label: str, value: Any, default: Any, note: str = "") -> None:
         val_str = str(value)
@@ -2275,6 +2279,19 @@ def print_lca_settings(config_path: Optional[str],
     else:
         _reg_note = "disabled (weight=0) — supply --regional-taxa and set weights.regional_prior>0 to enable"
     _row("w₈  regional prior", w_reg, float(base_weights.get("regional_prior", 0.0)), _reg_note)
+    _ge_kingdoms = ",".join(sorted(weights_cfg.get("genus_evidence_kingdoms", ["animals"])))
+    _row("genus_evidence_alpha", float(weights_cfg.get("genus_evidence_alpha", 0.25)),
+         float(base_weights.get("genus_evidence_alpha", 0.25)),
+         f"non-top congeners within a genus weighted by this ({_ge_kingdoms} only; 1.0 = off)")
+    _row("genus_evidence_kingdoms", _ge_kingdoms,
+         ",".join(sorted(base_weights.get("genus_evidence_kingdoms", ["animals"]))),
+         "kingdoms the genus-evidence and quality isolated-hit rules apply to")
+    _row("isolated_penalty_mode", str(weights_cfg.get("isolated_penalty_mode", "quality")),
+         str(base_weights.get("isolated_penalty_mode", "quality")),
+         "quality = isolated only if nothing under the parent is competitive with the read's best hit; volume = parent support share < 0.25")
+    _row("ref_taxid_mode", str(weights_cfg.get("ref_taxid_mode", "max")),
+         str(base_weights.get("ref_taxid_mode", "max")),
+         "cross-clade reference: max = single best hit, sum = summed hit scores")
 
     # ── Graduated absolute-quality bands ───────────────────────────────────────
     # These are a SEPARATE, ALWAYS-ON-BY-DEFAULT mechanism from both the hard
@@ -2388,6 +2405,9 @@ def print_lca_settings(config_path: Optional[str],
          float(assignment_cfg.get("outside_best_hit_floor_min_score_margin", 5.0)),
          float(base_assignment.get("outside_best_hit_floor_min_score_margin", 5.0)),
          "bitscore margin the outside hit must beat the inside one by (0 = a tie or better triggers the floor)")
+    _row("em_lineage_prior_rank_ceiling", str(assignment_cfg.get("em_lineage_prior_rank_ceiling", "genus")),
+         str(base_assignment.get("em_lineage_prior_rank_ceiling", "genus")),
+         "EM lineage prior bounded to ranks at or below this (\"\" = unbounded)")
     max_rank_lvl = int(assignment_cfg.get("max_assignment_rank_level", 0))
     _row("max_assignment_rank_level", max_rank_lvl,
          int(base_assignment.get("max_assignment_rank_level", 0)),
@@ -2454,6 +2474,21 @@ def print_lca_settings(config_path: Optional[str],
          DEFAULTS["min_composite_authenticity"],
          f"ACTIVE — taxa scoring below {min_auth:g} on the composite score below are suppressed"
          if min_auth > 0 else "disabled (0.0 = off) — every taxon passes this filter regardless of score")
+    _cv = str(summary_cfg.get("composite_version", "hybrid_above_genus"))
+    _cv_notes = {
+        "hybrid_above_genus": "v1 gate for every row, plus the v2 gate for rows above genus rank",
+        "1": "v1 gate only",
+        "hybrid": "v1 or v2 gate at every rank",
+    }
+    _row("composite_version", _cv, DEFAULTS["composite_version"],
+         _cv_notes.get(_cv, "unrecognised value: v1 gate only"))
+    _v2 = float(summary_cfg.get("min_composite_authenticity_v2", 0.50))
+    _row("min_composite_authenticity_v2", _v2, DEFAULTS["min_composite_authenticity_v2"],
+         "v2 threshold, above-genus rows with a surviving descendant (hybrid modes; 0 = off)")
+    _row("min_composite_authenticity_v2_leaf",
+         float(summary_cfg.get("min_composite_authenticity_v2_leaf", min(0.35, _v2))),
+         DEFAULTS["min_composite_authenticity_v2_leaf"],
+         "v2 threshold, last-surviving above-genus rows (hybrid_above_genus only)")
     _cap_gate = bool(summary_cfg.get("windows_capped_composite_gate", True))
     _row("windows_capped_composite_gate", _cap_gate, DEFAULTS["windows_capped_composite_gate"],
          "ACTIVE — windows-capped unranked clades / tiny-support rows are judged by the composite gate"

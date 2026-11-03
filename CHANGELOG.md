@@ -4,6 +4,53 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+- **Changed: the validated benchmark configuration is now the default.** The settings the
+  benchmark configuration used to add on top of the defaults are now shipped in
+  `default_config.toml` and are also the classifier's code fallbacks, so a run with no
+  `--config`, or with an empty config file, uses exactly the configuration with which every
+  validation figure in the manual (section 15.6) was measured. Previous -> new default:
+  `[summary] composite_version` "1" -> "hybrid_above_genus"; `min_composite_authenticity_v2`
+  0.0 -> 0.50; `min_composite_authenticity_v2_leaf` unset (same as the v2 threshold) -> 0.35
+  (a config that omits it gets the lower of 0.35 and the v2 threshold); `[weights]
+  genus_evidence_alpha` 1.0 -> 0.25; `isolated_penalty_mode` "volume" -> "quality";
+  `ref_taxid_mode` "sum" -> "max"; and the code fallback of `[assignment]
+  em_lineage_prior_rank_ceiling` "" -> "genus" (the shipped file already set "genus", so CLI
+  runs are unaffected by that one). `genus_evidence_tie_fraction` (0.03),
+  `genus_evidence_kingdoms` (["animals"]), `isolated_penalty_quality_fraction` (0.90) and
+  `barcode_locus_weight` (0.05) keep their values and are now listed in the shipped file.
+  What changes for users: the composite filter now also removes taxa above genus rank whose
+  `composite_authenticity_v2` is below 0.50 (0.35 for the last surviving row of a lineage);
+  their reads roll up to the nearest surviving ancestor, and a removal that would leave reads
+  with no surviving ancestor is cancelled. Species- and genus-rank taxa are still judged by the
+  v1 score alone (`--min-composite-authenticity`, CLI default 0.20, unchanged). Passing
+  `--min-composite-authenticity 0` alone no longer switches the composite gate off; also pass
+  `--min-composite-authenticity-v2 0` or `--composite-version 1`. Read scoring changes:
+  within-genus evidence compression and the quality-based isolated-hit test act on animal taxa
+  only (plant, fungal, bacterial and other taxa are scored as before), while the cross-clade
+  reference is now the candidate with the single best hit for every kingdom. Evidence
+  (simulated data only): all validation figures of the current defaults (FP reads .539 / .075
+  / .335 / .151 % of all reads, Patagonia / Ontario / Yukon / WEurope) were measured with
+  these settings; re-gating the same simulated runs offline (earlier code version, all other
+  settings equal), the v1-only gate at 0.20 left 18,671 / 1,354 / 4,873 / 4,282 FP reads
+  against 7,202 / 1,004 / 4,815 / 3,276 with the new gate. The three scoring keys were adopted
+  together with the gate and were not re-measured one by one against their previous values on
+  the current code. Check: an end-to-end `fillet classify` run with an empty config file
+  reproduced the benchmark-configuration run read for read on Patagonia (0 of 820,123 reads
+  changed) and on Ontario differed only where the earlier reference run predates the
+  outside-best-hit floor's tie-order fix (1 of 866,029 graded reads changed call; FP, TP_exact
+  and mean TAS identical). The `.fillet` provenance (`pipeline_params`) now records the
+  `composite_version` actually used instead of a hard-coded "1" when the flag is not given,
+  so a later stage merge inherits the right value. To restore the previous defaults, add to a
+  config file:
+
+  ```toml
+  [summary]
+  composite_version = "1"
+  [weights]
+  genus_evidence_alpha = 1.0
+  isolated_penalty_mode = "volume"
+  ref_taxid_mode = "sum"
+  ```
 - **Fixed: `--mode` now reaches the per-sample pipelines of `fillet batch-metagenome` and
   `fillet workflow`.** Previously the classification parameter profile was dropped on the way
   to each sample. `fillet workflow` also now passes the LCA toggles
@@ -73,9 +120,9 @@ All notable changes to Fillet are documented here.
   (flipped to true in the same release, see below) and `outside_best_hit_floor = false` (now
   on by default, see above) to restore the previous output exactly.
 - **Measured effect of the two default changes (4 simulated regions with ground truth, end to
-  end, vs the previous defaults).** Both arms ran the benchmark configuration, which is the
-  default scoring settings plus `composite_version = "hybrid_above_genus"` (0.50 / 0.35),
-  `ref_taxid_mode = "max"` and `genus_evidence_alpha = 0.25`, none of which is a code default. FP reads as a percentage of all reads, Patagonia / Ontario /
+  end, vs the previous defaults).** Both arms ran the benchmark configuration, which included
+  `composite_version = "hybrid_above_genus"` (0.50 / 0.35), `ref_taxid_mode = "max"` and
+  `genus_evidence_alpha = 0.25` (defaults since the entry at the top of this section). FP reads as a percentage of all reads, Patagonia / Ontario /
   Yukon / WEurope: .878 / .116 / .498 / .356 to .776 / .083 / .388 / .280 (-11.6% / -16.5% /
   -17.0% / -21.4% vs the audit-fixed baseline). Mean TAS +.0066 / +.0288 / +.0207 / +.0198;
   recall +.0065 / +.0285 / +.0206 / +.0197; mean lineage divergence slightly lower in all four

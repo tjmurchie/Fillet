@@ -298,9 +298,9 @@ def test_ref_taxid_mode_max_still_beats_isolated_dolphin():
     assert a.assigned_taxid != "13"
 
 
-def test_ref_taxid_mode_defaults_to_sum_byte_identical():
-    """ref_taxid_mode left unset must give the identical result to explicit 'sum' --
-    a true no-op default, same discipline as every other Cluster 7 knob."""
+def test_ref_taxid_mode_default_is_max():
+    """ref_taxid_mode left unset (shipped config and bare-dict fallback) must behave as
+    explicit 'max', the benchmark-configuration value."""
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     regional = read_regional_taxa(BASE / "regional_taxa.tsv")
     qlens = read_fasta_lengths(BASE / "reads.fasta")
@@ -308,15 +308,17 @@ def test_ref_taxid_mode_defaults_to_sum_byte_identical():
     groups = dict(group_hits_by_read(hits))
 
     cfg_default = load_config(None)
-    cfg_explicit_sum = load_config(None)
-    cfg_explicit_sum.setdefault("weights", {})["ref_taxid_mode"] = "sum"
+    cfg_explicit_max = load_config(None)
+    cfg_explicit_max.setdefault("weights", {})["ref_taxid_mode"] = "max"
 
     clf_default = RelicLCAClassifier(tax, cfg_default, regional_taxa=regional)
-    clf_sum = RelicLCAClassifier(tax, cfg_explicit_sum, regional_taxa=regional)
+    clf_max = RelicLCAClassifier(tax, cfg_explicit_max, regional_taxa=regional)
+    assert clf_default._ref_taxid_mode == "max"
+    assert RelicLCAClassifier(tax, {}, regional_taxa=regional)._ref_taxid_mode == "max"
     a_default = clf_default.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A")
-    a_sum = clf_sum.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A")
-    assert a_default.assigned_taxid == a_sum.assigned_taxid
-    assert a_default.status == a_sum.status
+    a_max = clf_max.classify_read("read_bovid_vs_dolphin", groups["read_bovid_vs_dolphin"], sample_id="sample_A")
+    assert a_default.assigned_taxid == a_max.assigned_taxid
+    assert a_default.status == a_max.status
 
 
 def test_ref_taxid_mode_max_actually_changes_cross_clade_reference():
@@ -3924,22 +3926,21 @@ def test_composite_version_hybrid_scores_match_known_fixture_values():
     assert rows["13"].composite_authenticity_v2 == pytest.approx(0.45, abs=1e-6)
 
 
-def test_composite_version_default_is_1_hybrid_key_alone_is_a_noop():
-    """Setting min_composite_authenticity_v2 WITHOUT composite_version='hybrid' must not
-    change behaviour -- composite_version defaults to '1' (v1-only, pre-Cluster-6
-    behaviour), confirmed by both earlier design passes to be the current shipped
-    default everywhere; this must stay a true no-op for every existing caller/test."""
+def test_composite_version_1_ignores_v2_threshold():
+    """Under composite_version='1' (v1-only, the default before hybrid_above_genus) a
+    min_composite_authenticity_v2 value must have no effect at all."""
     from fillet.relic_lca import summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     stacked, spread = _bison_dolphin_reads()
     # v1 threshold alone (0.05) would NOT remove Bison (v1=0.075); a stray
     # min_composite_authenticity_v2 (0.99, which WOULD remove Bison by v2=0.087 if
-    # hybrid mode were somehow active) must be ignored since composite_version is unset.
-    cfg = {"summary": {"min_composite_authenticity": 0.05, "min_composite_authenticity_v2": 0.99,
+    # hybrid mode were somehow active) must be ignored under composite_version '1'.
+    cfg = {"summary": {"composite_version": "1",
+                       "min_composite_authenticity": 0.05, "min_composite_authenticity_v2": 0.99,
                        "windows_rank_promote_threshold": 0.0}}
     rows = summarize_assignments(tax, stacked + spread, config=cfg)
     taxids = {r.taxid for r in rows if r.sample_id == "s1"}
-    assert "9" in taxids, "min_composite_authenticity_v2 must be inert without composite_version='hybrid'"
+    assert "9" in taxids, "min_composite_authenticity_v2 must be inert under composite_version='1'"
     assert "13" in taxids
 
 
@@ -4218,13 +4219,11 @@ def test_composite_version_hybrid_above_genus_internal_threshold_still_applies_w
 
 
 def test_composite_version_hybrid_above_genus_leaf_threshold_defaults_to_main_threshold():
-    """min_composite_authenticity_v2_leaf defaults to the SAME threshold VALUE as
-    min_composite_authenticity_v2 when unset (this is NOT a byte-identical no-op vs.
-    the original pre-guard design overall -- the no-orphan guard is unconditionally
-    on and reason strings differ regardless of this key; see the orphan-guard tests
-    below for that). Confirms the leaf-vs-internal threshold split collapses back to
-    a single effective threshold for any caller that only sets
-    min_composite_authenticity_v2."""
+    """When min_composite_authenticity_v2_leaf is unset and min_composite_authenticity_v2
+    is below 0.35, the leaf threshold equals the v2 threshold (the fallback is the lower
+    of 0.35 and the v2 threshold, so a leaf is never held to a stricter bar than an
+    internal node). The no-orphan guard is unconditionally on and reason strings differ
+    regardless of this key; see the orphan-guard tests below for that."""
     from fillet.relic_lca import ReadAssignment, summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     family_reads = [
@@ -4423,14 +4422,15 @@ def test_hybrid_v2_only_removal_still_triggers_cascade_ghost_cleanup():
 
 
 def test_composite_version_hybrid_requires_v2_threshold_set():
-    """hybrid mode with min_composite_authenticity_v2 left at its 0.0 default falls back
-    to v1-only behaviour (same as composite_version='1') rather than silently removing
-    everything or erroring -- 0.0 means 'hybrid mode not really configured yet'."""
+    """hybrid mode with min_composite_authenticity_v2 set to 0.0 falls back to v1-only
+    behaviour (same as composite_version='1') rather than silently removing everything
+    or erroring -- 0.0 switches the v2 side off."""
     from fillet.relic_lca import summarize_assignments
     tax = Taxonomy.from_tsv(BASE / "taxonomy.tsv")
     stacked, spread = _bison_dolphin_reads()
     cfg = {"summary": {
         "composite_version": "hybrid", "min_composite_authenticity": 0.10,
+        "min_composite_authenticity_v2": 0.0,
         "windows_rank_promote_threshold": 0.0,
     }}
     rows = summarize_assignments(tax, stacked + spread, config=cfg)
@@ -4460,7 +4460,9 @@ def test_filter_removal_log_records_which_filter_removed_a_taxon():
     log: dict = {}
     # windows_rank_promote_threshold explicitly disabled (default 1.2) so Bison's removal is
     # attributable to min_composite_authenticity alone, not the separate soft-promotion path.
-    cfg = {"summary": {"min_composite_authenticity": 0.10, "windows_rank_promote_threshold": 0.0}}
+    # composite_version "1": the v1-only gate, whose reason string is the bare filter name.
+    cfg = {"summary": {"composite_version": "1", "min_composite_authenticity": 0.10,
+                       "windows_rank_promote_threshold": 0.0}}
     summarize_assignments(tax, stacked + spread, config=cfg, filter_removal_log=log)
     assert log.get(("s1", "9")) == "min_composite_authenticity"
     assert ("s1", "13") not in log  # Dolphin survived -- not logged as removed
@@ -9810,8 +9812,10 @@ def test_confidence_tier_ancestor_inheritance_sees_past_a_weak_direct_bearing_in
     # min_direct_reads_for_output explicitly disabled (default 5) -- taxid 3's
     # single direct read must survive as a real direct-bearing row with its own
     # genuine LOW tier, not be hard-filtered away entirely (that's the OTHER,
-    # separately-tested "gap" scenario above).
-    cfg = {"summary": {"windows_rank_promote_threshold": 0.0, "min_direct_reads_for_output": 1}}
+    # separately-tested "gap" scenario above). composite_version "1" keeps the default
+    # v2 gate (which judges above-genus rows such as this family) out of the scenario.
+    cfg = {"summary": {"windows_rank_promote_threshold": 0.0, "min_direct_reads_for_output": 1,
+                       "composite_version": "1"}}
     rows = {r.taxid: r for r in summarize_assignments(tax, weak + spread, config=cfg) if r.sample_id == "s1"}
 
     assert rows["3"].direct_hard_reads == 1
@@ -10866,14 +10870,15 @@ def _make_genus_concavity_taxonomy():
 class TestCluster7GenusEvidenceConcavity:
     """Component A: within-genus concave evidence aggregation."""
 
-    def test_default_alpha_is_1_and_is_an_exact_no_op(self):
+    def test_alpha_1_is_an_exact_no_op(self):
         """Safety anchor, same discipline as the family/subfamily dampening
-        defaults above: alpha=1.0 (shipped default) must be byte-for-byte
-        identical to plain-sum propagation, and the helper must never even be
-        invoked (fast-path flag off)."""
+        defaults above: alpha=1.0 (the previous default; the shipped default is
+        now 0.25) must be byte-for-byte identical to plain-sum propagation, and
+        the helper must never even be invoked (fast-path flag off)."""
         from fillet.io import Hit
         tax, siblings = _make_genus_concavity_taxonomy()
         cfg = load_config(None)
+        cfg["weights"].update({"genus_evidence_alpha": 1.0, "isolated_penalty_mode": "volume"})
         clf = SmartLCAClassifier(tax, cfg)
         assert clf._genus_evidence_alpha == pytest.approx(1.0)
         assert clf._genus_evidence_enabled is False
@@ -10938,7 +10943,9 @@ class TestCluster7GenusEvidenceConcavity:
             ]
 
         cfg_off = load_config(None)
+        cfg_off.setdefault("weights", {})["genus_evidence_alpha"] = 1.0  # Component A off
         clf_off = SmartLCAClassifier(tax, cfg_off)
+        assert clf_off._genus_evidence_enabled is False
         scores_off, anc_off = clf_off._score_hits(hits)
         node_off, total_off = clf_off._node_support(hits, scores_off, anc_off)
         assert node_off["520"] > node_off["510"], (
@@ -11007,7 +11014,9 @@ class TestCluster7GenusEvidenceConcavity:
             Hit(read_id="r1", subject_id="b1", taxid="612", bitscore=98.0, evalue=1e-6, pident=99.0, aln_len=80),
         ]
         cfg_off = load_config(None)
+        cfg_off.setdefault("weights", {})["genus_evidence_alpha"] = 1.0  # Component A off
         clf_off = SmartLCAClassifier(tax, cfg_off)
+        assert clf_off._genus_evidence_enabled is False
         scores_off, anc_off = clf_off._score_hits(hits)
         node_off, _ = clf_off._node_support(hits, scores_off, anc_off)
 
@@ -11144,7 +11153,9 @@ class TestCluster7GenusEvidenceConcavity:
                              bitscore=70.0, evalue=1e-6, pident=95.0, aln_len=80))
 
         cfg_off = load_config(None)
+        cfg_off.setdefault("weights", {})["genus_evidence_alpha"] = 1.0  # Component A off
         clf_off = SmartLCAClassifier(tax, cfg_off)
+        assert clf_off._genus_evidence_enabled is False
         scores_off, anc_off = clf_off._score_hits(hits)
         node_off, total_off = clf_off._node_support(hits, scores_off, anc_off)
         assigned_off, post_off, *_ = clf_off._walk_tree(node_off, total_off, diversity_boosts={})
@@ -11234,12 +11245,13 @@ def _make_isolated_penalty_taxonomy():
 class TestCluster7IsolatedPenaltyQualityMode:
     """Component B: quality-aware isolated-hit-penalty trigger."""
 
-    def test_default_mode_is_volume(self):
+    def test_default_mode_is_quality(self):
         tax = _make_isolated_penalty_taxonomy()
         cfg = load_config(None)
         clf = SmartLCAClassifier(tax, cfg)
-        assert clf._isolated_penalty_mode == "volume"
+        assert clf._isolated_penalty_mode == "quality"
         assert clf._isolated_penalty_quality_fraction == pytest.approx(0.90)
+        assert SmartLCAClassifier(tax, {})._isolated_penalty_mode == "quality"
 
     def test_quality_mode_protects_reads_own_best_hit_and_still_penalises_lone_weak_hit(self):
         """The exact case Component B fixes: a read's own BEST hit belongs to
@@ -11261,12 +11273,19 @@ class TestCluster7IsolatedPenaltyQualityMode:
         idx_true = next(i for i, h in enumerate(hits) if h.taxid == "811")
         idx_weak = next(i for i, h in enumerate(hits) if h.taxid == "841")
 
+        # Component A (genus_evidence_alpha, default 0.25) would compress the majority
+        # genus's non-top siblings and so change the true hit's parent share; alpha 1.0
+        # isolates Component B in every arm below.
         cfg_vol = load_config(None)
+        cfg_vol.setdefault("weights", {})["isolated_penalty_mode"] = "volume"
+        cfg_vol["weights"]["genus_evidence_alpha"] = 1.0
         clf_vol = SmartLCAClassifier(tax, cfg_vol)
+        assert clf_vol._isolated_penalty_mode == "volume"
         scores_vol, _ = clf_vol._score_hits(hits)
 
         cfg_q = load_config(None)
         cfg_q.setdefault("weights", {})["isolated_penalty_mode"] = "quality"
+        cfg_q["weights"]["genus_evidence_alpha"] = 1.0
         clf_q = SmartLCAClassifier(tax, cfg_q)
         assert clf_q._isolated_penalty_mode == "quality"
         scores_q, _ = clf_q._score_hits(hits)
@@ -11290,6 +11309,7 @@ class TestCluster7IsolatedPenaltyQualityMode:
         # could be coincidentally true if neither fired).
         cfg_nopenalty = load_config(None)
         cfg_nopenalty.setdefault("weights", {})["isolated_hit_penalty"] = 0.0
+        cfg_nopenalty["weights"]["genus_evidence_alpha"] = 1.0
         clf_nopenalty = SmartLCAClassifier(tax, cfg_nopenalty)
         scores_nopenalty, _ = clf_nopenalty._score_hits(hits)
         assert scores_q[idx_weak] == pytest.approx(scores_nopenalty[idx_weak] * 0.55, rel=1e-6), (
@@ -11334,7 +11354,9 @@ class TestCluster7IsolatedPenaltyQualityMode:
         hits.append(Hit(read_id="r1", subject_id="weak1", taxid="841", bitscore=20.0, evalue=1e-3, pident=85.0, aln_len=80))
 
         cfg_vol = load_config(None)
+        cfg_vol.setdefault("weights", {})["isolated_penalty_mode"] = "volume"
         clf_vol = SmartLCAClassifier(tax, cfg_vol)
+        assert clf_vol._isolated_penalty_mode == "volume"
         scores_vol, _ = clf_vol._score_hits(hits)
 
         cfg_q = load_config(None)
@@ -11406,7 +11428,9 @@ class TestCluster7IsolatedPenaltyQualityMode:
         idx_true = next(i for i, h in enumerate(hits) if h.taxid == "811")
 
         cfg_vol = load_config(None)
+        cfg_vol.setdefault("weights", {})["isolated_penalty_mode"] = "volume"
         clf_vol = SmartLCAClassifier(tax, cfg_vol)
+        assert clf_vol._isolated_penalty_mode == "volume"
         scores_vol, _ = clf_vol._score_hits(hits)
 
         cfg_q = load_config(None)
@@ -11450,7 +11474,9 @@ class TestCluster7GenusEvidenceKingdomScope:
             hits.append(Hit(read_id="r1", subject_id=f"{sp}_s1", taxid=sp, bitscore=50.0, evalue=1e-6, pident=99.0, aln_len=80))
 
         cfg_off = load_config(None)
+        cfg_off.setdefault("weights", {})["genus_evidence_alpha"] = 1.0  # Component A off
         clf_off = SmartLCAClassifier(tax, cfg_off)
+        assert clf_off._genus_evidence_enabled is False
         scores_off, anc_off = clf_off._score_hits(hits)
         node_off, _ = clf_off._node_support(hits, scores_off, anc_off)
 
@@ -11682,14 +11708,15 @@ def _cluster5_taxonomy():
 
 class TestCluster5EmLineagePriorCeiling:
 
-    def test_default_disabled_is_byte_identical_legacy_noop(self):
-        """Default config ("" ceiling): _em_lineage_prior_ceiling_level is None,
-        and the EM prior lookup still takes the OLD unbounded anc_cache path --
-        this characterizes the bug Cluster 5 fixes, and must remain reachable/
-        unchanged for anyone who hasn't opted in (same no-op discipline as
-        every other cluster in this engagement)."""
+    def test_disabled_ceiling_is_byte_identical_legacy_noop(self):
+        """Explicit "" ceiling: _em_lineage_prior_ceiling_level is None, and the
+        EM prior lookup still takes the OLD unbounded anc_cache path -- this
+        characterizes the bug Cluster 5 fixes, and must remain reachable and
+        unchanged for anyone who switches the ceiling off."""
+        from fillet.relic_lca import _RANK_LEVEL
         tax = _cluster5_taxonomy()
-        clf = SmartLCAClassifier(tax, {})
+        assert SmartLCAClassifier(tax, {})._em_lineage_prior_ceiling_level == _RANK_LEVEL["genus"]
+        clf = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": ""}})
         assert clf._em_lineage_prior_ceiling_level is None
         # Heavy, dominant support for SpeciesA1a's whole lineage, but root's
         # accumulated support (from a large multi-organism sample) still vastly
@@ -11889,7 +11916,7 @@ class TestCluster5EmLineagePriorCeiling:
         # receive ancestor-climbed support when the walk isn't bounded -- confirms
         # the zero above is the ceiling actually doing something real, not just an
         # empty/unreachable taxonomy lookup.
-        clf_unbounded = SmartLCAClassifier(tax, {})
+        clf_unbounded = SmartLCAClassifier(tax, {"assignment": {"em_lineage_prior_rank_ceiling": ""}})
         em_support_unbounded = clf_unbounded._build_em_support(assignments, "s1")
         assert em_support_unbounded.get(("s1", "111"), 0.0) == pytest.approx(10 * 0.5), (
             "sanity check: with the ceiling disabled, family 111 DOES receive the "

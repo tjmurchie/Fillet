@@ -1662,9 +1662,10 @@ class RelicLCAClassifier:
         # "blunt the fix"). Every taxid failing (a) or (b) gets x alpha. Accessions within one
         # taxid still SUM -- per-taxid max/winner-take-all was measured as a
         # richly-referenced-taxon regression and is explicitly rejected by the design. Default
-        # alpha=1.0 is an exact no-op (the fast path below skips the whole block). Opt-in,
-        # kingdom-scoped the same way as the dampening above.
-        self._genus_evidence_alpha = float(w.get("genus_evidence_alpha", 1.0))
+        # alpha=0.25, kingdom-scoped the same way as the dampening above (animals only, the
+        # scope it was validated in, so other kingdoms are scored as at alpha=1.0); alpha=1.0
+        # is an exact no-op (the fast path below skips the whole block).
+        self._genus_evidence_alpha = float(w.get("genus_evidence_alpha", 0.25))
         self._genus_evidence_tie_fraction = float(w.get("genus_evidence_tie_fraction", 0.03))
         _genus_evidence_kingdoms_raw = w.get("genus_evidence_kingdoms", ["animals"])
         self._genus_evidence_kingdoms = frozenset(_genus_evidence_kingdoms_raw)
@@ -1698,15 +1699,16 @@ class RelicLCAClassifier:
         # isolated iff nothing under its parent node has a per-taxid max base >=
         # isolated_penalty_quality_fraction * the read's own best base across all hits --
         # i.e. the penalty fires based on whether the parent subtree has ANY competitive
-        # evidence, not on its raw mass share. Default "volume" is the exact shipped
-        # behaviour, byte-identical.
-        self._isolated_penalty_mode = str(w.get("isolated_penalty_mode", "volume"))
+        # evidence, not on its raw mass share. Default "quality" (in genus_evidence_kingdoms
+        # scope only; out-of-scope taxa always use the volume test); "volume" applies the
+        # volume test to every taxon.
+        self._isolated_penalty_mode = str(w.get("isolated_penalty_mode", "quality"))
         self._isolated_penalty_quality_fraction = float(w.get("isolated_penalty_quality_fraction", 0.90))
         # ref_taxid_mode: which taxid _score_hits treats as the cross-clade-penalty
         # reference -- see the full comment at its use site in _score_hits. Default
-        # "sum" is the exact shipped behaviour (byte-identical); opt-in "max" is a
-        # 2026-10-13 Cluster 7 follow-up, not yet validated at scale.
-        self._ref_taxid_mode = str(w.get("ref_taxid_mode", "sum"))
+        # "max" (the single best hit picks the reference); "sum" (summed hit scores)
+        # lets a reference-rich taxon out-vote the strongest individual hit.
+        self._ref_taxid_mode = str(w.get("ref_taxid_mode", "max"))
         # Per-instance cache for genus-ancestor lookups (populated lazily during classification).
         if not hasattr(self, "_genus_cache"):
             self._genus_cache: Dict[str, str] = {}
@@ -1900,9 +1902,9 @@ class RelicLCAClassifier:
         # ranks AT OR BELOW this ceiling means support only becomes non-uniform --
         # and therefore only starts to matter -- exactly where a read's candidates
         # straddle different families/genera, the case the prior exists for.
-        # The in-code fallback "" (disabled/legacy, unbounded to root) only applies
-        # when the key is absent: the shipped default_config.toml sets "genus", so
-        # the bounded prior is ON at defaults. Valid values: any real NCBI rank recognized by this module's
+        # The in-code fallback when the key is absent is "genus", the same value the
+        # shipped default_config.toml sets, so the bounded prior is ON at defaults;
+        # "" disables it (legacy, unbounded to root). Valid values: any real NCBI rank recognized by this module's
         # `_RANK_LEVEL` table (e.g. "genus", "family", "order", ...), not just
         # "genus"/"family" -- those two are simply the only ones this engagement
         # has validated real data against so far (see the family-still-pools-a-
@@ -1913,7 +1915,7 @@ class RelicLCAClassifier:
         # ceiling still substantially damps the effect for a speciose family
         # (support within one family can be in the thousands), it does not fully
         # restore a sharp prior; validate genus alongside family, not family alone.
-        _em_ceiling_rank_raw = str(a.get("em_lineage_prior_rank_ceiling", "")).strip().lower()
+        _em_ceiling_rank_raw = str(a.get("em_lineage_prior_rank_ceiling", "genus")).strip().lower()
         self._em_lineage_prior_ceiling_level: Optional[int] = (
             _RANK_LEVEL.get(_em_ceiling_rank_raw) if _em_ceiling_rank_raw else None
         )
@@ -3030,8 +3032,9 @@ class RelicLCAClassifier:
         computed and BEFORE any summation (``base_by_taxid``/``lineage_support``/
         ``support_norm``/``coh_by_taxid``/``parent_share_by_taxid``/``ref_taxid``) is
         derived from them. Only ever called when ``self._genus_evidence_enabled`` is
-        True (``genus_evidence_alpha < 1.0``) -- callers must check that first; at the
-        default alpha=1.0 this method is never invoked at all (exact no-op fast path).
+        True (``genus_evidence_alpha < 1.0``, the default 0.25 included) -- callers must
+        check that first; at alpha=1.0 this method is never invoked at all (exact no-op
+        fast path).
 
         Per read:
             q_t    = max base[h] over hits of taxid t                (per-taxid quality)
@@ -3192,8 +3195,8 @@ class RelicLCAClassifier:
         # parent_share_by_taxid, ref_taxid all propagate from `base`) -- so the
         # compression is inherited by every downstream node without any node-level
         # rewrite, and `total` below is computed from the same (possibly reweighted)
-        # list, preserving node[root] == total by construction. Exact no-op at the
-        # default alpha=1.0 (fast path: skip the call entirely).
+        # list, preserving node[root] == total by construction. Exact no-op at
+        # alpha=1.0 (fast path: skip the call entirely).
         if self._genus_evidence_enabled:
             base = self._apply_genus_evidence_concavity(hits, base)
         total = sum(base) or 1.0
@@ -3216,9 +3219,9 @@ class RelicLCAClassifier:
         # this can reduce the coherence loop by 10-20x.
         coh_by_taxid: Dict[str, float] = {}
         parent_share_by_taxid: Dict[str, float] = {}
-        # Cluster 7 Component B: quality-aware isolated-hit-penalty trigger. Default
-        # "volume" mode is the shipped behaviour (parent_share_by_taxid[t] < 0.25,
-        # computed unconditionally above as it always has been). Opt-in "quality" mode
+        # Cluster 7 Component B: quality-aware isolated-hit-penalty trigger. "volume"
+        # mode is the original test (parent_share_by_taxid[t] < 0.25, computed
+        # unconditionally above as it always has been). The default "quality" mode
         # instead asks whether anything under the hit's parent node is COMPETITIVE with
         # the read's own best hit, regardless of how much of the parent's mass share it
         # holds -- needs a per-node best-base map, the same cost class as
@@ -3295,9 +3298,9 @@ class RelicLCAClassifier:
         # exactly where the graduated cross-clade penalty's rank cutoffs are most
         # sensitive to which taxid wins).
         #
-        # ref_taxid_mode ("sum", default, byte-identical to pre-this-change behaviour):
-        # plurality winner by SUMMED per-taxid base across all its hits. Opt-in "max":
-        # plurality winner by each taxid's own SINGLE BEST hit instead -- a 2026-10-13
+        # ref_taxid_mode "sum" (the original behaviour): plurality winner by SUMMED
+        # per-taxid base across all its hits. "max" (default): plurality winner by
+        # each taxid's own SINGLE BEST hit instead -- a 2026-10-13
         # dual Opus+Fable adversarial finding (Cluster 7 follow-up) that "sum" lets a
         # taxon with many redundant reference accessions at a conserved locus out-vote a
         # true, reference-SPARSE taxon that has the single strongest individual hit (the
@@ -6361,8 +6364,10 @@ def summarize_assignments(
     # stack_exclusion_robustness) still guard on evidence_reads == 0 for their own coverage-shape
     # metrics (which are equally undefined without coordinates regardless of direct_hard_reads);
     # this hard filter is the one place a coordinate-free direct detection must still be checked.
-    # composite_version: default "1" (v1-only, the behaviour above/below this block always
-    # had) -- byte-identical no-op for every existing caller/test. "hybrid" is an opt-in
+    # composite_version: default "hybrid_above_genus" with v2 thresholds 0.50 (internal) /
+    # 0.35 (leaf), the configuration every end-to-end validation figure was measured with
+    # (see the block below). "1" is v1 only, the behaviour this filter originally had.
+    # "hybrid" is an opt-in
     # Cluster 6 follow-up: dual Opus+Fable adversarial verification of the composite-v2
     # cutover found v1 and v2 are each blind to DIFFERENT real taxa (not a strict ordering --
     # e.g. v1 alone drops Rhizobium leguminosarum, v2 alone drops Megaloceros giganteus/
@@ -6371,9 +6376,9 @@ def summarize_assignments(
     # every region tested -- see orchestrate_relic_lca_holistic_fix_2026-09-23.md's Cluster 6
     # verification blocks for the full numeric case. NOT validated against a real (non-
     # simulated) production run yet, hence still opt-in/default-off pending that check.
-    composite_version = str(summary_cfg.get("composite_version", "1"))
+    composite_version = str(summary_cfg.get("composite_version", "hybrid_above_genus"))
     min_comp_hard = float(summary_cfg.get("min_composite_authenticity", 0.0))
-    min_comp_v2 = float(summary_cfg.get("min_composite_authenticity_v2", 0.0))
+    min_comp_v2 = float(summary_cfg.get("min_composite_authenticity_v2", 0.50))
 
     # Composite-gate eligibility. A row is judged only if it has direct reads of its
     # own -- except, when windows_capped_composite_gate is on, a windows-capped row
@@ -6507,14 +6512,13 @@ def summarize_assignments(
         # "protects nothing relevant" from "disables the mechanism"); this structural,
         # descendant-based test is what actually works.
         #
-        # Defaults to the SAME threshold VALUE as above-genus internal nodes
-        # (min_comp_v2) when unset -- but this is not a byte-identical no-op vs. the
-        # original single-tier T=0.50 design: the no-orphan guard below is always on
-        # and the reason strings differ regardless of this key. This mode has never
-        # been a shipped default, so there is no prior behaviour to preserve by
-        # surprise; callers opting into this mode now get the safer design by
-        # construction, with the two-tier threshold split available via this key.
-        min_comp_v2_leaf = float(summary_cfg.get("min_composite_authenticity_v2_leaf", min_comp_v2))
+        # Defaults to 0.35 (the validated pairing with an internal threshold of 0.50)
+        # when unset, but never above min_comp_v2: a caller that lowers only the internal
+        # threshold must not end up holding last-survivor nodes to a STRICTER bar than
+        # internal ones, which would invert the guard's purpose.
+        min_comp_v2_leaf = float(
+            summary_cfg.get("min_composite_authenticity_v2_leaf", min(0.35, min_comp_v2))
+        )
 
         v1_low_by_key: Dict[Tuple[str, str], bool] = {}
         live_after_v1_by_sample: Dict[str, Set[str]] = defaultdict(set)

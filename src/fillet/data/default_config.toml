@@ -118,6 +118,47 @@ hit_diversity_min_families = 1
 hit_diversity_alpha_order = 0.10
 hit_diversity_min_orders = 1
 
+# The keys from here to the end of [weights], together with the composite-gate keys in
+# [summary] (composite_version and its v2 thresholds), complete the benchmark
+# configuration: every end-to-end validation figure in this file and in the manual
+# (section 15.6) was measured with exactly these values, so they are the defaults. With
+# all shipped defaults, FP reads as a percentage of all simulated reads were .539 /
+# .075 / .335 / .151 (Patagonia / Ontario / Yukon / WEurope; simulated data only).
+# The previous defaults are given per key so they can be restored.
+#
+# Within-genus evidence compression: inside each genus, a taxid that is neither the
+# genus's own top taxid nor within genus_evidence_tie_fraction of it (with that top
+# itself within the same fraction of the read's best hit) has its hits multiplied by
+# genus_evidence_alpha, so a genus with many near-duplicate congener references cannot
+# out-vote a better-matching sister genus by volume alone. Accessions within one taxid
+# still sum. 1.0 is an exact no-op (the previous default).
+genus_evidence_alpha = 0.25
+genus_evidence_tie_fraction = 0.03
+# Kingdoms the compression above and the "quality" isolated-hit test below apply to
+# (bacteria, archaea, animals, plants, fungi, eukaryota, viruses, unknown). Only
+# "animals", the scope these rules were designed and validated for: taxa of every
+# other kingdom (plants, fungi, bacteria, ...) are scored exactly as with alpha = 1.0
+# and the "volume" test. Adding kingdoms here has not been validated.
+genus_evidence_kingdoms = ["animals"]
+# "quality": an in-scope hit counts as isolated (isolated_hit_penalty applies) only if
+# nothing under its parent node scores within isolated_penalty_quality_fraction of the
+# read's best in-scope hit. "volume" (the previous default) uses the parent's share of
+# the read's summed support (< 0.25), which penalised true-lineage hits merely for being
+# outnumbered by a reference-rich sibling genus. Out-of-scope taxa always use "volume".
+isolated_penalty_mode = "quality"
+isolated_penalty_quality_fraction = 0.90
+# Reference taxon for graduated cross-clade suppression. "max": the candidate with the
+# single best hit. "sum" (the previous default): the candidate with the largest summed
+# hit score, which lets a taxon with many redundant references at a conserved locus
+# out-vote a reference-sparse taxon that has the strongest individual alignment (a
+# pattern behind cross-kingdom miscalls and thin-reference FPs in the simulations).
+# Applies to every kingdom.
+ref_taxid_mode = "max"
+# Down-weight floor for hits to short barcode-locus references; only acts when a
+# barcode index is supplied. Same value as the classifier's built-in fallback, listed
+# because it is part of the benchmark configuration.
+barcode_locus_weight = 0.05
+
 [assignment]
 # Base RELIC-LCA targets. These are not brittle MEGAN-style gates; they guide how
 # far down the tree Fillet descends before returning a stable ancestor.
@@ -196,11 +237,10 @@ unranked_threshold_lookdown_max_pullup_rescues = 2
 # assignment_package_b = false (with windows_capped_composite_gate = false in
 # [summary] and cross_clade_tie_broad_unclassified = false) to restore the
 # previous output exactly.
-# Terminology: "default scoring settings" are the values shipped in this file and the
-# code defaults. The "benchmark configuration" used for the numbers below is those
-# defaults plus three settings that are NOT defaults: composite_version =
-# "hybrid_above_genus" (thresholds 0.50 internal / 0.35 leaf), ref_taxid_mode = "max"
-# and genus_evidence_alpha = 0.25 (all supplied via --config / the benchmark config).
+# Terminology: the numbers below were measured with the benchmark configuration, which
+# is the set of shipped defaults (it includes composite_version = "hybrid_above_genus"
+# with thresholds 0.50 internal / 0.35 leaf in [summary], and ref_taxid_mode = "max"
+# and genus_evidence_alpha = 0.25 in [weights]).
 # Measured end to end (full EM, report level) on 4 simulated regions with ground
 # truth (Patagonia / Ontario / Yukon / WEurope), this package plus the windows-capped
 # composite gate in [summary], under the benchmark configuration, vs the previous defaults:
@@ -331,9 +371,9 @@ em_reclass_posterior_threshold = 0.80
 # multi-organism baseline this project produced. Bounding to "genus" or
 # "family" means support only becomes non-uniform -- and only starts to matter --
 # where a read's candidates straddle different families/genera, the case this
-# prior exists for. "" = disabled/legacy (unbounded; also the in-code fallback when
-# this key is absent) -- an unrecognized value is treated the same as disabled, not
-# an error. The shipped value below is "genus", so the bounded prior is live. Even at
+# prior exists for. "" = disabled/legacy (unbounded) -- an unrecognized value is
+# treated the same as disabled, not an error. The shipped value below and the in-code
+# fallback when this key is absent are both "genus", so the bounded prior is live. Even at
 # "family", support within one speciose family can still be in the thousands, so
 # the effect remains substantially damped there, not fully restored -- validate
 # "genus" alongside "family", not family alone. See Cluster 5 of the RELIC-LCA
@@ -404,7 +444,7 @@ windows_rank_promote_threshold = 1.2
 # TP_exact unchanged, 0 new FP, 0 correct species/genus/family/order/class rows
 # lost; 13 correct unranked clades no longer reported (e.g. asterids, rosids,
 # Spermatophyta, lamiids, Mesangiospermae), ~7.9k correct reads one rank shallower.
-# Default CLI mode (composite_version 1 @ 0.20): -604 FP reads in total.
+# With the v1-only gate (composite_version = "1" at 0.20): -604 FP reads in total.
 # Why on: it was the only safeguard variant of the windows-capped-row gate that kept about
 # two thirds of the FP cut while losing no correct named-rank rows (judging every capped
 # row also deleted correct Poaceae/Asteraceae/Carnivora rows). End to end, gate alone,
@@ -419,6 +459,32 @@ windows_rank_promote_threshold = 1.2
 windows_capped_composite_gate = true
 windows_capped_composite_unranked = true
 windows_capped_composite_min_support_fraction = 0.001
+# Composite-authenticity gate. "hybrid_above_genus" (default): a row is removed if its
+# v1 composite_authenticity is below min_composite_authenticity (the fillet CLI applies
+# 0.20 unless --min-composite-authenticity is given; the library fallback is 0.0) OR,
+# for rows ABOVE genus rank only, its composite_authenticity_v2 is below
+# min_composite_authenticity_v2 (rows with a surviving descendant) or
+# min_composite_authenticity_v2_leaf (the last surviving row of its lineage). Species-
+# and genus-rank rows are judged by v1 alone, so this cannot delete a species or genus
+# call that v1 keeps (exact species calls are unchanged by construction), and a removal
+# that would leave a row's reads with no surviving ancestor row is cancelled. Removed
+# rows' reads roll up to the nearest surviving ancestor. Why default: v1 alone lets
+# many low-authenticity broad internal nodes through. Re-gating the same simulated runs
+# of the four regions (Patagonia / Ontario / Yukon / WEurope, earlier code version, all
+# other settings equal), the v1-only gate at 0.20 left 18,671 / 1,354 / 4,873 / 4,282
+# FP reads against 7,202 / 1,004 / 4,815 / 3,276 under this gate at 0.50 / 0.35.
+# "1" = v1 only (the previous default); "hybrid" = v1 OR v2 at every rank (also removes
+# correct species calls, not recommended). To switch the composite gate off entirely,
+# set min_composite_authenticity = 0 (CLI: --min-composite-authenticity 0) AND
+# min_composite_authenticity_v2 = 0 (or composite_version = "1").
+composite_version = "hybrid_above_genus"
+# v2 threshold for internal above-genus rows (hybrid modes only; 0 = v2 side off).
+min_composite_authenticity_v2 = 0.50
+# v2 threshold for a last-surviving above-genus row, where removal would make the whole
+# clade unreportable; deliberately more lenient than the internal threshold (with
+# 0.50 / 0.35 no correct clade was made unreportable in the four regions). Keep it at or
+# below min_composite_authenticity_v2 when changing that.
+min_composite_authenticity_v2_leaf = 0.35
 # Remove NCBI taxonomy bucket nodes from output: "X (in: Y)", "uncultured X",
 # "environmental samples", "unclassified sequences", etc. These are never informative
 # target taxa and their removal cannot cause false negatives.

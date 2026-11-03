@@ -42,6 +42,11 @@ def _hit(taxid, bits, sstart=1000, qlen=45):
 
 def _clf(tax, **assignment):
     cfg = load_config(None)
+    # The fixtures need the walk itself to call the summed-weaker side, which the
+    # default ref_taxid_mode "max" (reference = strongest single hit) already prevents
+    # for these reads; the summed-score scoring isolates the floor's own logic.
+    cfg["weights"].update({"ref_taxid_mode": "sum", "genus_evidence_alpha": 1.0,
+                           "isolated_penalty_mode": "volume"})
     cfg["assignment"].update(assignment)
     return RelicLCAClassifier(tax, cfg)
 

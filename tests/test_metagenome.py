@@ -1061,7 +1061,8 @@ class TestCompositeVersionPipelineParam:
     (Cluster 2c) naming which TaxonSummary field (composite_authenticity="1" vs.
     composite_authenticity_v2="2") is the official/gating score for this file --
     consumers must branch on this field, never on whether composite_authenticity_v2
-    happens to be populated. Currently always "1" (v2 is reporting-only)."""
+    happens to be populated. It records the value the run actually used: the flag if
+    given, else the merged default_config.toml + --config value."""
 
     def _write_pipeline_params_spy(self, monkeypatch):
         spy = MagicMock(return_value=None)
@@ -1078,7 +1079,9 @@ class TestCompositeVersionPipelineParam:
             return None
         return _side_effect
 
-    def test_composite_version_is_1(self, tmp_path, pipeline_kwargs, monkeypatch):
+    def test_composite_version_without_flag_records_shipped_default(
+        self, tmp_path, pipeline_kwargs, monkeypatch
+    ):
         mocks = _make_mocks(tmp_path)
         mocks["classify"].side_effect = self._make_classify_create_fillet(tmp_path, "test_sample")
         _apply_mocks(monkeypatch, mocks)
@@ -1090,8 +1093,31 @@ class TestCompositeVersionPipelineParam:
         assert spy.called, "write_pipeline_params was never called (composite_version write silently skipped/failed)"
         args, kwargs = spy.call_args
         params = args[2] if len(args) >= 3 else kwargs["params"]
-        assert params["composite_version"] == "1", (
-            f"expected composite_version='1' (v1 is still the gating score), got "
+        # No flag and no config file: the classifier gates with default_config.toml's
+        # value, so the provenance must say so.
+        assert params["composite_version"] == "hybrid_above_genus", (
+            f"expected the shipped default 'hybrid_above_genus', got "
+            f"{params.get('composite_version')!r}"
+        )
+
+    def test_composite_version_from_config_file_is_recorded(
+        self, tmp_path, pipeline_kwargs, monkeypatch
+    ):
+        mocks = _make_mocks(tmp_path)
+        mocks["classify"].side_effect = self._make_classify_create_fillet(tmp_path, "test_sample")
+        _apply_mocks(monkeypatch, mocks)
+        spy = self._write_pipeline_params_spy(monkeypatch)
+        cfg_path = tmp_path / "hybrid.toml"
+        cfg_path.write_text('[summary]\ncomposite_version = "hybrid"\n', encoding="utf-8")
+
+        from fillet.metagenome import run_metagenome_pipeline
+        run_metagenome_pipeline(**pipeline_kwargs, config=str(cfg_path))
+
+        assert spy.called
+        args, kwargs = spy.call_args
+        params = args[2] if len(args) >= 3 else kwargs["params"]
+        assert params["composite_version"] == "hybrid", (
+            f"a run whose config file selects 'hybrid' must record it, got "
             f"{params.get('composite_version')!r}"
         )
 

@@ -2028,6 +2028,7 @@ def run_metagenome_pipeline(
         try:
             from .viewer_sqlite import write_pipeline_params
             from .cli import QUICK_LCA_FLAGS
+            from .config import load_config as _load_config
             import time as _time
             _params: Dict[str, object] = {
                 "fillet_version": __import__("fillet").__version__,
@@ -2045,9 +2046,15 @@ def run_metagenome_pipeline(
                 # actually gated a "hybrid" run's output, while min_composite_
                 # authenticity_v2 WAS correctly recorded alongside it via the
                 # QUICK_LCA_FLAGS loop below, producing an internally inconsistent
-                # provenance record). Falls back to "1" (the real library default) only
-                # if classify_args genuinely has no such attribute.
-                "composite_version": str(getattr(classify_args, "composite_version", None) or "1"),
+                # provenance record). Without the flag the classifier takes the value
+                # from default_config.toml merged with --config, so record that same
+                # value: a hardcoded fallback would misstate the gate, and a later stage
+                # merge would inherit the misstated value as an explicit setting.
+                "composite_version": str(
+                    getattr(classify_args, "composite_version", None)
+                    or _load_config(config).get("summary", {}).get(
+                        "composite_version", "hybrid_above_genus")
+                ),
                 "nodes_path": str(nodes_path or ""),
                 "names_path": str(names_path or ""),
                 "blast_db_dir": str(blast_db_dir or ""),

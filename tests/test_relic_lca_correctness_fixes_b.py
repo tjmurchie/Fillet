@@ -58,7 +58,8 @@ def _root_chain_reads(sample="s1"):
 
 
 _MODES = {
-    "default": {"min_composite_authenticity": 0.10},
+    # The v1-only gate (composite_version "1"), the default before hybrid_above_genus.
+    "default": {"composite_version": "1", "min_composite_authenticity": 0.10},
     "hybrid": {"composite_version": "hybrid", "min_composite_authenticity": 0.10,
                "min_composite_authenticity_v2": 0.01},
     "hybrid_above_genus": {"composite_version": "hybrid_above_genus",
@@ -82,7 +83,8 @@ def _run(tax, reads, mode):
 class TestCompositeFilterNoOrphanGuard:
     def test_fixture_scores_straddle_threshold(self):
         tax = _root_chain_taxonomy()
-        cfg = {"summary": {"min_composite_authenticity": 0.0, "windows_rank_promote_threshold": 0.0}}
+        cfg = {"summary": {"composite_version": "1", "min_composite_authenticity": 0.0,
+                           "windows_rank_promote_threshold": 0.0}}
         rows = {r.taxid: r for r in summarize_assignments(tax, _root_chain_reads(), config=cfg)}
         for low in ("1", "131567", "2", "12"):
             assert rows[low].composite_authenticity < 0.10, low
@@ -917,8 +919,10 @@ def _gate_run(reads, _shipped_defaults=False, **summary):
     if not _shipped_defaults:
         # Legacy behaviour made explicit: the gate is on in the shipped config.
         cfg["summary"]["windows_capped_composite_gate"] = False
-    # 0.12: above the capped rows' v1 (~0.09), below the spread species' (~0.19).
-    cfg["summary"].update({"min_composite_authenticity": 0.12, "min_direct_reads_for_output": 1})
+    # 0.12: above the capped rows' v1 (~0.09), below the spread species' (~0.19). The
+    # v1-only gate is the baseline these tests compare against; modes are passed explicitly.
+    cfg["summary"].update({"composite_version": "1", "min_composite_authenticity": 0.12,
+                           "min_direct_reads_for_output": 1})
     cfg["summary"].update(summary)
     log: dict = {}
     rows = summarize_assignments(_gate_taxonomy(), reads, config=cfg, filter_removal_log=log)
