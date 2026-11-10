@@ -6,8 +6,10 @@ All notable changes to Fillet are documented here.
 
 - **Changed: plausibility researcher inputs are validated up front.** `fillet batch` and
   `fillet plausibility` read `--plausible-taxa`, `--plausible-taxon`, `--captive-prone` and
-  `--never-implausible` once at start-up; a bad input ends the command with an `Error:`
-  message (no traceback, no silent per-sample fallback). `--plausible-taxon` accepts a
+  `--never-implausible` up front (and still re-read them for each table build); a bad or
+  unreadable input (including a corrupt or mis-named `.xlsx`) ends the command with an `Error:`
+  message (no traceback, no silent per-sample fallback). A non-numeric tail after a colon in
+  `--plausible-taxon` logs a notice that the text is treated as a name. `--plausible-taxon` accepts a
   case-insensitive `taxid:` prefix and names containing `:` (only a numeric tail after the last
   colon is an age). A review sheet with one row keyed by taxid and another by the same taxon
   name and different decisions or ages is a conflict. `neutral_declared_plausible` rows now

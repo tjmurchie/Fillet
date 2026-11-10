@@ -137,7 +137,7 @@ def test_declared_neutral_row_carries_palaeo_columns():
     rows = {"134": pg.PalaeoRow(key="134", name="Canis latrans", rank="species",
                                 category=pg.CAT_IMPLAUSIBLE, weight=0.5, region="r", taxid="134",
                                 genus_key="Canis", min_km=1234.0, sources=("pbdb", "neotoma"),
-                                evidence_basis="local")}
+                                evidence_basis="local", pollen_downgraded=True, pollen_capped=True)}
     taxonomy = Taxonomy({r[0]: Taxon(*r) for r in [
         ("1", "1", "no rank", "root"), ("131", "1", "genus", "Canis"),
         ("134", "131", "species", "Canis latrans")]})
@@ -146,8 +146,10 @@ def test_declared_neutral_row_carries_palaeo_columns():
     palaeo = pg.PalaeoResult(rows=rows, coverage={}, radii=(300.0, 750.0, 2100.0), window_hi=40000.0,
                              far_envelope=120000.0, site_landmass="x", verdicts_enabled=True,
                              blocked_verdicts=Counter())
-    out = pg.merge_tables(palaeo, {}, P, gbif_basis_observation_only=True, diagnostics={},
+    diag = {}
+    out = pg.merge_tables(palaeo, {}, P, gbif_basis_observation_only=True, diagnostics=diag,
                           taxon_class=ctx.merge_classifier(5000.0))
+    assert diag["pollen_downgraded_rows"] == 0 and diag["pollen_capped_rows"] == 0
     r = out["Canis latrans"]
     assert r["plausibility_category"] == pg.CAT_NEUTRAL_DECLARED
     assert r["palaeo_min_km"] and r["palaeo_sources"] == "pbdb;neotoma"
@@ -214,3 +216,45 @@ def test_regional_deciding_row_uses_configured_min_tier():
     # floor 'broad': the first descendant's broad row confirms and decides
     assert rl._regional_deciding_row("100", tax, rows, "broad") is rows[first]
     assert rl._eco_support_from_regional("100", tax, rows, "broad")
+
+
+def test_review_rows_honour_configured_min_tier():
+    from types import SimpleNamespace
+    from fillet.plausibility_review import build_review_rows
+    tax = Taxonomy({r[0]: Taxon(*r) for r in [
+        ("1", "1", "no rank", "root"), ("10", "1", "genus", "Gen"),
+        ("100", "10", "species", "Gen sp"),
+        ("101", "100", "subspecies", "Gen sp a"), ("102", "100", "subspecies", "Gen sp b")]})
+    first = next(str(d) for d in tax.descendants("100") if str(d) != "100")
+    other = "102" if first == "101" else "101"
+    rows = {first: {"plausibility_category": "extant_broad_region", "weight": "0.55"},
+            other: {"plausibility_category": "extant_nearby_region", "weight": "0.875"}}
+    s = SimpleNamespace(taxid="100", name="Gen sp", plausibility_review="domesticate_neutral",
+                        cumulative_hard_reads=5, authenticity_tier=1)
+    assert build_review_rows([s], rows, tax)[0]["category"] == "extant_nearby_region"
+    assert build_review_rows([s], rows, tax, min_tier="nearby")[0]["category"] == "extant_nearby_region"
+    assert build_review_rows([s], rows, tax, min_tier="broad")[0]["category"] == "extant_broad_region"
+
+
+def test_corrupt_or_misnamed_xlsx_is_a_clean_error(tmp_path):
+    bad = _write(tmp_path / "notxlsx.xlsx", "name\nZea mays\n")
+    with pytest.raises(ValueError, match="notxlsx.xlsx.*could not be read as .xlsx"):
+        pg.validate_researcher_inputs(plausible_taxa_path=str(bad))
+    err = cli._validate_plausibility_inputs(_ns(plausible_taxa_path=str(bad)))
+    assert isinstance(err, str) and "notxlsx.xlsx" in err and "Traceback" not in err
+    zipped = tmp_path / "empty.xlsx"
+    import zipfile
+    with zipfile.ZipFile(zipped, "w") as z:
+        z.writestr("junk.txt", "x")
+    with pytest.raises(ValueError, match="could not be read as .xlsx"):
+        pg.validate_researcher_inputs(plausible_taxa_path=str(zipped))
+
+
+def test_non_numeric_colon_tail_logs_notice(caplog):
+    with caplog.at_level("WARNING", logger=pg.log.name):
+        assert pg.parse_plausible_spec("Zea mays:1,5") == ("Zea mays:1,5", None)
+    assert "treated as a taxon name" in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=pg.log.name):
+        assert pg.parse_plausible_spec("Zea mays:1.5") == ("Zea mays", 1.5)
+    assert caplog.text == ""

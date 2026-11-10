@@ -80,9 +80,14 @@ def build_review_rows(
     regional_taxa: Optional[Dict[str, Dict[str, str]]],
     taxonomy: Any,
     sample_age_years: Optional[float] = None,
+    min_tier: Optional[str] = None,
 ) -> List[Dict[str, str]]:
-    """One row per flagged taxon present in the run (aggregated over samples)."""
-    from .relic_lca import _regional_deciding_row
+    """One row per flagged taxon present in the run (aggregated over samples). *min_tier* is
+    the configured ``[summary] eco_support_min_tier`` (the default tier when omitted), so the
+    category and evidence shown agree with the taxon summary."""
+    from .relic_lca import _normalise_eco_min_tier, _regional_deciding_row
+
+    tier = _normalise_eco_min_tier(min_tier)
 
     agg: Dict[str, Dict[str, Any]] = {}
     for s in summaries:
@@ -96,7 +101,7 @@ def build_review_rows(
     rows: List[Dict[str, str]] = []
     for taxid in sorted(agg, key=lambda t: (agg[t]["name"].lower(), t)):
         a = agg[taxid]
-        reg = _regional_deciding_row(taxid, taxonomy, regional_taxa) or {}
+        reg = _regional_deciding_row(taxid, taxonomy, regional_taxa, tier) or {}
         why = a["flag"]
         if why == "domesticate_neutral" and age_years:
             why += ";age_dependent"

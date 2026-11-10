@@ -531,6 +531,9 @@ def parse_plausible_spec(spec: str) -> Tuple[str, Optional[float]]:
         return text, None
     tail = ka.strip()
     if tail and not _looks_numeric(tail):
+        log.warning("--plausible-taxon %r: %r after the last ':' is not a number, so the whole "
+                    "text is treated as a taxon name (give the age as ka BP, e.g. 'Zea mays:1.5')",
+                    text, tail)
         return text, None  # the ':' is part of the name
     return name.strip(), _check_from_ka(ka, f"--plausible-taxon {text!r}")
 
@@ -557,7 +560,19 @@ def _check_from_ka(cell: Any, what: str) -> float:
 
 def _read_xlsx_rows(path: Path) -> List[Dict[str, str]]:
     """Rows of the first worksheet of an .xlsx (header row, all cells as stripped text).
-    openpyxl is an optional extra (``pip install fillet[xlsx]``)."""
+    openpyxl is an optional extra (``pip install fillet[xlsx]``). A corrupt or mis-named file
+    raises ``ValueError`` naming it."""
+    try:
+        return _read_xlsx_rows_impl(path)
+    except (RuntimeError, ValueError, FileNotFoundError):
+        raise
+    except Exception as exc:  # BadZipFile, InvalidFileException, KeyError, ...
+        raise ValueError(
+            f"{path.name}: could not be read as .xlsx ({type(exc).__name__}: {exc}); "
+            "re-save it as a real Excel workbook or as TSV") from exc
+
+
+def _read_xlsx_rows_impl(path: Path) -> List[Dict[str, str]]:
     try:
         from openpyxl import load_workbook
     except ImportError as exc:  # pragma: no cover - depends on the environment
@@ -667,7 +682,8 @@ def validate_researcher_inputs(
     captive_prone_path: Optional[str | Path] = None,
     never_implausible_path: Optional[str | Path] = None,
 ) -> None:
-    """Load every researcher-supplied plausibility input once, so a bad file or spec stops a
+    """Check every researcher-supplied plausibility input up front (each is still re-read for each
+    table build), so a bad file or spec stops a
     command up front instead of failing (or being silently skipped) per sample. Raises
     ``ValueError`` (message ready to print), with unreadable / missing files and encoding
     problems converted to ``ValueError`` as well."""
@@ -2333,7 +2349,7 @@ def merge_tables(
                 "plausibility_category": r.category, "kingdom": r.kingdom, "phylum": r.phylum,
                 "region": r.region, "period": period_label, "taxid": r.taxid}
 
-    def _add_palaeo_cols(row: Dict[str, str], p: PalaeoRow) -> None:
+    def _add_palaeo_cols(row: Dict[str, str], p: PalaeoRow, count_diag: bool = True) -> None:
         row["palaeo_min_km"] = _fmt_km(p.min_km)
         row["palaeo_min_same_landmass_km"] = _fmt_km(p.min_same_km)
         row["palaeo_far_cells"] = _fmt_cells(p.far_cells)
@@ -2341,11 +2357,12 @@ def merge_tables(
         row["palaeo_window_ka"] = window_ka
         if row["plausibility_source"] == "palaeo_geo" and p.evidence_basis:
             row["evidence_basis"] = p.evidence_basis
-            diag["pollen_downgraded_rows"] += int(p.pollen_downgraded)
-            diag["pollen_capped_rows"] += int(p.pollen_capped)
+            if count_diag:
+                diag["pollen_downgraded_rows"] += int(p.pollen_downgraded)
+                diag["pollen_capped_rows"] += int(p.pollen_capped)
 
     shadow = palaeo.shadow_rows if palaeo is not None else {}
-    neutral_policy =params.gbif_conflict_policy == "neutral"
+    neutral_policy = params.gbif_conflict_policy == "neutral"
     diag: Dict[str, Any] = diagnostics if diagnostics is not None else {}
     for k in ("conflict_neutral", "conflict_softened_broad", "conflict_override_support",
               "few_observations_neutral", "few_observations_downgraded", "group_minimum_support",
@@ -2436,7 +2453,7 @@ def merge_tables(
                     row["weight"] = "1.0"
                     row["plausibility_category"] = CAT_NEUTRAL_DECLARED
                     row["eco_support"] = "0"
-                    _add_palaeo_cols(row, p)  # keep the overridden verdict's evidence visible
+                    _add_palaeo_cols(row, p, count_diag=False)  # keep the overridden verdict's evidence visible
                     out_by_key[key] = row
                     continue
                 p = None

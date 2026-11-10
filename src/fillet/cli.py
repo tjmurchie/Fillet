@@ -3954,7 +3954,8 @@ def cmd_classify(args: argparse.Namespace) -> int:
                 build_review_rows, site_age_years, write_review_sheet,
             )
             _review_rows = build_review_rows(
-                summaries, regional, tax, site_age_years(args.regional_taxa))
+                summaries, regional, tax, site_age_years(args.regional_taxa),
+                min_tier=((cfg or {}).get("summary") or {}).get("eco_support_min_tier"))
             for _p in write_review_sheet(
                     analyses_outdir / f"{args.prefix}.plausibility_review.tsv", _review_rows):
                 _written_files.append(str(_p))
