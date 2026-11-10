@@ -873,6 +873,42 @@ class TestCheckDbCommand:
         assert rc == 2
 
 
+class TestBatchGbifEvidenceFlags:
+    """The GBIF conflict / minimum-observation flags exist on fillet batch."""
+
+    def test_defaults_match_plausibility_command(self):
+        from fillet.cli import _evidence_settings_from_args
+        from fillet.plausibility import PlausibilityConfig
+        args = _parse(["batch", "--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp"])
+        settings = _evidence_settings_from_args(args)
+        cfg = PlausibilityConfig()
+        assert settings == {
+            "gbif_palaeo_conflict": cfg.gbif_palaeo_conflict,
+            "gbif_support_min_occurrences": cfg.gbif_support_min_occurrences,
+            "gbif_support_min_occurrences_groups": tuple(cfg.gbif_support_min_occurrences_groups),
+            "pollen_distance_factor": cfg.pollen_distance_factor,
+            "pollen_max_tier": cfg.pollen_max_tier,
+            "plausible_taxa_path": cfg.plausible_taxa_path,
+            "plausible_taxa_extra": list(cfg.plausible_taxa_extra),
+            "captive_prone": cfg.captive_prone,
+            "captive_prone_path": cfg.captive_prone_path,
+        }
+
+    def test_values_parsed(self):
+        from fillet.cli import _evidence_settings_from_args
+        args = _parse(["batch", "--metadata", "m.xlsx", "--outdir", "/out", "--nodes", "n.dmp",
+                       "--gbif-palaeo-conflict", "support", "--gbif-min-observations", "5",
+                       "--gbif-min-observations-groups", "none",
+                       "--pollen-distance-factor", "1", "--pollen-max-tier", "native"])
+        assert _evidence_settings_from_args(args) == {
+            "gbif_palaeo_conflict": "support", "gbif_support_min_occurrences": 5,
+            "gbif_support_min_occurrences_groups": (),
+            "pollen_distance_factor": 1.0, "pollen_max_tier": "native",
+            "plausible_taxa_path": None, "plausible_taxa_extra": [],
+            "captive_prone": True, "captive_prone_path": None,
+        }
+
+
 class TestSkipDbHealthcheckFlag:
     """--skip-db-healthcheck must be exposed on both fillet batch and
     fillet metagenome (default off -- the check runs by default)."""

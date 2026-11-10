@@ -1,0 +1,85 @@
+# Clades whose members never receive an "implausible_fossil_range" verdict from the
+# palaeo layer (fillet.palaeo_geo), matched against every name in a taxon's NCBI lineage.
+#
+# reason = marine / aquatic: fossil coverage along coasts and in the sea says little
+#   about where these taxa could occur, and sea barriers do not apply; their support
+#   tiers are computed by distance only (no landmass rule).
+# reason = pelagic_bird / migratory_bird: long-distance movement and vagrancy make an
+#   absence of nearby fossil records weak evidence. Support tiers are unchanged. All
+#   other birds already need 15 independent far cells (vs 8) and twice the distance
+#   margin before a verdict.
+#
+# Marine reptiles (sea turtles, sea kraits, true sea snakes, marine iguana) are migratory
+# or current-dispersed and have a sparse, mostly coastal fossil record, so the absence
+# of nearby records says little; the whole clades are listed, never single species.
+# NCBI's Hydrophiinae also contains every terrestrial Australasian elapid (taipans,
+# brown snakes, tiger snakes), so the true sea-snake genera of that subfamily are listed
+# individually rather than the subfamily, which would exempt those land snakes too.
+#
+# reason = cosmopolitan_alga: green algae and charophyte algae within Viridiplantae.
+#   Microalgae disperse almost everywhere ("everything is everywhere"), and their fossil
+#   records come from pollen slides in which they are only counted when the analyst
+#   chose to, so an absence near the site is not evidence. Support tiers are unchanged.
+#
+# The bird list is deliberately limited to orders/families in which long-distance
+# migration, oceanic dispersal or vagrancy is the rule rather than the exception.
+#
+# Columns (tab-separated): name, reason, notes
+name	reason	notes
+Cetacea	marine	whales, dolphins
+Pinnipedia	marine	seals, sea lions, walrus
+Sirenia	marine	dugong, manatees, Steller's sea cow
+Enhydra	marine	sea otter
+Ursus maritimus	marine	polar bear (sea-ice)
+Chondrichthyes	marine	sharks, rays, chimaeras
+Actinopterygii	aquatic	ray-finned fishes (marine and freshwater not separable from the record)
+Coelacanthimorpha	marine	coelacanths
+Cheloniidae	marine	hard-shelled sea turtles: ocean-wide migrants nesting on many coasts; sparse, coastal fossil record
+Dermochelyidae	marine	leatherback turtle: the most widely ranging reptile, pelagic in all oceans
+Laticaudinae	marine	sea kraits (Laticauda): marine snakes coming ashore only to rest and breed, dispersed by currents
+Hydrophis	marine	true sea snakes (incl. former Pelamis, Astrotia, Lapemis, Enhydrina): fully marine, pelagic species range across the Indo-Pacific
+Aipysurus	marine	true sea snakes of reefs, Indo-Australian seas
+Emydocephalus	marine	turtle-headed sea snakes
+Hydrelaps	marine	Port Darwin sea snake (mangrove and estuarine)
+Ephalophis	marine	mangrove sea snake
+Parahydrophis	marine	northern mangrove sea snake
+Microcephalophis	marine	small-headed sea snakes
+Thalassophis	marine	true sea snakes
+Kolpophis	marine	bighead sea snake
+Astrotia	marine	Stokes' sea snake (older genus name kept as its own NCBI genus)
+Pelamis	marine	yellow-bellied sea snake (older genus name kept as its own NCBI genus)
+Amblyrhynchus	marine	marine iguana (forages in the sea)
+Chlorophyta	cosmopolitan_alga	green algae (e.g. Pediastrum, Botryococcus, marine Halimeda): microscopic or spore-dispersed, near-cosmopolitan; counted in pollen slides only where an analyst chose to
+Zygnematophyceae	cosmopolitan_alga	desmids and zygnematalean algae (Spirogyra, Zygnema, Mougeotia): cosmopolitan freshwater algae, recorded inconsistently in pollen counts
+Charophyceae	cosmopolitan_alga	stoneworts (Chara, Nitella): oospores dispersed by waterbirds, near-cosmopolitan
+Procellariiformes	pelagic_bird	albatrosses, petrels, shearwaters, storm-petrels
+Sphenisciformes	pelagic_bird	penguins
+Phaethontiformes	pelagic_bird	tropicbirds
+Fregatidae	pelagic_bird	frigatebirds
+Sulidae	pelagic_bird	gannets, boobies
+Alcidae	pelagic_bird	auks, puffins, murres
+Stercorariidae	pelagic_bird	skuas, jaegers
+Laridae	pelagic_bird	gulls, terns, skimmers
+Gaviidae	migratory_bird	loons/divers
+Anatidae	migratory_bird	ducks, geese, swans
+Scolopacidae	migratory_bird	sandpipers, curlews, godwits
+Charadriidae	migratory_bird	plovers
+Ciconiidae	migratory_bird	storks
+Gruidae	migratory_bird	cranes
+Ardeidae	migratory_bird	herons, egrets (frequent vagrants)
+Rallidae	migratory_bird	rails, crakes (repeated island colonisers)
+Accipitridae	migratory_bird	hawks, eagles, harriers, kites
+Pandionidae	migratory_bird	osprey
+Falconidae	migratory_bird	falcons
+Cuculidae	migratory_bird	cuckoos
+Apodidae	migratory_bird	swifts
+Hirundinidae	migratory_bird	swallows, martins
+Caprimulgidae	migratory_bird	nightjars
+Meropidae	migratory_bird	bee-eaters
+Motacillidae	migratory_bird	wagtails, pipits
+Phylloscopidae	migratory_bird	leaf warblers
+Acrocephalidae	migratory_bird	reed warblers
+Sylviidae	migratory_bird	sylviid warblers
+Parulidae	migratory_bird	New World warblers
+Vireonidae	migratory_bird	vireos
+Laniidae	migratory_bird	shrikes

@@ -1,0 +1,22 @@
+# Curated palaeo name aliases for the point-level plausibility layer (fillet.palaeo_geo).
+#
+# Applied when a source name is not an NCBI scientific name or names.dmp synonym.
+# Columns (tab-separated):
+#   name              source spelling, matched case-insensitively after qualifier cleaning
+#   alias_of          NCBI scientific name to use instead, or GENUS_ONLY to keep only the genus
+#   source            optional: only records whose source starts with this text
+#   outside_landmass  optional: only records NOT located on this landmass class
+#                     (antarctica, new_zealand, madagascar, sahul, wallacea, west_indies,
+#                     iceland, americas, afro_eurasia)
+#   notes             free text
+# Rows with a source or outside_landmass condition, or GENUS_ONLY, are applied before any
+# taxonomy lookup; plain aliases only after the NCBI name and synonym lookups fail.
+name	alias_of	source	outside_landmass	notes
+Mylodon darwini	Mylodon darwinii			PBDB spelling of the NCBI species
+Macrauchenia patagonica	Macrauchenia patachonica			PBDB / FAUNMAP spelling
+Panthera atrox	Panthera leo atrox			American lion; NCBI keeps it under Panthera leo
+Hieraaetus moorei	Harpagornis moorei			Haast's eagle under its older/alternative genus
+Spermophilus parryii	Urocitellus parryii			Arctic ground squirrel under its former genus
+Varanus prisca	Varanus priscus			Megalania; gender agreement variant
+Equus ferus	GENUS_ONLY	PHYLACINE	afro_eurasia	PHYLACINE lumps American caballine horses into Equus ferus; outside Eurasia/Africa the record only supports genus Equus
+Spermophilus undulatus	Urocitellus parryii		afro_eurasia	Older North American literature reported Beringian arctic ground squirrels as Spermophilus (Citellus) undulatus before S. parryii was separated; the long-tailed ground squirrel U. undulatus itself is Asian (Siberia, Mongolia, NW China), so outside Afro-Eurasia the name means U. parryii

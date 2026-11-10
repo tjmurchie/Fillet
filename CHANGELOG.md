@@ -4,6 +4,152 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+- **Added: point-level palaeo plausibility layer (`src/fillet/palaeo_geo.py`).** Replaces
+  the named-region / continent palaeo tables. Every dated, geolocated fossil record of the
+  bundled database (plus raw PBDB / Neotoma caches in `tools/build_frozen_plausibility.py`)
+  is judged by great-circle distance from the site, coarse landmass and age window:
+  `fossil_native` / `fossil_nearby` / `fossil_broad` support, and
+  `implausible_fossil_range(_genus)` verdicts under the criteria of FILLET_MANUAL.md 13.2.9.
+  New data files in `src/fillet/data/plausibility/` (`never_implausible.tsv`,
+  `no_verdict_clades.tsv`, `plausible_taxa.tsv`) and `data/palaeo_db/name_aliases.tsv`.
+  GBIF evidence now uses human and machine observations only (museum specimens excluded)
+  for every per-sample / `fillet plausibility` table. Tables gain `plausibility_source`
+  values `gbif`, `palaeo_geo`, `gbif+palaeo_conflict` and the columns `palaeo_min_km`,
+  `palaeo_min_same_landmass_km`, `palaeo_far_cells`, `palaeo_sources`, `palaeo_window_ka`
+  (plus `evidence_basis`), a `.provenance.json` and `.unresolved_names.tsv` companion. The
+  per-sample cache key moves to "v3", which retires all older cached tables.
+- **Changed: domesticates, crops and humans get no support from modern GBIF records.**
+  Taxa on the never-implausible list (and their descendants) used to take full GBIF
+  support (1.25 and eco_support from farm, feral, garden and zoo observations) because the
+  exemption skipped the conflict rule. Their GBIF-only rows are now
+  `neutral_never_implausible` (weight 1.0, no eco_support). Fossil-derived rows of
+  domesticates, crops and introduced species are capped to neutral too (weight 1.0, no
+  eco_support, category `neutral_capped_fossil_native|nearby|broad`, palaeo_* provenance
+  columns kept): the editable `class` column of `never_implausible.tsv` (domesticate, crop,
+  introduced, wild_or_human; blank = derived from `reason`) decides, and only `Equus ferus`
+  and `Homo sapiens` (wild_or_human) keep fossil support. `Sus scrofa` shares a taxid with
+  domestic pig and is capped (re-enable with `--plausible-taxon "Sus scrofa"`). The class
+  map is in the cache key and provenance. Researchers with prior knowledge can declare
+  taxa plausible (full GBIF support, no verdict) with `--plausible-taxa FILE` /
+  `--plausible-taxon NAME[:KA]` (optional `plausible_from_ka_BP`: plausible only in samples
+  no older than that) on `fillet plausibility`, `fillet batch` and
+  `tools/build_frozen_plausibility.py`; the declarations are part of the cache key and the
+  provenance, and the default empty list gives the neutral baseline. The bundled list covers
+  19 crops and `Equus ferus` as well as the domesticates; `Equus caballus` (a separate NCBI
+  species from `E. ferus`, where many Pleistocene caballine reads land) is class
+  `wild_or_human` by default, so its fossil rows stand (set its `class` to `domesticate` in
+  a copy of the list to cap them). `tools/build_frozen_plausibility.py` also gained
+  `--nearby-weight` / `--broad-weight` (they set the tier weights of the table being built;
+  the 0.875 / 0.55 defaults are unchanged). The v1 frozen tables were NOT built with
+  `--nearby-weight 1 --broad-weight 1`: they were built at the default weights (native 1.25,
+  nearby 0.875, broad 0.55, implausible 0.50) and then passed through a post-hoc weight
+  transform (variant "A2m", `tools/apply_tier_weight_variant.py`): nearby / broad rows that
+  are not implausible get weight 1.0, except `gbif+palaeo_conflict` rows (modern observations
+  against a far-fossil verdict), which keep their 0.55 / 0.875. Only the `weight` column
+  differs; each staged `regional_taxa.provenance.json` still records the build weights
+  0.875 / 0.55, and the transform's `MANIFEST.md` records the script and table sha256s.
+- **Changed: ambiguous plausibility inputs fail loudly.** The plausibility data and
+  plausible-taxa loaders accept a UTF-8 BOM, and a comma- or semicolon-separated file (or a
+  header without the expected column) raises an error instead of reading as empty.
+  `--plausible-taxon NAME:KA` and the sheet's `plausible_from_ka_BP` must be a finite number
+  >= 0 (non-numeric, `nan`, negative: error); a sheet with conflicting rows for one taxon
+  (support and neutral, or two different ages) is an error; declared names or taxids that
+  match no taxon in the taxonomy are logged as a warning as well as recorded in the
+  provenance (`plausible_taxa_unmatched`). A declared-plausible taxon whose only evidence is
+  an implausible verdict now gets an explicit `neutral_declared_plausible` row (weight 1.0)
+  so the verdict of its genus cannot penalise it. With nested user lists the nearest listed
+  taxon decides (a listed species overrides its listed genus). The review sheet's
+  `sample_age` column is now `sample_age_years`, `pollen_capped` is no longer shown for
+  `genus_only_neutral` rows, and neutral rows no longer print native-tier GBIF counts as
+  evidence. The GUI "flagged" support filter also matches nodes whose only flag is the
+  new `plaus_review:<value>` token. Note: with `[summary] enable_eco_implausibility_filter`
+  on (default off), `eco_implausibility_flag` can still fire for species-rank neutral taxa
+  (no eco_support), and its 0.5 weight is then applied to them.
+- **Fixed: `fillet bait-eval` per-taxon cap no longer drops the baits' own source
+  sequences.** `bait-eval` builds a subset LAST database with a per-taxon cap
+  (`max_seqs_per_taxon`, 20); the streaming cap kept the first N records per taxid in
+  blastdbcmd order, so a bait's own NT source accession (e.g. a newer mitogenome the panel
+  was designed from) could be cut for a heavily sequenced taxon while older congener records
+  survived, and the bait then read as `target_unresolved`.
+  The baits' source accessions (parsed version-insensitively from the FlyForge ref hints)
+  are now exempt from the cap (they count toward their taxon's quota but are never refused;
+  output is byte-identical when the source is already within the first N), a stderr warning
+  lists source accessions that could not be found, and `fillet bait-eval --custom-ref-fasta`
+  adds local reference FASTAs to the subset database. Tests: `tests/test_baiteval_subset_cap.py`.
+- **Added: captive/cultivated-prone list and researcher plausibility review sheet.** A
+  bundled editable list (`data/plausibility/captive_prone.tsv`: zoo and aviary animals,
+  widely planted ornamental/forestry plants; species level where the genus has wild natives
+  in the v1 regions) caps support that rests on modern GBIF observations or pollen alone to
+  `neutral_captive_prone` (weight 1.0, no eco_support); real local fossil support and
+  verdicts are unchanged. `--captive-prone FILE` / `--no-captive-prone` on `fillet
+  plausibility`, `fillet batch` and `tools/build_frozen_plausibility.py`; plausible-taxa
+  declarations bypass it; list hash in cache key and provenance. `taxon_summary.tsv` and the
+  viewer gain annotation-only `plausibility_category` / `plausibility_review` columns (and a
+  `plaus_review:<value>` flag token), and `<prefix>.plausibility_review.tsv` (+ optional
+  `.xlsx`) lists flagged taxa with blank `researcher_decision`, `plausible_from_ka_BP`,
+  `note` columns; `--plausible-taxa` accepts that sheet (TSV or XLSX; `support` rows only,
+  `penalise` rejected). Decisions apply on a table rebuild.
+- **Changed: pollen and spore records give graded, not full, fossil support.** Pollen/spore
+  evidence (Neotoma pollen datasets, and any Neotoma dataset type that is not a macrofossil
+  or body-fossil type) counts at 2.5 times its true distance when native/nearby/broad tiers
+  are assigned (`--pollen-distance-factor`). Pollen alone gives at most nearby support
+  (`--pollen-max-tier`). Local records (macrofossils, bones, insects, PBDB and bundled-DB
+  records) are unaffected. Blocking and far evidence for verdicts use true distances, as
+  before. Tables gain an informational `evidence_basis` column (local/pollen/mixed), and
+  provenance counts the downgraded and capped rows. Both flags work on `fillet
+  plausibility` and `fillet batch` and are part of the cache key. `1` / `native` switch
+  the rules off.
+- **Changed: modern GBIF observations no longer turn a fossil-range verdict into support.**
+  When a taxon meets the far-fossil implausible criteria and GBIF has at least the
+  minimum-observation count (below) in the native/nearby windows, the plausibility table now gets a `neutral_gbif_palaeo_conflict`
+  row (weight 1.0) instead of a support row (`--gbif-palaeo-conflict neutral`, default;
+  `support` restores the old behaviour); this also covers non-flying no-verdict-clade taxa
+  such as zoo penguins. GBIF native/nearby support now needs at least `--gbif-min-observations` (default
+  3) observations in that tier's window (else the next qualifying tier or a
+  `neutral_gbif_few_observations` row). Fungi, algae, protists and microbes use a per-group
+  override, `--gbif-min-observations-groups` (default `algae=1,fungi=1,microbes=1,protists=1`;
+  `none` disables it): in the cached GBIF data 33% of fungal and 35% of chromist taxa are
+  single-record, versus 23% of animals and 17% of plants, and the stray/escape/zoo records
+  the global minimum guards against are an animal and garden-plant problem. These settings are part of the per-sample cache key,
+  are accepted by both `fillet plausibility` and `fillet batch`, and are recorded, with per-rule counts, in the provenance sidecar. Genus verdicts now
+  need a species verdict for every named species of the genus; bats get the bird rules;
+  fossil labels win ties with GBIF; a genus no longer loses to its own homonymous subgenus
+  in name resolution (e.g. Chironomus).
+- **Fixed: GBIF plausibility rows depended on gbif_query.py's row order.** gbif_query.py
+  lists some names several times (several GBIF keys) in an order that changes between
+  runs; rows sharing a name are now merged (counts summed) and genus rows come from the
+  genus's highest-count species, so identical inputs give identical tables.
+- **Changed: implausible palaeo verdicts need balanced coverage and a GBIF layer.** The
+  point-level palaeo layer (`fillet plausibility`, per-sample plausibility in `fillet batch`,
+  `tools/build_frozen_plausibility.py`) now issues `implausible_fossil_range(_genus)` rows only
+  when (a) a GBIF layer was loaded for the site (no verdicts at all otherwise), (b) the
+  taxon's eco-group is sampled all around the site, not only on one side (8 bearing sectors
+  plus core, compared with the whole evidence pool; a truncated region query that returned
+  one side of Europe no longer condemns Alpine and Scandinavian plants), (c) the doubled
+  coverage radius is only used by a balanced group with at least 13 local cells and never by
+  plants, (d) ectotherm
+  groups (amphibians, reptiles, fish, insects) with thin local coverage only get verdicts from
+  a same-continent range edge, and (e) plants need 15 independent far cells (was 10). Sea
+  turtles, sea kraits, true sea snakes, the marine iguana and the green / charophyte algae
+  (near-cosmopolitan, counted in pollen slides only at the analyst's discretion) joined the
+  no-verdict clades.
+  "Spermophilus undulatus" records outside Afro-Eurasia are read as *Urocitellus parryii*,
+  and a record that resolves only through a synonym onto a continent where the taxon has no
+  accepted-name record is treated as an uncertain identification. A genus verdict is also
+  dropped when an unresolved GBIF name of that genus (same kingdom) exists. Landmass-
+  conditional name aliases now apply only to records with coordinates.
+- **Fixed: homonym genera no longer share regional_taxa rows.** `_regional_prior` and
+  eco_support matched rows by name without checking the row's taxid, so e.g. a plant-genus
+  *Morus* verdict weighted gannet (*Morus*) hits. Rows now match by taxid first; a name match
+  needs the same taxid or, for rows without one, a consistent kingdom (else phylum).
+- **Added:** `tools/build_frozen_plausibility.py --gbif-cache-dir DIR [--flyguide-dir DIR]`
+  replays an observation-only (`--basis human_machine`) `gbif_query.py` response cache with
+  networking disabled (a miss is an error) and records the cache and basis in the provenance
+  sidecar; `fillet.plausibility.collect_gbif_layer()` is the shared GBIF collection step.
+  `_run_palaeo_query` forwards `--cache-dir` when one is given. The `[summary]
+  eco_support_min_tier` key ("native" / "nearby" (default) / "broad") is now documented in
+  `default_config.toml` (commented out; the built-in default applies).
+
 - **Changed: the validated benchmark configuration is now the default.** The settings the
   benchmark configuration used to add on top of the defaults are now shipped in
   `default_config.toml` and are also the classifier's code fallbacks, so a run with no

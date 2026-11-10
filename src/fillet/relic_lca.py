@@ -326,38 +326,323 @@ def _eco_match_keys(taxid: str, taxonomy: "Taxonomy", base: "Set[str]") -> "Set[
     used for ``pal_support``/``fos_support``, and extending descendant-name
     matching to those hasn't been validated; keeping this separate avoids
     silently changing their behavior alongside an eco_support-specific
-    change."""
+    change.
+
+    eco_support itself is now computed by :func:`_eco_support_from_regional`,
+    which applies the same species-rank-only descendant expansion as an
+    ordered lookup step; this set-valued helper is kept for callers that need
+    the flat key set."""
     if taxonomy.rank(taxid) != "species":
         return base
     return base | {taxonomy.name(d) for d in taxonomy.descendants(taxid)}
 
 
-def _eco_support_from_regional(anc_and_self: "Set[str]", regional_taxa: Optional[Dict[str, Dict[str, str]]]) -> bool:
-    """True iff at least one of *anc_and_self*'s keys matches a regional_taxa
-    row that genuinely confirms presence (not a curator's deliberate
-    "implausible_*"-category decoy/confusor flag, e.g. "implausible_decoy_
-    congener"). io.read_regional_taxa() deliberately KEEPS implausible_*
-    rows in its returned dict (RelicLCAClassifier._regional_prior() needs
-    their low numeric weight for its own continuous per-hit downweight) --
-    this function is where the boolean eco_support flag must instead inspect
-    each matched row's own plausibility_category before treating it as
-    confirmed presence.
+# Regional-presence tiers a regional_taxa row can carry, most to least local.
+# eco_support_min_tier ([summary] config) names the coarsest tier that still
+# confers eco_support; the default admits native and nearby rows only.
+ECO_SUPPORT_TIERS: Tuple[str, ...] = ("native", "nearby", "broad")
+ECO_SUPPORT_MIN_TIER_DEFAULT = "nearby"
 
-    Deliberately still iterates an unordered set intersection, unlike
-    RelicLCAClassifier._regional_prior()'s deterministic most-specific-first
-    walk: this function only needs to know whether ANY non-implausible match
-    exists among anc_and_self, not which specific row's value to use, so
-    which match is found first has no effect on the boolean result."""
+# Period names plausibility.py interpolates into "fossil_<period>[_nearby|_broad]"
+# categories (its _AGE_TABLE). A fossil category naming any other period is
+# unrecognised and therefore fails closed.
+_FOSSIL_PERIOD_NAMES = frozenset({
+    "holocene", "pleistocene", "pliocene", "neogene", "cenozoic", "mesozoic",
+})
+
+_CATEGORY_TIER_EXACT: Dict[str, str] = {
+    "extant_in_region": "native",
+    "extant_nearby_region": "nearby",
+    "extant_broad_region": "broad",
+    "fossil_native": "native",
+    "fossil_nearby": "nearby",
+    "fossil_broad": "broad",
+}
+
+
+def _regional_row_tier(row: Optional[Dict[str, str]]) -> str:
+    """Classify one regional_taxa row into a presence tier.
+
+    Returns one of:
+
+    - ``"native"`` / ``"nearby"`` / ``"broad"`` -- supportive tiers, decided by
+      ``plausibility_category`` (or ``category``):
+      ``extant_in_region``, ``fossil_native`` and ``fossil_<period>`` are
+      native; ``extant_nearby_region``, ``fossil_nearby`` and
+      ``fossil_<period>_nearby`` are nearby; ``extant_broad_region``,
+      ``fossil_broad`` and ``fossil_<period>_broad`` are broad. ``<period>``
+      must be one of :data:`_FOSSIL_PERIOD_NAMES`.
+    - ``"implausible"`` -- any category starting with ``implausible`` (e.g.
+      ``implausible_fossil_range``, ``implausible_fossil_range_genus``,
+      ``implausible_decoy_congener``): a curated or computed statement that
+      the taxon does NOT belong in the region.
+    - ``"neutral"`` -- categories starting with ``genus_only`` or ``neutral``
+      (e.g. ``genus_only_neutral``): rows that carry no evidence either way.
+    - ``"unknown"`` -- any other non-empty category, a missing row, or a
+      legacy row (blank category) whose weight cell is unparseable,
+      non-finite or below 1.0. Unknown never confers support (fails closed).
+
+    A row with a blank/missing category is a legacy hand-curated entry
+    (e.g. a site plausibility.tsv listing "Callitris" with only a weight):
+    it counts as native when its weight is >= 1.0 or when it has no weight
+    cell at all (listing the taxon is the curator's presence statement).
+    """
+    if row is None:
+        return "unknown"
+    cat = str(row.get("plausibility_category") or row.get("category") or "").strip().lower()
+    if not cat:
+        raw = next(
+            (str(v).strip() for v in (row.get("weight"), row.get("prior"), row.get("regional_weight"))
+             if v is not None and str(v).strip()),
+            "",
+        )
+        if not raw:
+            return "native"
+        try:
+            weight = float(raw)
+        except (TypeError, ValueError):
+            return "unknown"
+        if not math.isfinite(weight) or weight < 1.0:
+            return "unknown"
+        return "native"
+    if cat.startswith("implausible"):
+        return "implausible"
+    if cat.startswith("genus_only") or cat.startswith("neutral"):
+        return "neutral"
+    exact = _CATEGORY_TIER_EXACT.get(cat)
+    if exact is not None:
+        return exact
+    if cat.startswith("fossil_"):
+        rest = cat[len("fossil_"):]
+        for suffix, tier in (("_nearby", "nearby"), ("_broad", "broad")):
+            if rest.endswith(suffix):
+                period = rest[: -len(suffix)]
+                return tier if period in _FOSSIL_PERIOD_NAMES else "unknown"
+        return "native" if rest in _FOSSIL_PERIOD_NAMES else "unknown"
+    return "unknown"
+
+
+# Kingdom labels a regional_taxa row may carry (GBIF / plausibility.py vocabulary and
+# NCBI names) -> the NCBI lineage name a matching taxon must contain.
+_ROW_KINGDOM_LINEAGE_NAME: Dict[str, str] = {
+    "animalia": "Metazoa", "metazoa": "Metazoa",
+    "plantae": "Viridiplantae", "viridiplantae": "Viridiplantae",
+    "fungi": "Fungi",
+    "bacteria": "Bacteria",
+    "archaea": "Archaea",
+}
+
+
+def _regional_row_matches_taxon(row: Dict[str, str], taxid: str, taxonomy: "Taxonomy") -> bool:
+    """Can *row*, found under the NAME of *taxid*, describe that taxon?
+
+    regional_taxa is keyed by both taxid and name, and genus names are often shared by
+    unrelated organisms (Morus: mulberry and gannet; Setaria: grass and nematode;
+    Hystrix: porcupine and grass; Gordonia: plant and actinobacterium). A name match is
+    accepted when:
+
+    * the row's taxid is the same taxon (after NCBI merges); a row taxid that this
+      taxonomy knows as a DIFFERENT taxon never matches;
+    * otherwise (no taxid, or a taxid unknown to this taxonomy release) the row's
+      kingdom, when it is a recognised label, must appear in the taxon's lineage, and
+      when the kingdom is blank or unrecognised a recorded phylum must appear in the
+      lineage. Rows with neither (hand-curated name lists) match as before.
+    """
+    row_tid = str(row.get("taxid") or row.get("tax_id") or "").strip()
+    if row_tid and taxonomy.exists(row_tid):
+        return taxonomy.lineage(row_tid) == taxonomy.lineage(taxid)
+    kingdom = str(row.get("kingdom") or "").strip()
+    phylum = str(row.get("phylum") or "").strip()
+    if not kingdom and not phylum:
+        return True
+    names = {taxonomy.name(t) for t in taxonomy.lineage(taxid)}
+    anchor = _ROW_KINGDOM_LINEAGE_NAME.get(kingdom.lower())
+    if anchor:
+        return anchor in names
+    if phylum:
+        return phylum in names
+    return True
+
+
+def _regional_lookup(
+    regional_taxa: Dict[str, Dict[str, str]], taxid: str, taxonomy: "Taxonomy",
+) -> Optional[Dict[str, str]]:
+    """The regional_taxa row for *taxid*: by taxid first, then by scientific name if
+    :func:`_regional_row_matches_taxon` accepts the named row."""
+    row = regional_taxa.get(taxid)
+    if row is not None:
+        return row
+    row = regional_taxa.get(taxonomy.name(taxid))
+    if row is not None and _regional_row_matches_taxon(row, taxid, taxonomy):
+        return row
+    return None
+
+
+def _normalise_eco_min_tier(value: object) -> str:
+    """Validate an ``eco_support_min_tier`` config value.
+
+    Accepts "native", "nearby" or "broad" (case-insensitive); None/blank
+    gives the default (:data:`ECO_SUPPORT_MIN_TIER_DEFAULT`). Any other value
+    warns and also falls back to the default rather than aborting a
+    summarisation that runs after alignment."""
+    if value is None or not str(value).strip():
+        return ECO_SUPPORT_MIN_TIER_DEFAULT
+    v = str(value).strip().lower()
+    if v in ECO_SUPPORT_TIERS:
+        return v
+    import warnings
+    warnings.warn(
+        f"Unrecognised [summary] eco_support_min_tier {value!r}; expected one of "
+        f"{', '.join(ECO_SUPPORT_TIERS)}. Using {ECO_SUPPORT_MIN_TIER_DEFAULT!r}.",
+        stacklevel=2,
+    )
+    return ECO_SUPPORT_MIN_TIER_DEFAULT
+
+
+def _regional_row_confirms(row: Optional[Dict[str, str]], min_tier: str = ECO_SUPPORT_MIN_TIER_DEFAULT) -> bool:
+    """True iff *row*'s tier (see :func:`_regional_row_tier`) is a supportive
+    tier at least as local as *min_tier*. Implausible, neutral and unknown
+    rows never confirm."""
+    tier = _regional_row_tier(row)
+    if tier not in ECO_SUPPORT_TIERS:
+        return False
+    floor = min_tier if min_tier in ECO_SUPPORT_TIERS else ECO_SUPPORT_MIN_TIER_DEFAULT
+    return ECO_SUPPORT_TIERS.index(tier) <= ECO_SUPPORT_TIERS.index(floor)
+
+
+def _eco_support_from_regional(
+    taxid: str,
+    taxonomy: "Taxonomy",
+    regional_taxa: Optional[Dict[str, Dict[str, str]]],
+    min_tier: str = ECO_SUPPORT_MIN_TIER_DEFAULT,
+) -> bool:
+    """Boolean eco_support for *taxid*: does the regional_taxa table place this
+    taxon in the region at tier *min_tier* or more local?
+
+    Lookup is most-specific-first and the FIRST matching level decides:
+
+    1. the taxon itself (taxid, then scientific name -- a name match must pass
+       :func:`_regional_row_matches_taxon`, so a homonym's row is never used);
+    2. for species-rank taxa only, its descendants as one block (taxids and
+       names; see :func:`_eco_match_keys` for why) -- if any descendant row
+       matches, the block decides: True iff at least one matched descendant
+       row confirms;
+    3. its ancestors from the parent up to and including the genus. Ranks
+       above genus (family, order, class, ...) are never consulted, so a
+       ``Mammalia`` or ``Bovidae`` row cannot confer support on a species.
+       A lineage without a genus is matched on steps 1-2 only.
+
+    Because the first matching level decides, a specific row that does not
+    confirm (an ``implausible*`` species row, a broad-tier species row, a
+    ``genus_only_neutral`` row, an unrecognised category) is never overridden
+    by a supportive row for a coarser ancestor.
+
+    io.read_regional_taxa() keeps implausible rows in the table because
+    RelicLCAClassifier._regional_prior() uses their low weights; this
+    function is where they are excluded from the boolean flag. ``pal_support``
+    and ``fos_support`` use their own uncapped matching and are unaffected."""
     if not regional_taxa:
         return False
-    for k in anc_and_self & set(regional_taxa.keys()):
-        category = (regional_taxa[k].get("plausibility_category") or regional_taxa[k].get("category") or "")
-        cat_l = category.strip().lower()
-        # genus_only_neutral rows are synthesised from one species' record and
-        # carry no evidence about congeners, so they never confirm presence.
-        if not cat_l.startswith("implausible") and not cat_l.startswith("genus_only"):
-            return True
+    taxid = str(taxid)
+
+    def _first_row(t: str) -> Optional[Dict[str, str]]:
+        return _regional_lookup(regional_taxa, t, taxonomy)
+
+    row = _first_row(taxid)
+    if row is not None:
+        return _regional_row_confirms(row, min_tier)
+
+    if taxonomy.rank(taxid) == "species":
+        matched = False
+        for d in taxonomy.descendants(taxid):
+            if str(d) == taxid:
+                continue
+            drow = _first_row(str(d))
+            if drow is None:
+                continue
+            matched = True
+            if _regional_row_confirms(drow, min_tier):
+                return True
+        if matched:
+            return False
+
+    ancs = taxonomy.ancestors(taxid, include_self=False)  # root -> parent order
+    genus_idx = next((i for i in range(len(ancs) - 1, -1, -1) if taxonomy.rank(ancs[i]) == "genus"), None)
+    if genus_idx is None:
+        return False
+    for a in reversed(ancs[genus_idx:]):  # parent first, then coarser, down to the genus
+        arow = _first_row(str(a))
+        if arow is not None:
+            return _regional_row_confirms(arow, min_tier)
     return False
+
+
+PLAUS_REVIEW_VALUES: Tuple[str, ...] = (
+    "domesticate_neutral", "gbif_palaeo_conflict", "few_observations", "pollen_capped",
+    "age_dependent", "captive_prone_neutral", "implausible",
+)
+
+
+def plausibility_review_flag(row: Optional[Dict[str, str]]) -> str:
+    """Review flag (one of :data:`PLAUS_REVIEW_VALUES` or "") for a regional_taxa row.
+
+    Pure annotation: says which plausible-but-ambiguous treatment the table applied, so a
+    researcher can review it. ``age_dependent`` is not derived here (it needs the sample
+    age and the researcher's declarations; the review-sheet writer adds it)."""
+    if not row:
+        return ""
+    cat = str(row.get("plausibility_category") or row.get("category") or "").strip().lower()
+    src = str(row.get("plausibility_source") or "").strip().lower()
+    if cat.startswith("implausible"):
+        return "implausible"
+    if cat == "neutral_captive_prone":
+        return "captive_prone_neutral"
+    if cat == "neutral_never_implausible" or cat.startswith("neutral_capped_"):
+        return "domesticate_neutral"
+    if cat == "neutral_gbif_palaeo_conflict" or src == "gbif+palaeo_conflict":
+        return "gbif_palaeo_conflict"
+    if cat == "neutral_gbif_few_observations":
+        return "few_observations"
+    if (cat.startswith("fossil_")
+            and str(row.get("evidence_basis") or "").strip().lower() == "pollen"):
+        return "pollen_capped"
+    return ""
+
+
+def _regional_deciding_row(
+    taxid: str, taxonomy: "Taxonomy", regional_taxa: Optional[Dict[str, Dict[str, str]]],
+) -> Optional[Dict[str, str]]:
+    """The regional_taxa row that decides eco_support for *taxid* (same most-specific-first
+    order as :func:`_eco_support_from_regional`: the taxon, then -- species rank -- its
+    descendants as a block (a confirming row preferred), then ancestors up to the genus)."""
+    if not regional_taxa:
+        return None
+    taxid = str(taxid)
+    row = _regional_lookup(regional_taxa, taxid, taxonomy)
+    if row is not None:
+        return row
+    if taxonomy.rank(taxid) == "species":
+        first = None
+        for d in taxonomy.descendants(taxid):
+            if str(d) == taxid:
+                continue
+            drow = _regional_lookup(regional_taxa, str(d), taxonomy)
+            if drow is None:
+                continue
+            if _regional_row_confirms(drow):
+                return drow
+            first = first or drow
+        if first is not None:
+            return first
+    ancs = taxonomy.ancestors(taxid, include_self=False)
+    genus_idx = next((i for i in range(len(ancs) - 1, -1, -1) if taxonomy.rank(ancs[i]) == "genus"), None)
+    if genus_idx is None:
+        return None
+    for a in reversed(ancs[genus_idx:]):
+        arow = _regional_lookup(regional_taxa, str(a), taxonomy)
+        if arow is not None:
+            return arow
+    return None
 
 
 @dataclass
@@ -775,6 +1060,14 @@ class TaxonSummary:
     # eco_support is False purely from lack of data coverage.
     eco_implausibility_weight: float = 1.0
     eco_implausibility_flag: bool = False
+    # plausibility_category / plausibility_review: ANNOTATION ONLY (no weight, tier or
+    # eco_support depends on them). plausibility_category is the raw category of the
+    # regional_taxa row that decides this taxon's eco_support (blank when none);
+    # plausibility_review is one of PLAUS_REVIEW_VALUES (blank = nothing to review) and is
+    # mirrored as a ``plaus_review:<value>`` token in ``flags``. See
+    # :func:`plausibility_review_flag` and the plausibility_review.tsv sheet.
+    plausibility_category: str = ""
+    plausibility_review: str = ""
 
 
 def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -2396,7 +2689,10 @@ class RelicLCAClassifier:
         taxon's OWN taxid/name always match regardless of its own rank
         (self-match is never over-generalization); only ancestors coarser
         than genus are excluded. regional_taxa may be keyed by either raw
-        taxid or scientific name (both are checked).
+        taxid or scientific name (both are checked; a name match is only used
+        when the row can describe this taxon -- same taxid, or a consistent
+        kingdom/phylum -- so a homonym such as the plant genus Morus never
+        weights a gannet hit, see :func:`_regional_row_matches_taxon`).
 
         Match order is most-specific-first (self, then successively coarser
         ancestors down to genus; taxid before name at each level) rather than
@@ -2427,26 +2723,40 @@ class RelicLCAClassifier:
         else:
             capped = [h.taxid]
         for taxid in reversed(capped):  # self first, then coarser ancestors down to genus
-            for k in (taxid, self.taxonomy.name(taxid)):
-                if k in self.regional_taxa:
-                    row = self.regional_taxa[k]
-                    raw = next(
-                        (str(v).strip() for v in (row.get("weight"), row.get("prior"), row.get("regional_weight"))
-                         if v is not None and str(v).strip()),
-                        "",
-                    )
-                    try:
-                        weight = float(raw)
-                    except (TypeError, ValueError):
-                        return 1.0
-                    if not math.isfinite(weight):
-                        return 1.0
-                    weight = max(0.05, weight)
-                    category = str(row.get("plausibility_category") or row.get("category") or "")
-                    if category.strip().lower().startswith("implausible"):
-                        weight = min(weight, 1.0)
-                    return weight
+            row = self._regional_row_for(taxid)
+            if row is None:
+                continue
+            raw = next(
+                (str(v).strip() for v in (row.get("weight"), row.get("prior"), row.get("regional_weight"))
+                 if v is not None and str(v).strip()),
+                "",
+            )
+            try:
+                weight = float(raw)
+            except (TypeError, ValueError):
+                return 1.0
+            if not math.isfinite(weight):
+                return 1.0
+            weight = max(0.05, weight)
+            category = str(row.get("plausibility_category") or row.get("category") or "")
+            if category.strip().lower().startswith("implausible"):
+                weight = min(weight, 1.0)
+            return weight
         return 1.0
+
+    def _regional_row_for(self, taxid: str) -> Optional[Dict[str, str]]:
+        """regional_taxa row of one lineage taxon (taxid first, then a homonym-safe name
+        match, see :func:`_regional_lookup`); memoised per taxid for the current table."""
+        holder = self.__dict__.get("_regional_row_cache")
+        if holder is None or holder[0] is not self.regional_taxa or holder[2] != len(self.regional_taxa):
+            holder = (self.regional_taxa, {}, len(self.regional_taxa))
+            self.__dict__["_regional_row_cache"] = holder
+        cache = holder[1]
+        if taxid in cache:
+            return cache[taxid]
+        row = _regional_lookup(self.regional_taxa, taxid, self.taxonomy)
+        cache[taxid] = row
+        return row
 
     def _database_prior(self, h: Hit) -> float:
         if not self.reference_metadata:
@@ -5600,6 +5910,12 @@ def summarize_assignments(
     sample_depths = sample_depths or {}
     fossil_taxa_by_sample = fossil_taxa_by_sample or {}
     fos_evidence_by_sample = fos_evidence_by_sample or {}
+    # eco_support_min_tier: coarsest regional_taxa tier (native < nearby <
+    # broad) that confers eco_support; default "nearby". See
+    # _eco_support_from_regional().
+    _eco_min_tier = _normalise_eco_min_tier(
+        (config.get("summary") or {}).get("eco_support_min_tier")
+    )
     # Tally total reads per sample (all assignments, assigned + unassigned) for normalization.
     _total_reads_per_sample: Dict[str, int] = {}
     _assigned_wt_per_sample: Dict[str, float] = {}
@@ -5777,13 +6093,12 @@ def summarize_assignments(
         # exist first) -- see that pass's comment for the ancestor-NAME
         # handling this shares (matching must include ancestor NAMES, not
         # just ancestor taxids and the row's own name, so a genus-only
-        # plausibility entry can rescue a species-level descendant).
+        # plausibility entry can rescue a species-level descendant). Matching
+        # is most-specific-first and capped at genus; see
+        # _eco_support_from_regional().
         _eco_support_early = False
         if regional_taxa:
-            _anc_ids_early = taxonomy.ancestors(taxid, include_self=True)
-            _anc_and_self_early = set(_anc_ids_early) | {taxonomy.name(a) for a in _anc_ids_early} | {taxonomy.name(taxid)}
-            _eco_match_early = _eco_match_keys(taxid, taxonomy, _anc_and_self_early)
-            _eco_support_early = _eco_support_from_regional(_eco_match_early, regional_taxa)
+            _eco_support_early = _eco_support_from_regional(taxid, taxonomy, regional_taxa, _eco_min_tier)
             from .organelle_locus import eco_implausibility_weight as _eco_impl, ECO_SUPPORT_CHECKED_KINGDOMS
             _eco_checked = _taxon_kingdom(taxid, taxonomy) in ECO_SUPPORT_CHECKED_KINGDOMS
             if _eco_checked and coverage_density:
@@ -6918,7 +7233,20 @@ def summarize_assignments(
         # set() to Excel") and silently wrote the literal string "set()" into
         # taxon_summary.tsv's pal_support column for any run without a palynology
         # table (i.e. nearly every real run to date).
-        row.eco_support = _eco_support_from_regional(_eco_match_keys(row.taxid, taxonomy, anc_and_self), regional_taxa)
+        # eco_support itself does not use anc_and_self: it is looked up
+        # most-specific-first and capped at genus, so a Mammalia/Bovidae row
+        # cannot confer it (see _eco_support_from_regional()).
+        row.eco_support = _eco_support_from_regional(row.taxid, taxonomy, regional_taxa, _eco_min_tier)
+        # Annotation only (nothing below reads these two fields).
+        if regional_taxa:
+            _deciding = _regional_deciding_row(row.taxid, taxonomy, regional_taxa)
+            if _deciding is not None:
+                row.plausibility_category = str(
+                    _deciding.get("plausibility_category") or _deciding.get("category") or "")
+                row.plausibility_review = plausibility_review_flag(_deciding)
+                if row.plausibility_review:
+                    row.flags = (row.flags + ";" if row.flags else "") + \
+                        f"plaus_review:{row.plausibility_review}"
         row.pal_support = bool(palynology_taxa and (anc_and_self & palynology_taxa))
         # Per-sample (site/age-resolved) fossil support takes priority over the batch-wide set
         _sample_fos = fossil_taxa_by_sample.get(row.sample_id) if fossil_taxa_by_sample else None

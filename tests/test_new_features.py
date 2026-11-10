@@ -277,12 +277,17 @@ class TestAuthenticityTier:
         assert "9903" in result
 
     def test_ancestor_eco_match(self):
-        # regional_taxa has Bovidae (9895), Bison bison (9904) is a descendant — should match
+        # Ancestor matching is capped at genus: a Bison (9903) row confers
+        # eco_support on Bison bison (9904), a Bovidae (9895) row does not.
         a = _assignment("9904", damage=0.0)
-        summaries = summarize_assignments(TAX, [a], regional_taxa={"9895": {}},
+        summaries = summarize_assignments(TAX, [a], regional_taxa={"9903": {}},
                                           config={"summary": {"min_direct_reads_for_output": 1}})
         row = next(s for s in summaries if s.taxid == "9904")
         assert row.eco_support is True
+        summaries = summarize_assignments(TAX, [a], regional_taxa={"9895": {}},
+                                          config={"summary": {"min_direct_reads_for_output": 1}})
+        row = next(s for s in summaries if s.taxid == "9904")
+        assert row.eco_support is False
 
 
 # ---------------------------------------------------------------------------
@@ -864,10 +869,16 @@ class TestPlausibilityModule:
         assert region == "europe"
 
     def test_generate_plausibility_no_flyguide_writes_empty(self, tmp_path):
+        """No FlyGuide dir AND the bundled offline palaeo DB explicitly disabled
+        -- exercises the true empty-result / graceful-degradation path. With
+        include_builtin_db left at its True default, a missing FlyGuide dir now
+        falls back to Fillet's real packaged palaeo DB (see PlausibilityConfig's
+        include_builtin_db docstring) and returns real records, not an empty dict."""
         from fillet.plausibility import generate_plausibility, PlausibilityConfig
         cfg = PlausibilityConfig(
             bbox=(-130.0, 48.0, -120.0, 55.0),
             flyguide_dir=str(tmp_path / "nonexistent"),
+            include_builtin_db=False,
         )
         out = tmp_path / "plaus.tsv"
         result = generate_plausibility(cfg, out)

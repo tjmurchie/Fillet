@@ -1,0 +1,63 @@
+# Captive- or cultivation-prone taxa: clades whose MODERN observation records (the GBIF layer)
+# mostly come from zoos, aviaries, parks, botanic gardens, arboreta and gardens rather than
+# wild populations, so a GBIF count alone is poor evidence that they lived at a site.
+#
+# Used by fillet.palaeo_geo / fillet.plausibility when the list is enabled (the default).
+# Replace with your own file via --captive-prone FILE, or switch it off with
+# --no-captive-prone. Taxa you declare with --plausible-taxa /
+# --plausible-taxon bypass the list.
+#
+# Effect (neutral, never a penalty): a listed taxon (the entry itself or any descendant; NOT an
+# ancestor, so listing Wollemia never touches Araucariaceae) whose support would come from
+# modern GBIF observations, or from pollen alone, gets category neutral_captive_prone, weight
+# 1.0, eco_support 0. A real fossil or archaeological record is NOT capped (it is evidence of
+# a real past population, unlike a domesticate's coarse-binned, often misdated bone record), nor
+# is an implausible_fossil_range verdict or a conflict-neutral row changed.
+#
+# Scope rule used for this bundled list: genus level only for clades with no wild population in
+# any of the validated v1 regions (W Europe, Yukon, Ontario, Patagonia, New Zealand, E Africa,
+# SE Asia/N Vietnam, Australia, Arctic Canada marine); species level where the genus also
+# contains wild native species there (so a wild Magellanic penguin, Australian cockatoo or
+# Vietnamese Hydrangea keeps its GBIF support). The list is deliberately short and incomplete.
+#
+# Columns (tab-separated): taxon, rank, reason, note
+# rank is informational (genus | species | family); matching is by scientific name.
+taxon	rank	reason	note
+Spheniscus humboldti	species	zoo	Humboldt penguin; wild range Peru/N-central Chile only. Genus not listed: S. magellanicus is wild in Patagonia, S. demersus in S Africa
+Spheniscus demersus	species	zoo	African penguin; wild range southern Africa only
+Aptenodytes forsteri	species	zoo	emperor penguin; Antarctic. Genus not listed: A. patagonicus breeds in Tierra del Fuego
+Pygoscelis adeliae	species	zoo	Adelie penguin; Antarctic
+Pygoscelis antarcticus	species	zoo	chinstrap penguin; Antarctic/sub-Antarctic
+Eudyptes chrysolophus	species	zoo	macaroni penguin; sub-Antarctic. Genus not listed (E. chrysocome wild in Patagonia, E. pachyrhynchus/sclateri wild in New Zealand); captive-origin E. chrysocome records elsewhere therefore remain GBIF-supported (add the species to your own copy of this list if your region has no wild rockhoppers)
+Ara	genus	zoo	macaws (Neotropical); aviary and escaped birds dominate observation records outside the Neotropics
+Cacatua alba	species	zoo	white cockatoo; Moluccas only, captive/escaped elsewhere. Genus not listed: wild Cacatua in Australia and Wallacea
+Cacatua moluccensis	species	zoo	salmon-crested cockatoo; Moluccas only
+Phoenicopterus ruber	species	zoo	American flamingo; wild only Caribbean/Yucatan/Galapagos, so observations in Europe are collection escapes. NOT listed: P. roseus (wild in S Europe and Africa), P. chilensis (wild in Patagonia), Phoenicoparrus/Phoeniconaias minor (wild in E Africa), genus Phoenicopterus
+Pavo cristatus	species	zoo	Indian peafowl; wild only on the Indian subcontinent, feral in parks and estates. Genus not listed: P. muticus is wild in SE Asia
+Ailuropoda melanoleuca	species	zoo	giant panda; wild range central China only
+Ailurus fulgens	species	zoo	red panda; wild Himalaya/SW China only
+Lemur catta	species	zoo	ring-tailed lemur; wild Madagascar only
+Wollemia	genus	botanic garden	Wollemi pine; monotypic, a few wild trees in NSW, observations are overwhelmingly cultivated trees
+Ginkgo	genus	ornamental	monotypic; planted street/park tree worldwide
+Metasequoia	genus	ornamental	monotypic dawn redwood; planted worldwide
+Sequoiadendron	genus	ornamental	monotypic giant sequoia; planted worldwide outside the Sierra Nevada
+Sequoia sempervirens	species	forestry	coast redwood; planted outside coastal California/Oregon
+Cryptomeria	genus	forestry	monotypic Japanese cedar; planted widely
+Cedrus deodara	species	ornamental	deodar cedar; planted worldwide outside the western Himalaya. Genus not listed (wild Cedrus in the Mediterranean region)
+Trachycarpus fortunei	species	ornamental	windmill palm; widely planted. Genus not listed (other wild Trachycarpus species)
+Buddleja davidii	species	ornamental	butterfly bush; garden escape in Europe/NZ/N America. Genus not listed: wild Buddleja in Patagonia, E Africa, Australia, SE Asia
+Hydrangea macrophylla	species	ornamental	garden hydrangea; wild only Japan. Genus not listed: wild Hydrangea in SE Asia and N America
+Hydrangea paniculata	species	ornamental	panicle hydrangea; planted outside E Asia
+Pyracantha angustifolia	species	ornamental	firethorn; planted outside SW China. Genus not listed: P. coccinea is wild in S Europe
+Pyracantha crenulata	species	ornamental	Nepalese firethorn; planted
+Pyracantha rogersiana	species	ornamental	planted
+Cotoneaster horizontalis	species	ornamental	rockspray; garden escape. Genus not listed: Cotoneaster integerrimus/cambricus wild in W Europe, wild species in Vietnam
+Cotoneaster simonsii	species	ornamental	garden escape
+Cotoneaster salicifolius	species	ornamental	garden escape
+Cotoneaster bullatus	species	ornamental	garden escape
+Cotoneaster franchetii	species	ornamental	garden escape
+Cotoneaster dammeri	species	ornamental	garden escape
+Cotoneaster microphyllus	species	ornamental	garden escape
+Cotoneaster lacteus	species	ornamental	garden escape
+Cotoneaster frigidus	species	ornamental	garden escape
+Ligustrum ovalifolium	species	ornamental	garden privet; planted hedge, naturalised outside Japan

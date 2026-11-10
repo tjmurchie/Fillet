@@ -6314,15 +6314,27 @@ class TestEcoSupportFromRegional:
     computation sites use. Confirms real production behavior on the exact
     row shape a curated plausibility.tsv produces (2026-07-30 fix)."""
 
+    @staticmethod
+    def _tax():
+        from fillet.taxonomy import Taxon, Taxonomy
+        return Taxonomy({
+            "1": Taxon("1", "1", "no rank", "root"),
+            "2": Taxon("2", "1", "genus", "Bison"),
+            "9": Taxon("9", "2", "species", "Bison bison"),
+            "10": Taxon("10", "2", "species", "Bison priscus"),
+            "20": Taxon("20", "1", "genus", "Macropus"),
+            "21": Taxon("21", "20", "species", "Macropus fuliginosus"),
+        })
+
     def test_no_regional_taxa_is_false(self):
         from fillet.relic_lca import _eco_support_from_regional
-        assert _eco_support_from_regional({"9", "Bison bison"}, {}) is False
-        assert _eco_support_from_regional({"9", "Bison bison"}, None) is False
+        assert _eco_support_from_regional("9", self._tax(), {}) is False
+        assert _eco_support_from_regional("9", self._tax(), None) is False
 
     def test_genuine_presence_row_is_true(self):
         from fillet.relic_lca import _eco_support_from_regional
         regional = {"Bison priscus": {"plausibility_category": "extant_in_region"}}
-        assert _eco_support_from_regional({"Bison priscus"}, regional) is True
+        assert _eco_support_from_regional("10", self._tax(), regional) is True
 
     def test_implausible_category_row_is_false(self):
         """The exact real-world case: Macropus fuliginosus/Eucalyptus
@@ -6332,16 +6344,16 @@ class TestEcoSupportFromRegional:
         NOT set eco_support=True just because the name is a dict key."""
         from fillet.relic_lca import _eco_support_from_regional
         regional = {"Macropus fuliginosus": {"plausibility_category": "implausible_decoy_congener"}}
-        assert _eco_support_from_regional({"Macropus fuliginosus"}, regional) is False
+        assert _eco_support_from_regional("21", self._tax(), regional) is False
 
     def test_no_category_column_defaults_to_presence(self):
         """A minimal regional_taxa row with no plausibility_category column
         at all (e.g. a hand-built test fixture or a simpler user-supplied
-        table) must default to confirming presence -- only an EXPLICIT
-        "implausible" category should ever suppress it."""
+        table) is a legacy presence row: it confirms when its weight is
+        >= 1.0 (or absent)."""
         from fillet.relic_lca import _eco_support_from_regional
         regional = {"9": {"weight": "1.5"}}
-        assert _eco_support_from_regional({"9"}, regional) is True
+        assert _eco_support_from_regional("9", self._tax(), regional) is True
 
 
 def _make_species_with_subspecies_taxonomy():
@@ -6380,12 +6392,10 @@ class TestEcoMatchKeys:
         """The exact real production case: a plausibility.tsv listing ONLY
         the subspecies must now confirm eco_support for the species-rank
         call sitting one level above it."""
-        from fillet.relic_lca import _eco_match_keys, _eco_support_from_regional
+        from fillet.relic_lca import _eco_support_from_regional
         tax = _make_species_with_subspecies_taxonomy()
         regional = {"Alnus alnobetula subsp. maximowiczii": {"plausibility_category": "extant_in_region"}}
-        base = {"4", "Alnus alnobetula"}
-        assert _eco_support_from_regional(base, regional) is False  # old behavior: wrongly False
-        assert _eco_support_from_regional(_eco_match_keys("4", tax, base), regional) is True  # fixed
+        assert _eco_support_from_regional("4", tax, regional) is True
 
     def test_non_species_rank_is_unchanged(self):
         """A genus-rank taxon must NOT walk its (potentially huge) descendant

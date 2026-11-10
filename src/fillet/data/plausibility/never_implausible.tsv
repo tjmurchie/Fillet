@@ -1,0 +1,76 @@
+# Taxa that never receive an "implausible_fossil_range" verdict from the palaeo layer.
+#
+# Used by fillet.palaeo_geo / fillet.plausibility when never-implausible exemptions are
+# enabled (the default). Replace with your own file via --never-implausible FILE, or turn
+# the exemptions off with --no-never-implausible.
+#
+# Matching (with an NCBI taxonomy loaded): a listed taxon exempts itself, all of its
+# descendants, and every ancestor down to genus that would otherwise pass a verdict on
+# to it through the regional prior's genus/species fallback (e.g. listing the dog
+# Canis lupus familiaris also prevents a verdict on Canis lupus and on genus Canis).
+#
+# Why these taxa: human DNA is a contaminant handled elsewhere; domesticates and human
+# commensals are routinely introduced far outside their native fossil range, and their
+# reads in a sample usually reflect people, not palaeo-ecology. Add a run's own
+# laboratory/reagent contaminant taxa here (or in a user copy) as needed.
+#
+# Columns (tab-separated): name, reason, class, notes
+#
+# class (editable; blank = derived from reason: domesticate -> domesticate, crop -> crop,
+# commensal -> introduced, human -> wild_or_human, anything else -> wild_or_human):
+#   domesticate / crop / introduced : fossil- and pollen-derived support rows (fossil_native,
+#       fossil_nearby, fossil_broad) are ALSO capped to neutral (weight 1.0, no eco_support,
+#       category neutral_capped_<fossil category>) -- coarse fossil age bins and misdated
+#       records of such taxa are not trusted. Declare a taxon with --plausible-taxa /
+#       --plausible-taxon to lift the cap and give it full support.
+#   wild_or_human : only the never-implausible verdict exemption and the GBIF-only neutral
+#       rule apply; fossil / archaeological support rows stand (wild Pleistocene Equus
+#       ferus, Homo sapiens).
+name	reason	class	notes
+Homo sapiens	human	wild_or_human	human contamination
+Bos taurus	domesticate	domesticate	cattle
+Bos indicus	domesticate	domesticate	zebu
+Bubalus bubalis	domesticate	domesticate	water buffalo
+Ovis aries	domesticate	domesticate	sheep
+Capra hircus	domesticate	domesticate	goat
+Sus scrofa	domesticate	domesticate	pig and wild boar
+Equus caballus	domesticate	wild_or_human	horse; class wild_or_human so Pleistocene caballine fossil rows stand (set class to domesticate to cap them)
+Equus asinus	domesticate	domesticate	donkey
+Camelus dromedarius	domesticate	domesticate	dromedary
+Camelus bactrianus	domesticate	domesticate	Bactrian camel
+Lama glama	domesticate	domesticate	llama
+Vicugna pacos	domesticate	domesticate	alpaca
+Canis lupus familiaris	domesticate	domesticate	dog
+Canis familiaris	domesticate	domesticate	dog (alternative name)
+Felis catus	domesticate	domesticate	cat
+Cavia porcellus	domesticate	domesticate	guinea pig
+Oryctolagus cuniculus	domesticate	domesticate	rabbit
+Gallus gallus	domesticate	domesticate	chicken
+Meleagris gallopavo	domesticate	domesticate	turkey
+Anas platyrhynchos	domesticate	domesticate	domestic duck / mallard
+Anser anser	domesticate	domesticate	domestic goose / greylag
+Columba livia	domesticate	domesticate	pigeon
+Mus musculus	commensal	introduced	house mouse
+Rattus rattus	commensal	introduced	black rat
+Rattus norvegicus	commensal	introduced	brown rat
+Rattus exulans	commensal	introduced	Pacific rat, spread with human voyaging
+Zea mays	crop	crop	maize; also a frequent reagent and food contaminant
+Triticum aestivum	crop	crop	bread wheat
+Oryza sativa	crop	crop	rice
+Hordeum vulgare	crop	crop	barley
+Avena sativa	crop	crop	oat
+Secale cereale	crop	crop	rye
+Sorghum bicolor	crop	crop	sorghum
+Glycine max	crop	crop	soybean
+Phaseolus vulgaris	crop	crop	common bean
+Solanum tuberosum	crop	crop	potato
+Solanum lycopersicum	crop	crop	tomato
+Brassica napus	crop	crop	rapeseed
+Brassica oleracea	crop	crop	cabbage and relatives
+Helianthus annuus	crop	crop	sunflower
+Gossypium hirsutum	crop	crop	cotton
+Saccharum officinarum	crop	crop	sugarcane
+Medicago sativa	crop	crop	alfalfa
+Vitis vinifera	crop	crop	grape
+Malus domestica	crop	crop	apple
+Equus ferus	domesticate	wild_or_human	wild horse and the caballine lineage; domestic horses are subspecies of E. ferus and Pleistocene American caballine horses group with it

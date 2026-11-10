@@ -165,6 +165,35 @@ class TestRunPalaeoQueryPartialFailure:
         ok = _run_palaeo_query(tmp_path, "global", "pleistocene", "animals", prefix, None)
         assert ok is True
 
+    def test_cache_dir_is_forwarded_only_when_given(self, tmp_path, monkeypatch):
+        import subprocess as subprocess_mod
+        from unittest.mock import MagicMock
+
+        calls = []
+        monkeypatch.setattr(subprocess_mod, "run",
+                            lambda cmd, **k: calls.append(cmd) or MagicMock(returncode=0, stderr=""))
+        prefix = tmp_path / "p"
+        assert _run_palaeo_query(tmp_path, "europe", "holocene", "plants", prefix, None)
+        assert "--cache-dir" not in calls[-1]
+        assert _run_palaeo_query(tmp_path, "europe", "holocene", "plants", prefix, str(tmp_path / "c"))
+        assert calls[-1][-2:] == ["--cache-dir", str(tmp_path / "c")]
+
+    def test_old_wrapper_without_cache_dir_is_called_again_without_it(self, tmp_path, monkeypatch):
+        import subprocess as subprocess_mod
+        from unittest.mock import MagicMock
+
+        calls = []
+
+        def fake_run(cmd, **k):
+            calls.append(cmd)
+            if "--cache-dir" in cmd:
+                return MagicMock(returncode=2, stderr="error: unrecognized arguments: --cache-dir c")
+            return MagicMock(returncode=0, stderr="")
+
+        monkeypatch.setattr(subprocess_mod, "run", fake_run)
+        assert _run_palaeo_query(tmp_path, "europe", "holocene", "plants", tmp_path / "p", "c") is True
+        assert len(calls) == 2 and "--cache-dir" not in calls[1]
+
 
 def _fake_fg_dir(tmp_path):
     """Minimal FlyGuide stand-in -- _find_flyguide_dir only checks for this file."""
@@ -290,7 +319,7 @@ class TestGeneratePlausibilityTiers:
         tier1_bbox = expand_bbox(cfg.bbox, 1.0)
         rows_written = {}
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             species = ["Ursus americanus"] if bbox == tier1_bbox else []
             _write_fake_gbif_csv(out_csv, species)
             return True
@@ -312,7 +341,7 @@ class TestGeneratePlausibilityTiers:
         tier2_bbox = expand_bbox(cfg.bbox, cfg.tier2_scale_multiplier)
         tier1_bbox = expand_bbox(cfg.bbox, 1.0)
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             species = ["Puma concolor"] if (bbox == tier2_bbox and bbox != tier1_bbox) else []
             _write_fake_gbif_csv(out_csv, species)
             return True
@@ -335,7 +364,7 @@ class TestGeneratePlausibilityTiers:
         tier1_bbox = expand_bbox(cfg.bbox, 1.0)
         tier2_bbox = expand_bbox(cfg.bbox, cfg.tier2_scale_multiplier)
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             species = (
                 ["Vulpes lagopus"]
                 if bbox == tier3_bbox and bbox not in (tier1_bbox, tier2_bbox)
@@ -361,7 +390,7 @@ class TestGeneratePlausibilityTiers:
             include_palaeo=False,
         )
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             # Present at every tier (as a real widespread species would be).
             _write_fake_gbif_csv(out_csv, ["Canis latrans"])
             return True
@@ -383,7 +412,7 @@ class TestGeneratePlausibilityTiers:
         tier1_bbox = expand_bbox(cfg.bbox, 1.0)
         tier2_bbox = expand_bbox(cfg.bbox, cfg.tier2_scale_multiplier)
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             species = ["Lynx rufus"] if (bbox == tier2_bbox and bbox != tier1_bbox) else []
             _write_fake_gbif_csv(out_csv, species)
             return True
@@ -408,7 +437,7 @@ class TestGeneratePlausibilityTiers:
         )
         call_count = {"n": 0}
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             call_count["n"] += 1
             _write_fake_gbif_csv(out_csv, [])
             return True
@@ -418,42 +447,52 @@ class TestGeneratePlausibilityTiers:
 
         assert call_count["n"] == 1 + len(_ECO_DENSITY_BREAKDOWN_GROUPS)
 
-    def test_palaeo_tier_broadens_region_and_applies_graduated_weight(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("site", [
+        (64.06, -139.43),  # Yukon (north_america)
+        (-45.0, 169.0),  # New Zealand: unknown to FlyGuide's named regions
+        (20.9, 107.1),  # northern Vietnam (southeast_asia)
+        (71.5, -70.0),  # Baffin Bay (greenland)
+    ])
+    def test_palaeo_layer_is_distance_based_for_every_region(self, tmp_path, monkeypatch, site):
+        """The palaeo layer never issues a named-region query (whose unknown region
+        names used to fail silently, leaving the native tier empty): a bundled record
+        500 km from ANY site on the same landmass is nearby support."""
+        from fillet.palaeo_db import PalaeoRecord, write_builtin_palaeo_db
+        from fillet.palaeo_geo import landmass_of
+
+        lat, lon = site
+        rec_lat = lat + (500.0 / 111.2) * (1 if lat < 60 else -1)
+        assert landmass_of(rec_lat, lon) == landmass_of(lat, lon)
+        db = tmp_path / "db.sqlite"
+        write_builtin_palaeo_db([PalaeoRecord(
+            taxon_name="Mammuthus primigenius", record_type="occurrence_point", source="PBDB",
+            source_license="x", source_citation="x", lat=rec_lat, lon=lon, age_min_ybp=20000.0)], db)
         cfg = PlausibilityConfig(
-            bbox=(-141.0, 60.0, -123.0, 69.0),  # resolves to "north_america" per existing test
-            age_years=20_000,  # Pleistocene, triggers palaeo queries
-            taxa_groups=["mammals"],
-            flyguide_dir=str(_fake_fg_dir(tmp_path)),
-            include_gbif=False,
+            bbox=point_to_bbox(lat, lon, 200.0), age_years=20_000, taxa_groups=["mammals"],
+            flyguide_dir=str(_fake_fg_dir(tmp_path)), include_gbif=False, builtin_db_path=str(db),
         )
-        regions_queried = []
 
-        def fake_palaeo(fg_dir, region, period, organisms, out_prefix, cache_dir):
-            regions_queried.append(region)
-            merged = f"{out_prefix}_merged.csv"
-            species = ["Mammuthus primigenius"] if region == "holarctic" else []
-            _write_fake_gbif_csv(merged, species)
-            return True
+        def no_named_region_queries(*a, **k):
+            raise AssertionError("named-region palaeo query issued")
 
-        monkeypatch.setattr("fillet.plausibility._run_palaeo_query", fake_palaeo)
+        monkeypatch.setattr("fillet.plausibility._run_palaeo_query", no_named_region_queries)
         weights = generate_plausibility(cfg, tmp_path / "plaus.tsv")
-
-        # Tier 1 = "north_america", Tier 2 = _broaden_region("north_america") = "holarctic".
-        assert "north_america" in regions_queried
-        assert "holarctic" in regions_queried
         assert weights["Mammuthus primigenius"] == cfg.tier2_weight
-        content = (tmp_path / "plaus.tsv").read_text()
-        assert "_nearby" in content
+        assert "fossil_nearby" in (tmp_path / "plaus.tsv").read_text()
 
     def test_no_taxa_found_anywhere_returns_empty(self, tmp_path, monkeypatch):
+        """The bundled palaeo DB is gated on include_palaeo and a palaeo-aged
+        sample just like the live queries; this case disables it explicitly as
+        well so "nothing found anywhere" does not depend on that gating."""
         cfg = PlausibilityConfig(
             bbox=(-130.0, 48.0, -120.0, 55.0),
             taxa_groups=["animals"],
             flyguide_dir=str(_fake_fg_dir(tmp_path)),
             include_palaeo=False,
+            include_builtin_db=False,
         )
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             _write_fake_gbif_csv(out_csv, [])
             return True
 
@@ -519,7 +558,7 @@ class TestCoverageDensityCompanionFile:
         )
         tier1_bbox = expand_bbox(cfg.bbox, 1.0)
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             if bbox == tier1_bbox and taxon == "mammals":
                 _write_fake_gbif_csv_with_counts(
                     out_csv, {"Ursus americanus": 500, "Puma concolor": 200},
@@ -559,7 +598,7 @@ class TestCoverageDensityCompanionFile:
         tier1_bbox = expand_bbox(cfg.bbox, 1.0)
         seen_taxa = []
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             seen_taxa.append(taxon)
             if taxon == "fish":
                 _write_fake_gbif_csv_with_counts(out_csv, {})  # genuinely thin group
@@ -593,7 +632,7 @@ class TestCoverageDensityCompanionFile:
         tier1_bbox = expand_bbox(cfg.bbox, 1.0)
         calls_at_tier1 = []
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             if bbox == tier1_bbox:
                 calls_at_tier1.append(taxon)
             _write_fake_gbif_csv_with_counts(out_csv, {})
@@ -616,7 +655,7 @@ class TestBuildSamplePlausibility:
 
         fg = _fake_fg_dir(tmp_path)
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             _write_fake_gbif_csv(out_csv, ["Bison priscus"])
             return True
 
@@ -637,7 +676,7 @@ class TestBuildSamplePlausibility:
         fg = _fake_fg_dir(tmp_path)
         call_count = {"n": 0}
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             call_count["n"] += 1
             _write_fake_gbif_csv(out_csv, ["Bison priscus"])
             return True
@@ -664,7 +703,7 @@ class TestBuildSamplePlausibility:
         fg = _fake_fg_dir(tmp_path)
         monkeypatch.setattr(
             "fillet.plausibility._run_gbif_query",
-            lambda fg_dir, taxon, bbox, out_csv, cache_dir: (
+            lambda fg_dir, taxon, bbox, out_csv, cache_dir, basis=None: (
                 _write_fake_gbif_csv(out_csv, []) or True
             ),
         )
@@ -684,7 +723,7 @@ class TestBuildSamplePlausibility:
         fg = _fake_fg_dir(tmp_path)
         monkeypatch.setattr(
             "fillet.plausibility._run_gbif_query",
-            lambda fg_dir, taxon, bbox, out_csv, cache_dir: (
+            lambda fg_dir, taxon, bbox, out_csv, cache_dir, basis=None: (
                 _write_fake_gbif_csv(out_csv, []) or True
             ),
         )
@@ -708,7 +747,7 @@ class TestBuildSamplePlausibility:
         fg = _fake_fg_dir(tmp_path)
         monkeypatch.setattr(
             "fillet.plausibility._run_gbif_query",
-            lambda fg_dir, taxon, bbox, out_csv, cache_dir: (
+            lambda fg_dir, taxon, bbox, out_csv, cache_dir, basis=None: (
                 _write_fake_gbif_csv(out_csv, []) or True
             ),
         )
@@ -730,7 +769,7 @@ class TestBuildSamplePlausibility:
         fg = _fake_fg_dir(tmp_path)
         monkeypatch.setattr(
             "fillet.plausibility._run_gbif_query",
-            lambda fg_dir, taxon, bbox, out_csv, cache_dir: (
+            lambda fg_dir, taxon, bbox, out_csv, cache_dir, basis=None: (
                 _write_fake_gbif_csv(out_csv, []) or True
             ),
         )
@@ -742,10 +781,9 @@ class TestBuildSamplePlausibility:
 
 
 class TestBuiltinDbFallback:
-    """Part 1/Phase C of the built-in-palaeo-database plan: the bundled offline
-    palaeo database is queried (a) automatically whenever FlyGuide/live network
-    queries can't run at all, and (b) as an always-on supplement to live results
-    that never overrides them -- never a replacement for the live-query pipeline.
+    """The bundled offline palaeo database is the palaeo layer's evidence pool: used
+    whether or not FlyGuide/live GBIF queries can run, and merged with the GBIF
+    rows by best supportive tier across sources (neither source shadows the other).
     """
 
     def _write_builtin_db(self, tmp_path, records):
@@ -791,9 +829,8 @@ class TestBuiltinDbFallback:
         assert weights == {}
 
     def test_live_result_is_not_overridden_by_builtin_db(self, tmp_path, monkeypatch):
-        """A taxon confirmed by a live GBIF query keeps that result even if the
-        built-in DB would place it at a weaker tier -- setdefault means live
-        queries, run first, always win."""
+        """A taxon confirmed natively by a live GBIF query keeps that tier when the
+        palaeo layer is off (and a far-away palaeo record never weakens it)."""
         from fillet.palaeo_db import PalaeoRecord
         db_path = self._write_builtin_db(tmp_path, [
             PalaeoRecord(
@@ -811,7 +848,7 @@ class TestBuiltinDbFallback:
         )
         tier1_bbox = expand_bbox(cfg.bbox, 1.0)
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             species = ["Ursus americanus"] if bbox == tier1_bbox else []
             _write_fake_gbif_csv(out_csv, species)
             return True
@@ -820,11 +857,11 @@ class TestBuiltinDbFallback:
         weights = generate_plausibility(cfg, tmp_path / "plaus.tsv")
         assert weights["Ursus americanus"] == cfg.plausible_weight  # native tier, from the live query
 
-    def test_bbox_extent_overlap_used_when_present(self, tmp_path):
-        """A record's presence-extent bbox is matched by OVERLAP, not just whether
-        its single representative point falls inside a tier -- a species whose
-        centroid sits well outside a small site bbox, but whose real range extent
-        overlaps it, must still be found."""
+    def test_bbox_extent_containing_site_is_capped_at_nearby(self, tmp_path):
+        """A record's presence extent is matched against the site itself, not just its
+        single representative centroid -- a species whose centroid sits far from the
+        site but whose range rectangle contains it is found. A coarse range rectangle
+        is never native-grade evidence, so containment gives nearby support."""
         from fillet.palaeo_db import PalaeoRecord
         db_path = self._write_builtin_db(tmp_path, [
             PalaeoRecord(
@@ -841,7 +878,7 @@ class TestBuiltinDbFallback:
             age_years=20_000,
         )
         weights = generate_plausibility(cfg, tmp_path / "plaus.tsv")
-        assert weights["Rangifer tarandus"] == cfg.plausible_weight
+        assert weights["Rangifer tarandus"] == cfg.tier2_weight
 
     def test_best_tier_wins_across_multiple_builtin_records_regardless_of_order(self, tmp_path):
         """Real bug found via adversarial review (2026-08-02): the built-in DB merges 6
@@ -1092,6 +1129,56 @@ class TestPlausibilityCliPointInput:
         assert (min_lon + max_lon) / 2.0 == pytest.approx(-139.43)
         assert (min_lat + max_lat) / 2.0 == pytest.approx(64.06)
 
+    def test_never_implausible_and_taxonomy_flags_threaded_into_config(self, tmp_path, monkeypatch):
+        from fillet.cli import build_parser, cmd_plausibility
+        captured = {}
+
+        def fake_generate_plausibility(cfg, output_path, verbose=False):
+            captured["cfg"] = cfg
+            return {}
+
+        monkeypatch.setattr("fillet.plausibility.generate_plausibility", fake_generate_plausibility)
+        parser = build_parser()
+        args = parser.parse_args([
+            "plausibility", "--point", "64.06,-139.43", "--out", str(tmp_path / "out.tsv"),
+        ])
+        cmd_plausibility(args)
+        cfg = captured["cfg"]
+        assert cfg.never_implausible is True and cfg.never_implausible_path is None
+        assert cfg.implausible_fossil_weight == 0.5
+        args = parser.parse_args([
+            "plausibility", "--point", "64.06,-139.43", "--out", str(tmp_path / "out.tsv"),
+            "--no-never-implausible", "--never-implausible", "mine.tsv",
+            "--nodes", "n.dmp", "--names", "m.dmp", "--implausible-weight", "0.4",
+        ])
+        cmd_plausibility(args)
+        cfg = captured["cfg"]
+        assert cfg.never_implausible is False and cfg.never_implausible_path == "mine.tsv"
+        assert (cfg.taxonomy_nodes, cfg.taxonomy_names) == ("n.dmp", "m.dmp")
+        assert cfg.implausible_fossil_weight == 0.4
+
+    def test_nodes_without_names_is_an_error(self, tmp_path, capsys):
+        from fillet.cli import build_parser, cmd_plausibility
+        args = build_parser().parse_args([
+            "plausibility", "--point", "64.06,-139.43", "--out", str(tmp_path / "out.tsv"),
+            "--nodes", "n.dmp",
+        ])
+        assert cmd_plausibility(args) == 1
+        assert "--names" in capsys.readouterr().err
+
+    def test_batch_parser_exposes_never_implausible_switch(self):
+        from fillet.cli import build_parser
+        parser = build_parser()
+        sub = next(a for a in parser._actions if isinstance(a, __import__("argparse")._SubParsersAction))
+        batch_parsers = [p for name, p in sub.choices.items()
+                         if any(a.dest == "per_sample_plausibility" for a in p._actions)]
+        assert batch_parsers
+        for p in batch_parsers:
+            dests = {a.dest: a for a in p._actions}
+            assert dests["never_implausible"].default is True
+            assert dests["never_implausible_path"].default is None
+            assert "Homo sapiens" in dests["never_implausible_path"].help
+
     def test_invalid_point_format_errors_cleanly(self, tmp_path, capsys):
         from fillet.cli import build_parser, cmd_plausibility
         parser = build_parser()
@@ -1164,3 +1251,408 @@ class TestNegativeValuedArgNormalization:
         ])
         assert rc == 0
         assert captured["point"] == "-41.5,-72.3"
+
+
+# ---------------------------------------------------------------------------
+# Point-level palaeo layer integration (fillet.palaeo_geo)
+# ---------------------------------------------------------------------------
+
+YUKON = (64.06, -139.43)
+
+
+def _tiny_index():
+    from fillet.palaeo_geo import NameIndex
+    from fillet.taxonomy import Taxon, Taxonomy
+
+    rows = [
+        ("1", "1", "no rank", "root"), ("10", "1", "kingdom", "Metazoa"),
+        ("11", "10", "phylum", "Chordata"), ("13", "11", "class", "Mammalia"),
+        ("40", "13", "family", "Camelidae"), ("41", "40", "genus", "Camelops"),
+        ("42", "41", "species", "Camelops hesternus"),
+        ("50", "13", "family", "Hominidae"), ("51", "50", "genus", "Homo"),
+        ("52", "51", "species", "Homo sapiens"),
+        ("60", "13", "family", "Cervidae"), ("61", "60", "genus", "Rangifer"),
+        ("62", "61", "species", "Rangifer tarandus"),
+        ("70", "13", "family", "Rhinocerotidae"), ("71", "70", "genus", "Coelodonta"),
+        ("72", "71", "species", "Coelodonta antiquitatis"),
+        ("80", "13", "family", "Bovidae"), ("81", "80", "genus", "Bos"),
+        ("82", "81", "species", "Bos gaurus"),
+    ]
+    return NameIndex(Taxonomy({t: Taxon(t, p, r, n) for t, p, r, n in rows}))
+
+
+def _palaeo_db(tmp_path, records, name="db.sqlite"):
+    """records: (taxon_name, lat, lon[, age_min])."""
+    from fillet.palaeo_db import PalaeoRecord, write_builtin_palaeo_db
+
+    db = tmp_path / name
+    write_builtin_palaeo_db([
+        PalaeoRecord(taxon_name=r[0], record_type="occurrence_point", source="PBDB",
+                     source_license="x", source_citation="x", lat=r[1], lon=r[2],
+                     age_min_ybp=r[3] if len(r) > 3 else 20000.0)
+        for r in records], db)
+    return db
+
+
+def _coverage_filler(name="Rangifer tarandus", n=30):
+    """n distinct-cell records within ~1,000 km of the Yukon site (americas)."""
+    return [(name, 60.25 + 0.5 * (i % 10), -150.25 + 2.0 * (i // 10)) for i in range(n)]
+
+
+def _far_east_us(name, n):
+    return [(name, 30.25 + 0.5 * (i % 12), -90.25 + 0.5 * (i // 12)) for i in range(n)]
+
+
+def _palaeo_cfg(tmp_path, db, **kw):
+    if "flyguide_dir" not in kw:
+        fg = tmp_path / "FlyGuide"
+        kw["flyguide_dir"] = str(fg if fg.exists() else _fake_fg_dir(tmp_path))
+    kw.setdefault("include_gbif", False)
+    return PlausibilityConfig(
+        bbox=point_to_bbox(YUKON[0], YUKON[1], 200.0), age_years=20_000,
+        taxa_groups=["mammals"], builtin_db_path=str(db), **kw,
+    )
+
+
+def _read_rows(path):
+    with open(path, newline="", encoding="utf-8") as fh:
+        return {r["name"]: r for r in csv.DictReader(fh, delimiter="\t")}
+
+
+class TestCrossSourceBestTier:
+    """The best supportive tier across GBIF and palaeo wins, whichever source has it
+    (previously a weaker GBIF tier shadowed a native palaeo record)."""
+
+    def _run(self, tmp_path, monkeypatch, gbif_tier, palaeo_km):
+        lat = YUKON[0] - palaeo_km / 111.2
+        db = _palaeo_db(tmp_path, [("Camelops hesternus", lat, YUKON[1])])
+        cfg = _palaeo_cfg(tmp_path, db, include_gbif=True)
+        tiers = [expand_bbox(cfg.bbox, s) for s in (1.5, 1.5 * 2.5, 1.5 * 7.0)]
+
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
+            hit = tiers.index(bbox) >= gbif_tier if bbox in tiers else False
+            _write_fake_gbif_csv_with_counts(out_csv, {"Camelops hesternus": 10} if hit else {})
+            return True
+
+        monkeypatch.setattr("fillet.plausibility._run_gbif_query", fake_gbif)
+        weights = generate_plausibility(cfg, tmp_path / "plaus.tsv")
+        return weights, _read_rows(tmp_path / "plaus.tsv")
+
+    def test_gbif_broad_and_palaeo_native_gives_native(self, tmp_path, monkeypatch):
+        weights, rows = self._run(tmp_path, monkeypatch, gbif_tier=2, palaeo_km=50)
+        assert weights["Camelops hesternus"] == 1.25
+        assert rows["Camelops hesternus"]["plausibility_category"] == "fossil_native"
+
+    def test_gbif_native_and_palaeo_broad_gives_native(self, tmp_path, monkeypatch):
+        weights, rows = self._run(tmp_path, monkeypatch, gbif_tier=0, palaeo_km=1800)
+        assert weights["Camelops hesternus"] == 1.25
+        assert rows["Camelops hesternus"]["plausibility_category"] == "extant_in_region"
+
+    def test_gbif_nearby_and_palaeo_native_gives_native(self, tmp_path, monkeypatch):
+        weights, _ = self._run(tmp_path, monkeypatch, gbif_tier=1, palaeo_km=50)
+        assert weights["Camelops hesternus"] == 1.25
+
+
+class TestAboveGenusAndCategories:
+    def test_above_genus_names_never_written(self, tmp_path, monkeypatch):
+        db = _palaeo_db(tmp_path, [("Mammalia", 64.0, -139.0), ("Bovidae", 64.0, -139.0),
+                                   ("Bos gaurus", 64.0, -139.0), ("Bos sp.", 64.1, -139.0)])
+        cfg = _palaeo_cfg(tmp_path, db, include_gbif=True)
+
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
+            with open(out_csv, "w", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["species", "genus", "kingdom", "phylum", "gbif_occurrence_count"])
+                w.writerow(["Aves", "", "Animalia", "Chordata", "5"])
+                w.writerow(["Rangifer tarandus", "Rangifer", "Animalia", "Chordata", "5"])
+            return True
+
+        monkeypatch.setattr("fillet.plausibility._run_gbif_query", fake_gbif)
+        generate_plausibility(cfg, tmp_path / "plaus.tsv")
+        names = set(_read_rows(tmp_path / "plaus.tsv"))
+        assert {"Mammalia", "Bovidae", "Aves"}.isdisjoint(names)
+        assert {"Bos gaurus", "Bos", "Rangifer tarandus"} <= names
+
+    def test_above_genus_dropped_by_rank_with_taxonomy(self, tmp_path):
+        db = _palaeo_db(tmp_path, [("Mammalia", 64.0, -139.0), ("Cervidae", 64.0, -139.0),
+                                   ("Rangifer tarandus", 64.0, -139.0)])
+        cfg = _palaeo_cfg(tmp_path, db, name_index=_tiny_index())
+        generate_plausibility(cfg, tmp_path / "plaus.tsv")
+        rows = _read_rows(tmp_path / "plaus.tsv")
+        assert set(rows) == {"Rangifer tarandus", "Rangifer"}
+        assert rows["Rangifer tarandus"]["taxid"] == "62"
+        assert rows["Rangifer"]["plausibility_category"] == "genus_only_neutral"
+
+    def test_bundled_rows_get_fossil_categories(self, tmp_path):
+        db = _palaeo_db(tmp_path, [("Rangifer tarandus", 64.0, -139.0)])
+        generate_plausibility(_palaeo_cfg(tmp_path, db), tmp_path / "plaus.tsv")
+        row = _read_rows(tmp_path / "plaus.tsv")["Rangifer tarandus"]
+        assert row["plausibility_category"].startswith("fossil_")
+        assert row["plausibility_source"] == "palaeo_geo"
+        assert row["eco_support"] == "1"
+
+    def test_companion_files_written(self, tmp_path):
+        import json
+
+        db = _palaeo_db(tmp_path, [("Rangifer tarandus", 64.0, -139.0), ("Gen indet.", 64.0, -139.0)])
+        generate_plausibility(_palaeo_cfg(tmp_path, db), tmp_path / "plaus.tsv")
+        prov = json.loads((tmp_path / "plaus.provenance.json").read_text())
+        assert prov["algorithm"] == "palaeo_geo/v3"
+        assert prov["radii_km"] == [300.0, 750.0, 2100.0]
+        assert prov["fingerprint"]["gbif_basis"] == ["HUMAN_OBSERVATION", "MACHINE_OBSERVATION"]
+        assert "unparseable" in (tmp_path / "plaus.unresolved_names.tsv").read_text()
+
+    def test_two_runs_are_byte_identical(self, tmp_path):
+        recs = _coverage_filler() + _far_east_us("Coelodonta antiquitatis", 10) + [
+            ("Camelops hesternus", 63.0, -140.0)]
+        db = _palaeo_db(tmp_path, recs)
+        cfg = _palaeo_cfg(tmp_path, db, name_index=_tiny_index())
+        outs = []
+        for i in range(2):
+            out = tmp_path / f"run{i}" / "plaus.tsv"
+            generate_plausibility(cfg, out)
+            outs.append((out.read_bytes(), out.with_name("plaus.provenance.json").read_bytes()))
+        assert outs[0] == outs[1]
+
+
+class TestVerdictsAndExemptions:
+    def _db(self, tmp_path, extra=()):
+        recs = _coverage_filler() + _far_east_us("Coelodonta antiquitatis", 10)
+        recs += _far_east_us("Homo sapiens", 10) + list(extra)
+        return _palaeo_db(tmp_path, recs)
+
+    @staticmethod
+    def _empty_gbif_layer(monkeypatch):
+        """A GBIF layer that loads (every query succeeds) but lists nothing."""
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
+            _write_fake_gbif_csv_with_counts(out_csv, {})
+            return True
+
+        monkeypatch.setattr("fillet.plausibility._run_gbif_query", fake_gbif)
+
+    def test_implausible_rows_with_taxonomy_only(self, tmp_path, monkeypatch):
+        db = self._db(tmp_path)
+        self._empty_gbif_layer(monkeypatch)
+        weights = generate_plausibility(_palaeo_cfg(tmp_path, db, name_index=_tiny_index(), include_gbif=True),
+                                        tmp_path / "a.tsv")
+        assert weights["Coelodonta antiquitatis"] == 0.5
+        assert _read_rows(tmp_path / "a.tsv")["Coelodonta antiquitatis"]["plausibility_category"] \
+            == "implausible_fossil_range"
+        weights = generate_plausibility(_palaeo_cfg(tmp_path, db, include_gbif=True), tmp_path / "b.tsv")
+        assert "Coelodonta antiquitatis" not in weights
+
+    def test_no_gbif_layer_means_no_verdicts(self, tmp_path):
+        import json
+
+        db = self._db(tmp_path)
+        weights = generate_plausibility(_palaeo_cfg(tmp_path, db, name_index=_tiny_index()),
+                                        tmp_path / "a.tsv")
+        assert "Coelodonta antiquitatis" not in weights
+        prov = json.loads((tmp_path / "a.provenance.json").read_text())
+        assert prov["gbif_layer_loaded"] is False
+        assert prov["blocked_verdicts"]["no_gbif_layer"] >= 1
+
+    def test_implausible_weight_is_configurable(self, tmp_path, monkeypatch):
+        db = self._db(tmp_path)
+        self._empty_gbif_layer(monkeypatch)
+        weights = generate_plausibility(
+            _palaeo_cfg(tmp_path, db, name_index=_tiny_index(), implausible_fossil_weight=0.4,
+                        include_gbif=True),
+            tmp_path / "a.tsv")
+        assert weights["Coelodonta antiquitatis"] == 0.4
+
+    def test_never_implausible_default_on(self, tmp_path):
+        db = self._db(tmp_path)
+        weights = generate_plausibility(_palaeo_cfg(tmp_path, db, name_index=_tiny_index()),
+                                        tmp_path / "a.tsv")
+        assert "Homo sapiens" not in weights
+
+    def test_never_implausible_switched_off(self, tmp_path, monkeypatch):
+        db = self._db(tmp_path)
+        self._empty_gbif_layer(monkeypatch)
+        weights = generate_plausibility(
+            _palaeo_cfg(tmp_path, db, name_index=_tiny_index(), never_implausible=False, include_gbif=True),
+            tmp_path / "a.tsv")
+        assert weights["Homo sapiens"] == 0.5
+
+    def test_never_implausible_user_file_replaces_bundled_list(self, tmp_path, monkeypatch):
+        db = self._db(tmp_path)
+        self._empty_gbif_layer(monkeypatch)
+        user = tmp_path / "mine.tsv"
+        user.write_text("name\treason\nCoelodonta antiquitatis\ttest\n")
+        weights = generate_plausibility(
+            _palaeo_cfg(tmp_path, db, name_index=_tiny_index(), never_implausible_path=str(user),
+                        include_gbif=True),
+            tmp_path / "a.tsv")
+        assert "Coelodonta antiquitatis" not in weights
+        assert weights["Homo sapiens"] == 0.5  # bundled list replaced, not extended
+
+    def test_never_implausible_extra_names(self, tmp_path):
+        db = self._db(tmp_path)
+        weights = generate_plausibility(
+            _palaeo_cfg(tmp_path, db, name_index=_tiny_index(),
+                        never_implausible_extra=["Coelodonta antiquitatis"]),
+            tmp_path / "a.tsv")
+        assert "Coelodonta antiquitatis" not in weights and "Homo sapiens" not in weights
+
+    def test_observation_gbif_overrides_verdict_only_under_support_policy(self, tmp_path, monkeypatch):
+        db = self._db(tmp_path)
+        cfg = _palaeo_cfg(tmp_path, db, name_index=_tiny_index(), include_gbif=True,
+                          gbif_palaeo_conflict="support")
+        tier1 = expand_bbox(cfg.bbox, 1.5)
+
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
+            counts = {"Coelodonta antiquitatis": 3} if bbox == tier1 else {}
+            _write_fake_gbif_csv_with_counts(out_csv, counts)
+            return True
+
+        monkeypatch.setattr("fillet.plausibility._run_gbif_query", fake_gbif)
+        weights = generate_plausibility(cfg, tmp_path / "a.tsv")
+        assert weights["Coelodonta antiquitatis"] == 1.25
+        # Default policy: neutral row, conflict recorded in the provenance.
+        import json
+
+        cfg_n = _palaeo_cfg(tmp_path, db, name_index=_tiny_index(), include_gbif=True)
+        weights = generate_plausibility(cfg_n, tmp_path / "b.tsv")
+        assert weights["Coelodonta antiquitatis"] == 1.0
+        prov = json.loads((tmp_path / "b.provenance.json").read_text())
+        assert prov["gbif_merge"]["conflict_neutral_names"] == ["Coelodonta antiquitatis"]
+
+    def test_conflict_policy_and_min_observations_change_the_cache_key(self):
+        from fillet.plausibility import plausibility_fingerprint
+
+        base = plausibility_fingerprint(PlausibilityConfig())
+        assert plausibility_fingerprint(PlausibilityConfig(gbif_palaeo_conflict="support")) != base
+        assert plausibility_fingerprint(PlausibilityConfig(gbif_support_min_occurrences=1)) != base
+        assert plausibility_fingerprint(PlausibilityConfig(gbif_support_min_occurrences_groups=())) != base
+        assert plausibility_fingerprint(PlausibilityConfig(pollen_distance_factor=1.0)) != base
+        assert plausibility_fingerprint(PlausibilityConfig(pollen_max_tier="native")) != base
+
+    def test_specimen_basis_gbif_cannot_override_verdict(self, tmp_path, monkeypatch):
+        db = self._db(tmp_path)
+        cfg = _palaeo_cfg(tmp_path, db, name_index=_tiny_index(), include_gbif=True,
+                          gbif_basis_of_record=("HUMAN_OBSERVATION", "PRESERVED_SPECIMEN"))
+        seen = []
+
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
+            seen.append(tuple(basis))
+            _write_fake_gbif_csv_with_counts(out_csv, {"Coelodonta antiquitatis": 50})
+            return True
+
+        monkeypatch.setattr("fillet.plausibility._run_gbif_query", fake_gbif)
+        weights = generate_plausibility(cfg, tmp_path / "a.tsv")
+        assert "Coelodonta antiquitatis" not in weights  # conflict -> neutral
+        assert seen and all(b == ("HUMAN_OBSERVATION", "PRESERVED_SPECIMEN") for b in seen)
+
+
+class TestGbifBasisArgument:
+    def _fake_run(self, calls, known=("human_machine", "observed", "machine")):
+        from unittest.mock import MagicMock
+
+        def fake_run(cmd, **kwargs):
+            preset = cmd[cmd.index("--basis") + 1]
+            calls.append(preset)
+            if preset not in known:
+                return MagicMock(returncode=2, stderr=f"error: Unknown --basis: {preset!r}")
+            out_path = Path(cmd[cmd.index("--out") + 1])
+            _write_fake_gbif_csv_with_counts(out_path, {"Ovis dalli": 2 if preset == "machine" else 5})
+            return MagicMock(returncode=0, stderr="")
+        return fake_run
+
+    def test_observation_basis_uses_human_machine_preset(self, tmp_path, monkeypatch):
+        import subprocess as subprocess_mod
+        from fillet.plausibility import _run_gbif_query
+
+        calls = []
+        monkeypatch.setattr(subprocess_mod, "run", self._fake_run(calls))
+        assert _run_gbif_query(tmp_path / "fgA", "mammals", (-130.0, 48.0, -120.0, 55.0),
+                               tmp_path / "o.csv", None)
+        assert calls == ["human_machine"]
+
+    def test_old_flyguide_falls_back_to_disjoint_presets_with_summed_counts(self, tmp_path, monkeypatch):
+        import subprocess as subprocess_mod
+        from fillet.plausibility import _run_gbif_query
+
+        calls = []
+        monkeypatch.setattr(subprocess_mod, "run", self._fake_run(calls, known=("observed", "machine")))
+        out = tmp_path / "o.csv"
+        assert _run_gbif_query(tmp_path / "fgB", "mammals", (-130.0, 48.0, -120.0, 55.0), out, None)
+        assert calls == ["human_machine", "machine", "observed"]
+        with open(out, newline="") as fh:
+            row = next(csv.DictReader(fh))
+        assert row["gbif_occurrence_count"] == "7"
+        calls.clear()
+        _run_gbif_query(tmp_path / "fgB", "mammals", (-130.0, 48.0, -120.0, 55.0), out, None)
+        assert calls == ["machine", "observed"]  # remembered per FlyGuide dir
+
+
+class TestV3CacheKey:
+    def test_every_parameter_changes_the_fingerprint(self):
+        import dataclasses
+
+        from fillet.plausibility import plausibility_fingerprint
+
+        base = PlausibilityConfig()
+        ref = plausibility_fingerprint(base)
+        changes = {
+            "palaeo_r1_floor_km": 301.0, "palaeo_r2_floor_km": 751.0, "palaeo_r3_floor_km": 1501.0,
+            "palaeo_r3_cap_km": 2501.0, "palaeo_window_min_ka": 16.0,
+            "palaeo_far_envelope_min_ka": 101.0, "palaeo_cell_deg": 0.25,
+            "palaeo_min_far_cells": 9.0, "palaeo_min_far_cells_plants": 11.0,
+            "palaeo_min_far_cells_birds": 16.0, "palaeo_bird_distance_factor": 3.0,
+            "palaeo_coverage_min_cells": 26, "palaeo_coverage_retry_factor": 3.0,
+            "gbif_override_min_occurrences": 4, "implausible_fossil_weight": 0.4,
+            "gbif_basis_of_record": ("HUMAN_OBSERVATION",), "never_implausible": False,
+            "never_implausible_extra": ["Bos gaurus"], "plausible_weight": 1.3,
+            "tier2_weight": 0.9, "tier3_weight": 0.5, "tier2_scale_multiplier": 3.0,
+            "tier3_scale_multiplier": 6.0, "include_builtin_db": False,
+            "palaeo_gated_sources": ("Neotoma-raw",), "taxonomy_nodes": "/no/such/nodes.dmp",
+        }
+        for name, value in changes.items():
+            assert plausibility_fingerprint(dataclasses.replace(base, **{name: value})) != ref, name
+
+    def test_never_implausible_file_content_changes_the_fingerprint(self, tmp_path):
+        from fillet.plausibility import plausibility_fingerprint
+
+        f = tmp_path / "n.tsv"
+        f.write_text("name\treason\nHomo sapiens\thuman\n")
+        a = plausibility_fingerprint(PlausibilityConfig(never_implausible_path=str(f)))
+        f.write_text("name\treason\nHomo sapiens\thuman\nBos gaurus\tx\n")
+        b = plausibility_fingerprint(PlausibilityConfig(never_implausible_path=str(f)))
+        assert a != b
+
+    def test_basis_and_exemption_switch_give_new_cache_files(self, tmp_path, monkeypatch):
+        from fillet.plausibility import build_sample_plausibility
+
+        fg = _fake_fg_dir(tmp_path)
+        monkeypatch.setattr(
+            "fillet.plausibility._run_gbif_query",
+            lambda fg_dir, taxon, bbox, out_csv, cache_dir, basis=None: (
+                _write_fake_gbif_csv(out_csv, []) or True),
+        )
+        common = dict(cache_dir=tmp_path / "cache", flyguide_dir=str(fg), include_builtin_db=False)
+        p_default = build_sample_plausibility(64.06, -139.43, **common)
+        p_basis = build_sample_plausibility(64.06, -139.43, gbif_basis_of_record=["HUMAN_OBSERVATION"], **common)
+        p_off = build_sample_plausibility(64.06, -139.43, never_implausible=False, **common)
+        assert len({p_default, p_basis, p_off}) == 3
+
+    def test_v2_cached_table_is_not_reused(self, tmp_path, monkeypatch):
+        import hashlib
+
+        from fillet.plausibility import build_sample_plausibility
+
+        fg = _fake_fg_dir(tmp_path)
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        v2_key = "|".join(["64.06", "-139.43", "14000.0", "60.0", "animals,plants", "v2"])
+        v2_path = cache / f"plaus_{hashlib.sha1(v2_key.encode()).hexdigest()[:16]}.tsv"
+        v2_path.write_text("name\tweight\nStale species\t1.25\n")
+        monkeypatch.setattr(
+            "fillet.plausibility._run_gbif_query",
+            lambda fg_dir, taxon, bbox, out_csv, cache_dir, basis=None: (
+                _write_fake_gbif_csv(out_csv, ["Bison priscus"]) or True),
+        )
+        out = build_sample_plausibility(64.06, -139.43, age_years=14000, cache_dir=cache,
+                                        flyguide_dir=str(fg), include_builtin_db=False)
+        assert out != v2_path
+        assert "Stale species" not in out.read_text()

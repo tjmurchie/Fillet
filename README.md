@@ -660,6 +660,17 @@ plausibility table built and cached from its own site, rather than one shared
 `--regional-taxa` file forced across a batch that spans different regions. See
 `FILLET_MANUAL.md` §13.2.8; disable with `--no-per-sample-plausibility`.
 
+**Implausible verdicts** (`implausible_fossil_range`, weight `--implausible-weight`, default
+0.50): a taxon with many independent fossil records far from the site and none near it is
+down-weighted, but only when a GBIF layer was loaded, the taxon's group is sampled all
+around the site, and the taxon is not exempt (`--never-implausible FILE` replaces the bundled
+list of humans, domesticates, 19 crops, *Equus ferus* and commensals; `--no-never-implausible`
+switches it off; listed taxa get no support from modern GBIF records alone unless you declare
+them with `--plausible-taxa FILE` / `--plausible-taxon "Zea mays:7"`) or in
+a no-verdict clade (marine and migratory taxa). Rows match by taxid first, so homonym genera
+never share a weight; `[summary] eco_support_min_tier` sets which tiers give eco_support.
+See `FILLET_MANUAL.md` §13.2.9.
+
 ### Stage 12 — Composite authenticity score and authentication tiers
 
 All per-taxon metrics are combined into a single **composite authenticity score** ∈ [0, 1],

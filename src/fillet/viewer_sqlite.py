@@ -735,6 +735,9 @@ def write_viewer_sqlite(
             "eco_implausibility_flag": bool(getattr(s, "eco_implausibility_flag", False)),
             "organelle_gap_weight": getattr(s, "organelle_gap_weight", 1.0),
             "organelle_gap_flag": bool(getattr(s, "organelle_gap_flag", False)),
+            # Annotation only: raw regional-table category and researcher-review flag.
+            "plausibility_category": str(getattr(s, "plausibility_category", "") or ""),
+            "plausibility_review": str(getattr(s, "plausibility_review", "") or ""),
             "pal_support": bool(getattr(s, "pal_support", False)),
             "fos_support": bool(getattr(s, "fos_support", False)),
             "fos_evidence_text": str(getattr(s, "fos_evidence_text", "") or ""),
@@ -1943,6 +1946,9 @@ class ViewerDB:
                       "short_fragment_only", "eco_implausibility_flag", "organelle_gap_flag"]:
                 if metrics.get(k):
                     m[k] = True
+            for k in ("plausibility_category", "plausibility_review"):
+                if metrics.get(k) and not m.get(k):
+                    m[k] = metrics[k]
             # eco_implausibility_weight / organelle_gap_weight: persisted per-sample
             # in metrics_json (see write_viewer_sqlite() above) but never rolled up
             # onto the node here until now -- the Authentication panel's ecological

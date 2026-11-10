@@ -497,7 +497,8 @@ class TestSampleRegionalTaxaOverride:
         sample = self._sample(latitude="64.06", longitude="-139.43")
         captured = {}
 
-        def fake_build(lat, lon, age_years, precision, radius_km, taxa_groups, cache_dir, verbose):
+        def fake_build(lat, lon, age_years, precision, radius_km, taxa_groups, cache_dir, verbose,
+                       **plausibility_options):
             captured.update(locals())
             out = tmp_path / "out.tsv"
             out.write_text("name\tweight\n")
@@ -513,6 +514,31 @@ class TestSampleRegionalTaxaOverride:
         assert captured["precision"] == "site"  # blank eco_precision -> default
         assert captured["radius_km"] is None
         assert captured["taxa_groups"] is None  # blank eco_taxa -> build_sample_plausibility's own default
+        assert captured["plausibility_options"] == {
+            "never_implausible": True, "never_implausible_path": None,
+            "nodes_path": None, "names_path": None, "evidence_settings": None,
+        }
+
+    def test_never_implausible_and_taxonomy_options_threaded_through(self, tmp_path):
+        sample = self._sample(latitude="64.06", longitude="-139.43")
+        captured = {}
+
+        def fake_build(*a, **k):
+            captured.update(k)
+            out = tmp_path / "out.tsv"
+            out.write_text("name\tweight\n")
+            return out
+
+        with patch("fillet.batch.build_sample_plausibility", fake_build):
+            sample_regional_taxa_override(
+                sample, never_implausible=False, never_implausible_path="mine.tsv",
+                nodes_path="nodes.dmp", names_path="names.dmp",
+                evidence_settings={"gbif_support_min_occurrences": 5},
+            )
+        assert captured["evidence_settings"] == {"gbif_support_min_occurrences": 5}
+        assert captured["never_implausible"] is False
+        assert captured["never_implausible_path"] == "mine.tsv"
+        assert captured["nodes_path"] == "nodes.dmp" and captured["names_path"] == "names.dmp"
 
     def test_eco_columns_threaded_through_when_present(self, tmp_path):
         sample = self._sample(
@@ -521,7 +547,8 @@ class TestSampleRegionalTaxaOverride:
         )
         captured = {}
 
-        def fake_build(lat, lon, age_years, precision, radius_km, taxa_groups, cache_dir, verbose):
+        def fake_build(lat, lon, age_years, precision, radius_km, taxa_groups, cache_dir, verbose,
+                       **plausibility_options):
             captured.update(locals())
             out = tmp_path / "out.tsv"
             out.write_text("name\tweight\n")
@@ -559,7 +586,7 @@ class TestSampleRegionalTaxaOverride:
         (fg / "gbif_query.py").write_text("# stub")
         (fg / "flyguide_palaeo_sources.py").write_text("# stub")
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             with open(out_csv, "w") as f:
                 f.write("species,genus,kingdom,phylum\nBison priscus,Bison,Animalia,Chordata\n")
             return True

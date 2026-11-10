@@ -409,6 +409,13 @@ max_assignment_rank_level = 0
 min_weighted_reads_report = 0.01
 min_hard_reads_report = 1
 include_zero_regional_taxa = false
+# Coarsest regional-taxa (plausibility table) tier that still gives a taxon eco_support:
+# "native" (extant_in_region / fossil_native only), "nearby" (also extant_nearby_region /
+# fossil_nearby; the built-in default) or "broad" (also extant_broad_region / fossil_broad,
+# the behaviour before tiers existed). Implausible and genus_only_neutral rows never give
+# support. Lookups stop at genus rank, and a row matched by name must belong to the same
+# taxon (taxid, or kingdom/phylum when the row has no taxid). Uncomment to change:
+# eco_support_min_tier = "nearby"
 # Taxa below this count are shown, but flagged as low support.
 min_cumulative_reads_for_confident_call = 3
 # Stricter read-count floor for fungi and other eukaryotes aligned to short barcodes (ITS, 18S).

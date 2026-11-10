@@ -54,7 +54,7 @@ Repository = "https://github.com/tjmurchie/fillet"
 where = ["src"]
 
 [tool.setuptools.package-data]
-fillet = ["data/*.toml", "data/*.html", "data/*.train", "gui/resources/*"]
+fillet = ["data/*.toml", "data/*.html", "data/*.train", "data/palaeo_db/*.sqlite", "data/palaeo_db/*.tsv", "data/plausibility/*.tsv", "gui/resources/*"]
 
 # Matches TackleBox/ruff.toml's rule selection -- see that file's comments for rationale
 # (in particular, why UP/pyupgrade is deliberately left out of the baseline).

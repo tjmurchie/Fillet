@@ -1266,12 +1266,24 @@ def sample_regional_taxa_override(
     per_sample_plausibility: bool = True,
     eco_cache_dir: Optional[str] = None,
     verbose: bool = False,
+    *,
+    never_implausible: bool = True,
+    never_implausible_path: Optional[str] = None,
+    nodes_path: Optional[str] = None,
+    names_path: Optional[str] = None,
+    evidence_settings: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Per-sample ecological-plausibility table path for one batch row, or
     None to fall back to the batch's global --regional-taxa (unchanged
     behavior) -- fires only when *sample* has both latitude and longitude
     (see batchmeta.py's schema docstring: eco_precision/eco_radius_km/
     eco_taxa are the optional tuning columns, each defaulted if blank).
+
+    *never_implausible*/*never_implausible_path* control the palaeo layer's
+    exemption list; *nodes_path*/*names_path* (the run's NCBI taxonomy) enable its
+    name resolution and implausible verdicts (see build_sample_plausibility());
+    *evidence_settings* carries the GBIF conflict policy, GBIF minimum-observation and
+    pollen tiering settings.
 
     Network/query failures are logged and treated the same as "no override"
     rather than aborting the whole batch over one sample's site -- the
@@ -1313,6 +1325,10 @@ def sample_regional_taxa_override(
             precision=sample.get("eco_precision") or "site",
             radius_km=radius_km, taxa_groups=taxa_groups,
             cache_dir=eco_cache_dir, verbose=verbose,
+            never_implausible=never_implausible,
+            never_implausible_path=never_implausible_path,
+            nodes_path=nodes_path, names_path=names_path,
+            evidence_settings=evidence_settings,
         ))
     except Exception as exc:
         print(f"  Warning: per-sample plausibility generation failed for "
@@ -1380,6 +1396,9 @@ def run_pipeline(
     regional_taxa: Optional[str] = None,
     per_sample_plausibility: bool = True,
     eco_cache_dir: Optional[str] = None,
+    never_implausible: bool = True,
+    never_implausible_path: Optional[str] = None,
+    evidence_settings: Optional[Dict[str, Any]] = None,
     config: Optional[str] = None,
     ref_mode: str = "full",
     organelle_cap_override: Optional[int] = None,
@@ -2240,6 +2259,11 @@ def run_pipeline(
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
                     regional_taxa_override=sample_regional_taxa_override(
                         sample, per_sample_plausibility, eco_cache_dir, verbose,
+                        never_implausible=never_implausible,
+                        never_implausible_path=never_implausible_path,
+                        evidence_settings=evidence_settings,
+                        nodes_path=str(nodes_path) if nodes_path else None,
+                        names_path=names_path,
                     ),
                     verbose=verbose,
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Align + Classify"),
@@ -2417,6 +2441,11 @@ def run_pipeline(
                     fos_evidence_texts_override=_fos_ev if _fos_ev else None,
                     regional_taxa_override=sample_regional_taxa_override(
                         sample, per_sample_plausibility, eco_cache_dir, verbose,
+                        never_implausible=never_implausible,
+                        never_implausible_path=never_implausible_path,
+                        evidence_settings=evidence_settings,
+                        nodes_path=str(nodes_path) if nodes_path else None,
+                        names_path=names_path,
                     ),
                     verbose=verbose,
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Full pipeline"),
@@ -2842,6 +2871,9 @@ def run_batch_pipeline(
     regional_taxa: Optional[str] = None,
     per_sample_plausibility: bool = True,
     eco_cache_dir: Optional[str] = None,
+    never_implausible: bool = True,
+    never_implausible_path: Optional[str] = None,
+    evidence_settings: Optional[Dict[str, Any]] = None,
     config: Optional[str] = None,
     ref_mode: str = "full",
     organelle_cap_override: Optional[int] = None,
@@ -2966,6 +2998,9 @@ def run_batch_pipeline(
         regional_taxa=regional_taxa,
         per_sample_plausibility=per_sample_plausibility,
         eco_cache_dir=eco_cache_dir,
+        never_implausible=never_implausible,
+        never_implausible_path=never_implausible_path,
+        evidence_settings=evidence_settings,
         config=config,
         ref_mode=ref_mode,
         organelle_cap_override=organelle_cap_override,

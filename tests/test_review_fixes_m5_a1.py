@@ -221,7 +221,7 @@ def test_genus_only_rows_are_not_counted_as_confirmed(monkeypatch, tmp_path):
         w.writerow(["species", "genus"])
         w.writerow(["Bos gaurus", "Bos"])
 
-    def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+    def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
         out_csv.write_text(src.read_text())
         return True
 

@@ -114,10 +114,26 @@ class TestGenusRowsNeutral:
         assert rows["Bos"].get("_genus_only") == "1"
         assert not rows["Bos gaurus"].get("_genus_only")
 
+    def test_loader_is_independent_of_row_order_and_merges_duplicate_names(self, tmp_path):
+        # gbif_query.py can list one name under several GBIF keys, in any order.
+        body = [["Hedwigia striata", "Hedwigia", "1"], ["Hedwigia striata", "Hedwigia", "81"],
+                ["Bos gaurus", "Bos", "5"], ["Bos taurus", "Bos", "40"]]
+        loaded = []
+        for order in (body, body[::-1]):
+            p = tmp_path / f"o{len(loaded)}.csv"
+            with open(p, "w", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["species", "genus", "gbif_occurrence_count"])
+                w.writerows(order)
+            loaded.append(_load_gbif_csv(p))
+        assert loaded[0] == loaded[1]
+        assert loaded[0]["Hedwigia striata"]["gbif_occurrence_count"] == "82"
+        assert loaded[0]["Bos"]["gbif_occurrence_count"] == "40"  # highest-count species
+
     def test_genus_row_is_neutral_and_species_row_boosted(self, tmp_path, monkeypatch):
         csv_path = self._csv(tmp_path)
 
-        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir):
+        def fake_gbif(fg_dir, taxon, bbox, out_csv, cache_dir, basis=None):
             out_csv.write_text(csv_path.read_text())
             return True
 
@@ -137,10 +153,18 @@ class TestGenusRowsNeutral:
     def test_genus_only_row_never_gives_eco_support(self):
         from fillet.relic_lca import _eco_support_from_regional
 
+        from fillet.taxonomy import Taxon, Taxonomy
+
+        tax = Taxonomy({
+            "1": Taxon("1", "1", "no rank", "root"),
+            "2": Taxon("2", "1", "genus", "Bos"),
+            "3": Taxon("3", "2", "species", "Bos taurus"),
+            "4": Taxon("4", "2", "species", "Bos gaurus"),
+        })
         reg = {"Bos": {"weight": "1.0", "plausibility_category": "genus_only_neutral"}}
-        assert _eco_support_from_regional({"Bos", "Bos taurus"}, reg) is False
+        assert _eco_support_from_regional("3", tax, reg) is False
         reg = {"Bos gaurus": {"weight": "1.25", "plausibility_category": "extant_in_region"}}
-        assert _eco_support_from_regional({"Bos gaurus"}, reg) is True
+        assert _eco_support_from_regional("4", tax, reg) is True
 
 
 class TestMergedFileSelection:

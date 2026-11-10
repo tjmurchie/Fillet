@@ -1,0 +1,33 @@
+# Researcher a-priori knowledge: taxa to treat as PLAUSIBLE at the run's site/age.
+#
+# By default this list is empty. Without an entry here, taxa on never_implausible.tsv
+# (Homo sapiens, domesticates, the 19 crops, Equus ferus, commensals) are never penalised
+# but also never SUPPORTED by modern GBIF records (farm, feral, garden and zoo records say
+# nothing about ancient presence): they come out neutral (weight 1.0, no eco_support).
+# Fossil support rows of domesticate / crop / introduced entries are ALSO capped to neutral
+# (class column of never_implausible.tsv; wild_or_human entries such as Equus ferus and
+# Homo sapiens keep their fossil support), and pollen-only support of any listed taxon gives
+# no support. Introduced or invasive species that are not on that list are likewise neutral
+# when modern records conflict with a far-fossil verdict.
+#
+# A taxon named here (and all its descendants) is declared plausible: no palaeo verdict
+# and full GBIF support (native/nearby boost, eco_support), as for any native species.
+#
+# Columns (tab-separated): name, plausible_from_ka_BP, notes
+#   plausible_from_ka_BP  blank = plausible at any age. A number = plausible only in runs
+#                         whose sample age is no older than that many thousand years BP
+#                         (e.g. Zea mays 1.5 = plausible at 500 BP or 1500 BP, not at 7000 BP; maize reached
+#                         southern Ontario about 1.5 ka BP).
+#
+# Taxa on captive_prone.tsv (zoo/aviary/garden-prone clades) are likewise capped neutral
+# (neutral_captive_prone) on modern GBIF/pollen support; a declaration here lifts that too.
+#
+# A "<prefix>.plausibility_review.tsv" (or .xlsx) written by a run can be passed here as is:
+# rows with researcher_decision=support are applied (taxid, else taxon name;
+# plausible_from_ka_BP honoured); blank/neutral rows are ignored; researcher_decision=penalise
+# is rejected in this version. Decisions take effect when the plausibility table is rebuilt.
+#
+# Replace with your own file via --plausible-taxa FILE, or add single taxa with
+# --plausible-taxon "Zea mays:1.5". The content is part of the plausibility cache key and
+# of each table's provenance.
+name	plausible_from_ka_BP	notes

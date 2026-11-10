@@ -13,6 +13,7 @@ import time
 _DEFAULT_THREADS: int = max(4, int((os.cpu_count() or 4) * 0.8))
 
 from . import __version__
+from . import palaeo_geo as _palaeo_geo
 from .align import run_chunked_alignment
 from .config import load_config
 from .io import (
@@ -109,6 +110,133 @@ def _add_severity_escalate_arg(p: argparse.ArgumentParser) -> None:
              "recommended setting for eukaryote panels (prokaryote, virus and "
              "other-kingdom eukaryote calls are clear capture risks); 4-6 usually signal a "
              "mislabelled reference or a near relative and are better reviewed by hand.",
+    )
+
+
+_DEFAULT_MIN_OBS_GROUPS_TEXT = ",".join(f"{g}={n}" for g, n in _palaeo_geo.DEFAULT_GBIF_MIN_OBS_GROUPS)
+
+
+def _add_evidence_args(p: argparse.ArgumentParser) -> None:
+    """GBIF conflict / minimum-observation and pollen tiering flags, shared by plausibility and batch."""
+    p.add_argument(
+        "--gbif-palaeo-conflict", choices=("neutral", "support"), default="neutral",
+        dest="gbif_palaeo_conflict",
+        help="When a taxon meets the far-fossil implausible criteria (many records far away, "
+             "none near the site) but GBIF has at least the minimum number of observations "
+             "(--gbif-min-observations, or its group override) in the native/nearby "
+             "windows: 'neutral' (default) writes a neutral_gbif_palaeo_conflict row (weight "
+             "1.0: no support, no penalty -- such modern records at a palaeo site are mostly "
+             "introductions, escapes or captive animals); 'support' lets >= 3 observations "
+             "replace the verdict with a support row (earlier behaviour). With fewer "
+             "observations the implausible verdict stands.",
+    )
+    p.add_argument(
+        "--gbif-min-observations", type=int, default=3, dest="gbif_support_min_occurrences",
+        metavar="N",
+        help="Observations a GBIF species needs inside the native or nearby window to be "
+             "supported there, or to neutralise a far-fossil verdict (default 3); with fewer "
+             "it falls back to the next qualifying wider tier or gets a neutral row. Single "
+             "records of strays, escapes and zoo animals then confer no support.",
+    )
+    p.add_argument(
+        "--gbif-min-observations-groups", default=_DEFAULT_MIN_OBS_GROUPS_TEXT,
+        dest="gbif_support_min_occurrences_groups", metavar="GROUP=N,...",
+        help="Per-group overrides of --gbif-min-observations, groups fungi, algae, protists, "
+             f"microbes (from the GBIF kingdom/phylum; default {_DEFAULT_MIN_OBS_GROUPS_TEXT}; "
+             "'none' applies the global minimum to all). These organisms are recorded by few "
+             "specialists, so a single observation is informative.",
+    )
+    p.add_argument(
+        "--pollen-distance-factor", type=float, default=2.5, dest="pollen_distance_factor",
+        metavar="F",
+        help="Pollen and spore records are wind-dispersed regional evidence: when fossil "
+             "support tiers (native/nearby/broad) are assigned, their distance from the site "
+             "is multiplied by F (default 2.5; most pollen source areas are tens to a few "
+             "hundred km, larger for wind-pollinated trees; 1 = off). Pollen near the site "
+             "still blocks an implausible verdict and far pollen counts as far evidence at "
+             "its true distance.",
+    )
+    p.add_argument(
+        "--pollen-max-tier", choices=tuple(_palaeo_geo.POLLEN_MAX_TIERS), default="nearby",
+        dest="pollen_max_tier",
+        help="Best fossil support tier a taxon can get when its only qualifying fossil "
+             "evidence is pollen/spores (default nearby; 'native' = no ceiling). Any local "
+             "record (macrofossil, bone, insect, other body fossil) in the window keeps the "
+             "normal tier.",
+    )
+    p.add_argument(
+        "--plausible-taxa", default=None, dest="plausible_taxa_path", metavar="FILE",
+        help="Researcher a-priori knowledge: a TSV (columns name, optional "
+             "plausible_from_ka_BP; see src/fillet/data/plausibility/plausible_taxa.tsv), or "
+             "a filled-in <prefix>.plausibility_review sheet (TSV or XLSX), declaring taxa "
+             "plausible at this site. Listed taxa and their descendants get "
+             "full GBIF support and no palaeo verdict; plausible_from_ka_BP (e.g. 1.5 for "
+             "maize in southern Ontario) restricts that to samples no older than that. By "
+             "default (empty list) domesticates, crops, humans and commensals on the "
+             "never-implausible list get no support from modern GBIF records "
+             "(neutral_never_implausible, weight 1.0).",
+    )
+    p.add_argument(
+        "--plausible-taxon", action="append", default=None, dest="plausible_taxon",
+        metavar="NAME[:KA]",
+        help="Declare one taxon plausible (repeatable), e.g. 'Zea mays:0.5' = plausible in "
+             "samples no older than 0.5 ka BP; 'Zea mays' = always. Added to --plausible-taxa.",
+    )
+
+
+def _evidence_settings_from_args(args: argparse.Namespace) -> Dict[str, Any]:
+    """PlausibilityConfig evidence settings from the flags added by _add_evidence_args."""
+    return {
+        "gbif_palaeo_conflict": getattr(args, "gbif_palaeo_conflict", "neutral"),
+        "gbif_support_min_occurrences": getattr(args, "gbif_support_min_occurrences", 3),
+        "gbif_support_min_occurrences_groups": _palaeo_geo.parse_group_minimums(
+            getattr(args, "gbif_support_min_occurrences_groups", _DEFAULT_MIN_OBS_GROUPS_TEXT)),
+        "pollen_distance_factor": getattr(args, "pollen_distance_factor", 2.5),
+        "pollen_max_tier": getattr(args, "pollen_max_tier", "nearby"),
+        "plausible_taxa_path": getattr(args, "plausible_taxa_path", None),
+        "plausible_taxa_extra": list(getattr(args, "plausible_taxon", None) or []),
+        "captive_prone": getattr(args, "captive_prone", True),
+        "captive_prone_path": getattr(args, "captive_prone_path", None),
+    }
+
+
+def _add_never_implausible_args(p: argparse.ArgumentParser) -> None:
+    """--never-implausible / --no-never-implausible, shared by plausibility and batch."""
+    p.add_argument(
+        "--never-implausible", default=None, dest="never_implausible_path", metavar="FILE",
+        help="Replace the bundled never-implausible list (Homo sapiens, domesticates such as "
+             "Bos taurus, Ovis aries, Canis lupus familiaris, Gallus gallus, and human "
+             "commensals such as Mus musculus and Rattus spp.; src/fillet/data/plausibility/"
+             "never_implausible.tsv) with your own TSV (a 'name' column; add e.g. the run's "
+             "contaminant taxa). Listed taxa, their descendants, and any species/genus whose "
+             "row would reach them through the regional prior never get an "
+             "implausible_fossil_range verdict, and modern GBIF records alone give them no "
+             "support (neutral_never_implausible, weight 1.0, unless declared with "
+             "--plausible-taxa). An optional 'class' column (domesticate, crop, introduced, "
+             "wild_or_human; blank = derived from 'reason') decides whether fossil support "
+             "rows are also capped to neutral (all but wild_or_human). The bundled "
+             "list also covers 19 crops (Zea mays, Triticum aestivum, Oryza sativa, ...) and "
+             "Equus ferus. On by default.",
+    )
+    p.add_argument(
+        "--no-never-implausible", action="store_false", dest="never_implausible", default=True,
+        help="Turn the never-implausible exemptions off entirely (Homo sapiens and "
+             "domesticates can then receive implausible_fossil_range verdicts like any taxon).",
+    )
+    p.add_argument(
+        "--captive-prone", default=None, dest="captive_prone_path", metavar="FILE",
+        help="Replace the bundled captive/cultivated-prone list (zoo megafauna, penguins, "
+             "macaws, some cockatoos, flamingo and peafowl species, widely planted ornamental/"
+             "forestry taxa such as Ginkgo, Cotoneaster, Buddleja davidii; src/fillet/data/"
+             "plausibility/captive_prone.tsv; columns taxon, rank, reason, note) with your own "
+             "TSV. Support of a listed taxon (or descendant) that rests on modern GBIF "
+             "observations or pollen alone is capped neutral (neutral_captive_prone, weight "
+             "1.0, no eco_support); real fossil/archaeological support and verdicts are "
+             "unchanged. --plausible-taxa / --plausible-taxon bypass the list. On by default.",
+    )
+    p.add_argument(
+        "--no-captive-prone", action="store_false", dest="captive_prone", default=True,
+        help="Turn the captive/cultivated-prone cap off entirely.",
     )
 
 
@@ -451,7 +579,12 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--acc2taxid", help="Optional accession-to-taxid map for inputs lacking staxids, e.g. LAST blasttab.")
     add_taxonomy_args(c, required=True)
     c.add_argument("--sample-sheet", help="Optional CSV/TSV/XLSX with sample_id and role: sample, negative, positive, environmental.")
-    c.add_argument("--regional-taxa", help="Optional CSV/TSV/XLSX regional taxa/prior table keyed by taxid or name.")
+    c.add_argument("--regional-taxa", help="Optional CSV/TSV/XLSX regional taxa/prior table keyed by taxid or name "
+                                           "(e.g. from 'fillet plausibility'). Rows match by taxid first; a row "
+                                           "matched by name must be the same taxon (taxid, or kingdom/phylum), so "
+                                           "homonyms such as the plant and bird genera Morus never share a row. "
+                                           "Which tiers give eco_support is set by [summary] eco_support_min_tier "
+                                           "in --config (native / nearby (default) / broad).")
     c.add_argument("--contaminants-file", dest="contaminants_file", default=None,
                    help="Optional list of contaminant taxids/names (one per line or TSV with taxid column). "
                         "Matching taxa get a 'user_contaminant' quality flag in all outputs.")
@@ -2255,11 +2388,15 @@ Examples:
         "plausibility",
         help="Build an ecological plausibility TSV from GBIF and palaeo databases (FlyGuide integration).",
         description=(
-            "Queries the GBIF occurrence database and Neotoma/PBDB palaeontological records "
-            "for a site's geographic region and time period.  Produces a regional-taxa TSV "
-            "that can be passed to 'fillet classify --regional-taxa' to flag ecologically "
-            "unconfirmed taxa in the output.  The geographic search area is automatically "
-            "expanded based on sample age to account for past biogeographic range shifts."
+            "Queries GBIF observation records (human and machine observations only, no "
+            "museum specimens) in three concentric boxes around the site, and judges every "
+            "dated, geolocated record of Fillet's bundled palaeo database (PBDB, Neotoma, "
+            "MEGA14C, FosSahul, PHYLACINE) by its distance from the site, landmass and age. "
+            "Produces a regional-taxa TSV that can be passed to 'fillet classify "
+            "--regional-taxa': native/nearby/broad support rows, plus (with --nodes/--names) "
+            "implausible_fossil_range rows for taxa with many independent fossil records far "
+            "from the site and none near it. The search area is automatically expanded based "
+            "on sample age to account for past biogeographic range shifts."
         ),
     )
     plaus_origin = plaus.add_mutually_exclusive_group(required=True)
@@ -2322,14 +2459,12 @@ Examples:
     )
     plaus.add_argument(
         "--no-palaeo", action="store_true", default=False, dest="no_palaeo",
-        help="Skip palaeo (Neotoma/PBDB) queries.",
+        help="Skip the palaeo layer (bundled fossil database) entirely; GBIF rows only.",
     )
     plaus.add_argument(
         "--no-builtin-db", action="store_true", default=False, dest="no_builtin_db",
-        help="Skip Fillet's bundled offline palaeo database entirely -- restores the "
-             "pre-Phase-C behavior of writing an empty TSV when FlyGuide/network is "
-             "unreachable, instead of falling back to it. Rarely needed; mainly for "
-             "reproducing results from before this fallback existed.",
+        help="Do not use Fillet's bundled offline palaeo database (the palaeo layer's "
+             "evidence pool), so the table holds GBIF rows only. Rarely needed.",
     )
     plaus.add_argument(
         "--builtin-db-path", default=None, dest="builtin_db_path", metavar="FILE",
@@ -2365,6 +2500,30 @@ Examples:
         "--cache-dir", default=None, dest="cache_dir", metavar="DIR",
         help="Cache directory for GBIF/palaeo results (default: ~/.cache/fillet/plausibility).",
     )
+    plaus.add_argument(
+        "--nodes", default=None, dest="nodes", metavar="NODES_DMP",
+        help="NCBI nodes.dmp (with --names). Enables NCBI name resolution of palaeo records "
+             "(synonyms, ranks, eco-groups) and with it the palaeo layer's "
+             "implausible_fossil_range verdicts; without a taxonomy the palaeo layer only "
+             "adds support rows.",
+    )
+    plaus.add_argument(
+        "--names", default=None, dest="names", metavar="NAMES_DMP",
+        help="NCBI names.dmp (with --nodes); its synonym entries are also used.",
+    )
+    plaus.add_argument(
+        "--implausible-weight", type=float, default=0.50, dest="implausible_fossil_weight",
+        metavar="W",
+        help="Weight of implausible_fossil_range(_genus) rows (default 0.50; applied per hit "
+             "through --regional-prior-weight, so it lowers but never removes a taxon). A "
+             "verdict needs many independent fossil records far from the site, none near it, "
+             "fossil coverage of that taxon's group spread all around the site, a loaded GBIF "
+             "layer (no verdicts at all when GBIF could not be queried), no exemption and no "
+             "no-verdict clade (marine, migratory). Ectotherm groups with thin local coverage "
+             "only get verdicts from a documented same-continent range edge.",
+    )
+    _add_evidence_args(plaus)
+    _add_never_implausible_args(plaus)
     plaus.add_argument("--verbose", "-v", action="store_true", default=False)
 
     # ── build-nt-index ────────────────────────────────────────────────────────
@@ -2828,6 +2987,8 @@ Example run:
              "~/.cache/fillet/plausibility/per_sample/). Reusing an existing cache directory "
              "across batch runs avoids re-querying GBIF/palaeo for sites already seen before.",
     )
+    _add_evidence_args(bt_clf)
+    _add_never_implausible_args(bt_clf)
     bt_clf.add_argument(
         "--fossil-table", dest="fossil_table", default=None, metavar="FILE",
         help="Fossil occurrence TSV with columns taxid/taxname/evidence_type/notes. "
@@ -3678,6 +3839,21 @@ def cmd_classify(args: argparse.Namespace) -> int:
             ["sample_id", "taxid", "name", "plausibility_category", "weight",
              "composite_before", "composite_after", "suppressed"],
         )
+    # Researcher review sheet for ambiguous plausibility treatment (annotation only; also an
+    # input for --plausible-taxa). Secondary output: never abort a classified sample.
+    if regional and summaries:
+        try:
+            from .plausibility_review import (
+                build_review_rows, site_age_years, write_review_sheet,
+            )
+            _review_rows = build_review_rows(
+                summaries, regional, tax, site_age_years(args.regional_taxa))
+            for _p in write_review_sheet(
+                    analyses_outdir / f"{args.prefix}.plausibility_review.tsv", _review_rows):
+                _written_files.append(str(_p))
+        except Exception as exc:  # pragma: no cover - defensive
+            print(f"[Fillet] Warning: could not write the plausibility review sheet: {exc}",
+                  file=sys.stderr)
     # The interop exports are secondary outputs: a file-system problem with
     # them (no space, no lock support, permissions) is reported but must not
     # throw away a fully classified sample before its .fillet is written.
@@ -4412,6 +4588,9 @@ def cmd_batch(args: argparse.Namespace) -> int:
         regional_taxa=getattr(args, "regional_taxa", None),
         per_sample_plausibility=getattr(args, "per_sample_plausibility", True),
         eco_cache_dir=getattr(args, "eco_cache_dir", None),
+        never_implausible=getattr(args, "never_implausible", True),
+        never_implausible_path=getattr(args, "never_implausible_path", None),
+        evidence_settings=_evidence_settings_from_args(args),
         config=getattr(args, "config", None),
         ref_mode=getattr(args, "ref_mode", "organelles-prokaryotes"),
         organelle_cap_override=getattr(args, "organelle_cap_override", None),
@@ -5351,7 +5530,16 @@ def cmd_plausibility(args: argparse.Namespace) -> int:
         tier3_weight=args.tier3_weight,
         include_builtin_db=not args.no_builtin_db,
         builtin_db_path=args.builtin_db_path,
+        implausible_fossil_weight=args.implausible_fossil_weight,
+        **_evidence_settings_from_args(args),
+        never_implausible=args.never_implausible,
+        never_implausible_path=args.never_implausible_path,
+        taxonomy_nodes=args.nodes,
+        taxonomy_names=args.names,
     )
+    if bool(args.nodes) != bool(args.names):
+        print("Error: --nodes and --names must be given together.", file=sys.stderr)
+        return 1
     weights = generate_plausibility(cfg, output_path=args.output, verbose=args.verbose)
     print(f"[fillet plausibility] {len(weights)} taxa written → {args.output}")
     if weights:
