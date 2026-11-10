@@ -4208,12 +4208,29 @@ def _downsample_fasta_by_taxon(
     return n_written
 
 
+_BASE_ACCESSION_RE = re.compile(r"^>?\s*([A-Za-z]{1,6}_?\d+)(?:\.\d+)?(?![A-Za-z0-9])")
+
+
+def base_accession(name: str) -> Optional[str]:
+    """Return the version-stripped accession at the start of *name*, or None.
+
+    Accepts a bare accession (``NC_020324`` / ``NC_020324.1``), a
+    blastdbcmd header (``>NC_020324.1|taxid:123``) or an annotated reference
+    name whose leading token is an accession (``AY036084.1_[0:585]_RC``).
+    Names that do not start with an accession-shaped token return None.
+    """
+    m = _BASE_ACCESSION_RE.match(name or "")
+    return m.group(1) if m else None
+
+
 def _stream_cap_by_taxon(
     proc_stdout,
     output_fasta: Path,
     max_per_taxon: int,
     verbose: bool,
     min_length: int = 0,
+    priority_accessions: Optional[Set[str]] = None,
+    priority_found: Optional[Set[str]] = None,
 ) -> int:
     """Single-pass per-taxon cap applied to blastdbcmd stdout stream.
 
@@ -4225,6 +4242,16 @@ def _stream_cap_by_taxon(
     predicted ncRNA such as XR_* entries) never consume cap slots that belong
     to longer, taxonomically informative sequences such as mitochondrial genomes.
 
+    *priority_accessions* (version-stripped accessions, see
+    :func:`base_accession`) are always written, regardless of position in the
+    stream, *min_length* or the cap. A priority record still counts toward its
+    taxon's quota, so one arriving within the first *max_per_taxon* records
+    gives exactly the same output as without the exemption, and one arriving
+    later is kept as an extra record without displacing any other: every
+    non-priority record is kept or dropped exactly as without the exemption.
+    The base accession of each priority record written is added to
+    *priority_found* when given.
+
     The function buffers each record (header + sequence lines) so that the
     sequence length can be checked before the record is written.
 
@@ -4235,6 +4262,7 @@ def _stream_cap_by_taxon(
     n_written = 0
     n_dropped_cap = 0
     n_dropped_len = 0
+    n_priority = 0
 
     # Buffer for the current record (header + sequence lines)
     cur_header: Optional[str] = None
@@ -4243,9 +4271,22 @@ def _stream_cap_by_taxon(
 
     def _flush(fout) -> bool:
         """Write buffered record if it passes length and cap filters. Returns True if written."""
-        nonlocal n_written, n_dropped_cap, n_dropped_len
+        nonlocal n_written, n_dropped_cap, n_dropped_len, n_priority
         if cur_header is None:
             return False
+        if priority_accessions:
+            acc = base_accession(cur_header)
+            if acc is not None and acc in priority_accessions:
+                if cur_tid is not None:
+                    taxon_counts[cur_tid] += 1
+                fout.write(cur_header)
+                for part in cur_seq_parts:
+                    fout.write(part)
+                n_written += 1
+                n_priority += 1
+                if priority_found is not None:
+                    priority_found.add(acc)
+                return True
         seq_len = sum(len(p.rstrip("\n")) for p in cur_seq_parts)
         if min_length > 0 and seq_len < min_length:
             n_dropped_len += 1
@@ -4279,6 +4320,9 @@ def _stream_cap_by_taxon(
             "Streaming cap: kept %d sequences (cap-dropped %d; len-dropped %d; max %d/taxon, min %d bp)",
             n_written, n_dropped_cap, n_dropped_len, max_per_taxon, min_length,
         )
+    if verbose and n_priority:
+        log.info("Streaming cap: %d priority-accession record(s) kept regardless of the per-taxon cap",
+                 n_priority)
     return n_written
 
 
@@ -4290,6 +4334,8 @@ def extract_sequences_blastdbcmd(
     max_seqs_per_taxon: Optional[int] = None,
     min_seq_length: int = 0,
     phase_cb: Optional[Callable[[str], None]] = None,
+    priority_accessions: Optional[Set[str]] = None,
+    priority_found: Optional[Set[str]] = None,
 ) -> int:
     """Extract NCBI NT sequences for a set of taxids using blastdbcmd.
 
@@ -4329,6 +4375,9 @@ def extract_sequences_blastdbcmd(
         post-write sequence-count scan begins — the on-disk file size stops
         changing at that point, so without this signal the counting phase is
         indistinguishable from a hang to anything watching file size alone.
+    priority_accessions, priority_found:
+        Streaming (capped) path only: see :func:`_stream_cap_by_taxon`.
+        Without a cap every record is kept, so neither is consulted.
 
     Returns
     -------
@@ -4389,6 +4438,8 @@ def extract_sequences_blastdbcmd(
                 n_seqs = _stream_cap_by_taxon(
                     proc.stdout, output_fasta, max_seqs_per_taxon, verbose,
                     min_length=min_seq_length,
+                    priority_accessions=priority_accessions,
+                    priority_found=priority_found,
                 )
             finally:
                 proc.stdout.close()
@@ -4613,6 +4664,8 @@ def build_subset_db(
     threads: int = 16,
     verbose: bool = True,
     max_seqs_per_taxon: Optional[int] = None,
+    priority_accessions: Optional[Iterable[str]] = None,
+    custom_ref_fastas: Optional[List[str | Path]] = None,
 ) -> Dict[str, Any]:
     """Full pipeline: expand taxids → extract sequences → build LAST database.
 
@@ -4633,6 +4686,21 @@ def build_subset_db(
         Threads for ``lastdb`` indexing.
     verbose:
         Log progress to the ``fillet.builddb`` logger.
+    priority_accessions:
+        Accessions (or names starting with one; version-insensitive, see
+        :func:`base_accession`) whose NT records must survive the
+        *max_seqs_per_taxon* cap. Every other record is kept or dropped
+        exactly as without them (see :func:`_stream_cap_by_taxon`).
+        Only records whose taxid is in the expanded set can be kept; any
+        priority accession not found is logged as a warning and listed under
+        ``priority_missing``. Ignored when no cap is applied (every record is
+        kept anyway).
+    custom_ref_fastas:
+        Extra FASTA files appended to the extracted FASTA before indexing.
+        Each record's header must carry ``taxid:N`` (or ``taxid=N``); it is
+        rewritten to ``>NAME|taxid:N`` (NAME = first header token without any
+        ``|taxid`` suffix). Records without a taxid, or whose NAME is already
+        present in the extracted FASTA, are skipped.
 
     Returns
     -------
@@ -4647,9 +4715,19 @@ def build_subset_db(
             Absolute path of the LAST database prefix (str).
         ``fasta``
             Absolute path to the extracted FASTA file (str).
+        ``priority_missing``
+            Only when *priority_accessions* is given: sorted base accessions
+            not present in the extracted or custom-reference FASTA.
+        ``n_custom_sequences``
+            Only when *custom_ref_fastas* is given: records appended.
     """
     output_prefix = Path(output_prefix).resolve()
     seed_list = [str(t).strip() for t in taxids]
+    priority_bases: Optional[Set[str]] = None
+    if priority_accessions is not None:
+        priority_bases = {b for b in (base_accession(str(a)) for a in priority_accessions) if b}
+    capped = max_seqs_per_taxon is not None and max_seqs_per_taxon > 0
+    priority_found: Set[str] = set()
 
     # 1. Expand taxids
     if expand_descendants:
@@ -4665,13 +4743,24 @@ def build_subset_db(
 
     # 2. Extract sequences
     fasta_path = output_prefix.with_suffix(".extracted.fa")
+    extract_kwargs: Dict[str, Any] = {}
+    if priority_bases and capped:
+        extract_kwargs = {"priority_accessions": priority_bases, "priority_found": priority_found}
     n_sequences = extract_sequences_blastdbcmd(
         taxids=expanded,
         blast_db_dir=blast_db_dir,
         output_fasta=fasta_path,
         verbose=verbose,
         max_seqs_per_taxon=max_seqs_per_taxon,
+        **extract_kwargs,
     )
+
+    custom_names: Set[str] = set()
+    n_custom = 0
+    if custom_ref_fastas:
+        n_custom = _append_custom_ref_records(fasta_path, custom_ref_fastas, custom_names)
+        if verbose:
+            log.info("Appended %d custom-reference sequence(s) to %s", n_custom, fasta_path)
 
     # 3. Build LAST database
     build_last_db(
@@ -4681,12 +4770,85 @@ def build_subset_db(
         verbose=verbose,
     )
 
-    return {
+    result: Dict[str, Any] = {
         "n_taxids": len(expanded),
         "n_sequences": n_sequences,
         "output_prefix": str(output_prefix),
         "fasta": str(fasta_path),
     }
+    if priority_bases is not None:
+        missing: List[str] = []
+        if capped:
+            custom_bases = {b for b in (base_accession(n) for n in custom_names) if b}
+            missing = sorted(priority_bases - priority_found - custom_bases)
+        if missing:
+            log.warning(
+                "%d priority accession(s) not found among the extracted records (absent "
+                "from this NT snapshot, or their NT taxid is outside the extracted taxa): %s%s",
+                len(missing), ", ".join(missing[:10]), " ..." if len(missing) > 10 else "",
+            )
+        result["priority_missing"] = missing
+    if custom_ref_fastas:
+        result["n_custom_sequences"] = n_custom
+    return result
+
+
+def _append_custom_ref_records(
+    fasta_path: Path,
+    custom_ref_fastas: List[str | Path],
+    appended_names: Set[str],
+) -> int:
+    """Append taxid-labelled records from *custom_ref_fastas* to *fasta_path*.
+
+    See :func:`build_subset_db` (``custom_ref_fastas``) for the header rules.
+    Names of appended records are added to *appended_names*. Returns the
+    number of records appended.
+    """
+    tid_re = re.compile(r"taxid[=:](\d+)", re.IGNORECASE)
+    existing: Set[str] = set()
+    if fasta_path.exists():
+        with open(fasta_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith(">"):
+                    tokens = line[1:].split()
+                    if tokens:
+                        existing.add(tokens[0].split("|", 1)[0])
+    n_appended = 0
+    n_no_taxid = 0
+    n_duplicate = 0
+    with open(fasta_path, "a", encoding="utf-8") as fout:
+        for ref_path in custom_ref_fastas:
+            records: List[Tuple[str, List[str]]] = []
+            with open(ref_path, encoding="utf-8", errors="replace") as fin:
+                for line in fin:
+                    line = line.rstrip("\n")
+                    if line.startswith(">"):
+                        records.append((line, []))
+                    elif records and line.strip():
+                        records[-1][1].append(line.strip())
+            for header, parts in records:
+                if not parts:
+                    continue
+                m = tid_re.search(header)
+                tokens = header[1:].split()
+                name = tokens[0].split("|", 1)[0] if tokens else ""
+                if not m or not name:
+                    n_no_taxid += 1
+                    continue
+                if name in existing:
+                    n_duplicate += 1
+                    continue
+                existing.add(name)
+                fout.write(f">{name}|taxid:{m.group(1)}\n{''.join(parts)}\n")
+                appended_names.add(name)
+                n_appended += 1
+    if n_no_taxid:
+        log.warning("Skipped %d custom-reference record(s) without a taxid:N header token",
+                    n_no_taxid)
+    if n_duplicate:
+        log.info("Skipped %d custom-reference record(s) whose name is already in %s",
+                 n_duplicate, fasta_path)
+    return n_appended
 
 
 def subsample_fasta_diverse(

@@ -2089,6 +2089,14 @@ Example:
                           "plausible off-target competitors, not LAST's default recall/speed "
                           "tradeoff -- confirmed live, -m 10 missed a bait's own perfect "
                           "self-match in a heavily-sequenced target species' subset DB.")
+    be.add_argument("--custom-ref-fasta", nargs="+", default=None, dest="custom_ref_fasta", metavar="FASTA",
+                     help="Extra reference FASTA(s) appended to the subset LAST DB, e.g. the "
+                          "panel's own reference FASTA. Each header must carry taxid:N (as in "
+                          ">ACC|taxid:N); records without one, or whose name (first header "
+                          "token before '|') already exists in the NT extraction, are skipped. "
+                          "The baits' own NT source accessions are always kept regardless of "
+                          "--max-seqs-per-taxon; this flag covers references that are not NT "
+                          "records verbatim (sub-regions, reverse complements, unpublished).")
     be.add_argument("--threads", type=int, default=_DEFAULT_THREADS, metavar="N",
                      help=f"Threads for screening/DB-build/alignment (default: 80%% of CPU "
                           f"count = {_DEFAULT_THREADS}).")
@@ -5810,6 +5818,10 @@ def cmd_bait_eval(args: argparse.Namespace) -> int:
     if not args.target_taxa_file and not args.nt_accession_index_path:
         print("Error: at least one of --target-taxa or --nt-index is required.", file=sys.stderr)
         return 1
+    for ref_fa in args.custom_ref_fasta or []:
+        if not Path(ref_fa).is_file():
+            print(f"Error: --custom-ref-fasta {ref_fa} not found.", file=sys.stderr)
+            return 1
     if not args.nodes:
         print("Error: --nodes/--names (real NCBI taxdump) is required, not --taxonomy-tsv -- "
               "the subset LAST DB build expands seed taxids to their full descendant clade "
@@ -5847,6 +5859,7 @@ def cmd_bait_eval(args: argparse.Namespace) -> int:
         last_m=args.last_m,
         verbose=args.verbose,
         severity_escalate_max_tier=args.severity_escalate_max_tier,
+        custom_ref_fastas=args.custom_ref_fasta,
     )
 
     report_path = outdir / f"{args.prefix}.bait_eval.tsv"

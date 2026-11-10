@@ -69,6 +69,7 @@ from __future__ import annotations
 
 import copy
 import re
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -594,6 +595,7 @@ def run_bait_eval(
     resume: bool = True,
     verbose: bool = True,
     severity_escalate_max_tier: int = DEFAULT_SEVERITY_ESCALATE_MAX_TIER,
+    custom_ref_fastas: Optional[Sequence[str | Path]] = None,
 ) -> List[BaitEvalRow]:
     """Run a full bait-eval pass: screen, build a subset LAST DB, align, score.
 
@@ -636,6 +638,20 @@ def run_bait_eval(
     haystack; raising ``last_m`` is a second, independent safety margin on
     top of that -- bait-eval wants broad recall of plausible competitors, not
     LAST's default recall/speed tradeoff tuned for routine read mapping.
+
+    The cap keeps the first N records per taxon in blastdbcmd order, which
+    says nothing about which records the baits were tiled from. The baits'
+    own source accessions (every distinct ``ref_hint``) are therefore passed
+    as priority accessions and always kept regardless of the cap;
+    otherwise a newer mitogenome a panel was designed from is routinely
+    cap-dropped while older congener records survive, and its baits read as
+    ``target_unresolved``. Source accessions absent from the extracted NT
+    records are reported as a warning.
+
+    ``custom_ref_fastas``: optional FASTA files (headers carrying
+    ``taxid:N``, e.g. the panel's own reference FASTA) appended to the subset
+    DB as-is, for source references that are not NT records verbatim
+    (sub-regions, reverse complements, unpublished assemblies).
 
     ``severity_escalate_max_tier`` (default 0 = off): see
     :func:`escalate_recommendation`. The lineage-severity columns are written either way.
@@ -713,10 +729,21 @@ def run_bait_eval(
         threads=threads,
         verbose=verbose,
         max_seqs_per_taxon=max_seqs_per_taxon,
+        priority_accessions=sorted(ref_hints),
+        custom_ref_fastas=list(custom_ref_fastas) if custom_ref_fastas else None,
     )
     if verbose:
         print(f"[Fillet bait-eval] subset LAST DB: {build_result['n_taxids']:,} taxa, "
               f"{build_result['n_sequences']:,} sequences -> {build_result['output_prefix']}")
+        if build_result.get("n_custom_sequences") is not None:
+            print(f"[Fillet bait-eval] appended {build_result['n_custom_sequences']:,} custom "
+                  f"reference sequence(s)")
+    missing_refs = build_result.get("priority_missing") or []
+    if missing_refs:
+        print(f"[Fillet bait-eval] WARNING: {len(missing_refs)} bait source accession(s) not in the "
+              f"subset DB (absent from NT, or NT taxid outside the extracted taxa); their baits "
+              f"can only hit other records: {', '.join(missing_refs[:10])}"
+              f"{' ...' if len(missing_refs) > 10 else ''}", file=sys.stderr)
 
     align_output = workdir / "bait_eval.last.maf"
     run_chunked_alignment(
